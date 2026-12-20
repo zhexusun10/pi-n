@@ -2167,11 +2167,14 @@ export default async function () {
     const { default: policy } = await import(pathToFileURL(join(process.env.PI_N_TEST_RUNTIME, 'engine/prompt-extension.ts')).href);
     const tools = new Map(), hooks = new Map();
     policy({ registerTool(tool) { tools.set(tool.name, tool); }, on(name, hook) { hooks.set(name, hook); } });
-    assert.deepEqual([...tools.keys()].sort(), ['bash', 'edit', 'read', 'write']);
+    const names = [...tools.keys()].sort();
+    assert.deepEqual(names.filter(name => tools.get(name).defaultActive === false), ['find', 'grep', 'ls']);
+    assert.deepEqual(names.filter(name => tools.get(name).defaultActive !== false), ['bash', 'edit', 'read', 'write']);
     const bash = tools.get('bash');
     const text = result => result.content.filter(part => part.type === 'text').map(part => part.text).join('\n').trim();
     await bash.execute('planner-cwd', { command: 'printf frontier > planner-probe.txt' });
     assert.equal(readFileSync('planner-probe.txt', 'utf8'), 'frontier');
+    assert.match(text(await tools.get('ls').execute('list', {})), /planner-probe\.txt/);
     assert.equal(text(await bash.execute('pwd', { command: 'pwd -P' })), '.');
     assert.equal(text(await tools.get('read').execute('read', { path: join(process.env.PI_N_ORIGINAL_ROOT, 'planner-probe.txt') })), 'frontier');
     const modelPath = join(process.env.PI_N_ORIGINAL_ROOT, 'planner-plan.md');

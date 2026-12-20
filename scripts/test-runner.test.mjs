@@ -289,9 +289,11 @@ test('run-ui-tests forwards SIGTERM cleanly and waits for child cleanup', {
   const readyFile = join(dir, 'ready.txt');
   const cleanedFile = join(dir, 'cleaned.txt');
   const fakeTest = join(dir, 'fake-ui.test.mjs');
+  // Let node --test supervise a plain worker. A nested node:test reporter
+  // can still be writing to the supervisor when SIGTERM closes its pipe;
+  // EPIPE would kill the fixture before its cleanup handler can run.
   writeFileSync(fakeTest, `
 import { writeFileSync } from 'node:fs';
-import test from 'node:test';
 process.on('SIGTERM', () => {
   // Keep the worker alive past the node --test supervisor's exit.
   setTimeout(() => {
@@ -299,10 +301,8 @@ process.on('SIGTERM', () => {
     process.exit(0);
   }, 200);
 });
-test('waits for termination', async () => {
-  writeFileSync(${JSON.stringify(readyFile)}, 'ready');
-  await new Promise(resolve => setTimeout(resolve, 15000));
-});
+setTimeout(() => process.exit(1), 15000);
+writeFileSync(${JSON.stringify(readyFile)}, 'ready');
 `);
   const env = { ...process.env, PI_N_TEST_BROWSER_WS_ENDPOINT: 'ws://127.0.0.1:1/unused' };
   delete env.NODE_TEST_CONTEXT;

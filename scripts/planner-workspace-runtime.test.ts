@@ -15,6 +15,7 @@ function loadPolicy(mode: 'planner' | 'node', kind: 'graph' | 'source', isolate 
   if (mode === 'node') process.env.PI_N_AGENT_KIND = 'node';
   else delete process.env.PI_N_AGENT_KIND;
   const tools: string[] = [];
+  const optional: string[] = [];
   const handlers = new Map<string, Array<(event: any) => any>>();
   workspacePolicy({
     on(name: string, handler: (event: any) => any) {
@@ -22,12 +23,14 @@ function loadPolicy(mode: 'planner' | 'node', kind: 'graph' | 'source', isolate 
       list.push(handler);
       handlers.set(name, list);
     },
-    registerTool(tool: any) { tools.push(tool.name); },
+    registerTool(tool: { name: string; defaultActive?: boolean }) {
+      (tool.defaultActive === false ? optional : tools).push(tool.name);
+    },
   } as any);
   const beforeStart = async (systemPromptOptions: any) => {
     for (const handler of handlers.get('before_agent_start') ?? []) await handler({ systemPromptOptions });
   };
-  return { tools, handlers, beforeStart };
+  return { tools, optional, handlers, beforeStart };
 }
 
 const previous = { ...process.env };
@@ -76,7 +79,8 @@ test('Planner keeps one source binding and never mounts a workspace switch', asy
   process.env.PI_N_PLANNER_WORKSPACES = 'invalid old catalog';
   process.env.PI_N_PLANNER_WORKSPACES_FILE = join(process.cwd(), 'missing-catalog.json');
   for (const isolate of [true, false]) {
-    const { tools, beforeStart } = loadPolicy('planner', 'source', isolate);
+    const { tools, optional, beforeStart } = loadPolicy('planner', 'source', isolate);
+    assert.deepEqual(optional.sort(), ['find', 'grep', 'ls']);
     assert.deepEqual(tools.sort(), ['bash', 'edit', 'read', 'write']);
     const options = { cwd: process.cwd(), appendSystemPrompt: `Inspect ${process.cwd()}/file.txt` };
     await beforeStart(options);

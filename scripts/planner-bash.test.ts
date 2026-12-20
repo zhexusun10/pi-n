@@ -39,7 +39,9 @@ async function plannerTools(source: string, workspace = source, writeTools = tru
       registerTool(tool: any) { assert.ok(!tools.has(tool.name), 'one owner per tool'); tools.set(tool.name, tool); },
       on(name: string, hook: any) { hooks.set(name, [...(hooks.get(name) ?? []), hook]); },
     } as any);
-    assert.deepEqual([...tools.keys()].sort(), writeTools
+    const names = [...tools.keys()].sort();
+    assert.deepEqual(names.filter(name => tools.get(name).defaultActive === false), ['find', 'grep', 'ls']);
+    assert.deepEqual(names.filter(name => tools.get(name).defaultActive !== false), writeTools
       ? ['bash', 'edit', 'edit_graph', 'read', 'read_graph', 'write']
       : ['bash', 'edit_graph', 'read', 'read_graph'], 'the setting controls only write/edit mounting');
     // ctx.cwd mirrors what production Pi passes to tools: its own process.cwd().
@@ -136,6 +138,7 @@ test('Planner can withhold write and edit tools while retaining read and Bash', 
     const { tools, context } = await plannerTools(directory, directory, false);
     assert.equal(tools.has('write'), false);
     assert.equal(tools.has('edit'), false);
+    assert.match(text(await tools.get('ls').execute('list', {}, undefined, undefined, context)), /plan\.txt/);
     assert.equal(text(await tools.get('read').execute('read', { path: './plan.txt' }, undefined, undefined, context)).trim(), 'read-only');
     assert.equal(text(await tools.get('bash').execute('bash', { command: 'printf ready' }, undefined, undefined, context)).trim(), 'ready');
   } finally {

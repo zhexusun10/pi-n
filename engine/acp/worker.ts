@@ -53,11 +53,6 @@ export async function runAcpWorker(args: string[]) {
           ...(piNAcpMessageId ? { piNAcpMessageId } : {}), ...(aliases.length ? { piNAcpToolIds: aliases } : {}),
         } };
       });
-      pi.on('before_agent_start', ({ systemPromptOptions }) => {
-        systemPromptOptions.promptGuidelines.push(
-          'For longer tasks, briefly tell the user what you will check before the first tool call, then report meaningful milestones in their language. Skip routine narration and respect requests for final output only.',
-        );
-      });
       pi.on('tool_call', async ({ toolName, toolCallId, input }, ctx) => {
         if (toolName === 'read') return;
         const request = JSON.stringify({ toolCallId: executionToolCallId(ctx.sessionManager, toolCallId), toolName, input });

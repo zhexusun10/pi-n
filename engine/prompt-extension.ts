@@ -20,7 +20,7 @@ import {
 } from './pi-compat.ts';
 
 const INTERRUPTED_CONTINUATION = '__pi_n_continue_interrupted__';
-const NODE_HANDOFF_RULE = 'Be concise in your responses. Whoever picks up the work can see the project files but not this conversation. If they need to know about a decision, constraint, or known issue, record it in the relevant project file.';
+const NODE_HANDOFF_RULE = 'Be concise in your responses. Whoever picks up the work can see the files but not this conversation. Document decisions, constraints, or known issues they need to understand your work in the relevant files.';
 const FEEDBACK_RULE = 'End your response with exactly one standalone final line:\n<ACCEPT>\nor\n<FEEDBACK>\nIf sending <FEEDBACK>, clearly describe the additional instruction for the target before the marker.';
 
 function findLastIndex<T>(items: readonly T[], predicate: (item: T) => boolean): number {
@@ -401,8 +401,7 @@ export function createWorkspacePolicy(bashTimeoutBridge?: BashTimeoutBridge) {
     pi.on("tool_result", async (event, ctx) => {
       if (event.toolName !== "bash" || isPromotedResult(ctx?.sessionManager, event.toolCallId)) return;
       const id = executionToolCallId(ctx?.sessionManager, event.toolCallId);
-      const recorded = toolCallExitCodes.get(id);
-      toolCallExitCodes.delete(id);
+      const recorded = toolCallExitCodes.take(id);
       // Strictly preserve null when unknown; NEVER guess 0 without provenance
       const details: Record<string, unknown> = { ...((event.details || {}) as Record<string, unknown>) };
       details.exitCode = recorded ? recorded.exitCode : null;

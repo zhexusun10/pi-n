@@ -474,7 +474,7 @@ export default function(pi) {
         assert.ok(['node', 'edge'].every(tool => !tools.includes(tool)), 'retired mutation tools are not advertised');
         assert.ok(['ls', 'find', 'grep'].every(tool => !tools.includes(tool)));
         const edgeDescription = body.tools.find(tool => tool.function.name === 'edit_graph').function.description;
-        assert.match(edgeDescription, /Create, replace, or delete one or more graph nodes, dependency edges, or both/,
+        assert.match(edgeDescription, /Create, replace, or delete nodes and edges\./,
           'Custom prompts still receive the tool contract through the normal provider declaration');
         assert.doesNotMatch(edgeDescription, /feedback|ignored|non-Git|drain|fork/i);
         const graphSchema = body.tools.find(tool => tool.function.name === 'edit_graph').function.parameters;

@@ -2151,7 +2151,7 @@ test('RPC steer during preflight only detaches the model call and filters its fi
     if (previous === undefined) delete process.env.PI_TIMEOUT_SETTINGS; else process.env.PI_TIMEOUT_SETTINGS = previous;
     rmSync(dir, { recursive: true, force: true });
   });
-  for (const name of ['bash', 'codemode']) {
+  for (const [name, literal] of [['bash', false], ['codemode', false], ['codemode', true]] as const) {
     const bridge = createBashTimeoutBridge('direct');
     const preparing = Promise.withResolvers<void>();
     const release = Promise.withResolvers<void>();
@@ -2182,9 +2182,15 @@ test('RPC steer during preflight only detaches the model call and filters its fi
       harness.setResponses([request(), fauxAssistantMessage('waiting')]);
       const turn = session.prompt('run', { source: 'rpc' });
       await preparing.promise;
-      await session.prompt('new instruction', { source: 'rpc', streamingBehavior: 'steer' });
+      const id = '12345678-1234-4123-8123-123456789abc';
+      const input = literal ? `\0pi-n-literal-slash:/goal literal\n\n<pi-n-node-steer-id>${id}</pi-n-node-steer-id>` : 'new instruction';
+      await session.prompt(input, { source: 'rpc', streamingBehavior: 'steer' });
       release.resolve();
       await turn;
+      if (literal) {
+        const queued = harness.eventsOfType('message_end').filter(e => (e as any).piNRequestId === id);
+        assert.deepEqual(queued.map(e => getMessageText(e.message)), ['/goal literal']);
+      }
       assert.match(getMessageText(getToolResult(harness, name)), /Started background/);
       const notification = JSON.stringify(await delivered.promise);
       assert.doesNotMatch(notification, /private-output/);

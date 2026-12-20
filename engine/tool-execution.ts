@@ -1,0 +1,205 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
+import type { AgentSession, ExtensionContext } from './pi-compat.ts';
+import { ToolCallIds } from './tool-call-identity.ts';
+import { bindToolResults } from './tool-result-policy.ts';
+
+type Agent = AgentSession['agent'];
+type Mode = Parameters<AgentSession['bindExtensions']>[0]['mode'];
+type RunnerBinding = ReturnType<typeof bindRunner>;
+
+function bindRunner(session: AgentSession, ids: ToolCallIds, applies: () => boolean, close: () => void) {
+  const runner = session.extensionRunner;
+  const results = bindToolResults(session, applies);
+  const { emit, emitMessageEnd } = runner;
+  const forward = emit.bind(runner);
+  const observe: typeof emit = event => {
+    // Shutdown handlers drain detached calls under their original policy.
+    if (event.type === 'session_shutdown' && event.reason !== 'reload') return forward(event).finally(close);
+    if (!applies()) return forward(event);
+    if (event.type === 'message_start' || event.type === 'message_update') {
+      const stream = ids.stream(event, false);
+      if (stream !== event) return forward({ ...event, ...stream });
+    }
+    if (event.type === 'tool_execution_end') results.finish(event.result);
+    return forward(event);
+  };
+  const dispatch: typeof emitMessageEnd = async event => {
+    const { message } = event;
+    if (!applies() || message?.role !== 'assistant') return emitMessageEnd.call(runner, event);
+
+    // Repair before the first handler and check the actual output after the
+    // last. Pi applies the replacement before dispatch and persistence.
+    const prepared = ids.prepareReply(message);
+    const replacement = await emitMessageEnd.call(runner, prepared ? { ...event, message: prepared } : event);
+    const final = replacement ?? prepared ?? message;
+    const repaired = final.role === 'assistant' ? ids.finalizeReply(final) : undefined;
+    return repaired ?? replacement ?? prepared;
+  };
+  runner.emit = observe;
+  runner.emitMessageEnd = dispatch;
+  return {
+    runner,
+    promote: results.promote,
+    nested: results.nested,
+    dispose() {
+      if (runner.emit === observe) runner.emit = emit;
+      if (runner.emitMessageEnd === dispatch) runner.emitMessageEnd = emitMessageEnd;
+      results.dispose();
+    },
+  };
+}
+
+interface Execution {
+  readonly session: AgentSession;
+  readonly ids: ToolCallIds;
+  readonly promote: RunnerBinding['promote'];
+  readonly nested: RunnerBinding['nested'];
+  accepting: boolean;
+  applies(): boolean;
+  retain(): () => void;
+  rebind(rpc: boolean): void;
+}
+
+const executions = new WeakMap<Agent, Execution>();
+const loops = new AsyncLocalStorage<{ agent: Agent; owner?: Execution; ui?: ExtensionContext['ui'] }>();
+
+// A detached callback retains its original loop, even if a later native
+// loop uses the same provider ID without RPC aliases.
+export function toolLoopScope(): object | undefined {
+  return loops.getStore();
+}
+
+// ExtensionContext.ui and .mode are live getters. An observation opened by
+// one RPC loop must not finish via a replacement UI or a print-mode prompt.
+export function toolRpcUI(ctx: ExtensionContext) {
+  const loop = loops.getStore();
+  const session = loop && (loop.owner ?? executions.get(loop.agent))?.session;
+  if (session && session.sessionManager === ctx.sessionManager) return loop?.ui;
+  return ctx.mode === 'rpc' ? ctx.ui : undefined;
+}
+
+// Mode changes affect admission, not the callbacks already captured by Pi.
+// A detached operation inherits the loop's owner and retains it independently.
+export async function runToolExecution(agent: Agent, run: () => Promise<void>) {
+  const execution = executions.get(agent);
+  const owner = execution?.accepting ? execution : undefined;
+  const ui = owner?.session.extensionRunner.createContext().ui;
+  const release = owner?.retain();
+  try { await loops.run({ agent, owner, ui }, run); }
+  finally { release?.(); }
+}
+
+// Session startup configures the next loop, even when an old loop called
+// bindExtensions. Runtime callbacks instead use the original loop's policy.
+export function boundToolExecution(session: AgentSession) {
+  const execution = executions.get(session.agent);
+  return execution?.session === session ? execution : undefined;
+}
+
+export function toolExecution(session: AgentSession) {
+  const execution = boundToolExecution(session);
+  return execution?.applies() ? execution : undefined;
+}
+
+export function bindToolExecution(session: AgentSession, mode: Mode,
+  onRelease: (session: AgentSession, disposing?: boolean) => void, bindNested: (session: AgentSession) => () => void) {
+  const { agent } = session;
+  const current = executions.get(agent);
+  // Pi retains the previous mode on a partial rebind, even after failed startup.
+  const rpc = (mode ?? session.extensionRunner.createContext().mode) === 'rpc';
+  if (current) {
+    if (current.session !== session) throw new Error('An Agent cannot own two live RPC sessions.');
+    current.rebind(rpc);
+    return;
+  }
+  if (!rpc) return;
+
+  const ids = new ToolCallIds(session.sessionManager);
+  let leases = 0;
+  let reused = false;
+  function applies() {
+    const loop = loops.getStore();
+    return loop?.agent === agent ? loop.owner === execution : execution.accepting;
+  }
+  function retireIfIdle() {
+    if (!execution.accepting && !leases) close();
+  }
+  function retain() {
+    leases++;
+    let held = true;
+    return () => {
+      if (!held) return;
+      held = false;
+      leases--;
+      retireIfIdle();
+    };
+  }
+  const restoreNested = bindNested(session);
+  let bound: RunnerBinding;
+  try { bound = bindRunner(session, ids, applies, close); }
+  catch (error) {
+    restoreNested();
+    throw error;
+  }
+  const { reload, dispose } = session;
+  function refresh() {
+    if (executions.get(agent) !== execution || session.extensionRunner === bound.runner) return;
+    reused = true;
+    onRelease(session);
+    bound.dispose();
+    bound = bindRunner(session, ids, applies, close);
+  }
+  function rebind(accepting: boolean) {
+    reused = true;
+    execution.accepting = accepting;
+    if (accepting) refresh();
+    else retireIfIdle();
+  }
+  const reloadWithTools: typeof reload = async options => {
+    try {
+      await reload.call(session, {
+        ...options,
+        beforeSessionStart() {
+          // The old runner's awaited shutdown precedes the new session_start.
+          refresh();
+          return options?.beforeSessionStart?.();
+        },
+      });
+    } finally {
+      // Reload can fail before or after replacing the runner.
+      refresh();
+    }
+  };
+  function close(disposing = false) {
+    if (executions.get(agent) !== execution) return;
+    executions.delete(agent);
+    execution.accepting = false;
+    if (session.reload === reloadWithTools) session.reload = reload;
+    if (session.dispose === disposeWithTools) session.dispose = dispose;
+    try { onRelease(session, disposing); }
+    finally { restoreNested(); bound.dispose(); }
+  }
+  function disposeWithTools() {
+    try { close(true); }
+    finally { dispose.call(session); }
+  }
+  const execution: Execution = {
+    session, ids, accepting: true, applies, retain, rebind,
+    get promote() { return bound.promote; },
+    get nested() { return bound.nested; },
+  };
+  executions.set(agent, execution);
+  session.reload = reloadWithTools;
+  session.dispose = disposeWithTools;
+  return async (stopJobs: () => Promise<void> | undefined) => {
+    if (reused || executions.get(agent) !== execution) return;
+    // session_start may already have run tools. Keep their result hooks
+    // installed until cancellation has drained and recorded their usage.
+    try {
+      const running = leases > 0 && agent.state.isStreaming;
+      await Promise.all([running ? session.abort() : undefined, stopJobs()]);
+    } finally {
+      if (!reused) close();
+    }
+  };
+}

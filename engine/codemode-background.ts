@@ -1,5 +1,5 @@
 import {
-  CODEMODE_OPTIONS_PREFIX, claimForeground, contentText, registerToolDispatch, removeScriptJobCommand, scriptContext, startScriptJobs,
+  CODEMODE_OPTIONS_PREFIX, claimForeground, contentText, removeScriptJobCommand, scriptContext, startScriptJobs,
   type AgentToolResult, type CodemodeToolDetails, type ExtensionAPI, type ExtensionContext, type SessionJobBridge, type ToolDefinition,
 } from './pi-compat.ts';
 import type { CallBinding } from './tool-call-identity.ts';
@@ -139,8 +139,8 @@ export function scriptJobCommand(bridge: SessionJobBridge): Parameters<Extension
   };
 }
 
-// The RPC tool hooks must be bound before Pi snapshots the first run.
-// Expose /bg once, and only after the script tool is actually active.
+// Bind promotion before Pi snapshots the first run, but expose /bg only
+// once the script tool is actually active.
 const commands = new WeakMap<object, ReturnType<typeof scriptJobCommand>>();
 export function syncScriptJobCommand(pi: ExtensionAPI, bridge: SessionJobBridge, ctx: ExtensionContext) {
   const jobs = bridge.jobs;
@@ -159,7 +159,6 @@ export function syncScriptJobCommand(pi: ExtensionAPI, bridge: SessionJobBridge,
 
 // Pi retains activation, loadout, renderers, sandbox, tool permissions and store.
 export function withBackgroundCodemode(pi: ExtensionAPI, bridge: SessionJobBridge, shared: boolean): ExtensionAPI {
-  if (!shared) registerToolDispatch(pi);
   return {
     ...pi,
     registerTool(tool: ToolDefinition<any, any>) {

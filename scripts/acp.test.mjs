@@ -337,7 +337,7 @@ test('ACP announces a streaming tool before arguments, then closes it on cancell
   assert.equal(pending.kind, 'read');
   assert.equal(pending.rawInput, undefined);
   assert.equal(reply(api), '');
-  assert.match(JSON.stringify(f.requests[0].messages[0]), /meaningful milestones/);
+  assert.doesNotMatch(JSON.stringify(f.requests[0].messages[0]), /meaningful milestones/);
   await api.cancel(sessionId);
   assert.equal((await prompt).stopReason, 'cancelled');
   assert.deepEqual(calls().map(u => [u.toolCallId, u.status]), [[pending.toolCallId, 'pending'], [pending.toolCallId, 'failed']]);

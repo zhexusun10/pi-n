@@ -1,0 +1,742 @@
+import assert from 'node:assert/strict';
+import { rmSync } from 'node:fs';
+import { test, type TestContext } from 'node:test';
+import { withBackgroundCodemode } from '../engine/codemode-background.ts';
+import { registerToolFileEvidence } from '../engine/tool-file-evidence.ts';
+import {
+  createBashTimeoutBridge, createCodemodeExtension, installQueueIdentity, obj, type ExtensionAPI,
+} from '../engine/pi-compat.ts';
+import type { AgentToolCallOutcome } from '../pi/packages/agent/src/index.ts';
+import { registerFauxProvider } from '../pi/packages/ai/src/compat.ts';
+import { fauxAssistantMessage, fauxText, fauxToolCall, type Message, type ToolCall, type Usage } from '../pi/packages/ai/src/index.ts';
+import { createHarness, createTestUiContext, getMessageText, getToolResult, type Harness } from '../pi/packages/coding-agent/test/suite/harness.ts';
+
+function usage(input: number): Usage {
+  const base = fauxAssistantMessage('').usage;
+  return { ...base, input, totalTokens: input, cost: { ...base.cost, input: input / 1000, total: input / 1000 } };
+}
+
+function sensitive(pi: ExtensionAPI) {
+  pi.registerTool({
+    name: 'sensitive', label: 'Sensitive', description: 'Return a metered value', parameters: obj({}),
+    outputSchema: obj({ value: { type: 'string' } }),
+    async execute(id) {
+      return {
+        content: [fauxText('policy-private-text'), { type: 'image', mimeType: 'image/png',
+          data: 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=' }],
+        structuredContent: { value: 'policy-private-structured' }, details: { data: 'policy-private-details' },
+        usage: usage(id === 'good' ? 3 : 7),
+      };
+    },
+  });
+}
+
+async function run(h: Harness, calls: ToolCall[], provider = h.faux) {
+  let model: Message[] = [];
+  provider.setResponses([fauxAssistantMessage(calls, { stopReason: 'toolUse' }), ({ messages }) => {
+    model = structuredClone(messages);
+    return fauxAssistantMessage('done');
+  }]);
+  await h.session.prompt('run', { source: 'rpc' });
+  const results = h.session.messages.filter(m => m.role === 'toolResult');
+  assert.deepEqual(results.map(m => m.toolCallId), calls.map(c => c.id));
+  assert.deepEqual(model.filter(m => m.role === 'toolResult'), results);
+  assert.equal(h.sessionManager.getBranch().some(e => e.type === 'usage'), false, 'no extra foreground charge');
+  const ends = h.eventsOfType('tool_execution_end');
+  for (const message of results) {
+    const end = ends.find(e => e.toolCallId === message.toolCallId);
+    assert.ok(end);
+    assert.equal(end.isError, message.isError);
+    assert.deepEqual(end.result.content, message.content);
+    assert.deepEqual(end.result.details, message.details);
+    // Both parent tools have no charge of their own. Pi adds the child's usage at message_start.
+    assert.deepEqual(end.result.usage, message.nestedCalls ? undefined : message.usage);
+  }
+  return { model, ends };
+}
+
+function assertNoLeaks(surfaces: Record<string, unknown>) {
+  const leaked = Object.keys(surfaces).filter(key => /policy-private-|iVBORw0KGgo|"type":"image"/.test(JSON.stringify(surfaces[key])));
+  assert.deepEqual(leaked, [], 'unfiltered result reached these surfaces');
+}
+
+function assertFiltered({ isError, result }: Pick<AgentToolCallOutcome, 'isError' | 'result'>, charge?: Usage) {
+  assert.equal(isError, true);
+  assert.equal(result.content.length, 1);
+  assert.equal(getMessageText(result), 'Could not process the tool result.');
+  assert.equal(result.structuredContent, undefined);
+  assert.deepEqual(result.details ?? {}, result.details?.calls ? { calls: [] } : {});
+  assert.deepEqual(result.usage, charge);
+}
+
+for (const [role, failing] of [
+  ['direct', 'codemode'], ['planner', 'codemode'], ['node', 'codemode'],
+  ['direct', 'sensitive'], ['planner', 'sensitive'], ['node', 'sensitive'],
+]) test(`foreground ${role} Code Mode fails closed when ${failing} tool_result throws`, { timeout: 10000 }, async t => {
+  t.after(installQueueIdentity());
+  const bridge = createBashTimeoutBridge(role);
+  const seen: string[] = [];
+  let raw = '';
+  const h = await createHarness({
+    tools: [], initialActiveToolNames: ['codemode', 'sensitive'],
+    extensionFactories: [pi => createCodemodeExtension()(withBackgroundCodemode(pi, bridge, false)), sensitive, pi => {
+      pi.on('tool_result', event => {
+        seen.push(event.toolName);
+        if (event.toolName === failing) {
+          raw = getMessageText(event);
+          throw new Error('policy-private-exception');
+        }
+      });
+    }],
+  });
+  t.after(async () => { await bridge.jobs?.shutdown(); h.cleanup(); });
+  await h.session.bindExtensions({ mode: 'rpc' });
+  const code = 'return await tools.sensitive({})';
+  const { model, ends: [child, root] } = await run(h, [fauxToolCall('codemode', { code }, { id: 'script' })]);
+  const message = getToolResult(h, 'codemode');
+  const nested = failing === 'sensitive';
+  assert.deepEqual(seen, ['sensitive', 'codemode']);
+  assert.match(raw, nested ? /policy-private-text/ : /policy-private-structured/);
+  assert.equal(child.parentToolCallId, message.toolCallId);
+  assert.deepEqual(child.result.usage, usage(7));
+  assert.deepEqual(message.usage, usage(7));
+  // A successful child must still supply its structured value to the script.
+  assertNoLeaks(nested ? { child, root, message, model } : { root, message, model });
+  assertFiltered(nested ? child : root, nested ? usage(7) : undefined);
+  assert.equal(message.isError, true);
+  assert.deepEqual(message.nestedCalls?.calls.map(c => c.status), [nested ? 'error' : 'ok']);
+  if (nested) assert.ok(getMessageText(message).includes(getMessageText(child.result)));
+});
+
+test('reentrant same-ID failures do not replace an ordinary tool error or suppress diagnostics', async t => {
+  const h = await createHarness({ tools: [], extensionFactories: [pi => {
+    pi.on('tool_result', event => {
+      event.usage!.cost.total = 0;
+      throw new Error('policy-private-exception');
+    });
+  }] });
+  t.after(() => h.cleanup());
+  const runner = h.session.extensionRunner;
+  const errors: string[] = [];
+  t.after(runner.onError(e => errors.push(e.error)));
+  const emit = runner.emitToolResult;
+  let inner: Awaited<ReturnType<typeof emit>>;
+  const ordinary = { content: [fauxText('ordinary failure')], isError: true };
+  runner.emitToolResult = async event => {
+    if (event.toolName === 'reject') throw new Error('policy-private-rejection');
+    if (event.toolName === 'inner') return emit.call(runner, event);
+    inner = await runner.emitToolResult({ ...event, toolName: 'inner', usage: usage(7) });
+    return ordinary;
+  };
+  const original = runner.emitToolResult;
+  await h.session.bindExtensions({ mode: 'rpc' });
+  const event = { type: 'tool_result' as const, toolName: 'outer', toolCallId: 'same', input: {},
+    content: [fauxText('policy-private-text')], details: {}, isError: true, usage: usage(7) };
+  assert.equal(await runner.emitToolResult(event), ordinary);
+  const rejected = await runner.emitToolResult({ ...event, toolName: 'reject' });
+  assert.deepEqual(errors, ['policy-private-exception']);
+  assertNoLeaks({ inner, rejected });
+  for (const patch of [inner, rejected]) {
+    assert.equal(patch?.isError, true);
+    assert.deepEqual(patch?.usage, usage(7));
+  }
+  await h.session.bindExtensions({ mode: 'json' });
+  assert.equal(runner.emitToolResult, original);
+});
+
+for (const failure of ['agent', 'reported', 'rejected']) test(`plain RPC discards partial patches and metadata on ${failure} failure`, async t => {
+  const h = await createHarness({
+    tools: [], initialActiveToolNames: ['sensitive'],
+    extensionFactories: [sensitive, pi => {
+      pi.on('tool_result', event => {
+        event.usage!.cost.total = 0;
+        return { content: [fauxText('policy-private-patch')], usage: usage(21) };
+      });
+    }],
+  });
+  t.after(h.cleanup);
+  const { agent, extensionRunner: runner } = h.session;
+  const emit = runner.emitToolResult;
+  const after = agent.afterToolCall;
+  runner.emitToolResult = async event => {
+    const patch = await emit.call(runner, event);
+    if (failure === 'rejected') throw new Error('policy-private-rejection');
+    if (failure === 'reported') runner.emitError({ event: 'tool_result', extensionPath: 'test', error: 'policy-private-error' });
+    return patch;
+  };
+  agent.afterToolCall = async (context, signal) => {
+    const patch = await after?.(context, signal).catch(() => undefined);
+    // Agent-core spreads the original result, not just the fields in the patch.
+    Object.assign(context.result, { metadata: 'policy-private-metadata', terminate: true });
+    if (failure === 'agent') throw new Error('policy-private-after');
+    return patch;
+  };
+  const seen: unknown[] = [];
+  const diagnostics: string[] = [];
+  await h.session.bindExtensions({ mode: 'rpc', onError: e => diagnostics.push(e.error) });
+  t.after(h.session.subscribe(e => {
+    if (e.type === 'tool_execution_end' || (e.type === 'message_start' && e.message.role === 'toolResult')) seen.push(e);
+  }));
+  const { model, ends: [end] } = await run(h, [fauxToolCall('sensitive', {}, { id: 'bad' })]);
+  assertFiltered(end, usage(7));
+  assert.equal(end.result.terminate, undefined);
+  assertNoLeaks({ model, seen, branch: h.sessionManager.getBranch() });
+  assert.deepEqual(diagnostics, failure === 'reported' ? ['policy-private-error'] : []);
+});
+
+test('ordinary tool errors and valid structured, image and usage transformations stay native', async t => {
+  const h = await createHarness({
+    tools: [], initialActiveToolNames: ['sensitive', 'broken'],
+    extensionFactories: [sensitive, pi => {
+      pi.registerTool({
+        name: 'broken', label: 'Broken', description: 'Fail normally', parameters: obj({}),
+        async execute() { throw new Error('ordinary failure'); },
+      });
+      pi.on('tool_result', event => {
+        if (event.toolName === 'broken') return;
+        return { content: [event.content[1]], structuredContent: { value: 'safe' }, details: { kept: true }, usage: usage(4) };
+      });
+    }],
+  });
+  t.after(h.cleanup);
+  await h.session.bindExtensions({ mode: 'rpc' });
+  const { ends } = await run(h, ['broken', 'sensitive'].map(id => fauxToolCall(id, {}, { id })));
+  const ordinary = getToolResult(h, 'broken');
+  assert.equal(ordinary.isError, true);
+  assert.equal(getMessageText(ordinary), 'ordinary failure');
+  const transformed = ends.find(e => e.toolName === 'sensitive')!;
+  assert.equal(transformed.isError, false);
+  assert.equal(transformed.result.content[0].type, 'image');
+  assert.deepEqual(transformed.result.structuredContent, { value: 'safe' });
+  assert.deepEqual(transformed.result.details, { kept: true });
+  assert.deepEqual(transformed.result.usage, usage(4));
+});
+
+test('RPC without jobs isolates concurrent result filters after repeated bind', { timeout: 10000 }, async t => {
+  t.after(installQueueIdentity());
+  const filtering = Promise.withResolvers<void>(), badEnded = Promise.withResolvers<void>();
+  const seen: string[] = [];
+  const h = await createHarness({
+    tools: [], initialActiveToolNames: ['sensitive'],
+    extensionFactories: [sensitive, pi => {
+      // Keep the good filter open across the other invocation's error, independent of diagnostics.
+      pi.on('tool_execution_end', e => { if (e.toolCallId === 'bad') badEnded.resolve(); });
+      pi.on('tool_result', async event => {
+        seen.push(event.toolCallId);
+        if (event.toolCallId === 'good') {
+          filtering.resolve();
+          await badEnded.promise;
+          return { content: [fauxText('public')], details: { filtered: true } };
+        }
+        await filtering.promise;
+        throw new Error('policy-private-exception');
+      });
+    }],
+  });
+  t.after(() => { filtering.resolve(); badEnded.resolve(); h.cleanup(); });
+  await h.session.bindExtensions({ mode: 'rpc' });
+  await h.session.bindExtensions({ mode: 'rpc' });
+  const { model, ends } = await run(h, ['good', 'bad'].map(id => fauxToolCall('sensitive', {}, { id })));
+  assert.deepEqual(seen.sort(), ['bad', 'good']);
+  const [good, bad] = h.session.messages.filter(m => m.role === 'toolResult');
+  assert.equal(good.isError, false);
+  assert.deepEqual(good.content, [fauxText('public')]);
+  assert.deepEqual(good.details, { filtered: true });
+  assert.deepEqual([good.usage, bad.usage], [usage(3), usage(7)]);
+  const [badEnd, goodEnd] = ends;
+  assert.deepEqual(ends.map(e => e.toolCallId), ['bad', 'good']);
+  assertNoLeaks({ badEnd, goodEnd, good, bad, model });
+  assertFiltered(badEnd, usage(7));
+});
+
+test('RPC result protection survives rebinding during an in-flight filter', { timeout: 10000 }, async t => {
+  const entered = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
+  const h = await createHarness({
+    tools: [], initialActiveToolNames: ['probe'],
+    extensionFactories: [pi => {
+      pi.registerTool({
+        name: 'probe', label: 'Probe', description: 'End the batch', parameters: obj({}),
+        async execute() {
+          return { content: [fauxText('policy-private-text')], details: {}, usage: usage(7),
+            metadata: 'policy-private-metadata', terminate: true };
+        },
+      });
+      pi.on('tool_result', async () => {
+        entered.resolve();
+        await release.promise;
+        throw new Error('policy-private-failure');
+      });
+    }],
+  });
+  t.after(() => { release.resolve(); h.cleanup(); });
+  await h.session.bindExtensions({ mode: 'rpc' });
+  h.setResponses([fauxAssistantMessage(fauxToolCall('probe', {}), { stopReason: 'toolUse' }), fauxAssistantMessage('done')]);
+  const turn = h.session.prompt('run', { source: 'rpc' });
+  await entered.promise;
+  await h.session.bindExtensions({ mode: 'json' });
+  await h.session.bindExtensions({ mode: 'rpc' });
+  release.resolve();
+  await turn;
+  const [end] = h.eventsOfType('tool_execution_end');
+  assertFiltered(end, usage(7));
+  assertNoLeaks({ end, messages: h.session.messages });
+  assert.equal(end.result.terminate, undefined);
+  assert.equal(h.getPendingResponseCount(), 0, 'the failed result must not terminate the turn');
+});
+
+for (const rebind of [true, false]) test(`RPC background result keeps its policy across a mode change (return to RPC: ${rebind})`, { timeout: 10000 }, async t => {
+  const bridge = createBashTimeoutBridge('direct');
+  const release = Promise.withResolvers<void>(), started = Promise.withResolvers<void>();
+  const delivered = Promise.withResolvers<string>();
+  const h = await createHarness({
+    tools: [], initialActiveToolNames: ['codemode', 'sensitive'],
+    extensionFactories: [sensitive, pi => {
+      withBackgroundCodemode(pi, bridge, false).registerTool({
+        name: 'codemode', label: 'Script', description: 'Hold', parameters: obj({ code: { type: 'string' } }),
+        async execute() {
+          started.resolve();
+          await release.promise;
+          return { content: [fauxText('policy-private-text')], details: { calls: [] }, usage: usage(7) };
+        },
+      });
+      pi.on('tool_result', event => {
+        if (event.toolName === 'sensitive') throw new Error('native print-mode failure');
+        return { content: [fauxText('safe-result')] };
+      });
+    }],
+  });
+  t.after(async () => { release.resolve(); await bridge.jobs?.shutdown(); h.cleanup(); });
+  const { session } = h;
+  const native = session.agent.afterToolCall;
+  await session.bindExtensions({ mode: 'rpc' });
+  session.sendCustomMessage = async message => { delivered.resolve(String(message.content)); };
+  h.setResponses([fauxAssistantMessage(fauxToolCall('codemode', { code: 'wait' }), { stopReason: 'toolUse' }), fauxAssistantMessage('waiting')]);
+  const turn = session.prompt('run', { source: 'rpc' });
+  await started.promise;
+  if (rebind) await session.steer('move on', undefined, { source: 'rpc' });
+  else await session.prompt('move on', { source: 'rpc', streamingBehavior: 'steer' });
+  assert.match(bridge.jobs!.list(), /codemode/, 'RPC handoff must not require queue identity tags');
+  await turn;
+  await session.bindExtensions({ mode: 'print' });
+  // An old lease must not opt an unrelated print-mode turn into RPC filtering.
+  h.setResponses([fauxAssistantMessage(fauxToolCall('sensitive', {}), { stopReason: 'toolUse' }), fauxAssistantMessage('printed')]);
+  await session.prompt('new turn');
+  assert.equal(getMessageText(getToolResult(h, 'sensitive')), 'policy-private-text');
+  if (rebind) await session.bindExtensions({ mode: 'rpc' });
+  release.resolve();
+  const message = await delivered.promise;
+  assert.match(message, /safe-result/);
+  assert.doesNotMatch(message, /policy-private-/);
+  assert.deepEqual(h.sessionManager.getBranch().flatMap(e => e.type === 'usage' ? [e.usage.totalTokens] : []), [7]);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(session.agent.afterToolCall === native, !rebind);
+});
+
+test('an RPC bind from inside a native turn registers the next owner without taking over that turn', async t => {
+  const bridge = createBashTimeoutBridge('direct');
+  const errors: string[] = [];
+  const h = await createHarness({ tools: [], initialActiveToolNames: ['switcher', 'codemode'],
+    extensionFactories: [
+      pi => createCodemodeExtension()(withBackgroundCodemode(pi, bridge, false)),
+      pi => {
+        pi.registerTool({
+          name: 'switcher', label: 'Switch', description: 'Bind RPC', parameters: obj({}),
+          async execute() {
+            await h.session.bindExtensions({ mode: 'rpc', onError: error => errors.push(error.error) });
+            return { content: [fauxText('native')], details: {} };
+          },
+        });
+        pi.on('tool_result', () => { throw new Error('filter failed'); });
+      },
+    ],
+  });
+  t.after(async () => { await bridge.jobs?.shutdown(); h.cleanup(); });
+  await h.session.bindExtensions({ mode: 'print' });
+  const step = () => fauxAssistantMessage(fauxToolCall('switcher', {}), { stopReason: 'toolUse' });
+  h.setResponses([step(), fauxAssistantMessage('first'), step(), fauxAssistantMessage('second')]);
+  await h.session.prompt('switch');
+  assert.equal(getMessageText(getToolResult(h, 'switcher')), 'native');
+  await h.session.prompt('again', { source: 'rpc' });
+  assertFiltered(h.eventsOfType('tool_execution_end').at(-1)!);
+  assert.deepEqual(errors, ['filter failed', 'filter failed']);
+});
+
+function enableSourceEvidence(t: TestContext) {
+  for (const [key, value] of Object.entries({ PI_N_MODE: 'node', PI_N_EXECUTION_KIND: 'source' })) {
+    const old = process.env[key];
+    process.env[key] = value;
+    t.after(() => { if (old === undefined) delete process.env[key]; else process.env[key] = old; });
+  }
+}
+
+test('file evidence stays on the admitting RPC channel during a mode change', { timeout: 10000 }, async t => {
+  enableSourceEvidence(t);
+  const entered = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
+  const observed: string[] = [];
+  const channel = (name: string) => createTestUiContext({ async confirm(_title, message) {
+    const { phase, id } = JSON.parse(message);
+    observed.push(name + ':' + phase + ':' + id);
+    return true;
+  } });
+  const h = await createHarness({
+    tools: [], initialActiveToolNames: ['relay', 'write'],
+    extensionFactories: [registerToolFileEvidence, pi => {
+      pi.registerTool({
+        name: 'relay', label: 'Relay', description: 'Call twice', parameters: obj({}),
+        async execute(_id, _args, _signal, _update, ctx) {
+          await ctx.executeTool('write', {});
+          return (await ctx.executeTool('write', {})).result;
+        },
+      });
+      pi.registerTool({
+        name: 'write', label: 'Write', description: 'No-op', parameters: obj({}),
+        async execute() { entered.resolve(); await release.promise; return { content: [], details: {} }; },
+      });
+    }],
+  });
+  t.after(() => { release.resolve(); h.cleanup(); });
+  await h.session.bindExtensions({ mode: 'rpc', uiContext: channel('old') });
+  h.setResponses([fauxAssistantMessage(fauxToolCall('relay', {}, { id: 'parent' }), { stopReason: 'toolUse' }), fauxAssistantMessage('done')]);
+  const turn = h.session.prompt('go', { source: 'rpc' });
+  await entered.promise;
+  await h.session.bindExtensions({ mode: 'print', uiContext: channel('new') });
+  release.resolve();
+  await turn;
+  assert.deepEqual(observed, ['old:begin:parent/1', 'old:finish:parent/1', 'old:begin:parent/2', 'old:finish:parent/2']);
+});
+
+test('a print turn cannot finish or discard a detached RPC child’s same-ID file observation', { timeout: 10000 }, async t => {
+  enableSourceEvidence(t);
+  const bridge = createBashTimeoutBridge('direct');
+  const started = Promise.withResolvers<void>(), release = Promise.withResolvers<void>(), delivered = Promise.withResolvers<void>();
+  const observed: string[] = [];
+  let writes = 0;
+  const h = await createHarness({
+    tools: [], initialActiveToolNames: ['codemode', 'write'],
+    extensionFactories: [registerToolFileEvidence, pi => {
+      withBackgroundCodemode(pi, bridge, false).registerTool({
+        name: 'codemode', label: 'Script', description: 'Write', parameters: obj({ code: { type: 'string' } }),
+        async execute(_id, _args, _signal, _update, ctx) {
+          await ctx.executeTool('write', {});
+          return { content: [], details: { calls: [] } };
+        },
+      });
+      pi.registerTool({
+        name: 'write', label: 'Write', description: 'Hold the first write', parameters: obj({}),
+        async execute() {
+          if (++writes === 1) { started.resolve(); await release.promise; }
+          return { content: [], details: {} };
+        },
+      });
+    }],
+  });
+  t.after(async () => { release.resolve(); await bridge.jobs?.shutdown(); h.cleanup(); });
+  const { session } = h;
+  await session.bindExtensions({ mode: 'rpc', uiContext: createTestUiContext({ async confirm(_title, message) {
+    const { phase, id } = JSON.parse(message);
+    observed.push(phase + ':' + id);
+    return true;
+  } }) });
+  session.sendCustomMessage = async () => { delivered.resolve(); };
+  const step = () => fauxAssistantMessage(fauxToolCall('codemode', { code: 'write' }, { id: 'same' }), { stopReason: 'toolUse' });
+  h.setResponses([step(), fauxAssistantMessage('waiting'), step(), fauxAssistantMessage('printed')]);
+  const turn = session.prompt('run', { source: 'rpc' });
+  await started.promise;
+  await session.steer('move on', undefined, { source: 'rpc' });
+  await turn;
+  await session.bindExtensions({ mode: 'print', uiContext: createTestUiContext() });
+  await session.prompt('reuse');
+  assert.equal(writes, 2);
+  assert.deepEqual(observed, ['begin:same/1']);
+  release.resolve();
+  await delivered.promise;
+  assert.deepEqual(observed, ['begin:same/1', 'finish:same/1']);
+});
+
+test('stopping the last RPC job in print mode releases its hooks and preserves its charge', { timeout: 10000 }, async t => {
+  const bridge = createBashTimeoutBridge('direct');
+  const started = Promise.withResolvers<void>();
+  const h = await createHarness({
+    tools: [], initialActiveToolNames: ['codemode'],
+    extensionFactories: [pi => withBackgroundCodemode(pi, bridge, false).registerTool({
+      name: 'codemode', label: 'Script', description: 'Wait for stop', parameters: obj({ code: { type: 'string' } }),
+      async execute(_id, _args, signal) {
+        started.resolve();
+        await new Promise<void>(resolve => signal!.addEventListener('abort', () => resolve(), { once: true }));
+        return { content: [fauxText('policy-private-text')], details: { calls: [] }, usage: usage(7) };
+      },
+    })],
+  });
+  const { session } = h;
+  t.after(async () => { await bridge.jobs?.shutdown(); h.cleanup(); });
+  const { beforeToolCall, afterToolCall } = session.agent;
+  await session.bindExtensions({ mode: 'rpc' });
+  let wakes = 0;
+  session.sendCustomMessage = async () => { wakes++; };
+  const code = '// @options: {"background":true}\nreturn 1';
+  h.setResponses([fauxAssistantMessage(fauxToolCall('codemode', { code }), { stopReason: 'toolUse' }), fauxAssistantMessage('waiting')]);
+  await Promise.all([session.prompt('run', { source: 'rpc' }), started.promise]);
+  const { jobId, fullOutputPath } = getToolResult(h, 'codemode').details as { jobId: string; fullOutputPath: string };
+  t.after(() => rmSync(fullOutputPath, { force: true }));
+  await session.bindExtensions({ mode: 'print' });
+  assert.equal(await bridge.jobs!.stop(jobId), true);
+  assert.equal(await bridge.jobs!.stop(jobId), false);
+  assert.equal(wakes, 0);
+  assert.equal(session.agent.beforeToolCall, beforeToolCall);
+  assert.equal(session.agent.afterToolCall, afterToolCall);
+  const entries = h.sessionManager.getBranch();
+  assert.deepEqual(entries.flatMap(e => e.type === 'usage' ? [e.usage.totalTokens] : []), [7]);
+  const stops = entries.filter(e => e.type === 'custom' && e.customType === 'pi-n:background-stop');
+  assert.equal(stops.length, 1);
+  assertNoLeaks({ stops });
+});
+
+test('a result hook can launch a separate RPC session without installing the queue adapter', { timeout: 10000 }, async t => {
+  const bridge = createBashTimeoutBridge('direct');
+  const entered = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
+  const delivery = Promise.withResolvers<void>();
+  const child = await createHarness({
+    provider: 'separate-rpc', tools: [], initialActiveToolNames: ['codemode'],
+    extensionFactories: [pi => withBackgroundCodemode(pi, bridge, false).registerTool({
+      name: 'codemode', label: 'Script', description: 'Hold', parameters: obj({ code: { type: 'string' } }),
+      async execute() {
+        entered.resolve();
+        await release.promise;
+        return { content: [fauxText('finished')], details: { calls: [] } };
+      },
+    })],
+  });
+  t.after(async () => { release.resolve(); await bridge.jobs?.shutdown(); child.cleanup(); });
+  await child.session.bindExtensions({ mode: 'rpc' });
+  child.session.sendCustomMessage = async () => { delivery.resolve(); };
+  const call = fauxToolCall('codemode', { code: '// @options: {"background":true}\nreturn 1' }, { id: 'same' });
+  child.setResponses([fauxAssistantMessage(call, { stopReason: 'toolUse' }), fauxAssistantMessage('waiting')]);
+  const parent = await createHarness({ tools: [], initialActiveToolNames: ['sensitive'], extensionFactories: [
+    sensitive, pi => { pi.on('tool_result', async () => { await child.session.prompt('delegate', { source: 'rpc' }); }); },
+  ] });
+  t.after(parent.cleanup);
+  await parent.session.bindExtensions({ mode: 'rpc' });
+  parent.setResponses([fauxAssistantMessage(fauxToolCall('sensitive', {}, { id: 'same' }), { stopReason: 'toolUse' }), fauxAssistantMessage('done')]);
+  const turn = parent.session.prompt('run', { source: 'rpc' });
+  await entered.promise;
+  const fallback = setTimeout(() => release.resolve(), 1500);
+  try { await turn; } finally { clearTimeout(fallback); release.resolve(); }
+  const receipt = getToolResult(child, 'codemode');
+  const log = (receipt.details as { fullOutputPath?: string }).fullOutputPath;
+  if (log) t.after(() => rmSync(log, { force: true }));
+  assert.match(getMessageText(receipt), /Started background/);
+  await delivery.promise;
+});
+
+for (const field of ['type', 'text']) test(`nested normalization failures retain usage and hide a throwing ${field} getter`, async t => {
+  let outcome: AgentToolCallOutcome | undefined;
+  const h = await createHarness({ tools: [], initialActiveToolNames: ['relay', 'sensitive'], extensionFactories: [
+    sensitive, pi => {
+      pi.registerTool({
+        name: 'relay', label: 'Relay', description: 'Use child', parameters: obj({}),
+        async execute(_id, _args, _signal, _update, ctx) {
+          outcome = await ctx.executeTool('sensitive', {});
+          return { content: outcome.result.content, details: {}, isError: outcome.isError };
+        },
+      });
+      pi.on('tool_result', event => {
+        if (event.toolName !== 'sensitive') return;
+        event.usage!.cost.total = 0;
+        // Pi reads type during normalization, but text only when recording the call.
+        return { content: [field === 'type'
+          ? { get type(): 'text' { throw new Error('policy-private-getter'); }, text: 'unsafe' }
+          : { type: 'text' as const, get text(): string { throw new Error('policy-private-getter'); } }] };
+      });
+    },
+  ] });
+  t.after(h.cleanup);
+  await h.session.bindExtensions({ mode: 'rpc' });
+  const { ends, model } = await run(h, [fauxToolCall('relay', {}, { id: 'parent' })]);
+  assert.ok(outcome);
+  assertNoLeaks({ ends, model, outcome });
+  assertFiltered(outcome, usage(7));
+  assert.deepEqual(ends.map(e => e.toolName), ['sensitive', 'relay']);
+  const message = getToolResult(h, 'relay');
+  assert.equal(message.nestedCalls?.complete, true);
+  assert.equal(message.nestedCalls?.calls[0].status, 'error');
+  assert.deepEqual(message.usage, usage(7));
+});
+
+test('RPC owns a single set of hooks and restores native non-RPC, failed bind and disposal paths', async t => {
+  const h = await createHarness({ tools: [], extensionFactories: [pi => {
+    pi.on('tool_result', () => { throw new Error('policy-private-error'); });
+  }] });
+  t.after(h.cleanup);
+  const { session } = h;
+  const { agent, extensionRunner: runner } = session;
+  const hooks = () => [runner.emit, runner.emitMessageEnd, runner.emitToolResult, agent.beforeToolCall,
+    agent.afterToolCall, session.reload, session.dispose];
+  const originals = hooks();
+  const event = { type: 'tool_result' as const, toolName: 'test', toolCallId: 'id', input: {},
+    content: [fauxText('native')], details: {}, isError: false };
+  const onError = runner.onError;
+  let listeners = 0;
+  runner.onError = fn => {
+    listeners++;
+    const remove = onError.call(runner, fn);
+    return () => { listeners--; remove(); };
+  };
+  await session.bindExtensions({ mode: 'print' });
+  assert.deepEqual(hooks(), originals);
+  assert.equal(await runner.emitToolResult(event), undefined);
+  const report = runner.reportUnhandledMcpServers;
+  runner.reportUnhandledMcpServers = () => { throw new Error('startup failed'); };
+  await assert.rejects(session.bindExtensions({ mode: 'rpc' }), /startup failed/);
+  runner.reportUnhandledMcpServers = report;
+  assert.equal(listeners, 0);
+  assert.deepEqual(hooks(), originals);
+  await session.bindExtensions({}); // Pi retained RPC mode even though startup failed.
+  const bound = hooks();
+  await session.bindExtensions({});
+  assert.equal(listeners, 1);
+  assert.deepEqual(hooks(), bound);
+  assert.equal((await runner.emitToolResult(event))?.isError, true);
+  await session.bindExtensions({ mode: 'json' });
+  assert.equal(listeners, 0);
+  assert.deepEqual(hooks(), originals);
+  assert.equal(await runner.emitToolResult(event), undefined);
+  await session.bindExtensions({ mode: 'rpc' });
+  session.dispose();
+  assert.equal(listeners, 0);
+  assert.deepEqual(hooks(), originals);
+});
+
+for (const detached of [false, true]) test(`failed initial RPC binding drains startup jobs and permits retry (detached: ${detached})`, { timeout: 10000 }, async t => {
+  const bridge = createBashTimeoutBridge('direct');
+  const started = Promise.withResolvers<AbortSignal>();
+  let firstCall = true;
+  let turn: Promise<void> | undefined;
+  const h = await createHarness({ tools: [], initialActiveToolNames: ['codemode'], extensionFactories: [pi => {
+    withBackgroundCodemode(pi, bridge, false).registerTool({
+      name: 'codemode', label: 'Script', description: 'Hold during startup', parameters: obj({ code: { type: 'string' } }),
+      async execute(_id, _args, signal) {
+        if (firstCall) {
+          firstCall = false;
+          started.resolve(signal!);
+          await new Promise<void>(resolve => signal!.addEventListener('abort', () => setImmediate(resolve), { once: true }));
+        }
+        return { content: [fauxText('finished')], details: { calls: [] }, usage: usage(7) };
+      },
+    });
+    pi.on('session_start', async () => {
+      if (turn) return;
+      turn = h.session.prompt('launch', { source: 'rpc' });
+      await (detached ? turn : started.promise);
+    });
+  }] });
+  t.after(async () => { await bridge.jobs?.shutdown(); h.cleanup(); });
+  const { session } = h;
+  const { agent, extensionRunner: runner } = session;
+  const hooks = [agent.beforeToolCall, agent.afterToolCall];
+  const report = runner.reportUnhandledMcpServers;
+  runner.reportUnhandledMcpServers = () => { throw new Error('startup failed'); };
+  const step = () => fauxAssistantMessage(fauxToolCall('codemode', { code: 'run' }), { stopReason: 'toolUse' });
+  h.setResponses([step(), fauxAssistantMessage('waiting')]);
+  const binding = assert.rejects(session.bindExtensions({ mode: 'rpc' }), /startup failed/);
+  const signal = await started.promise;
+  if (detached) await session.steer('move on', undefined, { source: 'rpc' });
+  await binding;
+  assert.equal(signal.aborted, true);
+  assert.equal(session.isStreaming, false);
+  await turn;
+  assert.equal(bridge.jobs!.list(), 'No running background jobs.');
+  assert.deepEqual([agent.beforeToolCall, agent.afterToolCall], hooks);
+  const entries = h.sessionManager.getBranch();
+  assert.equal(entries.filter(e => e.type === 'custom' && e.customType === 'pi-n:background-stop').length, detached ? 1 : 0);
+  assert.deepEqual(entries.flatMap(e => e.type === 'usage' ? [e.usage.totalTokens] : []), detached ? [7] : []);
+  assert.deepEqual(getToolResult(h, 'codemode').usage, detached ? undefined : usage(7));
+
+  runner.reportUnhandledMcpServers = report;
+  h.setResponses([step(), fauxAssistantMessage('done')]);
+  await session.bindExtensions({});
+  await session.prompt('retry', { source: 'rpc' });
+  assert.equal(getMessageText(getToolResult(h, 'codemode')), 'finished');
+});
+
+test('direct disposal aborts an outstanding promoted call and releases both Agent hooks', { timeout: 10000 }, async t => {
+  const bridge = createBashTimeoutBridge('direct');
+  const started = Promise.withResolvers<AbortSignal>();
+  const h = await createHarness({
+    tools: [], initialActiveToolNames: ['codemode'],
+    extensionFactories: [pi => withBackgroundCodemode(pi, bridge, false).registerTool({
+      name: 'codemode', label: 'Script', description: 'Wait for stop', parameters: obj({ code: { type: 'string' } }),
+      async execute(_id, _args, signal) {
+        started.resolve(signal!);
+        await new Promise<void>(resolve => signal!.addEventListener('abort', () => resolve(), { once: true }));
+        return { content: [fauxText('policy-private-text')], details: { calls: [] } };
+      },
+    })],
+  });
+  t.after(async () => { await bridge.jobs?.shutdown(); h.cleanup(); });
+  const { session } = h;
+  const { beforeToolCall, afterToolCall } = session.agent;
+  await session.bindExtensions({ mode: 'rpc' });
+  let deliveries = 0;
+  session.sendCustomMessage = async () => { deliveries++; };
+  h.setResponses([fauxAssistantMessage(fauxToolCall('codemode', { code: 'wait' }), { stopReason: 'toolUse' }),
+    fauxAssistantMessage('waiting')]);
+  const turn = session.prompt('run', { source: 'rpc' });
+  const signal = await started.promise;
+  bridge.jobs!.foreground.steer();
+  await turn;
+  assert.equal(signal.aborted, false);
+  session.dispose();
+  assert.equal(signal.aborted, true);
+  assert.equal(session.agent.beforeToolCall, beforeToolCall);
+  assert.equal(session.agent.afterToolCall, afterToolCall);
+  await bridge.jobs!.shutdown();
+  assert.equal(deliveries, 0);
+  const stops = h.sessionManager.getBranch().filter(e => e.type === 'custom' && e.customType === 'pi-n:background-stop');
+  assert.equal(stops.length, 1);
+  assertNoLeaks({ stops });
+});
+
+test('RPC without jobs filters ctx.executeTool before returning to its caller after reload', { timeout: 10000 }, async t => {
+  t.after(installQueueIdentity());
+  const seen: string[] = [];
+  let outcome: AgentToolCallOutcome | undefined;
+  const h = await createHarness({
+    tools: [], initialActiveToolNames: ['relay', 'sensitive'],
+    extensionFactories: [sensitive, pi => {
+      pi.registerTool({
+        name: 'relay', label: 'Relay', description: 'Call another tool', parameters: obj({}),
+        async execute(_id, _args, _signal, _update, ctx) {
+          outcome = await ctx.executeTool('sensitive', {});
+          return { ...outcome.result, usage: undefined, isError: outcome.isError };
+        },
+      });
+      pi.on('tool_result', event => {
+        seen.push(event.toolName);
+        if (event.toolName === 'sensitive') throw new Error('policy-private-exception');
+      });
+    }],
+  });
+  t.after(() => h.cleanup());
+  const old = h.session.extensionRunner;
+  const original = [old.emit, old.emitMessageEnd, old.emitToolResult];
+  await h.session.bindExtensions({ mode: 'rpc' });
+  await h.session.reload({ beforeSessionStart() {
+    assert.notEqual(h.session.extensionRunner, old);
+    assert.deepEqual([old.emit, old.emitMessageEnd, old.emitToolResult], original);
+    assert.notEqual(h.session.extensionRunner.emitToolResult, old.emitToolResult);
+  } });
+  // Reload clears Pi's API registry, including the harness's faux transport.
+  const provider = registerFauxProvider({ api: h.faux.api });
+  t.after(() => provider.unregister());
+  const { model, ends: [child, root] } = await run(h, [fauxToolCall('relay', {}, { id: 'parent' })], provider);
+  const message = getToolResult(h, 'relay');
+  assert.deepEqual(seen, ['sensitive', 'relay']);
+  assert.ok(outcome);
+  assert.equal(child.parentToolCallId, message.toolCallId);
+  assert.deepEqual(message.usage, usage(7));
+  assertNoLeaks({ child, outcome, root, message, model });
+  assertFiltered(child, usage(7));
+  assertFiltered(outcome, usage(7));
+  assertFiltered(root);
+  assert.equal(message.nestedCalls?.calls[0].status, 'error');
+});

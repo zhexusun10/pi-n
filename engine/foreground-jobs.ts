@@ -6,7 +6,8 @@ import { stripVTControlCharacters } from 'node:util';
 import { join } from './bash-output-path.mjs';
 import type { ScriptJob, ScriptResult } from './codemode-background.ts';
 import type { AgentToolResult, TimeoutTool } from './pi-compat.ts';
-import type { Finalize, Handoff } from './steer-tools.ts';
+import type { Handoff } from './steer-tools.ts';
+import type { Finalize } from './tool-result-policy.ts';
 
 type Execute = TimeoutTool['execute'];
 type Result = Awaited<ReturnType<Execute>>;
@@ -187,6 +188,7 @@ export class ForegroundJobs {
 
   async run<T extends AgentToolResult<unknown>>(call: ForegroundCall<T>): Promise<T> {
     const { signal } = call;
+    if (this.closed) throw new Error('Session jobs stopped');
     if (signal?.aborted) return call.execute(signal);
     const controller = new AbortController();
     const abort = signal && addAbortListener(signal, () => controller.abort(signal.reason));

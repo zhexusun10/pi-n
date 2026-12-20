@@ -9,6 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- ACP no longer prompts the agent to announce longer tasks or report milestones.
+- The Planner no longer receives instructions to batch related graph edits into a single call.
+- Planner Code Mode scripts now receive objects from `read_graph` and `edit_graph` instead of text. Use the fields directly without `JSON.parse`. Large results provide `truncated` and `full_output_path`; rejected edits still throw.
 - Pi^n always enables reasoning omission notices and uses Pi's active branch to decide when to show them. Replaying history no longer generates notices from diagnostics alone.
 - The sidebar remembers its width when reopened and across app restarts. Drag its edge up to 20% wider than the default, or double-click the divider to restore the default.
 - Upgraded `pi-better-web-search` to 1.0.9. Shorter `web_search` declarations use less context in Code Mode without changing search or fetch results.
@@ -19,6 +22,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- RPC calls keep their streamed identity, usage and file evidence when a provider repeats an ID or an extension reorders, removes or inserts calls. An inserted copy no longer takes the original call's place.
+- Changing session mode no longer drops running RPC results, file observations or background notifications. Failed filters and malformed nested results return a generic error without losing recorded usage.
+- Literal messages starting with `/` now move running tools to the background when sent as steers, just like other messages.
+- Failed RPC startup cancels its background jobs and records their usage before the session can be retried.
+- SDK sessions can start and steer background scripts from another session's result handler without installing the queue identity adapter.
 - The workbench follows window resizing without the sidebar lagging behind or the conversation sliding a second time when split view returns.
 - **Expand cards** and **Collapse cards** keep the conversation footer in view instead of jumping to earlier cards after a link click, a small scroll, or an instant toggle with reduced motion.
 - Ambient Hook rule edits survive a failed send, and unrelated sidebar operations no longer hide the card. Pause and resume wait for the updated status without locking other Hooks in the same conversation.

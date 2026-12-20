@@ -1,0 +1,275 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { withBackgroundCodemode } from '../engine/codemode-background.ts';
+import { ToolCallIds } from '../engine/tool-call-identity.ts';
+import {
+  createBashTimeoutBridge, createCodemodeExtension, executionToolCallId, installQueueIdentity, obj, type ExtensionAPI,
+} from '../engine/pi-compat.ts';
+import { fauxAssistantMessage, fauxToolCall } from '../pi/packages/ai/src/index.ts';
+import { createHarness, getMessageText, getToolResult, type Harness } from '../pi/packages/coding-agent/test/suite/harness.ts';
+
+function meter(pi: ExtensionAPI) {
+  pi.registerTool({
+    name: 'meter', label: 'Meter', description: 'Echo a tag and count tokens', parameters: obj({ tag: { type: 'string' } }),
+    async execute(_id, { tag }) {
+      const n = tag === 'A' ? 3 : 7;
+      const usage = { ...fauxAssistantMessage('').usage, input: n, totalTokens: n };
+      return { content: [{ type: 'text', text: tag }], details: {}, usage };
+    },
+  });
+}
+
+function streamed(h: Harness) {
+  return h.eventsOfType('message_update').flatMap(({ assistantMessageEvent: d }) =>
+    d.type === 'toolcall_end' ? [{ id: d.toolCall.id, arguments: d.toolCall.arguments }] : []);
+}
+
+function started(h: Harness, name: string) {
+  return h.eventsOfType('tool_execution_start').filter(e => e.toolName === name)
+    .map(e => ({ id: e.toolCallId, arguments: e.args }));
+}
+
+for (const edit of ['reverse', 'remove-first']) test(`Code Mode keeps streamed IDs after message_end ${edit}`, { timeout: 10000 }, async t => {
+  t.after(installQueueIdentity());
+  const bridge = createBashTimeoutBridge('direct');
+  const reached = Promise.withResolvers<void>(), resume = Promise.withResolvers<void>();
+  const incoming: string[] = [];
+  const h = await createHarness({
+    initialActiveToolNames: ['codemode', 'meter'],
+    extensionFactories: [
+      pi => { pi.on('message_end', async ({ message }) => {
+        if (message.role !== 'assistant' || message.stopReason !== 'toolUse') return;
+        const content = structuredClone(message.content);
+        incoming.push(...content.flatMap(c => c.type === 'toolCall' ? [c.id] : []));
+        reached.resolve();
+        await resume.promise;
+        if (edit === 'reverse') content.reverse();
+        else content.shift();
+        return { message: { ...message, content } };
+      }); },
+      pi => createCodemodeExtension()(withBackgroundCodemode(pi, bridge, false)),
+      meter,
+    ],
+  });
+  t.after(async () => { resume.resolve(); await bridge.jobs?.shutdown(); h.cleanup(); });
+  await h.session.bindExtensions({ mode: 'rpc' });
+  const args = (tag: string) => ({ code: `return await tools.meter({tag:"${tag}"})` });
+  const calls = ['A', 'B'].map(tag => fauxToolCall('codemode', args(tag), { id: 'dup' }));
+  h.setResponses([fauxAssistantMessage(calls, { stopReason: 'toolUse' }), fauxAssistantMessage('done')]);
+  const turn = h.session.prompt('run', { source: 'rpc' });
+  // Snapshot before Pi replaces the message in place. Don't hang if the hook is skipped.
+  await Promise.race([reached.promise, turn]);
+  const stream = streamed(h);
+  resume.resolve();
+  await turn;
+
+  assert.deepEqual(stream.map(c => c.arguments), [args('A'), args('B')]);
+  const [a, b] = stream;
+  assert.notEqual(a.id, b.id);
+  const kept = edit === 'reverse' ? [b, a] : [b];
+  const ids = kept.map(c => c.id);
+  const tags = edit === 'reverse' ? ['B', 'A'] : ['B'];
+  const ends = h.eventsOfType('tool_execution_end').filter(e => e.toolName === 'codemode');
+  const results = h.session.messages.filter(m => m.role === 'toolResult');
+  const output = (m: unknown) => getMessageText(m).trim().split('\n').at(-1);
+  assert.deepEqual(results.map(output), tags);
+  assert.deepEqual(results.map(m => m.usage?.totalTokens), tags.map(tag => tag === 'B' ? 7 : 3));
+  assert.deepEqual(results.map(m => m.nestedCalls?.calls.map(c => c.arguments)), tags.map(tag => [{ tag }]));
+  assert.deepEqual({
+    incoming,
+    starts: started(h, 'codemode'),
+    // Parallel tools can finish in either order. Identify each result by its output.
+    ends: tags.map(tag => ends.find(e => output(e.result) === tag)?.toolCallId),
+    results: results.map(m => m.toolCallId),
+    nested: results.map(m => m.nestedCalls?.calls[0].id),
+  }, { incoming: [a.id, b.id], starts: kept, ends: ids, results: ids, nested: ids.map(id => id + '/1') });
+});
+
+for (const append of [false, true]) test(append
+  ? 'a final message_end extension cannot append a conflicting dispatch ID'
+  : 'ordinary tool dispatch preserves both streamed IDs in the original order', async t => {
+  // No queue adapter, timeout extension, Code Mode or job owner.
+  const call = (tag: string) => fauxToolCall('meter', { tag }, { id: 'dup' });
+  const h = await createHarness({
+    initialActiveToolNames: ['meter'],
+    extensionFactories: [
+      meter,
+      pi => { pi.on('message_end', ({ message }) => {
+        if (!append || message.role !== 'assistant' || message.stopReason !== 'toolUse') return;
+        const first = message.content[0];
+        if (first.type !== 'toolCall') return;
+        const extra = { ...first, arguments: { tag: 'C' } };
+        return { message: { ...message, content: [...message.content, extra] } };
+      }); },
+    ],
+  });
+  t.after(h.cleanup);
+  await h.session.bindExtensions({ mode: 'rpc' });
+  h.setResponses([fauxAssistantMessage([call('A'), call('B')], { stopReason: 'toolUse' }), fauxAssistantMessage('done')]);
+  await h.session.prompt('run', { source: 'rpc' });
+  const starts = started(h, 'meter');
+  const tags = append ? ['A', 'B', 'C'] : ['A', 'B'];
+  assert.deepEqual(starts.slice(0, 2), streamed(h));
+  assert.deepEqual(starts.map(c => c.arguments), tags.map(tag => ({ tag })));
+  assert.equal(new Set(starts.map(c => c.id)).size, tags.length);
+  assert.equal(getToolResult(h, 'meter').toolCallId, starts.at(-1)?.id);
+});
+
+for (const clone of [false, true]) test(`a prepended copy cannot claim the streamed original (clone: ${clone})`, async t => {
+  const h = await createHarness({ tools: [], initialActiveToolNames: ['meter'], extensionFactories: [
+    meter, pi => { pi.on('message_end', ({ message }) => {
+      if (message.role !== 'assistant' || message.stopReason !== 'toolUse') return;
+      const content = clone ? structuredClone(message.content) : message.content;
+      const first = content[0];
+      if (first.type !== 'toolCall') return;
+      const extra = { ...first, arguments: { tag: 'extra' } };
+      return { message: { ...message, content: [extra, ...content] } };
+    }); },
+  ] });
+  t.after(h.cleanup);
+  await h.session.bindExtensions({ mode: 'rpc' });
+  const calls = ['A', 'B'].map(tag => fauxToolCall('meter', { tag }, { id: 'dup' }));
+  h.setResponses([fauxAssistantMessage(calls, { stopReason: 'toolUse' }), fauxAssistantMessage('done')]);
+  await h.session.prompt('run', { source: 'rpc' });
+  const [extra, ...originals] = started(h, 'meter');
+  assert.deepEqual(originals, streamed(h));
+  assert.ok(!originals.some(call => call.id === extra.id));
+  assert.deepEqual(h.session.messages.filter(m => m.role === 'toolResult').map(m => m.toolCallId),
+    [extra, ...originals].map(call => call.id));
+});
+
+test('ambiguous replacement copies receive fresh IDs rather than guessing the surviving position', async t => {
+  const h = await createHarness({ tools: [] });
+  t.after(h.cleanup);
+  const ids = new ToolCallIds(h.sessionManager);
+  const original = fauxToolCall('meter', { tag: 'A' }, { id: 'same' });
+  const message = fauxAssistantMessage(original, { stopReason: 'toolUse' });
+  ids.prepareReply(message);
+  const changed = fauxAssistantMessage(['B', 'C'].map(tag => fauxToolCall('meter', { tag }, { id: 'same' })),
+    { stopReason: 'toolUse' });
+  const final = ids.finalizeReply(changed);
+  const assigned = final?.content.flatMap(c => c.type === 'toolCall' ? [c.id] : []) ?? [];
+  assert.equal(new Set(assigned).size, 2);
+  assert.equal(assigned.includes('same'), false);
+});
+
+test('plain RPC keeps every partial, extension, subscriber and evidence ID on the surviving call', async t => {
+  const updates: string[][] = [];
+  const evidence: string[] = [];
+  const ids = (blocks: ReturnType<typeof fauxAssistantMessage>['content']) =>
+    blocks.flatMap(b => b.type === 'toolCall' ? [b.id] : []);
+  const h = await createHarness({
+    tools: [], initialActiveToolNames: ['meter'],
+    extensionFactories: [pi => {
+      pi.on('message_update', ({ message }) => {
+        if (message.role === 'assistant') updates.push(ids(message.content));
+      });
+      pi.on('message_end', ({ message }) => {
+        if (message.role !== 'assistant' || message.stopReason !== 'toolUse') return;
+        return { message: { ...message, content: structuredClone(message.content.slice(1)) } };
+      });
+      pi.on('tool_call', (e, ctx) => { evidence.push(executionToolCallId(ctx.sessionManager, e.toolCallId)); });
+      pi.on('tool_result', (e, ctx) => { evidence.push(executionToolCallId(ctx.sessionManager, e.toolCallId)); });
+    }, meter],
+  });
+  t.after(h.cleanup);
+  const other: string[][] = [];
+  t.after(h.session.subscribe(event => {
+    if (event.type === 'message_update' && event.message.role === 'assistant') other.push(ids(event.message.content));
+  }));
+  await h.session.bindExtensions({ mode: 'rpc' });
+  await h.session.bindExtensions({});
+  const calls = ['A', 'B'].map(tag => fauxToolCall('meter', { tag }, { id: 'dup' }));
+  h.setResponses([fauxAssistantMessage(calls, { stopReason: 'toolUse' }), fauxAssistantMessage('done')]);
+  await h.session.prompt('run', { source: 'rpc' });
+  const stream = streamed(h);
+  const roots = stream.map(c => c.id);
+  assert.equal(new Set(roots).size, 2);
+  const partials = h.eventsOfType('message_update').map(({ message, assistantMessageEvent: d }) => {
+    assert.ok('partial' in d && message.role === 'assistant');
+    const partial = ids(d.partial.content);
+    assert.deepEqual(ids(message.content), partial);
+    assert.deepEqual(partial, roots.slice(0, partial.length), d.type);
+    return partial;
+  });
+  assert.deepEqual(updates, partials);
+  assert.deepEqual(other, partials);
+  assert.deepEqual(started(h, 'meter'), [stream[1]]);
+  assert.deepEqual(evidence, [roots[1], roots[1]]);
+  assert.equal(getToolResult(h, 'meter').usage?.totalTokens, 7);
+});
+
+test('late provider IDs keep the first partial aliases while preserving valid dispatch IDs', async t => {
+  const h = await createHarness({ tools: [] });
+  t.after(h.cleanup);
+  const ids = new ToolCallIds(h.sessionManager);
+  const reply = (...names: string[]) => fauxAssistantMessage(
+    names.map(id => fauxToolCall('meter', {}, { id })), { stopReason: 'toolUse' });
+  const empty = reply('', '');
+  const event = { type: 'message_start' as const, message: empty };
+  ids.stream(event, false);
+  const start = ids.project(event);
+  assert.ok(start.type === 'message_start' && start.message.role === 'assistant');
+  const aliases = start.message.content.flatMap(c => c.type === 'toolCall' ? [c.id] : []);
+  assert.ok(aliases.every(Boolean));
+  assert.equal(new Set(aliases).size, 2);
+  const native = reply('call_a|fc_a', 'call_b|fc_b');
+  assert.equal(ids.prepareReply(native), undefined);
+  const reordered = { ...native, content: native.content.toReversed() };
+  assert.equal(ids.finalizeReply(reordered), undefined);
+  assert.deepEqual(['call_b|fc_b', 'call_a|fc_a'].map(id => ids.binding(id).id), aliases.toReversed());
+});
+
+test('a model root cannot take a sibling’s nested recorder slot', async t => {
+  const h = await createHarness({
+    tools: [], initialActiveToolNames: ['relay', 'meter'],
+    extensionFactories: [meter, pi => pi.registerTool({
+      name: 'relay', label: 'Relay', description: 'Call a child', parameters: obj({ tag: { type: 'string' } }),
+      async execute(_id, args, _signal, _update, ctx) {
+        const { result } = await ctx.executeTool('meter', args);
+        return { content: result.content, details: {} };
+      },
+    })],
+  });
+  t.after(h.cleanup);
+  await h.session.bindExtensions({ mode: 'rpc' });
+  const calls = ['root', 'root/1'].map((id, i) => fauxToolCall('relay', { tag: i ? 'B' : 'A' }, { id }));
+  h.setResponses([fauxAssistantMessage(calls, { stopReason: 'toolUse' }), fauxAssistantMessage('done')]);
+  await h.session.prompt('run', { source: 'rpc' });
+  const stream = streamed(h);
+  assert.deepEqual(started(h, 'relay'), stream);
+  assert.deepEqual(started(h, 'meter'), stream.map(c => ({ ...c, id: c.id + '/1' })));
+  assert.equal(new Set(h.eventsOfType('tool_execution_start').map(e => e.toolCallId)).size, 4);
+  const results = h.session.messages.filter(m => m.role === 'toolResult');
+  assert.deepEqual(results.map(m => m.usage?.totalTokens), [3, 7]);
+  for (const m of results) assert.equal(m.nestedCalls?.calls[0].id, m.toolCallId + '/1');
+});
+
+test('plain RPC projects reused IDs across turns without rewriting provider or persisted call/result pairs', async t => {
+  t.after(installQueueIdentity());
+  const h = await createHarness({ initialActiveToolNames: ['meter'], extensionFactories: [meter] });
+  t.after(h.cleanup);
+  await h.session.bindExtensions({ mode: 'rpc' });
+  const reply = (tag: string) => fauxAssistantMessage(fauxToolCall('meter', { tag }, { id: 'dup' }), { stopReason: 'toolUse' });
+  function ids(messages: Harness['session']['messages']) {
+    return messages.flatMap(m => {
+      if (m.role === 'toolResult') return ['result:' + m.toolCallId];
+      if (m.role !== 'assistant') return [];
+      return m.content.flatMap(c => c.type === 'toolCall' ? ['call:' + c.id] : []);
+    });
+  }
+  let provider: string[] = [];
+  h.setResponses([reply('A'), reply('B'), ctx => {
+    provider = ids(ctx.messages);
+    return fauxAssistantMessage('done');
+  }]);
+  await h.session.prompt('run', { source: 'rpc' });
+  const display = streamed(h);
+  assert.equal(new Set(display.map(c => c.id)).size, 2);
+  assert.deepEqual(started(h, 'meter'), display);
+  const pairs = display.flatMap(({ id }) => ['call:' + id, 'result:' + id]);
+  assert.deepEqual(ids(h.eventsOfType('turn_end').flatMap(e => [e.message, ...e.toolResults])), pairs);
+  assert.deepEqual(ids(h.eventsOfType('agent_end').flatMap(e => e.messages)), pairs);
+  assert.deepEqual(provider, ['call:dup', 'result:dup', 'call:dup', 'result:dup']);
+  assert.deepEqual(ids(h.sessionManager.getBranch().flatMap(e => e.type === 'message' ? [e.message] : [])), provider);
+});

@@ -1,10 +1,14 @@
 import { randomUUID } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
 import type { AgentSessionEvent, SessionManager } from './pi-compat.ts';
 
-type Assistant = Extract<Extract<AgentSessionEvent, { type: 'message_end' }>['message'], { role: 'assistant' }>;
+type Message = Extract<AgentSessionEvent, { type: 'message_end' }>['message'];
+type Assistant = Extract<Message, { role: 'assistant' }>;
+type Stream = Extract<AgentSessionEvent, { type: 'message_start' | 'message_update' }>;
+type Call = Extract<Assistant['content'][number], { type: 'toolCall' }>;
 
-// Each reply owns new binding objects, even if a provider restarts its
-// counter. Valid protocol IDs stay intact; only display/evidence IDs span turns.
+// raw is Pi's dispatch ID after any in-reply repair. Each reply owns new
+// binding objects; only display/evidence IDs span turns.
 export type CallBinding = Readonly<{ raw: string; id: string }>;
 
 export function bindDescendant(binding: CallBinding, id: string) {
@@ -18,12 +22,30 @@ export function projectCalls<T>(details: T, binding: CallBinding): T {
     ? { ...call, id: bindDescendant(binding, call.id) } : call) };
 }
 
+function mapCallIds(message: Assistant, map: (raw: string, index: number) => string): Assistant | undefined {
+  let content: Assistant['content'] | undefined;
+  // Pi normalizes missing content from untyped extensions after message_end.
+  if (!Array.isArray(message.content)) return;
+  for (const [index, part] of message.content.entries()) {
+    if (part?.type !== 'toolCall') continue;
+    const id = map(part.id, index);
+    if (id !== part.id) {
+      content ??= message.content.slice();
+      content[index] = { ...part, id };
+    }
+  }
+  if (content) return { ...message, content };
+}
+
 export class ToolCallIds {
   private readonly seen = new Set<string>();
-  private readonly reply = new Map<string, CallBinding>();
-  private slots?: Map<string, Map<number, string>>;
+  private reply = new Map<string, CallBinding>();
+  private slots?: Map<number, CallBinding>;
+  private readonly originals = new Map<string, Call>();
   // All session subscribers receive the same event. Allocate its IDs once.
   private readonly projected = new WeakMap<AgentSessionEvent, AgentSessionEvent>();
+  // agent_end can contain several replies using the same native ID.
+  private readonly displayed = new WeakMap<Message, Message>();
 
   constructor(manager: SessionManager) {
     for (const entry of manager.getBranch?.() ?? []) {
@@ -32,55 +54,118 @@ export class ToolCallIds {
     }
   }
 
-  // Pi's pending calls and nested recorders are both keyed by dispatch ID.
-  // Repair only a collision *within* one reply, before Pi stores or executes
-  // it. Stream deltas and the final block share the same replacement.
-  beginReply() {
-    this.reply.clear();
-    this.slots = new Map();
+  private reserve(candidate: string, slot?: CallBinding): CallBinding {
+    const raw = candidate && !this.reply.has(candidate) ? candidate : randomUUID();
+    // Reserve the /<ordinal> suffix for Pi's nested tool calls.
+    const id = slot?.id ?? (this.seen.has(raw) || /\/\d+$/.test(raw) ? randomUUID() : raw);
+    this.seen.add(id);
+    const binding = slot?.raw === raw ? slot : { raw, id };
+    this.reply.set(raw, binding);
+    return binding;
   }
 
-  private streamId(raw: string, index: number) {
-    if (!this.slots || !raw) return this.allocate(raw);
-    let positions = this.slots.get(raw);
-    if (!positions) this.slots.set(raw, positions = new Map());
-    let id = positions.get(index);
-    if (!id) {
-      id = positions.size ? randomUUID() : raw;
-      positions.set(index, id);
+  // The runner sees each event before any session subscribers. Allocate at
+  // that boundary even for a headless session. Only the display uses aliases
+  // for IDs reused across turns; never send those aliases back to the provider.
+  stream(event: Stream, display: boolean): Stream {
+    if (event.message.role !== 'assistant') return event;
+    if (!display && event.type === 'message_start') {
+      this.reply.clear();
+      this.slots = new Map();
     }
-    return this.allocate(id);
+    const slots = this.slots ??= new Map();
+    const project = (raw: string, index: number) => {
+      let slot = slots.get(index);
+      if (!slot) slots.set(index, slot = this.reserve(raw));
+      return display ? slot.id : slot.raw;
+    };
+    const message = mapCallIds(event.message, project);
+    if (event.type === 'message_start') return message ? { ...event, message } : event;
+
+    // A delta carries up to three views of the same call. Keep earlier calls
+    // in cumulative partials stable too, without editing the provider's arrays.
+    const delta = event.assistantMessageEvent;
+    let mapped = delta;
+    if ('partial' in delta) {
+      const partial = delta.partial.content === event.message.content
+        ? message && { ...delta.partial, content: message.content }
+        : mapCallIds(delta.partial, project);
+      if (partial) mapped = { ...delta, partial };
+      if (mapped.type === 'toolcall_end') {
+        const id = project(mapped.toolCall.id, mapped.contentIndex);
+        if (id !== mapped.toolCall.id) mapped = { ...mapped, toolCall: { ...mapped.toolCall, id } };
+      }
+    }
+    if (!message && mapped === delta) return event;
+    return { ...event, message: message ?? event.message, assistantMessageEvent: mapped };
+  }
+
+  // Pi keys pending calls and nested scopes by native dispatch ID. A model
+  // call cannot also occupy a sibling's generated child slot (e.g. x and x/1).
+  private repair(message: Assistant, match: (raw: string, index: number) => CallBinding | undefined | null) {
+    this.reply = new Map();
+    if (!Array.isArray(message.content)) return;
+    const roots = new Set<string>();
+    for (const block of message.content) if (block?.type === 'toolCall') roots.add(block.id);
+    return mapCallIds(message, (raw, index) => {
+      const slot = match(raw, index);
+      // A conflicting extension copy must not reserve the original's raw
+      // dispatch ID, even if the copy appears before the surviving block.
+      if (slot === null) return this.reserve('').raw;
+      let parent = raw;
+      while (/\/[1-9]\d*$/.test(parent)) {
+        parent = parent.slice(0, parent.lastIndexOf('/'));
+        if (roots.has(parent)) return this.reserve('', slot).raw;
+      }
+      // Keep a late provider ID when possible, and the original stream alias
+      // even if that provider started with a missing or duplicate ID.
+      const candidate = raw && !this.reply.has(raw) ? raw : slot?.raw;
+      return this.reserve(candidate ?? '', slot).raw;
+    });
   }
 
   prepareReply(message: Assistant) {
     const slots = this.slots;
     this.slots = undefined;
-    // Earlier message_end extensions may have removed text or reasoning
-    // blocks. Match the nth occurrence of a raw ID, not its old array index.
-    const occurrences = new Map<string, Iterator<string>>();
-    slots?.forEach((positions, raw) => occurrences.set(raw, positions.values()));
-    const seen = new Set<string>();
-    const content = message.content.map(part => {
-      if (part.type !== 'toolCall') return part;
-      const raw = part.id;
-      const streamed = occurrences.get(raw)?.next().value;
-      const id = raw && !seen.has(raw) ? raw : streamed && !seen.has(streamed) ? streamed : randomUUID();
-      seen.add(id);
-      this.allocate(id);
-      return id === raw ? part : { ...part, id };
-    });
-    if (content.some((part, i) => part !== message.content[i])) return { ...message, content };
+    const repaired = this.repair(message, (_, index) => slots?.get(index));
+    this.originals.clear();
+    const content = (repaired ?? message).content;
+    if (Array.isArray(content)) {
+      for (const part of content) if (part?.type === 'toolCall') this.originals.set(part.id, part);
+    }
+    return repaired;
+  }
+
+  finalizeReply(message: Assistant) {
+    const prepared = this.reply;
+    // A unique dispatch ID survives arbitrary edits. For collisions, reserve
+    // the original block first, or its unique unchanged clone. If multiple
+    // changed copies are indistinguishable, don't attribute one by position.
+    const candidates = new Map<string, number[]>();
+    const content = Array.isArray(message.content) ? message.content : [];
+    for (const [index, part] of content.entries()) {
+      if (part?.type !== 'toolCall' || !prepared.has(part.id)) continue;
+      const positions = candidates.get(part.id);
+      if (positions) positions.push(index);
+      else candidates.set(part.id, [index]);
+    }
+    const copies = new Set<number>();
+    for (const [id, positions] of candidates) {
+      if (positions.length < 2) continue;
+      const original = this.originals.get(id);
+      let keep = positions.find(i => content[i] === original);
+      if (keep === undefined) {
+        const matches = positions.filter(i => isDeepStrictEqual(content[i], original));
+        if (matches.length === 1) keep = matches[0];
+      }
+      for (const i of positions) if (i !== keep) copies.add(i);
+    }
+    this.originals.clear();
+    return this.repair(message, (raw, index) => copies.has(index) ? null : prepared.get(raw));
   }
 
   allocate(raw: string) {
-    if (!raw) return raw;
-    const binding = this.reply.get(raw);
-    if (binding) return binding.id;
-    // Reserve the /<ordinal> suffix for Pi's nested tool calls.
-    const id = this.seen.has(raw) || /\/\d+$/.test(raw) ? randomUUID() : raw;
-    this.seen.add(id);
-    this.reply.set(raw, { raw, id });
-    return id;
+    return raw && (this.reply.get(raw) ?? this.reserve(raw)).id;
   }
 
   binding(id: string): CallBinding {
@@ -99,39 +184,22 @@ export class ToolCallIds {
     const cached = this.projected.get(event);
     if (cached) return cached;
     const result = this.map(event, script);
+    if (event.type === 'message_end' && result.type === 'message_end' && event.message !== result.message) {
+      this.displayed.set(event.message, result.message);
+    }
     this.projected.set(event, result);
     return result;
   }
 
   private map(event: AgentSessionEvent, script?: CallBinding): AgentSessionEvent {
-    if (event.type === 'message_update') {
-      const delta = event.assistantMessageEvent;
-      if (delta.type === 'toolcall_start') {
-        const part = delta.partial.content[delta.contentIndex];
-        if (part?.type !== 'toolCall') return event;
-        const id = this.streamId(part.id, delta.contentIndex);
-        if (id === part.id) return event;
-        const content = delta.partial.content.slice();
-        content[delta.contentIndex] = { ...part, id };
-        return { ...event, assistantMessageEvent: { ...delta, partial: { ...delta.partial, content } } };
-      }
-      if (delta.type === 'toolcall_end') {
-        const id = this.streamId(delta.toolCall.id, delta.contentIndex);
-        if (id !== delta.toolCall.id) return { ...event, assistantMessageEvent: {
-          ...delta, toolCall: { ...delta.toolCall, id },
-        } };
-      }
+    if (event.type === 'message_update' || (event.type === 'message_start' && event.message.role === 'assistant')) {
+      return this.stream(event, true);
     }
     if (event.type === 'message_start' || event.type === 'message_end') {
       const message = event.message;
       if (message.role === 'assistant') {
-        if (event.type === 'message_start') this.reply.clear();
-        const content = message.content.map((part, index) => {
-          if (part.type !== 'toolCall') return part;
-          const id = this.streamId(part.id, index);
-          return id === part.id ? part : { ...part, id };
-        });
-        if (content.some((part, i) => part !== message.content[i])) return { ...event, message: { ...message, content } };
+        const mapped = mapCallIds(message, raw => this.allocate(raw));
+        if (mapped) return { ...event, message: mapped };
       } else if (message.role === 'toolResult') {
         const binding = this.binding(message.toolCallId);
         if (binding.id !== message.toolCallId) return { ...event, message: {
@@ -139,6 +207,17 @@ export class ToolCallIds {
           details: message.toolName === 'codemode' ? projectCalls(message.details, binding) : message.details,
         } };
       }
+    }
+    if (event.type === 'turn_end') {
+      const message = this.displayed.get(event.message) ?? event.message;
+      const toolResults = event.toolResults.map(m => {
+        const display = this.displayed.get(m);
+        return display?.role === 'toolResult' ? display : m;
+      });
+      return { ...event, message, toolResults };
+    }
+    if (event.type === 'agent_end') {
+      return { ...event, messages: event.messages.map(m => this.displayed.get(m) ?? m) };
     }
     if (event.type === 'tool_execution_start' || event.type === 'tool_execution_update' || event.type === 'tool_execution_end') {
       const raw = event.toolCallId;

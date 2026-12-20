@@ -260,7 +260,7 @@ test('graph node projects the handoff rule and replaces the path rule only with 
   const previous = Object.fromEntries(keys.map(key => [key, process.env[key]]));
   const oldRule = '- Show file paths clearly when working with files';
   const conciseRule = '- Be concise in your responses';
-  const handoffRule = `${conciseRule}. Whoever picks up the work can see the project files but not this conversation. If they need to know about a decision, constraint, or known issue, record it in the relevant project file.`;
+  const handoffRule = `${conciseRule}. Whoever picks up the work can see the files but not this conversation. Document decisions, constraints, or known issues they need to understand your work in the relevant files.`;
   const newRule = '- Use project-root-relative paths when working with files';
   try {
     delete process.env.PI_N_PREVIOUS_AGENT_ENVIRONMENT_HINTS;

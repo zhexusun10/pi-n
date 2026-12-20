@@ -4,6 +4,9 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { loadExtensions } from "../pi/packages/coding-agent/src/core/extensions/loader.ts";
+import { createCodemodeExtension } from "../pi/packages/coding-agent/src/extensions/codemode/index.ts";
+import { createHarness, getMessageText, getToolResult } from "../pi/packages/coding-agent/test/suite/harness.ts";
+import { fauxAssistantMessage, fauxToolCall } from "../pi/packages/ai/src/index.ts";
 
 const dir = mkdtempSync(join(tmpdir(), "pi-n-rpc-ext-"));
 const graphPath = join(dir, "graph.json");
@@ -93,6 +96,10 @@ try {
   assert.match(okRes.content[0].text, /Successfully created node/);
   assert.equal(calls[0].body.nodes[0].isolatedWorkspace, false);
   assert.deepEqual((okRes.details as any).notes, ["Auto-removed 1 redundant direct dependency:"]);
+  assert.deepEqual(okRes.structuredContent, {
+    summary: 'Successfully created node "ok".', notes: ["Auto-removed 1 redundant direct dependency:"],
+    rerun_count: 2, truncated: false,
+  });
 
   // Record an E203 node creation failure, then verify E204 links relatedFailures via existingNodeIds.
   for (const h of ext.handlers.get("tool_execution_start") ?? []) {
@@ -110,6 +117,7 @@ try {
 
   const uncertain = await editTool.execute("lost", { nodes: [{ id: "lost-ack", task: "Saved" }] } as any, undefined, undefined, {} as any);
   assert.equal((uncertain as any).isError, true);
+  assert.equal(uncertain.structuredContent, undefined);
   assert.match(uncertain.content[0].text, /outcome unknown.*read_graph/i);
   assert.doesNotMatch(uncertain.content[0].text, /graph is unchanged/i);
 
@@ -129,6 +137,39 @@ try {
   assert.deepEqual(calls.filter(call => call.url.endsWith("/read_graph")).map(call => call.body), [
     {}, { node_id: "ok" }, { node_id: "lost-ack" }, { node_id: "missing" }, {},
   ]);
+  // Use Pi's real nested call bridge: returning structuredContent alone without
+  // an outputSchema would still give the script a string.
+  returnEmptyGraph = false;
+  const harness = await createHarness({
+    extensionFactories: [createCodemodeExtension({ mode: "only" }), pi => {
+      pi.registerTool(readTool);
+      pi.registerTool(editTool);
+    }],
+    initialActiveToolNames: ["codemode", "read_graph", "edit_graph"],
+  });
+  try {
+    await harness.session.bindExtensions({});
+    const code = `
+      const edit = await tools.edit_graph({nodes: [{id: "ok", task: "Do work"}]});
+      const graph = await tools.read_graph({});
+      const node = await tools.read_graph({node_id: "ok"});
+      let rejected = false;
+      try { await tools.edit_graph({nodes: [{id: "bad", task: ""}]}); }
+      catch (error) { rejected = error.message.includes("Empty task"); }
+      return { note: edit.notes[0], nodes: graph.nodes, task: node.task, shared: node.isolatedWorkspace === false, rejected };
+    `;
+    harness.setResponses([
+      fauxAssistantMessage([fauxToolCall("codemode", { code })], { stopReason: "toolUse" }),
+      fauxAssistantMessage("done"),
+    ]);
+    await harness.session.prompt("Inspect the candidate");
+    const result = getToolResult(harness, "codemode");
+    assert.equal(result.isError, false, getMessageText(result));
+    assert.deepEqual(JSON.parse(getMessageText(result).split("Output:").at(-1)!), {
+      note: "Auto-removed 1 redundant direct dependency:", nodes: JSON.parse(readRes.content[0].text).nodes,
+      task: "Do work", shared: true, rejected: true,
+    });
+  } finally { harness.cleanup(); }
   assert.ok(calls.every(call => call.auth === "Bearer secret-turn-token"));
   console.log("planner-rpc.test.ts passed");
 } finally {

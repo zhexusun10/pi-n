@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import fs, { mkdtempSync, readFileSync, writeFileSync, rmSync, chmodSync, symlinkSync, mkdirSync, realpathSync, readdirSync } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
+import { Value } from "typebox/value";
 import { DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, formatSize } from "../pi/packages/coding-agent/src/core/tools/truncate.ts";
 import { tmpdir } from "node:os";
 import { basename, dirname, resolve, join } from "node:path";
@@ -171,6 +172,7 @@ try {
     assert.doesNotMatch(inspected.content[0].text, /"feedback"/,
       "Read must not expose the feedback field or retained feedback routes when Feedback is disabled");
     const inspectedGraph = JSON.parse(inspected.content[0].text);
+    assert.deepEqual(inspected.structuredContent, inspectedGraph);
     assert.deepEqual(inspectedGraph.edges, [{ from: "a", to: "b" }]);
     assert.deepEqual(inspectedGraph, graphReadView(JSON.parse(beforeRejected), false));
     assert.deepEqual(
@@ -255,28 +257,23 @@ try {
   const editTool = extension.tools.get("edit_graph")!.definition;
   const edgeDescription = editTool.description;
   assert.match(edgeDescription, /Only one edge per ordered pair/);
-  assert.match(edgeDescription, /the `to` node depends on the `from` node and waits for it to complete/);
-  assert.match(edgeDescription, /Create, replace, or delete one or more graph nodes, dependency edges, or both\./);
+  assert.match(edgeDescription, /For dependencies, `to` waits for `from` to finish/);
+  assert.match(edgeDescription, /Create, replace, or delete nodes and edges\./);
   assert.doesNotMatch(edgeDescription, /By default|Multiple dependencies'|directed edges|Output is truncated|Separate calls apply/i);
   assert.match(edgeDescription, /the `from` node can optionally send a feedback message to the `to` node, which must be an ancestor of the `from` node/);
   assert.match(edgeDescription, /Each feedback source has at most one target/);
-  assert.match(edgeDescription, /the target receives the source's completed workspace and feedback, and continues from its own context to improve its previous work/);
-  assert.match(edgeDescription, /source and other previously run descendants retain their own context and recheck their tasks using the updated workspace after their dependencies complete/);
+  assert.match(edgeDescription, /When feedback is sent, the target resumes its own context with the source's completed workspace and feedback/);
+  assert.match(edgeDescription, /Once their dependencies finish, the source and other previously run descendants recheck their tasks in their own contexts using the updated workspace/);
   assert.doesNotMatch(edgeDescription, /workspace state/);
-  assert.match(edgeDescription, /ordered edge pair.*replaced/);
-  assert.match(edgeDescription, /cycles are rejected.*redundant direct dependencies.*automatically removed/);
-  assert.match(edgeDescription, /missing node or edge.*error/);
-  const nodeDescription = editTool.description;
-  assert.match(nodeDescription, /overwrites.*entire task/);
-  assert.match(nodeDescription, /Deleting.*removes.*incident edges/);
-  assert.match(nodeDescription, /published node.*error/);
-  assert.match(editTool.description, /Only the final graph is validated/);
-  assert.match(editTool.description, /batch is committed together or leaves the graph unchanged/);
+  assert.match(edgeDescription, /Replacements overwrite the full task or existing edge/);
+  assert.match(edgeDescription, /Deleting a node removes its incident edges/);
+  assert.match(edgeDescription, /List each node ID and ordered pair once/);
+  assert.match(edgeDescription, /Edges may reference nodes created in the same batch/);
+  assert.doesNotMatch(edgeDescription, /missing node or edge|published node|cycles are rejected|redundant direct dependencies|batch is committed/i);
   assert.match(editTool.parameters.properties.nodes.items.properties.task.description, /Complete non-empty task.*required unless deleting/);
   assert.equal(editTool.executionMode, "sequential");
   assert.equal(extension.handlers.has("tool_result"), false, "Rejections use the result's own isError, not a result hook");
-  // Mutation prompt contracts omit promptSnippet so Planner graph tools stay out
-  // of Pi's generated <tools> list while keeping edit_graph guidelines.
+  // Graph tools describe their contract without prescribing an editing workflow.
   const readTool = extension.tools.get("read_graph")!.definition;
   const graphDefinitions = [editTool, readTool];
   const graphPromptOptions = {
@@ -286,11 +283,10 @@ try {
     toolGuidelines: Object.fromEntries(graphDefinitions.flatMap(tool => tool.promptGuidelines?.length ? [[tool.name, tool.promptGuidelines]] : [])),
   };
   assert.equal(editTool.promptSnippet, undefined);
-  assert.ok(editTool.promptGuidelines?.length);
+  assert.equal(editTool.promptGuidelines, undefined);
   const generatedPrompt = buildSystemPrompt(graphPromptOptions);
   assert.doesNotMatch(generatedPrompt, /- (?:edit_graph|read_graph):/);
-  assert.match(generatedPrompt, /Supply the complete task/);
-  assert.match(generatedPrompt, /Batch related node and edge changes/);
+  assert.doesNotMatch(generatedPrompt, /Supply the complete task|Batch related node and edge changes/);
   const bundledPrompt = readFileSync(join(source, "backend/resources/prompts/planner.md"), "utf8");
   const customPrompt = buildSystemPrompt({ ...graphPromptOptions, customPrompt: bundledPrompt });
   assert.equal(customPrompt, buildSystemPrompt({ cwd: repository, customPrompt: bundledPrompt }),
@@ -310,6 +306,10 @@ try {
     const before = name === "edit_graph"
       ? JSON.parse(readFileSync(process.env.PI_N_GRAPH_PATH!, "utf8")) : undefined;
     const response = await tool.execute(callId, args, undefined, undefined, context);
+    if (name === "read_graph" || name === "edit_graph") {
+      if (response.isError) assert.equal(response.structuredContent, undefined, "Failed edits must reject in Code Mode");
+      else assert.ok(Value.Check(tool.outputSchema!, response.structuredContent), name + " must satisfy its output schema");
+    }
     if (name === "edit_graph") {
       const feedback = graphResult(response);
       const saved = readGraph();
@@ -338,11 +338,12 @@ try {
   assert.doesNotMatch(bundledPrompt, /isolatedWorkspace|forces shared|forces private/);
   assert.match(editTool.parameters.properties.nodes.items.properties.isolatedWorkspace.description, /true for an isolated workspace, false to share the source workspace\./);
   assert.match(bundledPrompt, /results of nodes marked completed are integrated into the source workspace/);
-  assert.match(readWire.description, /waiting \(initial state/);
-  assert.match(readWire.description, /awaiting_integration \(execution finished, results not yet integrated/);
-  assert.match(readWire.description, /completed \(execution finished, results available in your source workspace\)/);
-  assert.doesNotMatch(readWire.description, /in_source/);
-  assert.match(editTool.description, /rerun both completed and awaiting_integration nodes/);
+  assert.match(readWire.description, /Omit node_id for edges and node IDs\/statuses, or supply it for one node's status and full task/);
+  assert.match(readWire.description, /waiting \(for dispatch or dependencies\)/);
+  assert.match(readWire.description, /awaiting_integration \(finished, not yet integrated into the source workspace\)/);
+  assert.match(readWire.description, /completed \(integrated\), paused \(interrupted\), or failed\./);
+  assert.doesNotMatch(readWire.description, /in_source|user stopped/);
+  assert.match(editTool.description, /may rerun completed or awaiting_integration nodes/);
 
   // Reads bind to this planning attempt, not cwd or another loaded Planner.
   // They inspect invalid topology without invoking the compiler.
@@ -355,12 +356,14 @@ try {
     const emptyRead = await call("read_graph", {});
     assert.equal(emptyRead.content[0].text, "The graph is currently empty.");
     assert.deepEqual(emptyRead.details, {});
+    assert.deepEqual(emptyRead.structuredContent, { nodes: [], edges: [] });
     const candidate = { originalGoal: "Private original goal: " + "g".repeat(DEFAULT_MAX_BYTES), nodes: [{ id: "new", task: 'Pending work; keep {"name":"literal"} unchanged.' }],
       edges: [{ from: "new", to: "absent", feedback: false }] };
     const candidateBytes = JSON.stringify(candidate);
     writeFileSync(process.env.PI_N_GRAPH_PATH!, candidateBytes);
     const inspectedResult = await call("read_graph", {});
     const inspected = JSON.parse(inspectedResult.content[0].text);
+    assert.deepEqual(inspectedResult.structuredContent, inspected);
     assert.deepEqual(inspected, {
       nodes: [{ id: "new", status: "waiting" }], edges: candidate.edges },
       "Overview omits task text and does not validate or rewrite the candidate");
@@ -435,6 +438,9 @@ try {
     assert.ok(response.details.truncation.outputLines <= DEFAULT_MAX_LINES);
     assert.ok(Buffer.byteLength(response.content[0].text) < DEFAULT_MAX_BYTES + 1024);
     const outputPath = response.details.fullOutputPath;
+    assert.deepEqual(response.structuredContent, {
+      truncated: true, full_output_path: outputPath, output: response.details.truncation.content,
+    }, "A partial snapshot must not masquerade as a complete graph or task");
     assert.notEqual(outputPath, process.env.PI_N_GRAPH_PATH);
     const fullSnapshot = JSON.parse(readFileSync(outputPath, "utf8"));
     assert.deepEqual(fullSnapshot, nodeId === undefined
@@ -468,6 +474,9 @@ try {
   assert.equal(graphResult(removedHub).applied, true);
   assertOutputFile(removedHub, "edit_graph-result");
   assert.equal(removedHub.details.truncation.truncatedBy, "lines");
+  assert.deepEqual(removedHub.structuredContent, {
+    summary: 'Successfully deleted node "hub".', truncated: true, full_output_path: removedHub.details.fullOutputPath,
+  });
   assert.match(removedHub.content[0].text, /^The edit succeeded\./);
   assert.match(removedHub.content[0].text, new RegExp(`Removed ${leaves.length} incident edges`));
   const cascadeReport = readFileSync(removedHub.details.fullOutputPath, "utf8");
@@ -510,7 +519,10 @@ try {
     assert.doesNotMatch(warningReport, /PRIVATE_SHARED_TASK/, "Warning evidence never echoes task bodies");
     const reportsBeforeIndependent = reportFiles();
     warningRevision();
-    const independentEdit = graphResult(await edge({ from: "n0", to: "n1" }));
+    const independent = await edge({ from: "n0", to: "n1" });
+    const independentEdit = graphResult(independent);
+    assert.deepEqual(independent.structuredContent.warnings, independentEdit.warnings);
+    assert.equal(independent.structuredContent.rerun_count, 1);
     assert.equal(independentEdit.warnings.length, 1);
     assert.match(independentEdit.warnings[0], /Current draft will invalidate and rerun 1 finished node/);
     assert.doesNotMatch(independentEdit.text, /identical task text/);
@@ -560,6 +572,8 @@ try {
     const risky = await node({ id: longId, task: "Changed completed work" });
     assert.equal(graphResult(risky).applied, true);
     assert.equal(risky.details.truncation.firstLineExceedsLimit, true);
+    assert.equal(risky.structuredContent.rerun_count, 2);
+    assert.ok(JSON.stringify(risky.structuredContent).length < 2048, "Large IDs and warnings stay in the file");
     assert.match(risky.content[0].text, /^The edit succeeded\.\nWarning: Current draft will invalidate and rerun 2 finished nodes since /);
     assert.ok(risky.content[0].text.includes("Nodes with changed tasks use the new tasks; other affected nodes use their original tasks and the latest workspace after dependencies complete."), "Overflow retains the new-task versus original-task distinction");
     assertOutputFile(risky, "edit_graph-result");

@@ -7,7 +7,7 @@ import { Plus, Settings2, Moon, Sun, Trash2, Copy, Hash, Split, Forward, Loader2
 import { DEFAULT_PIN_DOT_COLOR, PIN_DOT_COLORS, type PinDotColor, type PlanMode, type ProjectItem } from "../../types";
 import { readStorageString, STORAGE_KEYS, storedPinColor, writeStorageString } from "../../services/appStorage";
 import { toggleDarkMode, useCompileModeHidden, useDarkMode, useThemePreference } from "../../services/displayPreferences";
-import { SidebarFrame } from "./SidebarFrame";
+import { SidebarFrame, type SidebarCollapse } from "./SidebarFrame";
 import type { RunIndicator } from "../../services/runIndicators";
 import { groupSidebarRuns } from "../../features/conversation/sidebarGroups";
 import { useSidebarCardDrag } from "../../hooks/useSidebarCardDrag";
@@ -121,8 +121,8 @@ type CardEntranceMode = "none" | "expand" | "placeholder" | "fade" | "fade-delay
 // take a large share of the width from the single-pane workbench.
 const NARROW_SIDEBAR_QUERY = "(max-width: 720px)";
 
-function startsCollapsed(): boolean {
-  return typeof window !== "undefined" && window.matchMedia(NARROW_SIDEBAR_QUERY).matches;
+function initialCollapse(): SidebarCollapse {
+  return typeof window !== "undefined" && window.matchMedia(NARROW_SIDEBAR_QUERY).matches ? "auto" : null;
 }
 
 function cardMotion(reduceMotion: boolean, listGap = 0) {
@@ -605,7 +605,8 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(({
   loadingRunId = null,
 }) => {
   // Remember the user's width, but keep collapsing session-local.
-  const [isCollapsed, setIsCollapsed] = useState(startsCollapsed);
+  const [collapse, setCollapse] = useState(initialCollapse);
+  const isCollapsed = collapse !== null;
   const [projectsCollapsed, setProjectsCollapsed] = useState(() => readStorageString(STORAGE_KEYS.sidebarProjectsCollapsed) === "true");
   const [runsCollapsed, setRunsCollapsed] = useState(() => readStorageString(STORAGE_KEYS.sidebarRunsCollapsed) === "true");
   const projectsListId = React.useId();
@@ -614,11 +615,8 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(({
   const [archivedRunsWorkspace, setArchivedRunsWorkspace] = useState<string | null>(null);
   const [lastPinColor, setLastPinColor] = useState(() =>
     storedPinColor(readStorageString(STORAGE_KEYS.lastPinColor)) ?? DEFAULT_PIN_DOT_COLOR);
-  // Only undo a collapse we caused by resizing; a user's manual choice wins.
-  const autoCollapsedRef = React.useRef(isCollapsed);
   const toggleCollapsed = React.useCallback(() => {
-    autoCollapsedRef.current = false;
-    setIsCollapsed(previous => !previous);
+    setCollapse(previous => previous ? null : "manual");
     setProjectContextMenu(null);
     setRunContextMenu(null);
   }, []);
@@ -994,15 +992,8 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(({
   React.useEffect(() => {
     const query = window.matchMedia(NARROW_SIDEBAR_QUERY);
     const sync = (narrow: boolean) => {
-      if (narrow) {
-        setIsCollapsed(previous => {
-          if (!previous) autoCollapsedRef.current = true;
-          return true;
-        });
-      } else if (autoCollapsedRef.current) {
-        autoCollapsedRef.current = false;
-        setIsCollapsed(false);
-      }
+      // Only undo a collapse we caused by resizing; a user's manual choice wins.
+      setCollapse(previous => previous === "manual" ? previous : narrow ? "auto" : null);
     };
     sync(query.matches);
     const handleChange = (event: MediaQueryListEvent) => sync(event.matches);
@@ -1229,7 +1220,7 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(({
   };
 
   return (
-    <SidebarFrame collapsed={isCollapsed} onToggle={toggleCollapsed}
+    <SidebarFrame collapse={collapse} onToggle={toggleCollapsed}
       onKeyDown={e => {
         if (selection && e.key === "Escape" && e.currentTarget.contains(e.target as Node)) {
           e.preventDefault(); setSelection(null);

@@ -733,7 +733,7 @@ test("hovering a sidebar conversation shows its first prompt and local update ti
   } finally { await context.close(); }
 });
 
-test("the sidebar edge resizes live, collapses at the left edge and opens at maximum width on click", { timeout: 30_000 }, async () => {
+test("the sidebar edge resizes live and remembers its width across collapse and restart", { timeout: 30_000 }, async () => {
   const { context, page, errors } = await openApp(async () => false);
   try {
     const sidebar = page.locator(".sidebar");
@@ -751,7 +751,7 @@ test("the sidebar edge resizes live, collapses at the left edge and opens at max
     };
     await startDrag();
     await page.mouse.move(450, 200, { steps: 4 });
-    assert.equal(await width(), initial, "dragging right cannot exceed the original responsive width");
+    await expect.poll(width, { message: "the limit is 20% above the responsive default" }).toBe(356);
     await page.mouse.move(90, 240, { steps: 3 });
     await expect.poll(width).toBe(90);
     await page.mouse.move(80, 240);
@@ -787,10 +787,7 @@ test("the sidebar edge resizes live, collapses at the left edge and opens at max
     await expand.hover();
     assert.deepEqual(await expand.evaluate(finish, "::before"), composerFinish, "hover only changes the bar's size");
     await expand.click();
-    assert.equal(await width(), initial, "clicking the handle resets the custom width");
-    await startDrag();
-    await page.mouse.move(265, 200);
-    await page.mouse.up();
+    await expect.poll(width, { message: "clicking the handle restores the custom width" }).toBe(265);
     await startDrag();
     await page.mouse.move(0, 200);
     await page.mouse.up();
@@ -810,19 +807,24 @@ test("the sidebar edge resizes live, collapses at the left edge and opens at max
     await page.setViewportSize({ width: 1920, height: 720 });
     assert.equal(await width(), 350);
     await startDrag();
-    await page.mouse.move(320, 200);
+    await page.mouse.move(380, 200);
     await page.mouse.up();
-    assert.equal(await width(), 320);
+    assert.equal(await width(), 380);
     await page.setViewportSize({ width: 900, height: 720 });
-    assert.equal(await width(), 280, "a saved width never overrides a smaller system maximum");
+    assert.equal(await width(), 336, "a saved width never overrides a smaller system maximum");
     await page.setViewportSize({ width: 1920, height: 720 });
-    assert.equal(await width(), 320, "the narrower window does not overwrite the user's width");
+    assert.equal(await width(), 380, "the narrower window does not overwrite the user's width");
     await startDrag();
     await page.mouse.move(500, 200);
     await page.mouse.up();
-    assert.equal(await width(), 350);
+    assert.equal(await width(), 420);
+    await page.reload({ waitUntil: "domcontentloaded" });
+    await edge.waitFor();
+    assert.equal(await width(), 420, "the maximum width also persists across restarts");
     await page.setViewportSize({ width: 3840, height: 720 });
-    assert.equal(await width(), 500, "dragging back to the limit restores automatic sizing");
+    assert.equal(await width(), 420, "dragging past the limit saves only the visible width");
+    await edge.dblclick();
+    assert.equal(await width(), 500, "double-click restores the responsive default");
     assert.deepEqual(errors, []);
   } finally { await context.close(); }
 });

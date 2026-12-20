@@ -4,12 +4,13 @@ import { feedbackInputContext } from './feedback-input.ts';
 import { goalContext } from './goal.ts';
 import { createTrackedWriteToolDefinition, registerWorkspaceTools } from './workspace-tools.ts';
 import { registerToolFileEvidence } from './tool-file-evidence.ts';
-import { isPromotedResult } from './steer-tools.ts';
 import { managedLaunch, managedBashOptions, managedBashCommand } from './launch-binding.mjs';
 import {
   createBashToolDefinition,
   createLocalBashOperations,
   executionToolCallId,
+  isPromotedResult,
+  toolCallState,
   stoppedBackgroundJobs,
   type BashOperations,
   type BashTimeoutBridge,
@@ -320,7 +321,7 @@ export function createWorkspacePolicy(bashTimeoutBridge?: BashTimeoutBridge) {
   }
   // Serial leaves Pi's default Bash definition and execution path untouched.
   if (!serialAgent) {
-    const toolCallExitCodes = new Map<string, { exitCode: number | null; command: string; truncated?: boolean }>();
+    const toolCallExitCodes = toolCallState<{ exitCode: number | null; command: string; truncated?: boolean }>(pi);
     const localOps = createLocalBashOperations(launch ? { shellPath: launch.shell } : undefined);
     const baseBashTool = createBashToolDefinition(cwd);
     const registerBashTool = (timeoutPolicy?: BashTimeoutPolicy) => {
@@ -373,10 +374,6 @@ export function createWorkspacePolicy(bashTimeoutBridge?: BashTimeoutBridge) {
 
           const exitCode = callExitCode;
           const isTruncated = !!(result?.details?.truncation?.truncated || result?.details?.truncated || result?.structuredContent?.truncated);
-          if (toolCallExitCodes.size >= 1000) {
-            const oldest = toolCallExitCodes.keys().next().value;
-            if (oldest !== undefined) toolCallExitCodes.delete(oldest);
-          }
           if (!result?.details?.jobId) {
             toolCallExitCodes.set(executionToolCallId(ctx?.sessionManager, toolCallId), { exitCode, command: rawCmd, truncated: isTruncated });
           }
@@ -402,10 +399,10 @@ export function createWorkspacePolicy(bashTimeoutBridge?: BashTimeoutBridge) {
     bashTimeoutBridge?.setBashHost(registerBashTool);
 
     pi.on("tool_result", async (event, ctx) => {
-      if (event.toolName !== "bash" || isPromotedResult(event.toolCallId)) return;
+      if (event.toolName !== "bash" || isPromotedResult(ctx?.sessionManager, event.toolCallId)) return;
       const id = executionToolCallId(ctx?.sessionManager, event.toolCallId);
       const recorded = toolCallExitCodes.get(id);
-      if (recorded) toolCallExitCodes.delete(id);
+      toolCallExitCodes.delete(id);
       // Strictly preserve null when unknown; NEVER guess 0 without provenance
       const details: Record<string, unknown> = { ...((event.details || {}) as Record<string, unknown>) };
       details.exitCode = recorded ? recorded.exitCode : null;

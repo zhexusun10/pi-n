@@ -105,6 +105,25 @@ test(`desktop workbench adapts to available width and short windows (${reducedMo
     const composer = page.locator(".conversation-pane .pane-bottom-chat textarea");
     await composer.fill("Draft survives resizing");
 
+    // Sample the first layout, not the settled state. The sidebar content
+    // already has its responsive width and the saved 15% split hits 280px.
+    for (const width of [1920, 960, 700, 750, 1280]) {
+      await page.setViewportSize({ width, height: 800 });
+      if (width <= 720) await page.locator(".sidebar.is-collapsed").waitFor({ state: "attached" });
+      const layout = await page.evaluate(() => {
+        const bounds = selector => document.querySelector(selector).getBoundingClientRect();
+        return {
+          left: bounds(".workbench").left,
+          sidebar: bounds(".sidebar-content").width,
+          pane: bounds(".conversation-pane").width,
+          stage: bounds(".main-view-stage").width,
+        };
+      });
+      assert.equal(layout.left, width <= 720 ? 0 : layout.sidebar, `workbench tracks the sidebar without lag at ${width}px`);
+      assert.equal(layout.pane, layout.stage <= 720 ? layout.stage : 280,
+        `resizing does not replay the pane opening animation at ${width}px`);
+    }
+
     // The workspace viewport ends at a card boundary at different heights;
     // overflowing cards remain scrollable without showing a clipped card.
     for (const height of [800, 700, 600, 500, 420]) {
@@ -364,6 +383,9 @@ test(`desktop workbench adapts to available width and short windows (${reducedMo
       await page.mouse.down();
       await page.mouse.move(0, 350, { steps: 8 });
       await page.mouse.up();
+      await page.locator(".sidebar.is-collapsed").waitFor({ state: "attached" });
+      assert.equal(await page.locator(".workbench").evaluate(el => el.getBoundingClientRect().left), 0,
+        "releasing a closed sidebar does not bounce the workbench back to its previous position");
     };
     await dragClosed();
     await switcher.waitFor({ state: "hidden" });

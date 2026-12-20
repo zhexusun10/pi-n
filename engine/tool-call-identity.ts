@@ -1,10 +1,11 @@
 import { randomUUID } from 'node:crypto';
 import type { AgentSessionEvent, SessionManager } from './pi-compat.ts';
 
-// A model can restart its call counter on every reply. Keep its protocol and
-// saved messages intact. Only the execution log, jobs and file samples use
-// these session-unique IDs. A script captures its binding before detaching.
-export type CallBinding = { raw: string; id: string };
+type Assistant = Extract<Extract<AgentSessionEvent, { type: 'message_end' }>['message'], { role: 'assistant' }>;
+
+// Each reply owns new binding objects, even if a provider restarts its
+// counter. Valid protocol IDs stay intact; only display/evidence IDs span turns.
+export type CallBinding = Readonly<{ raw: string; id: string }>;
 
 export function bindDescendant(binding: CallBinding, id: string) {
   if (id === binding.raw) return binding.id;
@@ -20,6 +21,7 @@ export function projectCalls<T>(details: T, binding: CallBinding): T {
 export class ToolCallIds {
   private readonly seen = new Set<string>();
   private readonly reply = new Map<string, CallBinding>();
+  private slots?: Map<string, Map<number, string>>;
   // All session subscribers receive the same event. Allocate its IDs once.
   private readonly projected = new WeakMap<AgentSessionEvent, AgentSessionEvent>();
 
@@ -28,6 +30,46 @@ export class ToolCallIds {
       if (entry.type !== 'message' || entry.message.role !== 'assistant') continue;
       for (const part of entry.message.content) if (part.type === 'toolCall') this.seen.add(part.id);
     }
+  }
+
+  // Pi's pending calls and nested recorders are both keyed by dispatch ID.
+  // Repair only a collision *within* one reply, before Pi stores or executes
+  // it. Stream deltas and the final block share the same replacement.
+  beginReply() {
+    this.reply.clear();
+    this.slots = new Map();
+  }
+
+  private streamId(raw: string, index: number) {
+    if (!this.slots || !raw) return this.allocate(raw);
+    let positions = this.slots.get(raw);
+    if (!positions) this.slots.set(raw, positions = new Map());
+    let id = positions.get(index);
+    if (!id) {
+      id = positions.size ? randomUUID() : raw;
+      positions.set(index, id);
+    }
+    return this.allocate(id);
+  }
+
+  prepareReply(message: Assistant) {
+    const slots = this.slots;
+    this.slots = undefined;
+    // Earlier message_end extensions may have removed text or reasoning
+    // blocks. Match the nth occurrence of a raw ID, not its old array index.
+    const occurrences = new Map<string, Iterator<string>>();
+    slots?.forEach((positions, raw) => occurrences.set(raw, positions.values()));
+    const seen = new Set<string>();
+    const content = message.content.map(part => {
+      if (part.type !== 'toolCall') return part;
+      const raw = part.id;
+      const streamed = occurrences.get(raw)?.next().value;
+      const id = raw && !seen.has(raw) ? raw : streamed && !seen.has(streamed) ? streamed : randomUUID();
+      seen.add(id);
+      this.allocate(id);
+      return id === raw ? part : { ...part, id };
+    });
+    if (content.some((part, i) => part !== message.content[i])) return { ...message, content };
   }
 
   allocate(raw: string) {
@@ -67,14 +109,14 @@ export class ToolCallIds {
       if (delta.type === 'toolcall_start') {
         const part = delta.partial.content[delta.contentIndex];
         if (part?.type !== 'toolCall') return event;
-        const id = this.allocate(part.id);
+        const id = this.streamId(part.id, delta.contentIndex);
         if (id === part.id) return event;
         const content = delta.partial.content.slice();
         content[delta.contentIndex] = { ...part, id };
         return { ...event, assistantMessageEvent: { ...delta, partial: { ...delta.partial, content } } };
       }
       if (delta.type === 'toolcall_end') {
-        const id = this.allocate(delta.toolCall.id);
+        const id = this.streamId(delta.toolCall.id, delta.contentIndex);
         if (id !== delta.toolCall.id) return { ...event, assistantMessageEvent: {
           ...delta, toolCall: { ...delta.toolCall, id },
         } };
@@ -84,9 +126,9 @@ export class ToolCallIds {
       const message = event.message;
       if (message.role === 'assistant') {
         if (event.type === 'message_start') this.reply.clear();
-        const content = message.content.map(part => {
+        const content = message.content.map((part, index) => {
           if (part.type !== 'toolCall') return part;
-          const id = this.allocate(part.id);
+          const id = this.streamId(part.id, index);
           return id === part.id ? part : { ...part, id };
         });
         if (content.some((part, i) => part !== message.content[i])) return { ...event, message: { ...message, content } };

@@ -6,12 +6,12 @@ import { stripVTControlCharacters } from 'node:util';
 import { join } from './bash-output-path.mjs';
 import type { ScriptJob, ScriptResult } from './codemode-background.ts';
 import type { AgentToolResult, TimeoutTool } from './pi-compat.ts';
-import type { Finalize } from './steer-tools.ts';
+import type { Finalize, Handoff } from './steer-tools.ts';
 
 type Execute = TimeoutTool['execute'];
 type Result = Awaited<ReturnType<Execute>>;
 
-type Launch = { toolCallId: string; view?: (text: string) => string; script?: ScriptJob; fullOutputPath?: string };
+type Launch = { toolCallId: string; view?: (text: string) => string; script?: ScriptJob; fullOutputPath?: string; handoff?: Handoff };
 type Launched = (id: string, call: Launch, started: number) => void;
 type Output = {
   text: string;
@@ -75,27 +75,18 @@ export class ForegroundJobs {
 
   private readonly launched: Launched;
   private readonly completed: Completed;
-  readonly promote?: (callId: string) => Finalize;
-  private readonly preparing = new Set<string>();
   private closed = false;
   private readonly cancelledUsage?: (usage: NonNullable<ScriptResult['usage']>) => void;
 
-  constructor(launched: Launched, completed: Completed, promote?: (callId: string) => Finalize,
+  constructor(launched: Launched, completed: Completed,
     cancelledUsage?: (usage: NonNullable<ScriptResult['usage']>) => void) {
     this.cancelledUsage = cancelledUsage;
     this.launched = launched;
     this.completed = completed;
-    this.promote = promote;
   }
 
-  steer(pending?: ReadonlySet<string>) {
-    // Remember just this snapshot, never future calls or another turn's IDs.
-    if (pending) for (const id of pending) this.preparing.add(id);
+  steer() {
     for (const job of this.foreground) job.background();
-  }
-
-  endTurn() {
-    this.preparing.clear();
   }
 
   list() {
@@ -212,7 +203,7 @@ export class ForegroundJobs {
         id = randomBytes(8).toString('hex');
         this.foreground.delete(job);
         this.background.set(id, job);
-        finalize = this.promote?.(call.toolCallId);
+        finalize = call.handoff?.promote();
         this.launched(id, call, started);
         receipt.resolve(call.receipt(id, started));
       },
@@ -237,21 +228,18 @@ export class ForegroundJobs {
       }
       let display = output();
       if (finalize) {
-        try {
-          const filtered = await finalize(value, controller.signal);
-          if (call.script) call.script.result = filtered as ScriptJob['result'];
-          const text = filtered.content.flatMap(block => block.type === 'text' ? [block.text] : []).join('\n');
+        const { result: filtered, failed } = await finalize(value, controller.signal);
+        if (call.script) call.script.result = filtered as ScriptJob['result'];
+        const text = filtered.content.flatMap(block => block.type === 'text' ? [block.text] : []).join('\n');
+        if (failed) {
+          display = { text, status: 'failed' };
+        } else {
           // Compare text as well as array identity: middleware can edit blocks
           // in place. Never spill the original structured output after filtering.
           if (filtered.content !== value.content || text !== (errorText ?? display.text)) {
             display = { ...display, text, output: text };
           }
           if (!!filtered.isError !== !!value.isError) display.status = filtered.isError ? 'failed' : 'completed';
-        } catch {
-          // Keep the charge like an explicit launch, but never publish the
-          // unfiltered text, images or metadata on a pipeline failure.
-          if (call.script) call.script.result = { content: [], details: { calls: [] }, isError: true, usage: value.usage };
-          display = { text: 'Could not process the background tool result.', status: 'failed' };
         }
       }
       return this.finish(id, controller.signal, !!call.script, display);
@@ -265,7 +253,7 @@ export class ForegroundJobs {
         call.failure?.(message) ?? { text: `failed: ${message}`, status: 'failed' }, message);
       throw error;
     });
-    if (this.preparing.delete(call.toolCallId)) job.background();
+    if (call.handoff?.steered) job.background();
     return Promise.race([done, receipt.promise]);
   }
 
@@ -302,12 +290,13 @@ export class ForegroundJobs {
     });
   }
 
-  runBash(execute: Execute, ...[toolCallId, params, signal, update, ctx, view]: [...Parameters<Execute>, view?: (text: string) => string]) {
+  runBash(execute: Execute, ...[toolCallId, params, signal, update, ctx, view, handoff]:
+    [...Parameters<Execute>, view?: (text: string) => string, handoff?: Handoff]) {
     // Pi throws on timeout. Its last progress snapshot still has the raw
     // output and the truncation flag, including a line-limited short tail.
     let last: Result | undefined;
     return this.run<Result>({
-      toolCallId, command: params.command, signal, view,
+      toolCallId, command: params.command, signal, view, handoff,
       execute: jobSignal => execute(toolCallId, params, jobSignal, value => {
         last = value;
         update?.(value);

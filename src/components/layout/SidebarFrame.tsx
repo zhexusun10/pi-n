@@ -19,15 +19,18 @@ function preventResizeFling(edge: HTMLElement | null) {
   return () => edge.removeEventListener("touchmove", prevent);
 }
 
+export type SidebarCollapse = "auto" | "manual" | null;
+
 type Props = {
-  collapsed: boolean;
+  collapse: SidebarCollapse;
   onToggle: () => void;
   onKeyDown: KeyboardEventHandler<HTMLElement>;
   children: ReactNode;
 };
 
 // Keep pointer updates local to the frame, not the workspace and conversation lists.
-export function SidebarFrame({ collapsed, onToggle, onKeyDown, children }: Props) {
+export function SidebarFrame({ collapse, onToggle, onKeyDown, children }: Props) {
+  const collapsed = collapse !== null;
   const id = useId();
   const [preferredWidth, setPreferredWidth] = useState(readWidth);
   const [preview, setPreview] = useState<number | null>(null);
@@ -81,8 +84,7 @@ export function SidebarFrame({ collapsed, onToggle, onKeyDown, children }: Props
         return;
       }
       if (Math.abs(next - start.width) > 2) {
-        // Returning to the system maximum restores automatic sizing on future window changes.
-        save(next >= start.max - 1 ? null : Math.max(MIN_WIDTH, Math.round(next)));
+        save(Math.min(start.max, Math.max(MIN_WIDTH, Math.round(next))));
       }
       if (collapsed) onToggle();
     },
@@ -93,16 +95,18 @@ export function SidebarFrame({ collapsed, onToggle, onKeyDown, children }: Props
 
   return (
     <aside className={`sidebar${hidden ? " is-collapsed" : ""}${preview !== null ? " is-resizing" : ""}`}
+      data-collapse={collapse}
       aria-label={t("侧边栏")}
       style={{
         "--sidebar-preferred-width": width === null ? undefined : `${Math.max(MIN_WIDTH, width)}px`,
-        width: preview ?? (collapsed ? 0 : undefined),
+        // Below the minimum, slide the full content out. Keep the animated
+        // fraction in sync so releasing at zero cannot reopen the sidebar.
+        "--sidebar-open": preview === null ? undefined : Math.min(1, preview / MIN_WIDTH),
       } as CSSProperties}>
       {collapsed ? (
         <button ref={preventResizeFling} {...resize} type="button" className="sidebar-edge sidebar-expand" tabIndex={-1} aria-label={t("展开侧边栏")}
           aria-controls={id} aria-expanded={false} onClick={event => {
             if (dragged.current && event.detail !== 0) return;
-            save(null);
             onToggle();
           }} />
       ) : (

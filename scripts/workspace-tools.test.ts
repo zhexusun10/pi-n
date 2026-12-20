@@ -166,7 +166,8 @@ test('Direct sessions track built-in writes without changing tool selection', as
       assert.deepEqual(session.getActiveToolNames(), [activeTool]);
       if (activeTool === 'write') {
         const write = session.getToolDefinition('write')!;
-        const result = await write.execute('test', { path: join(root, 'new.txt'), content: 'written' });
+        const result = await write.execute('test', { path: join(root, 'new.txt'), content: 'written' },
+          undefined, undefined, session.extensionRunner.createToolContext('test', undefined));
         assert.deepEqual(result.details, { piNCreatedFile: true });
       }
     } finally {

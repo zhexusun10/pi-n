@@ -13,7 +13,7 @@ export {
 export type { AgentSession, AgentSessionEvent, ExtensionAPI, BashOperations, ExtensionContext, SessionStartEvent, ToolDefinition, AgentToolResult, CodemodeToolDetails } from '../pi/packages/coding-agent/src/index.ts';
 
 export { obj, str } from '../pi/packages/schema/src/index.ts';
-import { contentText, getCurrentSystemMessage, getPromptCacheTtlMs } from '../pi/packages/ai/src/index.ts';
+import { type AssistantMessage, contentText, getCurrentSystemMessage, getPromptCacheTtlMs } from '../pi/packages/ai/src/index.ts';
 export { contentText };
 import type { ScriptJob } from './codemode-background.ts';
 import { writeRawStdout } from '../pi/packages/coding-agent/src/core/output-guard.ts';
@@ -31,13 +31,13 @@ export { mcpNamespace } from '../pi/packages/mcp/src/index.ts';
 export { CONFIG_DIR_NAME } from '../pi/packages/coding-agent/src/config.ts';
 export { resolveToCwd } from '../pi/packages/coding-agent/src/core/tools/path-utils.ts';
 import type { BashOperations, BashToolOptions, BeforeAgentStartEvent, ExtensionAPI, ExtensionContext, ExtensionToolContext, MainOptions, InlineExtension } from '../pi/packages/coding-agent/src/index.ts';
-import { AgentSession, SessionManager, SettingsManager, DefaultPackageManager, createBashToolDefinition,
+import { AgentSession, SessionManager, SettingsManager, InteractiveMode, DefaultPackageManager, createBashToolDefinition,
   createEditToolDefinition as piEditTool, getAgentDir } from '../pi/packages/coding-agent/src/index.ts';
 import { Agent, type AgentLoopConfig } from '../pi/packages/agent/src/index.ts';
 import { NestedToolCallRunner, type NestedCallRecorder } from '../pi/packages/coding-agent/src/core/nested-tool-calls.ts';
 import { ToolCallIds, bindDescendant, projectCalls, type CallBinding } from './tool-call-identity.ts';
 import { ForegroundJobs } from './foreground-jobs.ts';
-import { bindSteerTools } from './steer-tools.ts';
+import { bindSteerTools, nestedExecution, newAgentExecution, promotedBinding } from './steer-tools.ts';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { join } from 'node:path';
 import { existsSync, fstatSync, readFileSync, readdirSync, mkdirSync, openSync, readSync, writeFileSync, closeSync } from 'node:fs';
@@ -156,7 +156,7 @@ export interface BashTimeoutPolicy {
 }
 
 type PluginJobs = import('../node_modules/pi-simple-timeout/lib/background.ts').BackgroundJobs;
-type SessionJobRegistry = Pick<SessionJobs, 'bind' | 'foreground' | 'isCodemode' | 'list' | 'stop' | 'shutdown'>;
+type SessionJobRegistry = Readonly<Pick<SessionJobs, 'bind' | 'rpc' | 'foreground' | 'launchBash' | 'isCodemode' | 'list' | 'stop' | 'shutdown'>>;
 
 export interface SessionJobBridge {
   readonly allowBackground: boolean;
@@ -242,17 +242,28 @@ const jobsBySession = new WeakMap<AgentSession, {
   stopped: Map<string, StoppedJob>;
 }>();
 
-// Only a live RPC owner's top-level call can hand its wait to a queued user steer.
-export function sessionForeground(jobs: SessionJobRegistry, manager: object | undefined, id: string) {
+function jobOwner(manager: object | undefined) {
   const session = manager && sessionsByManager.get(manager);
-  const owner = session && jobsBySession.get(session);
-  if (owner?.foreground === jobs.foreground && !nestedCaller.getStore() && owner.tools.owns(id)) {
-    return owner.foreground;
-  }
+  return session && jobsBySession.get(session);
+}
+
+// Only a live RPC owner's top-level call can hand its wait to a queued user steer.
+export function claimForeground(jobs: SessionJobRegistry, manager: object | undefined,
+  name: 'bash' | 'codemode', id: string) {
+  const owner = jobOwner(manager);
+  if (owner?.foreground === jobs.foreground) return owner.tools.claim(name, id);
+}
+
+// The RPC owner closes the original file observation. Never consume another
+// call's observation or workspace exit code while filtering a detached result.
+export function isPromotedResult(manager: object | undefined, id: string) {
+  return !!promotedBinding(manager, id);
 }
 
 function steerForeground(session: AgentSession) {
-  jobsBySession.get(session)?.foreground.steer(session.agent.state.pendingToolCalls);
+  const owner = jobsBySession.get(session);
+  owner?.tools.steer();
+  owner?.foreground.steer();
 }
 
 type SessionCodeMode = 'off' | 'on' | 'only';
@@ -356,6 +367,22 @@ export function timeoutStartupContext(ctx: ExtensionContext): ExtensionContext {
 
 const callIds = new WeakMap<AgentSession, ToolCallIds>();
 
+// Dispatch identity belongs to the RPC tool pipeline, not the background
+// registry. Foreground-only workers need separate nested recorders too.
+export function registerToolDispatch(pi: ExtensionAPI) {
+  pi.on('message_start', ({ message }, ctx) => {
+    if (message.role !== 'assistant' || ctx.mode !== 'rpc') return;
+    const session = sessionsByManager.get(ctx.sessionManager);
+    if (session) callIds.get(session)?.beginReply();
+  });
+  pi.on('message_end', ({ message }, ctx) => {
+    if (message.role !== 'assistant' || ctx.mode !== 'rpc') return;
+    const session = sessionsByManager.get(ctx.sessionManager);
+    const repaired = session && callIds.get(session)?.prepareReply(message);
+    if (repaired) return { message: repaired };
+  });
+}
+
 // An ACP message_end hook runs before subscribers see the final assistant
 // content. Claim IDs here too for providers without streaming tool IDs.
 export function claimToolCallId(manager: ExtensionContext['sessionManager'], raw: string) {
@@ -377,9 +404,6 @@ function sessionScript(manager: object | undefined) {
   const script = scriptCalls.getStore();
   return script?.manager === manager ? script : undefined;
 }
-
-// Even a model's raw ID may look like another call's /<ordinal> child.
-const nestedCaller = new AsyncLocalStorage<boolean>();
 
 function receiptId(message: AgentSession['agent']['state']['streamingMessage'] | undefined) {
   if (message?.role === 'toolResult' && message.toolName === 'codemode') {
@@ -431,13 +455,13 @@ function installScriptScopes() {
     const script = scriptCalls.getStore();
     // Provider IDs are local to a session. Never dispatch through the first
     // runner's host when another session happens to reuse the parent ID.
-    if (!script || (script.runner && script.runner.owner !== this) ||
+    if (!script) return nestedExecution(() => execute.call(this, parent, ...args));
+    if ((script.runner && script.runner.owner !== this) ||
         (parent !== script.binding.raw && !parent.startsWith(script.binding.raw + '/'))) {
-      const run = () => nestedCaller.run(true, () => execute.call(this, parent, ...args));
-      return script ? scriptCalls.exit(run) : run();
+      return scriptCalls.exit(() => nestedExecution(() => execute.call(this, parent, ...args)));
     }
-    script.runner ??= { owner: this, scoped: scriptRunner(this, script) };
-    return execute.call(script.runner.scoped, parent, ...args);
+    const { scoped } = script.runner ??= { owner: this, scoped: scriptRunner(this, script) };
+    return nestedExecution(() => execute.call(scoped, parent, ...args));
   };
   return () => { NestedToolCallRunner.prototype.execute = execute; };
 }
@@ -448,16 +472,30 @@ export function isBackgroundScriptCall(manager: ExtensionContext['sessionManager
 }
 
 export function executionToolCallId(manager: ExtensionContext['sessionManager'], nativeId: string): string {
+  const promoted = promotedBinding(manager, nativeId);
+  if (promoted) return promoted.id;
   const script = sessionScript(manager);
   if (script && nativeId.startsWith(script.binding.raw + '/')) return bindDescendant(script.binding, nativeId);
   const session = sessionsByManager.get(manager);
   return session && callIds.get(session)?.binding(nativeId).id || nativeId;
 }
 
+// A tool's preflight, executor and result middleware can see different
+// input objects. Retain local state by execution ID through the terminal
+// event, including when a blocked or promoted call skips tool_result.
+export function toolCallState<T>(pi: ExtensionAPI) {
+  const active = new Map<string, T>();
+  pi.on('tool_execution_end', (event, ctx) => {
+    if (active.size) active.delete(executionToolCallId(ctx.sessionManager, event.toolCallId));
+  });
+  return active;
+}
+
 export function scriptContext(ctx: ExtensionToolContext, script: ScriptJob): ExtensionToolContext & { drain(): Promise<void> } {
   const parent = script.toolCallId;
   const scope: ScriptScope = {
-    manager: ctx.sessionManager, binding: { raw: parent, id: executionToolCallId(ctx.sessionManager, parent) }, job: script,
+    manager: ctx.sessionManager, job: script,
+    binding: script.binding ?? { raw: parent, id: executionToolCallId(ctx.sessionManager, parent) },
   };
   const pending = new Set<Promise<unknown>>();
   const executeTool: ExtensionToolContext['executeTool'] = (...args) => {
@@ -479,10 +517,7 @@ export function scriptContext(ctx: ExtensionToolContext, script: ScriptJob): Ext
   return Object.create(ctx, { executeTool: { value: executeTool }, drain: { value: drain } });
 }
 
-// Associate a launch with its original call even when several tools execute
-// concurrently. The plugin only passes the parameters to BackgroundJobs.
 type Call = { toolCallId: string; view?: (text: string) => string };
-const calls = new AsyncLocalStorage<Call>();
 
 // Per-session delivery, metering and cancellation. Only the Bash plugin
 // supplies a streaming command registry; scripts use Pi's native results.
@@ -503,11 +538,12 @@ class SessionJobs {
   private unsubscribe?: () => void;
   private settled?: PromiseWithResolvers<void>;
   private session?: AgentSession;
-  private rpc = false;
   private readonly pending = new Map<string, Job>();
+  private readonly launches = new AsyncLocalStorage<Call>();
   private deliveries = 0;
 
   readonly foreground: ForegroundJobs;
+  rpc = false;
 
   constructor(pi: ExtensionAPI, BashJobs?: typeof import('../node_modules/pi-simple-timeout/lib/background.ts').BackgroundJobs) {
     const deliver: ExtensionAPI['sendMessage'] = (message, options) => {
@@ -544,8 +580,8 @@ class SessionJobs {
     };
     if (BashJobs) this.bash = new BashJobs({ sendMessage: deliver });
     this.api = pi;
-    this.foreground = new ForegroundJobs((id, { toolCallId, view, script, fullOutputPath }, started) => {
-      const executionId = this.executionId(toolCallId);
+    this.foreground = new ForegroundJobs((id, { toolCallId, view, script, fullOutputPath, handoff }, started) => {
+      const executionId = handoff?.binding.id ?? script?.binding?.id ?? this.executionId(toolCallId);
       this.register(id, { toolCallId, executionId, started, view, script, fullOutputPath, status: 'failed', exitCode: null });
     }, (jobId, content, result) => {
       const job = this.pending.get(jobId);
@@ -556,7 +592,7 @@ class SessionJobs {
       }
       deliver({ customType: 'bash-background-result', display: false, content, details: { jobId, fullOutputPath: result.fullOutputPath } },
         { triggerTurn: true, deliverAs: 'steer' });
-    }, id => jobsBySession.get(this.session!)!.tools.promote(id), usage => this.recordUsage(usage));
+    }, usage => this.recordUsage(usage));
   }
 
   bind(ctx: ExtensionContext) {
@@ -569,16 +605,14 @@ class SessionJobs {
     if (session) {
       // These are the public top-level Agent hooks. Bind only the RPC job
       // owner, never other sessions, and never the nested execution path.
-      const tools = bindSteerTools(session.agent);
+      let ids = callIds.get(session);
+      if (!ids) callIds.set(session, ids = new ToolCallIds(session.sessionManager));
+      const tools = bindSteerTools(session, ids, () => !!sessionScript(session.sessionManager));
       jobsBySession.set(session, { foreground: this.foreground, tools, stopped: new Map() });
     }
     // Pi stops streaming before agent_settled handlers finish. Wait for the
     // public event before sending idle results, including simultaneous jobs.
     this.unsubscribe = session?.subscribe(event => {
-      if (event.type === 'turn_end' || event.type === 'agent_end') {
-        this.foreground.endTurn();
-        jobsBySession.get(session)?.tools.clear();
-      }
       if (event.type === 'agent_start') this.settled ??= Promise.withResolvers<void>();
       if (event.type === 'agent_settled') {
         this.settled?.resolve();
@@ -717,10 +751,20 @@ class SessionJobs {
     this.unsubscribe?.();
     this.settled?.resolve();
     await Promise.all([this.bash?.shutdown(), this.foreground.shutdown()]);
+    this.launches.disable();
     // Both registries suppress delivery on shutdown. Close display calls
     // after child cleanup and before releasing the RPC lease.
     for (const id of this.pending.keys()) this.finish(id);
     if (release) writeRawStdout('{"type":"pi_n_bash_jobs","pending":0,"waking":false}\n');
+  }
+
+  // The plugin omits the tool call ID when it calls start. Carry a launch
+  // only through this registry's own invocation of the plugin.
+  launchBash<T>(manager: object | undefined, call: Call, execute: () => T): T {
+    if (this.rpc && jobOwner(manager)?.foreground !== this.foreground) {
+      throw new Error('Background Bash requires the owning RPC session.');
+    }
+    return this.launches.run(call, execute);
   }
 
   async start(...args: Parameters<PluginJobs['start']>) {
@@ -728,9 +772,10 @@ class SessionJobs {
     if (this.rpc && !this.session) throw new Error('Background jobs need a live RPC session.');
     if (!this.bash) throw new Error('Background Bash is disabled for this session.');
     const [input, signal, run] = args;
-    const call = calls.getStore();
-    const toolCallId = call?.toolCallId ?? '';
-    const job: Job = { toolCallId, executionId: this.executionId(toolCallId), view: call?.view,
+    const call = this.launches.getStore();
+    if (!call) throw new Error('Background Bash requires its original tool call.');
+    const { toolCallId, view } = call;
+    const job: Job = { toolCallId, executionId: this.executionId(toolCallId), view,
       started: performance.now(), status: 'failed', exitCode: null };
     const tracked: typeof run = async (jobSignal, onData) => {
       try {
@@ -865,10 +910,10 @@ export async function loadBundledSimpleTimeout(bridge: BashTimeoutBridge) {
       if (jobs) {
         const [toolCallId, params, , , ctx] = args;
         if ('background' in params && params.background === true) {
-          return calls.run({ toolCallId, view }, () => execute(...args));
+          return jobs.launchBash(ctx?.sessionManager, { toolCallId, view }, () => execute(...args));
         }
-        const foreground = sessionForeground(jobs, ctx?.sessionManager, toolCallId);
-        if (foreground) return foreground.runBash(execute, ...args, view);
+        const handoff = claimForeground(jobs, ctx?.sessionManager, 'bash', toolCallId);
+        if (handoff) return jobs.foreground.runBash(execute, ...args, view, handoff);
       }
       return execute(...args);
     };
@@ -962,6 +1007,7 @@ export async function loadBundledSimpleTimeout(bridge: BashTimeoutBridge) {
   // registering a second conflicting `bash` tool. Serial leaves Pi's bash
   // untouched, so pi-simple-timeout registers `bash` directly there.
   return (pi: ExtensionAPI) => {
+    registerToolDispatch(pi);
     const wrappedPi = new Proxy(pi, {
       get(target, prop) {
         if (prop === 'registerCommand') return timeoutCommands(target, bridge.allowBackground, config);
@@ -1127,6 +1173,25 @@ export function takeUnreadQueueItem(agent: AgentSession['agent'], matches: (mess
   }
 }
 
+// Pi exposes no reasoning-drop event. Use its TUI decision before message_end
+// is persisted, when getBranch() still ends at the previous assistant reply.
+// The sink observes insertion only; never render terminal components in RPC.
+function piShowsReasoningDrop(session: AgentSession, message: AssistantMessage): boolean {
+  if (message.stopReason === 'error' || message.stopReason === 'aborted' || !message.diagnostics?.length) return false;
+  let shown = false;
+  try {
+    Reflect.apply(InteractiveMode.prototype['maybeShowThinkingDropNotice'], {
+      sessionManager: session.sessionManager,
+      settingsManager: { getNotices: () => ({ reasoningDrops: true }) },
+      chatContainer: { addChild() { shown = true; } },
+    }, [message]);
+    return shown;
+  } catch {
+    // Malformed historical diagnostics must not interrupt message persistence.
+    return false;
+  }
+}
+
 // The private Node envelope is removed before slash parsing or extension input
 // hooks. Async-local scope follows only that submission through async rewriting;
 // nested, unmarked extension submissions explicitly start an unowned scope.
@@ -1184,6 +1249,7 @@ export function installQueueIdentity() {
   const subscribe = AgentSession.prototype.subscribe;
   const restoreScopes = installScriptScopes();
   const agentPrompt = Agent.prototype.prompt;
+  const agentContinue = Agent.prototype.continue;
   // The pinned Pi loop polls its queues again after an interrupted tool
   // finishes. That run must not drain input belonging to its replacement.
   const loop = Agent.prototype as unknown as { createLoopConfig(options?: { skipInitialSteeringPoll?: boolean }): AgentLoopConfig };
@@ -1325,6 +1391,7 @@ export function installQueueIdentity() {
     // RPC subscribes before binding extensions, including after a session switch.
     if (this.sessionManager && !callIds.has(this)) callIds.set(this, new ToolCallIds(this.sessionManager));
     const ids = callIds.get(this);
+    let streamingAssistant = false;
     return subscribe.call(this, (original) => {
       const event = ids?.project(original, sessionScript(this.sessionManager)?.binding) ?? original;
       // An extension can serve localhost from inside the agent itself. OS job
@@ -1337,14 +1404,18 @@ export function installQueueIdentity() {
         } catch { /* no reliable inventory: keep this host */ }
         return listener({ ...event, piNAllowLru } as typeof event);
       }
+      if (event.type === 'message_start' && event.message.role === 'assistant') streamingAssistant = true;
       if (event.type === 'message_end' && event.message?.role === 'assistant') {
         // Add only to the outbound display event. Never rewrite Pi's messages
         // or model payload. Unknown TTLs must remain unknown on replay.
         const m = event.message;
+        const reasoningDrop = streamingAssistant && piShowsReasoningDrop(this, m);
+        streamingAssistant = false;
         const model = this.modelRuntime.getPhysicalModel(m.provider, m.responseModel ?? m.model);
         const ttl = model && getPromptCacheTtlMs(model, undefined);
         const read = model?.cost?.cacheRead;
-        if (ttl || read) return listener({ ...event, message: { ...m,
+        if (ttl || read || reasoningDrop) return listener({ ...event, message: { ...m,
+          ...(reasoningDrop ? { piNReasoningDrop: true } : {}),
           ...(ttl ? { piNCacheTtlMs: ttl } : {}), ...(read ? { piNCacheReadPerMillion: read } : {}),
         } } as typeof event);
       }
@@ -1354,6 +1425,13 @@ export function installQueueIdentity() {
       }
       return listener(event);
     });
+  };
+  // Start each agent loop outside the submitting tool's script. A background
+  // extension can re-enter the very same session and runner; a custom wake
+  // also skips AgentSession.prompt altogether.
+  const startLoop = <T>(run: () => T) => scriptCalls.exit(() => newAgentExecution(run));
+  Agent.prototype.continue = function () {
+    return startLoop(() => agentContinue.call(this));
   };
   Agent.prototype.prompt = function (input: any, ...rest: any[]) {
     // Preserve the exact slash command in Pi's session and output. The context
@@ -1377,10 +1455,10 @@ export function installQueueIdentity() {
       scope.priority = false;
       // Pi would otherwise drain the next regular steer into the same opening
       // request. Let the selected message run first; leave the rest in order.
-      return (this as unknown as { runPromptMessages(input: unknown[], options: { skipInitialSteeringPoll: boolean }): Promise<void> })
-        .runPromptMessages(input, { skipInitialSteeringPoll: true });
+      const agent = this as unknown as { runPromptMessages(input: unknown[], options: { skipInitialSteeringPoll: boolean }): Promise<void> };
+      return startLoop(() => agent.runPromptMessages(input, { skipInitialSteeringPoll: true }));
     }
-    return agentPrompt.call(this, input, ...rest);
+    return startLoop(() => agentPrompt.call(this, input, ...rest));
   };
   Agent.prototype.steer = function (message) { identify(this as unknown as SessionAgent, message); steer.call(this, message); };
   Agent.prototype.followUp = function (message) { identify(this as unknown as SessionAgent, message); followUp.call(this, message); };
@@ -1392,6 +1470,7 @@ export function installQueueIdentity() {
     AgentSession.prototype.subscribe = subscribe;
     restoreScopes();
     Agent.prototype.prompt = agentPrompt;
+    Agent.prototype.continue = agentContinue;
     loop.createLoopConfig = createLoopConfig;
     Agent.prototype.steer = steer;
     Agent.prototype.followUp = followUp;

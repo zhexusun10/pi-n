@@ -1,12 +1,14 @@
 import {
-  CODEMODE_OPTIONS_PREFIX, contentText, removeScriptJobCommand, scriptContext, sessionForeground, startScriptJobs,
+  CODEMODE_OPTIONS_PREFIX, claimForeground, contentText, registerToolDispatch, removeScriptJobCommand, scriptContext, startScriptJobs,
   type AgentToolResult, type CodemodeToolDetails, type ExtensionAPI, type ExtensionContext, type SessionJobBridge, type ToolDefinition,
 } from './pi-compat.ts';
+import type { CallBinding } from './tool-call-identity.ts';
 
 export type ScriptResult = AgentToolResult<CodemodeToolDetails>;
 
 export interface ScriptJob {
   toolCallId: string;
+  binding?: CallBinding;
   background: boolean;
   /** Pi includes nested usage up to the instant it snapshots the launch receipt. */
   meter?: {
@@ -64,13 +66,16 @@ function withBackground(tool: ScriptTool, bridge: SessionJobBridge): ScriptTool 
       const options = typeof source?.code === 'string' ? scriptOptions(source.code) : undefined;
       const input = options ? { ...source, code: options.code } : params;
       const jobs = bridge.jobs;
-      const foreground = jobs && sessionForeground(jobs, ctx?.sessionManager, id);
-      if (!options?.background && !foreground) return tool.execute(id, input, signal, onUpdate, ctx);
-      if (!jobs) throw new Error('Background jobs are disabled for this session.');
+      if (!jobs && options?.background) throw new Error('Background jobs are disabled for this session.');
+      const handoff = jobs && claimForeground(jobs, ctx?.sessionManager, 'codemode', id);
+      // Without an owning model call, RPC must stay in Pi's normal result
+      // pipeline. Never detach an unfiltered result, even on an explicit launch.
+      const standalone = options?.background && !jobs?.rpc && ctx?.mode !== 'rpc';
+      if (!jobs || (!handoff && !standalone)) return tool.execute(id, input, signal, onUpdate, ctx);
 
       // Capture the nested call scope before the first child, not when the
       // steer arrives: the very same sandbox and calls must survive the turn.
-      const script: ScriptJob = { toolCallId: id, background: !!options?.background };
+      const script: ScriptJob = { toolCallId: id, binding: handoff?.binding, background: !!options?.background };
       const command = `codemode ${id}`;
       const context = scriptContext(ctx, script);
       let update = onUpdate;
@@ -79,9 +84,9 @@ function withBackground(tool: ScriptTool, bridge: SessionJobBridge): ScriptTool 
         script.result = result;
         return result;
       };
-      if (!script.background && foreground) {
-        return foreground.run<ScriptResult>({
-          toolCallId: id, command, signal, script, execute, drain: context.drain,
+      if (!script.background && handoff) {
+        return jobs.foreground.run<ScriptResult>({
+          toolCallId: id, command, signal, script, handoff, execute, drain: context.drain,
           receipt(jobId) {
             script.background = true;
             update = undefined;
@@ -95,7 +100,7 @@ function withBackground(tool: ScriptTool, bridge: SessionJobBridge): ScriptTool 
       // Explicit launches filter the actual result even inside the inline
       // window. A later receipt must not consume the same result hook again.
       const run = async (jobSignal: AbortSignal) => {
-        const finalize = foreground?.promote?.(id);
+        const finalize = handoff?.promote();
         let result: ScriptResult;
         try {
           result = await execute(jobSignal).finally(context.drain);
@@ -103,15 +108,7 @@ function withBackground(tool: ScriptTool, bridge: SessionJobBridge): ScriptTool 
           result = { content: [{ type: 'text', text: error instanceof Error ? error.message : String(error) }],
             details: { calls: [] }, isError: true };
         }
-        if (finalize && !jobSignal.aborted) {
-          try {
-            result = await finalize(result, jobSignal) as ScriptResult;
-          } catch {
-            // Keep metering, but never publish unfiltered text, images or details.
-            result = { content: [{ type: 'text', text: 'Could not process the background tool result.' }],
-              details: { calls: [] }, isError: true, usage: result.usage };
-          }
-        }
+        if (finalize && !jobSignal.aborted) result = (await finalize(result, jobSignal)).result as ScriptResult;
         script.result = result;
         return result;
       };
@@ -162,6 +159,7 @@ export function syncScriptJobCommand(pi: ExtensionAPI, bridge: SessionJobBridge,
 
 // Pi retains activation, loadout, renderers, sandbox, tool permissions and store.
 export function withBackgroundCodemode(pi: ExtensionAPI, bridge: SessionJobBridge, shared: boolean): ExtensionAPI {
+  if (!shared) registerToolDispatch(pi);
   return {
     ...pi,
     registerTool(tool: ToolDefinition<any, any>) {

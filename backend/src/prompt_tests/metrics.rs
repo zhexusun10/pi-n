@@ -1,6 +1,33 @@
 use super::*;
 
 #[test]
+fn codemode_usage_survives_hidden_receipts_without_recounting_nested_calls() {
+    use serde_json::json;
+    let log = [
+        json!({"type":"message_end","message":{"role":"assistant","model":"m",
+            "usage":{"input":100,"totalTokens":100}}}),
+        json!({"type":"tool_execution_end","parentToolCallId":"bg","result":{"usage":{"input":7,"totalTokens":7}}}),
+        // The engine replaces a hidden launch receipt with its usage alone.
+        json!({"type":"entry_appended","entry":{"type":"usage","kind":"codemode",
+            "usage":{"input":7,"output":3,"totalTokens":10}}}),
+        json!({"type":"entry_appended","entry":{"type":"usage","kind":"codemode",
+            "usage":{"input":16,"output":4,"totalTokens":20}}}),
+        json!({"type":"message_end","message":{"role":"toolResult","toolName":"codemode",
+            "usage":{"input":5,"cacheRead":2,"totalTokens":7}}}),
+        json!({"type":"entry_appended","entry":{"type":"usage","kind":"cache_warm","usage":{"input":99}}}),
+    ]
+    .map(|event| event.to_string())
+    .join("\n");
+    let direct = crate::model::parse_execution_metrics(&log, 0, 1);
+    let planner = parse_planning_role_metrics("m", &log);
+    assert_eq!(direct.usage, planner.usage);
+    assert_eq!(direct.usage.total_tokens, 137);
+    assert_eq!(direct.usage.consumed_tokens, 135);
+    assert_eq!((direct.context_tokens, planner.context_tokens), (100, 100));
+    assert_eq!((direct.assistant_messages, planner.assistant_messages), (1, 1));
+}
+
+#[test]
 fn live_planner_metrics_fold_matches_the_whole_log_parse() {
     let log = concat!(
         "{\"type\":\"pi_n_process_started\",\"sessionId\":\"planner-session\",\"timestamp\":1726300000000}\n",

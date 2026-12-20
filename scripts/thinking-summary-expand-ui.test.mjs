@@ -231,7 +231,7 @@ test("expanding a folded ThinkingCard or hydrating a short settled thinking bloc
 test("reasoning notices, thinking, tools, compaction billing and errors share the footer card transition", { timeout: 15_000 }, async () => {
   const reasoningDrop = (count, content = []) => ({
     type: "message_end",
-    message: { role: "assistant", provider: "openai", content, diagnostics: [{
+    message: { role: "assistant", provider: "openai", content, piNReasoningDrop: true, diagnostics: [{
       type: "openai_input_transformations",
       details: { transformations: Array.from({ length: count }, () => ({ type: "reasoning", reason: "prefix_mismatch" })) },
     }] },

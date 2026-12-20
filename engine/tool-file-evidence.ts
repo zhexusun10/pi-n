@@ -1,5 +1,4 @@
-import { isBackgroundScriptCall, executionToolCallId, type ExtensionAPI } from './pi-compat.ts';
-import { isPromotedResult } from './steer-tools.ts';
+import { isBackgroundScriptCall, isPromotedResult, executionToolCallId, toolCallState, type ExtensionAPI } from './pi-compat.ts';
 type EvidenceUI = { confirm(title: string, message: string, options: { signal: AbortSignal }): Promise<boolean> };
 
 // The pinned Pi RPC transport exposes an awaitable request/response through
@@ -27,7 +26,7 @@ function discard(ui: EvidenceUI, id: string) {
 export function registerToolFileEvidence(pi: ExtensionAPI) {
   if (process.env.PI_N_MODE !== 'node' || process.env.PI_N_EXECUTION_KIND !== 'source') return;
 
-  const pending = new Set<string>();
+  const pending = toolCallState<true>(pi);
   pi.on('tool_call', async (event, ctx) => {
     if (ctx.mode !== 'rpc') return;
     if (event.toolName !== 'bash' && event.toolName !== 'write' && event.toolName !== 'edit') return;
@@ -41,21 +40,14 @@ export function registerToolFileEvidence(pi: ExtensionAPI) {
     const request = JSON.stringify({ phase: 'begin', id, tool: event.toolName, args, skipReadOnly: true });
     if (request.length <= MAX_REQUEST_CHARS) {
       const needsFinish = await observe(ctx.ui, request);
-      if (needsFinish) pending.add(id);
+      if (needsFinish) pending.set(id, true);
       else if (needsFinish === undefined) discard(ctx.ui, id);
     }
   });
-  // Steer receipts bypass result middleware. Retire the local marker here;
-  // the RPC owner takes the exit sample even if the command is stopped.
-  pi.on('tool_execution_end', (event, ctx) => {
-    if (event.toolName === 'bash' && event.result.details?.bashStatus === 'background') {
-      pending.delete(executionToolCallId(ctx.sessionManager, event.toolCallId));
-    }
-  });
   pi.on('tool_result', async (event, ctx) => {
-    if (isPromotedResult(event.toolCallId)) return;
-    const id = executionToolCallId(ctx?.sessionManager, event.toolCallId);
-    if (ctx.mode !== 'rpc' || !pending.delete(id)) return;
+    if (ctx.mode !== 'rpc' || isPromotedResult(ctx.sessionManager, event.toolCallId)) return;
+    const id = executionToolCallId(ctx.sessionManager, event.toolCallId);
+    if (!pending.delete(id)) return;
     // Only a launch receipt defers the second sample to the RPC owner.
     // Fast background commands return inline and still finish here.
     const details = event.details as { bashStatus?: string; jobId?: string } | undefined;

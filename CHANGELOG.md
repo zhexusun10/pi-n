@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Pi^n always enables reasoning omission notices and uses Pi's active branch to decide when to show them. Replaying history no longer generates notices from diagnostics alone.
+- The sidebar remembers its width when reopened and across app restarts. Drag its edge up to 20% wider than the default, or double-click the divider to restore the default.
 - Upgraded `pi-better-web-search` to 1.0.9. Shorter `web_search` declarations use less context in Code Mode without changing search or fetch results.
 - Ambient Hook cards appear below **Session details** once the turn ends and `hook.json` has been written. They hide as soon as you send another message. Cards and their panels animate in and out, and expanded content stays above the composer.
 - Closing a new Ambient Hook with unsaved changes now asks before discarding the draft.
@@ -17,6 +19,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- The workbench follows window resizing without the sidebar lagging behind or the conversation sliding a second time when split view returns.
 - **Expand cards** and **Collapse cards** keep the conversation footer in view instead of jumping to earlier cards after a link click, a small scroll, or an instant toggle with reduced motion.
 - Ambient Hook rule edits survive a failed send, and unrelated sidebar operations no longer hide the card. Pause and resume wait for the updated status without locking other Hooks in the same conversation.
 - Ambient Hook cards wait for the opening reply to load. Sidebar previews hide generated instructions even when the title cuts through the separator, without stripping the prefix from ordinary titles.
@@ -24,7 +27,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The sidebar keeps its bottom fade while you drag a conversation card if more conversations remain below.
 - Code Mode uses the first request’s final tool selection, even when an extension tries to switch modes during startup. `/bg` follows that selection.
 - Background scripts work independently of the Bash timeout plugin and remain stoppable when the host rebinds the session. Inline scripts remove temporary logs before returning.
-- Code Mode keeps tool calls and usage in the correct session when an extension starts another Pi session that reuses a call ID.
+- Code Mode keeps calls, usage, Bash exit codes and file observations separate across sessions and parallel calls, even if a provider repeats a call ID in one reply.
+- Background scripts filter the actual result instead of the launch receipt. If a result extension fails, the notification and background log show an error instead of unfiltered output.
 - Scripts see updated parameter schemas, indirect tools and connecting namespaces even if the active tool names stay the same.
 - Direct and Planner token totals include Code Mode tool usage before and after a background launch, including when result processing fails, without counting it as chat context.
 - Desktop builds include the local Code Mode reference linked by Pi. Removed the misleading description of Code Mode only in Harness settings.

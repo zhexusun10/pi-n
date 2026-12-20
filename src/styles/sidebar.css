@@ -1,15 +1,23 @@
+/* Animate opening and closing, not the viewport-dependent width. Otherwise
+   every window resize starts another transition and the workbench lags behind. */
+@property --sidebar-open {
+  syntax: "<number>";
+  inherits: false;
+  initial-value: 1;
+}
+
 /* 侧边栏：贴边白底，仅在右侧分隔主内容区。 */
 .sidebar {
   --text-primary: var(--sidebar-text-primary);
   color: var(--text-primary);
   font-weight: var(--font-weight-medium);
-  /* The original responsive width is also the resize limit. */
-  --sidebar-max-width: min(100vw, calc(
+  --sidebar-default-width: calc(
     280px
     + clamp(0px, (100vw - 1080px) * 70 / 840, 70px)
     + clamp(0px, (100vw - 1920px) * 150 / 1920, 150px)
-  ));
-  --sidebar-width: min(var(--sidebar-max-width), var(--sidebar-preferred-width, 100vw));
+  );
+  --sidebar-max-width: min(100vw, var(--sidebar-default-width) * 1.2);
+  --sidebar-width: min(var(--sidebar-max-width), var(--sidebar-preferred-width, var(--sidebar-default-width)));
   --sidebar-card-radius: var(--radius-compact);
   --sidebar-heading-inset: 9px;
   --sidebar-label-inset: 19px;
@@ -30,7 +38,7 @@
   --sidebar-content-duration: 0.2s;
   grid-area: 1 / 1;
   min-width: 0;
-  width: var(--sidebar-width);
+  width: calc(var(--sidebar-width) * var(--sidebar-open, 1));
   max-width: var(--sidebar-max-width);
   background: var(--bg-canvas);
   position: relative;
@@ -38,11 +46,24 @@
   isolation: isolate;
   -webkit-user-select: none;
   user-select: none;
-  transition: width 220ms var(--sidebar-anim-ease);
+  transition: --sidebar-open 220ms var(--sidebar-anim-ease);
 }
 
-.sidebar.is-resizing {
+.sidebar.is-collapsed {
+  --sidebar-open: 0;
+}
+
+.sidebar.is-resizing,
+.sidebar[data-collapse="auto"] {
   transition: none;
+}
+
+/* Reserve the sidebar column as soon as the drawer breakpoint is crossed,
+   before React handles matchMedia. Otherwise split view flashes for a frame. */
+@media (width > 720px) {
+  .sidebar[data-collapse="auto"] {
+    --sidebar-open: 1;
+  }
 }
 
 /* Anchor the lists to the moving edge. Below the minimum width they slide

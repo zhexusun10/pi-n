@@ -35,10 +35,6 @@ export interface NoticePreviousRequest {
 /** Plain JSON-serializable state so transcriptParseCache's structuredClone works seamlessly. */
 export interface NoticeTrackerState {
   prevRequest?: NoticePreviousRequest;
-  lastReasoningDrop?: {
-    provider: string;
-    count: number;
-  };
 }
 
 function finiteNonNegative(value: unknown): number {
@@ -76,8 +72,9 @@ export function resetNoticeCacheTracking(tracker: NoticeTrackerState): void {
   tracker.prevRequest = undefined;
 }
 
-/** Extract provider-reported dropped reasoning/thinking diagnostics from an assistant message. */
-export function extractDroppedReasoningNotice(message: any): TranscriptNoticeInfo | null {
+/** Format the diagnostics only when Pi emitted a notice on the live branch. */
+function extractDroppedReasoningNotice(message: any): TranscriptNoticeInfo | null {
+  if (message.piNReasoningDrop !== true) return null;
   const diagnostics = message?.diagnostics;
   if (!Array.isArray(diagnostics)) return null;
   for (const diagnostic of diagnostics) {
@@ -116,20 +113,10 @@ export function collectAssistantMessageNotices(
   if (!message || typeof message !== "object" || message.role !== "assistant") return [];
   const notices: TranscriptNoticeInfo[] = [];
 
-  // 1. Reasoning drops (deduplicated across replayed turns unless count increases).
   const dropped = extractDroppedReasoningNotice(message);
-  if (dropped && dropped.provider && dropped.droppedCount) {
-    const prevDrop = tracker.lastReasoningDrop;
-    const isRepeat = prevDrop?.provider === dropped.provider && dropped.droppedCount <= prevDrop.count;
-    tracker.lastReasoningDrop = { provider: dropped.provider, count: dropped.droppedCount };
-    if (!isRepeat) {
-      notices.push(dropped);
-    }
-  } else {
-    tracker.lastReasoningDrop = undefined;
-  }
+  if (dropped) notices.push(dropped);
 
-  // 2. Significant prompt cache misses (mirrors Pi's detectCacheMiss + InteractiveMode thresholds).
+  // Significant prompt cache misses (mirrors Pi's detectCacheMiss + InteractiveMode thresholds).
   const usage = message.usage;
   if (usage && typeof usage === "object") {
     const input = finiteNonNegative(usage.input);

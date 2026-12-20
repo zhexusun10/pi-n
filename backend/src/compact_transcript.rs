@@ -761,6 +761,7 @@ fn compact_assistant_message(
         "responseModel",
         "piNCacheTtlMs",
         "piNCacheReadPerMillion",
+        "piNReasoningDrop",
         "timestamp",
         "durationMs",
     ] {
@@ -2867,6 +2868,7 @@ mod tests {
                 "model": "gpt-6.2-sol",
                 "timestamp": 1700000000000_u64,
                 "durationMs": 61000,
+                "piNReasoningDrop": true,
                 "content": [{ "type": "text", "text": "Done." }],
                 "usage": {
                     "input": 64000,
@@ -2910,6 +2912,7 @@ mod tests {
         assert!(compacted.contains(r#""provider":"openai""#));
         assert!(compacted.contains(r#""model":"gpt-6.2-sol""#));
         assert!(compacted.contains(r#""durationMs":61000"#));
+        assert!(compacted.contains(r#""piNReasoningDrop":true"#));
         assert!(compacted.contains(r#""input":64000"#));
         assert!(compacted.contains(r#""openai_input_transformations""#));
         assert!(compacted.contains(r#""prefix_mismatch""#));

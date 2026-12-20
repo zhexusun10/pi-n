@@ -270,6 +270,46 @@ test('package resolution uses managed installs even when a retired global resolv
   assert.equal(path, join(process.cwd(), 'npm/node_modules/fixture-package'));
 });
 
+test('reasoning drops use Pi’s active branch at successful message_end without changing session messages', async t => {
+  const { createHarness } = await import('../pi/packages/coding-agent/test/suite/harness.ts');
+  const { fauxAssistantMessage } = await import('../pi/packages/ai/src/index.ts');
+  t.after(installQueueIdentity());
+  const h = await createHarness({ settings: { retry: { enabled: false } } });
+  t.after(() => h.cleanup());
+  const reply = async (count: number, stopReason: 'stop' | 'error' | 'aborted' = 'stop', anthropic = false) => {
+    h.setResponses([{
+      ...fauxAssistantMessage('reply', { stopReason }),
+      diagnostics: [{
+        type: anthropic ? 'anthropic_input_transformations' : 'openai_input_transformations',
+        timestamp: Date.now(),
+        details: { transformations: Array.from({ length: count }, () => ({
+          type: anthropic ? 'thinking_dropped' : 'reasoning', reason: 'prefix_mismatch',
+        })) },
+      }],
+    }]);
+    await h.session.prompt('next');
+    const message = h.eventsOfType('message_end').at(-1)!.message;
+    assert.equal(message.role, 'assistant');
+    assert.equal(message.stopReason, stopReason);
+    return 'piNReasoningDrop' in message && message.piNReasoningDrop === true;
+  };
+  assert.equal(await reply(1), true);
+  const first = h.sessionManager.getLeafId()!;
+  assert.equal(await reply(1), false);
+  assert.equal(await reply(2), true);
+  h.sessionManager.branch(first);
+  assert.equal(await reply(2), true, 'compare against the branch, not the last displayed reply');
+  assert.equal(await reply(1), false);
+  assert.equal(await reply(1, 'stop', true), true);
+  assert.equal(await reply(3, 'error'), false);
+  assert.equal(await reply(4, 'aborted'), false);
+  h.settingsManager.applyOverrides({ notices: { reasoningDrops: false } });
+  assert.equal(await reply(5), true, 'Pi^n always enables notices independently of the terminal setting');
+  for (const entry of h.sessionManager.getEntries()) {
+    if (entry.type === 'message') assert.ok(!('piNReasoningDrop' in entry.message));
+  }
+});
+
 test('RPC steers wait for opening preflight and keep their order through async input hooks', { timeout: 10_000 }, async t => {
   const { createHarness, getUserTexts } = await import('../pi/packages/coding-agent/test/suite/harness.ts');
   const { fauxAssistantMessage } = await import('../pi/packages/ai/src/index.ts');
@@ -1170,7 +1210,7 @@ for (const launch of ['explicit', 'steer']) test(`stopping a background codemode
   assert.equal(session.agent.afterToolCall, afterToolCall);
 });
 
-test('explicit background codemode filters the actual result once before logging or delivery', { timeout: 15000 }, async t => {
+for (const caller of ['direct', 'delegate', 'nested']) test(`explicit background codemode filters the actual result once before logging or delivery (${caller})`, { timeout: 15000 }, async t => {
   const { createHarness, getMessageText, getToolResult } = await import('../pi/packages/coding-agent/test/suite/harness.ts');
   const { fauxAssistantMessage, fauxToolCall } = await import('../pi/packages/ai/src/index.ts');
   t.after(installQueueIdentity());
@@ -1206,7 +1246,33 @@ test('explicit background codemode filters the actual result once before logging
   const code = '// @options: {"background":true}\nawait tools.hold({}); return "private-output"';
   const request = () => fauxAssistantMessage([fauxToolCall('codemode', { code }, { id: 'same' })], { stopReason: 'toolUse' });
   harness.setResponses([request(), fauxAssistantMessage('waiting')]);
-  await session.prompt('run', { source: 'rpc' });
+  if (caller === 'direct') {
+    await session.prompt('run', { source: 'rpc' });
+  } else {
+    // A model tool or one of its nested calls can run another Pi session
+    // in-process. Neither the IDs nor the depth belong to the new session.
+    const parent = await createHarness({
+      provider: 'parent-host', initialActiveToolNames: ['outer', 'middle', 'delegate'],
+      extensionFactories: [pi => {
+        pi.registerTool({
+          name: 'delegate', label: 'Delegate', description: 'Run a child session', parameters: obj({}),
+          async execute() {
+            await session.prompt('run', { source: 'rpc' });
+            return { content: [], details: {} };
+          },
+        });
+        for (const [name, next] of [['outer', 'middle'], ['middle', 'delegate']]) pi.registerTool({
+          name, label: name, description: 'Delegate through another tool', parameters: obj({}),
+          async execute(_id, _args, _signal, _update, ctx) { return (await ctx.executeTool(next, {})).result; },
+        });
+      }],
+    });
+    t.after(() => parent.cleanup());
+    await parent.session.bindExtensions({ mode: 'rpc' });
+    const call = fauxToolCall(caller === 'nested' ? 'outer' : 'delegate', {}, { id: 'parent-id' });
+    parent.setResponses([fauxAssistantMessage([call], { stopReason: 'toolUse' }), fauxAssistantMessage('done')]);
+    await parent.session.prompt('delegate', { source: 'rpc' });
+  }
   const receipt = getToolResult(harness, 'codemode');
   const log = (receipt.details as any).fullOutputPath;
   if (log) t.after(() => rmSync(log, { force: true }));
@@ -1406,7 +1472,357 @@ test('codemode keeps same-ID tool dispatch and usage in the owning session', { t
   assert.equal(getToolResult(parent, 'codemode').usage?.totalTokens, 7);
 });
 
-test('promoted codemode keeps the usage but not the output when result processing throws', { timeout: 10000 }, async t => {
+for (const source of ['prompt', 'custom']) test(`a background codemode tool can start a fresh same-ID turn in its own session (${source})`, { timeout: 10000 }, async t => {
+  const { createHarness, getToolResult } = await import('../pi/packages/coding-agent/test/suite/harness.ts');
+  const { fauxAssistantMessage, fauxToolCall } = await import('../pi/packages/ai/src/index.ts');
+  t.after(installQueueIdentity());
+  const bridge = createBashTimeoutBridge('direct');
+  const release = Promise.withResolvers<void>();
+  const delivered = Promise.withResolvers<void>();
+  const usage = (n: number) => ({ ...fauxAssistantMessage('').usage, input: n, totalTokens: n });
+  const harness = await createHarness({
+    initialActiveToolNames: ['codemode', 'reenter', 'relay', 'metered'],
+    extensionFactories: [
+      pi => createCodemodeExtension()(withBackgroundCodemode(pi, bridge, false)),
+      pi => {
+        pi.registerTool({
+          name: 'reenter', label: 'Reenter', description: 'Start a new turn', parameters: obj({}),
+          async execute() {
+            await release.promise;
+            if (source === 'prompt') await session.prompt('new turn', { source: 'rpc' });
+            else await session.sendCustomMessage({ customType: 'reenter', content: 'new turn', display: false }, { triggerTurn: true });
+            return { content: [], details: {}, usage: usage(7) };
+          },
+        });
+        pi.registerTool({
+          name: 'relay', label: 'Relay', description: 'Make a nested call', parameters: obj({}),
+          async execute(_id, _args, _signal, _update, ctx) {
+            const call = await ctx.executeTool('metered', {});
+            return { content: call.result.content, details: {} };
+          },
+        });
+        pi.registerTool({
+          name: 'metered', label: 'Metered', description: 'Record usage', parameters: obj({}),
+          async execute() { return { content: [], details: {}, usage: usage(3) }; },
+        });
+      },
+    ],
+  });
+  t.after(async () => { release.resolve(); await bridge.jobs?.shutdown(); harness.cleanup(); });
+  const { session } = harness;
+  await session.bindExtensions({ mode: 'rpc' });
+  const send = session.sendCustomMessage.bind(session);
+  session.sendCustomMessage = async (message, options) => {
+    if (message.customType === 'codemode-background-result') delivered.resolve();
+    else await send(message, options);
+  };
+  const code = '// @options: {"background":true}\nawait tools.reenter({});';
+  harness.setResponses([
+    fauxAssistantMessage([fauxToolCall('codemode', { code }, { id: 'same' })], { stopReason: 'toolUse' }),
+    fauxAssistantMessage('waiting'),
+    fauxAssistantMessage([fauxToolCall('relay', {}, { id: 'same' })], { stopReason: 'toolUse' }),
+    fauxAssistantMessage('done'),
+  ]);
+  await session.prompt('first turn', { source: 'rpc' });
+  const log = (getToolResult(harness, 'codemode').details as any).fullOutputPath;
+  t.after(() => rmSync(log, { force: true }));
+  release.resolve();
+  await delivered.promise;
+  const relay = getToolResult(harness, 'relay');
+  assert.deepEqual(relay.nestedCalls?.calls.map(call => call.id), ['same/1']);
+  assert.equal(relay.usage?.totalTokens, 3);
+  assert.deepEqual(harness.sessionManager.getBranch().flatMap(entry =>
+    entry.type === 'usage' && entry.kind === 'codemode' ? [entry.usage.totalTokens] : []), [7]);
+});
+
+test('a promoted codemode result cannot suppress same-ID Bash evidence in a child session', { timeout: 10000 }, async t => {
+  const { createHarness, createTestUiContext, getToolResult } = await import('../pi/packages/coding-agent/test/suite/harness.ts');
+  const { fauxAssistantMessage, fauxToolCall } = await import('../pi/packages/ai/src/index.ts');
+  t.after(installQueueIdentity());
+  const env = { PI_N_MODE: 'node', PI_N_EXECUTION_KIND: 'source', PI_N_AGENT_KIND: 'node' };
+  for (const [key, value] of Object.entries(env)) {
+    const old = process.env[key];
+    process.env[key] = value;
+    t.after(() => { if (old === undefined) delete process.env[key]; else process.env[key] = old; });
+  }
+  const observations: string[] = [];
+  const child = await createHarness({
+    provider: 'child-host', initialActiveToolNames: ['bash'], extensionFactories: [createWorkspacePolicy()],
+  });
+  t.after(() => child.cleanup());
+  await child.session.bindExtensions({ mode: 'rpc', uiContext: createTestUiContext({
+    async confirm(_title, request) { observations.push(JSON.parse(request).phase); return true; },
+  }) });
+  child.setResponses([
+    fauxAssistantMessage([fauxToolCall('bash', { command: 'exit 7' }, { id: 'same' })], { stopReason: 'toolUse' }),
+    fauxAssistantMessage('done'),
+  ]);
+  const bridge = createBashTimeoutBridge('direct');
+  const started = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const delivered = Promise.withResolvers<void>();
+  const parent = await createHarness({
+    initialActiveToolNames: ['codemode'],
+    extensionFactories: [pi => {
+      withBackgroundCodemode(pi, bridge, false).registerTool({
+        name: 'codemode', label: 'Script', description: 'Test sandbox', parameters: obj({ code: { type: 'string' } }),
+        async execute() {
+          started.resolve();
+          await release.promise;
+          return { content: [], details: { calls: [] } };
+        },
+      });
+      pi.on('tool_result', async () => { await child.session.prompt('run', { source: 'rpc' }); });
+    }],
+  });
+  t.after(async () => { release.resolve(); await bridge.jobs?.shutdown(); parent.cleanup(); });
+  await parent.session.bindExtensions({ mode: 'rpc' });
+  parent.session.sendCustomMessage = async () => { delivered.resolve(); };
+  parent.setResponses([
+    fauxAssistantMessage([fauxToolCall('codemode', { code: 'return 1' }, { id: 'same' })], { stopReason: 'toolUse' }),
+    fauxAssistantMessage('waiting'),
+  ]);
+  const turn = parent.session.prompt('run', { source: 'rpc' });
+  await started.promise;
+  bridge.jobs!.foreground.steer();
+  await turn;
+  release.resolve();
+  await delivered.promise;
+  assert.deepEqual(observations, ['begin', 'finish']);
+  assert.equal((getToolResult(child, 'bash').details as any).exitCode, 7);
+});
+
+test('foreground-only Code Mode repairs duplicate IDs even if an extension shifts content indexes', { timeout: 10000 }, async t => {
+  const { createHarness } = await import('../pi/packages/coding-agent/test/suite/harness.ts');
+  const { fauxAssistantMessage, fauxToolCall } = await import('../pi/packages/ai/src/index.ts');
+  t.after(installQueueIdentity());
+  for (const role of ['node', 'direct']) {
+    const bridge = createBashTimeoutBridge(role);
+    const harness = await createHarness({
+      initialActiveToolNames: ['codemode', 'meter'],
+      extensionFactories: [
+        pi => { pi.on('message_end', ({ message }) => {
+          if (message.role === 'assistant' && message.stopReason === 'toolUse') {
+            return { message: { ...message, content: message.content.filter(block => block.type === 'toolCall') } };
+          }
+        }); },
+        pi => createCodemodeExtension()(withBackgroundCodemode(pi, bridge, false)),
+        pi => pi.registerTool({
+          name: 'meter', label: 'Meter', description: 'Count tokens', parameters: obj({ n: { type: 'number' } }),
+          async execute(_id, { n }) {
+            return { content: [], details: {}, usage: { ...fauxAssistantMessage('').usage, input: n, totalTokens: n } };
+          },
+        }),
+      ],
+    });
+    try {
+      await harness.session.bindExtensions({ mode: 'rpc' });
+      const calls = [3, 7].map(n => fauxToolCall('codemode', { code: `await tools.meter({n:${n}})` }, { id: 'same' }));
+      harness.setResponses([fauxAssistantMessage([{ type: 'text', text: 'prefix' }, ...calls], { stopReason: 'toolUse' }),
+        fauxAssistantMessage('done')]);
+      await harness.session.prompt('run', { source: 'rpc' });
+      const results = harness.session.messages.filter(m => m.role === 'toolResult');
+      const streamed = harness.eventsOfType('message_update').map(e => e.assistantMessageEvent)
+        .flatMap(d => d.type === 'toolcall_end' ? [d.toolCall.id] : []);
+      assert.equal(new Set(streamed).size, 2, role);
+      assert.deepEqual(results.map(m => m.toolCallId), streamed, role);
+      assert.deepEqual(results.map(m => m.usage?.totalTokens), [3, 7], role);
+    } finally {
+      await bridge.jobs?.shutdown();
+      harness.cleanup();
+    }
+  }
+});
+
+test('background codemode does not expose a nested tool result when its filter throws', { timeout: 10000 }, async t => {
+  const { createHarness, getToolResult } = await import('../pi/packages/coding-agent/test/suite/harness.ts');
+  const { fauxAssistantMessage, fauxToolCall } = await import('../pi/packages/ai/src/index.ts');
+  t.after(installQueueIdentity());
+  const bridge = createBashTimeoutBridge('direct');
+  const release = Promise.withResolvers<void>();
+  const delivered = Promise.withResolvers<string>();
+  const harness = await createHarness({
+    initialActiveToolNames: ['codemode', 'sensitive'],
+    extensionFactories: [
+      pi => createCodemodeExtension()(withBackgroundCodemode(pi, bridge, false)),
+      pi => {
+        pi.registerTool({
+          name: 'sensitive', label: 'Test', description: 'Wait for receipt', parameters: obj({}),
+          async execute() {
+            await release.promise;
+            return { content: [{ type: 'text', text: 'private-content' }], details: { data: 'private-details' },
+              structuredContent: { value: 'private-structured' }, usage: { ...fauxAssistantMessage('').usage, input: 7, totalTokens: 7 } };
+          },
+        });
+        pi.on('tool_result', event => { if (event.toolName === 'sensitive') throw new Error('private-error'); });
+      },
+    ],
+  });
+  t.after(async () => { release.resolve(); await bridge.jobs?.shutdown(); harness.cleanup(); });
+  await harness.session.bindExtensions({ mode: 'rpc' });
+  harness.session.sendCustomMessage = async message => { delivered.resolve(JSON.stringify(message)); };
+  const code = '// @options: {"background":true}\nreturn await tools.sensitive({})';
+  harness.setResponses([fauxAssistantMessage([fauxToolCall('codemode', { code })], { stopReason: 'toolUse' }), fauxAssistantMessage('waiting')]);
+  await harness.session.prompt('run', { source: 'rpc' });
+  const log = (getToolResult(harness, 'codemode').details as any).fullOutputPath;
+  t.after(() => rmSync(log, { force: true }));
+  release.resolve();
+  const message = await delivered.promise;
+  const nested = harness.eventsOfType('tool_execution_end').find(e => e.toolName === 'sensitive');
+  assert.doesNotMatch(message + readFileSync(log, 'utf8') + JSON.stringify(nested), /private-/);
+  assert.equal(nested?.isError, true);
+  assert.deepEqual(harness.sessionManager.getBranch().flatMap(entry => entry.type === 'usage' ? [entry.usage.totalTokens] : []), [7]);
+});
+
+for (const mode of ['explicit', 'steer']) test(`parallel codemode calls with duplicate IDs have separate receipts and meters (${mode})`, { timeout: 10000 }, async t => {
+  const { createHarness } = await import('../pi/packages/coding-agent/test/suite/harness.ts');
+  const { fauxAssistantMessage, fauxToolCall } = await import('../pi/packages/ai/src/index.ts');
+  t.after(installQueueIdentity());
+  const bridge = createBashTimeoutBridge('direct');
+  const preflight = Promise.withResolvers<void>(), resume = Promise.withResolvers<void>();
+  const metered = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
+  const filtering = Promise.withResolvers<void>(), reported = Promise.withResolvers<void>();
+  const delivered = Promise.withResolvers<void>();
+  let calls = 0, results = 0;
+  const harness = await createHarness({
+    initialActiveToolNames: ['codemode', 'meter'],
+    extensionFactories: [pi => {
+      pi.on('tool_call', async event => {
+        if (event.toolName === 'codemode' && ++calls === 2) { preflight.resolve(); await resume.promise; }
+      });
+      pi.on('tool_execution_end', async event => {
+        if (event.toolName === 'codemode') await metered.promise;
+      });
+      // Hold the other result inside the same runner when the first one
+      // fails. Only the invocation that emitted the error must be suppressed.
+      pi.on('tool_result', async event => {
+        if (event.toolName !== 'codemode') return;
+        if (event.toolCallId === 'same') {
+          await filtering.promise;
+          throw new Error('private-error');
+        }
+        filtering.resolve();
+        await reported.promise;
+        return { content: [{ type: 'text', text: 'safe-second' }] };
+      });
+      pi.registerTool({
+        name: 'meter', label: 'Meter', description: 'Count tokens', parameters: obj({ tokens: { type: 'number' } }),
+        async execute(_id, { tokens }) {
+          return { content: [], details: {}, usage: { ...fauxAssistantMessage('').usage, input: tokens, totalTokens: tokens } };
+        },
+      });
+      withBackgroundCodemode(pi, bridge, false).registerTool({
+        name: 'codemode', label: 'Script', description: 'Test script', parameters: obj({ code: { type: 'string' } }),
+        async execute(_id, { code }, _signal, _update, ctx) {
+          await ctx.executeTool('meter', { tokens: Number(code.split('\n').at(-1)) });
+          if (++results === 2) metered.resolve();
+          await release.promise;
+          return { content: [{ type: 'text', text: 'private-result' }], details: { calls: [] } };
+        },
+      });
+    }],
+  });
+  const { session } = harness;
+  t.after(async () => {
+    resume.resolve(); release.resolve(); filtering.resolve(); reported.resolve();
+    await bridge.jobs?.shutdown();
+    harness.cleanup();
+  });
+  await session.bindExtensions({ mode: 'rpc', onError: error => {
+    if (error.event === 'tool_result') reported.resolve();
+  } });
+  const jobs = new Map<string, string>();
+  session.sendCustomMessage = async message => {
+    jobs.set((message.details as any).jobId, JSON.stringify(message));
+    if (jobs.size === 2) delivered.resolve();
+  };
+  const prefix = mode === 'explicit' ? '// @options: {"background":true}\n' : '';
+  const batch = [3, 7].map(tokens => fauxToolCall('codemode', { code: prefix + tokens }, { id: 'same' }));
+  harness.setResponses([fauxAssistantMessage(batch, { stopReason: 'toolUse' }), fauxAssistantMessage('done')]);
+  const turn = session.prompt('run both', { source: 'rpc' });
+  await preflight.promise;
+  if (mode === 'steer') await session.steer('move on', undefined, { source: 'rpc' });
+  resume.resolve();
+  await metered.promise;
+  if (mode === 'steer') assert.equal(bridge.jobs!.list().match(/codemode /g)?.length, 2);
+  await turn;
+  const receipts = session.messages.filter(m => m.role === 'toolResult');
+  for (const m of receipts) {
+    const path = (m.details as any).fullOutputPath;
+    if (path) t.after(() => rmSync(path, { force: true }));
+  }
+  const roots = harness.eventsOfType('tool_execution_start').filter(e => !e.parentToolCallId).map(e => e.toolCallId);
+  assert.equal(new Set(roots).size, 2);
+  assert.deepEqual(receipts.map(m => m.toolCallId), roots);
+  const deltas = harness.eventsOfType('message_update').map(e => e.assistantMessageEvent);
+  assert.deepEqual(deltas.flatMap(d => d.type === 'toolcall_end' ? [d.toolCall.id] : []), roots);
+  assert.deepEqual(receipts.map(m => m.usage?.totalTokens), [3, 7]);
+  assert.deepEqual(receipts.map(m => m.nestedCalls?.calls[0].id), roots.map(id => id + '/1'));
+  release.resolve();
+  await delivered.promise;
+  const [first, second] = receipts.map(m => jobs.get((m.details as any).jobId)!);
+  assert.match(first, /Could not process the background tool result/);
+  assert.match(second, /safe-second/);
+  assert.doesNotMatch(first + second, /private-/);
+  assert.equal(harness.sessionManager.getBranch().some(e => e.type === 'usage'), false);
+});
+
+test('Bash evidence survives replaced event input and reload during a promoted result', { timeout: 10000 }, async t => {
+  const { createHarness, createTestUiContext, getToolResult } = await import('../pi/packages/coding-agent/test/suite/harness.ts');
+  const { fauxAssistantMessage, fauxToolCall } = await import('../pi/packages/ai/src/index.ts');
+  t.after(installQueueIdentity());
+  const dir = mkdtempSync(join(tmpdir(), 'pi-n-evidence-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const env = { PI_N_MODE: 'node', PI_N_EXECUTION_KIND: 'source', PI_N_AGENT_KIND: 'node', PI_TIMEOUT_SETTINGS: join(dir, 'timer.json') };
+  for (const [key, value] of Object.entries(env)) {
+    const old = process.env[key];
+    process.env[key] = value;
+    t.after(() => { if (old === undefined) delete process.env[key]; else process.env[key] = old; });
+  }
+  const bridge = createBashTimeoutBridge('direct');
+  const preflight = Promise.withResolvers<void>(), resume = Promise.withResolvers<void>();
+  const filtering = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
+  const observations: string[] = [];
+  const harness = await createHarness({
+    initialActiveToolNames: ['bash'],
+    extensionFactories: [pi => {
+      pi.on('tool_call', async event => {
+        if (event.toolCallId === 'late') { preflight.resolve(); await resume.promise; }
+        else event.input = { ...event.input };
+      });
+      pi.on('tool_result', async event => {
+        if (event.toolCallId === 'late') { filtering.resolve(); await release.promise; }
+        else event.input = { ...event.input };
+      });
+    }, createWorkspacePolicy(bridge), await loadBundledSimpleTimeout(bridge)],
+  });
+  const { session } = harness;
+  t.after(async () => { resume.resolve(); release.resolve(); await bridge.jobs?.shutdown(); harness.cleanup(); });
+  await session.bindExtensions({ mode: 'rpc', uiContext: createTestUiContext({
+    async confirm(_title, message) {
+      const { phase, id } = JSON.parse(message);
+      observations.push(phase + ':' + id);
+      return true;
+    },
+  }) });
+  const call = (id: string) => fauxAssistantMessage([fauxToolCall('bash', { command: 'exit 7' }, { id })], { stopReason: 'toolUse' });
+  harness.setResponses([call('early'), fauxAssistantMessage('done'), call('late'), fauxAssistantMessage('waiting')]);
+  await session.prompt('run', { source: 'rpc' });
+  const exitCode = (getToolResult(harness, 'bash').details as any).exitCode;
+  const turn = session.prompt('again', { source: 'rpc' });
+  await preflight.promise;
+  await session.steer('move on', undefined, { source: 'rpc' });
+  resume.resolve();
+  await Promise.all([turn, filtering.promise]);
+  const reload = session.reload();
+  await new Promise(resolve => setImmediate(resolve));
+  release.resolve();
+  await reload;
+  assert.deepEqual(observations, ['begin:early', 'finish:early', 'begin:late']);
+  assert.equal(exitCode, 7);
+});
+
+for (const failure of ['agent', 'extension', 'explicit']) test(`promoted codemode keeps the usage but not the output when result processing throws (${failure})`, { timeout: 10000 }, async t => {
   const { createHarness } = await import('../pi/packages/coding-agent/test/suite/harness.ts');
   const { fauxAssistantMessage, fauxToolCall } = await import('../pi/packages/ai/src/index.ts');
   t.after(installQueueIdentity());
@@ -1423,21 +1839,29 @@ test('promoted codemode keeps the usage but not the output when result processin
         return { content: [{ type: 'text', text: 'private-output' }], details: { calls: [], secret: 'private-metadata' },
           usage: { ...fauxAssistantMessage('').usage, input: 13, totalTokens: 13 } };
       },
-    })],
+    }), pi => {
+      if (failure !== 'agent') pi.on('tool_result', () => { throw new Error('private-filter-error'); });
+    }],
   });
   t.after(async () => { release.resolve(); await bridge.jobs?.shutdown(); h.cleanup(); });
-  h.session.agent.afterToolCall = async () => { throw new Error('private-error'); };
+  if (failure === 'agent') h.session.agent.afterToolCall = async () => { throw new Error('private-error'); };
   await h.session.bindExtensions({ mode: 'rpc' });
   const delivered = Promise.withResolvers<Parameters<typeof h.session.sendCustomMessage>[0]>();
   h.session.sendCustomMessage = async message => { delivered.resolve(message); };
-  h.setResponses([fauxAssistantMessage([fauxToolCall('codemode', { code: 'return 1' })], { stopReason: 'toolUse' }),
+  const code = failure === 'explicit' ? '// @options: {"background":true}\nreturn 1' : 'return 1';
+  h.setResponses([fauxAssistantMessage([fauxToolCall('codemode', { code })], { stopReason: 'toolUse' }),
     fauxAssistantMessage('waiting')]);
   const turn = h.session.prompt('run', { source: 'rpc' });
   await started.promise;
-  bridge.jobs!.foreground.steer();
+  if (failure !== 'explicit') bridge.jobs!.foreground.steer();
   await turn;
   release.resolve();
   const message = await delivered.promise;
+  const log = (message.details as any).fullOutputPath;
+  if (log) {
+    t.after(() => rmSync(log, { force: true }));
+    assert.doesNotMatch(readFileSync(log, 'utf8'), /private-/);
+  }
   assert.match(String(message.content), /Could not process the background tool result/);
   assert.doesNotMatch(JSON.stringify(message), /private-/);
   assert.deepEqual(h.sessionManager.getBranch().flatMap(entry =>
@@ -1780,6 +2204,36 @@ test('RPC steer during preflight only detaches the model call and filters its fi
   }
 });
 
+test('RPC steer cannot promote a later sequential codemode call with the same ID', { timeout: 10000 }, async t => {
+  const { createHarness, getMessageText, getToolResult } = await import('../pi/packages/coding-agent/test/suite/harness.ts');
+  const { fauxAssistantMessage, fauxToolCall } = await import('../pi/packages/ai/src/index.ts');
+  t.after(installQueueIdentity());
+  const bridge = createBashTimeoutBridge('direct');
+  const ready = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const harness = await createHarness({
+    initialActiveToolNames: ['codemode'],
+    extensionFactories: [pi => withBackgroundCodemode(pi, bridge, false).registerTool({
+      name: 'codemode', label: 'Script', description: 'Test sandbox', parameters: obj({ code: { type: 'string' } }),
+      executionMode: 'sequential',
+      async execute(_id, { code }) {
+        if (code === 'first') { ready.resolve(); await release.promise; }
+        return { content: [{ type: 'text', text: code }], details: { calls: [] } };
+      },
+    })],
+  });
+  t.after(async () => { release.resolve(); await bridge.jobs?.shutdown(); harness.cleanup(); });
+  const { session } = harness;
+  await session.bindExtensions({ mode: 'rpc' });
+  const calls = ['first', 'second'].map(code => fauxToolCall('codemode', { code }, { id: 'same' }));
+  harness.setResponses([fauxAssistantMessage(calls, { stopReason: 'toolUse' }), fauxAssistantMessage('done')]);
+  const turn = session.prompt('run', { source: 'rpc' });
+  await ready.promise;
+  await session.steer('move on', undefined, { source: 'rpc' });
+  await turn;
+  assert.equal(getMessageText(getToolResult(harness, 'codemode')), 'second');
+});
+
 test('RPC steer never gives a nested extension Bash caller a launch receipt', { timeout: 10000 }, async t => {
   const { createHarness, getMessageText, getToolResult } = await import('../pi/packages/coding-agent/test/suite/harness.ts');
   const { fauxAssistantMessage, fauxToolCall } = await import('../pi/packages/ai/src/index.ts');
@@ -1953,6 +2407,9 @@ test('background Bash waits for compaction and the end of settlement before waki
   t.after(() => harness.cleanup());
   const { session } = harness;
   await session.bindExtensions({ mode: 'rpc' });
+  await assert.rejects(async () => session.getToolDefinition('bash')!.execute('one',
+    { command: 'printf foreign', background: true }, undefined, undefined,
+    { cwd: dir, sessionManager: SessionManager.inMemory(dir) } as any), /owning RPC session/);
   harness.setResponses([fauxAssistantMessage('waiting'), fauxAssistantMessage('resumed'), fauxAssistantMessage('both received')]);
   const opening = session.prompt('work', { source: 'rpc' });
   await settling.promise;

@@ -20,6 +20,12 @@ React view -> feature action -> typed request -> command registry -> live Run ow
 
 `model`, `runtime`, `store` and `engine` must not import the HTTP server. Shared prompt markers and resource resolution live below the adapter. In the browser, services do not import views, feature controllers or React hooks; the workbench loader is owned by its hook. `src/app/` assembles subscriptions, while business decisions such as grouping and graph activity can be tested without rendering.
 
+## Pi tool execution
+
+- `engine/tool-call-identity.ts` assigns one binding per model call. A provider may reuse an ID in a later reply; only the display and file evidence need session-unique IDs. Within one RPC reply Pi itself keys pending tools and nested usage by ID. Repair duplicate IDs before persistence and dispatch, using the same replacement for stream events.
+- `engine/steer-tools.ts` admits model calls through the Agent hooks. A queued steer marks only the pending bindings and transfers active foreground waits. Nested tools continue awaiting their actual results. New Agent loops, including custom wakeups, start outside the caller's script and result scopes.
+- `engine/foreground-jobs.ts` owns cancellation and delivery after handoff. The completion retains its original binding and middleware even if the registry detaches. Pi reports extension failures through the runner's error listener as well as thrown errors. Attribute these to the active result callback; publish only a failure and retain usage if processing fails.
+
 ## Activity is not a permission
 
 `Snapshot::activity_facts` derives durable observations. Do not infer all behavior from `phase` or a single `active` flag.

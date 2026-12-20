@@ -1723,7 +1723,7 @@ fn background_codemode_owns_only_the_script_and_ignores_late_receipts() {
 }
 
 #[test]
-fn codemode_usage_survives_hidden_receipts_without_recounting_nested_calls() {
+fn codemode_usage_is_the_only_visible_part_of_a_hidden_receipt() {
     use serde_json::json;
     let mut jobs = host::BackgroundJobs::default();
     jobs.update(&json!({"pending":1, "toolCallId":"bg", "toolName":"codemode"}));
@@ -1735,25 +1735,11 @@ fn codemode_usage_survives_hidden_receipts_without_recounting_nested_calls() {
     assert_eq!(jobs.finish("bg", None), Some("codemode"));
     let mut end = json!({"type":"message_end", "message":receipt});
     assert!(jobs.project(&mut end));
-    assert!(!end.to_string().contains("private receipt"));
-    let log = [
-        json!({"type":"message_end","message":{"role":"assistant","model":"m",
-            "usage":{"input":100,"totalTokens":100}}}),
-        json!({"type":"tool_execution_end","parentToolCallId":"bg","result":{"usage":{"input":7,"totalTokens":7}}}),
+    assert_eq!(
         end,
         json!({"type":"entry_appended","entry":{"type":"usage","kind":"codemode",
-            "usage":{"input":16,"output":4,"totalTokens":20}}}),
-        json!({"type":"message_end","message":{"role":"toolResult","toolName":"codemode",
-            "usage":{"input":5,"cacheRead":2,"totalTokens":7}}}),
-        json!({"type":"entry_appended","entry":{"type":"usage","kind":"cache_warm","usage":{"input":99}}}),
-    ].map(|event| event.to_string()).join("\n");
-    let direct = crate::model::parse_execution_metrics(&log, 0, 1);
-    let planner = crate::server::parse_planning_role_metrics("m", &log);
-    assert_eq!(direct.usage, planner.usage);
-    assert_eq!(direct.usage.total_tokens, 137);
-    assert_eq!(direct.usage.consumed_tokens, 135);
-    assert_eq!((direct.context_tokens, planner.context_tokens), (100, 100));
-    assert_eq!((direct.assistant_messages, planner.assistant_messages), (1, 1));
+            "usage":{"input":7,"output":3,"totalTokens":10}}})
+    );
 }
 
 #[test]

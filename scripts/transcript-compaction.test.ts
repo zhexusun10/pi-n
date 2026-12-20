@@ -664,6 +664,7 @@ test("cache miss, reasoning drop (deduped), and collapsed cache warming notices 
         model: "gpt-6.2-sol",
         timestamp: t1,
         content: [{ type: "text", text: "Turn 2 answer after idle." }],
+        piNReasoningDrop: true,
         diagnostics: [
           {
             type: "openai_input_transformations",
@@ -787,6 +788,19 @@ test("prompt misses compare served models and use the prefix writer's declared r
   assert.equal(miss(undefined, 'other').modelChanged, true);
 });
 
+test("reasoning notices replay Pi's decisions, not diagnostics or counts in the visible window", () => {
+  const message = {
+    role: "assistant", content: [],
+    diagnostics: [{ type: "anthropic_input_transformations", details: {
+      transformations: [{ type: "thinking_dropped", reason: "prefix_mismatch" }],
+    } }],
+  };
+  const marked = { type: "message_end", message: { ...message, piNReasoningDrop: true } };
+  const { currentItems } = parse([{ type: "message", message }, { type: "message_end", message }, marked, marked]);
+  assert.deepEqual(currentItems.filter(item => item.notice).map(item => item.notice?.provider), ["Anthropic", "Anthropic"]);
+  assert.ok(!applyPlannerAssistantMessageEnd(initialPlannerStream, message).items.some(item => item.notice));
+});
+
 test("live Planner stream collects reasoning drop, cache miss, and cache warm notices without creating errors", () => {
   const s1 = applyPlannerAssistantMessageEnd(initialPlannerStream, {
     role: "assistant",
@@ -802,6 +816,7 @@ test("live Planner stream collects reasoning drop, cache miss, and cache warm no
     model: "gpt-6.2-sol",
     timestamp: 1_060_000,
     content: [{ type: "text", text: "Step 2" }],
+    piNReasoningDrop: true,
     diagnostics: [{ type: "openai_input_transformations", details: { transformations: [{ type: "reasoning", reason: "prefix_mismatch" }] } }],
     usage: { input: 50000, output: 100, cacheRead: 0, cacheWrite: 0, cost: { input: 0.15, output: 0.001, cacheRead: 0, cacheWrite: 0, total: 0.151 } },
   });

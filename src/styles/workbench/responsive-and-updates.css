@@ -44,9 +44,9 @@
   .workbench.graph-collapsed .conversation-pane.full-width {
     /* The view switcher, not the transcript, touches the titlebar. */
     --conversation-titlebar-overlap: 0px;
-    width: 100%;
-    min-width: 0;
-    max-width: 100%;
+    /* Override the split constraints with the non-animated minimum. Changing
+       width or max-width here would replay the pane transition on widening. */
+    min-width: 100%;
     min-height: 0;
     flex: 1 1 0;
     border: 0;

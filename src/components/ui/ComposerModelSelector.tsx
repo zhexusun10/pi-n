@@ -49,7 +49,11 @@ function useFastMode(eligible: boolean, {
   const target = useMemo(() => {
     if (!eligible) return null;
     const scope = JSON.stringify([runId, sessionId, extensionDraftKey, selectionRevision]);
-    const key = JSON.stringify([scope, draftId]);
+    // Until a draft is allocated, Direct and Compile read the same Fast
+    // default. Share only the paint hint; each scope still verifies it.
+    const key = !runId && !sessionId && !draftId
+      ? JSON.stringify(["default", selectionRevision])
+      : JSON.stringify([scope, draftId]);
     return { scope, key, draftId, hint: fastModeHints.get(key) };
   }, [eligible, runId, sessionId, extensionDraftKey, selectionRevision, draftId]);
   const [status, setStatus] = useState<{
@@ -254,6 +258,10 @@ export function ComposerModelSelector(props: ComposerModelSelectorProps) {
       : Boolean(settings.thinkingLevel && settings.thinkingLevel !== "off"))
   );
 
+  const otherMode = !runId && !node && planMode && showThinkingBadge && normalizedConfig
+    ? roleModelConfig(normalizedConfig, role === "planner" ? "nodeAgent" : "planner", envOverrides)
+    : undefined;
+
   const triggerAriaLabel = settings.model
     ? t(
         "选择模型与思维等级：{0}",
@@ -308,7 +316,10 @@ export function ComposerModelSelector(props: ComposerModelSelectorProps) {
         {showThinkingBadge && (
           <>
             <span className="prompt-box-model-trigger-sep" aria-hidden="true">·</span>
-            <span className="prompt-box-model-trigger-level">{settings.thinkingLevel}</span>
+            <span
+              className="prompt-box-model-trigger-level"
+              data-other-level={otherMode?.model === settings.model ? otherMode.thinkingLevel : undefined}
+            >{settings.thinkingLevel}</span>
           </>
         )}
       </button>

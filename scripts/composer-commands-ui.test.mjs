@@ -756,6 +756,8 @@ test('Fast bolt toggles independently to the left of OpenAI/Codex models without
       await expect(composer).toHaveValue('');
     };
     await page.goto(base);
+    const switchMode = page.getByRole('button', { name: 'Switch mode' });
+    await switchMode.click(); // Direct supplies the shared model, but defaults to low instead of high.
     await submit('/model openai/gpt');
     await expect(bolt).toHaveCSS('fill', 'none');
     await expect(bolt).toHaveCSS('stroke', 'rgb(0, 0, 0)');
@@ -767,7 +769,21 @@ test('Fast bolt toggles independently to the left of OpenAI/Codex models without
       return { adjacent: el.nextElementSibling === picker, target, model };
     });
     assert.ok(layout.adjacent && layout.target.right <= layout.model.left);
-    const label = await pill.locator('.prompt-box-model-trigger-name').boundingBox();
+    const name = pill.locator('.prompt-box-model-trigger-name');
+    const label = await name.boundingBox();
+    await expect(pill).toContainText('low');
+    holdStatus = true;
+    await switchMode.click();
+    await expect(pill).toContainText('high');
+    await expect.poll(() => Boolean(pendingStatus)).toBe(true);
+    assert.equal(await toggle.count(), 1, 'the default Fast preview stays in place during verification');
+    await expect(toggle).toBeDisabled();
+    assert.deepEqual(await name.boundingBox(), label, 'a different thinking level must not shift the shared model name');
+    holdStatus = false;
+    await pendingStatus.fulfill({ json: { result: { mode: 'off' } } });
+    pendingStatus = undefined;
+    await expect(toggle).toBeEnabled();
+    assert.deepEqual(await name.boundingBox(), label);
     const icon = await bolt.boundingBox();
     assert.equal(icon.width, 12);
     assert.equal(icon.height, 12);

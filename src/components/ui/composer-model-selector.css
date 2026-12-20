@@ -100,6 +100,16 @@
   white-space: nowrap;
 }
 
+/* When both modes use the same model, size the badge to the wider level
+   so the right-aligned model name stays put. */
+.prompt-box-model-trigger-level[data-other-level]::after {
+  content: attr(data-other-level);
+  display: block;
+  height: 0;
+  overflow: hidden;
+  visibility: hidden;
+}
+
 .prompt-box-right-actions .prompt-box-fast-toggle {
   width: var(--prompt-action-size);
   height: var(--prompt-action-size);

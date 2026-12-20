@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- The composer model name no longer flickers when switching between Direct and Compile with the same model and different thinking levels or while Fast status refreshes.
+
 ## [2.8.5] - 2026-12-20
 
 ### Changed

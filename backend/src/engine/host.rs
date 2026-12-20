@@ -182,6 +182,28 @@ impl BackgroundJobs {
         self.reported.iter().filter_map(|(id, job)| (!job.done).then_some((id.as_str(), job.tool)))
     }
 
+    // A hidden launch receipt still owns the nested usage Pi snapshotted before
+    // handoff. Publish just that charge like the later script usage entries,
+    // never the receipt content, child arguments or a second tool completion.
+    pub(super) fn project(&mut self, event: &mut Value) -> bool {
+        if !self.is_intermediate(event) {
+            return true;
+        }
+        let msg = &event["message"];
+        if event["type"] == "message_end"
+            && msg["role"] == "toolResult"
+            && msg["toolName"] == "codemode"
+            && msg["usage"].is_object()
+        {
+            *event = serde_json::json!({
+                "type": "entry_appended",
+                "entry": { "type": "usage", "kind": "codemode", "usage": msg["usage"] }
+            });
+            return true;
+        }
+        false
+    }
+
     pub(super) fn is_intermediate(&mut self, event: &Value) -> bool {
         if event["type"] == "tool_execution_start" {
             if let Some(id) = event["toolCallId"].as_str() {

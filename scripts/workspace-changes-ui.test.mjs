@@ -28,6 +28,8 @@ for (const mode of ["serial", "node"]) {
       });
       const links = page.locator(".markdown-file-link");
       await expect(links).toHaveCount(3);
+      await expect(page.locator(".markdown-file-link[title]")).toHaveCount(0);
+      await expect(links.first()).toHaveAccessibleDescription("/project/src/main.rs:538");
       await expect(links.first()).toHaveText("main.rs (line 538)");
       assert.deepEqual(requests, []);
       await links.first().click();

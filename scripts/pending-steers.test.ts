@@ -4,6 +4,7 @@ import { nodeSteerReceipts, projectLiveSteerWithdrawals, projectWithdrawnSteers,
 import { matchRequestedUserTurn, stripPiImageDimensionHints } from "../src/services/plannerText.ts";
 import { parseTranscriptChunkLines } from "../src/services/transcriptParser.ts";
 import { ComposerDrafts } from "../src/services/composerDrafts.ts";
+import { ambientHookSummary } from "../src/services/ambientHookMessage.ts";
 import { newExecutionSteer } from "../src/services/plannerSteers.ts";
 import { emptySnapshot, type ChatMessage } from "../src/types.ts";
 
@@ -100,6 +101,23 @@ test("withdrawal preserves consumed attachment cursors and unrelated node handof
   assert.equal(projected[2], unrelated);
   assert.equal(projected[1].key, "node-a\u0000same\u00001");
   assert.equal(projected[1].occurrence, 2);
+});
+
+test("Ambient Hook titles distinguish literal text from a truncated authoring request", () => {
+  const prefix = "Ambient Hook · ";
+  for (const title of [prefix + "documentation", prefix + "docs\n\n---\n\nPlain text"]) {
+    assert.equal(ambientHookSummary(title, true), title);
+    const exact = title.padEnd(512, "x");
+    assert.equal(ambientHookSummary(exact, true), exact);
+  }
+  const long = prefix + "x".repeat(512);
+  assert.equal(ambientHookSummary(long.slice(0, 512) + "…", true), long.slice(prefix.length, 512) + "…");
+  const guide = prefix + "Watch CI\n\n---\n\n" + "x".repeat(512);
+  assert.equal(ambientHookSummary(guide.slice(0, 512) + "…", true), "Watch CI");
+  // Trimming a cutoff between paragraphs can shorten the preview below 512.
+  const trimmed = (prefix + "Watch CI\n\n---\n\n").padEnd(510, "x") + "\n\n";
+  assert.equal(ambientHookSummary(trimmed.trimEnd() + "…", true), "Watch CI");
+  assert.equal(ambientHookSummary(long.slice(0, 507) + "\n\n---…", true), long.slice(prefix.length, 507) + "…");
 });
 
 test("withdrawing an Ambient Hook restores the request without its authoring guide", async () => {

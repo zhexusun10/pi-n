@@ -14,8 +14,11 @@ export function authoredHookId(text: string) {
 export function ambientHookSummary(text: string, truncatedTitle = false) {
   if (!text.startsWith(HOOK_MESSAGE_PREFIX)) return text;
   const end = text.lastIndexOf(HOOK_GUIDE_SEPARATOR);
-  // A bounded sidebar title may stop before the definition path. Only full
-  // messages used for replay and editing require the actual Hook identifier.
-  if (end < 0 || (!truncatedTitle && !authoredHookId(text))) return text;
-  return text.slice(0, end);
+  // Sidebar previews stop at 512 characters and trim trailing whitespace
+  // before adding an ellipsis, including newlines in a partial separator.
+  // Both truncateRunLabel and the backend leave an exact fit unchanged.
+  const clipped = truncatedTitle && text.endsWith("…") && text.length >= 512 - HOOK_GUIDE_SEPARATOR.length;
+  if (end < 0) return clipped ? text.slice(HOOK_MESSAGE_PREFIX.length).replace(/\n\n-{1,3}…$/, "…") : text;
+  if (!clipped && !authoredHookId(text)) return text;
+  return text.slice(HOOK_MESSAGE_PREFIX.length, end);
 }

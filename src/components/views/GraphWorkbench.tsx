@@ -340,7 +340,7 @@ export const GraphWorkbench: React.FC<GraphWorkbenchProps> = React.memo(function
               repoInfo={props.repoInfo} envOverrides={envOverrides} transcriptRunId={transcriptRunId}
               isPlanning={isPlanning} plannerStream={plannerStream} failedPlanning={failedPlanning} isUnrunNode={isUnrunNode}
               isMainViewCompacting={serial.isMainViewWorking && ((showLivePlanner && plannerStream.compacting) || plannerHistoryCompacting)}
-              pendingRequest={pendingRequest} compactingAttempts={compactingAttempts} setPlannerHistoryCompacting={setPlannerHistoryCompacting}
+              compactingAttempts={compactingAttempts} setPlannerHistoryCompacting={setPlannerHistoryCompacting}
               onPlannerQueueAction={steer.onPlannerQueueAction} planningFailure={planningFailure} showExecutionOverview={showExecutionOverview}
               onContinuePlanner={props.onContinuePlanner} mainComposerDisabled={!!props.editingMessage || (locked && !isPlanning)} />
           )}

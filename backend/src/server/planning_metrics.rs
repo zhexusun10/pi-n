@@ -66,6 +66,7 @@ pub(super) fn accumulate_planning_role_value(
             }
             false
         }
+        "entry_appended" => metrics.usage.accumulate_tool_usage(value),
         "message_end" => {
             if let Some(msg) = value.get("message") {
                 if msg.get("role").and_then(|r| r.as_str()) == Some("assistant") {
@@ -102,7 +103,7 @@ pub(super) fn accumulate_planning_role_value(
                     return true;
                 }
             }
-            false
+            metrics.usage.accumulate_tool_usage(value)
         }
         "pi_n_context_usage" => crate::model::record_context_usage(
             &value,

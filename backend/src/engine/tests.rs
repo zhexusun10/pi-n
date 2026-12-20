@@ -1723,6 +1723,40 @@ fn background_codemode_owns_only_the_script_and_ignores_late_receipts() {
 }
 
 #[test]
+fn codemode_usage_survives_hidden_receipts_without_recounting_nested_calls() {
+    use serde_json::json;
+    let mut jobs = host::BackgroundJobs::default();
+    jobs.update(&json!({"pending":1, "toolCallId":"bg", "toolName":"codemode"}));
+    let receipt = json!({"role":"toolResult", "toolCallId":"bg", "toolName":"codemode",
+        "usage":{"input":7, "output":3, "totalTokens":10}, "content":"private receipt"});
+    let mut start = json!({"type":"message_start", "message":receipt});
+    assert!(!jobs.project(&mut start));
+    // A fast completion can precede the delayed message_end.
+    assert_eq!(jobs.finish("bg", None), Some("codemode"));
+    let mut end = json!({"type":"message_end", "message":receipt});
+    assert!(jobs.project(&mut end));
+    assert!(!end.to_string().contains("private receipt"));
+    let log = [
+        json!({"type":"message_end","message":{"role":"assistant","model":"m",
+            "usage":{"input":100,"totalTokens":100}}}),
+        json!({"type":"tool_execution_end","parentToolCallId":"bg","result":{"usage":{"input":7,"totalTokens":7}}}),
+        end,
+        json!({"type":"entry_appended","entry":{"type":"usage","kind":"codemode",
+            "usage":{"input":16,"output":4,"totalTokens":20}}}),
+        json!({"type":"message_end","message":{"role":"toolResult","toolName":"codemode",
+            "usage":{"input":5,"cacheRead":2,"totalTokens":7}}}),
+        json!({"type":"entry_appended","entry":{"type":"usage","kind":"cache_warm","usage":{"input":99}}}),
+    ].map(|event| event.to_string()).join("\n");
+    let direct = crate::model::parse_execution_metrics(&log, 0, 1);
+    let planner = crate::server::parse_planning_role_metrics("m", &log);
+    assert_eq!(direct.usage, planner.usage);
+    assert_eq!(direct.usage.total_tokens, 137);
+    assert_eq!(direct.usage.consumed_tokens, 135);
+    assert_eq!((direct.context_tokens, planner.context_tokens), (100, 100));
+    assert_eq!((direct.assistant_messages, planner.assistant_messages), (1, 1));
+}
+
+#[test]
 fn background_bash_ignores_duplicate_completions_and_late_receipts() {
     let mut jobs = host::BackgroundJobs::default();
     let launch = serde_json::json!({"pending":1, "toolCallId":"slow"});

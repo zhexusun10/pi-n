@@ -1,17 +1,17 @@
 import { randomBytes } from 'node:crypto';
 import { addAbortListener } from 'node:events';
-import { unlink, writeFile } from 'node:fs/promises';
+import { open, unlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { stripVTControlCharacters } from 'node:util';
 import { join } from './bash-output-path.mjs';
-import type { ScriptJob } from './codemode-background.ts';
+import type { ScriptJob, ScriptResult } from './codemode-background.ts';
 import type { AgentToolResult, TimeoutTool } from './pi-compat.ts';
 import type { Finalize } from './steer-tools.ts';
 
 type Execute = TimeoutTool['execute'];
 type Result = Awaited<ReturnType<Execute>>;
 
-type Launch = { toolCallId: string; view?: (text: string) => string; script?: ScriptJob };
+type Launch = { toolCallId: string; view?: (text: string) => string; script?: ScriptJob; fullOutputPath?: string };
 type Launched = (id: string, call: Launch, started: number) => void;
 type Output = {
   text: string;
@@ -40,6 +40,7 @@ interface ForegroundCall<T> extends Launch {
 
 interface Running {
   command: string;
+  log?: string;
   background(): void;
   stop(): Promise<void>;
   signal: AbortSignal;
@@ -76,8 +77,12 @@ export class ForegroundJobs {
   private readonly completed: Completed;
   readonly promote?: (callId: string) => Finalize;
   private readonly preparing = new Set<string>();
+  private closed = false;
+  private readonly cancelledUsage?: (usage: NonNullable<ScriptResult['usage']>) => void;
 
-  constructor(launched: Launched, completed: Completed, promote?: (callId: string) => Finalize) {
+  constructor(launched: Launched, completed: Completed, promote?: (callId: string) => Finalize,
+    cancelledUsage?: (usage: NonNullable<ScriptResult['usage']>) => void) {
+    this.cancelledUsage = cancelledUsage;
     this.launched = launched;
     this.completed = completed;
     this.promote = promote;
@@ -94,7 +99,8 @@ export class ForegroundJobs {
   }
 
   list() {
-    return Array.from(this.background, ([id, job]) => `${id}: ${JSON.stringify(job.command.slice(0, 200))}`);
+    return Array.from(this.background, ([id, job]) =>
+      `${id}: ${JSON.stringify(job.command.slice(0, 200))}${job.log ? '\n' + job.log : ''}`);
   }
 
   stop(id: string) {
@@ -105,9 +111,87 @@ export class ForegroundJobs {
   }
 
   async shutdown() {
+    this.closed = true;
     const promoted = [...this.background.keys()];
     await Promise.all([...this.foreground, ...this.background.values()].map(job => job.stop()));
     return promoted;
+  }
+
+  // A script produces one filtered result, not a stream of Bash output.
+  // Its 500 ms inline window ends in exactly one result or one receipt.
+  async startScript(script: ScriptJob, signal: AbortSignal | undefined,
+    execute: (signal: AbortSignal) => Promise<ScriptResult>,
+    receipt: (id: string, log: string) => ScriptResult): Promise<ScriptResult> {
+    if (this.closed || signal?.aborted) throw new Error('Script aborted');
+    const id = randomBytes(8).toString('hex');
+    const path = join(tmpdir(), `pi-bash-${id}.log`);
+    const controller = new AbortController();
+    const response = Promise.withResolvers<ScriptResult>();
+    const started = performance.now();
+    let launched = false;
+    const cancel = () => {
+      controller.abort();
+      if (!launched) response.reject(new Error('Script aborted'));
+    };
+    const listener = signal && addAbortListener(signal, cancel);
+    const job: Running = {
+      command: `codemode ${script.toolCallId}`, log: path, signal: controller.signal,
+      // Explicit scripts already have their own handoff timer.
+      background() {},
+      stop: async () => { cancel(); await done; },
+    };
+    this.foreground.add(job);
+    const done = Promise.resolve().then(async () => {
+      let file: Awaited<ReturnType<typeof open>> | undefined;
+      let timer: NodeJS.Timeout | undefined;
+      let display: Output;
+      try {
+        // Track the launch before opening its log so shutdown also waits for
+        // in-flight file creation, even when no script was started.
+        if (controller.signal.aborted) return;
+        file = await open(path, 'wx', 0o600);
+        if (controller.signal.aborted) return;
+        timer = setTimeout(() => {
+          if (controller.signal.aborted) return;
+          listener?.[Symbol.dispose]();
+          launched = true;
+          this.foreground.delete(job);
+          this.background.set(id, job);
+          this.launched(id, { toolCallId: script.toolCallId, script, fullOutputPath: path }, started);
+          response.resolve(receipt(id, path));
+        }, 500);
+        const result = await execute(controller.signal);
+        if (controller.signal.aborted) {
+          // No receipt or completion will carry pre-launch model usage.
+          if (!launched && result.usage) this.cancelledUsage?.(result.usage);
+          return;
+        }
+        if (!launched) return response.resolve(result);
+        const text = result.content.flatMap(block => block.type === 'text' ? [block.text] : []).join('\n');
+        await file.writeFile(text);
+        display = { text, status: result.isError ? 'failed' : 'completed', truncated: !!result.details?.fullOutputPath };
+      } catch (error) {
+        if (!launched) return response.reject(error);
+        display = { text: 'Could not capture background script output.', status: 'failed' };
+      } finally {
+        clearTimeout(timer);
+        listener?.[Symbol.dispose]();
+        if (file) {
+          await file.close().catch(() => {});
+          if (!launched) await unlink(path).catch(() => {});
+        }
+        this.foreground.delete(job);
+        if (controller.signal.aborted) this.background.delete(id);
+      }
+      // Delivery failures belong to the RPC owner. Never turn one into a
+      // second notification or release the lease before closing the log.
+      await this.finish(id, controller.signal, true, display, path);
+    }).catch(error => console.warn('Could not deliver background script result', error));
+    // A fast script has no public log. Finish its cleanup before returning;
+    // cancellation still rejects promptly while shutdown drains the job.
+    return response.promise.finally(() => {
+      if (!launched && !controller.signal.aborted) return done;
+    });
   }
 
   async run<T extends AgentToolResult<unknown>>(call: ForegroundCall<T>): Promise<T> {
@@ -164,8 +248,9 @@ export class ForegroundJobs {
           }
           if (!!filtered.isError !== !!value.isError) display.status = filtered.isError ? 'failed' : 'completed';
         } catch {
-          // Never fall back to unfiltered content or images on a pipeline failure.
-          if (call.script) delete call.script.result;
+          // Keep the charge like an explicit launch, but never publish the
+          // unfiltered text, images or metadata on a pipeline failure.
+          if (call.script) call.script.result = { content: [], details: { calls: [] }, isError: true, usage: value.usage };
           display = { text: 'Could not process the background tool result.', status: 'failed' };
         }
       }
@@ -185,14 +270,15 @@ export class ForegroundJobs {
   }
 
   private async finish(id: string, signal: AbortSignal, script: boolean,
-    { text, status, exitCode, truncated = false, output = text }: Output) {
+    { text, status, exitCode, truncated = false, output = text }: Output, log?: string) {
     // Output stays data inside the same envelope used for explicit jobs.
     // Keep the tail (including failure status and any full-output path).
     const code = exitCode === undefined ? '' : ` exit_code="${exitCode}"`;
     let display = stripVTControlCharacters(text).replace(/[\x00-\x08\x0b-\x1f]/g, '');
+    if (log) display += `\n\nFull output: ${log}`;
     let tail = notificationTail(display);
-    let fullOutputPath: string | undefined;
-    if (tail.truncated && !truncated) {
+    let fullOutputPath = log;
+    if (tail.truncated && !truncated && !log) {
       // The script's native budget or XML escaping can exceed the notification
       // limit. Save the original before publishing completion if Pi hasn't.
       const path = join(tmpdir(), `pi-bash-${randomBytes(8).toString('hex')}.log`);
@@ -206,10 +292,10 @@ export class ForegroundJobs {
       tail = notificationTail(display);
     }
     // Keep the job stoppable until its log is ready, including during shutdown.
-    if (signal.aborted && fullOutputPath) await unlink(fullOutputPath).catch(() => {});
+    if (signal.aborted && fullOutputPath && !log) await unlink(fullOutputPath).catch(() => {});
     this.background.delete(id);
     if (signal.aborted) return;
-    const prefix = script && tail.truncated ? `${status}\n\n` : '';
+    const prefix = script && (log || tail.truncated) ? `${status}\n\n` : '';
     this.completed(id, `<background-result id="${id}"${code}>\n${prefix}${tail.escaped}\n</background-result>`, {
       text: script ? prefix + tail.text : display, fullOutputPath,
       exitCode: exitCode ?? null, status, truncated: truncated || tail.truncated,

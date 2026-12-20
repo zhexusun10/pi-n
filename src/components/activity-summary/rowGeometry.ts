@@ -78,6 +78,7 @@ export type CardsTransitionAnchor = {
   trigger: HTMLElement | null;
   pinToBottom: boolean;
   targetTop: number;
+  gesture: { scrollTop: number; offset: number } | null;
   carriedRoom: number;
   tailRoom: number;
   startScroll: number;

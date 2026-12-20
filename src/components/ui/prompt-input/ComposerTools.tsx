@@ -146,7 +146,7 @@ export function ComposerTools({ repository, runId, direct, allowHook, disabled, 
             style={{ "--tool-index": index } as CSSProperties}
             aria-label={name ?? label} aria-pressed={pinned ? terminal.active : undefined}
             title={pinned ? label : undefined} disabled={unavailable}
-            data-terminal={isTerminal || undefined} data-pinned={pinned || undefined}
+            data-tool={id} data-terminal={isTerminal || undefined} data-pinned={pinned || undefined}
             data-testid={pinned ? "composer-terminal-toggle" : open && isTerminal ? "composer-terminal-action" : undefined}
             onClick={event => {
               event.stopPropagation();

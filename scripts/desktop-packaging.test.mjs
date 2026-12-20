@@ -6,6 +6,7 @@ import {
   lstatSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   rmSync,
   symlinkSync,
@@ -626,7 +627,7 @@ test('pruneNodeModulesBloat removes declarations, sourcemaps, and docs while pre
   assert.throws(() => lstatSync(typesOnlyDir));
 });
 
-test('stageLeanPiRuntime omits .git, devDependencies, dist/test/docs/apps, and workspace duplicates while staying verifiable', t => {
+test('stageLeanPiRuntime retains the Code Mode reference but omits development files and workspace duplicates', t => {
   if (!Object.values(DESKTOP_TARGETS).some(target => target.platform === process.platform && target.arch === process.arch)) {
     t.skip('Runtime staging requires a supported desktop build host');
     return;
@@ -650,7 +651,9 @@ test('stageLeanPiRuntime omits .git, devDependencies, dist/test/docs/apps, and w
   assert.throws(() => lstatSync(join(destPi, 'apps')));
   assert.throws(() => lstatSync(join(destPi, 'packages', 'coding-agent', 'dist')));
   assert.throws(() => lstatSync(join(destPi, 'packages', 'coding-agent', 'test')));
-  assert.throws(() => lstatSync(join(destPi, 'packages', 'coding-agent', 'docs')));
+  const docs = join('packages', 'coding-agent', 'docs');
+  assert.deepEqual(readdirSync(join(destPi, docs)), ['codemode.md']);
+  assert.deepEqual(readFileSync(join(destPi, docs, 'codemode.md')), readFileSync(join(root, 'pi', docs, 'codemode.md')));
   assert.throws(() => lstatSync(join(destPi, 'node_modules', 'typescript')));
   assert.throws(() => lstatSync(join(destPi, 'node_modules', 'vitest')));
   for (const name of ['openai', '@anthropic-ai/sdk']) {

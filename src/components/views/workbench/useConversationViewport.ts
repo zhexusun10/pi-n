@@ -27,7 +27,13 @@ function visibleReadingRow(scroller: HTMLElement) {
   const target = transcriptReadingTarget(scroller);
   const row = target?.closest(".chat-message-row")?.closest<HTMLElement>("[data-transcript-id]");
   if (!row || !target) return null;
-  const rect = target.getBoundingClientRect();
+  // The footer preserves focus on mousedown. A previously clicked Markdown
+  // link or copy button is not a request to keep that message on screen.
+  const selection = scroller.ownerDocument.getSelection();
+  const range = selection?.rangeCount && !selection.isCollapsed && scroller.contains(selection.anchorNode)
+    ? selection.getRangeAt(0) : null;
+  if (!range && !target.matches(":focus-visible")) return null;
+  const rect = (range ?? target).getBoundingClientRect();
   const view = getConversationViewport(scroller);
   return rect.bottom > view.top && rect.top < view.bottom ? row : null;
 }
@@ -1105,27 +1111,30 @@ export function useConversationViewport({
         clearTimeout(expandedCardTimerRef.current);
         expandedCardTimerRef.current = null;
       }
-      if (!reduceMotion) {
-        suppressAutoScrollRef.current = true;
-        cardsSuppressingScrollRef.current = true;
-        const finish = () => {
-          if (cardsTransitionTimerRef.current !== null) {
-            clearTimeout(cardsTransitionTimerRef.current);
-            cardsTransitionTimerRef.current = null;
-          }
-          setCardsTransition("idle");
-        };
-        beginCardsTransitionAnchor(el, triggerEl, pinToBottom, finish, () => {
-          releaseCardsScrollSuppression(true);
-        }, readingRow);
+      // Even an instant swap needs the footer (or selected message) as its
+      // anchor. Don't mistake its scroll correction for a return to Latest.
+      suppressAutoScrollRef.current = true;
+      cardsSuppressingScrollRef.current = true;
+      const release = () => releaseCardsScrollSuppression(true);
+      const finish = () => {
+        if (reduceMotion) {
+          // No phase change to trigger the idle layout effect.
+          finishCardsTransitionAnchor();
+          release();
+          return;
+        }
+        if (cardsTransitionTimerRef.current !== null) {
+          clearTimeout(cardsTransitionTimerRef.current);
+          cardsTransitionTimerRef.current = null;
+        }
+        setCardsTransition("idle");
+      };
+      beginCardsTransitionAnchor(el, triggerEl, pinToBottom, finish, release, readingRow);
+      if (reduceMotion) {
+        setCardsTransition("idle");
+      } else {
         setCardsTransition(nextCollapsed ? "collapsing" : "expanding");
         cardsTransitionTimerRef.current = setTimeout(finish, CARDS_TRANSITION_MAX_DURATION_MS + 400);
-      } else {
-        // An instant swap still needs the same virtualized reading row.
-        if (readingRow) beginCardsTransitionAnchor(el, triggerEl, false, finishCardsTransitionAnchor, undefined, readingRow);
-        else cancelCardsTransitionAnchor();
-        releaseCardsScrollSuppression(true);
-        setCardsTransition("idle");
       }
       setCollapseCards(nextCollapsed);
     };

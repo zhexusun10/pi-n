@@ -17,7 +17,7 @@ function makeLink(element: HTMLElement, { path, line }: FileReference) {
   // Match the destination, not the label or line suffix.
   element.prepend(fileLinkIcon(path.slice(path.lastIndexOf("/") + 1).toLowerCase()));
   if (line) element.dataset.fileLine = String(line);
-  element.title = line ? `${path}:${line}` : path;
+  element.setAttribute("aria-description", line ? `${path}:${line}` : path);
 }
 
 // Only visit new, sanitized assistant blocks. No file lookup until activation.

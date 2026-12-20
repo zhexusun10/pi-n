@@ -26,6 +26,8 @@ What the conversation receives
 
 Consult only the relevant pages under @@REFERENCE@@. See events.md (listeners and HTTP), inputs.md (combining inputs), targets.md (Compile and model settings) and history.md (read-only local history locations).
 
+Before writing hook.json, check script syntax and key business logic as needed. You may test in isolation with mock data. Do not read connection.json, send test events to live Hooks, modify live state or cause external side effects.
+
 @@CHECK@@
 If retryable is true, check again shortly. For invalid, use path to locate the field. Follow hint or error to fix the original file and recheck. A finished status means the Hook has ended permanently. The check succeeded. Do not recreate the Hook.
-Verify the reported events, listenerTransports, presence of a handler and default message, defaultTarget and any destination ID. Finish when active and the configuration matches the request. The check confirms configuration status only. It cannot verify task results or dynamic overrides. Never open connection.json, which contains the token, or send test events.
+Verify the reported events, listenerTransports, presence of a handler and default message, defaultTarget and any destination ID. Finish when active and the configuration matches the request.

@@ -33,7 +33,7 @@ export function registerToolFileEvidence(pi: ExtensionAPI) {
     if (event.toolName !== 'bash' && event.toolName !== 'write' && event.toolName !== 'edit') return;
     // A script's children share its sampling priority but still finish their
     // own observations. The registry owns only the outer script.
-    const script = isBackgroundScriptCall(event.toolCallId);
+    const script = isBackgroundScriptCall(ctx.sessionManager, event.toolCallId);
     const args = event.toolName === 'bash'
       ? { command: event.input.command, background: script || ('background' in event.input && event.input.background === true) }
       : { path: 'path' in event.input ? event.input.path : undefined, background: script || undefined };
@@ -59,7 +59,7 @@ export function registerToolFileEvidence(pi: ExtensionAPI) {
     // Only a launch receipt defers the second sample to the RPC owner.
     // Fast background commands return inline and still finish here.
     const details = event.details as { bashStatus?: string; jobId?: string } | undefined;
-    if (event.toolName === 'bash' && !isBackgroundScriptCall(event.toolCallId) && details?.bashStatus === 'background'
+    if (event.toolName === 'bash' && !isBackgroundScriptCall(ctx.sessionManager, event.toolCallId) && details?.bashStatus === 'background'
       && typeof details.jobId === 'string' && details.jobId) return;
     const request = JSON.stringify({ phase: 'finish', id });
     if (!await observe(ctx.ui, request)) discard(ctx.ui, id);

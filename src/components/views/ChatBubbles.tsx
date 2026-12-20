@@ -23,7 +23,7 @@ import {
 } from "../../services/originalImagePreview";
 import { notifyTranscriptContentGrowth, notifyTranscriptFinalOutput } from "../../services/transcriptScroll";
 import { copyTextToClipboard } from "../../services/externalLink";
-import { ambientHookSummary, HOOK_MESSAGE_PREFIX } from "../../services/ambientHookMessage";
+import { ambientHookSummary, HOOK_GUIDE_SEPARATOR, HOOK_MESSAGE_PREFIX } from "../../services/ambientHookMessage";
 import { createUuid } from "../../lib/uuid";
 import {
   MAX_COMPOSER_ATTACHMENTS,
@@ -476,10 +476,10 @@ export function EditableUserBubble({
         if (prepared.compressed) rememberSessionOriginalImage(image, item.file, runId);
         nextImages.push(image);
       }
-      // Editing the visible request keeps the same Hook files. Removing the
-      // Hook prefix explicitly turns this back into an ordinary message.
-      const guide = value.startsWith(HOOK_MESSAGE_PREFIX) ? instruction.slice(cleanText.length) : "";
-      await onSend(value + guide, nextImages);
+      // Keep the original Hook binding and guide out of the editable text.
+      const next = cleanText === instruction ? value
+        : HOOK_MESSAGE_PREFIX + value + instruction.slice(instruction.lastIndexOf(HOOK_GUIDE_SEPARATOR));
+      await onSend(next, nextImages);
     } catch (error) {
       // The owner reports errors; retain the editable draft for retry.
       console.error("Failed to edit message:", error);

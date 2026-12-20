@@ -17,6 +17,7 @@ interface Props {
   runId: string;
   locked: boolean;
   working: boolean;
+  onExpandedChange: (expanded: boolean, card: HTMLElement) => void;
 }
 
 // The localized draft's definition line survives reloads, edits and the transition
@@ -36,15 +37,23 @@ function writerHookIds(turns: Props["turns"]) {
 export function AmbientHookArtifacts({ turns, ...props }: Props) {
   const supported = useContext(ComposerModels)?.supportsAmbientHooks;
   const ids = useMemo(() => supported && writerHookIds(turns), [supported, turns]);
-  return ids && props.repository ? <HookCards key={`${props.repository}:${ids}`} {...props} ids={ids} /> : null;
+  return ids && props.repository ? <HookCards key={props.repository} {...props} ids={ids} /> : null;
 }
 
-function HookCards({ repository, ids, working, runId, locked }: Omit<Props, "turns"> & { ids: string }) {
-  const [groups, setGroups] = useState<HookArtifacts[]>([]);
-  const [failed, setFailed] = useState(false);
-  const [revision, setRevision] = useState(0);
-  const refresh = () => setRevision(value => value + 1);
+function HookCards({ repository, ids, runId, locked, working, onExpandedChange }: Omit<Props, "turns"> & { ids: string }) {
+  // A read covers all Hooks, but each write needs its own acknowledgement.
+  // Keep its identity until a read started after that write has settled.
+  const [request, setRequest] = useState(() => new Map<string, { paused: boolean }>());
+  const [read, setRead] = useState({ groups: [] as HookArtifacts[], ids: "", failed: false, request });
+  const refresh = (hookId: string, paused: boolean) =>
+    setRequest(previous => new Map(previous).set(hookId, { paused }));
   useEffect(() => {
+    // Retain the keyed editors (including a rejected submission's draft), but
+    // do not read or display the previous turn's artifacts during a new turn.
+    if (working) {
+      setRead(previous => previous.ids ? { ...previous, ids: "" } : previous);
+      return;
+    }
     const controller = new AbortController();
     const hookIds = ids.split(",");
     let timer: ReturnType<typeof setTimeout> | undefined;
@@ -64,18 +73,20 @@ function HookCards({ repository, ids, working, runId, locked }: Omit<Props, "tur
       try {
         const result = await runtimeService.ambientHookArtifacts(repository, hookIds, controller.signal);
         if (controller.signal.aborted) return;
-        setGroups(result);
-        setFailed(false);
+        setRead({ groups: result, ids, failed: false, request });
         pending = result.some(group => group.status === "pending" || group.activity?.some(item => item.status === "accepted"));
       } catch {
         if (controller.signal.aborted) return;
-        setFailed(true);
+        // A failed read on a different branch must not expose its predecessor's cards.
+        setRead(previous => ({ ids, failed: true, request,
+          groups: previous.ids === ids ? previous.groups : previous.groups.filter(group => group.id && hookIds.includes(group.id)),
+        }));
       }
       loading = false;
-      // A receipt may finish during this read. Coalesce bursts, and only poll
-      // while writing or briefly awaiting activation on a disconnected backend.
+      // A receipt may finish during this read. Coalesce bursts and briefly
+      // poll for pending activation or delivery if events are disconnected.
       if (dirty) timer = setTimeout(load, 180);
-      else if (working || (pending && checks++ < 3)) timer = setTimeout(load, working ? 2500 : 1200);
+      else if (pending && checks++ < 3) timer = setTimeout(load, 1200);
       else timer = undefined;
     };
     const stopActivity = subscribeHookActivity(id => {
@@ -88,20 +99,27 @@ function HookCards({ repository, ids, working, runId, locked }: Omit<Props, "tur
       controller.abort(); clearTimeout(timer); stopActivity(); stopStatus();
       window.removeEventListener("focus", load);
     };
-  }, [repository, ids, working, revision]);
+  }, [repository, ids, working, request]);
 
+  const visible = !working && read.ids === ids;
+  const confirmedPause = (id?: string) => {
+    if (!id || request.get(id) === read.request.get(id)) return;
+    return request.get(id)?.paused;
+  };
   return <>
-    {failed && <div className="ambient-artifacts ambient-hook-read-error" role="alert">
-      {t("无法读取 Hook 产物。")}<button type="button" onClick={refresh}>{t("重试")}</button>
+    {visible && read.failed && <div className="ambient-artifacts ambient-hook-read-error" role="alert">
+      {t("无法读取 Hook 产物。")}<button type="button" disabled={read.request !== request} onClick={() => setRequest(new Map())}>{t("重试")}</button>
     </div>}
-    {groups.map(group => <HookStatusCard key={group.directory} group={group} working={working} runId={runId}
-      repository={repository} locked={locked || failed} stale={failed} refresh={refresh}>
-      <ArtifactFiles group={group} working={working} />
+    {read.groups.map(group => <HookStatusCard key={group.directory} group={group} runId={runId}
+      visible={visible} onExpandedChange={onExpandedChange}
+      confirmedPause={confirmedPause(group.id)} repository={repository} locked={locked || read.failed}
+      stale={read.failed} refresh={refresh}>
+      <ArtifactFiles group={group} />
     </HookStatusCard>)}
   </>;
 }
 
-function ArtifactFiles({ group: { directory, files, truncated }, working }: { group: HookArtifacts; working: boolean }) {
+function ArtifactFiles({ group: { directory, files, truncated } }: { group: HookArtifacts }) {
   const [copied, setCopied] = useState("");
   useEffect(() => {
     if (!copied) return;
@@ -109,14 +127,14 @@ function ArtifactFiles({ group: { directory, files, truncated }, working }: { gr
     return () => clearTimeout(timer);
   }, [copied]);
   const copy = (path: string, name: string) => <button type="button" className="icon-button"
-    aria-label={t("复制路径：{0}", name)} title={copied === path ? t("已复制") : t("复制路径")}
+    aria-label={t("复制路径：{0}", name)} aria-description={copied === path ? t("已复制") : undefined}
     onClick={async () => setCopied(await copyTextToClipboard(path) ? path : "failed")}>
     {copied === path ? <Check size={14} /> : <Copy size={14} />}
   </button>;
   return <div className="ambient-artifact-list">
     <div className="ambient-artifact-folder">
       <Folder size={15} />
-      <code title={directory}>
+      <code>
         {directory.split(/(?=[/\\])/).map((part, index) => <span key={index}>{part}<wbr /></span>)}
       </code>
       {copy(directory, directory)}
@@ -125,10 +143,10 @@ function ArtifactFiles({ group: { directory, files, truncated }, working }: { gr
       const relative = path.slice(directory.length + 1);
       return <div className="ambient-artifact-file" key={path}>
         {relative === "hook.json" ? <FileJson2 size={15} /> : <FileCode2 size={15} />}
-        <code title={path}>{relative}</code>{copy(path, relative)}
+        <code aria-description={path}>{relative}</code>{copy(path, relative)}
       </div>;
     })}
-    {truncated ? <p>{t("文件较多，仅显示部分产物。")}</p> : !files.length && <p>{working ? t("等待写入文件…") : t("尚未生成文件。")}</p>}
+    {truncated ? <p>{t("文件较多，仅显示部分产物。")}</p> : !files.length && <p>{t("尚未生成文件。")}</p>}
     {copied === "failed" && <p role="alert">{t("复制失败，请检查剪贴板权限。")}</p>}
   </div>;
 }

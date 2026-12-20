@@ -75,11 +75,10 @@ export function HarnessSettings({ disabled, repository }: { disabled: boolean; r
   const requested = change?.codeMode;
   const saving = !!change && !change.error;
   const mode = (saving && requested) || value || "auto";
-  const descriptions: Record<CodeMode, string> = {
+  const descriptions: Partial<Record<CodeMode, string>> = {
     off: t("禁用脚本调用，默认通过搜索查找 MCP 工具。"),
     auto: t("默认在启用至少一个 MCP 服务时开启。"),
     on: t("可直接调用工具，也可用 JavaScript 组合调用。"),
-    only: t("支持脚本调用的工具只能通过 JavaScript 调用。"),
   };
   const update = (codeMode: CodeMode) => {
     void piExtensions.setEnabled(MCP_AUTO_CODEMODE_ID, codeMode !== "off", { codeMode }).catch(() => {});
@@ -92,7 +91,7 @@ export function HarnessSettings({ disabled, repository }: { disabled: boolean; r
     <div className="settings-group-surface" aria-busy={saving}>
       <div className="settings-toggle-row settings-select-row">
         <span><strong>Code Mode</strong>
-          <small>{descriptions[mode]}</small>
+          {descriptions[mode] && <small>{descriptions[mode]}</small>}
         </span>
         <SettingsSelect<CodeMode> label="Code Mode" value={mode} disabled={disabled || saving || !value}
           options={[

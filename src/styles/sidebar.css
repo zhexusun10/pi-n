@@ -393,7 +393,7 @@
   opacity: 0;
 }
 
-.runs-list-slot:has(.runs-list[data-more-below]:not(.is-dragging, [inert]))::after {
+.runs-list-slot:has(.runs-list[data-more-below]:not([inert]))::after {
   opacity: 1;
 }
 

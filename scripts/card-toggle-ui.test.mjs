@@ -40,7 +40,7 @@ after(async () => {
   await server?.close();
 });
 
-async function fixture(height = 760, deviceScaleFactor = 1, { softwareRaster = false, settled = true } = {}) {
+async function fixture(height = 760, deviceScaleFactor = 1, { softwareRaster = false, settled = true, reducedMotion = false } = {}) {
   if (softwareRaster) {
     // At 150% DPI the read icon crosses a 256px tile boundary. Even software
     // rasterization rounds the SVG stroke differently when the layer changes.
@@ -51,7 +51,7 @@ async function fixture(height = 760, deviceScaleFactor = 1, { softwareRaster = f
     defaultBrowser ??= await connectOrLaunchBrowser();
   }
   const browser = softwareRaster ? rasterBrowser : defaultBrowser;
-  const context = await browser.newContext({ viewport: { width: 1280, height }, deviceScaleFactor, reducedMotion: "no-preference" });
+  const context = await browser.newContext({ viewport: { width: 1280, height }, deviceScaleFactor, reducedMotion: reducedMotion ? "reduce" : "no-preference" });
   await context.addInitScript(() => {
     localStorage.setItem("pi_n_language_v1", "en");
     localStorage.setItem("pi_n_collapse_cards_v1", "1");
@@ -128,6 +128,51 @@ test("expanding cards above and below selected text keeps the reading row in vie
     assert.equal(await page.getByTestId("activity-summary-row").count(), 0);
   } finally { await context.close(); }
 });
+
+for (const scenario of ["previous link click", "reduced motion", "small scroll during animation"]) {
+  test(`footer toggles keep the conversation near the button: ${scenario}`, async () => {
+    const { page, context } = await fixture(620, 1, { reducedMotion: scenario === "reduced motion" });
+    try {
+      await page.evaluate(() => window.changesAudit.setPlannerItems(Array.from({ length: 18 }, (_, group) => [
+        { id: `reply_${group}`, type: "text", role: "assistant", content: `[Result ${group}](https://example.com)`, status: "success" },
+        ...Array.from({ length: 8 }, (_, i) => ({
+          id: `tool_${group}_${i}`, type: "tool_call", toolName: "bash", args: { command: `echo ${group}-${i}` }, status: "success",
+        })),
+      ]).flat()));
+      const link = page.getByRole("link", { name: "Result 15" });
+      await link.waitFor();
+      if (scenario === "previous link click") {
+        await link.evaluate(el => el.addEventListener("click", event => event.preventDefault(), { once: true }));
+        await link.click();
+        assert.ok(await link.evaluate(el => document.activeElement === el));
+      }
+      await page.clock.install();
+      await page.clock.pauseAt(await page.evaluate(() => Date.now() + 200));
+      const toggle = page.getByTestId("collapse-cards-trigger");
+      let expected = (await toggle.boundingBox()).y;
+      const scrollUp = async () => {
+        await page.locator(".initial-query-scroll").evaluate(el => {
+          el.dispatchEvent(new WheelEvent("wheel", { deltaY: -8, bubbles: true }));
+          el.scrollTop -= 8;
+        });
+        expected += 8;
+      };
+      if (scenario === "reduced motion") await scrollUp();
+      for (const expanding of [true, false]) {
+        const box = await toggle.boundingBox();
+        await page.mouse.click(box.x + 8, box.y + 8);
+        await page.clock.runFor(96);
+        if (scenario === "small scroll during animation") await scrollUp();
+        for (const delay of [64, 160, 240]) {
+          await page.clock.runFor(delay);
+          const actual = (await toggle.boundingBox()).y;
+          assert.ok(Math.abs(actual - expected) <= 1, `footer jumped from ${expected} to ${actual}`);
+        }
+        assert.equal(await toggle.getAttribute("aria-pressed"), String(!expanding));
+      }
+    } finally { await context.close(); }
+  });
+}
 
 test("only the summary label changes color on hover", async () => {
   const { page, context } = await fixture();

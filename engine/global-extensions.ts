@@ -5,16 +5,15 @@ import { homedir } from 'node:os';
 import { basename, dirname, join, relative, resolve } from 'node:path';
 import { isCaseInsensitive, pathKey, toHostInput } from './path-identity.mjs';
 import { fileURLToPath } from 'node:url';
-import { enableScriptJobs, scriptJobCommand, withBackgroundCodemode } from './codemode-background.ts';
+import { scriptJobCommand } from './codemode-background.ts';
+import { discoveryExtensions, type CodeMode } from './codemode-discovery.ts';
 import { bundledGoalRail } from './goal.ts';
 import {
   parsePiArgs, DefaultPackageManager, SettingsManager, createBashTimeoutBridge,
-  createCodemodeExtension, createMcpExtension, composerCommandsExtension, loadBundledSimpleTimeout, loadBundledWebSearch,
-  onNextLoadout, pinCodeMode, restoreCodeMode, timeoutStartupContext,
+  composerCommandsExtension, loadBundledSimpleTimeout, loadBundledWebSearch, timeoutStartupContext,
   type BashTimeoutBridge, type ExtensionAPI, type ExtensionContext, type InlineExtension, type SessionStartEvent,
 } from './pi-compat.ts';
 import { fastId, readExtensionPreferences } from './extension-preferences.mjs';
-import { applyMcpExposure, loadPiNMcpConfig } from './mcp-config.ts';
 import { hasConfiguredDedicatedSearchApiInDir, publicConsentInDir } from './search-credentials.mjs';
 import workspacePolicy, { createWorkspacePolicy } from './prompt-extension.ts';
 
@@ -145,7 +144,7 @@ export function skillKey(resource: { path: string; metadata?: { packageRoot?: st
   const key = `file:${basename(cleanPath)}`;
   return keyCase(key, resource.path);
 }
-export type CodeMode = 'off' | 'auto' | 'on' | 'only';
+export type { CodeMode };
 function isCodeMode(value: unknown): value is CodeMode {
   return value === 'off' || value === 'auto' || value === 'on' || value === 'only';
 }
@@ -362,121 +361,6 @@ export async function prepareHostExtensions(directory: string, role: string) {
 
 export type PreparedExtensions = Awaited<ReturnType<typeof prepareHostExtensions>>;
 
-// Pi lists Code Mode namespaces before MCP so MCP can skip duplicate listings.
-// MCP then waits for direct servers, which may add tools or activate Code Mode.
-// Keep Pi's own section and its hidden-declaration set in sync for this prompt.
-function discoveryExtensions(preference: CodeMode, directory: string, bridge: BashTimeoutBridge, shared: boolean) {
-  let mode = preference;
-  let startJobs: ((ctx: ExtensionContext) => Promise<void>) | undefined;
-  const refresh = new WeakMap<object, () => void>();
-  let registration = 0;
-  const codemode = (pi: ExtensionAPI) => {
-    const activate = () => {
-      const active = pi.getActiveTools();
-      if (mode !== 'auto' && active.includes('codemode') !== (mode !== 'off')) {
-        pi.setActiveTools(mode === 'off' ? active.filter(name => name !== 'codemode') : [...active, 'codemode']);
-      }
-    };
-    let register: (() => void) | undefined;
-    pi.on('session_start', (_, ctx) => {
-      mode = restoreCodeMode(ctx.sessionManager) ?? preference;
-      if (mode !== 'off') register?.();
-      activate();
-    });
-    pi.on('before_agent_start', activate);
-    // agent_start is after all before_agent_start hooks (including MCP's
-    // first direct-server wait) but before the first provider request.
-    pi.on('agent_start', (_, ctx) => {
-      mode = pinCodeMode(pi, ctx.sessionManager, mode);
-    });
-    const install = createCodemodeExtension({
-      get mode() { return mode === 'auto' || mode === 'off' ? undefined : mode; },
-    });
-    if (!shared && bridge.allowBackground) startJobs = ctx => enableScriptJobs(pi, bridge, ctx);
-    let next: (() => Promise<void>) | undefined;
-    // Auto needs early registration for Pi's defaultTools and --tools.
-    // For explicit defaults wait for the branch: Off can resume an enabled
-    // session, and an enabled default must not register scripts in an Off one.
-    const api: ExtensionAPI = {
-      ...pi,
-      // Codemode builds discovery docs from tool metadata, outside pi-trim's system-message hook.
-      getAllTools() {
-        const envRule = /^You can inspect PI_\* environment variables for current model and session details\.?$/;
-        return pi.getAllTools().map(tool => {
-          const rules = tool.promptGuidelines;
-          if (!rules?.length) return tool;
-          return { ...tool, promptGuidelines: rules.filter(rule => !envRule.test(rule.trim())) };
-        });
-      },
-      registerTool(tool) {
-        if (preference === 'auto') pi.registerTool(tool);
-        else register = () => pi.registerTool(tool);
-      },
-    };
-    return install({
-      ...withBackgroundCodemode(api, bridge, shared),
-      on: new Proxy(pi.on, {
-        apply(register, _, [name, handler]) {
-          if (name !== 'before_agent_start') return Reflect.apply(register, pi, [name, handler]);
-          return pi.on('before_agent_start', (event, ctx) => {
-            let listed = registration;
-            let active = pi.getActiveTools().includes('codemode');
-            bridge.setCodeMode?.(active);
-            const sync = async (systemPromptOptions = event.systemPromptOptions) => {
-              const enabled = pi.getActiveTools().includes('codemode');
-              if (active === enabled && (!enabled || listed === registration)) return;
-              bridge.setCodeMode?.(enabled);
-              if (enabled) await startJobs?.(ctx);
-              active = enabled;
-              listed = registration;
-              // Rebuild Pi's section and its hidden declarations together.
-              await handler({ ...event, systemPromptOptions }, ctx);
-            };
-            refresh.set(event.systemPromptOptions, sync);
-            if (!onNextLoadout(ctx, sync)) {
-              // SDK sessions without the RPC loop adapter expose a turn boundary.
-              if (!next) pi.on('turn_end', () => next?.());
-              next = sync;
-            }
-            return handler(event, ctx);
-          });
-        },
-      }),
-    });
-  };
-  const mcp = async (pi: ExtensionAPI) => {
-    let autoEnableCodemode: boolean | undefined;
-    await createMcpExtension({
-      loadConfig: ctx => {
-        const config = loadPiNMcpConfig({
-          codeMode: mode, globalDir: globalAgentDir(), agentDir: directory, cwd: ctx.cwd, projectTrusted: ctx.isProjectTrusted(),
-        });
-        autoEnableCodemode = config.autoEnableCodemode;
-        return config;
-      },
-    })({
-      ...pi,
-      // Demoted direct tools add a script namespace without changing active names.
-      registerTool(tool) {
-        pi.registerTool(tool);
-        registration++;
-      },
-      getMcpServers: () => pi.getMcpServers().map(server => ({
-        ...server, config: applyMcpExposure(server.config, mode, autoEnableCodemode),
-      })),
-    });
-    // MCP may activate Code Mode during startup or while waiting for direct
-    // tools. Make /bg available to the command catalog and the first script.
-    pi.on('session_start', (_, ctx) => startJobs?.(ctx));
-    pi.on('mcp_servers_change', (_, ctx) => startJobs?.(ctx));
-    pi.on('before_agent_start', async (event, ctx) => {
-      await startJobs?.(ctx);
-      return refresh.get(event.systemPromptOptions)?.();
-    });
-  };
-  return { codemode, mcp };
-}
-
 export async function executionResources(args: string[], directory: string, role = process.env.PI_N_MODE,
   prepared?: PreparedExtensions) {
   // Standalone main-composer commands share Direct's settings surface, not
@@ -609,7 +493,7 @@ export async function executionResources(args: string[], directory: string, role
     if (discoverExtensions && (getOverride(state, fastId) ?? bundledDefault(fastId))) {
       extensions.push(bundledFast);
     }
-    const discovery = discoveryExtensions(codeMode, directory, bridge, simpleTimeoutEnabled);
+    const discovery = discoveryExtensions(codeMode, directory, globalAgentDir, bridge, simpleTimeoutEnabled);
     const index = extensions.indexOf('builtin:codemode');
     if (codeMode === 'auto' && index >= 0) {
       // Preserve Pi's built-in opt-out and replacement semantics.

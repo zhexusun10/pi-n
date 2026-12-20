@@ -1423,17 +1423,25 @@ test("sidebar fades conversations above Settings only while more remain below", 
     });
     await expect(page.locator(".sidebar-bottom")).toHaveCSS("border-top-width", "0px");
     await expect.poll(fade).toEqual(["0", "none"]);
-    await page.setViewportSize({ width: 1280, height: 252 });
+    // Leave less than the 10px drag shadow gutter below the viewport.
+    await page.setViewportSize({ width: 1280, height: 282 });
     await expect.poll(fade).toEqual(["1", "none"]);
     const edge = await page.locator(".runs-list-slot").evaluate(el => {
       const style = getComputedStyle(el, "::after");
       return [style.height, style.backdropFilter, style.maskImage.includes("to top")];
     });
     assert.deepEqual(edge, ["20px", "blur(4px)", true], "match the bottom fade in the workbench");
+    const { x, y, width } = await list.locator(".run-item").first().boundingBox();
+    await page.mouse.move(x + width / 2, y + 12);
+    await page.mouse.down();
+    await page.mouse.move(x + width / 2, y + 6);
+    await expect(list).toHaveClass(/is-dragging/);
+    await expect.poll(fade).toEqual(["1", "none"]);
     await list.evaluate(el => { el.scrollTop = el.scrollHeight; });
     await expect.poll(fade).toEqual(["0", "none"]);
     await list.evaluate(el => { el.scrollTop = 0; });
     await expect.poll(fade).toEqual(["1", "none"]);
+    await page.mouse.up();
     await page.setViewportSize({ width: 1280, height: 720 });
     await expect.poll(fade).toEqual(["0", "none"]);
   } finally { await context.close(); }
@@ -3340,17 +3348,26 @@ test("ambienthook tools menu starts Direct and lists only generated artifacts", 
   let author;
   let finishTurn;
   const writing = new Promise(resolve => { finishTurn = resolve; });
+  const finalPage = Promise.withResolvers();
+  const content = JSON.stringify({ type: "message_end", message: { role: "assistant", content: "Hook saved." } }) + "\n";
   const { context, page, calls } = await openApp(async (route, command, body) => {
     let result;
     if (command === "bootstrap") result = hookBootstrap;
     else if (command === "ambient_hook_runs") result = author ? [{ runId: "author", name: "Ambient Hook" }] : [];
     else if (command === "history" && body.runId === "author") result = body.view === "sidebar"
-      ? { firstPrompt: author.graph.originalGoal.slice(0, 512), updatedAt: Date.now() } : author;
+      ? { firstPrompt: author.graph.originalGoal.slice(0, 512).trimEnd() + "…", updatedAt: Date.now() } : author;
     else if (command === "ambient_hook_draft") result = hookDraft();
     else if (command === "ambient_hook_artifacts") result = [{ directory, files, truncated: false }];
-    else if (command === "plan_goal_stream") {
+    else if (command === "get_execution_output") {
+      await finalPage.promise;
+      result = { runId: "author", executionId: "create-hook", content, startOffset: 0, nextOffset: content.length,
+        totalBytes: content.length, complete: true, status: "completed" };
+    } else if (command === "plan_goal_stream") {
       await writing;
-      author = snapshot("author", body.goal);
+      author = { ...snapshot("author", body.goal), approved: true,
+        graph: { originalGoal: body.goal, nodes: [{ id: "task", task: body.goal }], edges: [] },
+        nodes: { task: { status: "completed", revision: 1 } },
+        executions: [{ id: "create-hook", node: "task", startedAt: 1, completedAt: 2, status: "completed", outputBytes: content.length }] };
       const complete = { snapshot: author };
       await route.fulfill({ contentType: "text/event-stream", body:
         `event: run_started\ndata: {"runId":"author"}\n\nevent: complete\ndata: ${JSON.stringify(complete)}\n\n` });
@@ -3366,6 +3383,10 @@ test("ambienthook tools menu starts Direct and lists only generated artifacts", 
     const tools = page.getByTestId("composer-tools");
     await tools.click();
     const hook = page.getByRole("menuitem", { name: "New Ambient Hook" });
+    await hook.hover();
+    await expect(hook.locator(".composer-tool-tip")).toHaveCSS("opacity", "0");
+    await page.keyboard.press("End");
+    await expect(hook.locator(".composer-tool-tip")).toHaveCSS("opacity", "1");
     await hook.click();
     const idea = page.getByRole("textbox", { name: "When should Pi act, and what should it do?" });
     await expect(page.getByRole("dialog").getByRole("textbox")).toHaveCount(1);
@@ -3386,6 +3407,18 @@ test("ambienthook tools menu starts Direct and lists only generated artifacts", 
     await expect(idea).toHaveCSS("border-color", restingBorder);
     await expect(idea).toHaveCSS("outline-style", "none");
     await expect(idea).toHaveCSS("box-shadow", "none");
+    await idea.fill("Temporary draft");
+    await idea.press("Escape");
+    const discard = page.getByRole("alertdialog", { name: "Discard this Hook draft?" });
+    await discard.getByRole("button", { name: "Cancel" }).click();
+    await expect(idea).toBeFocused();
+    await expect(idea).toHaveValue("Temporary draft");
+    await page.locator(".ambient-hook-backdrop").click({ position: { x: 10, y: 10 } });
+    await discard.getByRole("button", { name: "Discard draft" }).click();
+    await expect(tools).toBeFocused();
+    await tools.click();
+    await hook.click();
+    await expect(idea).toHaveValue("");
     await idea.fill("  \n ");
     await expect(create).toBeDisabled();
     const description = "When a test fails:\nAppend @@TARGET@@ and $1 to a file";
@@ -3432,7 +3465,18 @@ test("ambienthook tools menu starts Direct and lists only generated artifacts", 
     await create.click();
     await expect(page.getByRole("dialog")).toHaveCount(0);
     const card = page.getByRole("region", { name: "Ambient Hook artifacts" });
+    await expect(page.locator(".serial-turns-container .workspace-details[data-working]")).toBeVisible();
+    await expect(card).toHaveCount(0);
+    assert.ok(!calls.some(c => c.command === "ambient_hook_artifacts"));
+    finishTurn();
+    // A completed snapshot may beat the writer's final output, even on the opening turn.
+    await expect(page.locator('[data-execution-id="create-hook"][aria-busy="true"]')).toHaveCount(1);
+    await expect(card).toHaveCount(0);
+    assert.ok(!calls.some(c => c.command === "ambient_hook_artifacts"));
+    finalPage.resolve();
     await expect(card).toContainText("1 file");
+    await expect(page.locator(".workspace-details:not([data-working]) + .ambient-artifacts")).toBeVisible();
+    await expect(card.locator("[title]")).toHaveCount(0);
     const column = await page.locator(".chat-messages-stream").boundingBox();
     const artifacts = await card.boundingBox();
     assert.ok(artifacts.width < column.width);
@@ -3446,6 +3490,7 @@ test("ambienthook tools menu starts Direct and lists only generated artifacts", 
     assert.doesNotMatch(plans[0].body.goal, /that source conversation/);
     const bubble = page.locator(".chat-bubble-user").first();
     await expect(bubble).toContainText("Append @@TARGET@@ and $1 to a file");
+    await expect(bubble).not.toContainText("Ambient Hook ·");
     assert.ok(!(await bubble.innerText()).includes(directory));
     await expect(bubble.getByRole("button", { name: "View full prompt" })).toHaveCount(0);
     await expect(bubble).not.toContainText("PI_N_LOCAL_DATA");
@@ -3453,7 +3498,7 @@ test("ambienthook tools menu starts Direct and lists only generated artifacts", 
     assert.deepEqual(calls.find(c => c.command === "ambient_hook_artifacts").body.hookIds, ["hook-123"]);
     assert.doesNotMatch(await card.innerText(), /scripts|connection\.json|hook-status|reference/);
     files.push(`${directory}/scripts/tools/collect stats.py`);
-    finishTurn();
+    await page.evaluate(() => window.dispatchEvent(new Event("focus")));
     await expect(card).toContainText("2 files");
     await expect(card.getByRole("button", { name: "Refresh" })).toHaveCount(0);
     await button("Copy path: scripts/tools/collect stats.py").click();
@@ -3462,18 +3507,21 @@ test("ambienthook tools menu starts Direct and lists only generated artifacts", 
     const writer = page.locator('.run-item[data-run-id="author"]');
     await expect(writer).toHaveCount(1);
     await expect(writer).not.toContainText("hook.json");
+    await expect(writer).not.toContainText("Ambient Hook ·");
     await writer.hover();
     await expect(page.getByRole('tooltip')).toContainText('Append @@TARGET@@ and $1');
     await expect(page.getByRole('tooltip')).not.toContainText('hook.json');
+    await expect(page.getByRole('tooltip')).not.toContainText('Ambient Hook ·');
     await writer.click({ button: "right" });
     await page.getByRole("menuitem", { name: "Copy prompt", exact: true }).click();
     await page.waitForFunction(() => window.copiedTexts.length === 2);
-    assert.equal(await page.evaluate(() => window.copiedTexts[1]), plans[0].body.goal.split("\n\n---\n\n")[0]);
+    assert.equal(await page.evaluate(() => window.copiedTexts[1]),
+      `${description}\nTarget conversation: Run the script only. Do not wake an agent.`);
     await page.locator('.run-item[data-run-id="a"]').click();
     await expect(card).toHaveCount(0);
     await button("New conversation").click();
     await expect(input).toHaveValue("Keep my unrelated draft");
-  } finally { finishTurn(); await context.close(); }
+  } finally { finishTurn(); finalPage.resolve(); await context.close(); }
 });
 
 test("ambienthook requires an explicit choice for matching conversation titles", async () => {
@@ -3538,6 +3586,8 @@ test("ambienthook status, activity and edits stay with the selected Hook", async
   const writer = { ...snapshot("b", goal), approved: true,
     graph: { originalGoal: goal, nodes: [{ id: "task", task: goal }], edges: [] },
     nodes: { task: { status: "completed", revision: 1, head: "h1", instruction: "", error: null } } };
+  let acknowledge;
+  const pending = new Promise(resolve => { acknowledge = resolve; });
   const checkCommand = "'/Pi n/pi-n' --check-hook 12345 hook-123";
   const group = { id: "hook-123", name: "CI review", directory, files: [definition], checkCommand, status: "active", activity: [
     { event: "ci.failed", at: 1705000000, status: "submitted", runId: "a" },
@@ -3551,7 +3601,11 @@ test("ambienthook status, activity and edits stay with the selected Hook", async
     let result;
     if (command === "bootstrap") result = hookBootstrap;
     else if (command === "ambient_hook_runs") result = [{ runId: "b", name: "Ambient Hook" }];
-    else if (command === "ambient_hook_artifacts") result = [group];
+    else if (command === "ambient_hook_artifacts") result = [
+      { directory: "/data/ambient-hooks/owner/draft", files: [], status: "inactive" },
+      { directory: "/data/ambient-hooks/owner/legacy", files: ["/data/ambient-hooks/owner/legacy/scripts/run.py"] },
+      group,
+    ];
     else if (command === "ambient_hook_pause") {
       assert.equal(body.repository, repository);
       assert.equal(body.hookId, group.id);
@@ -3559,13 +3613,14 @@ test("ambienthook status, activity and edits stay with the selected Hook", async
       if (!body.paused) group.listenerRuntime = [];
       result = { paused: body.paused };
     } else if (["history", "snapshot", "load_run", "control"].includes(command) && body.runId === "b") {
+      if (body.instruction === "Keep my message") await pending;
       if (body.action === "intervene") writer.events = [...writer.events, { type: "invalidated", human: true, sequence: 3 + writer.events.length,
         target: "task", request_id: body.requestId, instruction: body.instruction }];
       result = writer;
     } else return false;
     await route.fulfill({ json: { result } });
     return true;
-  });
+  }, "en", "no-preference");
   try {
     await page.locator('.run-item[data-run-id="b"]').click();
     const card = page.getByRole("region", { name: "Ambient Hook artifacts" });
@@ -3576,17 +3631,43 @@ test("ambienthook status, activity and edits stay with the selected Hook", async
     await expect(card).toContainText("Listener 2: Invalid output");
     await expect(card).not.toContainText(directory);
     await expect(action("Sent to conversation")).toBeVisible();
-    await action("Recent activity").click();
+    await page.setViewportSize({ width: 1080, height: 472 });
+    const toggleAnimated = async name => {
+      await expect(action(name)).toBeEnabled();
+      const heights = await action(name).evaluate(async button => {
+        const card = button.closest(".ambient-artifacts");
+        const sizes = new Set([card.offsetHeight]);
+        button.click();
+        const start = performance.now();
+        do {
+          await new Promise(requestAnimationFrame);
+          sizes.add(card.offsetHeight);
+        } while (performance.now() - start < 350);
+        return [...sizes];
+      });
+      assert.ok(heights.length > 2, `${name} should animate through intermediate heights: ${heights}`);
+    };
+    await toggleAnimated("Recent activity");
     await expect(card).toContainText("Skipped without waking an agent");
     await expect(card).toContainText("Script timed out");
-    await action("1 file").click();
+    await expect(card.locator("[title]")).toHaveCount(0);
+    const composer = page.locator(".pane-bottom-chat");
+    const expanded = await card.boundingBox();
+    assert.ok(expanded.y + expanded.height <= (await composer.boundingBox()).y + 1);
+    await toggleAnimated("Recent activity");
+    await toggleAnimated("1 file");
     await expect(card).toContainText(definition.split("/").at(-1));
+    await toggleAnimated("1 file");
     await action("Pause").click();
     await expect(card).toContainText("Paused");
     await expect(card).not.toContainText("Listener 2");
-    await action("Edit rule").click();
+    await toggleAnimated("Edit rule");
+    const editor = await card.getByRole("textbox").boundingBox();
+    assert.ok(editor.y + editor.height <= (await composer.boundingBox()).y + 1);
+    await page.setViewportSize({ width: 1280, height: 720 });
     await card.getByRole("textbox").fill("Keep it paused");
     await card.getByRole("textbox").press("Control+Enter");
+    await expect.poll(() => writer.events.length).toBe(1);
     await expect(card.getByRole("textbox")).toHaveCount(0);
     assert.ok(writer.events[0].instruction.includes("Keep the Hook paused"));
     assert.ok(writer.events[0].instruction.includes("validation and hint"));
@@ -3604,8 +3685,8 @@ test("ambienthook status, activity and edits stay with the selected Hook", async
     await expect(edit).toHaveCSS("box-shadow", "none");
     await edit.fill("Weekdays only");
     await edit.press("Control+Enter");
+    await expect.poll(() => writer.events.length).toBe(2);
     await expect(edit).toHaveCount(0);
-    assert.equal(writer.events.length, 2);
     assert.ok(writer.events[1].instruction.includes(`hook.json: ${definition}`));
     assert.match(writer.events[1].instruction, /path and hint.*listener transports/);
     assert.ok(!writer.events[1].instruction.includes("Keep the Hook paused"));
@@ -3631,6 +3712,16 @@ test("ambienthook status, activity and edits stay with the selected Hook", async
     for (const name of ["Edit rule", "Pause", "Resume"]) await expect(action(name)).toHaveCount(0);
     assert.equal(writer.events.length, 2);
     assert.equal(calls.filter(c => c.command === "ambient_hook_pause").length, 2);
+
+    // The previous card must disappear before the next turn is acknowledged.
+    const sent = page.waitForRequest("**/api/control");
+    await draft.press("Enter");
+    await sent;
+    try {
+      await expect(card).toHaveCount(0);
+    } finally { acknowledge(); }
+    await expect(card).toContainText("CI review");
+    assert.equal(writer.events.at(-1).instruction, "Keep my message");
     await action("1 file").click();
     await expect(card).toContainText("hook.json");
     await action("Recent activity").click();
@@ -3638,6 +3729,171 @@ test("ambienthook status, activity and edits stay with the selected Hook", async
     await action("Sent to conversation").click();
     await expect(card).toHaveCount(0);
   } finally { await context.close(); }
+});
+
+test("ambienthook concurrent confirmations stay with their own cards", async () => {
+  const groups = ["first", "second"].map(id => {
+    const directory = `/data/ambient-hooks/owner/${id}`;
+    return { id, name: id, directory, status: "active", files: [`${directory}/hook.json`] };
+  });
+  const prompt = group => `Ambient Hook · ${group.name}\n\n---\n\nhook.json: ${group.files[0]}`;
+  const goal = prompt(groups[0]);
+  const writer = { ...snapshot("b", goal), approved: true,
+    graph: { originalGoal: goal, nodes: [{ id: "task", task: goal }], edges: [] },
+    nodes: { task: { status: "completed", revision: 1 } },
+    events: [{ type: "invalidated", human: true, sequence: 3, target: "task", instruction: prompt(groups[1]) }] };
+  const refresh = Promise.withResolvers();
+  const { page, context } = await openApp(async (route, command, body) => {
+    let result;
+    if (command === "bootstrap") result = hookBootstrap;
+    else if (command === "ambient_hook_runs") result = [{ runId: "b", name: "Ambient Hook" }];
+    else if (command === "ambient_hook_artifacts") {
+      if (groups.some(group => group.status === "paused")) await refresh.promise;
+      result = groups;
+    } else if (command === "ambient_hook_pause") {
+      groups.find(group => group.id === body.hookId).status = "paused";
+      result = { paused: true };
+    } else if (["history", "snapshot", "load_run"].includes(command) && body.runId === "b") result = writer;
+    else return false;
+    await route.fulfill({ json: { result } });
+    return true;
+  });
+  try {
+    await page.locator('.run-item[data-run-id="b"]').click();
+    const card = id => page.getByRole("region", { name: `Ambient Hook artifacts · ${id}` });
+    const button = (id, name) => card(id).getByRole("button", { name, exact: true });
+    await button("first", "Pause").click();
+    await expect(button("first", "Resume")).toBeDisabled();
+    await expect(button("second", "Pause")).toBeEnabled();
+    await button("second", "Pause").click();
+    await expect(button("second", "Resume")).toBeDisabled();
+    await expect(button("first", "Resume")).toBeDisabled();
+    refresh.resolve();
+    for (const group of groups) await expect(button(group.id, "Resume")).toBeEnabled();
+  } finally { refresh.resolve(); await context.close(); }
+});
+
+test("ambienthook keeps rule drafts across unrelated requests and rejected sends, and waits for pause readback", async () => {
+  const directory = "/data/ambient-hooks/owner/hook-123";
+  const definition = `${directory}/hook.json`;
+  const goal = `Ambient Hook · Watch CI\nRun tests.\nCheck coverage.\nReport failures.\n\n---\n\nhook.json: ${definition}`;
+  const writer = { ...snapshot("b", goal), approved: true,
+    graph: { originalGoal: goal, nodes: [{ id: "task", task: goal }], edges: [] },
+    nodes: { task: { status: "completed", revision: 1, head: "h1", instruction: "", error: null } } };
+  const deletion = Promise.withResolvers(), submission = Promise.withResolvers();
+  const reads = [Promise.withResolvers(), Promise.withResolvers()];
+  const group = { id: "hook-123", name: "Watch CI", directory, files: [definition], status: "active" };
+  let writes = 0;
+  const { context, page, calls } = await openApp(async (route, command, body) => {
+    let result;
+    if (command === "bootstrap") result = hookBootstrap;
+    else if (command === "ambient_hook_runs") result = [{ runId: "b", name: "Ambient Hook" }];
+    else if (command === "ambient_hook_artifacts") {
+      if (writes) await reads[writes - 1].promise;
+      result = [group];
+    } else if (command === "ambient_hook_pause") {
+      writes++;
+      group.status = body.paused ? "paused" : "active";
+      result = { paused: body.paused };
+    } else if (command === "delete_run") {
+      await deletion.promise;
+      result = null;
+    } else if (command === "control" && body.action === "intervene") {
+      await submission.promise;
+      await route.fulfill({ status: 400, json: { error: "Rejected" } });
+      return true;
+    } else if (["history", "snapshot", "load_run"].includes(command) && body.runId === "b") result = writer;
+    else return false;
+    await route.fulfill({ json: { result } });
+    return true;
+  }, "en", "no-preference");
+  try {
+    await page.locator('.run-item[data-run-id="b"]').click();
+    const card = page.locator("section.ambient-artifacts");
+    const action = name => card.getByRole("button", { name, exact: true });
+    await action("Edit rule").click();
+    const edit = card.getByRole("textbox");
+    await edit.fill("Notify only on release branches");
+    const before = calls.filter(c => c.command === "ambient_hook_artifacts").length;
+    await deleteHistory(page, "a");
+    await expect(action("Pause")).toBeDisabled();
+    await expect(edit).toHaveValue("Notify only on release branches");
+    deletion.resolve();
+    await expect(action("Pause")).toBeEnabled();
+    assert.equal(calls.filter(c => c.command === "ambient_hook_artifacts").length, before);
+
+    // Measure the card itself, including its inert exit frames.
+    await page.evaluate(() => {
+      window.hookFrames = [];
+      const sample = () => {
+        const card = document.querySelector("section.ambient-artifacts");
+        window.hookFrames.push(card?.offsetHeight ?? 0);
+        window.hookFrame = requestAnimationFrame(sample);
+      };
+      sample();
+    });
+    await edit.press("Control+Enter");
+    await expect(card).toHaveCount(0);
+    await page.waitForFunction(() => window.hookFrames.includes(0));
+    submission.resolve();
+    await expect(edit).toHaveValue("Notify only on release branches");
+    await expect(card.getByRole("alert")).toContainText("Could not send");
+    await expect(action("Pause")).toBeEnabled();
+    await page.waitForFunction(() => {
+      const zero = window.hookFrames.indexOf(0);
+      return zero > 0 && new Set(window.hookFrames.slice(zero)).size > 3;
+    });
+    const heights = await page.evaluate(() => { cancelAnimationFrame(window.hookFrame); return window.hookFrames; });
+    assert.ok(new Set(heights.slice(0, heights.indexOf(0))).size > 2, "exit should shrink the card");
+
+    for (const [index, name] of ["Pause", "Resume"].entries()) {
+      const read = page.waitForRequest("**/api/ambient_hook_artifacts");
+      await action(name).click();
+      await read;
+      const next = action(index ? "Pause" : "Resume");
+      await expect(card.getByRole("status")).toHaveText(index ? "Pending activation" : "Paused");
+      await expect(next).toBeDisabled();
+      await expect(next).toHaveAttribute("aria-busy", "true");
+      await next.evaluate(button => button.click());
+      reads[index].resolve();
+      await expect(next).toBeEnabled();
+      assert.equal(writes, index + 1);
+    }
+    await expect(edit).toHaveValue("Notify only on release branches");
+
+    // Scrolling up during a reveal must take ownership from the bottom pin.
+    await page.setViewportSize({ width: 1080, height: 340 });
+    await action("Edit rule").click();
+    await expect(card.locator("textarea")).toHaveCount(0);
+    const scrollTrace = await action("1 file").evaluate(async button => {
+      const scroll = button.closest(".initial-query-scroll");
+      const frames = [];
+      const sample = () => frames.push([scroll.scrollTop, scroll.scrollHeight - scroll.clientHeight, scroll.dataset.transcriptFollowing]);
+      // A reader may already be slightly above the latest message before opening the panel.
+      scroll.dispatchEvent(new WheelEvent("wheel", { bubbles: true, deltaY: -12 }));
+      scroll.scrollTop -= 12;
+      sample();
+      button.click();
+      const start = performance.now();
+      let moved = false;
+      do {
+        await new Promise(requestAnimationFrame);
+        sample();
+        if (!moved && scroll.scrollTop > 20) {
+          scroll.dispatchEvent(new WheelEvent("wheel", { bubbles: true, deltaY: -100 }));
+          scroll.scrollTop = 0;
+          moved = true;
+        }
+      } while (performance.now() - start < 450);
+      return { moved, frames, distance: scroll.scrollHeight - scroll.clientHeight - scroll.scrollTop };
+    });
+    assert.ok(scrollTrace.moved && scrollTrace.distance > 20, `the card must not pull a reader back to the bottom: ${JSON.stringify(scrollTrace)}`);
+  } finally {
+    deletion.resolve();
+    submission.resolve();
+    for (const read of reads) read.resolve();
+    await context.close();
+  }
 });
 
 test("ambienthook Chinese Direct slash command retries and restores Windows artifacts from a follow-up", async () => {
@@ -3690,10 +3946,9 @@ test("ambienthook Chinese Direct slash command retries and restores Windows arti
     await message.hover();
     await message.getByRole('button', { name: '复制消息' }).click();
     await page.waitForFunction(() => window.copiedTexts.length === 2);
-    const summary = `Ambient Hook · ${description}`;
-    assert.equal(await page.evaluate(() => window.copiedTexts[1]), summary);
+    assert.equal(await page.evaluate(() => window.copiedTexts[1]), description);
     await message.getByRole('button', { name: '修改消息并回退重试' }).click();
-    await expect(page.locator('.chat-bubble-user textarea')).toHaveValue(summary);
+    await expect(page.locator('.chat-bubble-user textarea')).toHaveValue(description);
   } finally { await context.close(); }
 });
 

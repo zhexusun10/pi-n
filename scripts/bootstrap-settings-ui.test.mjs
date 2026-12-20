@@ -534,7 +534,7 @@ test("Harness offers four Code Mode options and persists the selection across Se
       assert.deepEqual(await menu.getByRole("option").allInnerTexts(), modes);
       await menu.getByRole("option", { name: label, exact: true }).click();
       await until(async () => await field.isEnabled() && await field.innerText() === label);
-      assert.equal(await description.count(), 1);
+      assert.equal(await description.count(), label === "Code Mode only" ? 0 : 1);
       assert.equal(await reload.isEnabled(), true);
       assert.match(await row.innerText(), /Direct call/);
       assert.match(await search.innerText(), label === "Off" ? /Tool search · Per-tool overrides/ : /Code Mode · Per-tool overrides/);

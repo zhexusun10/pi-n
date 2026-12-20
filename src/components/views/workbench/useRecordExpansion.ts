@@ -104,6 +104,7 @@ export function useRecordExpansion({
         finishResize();
       }, SUMMARY_DISCLOSURE_DURATION_MS + 100);
     } else if (expanded && card) {
+      let revealTop = chatScrollRef.current?.scrollTop ?? 0;
       let previousCardHeight = !followOutput && card.matches(".thinking-card, .tool-call-card.codemode")
         ? card.getBoundingClientRect().height : undefined;
       const reveal = () => {
@@ -123,6 +124,10 @@ export function useRecordExpansion({
           }
           return;
         }
+        // A reader who started above Latest is already not following. If
+        // they scroll back past our last reveal, don't undo it on the next
+        // animation frame (or the final measurement after the transition).
+        if (scroll.scrollTop < revealTop - 1) return;
         const viewport = getConversationViewport(scroll);
         const header = card.querySelector<HTMLElement>("[aria-expanded]") ?? card;
         const headerBounds = header.getBoundingClientRect();
@@ -163,7 +168,8 @@ export function useRecordExpansion({
         if (delta > 0) {
           const prevTop = scroll.scrollTop;
           scroll.scrollTop += delta;
-          lastScrollTopRef.current = scroll.scrollTop;
+          revealTop = scroll.scrollTop;
+          lastScrollTopRef.current = revealTop;
           prevScrollHeightRef.current = scroll.scrollHeight;
           if (scroll.scrollTop !== prevTop) {
             scroll.dispatchEvent(new Event(TRANSCRIPT_SCROLL_ADJUSTED_EVENT));

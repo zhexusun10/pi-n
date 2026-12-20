@@ -26,6 +26,8 @@ hook.json 顶层必须有 on，并至少设置 handler 或 prompt 之一，也�
 
 按需查阅 @@REFERENCE@@ 下的 events.md（监听与 HTTP）、inputs.md（组合输入）、targets.md（Compile 和模型设置）、history.md（本机历史记录位置，只读）。
 
+写入 hook.json 前，按需检查脚本语法和关键业务逻辑。可使用模拟数据进行隔离验证，不读取 connection.json、不向真实 Hook 发送测试事件、不修改真实状态、不产生外部副作用。
+
 @@CHECK@@
 若 retryable 为 true，稍后重查。invalid 时用 path 定位字段，按 hint 或 error 修正原文件并重查。finished 表示 Hook 已永久结束，验收成功，不要重建。
-按返回字段核对事件、监听方式（listenerTransports）、是否设置了 handler 和默认消息、defaultTarget 及目标对话 ID。active 且配置符合需求即可结束。验收只确认配置状态，无法验证业务结果或动态去向。不要读取含令牌的 connection.json 或发送测试事件。
+按返回字段核对事件、监听方式（listenerTransports）、是否设置了 handler 和默认消息、defaultTarget 及目标对话 ID。active 且配置符合需求即可结束。

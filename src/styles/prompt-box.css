@@ -902,7 +902,7 @@
   line-height: 1.4; white-space: nowrap; pointer-events: none; opacity: 0;
 }
 @media (hover: hover) {
-  .composer-tool-items button:hover .composer-tool-tip { opacity: 1; }
+  .composer-tool-items button:not([data-tool="hook"]):hover .composer-tool-tip { opacity: 1; }
 }
 .composer-tool-items button:focus-visible .composer-tool-tip { opacity: 1; }
 @media (prefers-reduced-motion: no-preference) {

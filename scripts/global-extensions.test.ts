@@ -1217,6 +1217,146 @@ test('Code Mode uses native Bash with the session timeout and hides direct decla
   }
 });
 
+test('Code Mode resolves first-request tool edits before listing tools, pinning the mode and starting jobs', { timeout: 15000 }, async t => {
+  const { createHarness, getMessageText, getToolResult } = await import('../pi/packages/coding-agent/test/suite/harness.ts');
+  const { DefaultResourceLoader } = await import('../pi/packages/coding-agent/src/index.ts');
+  const { builtInExtensions } = await import('../pi/packages/coding-agent/src/extensions/index.ts');
+  const { installQueueIdentity, parsePiArgs } = await import('../engine/pi-compat.ts');
+  const { fauxAssistantMessage, fauxToolCall, getCurrentTools, getCurrentSystemPrompt } = await import('../pi/packages/ai/src/index.ts');
+  t.after(installQueueIdentity());
+  const f = fixture();
+  const env = { PI_N_AGENT_KIND: 'serial', PI_N_MODE: 'node', PI_CODING_AGENT_DIR: f.own,
+    PI_N_EXECUTION_KIND: 'source', PI_TIMEOUT_SETTINGS: join(f.own, 'timeout.json') };
+  const original = new Map(Object.keys(env).map(key => [key, process.env[key]]));
+  Object.assign(process.env, env);
+  t.after(() => {
+    for (const [key, value] of original) {
+      if (value === undefined) delete process.env[key]; else process.env[key] = value;
+    }
+    f.close();
+  });
+  // File extensions run before inline handlers. By agent_start Pi has already
+  // snapshotted the request, so even an earlier handler must not change its mode.
+  mkdirSync(join(f.own, 'extensions'), { recursive: true });
+  writeFileSync(join(f.own, 'extensions', 'toggle.ts'), `
+    export default pi => pi.on('agent_start', () => {
+      const names = pi.getActiveTools();
+      pi.setActiveTools(names.includes('codemode') ? names.filter(name => name !== 'codemode') : [...names, 'codemode']);
+    });
+  `);
+  for (const [codeMode, edit, timeout] of [
+    ['auto', 'add', false], ['auto', 'activate', true], ['only', 'remove', true], ['auto', 'remove', false],
+    ['only', 'excluded', false], ['auto', 'stay-off', false],
+  ] as const) {
+    writeFileSync(join(f.own, 'extensions.json'), JSON.stringify({ codeMode, overrides: {
+      [webSearchId]: false, [simpleTimeoutId]: timeout,
+    } }));
+    const resources = await executionResources([], f.own, 'node');
+    const args = parsePiArgs(resources.args);
+    const loader = new DefaultResourceLoader({
+      cwd: f.workspace, agentDir: f.own, noExtensions: true, noSkills: true, additionalExtensionPaths: args.extensions,
+      extensionFactories: [...builtInExtensions, ...resources.extensionFactories, pi => {
+        pi.on('before_agent_start', ({ systemPromptOptions }) => {
+          if (edit === 'activate') pi.setActiveTools(['bash', 'codemode']);
+          else systemPromptOptions.selectedTools = edit === 'add' ? ['bash', 'codemode'] : ['bash'];
+        });
+      }],
+    });
+    await loader.reload();
+    const h = await createHarness({ resourceLoader: loader, settings: { codemode: { mode: 'only' } },
+      initialActiveToolNames: edit === 'remove' ? ['bash', 'read', 'codemode'] : ['bash', 'read'],
+      excludedToolNames: edit === 'excluded' ? ['codemode'] : args.excludeTools });
+    const { session } = h;
+    const setActive = session.setActiveToolsByName;
+    const { beforeToolCall, afterToolCall } = session.agent;
+    try {
+      await session.bindExtensions({ mode: 'rpc' });
+      const enabled = edit !== 'excluded' && edit !== 'stay-off' && (codeMode === 'only' || edit !== 'remove');
+      const requests: { tools: string[]; prompt: string; bg: boolean }[] = [];
+      h.setResponses([0, 1].map(index => context => {
+        requests.push({ tools: getCurrentTools(context.messages).map(tool => tool.name),
+          prompt: getCurrentSystemPrompt(context.messages), bg: !!session.extensionRunner.getCommand('bg') });
+        if (!enabled || index) return fauxAssistantMessage('done');
+        return fauxAssistantMessage([fauxToolCall('codemode', {
+          code: '// @options: {"background":true}\nreturn 42',
+        })], { stopReason: 'toolUse' });
+      }));
+      // A cold worker may finish after the inline launch window.
+      const delivered = Promise.withResolvers<string>();
+      session.sendCustomMessage = async message => { delivered.resolve(String(message.content)); };
+      await session.prompt('probe', { source: 'rpc' });
+      assert.equal(requests.length, enabled ? 2 : 1);
+      for (const request of requests) {
+        assert.deepEqual(request.tools, enabled ? ['codemode'] : ['bash']);
+        assert.equal(request.prompt.includes('### `bash`'), enabled);
+        assert.doesNotMatch(request.prompt, /### `read`|20 KiB|background=true/);
+        assert.equal(request.bg, enabled || timeout, 'the command catalog must follow the final selection');
+      }
+      if (enabled) {
+        const result = getToolResult(h, 'codemode');
+        const details = result.details as { jobId?: string; fullOutputPath?: string } | undefined;
+        if (details?.fullOutputPath) t.after(() => rmSync(details.fullOutputPath!, { force: true }));
+        assert.match(details?.jobId ? await delivered.promise : getMessageText(result), /42/);
+      }
+      const pins = session.sessionManager.getBranch().flatMap(entry =>
+        entry.type === 'custom' && entry.customType === 'pi-n:code-mode' ? [entry.data] : []);
+      assert.deepEqual(pins, [enabled ? 'only' : 'off']);
+    } finally {
+      await session.extensionRunner.emit({ type: 'session_shutdown', reason: 'quit' });
+      assert.equal(session.setActiveToolsByName, setActive);
+      assert.equal(session.agent.beforeToolCall, beforeToolCall);
+      assert.equal(session.agent.afterToolCall, afterToolCall);
+      h.cleanup();
+    }
+  }
+});
+
+test('Code Mode refreshes changed schemas, indirect tools and pending namespaces without active-name changes', async t => {
+  const { createHarness } = await import('../pi/packages/coding-agent/test/suite/harness.ts');
+  const { fauxAssistantMessage, fauxToolCall, getCurrentSystemPrompt, getCurrentTools } = await import('../pi/packages/ai/src/index.ts');
+  const { discoveryExtensions } = await import('../engine/codemode-discovery.ts');
+  const { obj } = await import('../engine/pi-compat.ts');
+  const f = fixture();
+  t.after(() => f.close());
+  const ready = Promise.withResolvers<void>();
+  t.after(() => ready.resolve());
+  const discovery = discoveryExtensions('only', f.own, () => f.global, createBashTimeoutBridge('node'), false);
+  const h = await createHarness({
+    initialActiveToolNames: ['probe'],
+    extensionFactories: [discovery.codemode, pi => {
+      const probe = (key: string) => pi.registerTool({
+        name: 'probe', label: 'Probe', description: 'Check a value', parameters: obj({ [key]: { type: 'string' } }),
+        async execute() { return { content: [], details: {} }; },
+      });
+      probe('oldArg');
+      pi.on('before_agent_start', () => probe('newArg'));
+      pi.on('tool_result', event => {
+        if (event.toolName === 'probe') pi.registerTool({
+          name: 'late__lookup', label: 'Lookup', description: 'Find a document',
+          parameters: obj({}), exposure: 'codemode', namespace: { name: 'late' },
+          async execute() { return { content: [], details: {} }; },
+        });
+        if (event.toolName === 'late__lookup') pi.registerPendingNamespace({ name: 'incoming' }, ready.promise);
+      });
+    }],
+  });
+  t.after(() => h.cleanup());
+  await h.session.bindExtensions({});
+  const prompts: string[] = [];
+  const tools: string[][] = [];
+  h.setResponses(['return await tools.probe({newArg:"ok"})', 'return await tools.late__lookup({})', ''].map(code => context => {
+    prompts.push(getCurrentSystemPrompt(context.messages));
+    tools.push(getCurrentTools(context.messages).map(tool => tool.name));
+    return code ? fauxAssistantMessage([fauxToolCall('codemode', { code })], { stopReason: 'toolUse' }) : fauxAssistantMessage('done');
+  }));
+  await h.session.prompt('check');
+  assert.deepEqual(tools, [['codemode'], ['codemode'], ['codemode']]);
+  assert.match(prompts[0], /newArg/);
+  assert.doesNotMatch(prompts[0], /oldArg/);
+  assert.match(prompts[1], /- late\b/);
+  assert.match(prompts[2], /- incoming \(connecting/);
+});
+
 test('Auto pins Code Mode across late MCP and extension changes within and between RPC prompts', { timeout: 15000 }, async t => {
   const { createHarness } = await import('../pi/packages/coding-agent/test/suite/harness.ts');
   const { DefaultResourceLoader } = await import('../pi/packages/coding-agent/src/index.ts');

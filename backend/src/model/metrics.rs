@@ -40,7 +40,26 @@ pub struct TokenUsage {
 }
 
 impl TokenUsage {
-    /// Read one assistant message's reported counters. Provider totals are not
+    // Pi rolls nested calls into their parent's toolResult. Count that message
+    // once, not the child execution events, and include post-receipt charges.
+    // Neither source is an assistant turn or a context-window measurement.
+    fn tool_usage(event: &serde_json::Value) -> Option<&serde_json::Value> {
+        let usage = match event["type"].as_str() {
+            Some("message_end") if event["message"]["role"] == "toolResult" => &event["message"]["usage"],
+            Some("entry_appended") if event["entry"]["type"] == "usage"
+                && event["entry"]["kind"] == "codemode" => &event["entry"]["usage"],
+            _ => return None,
+        };
+        usage.is_object().then_some(usage)
+    }
+
+    pub(crate) fn accumulate_tool_usage(&mut self, event: &serde_json::Value) -> bool {
+        let Some(usage) = Self::tool_usage(event) else { return false };
+        self.accumulate(&Self::from_message_usage(usage));
+        true
+    }
+
+    /// Read one message's reported counters. Provider totals are not
     /// assumed additive: Pi reports each category separately.
     pub(crate) fn from_message_usage(u: &serde_json::Value) -> TokenUsage {
         let count = |key: &str| u.get(key).and_then(|v| v.as_u64()).unwrap_or(0) as usize;
@@ -353,11 +372,15 @@ fn fold_execution_metric_event(
                 metrics.duration_seconds += elapsed / 1000.0;
             }
         }
+        "entry_appended" => {
+            metrics.usage.accumulate_tool_usage(value);
+        }
         "message_start" | "message_end" => {
             let Some(message) = value.get("message") else {
                 return;
             };
             if message.get("role").and_then(|role| role.as_str()) != Some("assistant") {
+                metrics.usage.accumulate_tool_usage(value);
                 return;
             }
             if let Some(model) = message
@@ -484,8 +507,7 @@ pub(crate) struct MetricStream {
 
 impl MetricStream {
     fn line(&mut self, line: &str) -> bool {
-        if !line_advances_live_metrics(line) { return false; }
-        let Ok(value) = serde_json::from_str(line.trim()) else { return false };
+        let Some(value) = live_metric_event(line) else { return false };
         fold_execution_metric_event(&mut self.metrics, Some(&mut self.observed), &value);
         true
     }
@@ -837,13 +859,22 @@ const LIVE_METRIC_MARKERS: [&str; 9] = [
     "\"tool_execution_end\"",
 ];
 
-fn line_advances_live_metrics(line: &str) -> bool {
-    let trimmed = line.trim();
-    !trimmed.is_empty()
-        && !trimmed.starts_with("[stderr]")
-        && LIVE_METRIC_MARKERS
-            .iter()
-            .any(|marker| trimmed.contains(marker))
+fn live_metric_event(line: &str) -> Option<serde_json::Value> {
+    let line = line.trim();
+    if line.is_empty() || line.starts_with("[stderr]") {
+        return None;
+    }
+    // Most appended entries are not charges. Avoid parsing large store writes
+    // and never create empty metrics just because a stored value matched.
+    let charge = line.contains("\"entry_appended\"") && line.contains("\"codemode\"") && line.contains("\"usage\"");
+    if !charge && !LIVE_METRIC_MARKERS.iter().any(|marker| line.contains(marker)) {
+        return None;
+    }
+    let event: serde_json::Value = serde_json::from_str(line).ok()?;
+    if event["type"] == "entry_appended" && TokenUsage::tool_usage(&event).is_none() {
+        return None;
+    }
+    Some(event)
 }
 
 /// Fold one streamed chunk into the running attempt's metrics.
@@ -854,12 +885,7 @@ fn line_advances_live_metrics(line: &str) -> bool {
 pub(crate) fn accumulate_live_metrics(execution: &mut Execution, text: &str) -> bool {
     let mut before: Option<Option<ExecutionMetrics>> = None;
     for line in text.lines() {
-        if !line_advances_live_metrics(line) {
-            continue;
-        }
-        let Ok(value) = serde_json::from_str::<serde_json::Value>(line.trim()) else {
-            continue;
-        };
+        let Some(value) = live_metric_event(line) else { continue };
         if before.is_none() {
             before = Some(execution.metrics.clone());
         }

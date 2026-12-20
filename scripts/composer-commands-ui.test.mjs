@@ -1834,7 +1834,10 @@ test("ambienthook slash stays inline and the toolbar passes localized context to
       assert.doesNotMatch(template, /scripts\/(?:main|watch)\.py/);
       assert.doesNotMatch(template, /prepare_ambient_hook|ambient_hook_draft|contextId|\/definition|注册接口|编辑令牌|editor token/i);
       assert.ok(template.includes('"target":"current"') && template.includes('defaultTarget'));
-      assert.match(template, locale === "zh-CN" ? /不要读取含令牌的 connection\.json/ : /Never open connection\.json/);
+      assert.match(template, locale === "zh-CN" ? /模拟数据进行隔离验证/ : /in isolation with mock data/);
+      assert.match(template, locale === "zh-CN"
+        ? /不读取 connection\.json、不向真实 Hook 发送测试事件/
+        : /Do not read connection\.json, send test events to live Hooks/);
       assert.match(template, locale === "zh-CN" ? /先保存程序/ : /save the programs first/);
       assert.match(template, locale === "zh-CN" ? /写完后运行以下命令检查配置/ : /After saving, run this command/);
       assert.doesNotMatch(template, /report\.ready|最小例子/);

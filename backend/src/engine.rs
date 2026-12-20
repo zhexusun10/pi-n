@@ -2152,7 +2152,7 @@ fn run_turn(
                             bridge.finish_background(id);
                         }
                         project_background_end(event, tool);
-                    } else if allow_background && background.is_intermediate(event) {
+                    } else if allow_background && !background.project(event) {
                         continue;
                     }
                     if let Some(bridge) = file_evidence.as_mut() {

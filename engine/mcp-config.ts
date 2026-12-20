@@ -1,4 +1,4 @@
-import type { CodeMode } from './global-extensions.ts';
+import type { CodeMode } from './codemode-discovery.ts';
 import { existsSync, readFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { samePath } from './path-identity.mjs';

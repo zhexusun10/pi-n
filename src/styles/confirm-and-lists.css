@@ -670,9 +670,18 @@
   transition: none;
 }
 
+/* Stop at the fade while more cards remain. At the end, reserve shadow
+   space before the end marker so it still tracks the visible list edge. */
 .sidebar:not(.is-collapsed) .runs-list.is-dragging {
-  margin-bottom: calc(-1 * var(--drag-shadow-bleed));
-  max-height: calc(100cqh + 2 * var(--drag-shadow-bleed));
+  --bottom-bleed: 0px;
+  padding-bottom: 0;
+  row-gap: var(--bottom-bleed);
+  margin-bottom: calc(-1 * var(--bottom-bleed));
+  max-height: calc(100cqh + var(--drag-shadow-bleed) + var(--bottom-bleed));
+}
+
+.sidebar:not(.is-collapsed) .runs-list.is-dragging:not([data-more-below]) {
+  --bottom-bleed: var(--drag-shadow-bleed);
 }
 
 .projects-list.is-dragging .project-workspace-item:not(.is-drag-source),

@@ -312,7 +312,7 @@ export function stageDesktopEngine(sourceRoot, stagedRuntime) {
 
 /**
  * Stage a lean, production-only Pi runtime for desktop bundles:
- * - Omits `.git/`, `apps/`, non-core packages, `dist/`, `test/`, `docs/`, `examples/`
+ * - Omits `.git/`, `apps/`, non-core packages, `dist/`, `test/`, `examples/` and non-runtime docs
  * - Copies only runtime-reachable `pi/node_modules` dependencies (no devDependencies)
  * - Skips docs, declarations, maps and duplicate SDK sources before copying dependencies
  * - Materializes lightweight workspace binding stubs (`package.json` only) instead of
@@ -354,6 +354,11 @@ export function stageLeanPiRuntime({
         join(destPkgRoot, 'THIRD_PARTY_NOTICES'),
         portableCopyOptions,
       );
+    }
+    // The native tool description and validation errors link to this local reference.
+    if (pkgDir === 'coding-agent') {
+      mkdirSync(join(destPkgRoot, 'docs'), { recursive: true });
+      cpSync(join(srcPkgRoot, 'docs', 'codemode.md'), join(destPkgRoot, 'docs', 'codemode.md'));
     }
     if (pkgDir === 'ai') {
       const modelDataScript = join(srcPkgRoot, 'scripts', 'model-data.ts');

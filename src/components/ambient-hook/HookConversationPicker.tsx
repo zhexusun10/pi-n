@@ -79,7 +79,7 @@ export function HookConversationPicker({ index, repository, runId, selected, onC
         const Icon = runModes[id] === "graph" ? Workflow : MessageSquare;
         const hint = idHint(id, peers);
         const label = hint ? `${title} · ${hint}` : title;
-        return <button type="button" key={id} title={label} aria-label={choice ? t("更换对话：{0}", label) : label}
+        return <button type="button" key={id} aria-label={choice ? t("更换对话：{0}", label) : label}
           onClick={() => {
             onChange(choice ? "" : id);
             requestAnimationFrame(() => (choice ? searchRef.current : results.current?.querySelector("button"))?.focus());

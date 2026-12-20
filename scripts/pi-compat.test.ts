@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { execFileSync } from 'node:child_process';
-import { accessSync, readFileSync, writeFileSync, mkdtempSync, mkdirSync, existsSync, rmSync, symlinkSync } from 'node:fs';
+import { accessSync, readFileSync, readdirSync, writeFileSync, mkdtempSync, mkdirSync, existsSync, rmSync, symlinkSync } from 'node:fs';
 import { tmpdir, homedir } from 'node:os';
 import { buildSessionContext, loadEntriesFromFile, SessionManager } from '../pi/packages/coding-agent/src/core/session-manager.ts';
 import { AgentSession } from '../pi/packages/coding-agent/src/core/agent-session.ts';
@@ -953,6 +953,28 @@ test('bundled pi-simple-timeout cooperates with pi-n-workspace-policy without ba
   }
 });
 
+test('inline codemode closes and removes its temporary log before returning', async t => {
+  const { bindBashOutputDirectory } = await import('../engine/bash-output-path.mjs');
+  const dir = mkdtempSync(join(tmpdir(), 'pi-n-inline-script-'));
+  const jobs = new ForegroundJobs(() => assert.fail('unexpected launch'), () => assert.fail('unexpected delivery'));
+  t.after(async () => {
+    await jobs.shutdown();
+    bindBashOutputDirectory({ noSession: true });
+    rmSync(dir, { recursive: true, force: true });
+  });
+  bindBashOutputDirectory({ mode: 'rpc', sessionDir: dir });
+  const result = { content: [], details: { calls: [] } };
+  const run = () => jobs.startScript({ toolCallId: 'inline', background: true }, undefined,
+    async () => result, () => assert.fail('unexpected receipt'));
+  assert.equal(await run(), result);
+  assert.deepEqual(readdirSync(dir), []);
+  const opening = run();
+  const aborted = assert.rejects(opening, /aborted/);
+  await jobs.shutdown();
+  await aborted;
+  assert.deepEqual(readdirSync(dir), []);
+});
+
 test('codemode preserves Pi options and delivers background results with the Bash plugin off', { timeout: 15_000 }, async t => {
   const dir = mkdtempSync(join(tmpdir(), 'pi-n-codemode-'));
   const previous = process.env.PI_TIMEOUT_SETTINGS;
@@ -1112,6 +1134,7 @@ for (const launch of ['explicit', 'steer']) test(`stopping a background codemode
   });
   t.after(async () => { await bridge.jobs?.shutdown(); harness.cleanup(); });
   const { session } = harness;
+  const { beforeToolCall, afterToolCall } = session.agent;
   await session.bindExtensions({ mode: 'rpc' });
   let deliveries = 0;
   session.sendCustomMessage = async () => { deliveries++; };
@@ -1125,6 +1148,9 @@ for (const launch of ['explicit', 'steer']) test(`stopping a background codemode
   await turn;
   const { jobId, fullOutputPath } = getToolResult(harness, 'codemode').details as any;
   if (fullOutputPath) t.after(() => rmSync(fullOutputPath, { force: true }));
+  const owner = bridge.jobs;
+  await session.bindExtensions({ mode: 'rpc' });
+  assert.ok(bridge.jobs === owner, 'rebinding a live session must keep the same /bg registry');
   assert.ok(await bridge.jobs!.stop(jobId));
   const entries = session.sessionManager.getBranch();
   const stop = entries.find(entry => entry.type === 'custom' && entry.customType === 'pi-n:background-stop');
@@ -1139,6 +1165,9 @@ for (const launch of ['explicit', 'steer']) test(`stopping a background codemode
     { id: 'stop/2', name: 'bash', status: 'cancelled', durationMs: 34 },
   ]);
   assert.deepEqual(entries.flatMap(entry => entry.type === 'usage' && entry.kind === 'codemode' ? [entry.usage.totalTokens] : []), [3]);
+  await session.extensionRunner.emit({ type: 'session_shutdown', reason: 'quit' });
+  assert.equal(session.agent.beforeToolCall, beforeToolCall);
+  assert.equal(session.agent.afterToolCall, afterToolCall);
 });
 
 test('explicit background codemode filters the actual result once before logging or delivery', { timeout: 15000 }, async t => {
@@ -1316,6 +1345,103 @@ test('a foreground codemode result cannot be promoted while an aborted child is 
   await Promise.all([turn, cleaned.promise]);
   assert.deepEqual(getToolResult(harness, 'codemode').content, [{ type: 'text', text: 'native result' }]);
   assert.equal(deliveries, 0);
+});
+
+test('codemode keeps same-ID tool dispatch and usage in the owning session', { timeout: 10000 }, async t => {
+  const { createHarness, getMessageText, getToolResult } = await import('../pi/packages/coding-agent/test/suite/harness.ts');
+  const { fauxAssistantMessage, fauxToolCall } = await import('../pi/packages/ai/src/index.ts');
+  t.after(installQueueIdentity());
+  const bridge = createBashTimeoutBridge('direct');
+  const visits: string[] = [];
+  const echo = (host: string, tokens: number) => ({
+    name: 'echo', label: 'Echo', description: 'Identify the host', parameters: obj({}),
+    async execute(id: string) {
+      visits.push(host + ':' + id);
+      return { content: [{ type: 'text' as const, text: host }], details: {},
+        usage: { ...fauxAssistantMessage('').usage, input: tokens, totalTokens: tokens } };
+    },
+  });
+  const child = await createHarness({
+    provider: 'inner-host', initialActiveToolNames: ['relay', 'echo'],
+    extensionFactories: [pi => {
+      pi.registerTool(echo('child', 3));
+      pi.registerTool({
+        name: 'relay', label: 'Relay', description: 'Call a local tool', parameters: obj({}),
+        async execute(_id, _args, _signal, _update, ctx) {
+          const call = await ctx.executeTool('echo', {});
+          return { content: call.result.content, details: {} };
+        },
+      });
+    }],
+  });
+  t.after(() => child.cleanup());
+  await child.session.bindExtensions({ mode: 'rpc' });
+  child.setResponses([fauxAssistantMessage([fauxToolCall('relay', {}, { id: 'same' })], { stopReason: 'toolUse' }),
+    fauxAssistantMessage('done')]);
+  const parent = await createHarness({
+    provider: 'outer-host', initialActiveToolNames: ['delegate', 'echo', 'codemode'],
+    extensionFactories: [
+      pi => createCodemodeExtension()(withBackgroundCodemode(pi, bridge, false)),
+      pi => {
+        pi.registerTool(echo('parent', 7));
+        pi.registerTool({
+          name: 'delegate', label: 'Delegate', description: 'Run an in-process session', parameters: obj({}),
+          async execute() {
+            await child.session.prompt('use your tool', { source: 'rpc' });
+            return { content: getToolResult(child, 'relay').content, details: {} };
+          },
+        });
+      },
+    ],
+  });
+  t.after(async () => { await bridge.jobs?.shutdown(); parent.cleanup(); });
+  await parent.session.bindExtensions({ mode: 'rpc' });
+  const code = 'return [await tools.delegate({}), await tools.echo({})]';
+  parent.setResponses([fauxAssistantMessage([fauxToolCall('codemode', { code }, { id: 'same' })], { stopReason: 'toolUse' }),
+    fauxAssistantMessage('done')]);
+  await parent.session.prompt('delegate', { source: 'rpc' });
+  assert.deepEqual(visits, ['child:same/1', 'parent:same/2']);
+  assert.equal(getMessageText(getToolResult(child, 'relay')), 'child');
+  assert.equal(getToolResult(child, 'relay').usage?.totalTokens, 3);
+  assert.equal(getToolResult(parent, 'codemode').usage?.totalTokens, 7);
+});
+
+test('promoted codemode keeps the usage but not the output when result processing throws', { timeout: 10000 }, async t => {
+  const { createHarness } = await import('../pi/packages/coding-agent/test/suite/harness.ts');
+  const { fauxAssistantMessage, fauxToolCall } = await import('../pi/packages/ai/src/index.ts');
+  t.after(installQueueIdentity());
+  const bridge = createBashTimeoutBridge('direct');
+  const started = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const h = await createHarness({
+    initialActiveToolNames: ['codemode'],
+    extensionFactories: [pi => withBackgroundCodemode(pi, bridge, false).registerTool({
+      name: 'codemode', label: 'Script', description: 'Test sandbox', parameters: obj({ code: { type: 'string' } }),
+      async execute() {
+        started.resolve();
+        await release.promise;
+        return { content: [{ type: 'text', text: 'private-output' }], details: { calls: [], secret: 'private-metadata' },
+          usage: { ...fauxAssistantMessage('').usage, input: 13, totalTokens: 13 } };
+      },
+    })],
+  });
+  t.after(async () => { release.resolve(); await bridge.jobs?.shutdown(); h.cleanup(); });
+  h.session.agent.afterToolCall = async () => { throw new Error('private-error'); };
+  await h.session.bindExtensions({ mode: 'rpc' });
+  const delivered = Promise.withResolvers<Parameters<typeof h.session.sendCustomMessage>[0]>();
+  h.session.sendCustomMessage = async message => { delivered.resolve(message); };
+  h.setResponses([fauxAssistantMessage([fauxToolCall('codemode', { code: 'return 1' })], { stopReason: 'toolUse' }),
+    fauxAssistantMessage('waiting')]);
+  const turn = h.session.prompt('run', { source: 'rpc' });
+  await started.promise;
+  bridge.jobs!.foreground.steer();
+  await turn;
+  release.resolve();
+  const message = await delivered.promise;
+  assert.match(String(message.content), /Could not process the background tool result/);
+  assert.doesNotMatch(JSON.stringify(message), /private-/);
+  assert.deepEqual(h.sessionManager.getBranch().flatMap(entry =>
+    entry.type === 'usage' && entry.kind === 'codemode' ? [entry.usage.totalTokens] : []), [13]);
 });
 
 test('a promoted codemode script keeps its deadline, partial output and child cancellation', { timeout: 10000 }, async t => {

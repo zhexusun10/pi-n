@@ -20,21 +20,28 @@ export function bindSteerTools(agent: Pick<Agent, 'beforeToolCall' | 'afterToolC
   const after = agent.afterToolCall;
   const prepared = new Map<string, Prepared>();
   const promoted = new WeakSet<Prepared['toolCall']>();
-  agent.beforeToolCall = async (context, signal) => {
+  const prepare: NonNullable<Agent['beforeToolCall']> = async (context, signal) => {
     const verdict = await before?.(context, signal);
     const { id, name } = context.toolCall;
     if (!verdict?.block && !signal?.aborted && (name === 'bash' || name === 'codemode')) prepared.set(id, context);
     return verdict;
   };
-  agent.afterToolCall = async (context, signal) => {
+  const complete: NonNullable<Agent['afterToolCall']> = async (context, signal) => {
     prepared.delete(context.toolCall.id);
     // A promoted call still needs its protocol receipt, but extensions should
     // observe the actual result exactly once, not filter the receipt instead.
     if (promoted.delete(context.toolCall)) return undefined;
     return after?.(context, signal);
   };
+  agent.beforeToolCall = prepare;
+  agent.afterToolCall = complete;
   return {
     clear: () => prepared.clear(),
+    dispose() {
+      prepared.clear();
+      if (agent.beforeToolCall === prepare) agent.beforeToolCall = before;
+      if (agent.afterToolCall === complete) agent.afterToolCall = after;
+    },
     owns: (id: string) => prepared.has(id),
     promote(id: string): Finalize {
       const context = prepared.get(id)!;

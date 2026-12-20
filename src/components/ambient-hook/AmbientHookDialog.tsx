@@ -1,10 +1,11 @@
 import { useContext, useId, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { motion, useIsPresent, useReducedMotion } from "motion/react";
+import { AnimatePresence, motion, useIsPresent, useReducedMotion } from "motion/react";
 import { ArrowRight, Folder, LoaderCircle, Radio, X } from "lucide-react";
 import { HookConversationPicker } from "./HookConversationPicker";
 import { HookTargetMenu, type HookTarget } from "./HookTargetMenu";
 import { useDialogFocus } from "../../hooks/useDialogFocus";
+import { LazyConfirmModal } from "../modals/lazyDialogs";
 import { t } from "../../i18n";
 import type { HookDestination } from "../../services/ambientHook";
 import { ComposerModels } from "../../services/composerCommands";
@@ -23,14 +24,20 @@ export function AmbientHookDialog({ repository, runId, direct, onSend, onClose }
   const reduceMotion = useReducedMotion();
   const titleId = useId();
   const [description, setDescription] = useState("");
-  const [target, setTarget] = useState<HookTarget>(runId ? "current" : "auto");
+  const defaultTarget = runId ? "current" : "auto";
+  const [target, setTarget] = useState<HookTarget>(defaultTarget);
   const [existing, setExisting] = useState("");
   const index = useContext(ComposerModels)?.hookIndex;
   const destination = useRef<HookDestination | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const pending = useRef(false);
-  const close = () => { if (!pending.current) onClose(); };
+  const [confirmDiscard, setConfirmDiscard] = useState(false);
+  const close = () => {
+    if (pending.current || !present || confirmDiscard) return;
+    if (description.trim() || target !== defaultTarget) setConfirmDiscard(true);
+    else onClose();
+  };
   const dialogRef = useDialogFocus<HTMLElement>({ open: true, onClose: close, initialFocus: "form" });
   const targets: Record<HookTarget, string> = {
     auto: t("按描述决定"), direct: t("新建 Direct"), compile: t("新建 Compile"),
@@ -47,7 +54,7 @@ export function AmbientHookDialog({ repository, runId, direct, onSend, onClose }
   const valid = !!form.description && (target === "auto" || !!form.target);
 
   const submit = async () => {
-    if (pending.current || !valid || !present) return;
+    if (pending.current || confirmDiscard || !valid || !present) return;
     pending.current = true;
     setBusy(true);
     setError("");
@@ -79,7 +86,7 @@ export function AmbientHookDialog({ repository, runId, direct, onSend, onClose }
           <span className="ambient-hook-mark"><Radio size={19} /></span>
           <div>
             <h2 id={titleId}>{t("新建 Ambient Hook")}</h2>
-            <p title={repository}><Folder size={12} /><span dir="auto">{repository}</span></p>
+            <p><Folder size={12} /><span dir="auto">{repository}</span></p>
           </div>
           <button type="button" className="icon-button" aria-label={t("关闭弹窗")} disabled={busy} onClick={close}><X size={18} /></button>
         </header>
@@ -110,6 +117,15 @@ export function AmbientHookDialog({ repository, runId, direct, onSend, onClose }
           </footer>
         </form>
       </motion.section>
+      <AnimatePresence>
+        {confirmDiscard && <LazyConfirmModal key="discard-hook" config={{
+          title: t("放弃新建 Hook？"),
+          message: t("关闭后，已填写的描述和触发设置将丢失。"),
+          confirmText: t("放弃草稿"),
+          danger: true,
+          onConfirm: onClose,
+        }} onClose={() => setConfirmDiscard(false)} />}
+      </AnimatePresence>
     </div>, document.body,
   );
 }

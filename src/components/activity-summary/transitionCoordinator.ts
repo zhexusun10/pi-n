@@ -1,4 +1,5 @@
 import {
+  observeScrollGestures,
   TRANSCRIPT_CONTENT_GROWTH_EVENT,
   TRANSCRIPT_FINAL_OUTPUT_EVENT,
   TRANSCRIPT_SCROLL_ADJUSTED_EVENT,
@@ -131,10 +132,18 @@ function interpolatedScrollTop(anchor: CardsTransitionAnchor, overflow: number, 
   return start + (Math.max(0, to) - start) * eased;
 }
 
-function syncTransitionAnchorScroll(emitEvent = true) {
+function syncTransitionAnchorScroll(emitEvent = true, scrollBeforeLayout?: number) {
   const anchor = activeTransitionAnchor;
   if (!anchor || !anchor.scroller.isConnected) return;
-  const { scroller, trigger, pinToBottom, targetTop } = anchor;
+  const { scroller, trigger, pinToBottom, gesture } = anchor;
+  // Only native scrolling should move the footer relative to the animation.
+  // Rebase after our own writes so the next frame doesn't count them twice.
+  if (gesture) {
+    gesture.offset += gesture.scrollTop - (scrollBeforeLayout ?? scroller.scrollTop);
+    if (pinToBottom) gesture.offset = Math.max(0, gesture.offset);
+  }
+  const offset = gesture?.offset ?? 0;
+  let target: number;
   if (pinToBottom) {
     if (!anchor.tailRoom || lastAppliedEased === 1) {
       // scrollHeight and clientHeight are integer CSS pixels. Let the browser
@@ -145,37 +154,28 @@ function syncTransitionAnchorScroll(emitEvent = true) {
         anchor.targetScroll = null;
         scroller.style.removeProperty(TAIL_ROOM);
       }
-      const previousTop = scroller.scrollTop;
-      scroller.scrollTop = scroller.scrollHeight;
-      if (emitEvent && scroller.scrollTop !== previousTop) scroller.dispatchEvent(new Event(TRANSCRIPT_SCROLL_ADJUSTED_EVENT));
-      return;
+      target = offset ? scroller.scrollHeight - scroller.clientHeight - offset : scroller.scrollHeight;
+    } else if (anchor.targetScroll !== null) {
+      target = Math.max(0, anchor.targetScroll - offset);
+    } else {
+      // Fallback before the first tick runs.
+      const overflow = scroller.scrollHeight - scroller.clientHeight;
+      const step = scrollPixelStep();
+      const delta = interpolatedScrollTop(anchor, overflow, lastAppliedEased) - anchor.startScroll;
+      target = Math.max(0, anchor.startScroll + Math.trunc(delta / step) * step - offset);
     }
-    if (anchor.targetScroll !== null) {
-      const target = Math.max(0, anchor.targetScroll);
-      if (Math.abs(scroller.scrollTop - target) >= 0.5) {
-        scroller.scrollTop = target;
-        if (emitEvent) scroller.dispatchEvent(new Event(TRANSCRIPT_SCROLL_ADJUSTED_EVENT));
-      }
-      return;
-    }
-    // Fallback before the first tick runs.
-    const overflow = scroller.scrollHeight - scroller.clientHeight;
-    const step = scrollPixelStep();
-    const delta = interpolatedScrollTop(anchor, overflow, lastAppliedEased) - anchor.startScroll;
-    const target = Math.max(0, anchor.startScroll + Math.trunc(delta / step) * step);
-    if (Math.abs(scroller.scrollTop - target) >= 0.5) {
-      scroller.scrollTop = target;
-      if (emitEvent) scroller.dispatchEvent(new Event(TRANSCRIPT_SCROLL_ADJUSTED_EVENT));
-    }
+  } else if (trigger?.isConnected) {
+    const delta = trigger.getBoundingClientRect().top - (anchor.targetTop + offset);
+    target = scroller.scrollTop + (Math.abs(delta) > 0.5 ? Math.round(delta) : 0);
+  } else {
     return;
   }
-  if (trigger && trigger.isConnected) {
-    const delta = trigger.getBoundingClientRect().top - targetTop;
-    if (Math.abs(delta) > 0.5) {
-      scroller.scrollTop += Math.round(delta);
-      if (emitEvent) scroller.dispatchEvent(new Event(TRANSCRIPT_SCROLL_ADJUSTED_EVENT));
-    }
+  const previousTop = scroller.scrollTop;
+  if (Math.abs(previousTop - target) >= 0.5) {
+    scroller.scrollTop = target;
+    if (emitEvent && scroller.scrollTop !== previousTop) scroller.dispatchEvent(new Event(TRANSCRIPT_SCROLL_ADJUSTED_EVENT));
   }
+  if (gesture) gesture.scrollTop = scroller.scrollTop;
 }
 
 function flushPendingTransitionRows(syncAnchor = true) {
@@ -578,9 +578,7 @@ export function beginCardsTransitionAnchor(
     transitionTailCardLimit = 1 + Math.ceil((scroller.clientHeight + VIEWPORT_BUDGET_MARGIN_PX) / MIN_TRANSITION_CARD_STRIDE_PX);
   }
   if (scroller) {
-    // User scroll/touch/pointer interrupts only the scroll anchor so the user
-    // immediately regains scroll control while the row transition still
-    // finishes cleanly instead of freezing half-open until the fallback timer.
+    // An interruption releases the anchor, not the card animation.
     if (carriedRoom) scroller.style.setProperty(TAIL_ROOM, `${carriedRoom}px`);
     const cancel = (event: Event) => {
       // Clicking the same footer reverses the transition; keep its displayed
@@ -589,8 +587,17 @@ export function beginCardsTransitionAnchor(
       detachCardsTransitionAnchor();
       onUserInterrupt?.();
     };
-    scroller.addEventListener("wheel", cancel, { passive: true, once: true });
-    scroller.addEventListener("touchmove", cancel, { passive: true, once: true });
+    const releaseGestures = observeScrollGestures(scroller, ({ event, deltaY }) => {
+      const anchor = activeTransitionAnchor;
+      if (!anchor || !deltaY || (anchor.pinToBottom && deltaY > 0)) return;
+      if (readingRow || !footer?.isConnected) {
+        cancel(event);
+        return;
+      }
+      // Dropping the footer outright would let the virtualizer pick an
+      // unrelated row several groups earlier for even a one-pixel scroll.
+      anchor.gesture ??= { scrollTop: scroller.scrollTop, offset: 0 };
+    });
     scroller.addEventListener("pointerdown", cancel, { passive: true });
     // Live streaming output (assistant text wraps, new rows, growing cards) can
     // resize the conversation between animation frames while GraphWorkbench's
@@ -620,6 +627,7 @@ export function beginCardsTransitionAnchor(
       trigger,
       pinToBottom,
       targetTop,
+      gesture: null,
       carriedRoom,
       tailRoom: carriedRoom,
       startScroll: scroller.scrollTop,
@@ -630,8 +638,7 @@ export function beginCardsTransitionAnchor(
         observer?.disconnect();
         scroller.removeEventListener(TRANSCRIPT_FINAL_OUTPUT_EVENT, syncLiveScroll);
         scroller.removeEventListener(TRANSCRIPT_CONTENT_GROWTH_EVENT, syncLiveScroll);
-        scroller.removeEventListener("wheel", cancel);
-        scroller.removeEventListener("touchmove", cancel);
+        releaseGestures();
         scroller.removeEventListener("pointerdown", cancel);
       },
     };
@@ -746,6 +753,9 @@ function tickCardsTransition(now: number) {
   const rows = [...activeTransitionRows].sort((a, b) =>
     a.bodyTrack.compareDocumentPosition(b.bodyTrack) & Node.DOCUMENT_POSITION_FOLLOWING ? -1 : 1);
   const anchor = activeTransitionAnchor;
+  // A shrinking track can clamp scrollTop. Sample the reader's movement
+  // before writing this frame's heights, not after that clamp.
+  const scrollBeforeLayout = anchor?.gesture ? anchor.scroller.scrollTop : undefined;
   if (anchor && !anchor.pinToBottom && anchor.trigger?.isConnected) {
     // Anchor outward from the clicked trigger: rows above keep their bottom
     // edge phase-locked to the trigger, rows below keep their top edge locked.
@@ -853,7 +863,7 @@ function tickCardsTransition(now: number) {
       }
     }
   }
-  syncTransitionAnchorScroll(false);
+  syncTransitionAnchorScroll(false, scrollBeforeLayout);
 
   if ((progress < 1 || anyLiveTargetPending) && activeTransitionRows.size > 0) {
     transitionRafId = requestAnimationFrame(tickCardsTransition);

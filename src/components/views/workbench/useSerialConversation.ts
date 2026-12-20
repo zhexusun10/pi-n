@@ -43,7 +43,11 @@ export function useSerialConversation(options: SerialConversationOptions) {
   const last = serialTurns.at(-1);
   const waiting = last && !last.executions.length && !last.userMessage.executionId ? last.userMessage : undefined;
   const dependenciesReady = !serialNode || nodeDependenciesCompleted(state.graph, state.nodes, serialNode.id);
-  const isSerialWorking = isNodeWorking(serialNodeState?.status, serialExecution, pendingRequest, waiting,
+  // The foreground lock also covers unrelated operations such as deleting a
+  // sidebar entry. Only an unacknowledged local send starts a new Direct turn.
+  const submitting = pendingRequest && !!waiting?.steerRequestId &&
+    !state.events.some(event => event.request_id === waiting.steerRequestId);
+  const isSerialWorking = isNodeWorking(serialNodeState?.status, serialExecution, submitting, waiting,
     state.paused, dependenciesReady, hasPendingNodeInput(serialNodeState));
   // Continue can also be waiting for dispatch, with an older attempt visible.
   const awaitingStart = !state.paused && ((!serialExecution && state.phase === "awaiting_approval") ||
@@ -52,7 +56,7 @@ export function useSerialConversation(options: SerialConversationOptions) {
   return {
     serialNode, serialNodeState, serialExecutions, serialExecution, serialTurns, deferOlderSerialExecutions,
     serialSession, serialUsage, serialContext, showSerialTokenUsage, serialModelInfo, serialRetryModelInfo,
-    isSerialExecution: !!serialNode, isSerialWorking,
+    isSerialExecution: !!serialNode,
     isMainViewWorking: isPlanning || (routeType === "serial" && (awaitingStart || isSerialWorking)),
   };
 }

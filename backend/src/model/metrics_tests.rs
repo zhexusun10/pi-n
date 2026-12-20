@@ -40,6 +40,28 @@ fn live_tool_names_follow_overlapping_calls() {
 }
 
 #[test]
+fn codemode_live_metrics_ignore_store_and_cache_entries() {
+    let mut execution = session_execution("live", "session-a", 0, 0, (0, 0));
+    execution.metrics = None;
+    for line in [
+        r#"{"type":"entry_appended","entry":{"type":"custom","customType":"pi-n:code-mode","data":"only"}}"#,
+        r#"{"type":"entry_appended","entry":{"type":"custom","customType":"codemode-store","data":{"set":{"usage":"codemode"}}}}"#,
+        r#"{"type":"entry_appended","entry":{"type":"usage","kind":"cache_warm","usage":{"input":99}}}"#,
+    ] {
+        assert!(!append_live_output(&mut execution, &format!("{line}\n")));
+        assert!(execution.metrics.is_none());
+    }
+    assert!(append_live_output(&mut execution, concat!(
+        r#"{"type":"entry_appended","entry":{"type":"usage","kind":"codemode","usage":{"input":7,"totalTokens":7}}}"#,
+        "\n",
+    )));
+    let metrics = execution.metrics.unwrap();
+    assert_eq!(metrics.usage.total_tokens, 7);
+    assert_eq!(metrics.assistant_messages, 0);
+    assert_eq!(metrics.context_tokens, 0);
+}
+
+#[test]
 fn live_output_updates_session_usage_before_the_terminal_event() {
     let mut state = Snapshot::default();
     let mut execution = session_execution("live", "session-a", 0, 0, (0, 0));

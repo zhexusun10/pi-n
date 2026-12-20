@@ -69,10 +69,8 @@ export interface MainConversationViewProps {
   serialRetryModelInfo: { model: string; thinkingLevel: string } | null;
   deferOlderSerialExecutions: boolean;
   isSerialExecution: boolean;
-  isSerialWorking: boolean;
   isMainViewWorking: boolean;
   isMainViewCompacting: boolean;
-  pendingRequest: boolean;
   compactingAttempts: Record<string, boolean>;
   activity: RuntimeActivity[];
   publicationWorking: boolean;
@@ -203,10 +201,8 @@ export const MainConversationView: React.FC<MainConversationViewProps> = ({
   serialRetryModelInfo,
   deferOlderSerialExecutions,
   isSerialExecution,
-  isSerialWorking,
   isMainViewWorking,
   isMainViewCompacting,
-  pendingRequest,
   compactingAttempts,
   activity,
   publicationWorking,
@@ -321,9 +317,11 @@ export const MainConversationView: React.FC<MainConversationViewProps> = ({
   const handleFinalOutputReady = React.useCallback((executionId: string) => {
     setFinalOutputKey(`${state.runId}:${executionId}`);
   }, [state.runId]);
-  const holdWorkingForReply = serialExecution?.status === "completed" &&
-    latestFollowUp?.executions.at(-1)?.id === serialExecution.id &&
+  // A completed snapshot can precede the final output page on the opening
+  // turn too. Only follow-ups reserve an existing Working row during this gap.
+  const awaitingFinalOutput = serialExecution?.status === "completed" &&
     finalOutputKey !== `${state.runId}:${serialExecution.id}`;
+  const holdWorkingForReply = awaitingFinalOutput && latestFollowUp?.executions.at(-1)?.id === serialExecution.id;
 
   return <div className="initial-query-view" data-transcript-budget-key={conversationViewKey}>
     <div
@@ -341,8 +339,7 @@ export const MainConversationView: React.FC<MainConversationViewProps> = ({
             {serialTurns.map((turn, index) => {
               const isWaitingExecution =
                 turn.executions.length === 0 && !turn.userMessage.executionId && turn.userMessage.delivery !== "steered" &&
-                index === serialTurns.length - 1 &&
-                (isSerialWorking || isMainViewWorking || (pendingRequest && !turn.userMessage.delivery));
+                index === serialTurns.length - 1 && isMainViewWorking;
 
               return (
                 <React.Fragment key={turn.id}>
@@ -396,7 +393,7 @@ export const MainConversationView: React.FC<MainConversationViewProps> = ({
                               foregroundReady={isConversationReady && foregroundExecutionReady}
                               onUserResize={handleExpandableContentChange}
                               onInitialOutputReady={handleExecutionOutputReady}
-                              onFinalOutputReady={turn.id === latestFollowUp?.id && exec.id === serialExecution?.id ? handleFinalOutputReady : undefined}
+                              onFinalOutputReady={exec.id === serialExecution?.id ? handleFinalOutputReady : undefined}
                               onLoadingChange={handleExecutionLoadingChange}
                               onCompactingChange={handleAttemptCompacting}
                               {...transcript}
@@ -422,8 +419,6 @@ export const MainConversationView: React.FC<MainConversationViewProps> = ({
               );
             })}
 
-            <AmbientHookArtifacts key={currentRunKey} turns={serialTurns} runId={state.runId} locked={locked}
-              repository={state.config?.repository || config.repository} working={isMainViewWorking} />
             <WorkspaceDetailsPanel
               key={`${currentRunKey}:serial`}
               open={detailsPanelOpen}
@@ -454,6 +449,9 @@ export const MainConversationView: React.FC<MainConversationViewProps> = ({
                 </div>
               )}
             </WorkspaceDetailsPanel>
+            <AmbientHookArtifacts key={currentRunKey} turns={serialTurns} runId={state.runId} locked={locked}
+              working={isMainViewWorking || awaitingFinalOutput} onExpandedChange={handleExpandableContentChange}
+              repository={state.config?.repository || config.repository} />
           </div>
         ) : (
           <>

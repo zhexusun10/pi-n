@@ -140,6 +140,7 @@
 }
 
 .ambient-artifacts {
+  --hook-panel-height: max(88px, calc(100dvh - var(--composer-height, 100px) - 180px));
   align-self: center;
   width: min(100%, 540px);
   border-radius: var(--radius-surface);
@@ -173,7 +174,7 @@
 .ambient-hook-status[data-status="active"] i { background: var(--status-success); }
 .ambient-hook-status[data-status="invalid"] { background: var(--status-danger-subtle); color: var(--status-danger-strong); }
 .ambient-hook-status[data-status="degraded"] { background: var(--status-warning-subtle); color: var(--status-warning-text); }
-.ambient-hook-status:is([data-status="pending"], [data-status="creating"]) { background: var(--brand-subtle); color: var(--brand-active); }
+.ambient-hook-status[data-status="pending"] { background: var(--brand-subtle); color: var(--brand-active); }
 .ambient-hook-overview > :nth-child(2) { font-size: 12px; line-height: 18px; color: var(--text-secondary); margin-top: 4px; overflow-wrap: anywhere; }
 .ambient-hook-overview p.ambient-hook-problem, .ambient-hook-receipt[data-outcome="failed"] span { color: var(--status-danger-strong); }
 .ambient-hook-overview p.ambient-hook-warning { color: var(--status-warning-text); font-size: 12px; line-height: 18px; margin: 4px 0 0; overflow-wrap: anywhere; }
@@ -183,7 +184,7 @@
 .ambient-hook-receipt button:hover, .ambient-hook-read-error button:hover { text-decoration: underline; }
 .ambient-hook-actions, .ambient-hook-controls { display: flex; align-items: center; flex-wrap: wrap; gap: 2px; }
 @media (prefers-reduced-motion: no-preference) {
-  .ambient-artifacts :is(.ambient-hook-edit, .ambient-artifact-list, .ambient-hook-history), .ambient-hook-picker {
+  .ambient-hook-picker {
     animation: ambient-hook-reveal 150ms ease-out;
   }
   @keyframes ambient-hook-reveal { from { opacity: 0; transform: translateY(-3px); } }
@@ -193,17 +194,17 @@
 .ambient-hook-actions button { font-size: 12px; font-weight: 500; gap: 6px; min-height: 30px; padding-inline: 9px; border-radius: 8px; color: var(--text-secondary); outline-offset: -1px; }
 .ambient-hook-actions button:hover:enabled { background: var(--bg-surface-hover); color: var(--text-primary); }
 .ambient-hook-actions button[aria-expanded="true"] { background: var(--brand-subtle); color: var(--brand-active); }
-.ambient-hook-history { list-style: none; margin: 0; padding: 4px 16px; max-height: 210px; overflow-y: auto; border-top: var(--border-width) solid var(--border-subtle); }
+.ambient-hook-history { list-style: none; margin: 0; padding: 4px 16px; max-height: min(210px, var(--hook-panel-height)); overflow-y: auto; border-top: var(--border-width) solid var(--border-subtle); }
 .ambient-hook-history li { display: flex; flex-wrap: wrap; gap: 6px 12px; align-items: center; padding: 10px 0; }
 .ambient-hook-history li + li { border-top: var(--border-width) solid var(--border-subtle); }
-.ambient-hook-history code { flex: 1 1 110px; font: 12px/1.5 var(--font-mono); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ambient-hook-history code { flex: 1 1 110px; font: 12px/1.5 var(--font-mono); overflow-wrap: anywhere; }
 .ambient-hook-edit { position: relative; padding: 4px 12px 12px; }
 .ambient-hook-edit textarea { padding: 9px 46px 9px 12px; resize: none; font-size: 13px; }
 .ambient-hook-edit button.primary { position: absolute; right: 21px; bottom: 21px; width: 28px; height: 28px; min-height: 0; padding: 0; border-radius: 50%; }
 .ambient-hook-read-error { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
 .ambient-artifacts [role="alert"], .ambient-hook-read-error { padding: 10px 16px; font-size: 12px; color: var(--status-danger-strong); }
 .ambient-artifacts .icon-button { width: 28px; height: 28px; border-radius: 8px; flex: none; }
-.ambient-artifact-list { max-height: min(36vh, 340px); overflow-y: auto; padding-bottom: 6px; border-top: var(--border-width) solid var(--border-subtle); }
+.ambient-artifact-list { max-height: min(36vh, 340px, var(--hook-panel-height)); overflow-y: auto; padding-bottom: 6px; border-top: var(--border-width) solid var(--border-subtle); }
 .ambient-artifact-folder, .ambient-artifact-file { display: flex; gap: 9px; align-items: center; padding: 3px 10px 3px 15px; }
 .ambient-artifact-folder { padding-block: 8px; background: var(--bg-surface); color: var(--text-secondary); }
 .ambient-artifact-file { padding-left: 30px; }

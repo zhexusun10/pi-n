@@ -300,7 +300,7 @@ export function useMessageActions(state: Snapshot, operations: RunOperations, pl
     if (isGraphConversation && state.runId && !state.runId.startsWith("pending-")) {
       return startPlanGoal(text, options, "graph", state.runId).accepted;
     }
-    const baseGoal = state.graph.originalGoal || goal;
+    const baseGoal = state.originalGoal || goal;
     const fallbackMode = routeType === "graph" || state.planType === "graph" ? "graph" : undefined;
     return startPlanGoal(baseGoal && text ? t("{0}\n\n补充规划要求：\n{1}", baseGoal, text) : text, options, fallbackMode).accepted;
   };

@@ -20,9 +20,9 @@ fn source() -> (tempfile::TempDir, Runtime, PathBuf) {
     let mut runtime = Runtime::open(&temp.path().join("data")).unwrap();
     let config = serde_json::from_value(json!({"repository":repo, "model":"test/model"})).unwrap();
     runtime
-        .create(
+        .create_with_goal(
+            "Opening".into(),
             Graph {
-                original_goal: "Opening".into(),
                 nodes: vec![Node {
                     isolated_workspace: None,
                     id: "task".into(),
@@ -220,6 +220,7 @@ fn compile_transfer_keeps_dependency_scheduling_on_first_manual_edit() {
     }
     child.edit_draft_graph(graph, config).unwrap();
     let mut reopened = runtime.open_run(&fork.run_id).unwrap();
+    assert_eq!(reopened.state.original_goal, "Opening");
     assert!(reopened.state.planner_workspaces());
     reopened.approve().unwrap();
     let jobs = reopened.jobs().unwrap();
@@ -384,7 +385,7 @@ fn checkpoint_import_replays_only_the_selected_path_and_resumes_independently() 
     let fork = import(&runtime, Some(&selected), "serial").unwrap();
     let mut child = runtime.open_run(&fork.run_id).unwrap();
     assert_eq!(child.state.title.as_deref(), Some("(2) My title"));
-    assert_eq!(child.state.graph.original_goal, "Opening");
+    assert_eq!(child.state.original_goal, "Opening");
     assert_eq!(child.state.phase, "completed");
     assert!(child.is_serial() && child.state.approved);
     assert!(child.state.events.iter().any(|e| matches!(&e.kind,
@@ -778,7 +779,7 @@ fn fork_read_image_keeps_session_bytes_and_owns_its_display_snapshot() {
 #[test]
 fn image_only_fork_rebuilds_its_direct_plan_without_a_planning_summary() {
     let (_temp, mut runtime, path) = source();
-    runtime.state.graph.original_goal.clear();
+    runtime.state.original_goal.clear();
     let records = fs::read_to_string(&path).unwrap().replace("Opening", "");
     fs::write(path, records).unwrap();
     let fork = import(&runtime, None, "serial").unwrap();

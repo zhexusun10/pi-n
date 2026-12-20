@@ -38,6 +38,7 @@ fn compact_checkpoints_preserve_business_history_without_materializing_streams()
     .unwrap();
     runtime
         .emit(EventKind::Created {
+            goal: String::new(),
             graph: Graph {
                 nodes: vec![Node {
                     isolated_workspace: None,
@@ -188,6 +189,7 @@ fn assert_current_delivered_heads_replayed() {
     runtime.unbound_state_mut().unwrap().run_id = "run".into();
     runtime
         .emit(EventKind::Created {
+            goal: String::new(),
             graph: Graph {
                 nodes: vec![Node {
                     isolated_workspace: None,

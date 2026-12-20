@@ -12,8 +12,8 @@ fn node_message_delivery_waiting_input_only_queues_even_during_planning() {
     runtime.state.run_id = Uuid::new_v4().to_string();
     runtime
         .emit(EventKind::Created {
+            goal: "original".into(),
             graph: Graph {
-                original_goal: "original".into(),
                 nodes: vec![Node {
                     isolated_workspace: None,
                     id: "task".into(),
@@ -152,8 +152,8 @@ fn node_message_delivery_followup_retries_keep_identity_before_and_after_dispatc
         runtime.state.run_id = Uuid::new_v4().to_string();
         runtime
             .emit(EventKind::Created {
+                goal: "original".into(),
                 graph: Graph {
-                    original_goal: "original".into(),
                     nodes: vec![Node {
                         isolated_workspace: None,
                         id: "task".into(),
@@ -281,8 +281,8 @@ sys.stdin.read()
     runtime.state.run_id = Uuid::new_v4().to_string();
     runtime
         .emit(EventKind::Created {
+            goal: "original".into(),
             graph: Graph {
-                original_goal: "original".into(),
                 nodes: vec![Node {
                     isolated_workspace: None,
                     id: "task".into(),

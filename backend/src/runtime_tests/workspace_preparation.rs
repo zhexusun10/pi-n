@@ -395,7 +395,6 @@ fn record_job_source_preserves_history_edit_base_and_clears_materialize_source()
     let (_temp, source, mut runtime) = setup(
         false,
         Graph {
-            original_goal: "test".into(),
             nodes: vec![Node {
                 isolated_workspace: None,
                 id: "worker".into(),

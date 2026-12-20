@@ -118,7 +118,7 @@ test('Windows projects/backends share a persistent engine and default workspaces
       assert.equal(await realpath(path), await realpath(engine));
     }
     const nodes = ['A', 'B', 'C', 'D'].map(id => ({ id, task: 'Return Completed without tools', isolatedWorkspace: true }));
-    const draft = await first.api('save_graph', { graph: { originalGoal: 'Return Completed', nodes, edges: [] }, config: first.config });
+    const draft = await first.api('save_graph', { originalGoal: 'Return Completed', graph: { nodes, edges: [] }, config: first.config });
     assert.deepEqual(draft.graph.nodes, nodes);
     assert.equal(draft.config.maxParallel, 2);
     await first.api('control', { action: 'approve', runId: draft.runId });

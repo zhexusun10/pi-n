@@ -109,6 +109,7 @@ fn startup_reclaims_idle_published_git_shadow_after_workspace_cleanup() {
         serde_json::from_value(serde_json::json!({"repository":source,"model":"test"})).unwrap();
     for kind in [
         EventKind::Created {
+            goal: String::new(),
             graph: Graph::default(),
             config,
             planning_id: None,
@@ -227,8 +228,8 @@ fn server_starts_on_incompatible_data_and_reopens_the_same_new_database() {
             .append(
                 &mut state,
                 EventKind::Created {
+                    goal: "Retained after restart".into(),
                     graph: Graph {
-                        original_goal: "Retained after restart".into(),
                         nodes: vec![],
                         edges: vec![],
                     },

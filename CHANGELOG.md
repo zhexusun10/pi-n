@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Compile’s Graph IR now contains only `nodes` and `edges`. The opening prompt stays with the conversation when you edit or replace its graph.
+- Removed **Edit Graph IR** from the conversation footer in Compile and its forks. The topology toolbar still has the editor button.
 - ACP no longer prompts the agent to announce longer tasks or report milestones.
 - The Planner no longer receives instructions to batch related graph edits into a single call.
 - Planner Code Mode scripts now receive objects from `read_graph` and `edit_graph` instead of text. Use the fields directly without `JSON.parse`. Large results provide `truncated` and `full_output_path`; rejected edits still throw.

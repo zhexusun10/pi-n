@@ -1177,11 +1177,21 @@ impl Runtime {
     }
 
     pub fn create(&mut self, graph: Graph, config: Config) -> Result<(), String> {
-        self.create_with_planning(graph, config, None, None)
+        self.create_with_goal(String::new(), graph, config)
+    }
+
+    pub fn create_with_goal(
+        &mut self,
+        goal: String,
+        graph: Graph,
+        config: Config,
+    ) -> Result<(), String> {
+        self.create_with_planning(goal, graph, config, None, None)
     }
 
     pub fn create_with_planning(
         &mut self,
+        goal: String,
         graph: Graph,
         config: Config,
         planning_id: Option<String>,
@@ -1239,7 +1249,7 @@ impl Runtime {
         // Production workspace admission is resolved by Rust after planning;
         // it is not a frontend environment choice.
         let automatic = config.environment.is_none() && !cfg!(feature = "fixture");
-        let mut attachment_texts = vec![graph.original_goal.as_str()];
+        let mut attachment_texts = vec![goal.as_str()];
         attachment_texts.extend(graph.nodes.iter().map(|node| node.task.as_str()));
         crate::attachment_inputs::adopt_for_run(
             &self.root,
@@ -1249,6 +1259,7 @@ impl Runtime {
         )?;
         let mut events = vec![
             EventKind::Created {
+                goal,
                 graph,
                 config,
                 planning_id,

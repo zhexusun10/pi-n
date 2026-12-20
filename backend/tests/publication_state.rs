@@ -46,8 +46,8 @@ fn publication_is_durable_before_completed_and_merger_does_not_mutate_a_node_nam
     runtime.unbound_state_mut().unwrap().run_id = uuid::Uuid::new_v4().to_string();
     runtime
         .emit(EventKind::Created {
+            goal: "Goal".into(),
             graph: Graph {
-                original_goal: "Goal".into(),
                 nodes: vec![
                     Node {
                         isolated_workspace: None,
@@ -169,9 +169,9 @@ fn load_run_recovers_publication_and_serial_has_no_publication_step() {
     let (source, head) = source(temp.path());
     let mut runtime = Runtime::open(&temp.path().join("runtime")).unwrap();
     runtime
-        .create(
+        .create_with_goal(
+            "Serial".into(),
             Graph {
-                original_goal: "Serial".into(),
                 nodes: vec![Node {
                     isolated_workspace: None,
                     id: "task".into(),

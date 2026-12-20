@@ -83,11 +83,11 @@ async function setupPage({ planType = "graph", running = false, twoRuns = false,
   language = "en", extraRuns = 0, math = false } = {}) {
   const repository = "/mock/lazy-project";
   const config = { repository, model: "test/model", maxParallel: 2, maxFeedback: 3, autoApprove: false };
-  const graph = { originalGoal: "Load a conversation", nodes: [{ id: "task", task: "Task" }], edges: [] };
+  const graph = { nodes: [{ id: "task", task: "Task" }], edges: [] };
   const snapshot = { runId: "lazy-run", config, planType, phase: running ? "running" : "completed", approved: true, paused: false,
-    graph, nodes: { task: { status: running ? "running" : "completed" } }, plan: null, executions: [], events: [], base: "", feedbackCounts: {} };
+    originalGoal: "Load a conversation", graph, nodes: { task: { status: running ? "running" : "completed" } }, plan: null, executions: [], events: [], base: "", feedbackCounts: {} };
   const snapshots = { [snapshot.runId]: snapshot, ...(twoRuns ? {
-    "other-run": { ...snapshot, runId: "other-run", graph: { ...graph, originalGoal: "Other conversation" } },
+    "other-run": { ...snapshot, runId: "other-run", originalGoal: "Other conversation", graph },
   } : {}) };
   for (let i = 1; i <= extraRuns; i++) snapshots[`extra-${i}`] = { ...snapshot, runId: `extra-${i}`, title: `Conversation ${i}` };
   if (math) {
@@ -96,7 +96,7 @@ async function setupPage({ planType = "graph", running = false, twoRuns = false,
       revision: 1, attempt: 1, startedAt: 1, completedAt: 2, sessionId: "s", worktree: "/mock", before: "", after: "" }];
   }
   const empty = { ...snapshot, runId: "", config: null, phase: "draft", approved: false,
-    graph: { originalGoal: "", nodes: [], edges: [] }, nodes: {} };
+    originalGoal: "", graph: { nodes: [], edges: [] }, nodes: {} };
   const repositoryInfo = { path: repository, name: "Project", branch: "main", head: "", clean: true };
   const context = await browser.newContext({ viewport: { width: 1280, height: 768 }, reducedMotion: "no-preference" });
   const projects = [{ id: repository, path: repository, name: "Project", lastOpened: 1 }];

@@ -371,7 +371,6 @@ export const en: Record<string, string> = {
   "关闭错误提示": "Dismiss error",
   "负责拆解需求与规划执行蓝图，推荐使用能力更强的模型。": "Breaks down goals and plans the execution graph. Stronger models recommended.",
   "负责任务的具体执行，同时作为其他角色的默认模型。": "Handles task execution and serves as the default model for other roles.",
-  "为当前项目实现工作图自动化编译与多节点协作执行": "Implement automated work-graph compilation and collaborative multi-node execution for this project",
   "确定系统模块契约与核心数据结构规范": "Define system module contracts and core data structures",
   "构建交互界面与可视化执行拓扑视图": "Build the interactive interface and execution graph visualization",
   "实现确定性状态机与沙箱运行时调度": "Implement the deterministic state machine and sandbox runtime scheduling",

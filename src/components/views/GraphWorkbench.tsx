@@ -1,5 +1,5 @@
 import React, { useRef, useState, useEffect, useLayoutEffect, useCallback, useMemo } from "react";
-import { ChevronsDownUp, ChevronsUpDown, ChevronLeft, Code2 } from "lucide-react";
+import { ChevronsDownUp, ChevronsUpDown, ChevronLeft } from "lucide-react";
 import { useReducedMotion } from "motion/react";
 import { t } from "../../i18n";
 import { useStableCallback } from "../../hooks/useStableCallback";
@@ -132,7 +132,7 @@ export const GraphWorkbench: React.FC<GraphWorkbenchProps> = React.memo(function
   // parent keys a new workbench only when the conversation actually changes.
   const provisionalRunIdRef = useRef<string | null>(null);
   if (state.runId.startsWith("pending-")) provisionalRunIdRef.current = state.runId;
-  const currentRunKey = (state.runId && provisionalRunIdRef.current) || state.runId || state.graph.originalGoal || "initial";
+  const currentRunKey = (state.runId && provisionalRunIdRef.current) || state.runId || state.originalGoal || "initial";
   const nodeView = routeType === "graph" && !!selectedNode;
   // Route resolution and Direct selection don't change the scroller. Creating
   // a node or mounting a publication Merger's first attempt does replace it.
@@ -273,13 +273,6 @@ export const GraphWorkbench: React.FC<GraphWorkbenchProps> = React.memo(function
     else showReview();
   });
   const footerSummaryActions = <>
-    {/* A cleared draft has no graph toolbar. Keep the editor reachable without opening an empty canvas. */}
-    {routeType === "graph" && !hasGraphPane && state.runId && !state.runId.startsWith("pending-") &&
-      !state.approved && state.phase === "completed" && !isPlanning && (
-      <button type="button" className="workspace-details-trigger" disabled={busy} onClick={onOpenEditor}>
-        <Code2 size={14} aria-hidden="true" /><span>{t("编辑 Graph IR")}</span>
-      </button>
-    )}
     <WorkspaceChangesTrigger summary={fileReview.summary} isLoaded={fileReview.isLoaded} panelId={fileReview.id}
       isOpen={fileReview.isLoaded && showingChangesPane && !previewFile} onToggle={toggleChangesPane} />
     <button type="button" className="workspace-details-trigger workspace-cards-toggle-trigger"

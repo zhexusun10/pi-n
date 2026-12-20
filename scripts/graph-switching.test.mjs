@@ -103,7 +103,7 @@ for (const reducedMotion of ["no-preference"]) {
     const makeSnapshot = (runId, names) => ({
       runId, config, planType: "graph", phase: "completed", approved: true, paused: false,
       planningId: `plan-${runId}`,
-      graph: { originalGoal: `Goal ${runId}`, nodes: names.map(name => ({ id: name, task: `Task ${name}` })),
+      originalGoal: `Goal ${runId}`, graph: { nodes: names.map(name => ({ id: name, task: `Task ${name}` })),
         edges: names.slice(1).map((name, index) => ({ from: names[index], to: name, feedback: false })) },
       nodes: Object.fromEntries(names.map(name => [name, { status: "completed" }])),
       plan: null, executions: [], events: [], base: "", feedbackCounts: {},
@@ -954,7 +954,7 @@ test("history Markdown images settle before first reveal and returning home stay
   const content = JSON.stringify({ type: "message_end", message: { role: "assistant", content: [{ type: "text", text }] } }) + "\n";
   const snapshot = {
     runId: "img-run", config, planType: "serial", phase: "completed", approved: true, paused: false,
-    graph: { originalGoal: "Render chart", nodes: [{ id: "task", task: "Render chart" }], edges: [] },
+    originalGoal: "Render chart", graph: { nodes: [{ id: "task", task: "Render chart" }], edges: [] },
     nodes: { task: { status: "completed" } },
     plan: null,
     executions: [{
@@ -966,7 +966,7 @@ test("history Markdown images settle before first reveal and returning home stay
   };
   const empty = {
     runId: "", config: null, planType: "graph", phase: "draft", approved: false, paused: false,
-    graph: { originalGoal: "", nodes: [], edges: [] }, nodes: {}, plan: null,
+    originalGoal: "", graph: { nodes: [], edges: [] }, nodes: {}, plan: null,
     executions: [], events: [], base: "", feedbackCounts: {},
   };
   const repositoryInfo = { path: repository, name: "Project", branch: "main", head: "", clean: true };

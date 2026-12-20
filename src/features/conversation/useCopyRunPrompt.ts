@@ -27,7 +27,7 @@ export function useCopyRunPrompt(setError: RunOperations["setError"]) {
           // without switching conversations or falling back to a cached title.
           const snapshot = await runtimeService.history(runId);
           if (snapshot.runId !== runId) throw new Error("Run identity mismatch");
-          prompt = snapshot.graph.originalGoal;
+          prompt = snapshot.originalGoal;
         } catch {
           throw new Error(loadError);
         }

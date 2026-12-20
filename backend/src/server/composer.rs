@@ -698,8 +698,8 @@ mod tests {
         let run_id = runtime.state.run_id.clone();
         runtime
             .emit(EventKind::Created {
+                goal: "test".into(),
                 graph: Graph {
-                    original_goal: "test".into(),
                     nodes: vec![
                         Node {
                             isolated_workspace: None,
@@ -786,8 +786,8 @@ mod tests {
         let run = runtime.state.run_id.clone();
         runtime
             .emit(EventKind::Created {
+                goal: "test".into(),
                 graph: Graph {
-                    original_goal: "test".into(),
                     nodes: vec![Node {
                         isolated_workspace: None,
                         id: "a".into(),
@@ -858,8 +858,8 @@ mod tests {
         let run_id = runtime.state.run_id.clone();
         runtime
             .emit(EventKind::Created {
+                goal: "Original user prompt".into(),
                 graph: Graph {
-                    original_goal: "Original user prompt".into(),
                     nodes: vec![Node {
                         isolated_workspace: None,
                         id: "a".into(),
@@ -892,7 +892,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(renamed["title"], "Renamed card");
-        assert_eq!(renamed["graph"]["originalGoal"], "Original user prompt");
+        assert_eq!(renamed["originalGoal"], "Original user prompt");
         let events_before = service.runtime.lock().unwrap().state.events.len();
         rename(&json!({"runId":run_id, "title":"Renamed card"}), &service).unwrap();
         assert_eq!(
@@ -905,7 +905,7 @@ mod tests {
         assert_eq!(summaries[0].title, "Renamed card");
         let loaded = service.runtime.lock().unwrap().store.load(&run_id).unwrap();
         assert_eq!(loaded.title.as_deref(), Some("Renamed card"));
-        assert_eq!(loaded.graph.original_goal, "Original user prompt");
+        assert_eq!(loaded.original_goal, "Original user prompt");
         crate::store::forget_catalog(&temp.path().join("events.sqlite"));
     }
 }

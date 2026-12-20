@@ -18,7 +18,7 @@ const empty = {
   runId: "",
   config: null,
   phase: "draft",
-  graph: { originalGoal: "", nodes: [], edges: [] },
+  originalGoal: "", graph: { nodes: [], edges: [] },
   nodes: {},
   executions: [],
   events: [],
@@ -36,8 +36,8 @@ const runOne = {
   planType: "graph",
   phase: "completed",
   approved: true,
+  originalGoal: "Optimize database queries",
   graph: {
-    originalGoal: "Optimize database queries",
     nodes: [{ id: "db-node", task: "Add composite index" }],
     edges: [],
   },
@@ -74,8 +74,8 @@ const runTwo = {
   planType: "serial",
   phase: "completed",
   approved: true,
+  originalGoal: "Fix sidebar layout",
   graph: {
-    originalGoal: "Fix sidebar layout",
     nodes: [{ id: "task", task: "Fix sidebar layout" }],
     edges: [],
   },
@@ -87,8 +87,8 @@ const runArchived = {
   planType: "serial",
   phase: "completed",
   approved: true,
+  originalGoal: "Archived legacy migration",
   graph: {
-    originalGoal: "Archived legacy migration",
     nodes: [{ id: "task", task: "Archived legacy migration" }],
     edges: [],
   },

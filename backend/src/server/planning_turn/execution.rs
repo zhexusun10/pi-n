@@ -56,7 +56,6 @@ pub(super) fn execute(
         let goal = &turn.input.request.goal;
         return Ok(Candidate {
             graph: Graph {
-                original_goal: goal.clone(),
                 nodes: vec![Node {
                     isolated_workspace: None,
                     id: "task".into(),

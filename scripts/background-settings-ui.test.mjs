@@ -7,9 +7,9 @@ import { createServer } from "vite";
 let server, browser, origin;
 const repository = "/background-test";
 const config = { repository, model: "test/model", thinkingLevel: "off", maxParallel: 2, maxFeedback: 3, autoApprove: false };
-const empty = { runId: "", config: null, phase: "draft", graph: { originalGoal: "", nodes: [], edges: [] }, nodes: {},
+const empty = { runId: "", config: null, phase: "draft", originalGoal: "", graph: { nodes: [], edges: [] }, nodes: {},
   executions: [], events: [], mergers: [], plan: null, approved: false, paused: false, base: "", feedbackCounts: {} };
-const conversation = { ...empty, runId: "saved", config, phase: "completed", graph: { ...empty.graph, originalGoal: "Saved conversation" } };
+const conversation = { ...empty, runId: "saved", config, phase: "completed", originalGoal: "Saved conversation", graph: empty.graph };
 const bootstrap = { config, snapshot: empty, runs: ["saved"], conversations: fixtureSummaries([conversation]), repositoryInfo: { path: repository, name: "Background", branch: "main", clean: true, head: "" }, dataPath: "/mock", envOverrides: {} };
 const catalog = { providers: [{ id: "test", name: "Test", methods: [], configured: true }], warning: null,
   models: [{ provider: "test", id: "model", name: "Model", api: "mock", available: true, contextWindow: 1000, thinkingLevels: ["off"], thinkingLevelFallbacks: {} }] };
@@ -711,8 +711,8 @@ test("execution graph overview defaults off, sits between UI sections, and commi
     ...conversation,
     runId: "graph-overview",
     planType: "graph",
+    originalGoal: "Graph overview test",
     graph: {
-      originalGoal: "Graph overview test",
       nodes: [{ id: "step_one", task: "Do step one" }],
       edges: [],
     },
@@ -829,7 +829,7 @@ test("completion notifications default to on, notify with agent final output whe
     approved: true,
     config,
     phase: runPhase,
-    graph: { originalGoal: "Refactor parser", nodes: [{ id: "task", task: "Refactor parser" }], edges: [] },
+    originalGoal: "Refactor parser", graph: { nodes: [{ id: "task", task: "Refactor parser" }], edges: [] },
     nodes: { task: { status: execStatus, revision: 1, head: null, instruction: "Refactor parser", error: null } },
     executions: [{
       id: "exec-notify-1",
@@ -1040,7 +1040,7 @@ test("completion notification fires for the currently viewed conversation when h
     approved: true,
     config,
     phase: runPhase,
-    graph: { originalGoal: "Hidden active run", nodes: [{ id: "task", task: "Hidden active run" }], edges: [] },
+    originalGoal: "Hidden active run", graph: { nodes: [{ id: "task", task: "Hidden active run" }], edges: [] },
     nodes: { task: { status: execStatus, revision: 1, head: null, instruction: "Hidden active run", error: null } },
     executions: [{
       id: "exec-viewed-1",
@@ -1186,8 +1186,8 @@ test("accent color stages with Settings, keeps sidebar cards gray and updates bu
     approved: true,
     config,
     phase: "running",
+    originalGoal: "Accent test prompt",
     graph: {
-      originalGoal: "Accent test prompt",
       nodes: [{ id: "task", task: "Accent test prompt" }],
       edges: [],
     },
@@ -1477,7 +1477,7 @@ test("custom hex accent color validates input, updates preview, applies on save,
     ...conversation,
     runId: "custom-accent-run",
     phase: "running",
-    graph: { originalGoal: "Custom hex accent", nodes: [{ id: "step", task: "Work" }], edges: [] },
+    originalGoal: "Custom hex accent", graph: { nodes: [{ id: "step", task: "Work" }], edges: [] },
     nodes: { step: { status: "running", revision: 1, head: null, instruction: "", error: null } },
   };
   await context.addInitScript(({ repository, config }) => {

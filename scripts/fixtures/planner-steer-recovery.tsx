@@ -14,7 +14,7 @@ const goal = params.get("sameGoal") === "true" ? "REPEATED INSTRUCTION" : "ORIGI
 const config = { ...defaultConfig, repository: "/mock", model: "test/model" };
 const planning = { planningId: "recovery-plan", status: running ? "running" : "failed", roles: {}, createdAt: 1, runId: "recovery-run" };
 const state: Snapshot = { ...emptySnapshot, runId: "recovery-run", config, planType: "graph", phase: running ? "planning" : "planning_failed",
-  planningId: "recovery-plan", planning, graph: { originalGoal: goal, nodes: [], edges: [] },
+  planningId: "recovery-plan", planning, originalGoal: goal, graph: { nodes: [], edges: [] },
   events: [
     { type: "created", sequence: 1, timestamp: 1, planning_id: "recovery-plan", planning },
     ...ids.map((request_id, index) => ({ type: "planner_steer_submitted", sequence: index + 2, timestamp: index + 2,

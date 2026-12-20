@@ -64,7 +64,7 @@ function withdrawSnapshot(events) {
     paused: false,
     base: "",
     feedbackCounts: {},
-    graph: { originalGoal: "Original task", nodes: [{ id: "task", task: "Original task" }], edges: [] },
+    originalGoal: "Original task", graph: { nodes: [{ id: "task", task: "Original task" }], edges: [] },
     config: null,
     plan: null,
     nodes: { task: { status: "running", revision: 0, instruction: "", error: null } },

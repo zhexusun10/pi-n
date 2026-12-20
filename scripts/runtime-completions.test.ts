@@ -294,7 +294,7 @@ test("current completion statuses and literal user content pass through snapshot
   const original = globalThis.fetch;
   const statuses = ["completed", "waiting", "running", "paused", "blocked", "failed", "dirty"];
   const wire = { ...emptySnapshot, runId: "legacy-label", phase: "publication_failed",
-    graph: { originalGoal: "Keep done in user content", nodes: statuses.map(name => ({ id: name, task: name })), edges: [] },
+    originalGoal: "Keep done in user content", graph: { nodes: statuses.map(name => ({ id: name, task: name })), edges: [] },
     nodes: Object.fromEntries(statuses.map(status => [status, { status, revision: 1, head: "retained", instruction: "done is literal user text", error: null }])),
     extra: { evidence: "untouched" } };
   const expected = structuredClone(wire);
@@ -376,7 +376,7 @@ test("Planner completion streams retain current rootNodes and node status", asyn
 for (const newline of ["\n", "\r\n", "\r"]) {
   test(`planning SSE accepts ${JSON.stringify(newline)} framing, multiline data and packet-split UTF-8`, async () => {
     const original = globalThis.fetch;
-    const snapshot = { ...emptySnapshot, runId: "sse-framing", graph: { ...emptySnapshot.graph, originalGoal: "中文 🚀" } };
+    const snapshot = { ...emptySnapshot, runId: "sse-framing", originalGoal: "中文 🚀", graph: emptySnapshot.graph };
     const events: string[] = [];
     let cancelled = false;
     try {

@@ -8,11 +8,11 @@ let server, browser, origin;
 const repository = "/responsiveness";
 const config = { repository, model: "test/old", thinkingLevel: "off", maxParallel: 2, maxFeedback: 3, autoApprove: false };
 const info = { path: repository, name: "Responsiveness", branch: "main", clean: true, head: "" };
-const empty = { runId: "", config: null, phase: "draft", graph: { originalGoal: "", nodes: [], edges: [] }, nodes: {},
+const empty = { runId: "", config: null, phase: "draft", originalGoal: "", graph: { nodes: [], edges: [] }, nodes: {},
   executions: [], events: [], mergers: [], plan: null, approved: false, paused: false, base: "", feedbackCounts: {} };
-const fast = { ...empty, runId: "fast", config, phase: "completed", graph: { ...empty.graph, originalGoal: "Available conversation" } };
+const fast = { ...empty, runId: "fast", config, phase: "completed", originalGoal: "Available conversation", graph: empty.graph };
 const summary = snapshot => ({ runId: snapshot.runId, repository: snapshot.config?.repository ?? repository,
-  title: snapshot.title || snapshot.graph.originalGoal, phase: snapshot.phase, planType: snapshot.planType,
+  title: snapshot.title || snapshot.originalGoal, phase: snapshot.phase, planType: snapshot.planType,
   hasActiveExecutions: snapshot.executions.some(execution => execution.status === "running") });
 const bootstrap = { config, snapshot: fast, runs: ["fast"], conversations: [summary(fast)], repositoryInfo: info, dataPath: "/mock", envOverrides: {} };
 const catalog = { providers: [{ id: "test", name: "Test", methods: [], configured: true }], warning: null,
@@ -116,8 +116,8 @@ function recoveryGraph(status = "running") {
   const runId = "93bf2c6a-df98-4fb5-9146-63c7291f99c2";
   const planning = { planningId: "graph-followup", runId, repository, status, planType: "graph",
     createdAt: 2, goal: "Continue the existing graph", roles: {}, modelDuration: 0, totalPlanningDuration: 0 };
-  const graph = { originalGoal: "Existing large graph", nodes: Array.from({ length: 80 }, (_, i) => ({ id: `task-${i}`, task: `Task ${i}` })), edges: [] };
-  return { ...empty, runId, config, phase: "running", planType: "graph", approved: true, graph,
+  const graph = { nodes: Array.from({ length: 80 }, (_, i) => ({ id: `task-${i}`, task: `Task ${i}` })), edges: [] };
+  return { ...empty, runId, config, phase: "running", planType: "graph", approved: true, originalGoal: "Existing large graph", graph,
     planningId: planning.planningId, planning,
     nodes: Object.fromEntries(graph.nodes.map(node => [node.id, { status: "completed", revision: 2 }])),
     executions: Array.from({ length: 148 }, (_, i) => ({ id: `attempt-${i}`, node: `task-${i % 80}`, status: "success", output: "", startedAt: 1, endedAt: 2 })),
@@ -133,7 +133,7 @@ function planningPage(body, planningId) {
 }
 
 const recoveryBootstrap = snapshot => ({ ...bootstrap, snapshot: empty, runs: [snapshot.runId],
-  conversations: [{ runId: snapshot.runId, repository, title: snapshot.graph.originalGoal, phase: snapshot.phase, hasActiveExecutions: false }] });
+  conversations: [{ runId: snapshot.runId, repository, title: snapshot.originalGoal, phase: snapshot.phase, hasActiveExecutions: false }] });
 
 test("Desktop appearance follows system changes until a saved or sidebar override", async () => {
   const { context, page, errors } = await app(async (route, command, body) => {
@@ -1102,7 +1102,7 @@ test("Feedback opt-out preserves old session edges and hides the legend only for
   const makeRun = (runId, enabled, legacy = false) => ({
     ...empty, runId, config: { ...config, ...(legacy ? {} : { feedbackEnabled: enabled }) },
     planType: "graph", approved: true, paused: true, phase: "paused",
-    graph: { originalGoal: `Goal ${runId}`, nodes: [{ id: "a", task: "Build" }, { id: "b", task: "Review" }],
+    originalGoal: `Goal ${runId}`, graph: { nodes: [{ id: "a", task: "Build" }, { id: "b", task: "Review" }],
       edges: [{ from: "a", to: "b", feedback: false }, ...(enabled ? [{ from: "b", to: "a", feedback: true }] : [])] },
     nodes: { a: { status: "waiting", revision: 1 }, b: { status: "waiting", revision: 1 } },
   });
@@ -1387,7 +1387,7 @@ test("sidebar shows the pulse immediately on submit, clears it on detached compl
     if (command === "plan_goal_stream") {
       await planGate;
       const doneSnapshot = { ...fast, runId: "fresh-run", phase: "awaiting_approval", approved: false,
-        graph: { ...fast.graph, originalGoal: body.goal } };
+        originalGoal: body.goal, graph: fast.graph };
       await route.fulfill({
         contentType: "text/event-stream",
         body: `event: run_started\ndata: ${JSON.stringify({ runId: "fresh-run" })}\n\nevent: complete\ndata: ${JSON.stringify({ snapshot: doneSnapshot })}\n\n`,
@@ -1442,7 +1442,7 @@ test("sidebar shows the pulse immediately on submit, clears it on detached compl
 
 test("paused sidebar cards stop pulsing after writers drain even with dirty descendants", { timeout: 30_000 }, async () => {
   const paused = { ...fast, runId: "paused", phase: "paused", paused: true, approved: true,
-    graph: { originalGoal: "Paused work", nodes: [{ id: "qa", task: "Review" }], edges: [] },
+    originalGoal: "Paused work", graph: { nodes: [{ id: "qa", task: "Review" }], edges: [] },
     nodes: { qa: { status: "dirty", revision: 2 } } };
   const running = { id: "worker", node: "qa", status: "running", output: "" };
   const snapshots = { paused, draining: { ...paused, runId: "draining", executions: [running] } };
@@ -1484,7 +1484,7 @@ test("paused sidebar cards stop pulsing after writers drain even with dirty desc
 
 test("an unavailable card stays dormant until opened and then reports live publication phases", { timeout: 30_000 }, async () => {
   const restored = { ...fast, runId: "damaged", planType: "graph", phase: "publishing", approved: true,
-    graph: { originalGoal: "Publish", nodes: [{ id: "task", task: "Publish" }], edges: [] },
+    originalGoal: "Publish", graph: { nodes: [{ id: "task", task: "Publish" }], edges: [] },
     nodes: { task: { status: "completed", revision: 1 } },
     publication: { repository, heads: ["task"], status: "publishing", startedAt: 1 } };
   let phase = "capture";
@@ -1638,7 +1638,7 @@ test("empty authoritative summary index removes stale cached cards without reque
 test("conversation settings stay scoped and new conversations use defaults", { timeout: 30_000 }, async () => {
   const globalConfig = { ...config, model: "test/plain" };
   const other = { ...fast, runId: "other", phase: "completed",
-    graph: { ...fast.graph, originalGoal: "Other conversation" },
+    originalGoal: "Other conversation", graph: fast.graph,
     config: { ...config, model: "test/old" },
     modelConfig: { model: "test/new", thinkingLevel: "high" } };
   const snapshots = { fast, other };
@@ -1942,7 +1942,7 @@ test("saving a Node Agent model synchronizes the failed Run before explicit Cont
     worktree: "/same-workspace", before: "base", after: null, status: "failed", output: "", outputBytes: 0,
     metrics: { model: "test/old", thinkingLevel: "off" }, startedAt: 1, completedAt: 2 };
   let current = { ...empty, runId: "fast", config, planType: "graph", approved: true, phase: "needs_attention", canResume: true,
-    graph: { originalGoal: "Recover with another model", nodes: [{ id: "task", task: "Finish the task" }], edges: [] },
+    originalGoal: "Recover with another model", graph: { nodes: [{ id: "task", task: "Finish the task" }], edges: [] },
     plan: { executionBatches: [["task"]], terminals: ["task"], warnings: [] },
     nodes: { task: { status: "failed", revision: 1, head: null, instruction: "", error: "Provider quota exhausted" } },
     executions: [failedExecution] };
@@ -1997,7 +1997,7 @@ test("serial failure displays the saved retry model without rewriting the failed
     worktree: repository, before: "base", after: null, status: "failed", output: "", outputBytes: 0,
     metrics: { model: "test/old", thinkingLevel: "off" }, startedAt: 1, completedAt: 2 };
   let current = { ...empty, runId: "fast", config, planType: "serial", approved: true, phase: "needs_attention", canResume: true,
-    graph: { originalGoal: "Retry serial", nodes: [{ id: "task", task: "Finish the task" }], edges: [] },
+    originalGoal: "Retry serial", graph: { nodes: [{ id: "task", task: "Finish the task" }], edges: [] },
     nodes: { task: { status: "failed", revision: 1, head: null, instruction: "", error: "Provider failure" } },
     executions: [failedExecution] };
   const { context, page, errors } = await app(async (route, command, body) => {
@@ -2033,7 +2033,7 @@ for (const planType of ["graph", "serial"]) {
     worktree: "/workspace", before: "base", after: null, status: "failed", output: "", outputBytes: 0,
     startedAt: 1, completedAt: 2 };
   let current = { ...empty, runId: "fast", config, planType, approved: true, phase: "needs_attention", canResume: true,
-    graph: { originalGoal: "Recover unknown failure", nodes: [{ id: "task", task: "Finish the task" }], edges: [] },
+    originalGoal: "Recover unknown failure", graph: { nodes: [{ id: "task", task: "Finish the task" }], edges: [] },
     plan: { executionBatches: [["task"]], terminals: ["task"], warnings: [] },
     nodes: { task: { status: "failed", canResume: true, revision: 1, head: null, instruction: "", error: "Unrecognized frobnicator error #843" } },
     executions: [failed] };
@@ -2104,7 +2104,7 @@ test("a resumed failed node keeps virtualized tool cards evenly spaced", { timeo
     worktree: "/workspace", before: "base", after: null, status: "failed", output: "", outputBytes: 0,
     startedAt: 1, completedAt: 2 };
   let current = { ...empty, runId: "fast", config, planType: "graph", approved: true, phase: "needs_attention", canResume: true,
-    graph: { originalGoal: "Recover", nodes: [{ id: "task", task: "Finish the task" }], edges: [] },
+    originalGoal: "Recover", graph: { nodes: [{ id: "task", task: "Finish the task" }], edges: [] },
     plan: { executionBatches: [["task"]], terminals: ["task"], warnings: [] },
     nodes: { task: { status: "failed", revision: 1, head: null, instruction: "", error: "Provider failed" } }, executions: [failed] };
   const { context, page, errors } = await app(async (route, command, body) => {
@@ -2156,7 +2156,7 @@ for (const phase of ["planning", "draft"]) test(
   // run_started retags the provisional draft before the first committed
   // snapshot. An interrupted stream may leave it there until the next poll.
   const current = { ...empty, runId: "fast", config, planType: "serial", phase,
-    graph: { ...empty.graph, originalGoal: "First question" },
+    originalGoal: "First question", graph: empty.graph,
     ...(phase === "planning" ? { planningId: "routing", planning: { runId: "fast", planningId: "routing", planType: "serial",
       status: "running", repository, goal: "First question", createdAt: 1, roles: {} } } : {}) };
   const { context, page, errors, calls } = await app(async (route, command) => {
@@ -2184,7 +2184,7 @@ for (const detach of [false, true]) test(detach
   const gate = Promise.withResolvers();
   const goal = "Stop before admission";
   const started = { ...empty, runId: "direct-start", planType: "serial", config, approved: true, phase: "running",
-    graph: { originalGoal: goal, nodes: [{ id: "task", task: goal }], edges: [] },
+    originalGoal: goal, graph: { nodes: [{ id: "task", task: goal }], edges: [] },
     nodes: { task: { status: "waiting", revision: 1 } },
     events: [{ type: "approved", sequence: 1, timestamp: 1 }] };
   const paused = { ...started, paused: true, phase: "paused", stopRequested: true,
@@ -2237,7 +2237,7 @@ test("Direct startup Stop can address an older pending conversation after anothe
       await gates.get(body.goal).promise;
       const runId = `run-${body.goal}`;
       const snapshot = { ...empty, runId, config, planType: "serial", approved: true, phase: "running",
-        graph: { originalGoal: body.goal, nodes: [{ id: "task", task: body.goal }], edges: [] },
+        originalGoal: body.goal, graph: { nodes: [{ id: "task", task: body.goal }], edges: [] },
         nodes: { task: { status: "waiting", revision: 1 } } };
       await route.fulfill({ contentType: "text/event-stream",
         body: `event: run_started\ndata: ${JSON.stringify({ runId })}\n\nevent: complete\ndata: ${JSON.stringify({ snapshot })}\n\n` });
@@ -2274,7 +2274,7 @@ test("Compile startup Stop waits for its own Planner instead of choosing another
   const gate = Promise.withResolvers();
   const goal = "Cancel before run_started";
   const admitted = { ...empty, runId: "compile-start", planType: "graph", config, phase: "planning",
-    graph: { ...empty.graph, originalGoal: goal } };
+    originalGoal: goal, graph: empty.graph };
   const actions = [];
   const { context, page, errors } = await app(async (route, command, body) => {
     if (command === "plan_goal_stream") {
@@ -2305,7 +2305,7 @@ test("serial continuation waits for writer drain and targets only its agent", { 
   const execution = { id: "worker", node: "task", revision: 1, attempt: 1, sessionId: "session", worktree: "/workspace",
     before: "", after: null, status: "running", output: "", outputBytes: 0, startedAt: 10, completedAt: null };
   let current = { ...empty, runId: "fast", config, planType: "serial", approved: true, paused: true, phase: "paused", canResume: false,
-    graph: { originalGoal: "Pause safely", nodes: [{ id: "task", task: "Work" }], edges: [] },
+    originalGoal: "Pause safely", graph: { nodes: [{ id: "task", task: "Work" }], edges: [] },
     nodes: { task: { status: "running", revision: 1, head: null, instruction: "", error: null } }, executions: [execution] };
   let polls = 0, resumes = 0;
   const { context, page, errors } = await app(async (route, command, body) => {
@@ -2361,7 +2361,7 @@ for (const rejectResume of [false, true]) test(
   const execution = (id, node, status) => ({ id, node, revision: 1, attempt: 1, sessionId: id,
     worktree: "/workspace", before: "base", after: null, status, output: "", outputBytes: 0, startedAt: 1, completedAt: 2 });
   let current = { ...empty, runId: "fast", config, planType: "graph", approved: true, paused: true, phase: "paused", canResume: true,
-    graph: { originalGoal: "Recover one node", nodes: [{ id: "task", task: "Work" }, { id: "other", task: "Other" }], edges: [] },
+    originalGoal: "Recover one node", graph: { nodes: [{ id: "task", task: "Work" }, { id: "other", task: "Other" }], edges: [] },
     plan: { executionBatches: [["task", "other"]], terminals: ["task", "other"], warnings: [] },
     nodes: { task: { status: "paused", revision: 1, head: null, instruction: "", error: "Execution paused by the user" },
       other: { status: "failed", revision: 1, head: null, instruction: "", error: "Unrecognized failure" } },
@@ -2422,7 +2422,7 @@ test("queued input for waiting or feedback-dirty nodes never resumes the Run or 
     // completed is a stale browser: feedback has made it dirty by acceptance.
     let current = { ...empty, runId: "fast", config, planType: "graph", approved: true, paused: true, phase: "paused",
       ...(status === "waiting" ? { planningId: planning.planningId, planning } : {}),
-      graph: { originalGoal: "Wait for upstream", nodes: [{ id: "parent", task: "Parent" }, { id: "task", task: "Original task" }],
+      originalGoal: "Wait for upstream", graph: { nodes: [{ id: "parent", task: "Parent" }, { id: "task", task: "Original task" }],
         edges: [{ from: "parent", to: "task", feedback: false }] },
       plan: { executionBatches: [["parent"], ["task"]], terminals: ["task"], warnings: [] },
       nodes: { parent: { status: "dirty", revision: 2, instruction: "Feedback: repair" },
@@ -2474,7 +2474,7 @@ test("queued input for waiting or feedback-dirty nodes never resumes the Run or 
 
 test("a successful node instruction clears the composer after a newer poll arrives first", { timeout: 30_000 }, async () => {
   let current = { ...empty, runId: "fast", config, planType: "graph", approved: true, paused: true, phase: "paused",
-    graph: { originalGoal: "Wait for upstream", nodes: [{ id: "parent", task: "Parent" }, { id: "task", task: "Task" }],
+    originalGoal: "Wait for upstream", graph: { nodes: [{ id: "parent", task: "Parent" }, { id: "task", task: "Task" }],
       edges: [{ from: "parent", to: "task", feedback: false }] },
     plan: { executionBatches: [["parent"], ["task"]], terminals: ["task"], warnings: [] },
     nodes: { parent: { status: "dirty", revision: 1 }, task: { status: "waiting", revision: 1, pendingMessages: [] } } };
@@ -2527,7 +2527,7 @@ test("Graph and Serial replay place the shared response after all pre-dispatch q
       startedAt: 3, completedAt: 4 };
     const messages = ["First pre-start constraint", "Second pre-start constraint"];
     const current = { ...empty, runId: "fast", config, planType, approved: true, phase: "completed",
-      graph: { originalGoal: "Queued constraints", nodes: [{ id: "task", task: "Original task" }], edges: [] },
+      originalGoal: "Queued constraints", graph: { nodes: [{ id: "task", task: "Original task" }], edges: [] },
       plan: { executionBatches: [["task"]], terminals: ["task"], warnings: [] },
       nodes: { task: { status: "completed", revision: 1, instruction: "", head: "", error: null, pendingMessages: [] } },
       executions: [execution], events: [
@@ -2636,7 +2636,7 @@ test("saving an incompatible legacy level updates defaults to the Pi-adjusted va
 test("Settings edits the conversation profile even while a node with an override is selected", { timeout: 30_000 }, async () => {
   const node = { status: "failed", revision: 1, head: null, instruction: "", error: "quota" };
   let current = { ...empty, runId: "fast", config, planType: "graph", approved: true, phase: "needs_attention",
-    graph: { originalGoal: "Node scope", nodes: [{ id: "a", task: "a" }, { id: "b", task: "b" }], edges: [] },
+    originalGoal: "Node scope", graph: { nodes: [{ id: "a", task: "a" }, { id: "b", task: "b" }], edges: [] },
     plan: { executionBatches: [["a", "b"]], rootNodes: ["a", "b"], terminals: ["a", "b"], warnings: [] },
     nodes: { a: { ...node }, b: { ...node } },
   };
@@ -3158,7 +3158,7 @@ test("home and workbench sends show the bubble without a flight overlay", { time
   const gate = new Promise(resolve => { release = resolve; });
   const first = Array.from({ length: 14 }, (_, i) => `First turn, line ${i + 1}`).join("\n");
   const done = { ...fast, runId: "fresh", planType: "serial", approved: true,
-    graph: { originalGoal: first, nodes: [{ id: "task", task: first }], edges: [] },
+    originalGoal: first, graph: { nodes: [{ id: "task", task: first }], edges: [] },
     nodes: { task: { status: "completed", revision: 1 } } };
   const { context, page } = await app(async (route, command) => {
     if (command === "plan_goal_stream") {

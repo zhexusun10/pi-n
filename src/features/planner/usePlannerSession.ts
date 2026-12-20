@@ -46,7 +46,7 @@ export function usePlannerSession(state: Snapshot, operations: RunOperations, is
     state, snapshots, recovery: planningRecovery, repository: config.repository, ready: isInitialViewReady, busy, isPlanning,
     onSelect(snapshot, switched) {
       if (switched) setSelected("");
-      setGoal(snapshot.graph.originalGoal);
+      setGoal(snapshot.originalGoal);
       setRouteType(deduceRouteType(snapshot));
       index.recordRunToWorkspace(snapshot.runId, config.repository);
     },

@@ -4,7 +4,7 @@ export function fixtureSummaries(snapshots) {
   return snapshots.filter(snapshot => snapshot?.runId).map(snapshot => ({
     runId: snapshot.runId,
     repository: snapshot.config.repository,
-    title: snapshot.title || snapshot.graph.originalGoal,
+    title: snapshot.title || snapshot.originalGoal,
     planType: snapshot.planType,
     phase: snapshot.phase,
     hasActiveExecutions: snapshot.planning?.status === 'running' ||

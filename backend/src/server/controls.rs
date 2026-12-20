@@ -509,7 +509,7 @@ pub(super) fn edit_planner(
         }
     };
     let first_turn = branch.as_ref().map_or_else(
-        || old_text.trim() == state.graph.original_goal.trim() || selected_version == Some(0),
+        || old_text.trim() == state.original_goal.trim() || selected_version == Some(0),
         |branch| branch.first_user_turn,
     );
     if let Err(error) = runtime.emit(EventKind::PlannerConversationEdited {
@@ -596,7 +596,6 @@ mod tests {
         }))
         .unwrap();
         let graph = |goal: &str| Graph {
-            original_goal: goal.into(),
             nodes: vec![Node {
                 isolated_workspace: None,
                 id: "task".into(),
@@ -670,7 +669,6 @@ mod tests {
         }))
         .unwrap();
         let graph = |goal: &str| Graph {
-            original_goal: goal.into(),
             nodes: vec![Node {
                 isolated_workspace: None,
                 id: "task".into(),
@@ -728,7 +726,6 @@ mod tests {
         }))
         .unwrap();
         let graph = |goal: &str| Graph {
-            original_goal: goal.into(),
             nodes: vec![Node {
                 isolated_workspace: None,
                 id: "task".into(),

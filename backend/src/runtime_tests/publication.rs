@@ -91,7 +91,6 @@ fn plain_directory_post_review_publication_delivers_only_undelivered_heads() {
     // A Planner revision adds one node while the delivered terminal result
     // stays completed on the same head.
     let graph = Graph {
-        original_goal: "test".into(),
         nodes: ["task", "more"]
             .into_iter()
             .map(|name| Node {
@@ -183,7 +182,6 @@ fn retry_publication_settles_a_redundant_attempt_over_published_heads() {
 #[test]
 fn post_publication_revision_rebuilds_from_published_head_and_merges_new_terminal() {
     let graph = Graph {
-        original_goal: "test".into(),
         nodes: ["root", "child"]
             .into_iter()
             .map(|name| Node {
@@ -370,7 +368,6 @@ fn post_publication_revision_rebuilds_from_published_head_and_merges_new_termina
 #[test]
 fn published_node_ids_excludes_unpublished_completed_private_nodes() {
     let graph = Graph {
-        original_goal: "multi-batch publish".into(),
         nodes: vec![
             Node {
                 isolated_workspace: None,
@@ -415,7 +412,6 @@ fn published_node_ids_excludes_unpublished_completed_private_nodes() {
         "completed node with an unpublished private head must remain removable"
     );
     let drop_second = Graph {
-        original_goal: "multi-batch publish".into(),
         nodes: vec![Node {
             isolated_workspace: None,
             id: "first".into(),

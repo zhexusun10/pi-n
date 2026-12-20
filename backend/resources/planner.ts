@@ -5,7 +5,7 @@ import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { dirname, join } from "node:path";
 
-type Graph = { originalGoal: string; nodes: { id: string; task: string; isolatedWorkspace?: boolean }[]; edges: { from: string; to: string; feedback: boolean }[] };
+type Graph = { nodes: { id: string; task: string; isolatedWorkspace?: boolean }[]; edges: { from: string; to: string; feedback: boolean }[] };
 
 // Keep script results separate from the text and UI details. Only complete
 // snapshots have nodes/edges or a task; a partial JSON preview is not a graph.
@@ -524,7 +524,7 @@ export default function piNPlanner(pi: ExtensionAPI) {
     }
     // Check the stored shape, not topology: even an invalid graph must remain
     // inspectable. Reading never invokes the compiler or repairs saved data.
-    if (!isRecord(graph) || typeof graph.originalGoal !== "string"
+    if (!isRecord(graph) || !Object.keys(graph).every(key => key === "nodes" || key === "edges")
       || !Array.isArray(graph.nodes) || !graph.nodes.every(node => isRecord(node) && Object.keys(node).every(key => key === "id" || key === "task" || key === "isolatedWorkspace")
         && typeof node.id === "string" && typeof node.task === "string" && (node.isolatedWorkspace === undefined || typeof node.isolatedWorkspace === "boolean"))
       || !Array.isArray(graph.edges) || !graph.edges.every(edge => isRecord(edge) && Object.keys(edge).every(key => key === "from" || key === "to" || key === "feedback")

@@ -408,7 +408,6 @@ fn ambient_outbox_startup_retry_freezes_direct_state_before_accepting_followups(
         }}).to_string();
         changes::subscription(&root, "inspect", Some((repo, &encoded, true)));
         let graph = Graph {
-            original_goal: "test".into(),
             nodes: vec![Node {
                 isolated_workspace: None,
                 id: "task".into(),

@@ -9,12 +9,12 @@ for (const approved of [false, true]) {
   test(`planner revision ${approved ? "preserves a paused runtime" : "hides approval without claiming execution"}`, { timeout: 30_000 }, async () => {
     const config = { repository: "/a", model: "test/old", thinkingLevel: "medium", maxParallel: 2, maxFeedback: 3, autoApprove: false };
     const draft = { runId: "draft-run", config, planType: "graph",
-      graph: { originalGoal: "Draft goal", nodes: [{ id: "task", task: "Draft task" }], edges: [] },
+      originalGoal: "Draft goal", graph: { nodes: [{ id: "task", task: "Draft task" }], edges: [] },
       nodes: { task: { status: "waiting", revision: 0, attempts: 0, instruction: "", error: null } },
       plan: null, executions: [], events: [], approved, paused: approved,
       phase: approved ? "paused" : "awaiting_approval", base: "", feedbackCounts: {} };
     const empty = { ...draft, runId: "", config: null, approved: false, paused: false, phase: "draft",
-      graph: { originalGoal: "", nodes: [], edges: [] }, nodes: {} };
+      originalGoal: "", graph: { nodes: [], edges: [] }, nodes: {} };
     const info = { path: "/a", name: "Alpha", branch: "main", head: "", clean: true };
     const gate = deferred();
     let requested = false, polls = 0, saved;
@@ -121,7 +121,7 @@ for (const approved of [false, true]) {
 
 test("recovered planning polls activity before route discovery and opens the completed graph", { timeout: 45_000 }, async () => {
   const config = { repository: "/a", model: "test/old", thinkingLevel: "medium", maxParallel: 2, maxFeedback: 3, autoApprove: false };
-  const empty = { runId: "", config: null, graph: { originalGoal: "", nodes: [], edges: [] }, nodes: {},
+  const empty = { runId: "", config: null, originalGoal: "", graph: { nodes: [], edges: [] }, nodes: {},
     plan: null, executions: [], events: [], approved: false, paused: false, phase: "draft", base: "", feedbackCounts: {} };
   const running = { planningId: "recovered-plan", runId: "recovered-run", repository: "/a", status: "running", planType: "undecided", createdAt: Date.now(),
     modelDuration: 0, totalPlanningDuration: 0, roles: { partition: {}, planner: {} } };
@@ -131,7 +131,7 @@ test("recovered planning polls activity before route discovery and opens the com
   const bootstrap = { config, snapshot: active, runs: [active.runId], conversations: fixtureSummaries([active]), repositoryInfo: info, dataPath: "/mock" };
   const completed = { ...empty, runId: "recovered-run", config, planType: "graph", phase: "awaiting_approval",
     planningId: running.planningId, planning: { ...running, status: "success" },
-    graph: { originalGoal: "Recovered goal", nodes: [], edges: [] } };
+    originalGoal: "Recovered goal", graph: { nodes: [], edges: [] } };
   const line = event => JSON.stringify(event) + "\n";
   const first = line({ type: "message_start", message: { role: "user", content: [{ type: "text", text: "Recovered goal" }] } }) +
     line({ type: "message_update", assistantMessageEvent: { type: "text_delta", delta: "Recovered activity 中文🚀" } });
@@ -207,7 +207,7 @@ test("pure frontend refresh during active planning re-attaches silently without 
   const planningSnapshot = {
     runId: "active-plan-run", config, planType: "undecided", phase: "planning",
     planningId: runningPlanning.planningId, planning: runningPlanning,
-    graph: { originalGoal: "Active refresh goal", nodes: [], edges: [] },
+    originalGoal: "Active refresh goal", graph: { nodes: [], edges: [] },
     nodes: {}, plan: null, executions: [], events: [], approved: false, paused: false, base: "", feedbackCounts: {},
   };
   const info = { path: "/a", name: "Alpha", branch: "main", head: "", clean: true };

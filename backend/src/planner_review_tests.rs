@@ -86,9 +86,9 @@ if (process.env.PI_N_MODE === 'planner') {
     .unwrap();
     let mut runtime = Runtime::open(&temp.path().join("runtime")).unwrap();
     runtime
-        .create(
+        .create_with_goal(
+            "Original user goal".into(),
             Graph {
-                original_goal: "Original user goal".into(),
                 nodes: vec![Node {
                     isolated_workspace: None,
                     id: "first".into(),
@@ -421,7 +421,7 @@ fn continuation(auto: bool, followup_first: bool) {
     assert_eq!(live.executions.len(), 1);
     let projected = snapshot_metadata(&live).unwrap();
     assert_eq!(projected["graph"]["nodes"].as_array().unwrap().len(), 2);
-    assert_eq!(live.graph.original_goal, "Original user goal");
+    assert_eq!(live.original_goal, "Original user goal");
     assert_eq!(
         fs::read_to_string(repo.join("first.txt")).unwrap(),
         "published"
@@ -1240,7 +1240,6 @@ while (!fs.existsSync(process.cwd() + '/../release-failed-preview')) {
   Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20);
 }
 fs.writeFileSync(process.env.PI_N_GRAPH_PATH, JSON.stringify({
-  originalGoal: 'Draft a topology',
   nodes: [{ id: 'one', task: 'Do one' }],
   edges: [],
 }));

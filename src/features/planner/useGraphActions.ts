@@ -5,13 +5,12 @@ import { runtimeService } from "../../services/runtime";
 import { dispatchTiming } from "../../services/turnTiming";
 import type { GraphAction } from "../../services/runControls";
 import type { Graph, ManualNodeRequest, Snapshot } from "../../types";
-import { truncateRunLabel } from "../../utils/attachmentPath";
 import type { RunOperations } from "../conversation/useRunOperations";
 import type { PlannerSession } from "./usePlannerSession";
 
 export function useGraphActions(state: Snapshot, planner: PlannerSession, operations: RunOperations) {
   const { config, run, foregroundGeneration, requireRepository, applyForegroundSnapshot, setModal,
-    repositoryBlocked, busy, index, snapshots } = operations;
+    repositoryBlocked, busy, snapshots } = operations;
   const { beginLocalWork, endLocalWork } = snapshots.indicators;
   const { routeType, selected, setSelected, setGoal, setRouteType } = planner;
   const control = (action: GraphAction, extra: { node?: string } = {}) => run(async () => {
@@ -50,15 +49,12 @@ export function useGraphActions(state: Snapshot, planner: PlannerSession, operat
       (state.phase === "rejected" || state.phase === "awaiting_approval"
         || (state.phase === "completed" && state.graph.nodes.length === 0)) && routeType === "graph"
       ? state.runId : undefined;
-    const snapshot = await runtimeService.saveGraph(graph, config, draftRunId);
+    const snapshot = await runtimeService.saveGraph(graph, config, draftRunId, draftRunId ? undefined : state.originalGoal);
     if (!applyForegroundSnapshot(snapshot, generation)) return false;
     const deduced = deduceRouteType(snapshot);
     setRouteType(deduced);
-    setGoal(graph.originalGoal);
+    setGoal(snapshot.originalGoal);
     setModal(null);
-    if (draftRunId && snapshot.runId === draftRunId) {
-      index.setLabel(draftRunId, truncateRunLabel(graph.originalGoal || ""));
-    }
     setSelected("");
   });
 

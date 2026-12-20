@@ -8,7 +8,7 @@ import { emptySnapshot } from "../src/types.ts";
 test("reasserting an existing node and edge preserves the candidate order", () => {
   const nodes = ["a", "b", "c"].map(id => ({ id, task: id }));
   const edges = [{ from: "a", to: "b", feedback: false }, { from: "b", to: "c", feedback: false }];
-  const graph = { originalGoal: "goal", nodes, edges };
+  const graph = { nodes, edges };
   const next = applyPlannerGraphEditsToState({ ...emptySnapshot, graph },
     plannerNodeEdits({ nodes: [nodes[0]] }), plannerEdgeEdits({ edges: [edges[0]] }));
   assert.deepEqual(next.graph, graph);
@@ -17,7 +17,7 @@ test("reasserting an existing node and edge preserves the candidate order", () =
 test("Planner previews preserve, replace and clear isolation via explicit false", () => {
   const update = (state: typeof emptySnapshot, node: Record<string, unknown>) =>
     applyPlannerGraphEditsToState(state, plannerNodeEdits({ nodes: [{ id: "a", task: "A", ...node }] }), []);
-  const initial = update({ ...emptySnapshot, graph: { originalGoal: "", nodes: [], edges: [] } }, { isolatedWorkspace: true });
+  const initial = update({ ...emptySnapshot, originalGoal: "", graph: { nodes: [], edges: [] } }, { isolatedWorkspace: true });
   const edited = update(initial, { task: "A2" });
   assert.deepEqual(edited.graph.nodes, [{ id: "a", task: "A2", isolatedWorkspace: true }]);
   assert.deepEqual(update(edited, { isolatedWorkspace: "false" }).graph.nodes, [{ id: "a", task: "A", isolatedWorkspace: false }]);

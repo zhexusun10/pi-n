@@ -61,11 +61,11 @@ pub(super) fn merger_query(state: &Snapshot) -> String {
         })
         .collect();
     if requests.is_empty() {
-        state.graph.original_goal.clone()
+        state.original_goal.clone()
     } else {
         format!(
             "{}\n\n<user further request>\n{}\n</user further request>",
-            state.graph.original_goal,
+            state.original_goal,
             requests.join("\n\n")
         )
     }
@@ -438,10 +438,8 @@ mod tests {
 
     fn state(events: Vec<EventKind>) -> Snapshot {
         Snapshot {
-            graph: Graph {
-                original_goal: "Refactor login".into(),
-                ..Default::default()
-            },
+            original_goal: "Refactor login".into(),
+            graph: Graph::default(),
             events: events
                 .into_iter()
                 .enumerate()
@@ -537,7 +535,7 @@ mod tests {
         assert!(query.contains("Node qa:"));
         assert!(!query.contains("Node unrelated:") && !query.contains("Node later:"));
         state.batch_handoff.as_mut().unwrap().consumers = Some(vec![]);
-        assert!(merger_query(&state).starts_with(&state.graph.original_goal));
+        assert!(merger_query(&state).starts_with(&state.original_goal));
     }
 
     #[test]
@@ -602,7 +600,7 @@ mod tests {
             "completed consumers are not upcoming work"
         );
         assert!(
-            !query.contains(&snapshot.graph.original_goal),
+            !query.contains(&snapshot.original_goal),
             "a handoff with remaining work stays scoped even without a direct consumer"
         );
     }
@@ -709,6 +707,7 @@ mod tests {
             crate::model::apply(&mut snapshot, &event);
         };
         append(EventKind::Created {
+            goal: original.original_goal.clone(),
             graph: original.graph.clone(),
             config: serde_json::from_value(
                 serde_json::json!({"repository": "/source", "model": "fixture"}),
@@ -785,7 +784,7 @@ mod tests {
         ]);
         let query = merger_query(&state);
         assert_eq!(query, "Refactor login\n\n<user further request>\nKeep the old API\n\n不要修改数据库 schema\n\nPreserve the source-side validation\n</user further request>");
-        assert_eq!(state.graph.original_goal, "Refactor login");
+        assert_eq!(state.original_goal, "Refactor login");
         let prompt =
             crate::graph_merge::merger_prompt(&query, crate::graph_merge::MergerConflicts::GIT);
         assert!(prompt.contains(&query));
@@ -824,7 +823,7 @@ mod tests {
             },
         ]);
         state.superseded_execution_ids.push("old-a".into());
-        assert_eq!(merger_query(&state), state.graph.original_goal);
+        assert_eq!(merger_query(&state), state.original_goal);
         state.events.push(Event {
             sequence: 13,
             timestamp: 0,
@@ -840,10 +839,8 @@ mod tests {
         let mut runtime = Runtime::open(temp.path()).unwrap();
         runtime
             .emit(EventKind::Created {
-                graph: Graph {
-                    original_goal: "Refactor login".into(),
-                    ..Default::default()
-                },
+                goal: "Refactor login".into(),
+                graph: Graph::default(),
                 config: serde_json::from_value(serde_json::json!({
                     "repository": temp.path(), "model": "fixture",
                 }))

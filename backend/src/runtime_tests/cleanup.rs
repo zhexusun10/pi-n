@@ -286,6 +286,7 @@ fn deleting_a_run_cleans_recorded_planner_workspaces_and_preserves_unrecorded_si
     let failed_revision = Uuid::new_v4().to_string();
     runtime
         .create_with_planning(
+            String::new(),
             single(),
             runtime.state.config.clone().unwrap(),
             Some(first.clone()),
@@ -655,6 +656,7 @@ fn shared_source_reclaims_after_last_incomplete_run() {
         .append(
             &mut other,
             EventKind::Created {
+                goal: String::new(),
                 graph: single(),
                 config,
                 planning_id: None,

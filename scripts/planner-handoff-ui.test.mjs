@@ -59,10 +59,10 @@ async function newPage(handler) {
  * `firstRead` simulates a transcript read that raced the writer. */
 async function openFollowUp({ repository, firstRead = "ready", receipt }) {
   const config = { repository, model: "test/model", thinkingLevel: "medium", maxParallel: 2, maxFeedback: 3, autoApprove: true };
-  const empty = { runId: "", config: null, graph: { originalGoal: "", nodes: [], edges: [] }, nodes: {},
+  const empty = { runId: "", config: null, originalGoal: "", graph: { nodes: [], edges: [] }, nodes: {},
     plan: null, executions: [], events: [], approved: false, paused: false, phase: "draft", base: "", feedbackCounts: {} };
   let running = { ...empty, runId: "handoff-run", config, planType: "graph", phase: "running", approved: true, planningId: "old-plan",
-    graph: { originalGoal: "Original goal", nodes: [{ id: "worker", task: "Task" }], edges: [] },
+    originalGoal: "Original goal", graph: { nodes: [{ id: "worker", task: "Task" }], edges: [] },
     nodes: { worker: { status: "completed", revision: 1, instruction: "", error: null } },
     executions: [{ id: "done-execution", node: "worker", status: "completed", revision: 1, attempt: 1,
       startedAt: 1, completedAt: 2, sessionId: "worker-session", worktree: "/mock/handoff-worker",
@@ -164,7 +164,7 @@ async function openPagedPlanner({ graphRunning = true, stalled = false } = {}) {
   const planning = { planningId: "fill-plan", status: "success", createdAt: 1, runId: "fill-run", repository: config.repository, roles: { planner: {} } };
   const snapshot = { runId: "fill-run", config, planType: "graph", phase: graphRunning ? "running" : "completed",
     approved: true, paused: false, base: "", feedbackCounts: {}, planningId: planning.planningId, planning,
-    graph: { originalGoal: "Planner fill regression", nodes: [{ id: "worker", task: "Task" }], edges: [] },
+    originalGoal: "Planner fill regression", graph: { nodes: [{ id: "worker", task: "Task" }], edges: [] },
     nodes: { worker: { status: graphRunning ? "running" : "completed", revision: 1, instruction: "", error: null } },
     plan: { executionBatches: [["worker"]], terminals: ["worker"], warnings: [] },
     executions: [{ id: "worker-execution", node: "worker", status: graphRunning ? "running" : "completed", revision: 1,
@@ -177,7 +177,7 @@ async function openPagedPlanner({ graphRunning = true, stalled = false } = {}) {
     const command = new URL(route.request().url()).pathname.slice(5), body = route.request().postDataJSON();
     let result;
     switch (command) {
-      case "bootstrap": result = { config, snapshot: { ...snapshot, runId: "", graph: { originalGoal: "", nodes: [], edges: [] },
+      case "bootstrap": result = { config, snapshot: { ...snapshot, runId: "", originalGoal: "", graph: { nodes: [], edges: [] },
         nodes: {}, executions: [], events: [], phase: "draft", planning: null, planningId: undefined }, runs: [snapshot.runId], conversations: fixtureSummaries([snapshot]),
         repositoryInfo: { path: config.repository, name: "Planner fill", branch: "main", head: "", clean: true }, dataPath: "/mock" }; break;
       case "get_file_changes": result = fixtureFileChanges(body); break;
@@ -274,10 +274,10 @@ test("empty failed Planner composer resumes its own turn without adding a user m
     goal: "Original goal", error: "interrupted", repository: config.repository, roles: { planner: {} }, createdAt: 1 };
   const failed = { runId: summary.runId, config: { ...config, isolateParallelNodes: true, strictWorkspaceIsolation: true },
     planType: "graph", phase: "planning_failed", approved: false, paused: false,
-    planningId: summary.planningId, planning: summary, graph: { originalGoal: "Original goal", nodes: [], edges: [] },
+    planningId: summary.planningId, planning: summary, originalGoal: "Original goal", graph: { nodes: [], edges: [] },
     nodes: {}, plan: null, executions: [], events: [{ type: "planning_failed", sequence: 1, timestamp: 1, planning: summary }], base: "", feedbackCounts: {} };
   const complete = { ...failed, phase: "awaiting_approval", planningId: "continued-plan", planning: { ...summary, planningId: "continued-plan", status: "success", error: null },
-    graph: { originalGoal: "Original goal", nodes: [{ id: "restored", task: "task" }], edges: [] },
+    originalGoal: "Original goal", graph: { nodes: [{ id: "restored", task: "task" }], edges: [] },
     nodes: { restored: { status: "waiting", revision: 0, instruction: "", error: null } } };
   let body;
   onPlanStream = (request, res) => {
@@ -333,7 +333,7 @@ test("follow-up in a planning_failed compile conversation stays in the same Run 
     goal: "Why did CI fail?", error: '[{"code":"E001","message":"Graph must contain at least one node"}]',
     repository: config.repository, roles: { planner: { durationSeconds: 12 } }, createdAt: 1 };
   const failed = { runId: summary.runId, config, planType: "graph", phase: "planning_failed", approved: false, paused: false,
-    planningId: summary.planningId, planning: summary, graph: { originalGoal: "Why did CI fail?", nodes: [], edges: [] },
+    planningId: summary.planningId, planning: summary, originalGoal: "Why did CI fail?", graph: { nodes: [], edges: [] },
     nodes: {}, plan: null, executions: [],
     events: [
       { type: "planning_started", sequence: 1, timestamp: 1, goal: "Why did CI fail?", plan_type: "graph", planning: { ...summary, status: "running", error: null } },
@@ -341,7 +341,7 @@ test("follow-up in a planning_failed compile conversation stays in the same Run 
     ], base: "", feedbackCounts: {} };
   const complete = { ...failed, phase: "awaiting_approval", planningId: "followup-plan",
     planning: { ...summary, planningId: "followup-plan", goal: "Ignore macOS-15", status: "success", error: null, createdAt: 3 },
-    graph: { originalGoal: "Why did CI fail?", nodes: [{ id: "fix-ci", task: "Drop macOS-15" }], edges: [] },
+    originalGoal: "Why did CI fail?", graph: { nodes: [{ id: "fix-ci", task: "Drop macOS-15" }], edges: [] },
     nodes: { "fix-ci": { status: "waiting", revision: 0, instruction: "", error: null } },
     events: [
       ...failed.events,
@@ -406,7 +406,7 @@ test("post-task review output starts after a divider instead of continuing the p
   const completed = { runId: "review-divider-run", config, planType: "graph", phase: "completed", approved: true,
     paused: false, base: "", feedbackCounts: {}, plan: null, executions: [],
     planningId: "plan-review", planning: review,
-    graph: { originalGoal: "Review this run", nodes: [{ id: "worker", task: "Do the work" }], edges: [] },
+    originalGoal: "Review this run", graph: { nodes: [{ id: "worker", task: "Do the work" }], edges: [] },
     nodes: { worker: { status: "completed", revision: 0, instruction: "", error: null } },
     events: [
       { type: "created", sequence: 1, planning_id: "plan-initial", timestamp: 1, planning: initial },
@@ -525,10 +525,10 @@ test("a terminal transcript read that raced the writer does not hide the turn un
 
 test("a steer whose durable window starts at that turn stays visible after the reply", { timeout: 45_000 }, async () => {
   const config = { repository: "/mock/steer-window", model: "test/model", thinkingLevel: "medium", maxParallel: 2, maxFeedback: 3, autoApprove: true };
-  const empty = { runId: "", config: null, graph: { originalGoal: "", nodes: [], edges: [] }, nodes: {},
+  const empty = { runId: "", config: null, originalGoal: "", graph: { nodes: [], edges: [] }, nodes: {},
     plan: null, executions: [], events: [], approved: false, paused: false, phase: "draft", base: "", feedbackCounts: {} };
   const planned = { ...empty, runId: "steer-window-run", config, planType: "graph", phase: "running", approved: true, planningId: "new-plan",
-    graph: { originalGoal: "Original goal", nodes: [{ id: "worker", task: "Task" }], edges: [] },
+    originalGoal: "Original goal", graph: { nodes: [{ id: "worker", task: "Task" }], edges: [] },
     nodes: { worker: { status: "completed", revision: 1, instruction: "", error: null } },
     events: [{ type: "created", sequence: 1, planning_id: "new-plan", timestamp: 1,
       planning: { planningId: "new-plan", status: "success", roles: {}, createdAt: 1 } }] };
@@ -599,10 +599,10 @@ test("a steer whose durable window starts at that turn stays visible after the r
 for (const status of ["queued", "failed"]) test(`a ${status} Planner steer acknowledged after navigation updates only its own draft`, async () => {
   const config = { repository: "/mock/detach", model: "test/model", thinkingLevel: "medium", maxParallel: 2, maxFeedback: 3 };
   const runId = "detached", planningId = "plan";
-  const empty = { runId: "", config: null, phase: "draft", graph: { originalGoal: "", nodes: [], edges: [] },
+  const empty = { runId: "", config: null, phase: "draft", originalGoal: "", graph: { nodes: [], edges: [] },
     nodes: {}, plan: null, executions: [], events: [], approved: false, paused: false, base: "", feedbackCounts: {} };
   const snapshot = { ...empty, runId, config, phase: "planning", planType: "graph", planningId,
-    graph: { ...empty.graph, originalGoal: "Existing Compile" },
+    originalGoal: "Existing Compile", graph: empty.graph,
     planning: { planningId, runId, repository: config.repository, status: "running", roles: {}, createdAt: 1, planType: "graph" },
     events: [{ type: "created", sequence: 1, timestamp: 1, planning_id: planningId }] };
   const gate = Promise.withResolvers();
@@ -656,7 +656,7 @@ for (const status of ["queued", "failed"]) test(`a ${status} Planner steer ackno
 test("Planner shows generated tools immediately and moves a queued steer only when Pi consumes it", { timeout: 45_000 }, async () => {
   const config = { repository: "/mock/steer-live", model: "test/model", thinkingLevel: "medium", maxParallel: 2, maxFeedback: 3, autoApprove: true };
   const initial = { runId: "steer-live-run", config, planType: "graph", phase: "awaiting_approval", approved: false, planningId: "old-plan",
-    graph: { originalGoal: "Original goal", nodes: [{ id: "worker", task: "Task" }], edges: [] },
+    originalGoal: "Original goal", graph: { nodes: [{ id: "worker", task: "Task" }], edges: [] },
     nodes: { worker: { status: "waiting", revision: 1, instruction: "", error: null } },
     plan: null, executions: [], events: [{ type: "created", sequence: 1, planning_id: "old-plan", timestamp: 1 }],
     paused: false, base: "", feedbackCounts: {} };
@@ -813,11 +813,11 @@ test("recovered Planner keeps repeated queued steers separate and marks unread d
 test("first-turn Planner handoff fills behind the live stream so a progress-only tail never flashes the user prompt", { timeout: 45_000 }, async () => {
   const goal = "LONG_OPENING_PROMPT_MARKER\n" + Array.from({ length: 18 }, (_, i) => `- Requirement line ${i}`).join("\n");
   const config = { repository: "/mock/handoff-tail", model: "test/model", thinkingLevel: "medium", maxParallel: 2, maxFeedback: 3, autoApprove: true };
-  const empty = { runId: "", config: null, graph: { originalGoal: "", nodes: [], edges: [] }, nodes: {},
+  const empty = { runId: "", config: null, originalGoal: "", graph: { nodes: [], edges: [] }, nodes: {},
     plan: null, executions: [], events: [], approved: false, paused: false, phase: "draft", base: "", feedbackCounts: {} };
   const planning = { planningId: "tail-plan", status: "success", createdAt: 2, runId: "tail-run", repository: config.repository, goal, roles: { planner: {} } };
   const done = { ...empty, runId: "tail-run", config, planType: "graph", phase: "running", approved: true, planningId: "tail-plan", planning,
-    graph: { originalGoal: goal, nodes: [{ id: "worker", task: "Task" }], edges: [] },
+    originalGoal: goal, graph: { nodes: [{ id: "worker", task: "Task" }], edges: [] },
     nodes: { worker: { status: "running", revision: 1, instruction: "", error: null } },
     plan: { executionBatches: [["worker"]], terminals: ["worker"], warnings: [] },
     executions: [{ id: "ex", node: "worker", status: "running", revision: 1, attempt: 1, startedAt: 1, output: "", outputBytes: 0 }],

@@ -3,7 +3,7 @@ import { test } from 'node:test';
 import { deduceRouteType, resolveRunRouteType } from '../src/services/executionRoute.ts';
 
 test('persisted graph route cannot auto-approve a single task node as serial', () => {
-  const graph = { nodes: [{ id: 'task', task: 'test' }], edges: [], originalGoal: 'test' };
+  const graph = { nodes: [{ id: 'task', task: 'test' }], edges: [] };
   assert.equal(deduceRouteType({ graph, planType: 'graph' }), 'graph');
   assert.equal(deduceRouteType({ graph, planType: 'serial' }), 'serial');
   assert.equal(deduceRouteType({ graph }), 'undecided', 'routing is explicit');
@@ -12,7 +12,7 @@ test('persisted graph route cannot auto-approve a single task node as serial', (
 });
 
 test('incomplete recovery uses committed route evidence without graph-shape inference', () => {
-  const graph = { originalGoal: 'Existing graph', nodes: [{ id: 'task', task: 'Review' }], edges: [] };
+  const graph = { nodes: [{ id: 'task', task: 'Review' }], edges: [] };
   assert.equal(deduceRouteType({ graph, events: [{ type: 'routed', plan_type: 'graph' }] }), 'graph');
   assert.equal(deduceRouteType({ graph, planType: 'undecided', events: [{ type: 'routed', plan_type: 'graph' }] }), 'graph');
   assert.equal(deduceRouteType({ graph, planning: { planType: 'graph' } }), 'graph');

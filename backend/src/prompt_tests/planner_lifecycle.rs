@@ -7,7 +7,7 @@ fn planner_auto_approve_only_when_enabled() {
     let repo = crate::fixture::repository(temp.path()).unwrap();
     let script = temp.path().join("auto-approve.sh");
     fs::write(&script, r#"cat >/dev/null
-printf '%s' '{"originalGoal":"test","nodes":[{"id":"work","task":"work"}],"edges":[]}' > "$PI_N_GRAPH_PATH"
+printf '%s' '{"nodes":[{"id":"work","task":"work"}],"edges":[]}' > "$PI_N_GRAPH_PATH"
 printf '%s\n' '{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"Planned"}]}}'
 "#).unwrap();
     let config = Config {
@@ -96,7 +96,7 @@ fn draft_planner_revision_stays_unapproved_and_approvable() {
     let repo = crate::fixture::repository(temp.path()).unwrap();
     let script = temp.path().join("revise-draft.sh");
     fs::write(&script, r#"test "$(cat)" = "Update the draft" || exit 14
-printf '%s' '{"originalGoal":"test","nodes":[{"id":"keep","task":"keep"},{"id":"added","task":"added"}],"edges":[]}' > "$PI_N_GRAPH_PATH"
+printf '%s' '{"nodes":[{"id":"keep","task":"keep"},{"id":"added","task":"added"}],"edges":[]}' > "$PI_N_GRAPH_PATH"
 printf '%s\n' '{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"Revised"}]}}'
 "#).unwrap();
     let root = temp.path().join("runtime");
@@ -120,9 +120,9 @@ printf '%s\n' '{"type":"message_end","message":{"role":"assistant","content":[{"
         role_models: Default::default(),
     };
     runtime
-        .create(
+        .create_with_goal(
+            "test".into(),
             Graph {
-                original_goal: "test".into(),
                 nodes: vec![Node {
                     isolated_workspace: None,
                     id: "keep".into(),
@@ -177,6 +177,7 @@ printf '%s\n' '{"type":"message_end","message":{"role":"assistant","content":[{"
         let mut edited = snapshot.graph.clone();
         edited.nodes[0].task = "manually edited prompt".into();
         let edited_snapshot = save_graph(
+            None,
             edited.clone(),
             config.clone(),
             Some(run_id.clone()),
@@ -225,7 +226,6 @@ fn manual_graph_edits_after_reject_create_approvable_graph_drafts() {
         role_models: Default::default(),
     };
     let graph = Graph {
-        original_goal: "test".into(),
         nodes: vec![Node {
             isolated_workspace: None,
             id: "task".into(),
@@ -233,7 +233,7 @@ fn manual_graph_edits_after_reject_create_approvable_graph_drafts() {
         }],
         edges: vec![],
     };
-    let initial = save_graph(graph.clone(), config.clone(), None, &service).unwrap();
+    let initial = save_graph(Some("Opening".into()), graph.clone(), config.clone(), None, &service).unwrap();
     assert_eq!(initial.plan_type.as_deref(), Some("graph"));
     let run_id = initial.run_id.clone();
     service
@@ -248,6 +248,7 @@ fn manual_graph_edits_after_reject_create_approvable_graph_drafts() {
         let mut edited = graph.clone();
         edited.nodes[0].task = task.into();
         let snapshot = save_graph(
+            None,
             edited.clone(),
             config.clone(),
             Some(run_id.clone()),
@@ -262,6 +263,7 @@ fn manual_graph_edits_after_reject_create_approvable_graph_drafts() {
         assert!(snapshot.executions.is_empty());
         let runtime = service.runtime.lock().unwrap();
         let replay = runtime.store.load(&run_id).unwrap();
+        assert_eq!(replay.original_goal, "Opening");
         assert_eq!(replay.graph, edited);
         assert_eq!(replay.phase, "awaiting_approval");
         assert_eq!(replay.plan_type.as_deref(), Some("graph"));
@@ -275,6 +277,7 @@ fn manual_graph_edits_after_reject_create_approvable_graph_drafts() {
             .unwrap();
     }
     assert!(save_graph(
+        None,
         graph.clone(),
         config.clone(),
         Some("wrong-run".into()),
@@ -286,10 +289,10 @@ fn manual_graph_edits_after_reject_create_approvable_graph_drafts() {
         1
     );
     service.runtime.lock().unwrap().approve().unwrap_err(); // Still rejected until edited again.
-    let restored = save_graph(graph, config.clone(), Some(run_id.clone()), &service).unwrap();
+    let restored = save_graph(None, graph, config.clone(), Some(run_id.clone()), &service).unwrap();
     assert_eq!(restored.run_id, run_id);
     service.runtime.lock().unwrap().approve().unwrap();
-    assert!(save_graph(restored.graph, config, Some(run_id.clone()), &service).is_err());
+    assert!(save_graph(None, restored.graph, config, Some(run_id.clone()), &service).is_err());
     assert_eq!(
         service.runtime.lock().unwrap().store.runs().unwrap().len(),
         1
@@ -316,7 +319,7 @@ test -f source-marker || exit 17
 case "$PI_N_MODE" in
   planner)
     printf '%s' "$PI_N_WORKSPACE_ROOT" > planner-cwd.txt
-    printf '%s' '{"originalGoal":"test","nodes":[{"id":"worker","task":"test"}],"edges":[]}' > "$PI_N_GRAPH_PATH"
+    printf '%s' '{"nodes":[{"id":"worker","task":"test"}],"edges":[]}' > "$PI_N_GRAPH_PATH"
     printf '%s\n' '{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"Planned"}]}}'
     ;;
   *) exit 18 ;;
@@ -489,7 +492,6 @@ fn failed_planner_revision_keeps_graph_and_refreshes_source_for_later_nodes() {
             planner_write_tools: true,
         };
         let graph = Graph {
-            original_goal: "original graph".into(),
             nodes: vec![Node {
                 isolated_workspace: None,
                 id: "worker".into(),

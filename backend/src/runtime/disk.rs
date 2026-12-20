@@ -461,9 +461,9 @@ mod tests {
                 task: "work".into(),
             })
             .collect();
-        rt.create(
+        rt.create_with_goal(
+            "space".into(),
             Graph {
-                original_goal: "space".into(),
                 nodes,
                 edges: edges
                     .iter()

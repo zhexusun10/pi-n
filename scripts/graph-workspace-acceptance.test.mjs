@@ -224,9 +224,9 @@ test('private Graph paths stay separate from the source Planner across recovery'
     await start();
     const config = { repository: source, model: modelId, thinkingLevel: 'off', maxParallel: ids.length,
       autoApprove: false, postTaskReview: false, plannerWriteTools: true };
-    const graph = { originalGoal: 'Verify private workspace paths', edges: [],
+    const graph = { edges: [],
       nodes: ids.map(id => ({ id, task: `PATH_WORKER:${id}`, isolatedWorkspace: true })) };
-    const created = await api('save_graph', { config, graph });
+    const created = await api('save_graph', { config, originalGoal: 'Verify private workspace paths', graph });
     const { runId } = created;
     const snapshot = () => api('snapshot', { runId, detail: 'metadata' });
     const control = action => api('control', { runId, action });

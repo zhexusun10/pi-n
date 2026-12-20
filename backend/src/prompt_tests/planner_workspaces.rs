@@ -7,7 +7,7 @@ fn running_revision_uses_the_latest_workspace_without_draining_its_writer() {
     let repo = crate::fixture::repository(temp.path()).unwrap();
     let script = temp.path().join("running-revise.sh");
     fs::write(&script, r#"cat >/dev/null
-printf '%s' '{"originalGoal":"test","nodes":[{"id":"change","task":"change"},{"id":"other","task":"other"},{"id":"added","task":"added"}],"edges":[]}' > "$PI_N_GRAPH_PATH"
+printf '%s' '{"nodes":[{"id":"change","task":"change"},{"id":"other","task":"other"},{"id":"added","task":"added"}],"edges":[]}' > "$PI_N_GRAPH_PATH"
 printf '%s\n' '{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"Updated"}]}}'
 "#).unwrap();
     let config = Config {
@@ -32,7 +32,6 @@ printf '%s\n' '{"type":"message_end","message":{"role":"assistant","content":[{"
     create_private_run(
         &mut runtime,
         Graph {
-            original_goal: "test".into(),
             nodes: ["change", "other"]
                 .into_iter()
                 .map(|name| Node {
@@ -130,7 +129,7 @@ rm deleted.txt
 touch '{}'
 while [ ! -f '{}' ]; do sleep 0.02; done
 {}
-printf '%s' '{{"originalGoal":"test","nodes":[{{"id":"worker","task":"test"}}],"edges":[]}}' > "$PI_N_GRAPH_PATH"
+printf '%s' '{{"nodes":[{{"id":"worker","task":"test"}}],"edges":[]}}' > "$PI_N_GRAPH_PATH"
 printf '%s\n' '{{"type":"message_end","message":{{"role":"assistant","content":[{{"type":"text","text":"Planned"}}]}}}}'
 "#, started.display(), release.display(), if fail { "exit 1" } else { ":" })).unwrap();
             let config = Config {
@@ -244,7 +243,7 @@ fn same_project_planners_run_together_and_write_disjoint_source_files() {
 touch '{}'
 while [ ! -f '{}' ]; do sleep 0.02; done
 printf '%s' '{}' > '{}.txt'
-printf '%s' '{{"originalGoal":"test","nodes":[{{"id":"worker","task":"test"}}],"edges":[]}}' > "$PI_N_GRAPH_PATH"
+printf '%s' '{{"nodes":[{{"id":"worker","task":"test"}}],"edges":[]}}' > "$PI_N_GRAPH_PATH"
 printf '%s\n' '{{"type":"message_end","message":{{"role":"assistant","content":[{{"type":"text","text":"Planned"}}]}}}}'
 "#, started.display(), release.display(), label, label)).unwrap();
         let config = Config {
@@ -322,7 +321,7 @@ fn independent_repositories_can_plan_concurrently() {
         fs::write(&script, format!(r#"cat >/dev/null
 touch '{}'
 while [ ! -f '{}' ]; do sleep 0.02; done
-printf '%s' '{{"originalGoal":"test","nodes":[{{"id":"worker","task":"test"}}],"edges":[]}}' > "$PI_N_GRAPH_PATH"
+printf '%s' '{{"nodes":[{{"id":"worker","task":"test"}}],"edges":[]}}' > "$PI_N_GRAPH_PATH"
 printf '%s\n' '{{"type":"message_end","message":{{"role":"assistant","content":[{{"type":"text","text":"Planned"}}]}}}}'
 "#, started.display(), release.display())).unwrap();
         let config = Config {
@@ -398,8 +397,8 @@ fn parallel_first_batch_materializes_the_plain_directory_once() {
     .unwrap();
     runtime
         .emit(EventKind::Created {
+            goal: "test".into(),
             graph: Graph {
-                original_goal: "test".into(),
                 nodes: vec![
                     Node {
                         isolated_workspace: None,

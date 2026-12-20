@@ -33,8 +33,8 @@ fn ambient_listener_observes_history_and_message_content_across_restarts() {
         .append(
             &mut source,
             EventKind::Created {
+                goal: "work".into(),
                 graph: Graph {
-                    original_goal: "work".into(),
                     nodes: vec![Node {
                         isolated_workspace: None,
                         id: "task".into(),

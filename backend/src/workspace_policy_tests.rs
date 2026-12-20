@@ -26,7 +26,6 @@ mod batch_regressions;
 
 fn graph(names: &[&str], edges: &[(&str, &str)]) -> Graph {
     Graph {
-        original_goal: "batch workspaces".into(),
         nodes: names
             .iter()
             .map(|name| Node {

@@ -823,7 +823,7 @@ fn get_merger_prompt(
                 .iter()
                 .find(|n| n.id == target_node_name)
                 .map(|n| n.task.clone())
-                .unwrap_or_else(|| runtime.state.graph.original_goal.clone())
+                .unwrap_or_else(|| runtime.state.original_goal.clone())
         };
         let fallback = crate::graph_merge::merger_prompt(
             &target_task,

@@ -3,7 +3,6 @@ use std::sync::{Arc, Barrier};
 
 fn candidate(feedback: bool) -> Graph {
     let mut graph = Graph {
-        original_goal: "Feedback settings".into(),
         nodes: ["a", "b", "c"]
             .into_iter()
             .map(|name| Node {

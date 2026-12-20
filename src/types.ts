@@ -2,7 +2,7 @@ import { t } from "./i18n/index.ts";
 export type Status = "waiting" | "running" | "paused" | "blocked" | "completed" | "failed" | "dirty";
 export interface GraphNode { id: string; task: string; isolatedWorkspace?: boolean }
 export interface GraphEdge { from: string; to: string; feedback: boolean }
-export interface Graph { originalGoal: string; nodes: GraphNode[]; edges: GraphEdge[] }
+export interface Graph { nodes: GraphNode[]; edges: GraphEdge[] }
 export interface ManualNodeConfirmation { id: string; revision: number; head: string | null; executionId?: string }
 export interface ManualNodeRequest {
   node: GraphNode;
@@ -281,10 +281,10 @@ export function normalizeMaxFeedback(value: unknown): number {
   return normalizeBoundedSetting(value, MIN_MAX_FEEDBACK, DEFAULT_MAX_FEEDBACK, MAX_MAX_FEEDBACK);
 }
 
-export const emptyGraph: Graph = { originalGoal: "", nodes: [], edges: [] };
+export const emptyGraph: Graph = { nodes: [], edges: [] };
 export const defaultConfig: Config = { repository: "", model: "", thinkingLevel: "low", maxParallel: DEFAULT_MAX_PARALLEL, maxFeedback: DEFAULT_MAX_FEEDBACK, feedbackEnabled: false, autoApprove: true, postTaskReview: true, plannerWriteTools: true };
 export const emptySnapshot: Snapshot = {
-  runId: "", graph: emptyGraph, config: null, plan: null,
+  runId: "", originalGoal: "", graph: emptyGraph, config: null, plan: null,
   nodes: {}, executions: [], events: [], approved: false, paused: false, phase: "draft", base: "", feedbackCounts: {},
 };
 
@@ -292,7 +292,6 @@ export const emptySnapshot: Snapshot = {
 export const publicationMergerCardId = "merger:publication";
 
 export const example: Graph = {
-  originalGoal: t("为当前项目实现工作图自动化编译与多节点协作执行"),
   nodes: [
     { id: "api_spec", task: t("确定系统模块契约与核心数据结构规范") },
     { id: "frontend", task: t("构建交互界面与可视化执行拓扑视图") },

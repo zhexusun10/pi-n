@@ -152,7 +152,7 @@ fn browser_poll_uses_deltas_for_matching_versions_and_full_projection_after_a_mi
     {
         let mut runtime = service.runtime.lock().unwrap();
         runtime.state.run_id = Uuid::new_v4().to_string();
-        runtime.state.graph.original_goal = "large unchanged graph".repeat(1000);
+        runtime.state.original_goal = "large unchanged graph".repeat(1000);
     }
     let first = dispatch(
         &service,
@@ -212,7 +212,7 @@ fn browser_poll_output_cursor_matches_full_metadata_and_expires_on_business_even
     {
         let mut runtime = service.runtime.lock().unwrap();
         runtime.state.run_id = id.clone();
-        runtime.state.graph.original_goal = "large unchanged graph".repeat(1000);
+        runtime.state.original_goal = "large unchanged graph".repeat(1000);
         runtime.state.nodes.insert("task".into(), Default::default());
         runtime.emit(EventKind::Started {
             execution: poll_execution("exec", "task", "running"),
@@ -634,8 +634,8 @@ fn ambient_hook_sidebar_includes_writers_without_granting_delivery_access() {
     let create = |id: &str, path: &std::path::Path, goal: &str| {
         let mut state = Snapshot { run_id: id.into(), ..Default::default() };
         store.append(&mut state, EventKind::Created {
+            goal: goal.into(),
             graph: Graph {
-                original_goal: goal.into(),
                 nodes: vec![Node { isolated_workspace: None, id: "task".into(), task: goal.into() }],
                 edges: vec![],
             },
@@ -682,9 +682,9 @@ fn ambient_hook_draft_shows_only_the_selected_projects_existing_main_log() {
         let mut rt = service.runtime.lock().unwrap();
         let config: Config =
             serde_json::from_value(json!({"repository":project.path(),"model":"test/model"})).unwrap();
-        rt.create(
+        rt.create_with_goal(
+            "plan".into(),
             Graph {
-                original_goal: "plan".into(),
                 nodes: vec![Node { isolated_workspace: None, id: "first".into(), task: "review".into() }],
                 edges: vec![],
             },
@@ -746,9 +746,9 @@ fn ambient_hook_http_validates_project_and_delivers_once_to_a_direct_conversatio
         let mut rt = service.runtime.lock().unwrap();
         let config: Config =
             serde_json::from_value(json!({"repository":repo, "model":"test/model"})).unwrap();
-        rt.create(
+        rt.create_with_goal(
+            "task".into(),
             Graph {
-                original_goal: "task".into(),
                 nodes: vec![Node {
                     isolated_workspace: None,
                     id: "task".into(),

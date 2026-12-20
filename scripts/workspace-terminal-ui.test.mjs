@@ -28,7 +28,7 @@ const emptySnapshot = {
   runId: "",
   config: null,
   phase: "draft",
-  graph: { originalGoal: "", nodes: [], edges: [] },
+  originalGoal: "", graph: { nodes: [], edges: [] },
   nodes: {},
   executions: [],
   events: [],
@@ -47,8 +47,8 @@ const runA1 = {
   planType: "serial",
   phase: "completed",
   approved: true,
+  originalGoal: "Alpha conversation one",
   graph: {
-    originalGoal: "Alpha conversation one",
     nodes: [{ id: "task", task: "Do work" }],
     edges: [],
   },
@@ -62,8 +62,8 @@ const runA2 = {
   planType: "serial",
   phase: "completed",
   approved: true,
+  originalGoal: "Alpha conversation two",
   graph: {
-    originalGoal: "Alpha conversation two",
     nodes: [{ id: "task", task: "Do more work" }],
     edges: [],
   },
@@ -268,8 +268,8 @@ async function setupDesktopPage({ platform = "macos", tauriMode = true, reducedM
           runs: isA ? [runA1.runId, runA2.runId] : [],
           conversations: isA
             ? [
-                { runId: runA1.runId, repository: repoA, title: runA1.graph.originalGoal, phase: "completed", planType: "serial", hasActiveExecutions: false },
-                { runId: runA2.runId, repository: repoA, title: runA2.graph.originalGoal, phase: "completed", planType: "serial", hasActiveExecutions: false },
+                { runId: runA1.runId, repository: repoA, title: runA1.originalGoal, phase: "completed", planType: "serial", hasActiveExecutions: false },
+                { runId: runA2.runId, repository: repoA, title: runA2.originalGoal, phase: "completed", planType: "serial", hasActiveExecutions: false },
               ]
             : [],
           repositoryInfo: { path: repo, name: isA ? "workspace-alpha" : "workspace-beta", branch: "main", head: "", clean: true },
@@ -287,8 +287,8 @@ async function setupDesktopPage({ platform = "macos", tauriMode = true, reducedM
           runs: isA ? [runA1.runId, runA2.runId] : [],
           conversations: isA
             ? [
-                { runId: runA1.runId, repository: repoA, title: runA1.graph.originalGoal, phase: "completed", planType: "serial", hasActiveExecutions: false },
-                { runId: runA2.runId, repository: repoA, title: runA2.graph.originalGoal, phase: "completed", planType: "serial", hasActiveExecutions: false },
+                { runId: runA1.runId, repository: repoA, title: runA1.originalGoal, phase: "completed", planType: "serial", hasActiveExecutions: false },
+                { runId: runA2.runId, repository: repoA, title: runA2.originalGoal, phase: "completed", planType: "serial", hasActiveExecutions: false },
               ]
             : [],
           repositoryInfo: { path: currentRepo, name: isA ? "workspace-alpha" : "workspace-beta", branch: "main", head: "", clean: true },

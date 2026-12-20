@@ -82,7 +82,7 @@ export function useConversationSession(state: Snapshot, operations: RunOperation
     setEditPrefillText("");
   }, []);
   // Only the current card's fallback title can affect this transcript.
-  const knownGoal = state.graph.originalGoal || goal || state.planning?.goal || recoveredPlanning?.goal;
+  const knownGoal = state.originalGoal || goal || state.planning?.goal || recoveredPlanning?.goal;
   const fallbackRunId = !knownGoal && !sessionEntries.length ? state.runId : "";
   const fallbackLabel = useSyncExternalStore(index.subscribe, () => fallbackRunId && index.getSnapshot().runLabels[fallbackRunId]);
   const initialGoal = knownGoal || fallbackLabel;
@@ -94,7 +94,7 @@ export function useConversationSession(state: Snapshot, operations: RunOperation
       ? state.events.find(event => event.type === "routed" && event.images?.length)?.images : undefined;
     // A restored image-only Planner opening lives in the durable transcript.
     // Reserve its slot so neither the sidebar title nor a later follow-up becomes the header.
-    const imageOnly = state.planType === "graph" && !state.graph.originalGoal && state.events.some(event =>
+    const imageOnly = state.planType === "graph" && !state.originalGoal && state.events.some(event =>
       (event.type === "planner_conversation_edited" && event.first_turn && event.instruction === "") ||
       (["created", "planning_started", "planning_failed"].includes(event.type) && event.planning?.goal === ""));
     if (initialGoal || imageOnly || inheritedImages) {
@@ -103,13 +103,13 @@ export function useConversationSession(state: Snapshot, operations: RunOperation
           id: "msg-initial-goal",
           parentId: null,
           role: "user",
-          text: inheritedImages ? state.graph.originalGoal : imageOnly ? "" : initialGoal,
+          text: inheritedImages ? state.originalGoal : imageOnly ? "" : initialGoal,
           images: inheritedImages,
         },
       ];
     }
     return [];
-  }, [sessionEntries, initialGoal, state.planType, state.graph.originalGoal, state.events]);
+  }, [sessionEntries, initialGoal, state.planType, state.originalGoal, state.events]);
 
   // 开始编辑消息
   const handleStartEditMessage = useCallback((msg: ChatMessage) => {

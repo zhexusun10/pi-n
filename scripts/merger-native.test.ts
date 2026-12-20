@@ -289,7 +289,7 @@ test('production Planner writes source directly and private nodes resolve fan-in
         if (kind === 'node') nodes.push({ id: 'join', task: `${label} VERIFY_RESOLUTION` });
         // A private join composes both parent heads before publication.
         // Independent terminals meet for the first time during publication.
-        initial = await api('save_graph', { config: config(repository), graph: { originalGoal: label,
+        initial = await api('save_graph', { config: config(repository), originalGoal: label, graph: {
           nodes: nodes.map(node => ({ ...node, isolatedWorkspace: true })),
           edges: kind === 'node' ? [{ from: 'left', to: 'join', feedback: false },
             { from: 'right', to: 'join', feedback: false }] : [] } });

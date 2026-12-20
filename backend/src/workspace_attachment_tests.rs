@@ -371,7 +371,6 @@ fn pre_run_attachments_are_adopted_into_new_runs_exposed_read_only_and_isolated_
 
     let mut runtime = Runtime::open(&root).unwrap();
     let graph: Graph = serde_json::from_value(serde_json::json!({
-        "originalGoal": format!("Implement @{pre_display} and ignore @{other_display}"),
         "nodes": [{
             "id": "task",
             "task": format!("Read @{pre_display}"),
@@ -385,7 +384,7 @@ fn pre_run_attachments_are_adopted_into_new_runs_exposed_read_only_and_isolated_
         "maxParallel": 1,
     }))
     .unwrap();
-    runtime.create(graph, config).unwrap();
+    runtime.create_with_goal(format!("Implement @{pre_display} and ignore @{other_display}"), graph, config).unwrap();
     let run_id = runtime.state.run_id.clone();
 
     let owned = runtime.store.owned_cleanup_targets(&run_id).unwrap();
@@ -415,7 +414,6 @@ fn pre_run_attachments_are_adopted_into_new_runs_exposed_read_only_and_isolated_
     // If a second Run also adopts the same pre-run attachment (e.g. retry after a
     // failed first planning attempt), deleting the first Run keeps the file alive.
     let graph2: Graph = serde_json::from_value(serde_json::json!({
-        "originalGoal": format!("Retry @{pre_display}"),
         "nodes": [{ "id": "task", "task": format!("Read @{pre_display}") }],
         "edges": [],
     }))
@@ -426,7 +424,7 @@ fn pre_run_attachments_are_adopted_into_new_runs_exposed_read_only_and_isolated_
         "maxParallel": 1,
     }))
     .unwrap();
-    runtime.create(graph2, config2).unwrap();
+    runtime.create_with_goal(format!("Retry @{pre_display}"), graph2, config2).unwrap();
     assert!(runtime
         .store
         .cleanup_target_is_shared(&run_id, &Target::data(attachment_inputs::BUCKET, &pre_id))
@@ -449,7 +447,6 @@ fn serial_initial_route_delivers_images_to_first_job_and_survives_replay() {
     };
     let mut runtime = Runtime::open(&root).unwrap();
     let graph: Graph = serde_json::from_value(serde_json::json!({
-        "originalGoal": "Explain this screenshot",
         "nodes": [{ "id": "task", "task": "Explain this screenshot" }],
         "edges": [],
     }))
@@ -614,7 +611,6 @@ fn prune_orphaned_unscoped_removes_only_stale_unowned_directories() {
     let adopted_display = attachment_inputs::display_path(&adopted_file);
 
     let graph: Graph = serde_json::from_value(serde_json::json!({
-        "originalGoal": format!("@{adopted_display} implement"),
         "nodes": [{ "id": "task", "task": "implement" }],
         "edges": [],
     }))
@@ -625,7 +621,7 @@ fn prune_orphaned_unscoped_removes_only_stale_unowned_directories() {
         "maxParallel": 1,
     }))
     .unwrap();
-    runtime.create(graph, config).unwrap();
+    runtime.create_with_goal(format!("@{adopted_display} implement"), graph, config).unwrap();
     let run_id = runtime.state.run_id.clone();
 
     let run_scoped_id = Uuid::new_v4().to_string();
@@ -671,7 +667,6 @@ fn snapshot_metadata_strips_duplicate_node_images_while_preserving_routed_event_
     let root = temp.path().join("data");
     let mut runtime = Runtime::open(&root).unwrap();
     let graph: Graph = serde_json::from_value(serde_json::json!({
-        "originalGoal": "Inspect image",
         "nodes": [{ "id": "task", "task": "Inspect image" }],
         "edges": [],
     }))
@@ -842,7 +837,6 @@ fn pre_run_original_image_paths_are_adopted_by_run_and_preserved_from_orphan_pru
 
     let mut runtime = Runtime::open(&root).unwrap();
     let graph: Graph = serde_json::from_value(serde_json::json!({
-        "originalGoal": "Inspect this photo",
         "nodes": [{ "id": "task", "task": "Inspect this photo" }],
         "edges": [],
     }))

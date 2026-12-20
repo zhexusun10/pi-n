@@ -29,7 +29,7 @@ async function readLog(read: (offset: number, limit: number, end?: number) => Pr
 }
 
 function humanTurns(snapshot: Snapshot, transferred: boolean) {
-  const turns = [{ text: snapshot.graph.originalGoal, time: 0 }];
+  const turns = [{ text: snapshot.originalGoal, time: 0 }];
   const review = reviewPlanningIds(snapshot.events);
   const withdrawnSequences = new Set(snapshot.events.filter(e => e.type === "steers_withdrawn")
     .flatMap(e => e.message_sequences ?? []));
@@ -44,7 +44,7 @@ function humanTurns(snapshot: Snapshot, transferred: boolean) {
     if (e.planning?.goal && !review.has(e.planning.planningId) && !seenPlanning.has(e.planning.planningId)) {
       // A transferred Run's opening was in Direct. Its first Planner goal
       // is always a separate instruction, even if the text is repeated.
-      if (transferred || seenPlanning.size || e.planning.goal !== snapshot.graph.originalGoal) {
+      if (transferred || seenPlanning.size || e.planning.goal !== snapshot.originalGoal) {
         turns.push({ text: e.planning.goal, time: e.timestamp });
       }
       seenPlanning.add(e.planning.planningId);

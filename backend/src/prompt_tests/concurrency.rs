@@ -27,9 +27,9 @@ printf '%s\n' '{{"type":"message_end","message":{{"role":"assistant","content":[
         {
             let mut runtime = service.runtime.lock().unwrap();
             runtime
-                .create(
+                .create_with_goal(
+                    name.into(),
                     Graph {
-                        original_goal: name.into(),
                         nodes: vec![Node {
                             isolated_workspace: None,
                             id: "task".into(),
@@ -239,7 +239,6 @@ printf '%s\n' '{{"type":"message_end","message":{{"role":"assistant","content":[
     create_private_run(
         &mut runtime,
         Graph {
-            original_goal: "Check real completion order".into(),
             nodes: ["a_slow", "z_fast", "after_fast"]
                 .into_iter()
                 .map(|name| Node {
@@ -463,7 +462,6 @@ printf '%s\n' '{{"type":"message_end","message":{{"role":"assistant","content":[
     create_private_run(
         &mut runtime,
         Graph {
-            original_goal: "Feedback barrier".into(),
             nodes: ["owner", "slow", "related", "review", "consumer"]
                 .into_iter()
                 .map(|name| Node {

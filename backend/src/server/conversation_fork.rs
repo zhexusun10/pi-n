@@ -58,7 +58,7 @@ fn import(
         }
     }
     config.environment = None;
-    let mut goal = state.graph.original_goal.clone();
+    let mut goal = state.original_goal.clone();
     let source = if let Some(id) = checkpoint.and_then(|point| point.execution_id.as_deref()) {
         let attempts = &state.executions;
         let selected = attempts
@@ -79,7 +79,7 @@ fn import(
         .try_lock()
         .map_err(|_| "Pi session is busy; try again after setup finishes")?;
     let mut ancestors = &[][..];
-    let mut title = state.graph.original_goal.as_str();
+    let mut title = state.original_goal.as_str();
     for event in &state.events {
         match &event.kind {
             EventKind::ConversationBranched {
@@ -128,15 +128,12 @@ fn import(
             crate::attachment_inputs::fork_mentions(root, &state.run_id, &fork.run_id, text)
         };
         rebind(&mut goal)?;
-        let mut graph = Graph {
-            original_goal: goal,
-            ..Graph::default()
-        };
+        let mut graph = Graph::default();
         if !planner {
             graph.nodes.push(Node {
                 isolated_workspace: None,
                 id: "task".into(),
-                task: graph.original_goal.clone(),
+                task: goal.clone(),
             });
         }
         let direct_session = (!planner).then(|| Uuid::new_v4().to_string());
@@ -157,10 +154,11 @@ fn import(
             root,
             &writer,
             &fork.run_id,
-            &[&graph.original_goal],
+            &[&goal],
         )?;
         let mut events = vec![
             EventKind::Created {
+                goal,
                 graph,
                 config,
                 planning_id: None,

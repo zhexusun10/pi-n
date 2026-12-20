@@ -245,8 +245,8 @@ mod tests {
         runtime.state.run_id = "retained".into();
         runtime
             .emit(EventKind::Created {
+                goal: "Retained current Run".into(),
                 graph: Graph {
-                    original_goal: "Retained current Run".into(),
                     nodes: vec![],
                     edges: vec![],
                 },

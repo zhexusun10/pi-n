@@ -194,7 +194,7 @@ try {
       if (label === 'NODE_FANIN') nodes.push({ id: 'join', task: `${label} VERIFY_MERGED` });
       // Independent terminals conflict during write-back; a private join
       // encounters the same conflict while composing its own inputs.
-      initial = await privateGraph(api, { config: config(repository), graph: { originalGoal: label, nodes,
+      initial = await privateGraph(api, { config: config(repository), originalGoal: label, graph: { nodes,
         edges: label === 'NODE_FANIN' ? [{ from: 'left', to: 'join', feedback: false }, { from: 'right', to: 'join', feedback: false }] : [] } });
     }
     console.log(`[acceptance] ${label}: approving ${initial.runId}`);

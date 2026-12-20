@@ -11,7 +11,7 @@ test('Direct and node projections share message claims and transcript identity w
   const node = { id: 'merger', task: 'original' };
   const attempt = { id: 'work', node: node.id, revision: 1, attempt: 1, sessionId: 's', worktree: '',
     before: '', after: null, status: 'running', output: '', startedAt: 1, completedAt: null };
-  const state: Snapshot = { ...emptySnapshot, runId: 'run', graph: { originalGoal: 'original', nodes: [node], edges: [] },
+  const state: Snapshot = { ...emptySnapshot, runId: 'run', originalGoal: 'original', graph: { nodes: [node], edges: [] },
     executions: [attempt], mergers: [{ ...attempt, id: 'publish' }], events: [
       { sequence: 1, timestamp: 1, type: 'node_messaged', instruction: 'follow-up', node: node.id },
       { sequence: 2, timestamp: 2, type: 'started', execution: attempt, message_sequences: [1] },
@@ -53,7 +53,7 @@ test('Direct replay keeps image-only openings and follow-ups without using the s
   const node = { id: 'task', task: '' };
   const image = { type: 'image' as const, mimeType: 'image/png', data: 'AAAA' };
   const second = { ...image, data: 'BBBB' };
-  const state: Snapshot = { ...emptySnapshot, runId: 'run', graph: { originalGoal: '', nodes: [node], edges: [] }, events: [
+  const state: Snapshot = { ...emptySnapshot, runId: 'run', originalGoal: '', graph: { nodes: [node], edges: [] }, events: [
     { sequence: 1, timestamp: 1, type: 'routed', plan_type: 'serial', images: [image] },
     { sequence: 2, timestamp: 2, type: 'invalidated', target: node.id, human: true, instruction: '', images: [second] },
   ] };
@@ -68,7 +68,7 @@ test('Direct replay keeps image-only openings and follow-ups without using the s
 test('Direct keeps the routed image-only version when an edited opening is reloaded', () => {
   const node = { id: 'task', task: 'replacement' };
   const image = { type: 'image' as const, mimeType: 'image/png', data: 'AAAA' };
-  const state: Snapshot = { ...emptySnapshot, runId: 'run', graph: { originalGoal: node.task, nodes: [node], edges: [] }, events: [
+  const state: Snapshot = { ...emptySnapshot, runId: 'run', originalGoal: node.task, graph: { nodes: [node], edges: [] }, events: [
     { sequence: 1, timestamp: 1, type: 'routed', plan_type: 'serial', images: [image] },
     { sequence: 2, timestamp: 2, type: 'started', execution: { node: node.id, id: 'first' } },
     { sequence: 3, timestamp: 3, type: 'conversation_edited', target: node.id, first_turn: true,
@@ -84,7 +84,7 @@ test('replaying a Direct opening retry never restores removed or replaced images
   const node = { id: 'task', task: 'same' };
   const image = { type: 'image' as const, mimeType: 'image/png', data: 'AAAA' };
   for (const images of [undefined, [{ ...image, data: 'BBBB' }]]) {
-    const state: Snapshot = { ...emptySnapshot, runId: 'run', graph: { originalGoal: 'same', nodes: [node], edges: [] }, events: [
+    const state: Snapshot = { ...emptySnapshot, runId: 'run', originalGoal: 'same', graph: { nodes: [node], edges: [] }, events: [
       { sequence: 1, timestamp: 1, type: 'routed', plan_type: 'serial', images: [image] },
       { sequence: 2, timestamp: 2, type: 'conversation_edited', target: node.id, first_turn: true, instruction: 'same', images },
     ] };

@@ -19,6 +19,7 @@ fn create(store: &Store, id: &str, repository: &Path) -> Snapshot {
         .append(
             &mut state,
             EventKind::Created {
+                goal: String::new(),
                 graph: Graph::default(),
                 config: serde_json::from_value(serde_json::json!({
                     "repository": repository, "model": "test", "maxParallel": 1

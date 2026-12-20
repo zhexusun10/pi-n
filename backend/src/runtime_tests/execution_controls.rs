@@ -3,7 +3,6 @@ use super::*;
 #[test]
 fn interrupted_nodes_and_blocked_descendants_resume_from_the_topology_control() {
     let graph = Graph {
-        original_goal: "interrupted graph".into(),
         nodes: vec![
             Node {
                 isolated_workspace: None,
@@ -99,7 +98,6 @@ fn interrupted_nodes_and_blocked_descendants_resume_from_the_topology_control() 
 #[test]
 fn starting_an_upstream_node_returns_its_blocked_descendants_to_waiting() {
     let graph = Graph {
-        original_goal: "recover blocked descendants".into(),
         nodes: ["first", "after", "last", "second", "other"]
             .into_iter()
             .map(|name| Node {
@@ -166,7 +164,6 @@ fn starting_an_upstream_node_returns_its_blocked_descendants_to_waiting() {
 #[test]
 fn manual_node_pause_is_replayable_and_does_not_disguise_an_unrelated_failure() {
     let graph = Graph {
-        original_goal: "pause one branch".into(),
         nodes: ["left", "right"]
             .into_iter()
             .map(|name| Node {

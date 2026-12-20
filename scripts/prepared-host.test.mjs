@@ -410,7 +410,7 @@ export default function(pi) {
       const sessionId = randomUUID();
       sessionIds.push(sessionId);
       await mkdir(session);
-      await writeFile(graph, JSON.stringify({ originalGoal: `goal-${role}`,
+      await writeFile(graph, JSON.stringify({
         nodes: role === 'planner' ? [{ id: 'published', task: 'Already published' }] : [], edges: [] }));
       const target = process.env.CARGO_TARGET_DIR ? resolve(process.env.CARGO_TARGET_DIR) : join(root, 'backend/target');
       const args = ['--mode', 'rpc', '--no-prompt-templates', '--no-themes', '--model', `prepared-test/${role}`,
@@ -516,7 +516,7 @@ export default function(pi) {
         assert.deepEqual(savedGraph.nodes.map(node => node.id), ['published', 'A', 'B']);
         assert.deepEqual(savedGraph.nodes.map(node => node.isolatedWorkspace), [undefined, true, false]);
         assert.deepEqual(savedGraph.edges, [{ from: 'A', to: 'B', feedback: false }]);
-        assert.equal(savedGraph.originalGoal, 'goal-planner', 'Reads do not erase the stored goal');
+        assert.deepEqual(Object.keys(savedGraph).sort(), ['edges', 'nodes']);
         assert.deepEqual(JSON.parse(results[7].content), {
           nodes: [
             { id: 'published', status: 'waiting' },

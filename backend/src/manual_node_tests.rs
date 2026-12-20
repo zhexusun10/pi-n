@@ -2,7 +2,6 @@ use super::*;
 
 fn chain() -> Graph {
     Graph {
-        original_goal: "manual graph".into(),
         nodes: ["up", "target", "child", "keep"]
             .into_iter()
             .map(|name| Node {
@@ -275,7 +274,6 @@ fn manual_node_confirmed_insertion_invalidates_only_dependents_and_replays() {
 #[test]
 fn manual_node_confirmation_cannot_authorize_a_later_shared_repair() {
     let graph: Graph = serde_json::from_value(serde_json::json!({
-        "originalGoal": "review",
         "nodes": [
             {"id": "owner", "task": "implement", "isolatedWorkspace": false},
             {"id": "review", "task": "check", "isolatedWorkspace": false}
@@ -536,7 +534,6 @@ fn manual_node_never_interrupts_a_paused_source_direct_recovery() {
 #[test]
 fn manual_node_prunes_indirect_redundant_dependencies() {
     let graph = Graph {
-        original_goal: "Goal".into(),
         nodes: vec![
             Node { isolated_workspace: None, id: "a".into(), task: "A".into() },
             Node { isolated_workspace: None, id: "b".into(), task: "B".into() },

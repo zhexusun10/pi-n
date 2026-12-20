@@ -475,6 +475,7 @@ mod tests {
                 .append(
                     &mut state,
                     EventKind::Created {
+                        goal: String::new(),
                         graph: Graph::default(),
                         config: config.clone(),
                         planning_id: None,
@@ -569,6 +570,7 @@ mod tests {
             .append(
                 &mut state,
                 EventKind::Created {
+                    goal: String::new(),
                     graph: Graph {
                         nodes: vec![crate::model::Node {
                             isolated_workspace: None,
@@ -626,8 +628,8 @@ mod tests {
                 .append(
                     &mut state,
                     EventKind::Created {
+                        goal: "stale-test".into(),
                         graph: Graph {
-                            original_goal: "stale-test".into(),
                             nodes: vec![crate::model::Node {
                                 isolated_workspace: None,
                                 id: "a".into(),

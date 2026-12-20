@@ -10,7 +10,7 @@ fn planner_revision_updates_approved_run_without_reapproval() {
 printf '%s' "$input" | grep -q "You are now at " && exit 11
 printf '%s' "$input" | grep -q 'Current graph node status:' && exit 13
 printf '%s' "$input" | grep -q 'Add a node' || exit 12
-printf '%s' '{"originalGoal":"test","nodes":[{"id":"keep","task":"keep"},{"id":"added","task":"added"}],"edges":[]}' > "$PI_N_GRAPH_PATH"
+printf '%s' '{"nodes":[{"id":"keep","task":"keep"},{"id":"added","task":"added"}],"edges":[]}' > "$PI_N_GRAPH_PATH"
 printf '%s\n' '{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"Revised"}]}}'
 "#).unwrap();
     let root = temp.path().join("runtime");
@@ -34,9 +34,9 @@ printf '%s\n' '{"type":"message_end","message":{"role":"assistant","content":[{"
         role_models: Default::default(),
     };
     runtime
-        .create(
+        .create_with_goal(
+            "test".into(),
             Graph {
-                original_goal: "test".into(),
                 nodes: vec![Node {
                     isolated_workspace: None,
                     id: "keep".into(),
@@ -117,9 +117,9 @@ case "$PI_N_MODE" in
   planner)
     printf '%s|%s\n' "$session" "$identity" >> "$(dirname "$0")/session-trace.txt"
     if [ -f "$session/pi-n_${identity}.jsonl" ]; then
-      printf '%s' '{"originalGoal":"test","nodes":[{"id":"first","task":"first v2"},{"id":"after","task":"after"},{"id":"extra","task":"extra"}],"edges":[{"from":"first","to":"after","feedback":false}]}' > "$PI_N_GRAPH_PATH"
+      printf '%s' '{"nodes":[{"id":"first","task":"first v2"},{"id":"after","task":"after"},{"id":"extra","task":"extra"}],"edges":[{"from":"first","to":"after","feedback":false}]}' > "$PI_N_GRAPH_PATH"
     else
-      printf '%s' '{"originalGoal":"test","nodes":[{"id":"first","task":"first"},{"id":"after","task":"after"}],"edges":[{"from":"first","to":"after","feedback":false}]}' > "$PI_N_GRAPH_PATH"
+      printf '%s' '{"nodes":[{"id":"first","task":"first"},{"id":"after","task":"after"}],"edges":[{"from":"first","to":"after","feedback":false}]}' > "$PI_N_GRAPH_PATH"
       mkdir -p "$session"
       cwd="$PWD"
       if command -v cygpath >/dev/null 2>&1; then cwd="$(cygpath -m "$PWD")"; fi
@@ -313,9 +313,9 @@ printf '%s\n' "$model" >> "$(dirname "$0")/model-trace.txt"
 case "$PI_N_MODE" in
   planner)
     if [ -f "$session/pi-n_${identity}.jsonl" ]; then
-      printf '%s' '{"originalGoal":"test","nodes":[{"id":"first","task":"first v2"},{"id":"extra","task":"extra"}],"edges":[{"from":"first","to":"extra","feedback":false}]}' > "$PI_N_GRAPH_PATH"
+      printf '%s' '{"nodes":[{"id":"first","task":"first v2"},{"id":"extra","task":"extra"}],"edges":[{"from":"first","to":"extra","feedback":false}]}' > "$PI_N_GRAPH_PATH"
     else
-      printf '%s' '{"originalGoal":"test","nodes":[{"id":"first","task":"first"}],"edges":[]}' > "$PI_N_GRAPH_PATH"
+      printf '%s' '{"nodes":[{"id":"first","task":"first"}],"edges":[]}' > "$PI_N_GRAPH_PATH"
       mkdir -p "$session"
       cwd="$PWD"
       if command -v cygpath >/dev/null 2>&1; then cwd="$(cygpath -m "$PWD")"; fi
@@ -387,9 +387,9 @@ fn manually_created_graph_uses_one_planner_session_even_before_first_revision_su
     let repo = crate::fixture::repository(temp.path()).unwrap();
     let mut runtime = Runtime::open(&root).unwrap();
     runtime
-        .create(
+        .create_with_goal(
+            "test".into(),
             Graph {
-                original_goal: "test".into(),
                 nodes: vec![Node {
                     isolated_workspace: None,
                     id: "first".into(),
@@ -447,8 +447,8 @@ fn planner_node_status_distinguishes_user_paused_and_failed_nodes() {
         run_id: "test-run".into(),
         approved: true,
         plan_type: Some("graph".into()),
+        original_goal: "test goal".into(),
         graph: Graph {
-            original_goal: "test goal".into(),
             nodes: vec![
                 Node {
                     isolated_workspace: None,
@@ -557,8 +557,8 @@ fn planner_followup_context_is_omitted_when_there_is_no_active_work() {
         approved: true,
         plan_type: Some("graph".into()),
         phase: "completed".into(),
+        original_goal: "test goal".into(),
         graph: Graph {
-            original_goal: "test goal".into(),
             nodes: vec![
                 Node {
                     isolated_workspace: None,
@@ -718,9 +718,9 @@ done
 printf '%s|%s\n' "$session" "$identity" >> "$(dirname "$0")/session-trace.txt"
 if [ -f "$session/pi-n_${identity}.jsonl" ]; then
   grep -q "\"id\":\"$identity\"" "$session/pi-n_${identity}.jsonl" || exit 12
-  printf '%s' '{"originalGoal":"initial","nodes":[{"id":"first","task":"first"},{"id":"next","task":"next"}],"edges":[]}' > "$PI_N_GRAPH_PATH"
+  printf '%s' '{"nodes":[{"id":"first","task":"first"},{"id":"next","task":"next"}],"edges":[]}' > "$PI_N_GRAPH_PATH"
 else
-  printf '%s' '{"originalGoal":"initial","nodes":[{"id":"first","task":"first"}],"edges":[]}' > "$PI_N_GRAPH_PATH"
+  printf '%s' '{"nodes":[{"id":"first","task":"first"}],"edges":[]}' > "$PI_N_GRAPH_PATH"
   cwd="$PWD"
   if command -v cygpath >/dev/null 2>&1; then cwd="$(cygpath -m "$PWD")"; fi
   printf '{"type":"session","version":3,"piNFormat":1,"piNRunId":"%s","id":"%s","cwd":"%s"}\n' "$PI_N_ACTIVE_RUN_ID" "$identity" "$cwd" > "$session/pi-n_${identity}.jsonl"
@@ -821,7 +821,7 @@ fn planner_revises_without_waiting_for_a_running_node() {
 printf '%s' "$input" | grep -q "You are now at " && exit 11
 printf '%s' "$input" | grep -q 'Current graph node status:' && exit 12
 printf '%s' "$input" | grep -q 'Update pending' || exit 13
-printf '%s' '{"originalGoal":"test","nodes":[{"id":"keep","task":"keep"},{"id":"pending","task":"updated"}],"edges":[{"from":"keep","to":"pending","feedback":false}]}' > "$PI_N_GRAPH_PATH"
+printf '%s' '{"nodes":[{"id":"keep","task":"keep"},{"id":"pending","task":"updated"}],"edges":[{"from":"keep","to":"pending","feedback":false}]}' > "$PI_N_GRAPH_PATH"
 printf '%s\n' '{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"Updated"}]}}'
 "#).unwrap();
     let config = Config {
@@ -846,7 +846,6 @@ printf '%s\n' '{"type":"message_end","message":{"role":"assistant","content":[{"
     create_private_run(
         &mut runtime,
         Graph {
-            original_goal: "test".into(),
             nodes: vec![
                 Node {
                     isolated_workspace: None,

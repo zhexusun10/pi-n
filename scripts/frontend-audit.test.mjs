@@ -118,9 +118,9 @@ test("polling graph metadata cannot overwrite an open editor draft", { timeout: 
     const initial = JSON.parse(await editor.inputValue());
     assert.deepEqual(initial.nodes, [{ id: "worker", task: "Keep name as ordinary task text" }]);
     assert.equal(Object.hasOwn(initial.nodes[0], "name"), false);
-    await editor.fill('{"originalGoal":"Unsaved draft"}');
+    await editor.fill('{"nodes":[{"id":"draft","task":"Unsaved draft"}],"edges":[]}');
     await page.evaluate(() => window.audit.updateGraph());
-    assert.equal(await editor.inputValue(), '{"originalGoal":"Unsaved draft"}');
+    assert.equal(await editor.inputValue(), '{"nodes":[{"id":"draft","task":"Unsaved draft"}],"edges":[]}');
     await page.getByRole("button", { name: "Close dialog" }).click();
     await page.locator(".modal").waitFor({ state: "detached" });
     await page.evaluate(() => window.audit.open());

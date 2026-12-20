@@ -104,10 +104,10 @@ for (const mode of ["graph", "serial"]) {
 
 test("actual App shows a Planner follow-up while its turn is stalled before launch", { timeout: 45_000 }, async () => {
   const config = { repository: "/mock/stalled-append", model: "test/model", thinkingLevel: "medium", maxParallel: 2, maxFeedback: 3, autoApprove: true };
-  const empty = { runId: "", config: null, graph: { originalGoal: "", nodes: [], edges: [] }, nodes: {},
+  const empty = { runId: "", config: null, originalGoal: "", graph: { nodes: [], edges: [] }, nodes: {},
     plan: null, executions: [], events: [], approved: false, paused: false, phase: "draft", base: "", feedbackCounts: {} };
   const running = { ...empty, runId: "stalled-run", config, planType: "graph", phase: "running", approved: true, planningId: "old-plan",
-    graph: { originalGoal: "Original goal", nodes: [{ id: "worker", task: "Task" }], edges: [] },
+    originalGoal: "Original goal", graph: { nodes: [{ id: "worker", task: "Task" }], edges: [] },
     nodes: { worker: { status: "running", revision: 1, instruction: "", error: null } },
     executions: [{ id: "running-execution", node: "worker", status: "running", revision: 1, attempt: 1,
       startedAt: 1, completedAt: null, sessionId: "worker-session", worktree: "/mock/stalled-append-worker",
@@ -185,10 +185,10 @@ data: ${JSON.stringify({ runId: running.runId })}
 
 test("actual App preserves a landing draft while authoritative bootstrap blocks a turn", { timeout: 45_000 }, async () => {
   const config = { repository: "/mock/bootstrap-gate", model: "test/model", thinkingLevel: "medium", maxParallel: 2, maxFeedback: 3, autoApprove: true };
-  const empty = { runId: "", config: null, graph: { originalGoal: "", nodes: [], edges: [] }, nodes: {},
+  const empty = { runId: "", config: null, originalGoal: "", graph: { nodes: [], edges: [] }, nodes: {},
     plan: null, executions: [], events: [], approved: false, paused: false, phase: "draft", base: "", feedbackCounts: {} };
   const saved = { ...empty, runId: "fast", config, planType: "graph", approved: true, phase: "completed",
-    graph: { originalGoal: "Existing conversation", nodes: [{ id: "worker", task: "Task" }], edges: [] },
+    originalGoal: "Existing conversation", graph: { nodes: [{ id: "worker", task: "Task" }], edges: [] },
     nodes: { worker: { status: "completed", revision: 1, instruction: "", error: null } },
     plan: { executionBatches: [["worker"]], terminals: ["worker"], warnings: [] },
     events: [{ type: "created", sequence: 1, planning_id: "old-plan", timestamp: 1 }] };
@@ -260,14 +260,14 @@ test("actual App preserves a landing draft while authoritative bootstrap blocks 
 
 test("actual App re-attaches a running revision plan without locking", { timeout: 45_000 }, async () => {
   const config = { repository: "/mock/recovered-revision", model: "test/model", thinkingLevel: "medium", maxParallel: 2, maxFeedback: 3, autoApprove: true };
-  const empty = { runId: "", config: null, graph: { originalGoal: "", nodes: [], edges: [] }, nodes: {},
+  const empty = { runId: "", config: null, originalGoal: "", graph: { nodes: [], edges: [] }, nodes: {},
     plan: null, executions: [], events: [], approved: false, paused: false, phase: "draft", base: "", feedbackCounts: {} };
   const summary = { planningId: "revision-plan", status: "running", goal: "Add a cleanup node", planType: "graph",
     runId: "recovered-run", repository: config.repository, createdAt: 2, worktree: "/mock/revision-workspace",
     roles: {}, totalPlanningDuration: 0, modelDuration: 0 };
   const saved = { ...empty, runId: "recovered-run", config, planType: "graph", phase: "running", approved: true,
     planningId: summary.planningId, planning: summary,
-    graph: { originalGoal: "Original goal", nodes: [{ id: "worker", task: "Worker" }], edges: [] },
+    originalGoal: "Original goal", graph: { nodes: [{ id: "worker", task: "Worker" }], edges: [] },
     nodes: { worker: { status: "completed", revision: 1, instruction: "", error: null } },
     events: [{ type: "created", sequence: 1, planning_id: "old-plan", timestamp: 1 }] };
   const { context, page, errors } = await newPage(route => {
@@ -307,10 +307,10 @@ test("a live Planner turn keeps the node conversation the reader opened", { time
   // updates the Planner transcript and graph, but it is not a view change: the
   // node the reader opened must stay mounted.
   const config = { repository: "/mock/live-node-view", model: "test/model", thinkingLevel: "medium", maxParallel: 2, maxFeedback: 3, autoApprove: true };
-  const empty = { runId: "", config: null, graph: { originalGoal: "", nodes: [], edges: [] }, nodes: {},
+  const empty = { runId: "", config: null, originalGoal: "", graph: { nodes: [], edges: [] }, nodes: {},
     plan: null, executions: [], events: [], approved: false, paused: false, phase: "draft", base: "", feedbackCounts: {} };
   const running = { ...empty, runId: "live-node-view-run", config, planType: "graph", phase: "running", approved: true, planningId: "old-plan",
-    graph: { originalGoal: "Original goal", nodes: [{ id: "worker", task: "Worker" }], edges: [] },
+    originalGoal: "Original goal", graph: { nodes: [{ id: "worker", task: "Worker" }], edges: [] },
     nodes: { worker: { status: "completed", revision: 1, instruction: "", error: null } },
     executions: [{ id: "worker-execution", node: "worker", status: "completed", revision: 1, attempt: 1,
       startedAt: 1, completedAt: 2, sessionId: "worker-session", worktree: "/mock/live-node-view-worker",
@@ -382,16 +382,16 @@ test("a live Planner turn keeps the node conversation the reader opened", { time
 
 test("actual App reopening Planner history does not move cached follow-ups past newer replies", { timeout: 45_000 }, async () => {
   const config = { repository: "/mock/planner-order", model: "test/model", thinkingLevel: "medium", maxParallel: 2, maxFeedback: 3, autoApprove: false };
-  const empty = { runId: "", config: null, graph: { originalGoal: "", nodes: [], edges: [] }, nodes: {},
+  const empty = { runId: "", config: null, originalGoal: "", graph: { nodes: [], edges: [] }, nodes: {},
     plan: null, executions: [], events: [], approved: false, paused: false, phase: "draft", base: "", feedbackCounts: {} };
   const summary = (id, goal, createdAt) => ({ planningId: id, goal, createdAt, status: "success", roles: {},
     totalPlanningDuration: 0, modelDuration: 0, runId: "order-app", repository: config.repository });
   const first = summary("app-goal", "APP_ORDER_GOAL", Date.now() - 1000);
   let current = { ...empty, runId: "order-app", config, planType: "graph", phase: "awaiting_approval", planningId: first.planningId,
-    planning: first, graph: { originalGoal: first.goal, nodes: [], edges: [] },
+    planning: first, originalGoal: first.goal, graph: { nodes: [], edges: [] },
     events: [{ type: "created", sequence: 1, timestamp: first.createdAt, planning_id: first.planningId, planning: first }] };
   const other = { ...empty, runId: "other-order-app", config, planType: "graph", phase: "completed",
-    graph: { originalGoal: "OTHER_ORDER_GOAL", nodes: [], edges: [] } };
+    originalGoal: "OTHER_ORDER_GOAL", graph: { nodes: [], edges: [] } };
   const user = text => line({ type: "message_end", message: { role: "user", content: [{ type: "text", text }] } });
   const outputs = { "app-goal": user(first.goal) + assistant("APP_GOAL_REPLY") };
   let turn = 0, holdPrevious = false, releasePrevious;
@@ -471,11 +471,11 @@ for (const imageOnly of [false, true]) test(`actual App renders an edited Planne
   // An opening edit moves the goal row to the replacement revision. Its full
   // saved replay must still skip the goal already shown in the header.
   const config = { repository: "/mock/goal-dup", model: "test/model", thinkingLevel: "medium", maxParallel: 2, maxFeedback: 3, autoApprove: true };
-  const empty = { runId: "", config: null, graph: { originalGoal: "", nodes: [], edges: [] }, nodes: {},
+  const empty = { runId: "", config: null, originalGoal: "", graph: { nodes: [], edges: [] }, nodes: {},
     plan: null, executions: [], events: [], approved: false, paused: false, phase: "draft", base: "", feedbackCounts: {} };
   const goal = imageOnly ? "" : "Only goal";
   const saved = { ...empty, runId: "goal-dup-run", config, planType: "graph", phase: "awaiting_approval", planningId: "goal-plan",
-    title: "Sidebar label", graph: { originalGoal: goal, nodes: [], edges: [] },
+    title: "Sidebar label", originalGoal: goal, graph: { nodes: [], edges: [] },
     events: [
       { type: "created", sequence: 1, planning_id: "old-goal", timestamp: 1 },
       { type: "planner_conversation_edited", sequence: 2, timestamp: 2, first_turn: true,
@@ -529,10 +529,10 @@ for (const imageOnly of [false, true]) test(`actual App renders an edited Planne
 
 test("actual App reopens a provisional conversation before the Planner assigns a Run ID", { timeout: 45_000 }, async () => {
   const config = { repository: "/mock/provisional", model: "test/model", thinkingLevel: "medium", maxParallel: 2, maxFeedback: 3, autoApprove: false };
-  const empty = { runId: "", config: null, graph: { originalGoal: "", nodes: [], edges: [] }, nodes: {},
+  const empty = { runId: "", config: null, originalGoal: "", graph: { nodes: [], edges: [] }, nodes: {},
     plan: null, executions: [], events: [], approved: false, paused: false, phase: "draft", base: "", feedbackCounts: {} };
   const other = { ...empty, runId: "other-run", config, planType: "serial", phase: "completed", approved: true,
-    graph: { originalGoal: "Other", nodes: [{ id: "task", task: "Other" }], edges: [] },
+    originalGoal: "Other", graph: { nodes: [{ id: "task", task: "Other" }], edges: [] },
     nodes: { task: { status: "completed", revision: 1, instruction: "", error: null } },
     executions: [{ id: "other-exec", node: "task", status: "completed", revision: 1, attempt: 1, startedAt: 1, completedAt: 2, sessionId: "s", worktree: "/mock", before: "", after: "", output: "" }] };
   stream.onPlanStream = (_body, res) => {
@@ -741,10 +741,10 @@ test("planner: starting and finishing a review keeps the earlier planning conver
 
 test("actual App stop preserves a sent Planner follow-up and the next unsent draft", { timeout: 45_000 }, async () => {
   const config = { repository: "/mock/stop", model: "test/old", thinkingLevel: "medium", maxParallel: 2, maxFeedback: 3, autoApprove: false };
-  const empty = { runId: "", config: null, graph: { originalGoal: "", nodes: [], edges: [] }, nodes: {},
+  const empty = { runId: "", config: null, originalGoal: "", graph: { nodes: [], edges: [] }, nodes: {},
     plan: null, executions: [], events: [], approved: false, paused: false, phase: "draft", base: "", feedbackCounts: {} };
   let saved = { ...empty, runId: "stop-run", config, planType: "graph", phase: "awaiting_approval", planningId: "old-plan",
-    graph: { originalGoal: "Original goal", nodes: [{ id: "worker", task: "Task" }], edges: [] },
+    originalGoal: "Original goal", graph: { nodes: [{ id: "worker", task: "Task" }], edges: [] },
     nodes: { worker: { status: "waiting", revision: 1, instruction: "", error: null } },
     events: [{ type: "created", sequence: 1, planning_id: "old-plan", timestamp: 1 }] };
   let stopped = false, planned = false;
@@ -822,14 +822,14 @@ test("an edited Planner follow-up keeps its turn and the failure notice", { time
   // live stream is the only record of the edited message and the error. Keeping
   // the live rows also stops the conversation from collapsing to its top.
   const config = { repository: "/mock/edit-failure", model: "test/model", thinkingLevel: "medium", maxParallel: 2, maxFeedback: 3, autoApprove: true };
-  const empty = { runId: "", config: null, graph: { originalGoal: "", nodes: [], edges: [] }, nodes: {},
+  const empty = { runId: "", config: null, originalGoal: "", graph: { nodes: [], edges: [] }, nodes: {},
     plan: null, executions: [], events: [], approved: false, paused: false, phase: "draft", base: "", feedbackCounts: {} };
   const reason = Array.from({ length: 40 }, (_, index) => `EDIT_REASONING_${index} ` + "detail ".repeat(12)).join("\n\n");
   let current = { ...empty, runId: "edit-run", config, planType: "graph", phase: "completed", approved: true,
     planningId: "follow-plan",
     planning: { planningId: "follow-plan", status: "success", createdAt: 2, repository: config.repository, runId: "edit-run",
       roles: { planner: { sessionId: "planner-session", sessionStart: 1 } } },
-    graph: { originalGoal: "EDIT GOAL", nodes: [{ id: "worker", task: "Worker" }], edges: [] },
+    originalGoal: "EDIT GOAL", graph: { nodes: [{ id: "worker", task: "Worker" }], edges: [] },
     nodes: { worker: { status: "completed", revision: 1, instruction: "", error: null } },
     executions: [{ id: "done-execution", node: "worker", status: "completed", revision: 1, attempt: 1,
       startedAt: 1, completedAt: 2, sessionId: "worker-session", worktree: "/mock/edit-worker",

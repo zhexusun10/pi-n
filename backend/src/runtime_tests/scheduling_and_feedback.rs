@@ -13,7 +13,6 @@ fn dispatch_with_source(runtime: &mut Runtime) -> Vec<Job> {
 #[test]
 fn node_workers_respect_per_run_limit_and_keep_scheduling_as_slots_open() {
     let graph = Graph {
-        original_goal: "parallel".into(),
         nodes: (0..45)
             .map(|i| Node {
                 isolated_workspace: None,
@@ -59,7 +58,6 @@ fn node_workers_respect_per_run_limit_and_keep_scheduling_as_slots_open() {
 #[test]
 fn feedback_scope_does_not_block_a_shared_ancestors_other_branch() {
     let graph = Graph {
-        original_goal: "feedback and independent work".into(),
         nodes: ["root", "owner", "review", "related", "fast", "after_fast"]
             .into_iter()
             .map(|name| Node {
@@ -122,7 +120,6 @@ fn feedback_scope_does_not_block_a_shared_ancestors_other_branch() {
 #[test]
 fn pending_feedback_blocks_review_consumers_but_not_independent_work() {
     let graph = Graph {
-        original_goal: "pending review".into(),
         nodes: [
             "owner",
             "related",
@@ -209,7 +206,6 @@ fn resolved_feedback_allows_ready_descendants_while_sibling_runs() {
     // Reproduce the two accepted reviews in the BranchB graph: node 13 must
     // not stop nodes 11/14/15 from consuming node 10's completed result.
     let graph = Graph {
-        original_goal: "accepted reviews do not serialize downstream work".into(),
         nodes: ["04", "06", "08", "09", "10", "13", "11", "14", "15", "16"]
             .into_iter()
             .map(|name| Node {
@@ -309,7 +305,6 @@ fn resolved_feedback_allows_ready_descendants_while_sibling_runs() {
 fn queued_feedback_keeps_scope_blocked_until_related_workers_drain() {
     for verdict in ["<ACCEPT>", "<FEEDBACK>"] {
         let graph = Graph {
-            original_goal: "queued verdict retains its drain barrier".into(),
             nodes: [
                 "owner",
                 "review",
@@ -431,7 +426,6 @@ fn queued_feedback_keeps_scope_blocked_until_related_workers_drain() {
 #[test]
 fn resolved_feedback_barrier_reactivates_when_review_is_rerun() {
     let graph = Graph {
-        original_goal: "a new review can invalidate its target again".into(),
         nodes: ["owner", "review", "related", "after_related"]
             .into_iter()
             .map(|name| Node {
@@ -501,7 +495,6 @@ fn resolved_feedback_barrier_reactivates_when_review_is_rerun() {
 #[test]
 fn feedback_budgets_isolate_literal_arrow_node_ids() {
     let mut graph = Graph {
-        original_goal: "arrow".into(),
         nodes: ["a", "b->c", "a->b", "c"]
             .into_iter()
             .map(|id| Node { isolated_workspace: None, id: id.into(), task: id.into() })
@@ -523,7 +516,6 @@ fn feedback_budgets_isolate_literal_arrow_node_ids() {
 #[test]
 fn accepted_verdict_resolves_and_dispatches_descendants_while_unrelated_sibling_runs() {
     let graph = Graph {
-        original_goal: "accept while sibling runs".into(),
         nodes: ["owner", "review", "sibling", "after_review"]
             .into_iter()
             .map(|id| Node {

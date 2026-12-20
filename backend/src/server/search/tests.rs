@@ -41,7 +41,8 @@ fn conversation_projection_baseline() {
         ..Default::default()
     };
     let mut events = vec![EventKind::Created {
-        graph: Graph { original_goal: "opening".into(), ..Default::default() },
+        goal: "opening".into(),
+        graph: Graph::default(),
         config: test_config("/repo"),
         planning_id: None,
         planning: None,
@@ -153,8 +154,8 @@ fn search_cache_budget_includes_run_messages_and_keeps_oversized_results_searcha
         .append(
             &mut state,
             EventKind::Created {
+                goal: format!("userneedle {}", "x".repeat(4096)),
                 graph: Graph {
-                    original_goal: format!("userneedle {}", "x".repeat(4096)),
                     nodes: vec![Node {
                         isolated_workspace: None,
                         id: "task".into(),
@@ -226,8 +227,8 @@ fn search_cache_budget_includes_run_messages_and_keeps_oversized_results_searcha
             .append(
                 &mut small,
                 EventKind::Created {
+                    goal: format!("smallneedle {}", "x".repeat(128)),
                     graph: Graph {
-                        original_goal: format!("smallneedle {}", "x".repeat(128)),
                         nodes: vec![],
                         edges: vec![],
                     },
@@ -420,10 +421,8 @@ fn search_scopes_to_workspace_and_searches_user_and_assistant_plain_text_only() 
         .append(
             &mut s1,
             EventKind::Created {
+                goal: "<file name=\"a.txt\">ignored_attachment_word</file>\n\n优化数据库查询性能".into(),
                 graph: Graph {
-                    original_goal:
-                        "<file name=\"a.txt\">ignored_attachment_word</file>\n\n优化数据库查询性能"
-                            .into(),
                     nodes: vec![Node {
                         isolated_workspace: None,
                         id: "db-opt".into(),
@@ -520,8 +519,8 @@ fn search_scopes_to_workspace_and_searches_user_and_assistant_plain_text_only() 
         .append(
             &mut s2,
             EventKind::Created {
+                goal: "优化数据库查询性能 workspace B".into(),
                 graph: Graph {
-                    original_goal: "优化数据库查询性能 workspace B".into(),
                     nodes: vec![],
                     edges: vec![],
                 },
@@ -614,8 +613,8 @@ fn search_excludes_withdrawn_steers_and_deleted_runs() {
         .append(
             &mut s1,
             EventKind::Created {
+                goal: "修复登录按钮样式".into(),
                 graph: Graph {
-                    original_goal: "修复登录按钮样式".into(),
                     nodes: vec![Node {
                         isolated_workspace: None,
                         id: "task".into(),
@@ -713,8 +712,8 @@ fn search_respects_conversation_edited_output_prefix_and_excludes_abandoned_suff
         .append(
             &mut s1,
             EventKind::Created {
+                goal: "第一轮提问".into(),
                 graph: Graph {
-                    original_goal: "第一轮提问".into(),
                     nodes: vec![Node {
                         isolated_workspace: None,
                         id: "task".into(),
@@ -838,8 +837,8 @@ fn search_excludes_withdrawn_planner_steers_abandoned_planner_edits_and_survives
         .append(
             &mut s1,
             EventKind::Created {
+                goal: "初始规划目标".into(),
                 graph: Graph {
-                    original_goal: "初始规划目标".into(),
                     nodes: vec![],
                     edges: vec![],
                 },
@@ -894,7 +893,6 @@ fn search_excludes_withdrawn_planner_steers_abandoned_planner_edits_and_survives
             &mut s1,
             EventKind::GraphRevised {
                 graph: Some(Graph {
-                    original_goal: "编辑后的规划目标".into(),
                     nodes: vec![],
                     edges: vec![],
                 }),
@@ -995,7 +993,8 @@ fn search_refreshes_only_changed_heads_and_removes_older_deleted_runs() {
     let create = |id: &str| {
         let mut state = Snapshot { run_id: id.into(), ..Default::default() };
         store.append(&mut state, EventKind::Created {
-            graph: Graph { original_goal: id.into(), ..Default::default() },
+            goal: id.into(),
+            graph: Graph::default(),
             config: test_config("/repo"), planning_id: None, planning: None,
         }).unwrap();
         state
@@ -1016,7 +1015,7 @@ fn search_refreshes_only_changed_heads_and_removes_older_deleted_runs() {
     let external = Connection::open(&db).unwrap();
     assert!(pin.current(&index.lock().unwrap()));
     assert_eq!(crate::store::conversation_summaries(&db).unwrap().conversations[0].title, "b");
-    external.execute("UPDATE events SET payload=json_set(payload,'$.graph.originalGoal','repaired') WHERE run_id='b'", []).unwrap();
+    external.execute("UPDATE events SET payload=json_set(payload,'$.goal','repaired') WHERE run_id='b'", []).unwrap();
     assert!(sync());
     assert!(!pin.current(&index.lock().unwrap()), "a concurrent matcher must retire its old text");
     assert_eq!(reader.run_data("b").unwrap().unwrap().1.user_messages[0].text, "repaired");
@@ -1039,7 +1038,8 @@ fn search_foreground_readers_release_the_index_while_holding_text() {
     let store = Store::open(&db).unwrap();
     let mut state = Snapshot { run_id: "shared".into(), ..Default::default() };
     store.append(&mut state, EventKind::Created {
-        graph: Graph { original_goal: "search needle".into(), ..Default::default() },
+        goal: "search needle".into(),
+        graph: Graph::default(),
         config: test_config("/repo"), planning_id: None, planning: None,
     }).unwrap();
     let index = search_index_for(&db).unwrap();
@@ -1123,8 +1123,8 @@ fn search_retries_unreadable_forks_without_hiding_other_conversations() {
     let store = Store::open(&db).unwrap();
     let mut state = Snapshot { run_id: "fork".into(), ..Default::default() };
     let created = || EventKind::Created {
+        goal: "opening".into(),
         graph: Graph {
-            original_goal: "opening".into(),
             nodes: vec![Node { isolated_workspace: None, id: "task".into(), task: "opening".into() }],
             ..Default::default()
         },
@@ -1222,8 +1222,8 @@ fn search_refreshes_logs_after_an_unrelated_query_observes_the_database_change()
         .append(
             &mut state,
             EventKind::Created {
+                goal: "user goal".into(),
                 graph: Graph {
-                    original_goal: "user goal".into(),
                     nodes: vec![Node {
                         isolated_workspace: None,
                         id: "task".into(),
@@ -1338,10 +1338,8 @@ fn search_refreshes_final_planner_output_after_a_user_only_query() {
         .append(
             &mut state,
             EventKind::Created {
-                graph: Graph {
-                    original_goal: "user goal".into(),
-                    ..Default::default()
-                },
+                goal: "user goal".into(),
+                graph: Graph::default(),
                 config: test_config(&repo),
                 planning_id: Some(id.into()),
                 planning: Some(planning),
@@ -1399,8 +1397,8 @@ fn check_planner_edit_search(old_prompt: &str) {
         .append(
             &mut s1,
             EventKind::Created {
+                goal: "共同关键词 第一轮目标".into(),
                 graph: Graph {
-                    original_goal: "共同关键词 第一轮目标".into(),
                     nodes: vec![],
                     edges: vec![],
                 },
@@ -1419,7 +1417,6 @@ fn check_planner_edit_search(old_prompt: &str) {
             &mut s1,
             EventKind::GraphRevised {
                 graph: Some(Graph {
-                    original_goal: "共同关键词 第一轮目标".into(),
                     nodes: vec![],
                     edges: vec![],
                 }),
@@ -1453,7 +1450,6 @@ fn check_planner_edit_search(old_prompt: &str) {
             &mut s1,
             EventKind::GraphRevised {
                 graph: Some(Graph {
-                    original_goal: "共同关键词 第一轮目标".into(),
                     nodes: vec![],
                     edges: vec![],
                 }),
@@ -1507,8 +1503,8 @@ fn check_planner_edit_search(old_prompt: &str) {
         .append(
             &mut s2,
             EventKind::Created {
+                goal: "共同关键词 最新会话".into(),
                 graph: Graph {
-                    original_goal: "共同关键词 最新会话".into(),
                     nodes: vec![Node {
                         isolated_workspace: None,
                         id: "task".into(),

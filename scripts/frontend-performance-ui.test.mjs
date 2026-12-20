@@ -280,7 +280,7 @@ test("SSE open and reconnect each check 200 settled Runs once and poll only miss
     }
     polls.push([command, body.runId]);
     return route.fulfill({ json: { result: { version: "history:201", snapshot: {
-      runId: body.runId, graph: { originalGoal: "edited", nodes: [], edges: [] }, nodes: {}, executions: [],
+      runId: body.runId, originalGoal: "edited", graph: { nodes: [], edges: [] }, nodes: {}, executions: [],
       phase: "completed", events: [{ type: "conversation_renamed", sequence: 201, timestamp: 1, title: "edited" }],
     } } } });
   });
@@ -323,7 +323,7 @@ async function withRenderProbe(check) {
   const context = await browser.newContext({ locale: "en-US", reducedMotion: "reduce" });
   const config = { repository: "/perf", model: "test/model", thinkingLevel: "medium", maxParallel: 2, maxFeedback: 3, autoApprove: false };
   const front = { runId: "front", config, planType: "graph", phase: "completed", approved: true, paused: false,
-    graph: { originalGoal: "Front goal", nodes: [{ id: "task", task: "Example" }], edges: [] },
+    originalGoal: "Front goal", graph: { nodes: [{ id: "task", task: "Example" }], edges: [] },
     nodes: { task: { status: "completed" } }, plan: null, executions: [], events: [], base: "", feedbackCounts: {} };
   let back = { ...front, runId: "back", title: "Background" };
   await context.addInitScript(() => {
@@ -426,7 +426,7 @@ for (const delayed of [false, true]) test(`the first live graph preview still en
       const { runtimeService } = await import("/src/services/runtime.ts");
       runtimeService.planGoalStream = (goal, _config, emit) => {
         emit({ type: "run_started", runId: "new-graph" });
-        emit({ type: "graph_preview", graph: { originalGoal: goal, nodes: [{ id: "early", task: "early" }], edges: [] } });
+        emit({ type: "graph_preview", graph: { nodes: [{ id: "early", task: "early" }], edges: [] } });
         return new Promise(() => {});
       };
       new MutationObserver(() => {
@@ -535,10 +535,10 @@ test("bootstrap renders 24 authoritative summaries with no history or blank-titl
   const context = await browser.newContext({ locale: "en-US" });
   const config = { repository: "/perf", model: "", thinkingLevel: "medium", maxParallel: 0, maxFeedback: 3, autoApprove: false };
   const info = { name: "Performance", path: "/perf", branch: "main", clean: true, head: "" };
-  const empty = { runId: "", graph: { originalGoal: "", nodes: [], edges: [] }, config: null, nodes: {}, executions: [], events: [], plan: null,
+  const empty = { runId: "", originalGoal: "", graph: { nodes: [], edges: [] }, config: null, nodes: {}, executions: [], events: [], plan: null,
     approved: false, paused: false, phase: "draft", base: "", feedbackCounts: {} };
   const snapshots = Object.fromEntries(Array.from({ length: 24 }, (_, i) => [`perf-${i}`, { ...empty, runId: `perf-${i}`, config, phase: "completed",
-    graph: { ...empty.graph, originalGoal: i % 3 ? `Goal ${i}` : "" } }]));
+    originalGoal: i % 3 ? `Goal ${i}` : "", graph: empty.graph }]));
   const histories = [], snapshotPolls = [], statusReads = [], discovery = [], errors = [];
   let active = 0, maximum = 0;
   await context.addInitScript(() => localStorage.setItem("pi_n_language_v1", "en"));
@@ -548,7 +548,7 @@ test("bootstrap renders 24 authoritative summaries with no history or blank-titl
     switch (command) {
       case "bootstrap": result = { config, snapshot: snapshots["perf-0"], runs: Object.keys(snapshots), repositoryInfo: info, dataPath: "/mock",
         conversations: Object.values(snapshots).map(snapshot => ({ runId: snapshot.runId, repository: config.repository,
-          title: snapshot.graph.originalGoal, phase: snapshot.phase, hasActiveExecutions: false })) }; break;
+          title: snapshot.originalGoal, phase: snapshot.phase, hasActiveExecutions: false })) }; break;
       case "history":
         histories.push(body.runId); active++; maximum = Math.max(maximum, active);
         await new Promise(resolve => setTimeout(resolve, 50)); active--; result = snapshots[body.runId]; break;

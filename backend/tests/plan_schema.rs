@@ -10,7 +10,6 @@ use tempfile::TempDir;
 
 fn graph() -> Graph {
     Graph {
-        original_goal: "Build and review".into(),
         nodes: ["build", "review", "independent"]
             .into_iter()
             .map(|name| Node {
@@ -68,6 +67,7 @@ fn checkpoint_with_root_nodes_loads_without_rewriting_events() {
         .append(
             &mut state,
             EventKind::Created {
+                goal: String::new(),
                 graph: graph(),
                 config,
                 planning_id: None,

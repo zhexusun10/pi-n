@@ -60,7 +60,6 @@ printf '%s\n' '{\"type\":\"message_end\",\"message\":{\"role\":\"assistant\",\"c
 #[cfg(feature = "fixture")]
 fn post_publication_direct_edit_keeps_downstream_and_publication() {
     let graph = Graph {
-        original_goal: "test".into(),
         nodes: vec![
             Node {
                 isolated_workspace: None,
@@ -269,7 +268,6 @@ fn post_publication_planner_revision_materializes_only_on_dispatch() {
 #[cfg(feature = "fixture")]
 fn post_publication_revision_with_completed_parent_ignores_stale_commit() {
     let graph = Graph {
-        original_goal: "test".into(),
         nodes: vec![
             Node {
                 isolated_workspace: None,

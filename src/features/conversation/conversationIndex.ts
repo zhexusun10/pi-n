@@ -194,7 +194,7 @@ export class ConversationIndex {
 
   syncSnapshotLabel = (snapshot: Snapshot) => {
     if (!snapshot.runId || snapshot.runId.startsWith("pending-")) return;
-    const label = snapshot.title?.trim() || snapshot.graph.originalGoal;
+    const label = snapshot.title?.trim() || snapshot.originalGoal;
     if (label) this.setLabel(snapshot.runId, truncateRunLabel(label));
   };
 

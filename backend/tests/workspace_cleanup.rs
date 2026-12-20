@@ -24,7 +24,6 @@ fn cleanup(data: &Path, parent: &Path, flags: &[&str]) -> Output {
 
 fn graph() -> Graph {
     Graph {
-        original_goal: "cleanup".into(),
         nodes: vec![Node {
             isolated_workspace: None,
             id: "task".into(),

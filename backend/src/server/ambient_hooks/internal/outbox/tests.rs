@@ -27,8 +27,8 @@ fn setup(root: &Path) -> (Store, Connection, Arc<changes::Inbox>) {
 
 fn created(nodes: Vec<Node>) -> EventKind {
     EventKind::Created {
+        goal: "test".into(),
         graph: Graph {
-            original_goal: "test".into(),
             nodes,
             edges: vec![],
         },

@@ -209,7 +209,7 @@ test("workspace isolation, accessible home and delayed planning ownership", { ti
   const config = { repository: repositoryA, model: "test/model", thinkingLevel: "medium", maxParallel: 2, maxFeedback: 3, autoApprove: false };
   const makeSnapshot = (runId, repository, goal) => ({
     runId, config: { ...config, repository }, planType: "graph",
-    graph: { originalGoal: goal, nodes: [], edges: [] }, nodes: {},
+    originalGoal: goal, graph: { nodes: [], edges: [] }, nodes: {},
     plan: null, executions: [], events: [], approved: false, paused: false,
     phase: "completed", base: "", feedbackCounts: {},
   });
@@ -526,7 +526,7 @@ test("workspace removal commits backend deletion before pruning indexes and surv
   const config = { repository: repositoryA, model: "test/model", maxParallel: 1, maxFeedback: 3 };
   const makeSnapshot = (runId, repository, goal) => ({
     runId, config: { ...config, repository }, planType: "graph", phase: "completed",
-    graph: { originalGoal: goal, nodes: [], edges: [] }, nodes: {}, plan: null,
+    originalGoal: goal, graph: { nodes: [], edges: [] }, nodes: {}, plan: null,
     executions: [], mergers: [], events: [], approved: false, paused: false, base: "", feedbackCounts: {},
   });
   const snapshots = {
@@ -669,7 +669,7 @@ test("Compile reaches the plan without restoring retired workspace settings or s
   let config = { repository, model: "test/model", maxParallel: 1, maxFeedback: 3, isolateParallelNodes: true };
   const empty = {
     runId: "", config, planType: "undecided", phase: "draft",
-    graph: { originalGoal: "", nodes: [], edges: [] }, nodes: {}, plan: null,
+    originalGoal: "", graph: { nodes: [], edges: [] }, nodes: {}, plan: null,
     executions: [], mergers: [], events: [], approved: false, paused: false, base: "", feedbackCounts: {},
   };
   let current = empty;
@@ -695,7 +695,7 @@ test("Compile reaches the plan without restoring retired workspace settings or s
           config: body.config,
           planType: "graph",
           phase: "awaiting_approval",
-          graph: { originalGoal: body.goal, nodes: [{ id: "task", task: body.goal }], edges: [] },
+          originalGoal: body.goal, graph: { nodes: [{ id: "task", task: body.goal }], edges: [] },
           plan: { executionBatches: [["task"]], rootNodes: ["task"], terminals: ["task"], warnings: [] },
           nodes: { task: { status: "waiting", revision: 0, head: null, instruction: "", error: null } },
         };
@@ -761,7 +761,7 @@ test("removing active workspace returns to home landing page instead of switchin
   const config = { repository: repositoryA, model: "test/model", maxParallel: 1, maxFeedback: 3 };
   const makeSnapshot = (runId, repository, goal) => ({
     runId, config: { ...config, repository }, planType: "graph", phase: "completed",
-    graph: { originalGoal: goal, nodes: [], edges: [] }, nodes: {}, plan: null,
+    originalGoal: goal, graph: { nodes: [], edges: [] }, nodes: {}, plan: null,
     executions: [], mergers: [], events: [], approved: false, paused: false, base: "", feedbackCounts: {},
   });
   const snapshots = {
@@ -852,7 +852,7 @@ test("home composer accepts dragged image attachments and preserves them across 
   const config = { repository: repositoryA, model: "test/model", thinkingLevel: "medium", maxParallel: 2, maxFeedback: 3, autoApprove: false };
   const makeSnapshot = (runId, repository, goal) => ({
     runId, config: { ...config, repository }, planType: "graph",
-    graph: { originalGoal: goal, nodes: [], edges: [] }, nodes: {},
+    originalGoal: goal, graph: { nodes: [], edges: [] }, nodes: {},
     plan: null, executions: [], events: [], approved: false, paused: false,
     phase: "completed", base: "", feedbackCounts: {},
   });

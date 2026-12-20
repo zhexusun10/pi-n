@@ -39,9 +39,9 @@ fn buffered_output_flushes_before_finish_and_replays() {
         }))
         .unwrap();
         runtime
-            .create(
+            .create_with_goal(
+                "test".into(),
                 Graph {
-                    original_goal: "test".into(),
                     nodes: vec![Node {
                         isolated_workspace: None,
                         id: "task".into(),

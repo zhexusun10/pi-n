@@ -99,9 +99,9 @@ fn startup_cleanup_recovers_unqueued_completed_workspaces_and_provisional_attemp
     let id = {
         let mut runtime = primary.runtime.lock().unwrap();
         runtime
-            .create(
+            .create_with_goal(
+                "test".into(),
                 Graph {
-                    original_goal: "test".into(),
                     nodes: vec![Node {
                         isolated_workspace: None,
                         id: "task".into(),
@@ -183,7 +183,6 @@ mod turn_lifecycle {
         let run = {
             let mut runtime = service.runtime.lock().unwrap();
             let graph = Graph {
-                original_goal: "test".into(),
                 nodes: vec![Node {
                     isolated_workspace: None,
                     id: "task".into(),
@@ -337,7 +336,6 @@ mod turn_lifecycle {
         let run = {
             let mut runtime = service.runtime.lock().unwrap();
             let graph = Graph {
-                original_goal: "done".into(),
                 nodes: vec![Node { isolated_workspace: None, id: "task".into(), task: "done".into() }],
                 edges: vec![],
             };
@@ -572,7 +570,7 @@ fn restart_recovers_current_planning_and_leaves_legacy_files_untouched() {
         assert_eq!(state.run_id, id);
         assert_eq!(state.phase, "planning_failed");
         assert_eq!(state.plan_type.as_deref(), Some("graph"));
-        assert_eq!(state.graph.original_goal, "Original goal");
+        assert_eq!(state.original_goal, "Original goal");
         assert!(!state.approved);
         assert!(state.executions.is_empty());
         let summary = state.planning.as_ref().unwrap();
@@ -648,7 +646,6 @@ fn restart_discards_a_foreground_planner_preview_before_serving_the_committed_gr
         runtime
             .emit(EventKind::PlannerPreviewProgress {
                 graph: Graph {
-                    original_goal: "Original goal".into(),
                     nodes: vec![Node {
                         isolated_workspace: None,
                         id: "draft".into(),
@@ -703,8 +700,8 @@ fn failed_planning_survives_cache_eviction_and_keeps_a_stable_id_on_commit() {
         success.status = Some("success".into());
         runtime
             .create_with_planning(
+                "Goal".into(),
                 Graph {
-                    original_goal: "Goal".into(),
                     nodes: vec![Node {
                         isolated_workspace: None,
                         id: "work".into(),
@@ -811,8 +808,8 @@ fn committed_graph_wins_over_an_interrupted_summary_write() {
         .lock()
         .unwrap()
         .create_with_planning(
+            "Goal".into(),
             Graph {
-                original_goal: "Goal".into(),
                 nodes: vec![Node {
                     isolated_workspace: None,
                     id: "work".into(),
@@ -890,9 +887,9 @@ fn interrupted_revision_does_not_replace_a_compiled_graph() {
         .runtime
         .lock()
         .unwrap()
-        .create(
+        .create_with_goal(
+            "Existing graph".into(),
             Graph {
-                original_goal: "Existing graph".into(),
                 nodes: vec![Node {
                     isolated_workspace: None,
                     id: "work".into(),
@@ -907,7 +904,7 @@ fn interrupted_revision_does_not_replace_a_compiled_graph() {
     recover_plannings(&primary).unwrap();
     let state = snapshot(&child).unwrap();
     assert_eq!(state.phase, "awaiting_approval");
-    assert_eq!(state.graph.original_goal, "Existing graph");
+    assert_eq!(state.original_goal, "Existing graph");
     assert_eq!(
         get_planning(running.planning_id.clone(), &primary)
             .unwrap()
@@ -959,7 +956,7 @@ fn run_started_is_published_after_persistence_and_commit_reuses_its_id() {
     let child = service_for_run(&primary, &id, true).unwrap();
     let script = temp.path().join("planner.sh");
     fs::write(&script, concat!(
-        "printf '%s' '{\"originalGoal\":\"Goal\",\"nodes\":[{\"id\":\"work\",\"task\":\"Do work\"}],\"edges\":[]}' > \"$PI_N_GRAPH_PATH\"\n",
+        "printf '%s' '{\"nodes\":[{\"id\":\"work\",\"task\":\"Do work\"}],\"edges\":[]}' > \"$PI_N_GRAPH_PATH\"\n",
         "echo '{\"type\":\"message_end\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"completed\"}],\"stopReason\":\"stop\"}}'\n",
     )).unwrap();
     let mut cfg = config(&repository);
@@ -979,7 +976,7 @@ fn run_started_is_published_after_persistence_and_commit_reuses_its_id() {
             published = Some(run_id.to_owned());
             let saved = history(run_id.to_owned(), &primary).unwrap();
             assert_eq!(saved.phase, "planning");
-            assert_eq!(saved.graph.original_goal, "Goal");
+            assert_eq!(saved.original_goal, "Goal");
             assert!(saved.config.is_some());
         },
         |_| {},

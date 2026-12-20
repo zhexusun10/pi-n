@@ -108,7 +108,7 @@ function WorkspaceFooterFixture() {
       ? (hasSessionData ? { ...emptyRunMetrics(), sessionUsage, sessionContext } : undefined)
       : runMetrics === null ? null : { ...runMetrics, sessionUsage, sessionContext },
     planType: graph ? "graph" : "serial",
-    graph: { originalGoal: "Initial task", nodes: hasNode ? [{ id: "task", task: "Initial task" }] : [], edges: [] },
+    originalGoal: "Initial task", graph: { nodes: hasNode ? [{ id: "task", task: "Initial task" }] : [], edges: [] },
     nodes: hasNode ? { task: { status, revision: 0, instruction: "", error: null } } : {},
     executions: merger ? [] : executions,
     mergers: [...mergers, ...publicationMergers],

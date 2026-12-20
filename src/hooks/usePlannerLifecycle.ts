@@ -130,7 +130,7 @@ export function usePlannerLifecycle({
       setPlannerStream({ ...initialPlannerStream, runId: provisionalId,
         stage: effectiveMode === "graph" ? "planning" : "idle", startedAt: Date.now() });
       snapshots.updateView({ ...emptySnapshot, runId: provisionalId, planType: effectiveMode,
-        config: { ...config, repository: targetRepo }, graph: { nodes: [], edges: [], originalGoal: targetGoal } });
+        config: { ...config, repository: targetRepo }, originalGoal: targetGoal, graph: { nodes: [], edges: [] } });
     } else {
       if (revisionId) beginLocalWork(scope, revisionId);
       if (!editedMessage && !continuePlanningId) setSessionEntries(previous => [...(previous.length ? previous : effectiveMessages), message]);
@@ -177,7 +177,7 @@ export function usePlannerLifecycle({
           },
           started(runId, foreground) {
             if (provisionalId) return;
-            recordRunToWorkspace(runId, targetRepo, truncateRunLabel(state.graph.originalGoal || targetGoal), effectiveMode);
+            recordRunToWorkspace(runId, targetRepo, truncateRunLabel(state.originalGoal || targetGoal), effectiveMode);
             if (!foreground) return;
             setPlannerStream(previous => ({ ...previous, runId }));
             snapshots.updateView(previous => ({ ...previous, runId }));
@@ -251,7 +251,7 @@ export function usePlannerLifecycle({
   const continuePlanner = useStableCallback(() => {
     const previous = failedPlanning ?? state.planning;
     if (!canContinuePlanner(previous, state.runId)) return false;
-    return startPlanGoal(previous.goal ?? (state.graph.originalGoal || goal), undefined, "graph", state.runId, false, undefined, false, previous.planningId).accepted;
+    return startPlanGoal(previous.goal ?? (state.originalGoal || goal), undefined, "graph", state.runId, false, undefined, false, previous.planningId).accepted;
   });
   const handlePlanGoal = (...args: Parameters<typeof startPlanGoal>): Promise<boolean> => startPlanGoal(...args).completion;
   return { startPlanGoal, handlePlanGoal, continuePlanner };

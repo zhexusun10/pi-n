@@ -59,7 +59,7 @@ pub(crate) fn project_event(state: &mut Snapshot, event: &Event) -> bool {
             planning,
             plan_type,
         } => {
-            state.graph.original_goal = goal.clone();
+            state.original_goal = goal.clone();
             state.config = Some(config.clone());
             state.planning_id = Some(planning.planning_id.clone());
             state.planning = Some(planning.clone());
@@ -190,6 +190,7 @@ pub(crate) fn project_event(state: &mut Snapshot, event: &Event) -> bool {
             state.preview_graph = None;
         }
         EventKind::Created {
+            goal,
             graph,
             config,
             planning_id,
@@ -200,6 +201,7 @@ pub(crate) fn project_event(state: &mut Snapshot, event: &Event) -> bool {
             if state.plan_type.as_deref() != Some("serial") {
                 state.stop_requested = false;
             }
+            state.original_goal.clone_from(goal);
             state.dependency_scheduling = graph.planner_workspaces()
                 || (graph.nodes.is_empty() && planning_id.is_some());
             state.graph = graph.clone();
@@ -1166,7 +1168,7 @@ pub(crate) fn project_event(state: &mut Snapshot, event: &Event) -> bool {
             }
             if *first_turn {
                 if state.plan_type.as_deref() == Some("serial") {
-                    state.graph.original_goal = instruction.clone();
+                    state.original_goal = instruction.clone();
                 }
                 if let Some(node) = state.graph.nodes.iter_mut().find(|node| node.id == *target) {
                     node.task = instruction.clone();
@@ -1217,7 +1219,7 @@ pub(crate) fn project_event(state: &mut Snapshot, event: &Event) -> bool {
         } => {
             state.stop_requested = false;
             if *first_turn {
-                state.graph.original_goal = instruction.clone();
+                state.original_goal = instruction.clone();
             }
         }
         EventKind::FeedbackQueued { feedback } => {

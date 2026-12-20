@@ -56,13 +56,13 @@ try {
   await mkdir(plain);
   assert.equal((await api('repository_status', { repository: plain })).valid, true);
   assert.deepEqual(await readdir(plain), []);
-  const graph = { originalGoal: 'binding regression', nodes: [{ id: 'worker', task: 'unused' }], edges: [] };
+  const graph = { nodes: [{ id: 'worker', task: 'unused' }], edges: [] };
   const config = { repository: source, model: 'unused', maxParallel: 2, maxFeedback: 1 };
-  await api('save_graph', { graph, config });
+  await api('save_graph', { originalGoal: 'binding regression', graph, config });
   await writeFile(join(source, 'planner.txt'), 'planner must survive reject');
   await api('control', { action: 'reject' });
   assert.equal(await readFile(join(source, 'planner.txt'), 'utf8'), 'planner must survive reject');
-  await api('save_graph', { graph, config });
+  await api('save_graph', { originalGoal: 'binding regression', graph, config });
   const before = await api('snapshot');
   // Looking at another binding cannot rebind the active run.
   await api('repository_status', { repository: plain });

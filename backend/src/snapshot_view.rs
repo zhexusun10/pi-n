@@ -486,6 +486,7 @@ impl<N: Serialize> Serialize for Checkpoint<'_, N> {
         map.serialize_entry("planType", &state.plan_type)?;
         map.serialize_entry("planningId", &state.planning_id)?;
         map.serialize_entry("planning", &state.planning)?;
+        map.serialize_entry("originalGoal", &state.original_goal)?;
         map.serialize_entry("graph", &state.graph)?;
         map.serialize_entry("config", &state.config)?;
         map.serialize_entry("modelConfig", &state.model_config)?;
@@ -532,6 +533,7 @@ pub(crate) fn checkpoint_projection(state: &Snapshot) -> Value {
 #[ts(rename = "Snapshot")]
 pub(crate) struct SnapshotProjection<'a> {
     run_id: &'a str,
+    original_goal: &'a str,
     #[ts(optional)]
     activity_facts: Option<crate::model::RunActivityFacts>,
     #[ts(optional)]
@@ -754,6 +756,7 @@ pub fn snapshot_metadata(state: &Snapshot) -> Result<Value, String> {
     };
     serde_json::to_value(SnapshotProjection {
         run_id: &state.run_id,
+        original_goal: &state.original_goal,
         activity_facts: Some(state.activity_facts()),
         title: state.title.as_deref(),
         isolated_workspaces: state.isolated_workspaces,
@@ -1236,7 +1239,6 @@ mod tests {
             timestamp: 2,
             kind: EventKind::GraphRevised {
                 graph: Some(Graph {
-                    original_goal: "goal".into(),
                     nodes: vec![],
                     edges: vec![],
                 }),
@@ -1335,7 +1337,6 @@ mod tests {
     #[test]
     fn planner_preview_graph_is_display_only_and_cleared_by_its_turn() {
         let draft = Graph {
-            original_goal: "Draft a topology".into(),
             nodes: vec![crate::model::Node {
                 isolated_workspace: None,
                 id: "one".into(),
@@ -1497,10 +1498,8 @@ mod tests {
             run_id: "dedup-goal".into(),
             planning_id: Some("plan-1".into()),
             planning: Some(planning.clone()),
-            graph: Graph {
-                original_goal: large_goal.clone(),
-                ..Default::default()
-            },
+            original_goal: large_goal.clone(),
+            graph: Graph::default(),
             ..Default::default()
         };
         state.events.push(Event {
@@ -1517,6 +1516,7 @@ mod tests {
             sequence: 2,
             timestamp: 2,
             kind: EventKind::Created {
+                goal: state.original_goal.clone(),
                 graph: state.graph.clone(),
                 config,
                 planning_id: Some("plan-1".into()),
@@ -1529,6 +1529,7 @@ mod tests {
         assert!(events[0]["planning"].get("goal").is_none());
         assert_eq!(events[0]["planning"]["planningId"], "plan-1");
         assert_eq!(events[1]["planning"]["goal"], large_goal);
-        assert_eq!(metadata["graph"]["originalGoal"], large_goal);
+        assert_eq!(metadata["originalGoal"], large_goal);
+        assert!(metadata["graph"].get("originalGoal").is_none());
     }
 }

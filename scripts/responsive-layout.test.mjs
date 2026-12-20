@@ -48,17 +48,17 @@ test(`desktop workbench adapts to available width and short windows (${reducedMo
     { id: repository, path: repository, name: "Project", lastOpened: 1 },
     ...Array.from({ length: 7 }, (_, index) => ({ id: `${repository}-${index}`, path: `${repository}-${index}`, name: `Project ${index}`, lastOpened: 1 })),
   ];
-  const graph = { originalGoal: "Responsive layout test", nodes: [
+  const graph = { nodes: [
     { id: "first", task: "Inspect the first task", isolatedWorkspace: true },
     { id: "second", task: "Inspect the second task", isolatedWorkspace: false },
   ], edges: [{ from: "first", to: "second", feedback: false }] };
   const snapshot = {
     runId: "responsive-run", config, planType: "graph", phase: "completed", approved: true, paused: false,
-    graph, nodes: { first: { status: "completed" }, second: { status: "completed" } },
+    originalGoal: "Responsive layout test", graph, nodes: { first: { status: "completed" }, second: { status: "completed" } },
     plan: null, executions: [], events: [], base: "", feedbackCounts: {},
   };
   const empty = { ...snapshot, runId: "", config: null, phase: "draft", approved: false,
-    graph: { originalGoal: "", nodes: [], edges: [] }, nodes: {} };
+    originalGoal: "", graph: { nodes: [], edges: [] }, nodes: {} };
   const repositoryInfo = { path: repository, name: "Project", branch: "main", head: "", clean: true };
   const errors = [];
   const server = await createServer({ cacheDir: "node_modules/.vite-responsive-layout",

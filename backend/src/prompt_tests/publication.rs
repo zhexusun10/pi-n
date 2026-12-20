@@ -51,9 +51,9 @@ fn completed_graph_is_published_by_driver() {
         role_models: Default::default(),
     };
     runtime
-        .create(
+        .create_with_goal(
+            "Publish an isolated batch of independent outcomes".into(),
             Graph {
-                original_goal: "Publish an isolated batch of independent outcomes".into(),
                 nodes: ["first", "middle", "last", "extra"]
                     .into_iter()
                     .map(|name| Node {

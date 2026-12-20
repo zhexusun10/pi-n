@@ -8,14 +8,14 @@ const { fixture, ui } = registerFrontendAudit(import.meta.url);
 for (const wireStatus of ["completed"]) {
   test(`topology cards capitalize statuses for ${wireStatus} backend completion`, { timeout: 30_000 }, async () => {
     const config = { repository: "/mock/status-label", model: "test/old", thinkingLevel: "off", maxParallel: 2, maxFeedback: 3, autoApprove: false };
-    const empty = { runId: "", config: null, graph: { originalGoal: "", nodes: [], edges: [] }, nodes: {},
+    const empty = { runId: "", config: null, originalGoal: "", graph: { nodes: [], edges: [] }, nodes: {},
       plan: null, executions: [], events: [], approved: false, paused: false, phase: "draft", base: "", feedbackCounts: {} };
     const statuses = { waiting: "Waiting", running: "Running", paused: "Paused", blocked: "Blocked", failed: "Failed", dirty: "Dirty" };
     const names = ["task", ...Object.keys(statuses)];
     const merger = (id, node, status) => ({ id, node, status, revision: 1, attempt: 1, sessionId: id,
       worktree: config.repository, before: "", after: null, output: "", startedAt: 1, completedAt: 2 });
     const snapshot = { ...empty, runId: `status-${wireStatus}`, config, planType: "graph", approved: true, phase: "needs_attention",
-      graph: { originalGoal: "Show authoritative node statuses", nodes: names.map(name => ({ id: name, task: `Task ${name}` })), edges: [] },
+      originalGoal: "Show authoritative node statuses", graph: { nodes: names.map(name => ({ id: name, task: `Task ${name}` })), edges: [] },
       nodes: Object.fromEntries(names.map(name => [name, {
         status: name === "task" ? wireStatus : name, revision: 1, head: null, instruction: "", error: name === "failed" ? "Mock failure" : null,
       }])),
@@ -135,11 +135,11 @@ test("topology Pause/Continue controls running nodes and distinguishes paused at
   const execution = (id, node, status) => ({ id, node, status, revision: 1, attempt: 1, sessionId: id,
     worktree: "/work", before: "", after: null, output: "", startedAt: 1000, completedAt: status === "running" ? null : 2000 });
   let current = { runId: "pause-run", config, planType: "graph", approved: true, paused: false, phase: "running",
-    graph: { originalGoal: "Pause graph", nodes: [{ id: "task", task: "Work" }, { id: "broken", task: "Failed independently" }], edges: [] },
+    originalGoal: "Pause graph", graph: { nodes: [{ id: "task", task: "Work" }, { id: "broken", task: "Failed independently" }], edges: [] },
     nodes: { task: { status: "running", revision: 1, instruction: "", error: null }, broken: { status: "failed", revision: 1, instruction: "", error: "Provider failed" } },
     executions: [execution("first", "task", "running"), execution("broken-first", "broken", "failed")],
     plan: null, events: [], base: "", feedbackCounts: {} };
-  const empty = { ...current, runId: "", approved: false, phase: "draft", graph: { originalGoal: "", nodes: [], edges: [] }, nodes: {}, executions: [] };
+  const empty = { ...current, runId: "", approved: false, phase: "draft", originalGoal: "", graph: { nodes: [], edges: [] }, nodes: {}, executions: [] };
   const actions = [], errors = [];
   const context = await ui.browser.newContext({ viewport: { width: 1280, height: 900 }, locale: "en-US", reducedMotion: "reduce" });
   await context.addInitScript(() => localStorage.setItem("pi_n_language_v1", "en"));
@@ -321,12 +321,12 @@ for (const nodeId of ["merger", "merge:join"]) {
     const execution = { id: "literal-execution", node: nodeId, status: "completed", revision: 1, attempt: 1,
       sessionId: "literal-session", worktree: "/a", before: "", after: "", startedAt: 1, completedAt: 2, output: "", outputBytes: Buffer.byteLength(output) };
     let current = { runId: "literal-task-edit", config, planType: "graph", phase: "completed", approved: true, paused: false,
-      graph: { originalGoal: "Goal", nodes: [{ id: nodeId, task: "ORIGINAL_TASK" }], edges: [] },
+      originalGoal: "Goal", graph: { nodes: [{ id: nodeId, task: "ORIGINAL_TASK" }], edges: [] },
       nodes: { [nodeId]: { status: "completed", revision: 1, head: "", instruction: "", error: null } },
       executions: [execution], mergers: [], events: [{ type: "started", sequence: 1, timestamp: 1, execution, message_sequences: [] }],
       plan: null, base: "", feedbackCounts: {} };
     const empty = { ...current, runId: "", config: null, phase: "draft", approved: false,
-      graph: { originalGoal: "", nodes: [], edges: [] }, nodes: {}, executions: [], events: [] };
+      originalGoal: "", graph: { nodes: [], edges: [] }, nodes: {}, executions: [], events: [] };
     const errors = [], edits = [];
     const context = await ui.browser.newContext({ viewport: { width: 1280, height: 900 }, reducedMotion: "reduce" });
     await context.addInitScript(() => localStorage.setItem("pi_n_language_v1", "en"));
@@ -379,14 +379,14 @@ test("editing a node objective replaces the opening turn without creating a chat
   const execution = (id, attempt, text) => ({ id, node: "task", status: "completed", revision: attempt, attempt, sessionId: "s", worktree: "/a", before: "", after: "", startedAt: attempt * 10, completedAt: attempt * 10 + 1, output: output(text) });
   const first = execution("first", 1, "First response"), second = execution("second", 2, "Second response");
   let current = { runId: "objective-run", config, planType: "graph", approved: true, paused: false, phase: "completed",
-    graph: { originalGoal: "Goal", nodes: [{ id: "task", task: "Original objective" }], edges: [] },
+    originalGoal: "Goal", graph: { nodes: [{ id: "task", task: "Original objective" }], edges: [] },
     nodes: { task: { status: "completed", revision: 1, head: "", instruction: "", error: null } },
     executions: [first, second], events: [
       { type: "started", sequence: 1, timestamp: 10, execution: first, message_sequences: [] },
       { type: "invalidated", sequence: 2, timestamp: 15, target: "task", instruction: "Follow-up", human: true },
       { type: "started", sequence: 3, timestamp: 20, execution: second, message_sequences: [2] },
     ], plan: null, base: "", feedbackCounts: {} };
-  const empty = { ...current, runId: "", config: null, approved: false, phase: "draft", graph: { originalGoal: "", nodes: [], edges: [] }, nodes: {}, executions: [], events: [] };
+  const empty = { ...current, runId: "", config: null, approved: false, phase: "draft", originalGoal: "", graph: { nodes: [], edges: [] }, nodes: {}, executions: [], events: [] };
   const errors = [], edits = [];
   const context = await ui.browser.newContext({ viewport: { width: 1280, height: 900 }, locale: "en-US", reducedMotion: "reduce" });
   await context.addInitScript(() => localStorage.setItem("pi_n_language_v1", "en"));

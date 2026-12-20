@@ -171,7 +171,6 @@ fn dag_turn_target_revision_refunds_only_the_unstarted_feedback_round() {
     }
     rt.drain_feedback().unwrap();
     assert_eq!(rt.state.feedback_counts["review->owner"], 2);
-    plan.original_goal = "same work".into();
     rt.revise_graph(plan.clone(), PlanningSummary::default())
         .unwrap();
     assert_eq!(rt.state.feedback_counts["review->owner"], 2);

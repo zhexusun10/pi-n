@@ -138,7 +138,7 @@ mod tests {
         }))
         .unwrap();
         let unmarked: Graph = serde_json::from_value(serde_json::json!({
-            "originalGoal": "work", "nodes": [{"id":"a","task":"work"}], "edges": []
+            "nodes": [{"id":"a","task":"work"}], "edges": []
         }))
         .unwrap();
         for (marked, batch) in [
@@ -155,6 +155,7 @@ mod tests {
             let mut original = unmarked.clone();
             original.nodes[0].isolated_workspace = marked.then_some(true);
             let mut events = vec![EventKind::Created {
+                goal: String::new(),
                 graph: original,
                 config: config.clone(),
                 planning_id: None,
@@ -232,7 +233,7 @@ mod tests {
         std::fs::create_dir(&repo).unwrap();
         let mut rt = crate::runtime::Runtime::open(&temp.path().join("data")).unwrap();
         let graph = serde_json::from_value(serde_json::json!({
-            "originalGoal": "work", "nodes": [{"id": "a", "task": "work"}], "edges": []
+            "nodes": [{"id": "a", "task": "work"}], "edges": []
         }))
         .unwrap();
         let config = serde_json::from_value(serde_json::json!({
@@ -284,7 +285,7 @@ mod tests {
         std::fs::create_dir(&repo).unwrap();
         let mut rt = crate::runtime::Runtime::open(&temp.path().join("data")).unwrap();
         let graph = serde_json::from_value(serde_json::json!({
-            "originalGoal": "work", "nodes": [{"id": "a", "task": "work", "isolatedWorkspace": false}], "edges": []
+            "nodes": [{"id": "a", "task": "work", "isolatedWorkspace": false}], "edges": []
         }))
         .unwrap();
         let config = serde_json::from_value(serde_json::json!({

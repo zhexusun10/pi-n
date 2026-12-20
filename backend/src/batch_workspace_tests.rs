@@ -190,9 +190,9 @@ console.log(JSON.stringify({type:'message_end',message:{role:'assistant',content
     }
     let mut runtime = Runtime::open(&temp.path().join("runtime")).unwrap();
     runtime
-        .create(
+        .create_with_goal(
+            "batch integration".into(),
             Graph {
-                original_goal: "batch integration".into(),
                 nodes: names
                     .into_iter()
                     .map(|name| Node {
@@ -929,7 +929,6 @@ fn driver_drains_unrelated_worker_before_reporting_missing_feedback_template() {
         runtime
             .revise_graph(
                 Graph {
-                    original_goal: "feedback admission drain".into(),
                     nodes: ["root", "a", "b"]
                         .into_iter()
                         .map(|name| Node {
@@ -1721,7 +1720,6 @@ fn driver_private_pipeline_starts_child_before_slow_peer_and_publishes_once() {
         let mut config = runtime.state.config.clone().unwrap();
         config.max_parallel = 4;
         let graph = Graph {
-            original_goal: "whole private batch".into(),
             nodes: ["a", "b", "c", "d", "e", "child"]
                 .into_iter()
                 .map(|name| Node {
@@ -1794,9 +1792,9 @@ fn driver_recovers_source_prerequisite_without_publishing_or_relocating_the_held
             let mut config = runtime.state.config.clone().unwrap();
             config.max_parallel = 4;
             runtime
-                .create(
+                .create_with_goal(
+                    "source prerequisite recovery".into(),
                     Graph {
-                        original_goal: "source prerequisite recovery".into(),
                         nodes: ["a", "b", "a1", "a2", "a3", "a4", "b1"]
                             .into_iter()
                             .map(|name| Node {

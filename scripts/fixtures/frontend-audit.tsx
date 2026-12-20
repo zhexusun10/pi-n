@@ -74,10 +74,10 @@ function SettingsFixture() {
   </>;
 }
 function EditorFixture() {
-  const [graph, setGraph] = useState({ ...emptyGraph, originalGoal: "Initial graph",
+  const [graph, setGraph] = useState({ ...emptyGraph,
     nodes: [{ id: "worker", task: "Keep name as ordinary task text" }] });
   const [open, setOpen] = useState(true);
-  audit.updateGraph = () => setGraph({ ...emptyGraph, originalGoal: "Polled graph" });
+  audit.updateGraph = () => setGraph({ ...emptyGraph, nodes: [{ id: "worker", task: "Polled graph" }] });
   audit.open = () => setOpen(true);
   return <EditorModal isOpen={open} onClose={() => setOpen(false)} initialGraph={graph} busy={false} active={false} onSave={() => {}} onError={() => {}} />;
 }
@@ -330,7 +330,7 @@ function LatestScrollFixture() {
   audit.appendToolEvents = (events: unknown[]) => { setAppended(true); setOutput(previous => previous + events.map(event => JSON.stringify(event) + "\n").join("")); };
   audit.unmountConversation = () => setMounted(false);
   const state = { ...emptySnapshot, runId: "latest-run", config, phase: streaming ? "running" : "paused", paused: !streaming, approved: true, planType: nodeView ? "graph" : "serial",
-    graph: { originalGoal: "Latest-scroll regression", nodes: [{ id: "task", task: "Inspect the long conversation" }], edges: [] },
+    originalGoal: "Latest-scroll regression", graph: { nodes: [{ id: "task", task: "Inspect the long conversation" }], edges: [] },
     nodes: { task: { status: streaming ? "running" : "completed", revision: 0, instruction: "", error: null } },
     executions: [{ id: "latest-execution", node: "task", status: streaming ? "running" : "completed", revision: 0, attempt: 1, output,
       outputBytes: pagedLive ? 10_000_000 : new TextEncoder().encode(output).length,
@@ -368,7 +368,7 @@ function PlannerRouteFixture() {
   const state = { ...emptySnapshot, runId: "planner-route", config, phase: "planning", paused: false, approved: true,
     planning: { planningId: "route-plan", status: "running", createdAt: 1, repository: "/mock", runId: "planner-route",
       roles: { planner: { sessionId: "route-session", sessionStart: 1 } } },
-    graph: { originalGoal: "ROUTE_FLIP_GOAL", nodes: [], edges: [] },
+    originalGoal: "ROUTE_FLIP_GOAL", graph: { nodes: [], edges: [] },
     events: [{ type: "created", sequence: 1, planning_id: "route-plan", timestamp: 1,
       planning: { planningId: "route-plan", status: "running", createdAt: 1 } }] } as Snapshot;
   return <div style={{ height: 800, display: "flex" }}>
@@ -397,7 +397,7 @@ function PlannerReviewFixture() {
     phase: phase === "review" ? "planning" : "completed", approved: true,
     planningId: phase === "initial" ? "plan-initial" : "plan-review",
     planning: phase === "initial" ? initial : review,
-    graph: { originalGoal: "Review this run", nodes: [{ id: "worker", task: "Do the work" }], edges: [] },
+    originalGoal: "Review this run", graph: { nodes: [{ id: "worker", task: "Do the work" }], edges: [] },
     nodes: { worker: { status: "completed", revision: 0, instruction: "", error: null } },
     events } as Snapshot;
   const noop = () => {};
@@ -421,7 +421,7 @@ function PlannerHistoryOrderFixture() {
   }));
   const state = { ...emptySnapshot, runId: "order-run", config, planType: "graph", phase: "completed", approved: true,
     planningId: turns.at(-1)!.planningId, planning: turns.at(-1),
-    graph: { originalGoal: "ORDER_GOAL", nodes: [], edges: [] },
+    originalGoal: "ORDER_GOAL", graph: { nodes: [], edges: [] },
     events: turns.map((planning, index) => ({ type: index ? "graph_revised" : "created",
       sequence: index + 1, timestamp: planning.createdAt, planning_id: planning.planningId, planning })) } as Snapshot;
   const messages = ["ORDER_GOAL", "FOLLOW_1", "FOLLOW_2", "FOLLOW_3", "RECORDED_FOLLOW_UP", "UNSAVED_FOLLOW_UP"].map((text, index) => ({
@@ -449,7 +449,7 @@ function NodeEntryFixture() {
     sessionId: "worker-session", worktree: "/mock", before: "", after: null };
   const state = { ...emptySnapshot, runId: "node-entry", config, planType: serial ? "serial" : "graph", phase: "running",
     approved: true, paused: false, planningId: "node-entry-plan",
-    graph: { originalGoal: "Node entry goal", nodes: [{ id: "worker", task: "Worker task" }], edges: [] },
+    originalGoal: "Node entry goal", graph: { nodes: [{ id: "worker", task: "Worker task" }], edges: [] },
     nodes: { worker: { status: "running", revision: 0, instruction: "", error: null } },
     executions: [execution],
     events: [{ type: "created", sequence: 1, timestamp: 1, planning_id: "node-entry-plan" }] } as Snapshot;
@@ -469,7 +469,7 @@ function PlannerScrollRestoreFixture() {
   audit.selectPlannerScrollView = setSelected;
   audit.setPlannerScrollWidth = setWidth;
   const state = { ...emptySnapshot, runId: "scroll-run", config, planType: "graph", phase: "completed", approved: true,
-    planningId: "scroll-plan", graph: { originalGoal: "Planner scroll goal", nodes: [{ id: "worker", task: "Worker" }], edges: [] },
+    planningId: "scroll-plan", originalGoal: "Planner scroll goal", graph: { nodes: [{ id: "worker", task: "Worker" }], edges: [] },
     nodes: { worker: { status: "completed", revision: 0, instruction: "", error: null } },
     events: [{ type: "created", sequence: 1, timestamp: 1, planning_id: "scroll-plan" }] } as Snapshot;
   const noop = () => {};
@@ -491,7 +491,7 @@ function UnrunNodeFixture() {
   audit.growTask = () => setLines(previous => previous + 20);
   const output = JSON.stringify({ type: "message_end", message: { role: "assistant", content: [{ type: "text", text: "FIRST_EXECUTION_OUTPUT" }] } }) + "\n";
   const state = { ...emptySnapshot, runId: "unrun-node", config, phase: "paused", paused: true, approved: true, planType: "graph",
-    graph: { originalGoal: "Unrun node regression", nodes: [{ id: "worker", task: Array.from({ length: lines }, (_, index) => `Task paragraph ${index}\n\n`).join("") }], edges: [] },
+    originalGoal: "Unrun node regression", graph: { nodes: [{ id: "worker", task: Array.from({ length: lines }, (_, index) => `Task paragraph ${index}\n\n`).join("") }], edges: [] },
     nodes: { worker: { status: started ? "completed" : "waiting", revision: 0, instruction: "", error: null } },
     executions: started ? [{ id: "first-execution", node: "worker", status: "completed", revision: 0, attempt: 1, output,
       startedAt: 1, completedAt: 2, sessionId: "first-session", worktree: "/mock", before: "", after: "" }] : [] } as Snapshot;
@@ -506,19 +506,19 @@ function UnrunNodeFixture() {
 }
 
 function PollingFixture() {
-  const [snapshot, setSnapshot, store] = useSnapshotState({ ...emptySnapshot, config, runId: "view", phase: "running", graph: { ...emptyGraph, originalGoal: "Initial" } });
+  const [snapshot, setSnapshot, store] = useSnapshotState({ ...emptySnapshot, config, runId: "view", phase: "running", originalGoal: "Initial", graph: emptyGraph });
   const [ids, setIds] = useState(["broken", "background", "view"]);
   const observe = useCallback((next: Snapshot) => {
     (audit.observed ??= []).push(next.runId);
   }, []);
   React.useEffect(() => store.onCommit(observe), [store, observe]);
   useSnapshotPolling(store, ids, snapshot.runId, snapshot.phase);
-  audit.acceptAction = () => store.commit({ ...snapshot, graph: { ...emptyGraph, originalGoal: "Action result" } });
+  audit.acceptAction = () => store.commit({ ...snapshot, originalGoal: "Action result", graph: emptyGraph });
   audit.removeBroken = () => setIds(["background", "view"]);
   audit.setPollingRuns = setIds;
   audit.setPollingView = (runId: string) => flushSync(() => setSnapshot(previous => ({ ...previous, runId })));
   audit.setPollingPhase = (phase: string) => setSnapshot(previous => ({ ...previous, phase }));
-  return <output data-viewed-goal data-viewed-phase={snapshot.phase}>{snapshot.graph.originalGoal}</output>;
+  return <output data-viewed-goal data-viewed-phase={snapshot.phase}>{snapshot.originalGoal}</output>;
 }
 function ThinkingFixture() {
   const [output, setOutput] = useState("");

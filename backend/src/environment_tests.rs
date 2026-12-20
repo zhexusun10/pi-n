@@ -801,7 +801,6 @@ pub(super) fn state_policy() -> EnvironmentConfig {
 #[cfg(feature = "fixture")]
 pub(super) fn graph(names: &[&str], edges: &[(&str, &str, bool)]) -> Graph {
     Graph {
-        original_goal: "native environment test".into(),
         nodes: names
             .iter()
             .map(|name| Node {

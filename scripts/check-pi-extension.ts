@@ -30,7 +30,7 @@ delete process.env.PI_N_AGENT_KIND;
 process.env.PI_N_PLANNER_WRITE_TOOLS = "true";
 // Planner behavior must not depend on the host's feedback retry setting.
 process.env.PI_N_MAX_FEEDBACK = "0";
-writeFileSync(process.env.PI_N_GRAPH_PATH, JSON.stringify({ originalGoal: "Test", nodes: [], edges: [] }));
+writeFileSync(process.env.PI_N_GRAPH_PATH, JSON.stringify({ nodes: [], edges: [] }));
 process.chdir(repository);
 
 function readGraph() {
@@ -147,7 +147,7 @@ try {
     for (const args of [{ from: "a", to: "b", feedback: true }, { edges: [{ from: "a", to: "b", feedback: false }] }]) {
       assert.throws(() => validateToolArguments(edgeTool, { type: "toolCall", id: "off-feedback", name: "edge", arguments: edgeTool.prepareArguments!(args) as any }), /feedback/);
     }
-    writeFileSync(process.env.PI_N_GRAPH_PATH!, JSON.stringify({ originalGoal: "Test", nodes: [
+    writeFileSync(process.env.PI_N_GRAPH_PATH!, JSON.stringify({ nodes: [
       { id: "a", task: "Build" }, { id: "b", task: "Review" },
     ], edges: [] }));
     const args = edgeTool.prepareArguments!({ from: "a", to: "b" }) as any;
@@ -240,7 +240,7 @@ try {
     assert.doesNotMatch(deleted.content[0].text, /feedback/i);
   }
   process.env.PI_N_FEEDBACK_ENABLED = "true";
-  writeFileSync(process.env.PI_N_GRAPH_PATH!, JSON.stringify({ originalGoal: "Test", nodes: [], edges: [] }));
+  writeFileSync(process.env.PI_N_GRAPH_PATH!, JSON.stringify({ nodes: [], edges: [] }));
   const loaded = await loadExtensions([join(source, "backend/resources/planner.ts"), adapterPath], repository);
   assert.deepEqual(loaded.errors, []);
   assert.deepEqual([...loaded.extensions[1].tools.keys()].sort(), ["bash", "edit", "read", "write"], "Planner adapter preserves its tool surface");
@@ -357,7 +357,7 @@ try {
     assert.equal(emptyRead.content[0].text, "The graph is currently empty.");
     assert.deepEqual(emptyRead.details, {});
     assert.deepEqual(emptyRead.structuredContent, { nodes: [], edges: [] });
-    const candidate = { originalGoal: "Private original goal: " + "g".repeat(DEFAULT_MAX_BYTES), nodes: [{ id: "new", task: 'Pending work; keep {"name":"literal"} unchanged.' }],
+    const candidate = { nodes: [{ id: "new", task: 'Pending work; keep {"name":"literal"} unchanged.' }],
       edges: [{ from: "new", to: "absent", feedback: false }] };
     const candidateBytes = JSON.stringify(candidate);
     writeFileSync(process.env.PI_N_GRAPH_PATH!, candidateBytes);
@@ -367,13 +367,13 @@ try {
     assert.deepEqual(inspected, {
       nodes: [{ id: "new", status: "waiting" }], edges: candidate.edges },
       "Overview omits task text and does not validate or rewrite the candidate");
-    assert.deepEqual(inspectedResult.details, {}, "A long stored goal must not trigger output truncation or a snapshot file");
+    assert.deepEqual(inspectedResult.details, {}, "Reading topology must not create a snapshot file");
     assert.deepEqual(await snapshot({ node_id: null }), inspected, "Pi's nullable optional ID is omitted");
     assert.deepEqual(await snapshot({ node_id: "new" }), {
       status: "waiting", task: candidate.nodes[0].task,
     }, "node_id returns the selected task and status without validating topology");
     await assert.rejects(call("read_graph", { node_id: "absent" }), /does not exist in the current planning candidate/);
-    assert.equal(readFileSync(process.env.PI_N_GRAPH_PATH!, "utf8"), candidateBytes, "Read leaves the stored graph and original goal untouched");
+    assert.equal(readFileSync(process.env.PI_N_GRAPH_PATH!, "utf8"), candidateBytes, "Read leaves the stored graph untouched");
     const readStatusContext = `${process.env.PI_N_GRAPH_PATH}.impact-f9e6e6ef197c2b25.json`; // tool id "test"
     process.env.PI_N_PLANNER_RUN_ID = "read-with-runtime-status";
     for (const status of ["running", "awaiting_integration", "completed"]) {
@@ -387,7 +387,7 @@ try {
     delete process.env.PI_N_PLANNER_RUN_ID;
     const savedPath = process.env.PI_N_GRAPH_PATH!;
     const nextPath = join(root, "next-planning-attempt.json");
-    const nextCandidate = { originalGoal: "Next attempt", nodes: [], edges: [] };
+    const nextCandidate = { nodes: [], edges: [] };
     writeFileSync(nextPath, JSON.stringify(nextCandidate));
     process.env.PI_N_GRAPH_PATH = nextPath;
     process.chdir(root);
@@ -402,10 +402,11 @@ try {
       process.env.PI_N_GRAPH_PATH = savedPath;
       process.chdir(repository);
     }
-    for (const invalid of ["{", "null", '{"originalGoal":"x","nodes":{},"edges":[]}',
-      JSON.stringify({ originalGoal: "x", nodes: [{ name: "old", task: "Unsupported" }], edges: [] }),
-      JSON.stringify({ originalGoal: "x", nodes: [{ id: "new", name: "old", task: "Unsupported" }], edges: [] }),
-      JSON.stringify({ originalGoal: "x", nodes: [], edges: [{ from: "a", to: "b", feedback: false, relation: "Unsupported" }] }),
+    for (const invalid of ["{", "null", '{"nodes":{},"edges":[]}',
+      JSON.stringify({ originalGoal: "not graph data", nodes: [], edges: [] }),
+      JSON.stringify({ nodes: [{ name: "old", task: "Unsupported" }], edges: [] }),
+      JSON.stringify({ nodes: [{ id: "new", name: "old", task: "Unsupported" }], edges: [] }),
+      JSON.stringify({ nodes: [], edges: [{ from: "a", to: "b", feedback: false, relation: "Unsupported" }] }),
     ]) {
       writeFileSync(savedPath, invalid);
       await assert.rejects(call("read_graph", {}), /Cannot read the current planning candidate/);
@@ -430,7 +431,7 @@ try {
     [Array.from({ length: 600 }, (_, i) => ({ id: `n${i}`, task: "work" })), "lines", undefined],
     [[{ id: "long", task: "文".repeat(DEFAULT_MAX_BYTES) }], "bytes", "long"],
   ] as const) {
-    const candidate = { originalGoal: "Large graph", nodes, edges: [] };
+    const candidate = { nodes, edges: [] };
     const bytes = JSON.stringify(candidate);
     writeFileSync(process.env.PI_N_GRAPH_PATH!, bytes);
     const response = await call("read_graph", nodeId === undefined ? {} : { node_id: nodeId });
@@ -467,7 +468,7 @@ try {
   const reportFileName = /^planner-edit_graph-result-.*\.txt$/;
   const reportFiles = () => readdirSync(root).filter(name => reportFileName.test(name)).sort();
   const leaves = Array.from({ length: DEFAULT_MAX_LINES + 20 }, (_, i) => ({ id: `n${i}`, task: `Work ${i}` }));
-  const fanout = { originalGoal: "Large local effect", nodes: [{ id: "hub", task: "Hub" }, ...leaves],
+  const fanout = { nodes: [{ id: "hub", task: "Hub" }, ...leaves],
     edges: leaves.map(node => ({ from: "hub", to: node.id, feedback: false })) };
   writeFileSync(process.env.PI_N_GRAPH_PATH!, JSON.stringify(fanout));
   const removedHub = await node({ id: "hub", delete: true });
@@ -497,7 +498,7 @@ try {
 
   // A changed large advisory group spills too, but cumulative execution risk
   // precedes it. The next independent edit retains W304 without repeating W301.
-  const warningGraph = { originalGoal: "Large advisory", nodes: [
+  const warningGraph = { nodes: [
     ...leaves.map(node => ({ ...node, task: "PRIVATE_SHARED_TASK" })),
     { id: "focus", task: "Independent task" },
   ], edges: [] };
@@ -883,7 +884,7 @@ try {
 
   // Compare raw-event previews with the actual Pi validator and compiler, not
   // with a hand-maintained copy of the provider schema.
-  const coercionBase = { originalGoal: "Pi coercion", nodes: [
+  const coercionBase = { nodes: [
     { id: "build", task: "Build" }, { id: "check", task: "Check" }, { id: "remove", task: "Remove" },
   ], edges: [{ from: "build", to: "check", feedback: false }] };
   for (const raw of [
@@ -937,7 +938,7 @@ try {
   // exposing a full snapshot in the error result.
   const emptyBeforeLegacy = readFileSync(process.env.PI_N_GRAPH_PATH, "utf8");
   const invalidLegacy = {
-    originalGoal: "Legacy", nodes: ["a", "b", "c"].map(name => ({ id: name, task: name })),
+    nodes: ["a", "b", "c"].map(name => ({ id: name, task: name })),
     edges: [
       { from: "a", to: "b", feedback: false }, { from: "b", to: "c", feedback: false },
       { from: "c", to: "a", feedback: true }, { from: "c", to: "b", feedback: true },
@@ -953,7 +954,7 @@ try {
   // Replacing an edge type can repair an invalid saved graph. The return must
   // describe the changed flag, not generically acknowledge an "edge edit".
   writeFileSync(process.env.PI_N_GRAPH_PATH, JSON.stringify({
-    originalGoal: "Repair edge type", nodes: [{ id: "a", task: "Build" }, { id: "b", task: "Check" }],
+    nodes: [{ id: "a", task: "Build" }, { id: "b", task: "Check" }],
     edges: [{ from: "a", to: "b", feedback: false }, { from: "b", to: "a", feedback: false }],
   }));
   const repairedType = graphResult(await edge({ from: "b", to: "a", feedback: true }));
@@ -1094,7 +1095,6 @@ try {
   // reworked. The rejection must reach the Planner as an actionable tool
   // diagnostic instead of failing the whole commit inside Runtime.
   writeFileSync(process.env.PI_N_GRAPH_PATH, JSON.stringify({
-    originalGoal: "Published fixture",
     nodes: [{ id: "published", task: "Original" }, { id: "fresh", task: "New work" }],
     edges: [],
   }));
@@ -1129,7 +1129,6 @@ try {
   // Single-step preview reducer matches planner.ts order (edge deletes -> node edits -> edge upserts -> prune).
   const basePreview = {
     graph: {
-      originalGoal: "preview",
       nodes: [{ id: "a", task: "A" }, { id: "b", task: "B" }],
       edges: [{ from: "a", to: "b", feedback: false }],
     },
@@ -1203,7 +1202,7 @@ fn main() {
     chmodSync(countedCompiler, 0o755);
   }
   process.env.PI_N_COMPILER_PATH = countedCompiler;
-  writeFileSync(process.env.PI_N_GRAPH_PATH, JSON.stringify({ originalGoal: "Single-call fixture", nodes: [], edges: [] }));
+  writeFileSync(process.env.PI_N_GRAPH_PATH, JSON.stringify({ nodes: [], edges: [] }));
   const batchNodes = ["contract", "parser", "search", "integration", "verification"].map(name => ({ id: name, task: `Complete ${name}` }));
   const batchEdges = [
     { from: "contract", to: "parser" }, { from: "contract", to: "search" },
@@ -1285,7 +1284,7 @@ fn main() {
   assert.equal((await edge({ from: "contract", to: "missing", delete: true })).isError, true);
   assert.equal(readFileSync(compilerCalls, "utf8"), beforeMissingDeletes, "Missing deletions are rejected before compilation");
   assert.equal(readFileSync(process.env.PI_N_GRAPH_PATH, "utf8"), batchSaved);
-  assert.equal(JSON.parse(batchSaved).originalGoal, "Single-call fixture");
+  assert.deepEqual(Object.keys(JSON.parse(batchSaved)).sort(), ["edges", "nodes"]);
   assert.ok(JSON.parse(batchSaved).edges.every((edge: { feedback: boolean }) => edge.feedback === false));
   // Redundant direct dependencies are automatically removed and reported as
   // successful notes instead of failing with E209.
@@ -1357,7 +1356,6 @@ fn main() {
   // Fanout DAG pruning stays fast (O(V*(V+E))) in both tool and preview.
   const fanoutLeaves = leaves.slice(0, 150);
   const fanoutGraph = {
-    originalGoal: "Fanout prune",
     nodes: [{ id: "hub", task: "Hub" }, ...fanoutLeaves],
     edges: fanoutLeaves.map(leaf => ({ from: "hub", to: leaf.id, feedback: false })),
   };
@@ -1376,7 +1374,6 @@ fn main() {
   );
   assert.deepEqual(fanoutPreview.graph, readGraph());
   const hugeFanout = {
-    originalGoal: "Huge fanout preview prune",
     nodes: [{ id: "hub", task: "Hub" }, ...leaves],
     edges: leaves.map(leaf => ({ from: "hub", to: leaf.id, feedback: false })),
   };
@@ -1462,7 +1459,7 @@ fn main() {
 
   // Final-state validation can preserve a retained constraint even when no
   // sequence of individually valid edits can rewire its dependency path.
-  const retainedRoute = { originalGoal: "Atomic rewire", nodes: [{ id: "a", task: "A" }, { id: "c", task: "C" }],
+  const retainedRoute = { nodes: [{ id: "a", task: "A" }, { id: "c", task: "C" }],
     edges: [{ from: "a", to: "c", feedback: false }, { from: "c", to: "a", feedback: true }] };
   writeFileSync(process.env.PI_N_GRAPH_PATH, JSON.stringify(retainedRoute));
   assert.equal(graphResult(await call("edit_graph", {
@@ -1537,7 +1534,7 @@ fn main() {
   // Operation feedback must not grow with unrelated graph state or repeat
   // other nodes' task text (including through machine-only details).
   const beforeScale = readFileSync(process.env.PI_N_GRAPH_PATH, "utf8");
-  writeFileSync(process.env.PI_N_GRAPH_PATH, JSON.stringify({ originalGoal: "Result size", edges: [],
+  writeFileSync(process.env.PI_N_GRAPH_PATH, JSON.stringify({ edges: [],
     nodes: Array.from({ length: 80 }, (_, index) => ({ id: `unrelated-${index}`, task: `PRIVATE_TASK_${index}` })) }));
   const scopedResult = await node({ id: "focus", task: "Do focused work" });
   assert.ok(graphResult(scopedResult).text.length < 120);
@@ -1552,7 +1549,7 @@ fn main() {
   const beforeConcurrent = readFileSync(process.env.PI_N_GRAPH_PATH, "utf8");
   const previousPlannerRun = process.env.PI_N_PLANNER_RUN_ID;
   process.env.PI_N_PLANNER_RUN_ID = "concurrent-tools";
-  const concurrentGraph = { originalGoal: "Concurrent calls", nodes: [], edges: [] };
+  const concurrentGraph = { nodes: [], edges: [] };
   writeFileSync(process.env.PI_N_GRAPH_PATH, JSON.stringify(concurrentGraph));
   function impactPath(id: string) {
     let hash = 0xcbf29ce484222325n;
@@ -1647,7 +1644,6 @@ fn main() {
   // retargeting and re-addition. Other mutation notes and warnings remain intact.
   const beforeIncrementalWarnings = readFileSync(process.env.PI_N_GRAPH_PATH, "utf8");
   writeFileSync(process.env.PI_N_GRAPH_PATH, JSON.stringify({
-    originalGoal: "Incremental warnings",
     nodes: ["base", "review", "inspect", "ship", "unrelated"].map(name => ({ id: name, task: name })),
     edges: [
       { from: "base", to: "review", feedback: false },
@@ -1745,7 +1741,6 @@ fn main() {
   const revisionRun = process.env.PI_N_PLANNER_RUN_ID;
   process.env.PI_N_PLANNER_RUN_ID = "revision-run";
   const committed = {
-    originalGoal: "Revision fixture",
     nodes: ["build", "review", "consumer", "unrelated"].map(name => ({ id: name, task: name })),
     edges: [
       { from: "build", to: "review", feedback: false },
@@ -1834,7 +1829,7 @@ fn main() {
 
 
   writeFileSync(contextPath, JSON.stringify({ toolCallId: "other", revisionContext: {
-    graph: { originalGoal: "Legacy compiler", nodes: [{ id: "legacy", task: "Original" }], edges: [] },
+    graph: { nodes: [{ id: "legacy", task: "Original" }], edges: [] },
     completedNodes: ["legacy"], approved: true,
   } }));
   // A missing runtime snapshot fails the call instead of validating with less

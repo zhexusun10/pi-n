@@ -964,7 +964,7 @@ mod tests {
         fs::write(&script, r#"set -e
 if test -n "$PI_N_GRAPH_PATH"; then
   cat >/dev/null
-  printf '%s' '{"originalGoal":"Build","nodes":[{"id":"work","task":"Report"}],"edges":[]}' > "$PI_N_GRAPH_PATH"
+  printf '%s' '{"nodes":[{"id":"work","task":"Report"}],"edges":[]}' > "$PI_N_GRAPH_PATH"
 else
   node -e 'const task = require("fs").readFileSync(0, "utf8"); require("child_process").execFileSync(process.execPath, [task]);'
 fi

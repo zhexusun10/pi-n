@@ -7,9 +7,9 @@ fn ambient_mixed_hook_can_review_the_turn_it_requested_without_reentry() {
     let project = tempfile::tempdir().unwrap();
     let repo = project.path().to_str().unwrap();
     let mut rt = Runtime::open(&root).unwrap();
-    rt.create(
+    rt.create_with_goal(
+        "work".into(),
         Graph {
-            original_goal: "work".into(),
             nodes: vec![Node {
                 id: "task".into(),
                 task: "work".into(),

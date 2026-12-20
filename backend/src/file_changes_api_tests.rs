@@ -29,8 +29,8 @@ fn file_changes_api_unions_scoped_paths_before_capping_and_preserves_empty_scope
     runtime.state.run_id = run.clone();
     runtime
         .emit(EventKind::Created {
+            goal: "file change aggregation".into(),
             graph: Graph {
-                original_goal: "file change aggregation".into(),
                 nodes: vec![Node {
                     isolated_workspace: None,
                     id: "task".into(),
@@ -174,8 +174,8 @@ fn empty_run_id_file_changes_reads_the_active_run() {
     runtime.state.run_id = active.clone();
     runtime
         .emit(EventKind::Created {
+            goal: "active".into(),
             graph: Graph {
-                original_goal: "active".into(),
                 nodes: vec![Node {
                     isolated_workspace: None,
                     id: "task".into(),
@@ -281,8 +281,8 @@ fn historical_run_routes_to_its_own_projection_while_the_active_run_is_busy() {
         let mut runtime = historical.runtime.lock().unwrap();
         runtime
             .emit(EventKind::Created {
+                goal: "historical".into(),
                 graph: Graph {
-                    original_goal: "historical".into(),
                     nodes: vec![Node {
                         isolated_workspace: None,
                         id: "task".into(),
@@ -564,8 +564,8 @@ fn open_workspace_file_rejects_missing_files_and_unknown_executions_without_laun
     runtime.state.run_id = run.clone();
     runtime
         .emit(EventKind::Created {
+            goal: "open file".into(),
             graph: Graph {
-                original_goal: "open file".into(),
                 nodes: vec![Node {
                     isolated_workspace: None,
                     id: "task".into(),
@@ -753,8 +753,8 @@ fn get_file_diff_returns_unified_hunks_untracked_files_and_rejects_traversal() {
     runtime.state.base = before.clone();
     runtime
         .emit(EventKind::Created {
+            goal: "diff test".into(),
             graph: Graph {
-                original_goal: "diff test".into(),
                 nodes: vec![Node {
                     isolated_workspace: None,
                     id: "worker".into(),
@@ -872,8 +872,8 @@ fn get_file_diff_falls_back_to_transcript_when_serial_changes_are_committed_or_n
     runtime.state.run_id = run.clone();
     runtime
         .emit(EventKind::Created {
+            goal: "serial committed diff".into(),
             graph: Graph {
-                original_goal: "serial committed diff".into(),
                 nodes: vec![Node {
                     isolated_workspace: None,
                     id: "task".into(),
@@ -1005,8 +1005,8 @@ fn get_file_diff_falls_back_to_transcript_when_serial_changes_are_committed_or_n
     plain_runtime.state.run_id = plain_run.clone();
     plain_runtime
         .emit(EventKind::Created {
+            goal: "plain folder edit".into(),
             graph: Graph {
-                original_goal: "plain folder edit".into(),
                 nodes: vec![Node {
                     isolated_workspace: None,
                     id: "task".into(),
@@ -1136,8 +1136,8 @@ fn get_file_diff_reads_live_worktree_for_failed_execution_without_after_commit()
     runtime.state.run_id = run.clone();
     runtime
         .emit(EventKind::Created {
+            goal: "failed worktree diff".into(),
             graph: Graph {
-                original_goal: "failed worktree diff".into(),
                 nodes: vec![Node {
                     isolated_workspace: None,
                     id: "worker".into(),
@@ -1222,8 +1222,8 @@ fn direct_snapshot_workspace_changes_open_to_content_and_survive_a_commit() {
     runtime.state.run_id = run.clone();
     runtime
         .emit(EventKind::Created {
+            goal: "bash only".into(),
             graph: Graph {
-                original_goal: "bash only".into(),
                 nodes: vec![Node {
                     isolated_workspace: None,
                     id: "task".into(),
@@ -1385,6 +1385,7 @@ fn direct_preview_large_new_file_beside_an_untracked_sibling_remains_visible() {
     runtime.state.run_id = run.clone();
     runtime
         .emit(EventKind::Created {
+            goal: String::new(),
             graph: Graph {
                 nodes: vec![Node {
                     isolated_workspace: None,
@@ -1524,8 +1525,8 @@ fn file_changes_api_hides_untracked_gitignored_build_outputs_while_keeping_sourc
     runtime.state.run_id = run.clone();
     runtime
         .emit(EventKind::Created {
+            goal: "build and test".into(),
             graph: Graph {
-                original_goal: "build and test".into(),
                 nodes: vec![Node {
                     isolated_workspace: None,
                     id: "worker".into(),
@@ -1617,8 +1618,8 @@ fn lazy_snapshot_run_hydrates_publication_file_changes_when_state_base_is_empty(
     runtime.state.run_id = run.clone();
     runtime
         .emit(EventKind::Created {
+            goal: "lazy snapshot pub".into(),
             graph: Graph {
-                original_goal: "lazy snapshot pub".into(),
                 nodes: vec![Node {
                     isolated_workspace: None,
                     id: "worker".into(),
@@ -1729,8 +1730,8 @@ fn merger_file_changes_attribute_only_conflict_resolutions_not_clean_incoming_fi
     runtime.state.run_id = run.clone();
     runtime
         .emit(EventKind::Created {
+            goal: "merger attribution".into(),
             graph: Graph {
-                original_goal: "merger attribution".into(),
                 nodes: vec![Node {
                     isolated_workspace: None,
                     id: "worker".into(),
@@ -2032,8 +2033,8 @@ fn multi_batch_published_run_file_diff_resolves_earlier_publication_and_direct_b
     runtime.state.run_id = run.clone();
     runtime
         .emit(EventKind::Created {
+            goal: "multi-batch diff".into(),
             graph: Graph {
-                original_goal: "multi-batch diff".into(),
                 nodes: vec![
                     Node { isolated_workspace: None, id: "prep".into(), task: "prep".into() },
                     Node { isolated_workspace: None, id: "b1".into(), task: "b1".into() },
@@ -2222,7 +2223,6 @@ fn file_diff_tracks_prior_publication_base_from_graph_revision_source_head() {
     let pub2 = crate::workspace::snapshot_repository(&repo).unwrap();
 
     let graph = Graph {
-        original_goal: "revise then publish".into(),
         nodes: vec![
             Node { isolated_workspace: None, id: "a".into(), task: "edit a".into() },
             Node { isolated_workspace: None, id: "b".into(), task: "edit b".into() },
@@ -2234,6 +2234,7 @@ fn file_diff_tracks_prior_publication_base_from_graph_revision_source_head() {
     runtime.state.run_id = run.clone();
     runtime
         .emit(EventKind::Created {
+            goal: String::new(),
             graph: graph.clone(),
             config: serde_json::from_value(serde_json::json!({
                 "repository": repo, "model": "test", "maxParallel": 4

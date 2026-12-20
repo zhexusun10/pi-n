@@ -70,12 +70,7 @@ pub(super) fn prepare(lifecycle: &Lifecycle, input: Admitted) -> ApiResult<Turn>
         repository: Some(request.config.repository.clone()),
         plan_type: Some(request.mode.to_string()),
         goal: Some(if request.background_review {
-            input
-                .original_graph
-                .as_ref()
-                .map(|graph| &graph.original_goal)
-                .unwrap_or(&request.goal)
-                .clone()
+            input.original_goal.clone()
         } else {
             request.goal.clone()
         }),
@@ -135,14 +130,8 @@ fn publish(lifecycle: &Lifecycle, input: &Admitted, running: &PlanningSummary) -
         return Err(ApiError::conflict("Run changed during graph revision"));
     }
     if input.kind.initial() {
-        let goal = input
-            .original_graph
-            .as_ref()
-            .map(|graph| &graph.original_goal)
-            .filter(|goal| !goal.is_empty())
-            .unwrap_or(&input.request.goal);
         runtime.emit(EventKind::PlanningStarted {
-            goal: goal.clone(),
+            goal: input.original_goal.clone(),
             config: input.request.config.clone(),
             planning: running.clone(),
             plan_type: Some(input.request.mode.into()),
@@ -278,10 +267,7 @@ impl Turn {
         // A continuation's draft was already copied before publishing the turn.
         if self.input.continuation.is_none() {
             let graph = self.input.original_graph.as_ref();
-            let empty = Graph {
-                original_goal: self.input.request.goal.clone(),
-                ..Graph::default()
-            };
+            let empty = Graph::default();
             let bytes = serde_json::to_vec(graph.unwrap_or(&empty)).map_err(ApiError::internal)?;
             fs::write(&graph_path, bytes).map_err(ApiError::internal)?;
         }

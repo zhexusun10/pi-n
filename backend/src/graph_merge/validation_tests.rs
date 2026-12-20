@@ -87,8 +87,8 @@ impl Fixture {
         runtime.state.run_id = run;
         runtime
             .emit(EventKind::Created {
+                goal: "combine both results".into(),
                 graph: Graph {
-                    original_goal: "combine both results".into(),
                     nodes: vec![Node {
                         isolated_workspace: None,
                         id: "join".into(),

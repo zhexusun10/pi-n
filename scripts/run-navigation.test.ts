@@ -57,7 +57,7 @@ test("a versioned navigation skips the duplicate full poll and drafts keep only 
     await tick();
     assert.deepEqual(calls, ["/api/snapshot"]);
     scheduler.update({ ...targets, heldRunId: "chosen" });
-    store.updateView(s => ({ ...s, graph: { ...s.graph, originalGoal: "preview" } }));
+    store.updateView(s => ({ ...s, graph: { ...s.graph, nodes: [{ id: "preview", task: "Task" }] } }));
     dispatchSnapshotChangedForTest({ runId: "chosen", version: "v1" });
     await tick();
     assert.equal(versions.length, 0, "the durable cursor suppresses duplicate versioned hints during preview");
@@ -66,7 +66,7 @@ test("a versioned navigation skips the duplicate full poll and drafts keep only 
       await tick();
     }
     assert.deepEqual(versions, Array(3).fill(["v1", true]));
-    assert.equal(store.getView().graph.originalGoal, "preview");
+    assert.equal(store.getView().graph.nodes[0].id, "preview");
     scheduler.update(targets);
     assert.deepEqual(store.getView(), opened);
     assert.equal(store.beginPoll("chosen")?.base?.version, "v1");
@@ -141,7 +141,7 @@ test("releasing a draft without a cached projection forces a full read", () => {
   for (let i = 0; i < 64; i++) store.commit(snapshot(`other-${i}`));
   assert.equal(store.latest(runId), undefined);
   const saved = snapshot(runId);
-  store.updateView({ ...saved, graph: { ...saved.graph, originalGoal: "preview" } });
+  store.updateView({ ...saved, graph: { ...saved.graph, nodes: [{ id: "preview", task: "Task" }] } });
   const old = store.beginPoll(runId)!;
   store.releaseDraft(runId);
   store.finishPoll(old, { version: "v1", snapshot: null, activity: [] });

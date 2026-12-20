@@ -33,7 +33,7 @@ function request(expectedRunId?: string) {
   return { send, agent, text, start, end, flush, flags, effects, stream: () => stream, graph: () => state.graph };
 }
 
-const snapshot: Snapshot = { ...emptySnapshot, runId: "run", graph: { originalGoal: "goal", nodes: [{ id: "task", task: "server" }], edges: [] } };
+const snapshot: Snapshot = { ...emptySnapshot, runId: "run", originalGoal: "goal", graph: { nodes: [{ id: "task", task: "server" }], edges: [] } };
 
 test("live Planner keeps background Bash running until its own result", () => {
   const run = request();

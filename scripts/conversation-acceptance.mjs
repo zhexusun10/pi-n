@@ -83,8 +83,8 @@ async function startWorker(server, mode) {
   const config = { repository, model: 'fixture/model', engine: 'pi', piCommand: process.execPath,
     piArgs: [resolve('scripts/fixtures/conversation-acceptance-worker.mjs'), mode, marker],
     maxParallel: 2, maxFeedback: 0, autoApprove: false, postTaskReview: false };
-  const graph = { originalGoal: `ACCEPTANCE-${mode}`, nodes: [{ id: 'worker', task: mode, isolatedWorkspace: false }], edges: [] };
-  const state = await server.api('save_graph', { graph, config });
+  const graph = { nodes: [{ id: 'worker', task: mode, isolatedWorkspace: false }], edges: [] };
+  const state = await server.api('save_graph', { originalGoal: `ACCEPTANCE-${mode}`, graph, config });
   await server.api('control', { action: 'approve', runId: state.runId });
   await until(() => fs.existsSync(marker), 'worker did not write its stdout prefix');
   const ready = JSON.parse(await readFile(marker, 'utf8'));
@@ -180,7 +180,7 @@ try {
   }
   let server = await backend();
   const admission = await privateGraph(server.api, {
-    graph: { originalGoal: 'private node draft', nodes: [{ id: 'probe', task: 'probe' }], edges: [] },
+    originalGoal: 'private node draft', graph: { nodes: [{ id: 'probe', task: 'probe' }], edges: [] },
     config: { repository, model: 'fixture/model', autoApprove: false, maxParallel: 2, postTaskReview: false },
   });
   await server.api('delete_run', { runId: admission.runId });

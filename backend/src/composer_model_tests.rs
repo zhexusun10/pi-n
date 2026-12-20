@@ -3,7 +3,6 @@ use super::*;
 #[test]
 fn composer_node_override_survives_replay_profile_saves_and_dispatch() {
     let graph = Graph {
-        original_goal: "test".into(),
         nodes: vec![
             Node {
                 isolated_workspace: None,

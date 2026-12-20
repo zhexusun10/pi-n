@@ -167,8 +167,17 @@ pub(super) fn decode(
     // Ordinary and legacy inline events decode directly from borrowed SQLite text.
     match serde_json::from_str(payload) {
         Ok(event) => Ok((event, payload.len())),
-        Err(_) if payload.contains(REF) => {
-            let mut value = serde_json::from_str(payload).map_err(|e| e.to_string())?;
+        Err(_) if payload.contains(REF) || payload.contains("\"originalGoal\"") => {
+            let mut value: Value = serde_json::from_str(payload).map_err(|e| e.to_string())?;
+            // Legacy events embedded the Run's opening in every graph. Recover
+            // it on creation only; later topology changes don't edit messages.
+            if let Some(goal) = value.get_mut("graph").and_then(Value::as_object_mut)
+                .and_then(|graph| graph.remove("originalGoal"))
+            {
+                if value["type"] == "created" && value.get("goal").is_none() {
+                    value["goal"] = goal;
+                }
+            }
             let extra = restore(&mut value, source)?;
             let event = serde_json::from_value(value).map_err(|e| e.to_string())?;
             Ok((event, payload.len().saturating_add(extra)))

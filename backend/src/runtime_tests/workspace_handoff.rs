@@ -4,7 +4,6 @@ use super::*;
 #[test]
 fn dependency_chain_hands_off_one_workspace_and_earlier_node_messages_use_the_terminal_tree() {
     let graph = Graph {
-        original_goal: "chain".into(),
         nodes: ["a", "b", "c"]
             .into_iter()
             .map(|name| Node {
@@ -129,7 +128,6 @@ printf '%s\n' '{"type":"message_end","message":{"role":"assistant","content":[{"
 #[test]
 fn fanout_allocates_one_workspace_per_parallel_branch_and_fanin_reclaims_extras() {
     let graph = Graph {
-        original_goal: "fanout".into(),
         nodes: ["root", "left", "right", "join"]
             .into_iter()
             .map(|name| Node {
@@ -247,7 +245,6 @@ fn fanout_allocates_one_workspace_per_parallel_branch_and_fanin_reclaims_extras(
 #[test]
 fn graph_followup_on_terminal_workspace_updates_without_rerunning_descendants() {
     let graph = Graph {
-        original_goal: "graph".into(),
         nodes: ["parent", "child", "independent"]
             .into_iter()
             .map(|name| Node {
@@ -408,7 +405,6 @@ fn shadow_prepare_uses_approved_snapshot_despite_live_edits() {
 #[test]
 fn shadow_source_edits_do_not_block_downstream_handoff() {
     let graph = Graph {
-        original_goal: "handoff".into(),
         nodes: vec![
             Node {
                 isolated_workspace: None,
@@ -493,7 +489,6 @@ fn shadow_source_edits_do_not_block_downstream_handoff() {
 #[test]
 fn feedback_delivers_review_bytes_to_source_and_forks_only_owner_history() {
     let graph = Graph {
-        original_goal: "feedback rework".into(),
         nodes: ["owner", "review"]
             .into_iter()
             .map(|name| Node {
@@ -597,7 +592,6 @@ fn feedback_delivers_review_bytes_to_source_and_forks_only_owner_history() {
 #[test]
 fn completed_shadow_graph_intervention_accepts_source_changes() {
     let graph = Graph {
-        original_goal: "test".into(),
         nodes: vec![
             Node {
                 isolated_workspace: None,
@@ -658,7 +652,6 @@ fn completed_shadow_graph_intervention_accepts_source_changes() {
 #[test]
 fn child_inherits_parent_files_with_a_fresh_task_and_session() {
     let graph = Graph {
-        original_goal: "test".into(),
         nodes: vec![
             Node {
                 isolated_workspace: None,

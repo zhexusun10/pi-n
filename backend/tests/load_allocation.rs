@@ -48,6 +48,7 @@ fn load_of_large_current_logs_never_materializes_transcript_text() {
         .append(
             &mut state,
             EventKind::Created {
+                goal: String::new(),
                 graph: Graph {
                     nodes: ["one", "two"]
                         .into_iter()

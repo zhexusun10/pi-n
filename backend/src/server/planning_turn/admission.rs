@@ -28,6 +28,7 @@ pub(super) struct Admitted {
     pub root: PathBuf,
     pub repository: PathBuf,
     pub source: Arc<Mutex<()>>,
+    pub original_goal: String,
     pub original_graph: Option<Graph>,
     pub continuation: Option<RetainedDraft>,
     pub started: Instant,
@@ -35,10 +36,15 @@ pub(super) struct Admitted {
 }
 
 pub(super) fn admit(lifecycle: &Lifecycle, mut request: TurnRequest) -> ApiResult<Admitted> {
-    let (kind, original_graph, root) = {
+    let (kind, original_graph, original_goal, root) = {
         let runtime = lifecycle.service.runtime.lock()?;
         let (kind, graph) = bind_run(&runtime, &mut request)?;
-        (kind, graph, runtime.root.clone())
+        let goal = if kind == TurnKind::New {
+            request.goal.clone()
+        } else {
+            runtime.state.original_goal.clone()
+        };
+        (kind, graph, goal, runtime.root.clone())
     };
     let started = Instant::now();
     let created_at = std::time::SystemTime::now()
@@ -76,6 +82,7 @@ pub(super) fn admit(lifecycle: &Lifecycle, mut request: TurnRequest) -> ApiResul
         root,
         repository,
         source,
+        original_goal,
         original_graph,
         continuation,
         started,
@@ -263,8 +270,15 @@ fn retained_draft(
         fs::read(session_dir.join(format!("graph-{previous_id}.json"))).map_err(|error| {
             ApiError::internal(format!("Cannot read retained Planner draft: {error}"))
         })?;
-    serde_json::from_slice::<Graph>(&graph)
+    // Pre-migration drafts carried the opening message. Never copy it into a new IR.
+    let mut value: serde_json::Value = serde_json::from_slice(&graph)
         .map_err(|error| ApiError::internal(format!("Invalid retained Planner draft: {error}")))?;
+    if let Some(object) = value.as_object_mut() {
+        object.remove("originalGoal");
+    }
+    let graph: Graph = serde_json::from_value(value)
+        .map_err(|error| ApiError::internal(format!("Invalid retained Planner draft: {error}")))?;
+    let graph = serde_json::to_vec(&graph).map_err(ApiError::internal)?;
     Ok(RetainedDraft {
         session_dir,
         session_id,

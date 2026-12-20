@@ -146,6 +146,7 @@ fn saving_node_model_settings_targets_failed_and_unstarted_nodes_only_in_the_req
             let mut runtime = service.runtime.lock().unwrap();
             runtime
                 .emit(EventKind::Created {
+                    goal: String::new(),
                     graph: Graph {
                         nodes: vec![
                             Node {
@@ -458,6 +459,7 @@ fn pending_graph_run(
         let mut runtime = service.runtime.lock().unwrap();
         runtime
             .emit(EventKind::Created {
+                goal: String::new(),
                 graph: Graph {
                     nodes: vec![Node {
                         isolated_workspace: None,
@@ -665,7 +667,7 @@ done
 case "$PI_N_MODE" in
     planner)
         test "$model:$thinking" = 'example/large:high' || exit 22
-        printf '%s' '{"originalGoal":"test","nodes":[{"id":"worker","task":"test"}],"edges":[]}' > "$PI_N_GRAPH_PATH"
+        printf '%s' '{"nodes":[{"id":"worker","task":"test"}],"edges":[]}' > "$PI_N_GRAPH_PATH"
         text=planned
         ;;
     node)

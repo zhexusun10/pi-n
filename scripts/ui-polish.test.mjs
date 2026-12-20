@@ -60,7 +60,7 @@ for (const language of ["en", "zh-CN"]) {
   test(`home and settings stay usable at desktop and phone sizes (${language})`, { timeout: 90_000 }, async () => {
     const repository = "/mock/interface-project";
     const config = { repository, model: "test/model", thinkingLevel: "off", maxParallel: 2, maxFeedback: 3, autoApprove: false };
-    const snapshot = { runId: "", config: null, phase: "draft", graph: { originalGoal: "", nodes: [], edges: [] },
+    const snapshot = { runId: "", config: null, phase: "draft", originalGoal: "", graph: { nodes: [], edges: [] },
       nodes: {}, executions: [], events: [], mergers: [], plan: null, approved: false, paused: false, base: "", feedbackCounts: {} };
     const results = {
       bootstrap: { config, snapshot, runs: [], conversations: [], repositoryInfo: { path: repository, name: "Interface project", branch: "main", clean: true, head: "" }, dataPath: "/mock", envOverrides: {} },

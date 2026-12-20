@@ -21,8 +21,8 @@ fn setup_with_command(
     runtime.state.run_id = run.clone();
     runtime
         .emit(EventKind::Created {
+            goal: "merger continuation".into(),
             graph: Graph {
-                original_goal: "merger continuation".into(),
                 nodes: vec![Node {
                     isolated_workspace: None,
                     id: "task".into(),
@@ -500,7 +500,6 @@ if (input.trim() === "Resolve merge conflicts") {
     let mut runtime = Runtime::open(&data).unwrap();
     runtime.state.run_id = run.clone();
     let graph = Graph {
-        original_goal: "merge repair and publish".into(),
         nodes: vec![
             Node { isolated_workspace: None, id: "left".into(), task: "LEFT".into() },
             Node { isolated_workspace: None, id: "right".into(), task: "RIGHT".into() },
@@ -523,6 +522,7 @@ if (input.trim() === "Resolve merge conflicts") {
     .unwrap();
     runtime
         .emit(EventKind::Created {
+            goal: "merge repair and publish".into(),
             graph,
             config,
             planning_id: None,
@@ -1628,7 +1628,6 @@ if (input.trim() === "Resolve merge conflicts") {
     .unwrap();
 
     let graph = Graph {
-        original_goal: "3-way fan-in with node merger repair".into(),
         nodes: vec![
             Node { isolated_workspace: None, id: "left".into(), task: "left".into() },
             Node { isolated_workspace: None, id: "right".into(), task: "right".into() },
@@ -1651,7 +1650,7 @@ if (input.trim() === "Resolve merge conflicts") {
         "piArgs": [script],
     }))
     .unwrap();
-    runtime.emit(EventKind::Created { graph, config, planning_id: None, planning: None }).unwrap();
+    runtime.emit(EventKind::Created { goal: "3-way fan-in with node merger repair".into(), graph, config, planning_id: None, planning: None }).unwrap();
     runtime.set_route("graph").unwrap();
     runtime.emit(EventKind::Approved { base: base_snapshot.clone() }).unwrap();
     runtime.emit(EventKind::PrivateBatchSelected {
@@ -1725,7 +1724,6 @@ if (input.trim() === "Resolve merge conflicts") {
         "isolateParallelNodes": true, "postTaskReview": false,
     })).unwrap();
     let g2 = Graph {
-        original_goal: "preserve history after merger repair".into(),
         nodes: vec![
             Node { isolated_workspace: None, id: "left".into(), task: "left".into() },
             Node { isolated_workspace: None, id: "right".into(), task: "right".into() },
@@ -1736,7 +1734,7 @@ if (input.trim() === "Resolve merge conflicts") {
             Edge { from: "right".into(), to: "join".into(), feedback: false },
         ],
     };
-    rt.emit(EventKind::Created { graph: g2, config: cfg2, planning_id: None, planning: None }).unwrap();
+    rt.emit(EventKind::Created { goal: "preserve history after merger repair".into(), graph: g2, config: cfg2, planning_id: None, planning: None }).unwrap();
     rt.set_route("graph").unwrap();
     rt.emit(EventKind::Approved { base: base_snapshot.clone() }).unwrap();
     for (name, dir, head) in [("left", &left_dir, &left_head), ("right", &right_dir, &right_head)] {

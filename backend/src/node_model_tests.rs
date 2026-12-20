@@ -1214,7 +1214,6 @@ fn retired_model_events_are_rejected() {
 #[test]
 fn credential_failure_is_continued_without_a_synthetic_message() {
     let graph = Graph {
-        original_goal: "reauth recovery".into(),
         nodes: vec![
             Node {
                 isolated_workspace: None,

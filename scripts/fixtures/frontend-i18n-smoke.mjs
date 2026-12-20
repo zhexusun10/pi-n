@@ -49,7 +49,7 @@ try {
   const mergerState = {
     ...state,
     approved: true,
-    graph: { originalGoal: "merge", nodes: [{ id: "join", task: "Join results" }], edges: [] },
+    originalGoal: "merge", graph: { nodes: [{ id: "join", task: "Join results" }], edges: [] },
     nodes: { join: { status: "blocked", revision: 1, head: null, instruction: "", error: "conflict" } },
     mergers: [{ id: "merger-1", node: "merge:join", revision: 1, attempt: 1, sessionId: "merger-1",
       worktree: "/worktrees/join", before: "base", after: null, status: "completed", output: "", startedAt: 1, completedAt: 2 }],

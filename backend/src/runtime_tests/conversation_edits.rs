@@ -420,7 +420,7 @@ fn editing_a_consumed_steer_keeps_the_opening_task_and_branches_at_the_steer() {
                     )
                     .unwrap();
             }
-            let original_goal = runtime.state.graph.original_goal.clone();
+            let original_goal = runtime.state.original_goal.clone();
             let original_task = runtime.state.graph.nodes[0].task.clone();
             runtime
                 .edit_node_message(
@@ -433,7 +433,7 @@ fn editing_a_consumed_steer_keeps_the_opening_task_and_branches_at_the_steer() {
                 .unwrap();
             let replayed = runtime.store.load(&runtime.state.run_id).unwrap();
             assert_eq!(
-                replayed.graph.original_goal, original_goal,
+                replayed.original_goal, original_goal,
                 "{route}, running={running}"
             );
             assert_eq!(replayed.graph.nodes[0].task, original_task);
@@ -519,7 +519,6 @@ fn editing_an_execution_opened_by_queued_node_messaged_replaces_that_claimed_eve
     let (_temp, _source, mut runtime) = setup(
         true,
         Graph {
-            original_goal: "queued opening".into(),
             nodes: vec![
                 Node {
                     isolated_workspace: None,
@@ -706,7 +705,6 @@ fn editing_serial_slash_turns_uses_the_selected_pi_entry_not_the_command_spellin
         let text = "/goal discuss this";
         let mut graph = single();
         graph.nodes[0].task = text.into();
-        graph.original_goal = text.into();
         let (_temp, source, mut runtime) = setup(true, graph);
         runtime.set_route("serial").unwrap();
         runtime.approve().unwrap();
@@ -757,7 +755,7 @@ fn editing_serial_initial_turn_updates_goal_without_replacing_the_run() {
         )
         .unwrap();
     assert_eq!(runtime.state.run_id, run_id);
-    assert_eq!(runtime.state.graph.original_goal, "new goal");
+    assert_eq!(runtime.state.original_goal, "new goal");
     assert_eq!(runtime.state.graph.nodes[0].task, "new goal");
     let next = runtime.jobs().unwrap().remove(0);
     assert_eq!(next.task, "new goal");
@@ -767,7 +765,6 @@ fn editing_serial_initial_turn_updates_goal_without_replacing_the_run() {
 #[test]
 fn editing_graph_node_uses_earlier_checkpoint_and_propagates_change() {
     let graph = Graph {
-        original_goal: "graph".into(),
         nodes: ["parent", "child"]
             .into_iter()
             .map(|name| Node {

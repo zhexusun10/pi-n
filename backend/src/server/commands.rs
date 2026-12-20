@@ -286,6 +286,7 @@ static COMMANDS: &[Command] = &[
     }),
     json("save_graph", RunOrNew, MUTATE, |r| {
         r.snapshot(save_graph(
+            r.arg("originalGoal")?,
             r.arg("graph")?,
             r.arg("config")?,
             r.arg("runId")?,

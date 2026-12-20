@@ -33,10 +33,8 @@ impl Fixture {
             .append(
                 &mut state,
                 EventKind::Created {
-                    graph: Graph {
-                        original_goal: title.into(),
-                        ..Default::default()
-                    },
+                    goal: title.into(),
+                    graph: Graph::default(),
                     config,
                     planning_id: None,
                     planning: None,
@@ -61,7 +59,7 @@ impl Fixture {
             .as_deref()
             .map(str::trim)
             .filter(|title| !title.is_empty())
-            .unwrap_or(&loaded.graph.original_goal);
+            .unwrap_or(&loaded.original_goal);
         assert_eq!(summary.title, expected_title);
         assert_eq!(summary.repository, loaded.config.unwrap().repository);
         let active = loaded
@@ -160,7 +158,7 @@ fn sidebar_order_stays_at_creation_order_when_appending_to_older_conversation() 
     let mut first = fixture.create("first", "/repo", "First");
     let config = first.config.clone().unwrap();
     let graph: Graph = serde_json::from_value(serde_json::json!({
-        "originalGoal": "First", "nodes": [{"id":"task", "task":"Work"}], "edges":[]
+        "nodes": [{"id":"task", "task":"Work"}], "edges":[]
     }))
     .unwrap();
     fixture
@@ -227,10 +225,7 @@ fn sidebar_cache_refreshes_after_commits_from_another_store_and_deletion() {
         .append(
             &mut state,
             EventKind::DraftEdited {
-                graph: Graph {
-                    original_goal: "Edited goal".into(),
-                    ..Default::default()
-                },
+                graph: Graph::default(),
                 config,
                 invalidated: None,
             },
@@ -256,7 +251,7 @@ fn sidebar_status_matches_reducer_including_standalone_mergers_and_dirty_nodes()
     let fixture = Fixture::new();
     let mut state = fixture.create("status", "/repo", "Status");
     let graph: Graph = serde_json::from_value(serde_json::json!({
-        "originalGoal": "Status", "nodes": [{"id":"worker", "task":"Work"}], "edges":[]
+        "nodes": [{"id":"worker", "task":"Work"}], "edges":[]
     }))
     .unwrap();
     let config = state.config.clone().unwrap();
@@ -338,7 +333,7 @@ fn sidebar_image_only_followup_does_not_replace_a_running_turn() {
     let mut state = fixture.create("images", "/repo", "Images");
     let config = state.config.clone().unwrap();
     let graph = serde_json::from_value(serde_json::json!({
-        "originalGoal":"Images", "nodes":[{"id":"task", "task":"Work"}], "edges":[]
+        "nodes":[{"id":"task", "task":"Work"}], "edges":[]
     })).unwrap();
     for kind in [
         EventKind::DraftEdited { graph, config, invalidated: None },
@@ -372,7 +367,7 @@ fn sidebar_title_edits_use_the_canonical_reducer() {
     let mut state = fixture.create("serial", "/repo", "Original");
     let config = state.config.clone().unwrap();
     let graph: Graph = serde_json::from_value(serde_json::json!({
-        "originalGoal": "Original", "nodes": [{"id":"worker", "task":"Work"}], "edges":[]
+        "nodes": [{"id":"worker", "task":"Work"}], "edges":[]
     }))
     .unwrap();
     fixture
@@ -495,8 +490,34 @@ fn sidebar_summary_reflects_conversation_rename_without_changing_original_goal()
         .unwrap();
     fixture.check(&state);
     let loaded = fixture.store.load("renamed-run").unwrap();
-    assert_eq!(loaded.graph.original_goal, "Original prompt");
+    assert_eq!(loaded.original_goal, "Original prompt");
     assert_eq!(loaded.title.as_deref(), Some("Sidebar Custom Title"));
+}
+
+#[test]
+fn original_goal_survives_legacy_graph_replay_and_checkpoint_without_reentering_ir() {
+    let fixture = Fixture::new();
+    let mut state = fixture.create("legacy", "/repo", "Opening");
+    let config = state.config.clone().unwrap();
+    let graph = serde_json::json!({
+        "nodes": [{"id": "work", "task": "Revised", "isolatedWorkspace": false}], "edges": [],
+    });
+    fixture.store.append(&mut state, EventKind::DraftEdited {
+        graph: serde_json::from_value(graph.clone()).unwrap(), config, invalidated: None,
+    }).unwrap();
+    fixture.store.connection.execute(
+        "UPDATE events SET payload=json_remove(json_set(payload, '$.graph.originalGoal',
+         CASE WHEN kind='created' THEN 'Opening' ELSE 'Stale draft' END), '$.goal')
+         WHERE run_id='legacy'", [],
+    ).unwrap();
+    let loaded = fixture.store.load("legacy").unwrap();
+    assert_eq!(loaded.original_goal, "Opening");
+    assert_eq!(fixture.summaries()[0].title, "Opening");
+    assert_eq!(fixture.store.conversation_preview("legacy").unwrap().unwrap().first_prompt, "Opening");
+    fixture.store.save_checkpoint(&loaded, false);
+    let (_, checkpoint) = fixture.store.load_valid_checkpoint("legacy").unwrap();
+    assert_eq!(checkpoint.original_goal, "Opening");
+    assert_eq!(serde_json::json!(checkpoint.graph), graph);
 }
 
 #[test]
@@ -510,16 +531,13 @@ fn sidebar_preview_uses_the_first_prompt_and_latest_event_time() {
         .append(
             &mut state,
             EventKind::DraftEdited {
-                graph: Graph {
-                    original_goal: "Edited prompt".into(),
-                    ..Default::default()
-                },
+                graph: Graph::default(),
                 config,
                 invalidated: None,
             },
         )
         .unwrap();
-    assert_eq!(state.graph.original_goal, "Edited prompt");
+    assert_eq!(state.original_goal, "First prompt");
     let updated_at = created_at + 1_000;
     fixture.store.connection.execute(
         "UPDATE events SET timestamp = ?1 WHERE sequence = ?2",
@@ -547,7 +565,7 @@ fn sidebar_summary_truncates_oversized_goal_titles_at_char_boundary() {
     assert!(summary.title.ends_with('…'));
     assert!(summary.title.chars().count() <= MAX_SUMMARY_TITLE_CHARS + 1);
     let loaded = fixture.store.load("huge-goal-run").unwrap();
-    assert_eq!(loaded.graph.original_goal, huge_goal);
+    assert_eq!(loaded.original_goal, huge_goal);
 }
 
 #[test]
@@ -568,10 +586,8 @@ fn sidebar_catalog_reopens_replaced_database_file_and_handles_log_only_commits()
             .append(
                 &mut state,
                 EventKind::Created {
-                    graph: Graph {
-                        original_goal: "Initial".into(),
-                        ..Default::default()
-                    },
+                    goal: "Initial".into(),
+                    graph: Graph::default(),
                     config,
                     planning_id: None,
                     planning: None,
@@ -615,10 +631,8 @@ fn sidebar_catalog_reopens_replaced_database_file_and_handles_log_only_commits()
             .append(
                 &mut state,
                 EventKind::Created {
-                    graph: Graph {
-                        original_goal: "Replaced".into(),
-                        ..Default::default()
-                    },
+                    goal: "Replaced".into(),
+                    graph: Graph::default(),
                     config,
                     planning_id: None,
                     planning: None,

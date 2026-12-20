@@ -27,7 +27,6 @@ fn config(root: &Path) -> Config {
 
 fn graph() -> Graph {
     Graph {
-        original_goal: "work".into(),
         nodes: vec![Node {
             isolated_workspace: None,
             id: "task".into(),

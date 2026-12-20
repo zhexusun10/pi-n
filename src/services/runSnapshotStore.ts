@@ -111,7 +111,7 @@ export class RunSnapshotStore {
     this.viewedDurable = base;
     if (view === "background") return;
     this.updateView(holdDraft && this.view.runId === snapshot.runId ? {
-      ...snapshot, graph: { ...this.view.graph, originalGoal: this.view.graph.originalGoal || snapshot.graph.originalGoal }, plan: this.view.plan,
+      ...snapshot, graph: this.view.graph, plan: this.view.plan,
     } : snapshot);
   }
   private publish(snapshot: Snapshot, options: CommitOptions, poll?: { ticket?: PollTicket; result: SnapshotPollResponse }) {

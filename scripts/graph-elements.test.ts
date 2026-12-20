@@ -11,7 +11,6 @@ import { graphCardIds, graphEdgeId, selectedMergerNode } from "../src/lib/graphN
 import { filterGraph } from "../src/lib/graphInspection.ts";
 
 const graph: Graph = {
-  originalGoal: "Test graph projection",
   nodes: ["a", "b", "c"].map(name => ({ id: name, task: name })),
   edges: [{ from: "a", to: "b", feedback: false }, { from: "b", to: "c", feedback: false }],
 };
@@ -213,7 +212,7 @@ test("independent flows keep their own columns through interleaved fan-outs, joi
   ].map(edge => ({ ...edge, feedback: false }));
   const state: Snapshot = {
     ...emptySnapshot,
-    graph: { originalGoal: "parallel", nodes: batches.flat().map(id => ({ id, task: id })), edges },
+    graph: { nodes: batches.flat().map(id => ({ id, task: id })), edges },
     plan: { executionBatches: batches, rootNodes: ["a", "b"], terminals: ["a3", "b5"], warnings: [] },
   };
   const before = structuredClone(state.plan);
@@ -237,7 +236,7 @@ test("wide fan-outs and detached cards do not leave a full-width void between na
   const state: Snapshot = {
     ...emptySnapshot,
     graph: {
-      originalGoal: "uneven flows", nodes: batches.flat().map(id => ({ id, task: id })),
+      nodes: batches.flat().map(id => ({ id, task: id })),
       edges: [
         { from: "a", to: "a-mid" }, { from: "a-mid", to: "a-end" },
         ...leaves.map(to => ({ from: "a-end", to })),
@@ -275,7 +274,7 @@ test("long dependencies and feedback stay in separate lanes between neighboring 
       { from: flow + "end", to: near, feedback: true },
     ];
   });
-  const projected = projectGraph({ ...emptySnapshot, graph: { originalGoal: "lanes", nodes, edges } }, "");
+  const projected = projectGraph({ ...emptySnapshot, graph: { nodes, edges } }, "");
   const card = (id: string) => projected.nodes.find(node => node.id === id)!;
   const lanes = (flow: string) => projected.edges.filter(edge => edge.source.startsWith(flow) && edge.data?.routeX !== undefined)
     .map(edge => edge.data!.routeX as number);
@@ -338,7 +337,7 @@ test("reaching the count or accepting a verdict is not exhaustion", () => {
 function mergerState(): Snapshot {
   return {
     ...emptySnapshot,
-    graph: { originalGoal: "merge", nodes: [{ id: "join", task: "join task" }], edges: [] },
+    graph: { nodes: [{ id: "join", task: "join task" }], edges: [] },
     nodes: { join: { status: "blocked", revision: 1, head: null, instruction: "", error: "conflict" } },
     mergers: [{
       id: "merger-1", node: "merge:join", revision: 1, attempt: 1, sessionId: "merger-1",
@@ -376,7 +375,7 @@ test("Waiting graph filter keeps only edges between waiting nodes", () => {
 function publicationMergerState(): Snapshot {
   return {
     ...emptySnapshot,
-    graph: { originalGoal: "publish", nodes: [{ id: "a", task: "a" }, { id: "b", task: "b" }],
+    graph: { nodes: [{ id: "a", task: "a" }, { id: "b", task: "b" }],
       edges: [{ from: "a", to: "b", feedback: false }] },
     plan: { executionBatches: [["a"], ["b"]], rootNodes: ["a"], terminals: ["b"], warnings: [] },
     nodes: { a: { status: "completed", revision: 1, head: "ha", instruction: "", error: null },
@@ -625,7 +624,6 @@ test('historical batch merger stays attached to its producers after publication 
 test('batch publication coalesces shared destinations and chains into node Mergers', () => {
   const state = publicationMergerState();
   state.graph = {
-    originalGoal: 'publish and merge',
     nodes: ['a', 'b', 'external', 'join', 'tail'].map(id => ({ id, task: id })),
     edges: [
       { from: 'a', to: 'b', feedback: false },
@@ -757,7 +755,7 @@ test("a node-composition merger is a selectable card in the topology", () => {
 
 test("Merger rows preserve task columns and keep multiple fan-in helpers between their parents and targets", () => {
   const state = mergerState();
-  state.graph = { originalGoal: "merge", nodes: ['a', 'b', 'join', 'other'].map(name => ({ id: name, task: name })),
+  state.graph = { nodes: ['a', 'b', 'join', 'other'].map(name => ({ id: name, task: name })),
     edges: ['join', 'other'].flatMap(to => ['a', 'b'].map(from => ({ from, to, feedback: false }))) };
   state.mergers!.push({ ...state.mergers![0], id: 'merger-2', node: 'merge:other' });
   const plain = projectGraph({ ...state, mergers: [] }, '');
@@ -840,7 +838,6 @@ test("stale, superseded, invalidated, and removed-route warnings are hidden", ()
 
 test("downstream edge is dashed only during workspace transfer and immediately turns solid once transfer completes without waiting for node completion", () => {
   const testGraph: Graph = {
-    originalGoal: "test topology edge animation",
     nodes: [{ id: "a", task: "a" }, { id: "b", task: "b" }, { id: "c", task: "c" }],
     edges: [
       { from: "a", to: "b", feedback: false },
@@ -956,7 +953,6 @@ test("downstream edge is dashed only during workspace transfer and immediately t
 
 test("fan-in dependency edges only turn dashed once all upstream parents are completed and turn solid once prepared", () => {
   const fanInGraph: Graph = {
-    originalGoal: "test fan-in edge animation",
     nodes: [{ id: "a", task: "a" }, { id: "b", task: "b" }, { id: "c", task: "c" }],
     edges: [
       { from: "a", to: "c", feedback: false },

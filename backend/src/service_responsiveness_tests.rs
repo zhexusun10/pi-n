@@ -30,6 +30,7 @@ pub(super) fn stored_run(service: &Arc<Service>, run_id: &str) {
         .append(
             &mut state,
             EventKind::Created {
+                goal: String::new(),
                 graph: Graph {
                     nodes: vec![Node {
                         isolated_workspace: None,
@@ -222,14 +223,14 @@ fn historical_queries_repair_at_same_sequence_retires_poll_and_cached_projection
     let poll = |version: &Value| run_queries::cold_snapshot(&service, true,
         &json!({"runId":"repaired", "version":version, "detail":"metadata"})).unwrap().unwrap();
     let before = poll(&Value::Null);
-    assert_eq!(before["snapshot"]["graph"]["originalGoal"], "");
+    assert_eq!(before["snapshot"]["originalGoal"], "");
     let reader = history_reader(temp.path()).unwrap();
     let (sequence, repairs) = run_queries::revision(&reader, "repaired").unwrap();
     let external = rusqlite::Connection::open(&db).unwrap();
-    external.execute("UPDATE events SET payload=json_set(payload,'$.graph.originalGoal','fixed')
+    external.execute("UPDATE events SET payload=json_set(payload,'$.goal','fixed')
                       WHERE run_id='repaired'", []).unwrap();
     let refreshed = poll(&before["version"]);
-    assert_eq!(refreshed["snapshot"]["graph"]["originalGoal"], "fixed");
+    assert_eq!(refreshed["snapshot"]["originalGoal"], "fixed");
     let (after, next_repairs) = run_queries::revision(&reader, "repaired").unwrap();
     assert_eq!(sequence, after);
     assert!(next_repairs > repairs);
@@ -302,7 +303,6 @@ fn cold_dag_followup_recovers_between_workers_without_replaying_finished_turns()
     for (isolated_workspace, finished) in [(Some(false), false), (Some(false), true), (None, true)] {
         let mut rt = service.runtime.lock().unwrap().open_run("").unwrap();
         let graph = Graph {
-            original_goal: "work".into(),
             nodes: vec![Node { isolated_workspace, id: "task".into(), task: "work".into() }],
             edges: vec![],
         };
@@ -512,6 +512,7 @@ fn hot_run_lookup_and_deletion_checks_do_not_wait_for_an_unrelated_primary() {
             .lock()
             .unwrap()
             .emit(EventKind::Created {
+                goal: String::new(),
                 graph: Graph::default(),
                 config: serde_json::from_value(serde_json::json!({
                     "repository":temp.path(), "model":"test/model", "maxParallel":1
@@ -632,8 +633,8 @@ fn sidebar_metadata_bootstrap_uses_summaries_without_repository_discovery() {
         .append(
             &mut state,
             EventKind::Created {
+                goal: "Sidebar title".into(),
                 graph: Graph {
-                    original_goal: "Sidebar title".into(),
                     nodes: vec![Node {
                         isolated_workspace: None,
                         id: "a".into(),
@@ -792,6 +793,7 @@ fn run_lookup_reuses_a_locked_renamed_writer_and_releases_the_old_key() {
     }))
     .unwrap();
     held.emit(EventKind::Created {
+        goal: String::new(),
         graph: Graph::default(),
         config,
         planning_id: None,
@@ -846,8 +848,8 @@ fn sse_event_stream_coalesces_outputs_and_suppresses_mid_stream_snapshot_storms(
     .unwrap();
     runtime
         .emit(EventKind::Created {
+            goal: "test sse".into(),
             graph: Graph {
-                original_goal: "test sse".into(),
                 nodes: vec![Node {
                     isolated_workspace: None,
                     id: "node-1".into(),
@@ -988,8 +990,8 @@ fn a_usage_bearing_output_chunk_refreshes_snapshot_watchers() {
     .unwrap();
     runtime
         .emit(EventKind::Created {
+            goal: "live usage".into(),
             graph: Graph {
-                original_goal: "live usage".into(),
                 nodes: vec![Node {
                     isolated_workspace: None,
                     id: "node-1".into(),

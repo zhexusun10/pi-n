@@ -5,7 +5,6 @@ mod delivery;
 
 fn configured(shared: bool) -> (TempDir, PathBuf, Runtime) {
     let graph = Graph {
-        original_goal: "feedback continuity".into(),
         nodes: ["owner", "review", "related", "later", "unrelated"]
             .into_iter()
             .map(|name| Node {

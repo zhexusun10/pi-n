@@ -11,10 +11,10 @@ test("node follow-ups keep records expanded and completed nodes continue instead
     sessionId: "same-session", worktree: "/a", before: "", after: "", startedAt: attempt * 1000, completedAt: attempt * 1000 + 1,
     output: JSON.stringify({ type: "message_end", message: { role: "assistant", content: [{ type: "text", text: `Agent response ${attempt}` }] } }) + "\n" });
   let current = { runId: "record-run", config, planType: "graph", approved: true, paused: false, phase: "completed",
-    graph: { originalGoal: "Continue the node", nodes: [{ id: "task", task: "Original task" }], edges: [] },
+    originalGoal: "Continue the node", graph: { nodes: [{ id: "task", task: "Original task" }], edges: [] },
     nodes: { task: { status: "completed", revision: 1, instruction: "", error: null } },
     executions: [execution(1)], plan: null, events: [], base: "", feedbackCounts: {} };
-  const empty = { ...current, runId: "", config: null, approved: false, phase: "draft", graph: { originalGoal: "", nodes: [], edges: [] }, nodes: {}, executions: [] };
+  const empty = { ...current, runId: "", config: null, approved: false, phase: "draft", originalGoal: "", graph: { nodes: [], edges: [] }, nodes: {}, executions: [] };
   const gates = [deferred(), deferred()], controls = [], errors = [];
   const context = await ui.browser.newContext({ viewport: { width: 1280, height: 900 }, locale: "en-US", reducedMotion: "reduce" });
   await context.addInitScript(() => localStorage.setItem("pi_n_language_v1", "en"));
@@ -130,12 +130,12 @@ for (const [planType, publicationPhase] of [["graph", null], ["serial", null], [
     const first = { id: "queue-first", node: "task", status: publicationPhase ? "paused" : "completed", revision: 1, attempt: 1, sessionId: "same-session", worktree: publicationPhase ? "/private/task" : "/a", before: "", after: "", startedAt: 1, completedAt: 2, output: output("Initial queue result") };
     let current = { runId: "queue-run", config, planType, approved: true, paused: false, phase: publicationPhase ?? "completed",
       ...(publicationPhase ? { publication: { repository: "/a", heads: ["other-node-head"], status: publicationPhase, startedAt: 3 } } : {}),
-      graph: { originalGoal: "Queue goal", nodes: [{ id: "task", task: "Queue task" }], edges: [] },
+      originalGoal: "Queue goal", graph: { nodes: [{ id: "task", task: "Queue task" }], edges: [] },
       nodes: { task: { status: first.status, revision: 1, head: "", instruction: "", error: null, pendingMessages: [] } },
       executions: [first], plan: null,
       events: [{ type: "started", sequence: 1, timestamp: 1, execution: first, message_sequences: [] }],
       base: "", feedbackCounts: {} };
-    const empty = { ...current, runId: "", config: null, approved: false, phase: "draft", graph: { originalGoal: "", nodes: [], edges: [] }, nodes: {}, executions: [] };
+    const empty = { ...current, runId: "", config: null, approved: false, phase: "draft", originalGoal: "", graph: { nodes: [], edges: [] }, nodes: {}, executions: [] };
     const actions = [], errors = [];
     const context = await ui.browser.newContext({ viewport: { width: 1280, height: 900 }, locale: "en-US", reducedMotion: "reduce" });
     await context.addInitScript(() => localStorage.setItem("pi_n_language_v1", "en"));
@@ -256,12 +256,12 @@ for (const planType of ["graph", "serial"]) {
         JSON.stringify({ type: "tool_execution_start", toolCallId: "retained-tool", toolName: "bash", args: { command: "echo retained" } }) + "\n" +
         JSON.stringify({ type: "tool_execution_end", toolCallId: "retained-tool", toolName: "bash", result: { content: [{ type: "text", text: "Retained tool output" }] } }) + "\n" };
     let current = { runId: "edit-steer-run", config, planType, approved: true, paused: false, phase: "running",
-      graph: { originalGoal: "Original goal", nodes: [{ id: "task", task: "Original task" }], edges: [] },
+      originalGoal: "Original goal", graph: { nodes: [{ id: "task", task: "Original task" }], edges: [] },
       nodes: { task: { status: "running", revision: 1, head: "", instruction: "", error: null, pendingMessages: [] } },
       executions: [live], plan: null, events: [{ type: "started", sequence: 1, timestamp: 1, execution: live, message_sequences: [] },
         { type: "steered", sequence: 2, timestamp: 2, node: "task", execution_id: live.id, instruction: "Consumed steer" }],
       base: "", feedbackCounts: {} };
-    const empty = { ...current, runId: "", config: null, approved: false, phase: "draft", graph: { originalGoal: "", nodes: [], edges: [] }, nodes: {}, executions: [] };
+    const empty = { ...current, runId: "", config: null, approved: false, phase: "draft", originalGoal: "", graph: { nodes: [], edges: [] }, nodes: {}, executions: [] };
     const gate = deferred(), editGate = deferred(), controls = [], edits = [], errors = [];
     const context = await ui.browser.newContext({ viewport: { width: 1280, height: 900 }, locale: "en-US", reducedMotion: "reduce" });
     await context.addInitScript(() => localStorage.setItem("pi_n_language_v1", "en"));
@@ -375,7 +375,7 @@ for (const planType of ["graph", "serial"]) {
       assert.ok(ordered, "earlier turns and the edited instruction precede its replacement response");
       assert.equal(edits.length, 2);
       assert.deepEqual(edits[1], { runId: current.runId, node: "task", executionId: live.id, oldText: "Consumed steer", instruction: "Replacement steer", userTurnOffset: Buffer.byteLength(live.output), compact: true, detail: "metadata" });
-      assert.equal(current.graph.originalGoal, "Original goal");
+      assert.equal(current.originalGoal, "Original goal");
       assert.equal(current.graph.nodes[0].task, "Original task");
       assert.equal(await page.locator(".chat-bubble-edit-textarea").count(), 0);
       // Reload the durable prefix, then edit its earlier, identically worded
@@ -407,14 +407,14 @@ test("pausing a node returns an unread steer to the composer and removes its car
   const config = { repository: "/a", model: "test/old", thinkingLevel: "medium", maxParallel: 1, maxFeedback: 0, autoApprove: false };
   const live = { id: "live-exec", node: "task", status: "running", revision: 1, attempt: 1, sessionId: "s", worktree: "/a", before: "", after: null, startedAt: 1, completedAt: null, output: "" };
   let current = { runId: "pause-steer-run", config, planType: "graph", approved: true, paused: false, phase: "running",
-    graph: { originalGoal: "Pause steer goal", nodes: [{ id: "task", task: "Pause steer task" }], edges: [] },
+    originalGoal: "Pause steer goal", graph: { nodes: [{ id: "task", task: "Pause steer task" }], edges: [] },
     nodes: { task: { status: "running", revision: 1, head: "", instruction: "", error: null, pendingMessages: [] } },
     executions: [live], plan: null,
     events: [{ type: "started", sequence: 1, timestamp: 1, execution: live, message_sequences: [] },
       { type: "steered", sequence: 2, timestamp: 2, node: "task", execution_id: live.id, request_id: "prior", instruction: "Previous steer" },
       { type: "node_steer_status", sequence: 3, timestamp: 3, execution_id: live.id, request_id: "prior", status: "accepted" }],
     base: "", feedbackCounts: {} };
-  const empty = { ...current, runId: "", config: null, approved: false, phase: "draft", graph: { originalGoal: "", nodes: [], edges: [] }, nodes: {}, executions: [] };
+  const empty = { ...current, runId: "", config: null, approved: false, phase: "draft", originalGoal: "", graph: { nodes: [], edges: [] }, nodes: {}, executions: [] };
   const actions = [], errors = [];
   const context = await ui.browser.newContext({ viewport: { width: 1280, height: 900 }, locale: "en-US", reducedMotion: "reduce" });
   await context.addInitScript(() => localStorage.setItem("pi_n_language_v1", "en"));
@@ -500,13 +500,13 @@ test("a partially loaded transcript never rolls back a repeated consumed steer",
   const bytes = Buffer.from(output);
   const live = { id: "live-exec", node: "task", status: "running", revision: 1, attempt: 1, sessionId: "s", worktree: "/a", before: "", after: null, startedAt: 1, completedAt: null, output: "", outputBytes: bytes.length };
   let current = { runId: "tail-steer-run", config, planType: "graph", approved: true, paused: false, phase: "running",
-    graph: { originalGoal: "Tail steer goal", nodes: [{ id: "task", task: "Tail steer task" }], edges: [] },
+    originalGoal: "Tail steer goal", graph: { nodes: [{ id: "task", task: "Tail steer task" }], edges: [] },
     nodes: { task: { status: "running", revision: 1, head: "", instruction: "", error: null, pendingMessages: [] } },
     executions: [live], plan: null, base: "", feedbackCounts: {},
     events: [{ type: "started", sequence: 1, timestamp: 1, execution: live, message_sequences: [] },
       { type: "steered", sequence: 2, timestamp: 2, node: "task", execution_id: live.id, instruction: "again" },
       { type: "steered", sequence: 3, timestamp: 3, node: "task", execution_id: live.id, instruction: "again" }] };
-  const empty = { ...current, runId: "", config: null, approved: false, phase: "draft", graph: { originalGoal: "", nodes: [], edges: [] }, nodes: {}, executions: [], events: [] };
+  const empty = { ...current, runId: "", config: null, approved: false, phase: "draft", originalGoal: "", graph: { nodes: [], edges: [] }, nodes: {}, executions: [], events: [] };
   const actions = [], errors = [];
   const context = await ui.browser.newContext({ viewport: { width: 1280, height: 900 }, locale: "en-US", reducedMotion: "reduce" });
   await context.addInitScript(() => localStorage.setItem("pi_n_language_v1", "en"));
@@ -572,12 +572,12 @@ test("late node sends and edits cannot overwrite another workspace or its compos
   const config = { repository: "/a", model: "test/old", thinkingLevel: "medium", maxParallel: 2, maxFeedback: 3, autoApprove: false };
   const base = { plan: null, events: [], approved: true, paused: false, phase: "completed", base: "", feedbackCounts: {} };
   const snapshots = {
-    a: { ...base, runId: "a", config, planType: "serial", graph: { originalGoal: "Alpha original", nodes: [{ id: "task", task: "Alpha original" }], edges: [] },
+    a: { ...base, runId: "a", config, planType: "serial", originalGoal: "Alpha original", graph: { nodes: [{ id: "task", task: "Alpha original" }], edges: [] },
       nodes: { task: { status: "completed", revision: 0, head: null, instruction: "", error: null } },
       executions: [{ id: "exec-a", node: "task", status: "completed", revision: 0, attempt: 1, sessionId: "s", worktree: "/a", before: "", after: "", output: "", startedAt: 1, completedAt: 2 }] },
-    b: { ...base, runId: "b", config: { ...config, repository: "/b" }, planType: "graph", graph: { originalGoal: "Beta original", nodes: [], edges: [] }, nodes: {}, executions: [] },
+    b: { ...base, runId: "b", config: { ...config, repository: "/b" }, planType: "graph", originalGoal: "Beta original", graph: { nodes: [], edges: [] }, nodes: {}, executions: [] },
   };
-  const empty = { ...snapshots.b, runId: "", graph: { originalGoal: "", nodes: [], edges: [] }, approved: false, phase: "draft", config: null };
+  const empty = { ...snapshots.b, runId: "", originalGoal: "", graph: { nodes: [], edges: [] }, approved: false, phase: "draft", config: null };
   const info = path => ({ path, name: path === "/a" ? "Alpha" : "Beta", branch: "main", head: "", clean: true });
   const bootstrap = { config, snapshot: empty, runs: ["a", "b"], conversations: fixtureSummaries(Object.values(snapshots)), repositoryInfo: info("/a"), dataPath: "/mock" };
   const sendGate = deferred(), editGate = deferred();
@@ -619,7 +619,7 @@ test("late node sends and edits cannot overwrite another workspace or its compos
         edits += 1;
         assert.equal(body.runId, "a");
         await editGate.promise;
-        result = { ...snapshots.a, graph: { ...snapshots.a.graph, originalGoal: "Edited Alpha" }, phase: "running" };
+        result = { ...snapshots.a, originalGoal: "Edited Alpha", graph: snapshots.a.graph, phase: "running" };
         editReplied = true;
         break;
       default:
@@ -705,18 +705,18 @@ for (const kind of ["publication", "node"]) {
     };
     const empty = {
       runId: "", config, planType: "graph", phase: "idle", approved: false, paused: false, base: "",
-      graph: { originalGoal: "", nodes: [], edges: [] }, nodes: {}, executions: [], mergers: [], events: [], feedbackCounts: {},
+      originalGoal: "", graph: { nodes: [], edges: [] }, nodes: {}, executions: [], mergers: [], events: [], feedbackCounts: {},
     };
     let current = {
       runId: `${kind}-merger-order-run`, config, planType: "graph",
       phase: kind === "publication" ? "publication_failed" : "needs_attention",
       approved: true, paused: false, base: "base",
-      graph: { originalGoal: "Resolve conflicts", nodes: [{ id: "task", task: "Do task" }], edges: [] },
+      originalGoal: "Resolve conflicts", graph: { nodes: [{ id: "task", task: "Do task" }], edges: [] },
       nodes: { task: { status: kind === "publication" ? "completed" : "blocked", revision: 1, instruction: "", error: null } },
       executions: [taskExec],
       mergers: [first],
       events: [
-        { type: "created", sequence: 1, timestamp: 1, graph: { originalGoal: "Resolve conflicts", nodes: [{ id: "task", task: "Do task" }], edges: [] }, config },
+        { type: "created", sequence: 1, timestamp: 1, goal: "Resolve conflicts", graph: { nodes: [{ id: "task", task: "Do task" }], edges: [] }, config },
         { type: "approved", sequence: 2, timestamp: 1, base: "base" },
         { type: "merger_started", sequence: 3, timestamp: 1, execution: first },
         { type: "merger_failed", sequence: 4, timestamp: 2, execution_id: first.id, error: "conflict", output_bytes: first.output.length },

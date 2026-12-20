@@ -1154,7 +1154,6 @@ mod node_id_tests {
     #[test]
     fn case_only_node_names_are_rejected_for_portable_refs() {
         let graph = Graph {
-            original_goal: String::new(),
             nodes: vec![
                 crate::model::Node {
                     isolated_workspace: None,
@@ -1180,7 +1179,6 @@ mod node_id_tests {
         // 80-node chain (>64 bits -> exercises multi-word BitSet reachability)
         // plus long-range redundant shortcuts and a valid feedback edge.
         let mut graph = Graph {
-            original_goal: "test".into(),
             nodes: (0..80)
                 .map(|i| Node {
                     isolated_workspace: None,
@@ -1233,7 +1231,6 @@ mod node_id_tests {
     #[test]
     fn apply_graph_patch_prunes_redundant_edges_and_protects_hidden_feedback() {
         let mut graph = Graph {
-            original_goal: "goal".into(),
             nodes: vec![
                 Node { isolated_workspace: None, id: "a".into(), task: "A".into() },
                 Node { isolated_workspace: None, id: "b".into(), task: "B".into() },

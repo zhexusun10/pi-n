@@ -38,9 +38,9 @@ console.log(JSON.stringify({type:'message_end',message:{role:'assistant',content
     let run_id = {
         let mut runtime = current.runtime.lock().unwrap();
         runtime
-            .create(
+            .create_with_goal(
+                "batch handoff".into(),
                 Graph {
-                    original_goal: "batch handoff".into(),
                     nodes: ["a", "b", "c", "d", "join"]
                         .into_iter()
                         .map(|name| Node {
@@ -243,7 +243,6 @@ console.log(JSON.stringify({type:'message_end',message:{role:'assistant',content
             let mut runtime = current.runtime.lock().unwrap();
             let count = if mode == "private" { 4 } else { 2 };
             let graph = Graph {
-                original_goal: "shared Planner continuation".into(),
                 nodes: (0..count)
                     .map(|index| Node {
                         isolated_workspace: None,
@@ -444,9 +443,9 @@ console.log(JSON.stringify({type:'message_end',message:{role:'assistant',content
     let run_id = {
         let mut runtime = current.runtime.lock().unwrap();
         runtime
-            .create(
+            .create_with_goal(
+                "goal".into(),
                 Graph {
-                    original_goal: "goal".into(),
                     nodes: vec![Node {
                         isolated_workspace: None,
                         id: "worker".into(),
@@ -565,6 +564,7 @@ if (process.env.PI_N_CONTINUE_INTERRUPTED !== 'true') {
 if (input !== '__pi_n_continue_interrupted__') throw Error(`unexpected prompt: ${input}`);
 if (!fs.readFileSync(session, 'utf8').includes('original goal')) throw Error('missing session history');
 if (graph.nodes[0]?.id !== 'before') throw Error('missing retained draft');
+if ('originalGoal' in graph) throw Error('opening leaked into the resumed draft');
 const failOnce = path.join(path.dirname(process.argv[1]), 'fail-once');
 if (fs.existsSync(failOnce)) {
   fs.unlinkSync(failOnce);
@@ -643,7 +643,10 @@ console.log(JSON.stringify({type:'message_end',message:{role:'assistant',content
         before,
         "a rejected preflight must not replace the failed turn"
     );
-    fs::write(draft, bytes).unwrap();
+    let mut legacy: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert!(legacy.get("originalGoal").is_none());
+    legacy["originalGoal"] = serde_json::json!("stale draft text");
+    fs::write(draft, serde_json::to_vec(&legacy).unwrap()).unwrap();
     let session_file = root
         .join("planner-sessions")
         .join(&run_id)
@@ -749,6 +752,7 @@ console.log(JSON.stringify({type:'message_end',message:{role:'assistant',content
             .collect::<Vec<_>>(),
         vec!["before", "retry", "after"]
     );
+    assert_eq!(result.original_goal, "original goal");
     assert!(!result.approved);
     assert_eq!(result.phase, "awaiting_approval");
     let failed_revision = plan_goal_internal(
@@ -892,7 +896,7 @@ console.log(JSON.stringify({type:'message_end',message:{role:'assistant',content
     assert_eq!(turn1.phase, "completed");
     assert!(!turn1.approved);
     assert!(turn1.graph.nodes.is_empty());
-    assert_eq!(turn1.graph.original_goal, "Why did CI fail?");
+    assert_eq!(turn1.original_goal, "Why did CI fail?");
     assert_eq!(
         turn1.planning.as_ref().and_then(|p| p.status.as_deref()),
         Some("success")
@@ -916,7 +920,7 @@ console.log(JSON.stringify({type:'message_end',message:{role:'assistant',content
     assert_eq!(turn2.phase, "completed");
     assert!(!turn2.approved);
     assert!(turn2.graph.nodes.is_empty());
-    assert_eq!(turn2.graph.original_goal, "Why did CI fail?");
+    assert_eq!(turn2.original_goal, "Why did CI fail?");
     assert_eq!(
         turn2.planning.as_ref().and_then(|p| p.goal.as_deref()),
         Some("Skip macOS-15")
@@ -937,7 +941,7 @@ console.log(JSON.stringify({type:'message_end',message:{role:'assistant',content
     assert_eq!(turn3.run_id, run_id);
     assert_eq!(turn3.phase, "awaiting_approval");
     assert!(!turn3.approved);
-    assert_eq!(turn3.graph.original_goal, "Why did CI fail?");
+    assert_eq!(turn3.original_goal, "Why did CI fail?");
     assert_eq!(
         turn3
             .graph
@@ -1027,7 +1031,7 @@ console.log(JSON.stringify({type:'message_end',message:{role:'assistant',content
     assert_eq!(summary2.goal.as_deref(), Some("fail again"));
     assert_eq!(srv.runtime.lock().unwrap().state.phase, "planning_failed");
     assert_eq!(
-        srv.runtime.lock().unwrap().state.graph.original_goal,
+        srv.runtime.lock().unwrap().state.original_goal,
         "Initial goal"
     );
 
@@ -1044,7 +1048,7 @@ console.log(JSON.stringify({type:'message_end',message:{role:'assistant',content
     .unwrap();
     assert_eq!(snapshot.run_id, run_id);
     assert_eq!(snapshot.phase, "awaiting_approval");
-    assert_eq!(snapshot.graph.original_goal, "Initial goal");
+    assert_eq!(snapshot.original_goal, "Initial goal");
     assert!(snapshot
         .events
         .iter()

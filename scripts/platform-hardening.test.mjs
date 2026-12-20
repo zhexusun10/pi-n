@@ -79,7 +79,7 @@ test('production HTTP confines static paths and refuses linked workspace cleanup
       const status = await rawGet(path);
       if (status !== 404) failures.push(`Static path escaped the web root (${status}): ${path}`);
     }
-    const state = await api('save_graph', { graph: { originalGoal: 'hardening',
+    const state = await api('save_graph', { originalGoal: 'hardening', graph: {
       nodes: [{ id: 'worker', task: 'never executed' }], edges: [] },
       config: { repository: source, model: 'unused', maxParallel: 1, maxFeedback: 0 } });
     const externalRun = join(external, state.runId);

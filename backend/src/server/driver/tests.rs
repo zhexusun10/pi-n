@@ -13,9 +13,9 @@ fn runtime(root: &std::path::Path, repository: &std::path::Path, ids: &[&str]) -
         config
     };
     let config = serde_json::from_value(config).unwrap();
-    rt.create(
+    rt.create_with_goal(
+        "pipeline".into(),
         Graph {
-            original_goal: "pipeline".into(),
             nodes: ids
                 .iter()
                 .map(|&id| Node {

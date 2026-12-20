@@ -141,7 +141,6 @@ fn user_pause_resume_does_not_inflate_later_retries_or_followups() {
 #[test]
 fn targeted_continue_retries_only_the_selected_failure_even_with_another_writer() {
     let graph = Graph {
-        original_goal: "independent failures".into(),
         nodes: ["first", "other", "live", "child"]
             .into_iter()
             .map(|name| Node {
@@ -371,7 +370,6 @@ fn targeted_continue_can_unpause_a_single_serial_node_without_adding_a_message()
 #[test]
 fn targeted_continue_does_not_bypass_a_global_graph_pause() {
     let graph = Graph {
-        original_goal: "paused".into(),
         nodes: ["first", "other"]
             .into_iter()
             .map(|name| Node {
@@ -494,7 +492,6 @@ fn unknown_failure_continue_replays_and_retains_session_and_partial_work() {
 #[test]
 fn unknown_failure_unblocks_dependents_without_disturbing_completed_work() {
     let graph = Graph {
-        original_goal: "retry one branch".into(),
         nodes: ["first", "after", "other"]
             .into_iter()
             .map(|name| Node {
@@ -764,7 +761,6 @@ fn unstarted_followup_in_an_existing_session_replays_only_its_original_instructi
 #[test]
 fn missing_feedback_fork_uses_the_target_session_and_original_instruction() {
     let graph = Graph {
-        original_goal: "recover feedback".into(),
         nodes: ["owner", "review"]
             .into_iter()
             .map(|name| Node {
@@ -1023,7 +1019,6 @@ fn pause_before_session_persisted_recovers_initial_task_despite_startup_output()
 #[test]
 fn unmanaged_composition_failure_can_retry_without_forking_a_missing_session() {
     let graph = Graph {
-        original_goal: "recover composition".into(),
         nodes: ["first", "after", "other"]
             .into_iter()
             .map(|name| Node {
@@ -1116,7 +1111,6 @@ fn unmanaged_composition_failure_can_retry_without_forking_a_missing_session() {
 #[test]
 fn upstream_block_does_not_turn_an_old_descendant_failure_into_a_recovery_root() {
     let graph = Graph {
-        original_goal: "recompute after upstream failure".into(),
         nodes: ["first", "after"]
             .into_iter()
             .map(|name| Node {

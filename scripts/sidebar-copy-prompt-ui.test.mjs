@@ -8,10 +8,10 @@ import { createServer } from "vite";
 let server, browser, origin;
 const repository = "/mock/sidebar";
 const config = { repository, model: "test/model", thinkingLevel: "low", maxParallel: 2, maxFeedback: 5, autoApprove: false };
-const empty = { runId: "", config: null, phase: "draft", graph: { originalGoal: "", nodes: [], edges: [] },
+const empty = { runId: "", config: null, phase: "draft", originalGoal: "", graph: { nodes: [], edges: [] },
   nodes: {}, executions: [], events: [], mergers: [], plan: null, approved: false, paused: false, base: "", feedbackCounts: {} };
 const snapshot = (runId, goal) => ({ ...empty, runId, config, phase: "completed", planType: "serial",
-  graph: { ...empty.graph, originalGoal: goal } });
+  originalGoal: goal, graph: empty.graph });
 
 before(async () => {
   server = await createServer({ cacheDir: "node_modules/.vite-sidebar-copy", server: { host: "127.0.0.1", port: 0, strictPort: false, open: false, hmr: false, watch: null } });
@@ -345,7 +345,7 @@ test("branch from a sidebar card or an exact reply and copy only its final text"
   const log = [first, { type: "message", id: "user2", message: { role: "user", content: "Follow up" } },
     answer("entry2", 21, "Second answer")].map(JSON.stringify).join("\n") + "\n";
   const history = { ...snapshot("fork", "Opening"), title: "(2) Old summary a", approved: true,
-    graph: { originalGoal: "Opening", nodes: [{ id: "task", task: "Opening" }], edges: [] },
+    originalGoal: "Opening", graph: { nodes: [{ id: "task", task: "Opening" }], edges: [] },
     nodes: { task: { status: "completed", revision: 1 } },
     executions: [{ id: "import", node: "task", startedAt: 1, completedAt: 22, status: "completed", outputBytes: log.length }],
     events: [{ type: "conversation_branched", execution_id: "import", sequence: 1, timestamp: 23, opening_timestamp: started - 5000,
@@ -426,7 +426,7 @@ test("switch to Compile from a Direct reply or the sidebar and continue with the
   const log = first + JSON.stringify({ type: "message", id: "u2", message: { role: "user", content: "Follow up" } }) + "\n" +
     answer("last", 20, "Second answer");
   const direct = { ...snapshot("a", "Opening"), approved: true,
-    graph: { originalGoal: "Opening", nodes: [{ id: "task", task: "Opening" }], edges: [] },
+    originalGoal: "Opening", graph: { nodes: [{ id: "task", task: "Opening" }], edges: [] },
     nodes: { task: { status: "completed", revision: 1 } },
     executions: [{ id: "source", node: "task", startedAt: 1, completedAt: 21, status: "completed", outputBytes: log.length }],
     events: [{ type: "conversation_branched", execution_id: "source", sequence: 1, timestamp: 23 }] };
@@ -1745,29 +1745,18 @@ test("a late snapshot cannot reopen a conversation deleted while it was loading"
   }
 });
 
-test("editing an empty Compile draft retains its goal and Run identity", { timeout: 30_000 }, async () => {
+test("an empty Compile draft has no Graph IR editor in the conversation footer", { timeout: 30_000 }, async () => {
   const draft = { ...snapshot("b", "Keep this goal"), planType: "graph" };
-  const graph = { ...draft.graph, nodes: [{ id: "worker", task: "Check the result", isolatedWorkspace: false }] };
-  let current = draft;
-  const { context, page, calls, errors } = await openApp(async (route, command, body) => {
-    if (body.runId !== "b" || !["history", "snapshot", "save_graph"].includes(command)) return false;
-    if (command === "save_graph") current = { ...draft, graph, phase: "awaiting_approval",
-      nodes: { worker: { status: "waiting", revision: 1 } } };
-    await route.fulfill({ json: { result: current } });
+  const { context, page, errors } = await openApp(async (route, command, body) => {
+    if (body.runId !== "b" || !["history", "snapshot"].includes(command)) return false;
+    await route.fulfill({ json: { result: draft } });
     return true;
   });
   try {
     await page.locator('.run-item[data-run-id="b"]').click();
-    await page.getByRole("button", { name: "Edit Graph IR" }).click();
-    const editor = page.locator(".json-editor");
-    assert.deepEqual(JSON.parse(await editor.inputValue()), draft.graph);
-    await editor.fill(JSON.stringify(graph));
-    await page.getByRole("button", { name: "Validate and apply" }).click();
-    await page.locator(".json-editor").waitFor({ state: "detached" });
-    const saved = calls.find(call => call.command === "save_graph").body;
-    assert.equal(saved.runId, "b");
-    assert.deepEqual(saved.graph, graph);
-    await page.getByRole("button", { name: "Approve", exact: true }).waitFor();
+    await expect(page.locator(".conversation-pane")).toContainText(draft.originalGoal);
+    await expect(page.getByTestId("collapse-cards-trigger")).toBeVisible();
+    await expect(page.getByRole("button", { name: "Edit Graph IR" })).toHaveCount(0);
     assert.deepEqual(errors, []);
   } finally { await context.close(); }
 });
@@ -1775,7 +1764,7 @@ test("editing an empty Compile draft retains its goal and Run identity", { timeo
 test("saving a Compile draft keeps node workspace choices without copying retired settings", { timeout: 30_000 }, async () => {
   const draft = { ...snapshot("b", "Compile draft"), planType: "graph", phase: "awaiting_approval",
     config: { ...config, isolateParallelNodes: true, strictWorkspaceIsolation: true },
-    graph: { originalGoal: "Compile draft", nodes: [{ id: "worker", task: "Task", isolatedWorkspace: false }], edges: [] },
+    originalGoal: "Compile draft", graph: { nodes: [{ id: "worker", task: "Task", isolatedWorkspace: false }], edges: [] },
     nodes: { worker: { status: "waiting", revision: 0 } } };
   const { context, page, calls, errors } = await openApp(async (route, command, body) => {
     if (body.runId !== "b" || !["history", "snapshot", "save_graph"].includes(command)) return false;
@@ -1785,11 +1774,13 @@ test("saving a Compile draft keeps node workspace choices without copying retire
   try {
     await page.locator('.run-item[data-run-id="b"]').click();
     await page.getByRole("button", { name: "Edit Graph IR" }).click();
+    assert.deepEqual(JSON.parse(await page.locator(".json-editor").inputValue()), draft.graph);
     await page.getByRole("button", { name: "Validate and apply" }).click();
     await page.locator(".json-editor").waitFor({ state: "detached" });
     const saved = calls.find(call => call.command === "save_graph").body;
     assert.equal(saved.runId, "b");
     assert.equal(saved.graph.nodes[0].isolatedWorkspace, false);
+    assert.ok(!("originalGoal" in saved.graph) && !("originalGoal" in saved));
     assert.ok(!("strictWorkspaceIsolation" in saved.config) && !("isolateParallelNodes" in saved.config));
     assert.deepEqual(errors, []);
   } finally { await context.close(); }
@@ -2168,8 +2159,8 @@ test("/name renames sidebar conversation cards in main Graph and Serial dialogs,
     approved: true,
     phase: "completed",
     planType: runId === "a" ? "graph" : "serial",
+    originalGoal: goal,
     graph: {
-      originalGoal: goal,
       nodes: [{ id: runId === "a" ? "worker" : "task", task: "Do work" }],
       edges: [],
     },
@@ -2421,7 +2412,7 @@ for (const reducedMotion of ["no-preference"]) {
           config: { ...wsConfig, repository: runRepo(id) },
           phase: "completed",
           planType: "serial",
-          graph: { ...empty.graph, originalGoal: `Prompt ${id}` },
+          originalGoal: `Prompt ${id}`, graph: empty.graph,
         });
         const defaults = {
           bootstrap: { config: wsConfig, snapshot: empty, runs: ["a1", "a2", "b1"], conversations: summaries, dataPath: "/mock", repositoryInfo: null },
@@ -2607,7 +2598,7 @@ test("accepted serial and graph follow-ups move conversations to the top without
     planType: "serial",
     phase: "completed",
     approved: true,
-    graph: { originalGoal: goal, nodes: [{ id: "task", task: goal }], edges: [] },
+    originalGoal: goal, graph: { nodes: [{ id: "task", task: goal }], edges: [] },
     nodes: { task: { status: "completed", revision: 1 } },
     executions: [{
       id: `exec-${runId}`, node: "task", revision: 1, attempt: 1, sessionId: `sess-${runId}`,
@@ -2624,7 +2615,7 @@ test("accepted serial and graph follow-ups move conversations to the top without
     planningId: `plan-${runId}`,
     phase: "awaiting_approval",
     approved: false,
-    graph: { originalGoal: goal, nodes: [{ id: "a", task: "Task A" }], edges: [] },
+    originalGoal: goal, graph: { nodes: [{ id: "a", task: "Task A" }], edges: [] },
     nodes: { a: { status: "waiting", revision: 0 } },
     events: [],
   });
@@ -2940,7 +2931,7 @@ test("conversations can be pinned with customizable dot colors, stay above new c
     config: wsConfig,
     phase: "completed",
     planType: "serial",
-    graph: { originalGoal: s.title, nodes: [{ id: "task", task: s.title }], edges: [] },
+    originalGoal: s.title, graph: { nodes: [{ id: "task", task: s.title }], edges: [] },
     nodes: { task: { status: "completed", revision: 1, head: null, instruction: s.title, error: null } },
   }]));
   let newRunCounter = 0;
@@ -2960,7 +2951,7 @@ test("conversations can be pinned with customizable dot colors, stay above new c
         newRunCounter += 1;
         const newId = `fresh-${newRunCounter}`;
         const snap = { ...empty, runId: newId, config: wsConfig, phase: "completed", planType: "serial",
-          graph: { originalGoal: body.goal, nodes: [{ id: "task", task: body.goal }], edges: [] },
+          originalGoal: body.goal, graph: { nodes: [{ id: "task", task: body.goal }], edges: [] },
           nodes: { task: { status: "completed", revision: 1, head: null, instruction: body.goal, error: null } } };
         snapshots[newId] = snap;
         summaries.unshift({ runId: newId, repository: ws, title: body.goal, phase: "completed", planType: "serial" });
@@ -3357,7 +3348,7 @@ test("ambienthook tools menu starts Direct and lists only generated artifacts", 
     if (command === "bootstrap") result = hookBootstrap;
     else if (command === "ambient_hook_runs") result = author ? [{ runId: "author", name: "Ambient Hook" }] : [];
     else if (command === "history" && body.runId === "author") result = body.view === "sidebar"
-      ? { firstPrompt: author.graph.originalGoal.slice(0, 512).trimEnd() + "…", updatedAt: Date.now() } : author;
+      ? { firstPrompt: author.originalGoal.slice(0, 512).trimEnd() + "…", updatedAt: Date.now() } : author;
     else if (command === "ambient_hook_draft") result = hookDraft();
     else if (command === "ambient_hook_artifacts") result = [{ directory, files, truncated: false }];
     else if (command === "get_execution_output") {
@@ -3367,7 +3358,7 @@ test("ambienthook tools menu starts Direct and lists only generated artifacts", 
     } else if (command === "plan_goal_stream") {
       await writing;
       author = { ...snapshot("author", body.goal), approved: true,
-        graph: { originalGoal: body.goal, nodes: [{ id: "task", task: body.goal }], edges: [] },
+        originalGoal: body.goal, graph: { nodes: [{ id: "task", task: body.goal }], edges: [] },
         nodes: { task: { status: "completed", revision: 1 } },
         executions: [{ id: "create-hook", node: "task", startedAt: 1, completedAt: 2, status: "completed", outputBytes: content.length }] };
       const complete = { snapshot: author };
@@ -3586,7 +3577,7 @@ test("ambienthook status, activity and edits stay with the selected Hook", async
   const definition = `${directory}/hook.json`;
   const goal = `Ambient Hook · Check CI\n\n---\n\nhook.json: ${definition}\nPI_N_LOCAL_DATA`;
   const writer = { ...snapshot("b", goal), approved: true,
-    graph: { originalGoal: goal, nodes: [{ id: "task", task: goal }], edges: [] },
+    originalGoal: goal, graph: { nodes: [{ id: "task", task: goal }], edges: [] },
     nodes: { task: { status: "completed", revision: 1, head: "h1", instruction: "", error: null } } };
   let acknowledge;
   const pending = new Promise(resolve => { acknowledge = resolve; });
@@ -3741,7 +3732,7 @@ test("ambienthook concurrent confirmations stay with their own cards", async () 
   const prompt = group => `Ambient Hook · ${group.name}\n\n---\n\nhook.json: ${group.files[0]}`;
   const goal = prompt(groups[0]);
   const writer = { ...snapshot("b", goal), approved: true,
-    graph: { originalGoal: goal, nodes: [{ id: "task", task: goal }], edges: [] },
+    originalGoal: goal, graph: { nodes: [{ id: "task", task: goal }], edges: [] },
     nodes: { task: { status: "completed", revision: 1 } },
     events: [{ type: "invalidated", human: true, sequence: 3, target: "task", instruction: prompt(groups[1]) }] };
   const refresh = Promise.withResolvers();
@@ -3780,7 +3771,7 @@ test("ambienthook keeps rule drafts across unrelated requests and rejected sends
   const definition = `${directory}/hook.json`;
   const goal = `Ambient Hook · Watch CI\nRun tests.\nCheck coverage.\nReport failures.\n\n---\n\nhook.json: ${definition}`;
   const writer = { ...snapshot("b", goal), approved: true,
-    graph: { originalGoal: goal, nodes: [{ id: "task", task: goal }], edges: [] },
+    originalGoal: goal, graph: { nodes: [{ id: "task", task: goal }], edges: [] },
     nodes: { task: { status: "completed", revision: 1, head: "h1", instruction: "", error: null } } };
   const deletion = Promise.withResolvers(), submission = Promise.withResolvers();
   const reads = [Promise.withResolvers(), Promise.withResolvers()];
@@ -3902,7 +3893,7 @@ test("ambienthook Chinese Direct slash command retries and restores Windows arti
   const directory = String.raw`D:\用户 数据\ambient-hooks\owner\hook-123`;
   const definitionPath = `${directory}\\hook.json`;
   const existing = { ...snapshot("b", "Existing Direct"), approved: true,
-    graph: { originalGoal: "Existing Direct", nodes: [{ id: "task", task: "Existing Direct" }], edges: [] },
+    originalGoal: "Existing Direct", graph: { nodes: [{ id: "task", task: "Existing Direct" }], edges: [] },
     nodes: { task: { status: "completed", revision: 1, head: "h1", instruction: "", error: null } } };
   const { context, page, calls } = await openApp(async (route, command, body) => {
     let result;
@@ -3963,10 +3954,10 @@ async function verifyHookHandoff(source, entry) {
   const toolbar = entry !== "slash";
   const override = entry === "toolbar override";
   const existing = source === "Direct" ? { ...snapshot("b", "Existing Direct"), approved: true,
-    graph: { originalGoal: "Existing Direct", nodes: [{ id: "task", task: "Existing Direct" }], edges: [] },
+    originalGoal: "Existing Direct", graph: { nodes: [{ id: "task", task: "Existing Direct" }], edges: [] },
     nodes: { task: { status: "completed", revision: 1, head: "h1", instruction: "", error: null } } }
     : { ...snapshot("b", "Existing Compile"), planType: "graph", phase: "awaiting_approval",
-    graph: { originalGoal: "Existing Compile", nodes: [{ id: "a", task: "Task A" }], edges: [] },
+    originalGoal: "Existing Compile", graph: { nodes: [{ id: "a", task: "Task A" }], edges: [] },
     nodes: { a: { status: "waiting", revision: 0 } } };
   const { context, page, calls } = await openApp(async (route, command, body) => {
     if (command === "plan_goal_stream") {
@@ -4093,7 +4084,7 @@ test("ambienthook home completion keeps typing inline and sends only the request
 
 test("ambienthook authored in an existing Direct conversation stays in that conversation", async () => {
   const existing = { ...snapshot("b", "Existing Direct conversation"), approved: true,
-    graph: { originalGoal: "Existing Direct conversation", nodes: [{ id: "task", task: "Existing task" }], edges: [] },
+    originalGoal: "Existing Direct conversation", graph: { nodes: [{ id: "task", task: "Existing task" }], edges: [] },
     nodes: { task: { status: "completed", revision: 1, head: "h1", instruction: "", error: null } } };
   const { context, page, calls } = await openApp(async (route, command, body) => {
     let result;

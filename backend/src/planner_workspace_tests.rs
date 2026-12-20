@@ -83,7 +83,6 @@ console.log(JSON.stringify({type:'message_end',message:{role:'assistant',content
     create_private(
         &mut runtime,
         Graph {
-            original_goal: "frontier".into(),
             nodes: ["root", "left", "right", "join"]
                 .into_iter()
                 .map(|name| Node {
@@ -1408,7 +1407,6 @@ fn planner_conversation_stop_undoes_a_revision_drain_pause_and_keeps_scheduling(
 import fs from 'node:fs';
 for await (const _ of process.stdin) {}
 fs.writeFileSync(process.env.PI_N_GRAPH_PATH, JSON.stringify({
-  originalGoal: 'frontier',
   nodes: [{ id: 'root', task: 'root revised' }, { id: 'join', task: 'join' }],
   edges: [{ from: 'root', to: 'join', feedback: false }],
 }));
@@ -1427,7 +1425,6 @@ console.log(JSON.stringify({ type: 'message_end', message: {
     create_private(
         &mut runtime,
         Graph {
-            original_goal: "frontier".into(),
             nodes: ["root", "join"]
                 .into_iter()
                 .map(|name| Node {

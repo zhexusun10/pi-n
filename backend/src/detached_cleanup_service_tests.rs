@@ -11,9 +11,9 @@ fn fixture(retire: bool) -> (tempfile::TempDir, PathBuf, PathBuf, Arc<Service>) 
     }))
     .unwrap();
     runtime
-        .create(
+        .create_with_goal(
+            "cleanup fixture".into(),
             Graph {
-                original_goal: "cleanup fixture".into(),
                 nodes: vec![crate::model::Node {
                     isolated_workspace: None,
                     id: "task".into(),

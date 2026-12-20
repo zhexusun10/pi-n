@@ -62,7 +62,7 @@ export function useRunCompletionNotifications({
             const owner = workspaceKey(latest.config?.repository ?? "");
             const isOtherWorkspace = !!owner && owner !== activeWorkspaceKey;
             const fallback = latest.phase === "awaiting_approval" ? t("方案已生成，等待确认。") : t("对话已完成");
-            const title = getRunLabel(runId) || latest.title || latest.graph.originalGoal || "Pi^n";
+            const title = getRunLabel(runId) || latest.title || latest.originalGoal || "Pi^n";
             await sendCompletionNotification({ title: formatNotificationBody(title, 80) || "Pi^n", body: finalOutput || fallback,
               runId, sound, isOtherWorkspace, onClick: id => { if (id) preferences.current.onOpenNotificationRun(id); } });
           } catch (error) {

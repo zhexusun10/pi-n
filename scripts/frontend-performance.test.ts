@@ -57,7 +57,7 @@ test("stream deltas preserve completed objects and never mutate frozen history",
 });
 
 test("snapshot sharing preserves every backend field, deletions, order and changed subtrees", () => {
-  const previous = { ...emptySnapshot, runId: "run", graph: { originalGoal: "goal", nodes: [{ id: "a", task: "task" }], edges: [] },
+  const previous = { ...emptySnapshot, runId: "run", originalGoal: "goal", graph: { nodes: [{ id: "a", task: "task" }], edges: [] },
     executions: [{ id: "exec", output: "", outputBytes: 10, status: "running" }], extra: { important: true } };
   const same = shareJson(previous, structuredClone(previous));
   assert.equal(same, previous);
@@ -196,23 +196,23 @@ test("oversized viewed snapshots keep only their versioned durable delta base un
 test("a held Planner view is never the delta base and a push during its read stays pending", () => {
   const durable = { ...emptySnapshot, runId: "planner", title: "durable" };
   const store = new RunSnapshotStore(durable);
-  store.updateView(previous => ({ ...previous, graph: { ...previous.graph, originalGoal: "preview" } }));
+  store.updateView(previous => ({ ...previous, graph: { ...previous.graph, nodes: [{ id: "preview", task: "Task" }] } }));
   store.push("planner", "before");
   const ticket = store.beginPoll("planner")!;
   store.push("planner", "during");
   const result = { version: "one", snapshot: durable, activity: [] };
   store.finishPoll(ticket, result, "planner");
-  assert.equal(store.getView().graph.originalGoal, "preview");
+  assert.equal(store.getView().graph.nodes[0].id, "preview");
   assert.equal(store.latest("planner")?.graph, durable.graph);
   const next = store.beginPoll("planner")!;
   assert.equal(next.version, "one");
   assert.equal(next.pending?.version, "during");
   assert.deepEqual(next.base?.snapshot, durable);
   store.finishPoll(next, { ...result, snapshot: null }, "planner");
-  assert.equal(store.getView().graph.originalGoal, "preview");
-  const newer = { ...durable, graph: { ...durable.graph, originalGoal: "committed" } };
+  assert.equal(store.getView().graph.nodes[0].id, "preview");
+  const newer = { ...durable, graph: { ...durable.graph, nodes: [{ id: "committed", task: "Task" }] } };
   store.finishPoll(store.beginPoll("planner")!, { ...result, version: "two", snapshot: newer }, "planner");
-  assert.equal(store.getView().graph.originalGoal, "preview");
+  assert.equal(store.getView().graph.nodes[0].id, "preview");
   store.releaseDraft("planner");
   assert.deepEqual(store.getView(), newer);
   assert.equal(store.beginPoll("planner")?.version, "two");

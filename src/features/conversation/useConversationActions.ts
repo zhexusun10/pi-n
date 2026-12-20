@@ -50,7 +50,7 @@ export function useConversationActions({ state, operations, session, planner, se
     }
     selectConversation(snapshot);
     setRouteType(deduceRouteType(snapshot));
-    setGoal(snapshot.graph.originalGoal || index.getSnapshot().runLabels[snapshot.runId] || "");
+    setGoal(snapshot.originalGoal || index.getSnapshot().runLabels[snapshot.runId] || "");
     if (switched || project) {
       setPlannerStream(initialPlannerStream);
       restoreConversationEntries(snapshot.runId);
@@ -153,7 +153,7 @@ export function useConversationActions({ state, operations, session, planner, se
       detachForeground(config.repository);
       const mode = runModes[id] === "serial" ? "serial" : "graph";
       const label = runLabels[id] || "";
-      setState({ ...emptySnapshot, runId: id, config, planType: mode, phase: "planning", graph: { ...emptySnapshot.graph, originalGoal: label } });
+      setState({ ...emptySnapshot, runId: id, config, planType: mode, phase: "planning", originalGoal: label });
       setPlannerStream({ ...initialPlannerStream, runId: id, stage: "planning", startedAt: Date.now() });
       restoreConversationEntries(id);
       setRouteType(mode);
@@ -190,7 +190,7 @@ export function useConversationActions({ state, operations, session, planner, se
       await run(async () => {
         const fork = await runtimeService.branchConversation(id, checkpoint, mode);
         const repository = fork.config?.repository || config.repository;
-        index.recordRunToWorkspace(fork.runId, repository, fork.title || fork.graph.originalGoal, fork.planType ?? mode ?? "serial");
+        index.recordRunToWorkspace(fork.runId, repository, fork.title || fork.originalGoal, fork.planType ?? mode ?? "serial");
         index.noteRunMessage(fork.runId, repository, false);
         // A later navigation owns the foreground, but the new card still belongs to its project.
         if (generation === foregroundGeneration.current && workspaceKey(repository) === currentRepoPath) {

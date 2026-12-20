@@ -36,7 +36,6 @@ impl Runtime {
 
 fn graph(names: &[&str]) -> Graph {
     Graph {
-        original_goal: "workspace feedback".into(),
         nodes: names
             .iter()
             .map(|name| Node {
@@ -806,7 +805,6 @@ fn history_edit_does_not_depend_on_before_file_snapshots() {
 #[test]
 fn fan_in_tracked_file_conflict_invokes_git_merger() {
     let candidate = Graph {
-        original_goal: "ordinary conflict".into(),
         nodes: ["left", "right", "join"]
             .iter()
             .map(|name| Node {

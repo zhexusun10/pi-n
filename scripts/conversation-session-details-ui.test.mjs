@@ -124,7 +124,7 @@ test("legacy private batch progress includes capped and failed peers until the w
     { status: ["a", "b"].includes(name) ? "completed" : name === "c" ? "failed" : "waiting", revision: 1, instruction: "", error: null }]));
   const snapshot = {
     phase: "needs_attention", isolatedWorkspaces: true, privateBatch: members, nodes,
-    graph: { originalGoal: "whole batch", nodes: [...members, "child"].map(name => ({ id: name, task: name })), edges: [{ from: "a", to: "child", feedback: false }] },
+    originalGoal: "whole batch", graph: { nodes: [...members, "child"].map(name => ({ id: name, task: name })), edges: [{ from: "a", to: "child", feedback: false }] },
     plan: { executionBatches: [members, ["child"]], rootNodes: members, terminals: ["child"], warnings: [] },
   };
   try {
@@ -158,8 +158,8 @@ test("Compile overview waits for follow-up delivery and times the last successfu
   const completedAt = Date.UTC(2025, 4, 6, 12, 34, 56);
   const attempt = { node: "task", revision: 1, sessionId: "session", worktree: "/mock", status: "completed",
     output: "", startedAt: completedAt - 10_000, before: "", after: "" };
-  const graph = { originalGoal: "Question", nodes: [{ id: "task", task: "Work", isolatedWorkspace: false }], edges: [] };
-  const snapshot = { graph, phase: "completed", approved: true,
+  const graph = { nodes: [{ id: "task", task: "Work", isolatedWorkspace: false }], edges: [] };
+  const snapshot = { originalGoal: "Question", graph, phase: "completed", approved: true,
     nodes: { task: { status: "completed" }, removed: { status: "completed" } },
     executions: [{ ...attempt, id: "old", attempt: 1, completedAt: completedAt - 5000 },
       { ...attempt, id: "latest", attempt: 2, completedAt },
@@ -179,7 +179,7 @@ test("Compile overview waits for follow-up delivery and times the last successfu
       publication: { status: "completed", repository: "/mock", heads: [], completedAt: 1 } }), snapshot);
     await details.waitFor({ state: "detached" });
     await page.evaluate(() => window.audit.setBatchSnapshot({ phase: "completed", approved: false, nodes: {},
-      graph: { originalGoal: "No tasks", nodes: [], edges: [] } }));
+      originalGoal: "No tasks", graph: { nodes: [], edges: [] } }));
     await page.locator(".plan-summary-card").waitFor({ state: "detached" });
     assert.deepEqual(errors, []);
   } finally { await context.close(); }

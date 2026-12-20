@@ -201,7 +201,7 @@ fn get_merger_prompt_reads_written_disk_prompt_and_falls_back() {
     {
         let mut runtime = service.runtime.lock().unwrap();
         runtime.state.mergers[0].node = "merger".into();
-        runtime.state.graph.original_goal = "Original goal".into();
+        runtime.state.original_goal = "Original goal".into();
     }
     let publication = get_merger_prompt(
         &serde_json::json!({"runId": run_id, "executionId": merger_id}),

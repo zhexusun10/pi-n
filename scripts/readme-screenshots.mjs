@@ -40,7 +40,7 @@ const config = {
 const empty = {
   runId: '',
   config: null,
-  graph: { originalGoal: '', nodes: [], edges: [] },
+  originalGoal: '', graph: { nodes: [], edges: [] },
   nodes: {},
   plan: null,
   executions: [],
@@ -468,8 +468,8 @@ try {
       approved: true,
       paused: false,
       phase: 'completed',
+      originalGoal: minimalGoal,
       graph: {
-        originalGoal: minimalGoal,
         nodes: [{ id: 'task', task: minimalGoal }],
         edges: [],
       },
@@ -709,8 +709,8 @@ try {
       approved: true,
       paused: false,
       phase: 'completed',
+      originalGoal: landingGoal,
       graph: {
-        originalGoal: landingGoal,
         nodes: [{ id: 'task', task: landingGoal }],
         edges: [],
       },
@@ -833,8 +833,8 @@ try {
       approved: true,
       paused: false,
       phase: 'completed',
+      originalGoal: terminalGoal,
       graph: {
-        originalGoal: terminalGoal,
         nodes: [{ id: 'task', task: terminalGoal }],
         edges: [],
       },
@@ -1033,7 +1033,7 @@ try {
         runId: 'demo-graph',
       },
       phase: 'running',
-      graph: { originalGoal: graphGoal, nodes, edges },
+      originalGoal: graphGoal, graph: { nodes, edges },
       nodes: graphNodesState,
       executions: graphExecutions,
       plan: { executionBatches, rootNodes: executionBatches[0], terminals, warnings: [] },

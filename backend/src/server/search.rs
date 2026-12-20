@@ -1093,7 +1093,7 @@ fn load_run_search_data(
 
     // Build user messages list (chronological; searched newest-first).
     let mut user_messages: Vec<UserMessageRecord> = Vec::new();
-    let initial_goal = clean_user_message(&state.graph.original_goal);
+    let initial_goal = clean_user_message(&state.original_goal);
     if !initial_goal.is_empty() {
         user_messages.push(UserMessageRecord {
             text: initial_goal,
@@ -1159,8 +1159,8 @@ fn load_run_search_data(
                 continue;
             }
             // For serial conversations, first_turn ConversationEdited updates
-            // `state.graph.original_goal`, which we already included above.
-            if is_serial && cand.is_edit && clean_user_message(&cand.text) == clean_user_message(&state.graph.original_goal) {
+            // `state.original_goal`, which we already included above.
+            if is_serial && cand.is_edit && clean_user_message(&cand.text) == clean_user_message(&state.original_goal) {
                 continue;
             }
         }

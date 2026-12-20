@@ -10,7 +10,6 @@ use tempfile::TempDir;
 
 fn graph() -> Graph {
     Graph {
-        original_goal: "Build a feedback app".into(),
         nodes: ["spec", "frontend", "backend", "review"]
             .iter()
             .map(|name| Node {
@@ -71,6 +70,7 @@ fn create_private(runtime: &mut Runtime, graph: Graph, config: Config) {
     runtime.unbound_state_mut().unwrap().run_id = uuid::Uuid::new_v4().to_string();
     runtime
         .emit(EventKind::Created {
+            goal: String::new(),
             graph,
             config,
             planning_id: None,
@@ -260,7 +260,6 @@ fn compiler_emits_dependency_layers_and_ignores_feedback_for_topology() {
 #[test]
 fn compiler_reports_each_transitive_dependency() {
     let mut candidate = Graph {
-        original_goal: "Implement and verify two branches".into(),
         nodes: ["server", "server_tests", "web", "web_tests", "acceptance"]
             .into_iter()
             .map(|name| Node {
@@ -329,6 +328,7 @@ fn compiler_reports_each_transitive_dependency() {
             sequence: 1,
             timestamp: 0,
             kind: EventKind::Created {
+                goal: String::new(),
                 graph: candidate.clone(),
                 config: config(),
                 planning_id: None,
@@ -351,7 +351,6 @@ fn compiler_reports_each_transitive_dependency() {
 #[test]
 fn compiler_warns_about_identical_tasks_without_rejecting_the_graph() {
     let mut candidate = Graph {
-        original_goal: "Check repeated task text".into(),
         nodes: [
             ("third", "Shared task"),
             ("first", "Shared task"),
@@ -397,7 +396,6 @@ fn compiler_warns_about_identical_tasks_without_rejecting_the_graph() {
 fn compiler_changed_advisories_compare_candidate_facts_without_history() {
     use pi_n::compiler::changed_advisories;
     let before = Graph {
-        original_goal: "Advisory projection".into(),
         nodes: [("a", "Same"), ("b", "Same"), ("review", "Use <FEEDBACK>")]
             .into_iter()
             .map(|(name, task)| Node {
@@ -634,7 +632,6 @@ fn compiler_rejects_multiple_feedback_targets_from_one_source() {
 #[test]
 fn compiler_does_not_warn_about_valid_isolated_nodes() {
     let candidate = Graph {
-        original_goal: "Two independent outputs".into(),
         nodes: vec![
             Node {
                 isolated_workspace: None,
@@ -681,7 +678,6 @@ fn compiler_rejects_meaningless_feedback() {
     assert_eq!(compile(&invalid, true).unwrap_err()[0].code, "E207");
     assert!(compile(&invalid, false).is_err());
     let arbitrary = Graph {
-        original_goal: "g".into(),
         nodes: vec![Node {
             isolated_workspace: None,
             id: "../../escape".into(),
@@ -949,7 +945,6 @@ fn exhausted_feedback_does_not_wait_for_running_siblings() {
     let temp = TempDir::new().unwrap();
     let mut runtime = Runtime::open(temp.path()).unwrap();
     let graph = Graph {
-        original_goal: "exhausted feedback with a running sibling".into(),
         nodes: ["owner", "review", "related", "consumer"]
             .into_iter()
             .map(|name| Node {
@@ -1551,7 +1546,6 @@ fn human_resolved_workspace_is_imported_before_fresh_execution() {
     create_private(
         &mut runtime,
         Graph {
-            original_goal: "Resolve a composed workspace".into(),
             nodes: vec![Node {
                 isolated_workspace: None,
                 id: "worker".into(),

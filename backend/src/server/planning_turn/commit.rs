@@ -127,7 +127,13 @@ fn apply(
     if input.kind.initial() {
         let mut config = request.config.clone();
         config.auto_approve = auto_approve;
-        runtime.create_with_planning(graph, config, Some(id), Some(summary.clone()))?;
+        runtime.create_with_planning(
+            runtime.state.original_goal.clone(),
+            graph,
+            config,
+            Some(id),
+            Some(summary.clone()),
+        )?;
         let images = if request.mode == "serial" {
             request.images.clone()
         } else {

@@ -10,7 +10,7 @@ import { fauxAssistantMessage, fauxToolCall } from "../pi/packages/ai/src/index.
 
 const dir = mkdtempSync(join(tmpdir(), "pi-n-rpc-ext-"));
 const graphPath = join(dir, "graph.json");
-writeFileSync(graphPath, JSON.stringify({ originalGoal: "RPC test", nodes: [], edges: [] }));
+writeFileSync(graphPath, JSON.stringify({ nodes: [], edges: [] }));
 
 const calls: Array<{ url: string; auth: string | undefined; body: any }> = [];
 let committedWithoutAck: { id: string; task: string } | undefined;

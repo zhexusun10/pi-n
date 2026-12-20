@@ -175,8 +175,8 @@ fn planning_metrics_parsing_and_persistence() {
     };
     runtime
         .create_with_planning(
+            "Test plan persistence".into(),
             Graph {
-                original_goal: "Test plan persistence".into(),
                 nodes: vec![Node {
                     isolated_workspace: None,
                     id: "task".into(),
@@ -332,9 +332,9 @@ fn execution_and_run_metrics_parsing_and_persistence() {
         planner_write_tools: true,
     };
     runtime
-        .create(
+        .create_with_goal(
+            "Test execution metrics".into(),
             Graph {
-                original_goal: "Test execution metrics".into(),
                 nodes: vec![Node {
                     isolated_workspace: None,
                     id: "worker".into(),

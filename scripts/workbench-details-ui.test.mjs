@@ -44,12 +44,12 @@ for (const [language, reducedMotion] of [["en", "no-preference"], ["zh-CN", "red
     const repository = "/mock/workbench-details";
     const config = { repository, model: "test/model", maxParallel: 2, maxFeedback: 3, autoApprove: false };
     const longName = "inspect_" + "workbench_layout_and_interaction_details_".repeat(8);
-    const graph = { originalGoal: "Workbench details", nodes: [
+    const graph = { nodes: [
       { id: longName, task: "Inspect the layout", isolatedWorkspace: true },
       { id: "verify", task: "Verify the interactions", isolatedWorkspace: false },
     ], edges: [{ from: longName, to: "verify", feedback: false }] };
     const completed = { runId: "details-completed", config, planType: "graph", phase: "completed", approved: true, paused: false,
-      graph, nodes: { [longName]: { status: "completed" }, verify: { status: "completed" } },
+      originalGoal: "Workbench details", graph, nodes: { [longName]: { status: "completed" }, verify: { status: "completed" } },
       plan: null, executions: [], events: [], base: "", feedbackCounts: {} };
     const snapshots = {
       "details-completed": completed,
@@ -58,7 +58,7 @@ for (const [language, reducedMotion] of [["en", "no-preference"], ["zh-CN", "red
       "details-followup": { ...completed, runId: "details-followup", phase: "followup" },
     };
     const empty = { ...completed, runId: "", config: null, phase: "draft", approved: false,
-      graph: { originalGoal: "", nodes: [], edges: [] }, nodes: {} };
+      originalGoal: "", graph: { nodes: [], edges: [] }, nodes: {} };
     const repositoryInfo = { path: repository, name: "Project", branch: "main", head: "", clean: true };
     const labels = language === "en" ? {
       create: "New node", cancel: "Cancel node creation", back: "Back to Planner conversation",
@@ -209,7 +209,7 @@ test("follow-up send and completion keep the bottom session-details bar free of 
   const repository = "/mock/workbench-footer-jitter";
   const config = { repository, model: "test/model", thinkingLevel: "medium", maxParallel: 2, maxFeedback: 3, autoApprove: true };
   const repoInfo = { path: repository, name: "Footer", branch: "main", head: "abc", clean: true };
-  const empty = { runId: "", config: null, graph: { originalGoal: "", nodes: [], edges: [] }, nodes: {},
+  const empty = { runId: "", config: null, originalGoal: "", graph: { nodes: [], edges: [] }, nodes: {},
     plan: null, executions: [], events: [], approved: false, paused: false, phase: "draft", base: "", feedbackCounts: {} };
   const assistant = text => JSON.stringify({ type: "message_end", message: { role: "assistant", timestamp: Date.now(), content: [{ type: "text", text }] } }) + "\n";
   const longReply = Array.from({ length: 28 }, (_, i) => `Paragraph ${i + 1}: Enough content to keep the conversation pinned to the bottom.`).join("\n\n");
@@ -219,7 +219,7 @@ test("follow-up send and completion keep the bottom session-details bar free of 
   let version = 1;
   let current = {
     ...empty, runId: "serial-followup-jitter", config, planType: "serial", phase: "completed", approved: true,
-    graph: { originalGoal: "First message", nodes: [{ id: "task", task: "First message" }], edges: [] },
+    originalGoal: "First message", graph: { nodes: [{ id: "task", task: "First message" }], edges: [] },
     nodes: { task: { status: "completed", revision: 1, instruction: "", error: null, pendingMessages: [] } },
     executions: [exec1],
     events: [
@@ -548,7 +548,7 @@ test("working indicator and footer controls follow the message stream bottom ins
     };
     return {
       runId, config, planType: "serial", phase: running ? "executing" : "completed", approved: true, paused: false,
-      graph: { originalGoal: `Goal ${runId}`, nodes: [{ id: "task", task: `Goal ${runId}` }], edges: [] },
+      originalGoal: `Goal ${runId}`, graph: { nodes: [{ id: "task", task: `Goal ${runId}` }], edges: [] },
       nodes: { task: { status: running ? "running" : "completed", revision: 1, instruction: "", error: null, pendingMessages: [] } },
       plan: null, executions: [exec],
       events: [{ type: "started", sequence: 1, execution: exec, timestamp: Date.now() - 10_000 }],
@@ -564,7 +564,7 @@ test("working indicator and footer controls follow the message stream bottom ins
   };
   const empty = {
     runId: "", config: null, planType: "serial", phase: "draft", approved: false, paused: false,
-    graph: { originalGoal: "", nodes: [], edges: [] }, nodes: {}, plan: null, executions: [], events: [], base: "", feedbackCounts: {},
+    originalGoal: "", graph: { nodes: [], edges: [] }, nodes: {}, plan: null, executions: [], events: [], base: "", feedbackCounts: {},
   };
 
   let context;

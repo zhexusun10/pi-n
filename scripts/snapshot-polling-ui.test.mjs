@@ -25,7 +25,7 @@ test("one unavailable Run cannot starve other polls, and a stale poll cannot ove
       return true;
     }
     const make = goal => ({ runId: body.runId, config: { repository: "/a" }, phase: "running",
-      graph: { originalGoal: goal, nodes: [], edges: [] }, events: [], nodes: {}, executions: [], approved: false });
+      originalGoal: goal, graph: { nodes: [], edges: [] }, events: [], nodes: {}, executions: [], approved: false });
     if (body.runId === "background") backgroundRequests += 1;
     const request = body.runId === "view" ? ++viewedRequests : 0;
     // An action may immediately supersede the blocked read. A newer reply
@@ -74,7 +74,7 @@ for (const version of ["background-v2", "", "deleted-run", "wrong-run"]) {
       const resultVersion = body.runId === "background" && backgroundReads > 2 ? version || "background-v2" : `${body.runId}-${backgroundReads}`;
       await route.fulfill({ json: { result: { version: resultVersion, snapshot: {
         runId: body.runId, phase, config: { repository: "/a" }, events: baseline, nodes: {}, executions: [],
-        graph: { originalGoal: "Retained view", nodes: [], edges: [] },
+        originalGoal: "Retained view", graph: { nodes: [], edges: [] },
       } } } });
       return true;
     });
@@ -114,7 +114,7 @@ for (const version of ["pending-version", ""]) {
       await route.fulfill({ json: { result: { version: `current-${backgroundReads}`, snapshot: {
         runId: body.runId, phase: body.runId === "view" ? "running" : "completed",
         config: { repository: "/a" }, events: baseline, nodes: {}, executions: [],
-        graph: { originalGoal: "Resubscribed view", nodes: [], edges: [] },
+        originalGoal: "Resubscribed view", graph: { nodes: [], edges: [] },
       } } } });
       return true;
     });
@@ -156,7 +156,7 @@ for (const deletedRun of ["background", "view"]) {
       if (body.runId !== deletedRun) otherReads++;
       await route.fulfill({ json: { result: { version: "initial", snapshot: {
         runId: body.runId, phase: "running", config: { repository: "/a" }, events: [], nodes: {}, executions: [],
-        graph: { originalGoal: "Active view", nodes: [], edges: [] },
+        originalGoal: "Active view", graph: { nodes: [], edges: [] },
       } } } });
       return true;
     });
@@ -193,7 +193,7 @@ test("a single background push refreshes only its Run without postponing other a
     reads.push(runId);
     await route.fulfill({ json: { result: { version: `read-${reads.length}`, snapshot: {
       runId, phase: "running", config: { repository: "/a" }, events: [], nodes: {}, executions: [],
-      graph: { originalGoal: "Active", nodes: [], edges: [] },
+      originalGoal: "Active", graph: { nodes: [], edges: [] },
     } } } });
     return true;
   });
@@ -231,7 +231,7 @@ test("a missed background completion is caught on schedule across repeated foreg
     const phase = completed && body.runId === "background" ? "completed" : "running";
     await route.fulfill({ json: { result: { version: phase, snapshot: {
       runId: body.runId, phase, config: { repository: "/a" }, events: [], nodes: {}, executions: [],
-      graph: { originalGoal: "Watchdog", nodes: [], edges: [] },
+      originalGoal: "Watchdog", graph: { nodes: [], edges: [] },
     } } } }).catch(() => {});
     return true;
   }, "reduce", undefined, new Date("2026-01-01T00:00:00Z"));
@@ -278,7 +278,7 @@ test("background notification retries cannot starve foreground polling after SSE
     await route.fulfill({ json: { result: { version: `${body.runId}-${viewedReads}`, snapshot: {
       runId: body.runId, phase: body.runId === "view" ? "running" : "completed",
       config: { repository: "/a" }, events: baseline, nodes: {}, executions: [],
-      graph: { originalGoal: `Foreground ${viewedReads}`, nodes: [], edges: [] },
+      originalGoal: `Foreground ${viewedReads}`, graph: { nodes: [], edges: [] },
     } } } });
     return true;
   });
@@ -312,7 +312,7 @@ test("a slow background read leaves free slots for later pushes and sibling watc
     await route.fulfill({ json: { result: { version: "read", snapshot: {
       runId, phase: runId === "background" && !block ? "running" : "completed",
       config: { repository: "/a" }, events: baseline, nodes: {}, executions: [],
-      graph: { originalGoal: runId, nodes: [], edges: [] },
+      originalGoal: runId, graph: { nodes: [], edges: [] },
     } } } }).catch(() => {});
     return true;
   });
@@ -348,7 +348,7 @@ test("a burst of slow background invalidations cannot queue the foreground behin
     if (held) { waiting++; await gate.promise; }
     await route.fulfill({ json: { result: { version: "current", snapshot: {
       runId: body.runId, phase: "completed", config: { repository: "/a" }, events: baseline, nodes: {}, executions: [],
-      graph: { originalGoal: "Foreground first", nodes: [], edges: [] },
+      originalGoal: "Foreground first", graph: { nodes: [], edges: [] },
     } } } });
     if (held) released++;
     return true;
@@ -396,7 +396,7 @@ test("an authoritative action wakes a suspended missing foreground Run without a
     }
     await route.fulfill({ json: { result: { version: "current", snapshot: {
       runId: body.runId, phase: "running", config: { repository: "/a" }, events: [], nodes: {}, executions: [],
-      graph: { originalGoal: "Reactivated durable state", nodes: [], edges: [] },
+      originalGoal: "Reactivated durable state", graph: { nodes: [], edges: [] },
     } } } });
     return true;
   });
@@ -421,7 +421,7 @@ test("foreground phase changes do not abort and restart background invalidations
     }
     await route.fulfill({ json: { result: { version: "current", snapshot: {
       runId: body.runId, phase: body.runId === "view" ? phase : "completed", config: { repository: "/a" },
-      events: baseline, nodes: {}, executions: [], graph: { originalGoal: "Phase changes", nodes: [], edges: [] },
+      events: baseline, nodes: {}, executions: [], originalGoal: "Phase changes", graph: { nodes: [], edges: [] },
     } } } }).catch(() => {});
     return true;
   });
@@ -457,7 +457,7 @@ for (const connected of [false, true]) {
       if (slow && backgrounds.includes(body.runId)) { waiting++; await gate.promise; }
       await route.fulfill({ json: { result: { version: "current", snapshot: {
         runId: body.runId, phase: "running", config: { repository: "/a" }, events: [], nodes: {}, executions: [],
-        graph: { originalGoal: "Independent foreground", nodes: [], edges: [] },
+        originalGoal: "Independent foreground", graph: { nodes: [], edges: [] },
       } } } });
       return true;
     });
@@ -498,7 +498,7 @@ for (const busy of [false, true]) {
       const version = body.runId === "background" && backgroundReads > 1 ? "durable-newer-version" : "initial-version";
       await route.fulfill({ json: { result: { version, snapshot: {
         runId: body.runId, phase: body.runId === "view" ? "running" : "completed", config: { repository: "/a" }, events: baseline, nodes: {}, executions: [],
-        graph: { originalGoal: "Settled view", nodes: [], edges: [] },
+        originalGoal: "Settled view", graph: { nodes: [], edges: [] },
       } } } });
       return true;
     });
@@ -528,7 +528,7 @@ test("a notification arriving during a read still triggers a second authoritativ
     const version = body.runId === "background" ? `background-${backgroundReads}` : "initial-view";
     await route.fulfill({ json: { result: { version, snapshot: {
       runId: body.runId, phase: body.runId === "view" ? "running" : "completed", config: { repository: "/a" }, events: baseline, nodes: {}, executions: [],
-      graph: { originalGoal: "Notification fence", nodes: [], edges: [] },
+      originalGoal: "Notification fence", graph: { nodes: [], edges: [] },
     } } } });
     return true;
   });

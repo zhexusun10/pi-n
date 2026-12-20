@@ -161,7 +161,6 @@ fn running_merger_reserves_its_workspace() {
 #[test]
 fn failed_node_merger_marks_posterior_node_blocked_and_descendants_recover_on_node_start() {
     let graph = Graph {
-        original_goal: "merger failure blocks target node".into(),
         nodes: ["left", "right", "join", "after"]
             .into_iter()
             .map(|name| Node {

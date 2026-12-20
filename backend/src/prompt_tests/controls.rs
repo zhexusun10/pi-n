@@ -13,8 +13,8 @@ fn reopening_a_paused_run_does_not_append_pause_events() {
     }))
     .unwrap();
     run.emit(EventKind::Created {
+        goal: "test".into(),
         graph: Graph {
-            original_goal: "test".into(),
             nodes: vec![Node {
                 isolated_workspace: None,
                 id: "task".into(),
@@ -50,8 +50,8 @@ fn intervention_unpause_control_does_not_retry_unknown_failure() {
     runtime.state.run_id = Uuid::new_v4().to_string();
     runtime
         .emit(EventKind::Created {
+            goal: "test".into(),
             graph: Graph {
-                original_goal: "test".into(),
                 nodes: vec![Node {
                     isolated_workspace: None,
                     id: "task".into(),
@@ -122,8 +122,8 @@ fn completed_node_message_control_does_not_wait_for_planner_or_start_driver() {
     runtime.state.run_id = Uuid::new_v4().to_string();
     runtime
         .emit(EventKind::Created {
+            goal: "test".into(),
             graph: Graph {
-                original_goal: "test".into(),
                 nodes: vec![Node {
                     isolated_workspace: None,
                     id: "task".into(),
@@ -189,8 +189,8 @@ fn publication_merger_continuation_control_validates_phase_and_workspace() {
     runtime.state.run_id = Uuid::new_v4().to_string();
     runtime
         .emit(EventKind::Created {
+            goal: "test".into(),
             graph: Graph {
-                original_goal: "test".into(),
                 nodes: vec![Node {
                     isolated_workspace: None,
                     id: "task".into(),
@@ -360,9 +360,9 @@ fn control_resume_node_targets_the_requested_run_and_node() {
     let repository = crate::fixture::repository(temp.path()).unwrap();
     let mut runtime = Runtime::open(&temp.path().join("runtime")).unwrap();
     runtime
-        .create(
+        .create_with_goal(
+            "two branches".into(),
             Graph {
-                original_goal: "two branches".into(),
                 nodes: ["left", "right"]
                     .into_iter()
                     .map(|name| Node {
@@ -428,9 +428,9 @@ fn topology_pause_and_node_stop_recover_unlaunched_workers_without_a_phantom_ses
         let repository = crate::fixture::repository(temp.path()).unwrap();
         let mut runtime = Runtime::open(&temp.path().join("runtime")).unwrap();
         runtime
-            .create(
+            .create_with_goal(
+                "pause".into(),
                 Graph {
-                    original_goal: "pause".into(),
                     nodes: ["left", "right"]
                         .into_iter()
                         .map(|name| Node {
@@ -548,9 +548,9 @@ fn planner_conversation_stop_does_not_pause_running_nodes_and_restart_offers_con
     let root = temp.path().join("runtime");
     let mut runtime = Runtime::open(&root).unwrap();
     runtime
-        .create(
+        .create_with_goal(
+            "keep nodes running".into(),
             Graph {
-                original_goal: "keep nodes running".into(),
                 nodes: ["left", "right"]
                     .into_iter()
                     .map(|name| Node {
@@ -636,9 +636,9 @@ fn failed_node_instruction_control_starts_a_new_running_execution() {
         let repository = crate::fixture::repository(temp.path()).unwrap();
         let mut runtime = Runtime::open(&root).unwrap();
         runtime
-            .create(
+            .create_with_goal(
+                "test".into(),
                 Graph {
-                    original_goal: "test".into(),
                     nodes: vec![Node {
                         isolated_workspace: None,
                         id: "task".into(),
@@ -719,8 +719,7 @@ fn edit_planner_api_branches_the_same_run_and_keeps_the_previous_turn() {
     let repository = crate::fixture::repository(temp.path()).unwrap();
     let id = uuid::Uuid::new_v4().to_string();
     let mut runtime = Runtime::open(&root).unwrap();
-    runtime.create_with_planning(Graph {
-        original_goal: "original".into(), nodes: vec![Node { isolated_workspace: None, id: "task".into(), task: "old".into() }], edges: vec![],
+    runtime.create_with_planning("original".into(), Graph { nodes: vec![Node { isolated_workspace: None, id: "task".into(), task: "old".into() }], edges: vec![],
     }, serde_json::from_value(serde_json::json!({
         "repository": repository, "model": "mock/model", "engine": "fixture", "maxParallel": 1, "maxFeedback": 0,
     })).unwrap(), Some(id.clone()), None).unwrap();
@@ -770,7 +769,7 @@ fn edit_planner_api_branches_the_same_run_and_keeps_the_previous_turn() {
         "runId":run_id, "oldText":"original", "instruction":"replacement", "compact":true, "detail":"metadata",
     })).unwrap();
     assert_eq!(result["runId"], run_id);
-    assert_eq!(result["graph"]["originalGoal"], "replacement");
+    assert_eq!(result["originalGoal"], "replacement");
     assert!(fs::read_to_string(&path).unwrap().contains("pi-n-edit"));
     assert!(fs::read_to_string(&path).unwrap().contains("User query:"));
     let edited_event = result["events"].as_array().unwrap().last().unwrap();
@@ -780,7 +779,7 @@ fn edit_planner_api_branches_the_same_run_and_keeps_the_previous_turn() {
     drop(service);
     let restored = Runtime::open(&root).unwrap();
     assert_eq!(restored.state.run_id, run_id);
-    assert_eq!(restored.state.graph.original_goal, "replacement");
+    assert_eq!(restored.state.original_goal, "replacement");
     assert!(restored.state.events.iter().any(|event| matches!(
         event.kind,
         EventKind::PlannerConversationEdited {
@@ -863,7 +862,7 @@ fn edit_planner_api_branches_a_first_turn_that_never_committed_a_graph() {
     let result = dispatch(&service, "edit_planner", serde_json::json!({
         "runId":run_id, "oldText":"original", "instruction":"replacement", "compact":true, "detail":"metadata",
     })).unwrap();
-    assert_eq!(result["graph"]["originalGoal"], "replacement");
+    assert_eq!(result["originalGoal"], "replacement");
     assert!(fs::read_to_string(&path).unwrap().contains("pi-n-edit"));
     assert_eq!(
         result["events"].as_array().unwrap().last().unwrap()["type"],
@@ -879,9 +878,9 @@ fn edit_node_api_branches_the_pi_session_before_driving_a_new_turn() {
     let repository = crate::fixture::repository(temp.path()).unwrap();
     let mut runtime = Runtime::open(&root).unwrap();
     runtime
-        .create(
+        .create_with_goal(
+            "original".into(),
             Graph {
-                original_goal: "original".into(),
                 nodes: vec![Node {
                     isolated_workspace: None,
                     id: "task".into(),
@@ -931,7 +930,7 @@ fn edit_node_api_branches_the_pi_session_before_driving_a_new_turn() {
         }),
     )
     .unwrap();
-    assert_eq!(reply["graph"]["originalGoal"], "replacement");
+    assert_eq!(reply["originalGoal"], "replacement");
     assert_eq!(reply["supersededExecutionIds"].as_array().unwrap().len(), 1);
     assert!(fs::read_to_string(&path).unwrap().contains("pi-n-edit"));
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
@@ -1004,8 +1003,8 @@ fn user_stopped_node_is_recognized_as_interrupted_and_recoverable() {
     let mut snapshot = Snapshot {
         approved: true,
         phase: "running".into(),
+        original_goal: "test goal".into(),
         graph: Graph {
-            original_goal: "test goal".into(),
             nodes: vec![Node {
                 isolated_workspace: None,
                 id: "stopped_worker".into(),
@@ -1076,7 +1075,7 @@ fn stopping_a_concurrent_planner_does_not_stop_the_other_run() {
     let second_release = temp.path().join("second-release");
     let first_script = temp.path().join("first.sh");
     let second_script = temp.path().join("second.sh");
-    let graph = "printf '%s' '{\"originalGoal\":\"test\",\"nodes\":[{\"id\":\"worker\",\"task\":\"test\"}],\"edges\":[]}' > \"$PI_N_GRAPH_PATH\"\nprintf '%s\\n' '{\"type\":\"message_end\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"Planned\"}]}}'\n";
+    let graph = "printf '%s' '{\"nodes\":[{\"id\":\"worker\",\"task\":\"test\"}],\"edges\":[]}' > \"$PI_N_GRAPH_PATH\"\nprintf '%s\\n' '{\"type\":\"message_end\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"Planned\"}]}}'\n";
     fs::write(
         &first_script,
         format!(

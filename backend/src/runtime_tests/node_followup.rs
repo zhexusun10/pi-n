@@ -3,7 +3,6 @@ use super::*;
 #[test]
 fn messaging_completed_node_preserves_its_result_and_running_downstream() {
     let graph = Graph {
-        original_goal: "message".into(),
         nodes: ["parent", "child"]
             .into_iter()
             .map(|name| Node {
@@ -360,7 +359,6 @@ fn messaging_a_failed_followup_keeps_the_original_session_and_last_result() {
 #[test]
 fn mid_run_completed_node_message_keeps_worktree_semantics() {
     let graph = Graph {
-        original_goal: "test".into(),
         nodes: vec![
             Node {
                 isolated_workspace: None,

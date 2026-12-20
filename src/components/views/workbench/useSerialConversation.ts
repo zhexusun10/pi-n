@@ -38,7 +38,7 @@ export function useSerialConversation(options: SerialConversationOptions) {
     serialExecution, serialExecution?.id, serialNodeState, state.config || config, envOverrides,
   );
   const serialTurns = useMemo(() => routeType === "serial" ? projectSerialTurns(options, serialNode, serialExecutions) : [],
-    [routeType, serialNode, effectiveMessages, serialExecutions, state.graph.originalGoal, state.runId,
+    [routeType, serialNode, effectiveMessages, serialExecutions, state.originalGoal, state.runId,
       serialNodeState?.pendingMessages, state.mergers, index, rolledBackSteerKeys]);
   const last = serialTurns.at(-1);
   const waiting = last && !last.executions.length && !last.userMessage.executionId ? last.userMessage : undefined;

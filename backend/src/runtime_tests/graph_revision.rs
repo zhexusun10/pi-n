@@ -4,7 +4,6 @@ use super::*;
 fn planner_revision_keeps_held_inputs_and_running_workspaces_stable() {
     for standard_git in [true, false] {
         let graph = Graph {
-            original_goal: "test".into(),
             nodes: ["parent", "running", "child"]
                 .into_iter()
                 .map(|name| Node {
@@ -183,7 +182,6 @@ fn retained_private_followup_keeps_its_input_and_leaves_planner_source_writes_fo
 #[test]
 fn planner_revision_keeps_approval_and_unaffected_node_results() {
     let graph = Graph {
-        original_goal: "test".into(),
         nodes: ["keep", "change", "child"]
             .into_iter()
             .map(|name| Node {
@@ -257,7 +255,6 @@ fn planner_revision_keeps_approval_and_unaffected_node_results() {
 #[test]
 fn reworked_node_discards_its_previous_session_while_unaffected_nodes_keep_theirs() {
     let graph = Graph {
-        original_goal: "test".into(),
         nodes: ["keep", "change", "child"]
             .into_iter()
             .map(|name| Node {
@@ -348,7 +345,6 @@ fn reworked_node_discards_its_previous_session_while_unaffected_nodes_keep_their
 #[test]
 fn planning_revision_defers_publication_but_not_ready_jobs() {
     let graph = Graph {
-        original_goal: "test".into(),
         nodes: vec![Node {
             isolated_workspace: None,
             id: "first".into(),
@@ -376,7 +372,6 @@ fn planning_revision_defers_publication_but_not_ready_jobs() {
 #[test]
 fn live_revision_keeps_unaffected_running_and_resets_only_changed_failed_or_waiting() {
     let graph = Graph {
-        original_goal: "test".into(),
         nodes: ["running", "failed", "waiting"]
             .into_iter()
             .map(|name| Node {
@@ -465,7 +460,6 @@ fn live_revision_keeps_unaffected_running_and_resets_only_changed_failed_or_wait
 #[test]
 fn planner_revision_warning_matches_runtime_invalidation() {
     let graph = Graph {
-        original_goal: "test".into(),
         nodes: ["build", "review", "consumer", "unrelated"]
             .into_iter()
             .map(|name| Node {
@@ -602,7 +596,6 @@ fn planner_revision_warning_matches_runtime_invalidation() {
 #[test]
 fn removed_node_executions_stay_superseded_and_published_nodes_stay_unremovable_after_rework() {
     let graph = Graph {
-        original_goal: "lifecycle".into(),
         nodes: vec![
             Node { isolated_workspace: None, id: "alpha".into(), task: "initial".into() },
             Node { isolated_workspace: None, id: "beta".into(), task: "keep".into() },
@@ -629,14 +622,12 @@ fn removed_node_executions_stay_superseded_and_published_nodes_stay_unremovable_
     // Removing a node supersedes its history so a later node with the same ID
     // never inherits the deleted node's conversation.
     let without_alpha = Graph {
-        original_goal: "lifecycle".into(),
         nodes: vec![Node { isolated_workspace: None, id: "beta".into(), task: "keep".into() }],
         edges: vec![],
     };
     runtime.revise_graph(without_alpha, PlanningSummary::default()).unwrap();
     assert!(runtime.state.superseded_execution_ids.contains(&alpha_exec.id));
     let readded = Graph {
-        original_goal: "lifecycle".into(),
         nodes: vec![
             Node { isolated_workspace: None, id: "alpha".into(), task: "brand new".into() },
             Node { isolated_workspace: None, id: "beta".into(), task: "keep".into() },
@@ -659,7 +650,6 @@ fn removed_node_executions_stay_superseded_and_published_nodes_stay_unremovable_
     assert_eq!(runtime.state.nodes["beta"].status, "dirty");
     assert!(runtime.published_node_ids().contains(&"beta".to_string()));
     let drop_beta = Graph {
-        original_goal: "lifecycle".into(),
         nodes: vec![Node { isolated_workspace: None, id: "alpha".into(), task: "brand new".into() }],
         edges: vec![],
     };
@@ -669,7 +659,6 @@ fn removed_node_executions_stay_superseded_and_published_nodes_stay_unremovable_
 #[test]
 fn graph_revision_invalidates_only_nodes_with_new_inputs() {
     let graph = Graph {
-        original_goal: "test".into(),
         nodes: ["source", "other", "consumer"]
             .into_iter()
             .map(|name| Node {
@@ -760,7 +749,7 @@ fn set_route_skips_duplicate_routed_and_unchanged_revise_graph_omits_graph_paylo
     }))
     .unwrap();
     runtime
-        .create_with_planning(single(), cfg, None, None)
+        .create_with_planning(String::new(), single(), cfg, None, None)
         .unwrap();
     // Already routed to "graph" with no images: second set_route is a no-op.
     runtime.set_route("graph").unwrap();
@@ -801,7 +790,6 @@ fn set_route_skips_duplicate_routed_and_unchanged_revise_graph_omits_graph_paylo
 #[test]
 fn revise_graph_blocks_active_node_merger_and_advances_blocked_revision() {
     let graph = Graph {
-        original_goal: "merger revision guard".into(),
         nodes: vec![
             Node {
                 isolated_workspace: None,

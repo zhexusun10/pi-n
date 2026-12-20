@@ -224,7 +224,6 @@ fn workspace_cleanup_refuses_active_mergers_and_result_processes() {
 
 fn graph() -> Graph {
     Graph {
-        original_goal: "cleanup".into(),
         nodes: vec![Node {
             isolated_workspace: None,
             id: "task".into(),
@@ -1147,7 +1146,6 @@ fn intermediate_publication_retires_idle_slots_for_4_to_1_and_keeps_hot_slots_fo
     // retired asynchronously, while any failed/unreleased slot is preserved.
     let (_temp, source, mut runtime) = setup();
     let fan_in_graph = Graph {
-        original_goal: "4-to-1".into(),
         nodes: ["a", "b", "c", "d", "sink"]
             .into_iter()
             .map(|id| Node {
@@ -1265,9 +1263,9 @@ fn intermediate_publication_retires_idle_slots_for_4_to_1_and_keeps_hot_slots_fo
     config2.isolate_parallel_nodes = true;
     config2.max_parallel = 4;
     runtime2
-        .create(
+        .create_with_goal(
+            "8-to-4".into(),
             Graph {
-                original_goal: "8-to-4".into(),
                 nodes: std::mem::take(&mut nodes),
                 edges,
             },
@@ -1512,6 +1510,7 @@ fn periodic_gc_and_run_deletion_prune_completed_run_agent_views_while_keeping_ac
     active_runtime.state.run_id = Uuid::new_v4().to_string();
     active_runtime
         .emit(EventKind::Created {
+            goal: String::new(),
             graph: graph(),
             config: serde_json::from_value(serde_json::json!({
                 "repository": source, "model": "test", "maxParallel": 1
@@ -1631,7 +1630,6 @@ fn periodic_gc_and_run_deletion_prune_completed_run_agent_views_while_keeping_ac
 fn intermediate_publication_retires_installed_publication_dirs_and_keeps_incomplete_journals() {
     let (_temp, source, mut runtime) = setup();
     let fan_in = Graph {
-        original_goal: "pub-cleanup".into(),
         nodes: ["a", "sink"]
             .into_iter()
             .map(|id| Node {
@@ -1760,7 +1758,6 @@ fn intermediate_publication_retires_installed_publication_dirs_and_keeps_incompl
 fn manual_graph_revision_shrinks_excess_idle_slots() {
     let (_temp, source, mut runtime) = setup();
     let initial = Graph {
-        original_goal: "shrink".into(),
         nodes: ["p1", "p2", "p3", "p4", "c1", "c2", "c3", "c4"]
             .into_iter()
             .map(|id| Node {
@@ -1839,7 +1836,6 @@ fn manual_graph_revision_shrinks_excess_idle_slots() {
 
     // Manually revise the graph down to a single remaining child `c1`.
     let narrowed = Graph {
-        original_goal: "shrink".into(),
         nodes: ["p1", "p2", "p3", "p4", "c1"]
             .into_iter()
             .map(|id| Node {
@@ -2164,6 +2160,7 @@ fn serial_runs_do_not_record_shadow_repo_ownership_when_shadow_exists() {
         .unwrap();
     runtime
         .emit(EventKind::Created {
+            goal: String::new(),
             graph: graph(),
             config: cfg,
             planning_id: None,
@@ -2207,6 +2204,7 @@ fn serial_runs_do_not_record_shadow_repo_ownership_when_shadow_exists() {
                 images: None,
             },
             EventKind::Created {
+                goal: String::new(),
                 graph: graph(),
                 config: batched_cfg,
                 planning_id: None,
@@ -2254,6 +2252,7 @@ fn orphan_shadow_and_publication_pruning_reclaim_only_unreferenced_settled_artif
         .unwrap();
     runtime
         .emit(EventKind::Created {
+            goal: String::new(),
             graph: graph(),
             config: cfg,
             planning_id: None,

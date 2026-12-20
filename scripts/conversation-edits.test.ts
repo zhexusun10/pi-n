@@ -9,7 +9,7 @@ import { defaultConfig, emptySnapshot, type Execution, type ImageAttachment } fr
 type Options = Parameters<typeof useConversationEdits>[0];
 const message = { id: "msg-initial-goal", parentId: null, role: "user" as const, text: "Original" };
 const state = { ...emptySnapshot, runId: "run", approved: true, phase: "completed",
-  graph: { originalGoal: message.text, nodes: [{ id: "task", task: message.text }], edges: [] } };
+  originalGoal: message.text, graph: { nodes: [{ id: "task", task: message.text }], edges: [] } };
 
 function fixture(overrides: Partial<Options>) {
   let actions!: ReturnType<typeof useConversationEdits>;
@@ -58,7 +58,7 @@ test("a rejected fresh-Run preflight does not replace the initial turn or clear 
 test("Planner edits and version switches keep the selected turn's slash intent on replacement", async t => {
   const text = '/goal discuss this';
   const original = { ...message, text, versions: [{ id: 'v1', text, timestamp: 1 }] };
-  const graph = { ...state, planType: 'graph' as const, planningId: 'plan', graph: { ...state.graph, originalGoal: text } };
+  const graph = { ...state, planType: 'graph' as const, planningId: 'plan', originalGoal: text, graph: state.graph };
   let literal: boolean | undefined;
   t.mock.method(runtimeService, 'editPlanner', async ({ instruction }: { instruction: string }) => ({ ...graph,
     events: [{ type: 'planner_conversation_edited', instruction, literal_slash: literal, sequence: 3, timestamp: 10, first_turn: true }] }));

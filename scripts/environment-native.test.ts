@@ -279,7 +279,7 @@ test('native managed environment: install once, real Pi tools, editable/launcher
       launch: { entry: windows ? (ml ? '{workspace}/.venv/python.exe' : '{workspace}/.venv/Scripts/python.exe') : '{workspace}/.venv/bin/python',
         path: [windows ? (ml ? '{workspace}/.venv' : '{workspace}/.venv/Scripts') : '{workspace}/.venv/bin', ...(windows && ml ? ['{workspace}/.venv/Scripts', '{workspace}/.venv/Library/bin'] : []), ...toolPaths], shell,
         variables: { PYTHONUTF8: '1', PYTHONIOENCODING: 'utf-8', HOME: '{workspace}/.agent-home', USERPROFILE: '{workspace}/.agent-home', VIRTUAL_ENV: '{workspace}/.venv', PYTHONPYCACHEPREFIX: '{workspace}/.runtime-cache/pycache' }, inherit: [], hook } };
-    const graph = { originalGoal: 'native ML environment contract', nodes: [
+    const graph = { nodes: [
       { id: 'source', task: 'SOURCE_PREPARE', isolatedWorkspace: false },
       { id: 'A', task: 'A_CREATE', isolatedWorkspace: true },
       { id: 'B', task: 'B_USE', isolatedWorkspace: true },
@@ -293,7 +293,7 @@ test('native managed environment: install once, real Pi tools, editable/launcher
     // harness; here it would reach the environment actuator model, which only
     // understands environment tasks, so this Run opts out of it explicitly.
     const config = { repository: source, model: 'environment-test/native', thinkingLevel: 'off', maxParallel: 4, maxFeedback: 1, postTaskReview: false, ...(ml ? { environment } : {}) };
-    const saved = await api('save_graph', { graph, config });
+    const saved = await api('save_graph', { originalGoal: 'native ML environment contract', graph, config });
     assert.equal(saved.phase, 'awaiting_approval');
     assert.deepEqual(saved.graph.nodes, graph.nodes);
     if (!ml) assert.equal(saved.environmentPolicy, 'automatic-pending');
@@ -403,7 +403,7 @@ test('native managed environment: install once, real Pi tools, editable/launcher
     assert.equal(await realpath(JSON.parse(await readFile(join(source, 'source-followup.json'), 'utf8')).cwd), await realpath(source));
     assert.deepEqual(followup.executions.slice(0, -1).map((execution: any) => execution.result), old);
     const backgroundRun = async (task: string) => {
-      const run = await api('save_graph', { graph: { originalGoal: 'native drain boundary', nodes: [
+      const run = await api('save_graph', { originalGoal: 'native drain boundary', graph: { nodes: [
         { id: 'writer', task, isolatedWorkspace: true }, { id: 'downstream', task: 'B_AFTER_RETRY', isolatedWorkspace: true },
       ], edges: [{ from: 'writer', to: 'downstream', feedback: false }] }, config });
       await api('control', { runId: run.runId, action: 'approve' });
@@ -499,7 +499,7 @@ test('native managed environment: install once, real Pi tools, editable/launcher
       await writeFile(join(plain, 'README.md'), 'An ordinary project without a business environment.\n');
       execFileSync('git', ['add', 'README.md'], { cwd: plain });
       execFileSync('git', ['-c', 'core.hooksPath=' + (process.platform === 'win32' ? 'NUL' : '/dev/null'), '-c', 'commit.gpgsign=false', '-c', 'user.name=Test', '-c', 'user.email=test@localhost', 'commit', '-qm', 'plain baseline'], { cwd: plain });
-      const empty = await api('save_graph', { graph: { originalGoal: 'No environment needed',
+      const empty = await api('save_graph', { originalGoal: 'No environment needed', graph: {
         nodes: [{ id: 'plain', task: 'NO_ENVIRONMENT', isolatedWorkspace: true }], edges: [] }, config: { ...config, repository: plain } });
       await api('control', { runId: empty.runId, action: 'approve' });
       const completed = await until(async () => {

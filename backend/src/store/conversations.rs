@@ -64,7 +64,7 @@ impl super::Store {
                 "SELECT timestamp, (
                     SELECT CASE kind
                         WHEN 'planning_started' THEN json_extract(payload, '$.goal')
-                        WHEN 'created' THEN json_extract(payload, '$.graph.originalGoal')
+                        WHEN 'created' THEN COALESCE(json_extract(payload, '$.goal'), json_extract(payload, '$.graph.originalGoal'))
                     END
                     FROM events
                     WHERE run_id = ?1 AND kind IN ('planning_started', 'created')
@@ -368,7 +368,7 @@ fn build_summary(state: &Snapshot, updated_at: u64, last_sequence: i64) -> Optio
         .as_deref()
         .map(str::trim)
         .filter(|title| !title.is_empty())
-        .unwrap_or(&state.graph.original_goal);
+        .unwrap_or(&state.original_goal);
     let title = truncate_summary_title(raw_title);
     Some(ConversationSummary {
         run_id: state.run_id.clone(),

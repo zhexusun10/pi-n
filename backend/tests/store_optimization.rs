@@ -14,6 +14,7 @@ fn created(repository: &str, direct: Option<&str>, nested: Option<&str>) -> Even
         .unwrap()
     });
     EventKind::Created {
+        goal: String::new(),
         graph: Graph {
             nodes: ["completed", "failed", "live"]
                 .iter()

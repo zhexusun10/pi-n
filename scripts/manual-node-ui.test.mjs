@@ -22,10 +22,10 @@ after(async () => {
 test("returning from node creation keeps Planner history scrollable and restores its reading position", { timeout: 60_000 }, async () => {
   const repository = "/mock/scroll";
   const config = { repository, model: "test/model", thinkingLevel: "off", maxParallel: 2, maxFeedback: 3, autoApprove: false };
-  const empty = { runId: "", graph: { originalGoal: "", nodes: [], edges: [] }, config: null, nodes: {}, executions: [], events: [],
+  const empty = { runId: "", originalGoal: "", graph: { nodes: [], edges: [] }, config: null, nodes: {}, executions: [], events: [],
     approved: false, paused: false, phase: "draft", plan: null, base: "", feedbackCounts: {} };
   const snapshot = { ...empty, runId: "scroll-graph", planningId: "scroll-plan", planType: "graph", config, approved: true, phase: "completed",
-    graph: { originalGoal: "Scroll test", nodes: [{ id: "worker", task: "Work" }], edges: [] },
+    originalGoal: "Scroll test", graph: { nodes: [{ id: "worker", task: "Work" }], edges: [] },
     nodes: { worker: { status: "completed", revision: 1, head: "head", instruction: "", error: null } },
     events: [{ type: "created", sequence: 1, planning_id: "scroll-plan", timestamp: 1 }] };
   const rows = Array.from({ length: 120 }, (_, index) => JSON.stringify({ type: "message_end",
@@ -192,10 +192,10 @@ test("graph background menu creates nodes with explicit completed-result confirm
   const repository = "/mock/project";
   const config = { repository, model: "test/model", thinkingLevel: "off", maxParallel: 2, maxFeedback: 3, feedbackEnabled: true, autoApprove: false };
   const nodeState = (status = "completed") => ({ status, revision: 1, head: status === "completed" ? "head" : null, instruction: "", error: null });
-  const empty = { runId: "", graph: { originalGoal: "", nodes: [], edges: [] }, config: null, nodes: {}, executions: [], events: [],
+  const empty = { runId: "", originalGoal: "", graph: { nodes: [], edges: [] }, config: null, nodes: {}, executions: [], events: [],
     approved: false, paused: false, phase: "draft", plan: null, base: "", feedbackCounts: {} };
   let snapshot = { ...empty, runId: "graph-a", planType: "graph", config, approved: true, phase: "completed",
-    graph: { originalGoal: "Example", nodes: ["up", "target", "child"].map(name => ({ id: name, task: `Task ${name}` })),
+    originalGoal: "Example", graph: { nodes: ["up", "target", "child"].map(name => ({ id: name, task: `Task ${name}` })),
       edges: [{ from: "up", to: "target", feedback: false }, { from: "target", to: "child", feedback: false }] },
     nodes: { up: nodeState(), target: { ...nodeState(), head: "" }, child: nodeState() },
     executions: ["initial", "repair", "retired"].map((id, index) => ({ id, node: "target", revision: 1,

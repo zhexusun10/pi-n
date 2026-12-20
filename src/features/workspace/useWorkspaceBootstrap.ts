@@ -97,7 +97,7 @@ export function useWorkspaceBootstrap(workspace: WorkspaceStore, settings: Setti
       const selected = snapshots.selectRead(data.snapshot, since, s => snapshotBelongsToWorkspace(s, activeRepo));
       if (!selected) { setIsInitialViewReady(true); return; }
       setRouteType(deduceRouteType(selected));
-      setGoal(selected.graph.originalGoal);
+      setGoal(selected.originalGoal);
       setSelected("");
       const conversationConfig = snapshotModelConfig(selected, activeRepo);
       if (!accepted && conversationConfig) {

@@ -67,7 +67,6 @@ fn graph_ids_roundtrip_through_events_and_checkpoints() {
         ..Default::default()
     };
     let graph = Graph {
-        original_goal: "Review the implementation".into(),
         nodes: [
             "owner",
             "review",
@@ -104,6 +103,7 @@ fn graph_ids_roundtrip_through_events_and_checkpoints() {
     .unwrap();
     for kind in [
         EventKind::Created {
+            goal: String::new(),
             graph: graph.clone(),
             config: config.clone(),
             planning_id: None,

@@ -97,7 +97,7 @@ export function projectTurns<T extends ConversationTurnShape>(
 
 export function projectSerialTurns(input: ProjectionInput, node: GraphNode | undefined, attempts: ConversationExecution[]): SerialTurn[] {
   const { state, index, effectiveMessages, rolledBackSteerKeys } = input;
-  const goal: ChatMessage = { id: "msg-initial-goal", role: "user", text: state.graph.originalGoal, images: index.serialImages };
+  const goal: ChatMessage = { id: "msg-initial-goal", role: "user", text: state.originalGoal, images: index.serialImages };
   let messages = effectiveMessages.filter(message => message.conversationKind !== "merger");
   const initialEdit = node && index.firstTurnEdits.get(node.id);
   const hasGoal = goal.text || goal.images?.length || initialEdit?.images?.length;

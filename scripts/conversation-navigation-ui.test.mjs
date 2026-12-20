@@ -246,11 +246,11 @@ for (const [mode, pinned] of [["serial", false], ["graph", false], ["serial", tr
 
 test("actual App: first Serial message keeps the footer still through approval and execution startup", { timeout: 30_000 }, async () => {
   const config = { repository: "/mock/first-serial", model: "test/model", thinkingLevel: "off", maxParallel: 2, maxFeedback: 3, autoApprove: false };
-  const empty = { runId: "", config: null, graph: { originalGoal: "", nodes: [], edges: [] }, nodes: {},
+  const empty = { runId: "", config: null, originalGoal: "", graph: { nodes: [], edges: [] }, nodes: {},
     plan: null, executions: [], events: [], approved: false, paused: false, phase: "draft", base: "", feedbackCounts: {} };
   const task = "First Serial task";
   const draft = { ...empty, runId: "first-serial", config, planType: "serial", phase: "awaiting_approval",
-    graph: { originalGoal: task, nodes: [{ id: "task", task }], edges: [] },
+    originalGoal: task, graph: { nodes: [{ id: "task", task }], edges: [] },
     nodes: { task: { status: "waiting", revision: 0, instruction: "", error: null } },
     plan: { executionBatches: [["task"]], terminals: ["task"], warnings: [] } };
   // Approval changes the phase, but the Runtime leaves the node waiting until
@@ -357,13 +357,13 @@ test("actual App: first Serial message keeps the footer still through approval a
 
 test("actual App preserves scrollback and reuses bounded history on Node/Conversation navigation", { timeout: 45_000 }, async () => {
   const config = { repository: "/mock/cache", model: "test/old", thinkingLevel: "medium", maxParallel: 2, maxFeedback: 3, autoApprove: false };
-  const empty = { runId: "", config: null, graph: { originalGoal: "", nodes: [], edges: [] }, nodes: {},
+  const empty = { runId: "", config: null, originalGoal: "", graph: { nodes: [], edges: [] }, nodes: {},
     plan: null, executions: [], events: [], approved: false, paused: false, phase: "draft", base: "", feedbackCounts: {} };
   const prefix = Array.from({ length: 80 }, (_, i) => assistant(`APP_OLDER_${i}`)).join("");
   const tail = Array.from({ length: 60 }, (_, i) => assistant(`APP_VISIBLE_${i}`)).join("");
   const nodeData = prefix + tail, nodeBytes = Buffer.byteLength(nodeData);
   const runs = Object.fromEntries(["run-a", "run-b"].map(id => [id, { ...empty, runId: id, config, planType: "graph", phase: "paused", paused: true, approved: true,
-    planningId: `plan-${id}`, graph: { originalGoal: `Goal ${id}`, nodes: [{ id: "worker", task: "Worker task" }], edges: [] },
+    planningId: `plan-${id}`, originalGoal: `Goal ${id}`, graph: { nodes: [{ id: "worker", task: "Worker task" }], edges: [] },
     plan: { executionBatches: [["worker"]], terminals: ["worker"], warnings: [] },
     nodes: { worker: { status: "completed", revision: 1, instruction: "", error: null } },
     executions: [{ id: `exec-${id}`, node: "worker", status: "completed", output: "", outputBytes: nodeBytes,
@@ -481,14 +481,14 @@ test("actual App preserves scrollback and reuses bounded history on Node/Convers
 
 test("Node navigation keeps history painted after the fade while older pages fill", { timeout: 30_000 }, async () => {
   const config = { repository: "/mock/node-reveal", model: "test/old", thinkingLevel: "off", maxParallel: 2, maxFeedback: 3, autoApprove: false };
-  const empty = { runId: "", config: null, graph: { originalGoal: "", nodes: [], edges: [] }, nodes: {},
+  const empty = { runId: "", config: null, originalGoal: "", graph: { nodes: [], edges: [] }, nodes: {},
     plan: null, executions: [], events: [], approved: false, paused: false, phase: "draft", base: "", feedbackCounts: {} };
   const prefix = Array.from({ length: 65 }, (_, i) => startTool(`reveal-tool-${i}`, `echo ${i}`) +
     endTool(`reveal-tool-${i}`, `Result ${i}`) + assistant(`OLDER_REVEAL_${i}`)).join("");
   const tail = startTool("reveal-tail", "echo tail") + endTool("reveal-tail", "x".repeat(4000)) + assistant("NODE_REVEAL_BOTTOM");
   const data = Buffer.from(prefix + tail), split = Buffer.byteLength(prefix);
   const snapshot = { ...empty, runId: "node-reveal", config, planType: "graph", phase: "completed", approved: true,
-    graph: { originalGoal: "Node reveal regression", nodes: ["short", "paged"].map(name => ({ id: name, task: `Task ${name}` })), edges: [] },
+    originalGoal: "Node reveal regression", graph: { nodes: ["short", "paged"].map(name => ({ id: name, task: `Task ${name}` })), edges: [] },
     nodes: Object.fromEntries(["short", "paged"].map(name => [name, { status: "completed", revision: 1, instruction: "", error: null }])),
     executions: ["short", "paged"].map(name => ({ id: name, node: name, status: "completed", output: "",
       outputBytes: name === "paged" ? data.length : Buffer.byteLength(assistant("SHORT_NODE_REPLY")),
@@ -579,14 +579,14 @@ test("Node navigation keeps history painted after the fade while older pages fil
 
 test("each Node record waits for its own first viewport fill instead of re-laying out mid-fade", { timeout: 30_000 }, async () => {
   const config = { repository: "/mock/node-fill", model: "test/old", thinkingLevel: "off", maxParallel: 2, maxFeedback: 3, autoApprove: false };
-  const empty = { runId: "", config: null, graph: { originalGoal: "", nodes: [], edges: [] }, nodes: {},
+  const empty = { runId: "", config: null, originalGoal: "", graph: { nodes: [], edges: [] }, nodes: {},
     plan: null, executions: [], events: [], approved: false, paused: false, phase: "draft", base: "", feedbackCounts: {} };
   const prefix = Array.from({ length: 65 }, (_, i) => startTool(`fill-tool-${i}`, `echo ${i}`) +
     endTool(`fill-tool-${i}`, `Result ${i}`) + assistant(`FILLED_OLDER_${i}`)).join("");
   const tail = assistant("FILL_TAIL_ONLY");
   const data = Buffer.from(prefix + tail), split = Buffer.byteLength(prefix);
   const snapshot = { ...empty, runId: "node-fill", config, planType: "graph", phase: "completed", approved: true,
-    graph: { originalGoal: "Node fill regression", nodes: [{ id: "paged", task: "Task paged" }], edges: [] },
+    originalGoal: "Node fill regression", graph: { nodes: [{ id: "paged", task: "Task paged" }], edges: [] },
     nodes: { paged: { status: "completed", revision: 1, instruction: "", error: null } },
     executions: [{ id: "paged", node: "paged", status: "completed", output: "", outputBytes: data.length,
       revision: 1, attempt: 1, startedAt: 1, completedAt: 2, sessionId: "session-paged", worktree: "/mock", before: "", after: "" }] };
@@ -660,7 +660,7 @@ test("each Node record waits for its own first viewport fill instead of re-layin
 
 test("switching conversations on a large viewport stays anchored to the newest rows while history fills", { timeout: 45_000 }, async () => {
   const config = { repository: "/mock/large-switch", model: "test/old", thinkingLevel: "medium", maxParallel: 2, maxFeedback: 3, autoApprove: false };
-  const empty = { runId: "", config: null, graph: { originalGoal: "", nodes: [], edges: [] }, nodes: {},
+  const empty = { runId: "", config: null, originalGoal: "", graph: { nodes: [], edges: [] }, nodes: {},
     plan: null, executions: [], events: [], approved: false, paused: false, phase: "draft", base: "", feedbackCounts: {} };
   const longHistory = tag => Array.from({ length: 65 }, (_, i) =>
     startTool(`${tag}-tool-${i}`, `echo ${tag}-${i}`) + endTool(`${tag}-tool-${i}`, `RESULT_${tag}_${i}`) +
@@ -677,7 +677,7 @@ test("switching conversations on a large viewport stays anchored to the newest r
     "graph-paged": {
       ...empty, runId: "graph-paged", config, planType: "graph", phase: "completed", approved: true,
       planningId: "plan-latest",
-      graph: { originalGoal: "TOP_USER_GOAL_graph-paged", nodes: [{ id: "worker", task: "Worker task" }], edges: [] },
+      originalGoal: "TOP_USER_GOAL_graph-paged", graph: { nodes: [{ id: "worker", task: "Worker task" }], edges: [] },
       plan: { executionBatches: [["worker"]], terminals: ["worker"], warnings: [] },
       nodes: { worker: { status: "completed", revision: 1, instruction: "", error: null } },
       events: [
@@ -687,14 +687,14 @@ test("switching conversations on a large viewport stays anchored to the newest r
     },
     "serial-paged": {
       ...empty, runId: "serial-paged", config, planType: "serial", phase: "completed", approved: true,
-      graph: { originalGoal: "TOP_USER_GOAL_serial-paged", nodes: [{ id: "task", task: "TOP_USER_GOAL_serial-paged" }], edges: [] },
+      originalGoal: "TOP_USER_GOAL_serial-paged", graph: { nodes: [{ id: "task", task: "TOP_USER_GOAL_serial-paged" }], edges: [] },
       nodes: { task: { status: "completed", revision: 1, instruction: "", error: null } },
       executions: [{ id: "exec-paged", node: "task", status: "completed", output: "", outputBytes: 100_000,
         revision: 1, attempt: 1, startedAt: 1, completedAt: 2, sessionId: "s-1", worktree: "/mock", before: "", after: "" }],
     },
     "serial-multiturn": {
       ...empty, runId: "serial-multiturn", config, planType: "serial", phase: "completed", approved: true,
-      graph: { originalGoal: "TOP_USER_GOAL_serial-multiturn", nodes: [{ id: "task", task: "TOP_USER_GOAL_serial-multiturn" }], edges: [] },
+      originalGoal: "TOP_USER_GOAL_serial-multiturn", graph: { nodes: [{ id: "task", task: "TOP_USER_GOAL_serial-multiturn" }], edges: [] },
       nodes: { task: { status: "completed", revision: 2, instruction: "Follow-up instruction", error: null } },
       executions: [
         { id: "exec-turn-1", node: "task", status: "completed", output: "", outputBytes: 50_000,

@@ -18,6 +18,7 @@ fn deleting_and_clearing_runs_invalidates_cached_services() {
             .append(
                 &mut state,
                 EventKind::Created {
+                    goal: String::new(),
                     graph: Graph::default(),
                     config: config.clone(),
                     planning_id: None,
@@ -116,6 +117,7 @@ fn workspace_deletion_fixture() -> (tempfile::TempDir, PathBuf, Arc<Service>, Ve
             .append(
                 &mut state,
                 EventKind::Created {
+                    goal: String::new(),
                     graph: Graph::default(),
                     config,
                     planning_id: None,
@@ -186,7 +188,6 @@ fn private_checkout_space_does_not_gate_graph_creation_or_draft_isolation() {
     .unwrap();
     let draft_service = service_for_run(&primary, "draft-space-check", true).unwrap();
     let draft_graph = crate::model::Graph {
-        original_goal: "manual graph".into(),
         nodes: vec![crate::model::Node {
             isolated_workspace: None,
             id: "a".into(),
@@ -195,6 +196,7 @@ fn private_checkout_space_does_not_gate_graph_creation_or_draft_isolation() {
         edges: vec![],
     };
     let created = save_graph(
+        None,
         draft_graph.clone(),
         isolated_config.clone(),
         None,
@@ -205,6 +207,7 @@ fn private_checkout_space_does_not_gate_graph_creation_or_draft_isolation() {
     let mut shared = isolated_config.clone();
     shared.isolate_parallel_nodes = false;
     save_graph(
+        None,
         draft_graph.clone(),
         shared,
         Some(created.run_id.clone()),
@@ -212,6 +215,7 @@ fn private_checkout_space_does_not_gate_graph_creation_or_draft_isolation() {
     )
     .unwrap();
     let edited = save_graph(
+        None,
         draft_graph.clone(),
         isolated_config.clone(),
         Some(created.run_id),
@@ -226,7 +230,7 @@ fn private_checkout_space_does_not_gate_graph_creation_or_draft_isolation() {
 
     // Missing bindings still report an explicit error.
     fs::remove_dir_all(&source).unwrap();
-    let error = save_graph(draft_graph, isolated_config, None, &draft_service).unwrap_err();
+    let error = save_graph(None, draft_graph, isolated_config, None, &draft_service).unwrap_err();
     assert!(error.message.contains("项目绑定已失效"));
     let status = repository_status(repository).unwrap();
     assert_eq!(status["valid"], false);
@@ -247,7 +251,7 @@ fn workspace_deletion_removes_interrupted_cold_history_without_writing_recovery_
         let runtime = primary.runtime.lock().unwrap();
         let mut state = Snapshot { run_id: run.clone(), ..Default::default() };
         let graph = serde_json::from_value(serde_json::json!({
-            "originalGoal":"test", "nodes":[{"id":"task", "task":"test"}], "edges":[]
+            "nodes":[{"id":"task", "task":"test"}], "edges":[]
         })).unwrap();
         let config = serde_json::from_value(serde_json::json!({
             "repository": source, "model":"test/model", "maxParallel":1
@@ -257,7 +261,7 @@ fn workspace_deletion_removes_interrupted_cold_history_without_writing_recovery_
             "startedAt":1, "worktree":"", "before":"", "status":"running"
         })).unwrap();
         for event in [
-            EventKind::Created { graph, config, planning_id: None, planning: None },
+            EventKind::Created { goal: String::new(), graph, config, planning_id: None, planning: None },
             EventKind::Routed { plan_type: "serial".into(), images: None },
             EventKind::Approved { base: "base".into() },
             EventKind::Started { execution, message_sequences: None, fresh_restart: false },
@@ -320,6 +324,7 @@ fn workspace_deletion_replays_32_cold_runs_once_with_one_writer() {
                 "repository": repository, "model": "test/model"
             })).unwrap();
             runtime.store.append(&mut state, EventKind::Created {
+                goal: String::new(),
                 graph: Graph::default(), config, planning_id: None, planning: None,
             }).unwrap();
         }
@@ -346,6 +351,7 @@ fn workspace_deletion_fences_new_bindings_only_in_the_target_project() {
     let service = service_for_run(&primary, &Uuid::new_v4().to_string(), true).unwrap();
     let mut runtime = service.runtime.lock().unwrap();
     let start = |project: &std::path::Path| EventKind::Created {
+        goal: String::new(),
         graph: Graph::default(),
         config: serde_json::from_value(serde_json::json!({"repository":project, "model":"test/model"})).unwrap(),
         planning_id: None, planning: None,

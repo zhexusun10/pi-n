@@ -2,7 +2,6 @@ use super::*;
 
 fn prepared_worker(standard_git: bool) -> (TempDir, PathBuf, Runtime, Job) {
     let graph = Graph {
-        original_goal: "recover an interrupted dependent node".into(),
         nodes: ["parent", "worker"]
             .into_iter()
             .map(|name| Node {
@@ -717,7 +716,6 @@ fn recovery_refuses_rewritten_history_without_touching_dirty_files() {
 #[test]
 fn interrupted_fan_in_merger_handoff_continues_and_resolves_after_restart() {
     let graph = Graph {
-        original_goal: "recover interrupted fan-in merger handoff".into(),
         nodes: ["left", "right", "join", "after"]
             .into_iter()
             .map(|name| Node {
@@ -893,7 +891,6 @@ fn interrupted_fan_in_merger_handoff_continues_and_resolves_after_restart() {
 #[test]
 fn interrupted_mid_view_handoff_before_prepared_recovers_on_continue_after_restart() {
     let graph = Graph {
-        original_goal: "recover interrupted workspace view handoff".into(),
         nodes: ["parent", "worker"]
             .into_iter()
             .map(|name| Node {
@@ -980,7 +977,6 @@ fn interrupted_mid_view_handoff_before_prepared_recovers_on_continue_after_resta
 #[test]
 fn interrupted_followup_before_session_fork_recovers_after_restart() {
     let graph = Graph {
-        original_goal: "recover follow-up that crashed before session fork".into(),
         nodes: ["first", "second"]
             .into_iter()
             .map(|name| Node {

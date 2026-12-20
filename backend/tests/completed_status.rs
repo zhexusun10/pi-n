@@ -44,6 +44,7 @@ fn corrupt_checkpoint_replays_current_completion_without_rewriting_evidence() {
         .append(
             &mut state,
             EventKind::Created {
+                goal: String::new(),
                 graph: Graph {
                     nodes: vec![Node {
                         isolated_workspace: None,

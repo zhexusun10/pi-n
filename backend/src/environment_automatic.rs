@@ -377,6 +377,7 @@ mod tests {
             .append(
                 &mut state,
                 EventKind::Created {
+                    goal: String::new(),
                     graph: Graph::default(),
                     config,
                     planning_id: None,
@@ -441,7 +442,6 @@ mod tests {
         let source = project();
         let config: Config = serde_json::from_value(serde_json::json!({"repository":source.path(),"model":"test/local","maxParallel":2,"piCommand":native::trusted_node().unwrap()})).unwrap();
         let graph = Graph {
-            original_goal: "draft policy".into(),
             nodes: vec![Node {
                 isolated_workspace: None,
                 id: "A".into(),

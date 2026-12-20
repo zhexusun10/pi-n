@@ -141,7 +141,7 @@ test("run activity counts result launches and active planning but not queued dir
 });
 
 test("a Compile preview cannot replace the live graph between scheduling and delivery", () => {
-  const graph = { originalGoal: "question", nodes: [{ id: "a", task: "work", isolatedWorkspace: true }], edges: [] };
+  const graph = { nodes: [{ id: "a", task: "work", isolatedWorkspace: true }], edges: [] };
   const snapshot = { ...emptySnapshot, planType: "graph" as const, approved: true, graph };
   for (const phase of ["running", "followup"]) {
     const pending = { ...snapshot, phase };

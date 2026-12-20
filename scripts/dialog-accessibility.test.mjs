@@ -146,10 +146,10 @@ test("editor keeps its draft and ignores Escape during IME composition", { timeo
   await opener.click();
   const editor = page.getByRole("textbox", { name: "Graph JSON" });
   await expect(editor).toBeFocused();
-  await editor.fill('{"originalGoal":"Unsaved draft"}');
+  await editor.fill('{"nodes":[{"id":"draft","task":"Unsaved draft"}],"edges":[]}');
   await editor.evaluate(element => element.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", isComposing: true, bubbles: true })));
   await expect(editor).toBeFocused();
-  await expect(editor).toHaveValue('{"originalGoal":"Unsaved draft"}');
+  await expect(editor).toHaveValue('{"nodes":[{"id":"draft","task":"Unsaved draft"}],"edges":[]}');
   const apply = page.getByRole("button", { name: "Validate and apply", exact: true });
   const close = page.getByRole("button", { name: "Close dialog", exact: true });
   await apply.focus();

@@ -21,7 +21,7 @@ const empty = {
   runId: "",
   config: null,
   phase: "draft",
-  graph: { originalGoal: "", nodes: [], edges: [] },
+  originalGoal: "", graph: { nodes: [], edges: [] },
   nodes: {},
   executions: [],
   events: [],
@@ -37,7 +37,7 @@ const fast = {
   runId: "run-desktop-1",
   config,
   phase: "completed",
-  graph: { ...empty.graph, originalGoal: "Desktop transport conversation" },
+  originalGoal: "Desktop transport conversation", graph: empty.graph,
 };
 const bootstrap = {
   config,
@@ -46,7 +46,7 @@ const bootstrap = {
   conversations: [{
     runId: fast.runId,
     repository,
-    title: fast.graph.originalGoal,
+    title: fast.originalGoal,
     phase: fast.phase,
     planType: "serial",
     hasActiveExecutions: false,

@@ -77,7 +77,6 @@ pub(crate) fn feedback_key(from: &str, to: &str) -> String {
 #[derive(Clone, Debug, Serialize, Deserialize, Default, PartialEq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Graph {
-    pub original_goal: String,
     pub nodes: Vec<Node>,
     pub edges: Vec<Edge>,
 }
@@ -918,6 +917,7 @@ pub enum EventKind {
         planning: PlanningSummary,
     },
     Created {
+        goal: String,
         graph: Graph,
         config: Config,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1471,6 +1471,8 @@ pub struct Snapshot {
     /// initial Planner turn). Rebuilt from `events` when loading a checkpoint.
     #[serde(skip)]
     pub planning_turns: BTreeMap<String, PlanningSummary>,
+    /// The opening user message belongs to the Run, independent of graph revisions.
+    pub original_goal: String,
     pub graph: Graph,
     pub config: Option<Config>,
     /// A Run keeps dependency scheduling even while the draft has no nodes

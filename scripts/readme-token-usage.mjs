@@ -20,7 +20,7 @@ function loadRecording({ dataPath, runId }) {
     // The checkpoint precedes the final settled event in this recording.
     assert.equal(events.at(-1)?.type, 'settled');
     assert.equal(snapshot.planType, 'serial');
-    assert.equal(snapshot.graph.originalGoal, 'Hi');
+    assert.equal(snapshot.originalGoal, 'Hi');
     assert.equal(snapshot.executions.length, 1);
     const [execution] = snapshot.executions;
     assert.equal(execution.status, 'completed');
@@ -53,7 +53,7 @@ async function capture(browser, origin, snapshot, lang) {
   }, repository);
   const replies = {
     bootstrap: { config, runs: [runId], conversations: [{ ...conversation, updatedAt: execution.completedAt }],
-      snapshot: { runId: '', config: null, phase: 'draft', graph: { originalGoal: '', nodes: [], edges: [] },
+      snapshot: { runId: '', config: null, phase: 'draft', originalGoal: '', graph: { nodes: [], edges: [] },
         nodes: {}, plan: null, executions: [], events: [], approved: false, paused: false, base: '', feedbackCounts: {} },
       repositoryInfo: { path: repository, name: 'Pi-n', branch: 'main', head: '', clean: true },
       dataPath: '/recording', supportsAmbientHooks: true },

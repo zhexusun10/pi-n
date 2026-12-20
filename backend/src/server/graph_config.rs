@@ -6,6 +6,7 @@ pub(super) fn compile_graph(graph: Graph) -> Result<Plan, Vec<compiler::Diagnost
 }
 
 pub(super) fn save_graph(
+    original_goal: Option<String>,
     graph: Graph,
     config: Config,
     run_id: Option<String>,
@@ -30,7 +31,7 @@ pub(super) fn save_graph(
     } else {
         let mut config = config;
         config.clear_legacy_workspace_settings();
-        runtime.create(graph, config)?;
+        runtime.create_with_goal(original_goal.unwrap_or_default(), graph, config)?;
         // A new manual Graph IR is a graph even if its only node is "task".
         runtime.set_route("graph")?;
     }

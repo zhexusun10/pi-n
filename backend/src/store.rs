@@ -692,9 +692,10 @@ impl Store {
                 (SELECT CASE WHEN json_valid(c.payload) THEN json_extract(c.payload,'$.config.repository') END
                  FROM events c WHERE c.run_id=e.run_id AND c.kind IN ('created','planning_started')
                  ORDER BY c.sequence LIMIT 1),
-                CASE WHEN json_valid(e.payload) THEN json_extract(e.payload, CASE e.kind
-                    WHEN 'created' THEN '$.graph.originalGoal' WHEN 'planning_started' THEN '$.goal'
-                    ELSE '$.instruction' END) END
+                CASE WHEN json_valid(e.payload) THEN CASE e.kind
+                    WHEN 'created' THEN COALESCE(json_extract(e.payload,'$.goal'), json_extract(e.payload,'$.graph.originalGoal'))
+                    WHEN 'planning_started' THEN json_extract(e.payload,'$.goal')
+                    ELSE json_extract(e.payload,'$.instruction') END END
              FROM events e
              WHERE kind IN ('created','planning_started','steered','node_messaged','invalidated','conversation_edited')
                AND instr(payload,'ambient-hooks')>0 AND instr(payload,'hook.json')>0
@@ -1368,8 +1369,8 @@ mod macos_tests {
             .append(
                 &mut state,
                 EventKind::Created {
+                    goal: "test".into(),
                     graph: Graph {
-                        original_goal: "test".into(),
                         nodes: vec![],
                         edges: vec![],
                     },
@@ -1490,6 +1491,7 @@ mod load_snapshot_tests {
             "repository": "before", "model": "test/model"
         })).unwrap();
         store.append(&mut state, EventKind::Created {
+            goal: String::new(),
             graph: Graph::default(), config, planning_id: None, planning: None,
         }).unwrap();
         store.append(&mut state, EventKind::Paused { paused: true }).unwrap();
@@ -1529,6 +1531,7 @@ mod load_snapshot_tests {
                 "repository": id, "model": "test/model"
             })).unwrap();
             store.append(&mut state, EventKind::Created {
+                goal: String::new(),
                 graph: Graph::default(), config, planning_id: None, planning: None,
             }).unwrap();
         }
@@ -1555,6 +1558,7 @@ mod load_snapshot_tests {
             "repository": "repo", "model": "test/model"
         })).unwrap();
         store.append(&mut state, EventKind::Created {
+            goal: String::new(),
             graph: Graph { nodes: vec![crate::model::Node { isolated_workspace: None, id: "task".into(), task: "work".into() }],
                 ..Default::default() }, config, planning_id: None, planning: None,
         }).unwrap();
@@ -1601,8 +1605,8 @@ mod load_snapshot_tests {
             .append(
                 &mut state,
                 EventKind::Created {
+                    goal: "snap".into(),
                     graph: Graph {
-                        original_goal: "snap".into(),
                         nodes: vec![],
                         edges: vec![],
                     },

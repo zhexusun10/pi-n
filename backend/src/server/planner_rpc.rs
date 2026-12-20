@@ -204,12 +204,7 @@ fn read_candidate_graph(graph_path: &std::path::Path) -> Result<Graph, String> {
                 })
             })
         });
-    if !obj
-        .get("originalGoal")
-        .is_some_and(serde_json::Value::is_string)
-        || !valid_nodes
-        || !valid_edges
-    {
+    if !valid_nodes || !valid_edges {
         return Err("Cannot read the current planning candidate: invalid Graph IR structure.".into());
     }
     serde_json::from_value(value).map_err(|_| {
@@ -608,7 +603,6 @@ mod tests {
         // Seed a published graph with a completed dependency chain and an
         // unrelated, interrupted node.
         let initial_graph = Graph {
-            original_goal: "Ship feature".into(),
             nodes: vec![
                 Node { isolated_workspace: None, id: "a".into(), task: "A".into() },
                 Node { isolated_workspace: None, id: "b".into(), task: "B".into() },
@@ -834,7 +828,6 @@ mod tests {
         let service = test_service(&data);
         let graph_path = temp.path().join("graph-http.json");
         let initial = Graph {
-            original_goal: "HTTP RPC".into(),
             nodes: vec![],
             edges: vec![],
         };

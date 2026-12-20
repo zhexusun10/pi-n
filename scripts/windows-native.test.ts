@@ -215,7 +215,7 @@ test('production Windows Planner/Graph: concurrent shared-source runs, dependenc
     progress('Both shared-source Graph runs completed; dependencies and direct source edits verified');
     const startWriter = async (label: string) => {
       progress(`Starting background writer ${label}`);
-      const snapshot = await api('save_graph', { graph: { originalGoal: label,
+      const snapshot = await api('save_graph', { originalGoal: label, graph: {
         nodes: [{ id: 'worker', task: `${label} LONG_RUNNING`, isolatedWorkspace: false }], edges: [] }, config: config(repositories.get(label)!) });
       await api('control', { action: 'approve', runId: snapshot.runId });
       const marker = join(directory, `writer-${label}.txt`);

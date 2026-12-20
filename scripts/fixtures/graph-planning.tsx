@@ -19,7 +19,7 @@ const config = { ...defaultConfig, repository: "/mock/project" };
 
 function Fixture() {
   const [snapshot, setSnapshot] = useState<Snapshot>({ ...emptySnapshot, runId: "pending-fixture", config,
-    planType: "graph", phase: "planning", graph: { ...emptySnapshot.graph, originalGoal: "Viewport regression" } });
+    planType: "graph", phase: "planning", originalGoal: "Viewport regression", graph: emptySnapshot.graph });
   const [planning, setPlanning] = useState(true);
   const [selected, setSelected] = useState("");
   const [selectedMergerId, setSelectedMergerId] = useState("");

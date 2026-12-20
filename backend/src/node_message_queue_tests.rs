@@ -155,7 +155,6 @@ fn claimed(state: &Snapshot, execution_id: &str) -> Vec<i64> {
 #[test]
 fn node_message_queue_unstarted_waits_for_dependencies_and_survives_restart() {
     let graph = Graph {
-        original_goal: "queued input".into(),
         nodes: ["parent", "child"]
             .into_iter()
             .map(|name| Node {
@@ -769,7 +768,6 @@ fn node_input_recovery_existing_session_does_not_prepend_consumed_directive() {
 #[test]
 fn node_message_queue_blocked_input_does_not_retry_failed_dependencies() {
     let graph = Graph {
-        original_goal: "blocked input".into(),
         nodes: ["parent", "child"]
             .into_iter()
             .map(|name| Node {
@@ -804,7 +802,6 @@ fn literal_slash_follows_the_exact_direct_input_across_restart_and_retry() {
     let (_temp, _source, mut runtime) = setup(true, single());
     let text = "/goal explain this";
     let mut graph = single();
-    graph.original_goal = text.into();
     graph.nodes[0].task = text.into();
     let planning = PlanningSummary {
         plan_type: Some("serial".into()),
@@ -812,7 +809,7 @@ fn literal_slash_follows_the_exact_direct_input_across_restart_and_retry() {
         ..Default::default()
     };
     let config = runtime.state.config.clone().unwrap();
-    runtime.create_with_planning(graph, config, None, Some(planning)).unwrap();
+    runtime.create_with_planning(text.into(), graph, config, None, Some(planning)).unwrap();
     runtime.set_route("serial").unwrap();
     runtime.approve().unwrap();
     let first = runtime.jobs().unwrap().remove(0);
@@ -840,7 +837,6 @@ fn literal_slash_follows_the_exact_direct_input_across_restart_and_retry() {
 fn image_only_direct_opening_does_not_require_a_graph_task_description() {
     let (_temp, _source, mut runtime) = setup(true, single());
     let mut graph = single();
-    graph.original_goal.clear();
     graph.nodes[0].task.clear();
     assert!(compile(&graph, true).is_err());
     let config = runtime.state.config.clone().unwrap();
@@ -849,7 +845,7 @@ fn image_only_direct_opening_does_not_require_a_graph_task_description() {
         ..Default::default()
     };
     runtime
-        .create_with_planning(graph, config, None, Some(planning))
+        .create_with_planning(String::new(), graph, config, None, Some(planning))
         .unwrap();
     let images = vec![image("opening")];
     runtime
@@ -1026,7 +1022,6 @@ fn node_message_queue_legacy_checkpoint_rebuilds_pending_turns_without_rewriting
 #[test]
 fn node_message_queue_waits_for_capacity_without_cross_node_claims() {
     let graph = Graph {
-        original_goal: "capacity".into(),
         nodes: ["task", "other"]
             .into_iter()
             .map(|name| Node {

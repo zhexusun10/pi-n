@@ -45,7 +45,7 @@ function makeExecution(overrides: Partial<Execution> = {}): Execution {
 function makeSnapshot(overrides: Partial<Snapshot> = {}): Snapshot {
   return {
     runId: 'run-1',
-    graph: { originalGoal: 'Ship notifications', nodes: [], edges: [] },
+    originalGoal: 'Ship notifications', graph: { nodes: [], edges: [] },
     config: null,
     plan: null,
     nodes: {},
@@ -111,7 +111,7 @@ test('only a new durable successful turn changes the notification marker', () =>
 test('Compile follow-ups stay live until settlement and notify only after write-back', () => {
   for (const isolatedWorkspace of [true, false]) {
     const past = makeSnapshot({ planType: 'graph', approved: true,
-      graph: { originalGoal: 'First task', nodes: [{ id: 'task', task: 'Work', isolatedWorkspace }], edges: [] },
+      originalGoal: 'First task', graph: { nodes: [{ id: 'task', task: 'Work', isolatedWorkspace }], edges: [] },
       events: [{ type: 'finished', sequence: 1, timestamp: 1, execution_id: 'old' }] });
     const store = new RunSnapshotStore(past);
     const indicator = () => store.indicators.get()[past.runId];
@@ -455,7 +455,7 @@ test('resolveFinalAgentOutput returns immediately when AbortSignal is aborted', 
     mergers: [],
     events: [],
     nodes: {},
-    graph: { originalGoal: 'test', nodes: [], edges: [] },
+    originalGoal: 'test', graph: { nodes: [], edges: [] },
   } as unknown as Parameters<typeof resolveFinalAgentOutput>[1];
 
   const result = await resolveFinalAgentOutput(

@@ -81,7 +81,7 @@ impl Runtime {
         }
     }
 
-    pub(super) fn node_session_missing(&self, previous: &Execution) -> bool {
+    pub(super) fn node_session_directory(&self, previous: &Execution) -> PathBuf {
         let origin = self
             .state
             .executions
@@ -90,8 +90,12 @@ impl Runtime {
                 execution.node == previous.node && execution.session_id == previous.session_id
             })
             .unwrap_or(previous);
+        self.root.join("sessions").join(&origin.id)
+    }
+
+    pub(super) fn node_session_missing(&self, previous: &Execution) -> bool {
         let suffix = format!("_{}.jsonl", previous.session_id);
-        match fs::read_dir(self.root.join("sessions").join(&origin.id)) {
+        match fs::read_dir(self.node_session_directory(previous)) {
             Ok(mut entries) => !entries.any(|entry| {
                 entry.map_or(true, |entry| {
                     entry.file_name().to_string_lossy().ends_with(&suffix)

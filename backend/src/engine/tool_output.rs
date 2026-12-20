@@ -555,6 +555,30 @@ mod tests {
     }
 
     #[test]
+    fn codemode_model_slots_survive_projection_without_provider_or_argument_data() {
+        let details = json!({"calls":[
+            {"id":"s/models.classify/1", "name":"models.classify", "status":"ok",
+                "args":"private/model", "durationMs":1.8},
+            {"id":"s/?", "name":"slow", "status":"cancelled"},
+            {"id":"s/models.generateImages/2", "name":"models.generateImages", "status":"ok",
+                "args":"other/private", "error":"private"},
+            {"id":"s/2", "name":"read", "status":"ok"}
+        ]});
+        let expected = json!({"total":4,"failed":1,
+            "issues":[{"index":1,"name":"slow","status":"cancelled"}],
+            "models":[{"index":0,"name":"models.classify","status":"ok","durationMs":2},
+                      {"index":2,"name":"models.generateImages","status":"ok"}]});
+        let mut event = json!({"type":"tool_execution_end","toolName":"codemode","toolCallId":"s",
+            "result":{"details":details}});
+        assert!(ToolOutputProjection::default().project(&mut event));
+        assert_eq!(event["result"]["details"]["piNCalls"], expected);
+        assert_eq!(crate::compact_transcript::background_script_summary(&details), Some(expected.clone()));
+        let compact = crate::compact_transcript::compact_transcript_chunk(&event.to_string(), 0, false);
+        let replay: Value = serde_json::from_str(&compact).unwrap();
+        assert_eq!(replay["result"]["details"]["piNCalls"], expected);
+    }
+
+    #[test]
     fn background_bash_keeps_inline_exit_and_native_truncation_without_duplicate_output() {
         let mut projection = ToolOutputProjection::default();
         for details in [Value::Null, json!({"truncation":{"truncated":true}})] {

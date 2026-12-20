@@ -465,6 +465,39 @@ fn codemode_call_summary(details: &Value, has_child_events: bool) -> Option<Valu
     if !issues.is_empty() {
         summary["issues"] = Value::Array(issues);
     }
+    // Successful model calls also occupy launch slots but never emit child
+    // events. Keep their positions, not model IDs, arguments or output. Give
+    // failure diagnostics first claim on the shared byte budget.
+    let mut models = Vec::new();
+    let calls = details["calls"].as_array().or_else(|| details["piNCalls"]["models"].as_array());
+    for (index, call) in calls.into_iter().flatten().enumerate() {
+        if models.len() >= 256 || models.len() as u64 >= total - failed {
+            break;
+        }
+        let Some(name @ ("models.classify" | "models.generateImages")) = call["name"].as_str() else {
+            continue;
+        };
+        if call["status"] != "ok" {
+            continue;
+        }
+        let ordinal = call["index"].as_u64().unwrap_or(index as u64);
+        if ordinal >= total {
+            continue;
+        }
+        let mut row = json!({"index": ordinal, "name": name, "status": "ok"});
+        if let Some(ms) = call["durationMs"].as_f64().filter(|ms| *ms >= 0.0) {
+            row["durationMs"] = (ms.round() as u64).into();
+        }
+        let bytes = row.to_string().len() + 1;
+        if bytes > remaining {
+            break;
+        }
+        remaining -= bytes;
+        models.push(row);
+    }
+    if !models.is_empty() {
+        summary["models"] = Value::Array(models);
+    }
     Some(summary)
 }
 

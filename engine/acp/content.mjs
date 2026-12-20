@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { RequestError } from '@agentclientprotocol/sdk/unstable';
 import { resolveToCwd } from '../pi-provider-compat.ts';
+import { bindDescendant } from '../tool-call-identity.ts';
 
 const text = value => ({ type: 'text', text: value });
 const image = ({ data, mimeType }) => ({ type: 'image', data, mimeType });
@@ -64,6 +65,26 @@ function messageChunk(type, messageId, content) {
   return { sessionUpdate: `${type}_chunk`, messageId, content };
 }
 
+// Pi persists nested executions on the parent, not as separate tool results.
+// Replay their recorded inputs and status, never invent output or a file diff.
+function* replayNested(cwd, message, parentId) {
+  const children = message.nestedCalls?.calls;
+  if (!Array.isArray(children) || typeof message.toolCallId !== 'string' || !message.toolCallId) return;
+  const binding = { raw: message.toolCallId, id: parentId };
+  const seen = new Set();
+  for (const child of children.slice(0, 256)) {
+    if (typeof child?.id !== 'string' || !child.id.startsWith(binding.raw + '/') ||
+        !/^\d+(?:\/\d+)*$/.test(child.id.slice(binding.raw.length + 1)) ||
+        typeof child.name !== 'string' || !['ok', 'error', 'unfinished'].includes(child.status) || seen.has(child.id)) continue;
+    seen.add(child.id);
+    const id = bindDescendant(binding, child.id);
+    const call = toolCall(cwd, id, child.name, child.arguments);
+    yield { sessionUpdate: 'tool_call', status: 'in_progress', ...call };
+    const error = child.status === 'error' && typeof child.error === 'string' ? { content: [text(child.error)] } : undefined;
+    yield toolResult(id, error, child.status === 'ok' ? 'completed' : 'failed', call);
+  }
+}
+
 // Replay only the active branch, including entries before the last compaction.
 // Do not re-run commands, approvals or tools while importing a thread.
 export function* replay(cwd, { entries, leafId }) {
@@ -80,7 +101,9 @@ export function* replay(cwd, { entries, leafId }) {
     const id = message.piNAcpMessageId ?? entryId;
     if (message.role === 'toolResult') {
       const call = calls.get(message.toolCallId);
-      yield toolResult(call?.toolCallId ?? message.toolCallId, message, message.isError ? 'failed' : 'completed', call);
+      const parentId = call?.toolCallId ?? message.toolCallId;
+      yield* replayNested(cwd, message, parentId);
+      yield toolResult(parentId, message, message.isError ? 'failed' : 'completed', call);
       calls.delete(message.toolCallId);
       continue;
     }

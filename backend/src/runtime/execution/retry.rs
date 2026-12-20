@@ -21,17 +21,26 @@ impl Runtime {
         let node = &self.state.nodes[&request.node.id];
         let mut evidence = RetryEvidence::default();
         if !self.node_session_missing(previous) {
-            // Earlier turns in a real session do not prove that an appended
-            // input reached Pi. Never replay an opening turn on this evidence.
+            // Prepared seals the workspace, not delivery. An edited opening
+            // already has a session file, but its new branch can still be empty.
+            let edit_awaiting_delivery = || {
+                self.state.events.iter().rev().any(|e| matches!(&e.kind,
+                    EventKind::ConversationEdited { target, .. } if target == &previous.node))
+                    && !self.execution_has_session_activity(previous)
+                    && crate::session_branch::edit_awaits_input(
+                        &self.node_session_directory(previous),
+                        &previous.session_id,
+                    )
+            };
             evidence.unstarted_bound_input = retry_turn
                 && node.feedback_continuation.is_none()
                 && node.edit_execution_id.is_none()
-                && previous.pid.is_none()
-                && self.state.execution_is_preparation_only(previous)
                 && self.state.events.iter().rev().any(|e| matches!(&e.kind,
                     EventKind::Started { execution, fresh_restart: false, .. } if execution.id == previous.id))
                 && self.state.events.iter().rev().any(|e| matches!(&e.kind,
-                    EventKind::NodeInputBound { execution_id, .. } if execution_id == &previous.id));
+                    EventKind::NodeInputBound { execution_id, .. } if execution_id == &previous.id))
+                && ((previous.pid.is_none() && self.state.execution_is_preparation_only(previous))
+                    || edit_awaiting_delivery());
             return evidence;
         }
 

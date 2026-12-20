@@ -992,27 +992,6 @@ impl TranscriptDiffAccumulator {
                         record_pending(id, op, &mut pending_ops, &mut pending_order);
                     }
                 }
-                "message_update" => {
-                    let sub = &event["assistantMessageEvent"];
-                    if sub["type"] == "toolcall_end" {
-                        let tc = &sub["toolCall"];
-                        let id = tc["id"].as_str().unwrap_or_default().to_string();
-                        if id.is_empty() || settled_ids.contains(&id) {
-                            continue;
-                        }
-                        let tool_name = tc["name"].as_str().unwrap_or_default();
-                        let args = &tc["arguments"];
-                        if let Some(op) = extract_tool_op(
-                            tool_name,
-                            args,
-                            &self.target_path,
-                            worktree,
-                            repository,
-                        ) {
-                            record_pending(id, op, &mut pending_ops, &mut pending_order);
-                        }
-                    }
-                }
                 "tool_execution_end" => {
                     let id = event["toolCallId"].as_str().unwrap_or_default();
                     if !id.is_empty() && !settled_ids.insert(id.to_string()) {
@@ -1041,6 +1020,8 @@ impl TranscriptDiffAccumulator {
                         }
                     }
                 }
+                // Match the summary: only finalized declarations and actual
+                // execution events can contribute pending operations.
                 "message" | "message_end" => {
                     let msg = &event["message"];
                     if msg["role"] == "assistant" {

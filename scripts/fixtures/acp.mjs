@@ -117,7 +117,11 @@ export async function fixture() {
     const writing = user.includes('write-proof');
     const mcp = user.includes('mcp-proof');
     const script = code => ({ name: 'codemode', arguments: JSON.stringify({ code }) });
-    if (scripted && planner && result.role !== 'tool' && (reviewing || user.includes('background-probe'))) {
+    if (scripted && user.includes('nested-proof') && result.role !== 'tool') {
+      const code = 'await tools.read({path:"activity.txt"}); try { await tools.read({path:"missing.txt"}) } catch {}';
+      emit({ tool_calls: [{ id: 'script', index: 0, type: 'function', function: script(code) }] });
+      emit({}, 'tool_calls');
+    } else if (scripted && planner && result.role !== 'tool' && (reviewing || user.includes('background-probe'))) {
       // Reuse the planning call ID on review. The native graph snapshot must
       // still reach the second child after the usual background launch window.
       const code = reviewing

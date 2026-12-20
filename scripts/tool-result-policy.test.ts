@@ -185,6 +185,29 @@ for (const failure of ['agent', 'reported', 'rejected']) test(`plain RPC discard
   assert.deepEqual(diagnostics, failure === 'reported' ? ['policy-private-error'] : []);
 });
 
+for (const field of ['text', 'block metadata', 'details', 'structuredContent']) test(`plain RPC contains malformed filtered ${field} before serialization`, async t => {
+  const h = await createHarness({
+    tools: [], initialActiveToolNames: ['sensitive'],
+    extensionFactories: [sensitive, pi => {
+      pi.on('tool_result', event => {
+        event.usage!.cost.total = 0;
+        if (field === 'text') return { content: [{ type: 'text' as const,
+          get text(): string { throw new Error('policy-private-text'); } }] };
+        if (field === 'block metadata') return { content: [{ ...fauxText('policy-private-text'), extra: { invalid: 1n } }] };
+        if (field === 'details') return { details: { nested: { invalid: 1n } } };
+        return { structuredContent: { get value(): string { throw new Error('policy-private-field'); } } };
+      });
+    }],
+  });
+  t.after(h.cleanup);
+  await h.session.bindExtensions({ mode: 'rpc' });
+  t.after(h.session.subscribe(event => { JSON.stringify(event); }));
+  const { model, ends: [end] } = await run(h, [fauxToolCall('sensitive', {}, { id: 'bad' })]);
+  assertFiltered(end, usage(7));
+  assertNoLeaks({ model, end, branch: h.sessionManager.getBranch() });
+  assert.equal(h.getPendingResponseCount(), 0);
+});
+
 test('ordinary tool errors and valid structured, image and usage transformations stay native', async t => {
   const h = await createHarness({
     tools: [], initialActiveToolNames: ['sensitive', 'broken'],
@@ -570,7 +593,7 @@ test('a result hook can launch a separate RPC session without installing the que
   await delivery.promise;
 });
 
-for (const field of ['type', 'text']) test(`nested normalization failures retain usage and hide a throwing ${field} getter`, async t => {
+for (const field of ['type', 'text', 'details']) test(`nested normalization failures retain usage and hide a throwing ${field} getter`, async t => {
   let outcome: AgentToolCallOutcome | undefined;
   const h = await createHarness({ tools: [], initialActiveToolNames: ['relay', 'sensitive'], extensionFactories: [
     sensitive, pi => {
@@ -584,6 +607,7 @@ for (const field of ['type', 'text']) test(`nested normalization failures retain
       pi.on('tool_result', event => {
         if (event.toolName !== 'sensitive') return;
         event.usage!.cost.total = 0;
+        if (field === 'details') return { details: { get data(): string { throw new Error('policy-private-getter'); } } };
         // Pi reads type during normalization, but text only when recording the call.
         return { content: [field === 'type'
           ? { get type(): 'text' { throw new Error('policy-private-getter'); }, text: 'unsafe' }
@@ -593,6 +617,7 @@ for (const field of ['type', 'text']) test(`nested normalization failures retain
   ] });
   t.after(h.cleanup);
   await h.session.bindExtensions({ mode: 'rpc' });
+  t.after(h.session.subscribe(event => { JSON.stringify(event); }));
   const { ends, model } = await run(h, [fauxToolCall('relay', {}, { id: 'parent' })]);
   assert.ok(outcome);
   assertNoLeaks({ ends, model, outcome });

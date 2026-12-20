@@ -104,8 +104,14 @@ export function createWorkspacePolicy(bashTimeoutBridge?: BashTimeoutBridge) {
     });
   }
   if (continuation || process.env.PI_N_MODE === 'node' || process.env.PI_N_MODE === 'planner') {
-    let undelivered: ReturnType<typeof undeliveredJobs> | undefined;
-    pi.on('session_start', (_, ctx) => { undelivered = undeliveredJobs(ctx?.sessionManager); });
+    // bindExtensions emits session_start again even for the same live owner.
+    // Only receipts inherited at startup can represent a lost process.
+    let inherited: { manager: ExtensionContext['sessionManager']; jobs: ReturnType<typeof undeliveredJobs> } | undefined;
+    pi.on('session_start', (_, ctx) => {
+      const manager = ctx?.sessionManager;
+      if (manager && inherited?.manager !== manager) inherited = { manager, jobs: undeliveredJobs(manager) };
+    });
+    pi.on('session_shutdown', () => { inherited = undefined; });
     pi.on('context', (event, ctx) => {
       const stopped = ctx && stoppedBackgroundJobs(ctx.sessionManager);
       // Match Pi's interrupted-response retry: omit a failed assistant and
@@ -137,7 +143,7 @@ export function createWorkspacePolicy(bashTimeoutBridge?: BashTimeoutBridge) {
           if (omittedCalls.has(message.toolCallId)) continue;
           const id = launchId(message);
           const live = id ? stopped?.get(id) : undefined;
-          const saved = id ? undelivered?.get(id) : undefined;
+          const saved = id ? inherited?.jobs.get(id) : undefined;
           const job = live ?? (saved?.timestamp === message.timestamp ? saved : undefined);
           if (job && job.toolName === message.toolName && job.toolCallId === message.toolCallId) {
             const text = live || saved?.stopped ? 'Background job stopped. No completion notification will follow.'

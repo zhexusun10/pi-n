@@ -476,6 +476,8 @@ export interface TranscriptItem {
   codeModeCalls?: {
     total: number;
     failed: number;
+    /** Successful model globals have no tool execution events. */
+    models?: { index: number; name: string; status: "ok"; durationMs?: number }[];
     /** Failures without a corresponding tool execution, indexed in launch order. */
     issues?: { index: number; name: string; status: "error" | "cancelled"; error?: string; durationMs?: number }[];
   };

@@ -1839,13 +1839,6 @@ fn apply_jsonl(
             "tool_execution_start" | "tool_execution_update" => {
                 remember(acc, &event["toolCallId"], &event["toolName"], &event["args"]);
             }
-            "message_update" => {
-                let sub = &event["assistantMessageEvent"];
-                if sub["type"] == "toolcall_end" {
-                    let tc = &sub["toolCall"];
-                    remember(acc, &tc["id"], &tc["name"], &tc["arguments"]);
-                }
-            }
             "tool_execution_end" => {
                 let id = event["toolCallId"].as_str().unwrap_or_default();
                 if !id.is_empty() && acc.settled_ids.contains(id) {
@@ -1918,6 +1911,9 @@ fn apply_jsonl(
                     }
                 }
             }
+            // A streamed toolcall_end is only a proposal. Extensions can
+            // remove or replace it before dispatch, leaving no terminal event.
+            // The final assistant message still previews calls before execution.
             "message" | "message_end" => {
                 let msg = &event["message"];
                 if msg["role"] == "assistant" {

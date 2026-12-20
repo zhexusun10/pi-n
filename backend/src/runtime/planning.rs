@@ -136,14 +136,20 @@ impl Runtime {
         if current.task != old_task {
             return Err("Node task changed; reload and try again".into());
         }
-        // A review draft may have superseded every attempt of the previous
-        // task. The proposed replacement has not started and owns no session.
-        if self.state.executions.iter().any(|execution| {
-            execution.node == node
-                && (self.state.approved
-                    || execution.status == "running"
-                    || !self.state.superseded_execution_ids.contains(&execution.id))
-        }) {
+        // A graph revision can retire every attempt even on an approved Run.
+        // A pending history edit still owns its session until the next Started.
+        let editing_history = self
+            .state
+            .nodes
+            .get(node)
+            .is_some_and(|state| state.edit_execution_id.is_some());
+        if editing_history
+            || self.state.executions.iter().rev().any(|execution| {
+                execution.node == node
+                    && (execution.status == "running"
+                        || !self.state.superseded_execution_ids.contains(&execution.id))
+            })
+        {
             return Err("Node has already started; reload before editing its task".into());
         }
         let task = task.trim();

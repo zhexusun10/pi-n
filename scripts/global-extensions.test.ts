@@ -1620,14 +1620,8 @@ test('first prompt includes late MCP tools in Code Mode and discovers extension 
   }
 });
 
-test('Auto hands MCP discovery to tool search when the first request removes Code Mode', async t => {
-  const { createHarness, getToolResult, getMessageText } = await import('../pi/packages/coding-agent/test/suite/harness.ts');
-  const { default: search } = await import('../pi/packages/coding-agent/src/extensions/tool-search/index.ts');
-  const { discoveryExtensions } = await import('../engine/codemode-discovery.ts');
-  const { fauxAssistantMessage, fauxToolCall, getCurrentTools, getCurrentSystemPrompt } = await import('../pi/packages/ai/src/index.ts');
-  const f = fixture();
-  t.after(() => f.close());
-  const stub = join(f.base, 'lookup.mjs');
+function lookupServer(base: string) {
+  const stub = join(base, 'lookup.mjs');
   writeFileSync(stub, `
     import { createInterface } from 'node:readline';
     for await (const line of createInterface({ input: process.stdin })) {
@@ -1642,6 +1636,67 @@ test('Auto hands MCP discovery to tool search when the first request removes Cod
       console.log(JSON.stringify({ jsonrpc: '2.0', id, result }));
     }
   `);
+  return stub;
+}
+
+for (const selection of ['on', 'off', 'off without search']) test(`Auto lists deferred MCP namespaces exactly once when the first request switches Code Mode ${selection}`, async t => {
+  const enable = selection === 'on';
+  const { createHarness } = await import('../pi/packages/coding-agent/test/suite/harness.ts');
+  const { default: search } = await import('../pi/packages/coding-agent/src/extensions/tool-search/index.ts');
+  const { discoveryExtensions } = await import('../engine/codemode-discovery.ts');
+  const { fauxAssistantMessage, getCurrentTools, getCurrentSystemPrompt } = await import('../pi/packages/ai/src/index.ts');
+  const f = fixture();
+  t.after(() => f.close());
+  const server = { command: process.execPath, args: [lookupServer(f.base)], exposure: 'deferred' as const };
+  writeFileSync(join(f.own, 'mcp.json'), JSON.stringify({ autoEnableCodemode: false, mcpServers: { docs: server } }));
+  const discovery = discoveryExtensions('auto', f.own, () => f.global, createBashTimeoutBridge('direct'), false);
+  const h = await createHarness({
+    initialActiveToolNames: enable ? ['read'] : ['read', 'codemode'],
+    extensionFactories: [discovery.codemode, search, discovery.mcp, pi => {
+      pi.registerMcpServer('extra', server);
+      let first = true;
+      pi.on('before_agent_start', ({ systemPromptOptions }) => {
+        if (!first) return;
+        first = false;
+        systemPromptOptions.selectedTools = selection === 'off without search'
+          ? ['read'] : ['read', 'tool_search', ...(enable ? ['codemode'] : [])];
+      });
+    }],
+  });
+  t.after(async () => {
+    await h.session.extensionRunner.emit({ type: 'session_shutdown', reason: 'quit' });
+    h.cleanup();
+  });
+  await h.session.bindExtensions({ mode: 'rpc' });
+  for (const name of ['docs', 'extra']) await t.waitFor(() => assert.ok(h.session.getToolDefinition('mcp__' + name + '__lookup')));
+  assert.equal(h.session.getActiveToolNames().includes('codemode'), !enable);
+  const requests: { tools: string[]; prompt: string }[] = [];
+  h.setResponses([1, 2].map(() => context => {
+    requests.push({ tools: getCurrentTools(context.messages).map(t => t.name), prompt: getCurrentSystemPrompt(context.messages) });
+    return fauxAssistantMessage('done');
+  }));
+  await h.session.prompt('first', { source: 'rpc' });
+  await h.session.prompt('again', { source: 'rpc' });
+  assert.equal(requests.length, 2);
+  for (const { tools, prompt } of requests) {
+    assert.ok(tools.includes('tool_search'));
+    assert.equal(tools.includes('codemode'), enable);
+    for (const name of ['docs', 'extra']) {
+      const namespace = 'mcp__' + name;
+      assert.equal(prompt.split(namespace).length, 2, prompt);
+      assert.ok(prompt.includes(namespace + (enable ? '' : ' (tool_search)') + ': Find documents'));
+    }
+  }
+});
+
+test('Auto hands MCP discovery to tool search when the first request removes Code Mode', async t => {
+  const { createHarness, getToolResult, getMessageText } = await import('../pi/packages/coding-agent/test/suite/harness.ts');
+  const { default: search } = await import('../pi/packages/coding-agent/src/extensions/tool-search/index.ts');
+  const { discoveryExtensions } = await import('../engine/codemode-discovery.ts');
+  const { fauxAssistantMessage, fauxToolCall, getCurrentTools, getCurrentSystemPrompt } = await import('../pi/packages/ai/src/index.ts');
+  const f = fixture();
+  t.after(() => f.close());
+  const stub = lookupServer(f.base);
   const server = { command: process.execPath, args: [stub], toolExposure: { secret: 'hidden' as const } };
   const config = JSON.stringify({ mcpServers: { docs: server } });
   writeFileSync(join(f.own, 'mcp.json'), config);

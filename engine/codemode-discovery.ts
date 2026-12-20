@@ -13,7 +13,7 @@ export function discoveryExtensions(preference: CodeMode, directory: string, glo
   bridge: BashTimeoutBridge, shared: boolean) {
   let mode = preference;
   let syncCommand: ((ctx: ExtensionContext) => void) | undefined;
-  let switchToSearch: ((options: LoadoutOptions) => void) | undefined;
+  let projectMcp: ((options: LoadoutOptions, fallback?: 'scripts' | 'auto') => void) | undefined;
 
   const codemode = (pi: ExtensionAPI) => {
     let pinned = false;
@@ -43,17 +43,17 @@ export function discoveryExtensions(preference: CodeMode, directory: string, glo
         // Pi snapshots executable tools before agent_start, but projects hidden
         // declarations afterwards. Lock the bit before any agent_start handler
         // can switch just one side of that request. Persist only once it starts.
-        if (!pinned) {
-          const previous = mode;
-          mode = effectiveMode(options.selectedTools);
-          if (previous !== 'off' && mode === 'off') switchToSearch?.(options);
-        }
-        // Neither search nor scripts can reach the listed servers when
-        // the corresponding CLI tools were explicitly excluded.
-        if (switchToSearch && mode === 'off' && !options.selectedTools.includes('tool_search')) {
-          delete options.sections[MCP_SERVERS_SECTION];
-        }
+        const previous = mode;
+        if (!pinned) mode = effectiveMode(options.selectedTools);
+        // Capture the provisional mode before refreshing Bash can rebuild
+        // the active tool set. A CLI exclusion can also prevent activation.
+        const fallback = previous !== 'off' && mode === 'off'
+          ? (options.sections.codemode !== undefined || pi.getActiveTools().includes('codemode') ? 'scripts' : 'auto')
+          : undefined;
         refresh?.(options);
+        // Pi's earlier MCP pass saw the provisional script section. Reconcile
+        // both lists against the same final selection, in either direction.
+        projectMcp?.(options, fallback);
       });
     });
     pi.on('session_shutdown', () => {
@@ -130,26 +130,52 @@ export function discoveryExtensions(preference: CodeMode, directory: string, glo
     // remove Code Mode from the first request. Redirect its session-local
     // configs as well as this already-rendered prompt. Both indirect exposures
     // register the same deferred tools; do not reconnect or re-register them.
-    switchToSearch = options => {
-      if (autoEnableCodemode === false && !pi.getActiveTools().includes('codemode')) return;
+    projectMcp = (options, fallback) => {
+      if (!files.length && !registered.size) return;
       // File definitions take precedence over extension registrations, even
       // when the names only coincide after Pi normalizes their namespaces.
       const servers = new Map(registered);
       for (const entry of files) servers.set(mcpNamespace(entry.name), entry);
-      const entries = [...servers.values()];
-      if (!entries.some(({ config }) => config.enabled !== false && (
-        (config.exposure ?? 'codemode') === 'codemode' || Object.values(config.toolExposure ?? {}).includes('codemode')
-      ))) return;
       const tools = pi.getAllTools();
-      if (!tools.some(tool => tool.name === 'tool_search' && tool.reachesTools && tool.exposure !== 'hidden')) return;
-      if (!options.selectedTools.includes('tool_search')) options.selectedTools = [...options.selectedTools, 'tool_search'];
+      const search = tools.some(tool => tool.name === 'tool_search' && tool.reachesTools && tool.exposure !== 'hidden');
+      if (fallback && search && (fallback === 'scripts' || autoEnableCodemode !== false)) {
+        let needsSearch = false;
+        for (const { config } of servers.values()) {
+          if (config.enabled === false) continue;
+          const exposures = [config.exposure ?? 'codemode', ...Object.values(config.toolExposure ?? {})];
+          if (exposures.includes('codemode')) {
+            // Only the projected copies that the live extension owns change.
+            Object.assign(config, applyMcpExposure(config, 'off', autoEnableCodemode));
+            needsSearch = true;
+          } else if (fallback === 'scripts' && exposures.includes('deferred')) needsSearch = true;
+        }
+        if (needsSearch && !options.selectedTools.includes('tool_search')) {
+          options.selectedTools = [...options.selectedTools, 'tool_search'];
+        }
+      }
+
+      // Deferred-only servers need no exposure change, but still need their
+      // listing back when the provisional codemode section disappears.
+      if (mode === 'off' && (!search || !options.selectedTools.includes('tool_search'))) {
+        delete options.sections[MCP_SERVERS_SECTION];
+        return;
+      }
+      const listed = new Set<string>();
+      if (options.sections.codemode !== undefined) {
+        const hidden = mode === 'only' ? new Set(options.selectedTools) : undefined;
+        for (const { namespace } of pi.getPendingNamespaces()) listed.add(namespace.name);
+        for (const tool of tools) {
+          if (tool.namespace && (tool.exposure === 'codemode' || tool.exposure === 'deferred' ||
+              (tool.exposure === 'direct' && hidden?.has(tool.name)))) {
+            listed.add(tool.namespace.name);
+          }
+        }
+      }
       const namespaces = new Map(tools.map(tool => [tool.namespace?.name, tool.namespace]));
-      const section = renderServersSection(entries.map(entry => {
-        // Change only the projected copies that the live MCP extension owns.
-        Object.assign(entry.config, applyMcpExposure(entry.config, 'off', autoEnableCodemode));
-        return { entry, connection: namespaces.get(mcpNamespace(entry.name)) };
-      }));
+      const section = renderServersSection([...servers].flatMap(([name, entry]) =>
+        listed.has(name) ? [] : [{ entry, connection: namespaces.get(name) }]));
       if (section) options.sections[MCP_SERVERS_SECTION] = section;
+      else delete options.sections[MCP_SERVERS_SECTION];
     };
     await createMcpExtension({
       loadConfig: ctx => {

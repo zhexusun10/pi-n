@@ -25,7 +25,7 @@ import {
   createBashTimeoutBridge, createCodemodeExtension, createBashToolDefinition, createLocalBashOperations, loadBundledSimpleTimeout,
   createReadToolDefinition, createWriteToolDefinition, createEditToolDefinition,
   assertCurrentPiDirectories, assertCurrentPiSettings, DefaultPackageManager, installQueueIdentity,
-  obj, runPiCli, type TimeoutTool,
+  obj, runPiCli, scriptContext, type TimeoutTool,
 } from '../engine/pi-compat.ts';
 
 test('Pi session export CLI writes only the resumable active branch without changing its source', () => {
@@ -1147,10 +1147,13 @@ for (const launch of ['explicit', 'steer']) test(`stopping a background codemode
   t.after(installQueueIdentity());
   const bridge = createBashTimeoutBridge('direct');
   const started = Promise.withResolvers<void>();
+  const priorMode = process.env.PI_N_MODE;
+  process.env.PI_N_MODE = 'node';
+  t.after(() => { if (priorMode === undefined) delete process.env.PI_N_MODE; else process.env.PI_N_MODE = priorMode; });
   let resultHooks = 0;
   const harness = await createHarness({
     initialActiveToolNames: ['codemode'],
-    extensionFactories: [pi => {
+    extensionFactories: [createWorkspacePolicy(), pi => {
       withBackgroundCodemode(pi, bridge, false).registerTool({
         name: 'codemode', label: 'Script', description: 'Test sandbox', parameters: obj({ code: { type: 'string' } }),
         async execute(_id, _args, signal) {
@@ -1191,7 +1194,17 @@ for (const launch of ['explicit', 'steer']) test(`stopping a background codemode
   const owner = bridge.jobs;
   await session.bindExtensions({ mode: 'rpc' });
   assert.ok(bridge.jobs === owner, 'rebinding a live session must keep the same /bg registry');
+  const projected = async () => (await session.extensionRunner.emitContext(session.messages))
+    .find(m => m.role === 'toolResult' && m.toolCallId === 'stop');
+  assert.deepEqual(await projected(), getToolResult(harness, 'codemode'), 'a live receipt is not a lost job after rebind');
+  // Release the RPC owner on both sides of a quiet stop. Neither the
+  // native prompt nor a subsequent RPC prompt should promise a wake.
+  if (launch === 'explicit') await session.bindExtensions({ mode: 'print' });
   assert.ok(await bridge.jobs!.stop(jobId));
+  if (launch === 'steer') await session.bindExtensions({ mode: 'print' });
+  assert.match(JSON.stringify(await projected()), /Background job stopped/);
+  await session.bindExtensions({ mode: 'rpc' });
+  assert.match(JSON.stringify(await projected()), /Background job stopped/);
   const entries = session.sessionManager.getBranch();
   const stop = entries.find(entry => entry.type === 'custom' && entry.customType === 'pi-n:background-stop');
   assert.ok(stop?.type === 'custom');
@@ -1391,6 +1404,68 @@ for (const role of ['direct', 'node']) test(`foreground codemode records child u
   assert.match(getMessageText(result), /Script timed out/);
   assert.equal(result.usage?.totalTokens, 83);
   assert.ok(!h.sessionManager.getBranch().some(entry => entry.type === 'usage'), 'no separate foreground charge');
+});
+
+for (const launch of ['direct', 'node', 'explicit', 'steer']) test(`codemode reconciles cancelled model usage once (${launch})`, { timeout: 10000 }, async t => {
+  const { createHarness, getToolResult } = await import('../pi/packages/coding-agent/test/suite/harness.ts');
+  const { fauxAssistantMessage, fauxToolCall } = await import('../pi/packages/ai/src/index.ts');
+  const bridge = createBashTimeoutBridge(launch === 'node' ? 'node' : 'direct');
+  const h = await createHarness({
+    initialActiveToolNames: ['codemode'],
+    extensionFactories: [pi => createCodemodeExtension()(withBackgroundCodemode(pi, bridge, false))],
+  });
+  t.after(async () => { await bridge.jobs?.shutdown(); h.cleanup(); });
+  await h.session.bindExtensions({ mode: 'rpc' });
+  const registry = h.session.extensionRunner.createContext().modelRegistry;
+  t.mock.method(registry, 'getModelOfType', (type: string, provider: string, id: string) => ({ type, provider, id }));
+  const started = Promise.withResolvers<void>();
+  const delivered = Promise.withResolvers<void>();
+  h.session.sendCustomMessage = async () => { delivered.resolve(); };
+  const base = fauxAssistantMessage('').usage;
+  const usage = (input: number) => ({ ...base, input, totalTokens: input, cost: { ...base.cost, total: input / 100 } });
+  const afterAbort = async (signal: AbortSignal) => {
+    started.resolve();
+    if (!signal.aborted) await new Promise(resolve => signal.addEventListener('abort', resolve, { once: true }));
+    await new Promise(resolve => setTimeout(resolve, 60));
+  };
+  registry.classify = async ({ api, provider, id }, _context, options) => {
+    if (id !== 'early') await afterAbort(options!.signal!);
+    return { api, provider, model: id, answers: {}, timestamp: Date.now(),
+      usage: usage(id === 'early' ? 2 : 13), stopReason: id === 'early' ? 'stop' : 'aborted' };
+  };
+  registry.generateImages = async ({ api, provider, id }, _context, options) => {
+    await afterAbort(options!.signal!);
+    return { api, provider, model: id, output: [], timestamp: Date.now(),
+      usage: { ...usage(5), imageOutput: 4 }, stopReason: 'aborted' };
+  };
+  const code = `// @options: {"timeout_ms":1000${launch === 'explicit' ? ',"background":true' : ''}}
+    const classify = id => models.classify({ provider: 'test', id }, { state: {}, questions: {
+      q: { type: 'bool', instructions: '?', criteria: { true: 'yes', false: 'no' } }
+    } });
+    await classify('early');
+    await Promise.all([classify('late'), models.generateImages({ provider: 'test', id: 'image' },
+      { input: [{ type: 'text', text: 'test' }] })]);`;
+  h.setResponses([fauxAssistantMessage([fauxToolCall('codemode', { code })], { stopReason: 'toolUse' }), fauxAssistantMessage('done')]);
+  const turn = h.session.prompt('run', { source: 'rpc' });
+  if (launch === 'steer') {
+    await started.promise;
+    await h.session.steer('continue', undefined, { source: 'rpc' });
+  }
+  await turn;
+  const result = getToolResult(h, 'codemode');
+  const background = launch === 'steer' || launch === 'explicit';
+  if (background) {
+    const log = (result.details as { fullOutputPath?: string }).fullOutputPath;
+    if (log) t.after(() => rmSync(log, { force: true }));
+    await delivered.promise;
+    assert.equal(result.usage, undefined);
+  } else assert.equal(result.isError, true);
+  const extra = h.sessionManager.getBranch().flatMap(e => e.type === 'usage' && e.kind === 'codemode' ? [e.usage] : []);
+  assert.equal(extra.length, background ? 1 : 0);
+  const charge = result.usage ?? extra[0];
+  assert.equal(charge.totalTokens, 20);
+  assert.equal(charge.imageOutput, 4);
+  assert.ok(Math.abs(charge.cost.total - 0.20) < 1e-10);
 });
 
 test('a foreground codemode result cannot be promoted while an aborted child is cleaning up', { timeout: 10000 }, async t => {
@@ -2721,6 +2796,51 @@ test('bundled pi-trim defaults to aggressive and honors branch modes on tree cha
     else process.env.PI_CODING_AGENT_DIR = previousAgentDir;
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('Pi Code Mode boundaries expose the scoped recorder and retain model charges past the drain limit', async t => {
+  const { createHarness } = await import('../pi/packages/coding-agent/test/suite/harness.ts');
+  const { NestedToolCallRunner, NestedCallRecorder } = await import('../pi/packages/coding-agent/src/core/nested-tool-calls.ts');
+  const { fauxAssistantMessage } = await import('../pi/packages/ai/src/index.ts');
+  // These upstream details have no public equivalent. Fail a Pi upgrade
+  // here rather than discovering a silently missing hook during a live run.
+  for (const method of ['_setActiveTools', '_preparePromptAndToolLoadout', '_afterToolCall']) {
+    assert.equal(typeof Reflect.get(AgentSession.prototype, method), 'function', method);
+  }
+  const runner = new NestedToolCallRunner({
+    getTools: () => [], isSequential: () => false, emit: async () => {},
+    async runToolCall() { throw new Error('No tool expected'); },
+  });
+  assert.ok(Reflect.get(runner, 'scopes') instanceof Map);
+  assert.equal(typeof NestedCallRecorder.prototype.addUsage, 'function');
+  const h = await createHarness();
+  t.after(h.cleanup);
+  await h.session.bindExtensions({ mode: 'rpc' });
+  const ctx = h.session.extensionRunner.createToolContext('late', undefined);
+  const registry = ctx.modelRegistry;
+  const release = Promise.withResolvers<void>();
+  const usage = { ...fauxAssistantMessage('').usage, input: 19, totalTokens: 19 };
+  registry.classify = async ({ api, provider, id }) => {
+    await release.promise;
+    return { api, provider, model: id, timestamp: Date.now(), answers: {}, stopReason: 'aborted', usage };
+  };
+  const charges: number[] = [];
+  const result = { content: [], details: { calls: [] } };
+  const script = scriptContext(ctx, { toolCallId: 'late', background: false, result },
+    { appendUsage: record => { charges.push(record.usage.totalTokens); } });
+  assert.notEqual(script.modelRegistry, registry);
+  const model = { ...h.getModel(), type: 'classifier' as const, api: 'typesafe-system-one' as const, compat: undefined };
+  const call = script.modelRegistry.classify(model, { state: {}, questions: {} }, { signal: AbortSignal.abort() });
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const drain = script.drain();
+  t.mock.timers.tick(2500);
+  await drain;
+  t.mock.timers.reset();
+  assert.deepEqual(charges, []);
+  release.resolve();
+  await call;
+  assert.deepEqual(charges, [19]);
+  assert.equal(Object.hasOwn(result, 'usage'), false);
 });
 
 test('Pi SDK surface required by Pi^n remains available', () => {

@@ -434,6 +434,39 @@ fn chunked_stream_keeps_pending_calls_and_settles_on_the_next_chunk() {
 }
 
 #[test]
+fn file_activity_ignores_streamed_calls_removed_before_dispatch() {
+    let events = [
+        r#"{"type":"message_update","assistantMessageEvent":{"type":"toolcall_end","toolCall":{"id":"dup","name":"write","arguments":{"path":"removed.txt","content":"old"}}}}"#,
+        r#"{"type":"message_update","assistantMessageEvent":{"type":"toolcall_end","toolCall":{"id":"repaired","name":"write","arguments":{"path":"kept.txt","content":"new"}}}}"#,
+        r#"{"type":"message_end","message":{"role":"assistant","content":[{"type":"toolCall","id":"repaired","name":"write","arguments":{"path":"kept.txt","content":"new"}}]}}"#,
+        r#"{"type":"tool_execution_end","toolName":"write","toolCallId":"repaired","isError":false}"#,
+        r#"{"type":"message_update","assistantMessageEvent":{"type":"toolcall_end","toolCall":{"id":"last","name":"write","arguments":{"path":"last.txt","content":"old"}}}}"#,
+        r#"{"type":"message_end","message":{"role":"assistant","content":[]}}"#,
+    ];
+    let mut acc = ChangeAccumulator {
+        process_alive: true,
+        ..Default::default()
+    };
+    for (i, line) in events.iter().enumerate() {
+        apply_jsonl(&mut acc, line, "worker", "exec", "/repo", "/repo", true);
+        if i == 2 {
+            let pending = accumulator_summary(&acc);
+            assert_eq!(pending.total_files, 1);
+            assert_eq!(pending.active_file_path.as_deref(), Some("kept.txt"));
+        }
+    }
+    let log = events.join("\n");
+    let summary = accumulator_summary(&acc);
+    assert!(!summary.is_running);
+    assert_eq!(summary.total_files, 1);
+    assert_eq!(summary.files[0].path, "kept.txt");
+    for path in ["removed.txt", "kept.txt", "last.txt"] {
+        let diff = file_diff::compute_transcript_file_diff(&log, path, "/repo", "/repo", true, 100);
+        assert_eq!(diff.is_some(), path == "kept.txt", "{path}");
+    }
+}
+
+#[test]
 fn bash_reuses_pending_scan_across_chunks_and_invalidates_on_command_change() {
     use serde_json::json;
 

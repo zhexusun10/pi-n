@@ -23,12 +23,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - `--no-mcp` now prevents Pi^n from connecting to MCP servers. If an extension turns off Code Mode before the first request, eligible MCP tools remain available through tool search.
+- Rebinding an RPC session keeps running jobs active and stopped jobs marked as stopped, even across mode changes. Code Mode counts usage reported by classifiers and image models during cancellation.
+- Switching Code Mode on or off before the first request now lists deferred MCP servers once. Script cards keep model successes and failures visible without duplicating cancelled tools, and ACP restores nested calls when reopening a session.
 - Code Mode picks up in-place changes to tool parameters. Streamed child calls keep the same IDs as their final results when a provider reuses a call ID.
 - Timed-out foreground scripts retain usage reported by cancelled tools. A malformed result from an extension now fails a background script instead of leaving it running indefinitely.
-- Compile can resume a revised node paused before its new session starts. Editing a node task now keeps messages and images queued before its first run.
+- After a graph revision, you can edit a Compile node’s task while it waits to rerun, even if the graph is already approved.
+- Compile can resume a revised node paused before its new session starts. Task edits keep queued messages and images even when a retry delivered the opening turn. Pausing after workspace preparation no longer skips an undelivered edit on resume.
 - RPC calls keep their streamed identity, usage and file evidence when a provider repeats an ID or an extension reorders, removes or inserts calls. An inserted copy no longer takes the original call's place. Removed calls no longer leave interrupted cards in Direct or Planner.
-- A failed result filter no longer hides successful writes or edits from **File changes**. Background Bash commands report an error instead of hanging if an extension returns unreadable text.
-- Changing session mode no longer drops running RPC results, file observations or background notifications. Failed filters and malformed nested results return a generic error without losing recorded usage.
+- **File changes** ignores streamed calls removed before dispatch and keeps successful writes and edits even if a result filter fails. Background Bash commands report an error instead of hanging if an extension returns unreadable text.
+- Changing session mode no longer drops running RPC results, file observations or background notifications. Malformed filtered content or metadata now fails only the affected tool call without losing recorded usage.
 - Literal messages starting with `/` now move running tools to the background when sent as steers, just like other messages.
 - Failed RPC startup stops pending prompts and drains background scripts, including their usage, even before a launch receipt is issued.
 - SDK sessions can start and steer background scripts from another session's result handler without installing the queue identity adapter.

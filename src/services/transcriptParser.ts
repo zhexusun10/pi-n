@@ -647,7 +647,7 @@ export function parseTranscriptChunkLines(
           const orphanResult = typeof id === "string" && id &&
             (toolReadImage(message.toolName, message.content) ||
               (message.toolName === "codemode" && (message.details?.backgroundStatus ||
-                message.details?.piNCalls?.issues?.length || message.details?.calls?.length)))
+                message.details?.piNCalls?.issues?.length || message.details?.piNCalls?.models?.length || message.details?.calls?.length)))
             && findToolCallIndex(currentItems, id) < 0 && (!tailItems || findToolCallIndex(tailItems, id) < 0);
           if (pendingTools.has(id) || orphanResult) {
             pushSessionMessage(message, undefined, undefined, rawRange);

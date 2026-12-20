@@ -76,27 +76,26 @@ function withScriptExecution(tool: ScriptTool, bridge: SessionJobBridge, pi: Ext
       // Without an owning model call, RPC must stay in Pi's normal result
       // pipeline. Never detach an unfiltered result, even on an explicit launch.
       const standalone = options?.background && !jobs?.rpc && ctx?.mode !== 'rpc';
-      if (!jobs || (!handoff && !standalone)) {
-        if (ctx?.mode !== 'rpc') return tool.execute(id, input, signal, onUpdate, ctx);
-        // Node and ACP have no job registry, but a timed-out sandbox can
-        // still leave metered child calls finishing their abort handlers.
-        const context = scriptContext(ctx, { toolCallId: id, background: false }, pi);
-        return tool.execute(id, input, signal, onUpdate, context).finally(context.drain);
-      }
+      const owner = (handoff || standalone) ? jobs : undefined;
+      if (!owner && ctx?.mode !== 'rpc') return tool.execute(id, input, signal, onUpdate, ctx);
 
       // Capture the nested call scope before the first child, not when the
       // steer arrives: the very same sandbox and calls must survive the turn.
-      const script: ScriptJob = { toolCallId: id, binding: handoff?.binding, background: !!options?.background };
+      const script: ScriptJob = { toolCallId: id, binding: handoff?.binding, background: !!owner && !!options?.background };
       const command = `codemode ${id}`;
       const context = scriptContext(ctx, script, pi);
       let update = onUpdate;
-      const execute = async (jobSignal: AbortSignal) => {
+      const execute = async (jobSignal?: AbortSignal) => {
         const result = await tool.execute(id, input, jobSignal, partial => update?.(partial), context);
-        script.result = result;
-        return result;
+        // Cleanup can reconcile late model charges before filtering. Keep
+        // that write local even if an SDK host returns a shared result.
+        script.result = { ...result };
+        return script.result;
       };
+      // Node and ACP need the same bounded cleanup even without a job registry.
+      if (!owner) return execute(signal).finally(context.drain);
       if (!script.background && handoff) {
-        return jobs.foreground.run<ScriptResult>({
+        return owner.foreground.run<ScriptResult>({
           toolCallId: id, command, signal, script, handoff, execute, drain: context.drain,
           receipt(jobId) {
             script.background = true;
@@ -123,7 +122,7 @@ function withScriptExecution(tool: ScriptTool, bridge: SessionJobBridge, pi: Ext
         script.result = result;
         return result;
       };
-      return jobs.foreground.startScript(script, signal, run, scriptReceipt)
+      return owner.foreground.startScript(script, signal, run, scriptReceipt)
         .finally(() => { update = undefined; });
     },
   };

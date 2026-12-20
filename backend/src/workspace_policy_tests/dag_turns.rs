@@ -418,6 +418,39 @@ fn dag_turn_resolving_private_conflict_preserves_failed_handoff_across_restart()
 }
 
 #[test]
+fn dag_turn_revised_downstream_task_is_editable_until_dispatch() {
+    let mut plan = planned(&["a", "b"], &[], &[("a", "b")]);
+    let (_temp, _source, mut rt) = adaptive(false, plan.clone(), true, 1);
+    let a = rt.jobs().unwrap().remove(0);
+    finish_shared(&mut rt, &a, "");
+    let b = rt.jobs().unwrap().remove(0);
+    finish_shared(&mut rt, &b, "");
+    assert!(rt.jobs().unwrap().is_empty());
+
+    plan.nodes[0].task = "revised a".into();
+    rt.revise_graph(plan, PlanningSummary::default()).unwrap();
+    let revised_a = rt.jobs().unwrap().remove(0);
+    assert_eq!(revised_a.execution.node, "a");
+    assert!(rt.state.approved);
+    assert!(rt.state.superseded_execution_ids.contains(&b.execution.id));
+    rt.intervene("b", "queued detail").unwrap();
+    rt.update_unstarted_node_task("b", "b", "revised b").unwrap();
+
+    rt.state = rt.store.load(&rt.state.run_id).unwrap();
+    finish_shared(&mut rt, &revised_a, "");
+    let revised_b = rt.jobs().unwrap().remove(0);
+    assert_eq!(revised_b.task, "revised b\n\nqueued detail");
+    assert_ne!(revised_b.execution.session_id, b.execution.session_id);
+    assert!(rt
+        .update_unstarted_node_task("b", "revised b", "too late")
+        .is_err());
+    finish_shared(&mut rt, &revised_b, "");
+    assert!(rt
+        .update_unstarted_node_task("b", "revised b", "too late")
+        .is_err());
+}
+
+#[test]
 fn dag_turn_revised_opening_pause_requires_evidence_from_the_new_session() {
     for active in [false, true] {
         let mut plan = planned(&["worker"], &[], &[]);
@@ -461,17 +494,138 @@ fn dag_turn_revised_opening_pause_requires_evidence_from_the_new_session() {
     }
 }
 
-#[test]
-fn dag_turn_revised_opening_task_card_keeps_claimed_messages() {
-    let plan = planned(&["worker"], &[], &[]);
-    let (_temp, _source, mut rt) = adaptive(false, plan, true, 1);
-    let image = ImageAttachment {
+fn opening_image() -> ImageAttachment {
+    ImageAttachment {
         r#type: "image".into(),
         mime_type: "image/png".into(),
         data: "AAAA".into(),
         name: None,
         original_path: None,
-    };
+    }
+}
+
+fn persist_shared_opening(rt: &mut Runtime, job: &Job) -> PathBuf {
+    let e = &job.execution;
+    let origin = job.resume_execution_id.as_ref().unwrap_or(&e.id);
+    let dir = rt.root.join("sessions").join(origin);
+    fs::create_dir_all(&dir).unwrap();
+    let file = dir.join(format!("test_{}.jsonl", e.session_id));
+    let mut content = vec![serde_json::json!({"type":"text","text":job.task})];
+    for image in job.images.iter().flatten() {
+        content.push(serde_json::json!(image));
+    }
+    let header = serde_json::json!({"type":"session", "version":3, "piNFormat":1,
+        "piNRunId":rt.state.run_id, "id":e.session_id, "cwd":e.worktree});
+    let turn = serde_json::json!({"type":"message", "id":"opening", "parentId":null,
+        "message":{"role":"user", "content":content, "timestamp":e.started_at}});
+    fs::write(&file, format!("{header}\n{turn}\n")).unwrap();
+    rt.emit(EventKind::Output {
+        execution_id: e.id.clone(),
+        text: format!("{turn}\n"),
+    })
+    .unwrap();
+    finish_shared(rt, job, "");
+    assert!(rt.jobs().unwrap().is_empty());
+    file
+}
+
+fn pause_prepared_opening(rt: &mut Runtime, job: &Job) {
+    rt.emit(EventKind::Prepared {
+        execution_id: job.execution.id.clone(),
+        head: String::new(),
+    })
+    .unwrap();
+    rt.request_execution_stop(Some("worker")).unwrap();
+    rt.finish(&job.execution, Err("paused".into())).unwrap();
+    assert!(rt.jobs().unwrap().is_empty());
+    rt.state = rt.store.load(&rt.state.run_id).unwrap();
+    rt.resume_node("worker").unwrap();
+}
+
+#[test]
+fn dag_turn_revised_opening_edit_pause_checks_delivery_on_the_edited_branch() {
+    for delivered in [false, true] {
+        let plan = planned(&["worker"], &[], &[]);
+        let (_temp, _source, mut rt) = adaptive(false, plan, true, 1);
+        rt.intervene_with_images("worker", "constraint", Some(vec![opening_image()]))
+            .unwrap();
+        let first = rt.jobs().unwrap().remove(0);
+        let file = persist_shared_opening(&mut rt, &first);
+        rt.edit_node_message("worker", &first.execution.id, "worker", "edited", None)
+            .unwrap();
+        let edited = rt.jobs().unwrap().remove(0);
+        assert_eq!(edited.task, "edited\n\nconstraint");
+        let append = |mut entry: serde_json::Value| {
+            let history = fs::read_to_string(&file).unwrap();
+            let tip: serde_json::Value =
+                serde_json::from_str(history.lines().last().unwrap()).unwrap();
+            entry["parentId"] = tip["id"].clone();
+            fs::write(&file, format!("{history}{entry}\n")).unwrap();
+        };
+        if delivered {
+            // Pi persisted the user message, but no output made it into the Run log.
+            append(serde_json::json!({"type":"message","id":"replacement",
+                "message":{"role":"user","content":edited.task,"timestamp":edited.execution.started_at}}));
+        }
+        pause_prepared_opening(&mut rt, &edited);
+        let retry = rt.jobs().unwrap().remove(0);
+        assert_eq!(retry.execution.session_id, edited.execution.session_id);
+        assert_eq!(retry.continuation, delivered);
+        if delivered {
+            assert!(retry.task.is_empty() && retry.images.is_none());
+        } else {
+            assert_eq!(retry.task, edited.task);
+            assert_eq!(retry.images, Some(vec![opening_image()]));
+        }
+
+        // Session metadata can be appended on startup in either case. A
+        // second pause must neither consume the input nor resurrect it.
+        append(serde_json::json!({"type":"session_info","name":"Worker","id":"info"}));
+        pause_prepared_opening(&mut rt, &retry);
+        let again = rt.jobs().unwrap().remove(0);
+        assert_eq!(again.continuation, delivered);
+        assert_eq!(again.task, retry.task);
+        assert_eq!(again.images, retry.images);
+    }
+}
+
+#[test]
+fn dag_turn_revised_opening_task_edit_locates_the_retry_that_delivered_it() {
+    for edit_retry in [false, true] {
+        let plan = planned(&["worker"], &[], &[]);
+        let (_temp, _source, mut rt) = adaptive(false, plan, true, 1);
+        rt.intervene_with_images("worker", "constraint", Some(vec![opening_image()]))
+            .unwrap();
+        let first = rt.jobs().unwrap().remove(0);
+        pause_prepared_opening(&mut rt, &first);
+        // Force distinct execution windows; the first one has no persisted user row.
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        let retry = rt.jobs().unwrap().remove(0);
+        assert_eq!(first.task, retry.task);
+        persist_shared_opening(&mut rt, &retry);
+        let selected = if edit_retry { &retry } else { &first };
+        rt.edit_node_message("worker", &selected.execution.id, "worker", "edited", None)
+            .unwrap();
+        rt.state = rt.store.load(&rt.state.run_id).unwrap();
+        assert!(rt
+            .state
+            .superseded_execution_ids
+            .contains(&first.execution.id));
+        assert!(rt
+            .state
+            .superseded_execution_ids
+            .contains(&retry.execution.id));
+        let edited = rt.jobs().unwrap().remove(0);
+        assert_eq!(edited.task, "edited\n\nconstraint");
+        assert_eq!(edited.images, Some(vec![opening_image()]));
+    }
+}
+
+#[test]
+fn dag_turn_revised_opening_task_card_keeps_claimed_messages() {
+    let plan = planned(&["worker"], &[], &[]);
+    let (_temp, _source, mut rt) = adaptive(false, plan, true, 1);
+    let image = opening_image();
     rt.intervene("worker", "first constraint").unwrap();
     rt.intervene_with_images("worker", "second constraint", Some(vec![image.clone()]))
         .unwrap();
@@ -485,28 +639,7 @@ fn dag_turn_revised_opening_task_card_keeps_claimed_messages() {
     let original_claims = claims(&rt);
     let job = rt.jobs().unwrap().remove(0);
     let e = &job.execution;
-    let dir = rt.root.join("sessions").join(&e.id);
-    fs::create_dir_all(&dir).unwrap();
-    let entries = [
-        serde_json::json!({"type":"session", "version":3, "piNFormat":1, "piNRunId":rt.state.run_id, "id":e.session_id, "cwd":e.worktree}),
-        serde_json::json!({"type":"message", "id":"opening", "parentId":null,
-            "message":{"role":"user", "content":[{"type":"text","text":job.task},image], "timestamp":e.started_at}}),
-    ];
-    fs::write(
-        dir.join(format!("test_{}.jsonl", e.session_id)),
-        entries
-            .iter()
-            .map(|entry| format!("{entry}\n"))
-            .collect::<String>(),
-    )
-    .unwrap();
-    rt.emit(EventKind::Output {
-        execution_id: e.id.clone(),
-        text: format!("{}\n", entries[1]),
-    })
-    .unwrap();
-    finish_shared(&mut rt, &job, "");
-    assert!(rt.jobs().unwrap().is_empty());
+    persist_shared_opening(&mut rt, &job);
 
     // The task card knows the graph task, not the combined Pi prompt.
     rt.edit_node_message("worker", &e.id, "worker", "updated task", None)
@@ -522,6 +655,11 @@ fn dag_turn_revised_opening_task_card_keeps_claimed_messages() {
         }
     ));
     assert_eq!(claims(&rt), original_claims);
+    // Branching the conversation also retires the old attempt, but the
+    // replacement is already bound to the edited turn.
+    assert!(rt
+        .update_unstarted_node_task("worker", "updated task", "other task")
+        .is_err());
     let next = rt.jobs().unwrap().remove(0);
     assert_eq!(next.task, job.task.replacen("worker", "updated task", 1));
     assert_eq!(next.images, Some(vec![image]));

@@ -343,7 +343,7 @@ impl Runtime {
             return Err("Enter a replacement message".into());
         }
         let standalone = self.validate_node_turn(node, false)? == TurnIntent::Standalone;
-        let anchor = self
+        let selected = self
             .state
             .executions
             .iter()
@@ -352,8 +352,30 @@ impl Runtime {
                     && execution.node == node
                     && (execution.completed_at.is_some() || execution.status == "running")
             })
-            .ok_or("Select an active node message to edit")?
-            .clone();
+            .ok_or("Select an active node message to edit")?;
+        // An opening can be claimed by one attempt and delivered by a retry.
+        // Branch at the original claim, but locate the Pi row in the writer's log.
+        let task_card = if !self.is_serial()
+            && user_turn_offset.is_none()
+            && selected_version.is_none()
+            && !self.state.superseded_execution_ids.contains(&selected.id)
+        {
+            self.state
+                .graph
+                .nodes
+                .iter()
+                .find(|n| n.id == node && n.task.trim() == old_text.trim())
+                .map(|n| n.task.as_str())
+        } else {
+            None
+        };
+        let (anchor, delivery) = if task_card.is_some() {
+            self.opening_attempts(selected)
+        } else {
+            (selected, selected)
+        };
+        let execution_id = anchor.id.clone();
+        let recovered_opening = anchor.id != delivery.id;
         // Batch selection decides whether this edit needs private E/L evidence.
         // Source execution must not load a dormant private environment just to
         // branch a conversation; private admission validates it at dispatch.
@@ -424,14 +446,14 @@ impl Runtime {
         }
         // A retained prefix only ever resolves a user row inside itself; a live
         // edit reads the whole log because it must prove the row is unique.
-        let logged = self.store.log_bytes(&self.state.run_id, &anchor.id)?;
+        let logged = self.store.log_bytes(&self.state.run_id, &delivery.id)?;
         let output = if logged > 0 {
             let limit = retained_end.map_or(usize::MAX, |end| end.min(logged));
             self.store
-                .execution_log_page(&self.state.run_id, &anchor.id, 0, limit)?
+                .execution_log_page(&self.state.run_id, &delivery.id, 0, limit)?
                 .content
-        } else if anchor.output_bytes == 0 || anchor.output_bytes == anchor.output.len() {
-            crate::session_branch::truncate_output(&anchor.output, retained_end)
+        } else if delivery.output_bytes == 0 || delivery.output_bytes == delivery.output.len() {
+            crate::session_branch::truncate_output(&delivery.output, retained_end)
         } else {
             String::new()
         };
@@ -453,16 +475,9 @@ impl Runtime {
         // The graph card edits just the task. Pi persisted one user turn
         // containing both the task and any pre-dispatch messages. Match the
         // exact bound turn, never a prefix of an arbitrary session entry.
-        let task_opening = if claimed_opening_sequence.is_some()
-            && !self.is_serial()
-            && !superseded
-            && user_turn_offset.is_none()
-            && selected_version.is_none()
-        {
-            self.queued_task_opening(&anchor, start, old_text)
-        } else {
-            None
-        };
+        let task_opening = task_card
+            .filter(|_| claimed_opening_sequence.is_some())
+            .and_then(|task| self.queued_task_opening(anchor, start, task));
         let lookup_text = task_opening.unwrap_or(old_text);
         let user_turn_offset = if user_turn_offset.is_none() && selected_version.is_none() {
             crate::session_branch::unique_output_user_turn_offset(&output, lookup_text)
@@ -505,12 +520,12 @@ impl Runtime {
                     execution_id: owner,
                     instruction,
                     ..
-                } if owner == execution_id && instruction.trim() == old_text.trim() => {
+                } if owner == &delivery.id && instruction.trim() == old_text.trim() => {
                     Some(event.sequence)
                 }
                 _ => None,
             });
-        if task_opening.is_some() && steer_sequence.is_some() {
+        if (task_opening.is_some() || recovered_opening) && steer_sequence.is_some() {
             // A text-only request cannot distinguish the task card from a
             // same-text steer. A transcript cursor still selects the steer.
             return Err("Multiple identical user turns match this Pi conversation".into());
@@ -548,8 +563,8 @@ impl Runtime {
                     && execution.session_id == anchor.session_id
                     && !self.state.superseded_execution_ids.contains(&execution.id)
             })
-            .unwrap_or(&anchor);
-        let pending = if !persisted && anchor.status == "failed" && selector.is_none() {
+            .unwrap_or(anchor);
+        let pending = if !persisted && delivery.status == "failed" && selector.is_none() {
             None
         } else {
             Some(crate::session_branch::prepare_node_user_branch(
@@ -557,8 +572,8 @@ impl Runtime {
                 &anchor.session_id,
                 Path::new(&session_writer.worktree),
                 lookup_text,
-                anchor.started_at,
-                anchor.completed_at.unwrap_or(u64::MAX),
+                delivery.started_at,
+                delivery.completed_at.unwrap_or(u64::MAX),
                 selector.as_ref(),
             )?)
         };
@@ -588,7 +603,7 @@ impl Runtime {
         let bound_opening = bound_directive || claimed_opening_sequence.is_some();
         let edits_opening = first_turn
             || (bound_opening && pending.as_ref().is_some_and(|turn| turn.first_in_execution));
-        let from_event_sequence = if task_opening.is_some() {
+        let from_event_sequence = if task_opening.is_some() || recovered_opening {
             if !first_turn {
                 return Err("The selected turn is not the node's opening task".into());
             }
@@ -603,7 +618,8 @@ impl Runtime {
         // Validate the exact turn before interrupting anything. Do not wait
         // on backend setup while holding the Run mutex: a retry can validate
         // again after setup finishes and the writer is registered.
-        let access = crate::process_control::session_access(&anchor.session_id)?;
+        let session_id = anchor.session_id.clone();
+        let access = crate::process_control::session_access(&session_id)?;
         let _gate = access.try_lock().map_err(|_| {
             "Cannot edit while this session is starting; retry after setup finishes".to_string()
         })?;
@@ -617,7 +633,7 @@ impl Runtime {
         // and a retry after the driver recorded the attempt's failure.
         crate::process_control::stop_owner_and_drain(
             &owners,
-            &anchor.session_id,
+            &session_id,
             std::time::Duration::from_secs(2),
         )?;
         self.sync_failed_node_models(Some(&[node.to_string()]))?;
@@ -630,9 +646,14 @@ impl Runtime {
             target: node.into(),
             instruction: instruction.trim().into(),
             images,
-            from_execution_id: execution_id.into(),
+            from_execution_id: execution_id,
             from_event_sequence,
-            from_output_offset: user_turn_offset,
+            // A delivery cursor cannot address the earlier attempt's log.
+            from_output_offset: if recovered_opening {
+                None
+            } else {
+                user_turn_offset
+            },
             old_instruction: old_text.into(),
             first_turn,
             selected_version,
@@ -649,31 +670,43 @@ impl Runtime {
         Ok(())
     }
 
-    fn queued_task_opening(
-        &self,
-        anchor: &Execution,
-        start: usize,
-        old_task: &str,
-    ) -> Option<&str> {
-        let task = &self
-            .state
-            .graph
-            .nodes
-            .iter()
-            .find(|node| node.id == anchor.node && node.task.trim() == old_task.trim())?
-            .task;
+    /// A retry resends the original binding without claiming its messages a
+    /// second time. Follow only that exact input in the same active session,
+    /// never an equal-text steer, a later follow-up, or a superseded branch.
+    fn opening_attempts<'a>(&'a self, selected: &'a Execution) -> (&'a Execution, &'a Execution) {
+        let mut attempts = self.state.executions.iter().filter(|e| {
+            e.node == selected.node
+                && e.session_id == selected.session_id
+                && !self.state.superseded_execution_ids.contains(&e.id)
+        });
+        let Some(first) = attempts.next() else {
+            return (selected, selected);
+        };
+        let mut delivery = first;
+        let mut includes_selected = first.id == selected.id;
+        for next in attempts {
+            if delivery.status != "failed" || self.execution_has_session_activity(delivery) {
+                break;
+            }
+            let Some(binding) = self.node_input_binding(&delivery.id) else {
+                break;
+            };
+            if self.node_input_binding(&next.id) != Some(binding) {
+                break;
+            }
+            delivery = next;
+            includes_selected |= delivery.id == selected.id;
+        }
+        if includes_selected {
+            (first, delivery)
+        } else {
+            (selected, selected)
+        }
+    }
+
+    fn queued_task_opening(&self, anchor: &Execution, start: usize, task: &str) -> Option<&str> {
         let events = &self.state.events;
-        let bound = events[..start]
-            .iter()
-            .rev()
-            .find_map(|event| match &event.kind {
-                EventKind::NodeInputBound {
-                    execution_id,
-                    instruction,
-                    ..
-                } if execution_id == &anchor.id => Some(instruction.as_str()),
-                _ => None,
-            })?;
+        let (bound, _, _) = self.node_input_binding(&anchor.id)?;
         let queue = self
             .state
             .claimed_task_messages(events[start].sequence, &anchor.id);
@@ -691,6 +724,11 @@ impl Runtime {
         &self,
         previous: &Execution,
     ) -> Option<(String, Option<Vec<ImageAttachment>>, bool)> {
+        let (text, images, literal) = self.node_input_binding(&previous.id)?;
+        Some((text.to_owned(), images.map(|items| items.to_vec()), literal))
+    }
+
+    fn node_input_binding(&self, id: &str) -> Option<(&str, Option<&[ImageAttachment]>, bool)> {
         self.state
             .events
             .iter()
@@ -701,7 +739,9 @@ impl Runtime {
                     instruction,
                     images,
                     literal_slash,
-                } if execution_id == &previous.id => Some((instruction.clone(), images.clone(), *literal_slash)),
+                } if execution_id == id => {
+                    Some((instruction.as_str(), images.as_deref(), *literal_slash))
+                }
                 _ => None,
             })
     }

@@ -24,20 +24,24 @@ export function promotedBinding(manager: object | undefined, id: string) {
   if (current && current.manager === manager && current.binding?.raw === id) return current.binding;
 }
 
-// The nested recorder and detached job delivery read blocks after Pi's
-// normalization. Materialize them while a filter failure is still recoverable.
+// Pi normalizes images, but the recorder, RPC transport and detached jobs
+// read text later. Materialize it while a filter failure is still recoverable.
 function snapshotContent(source: Result['content']): Result['content'] {
   if (!Array.isArray(source)) throw new Error('Invalid tool result content');
   return Array.from(source, block => {
-    const value = { ...block };
+    let value = { ...block };
+    // Pi's own fields are strings. Only round-trip a block when a filter
+    // adds non-string fields that can still fail during RPC serialization.
+    if (Object.values(value).some(field => field != null && typeof field !== 'string')) {
+      value = JSON.parse(JSON.stringify(value));
+    }
     if (value.type === 'text' && typeof value.text === 'string') return value;
     if (value.type === 'image' && typeof value.data === 'string' && typeof value.mimeType === 'string') return value;
     throw new Error('Invalid tool result block');
   });
 }
 
-// Preserve Pi's structured content rules when materializing a nested patch
-// or delivering a detached result outside the agent loop.
+// Preserve Pi's structured content rules when materializing a patch.
 function applyPatch(result: Result, patch: Partial<Result> | undefined): Result {
   if (!patch) return result;
   return {
@@ -49,6 +53,14 @@ function applyPatch(result: Result, patch: Partial<Result> | undefined): Result 
     isError: patch.isError ?? result.isError,
     terminate: patch.terminate ?? result.terminate,
   };
+}
+
+// Snapshot JSON metadata here, not at tool_execution_end: by then Pi has
+// decided the outcome and a serialization failure would abort the whole turn.
+// Keep large image/text strings out of the JSON round trip.
+function snapshotResult(result: Result, patch: Partial<Result> | undefined): Result {
+  const { content, ...metadata } = applyPatch(result, patch);
+  return { ...JSON.parse(JSON.stringify(metadata)), content: snapshotContent(content ?? []) };
 }
 
 export function bindToolResults(session: AgentSession, applies: () => boolean) {
@@ -111,29 +123,21 @@ export function bindToolResults(session: AgentSession, applies: () => boolean) {
     return (await process({ name: event.toolName, id: event.toolCallId }, event.usage, run, { emitting: true })).result;
   };
   const nested = async (context: ResultContext, parent: string, run: () => ReturnType<After>) =>
-    (await process(context.toolCall, context.result.usage, async () => {
-      const result = applyPatch(context.result, await run());
-      return { ...result, content: snapshotContent(result.content ?? []) };
-    }, { parent, succeeded: !context.isError })).result;
+    (await process(context.toolCall, context.result.usage, async () => snapshotResult(context.result, await run()),
+      { parent, succeeded: !context.isError })).result;
   const complete: After = async (context, signal) => {
     if (!applies()) return after?.(context, signal);
     // The actual result was transferred, including an explicit inline launch.
     if (promoted.delete(context.toolCall)) return;
-    return (await process(context.toolCall, context.result.usage, async () => after?.(context, signal),
+    return (await process(context.toolCall, context.result.usage,
+      async () => snapshotResult(context.result, await after?.(context, signal)),
       { succeeded: !context.isError })).result;
   };
   const promote: Promote = (binding, context) => {
     promoted.add(context.toolCall);
     return (result, signal) => process(context.toolCall, result.usage, async () => {
       const patch = await after?.({ ...context, result, isError: !!result.isError }, signal);
-      const filtered = applyPatch(result, patch);
-      // A receipt can win the foreground race before delivery reads any
-      // fields. Snapshot the blocks and JSON metadata here, where a lazy
-      // getter or serialization failure still produces a metered error.
-      const content = snapshotContent(filtered.content);
-      if (context.toolCall.name !== 'codemode') return { ...filtered, content };
-      const details = filtered.details === undefined ? undefined : JSON.parse(JSON.stringify(filtered.details));
-      return { ...filtered, content, details };
+      return snapshotResult(result, patch);
     }, { binding });
   };
   runner.emitToolResult = guarded;

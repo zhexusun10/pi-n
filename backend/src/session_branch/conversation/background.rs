@@ -8,7 +8,7 @@ use super::*;
 pub(super) fn inherited_stop(raw: &str) -> Result<String, String> {
     let mut entry: Value = serde_json::from_str(raw).map_err(|e| e.to_string())?;
     if let Some(details) = entry.pointer_mut("/data/piNJobResult/result/details") {
-        for path in ["/calls", "/piNCalls/issues"] {
+        for path in ["/calls", "/piNCalls/issues", "/piNCalls/models"] {
             if let Some(rows) = details.pointer_mut(path).and_then(Value::as_array_mut) {
                 for row in rows {
                     if let Some(fields) = row.as_object_mut() {

@@ -8,6 +8,7 @@ import { ActivitySummaryRow } from "../src/components/ActivitySummaryRow.tsx";
 import { TranscriptNoticeCard } from "../src/components/TranscriptNoticeCard.tsx";
 import { parsePrependedTranscriptChunk, parseTranscriptChunkLines, type ParseTranscriptChunkState } from "../src/services/transcriptParser.ts";
 import { visibleTranscriptRows } from "../src/services/transcriptLayout.ts";
+import { codeModeActivity } from "../src/services/codeModeGroups.ts";
 import { translate } from "../src/i18n/index.ts";
 import { dispatchTiming, markTextPaint, timingPercentiles } from "../src/services/turnTiming.ts";
 import { createPlannerTurn } from "../src/features/planner/domain/plannerTurn.ts";
@@ -124,6 +125,73 @@ test("Code Mode keeps caught MCP failures without executions in Planner and sess
       assert.ok(!JSON.stringify(item).includes("private"));
     }
   }
+});
+
+test("Code Mode successful models and a cancelled tool share one count in Planner and replay", () => {
+  const script = { toolName: "codemode", toolCallId: "s" };
+  const model = { index: 0, name: "models.classify", status: "ok", durationMs: 2 };
+  const cancelled = { index: 1, name: "slow", status: "cancelled" };
+  const child = { toolName: "slow", toolCallId: "s/1", parentToolCallId: "s" };
+  const summary = { total: 2, failed: 1, issues: [cancelled] };
+  for (const details of [
+    { calls: [{ ...model, id: "s/models.classify/1", args: "private/model" }, { ...cancelled, id: "s/?" }] },
+    { piNCalls: { ...summary, models: [model] } },
+    { piNCalls: summary }, // Older logs lack the successful model's slot.
+  ]) {
+    const events = [
+      { type: "tool_execution_start", ...script },
+      { type: "tool_execution_start", ...child },
+      { type: "tool_execution_end", ...child, isError: true, result: { content: [{ type: "text", text: "cancelled" }] } },
+      { type: "tool_execution_end", ...script, isError: true, result: { details } },
+    ] as const;
+    let live = initialPlannerStream;
+    const consume = createPlannerTurn();
+    for (const event of events) live = consume({ type: "planner", event }, true).stream!(live);
+    const session = parse([{ type: "message", message: { role: "toolResult", ...script, details,
+      nestedCalls: { calls: [{ id: "s/1", name: "slow", status: "error", error: "cancelled" }] } } }]).currentItems;
+    for (const items of [live.items, parse([...events]).currentItems, session]) {
+      const [row] = visibleTranscriptRows(items).rows;
+      assert.deepEqual(codeModeActivity(row), { total: 2, failed: 1, running: 0 });
+      assert.deepEqual(row.codeModeChildren?.map(c => c.toolName),
+        details.piNCalls === summary ? ["slow"] : ["models.classify", "slow"]);
+      assert.equal(row.codeModeChildren?.at(-1)?.result, "cancelled");
+      assert.doesNotMatch(JSON.stringify(row), /private/);
+    }
+  }
+});
+
+test("Code Mode keeps model results when the cancelled child finishes after the script", () => {
+  const child = { toolName: "slow", toolCallId: "s/1", parentToolCallId: "s" };
+  const events = [
+    { type: "tool_execution_start", toolName: "codemode", toolCallId: "s" },
+    { type: "tool_execution_start", ...child },
+    { type: "tool_execution_end", toolName: "codemode", toolCallId: "s", result: { details: { calls: [
+      { id: "s/models.classify/1", name: "models.classify", status: "ok" },
+      { id: "s/?", name: "slow", status: "cancelled" },
+      { id: "s/models.generateImages/2", name: "models.generateImages", status: "error", error: "provider error" },
+    ] } } },
+  ];
+  for (const tail of [[], [{ type: "tool_execution_end", ...child, isError: true, result: { content: [] } }]]) {
+    const [row] = visibleTranscriptRows(parse([...events, ...tail]).currentItems).rows;
+    assert.deepEqual(row.codeModeChildren?.map(c => c.toolName), ["models.classify", "slow", "models.generateImages"]);
+    assert.equal(row.codeModeChildren?.[1].toolCallId, "s/1");
+    assert.equal(row.codeModeChildren?.[2].result, "provider error");
+  }
+});
+
+test("Code Mode keeps a model failure after an already settled cancellation", () => {
+  const rows = parse([
+    { type: "tool_execution_start", toolName: "codemode", toolCallId: "s" },
+    { type: "tool_execution_end", toolName: "slow", toolCallId: "s/1", parentToolCallId: "s", isError: true,
+      result: { content: [{ type: "text", text: "stopped" }] } },
+    { type: "tool_execution_end", toolName: "codemode", toolCallId: "s", result: { details: { calls: [
+      { id: "s/?", name: "slow", status: "cancelled" },
+      { id: "s/models.generateImages/1", name: "models.generateImages", status: "error", error: "provider error" },
+    ] } } },
+  ]).currentItems;
+  const [row] = visibleTranscriptRows(rows).rows;
+  assert.deepEqual(row.codeModeChildren?.map(c => [c.toolName, c.result]),
+    [["slow", "stopped"], ["models.generateImages", "provider error"]]);
 });
 
 test("Code Mode restores indirect children and parallel launch order after prepending starts", () => {

@@ -130,6 +130,44 @@ fn session_file(
     Ok((source, reader, header))
 }
 
+/// An edit selects a new leaf in an otherwise populated session. A retry
+/// can resend its bound input only if that cut is still the tip, allowing
+/// startup metadata but no persisted user or model activity after the cut.
+pub(crate) fn edit_awaits_input(directory: &Path, session_id: &str) -> bool {
+    use std::io::{Read, Seek, SeekFrom};
+
+    let Ok((_, mut file, _)) = session_file(directory, session_id) else {
+        return false;
+    };
+    // Do not scan a long abandoned conversation during scheduler admission.
+    // Missing, damaged or ambiguous evidence must never cause a second send.
+    let Ok(size) = file.get_ref().metadata().map(|m| m.len()) else {
+        return false;
+    };
+    let mut tail = Vec::new();
+    if file
+        .seek(SeekFrom::Start(size.saturating_sub(64 * 1024)))
+        .is_err()
+        || file.read_to_end(&mut tail).is_err()
+    {
+        return false;
+    }
+    for line in tail.rsplit(|&b| b == b'\n').filter(|line| !line.is_empty()) {
+        let Ok(entry) = serde_json::from_slice::<Value>(line) else {
+            return false;
+        };
+        match entry["type"].as_str() {
+            Some("custom") if entry["customType"] == "pi-n-edit" => {
+                return entry["data"]["fromId"].is_string() && entry["id"].is_string();
+            }
+            Some("model_change" | "thinking_level_change" | "session_info" | "custom") => {}
+            Some("message") if entry["message"]["role"] == "system" => {}
+            _ => return false,
+        }
+    }
+    false
+}
+
 #[cfg(any(test, not(feature = "fixture")))]
 pub(crate) fn validate_session_format(directory: &Path, id: &str) -> Result<(), String> {
     session_file(directory, id).map(|_| ())

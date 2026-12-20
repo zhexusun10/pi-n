@@ -255,6 +255,40 @@ for (const version of [1, 2]) test(`ACP v${version} keeps repeated provider tool
   assert.deepEqual(api.updates.filter(u => u.toolCallId).map(u => u.toolCallId), ids.flatMap(id => [id, id]));
 });
 
+for (const version of [1, 2]) test(`ACP v${version} replays Code Mode children under their live aliases without rerunning tools`, { timeout: 30000 }, async t => {
+  const f = await fixture();
+  writeFileSync(join(f.agent, 'extensions.json'), JSON.stringify({ codeMode: 'only', overrides: {} }));
+  writeFileSync(join(f.project, 'activity.txt'), 'live output only');
+  let api = await connect(f, version);
+  t.after(async () => { try { await api.close(); } finally { f.close(); } });
+  const project = { cwd: f.project, mcpServers: [] };
+  const { sessionId } = await api.call('session/new', project);
+  f.allow = true;
+  const terminals = () => api.updates.filter(u => ['completed', 'failed'].includes(u.status))
+    .map(u => [u.toolCallId, u.status]);
+  for (let i = 0; i < 2; i++) {
+    const before = api.updates.length;
+    await ask(api, sessionId, 'nested-proof');
+    if (version === 2) await t.waitFor(() => assert.ok(api.updates.length > before && api.updates.at(-1)?.state === 'idle'), { timeout: 12000 });
+  }
+  const live = terminals();
+  assert.equal(live.length, 6);
+  assert.notEqual(live[2][0], live[5][0]);
+  for (const i of [0, 3]) {
+    const parent = live[i + 2][0];
+    assert.deepEqual(live.slice(i, i + 3), [[parent + '/1', 'completed'], [parent + '/2', 'failed'], [parent, 'completed']]);
+  }
+  await api.close();
+  api = await connect(f, version);
+  if (version === 2) await api.call('session/resume', { ...project, sessionId, replayFrom: { type: 'start' } });
+  else await api.call('session/load', { ...project, sessionId });
+  assert.deepEqual(terminals(), live);
+  assert.equal(api.approvals.length, 0);
+  assert.equal(f.requests.length, 4);
+  assert.equal(api.updates.filter(u => u.rawInput?.path === 'activity.txt').length, 2);
+  assert.doesNotMatch(JSON.stringify(api.updates), /live output only/);
+});
+
 test('ACP v1 switches models, streams, gates tools, reloads and cancels Direct turns', { timeout: 45000 }, async t => {
   const f = await fixture();
   let api;

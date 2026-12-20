@@ -62,6 +62,9 @@ interface Execution {
   rebind(rpc: boolean): void;
 }
 
+// Extensions receive the manager, not its session. This mapping is shared
+// by loadout selection and job ownership, even before the first Agent loop.
+export const sessionsByManager = new WeakMap<object, AgentSession>();
 const executions = new WeakMap<Agent, Execution>();
 // Input/auth hooks can outlive a failed bind without having started a Pi run.
 const startups = new AsyncLocalStorage<{ cancelled?: Agent }>();

@@ -54,7 +54,7 @@ export function pruneToolPlaceholders(items: TranscriptItem[], start: number, id
 /** Match the compact projection for raw Pi session entries, including pending
  * MCP failures and model calls that never produced child execution events. */
 export function codeModeSummary(toolName: string, details?: {
-  calls?: unknown; piNCalls?: { total: number; failed: number; issues?: unknown };
+  calls?: unknown; piNCalls?: { total: number; failed: number; issues?: unknown; models?: unknown };
 }): TranscriptItem["codeModeCalls"] {
   if (toolName !== "codemode") return;
   const raw = Array.isArray(details?.calls) ? details.calls : undefined;
@@ -64,8 +64,18 @@ export function codeModeSummary(toolName: string, details?: {
   const total = raw?.length ?? counts!.total;
   let failed = raw ? 0 : counts!.failed;
   const issues: NonNullable<TranscriptItem["codeModeCalls"]>["issues"] = [];
-  const records = raw ?? (Array.isArray(counts?.issues) ? counts.issues : []);
+  const models: NonNullable<TranscriptItem["codeModeCalls"]>["models"] = [];
+  const records = raw ?? [...(Array.isArray(counts?.issues) ? counts.issues : []),
+    ...(Array.isArray(counts?.models) ? counts.models : [])];
   for (const [index, call] of records.entries()) {
+    if (call?.status === "ok" && (call.name === "models.classify" || call.name === "models.generateImages")) {
+      const ordinal = raw ? index : call.index;
+      if (models.length < 256 && Number.isSafeInteger(ordinal) && ordinal >= 0 && ordinal < total) {
+        models.push({ index: ordinal, name: call.name, status: "ok",
+          durationMs: Number.isFinite(call.durationMs) && call.durationMs >= 0 ? Math.round(call.durationMs) : undefined });
+      }
+      continue;
+    }
     if (call?.status !== "error" && call?.status !== "cancelled") continue;
     if (raw) failed++;
     if (issues.length >= Math.min(failed, 256) || typeof call.name !== "string") continue;
@@ -78,7 +88,7 @@ export function codeModeSummary(toolName: string, details?: {
       durationMs: Number.isFinite(call.durationMs) && call.durationMs >= 0 ? Math.round(call.durationMs) : undefined,
     });
   }
-  return { total, failed, ...(issues.length ? { issues } : {}) };
+  return { total, failed, ...(issues.length ? { issues } : {}), ...(models.length ? { models } : {}) };
 }
 
 export interface ToolCallUpdate {

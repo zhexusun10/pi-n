@@ -47,6 +47,7 @@ struct Version {
 enum Seen {
     // A deleted manifest cancels even a turn still crossing from events.sqlite.
     Missing,
+    Deleted,
     Paused,
     Finished,
     // The previous sidecar left work for this registration. A missing file on
@@ -356,7 +357,7 @@ fn record_status(
     db.execute(
         "INSERT INTO hook_state(id,name,status,error) VALUES(?1,substr(?2,1,160),?3,substr(?4,1,512))
          ON CONFLICT(id) DO UPDATE SET name=coalesce(excluded.name,name),status=excluded.status,error=excluded.error
-         WHERE hook_state.status IS NOT 'finished'",
+         WHERE hook_state.status IS NOT 'finished' AND hook_state.status IS NOT 'deleted'",
         params![id, name, status, error],
     ).map_err(|e| e.to_string())?;
     sse::notify_hook_activity(id);
@@ -386,6 +387,12 @@ fn write_status(
     connection: Value,
     target: Option<&str>,
 ) -> Result<(), String> {
+    // A validation already in progress must not recreate a deleted directory
+    // through write_file_no_follow's parent creation.
+    let _edit = listeners::edit_guard()?;
+    if crate::path_safety::real_child_path(root, directory, false)?.is_none() {
+        return Ok(());
+    }
     // File tools return the whole file to the author. Publish a separate,
     // allowlisted receipt, not the sender's connection details with fields removed.
     let mut public = json!({"status":connection["status"]});
@@ -416,14 +423,16 @@ fn activate(
     version: &Version,
 ) -> Result<bool, String> {
     let definition = &active.definition;
-    prepare_directory(root, directory)?;
     let models = definition.model_catalog()?;
     validate_binding(definition, &active.repository, service, models.as_ref())?;
     let url = format!("http://127.0.0.1:{port}/ambient/{}/events", hook.id);
     let _edit = listeners::edit_guard()?;
-    if changes::pause_pending(root, &hook.id) {
+    if changes::pause_pending(root, &hook.id)
+        || crate::path_safety::real_child_path(root, directory, false)?.is_none()
+    {
         return Ok(false);
     }
+    prepare_directory(root, directory)?;
     listeners::stop(directory)?;
     // A managed listener can post immediately after spawn. Publish its validated
     // definition first so that its initial event already has an active target.
@@ -542,10 +551,18 @@ fn sync_one(
     let notified =
         replaced || work.all || !watches.available() || work.manifests.contains(&hook.id);
     let state = db
-        .prepare_cached("SELECT status IS 'finished' FROM hook_state WHERE id=?1 AND (paused=1 OR status='finished')")
-        .and_then(|mut stmt| stmt.query_row([&hook.id], |row| row.get::<_,bool>(0)).optional())
+        .prepare_cached("SELECT COALESCE(status,'paused') FROM hook_state WHERE id=?1 AND (paused=1 OR status='finished')")
+        .and_then(|mut stmt| stmt.query_row([&hook.id], |row| row.get::<_, String>(0)).optional())
         .map_err(|e| e.to_string())?;
-    if let Some(finished) = state {
+    if let Some(state) = state {
+        if state == "deleted" {
+            // The delete operation already stopped the listener and removed
+            // its directory. Never touch a replacement at that path.
+            watches.forget(&hook.id);
+            hook.seen = Some(Seen::Deleted);
+            return Ok(());
+        }
+        let finished = state == "finished";
         watches.manifest(&hook.id, &dir);
         watches.scripts(&hook.id, []);
         let unchanged = matches!(
@@ -724,8 +741,8 @@ struct Registry {
 }
 
 impl Registry {
-    // Registrations are append-only. Editing/deleting hook.json changes the active
-    // definition, not its registration. Only fetch new rows on draft creation.
+    // file_hooks slots are append-only. A manager deletion revokes the owner
+    // row, but its slot must not be reused below this watcher's cursor.
     fn refresh(&mut self, db: &Connection) -> Result<(), String> {
         let mut query = db
             .prepare_cached(
@@ -885,6 +902,13 @@ pub(in crate::server) fn watch(
                         continue;
                     };
                     let result = sync_one(db, &service, &root, port, hook, watches, &work);
+                    if matches!(hook.seen, Some(Seen::Deleted)) {
+                        registry.hooks.remove(id);
+                        for reply in checks.into_iter().flatten() {
+                            let _ = reply.send(Err("Unknown Hook ID".into()));
+                        }
+                        continue;
+                    }
                     if let Err(e) = &result {
                         eprintln!("Cannot synchronize Hook {id}: {e}");
                         watches.fallback.insert(id.clone());

@@ -92,6 +92,38 @@ test("final assistant calls retire removed stream placeholders in Planner, repla
   assert.equal(aborted.currentItems[0].status, "interrupted");
 });
 
+test("a removed anonymous call does not survive a final reply with other calls", () => {
+  const kept = { type: "toolCall", id: "kept", name: "read", arguments: { path: "ok" } } as const;
+  const events = [
+    { type: "message_start", message: { role: "assistant" } },
+    { type: "message_update", assistantMessageEvent: { type: "toolcall_start", contentIndex: 0, toolName: "write" } },
+    { type: "message_update", assistantMessageEvent: { type: "toolcall_end", contentIndex: 1, toolCall: kept } },
+    { type: "message_end", message: { role: "assistant", stopReason: "toolUse", content: [kept] } },
+    { type: "tool_execution_start", toolName: "read", toolCallId: kept.id, args: kept.arguments },
+    { type: "tool_execution_end", toolName: "read", toolCallId: kept.id, result: { content: [] } },
+    { type: "agent_end" },
+  ] as const;
+  const consume = createPlannerTurn();
+  let live = initialPlannerStream;
+  for (const event of events) live = consume({ type: "planner", event }, true).stream!(live);
+  const state = freshState(), pending = new Map();
+  const options = { showUserTurns: false, skipFirstUser: false };
+  const tail = parseTranscriptChunkLines(events.slice(3).map(line), [], pending, state, options);
+  const merged = parsePrependedTranscriptChunk(events.slice(0, 3).map(line), 0, tail.currentItems, pending, state, options);
+  for (const rows of [live.tools, parse([...events]).currentItems, merged]) {
+    assert.deepEqual(rows.map(row => [row.toolCallId, row.status]), [["kept", "success"]]);
+  }
+
+  // A call that only acquires its ID in message_end should keep its card.
+  const partial = freshState();
+  const generating = parse([events[0], { type: "message_update", assistantMessageEvent: {
+    type: "toolcall_start", contentIndex: 0, toolName: "read",
+  } }], partial).currentItems;
+  const id = generating[0].id;
+  const final = parseTranscriptChunkLines([line(events[3])], generating, pending, partial, options);
+  assert.deepEqual(final.currentItems.map(row => [row.id, row.toolCallId]), [[id, "kept"]]);
+});
+
 test("Code Mode keeps caught MCP failures without executions in Planner and session replay", () => {
   const script = { toolName: "codemode", toolCallId: "script" };
   const missing = { id: "script/?", name: "docs__search", status: "error", args: "private", error: "connection refused" };
@@ -136,7 +168,6 @@ test("Code Mode successful models and a cancelled tool share one count in Planne
   for (const details of [
     { calls: [{ ...model, id: "s/models.classify/1", args: "private/model" }, { ...cancelled, id: "s/?" }] },
     { piNCalls: { ...summary, models: [model] } },
-    { piNCalls: summary }, // Older logs lack the successful model's slot.
   ]) {
     const events = [
       { type: "tool_execution_start", ...script },
@@ -152,8 +183,7 @@ test("Code Mode successful models and a cancelled tool share one count in Planne
     for (const items of [live.items, parse([...events]).currentItems, session]) {
       const [row] = visibleTranscriptRows(items).rows;
       assert.deepEqual(codeModeActivity(row), { total: 2, failed: 1, running: 0 });
-      assert.deepEqual(row.codeModeChildren?.map(c => c.toolName),
-        details.piNCalls === summary ? ["slow"] : ["models.classify", "slow"]);
+      assert.deepEqual(row.codeModeChildren?.map(c => c.toolName), ["models.classify", "slow"]);
       assert.equal(row.codeModeChildren?.at(-1)?.result, "cancelled");
       assert.doesNotMatch(JSON.stringify(row), /private/);
     }
@@ -192,6 +222,24 @@ test("Code Mode keeps a model failure after an already settled cancellation", ()
   const [row] = visibleTranscriptRows(rows).rows;
   assert.deepEqual(row.codeModeChildren?.map(c => [c.toolName, c.result]),
     [["slow", "stopped"], ["models.generateImages", "provider error"]]);
+});
+
+test("Code Mode model positions count direct calls, not grandchildren", () => {
+  const rows = parse([
+    { type: "tool_execution_start", toolName: "codemode", toolCallId: "s" },
+    { type: "tool_execution_end", toolName: "relay", toolCallId: "s/1", parentToolCallId: "s", result: {} },
+    { type: "tool_execution_end", toolName: "read", toolCallId: "s/1/1", parentToolCallId: "s/1", result: {} },
+    { type: "tool_execution_end", toolName: "bash", toolCallId: "s/2", parentToolCallId: "s", result: {} },
+    { type: "tool_execution_end", toolName: "codemode", toolCallId: "s", result: { details: { calls: [
+      { id: "s/1", name: "relay", status: "ok" },
+      { id: "s/2", name: "bash", status: "ok" },
+      { id: "s/models.classify/1", name: "models.classify", status: "ok" },
+      { id: "s/models.generateImages/2", name: "models.generateImages", status: "error" },
+    ] } } },
+  ]).currentItems;
+  const [row] = visibleTranscriptRows(rows).rows;
+  assert.deepEqual(row.codeModeChildren?.map(c => c.toolName),
+    ["relay", "read", "bash", "models.classify", "models.generateImages"]);
 });
 
 test("Code Mode restores indirect children and parallel launch order after prepending starts", () => {
@@ -298,7 +346,7 @@ test("background Bash returns to its original turn when older pages supply the l
   const start = { type: "tool_execution_start", ...call, args };
   const promoted = { type: "pi_n_bash_backgrounded", toolCallId: "job" };
   const receipt = { type: "message", message: { role: "toolResult", ...call,
-    details: { bashStatus: "background", jobId: "abc" }, content: "started" } };
+    details: { backgroundStatus: "launched", jobId: "abc" }, content: "started" } };
   const steer = { type: "message_start", message: { role: "user", content: "continue" } };
   const end = { type: "tool_execution_end", ...call, piNBodyOmitted: true, piNRawRange: [500, 900],
     result: { details: { bashStatus: "completed", exitCode: 0 } } };
@@ -383,7 +431,7 @@ test("background Code Mode forks discard unfinished snapshots and count a caught
       { name: "ls", id: "script/3/1", status: "ok" },
     ] } } };
   const end = { type: "tool_execution_end", ...script, result: { details: { backgroundStatus: "completed",
-    piNCalls: { total: 3, failed: 1, issues: [{ index: 1, name: "docs__search", status: "error", error: "offline" }] } } } };
+    piNCalls: { total: 3, failed: 1, issues: [{ index: 1, ordinal: 2, name: "docs__search", status: "error", error: "offline" }] } } } };
   const [cut] = visibleTranscriptRows(parse([launch, { type: "pi_n_process_exited" }]).currentItems).rows;
   assert.equal(cut.status, "interrupted");
   assert.deepEqual(cut.codeModeChildren?.map(c => c.status), ["success", "error", "success"]);
@@ -396,6 +444,7 @@ test("background Code Mode forks discard unfinished snapshots and count a caught
     assert.equal(row.status, "success");
     assert.deepEqual(row.codeModeChildren?.map(c => c.status), ["success", "error", "success"]);
     assert.equal(row.codeModeChildren?.[0].args?.path, "README.md");
+    assert.equal(row.codeModeChildren?.[1].toolCallId, "script/2");
     assert.equal(row.codeModeChildren?.[1].result, "offline");
     assert.equal(row.codeModeChildren?.[2].parentToolCallId, "script/3");
   }

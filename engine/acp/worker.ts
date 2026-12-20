@@ -4,7 +4,7 @@ import type { McpServer } from '@agentclientprotocol/sdk';
 import { resolveAgentDir } from '../agent-dir.mjs';
 import { executionResources } from '../global-extensions.ts';
 import { controlLine } from '../prepared-host.ts';
-import { claimToolCallId, createBashTimeoutBridge, executionToolCallId, runPiCli, validateMcpServerConfig,
+import { createBashTimeoutBridge, executionToolCallId, runPiCli, validateMcpServerConfig,
   type InlineExtension } from '../pi-compat.ts';
 
 function literalValues(entries: { name: string; value: string }[]) {
@@ -43,15 +43,7 @@ export async function runAcpWorker(args: string[]) {
       pi.on('message_end', async ({ message }, ctx) => {
         if (message.role !== 'user' && message.role !== 'assistant') return;
         const piNAcpMessageId = v2 && await ctx.ui.input('pi-n:acp:message-id', message.role);
-        // Store only remapped display identities, never rewrite provider blocks.
-        const aliases = message.role === 'assistant' ? message.content.flatMap(block => {
-          if (block.type !== 'toolCall') return [];
-          const id = claimToolCallId(ctx.sessionManager, block.id);
-          return id === block.id ? [] : [[block.id, id]];
-        }) : [];
-        if (piNAcpMessageId || aliases.length) return { message: { ...message,
-          ...(piNAcpMessageId ? { piNAcpMessageId } : {}), ...(aliases.length ? { piNAcpToolIds: aliases } : {}),
-        } };
+        if (piNAcpMessageId) return { message: { ...message, piNAcpMessageId } };
       });
       pi.on('tool_call', async ({ toolName, toolCallId, input }, ctx) => {
         if (toolName === 'read') return;

@@ -467,6 +467,9 @@
   border-radius: 3px;
 }
 
+.run-group-heading:has([aria-haspopup="dialog"]) .run-group-toggle { flex: 0 1 auto; }
+.run-group-more[aria-haspopup="dialog"] { width: 20px; margin-left: 3px; }
+
 .run-group-more {
   height: 16px;
   border-radius: 4px;
@@ -480,8 +483,8 @@
 .run-group-toggle[aria-expanded="false"] svg { transform: rotate(-90deg); }
 
 @media (hover: hover) {
-  .run-group-heading:not(:hover) .run-group-toggle[aria-expanded="true"]:not(:focus-visible) svg,
-  .run-group-heading:not(:hover) .run-group-more[aria-expanded="false"]:not(:focus-visible) {
+  .run-group-heading:not(:hover, :has(:focus-visible)) .run-group-toggle[aria-expanded="true"] svg,
+  .run-group-heading:not(:hover, :has(:focus-visible)) .run-group-more:not([aria-expanded="true"]) {
     opacity: 0;
     pointer-events: none;
   }

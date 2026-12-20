@@ -125,11 +125,11 @@ mod tests {
             let root = dir.path().to_str().unwrap();
             let mut bridge = EvidenceBridge::new(dir.path().to_owned());
             let mut jobs = BackgroundJobs::default();
-            jobs.update(&json!({"pending":1, "toolCallId":"call"}));
+            jobs.update(&json!({"pending":1, "jobId":"job", "toolName":"bash", "toolCallId":"call"}));
             let args = json!({"command":"sleep 1; echo OK > late.txt", "background":true});
             bridge.evidence.begin(dir.path(), "call", "bash", &args);
             let start = json!({"type":"tool_execution_start","toolName":"bash","toolCallId":"call","args":args});
-            let details = json!({"jobId":"job", "piNBackgroundPending":true});
+            let details = json!({"jobId":"job", "backgroundStatus":"launched"});
             let receipt = json!({"type":"tool_execution_end","toolName":"bash","toolCallId":"call",
                 "result":{"details":details}});
             let echo = json!({"type":"message_end","message":{"role":"toolResult","toolName":"bash",
@@ -140,11 +140,11 @@ mod tests {
             let mut log = format!("{start}\n");
             if !early {
                 assert!(jobs.is_intermediate(&receipt));
-                // Also replay saved logs from before launch receipts were filtered.
+                // A branch contains the launch even when the live log hides it.
                 log.push_str(&format!("{receipt}\n{echo}\n"));
             }
             fs::write(dir.path().join("late.txt"), "OK\n").unwrap();
-            assert_eq!(jobs.finish("call", None), Some("bash"));
+            assert!(jobs.finish("call", "job", "bash"));
             bridge.finish_background("call");
             bridge.insert_result(&mut done);
             log.push_str(&format!("{done}\n"));
@@ -238,7 +238,7 @@ mod tests {
                 let begin = json!({"phase":"begin","id":format!("script/{i}"),"tool":tool,"args":args});
                 assert_eq!(bridge.sample(&begin.to_string(), &jobs), Some(true));
             }
-            let event = json!({"pending":1,"toolName":"codemode","toolCallId":"script"});
+            let event = json!({"pending":1,"jobId":"job","toolName":"codemode","toolCallId":"script"});
             let (id, _) = jobs.update(&event).unwrap();
             if !background {
                 bridge.promote_background(id);

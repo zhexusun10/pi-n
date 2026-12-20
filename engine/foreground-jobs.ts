@@ -1,40 +1,45 @@
 import { randomBytes } from 'node:crypto';
 import { addAbortListener } from 'node:events';
-import { open, unlink, writeFile } from 'node:fs/promises';
+import { open, unlink, writeFile, type FileHandle } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { stripVTControlCharacters } from 'node:util';
 import { join } from './bash-output-path.mjs';
 import type { ScriptJob, ScriptResult } from './codemode-background.ts';
 import type { AgentToolResult, TimeoutTool } from './pi-compat.ts';
 import type { Handoff } from './steer-tools.ts';
-import type { Finalize } from './tool-result-policy.ts';
+import { captureBash, type BashArguments } from './bash-capture.ts';
+import { ToolLifecycle, type LaunchPolicy } from './tool-lifecycle.ts';
+import { launchDetails, type JobProgress } from './job-events.ts';
+import { bashFailure, decide, executionFacts, type ToolDecision } from './tool-outcome.ts';
+import { ResultCharge, type ToolUsageSink } from './tool-usage.ts';
 
 type Execute = TimeoutTool['execute'];
 type Result = Awaited<ReturnType<Execute>>;
 
 type Launch = { toolCallId: string; view?: (text: string) => string; script?: ScriptJob; fullOutputPath?: string; handoff?: Handoff };
-type Launched = (id: string, call: Launch, started: number) => void;
+type Launched = (id: string, call: Launch & { progress: JobProgress }, started: number) => void;
+// The formatter may choose a body, never an exit code or a verdict.
 type Output = {
   text: string;
-  status: 'completed' | 'failed' | 'timed_out';
-  exitCode?: number;
   truncated?: boolean;
   output?: string;
+  label?: string;
 };
-type Completed = (id: string, content: string, result: {
+export type CompletedOutput = {
   text: string;
   fullOutputPath?: string;
   truncated: boolean;
-  exitCode: number | null;
-  status: Output['status'];
-}) => void;
+  decision: ToolDecision;
+};
+type Completed = (id: string, content: string, result: CompletedOutput) => void;
 
 interface ForegroundCall<T> extends Launch {
   command: string;
   signal?: AbortSignal;
-  execute(signal: AbortSignal): Promise<T>;
+  policy?: LaunchPolicy;
+  execute(signal: AbortSignal, log?: { file: FileHandle; path: string }): Promise<T>;
   drain?(): Promise<void>;
-  receipt(id: string, started: number): T;
+  receipt(id: string, started: number, path?: string): T;
   result(value: T): Output;
   failure?(message: string): Output;
 }
@@ -42,21 +47,34 @@ interface ForegroundCall<T> extends Launch {
 interface Running {
   command: string;
   log?: string;
-  rpcLaunch?: boolean;
-  background(): void;
-  stop(): Promise<void>;
-  signal: AbortSignal;
+  rpcLaunch: boolean;
+  life: ToolLifecycle;
+  detach(reason: LaunchPolicy): void;
+  stop(source: 'job' | 'shutdown'): Promise<boolean>;
 }
 
 // Leave room within the plugin's 20 KiB notification limit for the envelope.
-function notificationTail(clean: string) {
-  const entities: Record<string, string> = { '&': '&amp;', '<': '&lt;', '>': '&gt;' };
-  // Scripts can opt into a much larger output budget. Escape only the part
-  // that could fit, plus one character to force truncation when necessary.
-  const end = clean.slice(-20001);
-  const escaped = end.replace(/[&<>]/g, char => entities[char]);
-  let excess = Buffer.byteLength(escaped) - 20000;
-  if (excess <= 0) return { escaped, text: clean, truncated: false };
+const notificationBytes = 20000;
+const marker = '[Output truncated; showing tail]\n';
+const entities: Record<string, string> = { '&': '&amp;', '<': '&lt;', '>': '&gt;' };
+const escapeXml = (text: string) => text.replace(/[&<>]/g, char => entities[char]);
+function notificationTail(clean: string, header = '', clipped = false) {
+  const prefix = escapeXml(header);
+  const budget = notificationBytes - Buffer.byteLength(prefix);
+  if (budget < 0) {
+    const text = '[Job details truncated]';
+    return { escaped: text, text, truncated: true };
+  }
+  // Escape only a tail large enough to fill the remaining budget. Never
+  // truncate a status or log path to make room for command output.
+  const end = clean.slice(-budget - 1);
+  const escaped = escapeXml(end);
+  let excess = Buffer.byteLength(escaped) - budget;
+  if (excess <= 0) return {
+    escaped: prefix + (clipped ? marker : '') + escaped,
+    text: header + (clipped ? marker : '') + clean,
+    truncated: clipped,
+  };
   let offset = 0, rawOffset = 0;
   for (const char of end) {
     const encoded = entities[char] ?? char;
@@ -65,218 +83,216 @@ function notificationTail(clean: string) {
     excess -= Buffer.byteLength(encoded);
     if (excess <= 0) break;
   }
-  const marker = '[Output truncated; showing tail]\n';
-  return { escaped: marker + escaped.slice(offset), text: marker + end.slice(rawOffset), truncated: true };
+  return { escaped: prefix + marker + escaped.slice(offset), text: header + marker + end.slice(rawOffset), truncated: true };
 }
 
-// Preserve the foreground tool's output capture, timeout and workspace operations.
-// Only the owner of the wait and cancellation changes when a steer arrives.
+// One wait, one execution, and one terminal decision for explicit launches,
+// ordinary foreground calls and calls promoted by a steer.
 export class ForegroundJobs {
-  private readonly foreground = new Set<Running>();
-  private readonly background = new Map<string, Running>();
-
+  private readonly jobs = new Map<string, Running>();
   private readonly launched: Launched;
   private readonly completed: Completed;
   private closed = false;
-  private readonly cancelledUsage?: (usage: NonNullable<ScriptResult['usage']>) => void;
+  private readonly appendUsage?: ToolUsageSink;
 
-  constructor(launched: Launched, completed: Completed,
-    cancelledUsage?: (usage: NonNullable<ScriptResult['usage']>) => void) {
-    this.cancelledUsage = cancelledUsage;
+  constructor(launched: Launched, completed: Completed, appendUsage?: ToolUsageSink) {
+    this.appendUsage = appendUsage;
     this.launched = launched;
     this.completed = completed;
   }
 
   steer() {
-    for (const job of this.foreground) job.background();
+    for (const job of this.jobs.values()) job.detach('steer');
   }
 
   list() {
-    return Array.from(this.background, ([id, job]) =>
-      `${id}: ${JSON.stringify(job.command.slice(0, 200))}${job.log ? '\n' + job.log : ''}`);
+    return [...this.jobs].flatMap(([id, job]) => job.life.background
+      ? [`${id}: ${JSON.stringify(job.command.slice(0, 200))}${job.log ? '\n' + job.log : ''}`] : []);
   }
 
   stop(id: string) {
-    const job = this.background.get(id);
-    if (!job) return undefined;
-    if (job.signal.aborted) return Promise.resolve(false);
-    return job.stop().then(() => true);
+    return this.jobs.get(id)?.stop('job');
   }
 
-  // Before the 500 ms receipt, an explicit script is not in SessionJobs'
-  // pending map. Its caller rejects on abort before the usage/log cleanup.
   async stopRpcLaunches() {
-    await Promise.all([...this.foreground].filter(job => job.rpcLaunch).map(job => job.stop()));
+    await Promise.all([...this.jobs.values()].filter(job => job.rpcLaunch).map(job => job.stop('shutdown')));
   }
 
   async shutdown() {
     this.closed = true;
-    const promoted = [...this.background.keys()];
-    await Promise.all([...this.foreground, ...this.background.values()].map(job => job.stop()));
-    return promoted;
+    const ids = [...this.jobs].flatMap(([id, job]) => job.life.background ? [id] : []);
+    await Promise.all([...this.jobs.values()].map(job => job.stop('shutdown')));
+    return ids;
   }
 
-  // A script produces one filtered result, not a stream of Bash output.
-  // Its 500 ms inline window ends in exactly one result or one receipt.
-  async startScript(script: ScriptJob, signal: AbortSignal | undefined,
-    execute: (signal: AbortSignal) => Promise<ScriptResult>,
-    receipt: (id: string, log: string) => ScriptResult): Promise<ScriptResult> {
-    if (this.closed || signal?.aborted) throw new Error('Script aborted');
+  async run<T extends AgentToolResult<unknown>>(call: ForegroundCall<T>): Promise<T> {
+    const life = new ToolLifecycle(call.policy ?? 'steer');
+    const explicit = life.policy === 'window';
+    const kind = call.script ? 'codemode' : 'bash';
+    const charge = new ResultCharge(kind, this.appendUsage);
+    const progress: JobProgress = { charge };
+    const aborted = () => new Error(call.script ? 'Script aborted' : 'Command aborted');
+    if (this.closed || call.signal?.aborted) throw aborted();
+
     const id = randomBytes(8).toString('hex');
-    const path = join(tmpdir(), `pi-bash-${id}.log`);
-    const controller = new AbortController();
-    const response = Promise.withResolvers<ScriptResult>();
     const started = performance.now();
-    let launched = false;
-    const cancel = () => {
-      controller.abort();
-      if (!launched) response.reject(new Error('Script aborted'));
+    const path = explicit ? join(tmpdir(), `pi-bash-${id}.log`) : undefined;
+    const controller = new AbortController();
+    const response = Promise.withResolvers<T>();
+    let timer: NodeJS.Timeout | undefined;
+    let finalize: ReturnType<Handoff['promote']> | undefined;
+    const cancel = (source: 'caller' | 'job' | 'shutdown') => {
+      const launching = life.running;
+      if (!life.stop(source)) return false;
+      controller.abort(source === 'caller' ? call.signal?.reason : undefined);
+      if (explicit && launching) {
+        charge.transfer();
+        response.reject(aborted());
+      }
+      return true;
     };
-    const listener = signal && addAbortListener(signal, cancel);
+    const listener = call.signal && addAbortListener(call.signal, () => cancel('caller'));
     const job: Running = {
-      command: `codemode ${script.toolCallId}`, log: path, signal: controller.signal, rpcLaunch: !!script.binding,
-      // Explicit scripts already have their own handoff timer.
-      background() {},
-      stop: async () => { cancel(); await done; },
+      command: call.command, life, log: path, rpcLaunch: !!call.handoff,
+      detach: reason => {
+        if (!life.detach(reason)) return;
+        listener?.[Symbol.dispose]();
+        finalize = call.handoff?.promote();
+        const receipt = call.receipt(id, started, path);
+        charge.transfer();
+        this.launched(id, { ...call, fullOutputPath: path, progress }, started);
+        response.resolve(receipt);
+      },
+      stop: async source => {
+        const claimed = cancel(source);
+        await done;
+        return claimed;
+      },
     };
-    this.foreground.add(job);
-    const done = Promise.resolve().then(async () => {
-      let file: Awaited<ReturnType<typeof open>> | undefined;
-      let timer: NodeJS.Timeout | undefined;
-      let display: Output;
+    this.jobs.set(id, job);
+
+    const run = async () => {
+      let file: FileHandle | undefined;
+      let inline: T | undefined;
+      let deliver: (() => void) | undefined;
+      let failed: { error: unknown } | undefined;
+      let committed: ToolDecision | undefined;
       try {
-        // Track the launch before opening its log so shutdown also waits for
-        // in-flight file creation, even when no script was started.
-        if (controller.signal.aborted) return;
-        file = await open(path, 'wx', 0o600);
-        if (controller.signal.aborted) return;
-        timer = setTimeout(() => {
-          if (controller.signal.aborted) return;
-          listener?.[Symbol.dispose]();
-          launched = true;
-          this.foreground.delete(job);
-          this.background.set(id, job);
-          this.launched(id, { toolCallId: script.toolCallId, script, fullOutputPath: path }, started);
-          response.resolve(receipt(id, path));
-        }, 500);
-        const result = await execute(controller.signal);
-        if (controller.signal.aborted) {
-          // No receipt or completion will carry pre-launch model usage.
-          if (!launched && result.usage) this.cancelledUsage?.(result.usage);
-          return;
+        if (controller.signal.aborted) throw aborted();
+        if (path) {
+          file = await open(path, 'wx+', 0o600);
+          if (controller.signal.aborted) throw aborted();
+          timer = setTimeout(() => job.detach('window'), 500);
         }
-        if (!launched) return response.resolve(result);
-        const text = result.content.flatMap(block => block.type === 'text' ? [block.text] : []).join('\n');
-        await file.writeFile(text);
-        display = { text, status: result.isError ? 'failed' : 'completed', truncated: !!result.details?.fullOutputPath };
+        let value: T | undefined;
+        try {
+          value = await call.execute(controller.signal, file && path ? { file, path } : undefined);
+        } catch (error) { failed = { error }; }
+        const route = life.settle();
+        clearTimeout(timer);
+        listener?.[Symbol.dispose]();
+        charge.observe(value?.usage);
+        await call.drain?.();
+        charge.observe(value?.usage);
+        if (route !== 'deliver') {
+          inline = value;
+        } else if (!controller.signal.aborted) {
+          const message = failed && (failed.error instanceof Error ? failed.error.message : String(failed.error));
+          const raw: AgentToolResult<unknown> = value ?? {
+            content: [{ type: 'text', text: message ?? 'Tool failed' }],
+            details: call.script ? { calls: [] } : { bashStatus: bashFailure(message ?? '') }, isError: true,
+          };
+          const execution = executionFacts(kind, raw, !!raw.isError);
+          progress.execution = execution;
+          // Snapshot the native presentation before filters can mutate it.
+          // Never restore original bytes after a replacement or rejection.
+          const bash = !call.script && (value ? call.result(value) : call.failure!(message!));
+          const { result, decision } = finalize ? await finalize(raw, controller.signal, execution) : {
+            result: raw, decision: decide(execution, { result: raw, failed: false }),
+          };
+          committed = decision;
+          charge.observe(result.usage);
+          if (call.script) call.script.result = result as ScriptResult;
+          if (controller.signal.aborted) return;
+          const text = result.content.flatMap(block => block.type === 'text' ? [block.text] : []).join('\n');
+          let display: Output;
+          if (decision.processing === 'failed') display = { text };
+          else if (!bash) display = call.result(result as T);
+          else if (text !== (value ? bash.text : message)) display = { text, truncated: bash.truncated };
+          else display = bash;
+
+          let log = path;
+          if (file && call.script) {
+            try { await file.writeFile(text); }
+            catch {
+              // Failure to save a log does not change an executed result.
+              log = undefined;
+              display.text += '\n\nCould not save the full output.';
+            }
+          }
+          deliver = await this.prepareDelivery(id, controller.signal, !!call.script, decision, display, log);
+        }
       } catch (error) {
-        if (!launched) return response.reject(error);
-        display = { text: 'Could not capture background script output.', status: 'failed' };
+        failed = { error };
+        if (life.running) life.settle();
+        if (life.background) {
+          const result = { content: [], details: {}, isError: true };
+          // Presentation and log failures cannot overturn a committed review.
+          const decision = committed ?? decide(progress.execution ?? executionFacts(kind, result, true), { result, failed: true });
+          deliver = await this.prepareDelivery(id, controller.signal, !!call.script, decision,
+            { text: 'Could not capture background tool output.' });
+        }
       } finally {
         clearTimeout(timer);
         listener?.[Symbol.dispose]();
         if (file) {
           await file.close().catch(() => {});
-          if (!launched) await unlink(path).catch(() => {});
+          if (path && !life.transferred && (call.script || controller.signal.aborted || failed)) await unlink(path).catch(() => {});
         }
-        this.foreground.delete(job);
-        if (controller.signal.aborted) this.background.delete(id);
-      }
-      // Delivery failures belong to the RPC owner. Never turn one into a
-      // second notification or release the lease before closing the log.
-      await this.finish(id, controller.signal, true, display, path);
-    }).catch(error => console.warn('Could not deliver background script result', error));
-    // A fast script has no public log. Finish its cleanup before returning;
-    // cancellation still rejects promptly while shutdown drains the job.
-    return response.promise.finally(() => {
-      if (!launched && !controller.signal.aborted) return done;
-    });
-  }
-
-  async run<T extends AgentToolResult<unknown>>(call: ForegroundCall<T>): Promise<T> {
-    const { signal } = call;
-    if (this.closed) throw new Error('Session jobs stopped');
-    if (signal?.aborted) return call.execute(signal);
-    const controller = new AbortController();
-    const abort = signal && addAbortListener(signal, () => controller.abort(signal.reason));
-    const receipt = Promise.withResolvers<T>();
-    const started = performance.now();
-    let id: string | undefined;
-    let finalize: Finalize | undefined;
-    const job: Running = {
-      command: call.command,
-      signal: controller.signal,
-      background: () => {
-        if (controller.signal.aborted || id) return;
-        abort?.[Symbol.dispose]();
-        id = randomBytes(8).toString('hex');
-        this.foreground.delete(job);
-        this.background.set(id, job);
-        finalize = call.handoff?.promote();
-        this.launched(id, call, started);
-        receipt.resolve(call.receipt(id, started));
-      },
-      stop: async () => {
-        controller.abort();
-        await done.catch(() => {});
-      },
-    };
-    this.foreground.add(job);
-    // Commit the delivery path in the same callback that observes the result.
-    // A later finally() leaves a microtask in which steer can claim a finished job.
-    const settle = async (value: AgentToolResult<unknown>, output: () => Output, errorText?: string) => {
-      abort?.[Symbol.dispose]();
-      this.foreground.delete(job);
-      // Close promotion first, then let cancelled children report usage
-      // before Pi snapshots the foreground result or we finish a detached job.
-      if (call.drain) await call.drain();
-      if (!id) return;
-      if (controller.signal.aborted) {
-        this.background.delete(id);
-        return;
-      }
-      if (call.script && finalize) {
-        const { result } = await finalize(value, controller.signal);
-        call.script.result = result as ScriptJob['result'];
-        return this.finish(id, controller.signal, true, call.result(result as T));
-      }
-      let display = output();
-      if (finalize) {
-        const { result: filtered, failed } = await finalize(value, controller.signal);
-        const text = filtered.content.flatMap(block => block.type === 'text' ? [block.text] : []).join('\n');
-        if (failed) {
-          display = { text, status: 'failed' };
-        } else {
-          // Use the guarded snapshot for both notification and overflow log.
-          // Keep the native failure prefix if the filter left its text intact.
-          display.output = text;
-          if (text !== errorText) display.text = text;
-          if (!!filtered.isError !== !!value.isError) display.status = filtered.isError ? 'failed' : 'completed';
+        const terminal = life.close();
+        this.jobs.delete(id);
+        charge.commit();
+        if (terminal === 'deliver') deliver?.();
+        else if (terminal === 'inline' || terminal === 'aborted') {
+          if (failed) response.reject(failed.error);
+          else if (terminal === 'aborted' && inline && !inline.isError) {
+            // An executor can ignore cancellation and return success. Retain
+            // charges for the caller without resurrecting its output.
+            response.resolve({ ...inline, isError: true, structuredContent: undefined,
+              content: [{ type: 'text', text: aborted().message }], details: call.script ? { calls: [] } : {} });
+          } else if (inline) response.resolve(inline);
+          else response.reject(aborted());
         }
       }
-      return this.finish(id, controller.signal, !!call.script, display);
     };
-    const done = Promise.resolve().then(() => call.execute(controller.signal)).then(async result => {
-      await settle(result, () => call.result(result));
-      return result;
-    }, async error => {
-      const message = error instanceof Error ? error.message : String(error);
-      await settle({ content: [{ type: 'text', text: message }], details: {}, isError: true }, () =>
-        call.failure?.(message) ?? { text: `failed: ${message}`, status: 'failed' }, message);
-      throw error;
+    const done = Promise.resolve().then(run).catch(error => {
+      response.reject(error);
+      console.warn('Could not deliver background tool result', error);
     });
-    if (call.handoff?.steered) job.background();
-    return Promise.race([done, receipt.promise]);
+    if (call.handoff?.steered) job.detach('steer');
+    return response.promise;
   }
 
-  private async finish(id: string, signal: AbortSignal, script: boolean,
-    { text, status, exitCode, truncated = false, output = text }: Output, log?: string) {
+  private async prepareDelivery(id: string, signal: AbortSignal, script: boolean, decision: ToolDecision,
+    { text, truncated = false, output = text, label }: Output, log?: string) {
+    const { verdict: status, execution: { exitCode } } = decision;
     // Output stays data inside the same envelope used for explicit jobs.
     // Keep the tail (including failure status and any full-output path).
-    const code = exitCode === undefined ? '' : ` exit_code="${exitCode}"`;
-    let display = stripVTControlCharacters(text).replace(/[\x00-\x08\x0b-\x1f]/g, '');
-    if (log) display += `\n\nFull output: ${log}`;
-    let tail = notificationTail(display);
+    const code = exitCode === null ? '' : ` exit_code="${exitCode}"`;
+    const clean = (value: string) => stripVTControlCharacters(value).replace(/[\x00-\x08\x0b-\x1f]/g, '');
+    let header = log && !script ? `Full output: ${log}\n` : '';
+    let display = clean(label ? output : text);
+    if (label) {
+      const detail = clean(label) + '\n\n';
+      // A custom executor can throw an arbitrarily large message. Reserve
+      // just the status and path in that case; trim the exception with stdout.
+      if (detail.length > notificationBytes || Buffer.byteLength(escapeXml(header + detail)) > notificationBytes) {
+        header += status + '\n\n';
+        display = detail + display;
+      } else header += detail;
+    }
+    if (log && script) display += `\n\nFull output: ${log}`;
+    let tail = notificationTail(display, header, !!label && truncated);
     let fullOutputPath = log;
     if (tail.truncated && !truncated && !log) {
       // The script's native budget or XML escaping can exceed the notification
@@ -293,13 +309,49 @@ export class ForegroundJobs {
     }
     // Keep the job stoppable until its log is ready, including during shutdown.
     if (signal.aborted && fullOutputPath && !log) await unlink(fullOutputPath).catch(() => {});
-    this.background.delete(id);
     if (signal.aborted) return;
     const prefix = script && (log || tail.truncated) ? `${status}\n\n` : '';
-    this.completed(id, `<background-result id="${id}"${code}>\n${prefix}${tail.escaped}\n</background-result>`, {
-      text: script ? prefix + tail.text : display, fullOutputPath,
-      exitCode: exitCode ?? null, status, truncated: truncated || tail.truncated,
+    return () => this.completed(id, `<background-result id="${id}" status="${status}"${code}>\n${prefix}${tail.escaped}\n</background-result>`, {
+      text: script || log ? prefix + tail.text : display, fullOutputPath,
+      decision, truncated: truncated || tail.truncated,
     });
+  }
+
+  async startBash(call: Launch, [input, signal, execute]: BashArguments) {
+    type Capture = Awaited<ReturnType<typeof captureBash>>;
+    let capture: Capture | undefined;
+    type Receipt = {
+      content: [{ type: 'text'; text: string }];
+      details: ReturnType<typeof launchDetails> & { fullOutputPath: string };
+      structuredContent: { job_id: string; output: string; exit_code: null; truncated: false; full_output_path: string; wall_time_seconds: number };
+    };
+    const result = await this.run<Capture['result'] | Receipt>({
+      ...call, command: input.command, signal, policy: 'window',
+      async execute(jobSignal, log) {
+        capture = await captureBash(log!, execute, jobSignal);
+        return capture.result;
+      },
+      receipt(id, started, path) {
+        const output = `Started background bash job ${id}.\nFull output: ${path}\nDo not poll or start another copy. Continue independent work or end your turn. You will be resumed automatically with the output when the command exits.`;
+        return {
+          content: [{ type: 'text', text: output }],
+          details: { ...launchDetails(id), fullOutputPath: path! },
+          structuredContent: { job_id: id, output, exit_code: null, truncated: false,
+            full_output_path: path!, wall_time_seconds: (performance.now() - started) / 1000 },
+        };
+      },
+      result(value) {
+        const { details } = value;
+        if ('jobId' in details || !capture) throw new Error('A receipt cannot settle a job');
+        return { truncated: details.truncation.truncated, text: value.content[0].text, label: capture.label, output: capture.body };
+      },
+      failure: message => ({ text: message }),
+    });
+    // Inline results bypass the delivery envelope. Decorate them only here.
+    if (capture && result === capture.result && capture.result.details.truncation.truncated) {
+      result.content[0].text = `${capture.label}\n\n${marker}${capture.body}\nFull output: ${result.details.fullOutputPath}`;
+    }
+    return result;
   }
 
   runBash(execute: Execute, ...[toolCallId, params, signal, update, ctx, view, handoff]:
@@ -316,7 +368,7 @@ export class ForegroundJobs {
       receipt(id, started) {
         update = undefined;
         const output = `Started background bash job ${id}. You will be resumed automatically with the output when the command exits.\nThe command moved to the background because a new user instruction arrived.`;
-        const details = { jobId: id, bashStatus: 'background' };
+        const details = launchDetails(id);
         return {
           content: [{ type: 'text', text: output }],
           details,
@@ -325,11 +377,9 @@ export class ForegroundJobs {
       },
       result(result) {
         const value = result.structuredContent;
-        const code = value && typeof value === 'object' && 'exit_code' in value ? value.exit_code : undefined;
         return {
           text: result.content.map(block => block.type === 'text' ? block.text : '').join('\n'),
-          status: result.isError || (typeof code === 'number' && code !== 0) ? 'failed' : 'completed',
-          exitCode: typeof code === 'number' ? code : undefined, truncated: result.details?.truncation?.truncated,
+          truncated: result.details?.truncation?.truncated,
           output: value && typeof value === 'object' && 'output' in value && typeof value.output === 'string' ? value.output : undefined,
         };
       },
@@ -337,7 +387,6 @@ export class ForegroundJobs {
         const block = last?.content[0];
         return {
           text: `failed: ${message}`,
-          status: /(?:^|\n)(?:Default timeout: )?Command timed out after [^\n]+$/.test(message) ? 'timed_out' : 'failed',
           truncated: last?.details?.truncation?.truncated, output: block?.type === 'text' ? block.text : undefined,
         };
       },

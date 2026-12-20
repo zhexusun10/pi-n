@@ -1,0 +1,191 @@
+.modal.ambient-hook-dialog.hook-manager {
+  --pad: clamp(16px, 3vw, 24px);
+  display: flex;
+  flex-direction: column;
+  width: min(680px, 100%);
+  height: min(552px, 82dvh);
+  padding: var(--pad) 0 0;
+  overflow: hidden;
+}
+.modal.hook-manager[data-compact="true"] { height: min(408px, 82dvh); }
+.modal.hook-manager > header {
+  flex: none;
+  padding: 0 var(--pad);
+  margin-bottom: 18px;
+}
+.hook-manager h2 { outline: none; }
+.hook-manager header .primary { gap: 5px; padding-inline: 12px; }
+.hook-manager header .ambient-hook-mark { flex: none; }
+.hook-manager .icon-button { width: 28px; height: 28px; flex: none; border-radius: 8px; }
+.hook-manager-toolbar, .hook-manager-filters, .hook-manager-search, .hook-manager-actions,
+.hook-manager-row, .hook-manager-name {
+  display: flex;
+  align-items: center;
+}
+.hook-manager-toolbar {
+  flex: none;
+  padding-inline: var(--pad);
+  gap: 10px;
+  border-bottom: var(--border-width) solid var(--border-default);
+  color: var(--text-secondary);
+}
+.hook-manager-filters {
+  flex: 1;
+  gap: clamp(12px, 2vw, 20px);
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+.hook-manager-filters button {
+  flex: none;
+  height: 44px;
+  position: relative;
+  gap: 6px;
+  padding: 0;
+  font-size: 13px;
+  white-space: nowrap;
+  outline-offset: -1px;
+}
+.hook-manager-filters button span { font-size: 12px; font-variant-numeric: tabular-nums; color: var(--text-tertiary); }
+.hook-manager-filters button:hover { color: var(--text-primary); }
+.hook-manager-filters button[aria-pressed="true"] { color: var(--brand-default); font-weight: var(--font-weight-medium); }
+.hook-manager-filters button[aria-pressed="true"] span { color: inherit; }
+.hook-manager-filters button i {
+  position: absolute;
+  inset: auto 0 0;
+  border-radius: 2px;
+  height: 2px;
+  background: var(--brand-default);
+  pointer-events: none;
+}
+.hook-manager-search {
+  gap: 6px;
+  height: 30px;
+  padding-inline: 9px;
+  border: var(--border-width) solid var(--border-default);
+  border-radius: 8px;
+  background: var(--bg-surface);
+}
+.hook-manager-search:focus-within { border-color: var(--border-hover); }
+.hook-manager-search input {
+  width: 124px;
+  color: var(--text-primary);
+  font-size: 12px;
+  background: none;
+  border: none;
+  padding: 0;
+  caret-color: var(--brand-default);
+}
+.hook-manager-search input::placeholder { color: var(--text-tertiary); }
+.hook-manager-list {
+  position: relative;
+  overflow-anchor: none;
+  flex: 1;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: 4px var(--pad) 16px;
+  font-size: 13px;
+}
+.hook-manager-empty {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  height: 100%;
+  color: var(--text-secondary);
+}
+.hook-manager-empty strong { color: var(--text-primary); font-size: 14px; }
+.hook-manager-item { scroll-margin-block: 6px; }
+.hook-manager-item + .hook-manager-item { border-top: var(--border-width) solid var(--border-subtle); }
+.hook-manager-row { min-height: 76px; gap: 10px; }
+.hook-manager-toggle {
+  flex: 1;
+  min-width: 0;
+  justify-content: flex-start;
+  gap: 10px;
+  text-align: left;
+  padding: 14px 0;
+  border-radius: 6px;
+}
+.hook-manager-toggle > svg { color: var(--text-tertiary); }
+.hook-manager-toggle:hover > svg, .hook-manager-toggle[aria-expanded="true"] > svg { color: var(--text-primary); }
+.hook-manager-toggle[aria-expanded="true"] > svg { transform: rotate(90deg); }
+@media (prefers-reduced-motion: no-preference) {
+  .modal.hook-manager { transition: height 240ms cubic-bezier(.22, 1, .36, 1); }
+  .hook-manager-toggle > svg { transition: transform 180ms ease, color 150ms ease; }
+  .hook-manager-filters button span, .hook-manager-search { transition: color 180ms ease, border-color 180ms ease; }
+  .hook-manager-empty, .hook-manager-pane, .hook-manager-name .ambient-hook-status {
+    animation: hook-manager-reveal 190ms cubic-bezier(.22, 1, .36, 1);
+  }
+  @keyframes hook-manager-reveal {
+    from { opacity: 0; transform: translateY(4px); }
+  }
+}
+.hook-manager-summary { display: grid; gap: 5px; min-width: 0; font-size: 12px; line-height: 18px; color: var(--text-secondary); }
+.hook-manager-name { min-width: 0; gap: 10px; line-height: 21px; }
+.hook-manager-name strong { font-weight: 600; font-size: 14px; color: var(--text-primary); }
+.hook-manager-name strong, .hook-manager-summary > :last-child, .hook-manager-summary .ambient-hook-receipt span {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.hook-manager-summary .ambient-hook-receipt { flex-wrap: nowrap; gap: 9px; }
+.hook-manager-summary .ambient-hook-receipt time { flex: none; }
+.hook-manager-summary .ambient-hook-receipt time::after { content: "·"; margin-left: 9px; }
+.hook-manager .hook-manager-problem { color: var(--status-danger-strong); }
+.hook-manager .hook-manager-warning { color: var(--status-warning-text); }
+.hook-manager-pause, .hook-manager-actions button {
+  gap: 6px;
+  font-size: 12px;
+  color: var(--text-secondary);
+  height: 30px;
+  border-radius: 8px;
+  padding-inline: 9px;
+}
+.hook-manager-pause { flex: none; border: var(--border-width) solid var(--border-default); }
+.hook-manager-pause:hover:enabled, .hook-manager-actions button:hover { background: var(--bg-surface-hover); color: var(--text-primary); }
+.hook-manager .hook-manager-delete { color: var(--text-secondary); }
+.hook-manager .hook-manager-delete:is(:hover:enabled, :focus-visible) {
+  color: var(--status-danger-strong);
+  background: var(--status-danger-subtle);
+}
+.hook-manager .ambient-hook-read-error { margin: 0; }
+.hook-manager-item > p[role="alert"] { margin: -4px 0 12px 25px; }
+.hook-manager-details {
+  margin: 0 0 14px 25px;
+  overflow: hidden;
+  border: var(--border-width) solid var(--border-default);
+  border-radius: var(--radius-compact);
+  --hook-panel-height: 260px;
+}
+.hook-manager-details > p, .hook-manager-pane > p { padding: 12px; overflow-wrap: anywhere; }
+.hook-manager-actions { flex-wrap: wrap; gap: 4px; padding: 6px; background: var(--bg-surface); }
+.hook-manager-actions button[aria-pressed] { position: relative; isolation: isolate; }
+.hook-manager-actions button[aria-pressed="true"] { color: var(--brand-active); background: transparent; }
+.hook-manager-actions button i { position: absolute; inset: 0; z-index: -1; background: var(--brand-subtle); border-radius: inherit; }
+.hook-manager-actions button:not([aria-pressed]), .hook-manager-no-author { margin-left: auto; }
+.hook-manager-no-author { padding: 6px 9px; color: var(--text-secondary); font-size: 12px; }
+.hook-manager-details .ambient-hook-history { max-height: none; }
+.hook-manager-details .ambient-hook-receipt { overflow-wrap: anywhere; }
+@media (max-height: 380px) {
+  .modal.ambient-hook-dialog.hook-manager { overflow-y: auto; }
+  .hook-manager-list { flex: none; }
+}
+@media (max-width: 680px) {
+  .hook-manager-toolbar { flex-wrap: wrap; row-gap: 0; }
+  .hook-manager-search { flex: 1; min-width: 0; }
+  .hook-manager-search input { width: 100%; min-width: 0; }
+  .hook-manager-filters { order: 1; flex-basis: 100%; }
+  .hook-manager-details { margin-left: 0; }
+}
+@media (max-width: 480px) {
+  .modal.hook-manager > header { gap: 6px; }
+  .hook-manager header .ambient-hook-mark { display: none; }
+  .hook-manager h2 { font-size: 14px; }
+  .hook-manager header .primary { min-height: 30px; font-size: 12px; padding-inline: 8px; }
+  .hook-manager-toggle { gap: 5px; }
+  .hook-manager-name { gap: 5px; }
+  .hook-manager-name strong { font-size: 13px; }
+  .hook-manager-row { gap: 5px; }
+  .hook-manager-pause { padding-inline: 6px; }
+}

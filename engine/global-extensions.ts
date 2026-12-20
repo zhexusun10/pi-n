@@ -5,13 +5,12 @@ import { homedir } from 'node:os';
 import { basename, dirname, join, relative, resolve } from 'node:path';
 import { isCaseInsensitive, pathKey, toHostInput } from './path-identity.mjs';
 import { fileURLToPath } from 'node:url';
-import { scriptJobCommand } from './codemode-background.ts';
 import { discoveryExtensions, type CodeMode } from './codemode-discovery.ts';
 import { bundledGoalRail } from './goal.ts';
 import {
   parsePiArgs, DefaultPackageManager, SettingsManager, createBashTimeoutBridge,
-  composerCommandsExtension, loadBundledSimpleTimeout, loadBundledWebSearch, timeoutStartupContext,
-  type BashTimeoutBridge, type ExtensionAPI, type ExtensionContext, type InlineExtension, type SessionStartEvent,
+  composerCommandsExtension, loadBundledSimpleTimeout, loadBundledWebSearch,
+  type BashTimeoutBridge, type InlineExtension,
 } from './pi-compat.ts';
 import { fastId, readExtensionPreferences } from './extension-preferences.mjs';
 import { hasConfiguredDedicatedSearchApiInDir, publicConsentInDir } from './search-credentials.mjs';
@@ -287,59 +286,6 @@ async function prepareBundled(name: string, load: typeof loadBundledWebSearch): 
   } };
 }
 
-// Pi resolves resumed tools and MCP discovery at session_start. Run after MCP
-// so the first script sees native Bash with the session timer already bound.
-// A prepared import is just a hint and has no session state until mounted.
-function timeoutExtension(bridge: BashTimeoutBridge, prepared?: (pi: ExtensionAPI) => void | Promise<void>): InlineExtension {
-  return { name: simpleTimeoutName, factory(pi) {
-    const scripts = scriptJobCommand(bridge);
-    const starts = new Set<(event: SessionStartEvent, ctx: ExtensionContext) => unknown>();
-    let installed = false;
-    // The same bridge survives /reload; do not reuse the old plugin's job owner.
-    pi.on('session_shutdown', () => bridge.reset());
-    const active = () => pi.getActiveTools().includes('codemode');
-    pi.on('session_start', async (event, ctx) => {
-      if (!installed) {
-        // Pi snapshots the current event's handlers before dispatch. Collect
-        // the plugin's start handlers and deliver this same event exactly once.
-        const pluginApi: ExtensionAPI = {
-          ...pi,
-          on: new Proxy(pi.on, {
-            apply(register, _, [name, handler]) {
-              if (name !== 'session_start') return Reflect.apply(register, pi, [name, handler]);
-              starts.add(handler);
-              return () => starts.delete(handler);
-            },
-          }),
-          registerCommand(name, command) {
-            if (name !== 'bg') return pi.registerCommand(name, command);
-            pi.registerCommand(name, {
-              ...command,
-              description: 'List or stop background jobs. Outside Code Mode, /bg on|off sets the Bash default.',
-              getArgumentCompletions: prefix => active()
-                ? ('stop'.startsWith(prefix.trim()) ? [{ value: 'stop', label: 'stop' }] : null)
-                : command.getArgumentCompletions?.(prefix) ?? null,
-              handler(args, ctx) {
-                const id = /^stop\s+(\S+)$/.exec(args.trim().toLowerCase())?.[1];
-                if (active() || (id && bridge.jobs?.isCodemode(id))) return scripts.handler(args, ctx);
-                return command.handler(args, ctx);
-              },
-            });
-          },
-        };
-        const factory = prepared ?? await loadBundledSimpleTimeout(bridge);
-        await factory(pluginApi);
-        installed = true;
-      }
-      // Foreground-only sessions also recover the timer from legacy Bash declarations.
-      const startup = timeoutStartupContext(ctx);
-      for (const start of starts) await start(event, startup);
-      bridge.setCodeMode?.(active());
-    });
-    pi.on('before_agent_start', () => bridge.setCodeMode?.(active()));
-  } };
-}
-
 export async function prepareHostExtensions(directory: string, role: string) {
   // Preferences here are only hints. Malformed settings or failed imports are
   // handled on the ordinary binding path, not cached as permanent failures.
@@ -353,8 +299,7 @@ export async function prepareHostExtensions(directory: string, role: string) {
   const [search, timeout] = await Promise.all([
     enabled(webSearchId) ? prepareBundled(webSearchExtension.name, loadBundledWebSearch).catch(() => undefined) : undefined,
     enabled(simpleTimeoutId)
-      ? prepareBundled(simpleTimeoutName, () => loadBundledSimpleTimeout(bridge))
-        .then(prepared => timeoutExtension(bridge, prepared.factory)).catch(() => undefined) : undefined,
+      ? prepareBundled(simpleTimeoutName, () => loadBundledSimpleTimeout(bridge)).catch(() => undefined) : undefined,
   ]);
   return { role, search, timeout, bridge };
 }
@@ -510,7 +455,9 @@ export async function executionResources(args: string[], directory: string, role
     }
   }
   if (simpleTimeoutEnabled && bashTimeoutBridge) {
-    extensionFactories.push(prepared?.timeout ?? timeoutExtension(bashTimeoutBridge));
+    extensionFactories.push(prepared?.timeout ?? {
+      name: simpleTimeoutName, factory: async pi => (await loadBundledSimpleTimeout(bashTimeoutBridge))(pi),
+    });
   }
   const continuityAllowed = role === 'planner' || role === 'node' || role === 'merger';
   if (continuityAllowed && discoverExtensions && (getOverride(state, continuityId) ?? bundledDefault(continuityId))) {
@@ -523,14 +470,13 @@ export async function executionResources(args: string[], directory: string, role
     extensions.push(bundledGoalRail);
   }
   extensions.push(bundledTrim);
-  // Pi applies the last --exclude-tools. Keep caller exclusions (including
-  // Planner write restrictions) and filter the registry used by nested calls.
-  const excluded = new Set([...(parsed.excludeTools ?? []), 'grep', 'find', 'ls']);
+  // Leave --tools, --exclude-tools and defaultTools to Pi, including the
+  // Planner's explicit write restrictions. Registration is not activation.
   const separator = args.indexOf('--');
   const optionsEnd = separator === -1 ? args.length : separator;
   return {
     // Only explicit, selected resources reach Pi; no automatic second loading.
-    args: [...args.slice(0, optionsEnd), '--exclude-tools', [...excluded].join(','), '--no-extensions', '--no-skills',
+    args: [...args.slice(0, optionsEnd), '--no-extensions', '--no-skills',
       ...extensions.flatMap(path => ['--extension', path]), ...skills.flatMap(path => ['--skill', path]), ...args.slice(optionsEnd)],
     extensionFactories,
   };

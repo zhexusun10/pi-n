@@ -12,8 +12,11 @@ fn codemode_usage_survives_hidden_receipts_without_recounting_nested_calls() {
             "usage":{"input":7,"output":3,"totalTokens":10}}}),
         json!({"type":"entry_appended","entry":{"type":"usage","kind":"codemode",
             "usage":{"input":16,"output":4,"totalTokens":20}}}),
+        json!({"type":"entry_appended","entry":{"type":"usage","kind":"bash",
+            "usage":{"input":4,"totalTokens":4}}}),
         json!({"type":"message_end","message":{"role":"toolResult","toolName":"codemode",
             "usage":{"input":5,"cacheRead":2,"totalTokens":7}}}),
+        json!({"type":"entry_appended","entry":{"type":"usage","kind":"nested","usage":{"input":17,"totalTokens":17}}}),
         json!({"type":"entry_appended","entry":{"type":"usage","kind":"cache_warm","usage":{"input":99}}}),
     ]
     .map(|event| event.to_string())
@@ -21,8 +24,8 @@ fn codemode_usage_survives_hidden_receipts_without_recounting_nested_calls() {
     let direct = crate::model::parse_execution_metrics(&log, 0, 1);
     let planner = parse_planning_role_metrics("m", &log);
     assert_eq!(direct.usage, planner.usage);
-    assert_eq!(direct.usage.total_tokens, 137);
-    assert_eq!(direct.usage.consumed_tokens, 135);
+    assert_eq!(direct.usage.total_tokens, 158);
+    assert_eq!(direct.usage.consumed_tokens, 156);
     assert_eq!((direct.context_tokens, planner.context_tokens), (100, 100));
     assert_eq!((direct.assistant_messages, planner.assistant_messages), (1, 1));
 }

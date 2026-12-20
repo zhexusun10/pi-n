@@ -241,12 +241,11 @@ printf '%s\n' '{"type":"message_end","message":{"role":"assistant","stopReason":
     assert!(!planner_out.contains("--no-skills"));
     assert!(!planner_out.contains("--no-extensions"));
     assert!(planner_out.contains("--no-approve"));
-    assert!(
-        planner_out.contains("--exclude-tools ls,find,grep") && !planner_out.contains("--tools")
-    );
+    assert!(!planner_out.contains("--exclude-tools"));
+    assert!(!planner_out.contains("--tools"));
     assert!(planner_out.contains("PLANNER_WRITE_TOOLS: true"));
     assert!(planner_out.contains("FEEDBACK_ENABLED: false"));
-    // Config excludes file tools without hiding extension tools.
+    // Config excludes only file mutations, not optional search or extension tools.
     let read_only_config = Config {
         feedback_enabled: true,
         planner_write_tools: false,
@@ -273,10 +272,8 @@ printf '%s\n' '{"type":"message_end","message":{"role":"assistant","stopReason":
         |text| read_only_planner_out.push_str(&text),
     );
     assert!(read_only_planner_out.contains("FEEDBACK_ENABLED: true"));
-    assert!(
-        read_only_planner_out.contains("--exclude-tools ls,find,grep,write,edit")
-            && !read_only_planner_out.contains("--tools")
-    );
+    assert!(read_only_planner_out.contains("--exclude-tools write,edit "));
+    assert!(!read_only_planner_out.contains("--tools"));
     assert!(read_only_planner_out.contains("PLANNER_WRITE_TOOLS: false"));
     let mut merger_out = String::new();
     let _ = run_pi(

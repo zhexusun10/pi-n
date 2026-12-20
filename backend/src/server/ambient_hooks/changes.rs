@@ -291,6 +291,16 @@ impl Watches {
         self.native.is_some()
     }
 
+    pub fn forget(&mut self, id: &str) {
+        self.scripts(id, []);
+        self.fallback.remove(id);
+        self.routes
+            .lock()
+            .unwrap()
+            .manifests
+            .retain(|_, registered| registered != id);
+    }
+
     pub fn manifest(&mut self, id: &str, dir: &Path) {
         self.fallback.remove(id);
         if self.native.is_none() {

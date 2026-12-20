@@ -1,5 +1,6 @@
 import type { TranscriptItem } from "../types";
-import { toolOutputPreview, toolResultTruncated, truncateToolArgs } from "./toolOutput";
+import { truncateToolArgs } from "./toolOutput";
+import { toolBody, type ToolEnd } from "./toolOutcome";
 
 /** Threshold below which expanding an `ActivitySummaryRow` eagerly hydrates all
  * omitted children in parallel with its 260ms open animation; larger groups
@@ -12,10 +13,7 @@ export interface HydratedCardPatch {
   args?: Record<string, any>;
   argsTruncated?: boolean;
   result?: string;
-  exitCode?: number | null;
   truncated?: boolean;
-  isError?: boolean;
-  durationMs?: number;
   argsOmitted?: boolean;
   resultOmitted?: boolean;
   bodyOmitted?: boolean;
@@ -28,7 +26,9 @@ export function hydrationKeyForItem(item: TranscriptItem): string | null {
   if (item.type === "tool_call") {
     // The launch receipt and final result share a call ID but have distinct
     // bodies. An in-flight receipt fetch must never overwrite the final one.
-    if (item.toolCallId && item.status === "background") return `${sourcePrefix}receipt:${item.toolCallId}`;
+    if (item.toolCallId && item.toolBodyKind && item.toolBodyKind !== "result") {
+      return `${sourcePrefix}${item.toolBodyKind}:${item.toolCallId}`;
+    }
     if (item.toolCallId) return `${sourcePrefix}tool:${item.toolCallId}`;
     const range = item.rawResultRange ?? item.rawArgsRange;
     if (range) return `${sourcePrefix}tool_range:${range[0]}:${range[1]}`;
@@ -118,47 +118,6 @@ function mergeToolArgsPatch(
   patches.set(key, next);
 }
 
-function mergeToolResultPatch(
-  patches: Map<string, HydratedCardPatch>,
-  key: string,
-  result: any,
-  isError: boolean,
-  durationMs?: number,
-) {
-  const hasContent = result?.content !== undefined;
-  const rawExitCode = result?.details?.exitCode;
-  const exitCode = typeof rawExitCode === "number" ? rawExitCode : null;
-  const prev = patches.get(key) ?? {};
-  const effectiveExitCode = exitCode !== null ? exitCode : (prev.exitCode ?? null);
-  const failed = isError || result?.isError || prev.isError || (effectiveExitCode !== null && effectiveExitCode !== 0);
-  if (!hasContent) {
-    // `ToolOutputProjection` strips duplicate `content` from `message_end`
-    // (`role: "toolResult"`) after `tool_execution_end`. Keep any already-
-    // hydrated result body and do not mark an omitted result as hydrated.
-    const next: HydratedCardPatch = {
-      ...prev,
-      exitCode: effectiveExitCode,
-      isError: !!failed,
-      durationMs: typeof durationMs === "number" ? durationMs : prev.durationMs,
-    };
-    next.bodyOmitted = Boolean(next.argsOmitted || next.resultOmitted);
-    patches.set(key, next);
-    return;
-  }
-  const preview = toolOutputPreview(result.content);
-  const next: HydratedCardPatch = {
-    ...prev,
-    result: preview.text,
-    exitCode: effectiveExitCode,
-    truncated: toolResultTruncated(result?.details, preview.text),
-    isError: !!failed,
-    durationMs: typeof durationMs === "number" ? durationMs : prev.durationMs,
-    resultOmitted: false,
-  };
-  next.bodyOmitted = Boolean(next.argsOmitted || next.resultOmitted);
-  patches.set(key, next);
-}
-
 /** Parse hydrated JSONL lines returned by `ranges` fetch into per-card patches. */
 export function extractHydratedCardPatches(
   jsonl: string,
@@ -194,6 +153,28 @@ export function extractHydratedCardPatches(
     return null;
   };
 
+  const mergeResult = (event: ToolEnd, range?: [number, number]) => {
+    const target = event.toolCallId ? targetByToolId.get(event.toolCallId)
+      : range && targetByRange.get(`${range[0]}:${range[1]}`)?.find(item => item.type === "tool_call");
+    const outcome = toolBody(event, target?.toolName);
+    // A range can contain both bodies. Never cache a receipt under a
+    // terminal key (or vice versa), even if it appears later in the file.
+    if (outcome.kind !== (target?.toolBodyKind ?? "result")) return;
+    const key = toolKeyFor(event.toolCallId, range);
+    if (!key) return;
+    // A stripped duplicate adds no body. Hydration never mutates status,
+    // duration or process metadata, even if a later range repeats them.
+    if (event.result?.content === undefined) return;
+    const next: HydratedCardPatch = {
+      ...patches.get(key),
+      result: outcome.text,
+      truncated: outcome.truncated,
+      resultOmitted: false,
+    };
+    next.bodyOmitted = Boolean(next.argsOmitted || next.resultOmitted);
+    patches.set(key, next);
+  };
+
   for (const rawLine of jsonl.split("\n")) {
     const trimmed = rawLine.trim();
     if (!trimmed.startsWith("{")) continue;
@@ -209,8 +190,7 @@ export function extractHydratedCardPatches(
     }
 
     if (event.type === "tool_execution_end") {
-      const key = toolKeyFor(event.toolCallId, range);
-      if (key) mergeToolResultPatch(patches, key, event.result, !!event.isError, event.durationMs);
+      mergeResult(event, range);
       continue;
     }
 
@@ -226,16 +206,7 @@ export function extractHydratedCardPatches(
     if ((event.type === "message_end" || event.type === "message") && event.message) {
       const msg = event.message;
       if (msg.role === "toolResult") {
-        const key = toolKeyFor(msg.toolCallId, range);
-        if (key) {
-          mergeToolResultPatch(
-            patches,
-            key,
-            { content: msg.content, details: msg.details, isError: msg.isError },
-            !!msg.isError,
-            msg.durationMs,
-          );
-        }
+        mergeResult({ toolCallId: msg.toolCallId, toolName: msg.toolName, result: msg }, range);
         continue;
       }
       if (msg.role === "assistant" && Array.isArray(msg.content)) {
@@ -298,12 +269,7 @@ export function applyHydratedCardPatches(
       ...(patch?.args !== undefined ? { args: patch.args } : {}),
       ...(patch?.argsTruncated !== undefined ? { argsTruncated: patch.argsTruncated } : {}),
       ...(patch?.result !== undefined ? { result: patch.result } : {}),
-      ...(patch?.exitCode !== undefined ? { exitCode: patch.exitCode } : {}),
       ...(patch?.truncated !== undefined ? { truncated: item.truncated || patch.truncated } : {}),
-      // A stopped background script reports isError to Pi, but the terminal
-      // status already distinguishes an interruption from a failed call.
-      ...(item.status !== "interrupted" && patch?.isError !== undefined ? { isError: patch.isError } : {}),
-      ...(item.status !== "background" && patch?.durationMs !== undefined ? { durationMs: patch.durationMs } : {}),
       argsOmitted: argsOmitted || undefined,
       resultOmitted: resultOmitted || undefined,
       bodyOmitted: bodyOmitted || undefined,

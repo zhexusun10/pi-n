@@ -212,6 +212,71 @@ test("graph: explicitly expanding an old record works even while the newest requ
   } finally { releasePrevious?.(); releaseLatest?.(); await context.close(); }
 });
 
+test("switching to a long conversation reveals the previous table without flashing history controls", { timeout: 30_000 }, async () => {
+  const table = "| Item | Value |\n|---|---|\n" + Array.from({ length: 24 }, (_, i) => `| row ${i} | ${i} |`).join("\n");
+  const executions = Array.from({ length: 14 }, (_, i) => ({
+    id: `turn-${i}`, node: "task", status: "completed", revision: i + 1, attempt: i + 1,
+    startedAt: i + 1, completedAt: i + 2, sessionId: "session", worktree: "/mock", before: "", after: "",
+    output: assistant(i === 12 ? table : `reply ${i}`),
+  }));
+  const stalled = Promise.withResolvers();
+  const { context, page, errors } = await newPage(async route => {
+    if (!route.request().url().endsWith("/get_execution_output")) return route.fulfill({ json: { result: {} } });
+    const body = route.request().postDataJSON();
+    if (body.runId === "stalled" && body.executionId === "turn-13") await stalled.promise;
+    if (body.executionId === "turn-12") await new Promise(resolve => setTimeout(resolve, 80));
+    await route.fulfill({ json: { result: fixtureExecutionPage(body, [{ runId: body.runId, executions }]) } });
+  });
+  try {
+    await page.goto(`${ui.origin}/__workspace-footer?mode=serial`, { waitUntil: "domcontentloaded" });
+    await page.locator(".initial-query-scroll.conversation-ready").waitFor();
+    const attempts = executions.map(({ output, ...item }) => ({ ...item, output: "", outputBytes: Buffer.byteLength(output) }));
+    // Reopen with the previous reply cached while the newest turn is still live.
+    for (const reducedMotion of ["reduce", "no-preference"]) {
+      if (reducedMotion === "no-preference") {
+        for (const newest of [executions.at(-1), attempts.at(-1)]) {
+          newest.status = "running";
+          newest.completedAt = null;
+        }
+      }
+      await page.emulateMedia({ reducedMotion });
+      await page.evaluate(attempts => {
+        window.tableFrames = [];
+        window.sampleTable = true;
+        const sample = () => {
+          const latest = document.querySelector('[data-execution-id="turn-13"]');
+          const scroll = latest?.closest(".initial-query-scroll");
+          if (scroll && Number(getComputedStyle(scroll).opacity) > 0) {
+            const table = scroll.querySelector('[data-execution-id="turn-12"] table');
+            window.tableFrames.push({ top: table?.getBoundingClientRect().top ?? null,
+              button: !!scroll.querySelector("[data-deferred-execution-id] button") });
+          }
+          if (window.sampleTable) requestAnimationFrame(sample);
+        };
+        requestAnimationFrame(sample);
+        window.audit.setBatchSnapshot({ runId: "table-run", executions: attempts });
+      }, attempts);
+      await page.waitForFunction(() => document.querySelector('[data-execution-id="turn-12"] table') &&
+        getComputedStyle(document.querySelector(".initial-query-scroll")).opacity === "1");
+      await page.waitForTimeout(80);
+      const frames = await page.evaluate(() => { window.sampleTable = false; return window.tableFrames; });
+      assert.ok(frames.length > 1 && frames.every(frame => !frame.button && frame.top !== null &&
+        Math.abs(frame.top - frames.at(-1).top) <= 1), `table should be in place at first paint: ${JSON.stringify(frames)}`);
+      await page.evaluate(() => window.audit.setBatchSnapshot({}));
+      await page.waitForFunction(() => !document.querySelector('[data-execution-id="turn-13"]') &&
+        document.querySelector(".initial-query-scroll.conversation-ready"));
+    }
+    // Without a manual button, even a stalled newest request must eventually
+    // let visible earlier records load on their own.
+    await page.evaluate(executions => window.audit.setBatchSnapshot({ runId: "stalled", executions }), attempts);
+    await page.locator('.conversation-ready [data-execution-id="turn-12"] table').waitFor();
+    assert.equal(await page.locator('[data-deferred-execution-id] button').count(), 0);
+    stalled.resolve();
+    await page.getByText("reply 13", { exact: true }).waitFor();
+    assert.deepEqual(errors, []);
+  } finally { stalled.resolve(); await context.close(); }
+});
+
 test("an old record promoted to newest stays mounted when another turn is appended", { timeout: 30_000 }, async () => {
   let reads = 0;
   const content = startTool("promoted-tool", "Read retained history") + endTool("promoted-tool", "RETAINED_DETAILS") + assistant("PROMOTED_REPLY");
@@ -223,7 +288,10 @@ test("an old record promoted to newest stays mounted when another turn is append
   });
   try {
     await page.goto(`${ui.origin}/__history?case=promotedHistory`, { waitUntil: "domcontentloaded" });
-    await page.getByRole("button", { name: "Load history", exact: true }).waitFor();
+    const deferred = page.locator('[data-deferred-execution-id="retained"]');
+    await deferred.waitFor();
+    assert.equal(await deferred.innerText(), "", "waiting for the newest record must not paint a history prompt");
+    assert.equal(await deferred.locator("button").count(), 0);
     assert.equal(reads, 0);
     await page.evaluate(() => window.audit.setDeferredHistory(false));
     await page.getByText("PROMOTED_REPLY", { exact: true }).waitFor();
@@ -445,15 +513,16 @@ test("history status bridges page gaps without flashing for fast reads or moving
     const status = page.locator(".transcript-history-status");
     const anchorTop = await page.locator("[data-history-anchor]").evaluate(element => element.getBoundingClientRect().top);
     await page.evaluate(() => {
-      window.historyStatusTexts = [];
-      new MutationObserver(() => window.historyStatusTexts.push(document.querySelector(".transcript-history-status")?.textContent))
-        .observe(document.querySelector(".transcript-history-status"), { childList: true, subtree: true, characterData: true });
+      window.historyStatusChanges = [];
+      const status = document.querySelector(".transcript-history-status");
+      new MutationObserver(() => window.historyStatusChanges.push(status.getAttribute("aria-label")))
+        .observe(status, { attributes: true, attributeFilter: ["aria-label"] });
     });
     const loading = async value => {
       await page.evaluate(value => window.audit.setHistoryLoading(value), value);
       await page.waitForFunction(value => document.querySelector("[data-history-loading]").dataset.historyLoading === String(value), value);
     };
-    // A fast, isolated read should never paint a loading-text flash, even if
+    // A fast, isolated read should never flash an indicator, even if
     // the test driver is delayed between its two browser commands.
     await loading(true); await page.clock.runFor(30);
     const pausedTime = await page.evaluate(() => Date.now());
@@ -461,15 +530,16 @@ test("history status bridges page gaps without flashing for fast reads or moving
     assert.equal(await page.evaluate(() => Date.now()), pausedTime);
     await loading(false); await page.clock.runFor(1000);
     assert.equal(await status.innerText(), "");
-    assert.deepEqual((await page.evaluate(() => window.historyStatusTexts)).filter(Boolean), [], "a fast read must never show the label");
+    assert.deepEqual(await page.evaluate(() => window.historyStatusChanges), [], "a fast read must never show the indicator");
     // Once loading is visible, short per-page idle gaps must not hide it.
     await loading(true); await page.clock.runFor(1000);
-    assert.match(await status.innerText(), /Loading earlier records/);
+    assert.equal(await status.innerText(), "", "paging must not paint loading text");
+    assert.match(await status.getAttribute("aria-label"), /Loading earlier records/);
     await page.evaluate(() => {
       window.historyStatusFrames = [];
       const sample = () => {
-        const label = document.querySelector(".transcript-history-status");
-        window.historyStatusFrames.push(label?.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true }) ? label.textContent : null);
+        const icon = document.querySelector(".transcript-history-status .spin");
+        window.historyStatusFrames.push(icon?.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true }));
         window.historyStatusFrame = requestAnimationFrame(sample);
       };
       window.historyStatusFrame = requestAnimationFrame(sample);
@@ -479,18 +549,18 @@ test("history status bridges page gaps without flashing for fast reads or moving
       await loading(false); await page.clock.runFor(60);
       const last = await page.evaluate(() => window.historyStatusFrames.length);
       assert.ok(last - first > 1, `sample the idle frames for gap ${i + 1}`);
-      assert.match(await status.innerText(), /Loading earlier records/);
+      assert.match(await status.getAttribute("aria-label"), /Loading earlier records/);
       await loading(true); await page.clock.runFor(120);
     }
     const frames = await page.evaluate(() => {
       cancelAnimationFrame(window.historyStatusFrame);
       return window.historyStatusFrames;
     });
-    assert.ok(frames.every(text => text?.includes("Loading earlier records")),
-      `the label cannot disappear in intermediate painted frames: ${JSON.stringify(frames)}`);
+    assert.ok(frames.every(Boolean), "the indicator cannot disappear in intermediate painted frames");
     assert.equal(await page.locator("[data-history-anchor]").evaluate(element => element.getBoundingClientRect().top), anchorTop);
     await loading(false); await page.clock.runFor(1000);
-    assert.equal(await status.innerText(), "", "the label clears after the final page, not forever");
+    assert.equal(await status.getAttribute("aria-label"), null, "the status clears after the final page");
+    assert.equal(await status.locator(".spin").count(), 0);
     // Pending timers belong to this mount, not the next conversation.
     await loading(true); await page.clock.runFor(20);
     await page.evaluate(() => window.audit.unmountHistoryStatus());
@@ -501,7 +571,7 @@ test("history status bridges page gaps without flashing for fast reads or moving
 });
 
 for (const role of ["node", "planner"]) {
-  test(`${role}: continuous upward paging advances cursors and keeps one stable loading label`, { timeout: 30_000 }, async () => {
+  test(`${role}: continuous upward paging advances cursors and keeps one stable loading indicator`, { timeout: 30_000 }, async () => {
     const parts = Array.from({ length: 5 }, (_, part) => Array.from({ length: 60 }, (_, row) => assistant(`PAGING_${part}_${row}`)).join(""));
     const data = Buffer.from(parts.join("")), boundaries = [0];
     for (const part of parts) boundaries.push(boundaries.at(-1) + Buffer.byteLength(part));
@@ -534,16 +604,16 @@ for (const role of ["node", "planner"]) {
         await scroller.evaluate(element => { element.scrollTop = 0; element.dispatchEvent(new WheelEvent("wheel", { deltaY: -100, bubbles: true })); });
         for (let wait = 0; wait < 100 && !pending.length; wait++) await page.waitForTimeout(10);
         assert.ok(pending.length, "upward input starts the next page");
-        await status.filter({ hasText: "Loading earlier records" }).waitFor();
+        await status.locator(".spin").waitFor();
         pending.shift()();
         await page.waitForFunction(({ role, before }) => (role === "node" ? window.audit.cachedExecution() : window.audit.cachedPlanning())?.startOffset < before, { role, before });
         // Simulate the pause between adjacent requests during continuous input.
-        if (i < 3) { await page.waitForTimeout(60); assert.match(await status.innerText(), /Loading earlier records/); }
+        if (i < 3) { await page.waitForTimeout(60); assert.ok(await status.locator(".spin").isVisible()); }
       }
       assert.equal(await cachedStart(), 0, "the full history beginning is eventually reached");
       assert.equal(cursors.length, 4);
       assert.ok(cursors.every((cursor, i) => i === 0 || cursor < cursors[i - 1]), "never reread the same older byte page");
-      await page.waitForFunction(() => !document.querySelector(".transcript-history-status").textContent);
+      await status.locator(".spin").waitFor({ state: "detached" });
       await scroller.evaluate(element => element.dispatchEvent(new WheelEvent("wheel", { deltaY: -100, bubbles: true })));
       await page.waitForTimeout(300);
       assert.equal(cursors.length, 4, "at byte zero upward input must not re-arm loading");
@@ -849,13 +919,13 @@ test("planner: slow background revision preloading does not display a paging not
     for (let i = 0; i < 100 && !releasePrevious; i++) await page.waitForTimeout(20);
     assert.ok(releasePrevious, "the preceding revision is being preloaded");
     await page.waitForTimeout(450);
-    assert.equal(await page.locator(".transcript-history-status").innerText(), "",
+    assert.equal(await page.locator(".transcript-history-status .spin").count(), 0,
       "background reads should not suggest that the reader must wait");
     await page.locator("[data-shared-scroll]").evaluate(element => {
       element.scrollTop = 0;
       element.dispatchEvent(new WheelEvent("wheel", { deltaY: -100, bubbles: true }));
     });
-    await page.locator(".transcript-history-status").filter({ hasText: "Loading earlier records" }).waitFor();
+    await page.locator(".transcript-history-status .spin").waitFor();
     releasePrevious(); releasePrevious = undefined;
     await page.waitForFunction(() => window.audit.planningCacheKeys().includes("regression:planner-previous"));
     assert.deepEqual(errors, []);
@@ -888,7 +958,7 @@ test("planner: retry repeats a failed background preload that the reader request
       element.scrollTop = 0;
       element.dispatchEvent(new WheelEvent("wheel", { deltaY: -100, bubbles: true }));
     });
-    await page.locator(".transcript-history-status").filter({ hasText: "Loading earlier records" }).waitFor();
+    await page.locator(".transcript-history-status .spin").waitFor();
     releasePrevious(); releasePrevious = undefined;
     await page.getByRole("alert").waitFor();
     await page.getByRole("button", { name: "Retry", exact: true }).click();

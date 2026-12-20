@@ -286,7 +286,7 @@ for (const role of ["node", "planner"]) {
       await scroller.evaluate(element => { element.scrollTop = 400; });
       for (let i = 0; i < 50 && !releaseOlder; i++) await page.waitForTimeout(20);
       assert.ok(releaseOlder, "upward scrolling starts an automatic older-page request before the pane top");
-      const status = page.locator(".transcript-history-status", { hasText: "Loading earlier records…" });
+      const status = page.getByRole("status", { name: "Loading earlier records…" });
       await status.waitFor({ state: "attached" });
       const appearance = await status.evaluate(element => {
         const style = getComputedStyle(element), transcript = element.nextElementSibling;
@@ -294,7 +294,7 @@ for (const role of ["node", "planner"]) {
           separated: !transcript || element.getBoundingClientRect().bottom <= transcript.getBoundingClientRect().top + 1 };
       });
       assert.equal(appearance.position, "static");
-      assert.ok(appearance.separated, "gray loading text owns a line; it never overlays a message");
+      assert.ok(appearance.separated, "the paging indicator owns a line; it never overlays a message");
       // The user keeps moving while the network is delayed. The anchor must be
       // captured at commit, not at request start.
       await scroller.hover(); await page.mouse.wheel(0, -70);

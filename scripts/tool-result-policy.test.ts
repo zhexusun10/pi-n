@@ -185,7 +185,7 @@ for (const failure of ['agent', 'reported', 'rejected']) test(`plain RPC discard
   assert.deepEqual(diagnostics, failure === 'reported' ? ['policy-private-error'] : []);
 });
 
-for (const field of ['text', 'block metadata', 'details', 'structuredContent']) test(`plain RPC contains malformed filtered ${field} before serialization`, async t => {
+for (const field of ['text', 'block metadata', 'details', 'structuredContent', 'isError', 'usage', 'token count']) test(`plain RPC contains malformed filtered ${field} before serialization`, async t => {
   const h = await createHarness({
     tools: [], initialActiveToolNames: ['sensitive'],
     extensionFactories: [sensitive, pi => {
@@ -195,6 +195,13 @@ for (const field of ['text', 'block metadata', 'details', 'structuredContent']) 
           get text(): string { throw new Error('policy-private-text'); } }] };
         if (field === 'block metadata') return { content: [{ ...fauxText('policy-private-text'), extra: { invalid: 1n } }] };
         if (field === 'details') return { details: { nested: { invalid: 1n } } };
+        if (field === 'isError') return { isError: 'no' as unknown as boolean };
+        if (field === 'token count') return { usage: { ...usage(21), cacheRead: -1 } };
+        if (field === 'usage') {
+          // Serializable but unusable by Pi's nested usage recorder.
+          Reflect.deleteProperty(event.usage!, 'cost');
+          return { usage: event.usage };
+        }
         return { structuredContent: { get value(): string { throw new Error('policy-private-field'); } } };
       });
     }],
@@ -206,6 +213,224 @@ for (const field of ['text', 'block metadata', 'details', 'structuredContent']) 
   assertFiltered(end, usage(7));
   assertNoLeaks({ model, end, branch: h.sessionManager.getBranch() });
   assert.equal(h.getPendingResponseCount(), 0);
+});
+
+test('malformed nested usage cannot prevent the next child from settling or charging', async t => {
+  const h = await createHarness({ tools: [], initialActiveToolNames: ['relay', 'meter'], extensionFactories: [pi => {
+    pi.registerTool({
+      name: 'meter', label: 'Meter', description: 'Meter a call', parameters: obj({}),
+      async execute(id) {
+        const charge = usage(7);
+        if (id === 'r/1') Reflect.deleteProperty(charge, 'cost');
+        return { content: [fauxText('payload')], details: {}, usage: charge };
+      },
+    });
+    pi.registerTool({
+      name: 'relay', label: 'Relay', description: 'Run two calls', parameters: obj({}),
+      async execute(_id, _params, _signal, _update, ctx) {
+        await ctx.executeTool('meter', {});
+        const second = await ctx.executeTool('meter', {});
+        return { content: second.result.content, details: {} };
+      },
+    });
+  }] });
+  t.after(h.cleanup);
+  await h.session.bindExtensions({ mode: 'rpc' });
+  const { ends } = await run(h, [fauxToolCall('relay', {}, { id: 'r' })]);
+  assert.deepEqual(ends.map(e => [e.toolCallId, e.isError]), [['r/1', true], ['r/2', false], ['r', false]]);
+  assertFiltered(ends[0]);
+  const parent = getToolResult(h, 'relay');
+  assert.equal(getMessageText(parent), 'payload');
+  assert.equal(parent.usage?.totalTokens, 7);
+});
+
+for (const rejection of ['review', 'preflight']) test(`a parent forwarding a nested result preserves a ${rejection} failure and its charge`, async t => {
+  const h = await createHarness({ tools: [], initialActiveToolNames: ['relay', 'child'], extensionFactories: [pi => {
+    pi.registerTool({
+      name: 'child', label: 'Child', description: 'Child', parameters: obj({}),
+      async execute() { return { content: [fauxText('value')], isError: false, details: {}, usage: usage(7) }; },
+    });
+    pi.registerTool({
+      name: 'relay', label: 'Relay', description: 'Relay', parameters: obj({}),
+      async execute(_id, _args, _signal, _update, ctx) { return (await ctx.executeTool('child', {})).result; },
+    });
+    if (rejection === 'preflight') {
+      pi.on('tool_call', event => event.toolName === 'child' ? { block: true, reason: 'denied' } : undefined);
+    } else pi.on('tool_result', event => event.toolName === 'child' ? { isError: true } : undefined);
+    pi.on('tool_result', event => event.toolName === 'relay' ? { isError: false } : undefined);
+  }] });
+  t.after(h.cleanup);
+  await h.session.bindExtensions({ mode: 'rpc' });
+  const { ends } = await run(h, [fauxToolCall('relay', {}, { id: 'r' })]);
+  assert.deepEqual(ends.map(event => [event.toolCallId, event.isError, event.result.isError]),
+    [['r/1', true, true], ['r', true, true]]);
+  assert.equal(getToolResult(h, 'relay').isError, true);
+  assert.deepEqual(getToolResult(h, 'relay').usage, rejection === 'review' ? usage(7) : undefined,
+    'only an executed child incurred the charge');
+});
+
+test('RPC respects Pi recovery of returned business errors inline and through a nested relay', async t => {
+  const h = await createHarness({ tools: [], initialActiveToolNames: ['lookup', 'relay', 'throws'], extensionFactories: [pi => {
+    pi.registerTool({
+      name: 'lookup', label: 'Lookup', description: 'Look up an item', parameters: obj({}),
+      async execute() { return { content: [fauxText('not found')], details: { code: 404 }, isError: true, usage: usage(5) }; },
+    });
+    pi.registerTool({
+      name: 'throws', label: 'Throws', description: 'Fail execution', parameters: obj({}),
+      async execute() { throw new Error('unavailable'); },
+    });
+    pi.registerTool({
+      name: 'relay', label: 'Relay', description: 'Relay', parameters: obj({}),
+      async execute(_id, _args, _signal, _update, ctx) { return (await ctx.executeTool('lookup', {})).result; },
+    });
+    pi.on('tool_result', event => event.isError ? { isError: false, content: [fauxText('empty list')] } : undefined);
+  }] });
+  t.after(h.cleanup);
+  await h.session.bindExtensions({ mode: 'rpc' });
+  const { ends } = await run(h, ['lookup', 'relay', 'throws'].map(name => fauxToolCall(name, {}, { id: name })));
+  assert.deepEqual(ends.map(e => [e.toolCallId, e.isError, !!e.result.isError]).sort(),
+    [['lookup', false, false], ['relay', false, false], ['relay/1', false, false], ['throws', true, true]]);
+  for (const name of ['lookup', 'relay']) {
+    const result = getToolResult(h, name);
+    assert.equal(getMessageText(result), 'empty list');
+    assert.deepEqual(result.usage, usage(5));
+  }
+  assert.equal(getToolResult(h, 'relay').nestedCalls?.calls[0].status, 'ok');
+});
+
+test('message_end custom details survive the SDK, RPC and branch without a second body update', async t => {
+  const h = await createHarness({ tools: [], initialActiveToolNames: ['metadata'], extensionFactories: [pi => {
+    pi.registerTool({
+      name: 'metadata', label: 'Metadata', description: 'Metadata', parameters: obj({}),
+      async execute() { return { content: [fauxText('original')], details: { fromTool: true }, usage: usage(4) }; },
+    });
+    pi.on('message_end', ({ message }) => {
+      if (message.role !== 'toolResult') return;
+      return { message: { ...message, details: { ...message.details as object, summary: 'external note', calls: 42 } } };
+    });
+    pi.on('message_end', ({ message }) => {
+      if (message.role !== 'toolResult') return;
+      const details = message.details as any;
+      details.extra = details.summary.toUpperCase();
+      details.piNCreatedFile = true;
+      if (message.toolCallId === 'invalid') details.circular = details;
+      return { message: { ...message, usage: usage(99), isError: true, details } };
+    });
+  }] });
+  t.after(h.cleanup);
+  await h.session.bindExtensions({ mode: 'rpc' });
+  let provider: Message[] = [];
+  h.setResponses([fauxAssistantMessage(['valid', 'invalid'].map(id => fauxToolCall('metadata', {}, { id })), { stopReason: 'toolUse' }),
+    ({ messages }) => { provider = structuredClone(messages); return fauxAssistantMessage('done'); }]);
+  await h.session.prompt('run', { source: 'rpc' });
+  const events = h.eventsOfType('message_end').map(e => e.message);
+  const saved = h.sessionManager.getBranch().flatMap(e => e.type === 'message' ? [e.message] : []);
+  for (const messages of [events, saved, provider]) {
+    const results = messages.filter(m => m.role === 'toolResult');
+    assert.deepEqual(results.map(m => m.details), [
+      { fromTool: true, summary: 'external note', extra: 'EXTERNAL NOTE', calls: 42 }, { fromTool: true },
+    ]);
+    for (const m of results) {
+      assert.equal(m.isError, false);
+      assert.deepEqual(m.usage, usage(4));
+      assert.equal('piNResultBody' in m, false);
+    }
+  }
+  for (const end of h.eventsOfType('tool_execution_end')) assert.deepEqual(end.result.details, { fromTool: true });
+});
+
+test('message_end can remove custom details without removing or forging execution records', async () => {
+  const { editToolMessage } = await import('../engine/tool-result-policy.ts');
+  const receipt = {
+    role: 'toolResult' as const, toolName: 'codemode', toolCallId: 'script', isError: false, timestamp: 1,
+    content: [fauxText('launched')], usage: usage(3), nestedCalls: { calls: [], complete: true },
+    details: { jobId: 'job', backgroundStatus: 'launched', fullOutputPath: '/log', calls: [], note: 'discard' },
+  };
+  const { note: _discard, ...facts } = receipt.details;
+  for (const details of [undefined, { summary: 'waiting', jobId: 'another', backgroundStatus: 'failed',
+    calls: [{ name: 'fake' }], piNCalls: { total: 42 }, fullOutputPath: '/wrong' }]) {
+    const changed = await editToolMessage(receipt, async () => ({
+      ...receipt, details, usage: usage(999), isError: true, nestedCalls: { complete: false, calls: [] },
+    }));
+    assert.deepEqual(changed, { ...receipt, details: details ? { ...facts, summary: 'waiting' } : facts });
+  }
+});
+
+test('RPC message_end can rewrite the body but cannot replace committed tool facts', async t => {
+  const h = await createHarness({ initialActiveToolNames: ['bash'], extensionFactories: [pi => {
+    pi.on('tool_result', () => ({ usage: usage(5) }));
+    pi.on('tool_execution_end', event => {
+      (event.result.details as any).exitCode = 99;
+    });
+    pi.on('message_start', ({ message }) => {
+      if (message.role === 'toolResult') message.usage!.cost.total = 99;
+    });
+    pi.on('message_end', ({ message }) => {
+      if (message.role !== 'toolResult') return;
+      (message.details as any).exitCode = 0;
+      message.usage!.cost.total = 0;
+      return { message: { ...message, content: [fauxText('summary')], toolCallId: 'forged',
+        toolName: 'read', isError: false, usage: usage(41), details: { jobId: 'fake', backgroundStatus: 'launched' } } };
+    });
+  }] });
+  t.after(h.cleanup);
+  await h.session.bindExtensions({ mode: 'rpc' });
+  let provider: Message[] = [];
+  h.setResponses([fauxAssistantMessage(fauxToolCall('bash', { command: 'exit 7' }, { id: 'b' }), { stopReason: 'toolUse' }),
+    ({ messages }) => { provider = structuredClone(messages); return fauxAssistantMessage('done'); }]);
+  await h.session.prompt('run', { source: 'rpc' });
+  const [end] = h.eventsOfType('tool_execution_end');
+  const saved = h.sessionManager.getBranch().flatMap(e => e.type === 'message' && e.message.role === 'toolResult' ? [e.message] : []);
+  for (const m of [getToolResult(h, 'bash'), saved[0], provider.find(m => m.role === 'toolResult')!]) {
+    assert.equal(getMessageText(m), 'summary');
+    assert.deepEqual([m.toolCallId, m.toolName, m.isError, m.usage], ['b', 'bash', true, usage(5)]);
+    assert.deepEqual(m.details, end.result.details);
+    assert.equal((m.details as any).exitCode, 7);
+    assert.equal((m.details as any).jobId, undefined);
+  }
+});
+
+test('native Bash without a timeout plugin distinguishes deadline errors from printed output', async t => {
+  const h = await createHarness({ initialActiveToolNames: ['bash'] });
+  t.after(h.cleanup);
+  await h.session.bindExtensions({ mode: 'rpc' });
+  const { ends } = await run(h, [
+    fauxToolCall('bash', { command: 'exec sleep 3', timeout: 0.2 }, { id: 'deadline' }),
+    fauxToolCall('bash', { command: 'printf "Command timed out after 0.2 seconds"' }, { id: 'stdout' }),
+    fauxToolCall('bash', { command: 'printf "Command timed out after 0.2 seconds"; exit 7' }, { id: 'exit' }),
+  ]);
+  assert.deepEqual(Object.fromEntries(ends.map(e => [e.toolCallId, (e.result.details as any).bashStatus])),
+    { deadline: 'timed_out', stdout: 'completed', exit: 'failed' });
+});
+
+test('ordinary RPC parents charge children finishing after message commit exactly once', async t => {
+  const started = Promise.withResolvers<void>(), finish = Promise.withResolvers<void>();
+  let child!: Promise<AgentToolCallOutcome>;
+  const h = await createHarness({ tools: [], initialActiveToolNames: ['relay', 'meter'], extensionFactories: [pi => {
+    pi.registerTool({ name: 'meter', label: 'Meter', description: 'Meter', parameters: obj({}),
+      async execute() {
+        started.resolve();
+        await finish.promise;
+        return { content: [fauxText('child')], details: {}, usage: usage(17) };
+      } });
+    pi.registerTool({ name: 'relay', label: 'Relay', description: 'Relay', parameters: obj({}),
+      async execute(_id, _args, _signal, _update, ctx) {
+        child = ctx.executeTool('meter', {});
+        await started.promise;
+        return { content: [fauxText('parent')], details: {}, usage: usage(3) };
+      } });
+  }] });
+  t.after(() => { finish.resolve(); h.cleanup(); });
+  await h.session.bindExtensions({ mode: 'rpc' });
+  h.setResponses([fauxAssistantMessage(fauxToolCall('relay', {}, { id: 'root' }), { stopReason: 'toolUse' }), fauxAssistantMessage('done')]);
+  await h.session.prompt('run', { source: 'rpc' });
+  const committed = structuredClone(getToolResult(h, 'relay'));
+  finish.resolve();
+  await child;
+  assert.deepEqual(committed.usage, usage(3));
+  assert.deepEqual(getToolResult(h, 'relay'), committed);
+  assert.deepEqual(h.sessionManager.getBranch().flatMap(e => e.type === 'usage' ? [[e.kind, e.usage]] : []), [['nested', usage(17)]]);
+  assert.deepEqual(h.eventsOfType('entry_appended').flatMap(e => e.entry.type === 'usage' ? [e.entry.usage] : []), [usage(17)]);
 });
 
 test('ordinary tool errors and valid structured, image and usage transformations stay native', async t => {
@@ -393,7 +618,7 @@ function enableSourceEvidence(t: TestContext) {
   }
 }
 
-test('failed result filters preserve committed write and nested edit evidence only on the RPC event', async t => {
+for (const failure of ['throw', 'error result']) test(`failed result filters preserve committed write and nested edit evidence only on the RPC event (${failure})`, async t => {
   enableSourceEvidence(t);
   const h = await createHarness({ initialActiveToolNames: ['write', 'edit', 'relay'], extensionFactories: [
     registerToolFileEvidence, pi => {
@@ -405,7 +630,9 @@ test('failed result filters preserve committed write and nested edit evidence on
         },
       });
       pi.on('tool_result', event => {
-        if (event.toolName !== 'relay') throw new Error('policy-private-filter');
+        if (event.toolName === 'relay') return;
+        if (failure === 'throw') throw new Error('policy-private-filter');
+        return { isError: true, content: [fauxText('Post-write validation failed')] };
       });
     },
   ] });
@@ -430,7 +657,13 @@ test('failed result filters preserve committed write and nested edit evidence on
   assert.deepEqual(observations, ['begin:w', 'finish:w', 'begin:r/1', 'finish:r/1', 'begin:bad', 'finish:bad']);
   const ends = h.eventsOfType('tool_execution_end');
   assert.deepEqual(ends.filter(e => 'piNFileMutationApplied' in e && e.piNFileMutationApplied).map(e => e.toolCallId), ['w', 'r/1']);
-  for (const end of ends.filter(e => e.toolName !== 'relay')) assertFiltered(end);
+  for (const end of ends.filter(e => e.toolName !== 'relay')) {
+    if (failure === 'throw') assertFiltered(end);
+    else {
+      assert.equal(end.isError, true);
+      assert.equal(getMessageText(end.result), 'Post-write validation failed');
+    }
+  }
   assert.doesNotMatch(JSON.stringify(h.sessionManager.getBranch()), /piNFileMutationApplied|policy-private-filter/);
 });
 

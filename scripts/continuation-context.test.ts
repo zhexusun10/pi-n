@@ -39,7 +39,7 @@ test('cold context distinguishes lost and stopped jobs on the active branch with
   const receipt = (jobId: string, toolName = 'codemode') => ({
     role: 'toolResult' as const, toolName, toolCallId: jobId + '-call', isError: false, timestamp: 10,
     content: [{ type: 'text' as const, text: 'You will be resumed automatically.' }],
-    details: toolName === 'bash' ? { jobId, bashStatus: 'background' } : { jobId, backgroundStatus: 'launched' },
+    details: { jobId, backgroundStatus: 'launched' },
   });
   const manager = SessionManager.inMemory();
   const compacted = receipt('compacted');
@@ -53,31 +53,42 @@ test('cold context distinguishes lost and stopped jobs on the active branch with
   const completed = { ...receipt('completed'), toolCallId: lost.toolCallId };
   const stopped = receipt('stopped');
   const cancelled = receipt('cancelled', 'bash');
-  const legacy = receipt('legacy', 'bash');
+  const malformed = receipt('malformed', 'bash');
   manager.appendCustomEntry('pi-n:background-stop', { jobId: 'cancelled', piNJobResult: {
-    type: 'pi_n_bash_result', toolCallId: cancelled.toolCallId, result: { details: { bashStatus: 'cancelled' } },
+    type: 'pi_n_bash_result', toolName: 'bash', jobId: 'cancelled', toolCallId: cancelled.toolCallId,
+    result: { details: { bashStatus: 'cancelled', backgroundStatus: 'stopped' } },
   } });
-  for (const launch of [bash, completed, stopped, cancelled, legacy]) manager.appendMessage(launch);
-  manager.appendCustomMessageEntry('codemode-background-result', 'success', false, { jobId: 'completed', piNJobResult: {
-    type: 'pi_n_bash_result', jobId: 'completed', toolName: 'codemode', toolCallId: completed.toolCallId,
-  } });
+  for (const launch of [bash, completed, stopped, cancelled, malformed]) manager.appendMessage(launch);
+  const recovered = receipt('aborted-delivery', 'bash');
+  manager.appendMessage(recovered);
+  for (const launch of [completed, recovered]) {
+    const { jobId } = launch.details;
+    manager.appendCustomEntry('pi-n:background-result', { jobId, piNJobResult: {
+      type: 'pi_n_bash_result', jobId, toolName: launch.toolName, toolCallId: launch.toolCallId, isError: false,
+      result: { content: [{ type: 'text', text: 'reviewed output' }], details: { backgroundStatus: 'completed' } },
+    } });
+  }
+  manager.appendCustomMessageEntry('codemode-background-result', 'success', false,
+    { jobId: 'completed', toolCallId: completed.toolCallId });
   manager.appendCustomMessageEntry('codemode-background-result', 'stale', false, { jobId: 'lost', piNJobResult: {
     type: 'pi_n_bash_result', jobId: 'completed', toolName: 'codemode', toolCallId: completed.toolCallId,
   } });
-  manager.appendCustomMessageEntry('bash-background-result', 'failed', false, { jobId: 'legacy' });
+  manager.appendCustomMessageEntry('bash-background-result', 'failed', false, { jobId: 'malformed' });
   manager.appendCustomEntry('pi-n:background-stop', { jobId: 'stopped', piNJobResult: {
-    type: 'pi_n_bash_result', toolName: 'codemode', toolCallId: stopped.toolCallId, result: { details: { backgroundStatus: 'stopped' } },
+    type: 'pi_n_bash_result', jobId: 'stopped', toolName: 'codemode', toolCallId: stopped.toolCallId, result: { details: { backgroundStatus: 'stopped' } },
   } });
   manager.appendCustomMessageEntry('bash-background-result', 'wrong tool', false, { jobId: 'lost' });
   manager.appendCustomMessageEntry('codemode-background-result', 'visible', true, { jobId: 'lost' });
   assert.ok(!JSON.stringify(manager.buildSessionContext()).includes('pi-n:background-stop'));
   const saved = structuredClone(manager.getEntries());
   const live = { ...receipt('live'), toolCallId: lost.toolCallId };
-  const unchanged = [completed, legacy, live, compacted, toolResult];
+  const unchanged = [completed, live, compacted, toolResult];
   for (const continuation of [true, false]) {
-    const [scriptResult, bashResult, stop, cancel, ...rest] =
-      project([lost, bash, stopped, cancelled, ...unchanged], continuation, manager);
-    for (const result of [scriptResult, bashResult]) {
+    const [scriptResult, bashResult, invalid, stop, cancel, restored, ...rest] =
+      project([lost, bash, malformed, stopped, cancelled, recovered, ...unchanged], continuation, manager);
+    assert.equal(restored.isError, false);
+    assert.equal(restored.content[0].text, 'reviewed output');
+    for (const result of [scriptResult, bashResult, invalid]) {
       assert.equal(result.isError, true);
       assert.match(result.content[0].text, /interrupted.*unknown/i);
       assert.doesNotMatch(result.content[0].text, /resumed automatically/i);
@@ -137,7 +148,7 @@ test('feedback delivery identity stays in history but not model context after im
     stored[2], stored[3],
   ];
   for (const continuation of [false, true]) assert.deepEqual(project(stored, continuation), expected);
-  assert.equal(stored[0].content[0].text, text, 'durable history is never mutated');
+  assert.deepEqual(stored[0].content[0], { type: 'text', text }, 'durable history is never mutated');
 });
 
 test('continuing after a completed model turn preserves the full tool exchange', () => {

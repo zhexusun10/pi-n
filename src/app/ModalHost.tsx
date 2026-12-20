@@ -11,6 +11,7 @@ const ApprovalModal = lazyDialog("ApprovalModal", () => import("../components/mo
 const SettingsModal = lazyDialog("SettingsModal", () => import("../components/modals/SettingsModal"));
 const EditorModal = lazyDialog("EditorModal", () => import("../components/modals/EditorModal"));
 const SearchModal = lazyDialog("SearchModal", () => import("../components/modals/SearchModal"));
+const AmbientHookManager = lazyDialog("AmbientHookManager", () => import("../components/ambient-hook/AmbientHookManager"));
 
 // Search needs live archive badges and labels, but only while it is open.
 function ConversationSearch({ index, ...props }: ComponentProps<typeof SearchModal> & { index: ConversationIndex }) {
@@ -72,6 +73,9 @@ export const ModalHost = memo(function ModalHost({
         {modal === "approval" && state && (
           <ApprovalModal key="approval-modal" isOpen onClose={close} state={state} config={config}
             busy={busy || repositoryBlocked} onAdjustPlan={() => setModal("editor")} onApprove={onApprove} />
+        )}
+        {modal === "hooks" && (
+          <AmbientHookManager key={`hooks-${currentRepoPath}`} repository={config.repository} onClose={close} />
         )}
         {modal === "search" && (
           <ConversationSearch key={`search-modal-${currentRepoPath}`} index={index} repository={config.repository}

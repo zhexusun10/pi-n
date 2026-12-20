@@ -1,7 +1,11 @@
 import { lazyDialog } from "../ui/lazySurface";
 
-// These dialogs can open both independently and inside Settings. Keep each
-// import behind its own boundary so a failed child never poisons its parent.
+// Keep shared dialogs behind their own boundaries so a failed child never
+// prevents the parent surface from opening or retrying.
+export const LazyAmbientHookDialog = lazyDialog("AmbientHookDialog",
+  async () => ({ default: (await import("../ambient-hook/AmbientHookDialog")).AmbientHookDialog }),
+);
+
 export const LazyConfirmModal = lazyDialog("ConfirmModal",
   async () => ({ default: (await import("./ConfirmModal")).ConfirmModal }),
   ({ config, onClose }) => { config?.onCancel?.(); onClose(); },

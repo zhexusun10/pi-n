@@ -469,23 +469,29 @@ export interface TranscriptItem {
   toolName?: string;
   toolCallId?: string;
   parentToolCallId?: string;
-  /** Nested calls from a background script may arrive after a user steer. */
-  backgroundScript?: boolean;
+  /** Only an observed handoff changes delivery. A requested background run can finish inline. */
+  toolDelivery?: "inline" | "background";
+  /** Source precedence: receipt, execution result, then a message_end edit. */
+  toolBodyKind?: "receipt" | "result" | "message";
   /** Terminal Code Mode summary. Failed includes cancelled calls. */
   codeModeCalls?: {
     total: number;
     failed: number;
+    /** Forked background calls: launch position and Pi's numeric child ID suffix. */
+    tools?: { index: number; ordinal: number; name: string; status: "ok"; durationMs?: number }[];
+    /** Pi recorder paths relative to this script, independent of provider IDs. */
+    descendants?: { path: string; name: string; status: "ok" | "error"; durationMs?: number }[];
     /** Successful model globals have no tool execution events. */
     models?: { index: number; name: string; status: "ok"; durationMs?: number }[];
-    /** Failures without a corresponding tool execution, indexed in launch order. */
-    issues?: { index: number; name: string; status: "error" | "cancelled"; error?: string; durationMs?: number }[];
+    /** Only dispatched tools have an ordinal; all failures have a launch position. */
+    issues?: { index: number; ordinal?: number; name: string; status: "error" | "cancelled"; error?: string; durationMs?: number }[];
   };
   /** Recorded session calls, merged with available executions for display. */
   codeModeChildren?: TranscriptItem[];
   /** Assistant content block identity before the provider finalizes a call ID. */
   toolContentIndex?: number;
   /** Generating a call is not evidence that the tool has started executing. */
-  toolPhase?: "generating" | "pending" | "executing" | "backgrounded";
+  toolPhase?: "generating" | "pending" | "executing";
   args?: Record<string, any>;
   /** Display preview only: `write`/`edit` arguments can carry whole file bodies. */
   argsTruncated?: boolean;
@@ -529,7 +535,6 @@ export interface TranscriptItem {
   resultOmitted?: boolean;
   /** Server-precomputed header hints when large bodies are omitted. */
   subcommandWarning?: boolean;
-  interruptedOutput?: boolean;
   thinkingCharCount?: number;
   /** Transient UI state while this card is hydrating its omitted body. */
   hydrating?: boolean;

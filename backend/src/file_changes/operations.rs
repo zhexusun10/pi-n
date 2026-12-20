@@ -27,8 +27,6 @@ pub(crate) fn operation_failed(event: &Value) -> bool {
         return false;
     }
     event["isError"] == true
-        || event["result"]["isError"] == true
-        || event["result"]["details"]["exitCode"].as_i64().is_some_and(|code| code != 0)
 }
 
 // Both the execution event and the duplicate toolResult carry the launch
@@ -43,8 +41,7 @@ pub(super) fn is_background_receipt(event: &Value) -> bool {
     };
     // Code Mode exposes the launch in the transcript. Settling the script
     // ID here would mask incomplete evidence if its RPC owner is later lost.
-    details["piNBackgroundPending"] == true
-        || (tool == "codemode" && details["backgroundStatus"] == "launched")
+    matches!(tool.as_str(), Some("bash" | "codemode")) && details["backgroundStatus"] == "launched"
 }
 
 pub(super) const SOURCE: &str = "operation";

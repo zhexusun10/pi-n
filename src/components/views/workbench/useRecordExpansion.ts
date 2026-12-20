@@ -1,7 +1,7 @@
 import React, { useState, useEffect, useCallback, useRef } from "react";
 import { Execution } from "../../../types";
 import { type ConversationExecution } from "../../../services/conversationBranch";
-import { calculateExpandedCardScrollDelta } from "../../../services/conversationScroll";
+import { calculateExpandedCardScrollDelta, distanceFromBottom } from "../../../services/conversationScroll";
 import { scrollPixelStep } from "../../../services/pixelQuantization";
 import { TRANSCRIPT_SCROLL_ADJUSTED_EVENT } from "../../../services/transcriptScroll";
 import { SUMMARY_DISCLOSURE_DURATION_MS } from "../../ActivitySummaryRow";
@@ -50,25 +50,23 @@ export function useRecordExpansion({
   }, [selected, runId]);
 
   const handleExpandableContentChange = useCallback((expanded?: boolean, card?: HTMLElement) => {
+    // A rapid reversal inherits the previous reveal's final follow state.
+    cardFrameCleanupRef.current?.();
+    cardFrameCleanupRef.current = null;
     const isActivitySummary = Boolean(card?.classList.contains("activity-summary-row"));
     const insideActivitySummary = isActivitySummary || Boolean(card?.closest(".activity-summary-row"));
     // Expanding a collapsed card summary strip must always open strictly downward
     // from its clicked header position instead of pinning to the bottom or shifting
-    // the strip upward. Normal cards retain follow-output behavior when the reader
-    // is already following the newest output.
+    // the strip upward. A single card opened at Latest follows its own growth.
     const followOutput = !insideActivitySummary && shouldFollowOutput();
     suppressAutoScrollRef.current = true;
-    if (insideActivitySummary) {
-      if (expanded) {
-        userScrolledAwayRef.current = true;
-        userGestureUpRef.current = true;
-      }
-      setUserScrolledUp(true);
-    } else if (!followOutput) {
-      setUserScrolledUp(true);
+    if (insideActivitySummary && expanded) {
+      userScrolledAwayRef.current = true;
+      userGestureUpRef.current = true;
     }
-    cardFrameCleanupRef.current?.();
-    cardFrameCleanupRef.current = null;
+    // The virtualizer pins followers independently of the viewport's scroll
+    // suppression. Give an opening card sole ownership until the reveal ends.
+    if (!followOutput || (expanded && card)) setUserScrolledUp(true);
     expandedCardObserverRef.current?.disconnect();
     expandedCardObserverRef.current = null;
     if (expandedCardTimerRef.current !== null) clearTimeout(expandedCardTimerRef.current);
@@ -87,8 +85,7 @@ export function useRecordExpansion({
       }
       suppressAutoScrollRef.current = false;
       if (insideActivitySummary && expanded && scroll) {
-        const distanceFromBottom = scroll.scrollHeight - scroll.scrollTop - scroll.clientHeight;
-        setScrollBottomVisible(!isUnrunNode && distanceFromBottom > scroll.clientHeight / 2);
+        setScrollBottomVisible(!isUnrunNode && distanceFromBottom(scroll) > scroll.clientHeight / 2);
         return;
       }
       handleChatScroll();
@@ -104,24 +101,33 @@ export function useRecordExpansion({
         finishResize();
       }, SUMMARY_DISCLOSURE_DURATION_MS + 100);
     } else if (expanded && card) {
+      const scrollContent = chatScrollRef.current?.firstElementChild;
+      // Measure the layout box, not a new card's entrance translateY.
+      const anchor = card.closest(".card-reveal") ?? card;
+      const heightBelowCard = () => scrollContent
+        ? scrollContent.getBoundingClientRect().bottom - anchor.getBoundingClientRect().bottom : 0;
+      const initialTailHeight = followOutput ? heightBelowCard() : 0;
+      const growthBelowCard = () => Math.max(0, heightBelowCard() - initialTailHeight);
       let revealTop = chatScrollRef.current?.scrollTop ?? 0;
       let previousCardHeight = !followOutput && card.matches(".thinking-card, .tool-call-card.codemode")
         ? card.getBoundingClientRect().height : undefined;
+      const advance = (scroll: HTMLElement, delta: number) => {
+        if (delta <= 0.5) return;
+        const prevTop = scroll.scrollTop;
+        scroll.scrollTop += delta;
+        revealTop = scroll.scrollTop;
+        lastScrollTopRef.current = revealTop;
+        prevScrollHeightRef.current = scroll.scrollHeight;
+        if (revealTop !== prevTop) scroll.dispatchEvent(new Event(TRANSCRIPT_SCROLL_ADJUSTED_EVENT));
+      };
       const reveal = () => {
         const scroll = chatScrollRef.current;
         if (!scroll || !scroll.contains(card)) return;
         if (followOutput) {
-          // Keep the newest expanded content visible, just like streaming output.
-          // A user who scrolls up during the animation takes over immediately.
-          if (shouldFollowOutput()) {
-            const prevTop = scroll.scrollTop;
-            scroll.scrollTop = scroll.scrollHeight;
-            lastScrollTopRef.current = scroll.scrollTop;
-            prevScrollHeightRef.current = scroll.scrollHeight;
-            if (scroll.scrollTop !== prevTop) {
-              scroll.dispatchEvent(new Event(TRANSCRIPT_SCROLL_ADJUSTED_EVENT));
-            }
-          }
+          if (userScrolledAwayRef.current) return;
+          // Leave any new rows below the card out of the bottom pin, even
+          // when a sibling enters on the same frame as the body grows.
+          advance(scroll, distanceFromBottom(scroll) - growthBelowCard());
           return;
         }
         // A reader who started above Latest is already not following. If
@@ -165,20 +171,10 @@ export function useRecordExpansion({
           const growthShare = (cardBounds.height - previousHeight) / (targetHeight - previousHeight);
           delta = Math.max(delta, Math.round(targetDelta * growthShare / step) * step);
         }
-        if (delta > 0) {
-          const prevTop = scroll.scrollTop;
-          scroll.scrollTop += delta;
-          revealTop = scroll.scrollTop;
-          lastScrollTopRef.current = revealTop;
-          prevScrollHeightRef.current = scroll.scrollHeight;
-          if (scroll.scrollTop !== prevTop) {
-            scroll.dispatchEvent(new Event(TRANSCRIPT_SCROLL_ADJUSTED_EVENT));
-          }
-        }
+        advance(scroll, delta);
       };
       const observer = new ResizeObserver(reveal);
       observer.observe(card);
-      const scrollContent = chatScrollRef.current?.firstElementChild;
       if (followOutput && scrollContent) observer.observe(scrollContent);
       const composer = chatScrollRef.current?.parentElement?.querySelector(".pane-bottom-chat");
       if (composer) observer.observe(composer);
@@ -192,11 +188,23 @@ export function useRecordExpansion({
       card.addEventListener(COLLAPSIBLE_BODY_FRAME_EVENT, onCardBodyFrame);
       cardFrameCleanupRef.current = () => {
         card.removeEventListener(COLLAPSIBLE_BODY_FRAME_EVENT, onCardBodyFrame);
+        const scroll = chatScrollRef.current;
+        if (!followOutput || !scroll || expandedCardObserverRef.current !== observer) return;
+        // A scroll gesture or explicit follow request takes precedence.
+        if (userScrolledAwayRef.current || shouldFollowOutput()) return;
+        if (!scroll.contains(anchor) || distanceFromBottom(scroll) <= 2 || growthBelowCard() <= 2) {
+          setUserScrolledUp(false);
+        } else {
+          // Output arrived below the opening card. A final reply should not
+          // reclaim the bottom until the reader returns to Latest.
+          userScrolledAwayRef.current = true;
+          userGestureUpRef.current = true;
+        }
       };
       expandedCardObserverRef.current = observer;
       expandedCardTimerRef.current = setTimeout(() => {
         reveal();
-        card.removeEventListener(COLLAPSIBLE_BODY_FRAME_EVENT, onCardBodyFrame);
+        cardFrameCleanupRef.current?.();
         cardFrameCleanupRef.current = null;
         observer.disconnect();
         if (expandedCardObserverRef.current === observer) expandedCardObserverRef.current = null;

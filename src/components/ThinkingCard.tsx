@@ -360,10 +360,9 @@ export const ThinkingCard: React.FC<ThinkingCardProps> = React.memo(
                 </div>
               ) : isStreaming || item?.hydrating || hasVisibleContent ? (
                 <div className="thinking-shimmer">
-                  {!isStreaming && !hasVisibleContent && <span className="shimmer-line" />}
-                  <span className="thinking-shimmer-text">
-                    {isStreaming || hasVisibleContent ? t("模型正在生成分析与推演逻辑...") : t("正在加载历史记录…")}
-                  </span>
+                  {isStreaming || hasVisibleContent
+                    ? <span className="thinking-shimmer-text">{t("模型正在生成分析与推演逻辑...")}</span>
+                    : <span className="shimmer-line" role="status" aria-label={t("正在加载…")} />}
                 </div>
               ) : (
                 <div className="thinking-no-output">{t("此次思考未输出可见内容")}</div>

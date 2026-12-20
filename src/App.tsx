@@ -134,6 +134,7 @@ export default function App() {
       setError(t("无法打开文件：{0}", localizeError(detail)));
     }
   });
+  const openHookManager = useStableCallback(() => setModal("hooks"));
   const handleOpenSearch = useStableCallback(() => {
     setModal("search");
   });
@@ -213,6 +214,7 @@ export default function App() {
             onDeleteRuns={conversation.deleteRuns}
             onNewConversation={conversation.newConversation}
             onOpenSearch={handleOpenSearch}
+            onManageHooks={openHookManager}
             onOpenSettings={settingsActions.openSettings}
             hasUpdateAvailable={
               updater.snapshot.supported &&

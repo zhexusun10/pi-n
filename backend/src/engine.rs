@@ -39,6 +39,8 @@ pub(crate) mod feedback_input;
 mod output_buffer;
 mod source_write_gate;
 mod tool_output;
+#[cfg(all(test, feature = "fixture"))]
+mod tool_outcome_contract;
 pub(crate) use tool_output::{project_background_end, project_session_read_image};
 
 pub(crate) use source_write_gate::{
@@ -866,16 +868,14 @@ pub struct PiRequest<'request> {
     pub images: Option<&'request [crate::model::ImageAttachment]>,
 }
 
-/// The Planner keeps a fixed base surface (read/bash plus graph tools); the
-/// saved setting only decides whether file mutation tools are mounted. The
-/// request's tool list is descriptive for the Planner (Pi never receives it as
-/// an allowlist), so Config remains the single source of truth here.
-fn planner_excluded_tools(write_tools: bool) -> String {
-    let mut excluded = vec!["ls", "find", "grep"];
-    if !write_tools {
-        excluded.extend(["write", "edit"]);
+/// Pi owns tool selection. Only the Planner's file mutation restriction
+/// needs a denylist, shared by fresh and prewarmed sessions.
+fn planner_tool_args(write_tools: bool) -> &'static [&'static str] {
+    if write_tools {
+        &[]
+    } else {
+        &["--exclude-tools", "write,edit"]
     }
-    excluded.join(",")
 }
 
 pub fn clean_model_error(error: &str) -> String {
@@ -1180,11 +1180,8 @@ fn run_pi_with_timeout(
         command.args(["--no-skills", "--no-approve"]);
     }
     // An allowlist would also hide tools contributed by user extensions/MCP.
-    // Retain the Planner's base surface while allowing extension tools, and
-    // withhold write/edit when the saved settings disable file mutations.
     if request.role == PiRole::Planner {
-        let excluded = planner_excluded_tools(config.planner_write_tools);
-        command.args(["--exclude-tools", excluded.as_str()]);
+        command.args(planner_tool_args(config.planner_write_tools));
     }
     match request.tools {
         Some(tools) if tools.trim().is_empty() => {
@@ -1316,7 +1313,7 @@ fn run_pi_with_timeout(
             config.feedback_enabled.to_string(),
         );
         // The workspace extension owns its tool registration, so it must see
-        // the same decision that produced --exclude-tools above.
+        // the same decision that controls --exclude-tools above.
         command.env(
             "PI_N_PLANNER_WRITE_TOOLS",
             if config.planner_write_tools {
@@ -1826,6 +1823,7 @@ fn run_turn(
     // A model retry can recover its own error but cannot restore another
     // job's lost delivery. Keep that failure for the entire RPC turn.
     let mut delivery_failed = false;
+    let mut storage_failed = false;
     let mut allow_lru = false;
     let mut first_delta = None;
     let mut first_output_ms = None;
@@ -1924,6 +1922,7 @@ fn run_turn(
                                 }
                             }
                             delivery_failed |= current["failed"] == true;
+                            storage_failed |= current["storageFailed"] == true;
                             if let Some(tracker) = source_write_tracker.as_mut() {
                                 tracker.background_jobs(background.active);
                             }
@@ -2145,15 +2144,14 @@ fn run_turn(
                     // Pi's model still gets its launch receipt and steering message.
                     // The display and file history settle only once, after the job
                     // has closed its pipes (including an intentional /bg stop).
-                    if event["type"] == "pi_n_bash_result" {
-                        let Some(id) = event["toolCallId"].as_str() else { continue };
-                        let Some(tool) = background.finish(id, event["jobId"].as_str()) else { continue };
-                        if let Some(bridge) = file_evidence.as_mut().filter(|_| tool == "bash") {
+                    let terminal = event["type"] == "pi_n_bash_result";
+                    if (terminal || allow_background) && !background.project(event) {
+                        continue;
+                    }
+                    if terminal && event["toolName"] == "bash" {
+                        if let (Some(bridge), Some(id)) = (file_evidence.as_mut(), event["toolCallId"].as_str()) {
                             bridge.finish_background(id);
                         }
-                        project_background_end(event, tool);
-                    } else if allow_background && !background.project(event) {
-                        continue;
                     }
                     if let Some(bridge) = file_evidence.as_mut() {
                         bridge.insert_result(event);
@@ -2230,7 +2228,9 @@ fn run_turn(
         let first_text_delta = clock.first_text_ms;
         eprintln!("[Pi^n] [Turn] role={} first_model_delta_ms={first_delta:?} first_text_delta_ms={first_text_delta:?} pipe_peak_bytes={} pid={} stage={}", request.role.name(), channels.receiver.peak_bytes(), child.id(), binding.stage);
     }
-    if delivery_failed {
+    if storage_failed {
+        agent_error = Some("Pi could not save the background job result".into());
+    } else if delivery_failed {
         agent_error = Some("Pi could not deliver the background job result".into());
     } else if !timed_out && agent_error.is_none() && (lost_jobs || background.holds_rpc(false)) {
         // An earlier successful answer must not mask a lost job or wake-up.

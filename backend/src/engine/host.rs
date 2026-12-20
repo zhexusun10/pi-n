@@ -122,7 +122,7 @@ pub(super) fn release_if_idle(
 }
 
 struct BackgroundJob {
-    job_id: Option<String>,
+    job_id: String,
     tool: &'static str,
     done: bool,
 }
@@ -155,11 +155,23 @@ impl BackgroundJobs {
         if !self.active || id.is_empty() || self.owns(id) {
             return None;
         }
-        // Older Bash frames omit the tool name. The launch owns the identity
-        // even when a late receipt or shutdown races completion.
-        let tool = if event["toolName"] == "codemode" { "codemode" } else { "bash" };
-        let job_id = event["jobId"].as_str().map(str::to_owned);
-        self.reported.insert(id.to_owned(), BackgroundJob { tool, job_id, done: false });
+        let tool = match event["toolName"].as_str()? {
+            "bash" => "bash",
+            "codemode" => "codemode",
+            _ => return None,
+        };
+        let job_id = event["jobId"]
+            .as_str()
+            .filter(|id| !id.is_empty())?
+            .to_owned();
+        self.reported.insert(
+            id.to_owned(),
+            BackgroundJob {
+                tool,
+                job_id,
+                done: false,
+            },
+        );
         Some((id, tool))
     }
 
@@ -167,25 +179,40 @@ impl BackgroundJobs {
         self.reported.contains_key(id)
     }
 
-    pub(super) fn finish(&mut self, id: &str, job_id: Option<&str>) -> Option<&'static str> {
-        let job = self.reported.get_mut(id)?;
-        // Both IDs belong to the launch. A stale or mismatched terminal
-        // frame must not consume this job or close its file observation.
-        // Legacy launch/result pairs have no job ID on either frame.
-        if job.job_id.as_deref() != job_id {
-            return None;
-        }
-        (!std::mem::replace(&mut job.done, true)).then_some(job.tool)
+    pub(super) fn finish(&mut self, id: &str, job_id: &str, tool: &str) -> bool {
+        let Some(job) = self.reported.get_mut(id) else {
+            return false;
+        };
+        // Validate all three identities before consuming the terminal slot.
+        job_id == job.job_id && tool == job.tool && !std::mem::replace(&mut job.done, true)
     }
 
     pub(super) fn interrupted(&self) -> impl Iterator<Item = (&str, &str)> {
         self.reported.iter().filter_map(|(id, job)| (!job.done).then_some((id.as_str(), job.tool)))
     }
 
-    // A hidden launch receipt still owns the nested usage Pi snapshotted before
-    // handoff. Publish just that charge like the later script usage entries,
-    // never the receipt content, child arguments or a second tool completion.
+    // Only an accepted terminal frame may close a file observation. Validate
+    // the envelope and all identities before consuming its single delivery.
     pub(super) fn project(&mut self, event: &mut Value) -> bool {
+        if event["type"] == "pi_n_bash_result" {
+            let Some(end) = super::project_background_end(event) else {
+                return false;
+            };
+            let (Some(id), Some(job), Some(tool)) = (
+                end["toolCallId"].as_str(),
+                end["jobId"].as_str(),
+                end["toolName"].as_str(),
+            ) else {
+                return false;
+            };
+            if !self.finish(id, job, tool) {
+                return false;
+            }
+            *event = end;
+            return true;
+        }
+        // A hidden launch receipt still owns any nested usage snapshotted
+        // at handoff. Publish just that charge, never another completion.
         if !self.is_intermediate(event) {
             return true;
         }
@@ -223,7 +250,10 @@ impl BackgroundJobs {
             Some("tool_execution_end") => receipt(event).is_some_and(|job| {
                 job.done || job.tool != "codemode" || event["result"]["details"]["backgroundStatus"] != "launched"
             }),
-            Some("entry_appended") => event["entry"]["customType"] == "pi-n:background-stop",
+            Some("entry_appended") => matches!(
+                event["entry"]["customType"].as_str(),
+                Some("pi-n:background-stop" | "pi-n:background-result")
+            ),
             Some("message_start" | "message_end" | "message") => {
                 let msg = &event["message"];
                 (msg["role"] == "toolResult" && receipt(msg).is_some())

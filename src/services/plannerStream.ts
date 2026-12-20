@@ -12,9 +12,8 @@ import {
   type NoticeTrackerState,
 } from "./transcriptNotices";
 import { settleInterruptedItems } from "./transcriptSettle";
-import { codeModeSummary, finalToolCallIds, pruneToolPlaceholders, upsertToolCall, toolNameUpdate } from "./toolCallUpdates";
-import { settledFileActivity } from "./fileChangeActivity";
-import { backgroundToolFields, toolReadImage, toolResultStatus } from "./toolOutput";
+import { finalToolCallIds, pruneToolPlaceholders, upsertToolCall } from "./toolCallUpdates";
+import { toolOutcome, type ToolEnd } from "./toolOutcome";
 import { appendItemDelta, backfillAssistantText, markAssistantReply, markFirstText } from "./transcriptUpdates";
 import { extensionErrorText } from "./extensionErrors";
 
@@ -255,7 +254,7 @@ export function applyPlannerAssistantMessageEnd(
   const failureStopReason = message?.stopReason;
   const failureMessage = message?.errorMessage;
   const content = Array.isArray(message?.content) ? message.content : [];
-  const retained = pruneToolPlaceholders(prev.items, prev.plannerMessageStart, finalToolCallIds(message));
+  const retained = pruneToolPlaceholders(prev.items, prev.plannerMessageStart, finalToolCallIds(message), undefined, content);
   let items = finalizeThinkingItems(retained, content, prev.plannerMessageStart);
   const replyText = content.filter((part: any) => part?.type === "text").map((part: any) => part.text ?? "").join("");
   const { text, added } = backfillAssistantText(items, prev.plannerMessageStart, replyText);
@@ -308,7 +307,8 @@ export function applyPlannerToolExecutionStart(
     toolName: pEvent.toolName,
     args: pEvent.args,
     argsTruncated: !!pEvent.argsTruncated,
-    phase: pEvent.type === "pi_n_bash_backgrounded" ? "backgrounded" : "executing",
+    phase: "executing",
+    delivery: pEvent.type === "pi_n_bash_backgrounded" ? "background" : undefined,
   }, prev.plannerMessageStart);
   return {
     ...prev,
@@ -320,37 +320,10 @@ export function applyPlannerToolExecutionStart(
 
 export function applyPlannerToolExecutionEnd(
   prev: PlannerStreamState,
-  pEvent: any,
-  resText: string,
-  exitCode: number | null,
-  isErr: boolean,
-  truncated: boolean,
-  args: Record<string, any>,
+  pEvent: ToolEnd,
+  args: Record<string, unknown> = {},
+  outcome?: ReturnType<typeof toolOutcome>,
 ): PlannerStreamState {
-  const updateTool = (t: TranscriptItem): TranscriptItem => {
-    const toolName = toolNameUpdate(t.toolName, pEvent.toolName);
-    const status = toolResultStatus(toolName, pEvent.result?.details, resText, isErr);
-    const background = backgroundToolFields(toolName, status, pEvent.result?.details);
-    if (status === "background" && t.result !== undefined) return { ...t, ...background };
-    const codeModeCalls = codeModeSummary(toolName, pEvent.result?.details);
-    return {
-      ...t,
-      toolName,
-      ...(pEvent.parentToolCallId ? { parentToolCallId: pEvent.parentToolCallId } : {}),
-      ...background,
-      ...(codeModeCalls ? { codeModeCalls } : {}),
-      ...settledFileActivity(t, toolName, pEvent, pEvent.result?.details?.piNCreatedFile, isErr),
-      result: resText,
-      readImage: isErr ? undefined : toolReadImage(toolName, pEvent.result?.content),
-      exitCode,
-      bashStatus: pEvent.result?.details?.bashStatus,
-      truncated: status !== "background" && truncated,
-      durationMs: status === "background" ? undefined : typeof pEvent.durationMs === "number" ? pEvent.durationMs : t.durationMs,
-      isError: status === "error",
-      status,
-    };
-  };
-
   let nextItems = prev.items.slice();
   let index = pEvent.toolCallId
     ? nextItems.findIndex(item => item.type === "tool_call" && item.toolCallId === pEvent.toolCallId)
@@ -372,7 +345,8 @@ export function applyPlannerToolExecutionEnd(
     }, prev.plannerMessageStart);
     index = nextItems.length - 1;
   }
-  nextItems[index] = updateTool(nextItems[index]);
+  const item = nextItems[index];
+  nextItems[index] = (outcome ?? toolOutcome(pEvent, item.toolName)).apply(item);
   return { ...prev, items: nextItems, tools: nextItems.filter(item => item.type === "tool_call") };
 }
 

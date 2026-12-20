@@ -31,58 +31,84 @@ export function recordedNestedTools(message: {
 }
 
 function hasRecordedRows(item: TranscriptItem) {
-  return item.codeModeCalls?.issues?.length || item.codeModeCalls?.models?.length;
+  const calls = item.codeModeCalls;
+  return calls?.issues?.length || calls?.models?.length || calls?.tools?.length || calls?.descendants?.length;
 }
 
 function withRecordedRows(script: TranscriptItem, children: TranscriptItem[]) {
+  const rows = withDirectCalls(script, children);
+  const descendants = script.codeModeCalls?.descendants;
+  if (!script.toolCallId || !descendants?.length) return rows;
+  // Pi's recorder is in start order. A parent precedes its children; never
+  // replace a richer launch snapshot or a live event with a summary.
+  const seen = new Set(rows.map(row => row.toolCallId));
+  for (const call of descendants) {
+    const id = script.toolCallId + "/" + call.path;
+    const parent = id.slice(0, id.lastIndexOf("/"));
+    if (seen.has(id) || !seen.has(parent)) continue;
+    seen.add(id);
+    rows.push({ type: "tool_call", id, toolCallId: id, parentToolCallId: parent, toolName: call.name,
+      status: call.status === "ok" ? "success" : "error", durationMs: call.durationMs });
+  }
+  return rows;
+}
+
+function withDirectCalls(script: TranscriptItem, children: TranscriptItem[]) {
   const summary = script.codeModeCalls;
   if (!summary || !hasRecordedRows(script)) return children;
-  const { issues = [], models = [] } = summary;
-  // A fork's complete terminal report includes the direct failures already
-  // seen at launch. Replace only snapshot rows, never live execution results.
-  if (script.backgroundScript && script.codeModeChildren && issues.length && issues.length === summary.failed) {
-    const snapshot = new Set(script.codeModeChildren);
-    children = children.filter(child => !snapshot.has(child) || child.parentToolCallId !== script.toolCallId ||
-      child.status !== "error");
-  }
-  // A cancelled /? row can also have a real child end after the VM exits.
-  // Reserve successful model slots first. Older logs don't have them, so
-  // also bound failure placeholders by the outstanding failure count.
+  const { issues = [], models = [], tools = [] } = summary;
+  // The launch snapshot and terminal report can overlap. Match dispatched
+  // calls by ordinal, including failures, without replacing richer live rows.
   const direct = children.filter(child => child.parentToolCallId === script.toolCallId);
   const missing = summary.total - direct.length;
   if (missing <= 0) return children;
+  // The terminal report overlaps the launch snapshot. Keep any recorded
+  // arguments or real execution output, even for repeated calls to one tool.
+  const seen = new Set(children.map(child => child.toolCallId ?? child.id));
+  const missingTools = tools.filter(row => !seen.has(`${script.toolCallId}/${row.ordinal}`));
+  const successes = [...models, ...missingTools].slice(0, missing);
   const failures = direct.filter(hasCallIssue).length;
-  const limit = Math.max(0, Math.min(missing - models.length, summary.failed - failures));
+  const limit = Math.max(0, Math.min(missing - successes.length, summary.failed - failures));
   // An aborted sandbox can snapshot a /? cancellation while its real
   // child is still running (or eventually succeeds). Match by name and
   // multiplicity before spending a missing slot on a placeholder.
-  let unresolved = issues;
-  if (limit > 0 && issues.length > limit) {
+  let unresolved = issues.filter(row => !row.ordinal || !seen.has(`${script.toolCallId}/${row.ordinal}`));
+  if (limit > 0 && unresolved.length > limit) {
     const dispatched = new Map<string, number>();
     for (const { toolName } of direct) {
       if (toolName) dispatched.set(toolName, (dispatched.get(toolName) ?? 0) + 1);
     }
-    let duplicates = issues.length - limit;
-    unresolved = issues.filter(issue => {
+    let duplicates = unresolved.length - limit;
+    unresolved = unresolved.filter(issue => {
       const count = dispatched.get(issue.name);
-      if (!duplicates || !count || issue.status !== "cancelled") return true;
+      if (!duplicates || !count || issue.ordinal || issue.status !== "cancelled") return true;
       dispatched.set(issue.name, count - 1);
       duplicates--;
       return false;
     });
   }
-  const records = [...models.slice(0, missing), ...unresolved.slice(0, limit)].sort((a, b) => a.index - b.index);
-  const merged = children.slice();
+  const records = [...successes, ...unresolved.slice(0, limit)].sort((a, b) => a.index - b.index);
+  const merged: TranscriptItem[] = [];
+  let cursor = 0, position = 0;
   for (const row of records) {
-    const id = `${script.toolCallId}/?/${row.index}`;
-    if (children.some(child => child.id === id)) continue;
-    merged.splice(row.index, 0, {
+    const id = "ordinal" in row && row.ordinal ? `${script.toolCallId}/${row.ordinal}` : `${script.toolCallId}/?/${row.index}`;
+    if (seen.has(id)) continue;
+    seen.add(id);
+    // Insert after the preceding direct calls, before any trailing
+    // grandchildren. Only direct calls occupy script launch positions.
+    while (cursor < children.length && position < row.index) {
+      const child = children[cursor++];
+      merged.push(child);
+      if (child.parentToolCallId === script.toolCallId) position++;
+    }
+    position++;
+    merged.push({
       type: "tool_call", id, toolCallId: id, parentToolCallId: script.toolCallId,
       toolName: row.name, status: row.status === "ok" ? "success" : row.status === "error" ? "error" : "interrupted",
       result: row.status === "ok" ? undefined : row.error, durationMs: row.durationMs,
     });
   }
-  return merged;
+  return merged.concat(children.slice(cursor));
 }
 
 /** Nest visible child cards without changing the flat parser state. */
@@ -134,8 +160,7 @@ export function groupCodeModeCalls(rows: TranscriptItem[], starts = new Map<stri
 }
 
 export function hasCallIssue(child: TranscriptItem) {
-  return Boolean(child.isError || child.status === "error" || child.status === "interrupted" ||
-    (typeof child.exitCode === "number" && child.exitCode !== 0));
+  return Boolean(child.isError || child.status === "error" || child.status === "interrupted");
 }
 
 /** A script can be finished while a background command is still running.

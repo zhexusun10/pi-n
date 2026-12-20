@@ -211,6 +211,41 @@ test("Code Mode groups live executions with replayed calls without losing eviden
   assert.equal(visibleTranscriptRows(live, new Map([["next", 1]])).rows.length, 2, "no grouping across revisions");
 });
 
+test("background Code Mode replay fills successful calls after launch without duplicating the receipt", () => {
+  const script = { toolName: "codemode", toolCallId: "alias" };
+  const launch = { type: "message", message: { role: "toolResult", ...script,
+    details: { backgroundStatus: "launched" }, nestedCalls: { complete: false, calls: [
+      { id: "alias/1", name: "read", status: "unfinished" },
+      { id: "alias/2", name: "read", status: "ok", arguments: { path: "keep.txt" } },
+    ] } } };
+  const end = { type: "tool_execution_end", ...script, result: { details: {
+    backgroundStatus: "completed", piNCalls: { total: 5, failed: 1,
+      tools: [
+        { index: 0, ordinal: 1, name: "read", status: "ok", durationMs: 900, args: "private" },
+        { index: 2, ordinal: 2, name: "read", status: "ok" },
+        { index: 4, ordinal: 3, name: "write", status: "ok" },
+      ],
+      issues: [{ index: 1, name: "docs__lookup", status: "error", error: "unavailable" }],
+      models: [{ index: 3, name: "models.classify", status: "ok" }],
+    },
+  } } };
+  for (const events of [[launch, end], [end]]) {
+    const [row] = visibleTranscriptRows(parseItems(events)).rows;
+    assert.deepEqual(row.codeModeChildren?.map(child => child.toolName),
+      ["read", "docs__lookup", "read", "models.classify", "write"]);
+    const [first, error, second, , write] = row.codeModeChildren!;
+    assert.equal(first.toolCallId, "alias/1");
+    assert.equal(first.durationMs, 900);
+    assert.equal(error.result, "unavailable");
+    assert.equal(second.toolCallId, "alias/2");
+    assert.equal(second.args?.path, events.length === 2 ? "keep.txt" : undefined);
+    assert.equal(write.status, "success");
+    assert.equal(write.result, undefined);
+    assert.equal(write.createdFile, undefined);
+    assert.doesNotMatch(JSON.stringify(row), /private/);
+  }
+});
+
 test("Code Mode keeps the recorded duration when nested validation fails before execution", () => {
   const script = { toolCallId: "code", toolName: "codemode" };
   const child = { toolCallId: "code/1", parentToolCallId: "code", toolName: "read", isError: true };

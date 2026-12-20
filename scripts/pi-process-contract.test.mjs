@@ -278,7 +278,7 @@ async function withProviderAudit(provider, respond, check) {
     child.stderr.on('data', value => { stderr += value.toString(); });
     child.stdin.on('error', () => {}); // An early exit is reported with its stderr below.
     const lines = createInterface({ input: child.stdout });
-    const send = command => child.stdin.write(JSON.stringify(command) + '\n');
+    const send = (...commands) => child.stdin.write(commands.map(command => JSON.stringify(command) + '\n').join(''));
     lines.on('line', line => {
       let event;
       try { event = JSON.parse(line); } catch { return; }
@@ -322,7 +322,7 @@ test('pi-trim transforms actual provider requests for every role without removin
   const text = content => typeof content === 'string' ? content : (content ?? []).map(block => block.text ?? '').join('\n');
   await withProviderAudit('pi-trim-audit', () => ({ content: 'audit complete' }), async ({ directory, agent, global, run, requests, serverErrors }) => {
     for (const role of ['partition', 'planner', 'node', 'merger']) {
-      const args = role === 'node' ? ['--approve'] : role === 'planner' ? ['--exclude-tools', 'ls,find,grep']
+      const args = role === 'node' ? ['--approve'] : role === 'planner' ? ['--no-approve']
         : ['--no-extensions', '--no-skills'];
       const custom = `<role_policy>\n${role} instructions remain intact\n<docs>\nProject documentation\n</docs>\n</role_policy>`;
       if (role === 'partition' || role === 'planner') {
@@ -483,6 +483,29 @@ test('Direct and Compile expose web search up front while MCP uses Code Mode or 
   });
 });
 
+test('Pi defaultTools exposes optional searches to scripts without bypassing Planner exclusions', { timeout: 30000 }, async () => {
+  const code = 'text(ALL_TOOLS.map(t => t.name).sort()); return await tools.ls({path:"."})';
+  const respond = requests => requests.length === 1
+    ? { tool_calls: [{ index: 0, id: 'list', type: 'function', function: { name: 'codemode', arguments: JSON.stringify({ code }) } }] }
+    : { content: 'done' };
+  await withProviderAudit('search-tools', respond, async ({ agent, directory, run, requests }) => {
+    writeFileSync(join(directory, 'project-marker.txt'), 'sample');
+    writeFileSync(join(agent, 'settings.json'), JSON.stringify({
+      defaultTools: ['+ls', '+find', '+grep', '+codemode'], codemode: { mode: 'only' },
+    }));
+    const events = await run('planner', ['--no-approve', '--exclude-tools', 'write,edit,grep'], 'List project files');
+    assert.deepEqual(requests[0].tools.map(t => t.function.name), ['codemode']);
+    const result = events.find(e => e.type === 'tool_execution_end' && e.toolName === 'codemode');
+    assert.equal(result?.isError, false);
+    const output = result.result.content.map(part => part.text).join('\n');
+    assert.match(output, /"find"/);
+    assert.match(output, /"ls"/);
+    assert.doesNotMatch(output, /"(?:grep|write|edit)"/);
+    assert.match(output, /project-marker\.txt/);
+    assert.ok(events.some(e => e.type === 'tool_execution_end' && e.toolName === 'ls' && e.parentToolCallId === 'list' && !e.isError));
+  });
+});
+
 test('a transferred Direct history follows the Planner system prompt on first send and restart', { timeout: 60000 }, async () => {
   await withProviderAudit('transfer-audit', () => ({ content: 'Planner answer' }), async ({ directory, agent, run, requests }) => {
     const modelsPath = join(agent, 'models.json');
@@ -505,7 +528,7 @@ test('a transferred Direct history follows the Planner system prompt on first se
           cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } } } },
     ];
     writeFileSync(join(sessions, `pi_n_${id}.jsonl`), entries.map(JSON.stringify).join('\n') + '\n');
-    const args = ['--session-dir', sessions, '--session-id', id, '--no-approve', '--exclude-tools', 'write,edit,ls,find,grep',
+    const args = ['--session-dir', sessions, '--session-id', id, '--no-approve', '--exclude-tools', 'write,edit',
       '--system-prompt', 'Planner policy.', '--extension', join(root, 'backend/resources/planner.ts')];
     const expected = ['Direct task', 'Direct answer'];
     for (const prompt of ['Plan this', 'Revise it']) {
@@ -525,11 +548,11 @@ test('a transferred Direct history follows the Planner system prompt on first se
 
 test('Code Mode stays with the session across process restarts and Harness changes', { timeout: 60000 }, async () => {
   await withProviderAudit('mode-audit', () => ({ content: 'done' }), async ({ directory, agent, run, requests }) => {
-    const open = async (id, codeMode, prompt) => {
+    const open = async (id, codeMode, prompt, modifier) => {
       writeFileSync(join(agent, 'extensions.json'), JSON.stringify({ codeMode, overrides: {} }));
       const before = requests.length;
       const args = ['--session-dir', join(directory, 'sessions'), '--session-id', id];
-      if (codeMode === 'auto') args.push('--tools', '+codemode');
+      if (modifier) args.push('--tools', modifier);
       await run('node', args, prompt, 'serial');
       assert.equal(requests.length, before + 1);
       return requests[before];
@@ -539,7 +562,7 @@ test('Code Mode stays with the session across process restarts and Harness chang
     const automatic = '6816076a-c027-4f14-aa58-17f22416754e';
     const only = await open(scripts, 'only', 'First script request');
     const off = await open(direct, 'off', 'First direct request');
-    const both = await open(automatic, 'auto', 'First mixed request');
+    const both = await open(automatic, 'auto', 'First mixed request', '+codemode');
     assert.deepEqual(only.tools.map(t => t.function.name), ['codemode']);
     assert.ok(!off.tools.some(t => t.function.name === 'codemode'));
     assert.ok(both.tools.some(t => t.function.name === 'codemode') && both.tools.some(t => t.function.name === 'bash'));
@@ -548,12 +571,27 @@ test('Code Mode stays with the session across process restarts and Harness chang
       assert.deepEqual(resumed.tools, first.tools);
       assert.deepEqual(resumed.messages.slice(0, first.messages.length), first.messages);
     }
+    const disabled = await open(automatic, 'only', 'Disable scripts', '-codemode');
+    assert.ok(!disabled.tools.some(t => t.function.name === 'codemode'));
+    assert.ok(disabled.tools.some(t => t.function.name === 'bash'));
+    const restored = await open(automatic, 'on', 'Keep direct tools');
+    assert.deepEqual(restored.tools, disabled.tools, 'Pi restores the last loadout of an Auto session');
+    const enabled = await open(automatic, 'off', 'Enable scripts', '+codemode');
+    assert.ok(enabled.tools.some(t => t.function.name === 'codemode'));
   });
 });
 
 function readSessionEntries(sessionDir) {
   const session = readdirSync(sessionDir).find(name => name.endsWith('.jsonl'));
   return readFileSync(join(sessionDir, session), 'utf8').trimEnd().split('\n').map(line => JSON.parse(line));
+}
+
+function checkStoredResult(entries, notification, expected) {
+  const records = entries.filter(e => e.type === 'custom' && e.customType === 'pi-n:background-result' &&
+    e.data.jobId === notification.details.jobId);
+  assert.deepEqual(records.map(e => e.data.piNJobResult), [expected]);
+  assert.ok(entries.indexOf(records[0]) < entries.indexOf(notification));
+  assert.equal(notification.details.piNJobResult, undefined);
 }
 
 function checkStoppedJobs(entries, results) {
@@ -631,8 +669,10 @@ for (const launch of ['explicit', 'steer', 'reload']) test(launch === 'reload'
           if (event.type !== 'response') return;
           if (event.id === 'reload') send({ type: 'prompt', id: 'next', message: 'Check the reloaded session' });
           if (event.id === 'inspect') {
-            send({ type: 'prompt', id: 'steer', message: 'Handle the new instruction', streamingBehavior: 'steer' });
-            send({ type: 'prompt', id: 'steer-2', message: 'Also check the result', streamingBehavior: 'steer' });
+            // A single write tests two steers racing for the same running calls,
+            // not an OS-delayed second prompt after the next turn starts.
+            send({ type: 'prompt', id: 'steer', message: 'Handle the new instruction', streamingBehavior: 'steer' },
+              { type: 'prompt', id: 'steer-2', message: 'Also check the result', streamingBehavior: 'steer' });
           }
           // Change the timer after launch, before letting the next nested call run.
           if (event.id === 'commands' && timeoutEnabled) send({ type: 'prompt', id: 'timer', message: '/timeout 0.1s' });
@@ -641,6 +681,8 @@ for (const launch of ['explicit', 'steer', 'reload']) test(launch === 'reload'
           if (event.id === 'stop') writeFileSync(finish, '');
         });
       assert.deepEqual(serverErrors, []);
+      assert.ok(stopId, `${role}: missing launch receipt: ${JSON.stringify(events.filter(event =>
+        event.type === 'tool_execution_end' || event.type === 'extension_error' || event.success === false))}`);
       const tools = requests[0].tools.map(tool => tool.function);
       const script = tools.find(tool => tool.name === 'codemode');
       assert.match(script.description, /"background":true/);
@@ -661,7 +703,7 @@ for (const launch of ['explicit', 'steer', 'reload']) test(launch === 'reload'
           assert.ok(events.indexOf(result) < events.indexOf(jobs.at(-1)));
         }
         assert.ok(!events.some(e => e.message?.customType === 'codemode-background-result'));
-        assert.equal(requests.length, 3);
+        assert.equal(requests.length, 3, JSON.stringify(requests.map(request => request.messages.slice(-2))));
         assert.match(JSON.stringify(requests[2].messages), /Check the reloaded session/);
         continue;
       }
@@ -686,8 +728,8 @@ for (const launch of ['explicit', 'steer', 'reload']) test(launch === 'reload'
         }
       }
       assert.ok(events.some(e => e.method === 'notify' && receipts.every(r => e.message.includes(r.result.details.jobId))));
-      // Pi releases its nested call counters on the receipt. A later call in
-      // the same background script must still have its own card and evidence.
+      // Receipt commit must not reset the script's counters. Later calls
+      // still have independent identities, cards and evidence.
       const children = events.filter(e => e.type === 'tool_execution_end' && e.parentToolCallId === 'script');
       const callIds = ['script/1', 'script/2', 'script/3'];
       assert.deepEqual(children.map(e => e.toolCallId), callIds);
@@ -713,12 +755,8 @@ for (const launch of ['explicit', 'steer', 'reload']) test(launch === 'reload'
       const saved = readSessionEntries(sessionDir);
       checkStoppedJobs(saved, [results[0]]);
       const notification = saved.find(entry => entry.type === 'custom_message' && entry.customType === 'codemode-background-result');
-      const { piNJobResult, script: details } = notification.details;
-      assert.equal(piNJobResult.result.details.calls, undefined, 'the session stores the call list only once');
-      assert.deepEqual(details.calls, results[1].result.details.calls);
-      assert.deepEqual({ ...piNJobResult.result.details, calls: details.calls }, results[1].result.details);
-      assert.deepEqual(piNJobResult.result.content, results[1].result.content);
-      assert.equal(piNJobResult.toolCallId, results[1].toolCallId);
+      assert.equal(notification.details.script, undefined, 'no parallel copy of script state');
+      checkStoredResult(saved, notification, results[1]);
       assert.doesNotMatch(JSON.stringify(requests[2].messages), /piNJobResult|pi-n:background-stop/);
       checkStoppedContext(requests, 'cancel', 'script');
       assert.equal(settled, 2);
@@ -825,7 +863,8 @@ for (const [scenario, name] of [
       prompt('start', 'Run the background and foreground commands');
       const code = await new Promise((resolve, reject) => child.once('error', reject).once('close', resolve));
       const jobs = events.filter(event => event.type === 'pi_n_bash_jobs');
-      assert.equal(code, 0, `${role}: ${stderr} ${JSON.stringify(jobs)}`);
+      assert.equal(code, 0, `${role}: ${stderr} ${JSON.stringify(jobs)} ${JSON.stringify(events.filter(
+        event => event.type === 'tool_execution_end' && event.isError)).slice(0, 1500)}`);
       const results = events.filter(event => event.type === 'pi_n_bash_result');
       const saved = readSessionEntries(sessionDir);
       checkStoppedJobs(saved, results.filter(event => event.result.details.bashStatus === 'cancelled'));
@@ -869,7 +908,7 @@ for (const [scenario, name] of [
       assert.ok(events.indexOf(finished) < events.indexOf(jobs.at(-2)));
       const receipts = events.filter(event => event.type === 'tool_execution_end' && event.result?.details?.jobId);
       assert.equal(receipts.length, 2);
-      assert.ok(receipts.every(event => event.result.details.bashStatus === 'background'));
+      assert.ok(receipts.every(event => event.result.details.backgroundStatus === 'launched'));
       // The child has exited. Both the inline and deferred commands keep
       // their full logs, including the quiet job stopped via /bg.
       const logs = {
@@ -893,7 +932,7 @@ for (const [scenario, name] of [
       assert.equal(launch.message.details.jobId, notification.details.jobId);
       assert.ok(saved.indexOf(launch) < saved.indexOf(notification));
       assert.equal(notification.details.jobId, delayed.result.details.jobId);
-      assert.deepEqual(notification.details.piNJobResult, finished);
+      checkStoredResult(saved, notification, finished);
       assert.doesNotMatch(JSON.stringify(requests[2].messages), /piNJobResult/);
       checkStoppedContext(requests, stopped.toolCallId, finished.toolCallId);
       if (escapedOutput) {
@@ -1497,8 +1536,16 @@ test('RPC keeps overlapping scripts, Bash evidence and results separate when the
       assert.deepEqual(samples.filter(s => s.phase === phase).map(s => s.id).sort(),
         [roots[2], ...roots.slice(0, 2).flatMap(id => [id + '/1', id + '/2'])].sort());
     }
-    const stored = readSessionEntries(sessions).filter(e => e.message?.role === 'toolResult').map(e => e.message.toolCallId);
+    const saved = readSessionEntries(sessions);
+    const stored = saved.filter(e => e.message?.role === 'toolResult').map(e => e.message.toolCallId);
     assert.deepEqual(stored, ['same', 'same', 'same']);
+    const replies = saved.filter(e => e.message?.role === 'assistant' && e.message.stopReason === 'toolUse');
+    assert.deepEqual(replies.map(e => new Map(e.message.piNToolIds).get('same') ?? 'same'), roots);
+    const frames = saved.filter(e => e.customType === 'pi-n:background-result').map(e => e.data.piNJobResult);
+    assert.deepEqual(frames.map(frame => frame.jobId), results.map(frame => frame.jobId));
+    assert.deepEqual(frames.map(frame => frame.toolCallId), ['same', 'same']);
+    assert.ok(frames.every(frame => frame.result.details.calls.every(c => c.id.startsWith('same/'))));
+    assert.doesNotMatch(JSON.stringify(requests), /piNToolIds|piNJobResult/);
     assert.deepEqual(requests[3].messages.filter(m => m.role === 'tool').map(m => m.tool_call_id), stored);
   });
 });

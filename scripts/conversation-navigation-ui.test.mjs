@@ -636,7 +636,7 @@ test("each Node record waits for its own first viewport fill instead of re-layin
           window.revealFillFrames.push({ opacity: effectiveOpacity,
             rowTop: row?.getBoundingClientRect().top ?? null,
             filled: scroll.scrollHeight > 2000,
-            status: [...scroll.querySelectorAll(".transcript-history-status")].some(element => element.textContent) });
+            status: !!scroll.querySelector(".transcript-history-status .spin") });
         }
         if (window.sampleRevealFill) requestAnimationFrame(sample);
       };

@@ -1,15 +1,9 @@
 // Per-sandbox accounting. Nested tools use Pi's recorder; models.* bypasses it.
 import type { ScriptJob } from './codemode-background.ts';
-import type { ExtensionAPI, ExtensionToolContext } from './pi-compat.ts';
+import type { ExtensionToolContext } from './pi-compat.ts';
+import { appendToolUsage, type Usage, type UsageAPI } from './tool-usage.ts';
 
-export type UsageAPI = Pick<ExtensionAPI, 'appendUsage'>;
-type Usage = Parameters<UsageAPI['appendUsage']>[0]['usage'];
 type Registry = ExtensionToolContext['modelRegistry'];
-
-export function appendScriptUsage(api: UsageAPI, usage: Usage) {
-  try { api.appendUsage({ kind: 'codemode', provider: 'Tools', model: 'summaries', usage }); }
-  catch (error) { console.warn('Could not record codemode usage', error); }
-}
 
 export function meteredScriptContext(ctx: ExtensionToolContext, script: ScriptJob, api: UsageAPI | undefined,
   combine: (first: Usage, second: Usage) => Usage, execute: ExtensionToolContext['executeTool']) {
@@ -31,7 +25,7 @@ export function meteredScriptContext(ctx: ExtensionToolContext, script: ScriptJo
       const usage = result.usage;
       if (usage) {
         if (drained) {
-          if (api) appendScriptUsage(api, usage);
+          if (api) appendToolUsage(api, usage);
         } else {
           cancelled ||= !!signal?.aborted;
           modelUsage = modelUsage ? combine(modelUsage, usage) : usage;
@@ -61,7 +55,7 @@ export function meteredScriptContext(ctx: ExtensionToolContext, script: ScriptJo
     drained = true;
     if (!modelUsage) return;
     if (!script.result) {
-      if (api) appendScriptUsage(api, modelUsage);
+      if (api) appendToolUsage(api, modelUsage);
     } else if (cancelled) {
       // Before result filters and message_start: nested usage is not included yet.
       script.result.usage = modelUsage;

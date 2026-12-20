@@ -118,10 +118,18 @@ export const runtimeService = {
     request<import("./ambientHook").HookDestination>("ambient_hook_draft", {
       repository, sourceRunId, modelCatalog: true, language: locale,
     }),
+  deleteAmbientHook: (repository: string, hookId: string) =>
+    request<{ deleted: boolean; busy?: boolean }>("ambient_hook_delete", { repository, hookId }),
   setAmbientHookPaused: (repository: string, hookId: string, paused: boolean) =>
     request<{ paused: boolean }>("ambient_hook_pause", { repository, hookId, paused }),
-  ambientHookRuns: (repository: string) =>
-    request<{ runId: string; name: string }[]>("ambient_hook_runs", { repository }),
+  ambientHookRuns: async (repository: string) => {
+    type HookRun = { runId: string; name: string };
+    const result = await request<HookRun[] | { runs: HookRun[]; hasHooks: boolean }>(
+      "ambient_hook_runs", { repository, includeAvailability: true });
+    return Array.isArray(result) ? { runs: result, hasHooks: false } : result;
+  },
+  ambientHookList: (repository: string, signal: AbortSignal) =>
+    request<import("./ambientHook").ProjectHook[]>("ambient_hook_list", { repository }, signal),
   ambientHookArtifacts: (repository: string, hookIds: string[], signal: AbortSignal) =>
     request<import("./ambientHook").HookArtifacts[]>("ambient_hook_artifacts", { repository, hookIds }, signal),
   bootstrap: async () => {

@@ -1,0 +1,253 @@
+import assert from 'node:assert/strict';
+import { rmSync } from 'node:fs';
+import { test } from 'node:test';
+import { ForegroundJobs, type CompletedOutput } from '../engine/foreground-jobs.ts';
+import { ToolLifecycle } from '../engine/tool-lifecycle.ts';
+import { executionFacts, resolveResult } from '../engine/tool-outcome.ts';
+import type { AgentToolResult } from '../engine/pi-compat.ts';
+import { ResultCharge, type Usage } from '../engine/tool-usage.ts';
+
+function usage(input: number): Usage {
+  return {
+    input, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: input,
+    cost: { input: input / 1000, output: 0, cacheRead: 0, cacheWrite: 0, total: input / 1000 },
+  };
+}
+
+test('tool charges commit once per invocation, not per receipt, observer or equal amount', () => {
+  const entries: [string, number][] = [];
+  for (const route of ['inline', 'before', 'after'] as const) {
+    const charge = new ResultCharge('bash', (usage, kind) => entries.push([kind, usage.input]));
+    if (route === 'before') charge.transfer();
+    charge.observe(usage(3));
+    if (route === 'after') charge.transfer();
+    charge.observe(usage(7));
+    charge.commit();
+    charge.transfer();
+    charge.observe(usage(9));
+    charge.commit();
+  }
+  assert.deepEqual(entries, [['bash', 7], ['bash', 7]]);
+});
+
+test('only reported business failures can be cleared; operation facts survive review', () => {
+  const raw = { content: [], details: {}, isError: true };
+  const clear = { result: { ...raw, isError: false }, failed: false };
+  for (const name of ['lookup', 'mcp__docs__lookup', 'bash', 'codemode', 'write', 'edit', 'edit_graph']) {
+    const facts = executionFacts(name, raw, true);
+    const { decision, result } = resolveResult(name, facts, clear);
+    assert.equal(decision.execution.status, 'failed');
+    assert.equal(decision.processing, 'cleared');
+    const recovered = name === 'lookup' || name === 'mcp__docs__lookup';
+    assert.equal(decision.verdict, recovered ? 'completed' : 'failed', name);
+    assert.equal(result.isError, !recovered);
+    assert.ok(resolveResult(name, facts, { ...clear, failed: true }).result.isError);
+    assert.ok(resolveResult(name, facts, { result: raw, failed: false }).result.isError);
+  }
+  const cancelled = executionFacts('lookup', raw, true, { forwarded: false, aborted: true });
+  assert.ok(resolveResult('lookup', cancelled, clear).result.isError);
+});
+
+test('only Bash owns process metadata; filters do not own launch or exit facts', () => {
+  const raw = { content: [], details: { exitCode: 7 }, structuredContent: { exit_code: 7, truncated: false } };
+  const facts = executionFacts('bash', raw, true);
+  raw.structuredContent.exit_code = 0;
+  const patch = { ...raw, isError: false, details: { exitCode: 0, jobId: 'fake', backgroundStatus: 'launched' } };
+  const reviewed = resolveResult('bash', facts, { result: patch, failed: false });
+  assert.equal(reviewed.decision.processing, 'cleared');
+  assert.equal(reviewed.decision.verdict, 'failed');
+  assert.equal(reviewed.result.isError, true);
+  assert.deepEqual(reviewed.result.details, { exitCode: 7, bashStatus: 'failed', truncation: { truncated: false } });
+  assert.equal((reviewed.result.structuredContent as { exit_code: number }).exit_code, 7);
+  const other = resolveResult('inspect', executionFacts('inspect', raw, false), { result: raw, failed: false });
+  assert.equal(other.decision.verdict, 'completed');
+  assert.equal(other.decision.execution.exitCode, null);
+  assert.deepEqual(other.result.details, { exitCode: 7 });
+});
+
+for (const [kind, output] of [
+  ['escaped', '&'.repeat(6000)],
+  ['line limit', 'line\n'.repeat(2100)],
+  ['timeout', '<'.repeat(25000)],
+  ['oversized exception', 'partial:'],
+] as const) test(`explicit Bash preserves the status and one log path through ${kind} truncation`, async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const started = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
+  const delivered = Promise.withResolvers<{ message: string; result: CompletedOutput }>();
+  const jobs = new ForegroundJobs(() => {}, (_, message, result) => delivered.resolve({ message, result }));
+  t.after(async () => { release.resolve(); await jobs.shutdown(); });
+  const launch = jobs.startBash({ toolCallId: 'bounded' }, [{ command: 'fixture' }, undefined, async (_, write) => {
+    started.resolve();
+    await release.promise;
+    write(Buffer.from(output + 'END_OF_COMMAND'));
+    if (kind === 'timeout') throw new Error('Command timed out after 1 second');
+    if (kind === 'oversized exception') throw new Error('&'.repeat(9000));
+    return { content: [], details: undefined, structuredContent: { exit_code: 7 }, isError: true };
+  }]);
+  await started.promise;
+  t.mock.timers.tick(500);
+  const path = (await launch).details.fullOutputPath;
+  t.after(() => rmSync(path, { force: true }));
+  release.resolve();
+  const { message, result } = await delivered.promise;
+  assert.equal(result.truncated, true);
+  assert.ok(Buffer.byteLength(message) <= 20 * 1024);
+  assert.equal(message.split(path).length - 1, 1, 'model log path');
+  assert.equal(result.text.split(path).length - 1, 1, 'display log path');
+  const status = kind === 'timeout' ? 'Command timed out after 1 second'
+    : kind === 'oversized exception' ? 'failed' : 'failed (exit code 7)';
+  assert.ok(message.includes(status));
+  assert.ok(message.includes('END_OF_COMMAND'));
+  assert.equal(message.split('[Output truncated; showing tail]').length - 1, 1);
+});
+
+function* orders<T>(events: readonly T[]): Generator<T[]> {
+  if (!events.length) { yield []; return; }
+  for (const event of events) {
+    for (const rest of orders(events.filter(other => other !== event))) yield [event, ...rest];
+  }
+}
+
+for (const policy of ['window', 'steer'] as const) {
+  test(`tool lifecycle: every signal order, including duplicates (${policy})`, () => {
+    let count = 0;
+    const events = ['window', 'steer', 'caller', 'job', 'shutdown', 'settle', 'publish'] as const;
+    for (const order of orders(events)) {
+      const at = (event: typeof events[number]) => order.indexOf(event);
+      // Publication depends on execution settling. Everything else can race.
+      if (at('publish') < at('settle')) continue;
+      count++;
+      const life = new ToolLifecycle(policy);
+      const trace = order.join(' → ');
+      // Independent oracle: find the first owner and its cancellation interval.
+      const first = order.find(e => e === policy || e === 'caller' || e === 'shutdown' || e === 'settle');
+      const detached = first === policy;
+      const stopped = detached && order.some((e, i) => (e === 'job' || e === 'shutdown') &&
+        i > at(policy) && i < at('publish'));
+      const expected = detached ? stopped ? 'stopped' : 'deliver' : first === 'settle' ? 'inline' : 'aborted';
+      let receipts = 0, cancellations = 0;
+      for (const event of order) {
+        if (event === 'publish') {
+          assert.equal(life.close(), expected, trace);
+          assert.equal(life.close(), 'discard', trace);
+        } else if (event === 'settle') {
+          const route = life.settle();
+          assert.equal(route, cancellations ? 'discard' : detached ? 'deliver' : 'inline', trace);
+          assert.equal(life.settle(), 'discard', trace);
+        } else if (event === 'window' || event === 'steer') {
+          if (life.detach(event)) receipts++;
+          assert.equal(life.detach(event), false, trace);
+        } else {
+          if (life.stop(event)) cancellations++;
+          assert.equal(life.stop(event), false, trace);
+        }
+      }
+      assert.equal(receipts, Number(detached), trace);
+      assert.equal(cancellations, Number(stopped || expected === 'aborted'), trace);
+      assert.equal(life.running || life.transferred, false, trace);
+    }
+    assert.equal(count, 2520);
+  });
+
+  test(`tool lifecycle: cancelled before launch or ignored by the executor (${policy})`, async () => {
+    const started = Promise.withResolvers<void>(), finish = Promise.withResolvers<void>();
+    const jobs = new ForegroundJobs(() => assert.fail('unexpected receipt'), () => assert.fail('unexpected wake'));
+    let runs = 0;
+    const run = (signal: AbortSignal) => jobs.run<AgentToolResult<unknown>>({
+      toolCallId: 'cancelled', command: 'fixture', policy, signal,
+      async execute() {
+        runs++;
+        started.resolve();
+        await finish.promise;
+        return { content: [{ type: 'text' as const, text: 'late success' }], details: {} };
+      },
+      receipt() { throw new Error('unexpected receipt'); },
+      result() { throw new Error('unexpected delivery'); },
+    });
+    await assert.rejects(run(AbortSignal.abort()), /aborted/);
+    assert.equal(runs, 0);
+    const controller = new AbortController();
+    const result = run(controller.signal);
+    await started.promise;
+    controller.abort();
+    jobs.steer();
+    finish.resolve();
+    if (policy === 'window') await assert.rejects(result, /aborted/);
+    else {
+      const outcome = await result;
+      assert.equal(outcome.isError, true);
+      assert.doesNotMatch(JSON.stringify(outcome), /late success/);
+    }
+    assert.deepEqual(await jobs.shutdown(), []);
+    assert.equal(runs, 1);
+  });
+
+  test(`tool lifecycle: cancellation during filtering never publishes a second result (${policy})`, async t => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    for (const cancel of ['caller', 'job', 'shutdown'] as const) {
+      for (const failure of [false, true]) {
+        const started = Promise.withResolvers<void>(), finish = Promise.withResolvers<void>();
+        const filtering = Promise.withResolvers<AbortSignal>(), release = Promise.withResolvers<void>();
+        const published = Promise.withResolvers<string>();
+        const controller = new AbortController();
+        const launched: string[] = [], delivered: string[] = [], billed: number[] = [];
+        let executions = 0, filters = 0;
+        const jobs = new ForegroundJobs(id => launched.push(id), (id, content) => {
+          delivered.push(id);
+          published.resolve(content);
+        }, usage => billed.push(usage.totalTokens));
+        const result = jobs.run<AgentToolResult<unknown>>({
+          policy, command: 'fixture', toolCallId: 'call', signal: controller.signal,
+          script: { toolCallId: 'call', background: policy === 'window' },
+          handoff: {
+            binding: { raw: 'call', id: 'call' }, steered: false,
+            promote: () => async (raw, signal) => {
+              filters++;
+              assert.equal(!!raw.isError, failure);
+              filtering.resolve(signal);
+              await release.promise;
+              return resolveResult('codemode', executionFacts('codemode', raw, failure),
+                { result: { ...raw, usage: usage(7), content: [{ type: 'text', text: 'filtered' }] }, failed: false });
+            },
+          },
+          async execute() {
+            executions++;
+            started.resolve();
+            await finish.promise;
+            if (failure) throw new Error('private failure');
+            return { content: [{ type: 'text', text: 'private success' }], details: { calls: [] }, usage: usage(3) };
+          },
+          receipt(_id, _started, path) {
+            if (path) t.after(() => rmSync(path, { force: true }));
+            return { content: [], details: { calls: [] } };
+          },
+          result: value => ({ text: value.content[0].type === 'text' ? value.content[0].text : '' }),
+        });
+        await started.promise;
+        jobs.steer();
+        assert.equal(launched.length, policy === 'steer' ? 1 : 0);
+        t.mock.timers.tick(500);
+        await result;
+        jobs.steer();
+        finish.resolve();
+        const signal = await filtering.promise;
+        controller.abort();
+        assert.equal(signal.aborted, false, 'the receipt transferred cancellation');
+        const [id] = launched;
+        const stop = cancel === 'shutdown' ? jobs.shutdown() : cancel === 'job' ? jobs.stop(id) : undefined;
+        assert.equal(signal.aborted, cancel !== 'caller');
+        release.resolve();
+        if (cancel === 'caller') {
+          const content = await published.promise;
+          assert.match(content, /filtered/);
+          assert.doesNotMatch(content, /private/);
+        } else await stop;
+        assert.deepEqual([executions, launched.length, filters], [1, 1, 1]);
+        assert.deepEqual(delivered, cancel === 'caller' ? [id] : []);
+        assert.equal(jobs.stop(id), undefined);
+        assert.deepEqual(await jobs.shutdown(), []);
+        assert.deepEqual(billed, [7], 'stopping delivery must not discard or stack the reviewed charge');
+      }
+    }
+  });
+}

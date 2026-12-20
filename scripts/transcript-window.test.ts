@@ -425,7 +425,7 @@ test("read images stay separate in live and compact history, including adjacent 
     [["text", "failed"], ["snapshot"], ["legacy"]]);
   assert.equal(summarizeActivityGroup(rows[2].summaryItems!, zh, { isOpen: true }).text, "查看图片 shot");
   const live = applyPlannerToolExecutionEnd(initialPlannerStream, { toolName: "read", ...calls[2] },
-    "", null, false, false, { path: "shot" });
+    { path: "shot" });
   assert.deepEqual(live.items[0].readImage, currentItems[2].readImage);
 });
 

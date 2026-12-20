@@ -7,13 +7,17 @@ export {
   createCodemodeExtension,
   createBashToolDefinition,
   createLocalBashOperations,
+  truncateTail,
   createReadToolDefinition,
+  createFindToolDefinition,
+  createGrepToolDefinition,
+  createLsToolDefinition,
   createWriteToolDefinition,
 } from '../pi/packages/coding-agent/src/index.ts';
 export type { AgentSession, AgentSessionEvent, ExtensionAPI, BashOperations, ExtensionContext, ExtensionToolContext, SessionStartEvent, ToolDefinition, AgentToolResult, CodemodeToolDetails } from '../pi/packages/coding-agent/src/index.ts';
 
 export { obj, str } from '../pi/packages/schema/src/index.ts';
-import { type AssistantMessage, contentText, getCurrentSystemMessage, getPromptCacheTtlMs } from '../pi/packages/ai/src/index.ts';
+import { type AssistantMessage, contentText, getPromptCacheTtlMs } from '../pi/packages/ai/src/index.ts';
 export { contentText };
 import type { ScriptJob } from './codemode-background.ts';
 import { writeRawStdout } from '../pi/packages/coding-agent/src/core/output-guard.ts';
@@ -31,21 +35,24 @@ export { validateMcpServerConfig } from '../pi/packages/coding-agent/src/core/mc
 export { mcpNamespace } from '../pi/packages/mcp/src/index.ts';
 export { CONFIG_DIR_NAME } from '../pi/packages/coding-agent/src/config.ts';
 export { resolveToCwd } from '../pi/packages/coding-agent/src/core/tools/path-utils.ts';
-import type { BashOperations, BashToolOptions, BeforeAgentStartEvent, ExtensionAPI, ExtensionContext, ExtensionToolContext, MainOptions, InlineExtension } from '../pi/packages/coding-agent/src/index.ts';
+import type { AgentSessionEvent, BashOperations, BashToolOptions, BeforeAgentStartEvent, ExtensionAPI, ExtensionContext, ExtensionToolContext, MainOptions, InlineExtension } from '../pi/packages/coding-agent/src/index.ts';
 import { AgentSession, SessionManager, SettingsManager, InteractiveMode, DefaultPackageManager, createBashToolDefinition,
   createEditToolDefinition as piEditTool, getAgentDir } from '../pi/packages/coding-agent/src/index.ts';
 import { Agent, type AgentLoopConfig } from '../pi/packages/agent/src/index.ts';
-import { NestedToolCallRunner, type NestedCallRecorder } from '../pi/packages/coding-agent/src/core/nested-tool-calls.ts';
+export { runToolCall } from '../pi/packages/agent/src/index.ts';
+export { NestedCallRecorder, type NestedToolExecutionEvent } from '../pi/packages/coding-agent/src/core/nested-tool-calls.ts';
 import { combineUsage } from '../pi/packages/coding-agent/src/core/usage-totals.ts';
+export { combineUsage };
 import { bindDescendant, type CallBinding } from './tool-call-identity.ts';
 import { bindToolExecution, runToolExecution, sessionsByManager, toolExecution, toolLoopScope } from './tool-execution.ts';
-import { appendScriptUsage, meteredScriptContext, type UsageAPI } from './codemode-usage.ts';
+import { meteredScriptContext } from './codemode-usage.ts';
+import type { UsageAPI } from './tool-usage.ts';
 import {
-  SessionJobs, claimForeground, detachSessionJobs, steerForeground, stopStartupJobs,
+  SessionJobs, backgroundCommand, claimForeground, detachSessionJobs, steerForeground, stopStartupJobs,
   type SessionJobBridge,
 } from './session-jobs.ts';
 export { claimForeground, stoppedBackgroundJobs, type SessionJobBridge } from './session-jobs.ts';
-import { nestedExecution, newAgentExecution, promotedBinding } from './tool-result-policy.ts';
+import { hasEditedBody, inToolPhase, newAgentExecution, promotedBinding } from './tool-result-policy.ts';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { join } from 'node:path';
 import { existsSync, fstatSync, readFileSync, readdirSync, mkdirSync, openSync, readSync, writeFileSync, closeSync } from 'node:fs';
@@ -57,7 +64,7 @@ import { fileURLToPath } from 'node:url';
 import { withPiNSearchPreferences, withInheritedSearchCredentials } from './search-credentials.mjs';
 import { resolveAgentDir } from './agent-dir.mjs';
 import { bundledGoalRail, goalTask } from './goal.ts';
-import { createSessionTimeout, timeoutDeclaration } from './bash-timeout-session.ts';
+import { createSessionTimeout } from './bash-timeout-session.ts';
 
 function extensionLoaderModules() {
   return Promise.all([
@@ -234,30 +241,11 @@ export function isPromotedResult(manager: object | undefined, id: string) {
   return !!promotedBinding(manager, id);
 }
 
-type SessionCodeMode = 'off' | 'on' | 'only';
 export const codeModeEntry = 'pi-n:code-mode';
-type CodeModeSession = Pick<ExtensionContext['sessionManager'], 'getHeader' | 'getBranch'>;
 
-export function restoreCodeMode(manager: CodeModeSession) {
-  const branch = manager.getBranch();
-  const saved = branch.find(entry => entry.type === 'custom' && entry.customType === codeModeEntry);
-  let mode: SessionCodeMode | undefined;
-  if (saved?.type === 'custom' && (saved.data === 'off' || saved.data === 'on' || saved.data === 'only')) {
-    mode = saved.data;
-  } else {
-    // Older sessions have only Pi's loadout deltas. In Only, Pi records direct
-    // tools too, but inlines their declarations in the Code Mode section.
-    const system = getCurrentSystemMessage(branch.flatMap(entry => {
-      if (entry.type === 'compaction') return entry.systemMessage ? [entry.systemMessage] : [];
-      return entry.type === 'message' && entry.message.role === 'system' ? [entry.message] : [];
-    }));
-    if (system?.toolsAdded?.length) {
-      const section = system.sections?.codemode ?? '';
-      mode = !system.toolsAdded.some(tool => tool.name === 'codemode') ? 'off'
-        : system.toolsAdded.some(tool => section.includes('### `' + tool.name + '`\n')) ? 'only' : 'on';
-    }
-  }
-  return mode;
+export function restoreCodeMode(manager: Pick<ExtensionContext['sessionManager'], 'getBranch'>) {
+  const saved = manager.getBranch().find(entry => entry.type === 'custom' && entry.customType === codeModeEntry);
+  if (saved?.type === 'custom' && (saved.data === 'auto' || saved.data === 'off' || saved.data === 'on' || saved.data === 'only')) return saved.data;
 }
 
 export type LoadoutOptions = BeforeAgentStartEvent['systemPromptOptions'];
@@ -266,7 +254,7 @@ export type LoadoutOptions = BeforeAgentStartEvent['systemPromptOptions'];
 // synchronous boundary is shared by the first request and every continuation.
 // Patch only the session that mounted our extension and release it on reload.
 export function bindCodeModeLoadout(ctx: ExtensionContext, select: (names: string[]) => string[],
-  refresh: (options: LoadoutOptions) => void) {
+  live: (names: string[]) => string[], refresh: (options: LoadoutOptions) => void) {
   const session = sessionsByManager.get(ctx.sessionManager);
   if (!session) throw new Error('Code Mode needs a bound Pi session');
   const target = session as unknown as {
@@ -276,66 +264,35 @@ export function bindCodeModeLoadout(ctx: ExtensionContext, select: (names: strin
   const prepare = target._preparePromptAndToolLoadout;
   const setActive = target._setActiveTools;
   if (typeof prepare !== 'function' || typeof setActive !== 'function') throw new Error('Unsupported Pi Code Mode loadout boundary');
-  // Tool registration recomputes the allowlist through _setActiveTools,
-  // bypassing setActiveToolsByName even after the first request is pinned.
+  // Pi rebuilds its registry from getActiveToolNames(). It and extensions
+  // must see the *next* selection even while the current request is being
+  // projected. Otherwise a registration silently discards a pending switch.
+  const getActive = session.getActiveToolNames;
+  const available = (names: string[]) => names.includes('codemode') && !session.getToolDefinition('codemode')
+    ? names.filter(name => name !== 'codemode') : names;
+  session.getActiveToolNames = () => {
+    const names = getActive.call(session);
+    const next = live(names);
+    return next === names ? names : available(next);
+  };
   target._setActiveTools = names => setActive.call(session, select(names));
   target._preparePromptAndToolLoadout = (options, ...rest) => {
-    const selected = select(options.selectedTools);
     // Explicit CLI exclusions still win over a forced or restored mode.
-    options.selectedTools = selected.includes('codemode') && !session.getToolDefinition('codemode')
-      ? selected.filter(name => name !== 'codemode') : selected;
+    options.selectedTools = available(select(options.selectedTools));
     refresh(options);
     return prepare.call(session, options, ...rest);
   };
   return () => {
     target._preparePromptAndToolLoadout = prepare;
     target._setActiveTools = setActive;
+    session.getActiveToolNames = getActive;
   };
-}
-
-// pi-simple-timeout infers the background preference of legacy sessions from
-// the most recent Bash declaration. Native Bash during Code Mode lacks that
-// parameter even when the user enabled it. Hide those declarations from the
-// plugin's startup read only, preserving the actual branch and RPC owner.
-export function timeoutStartupContext(ctx: ExtensionContext): ExtensionContext {
-  const manager = ctx.sessionManager;
-  const sessionManager = new Proxy(manager, {
-    get(target, key) {
-      if (key !== 'getBranch') return Reflect.get(target, key, target);
-      return (fromId?: string) => {
-        let codeMode = false;
-        return target.getBranch(fromId).filter(entry => {
-          const message = entry.type === 'message' ? entry.message : entry.type === 'compaction' ? entry.systemMessage : undefined;
-          if (message?.role !== 'system') return true;
-          if (message.toolsRemoved?.some(tool => tool.name === 'codemode')) codeMode = false;
-          if (message.toolsAdded?.some(tool => tool.name === 'codemode')) codeMode = true;
-          if (!codeMode) return true;
-          // Older Code Mode sessions could include the plugin's 20 KiB Bash.
-          // Its schema still carries the background preference and timeout.
-          const bash = message.toolsAdded?.find(tool => tool.name === 'bash');
-          return !bash || timeoutDeclaration(bash) !== undefined;
-        });
-      };
-    },
-  });
-  const session = sessionsByManager.get(manager);
-  if (session) sessionsByManager.set(sessionManager, session);
-  return { ...ctx, sessionManager };
-}
-
-// ACP saves display aliases during message_end, before subscribers see
-// the final assistant message. Use the dispatcher's existing bindings.
-export function claimToolCallId(manager: ExtensionContext['sessionManager'], raw: string) {
-  const session = sessionsByManager.get(manager);
-  return session && toolExecution(session)?.ids.allocate(raw) || raw;
 }
 
 type ScriptScope = {
   manager: ExtensionToolContext['sessionManager'];
-  api?: UsageAPI;
-  binding: CallBinding;
   job: ScriptJob;
-  runner?: { owner: NestedToolCallRunner; scoped: NestedToolCallRunner };
+  binding: CallBinding;
 };
 const scriptCalls = new AsyncLocalStorage<ScriptScope>();
 
@@ -344,64 +301,6 @@ const scriptCalls = new AsyncLocalStorage<ScriptScope>();
 function sessionScript(manager: object | undefined) {
   const script = scriptCalls.getStore();
   return script?.manager === manager ? script : undefined;
-}
-
-function lateMeter(job: ScriptJob) {
-  const meter = job.meter;
-  // Pi has already snapshotted usage while a message_start extension is
-  // running, even though the public event hasn't reached subscribers yet.
-  if (meter && (meter.received || meter.streaming())) return meter;
-}
-
-// Pi removes the root scope on the receipt and clears all scopes on agent_end.
-// Isolate only that map: the native host, validation and sequential queue stay
-// shared. Intercept registration rather than assuming execute creates a scope
-// synchronously before its first await.
-function scriptRunner(runner: NestedToolCallRunner, script: ScriptScope) {
-  type Scope = { recorder: NestedCallRecorder };
-  const owner = (runner as unknown as { scopes: Map<string, Scope> }).scopes;
-  if (!(owner instanceof Map)) throw new Error('Unsupported Pi nested tool scope registry');
-  const scopes = new (class extends Map<string, Scope> {
-    override set(id: string, scope: Scope) {
-      if (id === script.binding.raw) {
-        const { recorder } = scope;
-        if (typeof recorder?.addUsage !== 'function') throw new Error('Unsupported Pi nested tool usage recorder');
-        // Only the original receipt may take this scope, never a later
-        // same-ID call. Usage can outlive both the receipt and Pi's row cap.
-        if (!lateMeter(script.job)) owner.set(id, scope);
-        const addUsage = recorder.addUsage.bind(recorder);
-        recorder.addUsage = usage => {
-          const meter = lateMeter(script.job);
-          if (meter) meter.record(usage);
-          // A child that ignored cancellation can outlive the bounded drain.
-          // Once Pi took this exact scope, a new charge cannot reach its
-          // parent result, even if a later reply reuses the same native ID.
-          else if (script.api && owner.get(id) !== scope) appendScriptUsage(script.api, usage);
-          else addUsage(usage);
-        };
-      }
-      return super.set(id, scope);
-    }
-  })();
-  return new Proxy(runner, {
-    get: (target, key) => key === 'scopes' ? scopes : Reflect.get(target, key),
-  });
-}
-
-function installScriptScopes() {
-  const execute = NestedToolCallRunner.prototype.execute;
-  NestedToolCallRunner.prototype.execute = function (parent, ...args) {
-    const script = scriptCalls.getStore();
-    // Provider IDs are local to a session. Never dispatch through the first
-    // runner's host when another session happens to reuse the parent ID.
-    if (!script) return nestedExecution(() => execute.call(this, parent, ...args));
-    if ((script.runner && script.runner.owner !== this) ||
-        (parent !== script.binding.raw && !parent.startsWith(script.binding.raw + '/'))) {
-      return scriptCalls.exit(() => nestedExecution(() => execute.call(this, parent, ...args)));
-    }
-    const { scoped } = script.runner ??= { owner: this, scoped: scriptRunner(this, script) };
-    return nestedExecution(() => execute.call(scoped, parent, ...args));
-  };
 }
 
 export function isBackgroundScriptCall(manager: ExtensionContext['sessionManager'], nativeId: string): boolean {
@@ -446,10 +345,10 @@ export function toolCallState<T>(pi: ExtensionAPI) {
 
 export function scriptContext(ctx: ExtensionToolContext, script: ScriptJob, api?: UsageAPI): ExtensionToolContext & { drain(): Promise<void> } {
   const parent = script.toolCallId;
-  const scope: ScriptScope = {
-    manager: ctx.sessionManager, job: script, api,
-    binding: script.binding ?? { raw: parent, id: executionToolCallId(ctx.sessionManager, parent) },
-  };
+  const owner = toolExecution(sessionsByManager.get(ctx.sessionManager));
+  const binding = script.binding ?? owner?.ids.binding(parent) ?? { raw: parent, id: parent };
+  const scope: ScriptScope = { manager: ctx.sessionManager, job: script, binding };
+  if (owner && script.binding) script.snapshot = owner.snapshot(binding);
   return meteredScriptContext(ctx, script, api, combineUsage,
     (...args) => scriptCalls.run(scope, () => ctx.executeTool(...args)));
 }
@@ -483,14 +382,9 @@ export async function loadBundledSimpleTimeout(bridge: BashTimeoutBridge) {
   // async loader attributes every builtin import to Jiti itself, bypassing
   // the session-specific Bash output path in the source resolver.
   const originalBashTimeout: TimeoutModule = loader(bashTimeoutPath);
-  const { BackgroundJobs }: typeof import('../node_modules/pi-simple-timeout/lib/background.ts') =
-    loader(fileURLToPath(new URL('../node_modules/pi-simple-timeout/lib/background.ts', import.meta.url)));
   const config: typeof import('../node_modules/pi-simple-timeout/lib/config.ts') = loader(configPath);
   const commands: typeof import('../node_modules/pi-simple-timeout/lib/timeout-command.ts') = loader(commandPath);
   const { Type } = VIRTUAL_MODULES.typebox as typeof import('typebox');
-  type Binding = { timeout: ReturnType<typeof createSessionTimeout>; bash: BashToolOptions };
-  const bindings = new WeakMap<object, Binding>();
-  const toolPolicies = new WeakMap<object, { normal: BashTimeoutPolicy; codeMode: () => BashTimeoutPolicy }>();
   const sessionTimeoutDescription = 'Timeout in seconds (optional, overrides the session setting).';
 
   // Code Mode needs the native output schema and limits. Apply only the session
@@ -524,8 +418,7 @@ export async function loadBundledSimpleTimeout(bridge: BashTimeoutBridge) {
 
   const createTool = (settings: Parameters<TimeoutFactory>[0], view?: (text: string) => string) => {
     const tool = originalBashTimeout.createDefaultTimeoutBashToolDefinition(settings);
-    // The plugin receives our composed registry through its virtual module.
-    const jobs = settings.backgroundEnabled && Object.is(settings.backgroundJobs, bridge.jobs) ? bridge.jobs : undefined;
+    const jobs = settings.backgroundEnabled ? bridge.jobs : undefined;
     const execute = tool.execute.bind(tool);
     tool.execute = (...args) => {
       // A background script can outlive an Auto mode switch. Its subsequent
@@ -533,10 +426,11 @@ export async function loadBundledSimpleTimeout(bridge: BashTimeoutBridge) {
       if (sessionScript(args[4]?.sessionManager)) return timedNativeBash(settings).execute(...args);
       if (jobs) {
         const [toolCallId, params, , , ctx] = args;
-        if ('background' in params && params.background === true) {
-          return jobs.launchBash(ctx?.sessionManager, { toolCallId, view }, () => execute(...args));
-        }
         const handoff = claimForeground(jobs, ctx?.sessionManager, 'bash', toolCallId);
+        if ('background' in params && params.background === true) {
+          if (inToolPhase()) throw new Error('Nested Bash calls must run in the foreground.');
+          return jobs.launchBash(ctx?.sessionManager, { toolCallId, view, handoff }, () => execute(...args));
+        }
         if (handoff) return jobs.foreground.runBash(execute, ...args, view, handoff);
       }
       return execute(...args);
@@ -551,113 +445,85 @@ export async function loadBundledSimpleTimeout(bridge: BashTimeoutBridge) {
     }
     return tool;
   };
-  const bashTimeout = {
-    ...originalBashTimeout,
-    createDefaultTimeoutBashToolDefinition: (requested: Parameters<TimeoutFactory>[0]) => {
-      const jobs = requested.backgroundJobs!;
-      const binding = bindings.get(jobs)!;
-      const options = { ...requested, backgroundEnabled: bridge.allowBackground && requested.backgroundEnabled,
-        baseOptions: requested.baseOptions ?? binding.bash, getDefaultTimeoutSeconds: binding.timeout.currentSeconds };
-      const tool = createTool(options);
-      // The plugin normally embeds the current seconds in the tool schema.
-      // Preserve TypeBox validation and the optional marker, even for /timeout off.
-      const { properties } = tool.parameters;
-      const description = options.backgroundEnabled
-        ? 'Timeout in seconds (optional). Foreground commands use the session setting. Background commands have no default.'
-        : sessionTimeoutDescription;
-      tool.parameters = Type.With(tool.parameters, { properties: {
-        ...properties, timeout: Type.With(properties.timeout, { description }),
-      } });
-      if (options.backgroundEnabled) {
-        tool.description += ' In Pi^n, unfinished background jobs keep the execution open. Set a timeout for jobs that may not exit on their own.';
-      }
-      // Both policies share one timer and job owner across Auto transitions.
-      toolPolicies.set(tool, {
-        normal: {
-          definition: tool,
-          createScopedTool: (cwd, operations, view) => createTool({ ...options, cwd, baseOptions: { operations } }, view),
-        },
-        codeMode: () => ({
+  // Compose the pinned executor and menu directly. No replacement modules,
+  // intercepted startup handlers or second job registry. Configuration is
+  // read when mounted, never while a spare host is importing the code.
+  return (pi: ExtensionAPI) => {
+    const timeout = createSessionTimeout(pi, config);
+    const jobs = new SessionJobs(pi, writeRawStdout, config.isValidTimeoutSeconds);
+    bridge.jobs = jobs;
+    const controller = {
+      ...timeout,
+      getBackgroundDefault: () => config.readTimeoutSettings().backgroundEnabled,
+      setBackgroundDefault: (enabled: boolean) => config.writeTimeoutSettings({ ...config.readTimeoutSettings(), backgroundEnabled: enabled }),
+    };
+    let backgroundEnabled = bridge.allowBackground && controller.getBackgroundDefault();
+    let codeMode = false;
+
+    function register(cwd: string, baseOptions: BashToolOptions, active: boolean) {
+      // The executor only calls start(). Its types require the concrete
+      // plugin registry even though the runtime accepts a start capability.
+      const options: Parameters<TimeoutFactory>[0] = {
+        cwd, baseOptions, getDefaultTimeoutSeconds: timeout.currentSeconds, backgroundEnabled,
+        backgroundJobs: jobs as unknown as Parameters<TimeoutFactory>[0]['backgroundJobs'],
+      };
+      const apply = (policy: BashTimeoutPolicy) => {
+        if (bridge.hasBashHost()) bridge.setPolicy(policy);
+        else pi.registerTool(policy.definition);
+      };
+      const select = (enabled: boolean) => {
+        codeMode = enabled;
+        if (enabled) return apply({
           definition: timedNativeBash(options),
           createScopedTool: (cwd, operations) => timedNativeBash({ ...options, cwd, baseOptions: { operations } }),
-        }),
-      });
-      return tool;
-    },
-  };
-  // The plugin's setter would re-register Bash and invalidate the prompt
-  // prefix. The menu and the executor instead share one per-session timer.
-  const registerTimeoutCommand: typeof commands.registerTimeoutCommand = (pi, controller) => {
-    const timeout = bindings.get(pi)?.timeout;
-    if (!timeout) throw new Error('Missing Bash session timer');
-    commands.registerTimeoutCommand(pi, { ...controller,
-      getTimeoutSeconds: timeout.getTimeoutSeconds, setTimeoutSeconds: timeout.setTimeoutSeconds,
-    });
-  };
-  const jiti = createJiti(import.meta.url, {
-    moduleCache: false,
-    virtualModules: {
-      ...VIRTUAL_MODULES,
-      '../lib/bash-timeout.ts': bashTimeout,
-      '../lib/background.ts': { BackgroundJobs: class extends SessionJobs {
-        constructor(pi: ExtensionAPI) {
-          super(pi, writeRawStdout, BackgroundJobs);
-          bridge.jobs = this;
-          const binding: Binding = { timeout: createSessionTimeout(pi, config), bash: {} };
-          bindings.set(pi, binding);
-          bindings.set(this, binding);
-          pi.on('session_start', (_, ctx) => {
-            if (bridge.allowBackground) this.bind(ctx);
-            // The plugin re-registers Bash next. Re-reading trust.json by cwd
-            // would ignore Pi's explicit --approve / --no-approve decision.
-            const settings = pi.getSettings?.();
-            binding.bash = {
-              commandPrefix: settings?.shellCommandPrefix,
-              shellPath: settings?.shellPath ? normalizePath(settings.shellPath) : undefined,
-            };
-          });
+        });
+        const tool = createTool(options);
+        // /timeout changes execution, never the serialized tool prefix.
+        const { properties } = tool.parameters;
+        const description = backgroundEnabled
+          ? 'Timeout in seconds (optional). Foreground commands use the session setting. Background commands have no default.'
+          : sessionTimeoutDescription;
+        tool.parameters = Type.With(tool.parameters, { properties: {
+          ...properties, timeout: Type.With(properties.timeout, { description }),
+        } });
+        if (backgroundEnabled) {
+          tool.description += ' In Pi^n, unfinished background jobs keep the execution open. Set a timeout for jobs that may not exit on their own.';
         }
-      } },
-      '../lib/timeout-command.ts': { ...commands, registerTimeoutCommand },
-    },
-    tsconfigPaths: true,
-  });
-  const factory = await jiti.import<import('../pi/packages/coding-agent/src/index.ts').ExtensionFactory>(
-    fileURLToPath(new URL('../node_modules/pi-simple-timeout/extensions/index.ts', import.meta.url)),
-    { default: true },
-  );
-  // When pi-n-workspace-policy owns `bash` (Planner, Graph Node, Merger),
-  // route timeout schema/policy updates through the shared bridge instead of
-  // registering a second conflicting `bash` tool. Serial leaves Pi's bash
-  // untouched, so pi-simple-timeout registers `bash` directly there.
-  return (pi: ExtensionAPI) => {
-    const wrappedPi = new Proxy(pi, {
-      get(target, prop) {
-        if (prop === 'registerCommand') return timeoutCommands(target, bridge.allowBackground, config);
-        if (prop === 'appendEntry' && !bridge.allowBackground) return (type: string, data: unknown) =>
-          target.appendEntry(type, type === 'pi-timeout:background' ? false : data);
-        if (prop === 'registerTool') {
-          return (tool: TimeoutTool) => {
-            const policies = toolPolicies.get(tool);
-            if (!policies) return target.registerTool(tool);
-            const apply = (policy: BashTimeoutPolicy) => {
-              if (bridge.hasBashHost()) bridge.setPolicy(policy);
-              else target.registerTool(policy.definition);
-            };
-            let codeMode = false;
-            bridge.setCodeMode = active => {
-              if (codeMode === active) return;
-              apply(active ? policies.codeMode() : policies.normal);
-              codeMode = active;
-            };
-            apply(policies.normal);
-          };
-        }
-        const value = Reflect.get(target, prop, target);
-        return typeof value === 'function' ? value.bind(target) : value;
-      },
+        apply({
+          definition: tool,
+          createScopedTool: (cwd, operations, view) => createTool({ ...options, cwd, baseOptions: { operations } }, view),
+        });
+      };
+      bridge.setCodeMode = enabled => { if (enabled !== codeMode) select(enabled); };
+      select(active);
+    }
+
+    register(process.cwd(), {}, false);
+    pi.on('session_start', (_, ctx) => {
+      if (bridge.allowBackground) jobs.bind(ctx);
+      const entry = ctx.sessionManager.getBranch().findLast(entry => entry.type === 'custom' &&
+        entry.customType === 'pi-timeout:background' && typeof entry.data === 'boolean');
+      backgroundEnabled = bridge.allowBackground && (entry?.type === 'custom' ? entry.data === true : controller.getBackgroundDefault());
+      if (!entry) pi.appendEntry('pi-timeout:background', backgroundEnabled);
+      // Keep Pi's actual trust decision. Never reconstruct it from the cwd.
+      const settings = pi.getSettings?.();
+      register(ctx.cwd, {
+        commandPrefix: settings?.shellCommandPrefix,
+        shellPath: settings?.shellPath ? normalizePath(settings.shellPath) : undefined,
+      }, pi.getActiveTools().includes('codemode'));
     });
-    return factory(wrappedPi);
+    pi.on('before_agent_start', () => bridge.setCodeMode?.(pi.getActiveTools().includes('codemode')));
+    pi.on('session_shutdown', async () => {
+      await jobs.shutdown();
+      if (bridge.jobs === jobs) bridge.reset();
+    });
+    const registerCommand = timeoutCommands(pi, bridge.allowBackground, config);
+    commands.registerTimeoutCommand({ ...pi, registerCommand }, controller);
+    registerCommand('bg', backgroundCommand(bridge, {
+      current: () => codeMode ? undefined : backgroundEnabled,
+      next: controller.getBackgroundDefault,
+      set: (enabled, ctx) => commands.applyBackground(enabled, controller, ctx),
+    }));
   };
 }
 export type { InlineExtension } from '../pi/packages/coding-agent/src/index.ts';
@@ -815,50 +681,67 @@ function piShowsReasoningDrop(session: AgentSession, message: AssistantMessage):
   }
 }
 
-// Nested calls bypass the Agent hook. Pi's runner emission is only part of
-// result processing: image normalization can still throw before runToolCall
-// turns the exception into an unmetered result. Guard that whole callback.
-function bindNestedResults(session: AgentSession) {
-  type After = NonNullable<Agent['afterToolCall']>;
-  type Nested = (context: Parameters<After>[0], parent?: string) => ReturnType<After>;
-  const target = session as unknown as { _afterToolCall: Nested };
-  const original = target._afterToolCall;
-  if (typeof original !== 'function') throw new Error('Unsupported Pi nested result boundary');
-  const own = Object.hasOwn(target, '_afterToolCall');
-  const guarded: Nested = (context, parent) => {
-    const run = () => original.call(session, context, parent);
-    if (parent === undefined) return run();
-    const execution = toolExecution(session);
-    return execution ? execution.nested(context, parent, run) : run();
-  };
-  target._afterToolCall = guarded;
-  return () => {
-    if (target._afterToolCall !== guarded) return;
-    if (own) target._afterToolCall = original;
-    else Reflect.deleteProperty(target, '_afterToolCall');
-  };
+// AgentSession exposes subscriptions but not a public way to publish an
+// SDK-dispatched child event. Call its fan-out without replacing it.
+export function publishNestedEvent(session: AgentSession, event: AgentSessionEvent) {
+  session['_emit'](event);
 }
 
-// Every agent loop, including an SDK prompt or custom wakeup, starts a
-// separate execution. This boundary cannot depend on queue tagging.
-installScriptScopes();
 const startLoop = (agent: Agent, run: () => Promise<void>) =>
   scriptCalls.exit(() => newAgentExecution(() => runToolExecution(agent, run)));
-const startPrompt = Agent.prototype.prompt;
-const agentContinue = Agent.prototype.continue;
-Agent.prototype.prompt = function (input: any, ...rest: any[]) {
-  return startLoop(this, () => startPrompt.call(this, input, ...rest));
-};
-Agent.prototype.continue = function () {
-  return startLoop(this, () => agentContinue.call(this));
-};
+// Scope only the Agent belonging to a bound session. A separate SDK agent
+// in the same process never inherits global tool or loop overrides.
+const scopedSessions = new WeakSet<AgentSession>();
+// Pair the queued disposition with the exact user object, even with concurrent
+// input hooks, rewritten text or no queue identity adapter installed.
+type SteerInput = { agent: AgentSession['agent']; message?: object };
+const steerInput = new AsyncLocalStorage<SteerInput | undefined>();
+function bindSessionLoops(session: AgentSession) {
+  if (scopedSessions.has(session)) return;
+  scopedSessions.add(session);
+  // An SDK host can install/remove queue or prewarm adapters after binding.
+  // Preserve own overrides, but keep inherited methods dynamically dispatched.
+  function delegate<T extends object, K extends keyof T>(target: T, key: K): () => T[K] {
+    if (Object.hasOwn(target, key)) {
+      const original = target[key];
+      return () => original;
+    }
+    const prototype: T = Object.getPrototypeOf(target);
+    return () => prototype[key];
+  }
+  const agent = session.agent;
+  const prompt = delegate(agent, 'prompt');
+  const resume = delegate(agent, 'continue');
+  agent.prompt = (...args: unknown[]) => startLoop(agent, () => Reflect.apply(prompt(), agent, args));
+  agent.continue = () => startLoop(agent, () => resume().call(agent));
+  const enqueue = delegate(agent, 'steer');
+  agent.steer = message => {
+    enqueue().call(agent, message);
+    const input = steerInput.getStore();
+    if (input?.agent === agent && message.role === 'user') input.message = message;
+  };
+  const submit = delegate(session, 'prompt');
+  const steer = delegate(session, 'steer');
+  session.prompt = (text, options) => {
+    const watched = watchSteer(session, options);
+    const input = watched?.preflightResult && watching.has(watched.preflightResult) ? { agent } : undefined;
+    return steerInput.run(input, () => submit().call(session, text, watched));
+  };
+  session.steer = async (text, images, options) => {
+    const input: SteerInput | undefined = options?.source === 'rpc' ? { agent } : undefined;
+    const disposition = await steerInput.run(input, () => steer().call(session, text, images, options));
+    if (input && disposition === 'queued') steerForeground(session, input.message);
+    return disposition;
+  };
+}
 
 // Pi exposes the manager, not the AgentSession, to extensions in every mode.
 // RPC also needs the execution boundary in place before session_start runs.
 const bindExtensions = AgentSession.prototype.bindExtensions;
 AgentSession.prototype.bindExtensions = async function (bindings) {
   sessionsByManager.set(this.sessionManager, this);
-  const startup = bindToolExecution(this, bindings.mode, detachSessionJobs, bindNestedResults);
+  bindSessionLoops(this);
+  const startup = bindToolExecution(this, bindings.mode, detachSessionJobs);
   const bind = () => bindExtensions.call(this, bindings);
   return startup ? startup(bind, () => stopStartupJobs(this)) : bind();
 };
@@ -870,6 +753,10 @@ AgentSession.prototype.subscribe = function (listener) {
   return subscribeSession.call(this, event => {
     const execution = toolExecution(this);
     const projected = execution?.ids.project(event, sessionScript(this.sessionManager)?.binding) ?? event;
+    if (projected.type === 'message_end' && projected.message.role === 'toolResult' && hasEditedBody(projected.message)) {
+      const edited = { ...projected, message: { ...projected.message, piNResultBody: true } };
+      return listener(edited);
+    }
     if (event.type === 'tool_execution_end' && event.isError && execution?.fileMutationApplied(event.result, event.toolCallId)) {
       const applied = { ...projected, piNFileMutationApplied: true };
       return listener(applied);
@@ -887,23 +774,12 @@ function watchSteer(session: AgentSession, options?: PromptOptions): PromptOptio
   const report = options.preflightResult;
   if (report && watching.has(report)) return options;
   const preflightResult: NonNullable<PromptOptions['preflightResult']> = disposition => {
-    if (disposition === 'queued') steerForeground(session);
+    if (disposition === 'queued') steerForeground(session, steerInput.getStore()?.message);
     report?.(disposition);
   };
   watching.add(preflightResult);
   return { ...options, preflightResult };
 }
-const submitPrompt = AgentSession.prototype.prompt;
-AgentSession.prototype.prompt = function (text, options) {
-  return submitPrompt.call(this, text, watchSteer(this, options));
-};
-const submitSteer = AgentSession.prototype.steer;
-AgentSession.prototype.steer = async function (text, images, options) {
-  const disposition = await submitSteer.call(this, text, images, options);
-  if (options?.source === 'rpc' && disposition === 'queued') steerForeground(this);
-  return disposition;
-};
-
 // The private Node envelope is removed before slash parsing or extension input
 // hooks. Async-local scope follows only that submission through async rewriting;
 // nested, unmarked extension submissions explicitly start an unowned scope.
@@ -1147,7 +1023,7 @@ export function installQueueIdentity() {
       // Pi would otherwise drain the next regular steer into the same opening
       // request. Let the selected message run first; leave the rest in order.
       const agent = this as unknown as { runPromptMessages(input: unknown[], options: { skipInitialSteeringPoll: boolean }): Promise<void> };
-      return startLoop(this, () => agent.runPromptMessages(input, { skipInitialSteeringPoll: true }));
+      return agent.runPromptMessages(input, { skipInitialSteeringPoll: true });
     }
     return agentPrompt.call(this, input, ...rest);
   };

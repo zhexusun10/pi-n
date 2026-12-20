@@ -385,38 +385,31 @@ fn detect_subcommand_warning(text: &str) -> bool {
     false
 }
 
-fn detect_interrupted_output(text: &str) -> bool {
-    if text.is_empty() {
-        return false;
-    }
-    if text.contains("中断") || text.contains("终止") {
-        return true;
-    }
-    let lower = text.to_ascii_lowercase();
-    lower.contains("terminated") || lower.contains("interrupted")
-}
-
 /// A pending MCP namespace can fail before Pi dispatches a tool. Model calls
 /// also have no execution events. Preserve bounded diagnostics for those rows,
-/// never their arguments, in both new logs and older session projections.
+/// never their arguments, in live and compact display projections.
 pub(crate) fn codemode_summary(details: &Value) -> Option<Value> {
-    codemode_call_summary(details, true)
+    codemode_call_summary(details, None)
 }
 
-// A saved background delivery has no accompanying child execution events.
-pub(crate) fn background_script_summary(details: &Value) -> Option<Value> {
-    codemode_call_summary(details, false)
+// Both the wire and saved job carry the same native calls. Only display
+// events may be re-compacted from a piNCalls summary.
+pub(crate) fn background_script_summary(details: &Value, parent: &str) -> Option<Value> {
+    details["calls"].as_array()?;
+    codemode_call_summary(details, Some(parent))
 }
 
-fn codemode_call_summary(details: &Value, has_child_events: bool) -> Option<Value> {
-    let (total, failed, records) = if let Some(calls) = details["calls"].as_array() {
+fn codemode_call_summary(details: &Value, background_parent: Option<&str>) -> Option<Value> {
+    let has_child_events = background_parent.is_none();
+    let raw = details["calls"].as_array();
+    let counts = &details["piNCalls"];
+    let (total, failed, records) = if let Some(calls) = raw {
         let failed = calls
             .iter()
             .filter(|call| matches!(call["status"].as_str(), Some("error" | "cancelled")))
             .count();
         (calls.len() as u64, failed as u64, Some(calls))
     } else {
-        let counts = &details["piNCalls"];
         let total = counts["total"].as_u64()?;
         let failed = counts["failed"].as_u64()?;
         if failed > total {
@@ -427,9 +420,25 @@ fn codemode_call_summary(details: &Value, has_child_events: bool) -> Option<Valu
     let mut summary = json!({ "total": total, "failed": failed });
     let mut issues = Vec::new();
     let mut remaining = DISPLAY_TOOL_PREVIEW_BYTES;
-    // Older hidden stop records contain unfiltered child errors. Do not
-    // copy them into a fork. Existing display events keep their diagnostics.
+    // A quiet stop skips result middleware. Never publish its child errors.
     let include_errors = has_child_events || details["backgroundStatus"] != "stopped";
+    // Keep only an exact direct-child ordinal, never a provider or model ID.
+    // Use it for failures as well as successes to join the launch snapshot.
+    let child_ordinal = |call: &Value| -> Option<u64> {
+        let number = if raw.is_some() {
+            let suffix = call["id"]
+                .as_str()?
+                .strip_prefix(background_parent?)?
+                .strip_prefix('/')?;
+            if !suffix.bytes().all(|b| b.is_ascii_digit()) || suffix.starts_with('0') {
+                return None;
+            }
+            suffix.parse().ok()?
+        } else {
+            call["ordinal"].as_u64()?
+        };
+        (number > 0).then_some(number)
+    };
     for (index, call) in records.into_iter().flatten().enumerate() {
         if issues.len() >= 256 || issues.len() as u64 >= failed {
             break;
@@ -449,6 +458,9 @@ fn codemode_call_summary(details: &Value, has_child_events: bool) -> Option<Valu
             continue;
         }
         let mut issue = json!({"index": ordinal, "name": truncate_inline(name, MAX_COMPACT_ARG_CHARS).0, "status": status});
+        if let Some(number) = child_ordinal(call) {
+            issue["ordinal"] = number.into();
+        }
         if let Some(error) = call["error"].as_str().filter(|_| include_errors) {
             issue["error"] = truncate_inline(error, 500).0.into();
         }
@@ -465,38 +477,83 @@ fn codemode_call_summary(details: &Value, has_child_events: bool) -> Option<Valu
     if !issues.is_empty() {
         summary["issues"] = Value::Array(issues);
     }
-    // Successful model calls also occupy launch slots but never emit child
-    // events. Keep their positions, not model IDs, arguments or output. Give
-    // failure diagnostics first claim on the shared byte budget.
-    let mut models = Vec::new();
-    let calls = details["calls"].as_array().or_else(|| details["piNCalls"]["models"].as_array());
-    for (index, call) in calls.into_iter().flatten().enumerate() {
-        if models.len() >= 256 || models.len() as u64 >= total - failed {
+    // Prioritize diagnostics, then models (which never emit child events).
+    // A fork also lacks the tool executions after the launch snapshot.
+    let mut slots = (total - failed).min(256);
+    for field in ["models", "tools"] {
+        if slots == 0 || (field == "tools" && raw.is_some() && has_child_events) {
             break;
         }
-        let Some(name @ ("models.classify" | "models.generateImages")) = call["name"].as_str() else {
-            continue;
-        };
-        if call["status"] != "ok" {
-            continue;
+        let calls = raw.or_else(|| counts[field].as_array());
+        let mut rows = Vec::new();
+        for (index, call) in calls.into_iter().flatten().enumerate() {
+            let Some(name) = call["name"].as_str() else {
+                continue;
+            };
+            let model = matches!(name, "models.classify" | "models.generateImages");
+            if model != (field == "models") || call["status"] != "ok" {
+                continue;
+            }
+            let index = call["index"].as_u64().unwrap_or(index as u64);
+            if index >= total {
+                continue;
+            }
+            let mut row = json!({"index": index, "status": "ok"});
+            if !model {
+                let Some(ordinal) = child_ordinal(call) else {
+                    continue;
+                };
+                row["ordinal"] = ordinal.into();
+            }
+            row["name"] = truncate_inline(name, MAX_COMPACT_ARG_CHARS).0.into();
+            if let Some(ms) = call["durationMs"].as_f64().filter(|ms| *ms >= 0.0) {
+                row["durationMs"] = (ms.round() as u64).into();
+            }
+            let bytes = row.to_string().len() + 1;
+            if bytes > remaining {
+                break;
+            }
+            remaining -= bytes;
+            rows.push(row);
+            slots -= 1;
+            if slots == 0 {
+                break;
+            }
         }
-        let ordinal = call["index"].as_u64().unwrap_or(index as u64);
-        if ordinal >= total {
-            continue;
+        if !rows.is_empty() {
+            summary[field] = Value::Array(rows);
         }
-        let mut row = json!({"index": ordinal, "name": name, "status": "ok"});
-        if let Some(ms) = call["durationMs"].as_f64().filter(|ms| *ms >= 0.0) {
-            row["durationMs"] = (ms.round() as u64).into();
-        }
-        let bytes = row.to_string().len() + 1;
-        if bytes > remaining {
-            break;
-        }
-        remaining -= bytes;
-        models.push(row);
     }
-    if !models.is_empty() {
-        summary["models"] = Value::Array(models);
+    // The script's slots are direct calls only. The Pi recorder's deeper
+    // paths must not consume a slot or change the script's verdict.
+    let source = if background_parent.is_some() { details } else { counts };
+    if let Some(rows) = source["descendants"].as_array() {
+        let mut descendants = Vec::new();
+        for call in rows.iter().take(256) {
+            let (Some(path), Some(name), Some(status @ ("ok" | "error"))) =
+                (call["path"].as_str(), call["name"].as_str(), call["status"].as_str())
+            else {
+                continue;
+            };
+            if path.len() > 1024 || !path.contains('/') || !path.split('/').all(|part| {
+                !part.starts_with('0') && part.bytes().all(|c| c.is_ascii_digit()) && part.parse::<u32>().is_ok()
+            }) {
+                continue;
+            }
+            let mut row = json!({"path":path, "name":truncate_inline(name, MAX_COMPACT_ARG_CHARS).0, "status":status});
+            if let Some(ms) = call["durationMs"].as_u64() {
+                row["durationMs"] = ms.into();
+            }
+            let bytes = row.to_string().len() + 1;
+            if bytes > remaining {
+                break;
+            }
+            remaining -= bytes;
+            descendants.push(row);
+        }
+        if !descendants.is_empty() {
+            summary["descendants"] = Value::Array(descendants);
+        }
     }
     Some(summary)
 }
@@ -526,22 +583,12 @@ fn compact_result_details(
             details.insert("bashStatus".into(), status.into());
         }
     }
-    if let Some(name @ ("bash" | "codemode")) = tool.and_then(Value::as_str) {
-        let status = source.and_then(|d| d["backgroundStatus"].as_str());
-        let bash_receipt = name == "bash"
-            && status.is_none()
-            && match source.and_then(|d| d["bashStatus"].as_str()) {
-                Some("background") => true,
-                Some(_) => false,
-                None if details.contains_key("exitCode") => false,
-                None => source.and_then(|d| d["jobId"].as_str()).is_some_and(|id| !id.is_empty())
-                    || (text.starts_with("Started background bash job ") && text.contains("\nFull output: ")),
-            };
-        if let Some(status @ ("completed" | "failed" | "stopped")) = status {
-            details.insert("backgroundStatus".into(), Value::String(status.into()));
-        } else if bash_receipt || status == Some("launched") {
-            receipt = true;
-            details.insert("backgroundStatus".into(), Value::String("launched".into()));
+    if matches!(tool.and_then(Value::as_str), Some("bash" | "codemode")) {
+        if let Some(status @ ("launched" | "completed" | "failed" | "stopped")) =
+            source.and_then(|d| d["backgroundStatus"].as_str())
+        {
+            receipt = status == "launched";
+            details.insert("backgroundStatus".into(), status.into());
         }
     }
     let reported = source.and_then(|d| d["truncation"]["truncated"].as_bool());
@@ -1082,7 +1129,7 @@ fn compact_tool_result_message(
     let mut out = Map::new();
     out.insert("role".into(), Value::String("toolResult".into()));
     project_nested_calls(msg, &mut out);
-    for key in ["toolCallId", "parentToolCallId", "toolName", "isError", "durationMs"] {
+    for key in ["toolCallId", "parentToolCallId", "toolName", "isError", "durationMs", "piNResultBody"] {
         if let Some(val) = msg.get(key) {
             out.insert(key.into(), val.clone());
         }
@@ -1110,9 +1157,6 @@ fn compact_tool_result_message(
         }
         if detect_subcommand_warning(&text) {
             out.insert("piNSubcommandWarning".into(), Value::Bool(true));
-        }
-        if detect_interrupted_output(&text) {
-            out.insert("piNInterrupted".into(), Value::Bool(true));
         }
     }
     project_read_image(msg.get("toolName"), msg.get("content"), &mut out);
@@ -1459,9 +1503,6 @@ fn compact_json_line(
             if !details.is_empty() {
                 result_out.insert("details".into(), Value::Object(details));
             }
-            if let Some(result_err) = result_obj.and_then(|r| r.get("isError")) {
-                result_out.insert("isError".into(), result_err.clone());
-            }
             if inline {
                 if let Some(content) = result_obj.and_then(|r| r.get("content")) {
                     result_out.insert(
@@ -1480,9 +1521,6 @@ fn compact_json_line(
                 }
                 if detect_subcommand_warning(&text) {
                     out.insert("piNSubcommandWarning".into(), Value::Bool(true));
-                }
-                if detect_interrupted_output(&text) {
-                    out.insert("piNInterrupted".into(), Value::Bool(true));
                 }
             }
             project_read_image(
@@ -2060,9 +2098,6 @@ pub fn hydrate_raw_slice(raw: &str, base_offset: usize) -> String {
                     if let Some(details) = result_obj.get("details") {
                         result_next.insert("details".into(), details.clone());
                     }
-                    if let Some(is_error) = result_obj.get("isError") {
-                        result_next.insert("isError".into(), is_error.clone());
-                    }
                     next.insert("result".into(), Value::Object(result_next));
                 }
                 next.insert(
@@ -2175,7 +2210,7 @@ pub fn hydrate_raw_slice(raw: &str, base_offset: usize) -> String {
                         let mut msg_next = Map::new();
                         msg_next.insert("role".into(), Value::String("toolResult".into()));
                         project_nested_calls(msg, &mut msg_next);
-                        for key in ["toolCallId", "parentToolCallId", "toolName", "isError", "durationMs", "details"] {
+                        for key in ["toolCallId", "parentToolCallId", "toolName", "isError", "durationMs", "details", "piNResultBody"] {
                             if let Some(val) = msg.get(key) {
                                 msg_next.insert(key.into(), val.clone());
                             }
@@ -2264,7 +2299,7 @@ mod tests {
         let receipt = json!([{"type":"text","text":"Started background bash job abc.\nFull output: /log"}]);
         let events = [
             json!({"type":"tool_execution_end", "toolName":"bash", "toolCallId":"a",
-                "result":{"details":{"jobId":"abc","bashStatus":"background"}, "content":receipt}}),
+                "result":{"details":{"jobId":"abc","backgroundStatus":"launched"}, "content":receipt}}),
             json!({"type":"tool_execution_end", "toolName":"bash", "toolCallId":"a",
                 "isError":true, "durationMs":1010, "result":{"details":{"backgroundStatus":"failed",
                     "exitCode":7, "truncation":{"truncated":false}}, "content":[{"type":"text","text":"Full output: /log"}]}}),
@@ -2300,7 +2335,10 @@ mod tests {
             assert_eq!(rows[1]["result"]["details"]["backgroundStatus"], "failed");
             assert_eq!(rows[1]["result"]["details"]["exitCode"], 7);
             assert_eq!(rows[1]["durationMs"], 1010);
-            assert_eq!(rows[2]["message"]["details"]["backgroundStatus"], "launched");
+            assert!(
+                rows[2]["message"]["details"]["backgroundStatus"].is_null(),
+                "receipt-shaped text is not a background fact"
+            );
             assert!(rows[0]["piNTruncated"].is_null());
             assert!(rows[1]["piNTruncated"].is_null());
             assert!(rows[2]["message"]["piNTruncated"].is_null());

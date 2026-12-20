@@ -98,7 +98,7 @@ test("live Planner writes use the same creation status as replay", () => {
   const result = { details: { piNCreatedFile: true } };
   const planner = applyPlannerToolExecutionEnd(initialPlannerStream, {
     toolName: "write", toolCallId: "call", result,
-  }, "ok", null, false, false, { path: "requested.txt" });
+  }, { path: "requested.txt" });
   const live = summarizeActivityGroup(planner.items, (key, ...values) => translate("en", key, ...values));
   assert.equal(live.text, "Created requested.txt");
   assert.equal(live.text, replayWrite({ result }).text);

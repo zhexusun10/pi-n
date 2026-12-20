@@ -308,7 +308,6 @@ impl PlannerTools<'_> {
         if event["type"] == "tool_execution_end" && event["toolName"] == "edit_graph" {
             // RPC edits persist their own previews synchronously.
             if event["isError"] != true
-                && event["result"]["isError"] != true
                 && !self.rpc.as_ref().is_some_and(|guard| guard.handled_edit())
             {
                 project_planner_graph_preview(

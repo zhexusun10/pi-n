@@ -463,6 +463,7 @@ interface SidebarProps {
   runs: string[];
   archivedRunIds?: ReadonlySet<string>;
   hookRuns?: ReadonlySet<string>;
+  hasProjectHooks?: boolean;
   pinnedRuns?: Readonly<Record<string, PinDotColor>>;
   runSections: Readonly<Record<string, string>>;
   workspaceSections?: readonly string[];
@@ -485,6 +486,7 @@ interface SidebarProps {
   onDeleteRuns: (ids: string[], confirmed: () => void) => void;
   onNewConversation: () => void;
   onOpenSearch?: () => void;
+  onManageHooks?: () => void;
   onOpenSettings: () => void;
   hasUpdateAvailable?: boolean;
   runLabels?: Record<string, string>;
@@ -571,6 +573,7 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(({
   runs,
   archivedRunIds,
   hookRuns,
+  hasProjectHooks,
   pinnedRuns = {},
   runSections,
   workspaceSections,
@@ -593,6 +596,7 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(({
   onDeleteRuns,
   onNewConversation,
   onOpenSearch,
+  onManageHooks,
   onOpenSettings,
   hasUpdateAvailable = false,
   runLabels = {},
@@ -643,9 +647,9 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(({
   const visibleProjectKeys = React.useMemo(() => new Set(visibleProjects.map(({ key }) => key)), [visibleProjects]);
   const today = useTodayStart();
   const { groups: runGroups, sectionNames, total: runCount } = React.useMemo(() => groupSidebarRuns({
-    runs, archivedRunIds, showArchivedRuns, hookRuns, pinnedRuns, runSections, workspaceSections,
+    runs, archivedRunIds, showArchivedRuns, hookRuns, hasProjectHooks, pinnedRuns, runSections, workspaceSections,
     collapsedGroups, runCardKeys, runUpdatedAt, today,
-  }), [runs, archivedRunIds, showArchivedRuns, hookRuns, pinnedRuns, runSections, workspaceSections,
+  }), [runs, archivedRunIds, showArchivedRuns, hookRuns, hasProjectHooks, pinnedRuns, runSections, workspaceSections,
     collapsedGroups, runCardKeys, runUpdatedAt, today]);
   const visibleRuns = React.useMemo(() => runGroups.flatMap(group => group.ids), [runGroups]);
 
@@ -1171,7 +1175,8 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(({
     };
     return [
       <RunGroupHeading key={`group:${activeRepoKey}:${key}`} label={isSection ? label : t(label)}
-        collapsed={collapsed} onToggle={toggleGroup} onDelete={isSection ? onDeleteSection : undefined} />,
+        collapsed={collapsed} onToggle={toggleGroup} onDelete={isSection ? onDeleteSection : undefined}
+        onManageHooks={key === "Ambient" ? onManageHooks : undefined} empty={!collapsed && !ids.length} />,
       ...cards,
     ];
   });

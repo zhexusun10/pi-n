@@ -24,10 +24,6 @@ const ELLIPSIS = "\n...";
 
 interface ResultDetails {
   truncation?: { truncated?: boolean };
-  backgroundStatus?: unknown;
-  bashStatus?: unknown;
-  exitCode?: unknown;
-  jobId?: unknown;
 }
 
 /** A log path alone also appears in background receipts and complete results. */
@@ -36,34 +32,6 @@ export function toolResultTruncated(details: ResultDetails | undefined, text: st
     (text.includes("[Showing lines") || text.includes("[Showing last ") || text.includes("[Output truncated") ||
       (text.includes("Warning: truncated output (original token count: ") && text.includes("\nTotal output lines: ")) ||
       (text.includes("[Line 1 is ") && text.includes("Full output:")));
-}
-
-/** Legacy sessions may only have the plugin's original launch receipt text. */
-export function toolResultStatus(
-  toolName: string, details: ResultDetails | undefined, text: string, failed: boolean,
-): NonNullable<TranscriptItem["status"]> {
-  if (toolName === "bash" || toolName === "codemode") {
-    if (details?.backgroundStatus === "stopped") return "interrupted";
-    if (details?.backgroundStatus === "failed") return "error";
-    if (!failed && details?.backgroundStatus === "launched") return "background";
-    if (!failed && toolName === "bash" && !details?.backgroundStatus) {
-      if (details?.bashStatus === "background") return "background";
-      // Native Bash (including Code Mode) can echo receipt text without a bashStatus.
-      if (!details?.bashStatus && typeof details?.exitCode !== "number") {
-        if (typeof details?.jobId === "string" && details.jobId.length > 0) return "background";
-        if (text.startsWith("Started background bash job ") && text.includes("\nFull output: ")) return "background";
-      }
-    }
-  }
-  return failed ? "error" : "success";
-}
-
-/** Keep background provenance separate from the outcome. A history page may
- * contain the launch receipt, the terminal result, or both in either order. */
-export function backgroundToolFields(toolName: string, status: TranscriptItem["status"], details?: ResultDetails) {
-  if (status !== "background" && !details?.backgroundStatus) return;
-  if (toolName === "codemode") return { backgroundScript: true };
-  if (toolName === "bash") return { toolPhase: "backgrounded" as const };
 }
 
 /** Scan only the bounded prefix, without encoding/copying a giant whole string. */

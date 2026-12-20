@@ -26,7 +26,11 @@ symlinkSync(root, join(repository, "outside"), process.platform === "win32" ? "j
 process.env.PI_N_GRAPH_PATH = join(root, "graph.json");
 process.env.PI_N_COMPILER_PATH ||= join(resolve(process.env.CARGO_TARGET_DIR || 'backend/target'), `debug/pi-n${process.platform === "win32" ? ".exe" : ""}`);
 process.env.PI_N_MODE = "planner";
+// These standalone adapters have no enclosing RPC host or checkout binding.
 delete process.env.PI_N_AGENT_KIND;
+delete process.env.PI_N_EXECUTION_KIND;
+delete process.env.PI_N_ORIGINAL_ROOT;
+delete process.env.PI_N_SOURCE_ALIAS;
 process.env.PI_N_PLANNER_WRITE_TOOLS = "true";
 // Planner behavior must not depend on the host's feedback retry setting.
 process.env.PI_N_MAX_FEEDBACK = "0";
@@ -243,7 +247,9 @@ try {
   writeFileSync(process.env.PI_N_GRAPH_PATH!, JSON.stringify({ nodes: [], edges: [] }));
   const loaded = await loadExtensions([join(source, "backend/resources/planner.ts"), adapterPath], repository);
   assert.deepEqual(loaded.errors, []);
-  assert.deepEqual([...loaded.extensions[1].tools.keys()].sort(), ["bash", "edit", "read", "write"], "Planner adapter preserves its tool surface");
+  const plannerTools = loaded.extensions[1].tools;
+  assert.deepEqual([...plannerTools.keys()].sort(), ["bash", "edit", "find", "grep", "ls", "read", "write"]);
+  for (const name of ["find", "grep", "ls"]) assert.equal(plannerTools.get(name)!.definition.defaultActive, false);
   assert.equal(loaded.extensions[1].handlers.has("tool_call"), false, "Planner graph tools must not get shell hooks");
   const extension = loaded.extensions[0];
   assert.deepEqual([...extension.tools.keys()].sort(), ["edit_graph", "read_graph"]);
@@ -1879,7 +1885,7 @@ fn main() {
   const worker = await loadExtensions([adapterPath], repository);
   assert.deepEqual(worker.errors, []);
   const workerExtension = worker.extensions[0];
-  assert.deepEqual([...workerExtension.tools.keys()].sort(), ["bash"], "Without a graph binding the node adapter registers only Bash; ls/find/grep are gone and file tools bind via PI_N_ORIGINAL_ROOT");
+  assert.deepEqual([...workerExtension.tools.keys()].sort(), ["bash"], "Without a graph binding the node adapter registers only Bash; Pi owns the native file tools");
   const workerOptions = normalizeBuildSystemPromptOptions({ customPrompt: "base", cwd: repository });
   const workerAddendum = workerOptions.appendSystemPrompt;
   assert.equal(await workerExtension.handlers.get("before_agent_start")![0]({ systemPromptOptions: workerOptions }), undefined);

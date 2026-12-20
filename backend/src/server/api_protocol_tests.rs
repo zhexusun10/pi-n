@@ -553,6 +553,146 @@ fn ambient_hook_artifacts_list_only_the_writers_registered_files() {
 }
 
 #[test]
+fn ambient_hook_project_list_scopes_registrations_and_redacts_details() {
+    let data = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    let other = tempfile::tempdir().unwrap();
+    let service = service(data.path());
+    let draft = |repo: &std::path::Path| {
+        let draft = ambient_hooks::draft(&json!({"repository":repo}), &service).unwrap();
+        PathBuf::from(draft["definitionPath"].as_str().unwrap())
+    };
+    let list = || ambient_hooks::artifacts::project_list(
+        &json!({"repository":project.path()}), &service,
+    ).unwrap();
+    assert_eq!(list(), json!([]));
+    let path = draft(project.path());
+    let id = path.parent().unwrap().file_name().unwrap().to_str().unwrap();
+    draft(project.path()); // No definition yet.
+    fs::write(draft(other.path()), "{}").unwrap();
+    assert_eq!(list(), json!([]));
+    fs::write(&path, "{}").unwrap();
+    assert_eq!(list()[0]["status"], "pending");
+    let db = rusqlite::Connection::open(data.path().join("ambient-hooks.sqlite")).unwrap();
+    db.execute("INSERT INTO hook_state(id,name,status) VALUES(?1,'CI','invalid')", [id]).unwrap();
+    db.execute("INSERT INTO deliveries(hook,event,body,run_id,status,received_at)
+        VALUES(?1,'event','{\"type\":\"build\",\"payload\":{\"private\":true}}','private-run','completed',10)", [id]).unwrap();
+    assert_eq!(list(), json!([{
+        "id":id, "name":"CI", "status":"invalid", "authorRunId":null, "error":null,
+        "listenerRuntime":[], "activity":[{"event":"build","at":10,"status":"completed","runId":null}]
+    }]));
+    ambient_hooks::artifacts::set_paused(
+        &json!({"repository":project.path(), "hookId":id, "paused":true}), &service,
+    ).unwrap();
+    assert_eq!(list()[0]["status"], "paused");
+}
+
+#[test]
+fn ambient_hook_delete_removes_only_its_owned_directory_and_keeps_later_drafts() {
+    let data = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    let other = tempfile::tempdir().unwrap();
+    let service = service(data.path());
+    let repo = project.path();
+    let sidebar = || ambient_hooks::runs(
+        &json!({"repository":repo, "includeAvailability":true}), &service,
+    ).unwrap();
+    let draft = || {
+        let draft = ambient_hooks::draft(&json!({"repository":repo}), &service).unwrap();
+        PathBuf::from(draft["definitionPath"].as_str().unwrap())
+    };
+    let path = draft();
+    let dir = path.parent().unwrap();
+    let id = dir.file_name().unwrap().to_str().unwrap();
+    let script = dir.join("scripts/watch.py");
+    fs::write(&script, "pass").unwrap();
+    fs::write(dir.join("localData/state"), "private").unwrap();
+    fs::create_dir_all(dir.join("outputs/nested")).unwrap();
+    fs::write(dir.join("outputs/nested/result.txt"), "ok").unwrap();
+    let external = other.path().join("keep.py");
+    fs::write(&external, "keep").unwrap();
+    crate::path_safety::directory_link(other.path(), &dir.join("scripts/external"));
+    assert_eq!(sidebar(), json!({"runs":[], "hasHooks":false}));
+    let stop = Arc::new(AtomicBool::new(false));
+    ambient_hooks::watch(&service, data.path(), 1234, stop.clone()).unwrap();
+    let manifest = json!({"name":"Watch CI","on":"build","prompt":"Check the build"}).to_string();
+    let activate = |path: &std::path::Path| {
+        fs::write(path, &manifest).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while ambient_hooks::artifacts::project_list(&json!({"repository":repo}), &service)
+            .unwrap()[0]["status"] != "active" {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+    };
+    activate(&path);
+    let delete = |repository: &std::path::Path| ambient_hooks::artifacts::delete(
+        &json!({"repository":repository,"hookId":id}), &service,
+    );
+    assert!(delete(other.path()).is_err());
+    assert_eq!(fs::read_to_string(&script).unwrap(), "pass");
+    assert_eq!(sidebar(), json!({"runs":[], "hasHooks":true}));
+    let db = rusqlite::Connection::open(data.path().join("ambient-hooks.sqlite")).unwrap();
+    db.execute("INSERT INTO deliveries(hook,event,body,run_id,status) VALUES(?1,'busy','{}','',?2)",
+        rusqlite::params![id, api_transport::instance()]).unwrap();
+    assert_eq!(delete(repo).unwrap(), json!({"deleted":false, "busy":true}));
+    assert!(path.is_file());
+    assert!(db.query_row("SELECT active_definition IS NOT NULL FROM file_hooks WHERE id=?1",
+        [id], |row| row.get::<_,bool>(0)).unwrap());
+    db.execute("UPDATE deliveries SET status='completed' WHERE hook=?1", [id]).unwrap();
+    assert_eq!(delete(repo).unwrap(), json!({"deleted":true}));
+    assert!(!dir.exists());
+    assert_eq!(fs::read_to_string(&external).unwrap(), "keep");
+    assert_eq!(sidebar(), json!({"runs":[], "hasHooks":false}));
+    assert!(ambient_hooks::artifacts::set_paused(
+        &json!({"repository":repo,"hookId":id,"paused":false}), &service,
+    ).is_err());
+    assert_eq!(ambient_hooks::artifacts::list(
+        &json!({"repository":repo,"hookIds":[id]}), &service,
+    ).unwrap(), json!([]));
+    // Recreating a directory at the old path must not bring its registration
+    // back, and delayed watcher cleanup must not remove the replacement.
+    fs::create_dir(dir).unwrap();
+    fs::write(&path, &manifest).unwrap();
+    activate(&draft());
+    let list = ambient_hooks::artifacts::project_list(&json!({"repository":repo}), &service).unwrap();
+    assert_eq!(list.as_array().unwrap().len(), 1);
+    assert_ne!(list[0]["id"], id);
+    assert_eq!(list[0]["status"], "active");
+    assert_eq!(fs::read_to_string(&path).unwrap(), manifest);
+    assert!(!dir.join("connection.json").exists());
+    assert!(!db.query_row("SELECT active_definition IS NOT NULL FROM file_hooks WHERE id=?1",
+        [id], |row| row.get::<_,bool>(0)).unwrap());
+    stop.store(true, Ordering::Release);
+}
+
+#[test]
+fn ambient_hook_delete_refuses_redirected_roots_and_can_retry_a_paused_hook() {
+    let data = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    let service = service(data.path());
+    let repo = project.path();
+    let draft = ambient_hooks::draft(&json!({"repository":repo}), &service).unwrap();
+    let path = PathBuf::from(draft["definitionPath"].as_str().unwrap());
+    let dir = path.parent().unwrap();
+    let id = dir.file_name().unwrap().to_str().unwrap();
+    let body = json!({"repository":repo, "hookId":id, "paused":true});
+    fs::write(&path, "{}").unwrap();
+    ambient_hooks::artifacts::set_paused(&body, &service).unwrap();
+    assert_eq!(fs::read_to_string(&path).unwrap(), "{}");
+    let saved = dir.with_file_name("saved");
+    fs::rename(dir, &saved).unwrap();
+    fs::write(repo.join("keep"), "untouched").unwrap();
+    crate::path_safety::directory_link(repo, dir);
+    assert!(ambient_hooks::artifacts::delete(&body, &service).is_err());
+    assert_eq!(fs::read_to_string(repo.join("keep")).unwrap(), "untouched");
+    crate::path_safety::remove_directory_link(dir);
+    fs::rename(&saved, dir).unwrap();
+    assert_eq!(ambient_hooks::artifacts::delete(&body, &service).unwrap(), json!({"deleted":true}));
+    assert!(!dir.exists());
+}
+
+#[test]
 fn ambient_hook_artifacts_track_activation_pause_and_scoped_receipts() {
     let data = tempfile::tempdir().unwrap();
     let project = tempfile::tempdir().unwrap();
@@ -670,6 +810,13 @@ fn ambient_hook_sidebar_includes_writers_without_granting_delivery_access() {
         [crate::path_identity::path_key(repo)]).unwrap();
     store.delete_run("earlier-direct").unwrap();
     assert_eq!(list(repo),json!([{"runId":"new-direct","name":"CI"}]));
+    fs::write(path, "{}").unwrap();
+    let hooks = ambient_hooks::artifacts::project_list(&json!({"repository":repo}), &service).unwrap();
+    assert_eq!(hooks[0]["authorRunId"], "new-direct");
+    store.delete_run("new-direct").unwrap();
+    let hooks = ambient_hooks::artifacts::project_list(&json!({"repository":repo}), &service).unwrap();
+    assert_eq!(hooks.as_array().unwrap().len(), 1);
+    assert!(hooks[0]["authorRunId"].is_null());
 }
 
 #[test]

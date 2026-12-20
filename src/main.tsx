@@ -17,6 +17,8 @@ import "./styles-planning.css";
 // Keep optional dialogs styled on every attempt, as for the terminal dock.
 import "./components/ExtensionSettings.css";
 import "./components/modals/search-modal.css";
+import "./components/ambient-hook/ambient-hook.css";
+import "./components/ambient-hook/ambient-hook-manager.css";
 
 document.documentElement.lang = locale;
 applyAccentColor(currentAccentColor(), currentCustomAccentHex(), currentCustomAccentSecondaryHex());

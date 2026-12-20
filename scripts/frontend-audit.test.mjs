@@ -597,6 +597,8 @@ for (const type of ["tool", "thinking"]) {
       await page.waitForTimeout(400);
       assert.equal(await header.getAttribute("aria-expanded"), "true");
       await body.waitFor({ state: "visible" });
+      assert.equal(await scroller.getAttribute("data-transcript-following"), "true",
+        "reversing an expansion without new output must not interrupt following");
       await header.press("Space");
       await body.waitFor({ state: "detached" });
       assert.deepEqual(errors, []);

@@ -7,43 +7,60 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.8.5] - 2026-12-20
+
 ### Changed
 
 - Compile’s Graph IR now contains only `nodes` and `edges`. The opening prompt stays with the conversation when you edit or replace its graph.
 - Removed **Edit Graph IR** from the conversation footer in Compile and its forks. The topology toolbar still has the editor button.
 - ACP no longer prompts the agent to announce longer tasks or report milestones.
 - The Planner no longer receives instructions to batch related graph edits into a single call.
+- Code Mode and Bash now use explicit session settings. In **Auto**, Pi can switch Code Mode between model requests when MCP servers or extensions change the active tools. Running scripts remain stoppable through `/bg`.
+- Pi’s optional `grep`, `find` and `ls` tools can now be enabled through `defaultTools`, `--tools` or extensions. They stay inactive by default.
+- Extensions can now recover ordinary tool-reported errors in `tool_result` and update custom tool details in `message_end`. Execution failures, permissions, recorded changes and charges remain protected.
 - Planner Code Mode scripts now receive objects from `read_graph` and `edit_graph` instead of text. Use the fields directly without `JSON.parse`. Large results provide `truncated` and `full_output_path`; rejected edits still throw.
 - Pi^n always enables reasoning omission notices and uses Pi's active branch to decide when to show them. Replaying history no longer generates notices from diagnostics alone.
 - The sidebar remembers its width when reopened and across app restarts. Drag its edge up to 20% wider than the default, or double-click the divider to restore the default.
 - Upgraded `pi-better-web-search` to 1.0.9. Shorter `web_search` declarations use less context in Code Mode without changing search or fetch results.
+- The sidebar’s **Ambient** group is now **Ambient Hook**. Select **…** to search and filter Hooks, check activity and files, or pause, resume and delete Hooks. The panel updates automatically, respects reduced motion and stays accessible even after the last authoring conversation is deleted.
+- **Delete Hook** permanently removes the Hook’s event history and dedicated directory, including scripts, outputs and local data. Use **Pause** to keep them. Neither action deletes conversations.
 - Ambient Hook cards appear below **Session details** once the turn ends and `hook.json` has been written. They hide as soon as you send another message. Cards and their panels animate in and out, and expanded content stays above the composer.
-- Closing a new Ambient Hook with unsaved changes now asks before discarding the draft.
+- The Ambient Hook editor loads only when opened. Closing a new Hook with unsaved changes now asks before discarding the draft.
 - When creating an Ambient Hook, Pi can now check script logic with mock data in isolation before activation, without reading `connection.json` or changing live state.
 - Ambient Hook requests show the user's text without the `Ambient Hook · ` prefix in conversations, sidebar previews, and copied or edited messages. Hovering over Ambient Hook controls, card details, or a file reference in Markdown no longer shows a tooltip.
 
 ### Fixed
 
-- `--no-mcp` now prevents Pi^n from connecting to MCP servers. If an extension turns off Code Mode before the first request, eligible MCP tools remain available through tool search.
+- Switching to a long conversation no longer flashes a **Load history** button in place of earlier replies and tables. The workbench uses indicators without visible loading text while it fetches history.
+- MCP discovery now identifies the available search tool when Code Mode is inactive and removes unregistered servers from the next request. Rebinding a session or registering another server after a switch to tool search no longer restarts existing connections.
+- In Direct and Planner, a Steer sent while the model is generating a Code Mode script or background-enabled Bash command, or while the tool is awaiting permission, moves it to the background when it starts. Withdrawing all applicable Steers before launch keeps it in the foreground.
+- Bash and Code Mode now report one outcome when a Steer, timeout, or stop races with completion. A delayed launch receipt can no longer replace the final output. Interrupted cards can still load their launch details.
+- Live cards, resumed sessions and forks keep the same tool verdict and exit code. Extensions can still edit the final message body without changing the call identity or bill. Bash timeouts are identified even with `pi-simple-timeout` disabled.
+- Background results now survive an interruption between completion and notification. Reopening the session restores the reviewed output without rerunning the command. Code Mode forks also retain deeper calls that finished after the script moved to the background.
+- Long background Bash notifications retain the command status and a single log path. Direct and Planner count late child usage for ordinary extensions as well as Code Mode, without charging again when a parent forwards a child’s result.
+- Installing or removing RPC queue handling after binding a session no longer exposes queue markers to the model or leaves the old adapter active.
+- Live cards, conversation forks and ACP replay keep the same tool identities when a provider reuses an ID. Forks show Code Mode calls that finished in the background without duplicating calls recorded at launch.
+- `--no-mcp` now prevents Pi^n from connecting to MCP servers. If an extension turns off Code Mode, eligible MCP tools remain available through tool search.
 - Rebinding an RPC session keeps running jobs active and stopped jobs marked as stopped, even across mode changes. Code Mode counts usage reported by classifiers and image models during cancellation.
-- Switching Code Mode on or off before the first request now lists deferred MCP servers once. Script cards keep model successes and failures visible without duplicating cancelled tools, and ACP restores nested calls when reopening a session.
+- Switching Code Mode on or off now lists deferred MCP servers once. Script cards keep model successes and failures visible without duplicating cancelled tools, and ACP restores nested calls when reopening a session.
 - Code Mode picks up in-place changes to tool parameters. Streamed child calls keep the same IDs as their final results when a provider reuses a call ID.
 - Timed-out foreground scripts retain usage reported by cancelled tools. A malformed result from an extension now fails a background script instead of leaving it running indefinitely.
 - After a graph revision, you can edit a Compile node’s task while it waits to rerun, even if the graph is already approved.
-- Compile can resume a revised node paused before its new session starts. Task edits keep queued messages and images even when a retry delivered the opening turn. Pausing after workspace preparation no longer skips an undelivered edit on resume.
-- RPC calls keep their streamed identity, usage and file evidence when a provider repeats an ID or an extension reorders, removes or inserts calls. An inserted copy no longer takes the original call's place. Removed calls no longer leave interrupted cards in Direct or Planner.
-- **File changes** ignores streamed calls removed before dispatch and keeps successful writes and edits even if a result filter fails. Background Bash commands report an error instead of hanging if an extension returns unreadable text.
-- Changing session mode no longer drops running RPC results, file observations or background notifications. Malformed filtered content or metadata now fails only the affected tool call without losing recorded usage.
+- Compile can resume a revised node paused before its new session starts. Editing the task keeps messages and images queued both before the first attempt and before a retry delivers the opening turn. Pausing after workspace preparation no longer skips an undelivered edit on resume.
+- RPC calls keep their streamed identity, usage and file evidence when a provider repeats an ID or an extension reorders, removes or inserts calls. An inserted copy no longer takes the original call's place. Removed calls no longer leave interrupted cards in Direct or Planner, even if the stream omitted their IDs. Code Mode cards keep model calls in launch order when a tool calls other tools.
+- **File changes** ignores streamed calls removed before dispatch and keeps successful writes and edits even if a result filter throws or reports an error. Background Bash commands report an error instead of hanging if an extension returns unreadable text.
+- Changing session mode no longer drops running RPC results, file observations or background notifications. Malformed filtered content, metadata or token counts now fail only the affected tool call without losing its original usage.
 - Literal messages starting with `/` now move running tools to the background when sent as steers, just like other messages.
 - Failed RPC startup stops pending prompts and drains background scripts, including their usage, even before a launch receipt is issued.
 - SDK sessions can start and steer background scripts from another session's result handler without installing the queue identity adapter.
 - The workbench follows window resizing without the sidebar lagging behind or the conversation sliding a second time when split view returns.
 - **Expand cards** and **Collapse cards** keep the conversation footer in view instead of jumping to earlier cards after a link click, a small scroll, or an instant toggle with reduced motion.
 - Ambient Hook rule edits survive a failed send, and unrelated sidebar operations no longer hide the card. Pause and resume wait for the updated status without locking other Hooks in the same conversation.
-- Ambient Hook cards wait for the opening reply to load. Sidebar previews hide generated instructions even when the title cuts through the separator, without stripping the prefix from ordinary titles.
+- Ambient Hook cards wait for the opening reply to load. Sidebar previews hide generated instructions even when the title cuts through the separator, without stripping the prefix from ordinary titles, including those with emoji.
 - Scrolling up while a card expands now stops the automatic reveal even if you started above the latest message.
+- New cards arriving while you expand a conversation card no longer push it out of view. Scroll back to the bottom to follow new output again.
 - The sidebar keeps its bottom fade while you drag a conversation card if more conversations remain below.
-- Code Mode and `/bg` follow the first request’s final tool selection, even when an extension switches modes or registers more tools during startup.
+- Code Mode and `/bg` follow each request’s final tool selection, even when an extension switches modes or registers more tools during startup.
 - Background scripts work independently of the Bash timeout plugin and remain stoppable when the host rebinds the session. Inline scripts remove temporary logs before returning.
 - Code Mode keeps calls, usage, Bash exit codes and file observations separate across sessions and parallel calls, even if a provider repeats a call ID in one reply.
 - Background scripts filter the actual result instead of the launch receipt. If a result extension fails, the notification and background log show an error instead of unfiltered output.
@@ -2617,7 +2634,8 @@ Baseline release. The changelog is restarted from the current codebase at v1.1.0
   - **Configurable**: Can be toggled on/off in Settings (`postTaskReview`, enabled by default).
   - **Loop engineering**: When combined with Auto Approve, creates a robust, closed-loop engineering cycle that autonomously plans, executes, verifies, and iterates until the Planner concludes.
 
-[Unreleased]: https://github.com/zhexusun10/pi-n/compare/v2.8.4...HEAD
+[Unreleased]: https://github.com/zhexusun10/pi-n/compare/v2.8.5...HEAD
+[2.8.5]: https://github.com/zhexusun10/pi-n/compare/v2.8.4...v2.8.5
 [2.8.4]: https://github.com/zhexusun10/pi-n/compare/v2.8.3...v2.8.4
 [2.8.3]: https://github.com/zhexusun10/pi-n/compare/v2.8.2...v2.8.3
 [2.8.2]: https://github.com/zhexusun10/pi-n/compare/v2.8.1...v2.8.2

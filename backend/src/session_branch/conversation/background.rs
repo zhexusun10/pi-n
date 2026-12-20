@@ -2,26 +2,31 @@
 //! stops to earlier receipts without copying private entries to the UI.
 use super::*;
 
-// A stop is bookkeeping, not a delivered tool result. Older Pi sessions
-// stored whole child records here. Apply the same allowlist as live stops
-// to the saved branch itself, including when a stop precedes its receipt.
+// Stops bypass middleware. A fork must never copy unfiltered child data,
+// even when the stop was written before its receipt.
 pub(super) fn inherited_stop(raw: &str) -> Result<String, String> {
     let mut entry: Value = serde_json::from_str(raw).map_err(|e| e.to_string())?;
-    if let Some(details) = entry.pointer_mut("/data/piNJobResult/result/details") {
-        for path in ["/calls", "/piNCalls/issues", "/piNCalls/models"] {
-            if let Some(rows) = details.pointer_mut(path).and_then(Value::as_array_mut) {
-                for row in rows {
-                    if let Some(fields) = row.as_object_mut() {
-                        fields.retain(|key, value| match key.as_str() {
-                            "id" | "name" | "status" => value.is_string(),
-                            "durationMs" | "index" => value.is_number(),
-                            _ => false,
-                        });
-                    } else {
-                        *row = Value::Null;
-                    }
-                }
-            }
+    if let Some(details) = entry
+        .pointer_mut("/data/piNJobResult/result/details")
+        .and_then(Value::as_object_mut)
+    {
+        details.remove("piNCalls");
+        for (key, identity) in [("calls", "id"), ("descendants", "path")] {
+            let Some(rows) = details.get_mut(key).and_then(Value::as_array_mut) else {
+                continue;
+            };
+            rows.retain_mut(|row| {
+                let Some(fields) = row.as_object_mut() else {
+                    return false;
+                };
+                fields.retain(|key, value| match key.as_str() {
+                    "name" | "status" => value.is_string(),
+                    field if field == identity => value.is_string(),
+                    "durationMs" => value.is_number(),
+                    _ => false,
+                });
+                true
+            });
         }
     }
     Ok(entry.to_string())
@@ -36,14 +41,17 @@ struct Launch {
 #[derive(Default)]
 pub(super) struct BackgroundCalls<'a> {
     launched: HashMap<String, Launch>,
-    early_stops: HashMap<String, &'a str>,
+    early_results: HashMap<String, &'a str>,
 }
 
 impl<'a> BackgroundCalls<'a> {
     pub(super) fn receipt(&mut self, msg: &Value, display: &str) -> Option<Value> {
-        let tool = match msg["toolName"].as_str() {
-            Some("bash") => "bash",
-            Some("codemode") if msg["details"]["backgroundStatus"] == "launched" => "codemode",
+        if msg["details"]["backgroundStatus"] != "launched" {
+            return None;
+        }
+        let tool = match msg["toolName"].as_str()? {
+            "bash" => "bash",
+            "codemode" => "codemode",
             _ => return None,
         };
         let job = msg["details"]["jobId"].as_str()?;
@@ -61,142 +69,98 @@ impl<'a> BackgroundCalls<'a> {
                 tool,
             },
         );
-        let stop = self.early_stops.remove(job)?;
-        self.completion(stop)
+        let result = self.early_results.remove(job)?;
+        self.completion(result)
     }
 
     pub(super) fn completion(&mut self, raw: &'a str) -> Option<Value> {
-        if !(raw.contains("-background-result") || raw.contains("pi-n:background-stop")) {
+        if !raw.contains("pi-n:background-") {
             return None;
         }
         let entry: Value = serde_json::from_str(raw).ok()?;
-        let stopped = entry["type"] == "custom" && entry["customType"] == "pi-n:background-stop";
-        let data = if stopped {
-            &entry["data"]
-        } else {
-            &entry["details"]
+        let stopped = match (entry["type"].as_str()?, entry["customType"].as_str()?) {
+            ("custom", "pi-n:background-stop") => true,
+            ("custom", "pi-n:background-result") => false,
+            _ => return None,
         };
+        let data = &entry["data"];
         let job = data["jobId"].as_str()?;
         let Some(Launch { call, tool, .. }) = self.launched.get(job) else {
-            // A stop appends synchronously, even while the launch receipt
-            // is still in a tool_result hook. Show it after that receipt.
-            if stopped {
-                self.early_stops.insert(job.into(), raw);
-            }
+            // An immediate exit or stop can precede message_end of the receipt.
+            self.early_results.insert(job.into(), raw);
             return None;
         };
-        if !stopped
-            && (entry["type"] != "custom_message"
-                || entry["display"] != false
-                || entry["customType"] != format!("{tool}-background-result"))
+        let mut end = crate::engine::project_background_end(&data["piNJobResult"])?;
+        if end["jobId"] != job
+            || end["toolCallId"] != *call
+            || end["toolName"] != *tool
+            || stopped != (end["result"]["details"]["backgroundStatus"] == "stopped")
         {
             return None;
         }
-        let frame = &data["piNJobResult"];
-        let mut end = if frame.is_null() && !stopped && *tool == "bash" {
-            legacy_result(&entry, job)?
-        } else {
-            if frame["type"] != "pi_n_bash_result"
-                || (!frame["jobId"].is_null() && frame["jobId"] != job)
-                || frame["toolCallId"] != *call
-                || frame["toolName"].as_str().unwrap_or("bash") != *tool
-            {
-                return None;
-            }
-            display_result(frame, tool, stopped)?
-        };
-        crate::engine::project_background_end(&mut end, tool);
         end["toolCallId"] = self.launched.remove(job)?.display.into();
-        if end["toolName"] == "codemode" {
-            let script = if stopped {
-                &frame["result"]["details"]
-            } else {
-                &data["script"]
-            };
-            if let Some(summary) = crate::compact_transcript::background_script_summary(script) {
-                end["result"]["details"]["piNCalls"] = summary;
-            }
-        }
         Some(end)
     }
 }
 
-// Only the fields used by a result card cross a fork. Never copy arbitrary
-// extension metadata, command arguments or file evidence from a notification.
-fn display_result(frame: &Value, tool: &str, stopped: bool) -> Option<Value> {
-    let result = &frame["result"];
-    let details = &result["details"];
-    let (status, mut projected) = if tool == "codemode" {
-        let status = details["backgroundStatus"].as_str()?;
-        if !matches!(status, "completed" | "failed" | "stopped") {
-            return None;
-        }
-        (status, json!({"backgroundStatus":status}))
-    } else {
-        let status = details["bashStatus"].as_str()?;
-        if !matches!(status, "completed" | "failed" | "timed_out" | "cancelled") {
-            return None;
-        }
-        (
-            status,
-            json!({"bashStatus":status, "exitCode":details["exitCode"].as_i64()}),
-        )
-    };
-    if stopped != matches!(status, "stopped" | "cancelled") {
-        return None;
-    }
-    projected["truncation"] = json!({"truncated":details["truncation"]["truncated"].as_bool()?});
-    Some(json!({
-        "durationMs":frame["durationMs"].as_u64(), "isError":status != "completed",
-        "result":{"content":[{"type":"text","text":result["content"][0]["text"].as_str()?}],
-            "details":projected}
-    }))
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
 
-// Older entries have only the bounded plugin envelope. Read the exit code
-// from its header, never from command output, and unescape exactly once.
-fn legacy_result(entry: &Value, job: &str) -> Option<Value> {
-    let (header, body) = entry["content"]
-        .as_str()?
-        .strip_prefix(&format!("<background-result id=\"{job}\""))?
-        .strip_suffix("\n</background-result>")?
-        .split_once(">\n")?;
-    let code = if header.is_empty() {
-        None
-    } else {
-        Some(
-            header
-                .strip_prefix(" exit_code=\"")?
-                .strip_suffix('"')?
-                .parse::<i64>()
-                .ok()?,
-        )
-    };
-    let path = entry["details"]["fullOutputPath"].as_str();
-    let body = if path.is_some() && body.starts_with("Command: ") {
-        body.split_once('\n')?
-            .1
-            .strip_prefix("Full output: ")?
-            .split_once('\n')?
-            .1
-    } else {
-        body
-    };
-    let mut text = body
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&amp;", "&");
-    if let Some(path) = path {
-        text.push_str("\n\nFull output: ");
-        text.push_str(path);
+    #[test]
+    fn job_terminal_projection_is_identical_on_wire_and_branch() {
+        for tool in ["bash", "codemode"] {
+            for (status, bash) in [
+                ("completed", "completed"),
+                ("failed", "failed"),
+                ("failed", "timed_out"),
+                ("stopped", "cancelled"),
+                ("stopped", "completed"),
+                ("stopped", "failed"),
+                ("stopped", "timed_out"),
+            ] {
+                let receipt = json!({"toolName":tool,"toolCallId":"same",
+                    "details":{"jobId":"job","backgroundStatus":"launched"}});
+                let frame = |id: &str| {
+                    let mut details =
+                        json!({"backgroundStatus":status,"truncation":{"truncated":false}});
+                    if tool == "bash" {
+                        details["bashStatus"] = bash.into();
+                    } else {
+                        details["descendants"] = json!([
+                            {"path":"1/2/3","name":"leaf","status":"error","args":"private","error":"private"},
+                            {"path":"1/private","name":"private","status":"ok"},
+                        ]);
+                        details["calls"] = json!([
+                            {"id":format!("{id}/1"),"name":"read","status":"ok","args":"private"},
+                            {"id":format!("{id}/2"),"name":"read","status":"error"},
+                        ]);
+                    }
+                    json!({"type":"pi_n_bash_result","toolCallId":id,"toolName":tool,"jobId":"job",
+                        "durationMs":27,"isError":status != "completed","result":{"details":details,"content":[{"type":"text","text":"done"}]}})
+                };
+                let wire = crate::engine::project_background_end(&frame("alias")).unwrap();
+                let stored = json!({"jobId":"job","piNJobResult":frame("same")});
+                let stopped = status == "stopped";
+                let kind = if stopped {
+                    "pi-n:background-stop"
+                } else {
+                    "pi-n:background-result"
+                };
+                let entry = json!({"type":"custom","customType":kind,"data":stored}).to_string();
+                let mut jobs = BackgroundCalls::default();
+                let end = if stopped || status == "completed" {
+                    assert!(jobs.completion(&entry).is_none());
+                    jobs.receipt(&receipt, "alias")
+                } else {
+                    assert!(jobs.receipt(&receipt, "alias").is_none());
+                    jobs.completion(&entry)
+                };
+                assert_eq!(end.as_ref(), Some(&wire));
+                assert!(!wire.to_string().contains("private"));
+                assert!(jobs.completion(&entry).is_none());
+            }
+        }
     }
-    let failed = code != Some(0);
-    let mut result = json!({
-        "isError":failed, "result":{"content":[{"type":"text", "text":text}],
-            "details":{"bashStatus":if failed { "failed" } else { "completed" }, "exitCode":code}},
-    });
-    if body == "[Job details truncated]" {
-        result["result"]["details"]["truncation"] = json!({"truncated":true});
-    }
-    Some(result)
 }

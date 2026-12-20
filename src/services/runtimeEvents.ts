@@ -159,7 +159,7 @@ function openEventSource(url: string): void {
       if (!hookActivityListeners.size) return;
       try {
         const id = JSON.parse(event.data)?.hookId;
-        if (typeof id === "string") dispatch(() => { for (const listener of hookActivityListeners) listener(id); });
+        if (typeof id === "string") dispatch(() => notifyHookActivity(id));
       } catch {}
     });
     es.addEventListener("snapshot_changed", (event: MessageEvent) => {
@@ -282,6 +282,10 @@ export function subscribeRuntimeEventsStatus(listener: (status: RuntimeEventsSta
 
 export function notifyHookRunChanges() {
   for (const listener of hookRunListeners) listener();
+}
+
+export function notifyHookActivity(id: string) {
+  for (const listener of hookActivityListeners) listener(id);
 }
 
 export function subscribeHookActivity(listener: (id: string) => void): () => void {

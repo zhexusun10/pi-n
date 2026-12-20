@@ -10,8 +10,9 @@ import { createAgentSession, DefaultResourceLoader, SessionManager, SettingsMana
 import workspacePolicy from '../engine/prompt-extension.ts';
 import { registerWorkspaceTools, workspacePathMapper } from '../engine/workspace-tools.ts';
 import { registerToolFileEvidence } from '../engine/tool-file-evidence.ts';
-import { NestedToolCallRunner } from '../pi/packages/coding-agent/src/core/nested-tool-calls.ts';
-import { scriptContext, installQueueIdentity, type ExtensionAPI } from '../engine/pi-compat.ts';
+import { createHarness, createTestUiContext, getToolResult } from '../pi/packages/coding-agent/test/suite/harness.ts';
+import { withBackgroundCodemode } from '../engine/codemode-background.ts';
+import { createBashTimeoutBridge, obj, type ExtensionAPI } from '../engine/pi-compat.ts';
 import { createWorkspacePaths } from '../engine/workspace-paths.mjs';
 import { isCaseInsensitive } from '../engine/path-identity.mjs';
 
@@ -53,35 +54,49 @@ test('Direct tool evidence waits for boundary acknowledgements', async () => {
   await after;
 });
 
-test('Direct tool evidence maps background script children and finishes them independently', async t => {
-  t.after(installQueueIdentity());
+test('Direct tool evidence maps background script children and finishes them independently', { timeout: 10000 }, async t => {
   const hooks = directEvidenceHooks();
   const requests: { phase: string; id: string; args?: unknown }[] = [];
-  const ctx = {
-    mode: 'rpc',
-    ui: { confirm: async (_title: string, message: string) => {
-      requests.push(JSON.parse(message));
-      return true;
-    } },
-    executeTool: (name: string, args: unknown) => runner.execute('script', name, args),
-  };
-  const runner = new NestedToolCallRunner({
-    getTools: () => [], isSequential: () => false, emit: async () => {},
-    async runToolCall(toolCall, parentToolCallId) {
-      const call = { toolName: toolCall.name, input: toolCall.arguments, toolCallId: toolCall.id, parentToolCallId };
-      await hooks.get('tool_call')!(call, ctx);
-      await hooks.get('tool_result')!(call, ctx);
-      return { toolCall, result: { content: [], details: {} }, isError: false };
-    },
-  });
-  const job = { toolCallId: 'script', background: false };
-  const script = scriptContext(ctx as unknown as Parameters<typeof scriptContext>[0], job);
-  await script.executeTool('bash', { command: 'echo one > one' });
-  job.background = true;
-  assert.deepEqual(runner.takeRecord('script')?.calls?.calls.map(call => call.id), ['script/1']);
-  await script.executeTool('write', { path: 'two', content: 'private body' });
-  runner.clear(); // agent_end must not reset the background script's counter.
-  await script.executeTool('edit', { path: 'three' });
+  const first = Promise.withResolvers<void>(), resume = Promise.withResolvers<void>(), done = Promise.withResolvers<void>();
+  const bridge = createBashTimeoutBridge('direct');
+  const h = await createHarness({ tools: [], initialActiveToolNames: ['codemode', 'bash', 'write', 'edit'],
+    extensionFactories: [pi => {
+      pi.on('tool_call', async (e, ctx) => { await hooks.get('tool_call')!(e, ctx); });
+      pi.on('tool_result', async (e, ctx) => { await hooks.get('tool_result')!(e, ctx); });
+      for (const name of ['bash', 'write', 'edit']) pi.registerTool({
+        name, label: name, description: name,
+        parameters: name === 'bash' ? obj({ command: { type: 'string' } }) :
+          name === 'write' ? obj({ path: { type: 'string' }, content: { type: 'string' } }) : obj({ path: { type: 'string' } }),
+        async execute() { return { content: [], details: {} }; },
+      });
+      withBackgroundCodemode(pi, bridge, false).registerTool({
+        name: 'codemode', label: 'Script', description: 'Test script', parameters: obj({ code: { type: 'string' } }),
+        async execute(_id, _args, _signal, _update, ctx) {
+          await ctx.executeTool('bash', { command: 'echo one > one' });
+          first.resolve();
+          await resume.promise;
+          await ctx.executeTool('write', { path: 'two', content: 'private body' });
+          await ctx.executeTool('edit', { path: 'three' });
+          return { content: [], details: { calls: [] } };
+        },
+      });
+    }] });
+  t.after(async () => { resume.resolve(); await bridge.jobs?.shutdown(); h.cleanup(); });
+  await h.session.bindExtensions({ mode: 'rpc', uiContext: createTestUiContext({
+    async confirm(_title, request) { requests.push(JSON.parse(request)); return true; },
+  }) });
+  h.session.sendCustomMessage = async () => { done.resolve(); };
+  h.setResponses([fauxAssistantMessage([fauxToolCall('codemode', { code: 'fixture' }, { id: 'script' })],
+    { stopReason: 'toolUse' }), fauxAssistantMessage('waiting')]);
+  const turn = h.session.prompt('run', { source: 'rpc' });
+  await first.promise;
+  bridge.jobs!.foreground.steer();
+  await turn;
+  const receipt = getToolResult(h, 'codemode');
+  assert.deepEqual(receipt.nestedCalls?.calls.map(call => call.id), ['script/1']);
+  resume.resolve();
+  await done.promise;
+  assert.equal(receipt.nestedCalls?.calls.length, 1, 'late work never mutates a committed receipt');
   assert.deepEqual(requests.map(({ phase, id }) => [phase, id]), [
     ['begin', 'script/1'], ['finish', 'script/1'],
     ['begin', 'script/2'], ['finish', 'script/2'],
@@ -98,7 +113,7 @@ test('Direct tool evidence skips read-only and deferred Bash finishes, preservin
   const hooks = directEvidenceHooks();
   for (const [command, details, expected] of [
     ['pwd', {}, ['begin']],
-    ['echo hi > out', { jobId: 'job', bashStatus: 'background' }, ['begin']],
+    ['echo hi > out', { jobId: 'job', backgroundStatus: 'launched' }, ['begin']],
     ['echo hi > out', { fullOutputPath: 'inline.log' }, ['begin', 'finish']],
     ['echo hi > out', { jobId: 'unrelated' }, ['begin', 'finish']],
     ['timeout', {}, ['begin', 'discard']],
@@ -117,6 +132,36 @@ test('Direct tool evidence skips read-only and deferred Bash finishes, preservin
     await hooks.get('tool_call')!(call, ctx);
     await hooks.get('tool_result')!({ ...call, details }, ctx);
     assert.deepEqual(phases, expected);
+  }
+});
+
+test('optional Pi search tools follow the selected workspace without activating by default', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'pi-n-search-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const workspace = join(root, 'work'), project = join(root, 'source');
+  for (const dir of [workspace, project]) mkdirSync(dir);
+  writeFileSync(join(project, 'source-only'), '');
+  writeFileSync(join(workspace, 'work-only'), '');
+  const h = await createHarness({ initialActiveToolNames: ['read'], extensionFactories: [
+    pi => registerWorkspaceTools(pi, workspace, project),
+  ] });
+  t.after(h.cleanup);
+  const { session } = h;
+  await session.bindExtensions({ mode: 'rpc' });
+  const search = ['grep', 'find', 'ls'];
+  assert.deepEqual(session.getActiveToolNames().filter(name => search.includes(name)), []);
+  for (const name of search) assert.equal(session.getToolDefinition(name)?.defaultActive, false);
+  session.setActiveToolsByName(['read', ...search]);
+  assert.deepEqual(session.getActiveToolNames(), ['read', ...search]);
+  const calls = [fauxToolCall('ls', { path: project }), fauxToolCall('ls', { path: '' }), fauxToolCall('ls', {})];
+  h.setResponses([fauxAssistantMessage(calls, { stopReason: 'toolUse' }), fauxAssistantMessage('done')]);
+  await session.prompt('list', { source: 'rpc' });
+  const results = session.messages.filter(message => message.role === 'toolResult');
+  assert.equal(results.length, 3);
+  for (const result of results) {
+    const listing = JSON.stringify(result.content);
+    assert.match(listing, /work-only/);
+    assert.doesNotMatch(listing, /source-only/);
   }
 });
 

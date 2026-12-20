@@ -1557,7 +1557,7 @@ try {
     await page.locator('.landing-screen').waitFor();
     await page.locator('.landing-page-grid').waitFor();
     await page.locator('.landing-screen .composer-tools-trigger').waitFor();
-    await page.getByRole('heading', { name: 'Ambient', exact: true }).waitFor();
+    await page.getByRole('heading', { name: 'Ambient Hook', exact: true }).waitFor();
     await page.locator('[data-run-id="demo-hook"]').waitFor();
     await page.getByRole('heading', { name: authSection, exact: true }).waitFor();
     await page.locator('[data-run-id="demo-fork"]').getByText(runLabels['demo-fork'], { exact: true }).waitFor();

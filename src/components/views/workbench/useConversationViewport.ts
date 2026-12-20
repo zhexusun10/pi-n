@@ -38,6 +38,25 @@ function visibleReadingRow(scroller: HTMLElement) {
   return rect.bottom > view.top && rect.top < view.bottom ? row : null;
 }
 
+// A short newest reply can leave earlier attempts in view. Their readers
+// start only after the newest layout is known. Ignore offscreen prefetches.
+function hasPendingVisibleHistory(scroller: HTMLElement, foregroundId: string, loading: ReadonlySet<string>) {
+  const view = scroller.getBoundingClientRect();
+  const records = scroller.querySelectorAll<HTMLElement>("[data-deferred-execution-id], [data-execution-id]");
+  // Records are in chronological order. Stop above the viewport rather
+  // than measuring every stub in a long conversation.
+  for (let i = records.length - 1; i >= 0; i--) {
+    const record = records[i];
+    const id = record.dataset.executionId;
+    if (id && (id === foregroundId || !loading.has(id))) continue;
+    const rect = record.getBoundingClientRect();
+    if (!rect.height) continue;
+    if (rect.bottom <= view.top) break;
+    if (rect.top < view.bottom) return true;
+  }
+  return false;
+}
+
 interface ConversationViewportOptions {
   state: Snapshot;
   conversationViewKey: string;
@@ -880,7 +899,6 @@ export function useConversationViewport({
     const key = conversationViewKey;
     const generation = conversationGenerationRef.current;
     if (activeConversationViewRef.current !== key) return;
-    syncViewScroll(key);
     if ((revealChatFrameRef.current !== null || revealImagesCleanupRef.current !== null) &&
       revealingGenerationRef.current === generation) return;
     if (revealChatFrameRef.current !== null) cancelAnimationFrame(revealChatFrameRef.current);
@@ -936,21 +954,21 @@ export function useConversationViewport({
   // Re-entering the same view must not reuse readiness if an intervening read stalled.
   const foregroundExecutionKey = JSON.stringify([conversationViewKey, conversationGenerationRef.current, foregroundExecutionId]);
   const foregroundExecutionReady = readyForegroundExecution === foregroundExecutionKey;
-  const needsForegroundExecution =
-    Boolean(foregroundExecutionId) &&
-    foregroundExecution?.status !== "running" &&
-    !(hasSelectedNode && showExecutionRecords && collapsedAttemptIds.has(foregroundExecutionId!));
+  const waitingForForeground = !!foregroundExecutionId && !foregroundExecutionReady &&
+    !(hasSelectedNode && showExecutionRecords && collapsedAttemptIds.has(foregroundExecutionId));
   const [executionRevealFallbackKey, setExecutionRevealFallbackKey] = useState("");
+  const revealTimedOut = executionRevealFallbackKey === foregroundExecutionKey;
+  const allowDeferredHistory = !waitingForForeground || revealTimedOut;
+  // Share one deadline between the newest record and visible older records.
+  // A stalled newest read must not prevent older ones from ever activating.
+  const waitingForHistory = !!foregroundExecutionId && (!isConversationReady || waitingForForeground);
   useEffect(() => {
-    if (!needsForegroundExecution || foregroundExecutionReady) return;
-    const key = foregroundExecutionKey;
-    const timer = setTimeout(() => setExecutionRevealFallbackKey(key), TRANSCRIPT_REVEAL_FALLBACK_MS);
+    if (!waitingForHistory) return;
+    const timer = setTimeout(() => setExecutionRevealFallbackKey(foregroundExecutionKey), TRANSCRIPT_REVEAL_FALLBACK_MS);
     return () => clearTimeout(timer);
-  }, [needsForegroundExecution, foregroundExecutionReady, foregroundExecutionKey]);
+  }, [waitingForHistory, foregroundExecutionKey]);
   const handleExecutionOutputReady = useCallback((execId: string) => {
-    // Wait only to activate *automatic* older readers, never to paint the pane.
-    // A short first-page placeholder otherwise exposes adjacent old records
-    // before the newest transcript has established the bottom viewport.
+    // Position the newest transcript before observing earlier records.
     if (execId === foregroundExecutionId) {
       syncViewScroll(conversationViewKey);
       setReadyForegroundExecution(foregroundExecutionKey);
@@ -998,9 +1016,11 @@ export function useConversationViewport({
     // layer instead of flashing the footer above a loading spinner first.
     const needsPlanner = !hasSelectedNode && routeType !== "serial" && savedPlannerCount > 0 && useSavedPlanner;
     const plannerReadyForView = readySavedPlannerViewKey === savedPlannerViewKey || extendsReadyPlannerHistory;
-    const executionReady = !needsForegroundExecution || foregroundExecutionReady || executionRevealFallbackKey === foregroundExecutionKey;
-    const outputReady = (!needsPlanner || plannerReadyForView) && executionReady;
-    if (readyConversationKey !== conversationViewKey && outputReady) revealConversation();
+    const executionReady = foregroundExecution?.status === "running" || allowDeferredHistory;
+    if (readyConversationKey === conversationViewKey || (needsPlanner && !plannerReadyForView) || !executionReady) return;
+    syncViewScroll(conversationViewKey);
+    if (foregroundExecutionId && !revealTimedOut && hasPendingVisibleHistory(el, foregroundExecutionId, loadingExecutionIds)) return;
+    revealConversation();
   }, [
     conversationViewKey,
     isUnrunNode,
@@ -1013,10 +1033,11 @@ export function useConversationViewport({
     readySavedPlannerViewKey,
     extendsReadyPlannerHistory,
     useSavedPlanner,
-    needsForegroundExecution,
-    foregroundExecutionReady,
-    executionRevealFallbackKey,
-    foregroundExecutionKey,
+    foregroundExecutionId,
+    foregroundExecution?.status,
+    allowDeferredHistory,
+    revealTimedOut,
+    loadingExecutionIds,
     revealConversation,
     syncViewScroll,
     stopLatestScroll,
@@ -1153,11 +1174,11 @@ export function useConversationViewport({
     loadingExecutionIds, followSubmittedMessage, conversationPaneRef, captureInstantPaneAnchor, wasLivePlanning, toggleCardsCollapsed,
     conversation: {
       chatScrollRef, handleChatScroll, conversationRevealStyle, isConversationReady, initialFillPending, isUserScrolledUpRef,
-      foregroundExecutionReady, handleExpandableContentChange, handleExecutionOutputReady, handleExecutionLoadingChange,
+      allowDeferredHistory, handleExpandableContentChange, handleExecutionOutputReady, handleExecutionLoadingChange,
       effectiveCardsCollapsed, cardsTransition, handleWorkspaceDetailsBeforeToggle, handleWorkspaceDetailsAfterToggle,
       scrollBottomBtnRef, scrollToBottom,
     },
-    node: { foregroundExecutionId, collapsedAttemptIds, openedAttemptIds, isAttemptExpanded, handleToggleAttempt },
+    node: { foregroundExecutionId, foregroundExecutionReady, collapsedAttemptIds, openedAttemptIds, isAttemptExpanded, handleToggleAttempt },
     main: { plannerRowHeightsRef, conversationScrollStateRef, updatePlannerRestoredScroll,
       setPlannerHistoryLoading, savedPlannerViewKey, failureNoticeRef },
   };

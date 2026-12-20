@@ -11,6 +11,9 @@ import {
 import {
   resolveToCwd,
   createReadToolDefinition,
+  createFindToolDefinition,
+  createGrepToolDefinition,
+  createLsToolDefinition,
   createWriteToolDefinition,
   createEditToolDefinition,
   type ExtensionAPI,
@@ -88,16 +91,20 @@ export function registerWorkspaceTools(
   options: CaseSensitivityOptions = {},
 ) {
   const physical = workspacePathMapper(workspace, project, alias, options);
-  // ls/find/grep are deliberately absent for every project and role: search and
-  // listing go through Bash, so the model-facing tool surface stays read/write/edit.
-  for (const factory of [createReadToolDefinition, createTrackedWriteToolDefinition, createEditToolDefinition]) {
+  // Map optional search tools through the same workspace boundary. Registering
+  // their adapters as extensions must not add them to Pi's default loadout.
+  for (const factory of [createReadToolDefinition, createTrackedWriteToolDefinition, createEditToolDefinition,
+    createGrepToolDefinition, createFindToolDefinition, createLsToolDefinition]) {
     const tool = factory(workspace);
     if (names && !names.includes(tool.name)) continue;
+    const search = ['grep', 'find', 'ls'].includes(tool.name);
     pi.registerTool({
       ...tool,
+      ...(search ? { defaultActive: false } : {}),
       async execute(id: string, params: any, signal?: AbortSignal, update?: any, ctx?: any) {
         if (signal?.aborted) throw new Error('Operation aborted');
-        const mapped = { ...params, path: physical(params?.path ?? '.') };
+        // Pi searches the current directory for an empty or omitted path.
+        const mapped = search && !params?.path ? params : { ...params, path: physical(params?.path ?? '.') };
         // Mapping before native path resolution also covers Pi's own read
         // existence/Unicode checks. Native results stay intact.
         try {

@@ -19,6 +19,55 @@ function meter(pi: ExtensionAPI) {
   });
 }
 
+for (const mode of ['session', 'tool'] as const) test(`nested FIFO admits descendants and releases a cancelled waiter (${mode})`,
+  { timeout: 5000 }, async t => {
+    const ran: string[] = [];
+    const abort = new AbortController();
+    const first = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
+    const h = await createHarness({ tools: [], initialActiveToolNames: ['root', 'serial', 'leaf'], extensionFactories: [pi => {
+      pi.registerTool({
+        name: 'root', label: 'Root', description: 'Root', parameters: obj({}),
+        async execute(_id, _args, _signal, _update, ctx) {
+          const one = ctx.executeTool('serial', {});
+          await first.promise;
+          const two = ctx.executeTool('serial', {}, { signal: abort.signal });
+          const three = ctx.executeTool('serial', {});
+          await new Promise(resolve => setImmediate(resolve));
+          abort.abort();
+          release.resolve();
+          const outcomes = await Promise.all([one, two, three]);
+          ran.push(...outcomes.map(o => o.isError ? 'error' : 'ok'));
+          return { content: [], details: {} };
+        },
+      });
+      pi.registerTool({
+        name: 'serial', label: 'Serial', description: 'Serial', parameters: obj({}),
+        executionMode: mode === 'tool' ? 'sequential' : 'parallel',
+        async execute(id, _args, _signal, _update, ctx) {
+          ran.push(id);
+          first.resolve();
+          await release.promise;
+          return (await ctx.executeTool('leaf', {})).result;
+        },
+      });
+      pi.registerTool({
+        name: 'leaf', label: 'Leaf', description: 'Leaf', parameters: obj({}), executionMode: 'sequential',
+        async execute(id) { ran.push(id); return { content: [], details: {} }; },
+      });
+    }] });
+    t.after(() => { first.resolve(); release.resolve(); h.cleanup(); });
+    await h.session.bindExtensions({ mode: 'rpc' });
+    h.session.agent.toolExecution = mode === 'session' ? 'sequential' : 'parallel';
+    h.setResponses([fauxAssistantMessage(fauxToolCall('root', {}, { id: 'r' }), { stopReason: 'toolUse' }), fauxAssistantMessage('ok')]);
+    await h.session.prompt('run', { source: 'rpc' });
+    assert.deepEqual(ran, ['r/1', 'r/1/1', 'r/3', 'r/3/1', 'ok', 'error', 'ok']);
+    const rows = getToolResult(h, 'root').nestedCalls!.calls;
+    assert.deepEqual(rows.map(call => [call.id, call.status]),
+      [['r/1', 'ok'], ['r/2', 'error'], ['r/3', 'ok'], ['r/1/1', 'ok'], ['r/3/1', 'ok']]);
+    const ends = h.eventsOfType('tool_execution_end').filter(e => e.parentToolCallId);
+    assert.deepEqual(ends.map(e => e.toolCallId).sort(), rows.map(call => call.id).sort());
+  });
+
 function streamed(h: Harness) {
   return h.eventsOfType('message_update').flatMap(({ assistantMessageEvent: d }) =>
     d.type === 'toolcall_end' ? [{ id: d.toolCall.id, arguments: d.toolCall.arguments }] : []);

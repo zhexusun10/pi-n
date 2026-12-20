@@ -10,17 +10,17 @@ import type { ConversationIndex } from "../conversation/conversationIndex";
 import type { RunOperations } from "../conversation/useRunOperations";
 
 export function useAmbientHookRuns(repository: string, index: ConversationIndex, ready: boolean) {
-  const [hookRuns, setHookRuns] = useState<ReadonlySet<string>>(new Set());
+  const [hooks, setHooks] = useState<{ hookRuns?: ReadonlySet<string>; hasProjectHooks?: boolean }>({});
   useEffect(() => {
-    setHookRuns(new Set());
+    setHooks({});
     if (!repository || !ready) return;
     let generation = 0;
     const refresh = async () => {
       const ticket = ++generation;
       try {
-        const entries = await runtimeService.ambientHookRuns(repository);
+        const { runs, hasHooks } = await runtimeService.ambientHookRuns(repository);
         if (ticket !== generation) return;
-        setHookRuns(index.recordHookRuns(repository, entries));
+        setHooks({ hookRuns: index.recordHookRuns(repository, runs), hasProjectHooks: hasHooks });
       } catch { /* Reconcile on reconnect or when the workspace regains focus. */ }
     };
     void refresh();
@@ -29,7 +29,7 @@ export function useAmbientHookRuns(repository: string, index: ConversationIndex,
     window.addEventListener("focus", refresh);
     return () => { generation++; unsubscribe(); stopStatus(); window.removeEventListener("focus", refresh); };
   }, [repository, ready, index]);
-  return hookRuns;
+  return hooks;
 }
 
 export function useAmbientHookAuthor(state: Snapshot, setError: RunOperations["setError"], routeType: PlanRouteType,

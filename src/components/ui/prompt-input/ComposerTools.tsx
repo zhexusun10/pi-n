@@ -6,7 +6,7 @@ import { useWorkspaceTerminalControl } from "../../../hooks/useWorkspaceTerminal
 import { t } from "../../../i18n";
 import { ComposerModels } from "../../../services/composerCommands";
 import { useComposerButtons } from "../../../services/displayPreferences";
-import { AmbientHookDialog } from "../../ambient-hook/AmbientHookDialog";
+import { LazyAmbientHookDialog } from "../../modals/lazyDialogs";
 import { ComposerActionButton } from "./shared";
 
 interface Tool {
@@ -177,7 +177,7 @@ export function ComposerTools({ repository, runId, direct, allowHook, disabled, 
       <TerminalSquare size={size} /><span className="prompt-box-terminal-dot" aria-hidden="true" />
     </ComposerActionButton>}
     <AnimatePresence>
-      {hookOpen && present && project && author && <AmbientHookDialog repository={project} runId={runId} direct={direct}
+      {hookOpen && present && project && author && <LazyAmbientHookDialog repository={project} runId={runId} direct={direct}
         onSend={prompt => author(prompt, runId, { separateWriter: true, preserveLandingDraft: true })}
         onClose={() => setHookOpen(false)} />}
     </AnimatePresence>

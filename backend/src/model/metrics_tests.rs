@@ -35,8 +35,13 @@ fn live_tool_names_follow_overlapping_calls() {
     let metrics = execution.metrics.as_ref().unwrap();
     assert_eq!(metrics.active_tools.len(), 1);
     assert_eq!(metrics.active_tools["b"], "bash");
-    append_live_output(&mut execution, "{\"type\":\"tool_execution_end\",\"toolCallId\":\"b\"}\n");
-    assert!(execution.metrics.unwrap().active_tools.is_empty());
+    append_live_output(&mut execution, concat!(
+        r#"{"type":"tool_execution_end","toolCallId":"b","isError":false,"result":{"isError":true}}"#,
+        "\n",
+    ));
+    let metrics = execution.metrics.unwrap();
+    assert!(metrics.active_tools.is_empty());
+    assert_eq!(metrics.tool_errors, 1, "only the top-level verdict is authoritative");
 }
 
 #[test]
@@ -55,8 +60,16 @@ fn codemode_live_metrics_ignore_store_and_cache_entries() {
         r#"{"type":"entry_appended","entry":{"type":"usage","kind":"codemode","usage":{"input":7,"totalTokens":7}}}"#,
         "\n",
     )));
+    assert!(append_live_output(&mut execution, concat!(
+        r#"{"type":"entry_appended","entry":{"type":"usage","kind":"bash","usage":{"input":5,"totalTokens":5}}}"#,
+        "\n",
+    )));
+    assert!(append_live_output(&mut execution, concat!(
+        r#"{"type":"entry_appended","entry":{"type":"usage","kind":"nested","usage":{"input":17,"totalTokens":17}}}"#,
+        "\n",
+    )));
     let metrics = execution.metrics.unwrap();
-    assert_eq!(metrics.usage.total_tokens, 7);
+    assert_eq!(metrics.usage.total_tokens, 29);
     assert_eq!(metrics.assistant_messages, 0);
     assert_eq!(metrics.context_tokens, 0);
 }

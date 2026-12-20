@@ -186,10 +186,9 @@ function ViewportExecutionHistory(props: Props) {
   }, [syncHeight]);
 
   return <div ref={ref} data-deferred-execution-id={!active ? props.execution.id : undefined}
-    data-deferred-height-compensated={startedDeferredRef.current ? "true" : undefined}>
-    {active ? <ExecutionHistory {...props} onDeferredReveal={startedDeferredRef.current ? reveal : undefined} /> : <div className="transcript-loading" style={{ minHeight: 120 }}>
-      <button type="button" onClick={() => setActivated(true)}>{t("加载历史记录")}</button>
-    </div>}
+    data-deferred-height-compensated={startedDeferredRef.current ? "true" : undefined}
+    style={active ? undefined : { minHeight: 120 }}>
+    {active && <ExecutionHistory {...props} onDeferredReveal={startedDeferredRef.current ? reveal : undefined} />}
   </div>;
 }
 
@@ -723,12 +722,10 @@ function ExecutionHistory({
       if (failedOlder.current) { setError(""); void loadOlder(); }
       else setRetry(value => value + 1);
     }}>{t("重试")}</button></p>}
-    {/* Paging status collapses whenever it has no label, including while an
-        execution is live; a reserved line would add a blank band between the
-        user's turn and the streamed reply until the execution settles. The
-        component compensates the scroller when the label appears instead. */}
+    {/* Avoid a blank line between the user's turn and the streamed reply.
+        The paging indicator compensates the scroller when it appears. */}
     <TranscriptHistoryStatus loading={loadingOlder && showOlderLoading} reserve={false} />
-    {awaitingOutput && !window && showHistoryLoader ? <div key="loading" className="transcript-loading" style={deferredReveal ? { minHeight: 120 } : undefined} role="status" aria-label={t("正在加载历史记录…")}>
+    {awaitingOutput && !window && showHistoryLoader ? <div key="loading" className="transcript-loading" style={deferredReveal ? { minHeight: 120 } : undefined} role="status" aria-label={t("正在加载…")}>
       <Loader2 size={14} className="spin" aria-hidden="true" />
     </div> : <div key="output" className="execution-transcript-content" style={{ opacity: showOutput ? 1 : 0 }}>
       <WorkspaceImageProvider runId={runId} executionId={transfer ? undefined : execution.id}>

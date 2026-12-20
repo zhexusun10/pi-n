@@ -202,8 +202,9 @@ export const ToolCallCard: React.FC<ToolCallCardProps> = React.memo(
     const activity = toolName === "codemode" ? codeModeActivity(item) : undefined;
     const failedCalls = activity?.failed ?? 0;
     const runningCalls = activity?.running ?? 0;
-    // Background commands can outlive the script that launched them.
-    const status = runningCalls && item.status === "success" && !item.isError ? "running" : item.status || "success";
+    // A child may still be running or have failed inside a successful script.
+    // Its activity is separate from the parent's committed status.
+    const status = item.status ?? (item.isError ? "error" : "success");
     const script = toolName === "codemode" && typeof args.code === "string" && Object.keys(args).length === 1
       ? args.code : undefined;
     // Also protect direct/live card callers that do not use the JSONL parser.
@@ -222,10 +223,7 @@ export const ToolCallCard: React.FC<ToolCallCardProps> = React.memo(
       return null;
     }, [item.exitCode]);
 
-    // Count failed children immediately, but keep the script's live status
-    // until the last call settles.
-    const isError = item.isError || status === "error" || (exitCode !== null && exitCode !== 0) ||
-      (failedCalls > 0 && status === "success");
+    const isError = status === "error";
 
     // Only the tool's own result truncation matters here. Bounded previews for
     // display (the 100 KiB result/argument cap) are an implementation detail and
@@ -234,6 +232,7 @@ export const ToolCallCard: React.FC<ToolCallCardProps> = React.memo(
 
     // Detect masked subcommand step errors or real test failures (avoiding false positives from mere word FAIL)
     const hasWarning = useMemo(() => {
+      if (failedCalls > 0 && status === "success" && !runningCalls) return true;
       if (isError || exitCode !== 0) return false;
       if (item.subcommandWarning) return true;
       if (!resultText) return false;
@@ -242,7 +241,7 @@ export const ToolCallCard: React.FC<ToolCallCardProps> = React.memo(
         text.includes("[pi-n:step_error") ||
         /\b(?:not ok\s+\d+|✖\s+[^\n]+|AssertionError:)\b/.test(text)
       );
-    }, [isError, exitCode, item.subcommandWarning, resultText]);
+    }, [isError, exitCode, item.subcommandWarning, resultText, failedCalls, status, runningCalls]);
 
     const toggleExpanded = () => {
       setLocalExpanded(!isExpanded);
@@ -346,10 +345,9 @@ export const ToolCallCard: React.FC<ToolCallCardProps> = React.memo(
       if (toolName === "bash") {
         if (item.bashStatus === "cancelled") return t("已取消");
         if (item.bashStatus === "timed_out") return t("已超时");
-        if (exitCode !== null) return t("失败 (Exit {0})", exitCode);
-        if (item.bashStatus === "failed") return t("失败");
+        if (exitCode !== null && exitCode !== 0) return t("失败 (Exit {0})", exitCode);
       }
-      return item.interruptedOutput || /(?:中断|终止|terminated|interrupted)/i.test(resultText) ? t("已中断") : t("失败");
+      return t("失败");
     };
 
     const animateAppear = useCardAppear(item.id, status === "running", item.timestamp, directAnimateAppear ?? item.animateAppear);
@@ -407,13 +405,13 @@ export const ToolCallCard: React.FC<ToolCallCardProps> = React.memo(
 
             <div className="tool-header-right">
               {nested && timing && <span className="nested-time">{timing.value}</span>}
-              {(status === "background" || item.backgroundScript || (status !== "running" && isExecutingBackgroundBash(item))) && (
+              {item.toolDelivery === "background" && status !== "running" && (
                 <span className="tool-status background">
                   <ArrowUpRight size={13} />
                   <span>{t("后台")}</span>
                 </span>
               )}
-              {status === "running" && (
+              {(status === "running" || runningCalls > 0) && (
                 <span className="tool-status running">
                   <Loader2 size={12} className="spin" />
                   {runningCalls > 0 && <b className="codemode-count compact-only" aria-hidden="true">{runningCalls}</b>}
@@ -426,7 +424,7 @@ export const ToolCallCard: React.FC<ToolCallCardProps> = React.memo(
               {status === "interrupted" && (
                 <span className="tool-status interrupted">
                   <AlertCircle size={13} />
-                  <span>{t("已中断")}</span>
+                  <span>{toolName === "bash" && item.bashStatus === "cancelled" ? t("已取消") : t("已中断")}</span>
                 </span>
               )}
               {status === "success" && !isError && !hasWarning && (
@@ -500,9 +498,8 @@ export const ToolCallCard: React.FC<ToolCallCardProps> = React.memo(
 
               {item.hydrating && item.bodyOmitted && (
                 <div className="tool-result-section">
-                  <div className="tool-status running" style={{ padding: "6px 0" }}>
-                    <Loader2 size={12} className="spin" />
-                    <span>{t("正在加载历史记录…")}</span>
+                  <div className="tool-status running" style={{ padding: "6px 0" }} role="status" aria-label={t("正在加载…")}>
+                    <Loader2 size={12} className="spin" aria-hidden="true" />
                   </div>
                 </div>
               )}

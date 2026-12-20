@@ -285,7 +285,7 @@ impl Prefix<'_> {
                         }
                     }
                 }
-            } else if matches!(entry.kind, "custom_message" | "custom") {
+            } else if entry.kind == "custom" {
                 background_end = calls.completion(raw);
             }
             // The outer conversation bubble owns the opening text and images.

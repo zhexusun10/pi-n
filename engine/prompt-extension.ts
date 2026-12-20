@@ -4,6 +4,7 @@ import { feedbackInputContext } from './feedback-input.ts';
 import { goalContext } from './goal.ts';
 import { createTrackedWriteToolDefinition, registerWorkspaceTools } from './workspace-tools.ts';
 import { registerToolFileEvidence } from './tool-file-evidence.ts';
+import { launchId, undeliveredJobs } from './job-events.ts';
 import { managedLaunch, managedBashOptions, managedBashCommand } from './launch-binding.mjs';
 import {
   createBashToolDefinition,
@@ -28,52 +29,6 @@ function findLastIndex<T>(items: readonly T[], predicate: (item: T) => boolean):
     if (predicate(items[index])) return index;
   }
   return -1;
-}
-
-function launchId(message: { toolName: string; toolCallId: string; isError: boolean; details?: unknown }) {
-  const details = message.details as { jobId?: string; backgroundStatus?: string; bashStatus?: string } | undefined;
-  if (message.isError || !message.toolCallId || typeof details?.jobId !== 'string' || !details.jobId) return;
-  if ((message.toolName === 'codemode' && details.backgroundStatus === 'launched') ||
-      (message.toolName === 'bash' && details.bashStatus === 'background')) return details.jobId;
-}
-
-// A new RPC owner cannot deliver the previous owner's jobs. Snapshot Pi's
-// retained branch once, before this session can launch any new jobs.
-function undeliveredJobs(manager: ExtensionContext['sessionManager']) {
-  const jobs = new Map<string, { toolName: string; toolCallId: string; timestamp: number; stopped?: boolean }>();
-  const entries = manager?.buildContextEntries?.() ?? [];
-  for (const entry of entries) {
-    if (entry.type !== 'message' || entry.message.role !== 'toolResult') continue;
-    const id = launchId(entry.message);
-    if (!id) continue;
-    const { toolName, toolCallId, timestamp } = entry.message;
-    jobs.set(id, { toolName, toolCallId, timestamp });
-  }
-  // A stop can be appended while the launch receipt is still in a tool hook.
-  for (const entry of entries) {
-    if (!jobs.size) break;
-    const stop = entry.type === 'custom' && entry.customType === 'pi-n:background-stop';
-    if (!stop && (entry.type !== 'custom_message' || entry.display !== false)) continue;
-    const data = (entry.type === 'custom' ? entry.data : entry.details) as {
-      jobId?: string;
-      piNJobResult?: { type: string; jobId?: string; toolName?: string; toolCallId: string;
-        result?: { details?: { backgroundStatus?: string; bashStatus?: string } } };
-    } | undefined;
-    if (!data?.jobId) continue;
-    const job = jobs.get(data.jobId);
-    if (!job || (!stop && entry.customType !== `${job.toolName}-background-result`)) continue;
-    const frame = data.piNJobResult;
-    // Older deliveries have just the hidden message and its job ID.
-    if ((stop || frame) && (frame?.type !== 'pi_n_bash_result' || frame.toolCallId !== job.toolCallId ||
-        (frame.jobId !== undefined && frame.jobId !== data.jobId) || (frame.toolName ?? 'bash') !== job.toolName)) continue;
-    // Unlike a hidden delivery, a stop is metadata only. The model never
-    // sees it, so its launch receipt must no longer promise a wake-up.
-    if (stop) {
-      const details = frame?.result?.details;
-      job.stopped = job.toolName === 'codemode' ? details?.backgroundStatus === 'stopped' : details?.bashStatus === 'cancelled';
-    } else jobs.delete(data.jobId);
-  }
-  return jobs;
 }
 
 export function createWorkspacePolicy(bashTimeoutBridge?: BashTimeoutBridge) {
@@ -146,6 +101,12 @@ export function createWorkspacePolicy(bashTimeoutBridge?: BashTimeoutBridge) {
           const saved = id ? inherited?.jobs.get(id) : undefined;
           const job = live ?? (saved?.timestamp === message.timestamp ? saved : undefined);
           if (job && job.toolName === message.toolName && job.toolCallId === message.toolCallId) {
+            // The worker finished, but the previous loop stopped before Pi
+            // consumed the notification. Restore only the reviewed body.
+            if (!live && saved?.result) {
+              projected.push({ ...message, isError: saved.result.isError, content: [{ type: 'text', text: saved.result.text }] });
+              continue;
+            }
             const text = live || saved?.stopped ? 'Background job stopped. No completion notification will follow.'
               : 'Background job interrupted. The outcome is unknown. Check for side effects before retrying.';
             projected.push({ ...message, isError: true, content: [{ type: 'text', text }] });
@@ -265,13 +226,12 @@ export function createWorkspacePolicy(bashTimeoutBridge?: BashTimeoutBridge) {
       }
     });
   }
-  // Planner shares the execution path adapter and retains its read/bash
-  // surface; write/edit are mounted only when enabled by settings, and
-  // edit_graph/read_graph belong to the Planner extension.
+  // Only the Planner's write/edit adapters depend on its mutation setting.
+  // The graph tools belong to the Planner extension.
   if (graph && !project) throw new Error('Graph execution is missing its host-owned project binding');
   if (activePaths && project) {
     registerWorkspaceTools(pi, activePaths.root, project, process.env.PI_N_SOURCE_ALIAS || project, view,
-      planner ? (plannerWriteTools ? ['read', 'write', 'edit'] : ['read']) : undefined);
+      planner && !plannerWriteTools ? ['read', 'grep', 'find', 'ls'] : undefined);
 
     // Normalize model-facing paths only; never change stored files, tool input
     // contents, provider signatures, or image bytes.

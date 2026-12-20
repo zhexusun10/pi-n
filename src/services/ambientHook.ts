@@ -49,6 +49,12 @@ export interface HookArtifacts {
   truncated: boolean;
 }
 
+export interface ProjectHook extends Pick<HookArtifacts, "name" | "error" | "listenerRuntime" | "activity"> {
+  id: string;
+  status: Exclude<HookArtifacts["status"], "inactive" | undefined>;
+  authorRunId: string | null;
+}
+
 type HookDescription = { description: string; target?: string; continueCurrent?: boolean; separateWriter?: boolean };
 
 export function ambientHookPrompt(destination: HookDestination, form: HookDescription, language = locale) {

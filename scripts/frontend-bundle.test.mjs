@@ -62,7 +62,7 @@ test("production entry keeps the graph and Markdown engines out of the initial J
     const modules = chunks.get(name).modules.map(id => id.replaceAll("\\", "/"));
     assert.ok(!modules.some(id => !/\.css(?:\?|$)/.test(id) && /\/node_modules\/(?:@xyflow\/|katex\/|marked\/)/.test(id)),
       `${name} must not eagerly import the graph/Markdown engines`);
-    const deferred = /\/src\/(?:hooks\/useGraphElements|lib\/graphLayout|services\/(?:transcriptParser|codeModeGroups|ambientHook)|utils\/imageCompress|components\/terminal\/WorkspaceTerminalHost)\.tsx?$/;
+    const deferred = /\/src\/(?:hooks\/useGraphElements|lib\/graphLayout|services\/(?:transcriptParser|codeModeGroups|ambientHook)|utils\/imageCompress|components\/ambient-hook\/AmbientHookDialog|components\/terminal\/WorkspaceTerminalHost)\.tsx?$/;
     for (const id of modules) assert.doesNotMatch(id, deferred, `${name} should defer ${id} until the feature is used`);
   }
   for (const name of startup) assert.doesNotMatch(name, /\/i18n-en-/);

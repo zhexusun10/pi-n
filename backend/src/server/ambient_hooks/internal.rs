@@ -242,7 +242,7 @@ fn enqueue(
             .execute(
                 "INSERT OR IGNORE INTO internal_pending(hook,event,definition,body,path)
                  SELECT ?1,?2,?3,?4,?5 WHERE NOT EXISTS
-                    (SELECT 1 FROM hook_state WHERE id=?1 AND status='finished')",
+                    (SELECT 1 FROM hook_state WHERE id=?1 AND status IN ('finished','deleted'))",
                 params![id, event.id, encoded, event.encoded(), path],
             )
             .map_err(|e| e.to_string())?

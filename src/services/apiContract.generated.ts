@@ -32,7 +32,9 @@ export type RequestPolicy = { read: boolean, bounded: boolean, mutatesSnapshot: 
 export const COMMAND_POLICIES = {
   "add_manual_node": {"":{"read":false,"bounded":false,"mutatesSnapshot":true}},
   "ambient_hook_artifacts": {"":{"read":true,"bounded":true,"mutatesSnapshot":false}},
+  "ambient_hook_delete": {"":{"read":false,"bounded":true,"mutatesSnapshot":false}},
   "ambient_hook_draft": {"":{"read":false,"bounded":true,"mutatesSnapshot":false}},
+  "ambient_hook_list": {"":{"read":true,"bounded":true,"mutatesSnapshot":false}},
   "ambient_hook_pause": {"":{"read":false,"bounded":true,"mutatesSnapshot":false}},
   "ambient_hook_runs": {"":{"read":true,"bounded":true,"mutatesSnapshot":false}},
   "bootstrap": {"":{"read":true,"bounded":true,"mutatesSnapshot":false}},

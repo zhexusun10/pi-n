@@ -104,6 +104,49 @@ test("expanding a thinking card while following keeps the conversation at the bo
   } finally { await context.close(); }
 });
 
+test("a new tool card cannot pull an opening reasoning card away from the reader", { timeout: 30_000 }, async () => {
+  const { context, page, errors } = await fixture("plannerRoute&longThinking=1", undefined, "no-preference", false);
+  try {
+    const card = page.locator(".thinking-card");
+    const input = page.locator(".pane-bottom-chat textarea");
+    const scroll = page.locator(".initial-query-scroll");
+    await card.waitFor();
+    await input.fill("Keep this draft");
+    await input.evaluate(el => el.setSelectionRange(5, 9));
+    await page.clock.install();
+    await page.clock.pauseAt(await page.evaluate(() => Date.now() + 500));
+    const bottom = () => card.evaluate(el => el.getBoundingClientRect().bottom);
+    const start = await bottom();
+    assert.equal(await scroll.getAttribute("data-transcript-following"), "true");
+    await card.locator(".thinking-card-header").click();
+    await page.clock.runFor(96);
+    await page.evaluate(() => window.audit.setPlannerRows(rows => [...rows,
+      { id: "new-tool", type: "tool_call", toolName: "bash", args: { command: "pwd" }, status: "running" },
+    ]));
+    const positions = [];
+    for (let i = 0; i < 30; i++) {
+      await page.clock.runFor(16);
+      positions.push(await bottom());
+    }
+    assert.equal(await page.locator(".tool-call-card").count(), 1);
+    assert.equal(await scroll.getAttribute("data-transcript-following"), null);
+    assert.ok(await card.evaluate(el => el.offsetHeight > 200), "the original card expanded");
+    assert.ok(positions.every(y => Math.abs(y - start) <= 2),
+      `only the reasoning card's own growth should scroll the pane: ${JSON.stringify({ start, positions })}`);
+    assert.deepEqual(await input.evaluate(el => [el === document.activeElement, el.selectionStart, el.selectionEnd]), [true, 5, 9]);
+    await page.evaluate(() => window.audit.setPlannerRows(rows => [...rows,
+      { id: "reply", type: "text", role: "assistant", content: "New output", status: "success" },
+    ]));
+    await page.clock.runFor(500);
+    assert.equal(await page.getByText("New output", { exact: true }).count(), 1);
+    assert.ok(Math.abs(await bottom() - start) <= 2, "the final reply must not reclaim the bottom");
+    await page.clock.resume();
+    await scroll.evaluate(el => { el.scrollTop = el.scrollHeight; });
+    await page.locator('.initial-query-scroll[data-transcript-following="true"]').waitFor();
+    assert.deepEqual(errors, []);
+  } finally { await context.close(); }
+});
+
 test("thinking card reveal scrolls with the expansion from the first visible growth", { timeout: 30_000 }, async () => {
   const { context, page, errors } = await fixture("latestScroll&layout=thinking-card", undefined, "no-preference", false);
   try {

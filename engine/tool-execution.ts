@@ -1,7 +1,9 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import type { AgentSession, ExtensionContext } from './pi-compat.ts';
 import { ToolCallIds } from './tool-call-identity.ts';
-import { bindToolResults } from './tool-result-policy.ts';
+import { isJobNotice } from './job-events.ts';
+import { bindNestedExecution } from './nested-execution.ts';
+import { bindToolResults, editToolMessage } from './tool-result-policy.ts';
 
 type Agent = AgentSession['agent'];
 type Mode = Parameters<AgentSession['bindExtensions']>[0]['mode'];
@@ -10,29 +12,46 @@ type RunnerBinding = ReturnType<typeof bindRunner>;
 function bindRunner(session: AgentSession, ids: ToolCallIds, applies: () => boolean, close: () => void) {
   const runner = session.extensionRunner;
   const results = bindToolResults(session, applies);
+  const nested = bindNestedExecution(session, ids, results, applies);
   const { emit, emitMessageEnd } = runner;
   const forward = emit.bind(runner);
   const observe: typeof emit = event => {
     // Shutdown handlers drain detached calls under their original policy.
     if (event.type === 'session_shutdown' && event.reason !== 'reload') return forward(event).finally(close);
     if (!applies()) return forward(event);
+    if (event.type === 'message_start') {
+      if (event.message.role === 'toolResult') nested.commit(event.message);
+      if ((event.message.role === 'toolResult' || isJobNotice(event.message)) && runner.hasHandlers(event.type)) {
+        return forward({ ...event, message: structuredClone(event.message) });
+      }
+    }
     if (event.type === 'message_start' || event.type === 'message_update') {
       const stream = ids.stream(event, false);
       if (stream !== event) return forward({ ...event, ...stream });
     }
-    if (event.type === 'tool_execution_end') results.finish(event.result);
+    if (event.type === 'tool_execution_end') {
+      results.finish(event);
+      if (runner.hasHandlers(event.type)) return forward({ ...event, result: structuredClone(event.result) });
+    }
     return forward(event);
   };
   const dispatch: typeof emitMessageEnd = async event => {
     const { message } = event;
-    if (!applies() || message?.role !== 'assistant') return emitMessageEnd.call(runner, event);
+    if (!applies()) return emitMessageEnd.call(runner, event);
+    if ((message.role === 'toolResult' || isJobNotice(message)) && runner.hasHandlers('message_end')) {
+      return editToolMessage(message, emitMessageEnd.bind(runner));
+    }
+    if (message?.role !== 'assistant') return emitMessageEnd.call(runner, event);
 
     // Repair before the first handler and check the actual output after the
     // last. Pi applies the replacement before dispatch and persistence.
     const prepared = ids.prepareReply(message);
     const replacement = await emitMessageEnd.call(runner, prepared ? { ...event, message: prepared } : event);
     const final = replacement ?? prepared ?? message;
-    const repaired = final.role === 'assistant' ? ids.finalizeReply(final) : undefined;
+    if (final.role !== 'assistant') return replacement;
+    const repaired = ids.finalizeReply(final);
+    const piNToolIds = ids.aliases();
+    if (piNToolIds.length) return { ...(repaired ?? final), piNToolIds };
     return repaired ?? replacement ?? prepared;
   };
   runner.emit = observe;
@@ -40,11 +59,12 @@ function bindRunner(session: AgentSession, ids: ToolCallIds, applies: () => bool
   return {
     runner,
     promote: results.promote,
-    nested: results.nested,
+    snapshot: nested.snapshot,
     fileMutationApplied: results.fileMutationApplied,
     dispose() {
       if (runner.emit === observe) runner.emit = emit;
       if (runner.emitMessageEnd === dispatch) runner.emitMessageEnd = emitMessageEnd;
+      nested.dispose();
       results.dispose();
     },
   };
@@ -54,7 +74,7 @@ interface Execution {
   readonly session: AgentSession;
   readonly ids: ToolCallIds;
   readonly promote: RunnerBinding['promote'];
-  readonly nested: RunnerBinding['nested'];
+  readonly snapshot: RunnerBinding['snapshot'];
   readonly fileMutationApplied: RunnerBinding['fileMutationApplied'];
   accepting: boolean;
   applies(): boolean;
@@ -104,13 +124,13 @@ export function boundToolExecution(session: AgentSession) {
   return execution?.session === session ? execution : undefined;
 }
 
-export function toolExecution(session: AgentSession) {
-  const execution = boundToolExecution(session);
+export function toolExecution(session: AgentSession | undefined) {
+  const execution = session && boundToolExecution(session);
   return execution?.applies() ? execution : undefined;
 }
 
 export function bindToolExecution(session: AgentSession, mode: Mode,
-  onRelease: (session: AgentSession, disposing?: boolean) => void, bindNested: (session: AgentSession) => () => void) {
+  onRelease: (session: AgentSession, disposing?: boolean) => void) {
   const { agent } = session;
   const current = executions.get(agent);
   // Pi retains the previous mode on a partial rebind, even after failed startup.
@@ -144,13 +164,7 @@ export function bindToolExecution(session: AgentSession, mode: Mode,
       retireIfIdle();
     };
   }
-  const restoreNested = bindNested(session);
-  let bound: RunnerBinding;
-  try { bound = bindRunner(session, ids, applies, close); }
-  catch (error) {
-    restoreNested();
-    throw error;
-  }
+  let bound = bindRunner(session, ids, applies, close);
   const { reload, dispose } = session;
   function refresh() {
     if (executions.get(agent) !== execution || session.extensionRunner === bound.runner) return;
@@ -187,7 +201,7 @@ export function bindToolExecution(session: AgentSession, mode: Mode,
     if (session.reload === reloadWithTools) session.reload = reload;
     if (session.dispose === disposeWithTools) session.dispose = dispose;
     try { onRelease(session, disposing); }
-    finally { restoreNested(); bound.dispose(); }
+    finally { bound.dispose(); }
   }
   function disposeWithTools() {
     try { close(true); }
@@ -196,7 +210,7 @@ export function bindToolExecution(session: AgentSession, mode: Mode,
   const execution: Execution = {
     session, ids, accepting: true, applies, retain, rebind,
     get promote() { return bound.promote; },
-    get nested() { return bound.nested; },
+    get snapshot() { return bound.snapshot; },
     get fileMutationApplied() { return bound.fileMutationApplied; },
   };
   executions.set(agent, execution);

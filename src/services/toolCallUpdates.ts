@@ -36,14 +36,23 @@ export function finalToolCallIds(message: { content?: unknown; stopReason?: stri
 /** An extension can remove or replace calls between toolcall_end and dispatch.
  * Keep executed calls, nested work and every earlier reply independent. */
 export function pruneToolPlaceholders(items: TranscriptItem[], start: number, ids: ReadonlySet<string> | null,
-  pending?: Map<string, TranscriptItem>): TranscriptItem[] {
+  pending?: Map<string, TranscriptItem>, content?: readonly { type: string; id?: string }[]): TranscriptItem[] {
   if (!ids) return items;
   let kept: TranscriptItem[] | undefined;
   for (let index = start; index < items.length; index++) {
     const item = items[index];
     if (item.type === "tool_call" && item.status === "running" && !item.parentToolCallId &&
         (item.toolPhase === "generating" || item.toolPhase === "pending") &&
-        (item.toolCallId ? !ids.has(item.toolCallId) : ids.size === 0)) {
+        (!item.toolCallId || !ids.has(item.toolCallId))) {
+      // Allow a late ID only when the final block will adopt this very
+      // placeholder. A retained page already holds its own final cards.
+      const slot = item.toolContentIndex;
+      const final = slot === undefined ? undefined : content?.[slot];
+      if (!item.toolCallId && final?.type === "toolCall" &&
+          findToolCallIndex(items, final.id, slot, start) === index) {
+        kept?.push(item);
+        continue;
+      }
       kept ??= items.slice(0, index);
       if (item.toolCallId) pending?.delete(item.toolCallId);
     } else kept?.push(item);
@@ -54,7 +63,7 @@ export function pruneToolPlaceholders(items: TranscriptItem[], start: number, id
 /** Match the compact projection for raw Pi session entries, including pending
  * MCP failures and model calls that never produced child execution events. */
 export function codeModeSummary(toolName: string, details?: {
-  calls?: unknown; piNCalls?: { total: number; failed: number; issues?: unknown; models?: unknown };
+  calls?: unknown; piNCalls?: { total: number; failed: number; issues?: unknown; models?: unknown; tools?: unknown; descendants?: unknown };
 }): TranscriptItem["codeModeCalls"] {
   if (toolName !== "codemode") return;
   const raw = Array.isArray(details?.calls) ? details.calls : undefined;
@@ -65,15 +74,19 @@ export function codeModeSummary(toolName: string, details?: {
   let failed = raw ? 0 : counts!.failed;
   const issues: NonNullable<TranscriptItem["codeModeCalls"]>["issues"] = [];
   const models: NonNullable<TranscriptItem["codeModeCalls"]>["models"] = [];
+  const tools: NonNullable<TranscriptItem["codeModeCalls"]>["tools"] = [];
   const records = raw ?? [...(Array.isArray(counts?.issues) ? counts.issues : []),
-    ...(Array.isArray(counts?.models) ? counts.models : [])];
+    ...(Array.isArray(counts?.models) ? counts.models : []), ...(Array.isArray(counts?.tools) ? counts.tools : [])];
   for (const [index, call] of records.entries()) {
-    if (call?.status === "ok" && (call.name === "models.classify" || call.name === "models.generateImages")) {
-      const ordinal = raw ? index : call.index;
-      if (models.length < 256 && Number.isSafeInteger(ordinal) && ordinal >= 0 && ordinal < total) {
-        models.push({ index: ordinal, name: call.name, status: "ok",
-          durationMs: Number.isFinite(call.durationMs) && call.durationMs >= 0 ? Math.round(call.durationMs) : undefined });
-      }
+    if (call?.status === "ok") {
+      const position = raw ? index : call.index;
+      if (models.length + tools.length >= 256 || !Number.isSafeInteger(position) || position < 0 || position >= total) continue;
+      const model = call.name === "models.classify" || call.name === "models.generateImages";
+      if (!model && (raw || typeof call.name !== "string" || !Number.isSafeInteger(call.ordinal) || call.ordinal <= 0)) continue;
+      const row = { index: position, name: call.name.slice(0, 200), status: "ok" as const,
+        durationMs: Number.isFinite(call.durationMs) && call.durationMs >= 0 ? Math.round(call.durationMs) : undefined };
+      if (model) models.push(row);
+      else tools.push({ ...row, ordinal: call.ordinal });
       continue;
     }
     if (call?.status !== "error" && call?.status !== "cancelled") continue;
@@ -84,11 +97,19 @@ export function codeModeSummary(toolName: string, details?: {
     if (!Number.isSafeInteger(ordinal) || ordinal < 0 || ordinal >= total) continue;
     issues.push({
       index: ordinal, name: call.name.slice(0, 200), status: call.status,
+      ...(!raw && Number.isSafeInteger(call.ordinal) && call.ordinal > 0 ? { ordinal: call.ordinal } : {}),
       error: typeof call.error === "string" ? call.error.slice(0, 500) : undefined,
       durationMs: Number.isFinite(call.durationMs) && call.durationMs >= 0 ? Math.round(call.durationMs) : undefined,
     });
   }
-  return { total, failed, ...(issues.length ? { issues } : {}), ...(models.length ? { models } : {}) };
+  const descendants = !raw && Array.isArray(counts?.descendants) ? counts.descendants.slice(0, 256).flatMap(row => {
+    if (typeof row?.path !== "string" || row.path.length > 1024 || !/^[1-9]\d*(?:\/[1-9]\d*)+$/.test(row.path) ||
+        typeof row.name !== "string" || (row.status !== "ok" && row.status !== "error")) return [];
+    return [{ path: row.path, name: row.name.slice(0, 200), status: row.status,
+      durationMs: Number.isSafeInteger(row.durationMs) && row.durationMs >= 0 ? row.durationMs : undefined }];
+  }) : [];
+  return { total, failed, ...(descendants.length ? { descendants } : {}), ...(issues.length ? { issues } : {}), ...(models.length ? { models } : {}),
+    ...(tools.length ? { tools } : {}) };
 }
 
 export interface ToolCallUpdate {
@@ -99,9 +120,10 @@ export interface ToolCallUpdate {
   argsTruncated?: boolean;
   contentIndex?: number;
   phase: ToolCallPhase;
+  delivery?: TranscriptItem["toolDelivery"];
 }
 
-const phaseOrder: Record<ToolCallPhase, number> = { generating: 0, pending: 1, executing: 2, backgrounded: 3 };
+const phaseOrder: Record<ToolCallPhase, number> = { generating: 0, pending: 1, executing: 2 };
 
 /** A later event never rewinds a card that already advanced. Undefined updates
  * keep whatever the row already knows (for example a bare execution update). */
@@ -133,6 +155,7 @@ export function upsertToolCall(items: TranscriptItem[], update: ToolCallUpdate, 
     argsTruncated: existing?.argsTruncated || update.argsTruncated || undefined,
     toolContentIndex: update.contentIndex ?? existing?.toolContentIndex,
     toolPhase: phase,
+    toolDelivery: existing?.toolDelivery ?? update.delivery,
   };
   const next = items.slice();
   if (index >= 0) next[index] = item;

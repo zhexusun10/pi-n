@@ -578,11 +578,32 @@ fn validate_binding(
 pub(super) fn runs(body: &Value, service: &Arc<Service>) -> Result<Value, String> {
     let repository: String = argument(body, "repository")?;
     let root = service_data_root(service)?;
+    let include_availability = body["includeAvailability"] == true;
     if !root.join("ambient-hooks.sqlite").exists() {
-        return Ok(json!([]));
+        return Ok(if include_availability {
+            json!({"runs":[], "hasHooks":false})
+        } else {
+            json!([])
+        });
     }
     let db = open_database(&root, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     let project = crate::path_identity::path_key(Path::new(&repository));
+    // A project can have live Hooks but no remaining sidebar conversations.
+    // Older callers only expect the flat Run array.
+    let response = |runs: Vec<Value>| -> Result<Value, String> {
+        if !include_availability {
+            return Ok(Value::Array(runs));
+        }
+        let has_hooks = db
+            .prepare(
+                "SELECT 1 FROM hooks h JOIN file_hooks f USING(id) LEFT JOIN hook_state s USING(id)
+                 WHERE h.project=?1 AND (f.active_definition IS NOT NULL OR s.paused=1
+                   OR (s.id IS NOT NULL AND s.status IS NOT 'inactive')) LIMIT 1",
+            )
+            .and_then(|mut query| query.exists([&project]))
+            .map_err(|e| e.to_string())?;
+        Ok(json!({"runs":runs, "hasHooks":has_hooks}))
+    };
     let mut query = db
         .prepare("SELECT run_id, name FROM hook_runs WHERE project=?1")
         .map_err(|e| e.to_string())?;
@@ -595,13 +616,15 @@ pub(super) fn runs(body: &Value, service: &Arc<Service>) -> Result<Value, String
         .map_err(|e| e.to_string())?;
     let events = root.join("events.sqlite");
     if !events.is_file() {
-        return Ok(json!([]));
+        return response(Vec::new());
     }
     let reader = history_reader(&root)?;
     // Authoring is display metadata only. Never grant a writer the access of a
     // delivery target or mistake the selected Compile for its Direct writer.
     let mut rows = rows;
-    artifacts::include_authors(&reader, &db, &root, &project, &mut rows)?;
+    artifacts::for_each_author(&reader, &db, &root, &project, |_, run| {
+        rows.entry(run).or_insert_with(|| "Ambient Hook".into());
+    })?;
     let ids: Vec<_> = rows.keys().map(String::as_str).collect();
     let visible = reader.visible_run_ids(&ids)?;
     let mut result = Vec::new();
@@ -610,7 +633,7 @@ pub(super) fn runs(body: &Value, service: &Arc<Service>) -> Result<Value, String
             result.push(json!({"runId":id, "name":name}));
         }
     }
-    Ok(json!(result))
+    response(result)
 }
 
 #[cfg(test)]

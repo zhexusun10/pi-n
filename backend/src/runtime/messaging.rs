@@ -369,11 +369,9 @@ impl Runtime {
         } else {
             None
         };
-        let (anchor, delivery) = if task_card.is_some() {
-            self.opening_attempts(selected)
-        } else {
-            (selected, selected)
-        };
+        let task_opening = task_card.and_then(|task| self.opening_attempts(selected, task));
+        let (anchor, delivery, lookup_text) =
+            task_opening.unwrap_or((selected, selected, old_text));
         let execution_id = anchor.id.clone();
         let recovered_opening = anchor.id != delivery.id;
         // Batch selection decides whether this edit needs private E/L evidence.
@@ -462,7 +460,7 @@ impl Runtime {
             .events
             .iter()
             .position(|event| {
-                matches!(&event.kind, EventKind::Started { execution, .. } if execution.id == execution_id)
+                matches!(&event.kind, EventKind::Started { execution, .. } if execution.id == delivery.id)
             })
             .ok_or("Missing execution start")?;
         let claimed_opening_sequence = match &self.state.events[start].kind {
@@ -472,13 +470,6 @@ impl Runtime {
             } => seqs.iter().copied().min(),
             _ => None,
         };
-        // The graph card edits just the task. Pi persisted one user turn
-        // containing both the task and any pre-dispatch messages. Match the
-        // exact bound turn, never a prefix of an arbitrary session entry.
-        let task_opening = task_card
-            .filter(|_| claimed_opening_sequence.is_some())
-            .and_then(|task| self.queued_task_opening(anchor, start, task));
-        let lookup_text = task_opening.unwrap_or(old_text);
         let user_turn_offset = if user_turn_offset.is_none() && selected_version.is_none() {
             crate::session_branch::unique_output_user_turn_offset(&output, lookup_text)
         } else {
@@ -525,7 +516,7 @@ impl Runtime {
                 }
                 _ => None,
             });
-        if (task_opening.is_some() || recovered_opening) && steer_sequence.is_some() {
+        if task_opening.is_some() && steer_sequence.is_some() {
             // A text-only request cannot distinguish the task card from a
             // same-text steer. A transcript cursor still selects the steer.
             return Err("Multiple identical user turns match this Pi conversation".into());
@@ -603,7 +594,7 @@ impl Runtime {
         let bound_opening = bound_directive || claimed_opening_sequence.is_some();
         let edits_opening = first_turn
             || (bound_opening && pending.as_ref().is_some_and(|turn| turn.first_in_execution));
-        let from_event_sequence = if task_opening.is_some() || recovered_opening {
+        let from_event_sequence = if task_opening.is_some() {
             if !first_turn {
                 return Err("The selected turn is not the node's opening task".into());
             }
@@ -670,52 +661,70 @@ impl Runtime {
         Ok(())
     }
 
-    /// A retry resends the original binding without claiming its messages a
-    /// second time. Follow only that exact input in the same active session,
-    /// never an equal-text steer, a later follow-up, or a superseded branch.
-    fn opening_attempts<'a>(&'a self, selected: &'a Execution) -> (&'a Execution, &'a Execution) {
+    /// The task card knows only the graph task. Recover the exact Pi user
+    /// turn if it also included queued messages or was delivered by a retry.
+    fn opening_attempts<'a>(
+        &'a self,
+        selected: &'a Execution,
+        task: &str,
+    ) -> Option<(&'a Execution, &'a Execution, &'a str)> {
         let mut attempts = self.state.executions.iter().filter(|e| {
             e.node == selected.node
                 && e.session_id == selected.session_id
                 && !self.state.superseded_execution_ids.contains(&e.id)
         });
-        let Some(first) = attempts.next() else {
-            return (selected, selected);
-        };
+        let first = attempts.next()?;
+        let mut binding = self.node_input_binding(&first.id)?;
+        if binding.0 != task {
+            self.queued_task_opening(first, task, &[])?;
+        }
         let mut delivery = first;
         let mut includes_selected = first.id == selected.id;
         for next in attempts {
             if delivery.status != "failed" || self.execution_has_session_activity(delivery) {
                 break;
             }
-            let Some(binding) = self.node_input_binding(&delivery.id) else {
+            let Some(next_binding) = self.node_input_binding(&next.id) else {
                 break;
             };
-            if self.node_input_binding(&next.id) != Some(binding) {
+            // A retry only claims the newly queued suffix. Never match an
+            // arbitrary follow-up just because it starts with the same task.
+            if next_binding != binding
+                && (next_binding.2 != binding.2
+                    || self
+                        .queued_task_opening(next, binding.0, binding.1.unwrap_or_default())
+                        .is_none())
+            {
                 break;
             }
+            binding = next_binding;
             delivery = next;
             includes_selected |= delivery.id == selected.id;
         }
-        if includes_selected {
-            (first, delivery)
-        } else {
-            (selected, selected)
-        }
+        (includes_selected && (first.id != delivery.id || binding.0 != task))
+            .then_some((first, delivery, binding.0))
     }
 
-    fn queued_task_opening(&self, anchor: &Execution, start: usize, task: &str) -> Option<&str> {
-        let events = &self.state.events;
-        let (bound, _, _) = self.node_input_binding(&anchor.id)?;
-        let queue = self
-            .state
-            .claimed_task_messages(events[start].sequence, &anchor.id);
-        let (prompt, _) = NodeState {
-            pending_messages: queue,
+    fn queued_task_opening(
+        &self,
+        attempt: &Execution,
+        prefix: &str,
+        prior_images: &[ImageAttachment],
+    ) -> Option<()> {
+        let (bound, images, _) = self.node_input_binding(&attempt.id)?;
+        let suffix = bound.strip_prefix(prefix)?.strip_prefix("\n\n")?;
+        let extra = images.unwrap_or_default().strip_prefix(prior_images)?;
+        let start = self.state.events.iter().rev().find(|event| {
+            matches!(&event.kind, EventKind::Started { execution, .. } if execution.id == attempt.id)
+        })?;
+        let (prompt, attachments) = NodeState {
+            pending_messages: self
+                .state
+                .claimed_task_messages(start.sequence, &attempt.id),
             ..Default::default()
         }
-        .pending_prompt()?;
-        (bound.strip_prefix(task)?.strip_prefix("\n\n")? == prompt).then_some(bound)
+        .pending_prompt_after_images(prior_images.len())?;
+        (suffix == prompt && extra == attachments.as_deref().unwrap_or_default()).then_some(())
     }
 
     /// Only callers that proved the previous input was unstarted may use this

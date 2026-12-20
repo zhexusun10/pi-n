@@ -18,7 +18,26 @@ export function bindSteerTools(session: AgentSession, owner: { ids: ToolCallIds;
   const { ids, promote } = owner;
   const before = agent.beforeToolCall;
   const prepared = new WeakMap<CallBinding, Prepared>();
-  const steered = new WeakSet<CallBinding>();
+  let generating = false;
+  let targets: WeakMap<object, 'reply' | WeakSet<CallBinding>> | undefined;
+
+  // A steer can be recalled during generation or permission checks. Test
+  // the exact queued message at launch, including behind another steer.
+  function hasUnreadSteer(binding: CallBinding) {
+    const current = targets;
+    if (!current) return false;
+    const mode = agent.steeringMode;
+    try {
+      agent.steeringMode = 'all';
+      return agent.peekQueuedMessages().some(message => {
+        const target = current.get(message);
+        return target === 'reply' || target?.has(binding);
+      });
+    } finally {
+      agent.steeringMode = mode;
+    }
+  }
+
   const prepare: NonNullable<typeof before> = async (context, signal) => {
     if (!owner.applies()) return before?.(context, signal);
     const { name, id } = context.toolCall;
@@ -31,9 +50,21 @@ export function bindSteerTools(session: AgentSession, owner: { ids: ToolCallIds;
   };
   agent.beforeToolCall = prepare;
   return {
-    steer() {
-      // Includes calls still waiting for permission inside beforeToolCall.
-      for (const id of agent.state.pendingToolCalls) steered.add(ids.binding(id));
+    startTurn() {
+      generating = true;
+      targets = undefined;
+    },
+    beginDispatch() {
+      generating = false;
+    },
+    steer(message: object | undefined) {
+      if (!message) return;
+      const pending = agent.state.pendingToolCalls;
+      if (!generating && !pending.size) return;
+      // Before dispatch there are no bindings yet. After that, scope each
+      // steer to the calls pending when it was accepted, not later siblings.
+      targets ??= new WeakMap();
+      targets.set(message, pending.size ? new WeakSet(Array.from(pending, id => ids.binding(id))) : 'reply');
     },
     dispose() {
       if (agent.beforeToolCall === prepare) agent.beforeToolCall = before;
@@ -44,7 +75,7 @@ export function bindSteerTools(session: AgentSession, owner: { ids: ToolCallIds;
       const context = prepared.get(binding);
       if (!context || context.toolCall.name !== name) return;
       prepared.delete(binding);
-      return { binding, steered: steered.has(binding), promote: () => promote(binding, context) };
+      return { binding, steered: hasUnreadSteer(binding), promote: () => promote(binding, context) };
     },
   };
 }

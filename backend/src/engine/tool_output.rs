@@ -29,22 +29,57 @@ impl ReadImageStore {
     }
 }
 
-/// A history page may start after the launch. Mark only confirmed background
-/// results: inline Bash has the same bashStatus, including on failure.
-pub(crate) fn project_background_end(event: &mut Value, tool: &str) {
-    event["type"] = "tool_execution_end".into();
-    event["toolName"] = tool.into();
-    if tool == "bash" {
-        let outcome = if event["isError"] == true {
-            "failed"
-        } else {
-            "completed"
-        };
-        if let Some(details) = event.pointer_mut("/result/details").and_then(Value::as_object_mut) {
-            // Preserve bashStatus for the specific cancellation/timeout label.
-            details.insert("backgroundStatus".into(), outcome.into());
-        }
+/// Decode the same terminal fact for the live reader and a saved branch.
+/// Never derive an outcome from the notification or pass extension metadata
+/// and file evidence from a hidden message into a display event.
+pub(crate) fn project_background_end(frame: &Value) -> Option<Value> {
+    if frame["type"] != "pi_n_bash_result" {
+        return None;
     }
+    let id = frame["toolCallId"].as_str().filter(|id| !id.is_empty())?;
+    let job = frame["jobId"].as_str().filter(|id| !id.is_empty())?;
+    let tool = frame["toolName"].as_str()?;
+    let result = &frame["result"];
+    let details = &result["details"];
+    let status = details["backgroundStatus"].as_str()?;
+    // The engine owns the verdict. Reject inconsistent envelopes rather than
+    // reconstructing it from an exit code or the text of a notification.
+    let is_error = frame["isError"].as_bool()?;
+    if !matches!((status, is_error), ("completed", false) | ("failed" | "stopped", true)) {
+        return None;
+    }
+    let mut projected = json!({
+        "backgroundStatus": status,
+        "truncation": {"truncated": details["truncation"]["truncated"].as_bool()?}
+    });
+    match tool {
+        "codemode" => {
+            projected["piNCalls"] =
+                crate::compact_transcript::background_script_summary(details, id)?;
+        }
+        "bash" => {
+            let bash = details["bashStatus"].as_str()?;
+            if !matches!(
+                (status, bash),
+                // Delivery may stop after the command exits, during review.
+                ("stopped", "cancelled" | "completed" | "failed" | "timed_out")
+                    | ("completed", "completed")
+                    // A successful process may have a rejected result.
+                    | ("failed", "completed" | "failed" | "timed_out")
+            ) {
+                return None;
+            }
+            projected["bashStatus"] = bash.into();
+            projected["exitCode"] = details["exitCode"].as_i64().into();
+        }
+        _ => return None,
+    }
+    Some(json!({
+        "type":"tool_execution_end", "toolName":tool, "toolCallId":id, "jobId":job,
+        "durationMs":frame["durationMs"].as_u64(), "isError":is_error,
+        "result":{"content":[{"type":"text","text":result["content"][0]["text"].as_str()?}],
+            "details":projected}
+    }))
 }
 
 /// A fork rebuilds its display log from Pi's original session, so its image
@@ -64,28 +99,6 @@ pub(crate) fn project_session_read_image(message: &mut Value, root: &Path, run: 
     });
     limit_result(message, store.as_ref());
     true
-}
-
-// Serial Bash reports the exit code only on structuredContent. Save its
-// scalar metadata before dropping the duplicate output. Native details win
-// when Pi clipped the text preview but retained a larger structured result.
-fn project_bash_metadata(result: &mut Value) {
-    let structured = &result["structuredContent"];
-    let exit_code = structured["exit_code"].as_i64();
-    let truncated = structured["truncated"].as_bool();
-    if exit_code.is_none() && truncated.is_none() {
-        return;
-    }
-    let details = &mut result["details"];
-    if !details.is_object() && !details.is_null() {
-        return;
-    }
-    if let Some(code) = exit_code.filter(|_| details["exitCode"].is_null()) {
-        details["exitCode"] = code.into();
-    }
-    if let Some(flag) = truncated.filter(|_| details["truncation"].is_null()) {
-        details["truncation"] = json!({"truncated": flag});
-    }
 }
 
 // Keep counts and failures without child events. Do not repeat child arguments
@@ -199,12 +212,14 @@ impl ToolOutputProjection {
                     .read_images
                     .as_ref()
                     .filter(|_| ReadImageStore::accepts(event));
-                let bash = event["toolName"] == "bash";
                 let codemode = event["toolName"] == "codemode";
                 if let Some(result) = event.get_mut("result") {
-                    if bash {
-                        project_bash_metadata(result);
-                    } else if codemode {
+                    // Pi may leave the pre-filter flag inside result. The
+                    // execution event alone carries the committed verdict.
+                    if let Some(object) = result.as_object_mut() {
+                        object.remove("isError");
+                    }
+                    if codemode {
                         project_codemode(result);
                     }
                     limit_result(result, images);
@@ -226,7 +241,9 @@ impl ToolOutputProjection {
                     let already_recorded = event["message"]["toolCallId"]
                         .as_str()
                         .is_some_and(|id| self.ended_tool_calls.contains(id));
-                    if already_recorded {
+                    // Pi message_end middleware may replace the body, but
+                    // never the committed execution facts or fee.
+                    if already_recorded && event["message"]["piNResultBody"] != true {
                         if let Some(msg) = event.get_mut("message").and_then(Value::as_object_mut) {
                             // Keep `role`, `toolCallId`, `toolName`, `isError`,
                             // `details.exitCode`, `timestamp` for metadata/file-change
@@ -276,9 +293,6 @@ impl ToolOutputProjection {
             .filter(|m| m["role"] == "toolResult")
         {
             self.finish_read(message);
-            if message["toolName"] == "bash" {
-                project_bash_metadata(message);
-            }
             let images = self
                 .read_images
                 .as_ref()
@@ -307,9 +321,7 @@ fn limit_result(result: &mut Value, images: Option<&ReadImageStore>) {
             truncation.remove("content");
         }
     }
-    let images = images.filter(|_| {
-        result["isError"] != true && result["details"]["exitCode"].as_i64().unwrap_or(0) == 0
-    });
+    // ReadImageStore::accepts has already checked the committed verdict.
     let Some(content) = result.get_mut("content") else {
         return;
     };
@@ -572,22 +584,56 @@ mod tests {
             "result":{"details":details}});
         assert!(ToolOutputProjection::default().project(&mut event));
         assert_eq!(event["result"]["details"]["piNCalls"], expected);
-        assert_eq!(crate::compact_transcript::background_script_summary(&details), Some(expected.clone()));
-        let compact = crate::compact_transcript::compact_transcript_chunk(&event.to_string(), 0, false);
+        let mut fork = expected.clone();
+        fork["tools"] = json!([{"index":3,"ordinal":2,"name":"read","status":"ok"}]);
+        assert_eq!(
+            crate::compact_transcript::background_script_summary(&details, "s"),
+            Some(fork)
+        );
+        assert_eq!(
+            crate::compact_transcript::background_script_summary(&details, "other"),
+            Some(expected.clone())
+        );
+        let compact =
+            crate::compact_transcript::compact_transcript_chunk(&event.to_string(), 0, false);
         let replay: Value = serde_json::from_str(&compact).unwrap();
         assert_eq!(replay["result"]["details"]["piNCalls"], expected);
     }
 
     #[test]
+    fn codemode_model_slots_take_priority_over_large_background_tool_batches() {
+        let mut calls: Vec<_> = (1..=300)
+            .map(|n| json!({"id":format!("batch/{n}"),"name":"read","status":"ok"}))
+            .collect();
+        calls.push(json!({"name":"models.classify","status":"ok","args":"private"}));
+        let summary =
+            crate::compact_transcript::background_script_summary(&json!({"calls":calls}), "batch")
+                .unwrap();
+        assert_eq!(summary["total"], 301);
+        assert_eq!(summary["tools"].as_array().unwrap().len(), 255);
+        assert_eq!(summary["models"][0]["index"], 300);
+        assert!(!summary.to_string().contains("private"));
+        assert_eq!(
+            crate::compact_transcript::codemode_summary(&json!({"piNCalls":summary})),
+            Some(summary)
+        );
+    }
+
+    #[test]
     fn background_bash_keeps_inline_exit_and_native_truncation_without_duplicate_output() {
         let mut projection = ToolOutputProjection::default();
-        for details in [Value::Null, json!({"truncation":{"truncated":true}})] {
-            let mut end = json!({"type":"tool_execution_end", "toolName":"bash", "toolCallId":"inline",
-                "result":{"details":details, "structuredContent":{"exit_code":7,"output":"failed","truncated":false}}});
+        for truncated in [true, false] {
+            // Extension output is not process evidence and cannot change
+            // the verdict, even if its nested fields contradict the event.
+            let mut end = json!({"type":"tool_execution_end", "toolName":"bash", "toolCallId":"inline", "isError":true,
+                "result":{"isError":false,"details":{"exitCode":7,"truncation":{"truncated":truncated}},
+                    "structuredContent":{"exit_code":0,"output":"filtered","truncated":false}}});
             assert!(projection.project(&mut end));
+            assert_eq!(end["isError"], true);
             assert_eq!(end["result"]["details"]["exitCode"], 7);
-            assert_eq!(end["result"]["details"]["truncation"]["truncated"], !details.is_null());
+            assert_eq!(end["result"]["details"]["truncation"]["truncated"], truncated);
             assert!(end["result"].get("structuredContent").is_none());
+            assert!(end["result"].get("isError").is_none());
         }
     }
 

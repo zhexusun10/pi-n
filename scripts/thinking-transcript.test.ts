@@ -180,7 +180,7 @@ test("session JSONL toolCall and toolResult records replay as tool cards", () =>
   assert.doesNotMatch(html, /\{"type":"message"/);
 });
 
-test("Code Mode shows handled failures as errors without changing the recorded script status", () => {
+test("Code Mode reports handled child failures separately from the successful script verdict", () => {
   const parent = { toolName: "codemode", toolCallId: "script" };
   const child = { toolName: "read", toolCallId: "script/1", parentToolCallId: "script" };
   const calls = [{ status: "ok", args: "PRIVATE_ARGS" }, { status: "error" }, { status: "cancelled" }];
@@ -207,10 +207,10 @@ test("Code Mode shows handled failures as errors without changing the recorded s
   const html = card(items[0]);
   assert.ok(html.includes(t("{0} 次子调用", 3)));
   assert.ok(html.includes(t("{0} 次失败或取消", 2)));
-  assert.match(html, /tool-call-card codemode error/);
-  assert.match(html, /tool-status error/);
-  assert.ok(html.includes(`<span>${t("失败")}</span>`));
-  assert.doesNotMatch(html, /tool-status (warning|success)/);
+  assert.match(html, /tool-call-card codemode success/);
+  assert.match(html, /tool-status warning/);
+  assert.doesNotMatch(html, /tool-status error/);
+  assert.ok(html.includes(t("执行结果 (Result Output)")) || !items[0].result);
   assert.match(html, /0.5s/);
   assert.match(html, /const n = 1;\nreturn n/);
 
@@ -220,7 +220,7 @@ test("Code Mode shows handled failures as errors without changing the recorded s
   assert.equal(compact[1].parentToolCallId, parent.toolCallId);
   const live = applyPlannerToolExecutionStart(initialPlannerStream, child);
   assert.equal(live.items[0].parentToolCallId, parent.toolCallId);
-  const settled = applyPlannerToolExecutionEnd(live, finish, "", null, false, false, {});
+  const settled = applyPlannerToolExecutionEnd(live, finish);
   assert.deepEqual(settled.items[1].codeModeCalls, items[0].codeModeCalls);
 });
 
@@ -237,10 +237,10 @@ test("Code Mode groups interleaved nested cards without mutating parsed rows or 
   assert.deepEqual(grouped[0].codeModeChildren, [read, third]);
   assert.equal(grouped[0].codeModeChildren?.[0], read);
   const html = renderToStaticMarkup(createElement(ToolCallCard, { item: grouped[0], expanded: true }));
-  assert.match(html, /tool-call-card codemode error/);
+  assert.match(html, /tool-call-card codemode success/);
   assert.match(html, /tool-call-card file error nested-call/);
-  assert.equal(html.match(/tool-status error/g)?.length, 2);
-  assert.doesNotMatch(html, /tool-status warning/);
+  assert.equal(html.match(/tool-status error/g)?.length, 1);
+  assert.match(html, /tool-status warning/);
   assert.equal(grouped[1], direct);
   assert.deepEqual(grouped[2].codeModeChildren, [second]);
   assert.equal(a.codeModeChildren, undefined);
@@ -281,7 +281,8 @@ test("Code Mode summarizes activity and keeps handled failures on the script car
   assert.doesNotMatch(preview, /@options/);
   assert.ok(preview.includes(t("{0} 次运行中", 1)));
   assert.ok(preview.includes(t("{0} 次失败或取消", 1)));
-  assert.match(preview, /tool-call-card codemode running/);
+  assert.match(preview, /tool-call-card codemode success/);
+  assert.match(preview, /tool-status running/);
   assert.doesNotMatch(preview, /tool-status error/, "an unfinished script has no terminal verdict yet");
   const open = card(true);
   assert.equal(toolCount(open), 11);
@@ -456,6 +457,17 @@ test("a giant tool result keeps its card and failure metadata, but only renders 
   assert.ok(direct.length < TOOL_OUTPUT_PREVIEW_BYTES + 20_000);
 });
 
+test("Bash cards do not turn a rejected result into an interruption by reading its text", () => {
+  const item: TranscriptItem = {
+    id: "rejected", type: "tool_call", toolName: "bash", status: "error", isError: true,
+    exitCode: 0, bashStatus: "completed", result: "Review rejected: process not interrupted",
+  };
+  const html = renderToStaticMarkup(createElement(ToolCallCard, { item, defaultExpanded: true }));
+  assert.ok(html.includes(`>${t("失败")}<`));
+  assert.ok(!html.includes(`>${t("已中断")}<`));
+  assert.ok(html.includes('class="meta-val success">0</span>'));
+});
+
 test("Bash cards omit unknown exit codes from status and expanded details", () => {
   for (const [status, label] of [["running", "执行中..."], ["error", "失败"], ["interrupted", "已中断"]] as const) {
     const item: TranscriptItem = { id: status, type: "tool_call", toolName: "bash", status, exitCode: null };
@@ -472,7 +484,7 @@ for (const tool of ["Bash", "Code Mode"]) test(`background ${tool} launch receip
   const call = { toolCallId: "async", toolName };
   const args = bash ? { command: "sleep 1; exit 7", background: true } : { code: '// @options: {"background":true}\nreturn "done"' };
   const start = { type: "tool_execution_start" as const, ...call, args };
-  const details = bash ? { jobId: "abc" } : { jobId: "abc", backgroundStatus: "launched" };
+  const details = { jobId: "abc", backgroundStatus: "launched" };
   const text = bash ? "Started background bash job abc.\nFull output: /log" : "Started background codemode job abc.\nLog: /log";
   const receipt = { type: "tool_execution_end" as const, ...call, durationMs: 501,
     result: { details, content: [{ type: "text", text }] } };
@@ -487,6 +499,13 @@ for (const tool of ["Bash", "Code Mode"]) test(`background ${tool} launch receip
     const consume = createPlannerTurn();
     return events.reduce((prev, event) => consume({ type: "planner", event }, false).stream!(prev), initialPlannerStream).items;
   };
+  // A compact execution end can lack the tool name. Its start is still
+  // authoritative for both status and hydration.
+  const generic = { ...receipt, toolName: "tool" };
+  for (const [item] of [parse([start, generic]), live([start, generic])]) {
+    assert.equal(item.toolName, toolName);
+    assert.equal(item.status, "background");
+  }
   const launched = [start, receipt, { type: "agent_settled" as const }];
   for (const [item] of [parse(launched), live(launched)]) {
     assert.equal(item.status, "background");
@@ -510,11 +529,32 @@ for (const tool of ["Bash", "Code Mode"]) test(`background ${tool} launch receip
     const shell = parse([{ ...final, piNBodyOmitted: true, piNRawRange: [500, 900], result: { details: final.result.details } }]);
     const expanded = applyHydratedCardPatches(shell, extractHydratedCardPatches(line(final), shell));
     assert.equal(expanded[0].isError, status === "error");
+    for (const batch of [[receipt, final], [final, receipt]]) {
+      const jsonl = batch.map(line).join("\n");
+      const [hydrated] = applyHydratedCardPatches(shell, extractHydratedCardPatches(jsonl, shell));
+      assert.equal(hydrated.result, final.result.content[0].text);
+      assert.equal(hydrated.durationMs, 1200);
+      assert.equal(hydrated.isError, status === "error");
+    }
     for (const html of [card(shell[0], false), card(expanded[0])]) {
       assert.match(html, /tool-status background/);
       assert.ok(html.includes(label));
     }
     if (status === "interrupted") assert.doesNotMatch(card(expanded[0]), /tool-status error/);
+    // Model declarations, launch receipts and completions may be paged or
+    // delivered in any order. Retrying a receipt/end cannot add another row.
+    for (const order of [
+      [start, receipt, final], [start, final, receipt], [final, start, receipt],
+      [receipt, start, final], [receipt, final, start], [final, receipt, start],
+    ]) {
+      for (const events of [order, [...order, final, receipt]]) {
+        const expected = [[call.toolCallId, toolName, status, args, 1200, exitCode === 0, final.result.content[0].text]];
+        for (const rows of [parse(events), live(events)]) {
+          assert.deepEqual(rows.map(item => [item.toolCallId, item.toolName, item.status, item.args,
+            item.durationMs, item.truncated, item.result]), expected);
+        }
+      }
+    }
     for (const items of [parse([...launched, final, receipt]), live([...launched, final, receipt])]) {
       assert.equal(items.length, 1);
       assert.equal(items[0].status, status);
@@ -538,13 +578,12 @@ for (const tool of ["Bash", "Code Mode"]) test(`background ${tool} launch receip
         assert.ok(html.includes(t("完成")));
       }
     }
-    const rpcReceipt = { ...receipt, result: { ...receipt.result, details: { bashStatus: "background", jobId: "abc" } } };
+    const rpcReceipt = { ...receipt, result: { ...receipt.result, details: { backgroundStatus: "launched", jobId: "abc" } } };
     assert.equal(parse([start, rpcReceipt])[0].status, "background");
     for (const details of [{ bashStatus: "completed" as const, exitCode: 0 }, { exitCode: 0 }, {}]) {
       const echoed = { ...receipt, result: { ...receipt.result, details } };
       for (const [item] of [parse([start, echoed]), live([start, echoed])]) {
-        assert.equal(item.status, "exitCode" in details ? "success" : "background",
-          "only legacy output without terminal metadata can be a text-only launch");
+        assert.equal(item.status, "success", "only a structured receipt can launch a job");
       }
     }
   } else {
@@ -569,6 +608,18 @@ for (const tool of ["Bash", "Code Mode"]) test(`background ${tool} launch receip
   }
   const summary = { ...receipt, piNBodyOmitted: true, piNRawRange: [100, 300],
     result: { details: { backgroundStatus: "launched" } } };
+  {
+    // An interrupted launch has no terminal body. The raw range still
+    // belongs to the receipt even though the card no longer has a spinner.
+    const interrupted = parse([summary, { type: "pi_n_process_exited" }]);
+    assert.equal(interrupted[0].status, "interrupted");
+    const patch = extractHydratedCardPatches(line(generic), interrupted);
+    const [item] = applyHydratedCardPatches(interrupted, patch);
+    assert.equal(item.resultOmitted, undefined);
+    assert.equal(item.result, text);
+    assert.equal(item.durationMs, undefined);
+    assert.equal(item.status, "interrupted");
+  }
   const cached = extractHydratedCardPatches(line(receipt), parse([summary]));
   const [hydrated] = applyHydratedCardPatches(parse([summary]), cached);
   assert.equal(hydrated.truncated, false);
@@ -584,6 +635,33 @@ for (const tool of ["Bash", "Code Mode"]) test(`background ${tool} launch receip
   assert.equal(combined.length, 1);
   assert.equal(combined[0].status, "error", "prepending a launch receipt keeps a newer result");
   assert.deepEqual(combined[0].rawResultRange, [500, 900]);
+});
+
+test("tool output edited at message_end beats an older execution page and a late body fetch", () => {
+  const parse = (events: unknown[], tail?: TranscriptItem[]) => parseTranscriptChunkLines(events.map(line), [], new Map(), {
+    source: "output", byteOffset: 0, leadingFragment: false, inTagThinking: false, inFinalResponse: false,
+    finalResponseSuppressed: false, seenFirstUser: false, pendingUserStart: false, assistantStartIndex: 0,
+    userMessageStarts: new Set(), compacting: false,
+  }, { showUserTurns: false, skipFirstUser: false }, tail).currentItems;
+  const call = { toolName: "bash", toolCallId: "b", isError: true, durationMs: 2 };
+  const details = { exitCode: 7 };
+  const original = { type: "tool_execution_end", ...call, result: { details },
+    piNBodyOmitted: true, piNRawRange: [10, 200] };
+  const edited = { type: "message_end", message: { role: "toolResult", ...call, details,
+    piNResultBody: true, piNBodyOmitted: true, piNRawRange: [200, 500] } };
+  const originalBody = { ...original, result: { details, content: "old" } };
+  const editedBody = { ...edited, message: { ...edited.message, content: "new" } };
+  const stale = extractHydratedCardPatches(line(originalBody), parse([original]));
+  const tail = parse([edited]);
+  const prepended = parse([original], tail);
+  for (const rows of [parse([original, edited]), [...prepended, ...tail]]) {
+    assert.equal(rows.length, 1);
+    assert.deepEqual(rows[0].rawResultRange, [200, 500]);
+    assert.equal(applyHydratedCardPatches(rows, stale)[0].resultOmitted, true);
+    const current = extractHydratedCardPatches(line(editedBody) + line(originalBody), rows);
+    const [item] = applyHydratedCardPatches(rows, current);
+    assert.deepEqual([item.status, item.exitCode, item.result], ["error", 7, "new"]);
+  }
 });
 
 test("tool-reported result truncation still marks the card", () => {

@@ -9,13 +9,23 @@ interface Props {
   collapsed: boolean;
   onToggle: () => void;
   onDelete?: (name: string) => void;
+  onManageHooks?: () => void;
+  empty?: boolean;
 }
 
-export function RunGroupHeading({ label, collapsed, onToggle, onDelete }: Props) {
+export function RunGroupHeading({ label, collapsed, onToggle, onDelete, onManageHooks, empty }: Props) {
   const [menu, setMenu] = useState<(ContextMenuAnchor & { fromButton?: boolean }) | null>(null);
   // AnimatePresence retains exiting children for one more render. Remove the
   // heading's box before the sidebar measures the cards' final positions.
   if (!useIsPresent()) return null;
+  if (empty && onManageHooks) {
+    return <h3 className="run-group-heading" aria-label={label}>
+      <button type="button" className="run-group-toggle" aria-label={t("管理 Ambient Hook")}
+        aria-haspopup="dialog" onClick={onManageHooks}>
+        <span>{label}</span><Ellipsis size={14} aria-hidden="true" />
+      </button>
+    </h3>;
+  }
   const openMenu = (event: MouseEvent<HTMLButtonElement> | KeyboardEvent<HTMLButtonElement>) => {
     const anchor = contextMenuAnchor(event);
     if (anchor) setMenu(anchor);
@@ -26,6 +36,12 @@ export function RunGroupHeading({ label, collapsed, onToggle, onDelete }: Props)
         onContextMenu={onDelete && openMenu} onKeyDown={onDelete && openMenu}>
         <span>{label}</span><ChevronDown size={12} aria-hidden="true" />
       </button>
+      {onManageHooks && (
+        <button type="button" className="run-group-more" aria-label={t("管理 Ambient Hook")}
+          aria-haspopup="dialog" onClick={onManageHooks}>
+          <Ellipsis size={14} aria-hidden="true" />
+        </button>
+      )}
       {onDelete && (
         <button type="button" className="run-group-more" aria-label={t("分区「{0}」的更多操作", label)}
           aria-haspopup="menu" aria-expanded={!!menu} onContextMenu={openMenu} onKeyDown={openMenu}

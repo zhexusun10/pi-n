@@ -3,7 +3,8 @@ import { PlannerGraphEditQueue, plannerEdgeEdits, plannerNodeEdits } from "../..
 import { closeThinkingItems, finishThinkingTags, visitThinkingTagDelta, type ThinkingTagState } from "../../../services/thinkingTranscript";
 import { plannerContentSteerId } from "../../../services/plannerText";
 import { toolNameUpdate } from "../../../services/toolCallUpdates";
-import { toolOutputPreview, toolReadImage, toolResultTruncated } from "../../../services/toolOutput";
+import { toolReadImage } from "../../../services/toolOutput";
+import { toolOutcome, type ToolEnd } from "../../../services/toolOutcome";
 import {
   applyPlannerAssistantMessageEnd, applyPlannerCompaction, applyPlannerEntryAppended, applyPlannerExtensionError,
   applyPlannerGraphEditsToState, applyPlannerTextDelta, applyPlannerThinkingUpdate, applyPlannerToolCallUpdate,
@@ -106,21 +107,18 @@ export function createPlannerTurn() {
         // Keep an execution_end authoritative when both records are present.
         const message = event.message;
         if (message?.role === "toolResult" && typeof message.toolCallId === "string" && message.toolCallId &&
-            Array.isArray(message.content) && message.content.some(part => part?.type === "image")) {
+            (message.piNResultBody || (Array.isArray(message.content) && message.content.some(part => part?.type === "image")))) {
           const toolCallId = message.toolCallId;
           const args = pending.get(toolKey(toolCallId)) ?? {};
           return { immediate: true, stream: prev => {
             const call = prev.tools.find(item => item.toolCallId === toolCallId);
-            if (call && call.status !== "running") return prev;
+            if (!message.piNResultBody && call && call.status !== "running") return prev;
             const toolName = toolNameUpdate(call?.toolName, typeof message.toolName === "string" ? message.toolName : undefined);
-            if (!toolReadImage(toolName, message.content)) return prev;
-            const details = message.details && typeof message.details === "object" ? message.details : undefined;
-            const exitCode = details && "exitCode" in details && typeof details.exitCode === "number" ? details.exitCode : null;
-            const failed = !!message.isError || (exitCode !== null && exitCode !== 0);
-            const { text } = toolOutputPreview(message.content);
+            if (!message.piNResultBody && !toolReadImage(toolName, message.content)) return prev;
             return applyPlannerToolExecutionEnd(prev, {
-              toolCallId, toolName, parentToolCallId: message.parentToolCallId, result: message, durationMs: message.durationMs,
-            }, text, exitCode, failed, toolResultTruncated(details, text), args);
+              toolCallId, toolName, parentToolCallId: message.parentToolCallId,
+              isError: message.isError, result: message, durationMs: message.durationMs,
+            } as ToolEnd, args);
           } };
         }
         break;
@@ -133,20 +131,19 @@ export function createPlannerTurn() {
         return { immediate: true, stream: prev => applyPlannerToolExecutionStart(prev, event) };
       }
       case "tool_execution_end": {
-        const { result, toolName, toolCallId } = event;
-        const { text } = toolOutputPreview(result?.content);
-        const exitCode = typeof result?.details?.exitCode === "number" ? result.details.exitCode : null;
-        const isError = !!(event.isError || result?.isError || (exitCode !== null && exitCode !== 0));
-        const truncated = toolResultTruncated(result?.details, text);
+        const { toolName, toolCallId } = event;
+        // Only edits need a verdict before the stream update can resolve
+        // a missing/generic tool name against the existing card.
+        const outcome = toolName === "edit_graph" ? toolOutcome(event) : undefined;
         const key = toolKey(toolCallId, toolName);
         const args = event.args ?? pending.get(key) ?? {};
         pending.delete(key);
         const effects: TurnEffects = { immediate: true,
-          stream: prev => applyPlannerToolExecutionEnd(prev, event, text, exitCode, isError, truncated, args) };
+          stream: prev => applyPlannerToolExecutionEnd(prev, event, args, outcome) };
         // Tool cards settle immediately. Only topology changes wait for earlier
         // writes; a server preview supersedes all local replay for this turn.
-        if (toolName !== "edit_graph" || authoritative) return effects;
-        const ready = edits.finish(toolCallId, { toolName, args, isError });
+        if (!outcome || authoritative) return effects;
+        const ready = edits.finish(toolCallId, { toolName, args, isError: outcome.failed });
         if (!previewAllowed) return effects;
         const batches = ready.filter(result => !result.isError).map(result => ({
           nodes: plannerNodeEdits(result.args), edges: plannerEdgeEdits(result.args),

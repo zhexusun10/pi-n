@@ -1096,7 +1096,7 @@ mod tests {
             });
             let end = serde_json::json!({
                 "type": "tool_execution_end", "toolCallId": id, "toolName": "bash",
-                "isError": false, "result": { "details": { "exitCode": exit } }
+                "isError": exit != 0, "result": { "details": { "exitCode": exit } }
             });
             format!("{start}\n{end}")
         };
@@ -1139,7 +1139,7 @@ mod tests {
         });
         let end = serde_json::json!({
             "type": "tool_execution_end", "toolCallId": id, "toolName": "bash",
-            "isError": false, "result": { "details": { "exitCode": exit } }
+            "isError": exit != 0, "result": { "details": { "exitCode": exit } }
         });
         format!("{start}\n{end}\n")
     }

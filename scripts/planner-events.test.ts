@@ -28,7 +28,7 @@ function request(expectedRunId?: string) {
   const start = (id: string, task: string) => agent({ type: "tool_execution_start", toolCallId: id,
     toolName: "edit_graph", args: { nodes: [{ id: "task", task }] } });
   const end = (id: string, exitCode = 0) => agent({ type: "tool_execution_end", toolCallId: id,
-    toolName: "edit_graph", result: { details: { exitCode }, content: [{ type: "text", text: "done" }] } });
+    toolName: "edit_graph", isError: exitCode !== 0, result: { details: { exitCode }, content: [{ type: "text", text: "done" }] } });
   const text = (delta: string) => agent({ type: "message_update", assistantMessageEvent: { type: "text_delta", delta } });
   return { send, agent, text, start, end, flush, flags, effects, stream: () => stream, graph: () => state.graph };
 }
@@ -39,6 +39,8 @@ test("live Planner keeps background Bash running until its own result", () => {
   const run = request();
   const call = { toolName: "bash", toolCallId: "job" };
   run.agent({ ...call, type: "tool_execution_start", args: { command: "test", background: true } });
+  assert.equal(run.stream().tools[0].toolDelivery, undefined, "requested background is not a handoff");
+  run.agent({ type: "pi_n_bash_backgrounded", toolCallId: call.toolCallId });
   run.agent({ type: "agent_end" });
   run.agent({ type: "agent_settled" });
   run.agent({ type: "message_start", message: { role: "assistant" } });

@@ -82,7 +82,7 @@ export interface MainConversationViewProps {
   toggleDetailsPanel: () => void;
   handleWorkspaceDetailsBeforeToggle: () => void;
   handleWorkspaceDetailsAfterToggle: () => void;
-  foregroundExecutionReady: boolean;
+  allowDeferredHistory: boolean;
   steersForExecution: SteersForExecution;
   renderSteerBubble: (steer: ChatMessage) => React.ReactNode;
   handleExpandableContentChange: (expanded?: boolean, card?: HTMLElement) => void;
@@ -214,7 +214,7 @@ export const MainConversationView: React.FC<MainConversationViewProps> = ({
   toggleDetailsPanel,
   handleWorkspaceDetailsBeforeToggle,
   handleWorkspaceDetailsAfterToggle,
-  foregroundExecutionReady,
+  allowDeferredHistory,
   steersForExecution,
   renderSteerBubble,
   handleExpandableContentChange,
@@ -390,7 +390,7 @@ export const MainConversationView: React.FC<MainConversationViewProps> = ({
                               endOffset={exec.historyEndOffset}
                               loadInPlace={isConversationReady && exec.id === serialExecution?.id}
                               defer={deferOlderSerialExecutions && exec.outputBytes !== undefined && exec.id !== serialExecutions.at(-1)?.id && exec.status !== "running"}
-                              foregroundReady={isConversationReady && foregroundExecutionReady}
+                              foregroundReady={allowDeferredHistory}
                               onUserResize={handleExpandableContentChange}
                               onInitialOutputReady={handleExecutionOutputReady}
                               onFinalOutputReady={exec.id === serialExecution?.id ? handleFinalOutputReady : undefined}

@@ -437,11 +437,17 @@ static COMMANDS: &[Command] = &[
     json("ambient_hook_draft", Primary, BOUNDED, |r| {
         Ok(ambient_hooks::draft(&r.body, r.service)?)
     }),
+    json("ambient_hook_delete", Primary, BOUNDED, |r| {
+        Ok(ambient_hooks::artifacts::delete(&r.body, r.service)?)
+    }),
     json("ambient_hook_pause", Primary, BOUNDED, |r| {
         Ok(ambient_hooks::artifacts::set_paused(&r.body, r.service)?)
     }),
     json("ambient_hook_runs", Primary, READ, |r| {
         Ok(ambient_hooks::runs(&r.body, r.service)?)
+    }),
+    json("ambient_hook_list", Primary, READ, |r| {
+        Ok(ambient_hooks::artifacts::project_list(&r.body, r.service)?)
     }),
     json("ambient_hook_artifacts", Primary, READ, |r| {
         Ok(ambient_hooks::artifacts::list(&r.body, r.service)?)

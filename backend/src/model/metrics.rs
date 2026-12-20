@@ -47,7 +47,7 @@ impl TokenUsage {
         let usage = match event["type"].as_str() {
             Some("message_end") if event["message"]["role"] == "toolResult" => &event["message"]["usage"],
             Some("entry_appended") if event["entry"]["type"] == "usage"
-                && event["entry"]["kind"] == "codemode" => &event["entry"]["usage"],
+                && matches!(event["entry"]["kind"].as_str(), Some("codemode" | "bash" | "nested")) => &event["entry"]["usage"],
             _ => return None,
         };
         usage.is_object().then_some(usage)
@@ -477,7 +477,7 @@ fn fold_execution_metric_event(
             if let Some(id) = value["toolCallId"].as_str().or_else(|| value["toolName"].as_str()) {
                 metrics.active_tools.remove(id);
             }
-            if value["isError"].as_bool() == Some(true) || value["result"]["isError"].as_bool() == Some(true) {
+            if value["isError"] == true {
                 metrics.tool_errors += 1;
             }
         }
@@ -866,7 +866,9 @@ fn live_metric_event(line: &str) -> Option<serde_json::Value> {
     }
     // Most appended entries are not charges. Avoid parsing large store writes
     // and never create empty metrics just because a stored value matched.
-    let charge = line.contains("\"entry_appended\"") && line.contains("\"codemode\"") && line.contains("\"usage\"");
+    let charge = line.contains("\"entry_appended\"")
+        && line.contains("\"usage\"")
+        && (line.contains("\"codemode\"") || line.contains("\"bash\"") || line.contains("\"nested\""));
     if !charge && !LIVE_METRIC_MARKERS.iter().any(|marker| line.contains(marker)) {
         return None;
     }

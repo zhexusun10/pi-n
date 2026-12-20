@@ -3312,11 +3312,11 @@ test("ambienthook runs appear below pinned conversations exactly once", async ()
     return false;
   });
   try {
-    await page.getByRole("heading", { name: "Ambient", exact: true }).waitFor();
+    await page.getByRole("heading", { name: "Ambient Hook", exact: true }).waitFor();
     await page.locator('.run-item[data-run-id="a"]').click({ button: "right" });
     await page.getByRole("menuitem", { name: "Pin conversation", exact: true }).click();
     await page.getByRole("heading", { name: "Pinned", exact: true }).waitFor();
-    assert.deepEqual((await page.locator(".run-group-heading").allTextContents()).slice(0, 2), ["Pinned", "Ambient"]);
+    assert.deepEqual((await page.locator(".run-group-heading").allTextContents()).slice(0, 2), ["Pinned", "Ambient Hook"]);
     assert.deepEqual(await page.locator(".runs-list .run-item").evaluateAll(items => items.map(item => item.dataset.runId)), ["a", "new-hook", "b"]);
   } finally { await context.close(); }
 });
@@ -3334,6 +3334,211 @@ function hookDraft(currentMode, root = "/data") {
 
 const hookBootstrap = { config, snapshot: empty, dataPath: "/data", supportsAmbientHooks: true,
   runs: ["a", "b"], conversations: ["a", "b"].map(runId => ({ runId, repository, title: runId, phase: "completed", planType: "serial" })) };
+
+test("ambienthook manager opens beside the disclosure, filters by Hook and preserves the group", async () => {
+  const hooks = [
+    { id: "review", name: "Review PR", status: "active", authorRunId: "b", activity: [
+      { event: "review.requested", at: 1705000000, status: "submitted", runId: "a" },
+    ] },
+    { id: "watch", name: "Watch CI", status: "invalid", error: "Missing script", authorRunId: "b" },
+    { id: "done", name: "One time", status: "finished", authorRunId: null },
+  ];
+  const { context, page, calls, errors } = await openApp(async (route, command, body) => {
+    let result;
+    if (command === "bootstrap") result = hookBootstrap;
+    else if (command === "ambient_hook_runs") result = [{ runId: "b", name: "Ambient Hook" }];
+    else if (command === "ambient_hook_list") result = hooks;
+    else if (command === "ambient_hook_artifacts") result = [{ ...hooks[0], directory: "/data/review",
+      files: ["/data/review/hook.json"], truncated: false }];
+    else if (command === "ambient_hook_pause") {
+      hooks[0].status = body.paused ? "paused" : "active";
+      result = { paused: body.paused };
+    } else return false;
+    await route.fulfill({ json: { result } });
+    return true;
+  });
+  try {
+    const heading = page.getByRole("heading", { name: "Ambient Hook", exact: true });
+    const toggle = heading.getByRole("button", { name: "Ambient Hook", exact: true });
+    const manage = heading.getByRole("button", { name: "Manage Ambient Hooks" });
+    await expect(manage).toHaveCSS("opacity", "0");
+    await toggle.hover();
+    await expect(manage).toHaveCSS("opacity", "1");
+    const arrow = await toggle.locator("svg").boundingBox();
+    const more = await manage.boundingBox();
+    assert.ok(more.x >= arrow.x + arrow.width && more.x < arrow.x + arrow.width + 8);
+    await toggle.click();
+    await expect(toggle).toHaveAttribute("aria-expanded", "false");
+    assert.ok(!calls.some(call => call.command === "ambient_hook_list"));
+    await manage.click();
+    const dialog = page.getByRole("dialog", { name: "Manage Ambient Hooks" });
+    const review = dialog.getByRole("region", { name: "Review PR" });
+    await expect(dialog.getByRole("region")).toHaveCount(3);
+    assert.equal(calls.find(call => call.command === "ambient_hook_list").body.repository, repository);
+    await expect(dialog.getByRole("region", { name: "One time" }).getByRole("button", { name: "Resume" })).toHaveCount(0);
+    await dialog.getByRole("button", { name: /^Needs attention/ }).click();
+    await expect(dialog.getByRole("region")).toHaveCount(1);
+    await expect(dialog).toContainText("Missing script");
+    await dialog.getByRole("button", { name: /^All/ }).click();
+    const search = dialog.getByRole("searchbox");
+    await search.fill("REVIEW");
+    await expect(dialog.getByRole("region")).toHaveCount(1);
+    await search.press("Escape");
+    await expect(search).toHaveValue("");
+    await review.getByRole("button", { name: "Pause" }).click();
+    await expect(review.getByRole("status")).toHaveText("Paused");
+    await review.getByRole("button", { name: "Resume" }).click();
+    await expect(review.getByRole("status")).toHaveText("Enabled");
+    assert.deepEqual(calls.filter(c => c.command === "ambient_hook_pause").map(c => [c.body.hookId, c.body.paused]),
+      [["review", true], ["review", false]]);
+    await review.getByRole("button", { name: "Review PR", exact: true }).click();
+    await expect(review).toContainText("review.requested");
+    await expect(review.getByRole("button", { name: "Sent to conversation" })).toBeVisible();
+    assert.ok(!calls.some(c => c.command === "ambient_hook_artifacts"));
+    await review.getByRole("button", { name: "View files" }).click();
+    await expect(review).toContainText("hook.json");
+    assert.deepEqual(calls.find(c => c.command === "ambient_hook_artifacts").body.hookIds, ["review"]);
+    await dialog.getByRole("button", { name: "New Hook", exact: true }).click();
+    await expect(page.getByRole("dialog", { name: "New Ambient Hook" })).toBeVisible();
+    await page.keyboard.press("Escape");
+    await expect(dialog.getByRole("button", { name: "New Hook", exact: true })).toBeFocused();
+    await page.keyboard.press("Escape");
+    await expect(manage).toBeFocused();
+    await expect(toggle).toHaveAttribute("aria-expanded", "false");
+    await manage.press("Enter");
+    await review.getByRole("button", { name: "Review PR", exact: true }).click();
+    await review.getByRole("button", { name: "Open authoring conversation" }).click();
+    await expect(dialog).toHaveCount(0);
+    await page.locator(".app-shell:not(.landing-active)").waitFor();
+    await toggle.click();
+    await expect(page.locator('.run-item[data-run-id="b"]')).toHaveAttribute("aria-current", "true");
+    assert.deepEqual(errors, []);
+  } finally { await context.close(); }
+});
+
+test("ambienthook manager refreshes empty projects, reports stale state and opens the delivered conversation", async () => {
+  const hook = { id: "check", name: "检查发布", status: "active", authorRunId: "b", activity: [
+    { event: "release", status: "submitted", runId: "a", at: null },
+  ] };
+  let result = [];
+  const { context, page, calls, errors } = await openApp(async (route, command) => {
+    if (command === "bootstrap") await route.fulfill({ json: { result: hookBootstrap } });
+    else if (command === "ambient_hook_runs") await route.fulfill({ json: { result: [{ runId: "b", name: "Ambient Hook" }] } });
+    else if (command === "ambient_hook_list") {
+      if (result) await route.fulfill({ json: { result } });
+      else await route.fulfill({ status: 400, json: { error: "Unavailable" } });
+    } else return false;
+    return true;
+  }, "zh-CN");
+  try {
+    await page.getByRole("heading", { name: "Ambient Hook" }).hover();
+    await page.getByRole("button", { name: "管理 Ambient Hook" }).click();
+    const dialog = page.getByRole("dialog", { name: "管理 Ambient Hook" });
+    await expect(dialog).toContainText("此项目暂无 Hook");
+    await expect(dialog.locator(".hook-manager-empty svg")).toHaveCount(0);
+    await expect(dialog.getByRole("button", { name: "刷新" })).toHaveCount(0);
+    result = [hook];
+    await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+    await expect(dialog.getByRole("button", { name: "检查发布", exact: true })).toHaveAttribute("aria-expanded", "true");
+    const pause = dialog.getByRole("button", { name: "暂停", exact: true });
+    await expect(pause).toBeEnabled();
+    result = null;
+    await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+    await expect(dialog.getByRole("alert")).toContainText("无法加载 Hook");
+    await expect(dialog).toContainText("状态未知");
+    await expect(pause).toBeDisabled();
+    result = [hook];
+    await dialog.getByRole("button", { name: "重试" }).click();
+    await expect(pause).toBeEnabled();
+    await page.setViewportSize({ width: 390, height: 650 });
+    assert.ok(await dialog.evaluate(el => el.scrollWidth <= el.clientWidth));
+    await dialog.getByRole("button", { name: "已发送至对话" }).click();
+    await expect(dialog).toHaveCount(0);
+    await page.setViewportSize({ width: 1250, height: 720 });
+    await expect(page.locator('.run-item[data-run-id="a"]')).toHaveAttribute("aria-current", "true");
+    assert.ok(!calls.some(call => call.command === "ambient_hook_pause"));
+    assert.deepEqual(errors, []);
+  } finally { await context.close(); }
+});
+
+test("ambienthook manager keeps orphaned Hooks reachable, slides between filters and confirms scoped deletion", async () => {
+  const hooks = [
+    { id: "orphan", name: "Review", status: "paused", authorRunId: null },
+    { id: "other", name: "One time", status: "finished", authorRunId: null },
+  ];
+  let failure = "busy";
+  const { context, page, calls, errors } = await openApp(async (route, command, body) => {
+    let result;
+    if (command === "bootstrap") result = hookBootstrap;
+    else if (command === "ambient_hook_runs") result = { runs: [], hasHooks: hooks.length > 0 };
+    else if (command === "ambient_hook_list") result = hooks;
+    else if (command === "ambient_hook_delete") {
+      if (failure) {
+        if (failure === "busy") await route.fulfill({ json: { result: { deleted: false, busy: true } } });
+        else await route.fulfill({ status: 400, json: { error: "Unavailable" } });
+        return true;
+      }
+      hooks.splice(hooks.findIndex(hook => hook.id === body.hookId), 1);
+      result = { deleted: true };
+    } else return false;
+    await route.fulfill({ json: { result } });
+    return true;
+  }, "en", "no-preference");
+  try {
+    const manage = page.getByRole("button", { name: "Manage Ambient Hooks" });
+    await manage.click();
+    const dialog = page.getByRole("dialog", { name: "Manage Ambient Hooks" });
+    const orphan = dialog.getByRole("region", { name: "Review" });
+    await expect(orphan).toBeVisible();
+    const paused = dialog.getByRole("button", { name: /^Paused/ });
+    const positions = await paused.evaluate(async button => {
+      const x = () => Math.round(button.parentElement.querySelector("i").getBoundingClientRect().left);
+      const samples = new Set([x()]);
+      button.click();
+      const start = performance.now();
+      do {
+        await new Promise(requestAnimationFrame);
+        samples.add(x());
+      } while (performance.now() - start < 380);
+      return [...samples];
+    });
+    assert.ok(positions.length > 3, `Expected intermediate underline positions, got ${positions}`);
+    await orphan.getByRole("button", { name: "Review", exact: true }).click();
+    await expect(orphan).toContainText("Authoring conversation deleted or unavailable");
+    await expect(orphan.getByRole("button", { name: "Open authoring conversation" })).toHaveCount(0);
+    const trash = orphan.getByRole("button", { name: /Delete Hook/ });
+    const confirm = page.getByRole("alertdialog", { name: "Delete Hook" });
+    await trash.click();
+    await expect(confirm).toContainText("Review");
+    await expect(confirm).toContainText("entire directory, including configuration, scripts, outputs and local data");
+    await expect(confirm).toContainText("Conversations and files outside that directory are not affected");
+    await expect(confirm.getByRole("button", { name: "Cancel" })).toBeFocused();
+    await page.keyboard.press("Escape");
+    await expect(trash).toBeFocused();
+    assert.ok(!calls.some(c => c.command === "ambient_hook_delete"));
+    await trash.click();
+    await confirm.getByRole("button", { name: "Delete Hook" }).click();
+    await expect(orphan.getByRole("alert")).toContainText("processing an event");
+    failure = "locked";
+    await trash.click();
+    await confirm.getByRole("button", { name: "Delete Hook" }).click();
+    await expect(orphan.getByRole("alert")).toContainText("Could not delete");
+    failure = null;
+    await trash.click();
+    await confirm.getByRole("button", { name: "Delete Hook" }).click();
+    await expect(orphan).toHaveCount(0);
+    assert.deepEqual(calls.filter(c => c.command === "ambient_hook_delete").map(c => [c.body.repository, c.body.hookId]),
+      [[repository, "orphan"], [repository, "orphan"], [repository, "orphan"]]);
+    await dialog.getByRole("button", { name: /^All/ }).click();
+    await dialog.getByRole("button", { name: /Delete Hook.*One time/ }).click();
+    await confirm.getByRole("button", { name: "Delete Hook" }).click();
+    await expect(dialog).toContainText("No Hooks in this project yet");
+    await expect(dialog.locator(".hook-manager-empty svg")).toHaveCount(0);
+    await expect(manage).toHaveCount(0);
+    assert.ok(!calls.some(c => c.command === "delete_run"));
+    assert.deepEqual(errors, []);
+  } finally { await context.close(); }
+});
 
 test("ambienthook tools menu starts Direct and lists only generated artifacts", async () => {
   const directory = "/data/ambient-hooks/owner/hook-123";
@@ -3496,7 +3701,7 @@ test("ambienthook tools menu starts Direct and lists only generated artifacts", 
     await expect(card.getByRole("button", { name: "Refresh" })).toHaveCount(0);
     await button("Copy path: scripts/tools/collect stats.py").click();
     assert.deepEqual(await page.evaluate(() => window.copiedTexts), [files[1]]);
-    await expect(page.getByRole("heading", { name: "Ambient", exact: true })).toBeVisible();
+    await expect(page.getByRole("heading", { name: "Ambient Hook", exact: true })).toBeVisible();
     const writer = page.locator('.run-item[data-run-id="author"]');
     await expect(writer).toHaveCount(1);
     await expect(writer).not.toContainText("hook.json");
@@ -3926,9 +4131,9 @@ test("ambienthook Chinese Direct slash command retries and restores Windows arti
     assert.ok(existing.events[0].instruction.startsWith(`Ambient Hook · ${description}\n\n---`));
     assert.doesNotMatch(existing.events[0].instruction, /该来源对话/);
     assert.ok(!calls.some(c => c.command === "plan_goal_stream"));
-    await expect(page.getByRole("heading", { name: "Ambient", exact: true })).toBeVisible();
+    await expect(page.getByRole("heading", { name: "Ambient Hook", exact: true })).toBeVisible();
     await page.reload();
-    await expect(page.getByRole("heading", { name: "Ambient", exact: true })).toBeVisible();
+    await expect(page.getByRole("heading", { name: "Ambient Hook", exact: true })).toBeVisible();
     await openWriter();
     const card = page.getByRole("region", { name: "Ambient Hook 产物" });
     await expect(card).toContainText(directory);

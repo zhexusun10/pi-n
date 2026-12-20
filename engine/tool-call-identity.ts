@@ -51,6 +51,10 @@ export class ToolCallIds {
     for (const entry of manager.getBranch?.() ?? []) {
       if (entry.type !== 'message' || entry.message.role !== 'assistant') continue;
       for (const part of entry.message.content) if (part.type === 'toolCall') this.seen.add(part.id);
+      const aliases = (entry.message as Assistant & { piNToolIds?: unknown }).piNToolIds;
+      if (Array.isArray(aliases)) for (const pair of aliases) {
+        if (Array.isArray(pair) && typeof pair[1] === 'string') this.seen.add(pair[1]);
+      }
     }
   }
 
@@ -162,6 +166,12 @@ export class ToolCallIds {
     }
     this.originals.clear();
     return this.repair(message, (raw, index) => copies.has(index) ? null : prepared.get(raw));
+  }
+
+  // Commit aliases after every extension has edited the reply. ACP, forks
+  // and the live stream all use the same binding; provider pairs stay raw.
+  aliases() {
+    return [...this.reply.values()].flatMap(({ raw, id }) => raw === id ? [] : [[raw, id]]);
   }
 
   allocate(raw: string) {

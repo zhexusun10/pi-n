@@ -57,6 +57,7 @@ test("background Bash runs across model turns and settles once with its actual o
   const call = { toolName: "bash", toolCallId: "job" };
   const waiting = [
     { type: "tool_execution_start", ...call, args: { command: "test", background: true } },
+    { type: "pi_n_bash_backgrounded", toolCallId: call.toolCallId },
     { type: "agent_end" }, { type: "agent_settled" },
     { type: "message_start", message: { role: "user", content: "continue" } }, start(),
   ];
@@ -76,7 +77,8 @@ test("background Bash runs across model turns and settles once with its actual o
   ] as const) {
     const end = { type: "tool_execution_end", ...call, isError: bashStatus !== "completed",
       result: { content: [{ type: "text", text: "Full output: job.log" }],
-        details: { bashStatus, exitCode, truncation: { truncated: false } } } };
+        details: { bashStatus, exitCode, backgroundStatus: bashStatus === "cancelled" ? "stopped"
+          : bashStatus === "completed" ? "completed" : "failed", truncation: { truncated: false } } } };
     const html = render([...waiting, end], true);
     assert.equal(html.match(/data-testid="tool-call-card"/g)?.length, 1);
     assert.ok(html.includes(`>${label}<`));
@@ -112,7 +114,8 @@ test("steered Bash stays live through follow-ups and replay without rewriting th
   for (const event of waiting) planner = consume({ type: "planner", event }, false).stream!(planner);
   assert.deepEqual(planner.tools.map(t => t.status), ["running", "interrupted"]);
   assert.deepEqual(planner.tools[0].args, args);
-  assert.equal(planner.tools[0].toolPhase, "backgrounded");
+  assert.equal(planner.tools[0].toolPhase, "executing");
+  assert.equal(planner.tools[0].toolDelivery, "background");
   planner = consume({ type: "planner", event: end }, false).stream!(planner);
   assert.equal(planner.tools[0].status, "success");
   assert.equal(planner.tools[0].result, "done");

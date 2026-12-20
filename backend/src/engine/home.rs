@@ -99,12 +99,10 @@ fn launch(
         "--offline",
     ]);
     if slot.role == PiRole::Planner {
-        command.env("PI_N_MODE", "planner").args([
-            "--no-approve",
-            "--no-context-files",
-            "--exclude-tools",
-            &planner_excluded_tools(slot.write_tools),
-        ]);
+        command
+            .env("PI_N_MODE", "planner")
+            .args(["--no-approve", "--no-context-files"])
+            .args(planner_tool_args(slot.write_tools));
     } else {
         command.env("PI_N_MODE", "node").arg("--approve");
     }

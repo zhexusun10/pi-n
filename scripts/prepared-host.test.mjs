@@ -415,7 +415,7 @@ export default function(pi) {
       const target = process.env.CARGO_TARGET_DIR ? resolve(process.env.CARGO_TARGET_DIR) : join(root, 'backend/target');
       const args = ['--mode', 'rpc', '--no-prompt-templates', '--no-themes', '--model', `prepared-test/${role}`,
         '--thinking', 'off', '--session-id', sessionId, '--session-dir', session];
-      if (role === 'planner') args.push('--no-approve', '--exclude-tools', 'ls,find,grep', '--no-context-files',
+      if (role === 'planner') args.push('--no-approve', '--no-context-files',
         '--system-prompt', join(root, 'backend/resources/prompts/planner.md'),
         '--extension', join(root, 'backend/resources/planner.ts'));
       else args.push('--approve');
@@ -529,7 +529,7 @@ export default function(pi) {
         assert.ok(['read', 'write', 'edit', 'bash'].every(tool => tools.includes(tool)));
         assert.ok(!tools.includes('read_graph'), 'graph inspection is Planner-only');
         assert.ok(!tools.includes('switch_workspace'));
-        assert.ok(['ls', 'find', 'grep'].every(tool => !tools.includes(tool)), 'node tool surface excludes ls/find/grep for every project');
+        assert.ok(['ls', 'find', 'grep'].every(tool => !tools.includes(tool)), 'Pi leaves optional search tools inactive by default');
       }
       // Match Rust's Planner/Node steer handoff window before closing RPC.
       await delay(500);

@@ -621,6 +621,33 @@ fn dag_turn_revised_opening_task_edit_locates_the_retry_that_delivered_it() {
 }
 
 #[test]
+fn dag_turn_revised_opening_task_edit_keeps_messages_added_before_retry() {
+    let plan = planned(&["worker"], &[], &[]);
+    let (_temp, _source, mut rt) = adaptive(false, plan, true, 1);
+    let mut other = opening_image();
+    other.data = "BBBB".into();
+    rt.intervene_with_images("worker", "first", Some(vec![opening_image()]))
+        .unwrap();
+    let first = rt.jobs().unwrap().remove(0);
+    pause_prepared_opening(&mut rt, &first);
+    rt.intervene_with_images("worker", "second", Some(vec![other.clone()]))
+        .unwrap();
+    let retry = rt.jobs().unwrap().remove(0);
+    assert!(retry.task.starts_with("worker\n\nfirst\n\n"));
+    assert!(retry.task.ends_with("second"));
+    persist_shared_opening(&mut rt, &retry);
+
+    rt.edit_node_message("worker", &first.execution.id, "worker", "edited", None)
+        .unwrap();
+    rt.state = rt.store.load(&rt.state.run_id).unwrap();
+    let edited = rt.jobs().unwrap().remove(0);
+    assert!(edited.task.starts_with("edited\n\n"));
+    assert!(edited.task.contains("attached images 1-1]\nfirst"));
+    assert!(edited.task.ends_with("attached images 2-2]\nsecond"));
+    assert_eq!(edited.images, Some(vec![opening_image(), other]));
+}
+
+#[test]
 fn dag_turn_revised_opening_task_card_keeps_claimed_messages() {
     let plan = planned(&["worker"], &[], &[]);
     let (_temp, _source, mut rt) = adaptive(false, plan, true, 1);

@@ -109,7 +109,7 @@ export function* replay(cwd, { entries, leafId }) {
     }
     if (!['user', 'assistant'].includes(message.role)) continue;
     const role = message.role === 'user' ? 'user_message' : 'agent_message';
-    const aliases = new Map(message.piNAcpToolIds);
+    const aliases = new Map(message.piNToolIds);
     const blocks = typeof message.content === 'string' ? [text(message.content)] : message.content;
     for (const block of blocks) {
       if (block.type === 'text') yield messageChunk(role, id, text(block.text));
@@ -155,6 +155,10 @@ export class Turn {
         if (block.type === 'thinking' && block.thinking) yield messageChunk('agent_thought', this.messageId, text(block.thinking));
         if (block.type === 'image') yield messageChunk('agent_message', this.messageId, image(block));
       }
+    } else if (type === 'message_end' && message.role === 'toolResult' && message.piNResultBody) {
+      // An ACP update may change content without a second terminal transition.
+      const { content } = toolResult(message.toolCallId, message);
+      yield { sessionUpdate: 'tool_call_update', toolCallId: message.toolCallId, content };
     } else if (type === 'tool_execution_start') {
       // Nested tools and providers without streamed IDs can start here.
       const sessionUpdate = this.calls.has(toolCallId) ? 'tool_call_update' : 'tool_call';

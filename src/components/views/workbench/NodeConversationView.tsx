@@ -58,6 +58,7 @@ export interface NodeConversationViewProps {
   deferOlderNodeAttempts: boolean;
   foregroundExecutionId?: string;
   foregroundExecutionReady: boolean;
+  allowDeferredHistory: boolean;
   collapsedAttemptIds: ReadonlySet<string>;
   openedAttemptIds: ReadonlySet<string>;
   isAttemptExpanded: (exec: Execution, latestId?: string) => boolean;
@@ -163,6 +164,7 @@ export const NodeConversationView: React.FC<NodeConversationViewProps> = ({
   deferOlderNodeAttempts,
   foregroundExecutionId,
   foregroundExecutionReady,
+  allowDeferredHistory,
   collapsedAttemptIds,
   openedAttemptIds,
   isAttemptExpanded,
@@ -347,7 +349,7 @@ export const NodeConversationView: React.FC<NodeConversationViewProps> = ({
                             endOffset={exec.historyEndOffset}
                             loadInPlace={isConversationReady && exec.id === attempts.at(-1)?.id && !openedAttemptIds.has(exec.id)}
                             defer={deferOlderNodeAttempts && exec.outputBytes !== undefined && exec.id !== attempts.at(-1)?.id && exec.status !== "running" && !openedAttemptIds.has(exec.id)}
-                            foregroundReady={isConversationReady && foregroundExecutionReady}
+                            foregroundReady={allowDeferredHistory}
                             onUserResize={handleExpandableContentChange}
                             onInitialOutputReady={handleExecutionOutputReady}
                             onLoadingChange={handleExecutionLoadingChange}

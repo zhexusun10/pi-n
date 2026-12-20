@@ -1,70 +1,47 @@
 //! Providers may reuse a call ID across turns. A fork's display log spans
 //! the entire selected branch, including jobs that outlive their original turn.
 use super::*;
-use std::{borrow::Cow, collections::VecDeque};
+use std::borrow::Cow;
 
 #[derive(Default)]
 pub(super) struct DisplayIds {
-    seen: HashSet<String>,
-    pending: HashMap<String, VecDeque<String>>,
+    // Dispatch IDs are unique within a reply. The RPC owner has already
+    // resolved cross-reply reuse and reserved nested suffixes at dispatch.
+    aliases: HashMap<String, String>,
 }
 
 impl DisplayIds {
-    fn allocate(&mut self, raw: &str) -> String {
-        // Match the live projection. Only Pi children use /<ordinal> suffixes.
-        let nested = raw.rsplit_once('/').is_some_and(|(_, tail)| {
-            !tail.is_empty() && tail.bytes().all(|b| b.is_ascii_digit())
-        });
-        let mut id = if nested {
-            Uuid::new_v4().to_string()
-        } else {
-            raw.to_owned()
-        };
-        while !self.seen.insert(id.clone()) {
-            id = Uuid::new_v4().to_string();
-        }
-        id
-    }
-
     pub(super) fn assistant(&mut self, line: &mut Cow<'_, str>) -> Result<(), String> {
-        // A previous aborted reply can leave declarations without a result.
-        self.pending.clear();
-        if !line.contains("\"toolCall\"") {
+        self.aliases.clear();
+        if !line.contains("\"piNToolIds\"") {
             return Ok(());
         }
         let mut display: Value = serde_json::from_str(line).map_err(|e| e.to_string())?;
-        let mut changed = false;
-        if let Some(parts) = display["message"]["content"].as_array_mut() {
+        let message = &mut display["message"];
+        if let Some(aliases) = message
+            .as_object_mut()
+            .and_then(|msg| msg.remove("piNToolIds"))
+        {
+            let pairs: Vec<(String, String)> =
+                serde_json::from_value(aliases).map_err(|e| e.to_string())?;
+            self.aliases.extend(pairs);
+        }
+        if let Some(parts) = message["content"].as_array_mut() {
             for part in parts.iter_mut().filter(|part| part["type"] == "toolCall") {
-                let Some(raw) = part["id"].as_str().filter(|s| !s.is_empty()) else {
-                    continue;
-                };
-                let id = self.allocate(raw);
-                // Pi persists parallel tool results in declaration order.
-                self.pending
-                    .entry(raw.into())
-                    .or_default()
-                    .push_back(id.clone());
-                if id != raw {
-                    part["id"] = id.into();
-                    changed = true;
+                if let Some(id) = part["id"].as_str().and_then(|raw| self.aliases.get(raw)) {
+                    part["id"] = id.clone().into();
                 }
             }
         }
-        if changed {
-            *line = Cow::Owned(display.to_string());
-        }
+        *line = Cow::Owned(display.to_string());
         Ok(())
     }
 
-    pub(super) fn result(&mut self, raw: &str) -> String {
-        if raw.is_empty() {
-            return String::new();
-        }
-        self.pending
-            .get_mut(raw)
-            .and_then(VecDeque::pop_front)
-            .unwrap_or_else(|| self.allocate(raw))
+    pub(super) fn result(&self, raw: &str) -> String {
+        self.aliases
+            .get(raw)
+            .cloned()
+            .unwrap_or_else(|| raw.to_owned())
     }
 }
 

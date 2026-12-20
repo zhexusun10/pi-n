@@ -1,5 +1,6 @@
 import { isBackgroundScriptCall, isPromotedResult, executionToolCallId, toolCallState, type ExtensionAPI } from './pi-compat.ts';
 import { toolRpcUI } from './tool-execution.ts';
+import { launchId } from './job-events.ts';
 
 type EvidenceUI = { confirm(title: string, message: string, options: { signal: AbortSignal }): Promise<boolean> };
 
@@ -54,9 +55,7 @@ export function registerToolFileEvidence(pi: ExtensionAPI) {
     if (!ui) return;
     // Only a launch receipt defers the second sample to the RPC owner.
     // Fast background commands return inline and still finish here.
-    const details = event.details as { bashStatus?: string; jobId?: string } | undefined;
-    if (event.toolName === 'bash' && !isBackgroundScriptCall(ctx.sessionManager, event.toolCallId) && details?.bashStatus === 'background'
-      && typeof details.jobId === 'string' && details.jobId) return;
+    if (event.toolName === 'bash' && !isBackgroundScriptCall(ctx.sessionManager, event.toolCallId) && launchId(event)) return;
     const request = JSON.stringify({ phase: 'finish', id });
     if (!await observe(ui, request)) discard(ui, id);
   });

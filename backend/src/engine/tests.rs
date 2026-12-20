@@ -74,8 +74,8 @@ fn process_failure_tail_is_bounded_and_preserves_utf8() {
 
 #[test]
 fn planner_file_tools_follow_the_saved_setting() {
-    assert_eq!(planner_excluded_tools(true), "ls,find,grep");
-    assert_eq!(planner_excluded_tools(false), "ls,find,grep,write,edit");
+    assert!(planner_tool_args(true).is_empty());
+    assert_eq!(planner_tool_args(false), ["--exclude-tools", "write,edit"]);
 }
 
 #[cfg(feature = "fixture")]
@@ -370,7 +370,7 @@ args = {'command':'cat input > late.txt', 'background':False}
 emit(type='tool_execution_start', toolCallId='later', toolName='bash', args=args)
 observe('begin', 'later')
 Path('late.txt').write_text('first\n', encoding='utf-8')
-for _ in range(2): emit(type='pi_n_bash_jobs', pending=1, waking=False, toolCallId='later')
+for _ in range(2): emit(type='pi_n_bash_jobs', pending=1, waking=False, toolCallId='later', toolName='bash', jobId='job')
 # A third-party hook can replace the receipt and request an early finish.
 observe('finish', 'later')
 receipt = {'details':{}, 'content':[{'type':'text','text':'receipt-only'}]}
@@ -381,8 +381,9 @@ emit(type='agent_settled')
 observe('discard', 'barrier')
 Path('late.txt').write_text('first\nsecond\n', encoding='utf-8')
 if prompt['message'] == 'crash': sys.exit(1)
-emit(type='pi_n_bash_result', toolCallId='later', isError=True, durationMs=900,
-     result={'details':{'exitCode':7,'bashStatus':'failed','truncation':{'truncated':False}}})
+emit(type='pi_n_bash_result', toolCallId='later', toolName='bash', jobId='job', isError=True, durationMs=900,
+     result={'content':[{'type':'text','text':'failed'}],
+             'details':{'exitCode':7,'bashStatus':'failed','backgroundStatus':'failed','truncation':{'truncated':False}}})
 emit(type='pi_n_bash_jobs', pending=0, waking=False)
 emit(type='message_end', message={'role':'assistant','content':[{'type':'text','text':'Done'}]})
 emit(type='agent_settled')
@@ -1692,23 +1693,29 @@ fn background_jobs_match_execution_and_job_before_settling() {
         let launch = json!({"pending": 2, "toolCallId":call, "toolName":tool, "jobId":job});
         assert_eq!(jobs.update(&launch), Some((call, tool)));
     }
-    assert!(jobs.finish("same", Some("b")).is_none());
-    assert!(jobs.finish("second", None).is_none());
-    assert_eq!(jobs.finish("second", Some("b")), Some("codemode"));
-    assert!(jobs.finish("second", Some("b")).is_none());
-    assert_eq!(jobs.interrupted().collect::<Vec<_>>(), vec![("same", "bash")]);
-    assert_eq!(jobs.finish("same", Some("a")), Some("bash"));
+    assert!(!jobs.finish("same", "b", "bash"));
+    assert!(!jobs.finish("second", "", "codemode"));
+    assert!(!jobs.finish("second", "b", "bash"));
+    assert!(jobs.finish("second", "b", "codemode"));
+    assert!(!jobs.finish("second", "b", "codemode"));
+    assert_eq!(
+        jobs.interrupted().collect::<Vec<_>>(),
+        vec![("same", "bash")]
+    );
+    assert!(jobs.finish("same", "a", "bash"));
 }
 
 #[test]
 fn background_codemode_owns_only_the_script_and_ignores_late_receipts() {
     use serde_json::json;
     let mut jobs = host::BackgroundJobs::default();
-    let launch = json!({"pending":1, "toolCallId":"outer", "toolName":"codemode"});
+    let launch = json!({"pending":1, "jobId":"one", "toolCallId":"outer", "toolName":"codemode"});
     assert_eq!(jobs.update(&launch), Some(("outer", "codemode")));
     assert!(jobs.update(&json!({"pending":1, "toolCallId":"outer"})).is_none());
     assert!(jobs.is_intermediate(&json!({"type":"entry_appended","entry":{
         "type":"custom","customType":"pi-n:background-stop"}})));
+    assert!(jobs.is_intermediate(&json!({"type":"entry_appended","entry":{
+        "type":"custom","customType":"pi-n:background-result"}})));
     let receipt = json!({"type":"tool_execution_end","toolName":"codemode","toolCallId":"outer",
         "result":{"details":{"backgroundStatus":"launched"}}});
     assert_eq!(jobs.interrupted().collect::<Vec<_>>(), vec![("outer", "codemode")]);
@@ -1717,22 +1724,22 @@ fn background_codemode_owns_only_the_script_and_ignores_late_receipts() {
         "toolCallId":"inner","parentToolCallId":"outer"})));
     assert!(jobs.is_intermediate(&json!({"type":"message_end","message":{
         "role":"custom","customType":"codemode-background-result","display":false}})));
-    assert_eq!(jobs.finish("outer", None), Some("codemode"));
+    assert!(jobs.finish("outer", "one", "codemode"));
     assert!(jobs.is_intermediate(&receipt));
-    assert!(jobs.finish("outer", None).is_none());
+    assert!(!jobs.finish("outer", "one", "codemode"));
 }
 
 #[test]
 fn codemode_usage_is_the_only_visible_part_of_a_hidden_receipt() {
     use serde_json::json;
     let mut jobs = host::BackgroundJobs::default();
-    jobs.update(&json!({"pending":1, "toolCallId":"bg", "toolName":"codemode"}));
+    jobs.update(&json!({"pending":1, "jobId":"one", "toolCallId":"bg", "toolName":"codemode"}));
     let receipt = json!({"role":"toolResult", "toolCallId":"bg", "toolName":"codemode",
         "usage":{"input":7, "output":3, "totalTokens":10}, "content":"private receipt"});
     let mut start = json!({"type":"message_start", "message":receipt});
     assert!(!jobs.project(&mut start));
     // A fast completion can precede the delayed message_end.
-    assert_eq!(jobs.finish("bg", None), Some("codemode"));
+    assert!(jobs.finish("bg", "one", "codemode"));
     let mut end = json!({"type":"message_end", "message":receipt});
     assert!(jobs.project(&mut end));
     assert_eq!(
@@ -1745,14 +1752,14 @@ fn codemode_usage_is_the_only_visible_part_of_a_hidden_receipt() {
 #[test]
 fn background_bash_ignores_duplicate_completions_and_late_receipts() {
     let mut jobs = host::BackgroundJobs::default();
-    let launch = serde_json::json!({"pending":1, "toolCallId":"slow"});
+    let launch = serde_json::json!({"pending":1, "jobId":"one", "toolName":"bash", "toolCallId":"slow"});
     let receipt = serde_json::json!({"type":"tool_execution_end","toolName":"bash","toolCallId":"slow"});
     assert_eq!(jobs.update(&launch), Some(("slow", "bash")));
     assert_eq!(jobs.interrupted().collect::<Vec<_>>(), vec![("slow", "bash")]);
-    assert!(jobs.finish("unrelated", None).is_none());
-    assert_eq!(jobs.finish("slow", None), Some("bash"));
+    assert!(!jobs.finish("unrelated", "one", "bash"));
+    assert!(jobs.finish("slow", "one", "bash"));
     assert_eq!(jobs.update(&launch), None);
-    assert!(jobs.finish("slow", None).is_none());
+    assert!(!jobs.finish("slow", "one", "bash"));
     assert!(jobs.is_intermediate(&receipt));
     assert!(jobs.interrupted().next().is_none());
     assert!(!jobs.is_intermediate(&serde_json::json!({"type":"tool_execution_start","toolCallId":"slow"})));
@@ -1797,6 +1804,11 @@ if scenario == 'lost':
     emit(type='agent_start')
     sys.exit(0) # clean exit with no new assistant message
 if scenario == 'error': emit(type='pi_n_bash_jobs', pending=0, waking=False, failed=True)
+if scenario == 'storage':
+    emit(type='pi_n_bash_jobs', pending=0, waking=True, storageFailed=True)
+    emit(type='agent_start')
+    answer('delivered')
+    emit(type='pi_n_bash_jobs', pending=0, waking=False)
 if scenario in ('partial_delivery', 'retry'):
     # One wake is still in progress after another job's delivery resolves.
     emit(type='pi_n_bash_jobs', pending=0, waking=True, failed=scenario == 'partial_delivery')
@@ -1852,6 +1864,7 @@ sys.stdin.read()
     assert!(launch("crash").unwrap_err().contains("background jobs"));
     assert!(launch("lost").unwrap_err().contains("background jobs"));
     assert!(launch("error").unwrap_err().contains("deliver"));
+    assert!(launch("storage").unwrap_err().contains("save"));
     assert!(launch("partial_delivery").unwrap_err().contains("deliver"));
     assert_eq!(launch("retry").unwrap(), "recovered");
 }

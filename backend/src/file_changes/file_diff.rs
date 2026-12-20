@@ -1058,9 +1058,7 @@ impl TranscriptDiffAccumulator {
                         if !id.is_empty() {
                             settled_ids.insert(id.to_string());
                         }
-                        let exit_code = msg["details"]["exitCode"].as_i64();
-                        let is_error = msg["isError"].as_bool().unwrap_or(false)
-                            || exit_code.is_some_and(|code| code != 0);
+                        let is_error = msg["isError"] == true;
                         if let Some(op) = pending_ops.remove(id) {
                             if !is_error {
                                 self.committed.push(op);

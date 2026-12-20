@@ -82,22 +82,49 @@ impl Snapshot {
                 .ok()
                 .map(|i| &self.events[i])
         };
-        let Some(EventKind::Started {
-            execution,
-            message_sequences: Some(claims),
-            ..
-        }) = event(start).map(|e| &e.kind)
+        // The cut is the delivering Started. Earlier unstarted attempts
+        // claimed the prefix of its input, each only once.
+        let Ok(end) = self.events.binary_search_by_key(&start, |e| e.sequence) else {
+            return Vec::new();
+        };
+        let EventKind::Started {
+            execution: last, ..
+        } = &self.events[end].kind
         else {
             return Vec::new();
         };
-        if execution.id != id {
-            return Vec::new();
+        let mut messages = Vec::new();
+        for entry in self.events[..=end].iter().rev() {
+            let EventKind::Started {
+                execution,
+                message_sequences,
+                ..
+            } = &entry.kind
+            else {
+                continue;
+            };
+            if execution.node != last.node {
+                continue;
+            }
+            if execution.session_id != last.session_id {
+                break;
+            }
+            let Some(claims) = message_sequences else {
+                return Vec::new();
+            };
+            for &seq in claims.iter().rev() {
+                let Some(message) = event(seq).and_then(|e| e.queued_node_message(&last.node))
+                else {
+                    return Vec::new();
+                };
+                messages.push(message);
+            }
+            if execution.id == id {
+                messages.reverse();
+                return messages;
+            }
         }
-        claims
-            .iter()
-            .map(|&seq| event(seq)?.queued_node_message(&execution.node))
-            .collect::<Option<Vec<_>>>()
-            .unwrap_or_default()
+        Vec::new()
     }
 
     /// A DAG follow-up still needs scheduling during private preflight and

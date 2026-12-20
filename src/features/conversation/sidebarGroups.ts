@@ -6,6 +6,7 @@ interface GroupOptions {
   archivedRunIds?: ReadonlySet<string>;
   showArchivedRuns: boolean;
   hookRuns?: ReadonlySet<string>;
+  hasProjectHooks?: boolean;
   pinnedRuns: Readonly<Record<string, PinDotColor>>;
   runSections?: Readonly<Record<string, string>>;
   workspaceSections?: readonly string[];
@@ -22,7 +23,7 @@ export const sectionKey = (name: string) => `section:${name}`;
 
 /** Preserve the saved drag order within each group. Calendar days, not 24-hour
  * durations, keep local midnight stable across daylight saving transitions. */
-export function groupSidebarRuns({ runs, archivedRunIds, showArchivedRuns, hookRuns,
+export function groupSidebarRuns({ runs, archivedRunIds, showArchivedRuns, hookRuns, hasProjectHooks,
   pinnedRuns, runSections = {}, workspaceSections = [], collapsedGroups, runCardKeys, runUpdatedAt, today }: GroupOptions) {
   const yesterday = new Date(today);
   yesterday.setDate(yesterday.getDate() - 1);
@@ -52,11 +53,14 @@ export function groupSidebarRuns({ runs, archivedRunIds, showArchivedRuns, hookR
   let start = 0;
   let total = 0;
   function add(label: string, ids: string[], isSection = false) {
-    if (!ids.length && !isSection) return;
     const key = isSection ? sectionKey(label) : showArchivedRuns ? `archive:${label}` : label;
-    const folded = collapsed.has(key);
+    // Deleting, archiving or pinning the last writer must not strand a live Hook.
+    const managerOnly = key === 'Ambient' && !ids.length && hasProjectHooks;
+    if (!ids.length && !isSection && !managerOnly) return;
+    const folded = !managerOnly && collapsed.has(key);
     // Drag offsets and multi-select refer only to cards currently on screen.
-    groups.push({ key, label, isSection, collapsed: folded, ids: folded ? [] : ids, start });
+    // Preserve the persisted fold key and literal names of custom sections.
+    groups.push({ key, label: key === 'Ambient' ? 'Ambient Hook' : label, isSection, collapsed: folded, ids: folded ? [] : ids, start });
     total += ids.length;
     if (!folded) start += ids.length;
   }

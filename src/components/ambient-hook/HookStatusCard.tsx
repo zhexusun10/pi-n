@@ -48,7 +48,14 @@ function HookPanel({ expanded, children }: { expanded: boolean; children: ReactN
   </div>;
 }
 
-function listenerWarning(item: HookListenerRuntime) {
+export function HookStatusBadge({ status }: { status: keyof typeof statusLabels }) {
+  return <span className="ambient-hook-status" data-status={status} role="status">
+    {status === "finished" ? <CircleCheck size={12} /> : status === "invalid" || status === "degraded" ? <CircleAlert size={12} /> : <i />}
+    {t(statusLabels[status])}
+  </span>;
+}
+
+export function listenerWarning(item: HookListenerRuntime) {
   const zh = locale === "zh-CN";
   const prefix = (zh ? "监听器 " : "Listener ") + (item.index + 1) + (zh ? "：" : ": ");
   if (item.issue === "restart-failed") return prefix + (zh ? "重启失败，正在重试。" : "Restart failed. Retrying.");
@@ -64,11 +71,11 @@ function listenerWarning(item: HookListenerRuntime) {
   }
 }
 
-function Activity({ item, openRun }: { item: HookActivity; openRun?: (id: string) => void }) {
+export function Activity({ item, openRun }: { item: HookActivity; openRun?: (id: string) => void }) {
   const time = item.at != null ? new Date(item.at * 1000) : null;
   const text = t(outcomes[item.status] ?? outcomes.unknown);
   const id = item.runId;
-  return <div className="ambient-hook-receipt" data-outcome={item.status}>
+  return <span className="ambient-hook-receipt" data-outcome={item.status}>
     {time && <time dateTime={time.toISOString()} aria-label={time.toLocaleString(locale)}>
       {time.toLocaleString(locale, { year: time.getFullYear() === new Date().getFullYear() ? undefined : "numeric",
         month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" })}
@@ -76,7 +83,16 @@ function Activity({ item, openRun }: { item: HookActivity; openRun?: (id: string
     {id && openRun && item.status === "submitted"
       ? <button type="button" onClick={() => openRun(id)}>{text}<ArrowUpRight size={13} /></button>
       : <span>{text}{item.status === "failed" && item.error ? ` · ${item.error}` : ""}</span>}
-  </div>;
+  </span>;
+}
+
+export function HookHistory({ activity, openRun }: { activity: HookActivity[]; openRun?: (id: string) => void }) {
+  return <ol className="ambient-hook-history">
+    {activity.map((item, i) => <li key={i}>
+      <code>{item.event}</code>
+      <Activity item={item} openRun={openRun} />
+    </li>)}
+  </ol>;
 }
 
 export function HookStatusCard({ group, repository, runId, locked, stale, visible, confirmedPause, refresh,
@@ -154,10 +170,7 @@ export function HookStatusCard({ group, repository, runId, locked, stale, visibl
       <div className="ambient-hook-overview">
         <div className="ambient-hook-title">
           <strong dir="auto">{title}</strong>
-          {badge && <span className="ambient-hook-status" data-status={badge} role="status">
-            {finished ? <CircleCheck size={12} /> : badge === "invalid" || badge === "degraded" ? <CircleAlert size={12} /> : <i />}
-            {t(statusLabels[badge])}
-          </span>}
+          {badge && <HookStatusBadge status={badge} />}
         </div>
         {finished ? <p>{locale === "zh-CN"
           ? "此 Hook 不再接收事件。如需重新运行，请新建 Hook。"
@@ -189,12 +202,7 @@ export function HookStatusCard({ group, repository, runId, locked, stale, visibl
       </div>
       <HookPanel expanded={panel === "files"}>{children}</HookPanel>
       <HookPanel expanded={panel === "activity"}>
-        <ol className="ambient-hook-history">
-          {activity.map((item, i) => <li key={i}>
-            <code>{item.event}</code>
-            <Activity item={item} openRun={context?.openHookRun} />
-          </li>)}
-        </ol>
+        <HookHistory activity={activity} openRun={context?.openHookRun} />
       </HookPanel>
       <HookPanel expanded={!finished && panel === "edit" && !!definition}>
         <form className="ambient-hook-edit" onSubmit={event => { event.preventDefault(); void edit(); }}>

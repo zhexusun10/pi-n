@@ -18,7 +18,7 @@ export function useRunOperations(snapshots: RunSnapshotStore, index: Conversatio
     const status = await runtimeService.repositoryStatus(repository);
     if (!status.valid) throw new Error(status.error || t("项目绑定已失效，请重新选择目录。"));
   };
-  const [modal, setModal] = useState<"settings" | "editor" | "approval" | "search" | null>(null);
+  const [modal, setModal] = useState<"settings" | "editor" | "approval" | "search" | "hooks" | null>(null);
   const [confirmModal, setConfirmModal] = useState<ConfirmModalState | null>(null);
   const [error, setError] = useState("");
   const [pendingResume, setPendingResume] = useState<{ runId: string; generation: number; error: string } | null>(null);

@@ -342,19 +342,16 @@
 
 .transcript-history-status {
   height: 24px;
-  line-height: 24px;
+  display: grid;
+  place-items: center;
   color: var(--text-secondary);
-  font-size: 12px;
-  white-space: nowrap;
   overflow: hidden;
-  text-overflow: ellipsis;
 }
 
 /* Callers that opt out of an idle reserved line collapse it until the loading
-   label is actually visible, avoiding a blank band between messages. */
+   indicator is actually visible, avoiding a blank band between messages. */
 .transcript-history-status.collapsed {
   height: 0;
-  line-height: 0;
 }
 
 .transcript-loading {
@@ -370,6 +367,7 @@
 }
 
 @media (prefers-reduced-motion: reduce) {
+  .transcript-history-status .spin,
   .transcript-loading .spin {
     animation: none;
   }

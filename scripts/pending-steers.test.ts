@@ -110,6 +110,9 @@ test("Ambient Hook titles distinguish literal text from a truncated authoring re
     const exact = title.padEnd(512, "x");
     assert.equal(ambientHookSummary(exact, true), exact);
   }
+  // The cutoff counts Unicode characters, not UTF-16 code units.
+  const ordinary = prefix + "docs\n\n---\n\n" + "𠮷".repeat(260) + "…";
+  assert.equal(ambientHookSummary(ordinary, true), ordinary);
   const long = prefix + "x".repeat(512);
   assert.equal(ambientHookSummary(long.slice(0, 512) + "…", true), long.slice(prefix.length, 512) + "…");
   const guide = prefix + "Watch CI\n\n---\n\n" + "x".repeat(512);

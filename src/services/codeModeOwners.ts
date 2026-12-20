@@ -24,7 +24,7 @@ export function codeModeOwners(rows: TranscriptItem[], boundaries?: ReadonlySet<
         children.push(index);
         descendants.set(row.parentToolCallId, children);
       } else if (row.toolName === "codemode" && row.toolCallId && !row.parentToolCallId &&
-                 (!acrossTurns || row.backgroundScript)) {
+                 (!acrossTurns || row.toolDelivery === "background")) {
         owners.set(row.toolCallId, index);
         for (const recorded of row.codeModeChildren ?? []) {
           if (!calls.has(recorded.id)) owners.set(recorded.id, index);
@@ -58,11 +58,11 @@ export function codeModeOwners(rows: TranscriptItem[], boundaries?: ReadonlySet<
       }
       turn = index;
     }
-    if (row?.backgroundScript) hasBackground = true;
+    if (row?.toolName === "codemode" && row.toolDelivery === "background") hasBackground = true;
   }
   return nested;
 }
 
 export function isActiveCodeModeScript(item: TranscriptItem) {
-  return item.backgroundScript === true && item.status === "background";
+  return item.toolName === "codemode" && item.toolDelivery === "background" && item.status === "background";
 }

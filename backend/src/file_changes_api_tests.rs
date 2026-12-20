@@ -2,7 +2,9 @@ use super::*;
 
 // Other tests deliberately hold the process-wide display cache. Like the UI,
 // retry only its explicit contention response, not validation or routing errors.
-fn read_changes(mut query: impl FnMut() -> ApiResult<serde_json::Value>) -> serde_json::Value {
+pub(super) fn read_changes(
+    mut query: impl FnMut() -> ApiResult<serde_json::Value>,
+) -> serde_json::Value {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
     loop {
         match query() {

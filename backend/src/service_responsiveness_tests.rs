@@ -274,13 +274,14 @@ fn historical_queries_navigation_prefetch_and_transcripts_leave_no_live_service(
     stored_execution_run(&service, "history", "work");
     let read = |command| {
         let body = json!({"runId":"history", "executionId":"work", "detail":"metadata"});
-        let scoped = api_service(&service, command, &body).unwrap();
-        dispatch(&scoped, command, body).unwrap()
+        let scoped = api_service(&service, command, &body)?;
+        dispatch(&scoped, command, body)
     };
     let before = history("history".into(), &service).unwrap();
-    assert_eq!(read("snapshot")["runId"], "history");
-    assert_eq!(read("get_execution_output")["content"], "history output");
-    assert_eq!(read("get_file_changes")["runId"], "history");
+    assert_eq!(read("snapshot").unwrap()["runId"], "history");
+    assert_eq!(read("get_execution_output").unwrap()["content"], "history output");
+    let changes = file_changes_api_tests::read_changes(|| read("get_file_changes"));
+    assert_eq!(changes["runId"], "history");
     assert!(indexed(temp.path(), "history").unwrap().is_none());
     assert_eq!(history("history".into(), &service).unwrap().events.len(), before.events.len());
     // A real poll must still send interrupted writers through recovery, and

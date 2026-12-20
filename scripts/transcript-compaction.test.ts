@@ -45,6 +45,52 @@ const parse = (events: unknown[], state = freshState()) =>
     { showUserTurns: false, skipFirstUser: false },
   );
 
+test("final assistant calls retire removed stream placeholders in Planner, replay and prepended pages", () => {
+  const a = { type: "toolCall", name: "read", id: "dup", arguments: { path: "a" } } as const;
+  const b = { ...a, id: "repaired", arguments: { path: "b" } };
+  const start = { type: "message_start", message: { role: "assistant" } } as const;
+  const updates = [a, b].map((toolCall, contentIndex) => ({
+    type: "message_update", assistantMessageEvent: { type: "toolcall_end", contentIndex, toolCall },
+  } as const));
+  const end = { type: "message_end", message: { role: "assistant", stopReason: "toolUse", content: [b] } } as const;
+  const events = [start, ...updates, end,
+    { type: "tool_execution_start", toolName: "read", toolCallId: b.id, args: b.arguments },
+    { type: "tool_execution_end", toolName: "read", toolCallId: b.id, result: { content: [] } },
+    { type: "agent_end" },
+  ] as const;
+  const consume = createPlannerTurn();
+  let live = initialPlannerStream;
+  for (const event of events) live = consume({ type: "planner", event }, true).stream!(live);
+  assert.deepEqual(live.tools.map(item => [item.toolCallId, item.status]), [[b.id, "success"]]);
+  const options = { showUserTurns: false, skipFirstUser: false };
+  const lines = events.map(line);
+  for (let split = 0; split <= lines.length; split++) {
+    const state = freshState(), pending = new Map();
+    const front = parseTranscriptChunkLines(lines.slice(0, split), [], pending, state, options);
+    const full = parseTranscriptChunkLines(lines.slice(split), front.currentItems, pending, state, options);
+    assert.deepEqual(full.currentItems.map(item => [item.toolCallId, item.status]), [[b.id, "success"]]);
+    assert.equal(pending.size, 0);
+    const tailState = freshState();
+    const tail = parseTranscriptChunkLines(lines.slice(split), [], pending, tailState, options);
+    const merged = parsePrependedTranscriptChunk(lines.slice(0, split), 0, tail.currentItems, pending, tailState, options);
+    assert.deepEqual(merged.map(item => [item.toolCallId, item.status]), [[b.id, "success"]]);
+    assert.equal(pending.size, 0);
+  }
+  // Page back while B is still streaming, then receive the authoritative reply.
+  const state = freshState(), pending = new Map();
+  const partial = parseTranscriptChunkLines(lines.slice(2, 3), [], pending, state, options);
+  const joined = parsePrependedTranscriptChunk(lines.slice(0, 2), 0, partial.currentItems, pending, state, options);
+  const result = parseTranscriptChunkLines(lines.slice(3), joined, pending, state, options);
+  assert.deepEqual(result.currentItems.map(item => item.toolCallId), [b.id]);
+  assert.equal(pending.size, 0);
+  const removedAll = parse([start, { type: "message_update", assistantMessageEvent: {
+    type: "toolcall_start", contentIndex: 0, toolName: "read",
+  } }, { type: "message_end", message: { role: "assistant", stopReason: "stop", content: [] } }]);
+  assert.deepEqual(removedAll.currentItems, []);
+  const aborted = parse([start, updates[0], { type: "message_end", message: { role: "assistant", stopReason: "aborted", content: [] } }]);
+  assert.equal(aborted.currentItems[0].status, "interrupted");
+});
+
 test("Code Mode keeps caught MCP failures without executions in Planner and session replay", () => {
   const script = { toolName: "codemode", toolCallId: "script" };
   const missing = { id: "script/?", name: "docs__search", status: "error", args: "private", error: "connection refused" };

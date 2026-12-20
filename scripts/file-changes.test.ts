@@ -84,6 +84,8 @@ test("file activity creation agrees across raw and compact output", () => {
     assert.equal(replayWrite(evidence).text, "Created actual.txt");
     assert.equal(replayWrite({ ...evidence, result: { details: { piNCreatedFile: false } } }).text, "Wrote actual.txt");
     assert.equal(replayWrite({ ...evidence, piNFileCoverageIncomplete: true }).text, "Wrote actual.txt");
+    const filtered = replayWrite({ ...evidence, isError: true, piNFileMutationApplied: true });
+    assert.equal(filtered.text, "Created actual.txt");
     const failed = replayWrite({ ...evidence, isError: true });
     assert.equal(failed.text, "Wrote requested.txt");
     assert.equal(failed.hasError, false);

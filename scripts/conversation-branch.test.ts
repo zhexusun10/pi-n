@@ -291,6 +291,24 @@ test('pre-start queued messages remain visible after dispatch and replay without
   assert.deepEqual(visible(state), [newMessage], 'only claims from the active conversation survive a fresh restart');
 });
 
+test('editing a graph task keeps queued messages on the replacement execution', () => {
+  const message: GraphEvent = { sequence: 1, timestamp: 1, type: 'node_messaged', node: 'task', queued: true, instruction: 'constraint' };
+  const state: Snapshot = { ...emptySnapshot,
+    nodes: { task: { status: 'dirty', revision: 2, head: '', instruction: 'updated', error: null,
+      pendingMessages: [{ sequence: 1, instruction: 'constraint' }] } },
+    events: [message,
+      { sequence: 2, timestamp: 2, type: 'started', execution: { id: 'old', node: 'task' }, message_sequences: [1] },
+      { sequence: 3, timestamp: 3, type: 'conversation_edited', target: 'task', nodes: ['task'],
+        first_turn: true, from_execution_id: 'old', from_event_sequence: 2, instruction: 'updated' }],
+    supersededExecutionIds: ['old'],
+  };
+  assert.equal(executionIdForMessage(state, message), undefined);
+  state.nodes.task.pendingMessages = [];
+  state.events.push({ sequence: 4, timestamp: 4, type: 'started', execution: { id: 'new', node: 'task' }, message_sequences: [1] });
+  assert.deepEqual(activeNodeConversationEvents(state, 'task').filter(event => event.queued), [message]);
+  assert.equal(executionIdForMessage(state, message), 'new');
+});
+
 test('edited messages point at the new active execution, not the superseded anchor', () => {
   const state: Snapshot = {
     ...emptySnapshot,

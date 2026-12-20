@@ -19,6 +19,38 @@ export function findToolCallIndex(items: readonly TranscriptItem[], toolCallId?:
     (!item.toolCallId || !toolCallId || item.toolCallId === toolCallId));
 }
 
+/** Only a complete assistant reply can withdraw a streamed call. Incomplete
+ * streams keep their placeholders so settlement can mark them interrupted. */
+export function finalToolCallIds(message: { content?: unknown; stopReason?: string }): Set<string> | null {
+  if (!Array.isArray(message.content) || message.stopReason === "aborted" ||
+      message.stopReason === "error" || message.stopReason === "length") return null;
+  const ids = new Set<string>();
+  for (const part of message.content) {
+    if (part?.type !== "toolCall") continue;
+    if (!part.id) return null; // A legacy provider may only identify the block by position.
+    ids.add(part.id);
+  }
+  return ids;
+}
+
+/** An extension can remove or replace calls between toolcall_end and dispatch.
+ * Keep executed calls, nested work and every earlier reply independent. */
+export function pruneToolPlaceholders(items: TranscriptItem[], start: number, ids: ReadonlySet<string> | null,
+  pending?: Map<string, TranscriptItem>): TranscriptItem[] {
+  if (!ids) return items;
+  let kept: TranscriptItem[] | undefined;
+  for (let index = start; index < items.length; index++) {
+    const item = items[index];
+    if (item.type === "tool_call" && item.status === "running" && !item.parentToolCallId &&
+        (item.toolPhase === "generating" || item.toolPhase === "pending") &&
+        (item.toolCallId ? !ids.has(item.toolCallId) : ids.size === 0)) {
+      kept ??= items.slice(0, index);
+      if (item.toolCallId) pending?.delete(item.toolCallId);
+    } else kept?.push(item);
+  }
+  return kept ?? items;
+}
+
 /** Match the compact projection for raw Pi session entries, including pending
  * MCP failures and model calls that never produced child execution events. */
 export function codeModeSummary(toolName: string, details?: {

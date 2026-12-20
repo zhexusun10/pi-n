@@ -12,7 +12,7 @@ import {
   type NoticeTrackerState,
 } from "./transcriptNotices";
 import { settleInterruptedItems } from "./transcriptSettle";
-import { codeModeSummary, upsertToolCall, toolNameUpdate } from "./toolCallUpdates";
+import { codeModeSummary, finalToolCallIds, pruneToolPlaceholders, upsertToolCall, toolNameUpdate } from "./toolCallUpdates";
 import { settledFileActivity } from "./fileChangeActivity";
 import { backgroundToolFields, toolReadImage, toolResultStatus } from "./toolOutput";
 import { appendItemDelta, backfillAssistantText, markAssistantReply, markFirstText } from "./transcriptUpdates";
@@ -255,7 +255,8 @@ export function applyPlannerAssistantMessageEnd(
   const failureStopReason = message?.stopReason;
   const failureMessage = message?.errorMessage;
   const content = Array.isArray(message?.content) ? message.content : [];
-  let items = finalizeThinkingItems(prev.items, content, prev.plannerMessageStart);
+  const retained = pruneToolPlaceholders(prev.items, prev.plannerMessageStart, finalToolCallIds(message));
+  let items = finalizeThinkingItems(retained, content, prev.plannerMessageStart);
   const replyText = content.filter((part: any) => part?.type === "text").map((part: any) => part.text ?? "").join("");
   const { text, added } = backfillAssistantText(items, prev.plannerMessageStart, replyText);
   markFirstText(items, prev.plannerMessageStart, timing);

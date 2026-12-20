@@ -1,6 +1,6 @@
 //! A turn's intent governs its incoming edges and review protocol. A retry
 //! keeps the intent of its own attempt, even across workspace changes.
-use super::{EventKind, FailureKind, NodeState, Snapshot};
+use super::{Event, EventKind, FailureKind, NodeState, PendingNodeMessage, Snapshot};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum TurnIntent {
@@ -48,7 +48,58 @@ impl NodeState {
     }
 }
 
+impl Event {
+    pub(super) fn queued_node_message(&self, target: &str) -> Option<PendingNodeMessage> {
+        let EventKind::NodeMessaged {
+            node,
+            instruction,
+            images,
+            literal_slash,
+            queued: true,
+            ..
+        } = &self.kind
+        else {
+            return None;
+        };
+        (node == target).then(|| PendingNodeMessage {
+            sequence: self.sequence,
+            literal_slash: *literal_slash,
+            instruction: instruction.clone(),
+            images: images.clone(),
+            source_direct: false,
+            shared_workspace: false,
+        })
+    }
+}
+
 impl Snapshot {
+    /// Only passive messages claimed by this exact opening can accompany a
+    /// task edit. Never pick up subsequent steers or other turns by text.
+    pub(crate) fn claimed_task_messages(&self, start: i64, id: &str) -> Vec<PendingNodeMessage> {
+        let event = |seq: i64| {
+            self.events
+                .binary_search_by_key(&seq, |e| e.sequence)
+                .ok()
+                .map(|i| &self.events[i])
+        };
+        let Some(EventKind::Started {
+            execution,
+            message_sequences: Some(claims),
+            ..
+        }) = event(start).map(|e| &e.kind)
+        else {
+            return Vec::new();
+        };
+        if execution.id != id {
+            return Vec::new();
+        }
+        claims
+            .iter()
+            .map(|&seq| event(seq)?.queued_node_message(&execution.node))
+            .collect::<Option<Vec<_>>>()
+            .unwrap_or_default()
+    }
+
     /// A DAG follow-up still needs scheduling during private preflight and
     /// between Finished and delivery. Legacy follow-ups can end in this phase.
     pub(crate) fn scheduling_in_progress(&self) -> bool {

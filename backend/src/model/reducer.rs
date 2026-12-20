@@ -587,26 +587,12 @@ pub(crate) fn project_event(state: &mut Snapshot, event: &Event) -> bool {
         | EventKind::NodeInputBound { .. }
         | EventKind::SteersWithdrawn { .. }
         | EventKind::QueueWithdrawalRecorded { .. } => {}
-        EventKind::NodeMessaged {
-            node,
-            literal_slash,
-            instruction,
-            images,
-            queued,
-            ..
-        } => {
-            if *queued {
-                // Passive input must not replace feedback/history directives,
-                // bump a revision, revive blocked work, or unpause the Run.
+        EventKind::NodeMessaged { node, .. } => {
+            // Passive input must not replace feedback/history directives,
+            // bump a revision, revive blocked work, or unpause the Run.
+            if let Some(message) = event.queued_node_message(node) {
                 let node = state.nodes.get_mut(node).expect("validated message target");
-                node.pending_messages.push(PendingNodeMessage {
-                    sequence: event.sequence,
-                    literal_slash: *literal_slash,
-                    instruction: instruction.clone(),
-                    images: images.clone(),
-                    source_direct: false,
-                    shared_workspace: false,
-                });
+                node.pending_messages.push(message);
             }
         }
         EventKind::Steered { .. } => {
@@ -1143,11 +1129,19 @@ pub(crate) fn project_event(state: &mut Snapshot, event: &Event) -> bool {
             instruction,
             images,
             from_execution_id,
+            from_event_sequence,
             first_turn,
             source_direct,
             ..
         } => {
             state.stop_requested = false;
+            // A task-only edit cuts at Started, leaving the earlier queued
+            // constraints intact. A whole-turn edit cuts at the first claim.
+            let mut retained = if *first_turn && state.plan_type.as_deref() == Some("graph") {
+                state.claimed_task_messages(*from_event_sequence, from_execution_id)
+            } else {
+                Vec::new()
+            };
             let anchor_index = state
                 .executions
                 .iter()
@@ -1187,6 +1181,7 @@ pub(crate) fn project_event(state: &mut Snapshot, event: &Event) -> bool {
                 node.source_direct_recovery = *source_direct && name == target;
                 node.pending_messages.clear();
                 if name == target {
+                    node.pending_messages = std::mem::take(&mut retained);
                     node.baseline_head = (!*source_direct).then(|| node.head.clone()).flatten();
                     node.head = Some(if *source_direct {
                         String::new()

@@ -23,9 +23,8 @@ export function indexExecutionEvents(events: readonly GraphEvent[]) {
         else starts.set(node, [event]);
         if (event.message_sequences?.length) {
           const claimed = claims.get(node) ?? new Map<number, string>();
-          for (const sequence of event.message_sequences) {
-            if (!claimed.has(sequence)) claimed.set(sequence, event.execution.id);
-          }
+          // A task edit can return the same queued messages to the replacement turn.
+          for (const sequence of event.message_sequences) claimed.set(sequence, event.execution.id);
           claims.set(node, claimed);
         }
         break;
@@ -56,11 +55,11 @@ export function indexExecutionEvents(events: readonly GraphEvent[]) {
     const node = event.target ?? event.node;
     if (!node) return;
     const claim = claims.get(node)?.get(event.sequence);
-    if (claim) return claim;
-    // Unclaimed messages must not drift onto the next retry. Only edits have
-    // an explicit boundary, and only after leaving the pending queue.
-    if (event.type !== "conversation_edited" || nodes[node]?.pendingMessages?.some(m => m.sequence === event.sequence)) return;
-    return starts.get(node)?.find(start => start.sequence > event.sequence)?.execution?.id;
+    // Only edits can fall back to the next start. A restored message is
+    // unbound until a new Started explicitly claims it.
+    if (!claim && event.type !== "conversation_edited") return;
+    if (nodes[node]?.pendingMessages?.some(m => m.sequence === event.sequence)) return;
+    return claim ?? starts.get(node)?.find(start => start.sequence > event.sequence)?.execution?.id;
   }
   return { bySequence, executionId, steers, stopped, firstTurnEdits, serialImages, receiptFor: nodeSteerReceipts(receipts) };
 }

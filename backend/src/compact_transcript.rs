@@ -15,7 +15,9 @@
 //! - `hydrate_raw_slice`: materializes selected raw byte ranges on demand with
 //!   server-side 100 KiB display truncation matching the frontend preview cap.
 
-use crate::file_changes::operations::{compact_file_changes, INCOMPLETE as FILE_COVERAGE_INCOMPLETE};
+use crate::file_changes::operations::{
+    compact_file_changes, INCOMPLETE as FILE_COVERAGE_INCOMPLETE, MUTATION_APPLIED,
+};
 use serde_json::{json, Map, Value};
 use std::collections::HashSet;
 
@@ -924,6 +926,9 @@ fn project_file_activity(
     let Some(tool @ ("write" | "edit")) = event.get("toolName").and_then(Value::as_str) else {
         return; // Bash activity uses the command, even when it measured file changes.
     };
+    if event.get(MUTATION_APPLIED) == Some(&Value::Bool(true)) {
+        out.insert(MUTATION_APPLIED.into(), Value::Bool(true));
+    }
     let changes = compact_file_changes(event);
     let incomplete = event.get(FILE_COVERAGE_INCOMPLETE) == Some(&Value::Bool(true));
     if tool == "write" {
@@ -2457,6 +2462,9 @@ mod tests {
         let end = |id: &str, tool: &str, evidence: Value| {
             json!({"type":"tool_execution_end", "toolName":tool, "toolCallId":id, "piNFileEvidence":evidence})
         };
+        let mut filtered = end("filtered", "write", added.clone());
+        filtered["isError"] = json!(true);
+        filtered[MUTATION_APPLIED] = json!(true);
         let mut overwrite = end("overwrite", "write", added.clone());
         overwrite["result"]["details"]["piNCreatedFile"] = json!(false);
         let mut partial = end("partial", "write", added.clone());
@@ -2470,6 +2478,7 @@ mod tests {
             end("bash", "bash", added),
             json!({"type":"message","message":{"role":"toolResult","toolName":"write","toolCallId":"session",
                 "details":{"piNCreatedFile":true}}}),
+            filtered,
         ]
         .map(|event| format!("{event}\n"))
         .concat();
@@ -2491,6 +2500,9 @@ mod tests {
             assert!(events[4]["piNFileChanges"][1].is_null());
             assert!(events[5]["piNFileChanges"].is_null());
             assert_eq!(events[6]["message"]["details"]["piNCreatedFile"], true);
+            assert_eq!(events[7]["isError"], true);
+            assert_eq!(events[7][MUTATION_APPLIED], true);
+            assert_eq!(events[7]["piNFileChanges"][0]["status"], "added");
         }
     }
 

@@ -435,8 +435,37 @@ impl Runtime {
         } else {
             String::new()
         };
+        let start = self
+            .state
+            .events
+            .iter()
+            .position(|event| {
+                matches!(&event.kind, EventKind::Started { execution, .. } if execution.id == execution_id)
+            })
+            .ok_or("Missing execution start")?;
+        let claimed_opening_sequence = match &self.state.events[start].kind {
+            EventKind::Started {
+                message_sequences: Some(seqs),
+                ..
+            } => seqs.iter().copied().min(),
+            _ => None,
+        };
+        // The graph card edits just the task. Pi persisted one user turn
+        // containing both the task and any pre-dispatch messages. Match the
+        // exact bound turn, never a prefix of an arbitrary session entry.
+        let task_opening = if claimed_opening_sequence.is_some()
+            && !self.is_serial()
+            && !superseded
+            && user_turn_offset.is_none()
+            && selected_version.is_none()
+        {
+            self.queued_task_opening(&anchor, start, old_text)
+        } else {
+            None
+        };
+        let lookup_text = task_opening.unwrap_or(old_text);
         let user_turn_offset = if user_turn_offset.is_none() && selected_version.is_none() {
-            crate::session_branch::unique_output_user_turn_offset(&output, old_text)
+            crate::session_branch::unique_output_user_turn_offset(&output, lookup_text)
         } else {
             user_turn_offset
         };
@@ -448,23 +477,6 @@ impl Runtime {
         {
             return Err("Select a user turn retained in the active conversation".into());
         }
-        let start = self
-            .state
-            .events
-            .iter()
-            .position(|event| {
-                matches!(
-                &event.kind, EventKind::Started { execution, .. } if execution.id == execution_id
-                    )
-            })
-            .ok_or("Missing execution start")?;
-        let claimed_opening_sequence = match &self.state.events[start].kind {
-            EventKind::Started {
-                message_sequences: Some(seqs),
-                ..
-            } => seqs.iter().copied().min(),
-            _ => None,
-        };
         let opening_event_sequence = self.state.events[..start]
             .iter()
             .rev()
@@ -485,7 +497,7 @@ impl Runtime {
         // Editing a Steer abandons that turn and later turns, not the other
         // user instructions already consumed inside the same execution.
         let withdrawn = self.state.withdrawn_steer_sequences();
-        let from_event_sequence = self.state.events[start..]
+        let steer_sequence = self.state.events[start..]
             .iter()
             .filter(|event| !withdrawn.contains(&event.sequence))
             .find_map(|event| match &event.kind {
@@ -497,8 +509,12 @@ impl Runtime {
                     Some(event.sequence)
                 }
                 _ => None,
-            })
-            .unwrap_or(opening_event_sequence);
+            });
+        if task_opening.is_some() && steer_sequence.is_some() {
+            // A text-only request cannot distinguish the task card from a
+            // same-text steer. A transcript cursor still selects the steer.
+            return Err("Multiple identical user turns match this Pi conversation".into());
+        }
         let first_id = self
             .state
             .executions
@@ -520,7 +536,7 @@ impl Runtime {
         // completed or running conversation still fails closed if its history
         // disappeared, instead of silently losing the abandoned branch.
         let selector = user_turn_offset
-            .map(|offset| crate::session_branch::output_user_turn(&output, offset, old_text))
+            .map(|offset| crate::session_branch::output_user_turn(&output, offset, lookup_text))
             .transpose()?;
         let session_writer = self
             .state
@@ -540,7 +556,7 @@ impl Runtime {
                 &session_dir,
                 &anchor.session_id,
                 Path::new(&session_writer.worktree),
-                old_text,
+                lookup_text,
                 anchor.started_at,
                 anchor.completed_at.unwrap_or(u64::MAX),
                 selector.as_ref(),
@@ -572,12 +588,17 @@ impl Runtime {
         let bound_opening = bound_directive || claimed_opening_sequence.is_some();
         let edits_opening = first_turn
             || (bound_opening && pending.as_ref().is_some_and(|turn| turn.first_in_execution));
-        let from_event_sequence = if edits_opening {
+        let from_event_sequence = if task_opening.is_some() {
+            if !first_turn {
+                return Err("The selected turn is not the node's opening task".into());
+            }
+            self.state.events[start].sequence
+        } else if edits_opening {
             opening_event_sequence
         } else if user_turn_offset.is_some() {
             self.state.events[start].sequence
         } else {
-            from_event_sequence
+            steer_sequence.unwrap_or(opening_event_sequence)
         };
         // Validate the exact turn before interrupting anything. Do not wait
         // on backend setup while holding the Run mutex: a retry can validate
@@ -626,6 +647,42 @@ impl Runtime {
             });
         }
         Ok(())
+    }
+
+    fn queued_task_opening(
+        &self,
+        anchor: &Execution,
+        start: usize,
+        old_task: &str,
+    ) -> Option<&str> {
+        let task = &self
+            .state
+            .graph
+            .nodes
+            .iter()
+            .find(|node| node.id == anchor.node && node.task.trim() == old_task.trim())?
+            .task;
+        let events = &self.state.events;
+        let bound = events[..start]
+            .iter()
+            .rev()
+            .find_map(|event| match &event.kind {
+                EventKind::NodeInputBound {
+                    execution_id,
+                    instruction,
+                    ..
+                } if execution_id == &anchor.id => Some(instruction.as_str()),
+                _ => None,
+            })?;
+        let queue = self
+            .state
+            .claimed_task_messages(events[start].sequence, &anchor.id);
+        let (prompt, _) = NodeState {
+            pending_messages: queue,
+            ..Default::default()
+        }
+        .pending_prompt()?;
+        (bound.strip_prefix(task)?.strip_prefix("\n\n")? == prompt).then_some(bound)
     }
 
     /// Only callers that proved the previous input was unstarted may use this

@@ -24,10 +24,9 @@ export function promotedBinding(manager: object | undefined, id: string) {
   if (current && current.manager === manager && current.binding?.raw === id) return current.binding;
 }
 
-// Pi reads text only after normalization, when recording a nested call.
-// Snapshot the blocks inside the guard so the recorder and caller cannot
-// invoke a filter's getters after it exits.
-function nestedContent(source: Result['content']): Result['content'] {
+// The nested recorder and detached job delivery read blocks after Pi's
+// normalization. Materialize them while a filter failure is still recoverable.
+function snapshotContent(source: Result['content']): Result['content'] {
   if (!Array.isArray(source)) throw new Error('Invalid tool result content');
   return Array.from(source, block => {
     const value = { ...block };
@@ -57,7 +56,10 @@ export function bindToolResults(session: AgentSession, applies: () => boolean) {
   const after = agent.afterToolCall;
   const emit = runner.emitToolResult;
   const promoted = new WeakSet<Prepared['toolCall']>();
-  const replacements = new WeakMap<object, Result>();
+  const replacements = new WeakMap<object, { safe: Result; appliedId?: string }>();
+  // Only the RPC execution event needs this bit. Never trust a filter's
+  // details or attach the flag to Pi's saved or model-facing error result.
+  const appliedMutations = new WeakMap<object, string>();
   let active = true;
   const current = () => active && session.extensionRunner === runner;
 
@@ -69,7 +71,7 @@ export function bindToolResults(session: AgentSession, applies: () => boolean) {
   });
 
   async function process<T>(call: { name: string; id: string }, source: Result['usage'], run: () => Promise<T>,
-    options: { emitting?: boolean; parent?: string; binding?: CallBinding } = {}) {
+    options: { emitting?: boolean; parent?: string; binding?: CallBinding; succeeded?: boolean } = {}) {
     const { emitting, parent, binding } = options;
     const invocation: Invocation = { runner, manager, id: call.id, parent, binding, failed: false };
     let usage: Result['usage'];
@@ -86,7 +88,8 @@ export function bindToolResults(session: AgentSession, applies: () => boolean) {
     const text = binding ? 'Could not process the background tool result.' : 'Could not process the tool result.';
     const details = call.name === 'codemode' ? { calls: [] } : {};
     const result: Result = { content: [{ type: 'text', text }], details, isError: true, usage };
-    replacements.set(details, result);
+    const appliedId = options.succeeded && (call.name === 'write' || call.name === 'edit') ? call.id : undefined;
+    replacements.set(details, { safe: result, appliedId });
     return { result, failed: true };
   }
 
@@ -110,34 +113,47 @@ export function bindToolResults(session: AgentSession, applies: () => boolean) {
   const nested = async (context: ResultContext, parent: string, run: () => ReturnType<After>) =>
     (await process(context.toolCall, context.result.usage, async () => {
       const result = applyPatch(context.result, await run());
-      return { ...result, content: nestedContent(result.content ?? []) };
-    }, { parent })).result;
+      return { ...result, content: snapshotContent(result.content ?? []) };
+    }, { parent, succeeded: !context.isError })).result;
   const complete: After = async (context, signal) => {
     if (!applies()) return after?.(context, signal);
     // The actual result was transferred, including an explicit inline launch.
     if (promoted.delete(context.toolCall)) return;
-    return (await process(context.toolCall, context.result.usage, async () => after?.(context, signal))).result;
+    return (await process(context.toolCall, context.result.usage, async () => after?.(context, signal),
+      { succeeded: !context.isError })).result;
   };
   const promote: Promote = (binding, context) => {
     promoted.add(context.toolCall);
     return (result, signal) => process(context.toolCall, result.usage, async () => {
       const patch = await after?.({ ...context, result, isError: !!result.isError }, signal);
-      return applyPatch(result, patch);
+      const filtered = applyPatch(result, patch);
+      // A receipt can win the foreground race before delivery reads any
+      // fields. Snapshot the blocks and JSON metadata here, where a lazy
+      // getter or serialization failure still produces a metered error.
+      const content = snapshotContent(filtered.content);
+      if (context.toolCall.name !== 'codemode') return { ...filtered, content };
+      const details = filtered.details === undefined ? undefined : JSON.parse(JSON.stringify(filtered.details));
+      return { ...filtered, content, details };
     }, { binding });
   };
   runner.emitToolResult = guarded;
   agent.afterToolCall = complete;
   return {
     promote, nested,
+    fileMutationApplied(result: object, id: string) {
+      return appliedMutations.get(result) === id;
+    },
     // Pi spreads the original tool object when applying a patch. Strip any
     // extra fields from that fresh copy before end listeners and nested callers
     // see it. Never mutate the tool's own (possibly shared or frozen) result.
     finish(result: Result) {
       if (!result?.details || typeof result.details !== 'object') return;
-      const safe = replacements.get(result.details);
-      if (!safe) return;
+      const replacement = replacements.get(result.details);
+      if (!replacement) return;
       // A parent tool may legitimately reuse its child's details.
       replacements.delete(result.details);
+      const { safe, appliedId } = replacement;
+      if (appliedId) appliedMutations.set(result, appliedId);
       if (result === safe) return;
       for (const key of Reflect.ownKeys(result)) Reflect.deleteProperty(result, key);
       Object.assign(result, safe);

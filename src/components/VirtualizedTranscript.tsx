@@ -274,6 +274,7 @@ export const VirtualizedTranscript: React.FC<VirtualizedTranscriptProps> = React
   const pendingUserStartRef = useRef(false);
   const assistantStartIndexRef = useRef(0);
   const settleBoundaryRef = useRef<ParseTranscriptChunkState["settleBoundary"]>(undefined);
+  const leadingToolIdsRef = useRef<ParseTranscriptChunkState["leadingToolIds"]>(undefined);
   const inFinalResponseRef = useRef<boolean>(false);
   const finalResponseSuppressedRef = useRef<boolean>(false);
   const lastRawOutputRef = useRef("");
@@ -332,6 +333,7 @@ export const VirtualizedTranscript: React.FC<VirtualizedTranscriptProps> = React
         pendingUserStartRef.current = false;
         assistantStartIndexRef.current = 0;
         settleBoundaryRef.current = undefined;
+        leadingToolIdsRef.current = undefined;
         inFinalResponseRef.current = false;
         finalResponseSuppressedRef.current = false;
         lastRawOutputRef.current = "";
@@ -537,7 +539,7 @@ export const VirtualizedTranscript: React.FC<VirtualizedTranscriptProps> = React
       const tailState = {
         source: sourceRef.current,
         assistantStartIndex: assistantStartIndexRef.current,
-        settleBoundary: settleBoundaryRef.current,
+        settleBoundary: settleBoundaryRef.current, leadingToolIds: leadingToolIdsRef.current,
       };
       let currentItems = parsePrependedTranscriptChunk(
         lines, startOffset, previousItems, pendingToolsRef.current, tailState,
@@ -551,6 +553,7 @@ export const VirtualizedTranscript: React.FC<VirtualizedTranscriptProps> = React
       lastProcessedPosRef.current = prependedLength + lastProcessedPosRef.current;
       assistantStartIndexRef.current = tailState.assistantStartIndex;
       settleBoundaryRef.current = tailState.settleBoundary;
+      leadingToolIdsRef.current = tailState.leadingToolIds;
       return itemsRef.current !== previousItems;
     }
 
@@ -565,6 +568,7 @@ export const VirtualizedTranscript: React.FC<VirtualizedTranscriptProps> = React
       pendingUserStartRef.current = false;
       assistantStartIndexRef.current = 0;
       settleBoundaryRef.current = undefined;
+      leadingToolIdsRef.current = undefined;
       inFinalResponseRef.current = false;
       finalResponseSuppressedRef.current = false;
       lastRawOutputRef.current = "";
@@ -592,6 +596,7 @@ export const VirtualizedTranscript: React.FC<VirtualizedTranscriptProps> = React
         pendingUserStartRef.current = state.pendingUserStart;
         assistantStartIndexRef.current = state.assistantStartIndex;
         settleBoundaryRef.current = state.settleBoundary;
+        leadingToolIdsRef.current = state.leadingToolIds;
         userMessageStartsRef.current = state.userMessageStarts;
         compactingRef.current = state.compacting;
         noticeTrackerRef.current = state.noticeTracker ?? {};
@@ -631,7 +636,7 @@ export const VirtualizedTranscript: React.FC<VirtualizedTranscriptProps> = React
       seenFirstUser: seenFirstUserRef.current,
       pendingUserStart: pendingUserStartRef.current,
       assistantStartIndex: assistantStartIndexRef.current,
-      settleBoundary: settleBoundaryRef.current,
+      settleBoundary: settleBoundaryRef.current, leadingToolIds: leadingToolIdsRef.current,
       userMessageStarts: userMessageStartsRef.current,
       compacting: compactingRef.current,
       noticeTracker: noticeTrackerRef.current,
@@ -655,6 +660,7 @@ export const VirtualizedTranscript: React.FC<VirtualizedTranscriptProps> = React
     pendingUserStartRef.current = forwardState.pendingUserStart;
     assistantStartIndexRef.current = forwardState.assistantStartIndex;
     settleBoundaryRef.current = forwardState.settleBoundary;
+    leadingToolIdsRef.current = forwardState.leadingToolIds;
     compactingRef.current = forwardState.compacting;
     noticeTrackerRef.current = forwardState.noticeTracker ?? {};
 
@@ -742,7 +748,8 @@ export const VirtualizedTranscript: React.FC<VirtualizedTranscriptProps> = React
             ...thinkingTagsRef.current, inFinalResponse: inFinalResponseRef.current,
             finalResponseSuppressed: finalResponseSuppressedRef.current, seenFirstUser: seenFirstUserRef.current,
             pendingUserStart: pendingUserStartRef.current, assistantStartIndex: assistantStartIndexRef.current,
-            settleBoundary: settleBoundaryRef.current, userMessageStarts: userMessageStartsRef.current, compacting: compactingRef.current,
+            settleBoundary: settleBoundaryRef.current, leadingToolIds: leadingToolIdsRef.current,
+            userMessageStarts: userMessageStartsRef.current, compacting: compactingRef.current,
             noticeTracker: noticeTrackerRef.current,
           } }, { showUserTurns, skipFirstUser, skipLeadingUserTurn, userTurnTexts, userTurnRequestIds, executionId });
       }

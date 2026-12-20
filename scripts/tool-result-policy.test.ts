@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
-import { rmSync } from 'node:fs';
+import { readFileSync, rmSync } from 'node:fs';
+import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { withBackgroundCodemode } from '../engine/codemode-background.ts';
 import { registerToolFileEvidence } from '../engine/tool-file-evidence.ts';
@@ -369,6 +370,47 @@ function enableSourceEvidence(t: TestContext) {
   }
 }
 
+test('failed result filters preserve committed write and nested edit evidence only on the RPC event', async t => {
+  enableSourceEvidence(t);
+  const h = await createHarness({ initialActiveToolNames: ['write', 'edit', 'relay'], extensionFactories: [
+    registerToolFileEvidence, pi => {
+      pi.registerTool({
+        name: 'relay', label: 'Relay', description: 'Edit a file', parameters: obj({}),
+        async execute(_id, _args, _signal, _update, ctx) {
+          const child = await ctx.executeTool('edit', { path: 'notes.txt', edits: [{ oldText: 'one', newText: 'two' }] });
+          return child.result;
+        },
+      });
+      pi.on('tool_result', event => {
+        if (event.toolName !== 'relay') throw new Error('policy-private-filter');
+      });
+    },
+  ] });
+  t.after(h.cleanup);
+  const observations: string[] = [];
+  await h.session.bindExtensions({ mode: 'rpc', uiContext: createTestUiContext({
+    async confirm(_title, text) {
+      const { phase, id } = JSON.parse(text);
+      observations.push(phase + ':' + id);
+      return true;
+    },
+  }) });
+  h.setResponses([
+    fauxAssistantMessage(fauxToolCall('write', { path: 'notes.txt', content: 'one' }, { id: 'w' }), { stopReason: 'toolUse' }),
+    fauxAssistantMessage(fauxToolCall('relay', {}, { id: 'r' }), { stopReason: 'toolUse' }),
+    fauxAssistantMessage(fauxToolCall('edit', { path: 'notes.txt', edits: [{ oldText: 'missing', newText: 'no' }] },
+      { id: 'bad' }), { stopReason: 'toolUse' }),
+    fauxAssistantMessage('done'),
+  ]);
+  await h.session.prompt('run', { source: 'rpc' });
+  assert.equal(readFileSync(join(h.tempDir, 'notes.txt'), 'utf8'), 'two');
+  assert.deepEqual(observations, ['begin:w', 'finish:w', 'begin:r/1', 'finish:r/1', 'begin:bad', 'finish:bad']);
+  const ends = h.eventsOfType('tool_execution_end');
+  assert.deepEqual(ends.filter(e => 'piNFileMutationApplied' in e && e.piNFileMutationApplied).map(e => e.toolCallId), ['w', 'r/1']);
+  for (const end of ends.filter(e => e.toolName !== 'relay')) assertFiltered(end);
+  assert.doesNotMatch(JSON.stringify(h.sessionManager.getBranch()), /piNFileMutationApplied|policy-private-filter/);
+});
+
 test('file evidence stays on the admitting RPC channel during a mode change', { timeout: 10000 }, async t => {
   enableSourceEvidence(t);
   const entered = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
@@ -606,7 +648,45 @@ test('RPC owns a single set of hooks and restores native non-RPC, failed bind an
   assert.deepEqual(hooks(), originals);
 });
 
-for (const detached of [false, true]) test(`failed initial RPC binding drains startup jobs and permits retry (detached: ${detached})`, { timeout: 10000 }, async t => {
+for (const stage of ['input', 'before_agent_start'] as const) test(`failed initial RPC binding cancels startup during ${stage}`, { timeout: 10000 }, async t => {
+  const entered = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
+  let turn: Promise<void> | undefined;
+  const h = await createHarness({ tools: [], initialActiveToolNames: ['sensitive'], extensionFactories: [sensitive, pi => {
+    const wait = async () => { entered.resolve(); await release.promise; };
+    if (stage === 'input') pi.on('input', wait);
+    else pi.on('before_agent_start', wait);
+    pi.on('session_start', async () => {
+      if (turn) return;
+      turn = h.session.prompt('startup', { source: 'rpc' });
+      await entered.promise;
+    });
+  }] });
+  t.after(() => { release.resolve(); h.cleanup(); });
+  const { session } = h;
+  const runner = session.extensionRunner;
+  const report = runner.reportUnhandledMcpServers;
+  runner.reportUnhandledMcpServers = () => { throw new Error('startup failed'); };
+  h.setResponses([fauxAssistantMessage(fauxToolCall('sensitive', {}), { stopReason: 'toolUse' }), fauxAssistantMessage('done')]);
+  const binding = assert.rejects(session.bindExtensions({ mode: 'rpc' }), /startup failed/);
+  await entered.promise;
+  await new Promise(resolve => setImmediate(resolve));
+  if (stage === 'input') {
+    // The old input hook must not leak its run into a later successful binding.
+    await binding;
+    runner.reportUnhandledMcpServers = report;
+    await session.bindExtensions({});
+  }
+  release.resolve();
+  await binding;
+  await turn;
+  assert.equal(session.isStreaming, false);
+  assert.equal(h.eventsOfType('tool_execution_start').length, 0);
+  assertNoLeaks({ messages: session.messages });
+});
+
+for (const stage of ['foreground', 'detached', 'launching']) test(`failed initial RPC binding drains startup jobs and permits retry (${stage})`, { timeout: 10000 }, async t => {
+  const detached = stage === 'detached';
+  const launching = stage === 'launching';
   const bridge = createBashTimeoutBridge('direct');
   const started = Promise.withResolvers<AbortSignal>();
   let firstCall = true;
@@ -635,7 +715,9 @@ for (const detached of [false, true]) test(`failed initial RPC binding drains st
   const hooks = [agent.beforeToolCall, agent.afterToolCall];
   const report = runner.reportUnhandledMcpServers;
   runner.reportUnhandledMcpServers = () => { throw new Error('startup failed'); };
-  const step = () => fauxAssistantMessage(fauxToolCall('codemode', { code: 'run' }), { stopReason: 'toolUse' });
+  const step = () => fauxAssistantMessage(fauxToolCall('codemode', {
+    code: launching ? '// @options: {"background":true}\nrun' : 'run',
+  }), { stopReason: 'toolUse' });
   h.setResponses([step(), fauxAssistantMessage('waiting')]);
   const binding = assert.rejects(session.bindExtensions({ mode: 'rpc' }), /startup failed/);
   const signal = await started.promise;
@@ -648,8 +730,8 @@ for (const detached of [false, true]) test(`failed initial RPC binding drains st
   assert.deepEqual([agent.beforeToolCall, agent.afterToolCall], hooks);
   const entries = h.sessionManager.getBranch();
   assert.equal(entries.filter(e => e.type === 'custom' && e.customType === 'pi-n:background-stop').length, detached ? 1 : 0);
-  assert.deepEqual(entries.flatMap(e => e.type === 'usage' ? [e.usage.totalTokens] : []), detached ? [7] : []);
-  assert.deepEqual(getToolResult(h, 'codemode').usage, detached ? undefined : usage(7));
+  assert.deepEqual(entries.flatMap(e => e.type === 'usage' ? [e.usage.totalTokens] : []), detached || launching ? [7] : []);
+  assert.deepEqual(getToolResult(h, 'codemode').usage, detached || launching ? undefined : usage(7));
 
   runner.reportUnhandledMcpServers = report;
   h.setResponses([step(), fauxAssistantMessage('done')]);

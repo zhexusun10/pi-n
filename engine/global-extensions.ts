@@ -375,6 +375,7 @@ export async function executionResources(args: string[], directory: string, role
   const state = preferences.overrides;
   // The Merger has a fixed allowlist and never mounts Pi's Code Mode or MCP extensions.
   const codeMode = role === 'planner' || role === 'node' ? resolveCodeMode(preferences) : 'auto';
+  const parsed = parsePiArgs(args);
   const discoverExtensions = !args.includes('--no-extensions') && !args.includes('-ne');
   const discoverSkills = !args.includes('--no-skills') && !args.includes('-ns');
   const simpleTimeoutAllowed = role === 'planner' || role === 'node' || role === 'merger';
@@ -504,7 +505,8 @@ export async function executionResources(args: string[], directory: string, role
     }
     if (extensions.includes('builtin:mcp')) {
       extensions.splice(extensions.indexOf('builtin:mcp'), 1);
-      extensionFactories.push({ name: 'pi-n-mcp', factory: discovery.mcp });
+      // Pi's --no-mcp filter applies only to builtin:mcp, not our inline replacement.
+      if (!parsed.noMcp) extensionFactories.push({ name: 'pi-n-mcp', factory: discovery.mcp });
     }
   }
   if (simpleTimeoutEnabled && bashTimeoutBridge) {
@@ -523,7 +525,7 @@ export async function executionResources(args: string[], directory: string, role
   extensions.push(bundledTrim);
   // Pi applies the last --exclude-tools. Keep caller exclusions (including
   // Planner write restrictions) and filter the registry used by nested calls.
-  const excluded = new Set([...(parsePiArgs(args).excludeTools ?? []), 'grep', 'find', 'ls']);
+  const excluded = new Set([...(parsed.excludeTools ?? []), 'grep', 'find', 'ls']);
   const separator = args.indexOf('--');
   const optionsEnd = separator === -1 ? args.length : separator;
   return {

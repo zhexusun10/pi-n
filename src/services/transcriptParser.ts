@@ -15,7 +15,7 @@ import {
 import { recordedNestedTools } from "./codeModeGroups";
 import { codeModeOwners, isActiveCodeModeScript } from "./codeModeOwners";
 import { backgroundToolFields, toolOutputPreview, toolReadImage, toolResultStatus, toolResultTruncated, truncateToolArgs } from "./toolOutput";
-import { codeModeSummary, findToolCallIndex, laterToolPhase, toolNameUpdate, type ToolCallPhase } from "./toolCallUpdates";
+import { codeModeSummary, finalToolCallIds, findToolCallIndex, laterToolPhase, pruneToolPlaceholders, toolNameUpdate, type ToolCallPhase } from "./toolCallUpdates";
 import { settledFileActivity } from "./fileChangeActivity";
 import { settleInterruptedItems } from "./transcriptSettle";
 import { backfillAssistantText, lastMessagePartIndex, markAssistantReply, markFirstText } from "./transcriptUpdates";
@@ -38,6 +38,9 @@ export interface ParseTranscriptChunkState extends ThinkingTagState {
   assistantStartIndex: number;
   /** Strongest boundary in this window, including events that emit no row. */
   settleBoundary?: "turn" | "execution";
+  /** The window starts mid-reply: its first message_end also settles
+   * tool placeholders on older pages. null marks a different boundary. */
+  leadingToolIds?: Set<string> | null;
   userMessageStarts: Set<string>;
   compacting: boolean;
   noticeTracker?: NoticeTrackerState;
@@ -463,6 +466,10 @@ export function parseTranscriptChunkLines(
       }
       parsedJson = true;
       if (!event || typeof event !== "object") continue;
+      if (state.leadingToolIds === undefined && (event.type === "message_start" || event.type === "message" ||
+          event.type === "agent_end" || event.type === "agent_settled" || event.type === "pi_n_process_started" ||
+          event.type === "pi_n_process_exited" || event.type === "pi_n_planning_source" ||
+          (event.type === "message_end" && event.message?.role !== "assistant"))) state.leadingToolIds = null;
       if (event.type === "pi_n_planning_source") {
         resetThinkingTags();
         state.source = event.planningId || "planner";
@@ -663,6 +670,9 @@ export function parseTranscriptChunkLines(
           });
         }
         if (message?.role === "assistant" && Array.isArray(message.content)) {
+          const ids = finalToolCallIds(message);
+          if (state.leadingToolIds === undefined) state.leadingToolIds = ids;
+          currentItems = pruneToolPlaceholders(currentItems, state.assistantStartIndex, ids, pendingTools);
           currentItems = finalizeThinkingItems(currentItems, message.content, state.assistantStartIndex, {
             rawRange,
             source: state.source,
@@ -823,7 +833,7 @@ export function parsePrependedTranscriptChunk(
   startOffset: number,
   previousItems: TranscriptItem[],
   pendingTools: Map<string, TranscriptItem>,
-  tailState: Pick<ParseTranscriptChunkState, "source" | "assistantStartIndex" | "settleBoundary">,
+  tailState: Pick<ParseTranscriptChunkState, "source" | "assistantStartIndex" | "settleBoundary" | "leadingToolIds">,
   options: TranscriptParseOptions,
 ): TranscriptItem[] {
   const tail = previousItems.slice();
@@ -834,7 +844,10 @@ export function parsePrependedTranscriptChunk(
     userMessageStarts: new Set(), compacting: false,
   };
   const parsed = parseTranscriptChunkLines(lines, [], pendingTools, frontState, options, tail);
-  const front = closeThinkingItems(parsed.currentItems);
+  const continuesReply = tailState.leadingToolIds === undefined;
+  const front = closeThinkingItems(pruneToolPlaceholders(parsed.currentItems, frontState.assistantStartIndex,
+    tailState.leadingToolIds ?? null, pendingTools));
+  if (frontState.leadingToolIds !== undefined) tailState.leadingToolIds = frontState.leadingToolIds;
   // A retained turn or process boundary applies to earlier calls, never to
   // the later tools that started after that boundary in the retained page.
   const boundary = tailState.settleBoundary;
@@ -855,6 +868,9 @@ export function parsePrependedTranscriptChunk(
     }
   }
   if (boundary !== "execution" && frontState.settleBoundary) tailState.settleBoundary = frontState.settleBoundary;
-  tailState.assistantStartIndex = Math.max(0, tailState.assistantStartIndex + merged.length - previousItems.length);
+  // With no boundary in the retained tail, a later message_end must also
+  // reconcile the just-prepended part of this same streaming reply.
+  tailState.assistantStartIndex = continuesReply ? frontState.assistantStartIndex
+    : Math.max(0, tailState.assistantStartIndex + merged.length - previousItems.length);
   return merged;
 }

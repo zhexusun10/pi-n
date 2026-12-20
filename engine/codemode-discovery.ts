@@ -3,46 +3,25 @@ import { syncScriptJobCommand, withBackgroundCodemode } from './codemode-backgro
 import { applyMcpExposure, loadPiNMcpConfig } from './mcp-config.ts';
 import {
   bindCodeModeLoadout, codeModeEntry, createCodemodeExtension, createMcpExtension, restoreCodeMode,
-  type BashTimeoutBridge, type ExtensionAPI, type ExtensionContext, type LoadoutOptions,
+  MCP_SERVERS_SECTION, mcpNamespace, renderServersSection,
+  type BashTimeoutBridge, type ExtensionAPI, type ExtensionContext, type LoadoutOptions, type McpServerEntry,
 } from './pi-compat.ts';
 
 export type CodeMode = 'off' | 'auto' | 'on' | 'only';
-
-type Listing = {
-  mode: Exclude<CodeMode, 'auto'>;
-  names: string[];
-  tools: ReturnType<ExtensionAPI['getAllTools']>;
-  pending: ReturnType<ExtensionAPI['getPendingNamespaces']>;
-};
-
-// Pi returns fresh ToolInfo wrappers but keeps the registered schemas and
-// namespace objects. Compare the inputs to the native section, not just the
-// active names: any extension can replace a schema or add indirect tools.
-function sameListing(a: Listing, b: Listing) {
-  if (a.mode !== b.mode) return false;
-  if (a.mode === 'off') return true;
-  return a.names.length === b.names.length && a.names.every((name, i) => name === b.names[i]) &&
-    a.pending.length === b.pending.length && a.pending.every((entry, i) => entry === b.pending[i]) &&
-    a.tools.length === b.tools.length && a.tools.every((tool, i) => {
-      const next = b.tools[i];
-      return tool.name === next.name && tool.exposure === next.exposure && tool.description === next.description &&
-        tool.parameters === next.parameters && tool.outputSchema === next.outputSchema &&
-        tool.promptGuidelines === next.promptGuidelines && tool.namespace === next.namespace;
-    });
-}
 
 export function discoveryExtensions(preference: CodeMode, directory: string, globalAgentDir: () => string,
   bridge: BashTimeoutBridge, shared: boolean) {
   let mode = preference;
   let syncCommand: ((ctx: ExtensionContext) => void) | undefined;
+  let switchToSearch: ((options: LoadoutOptions) => void) | undefined;
 
   const codemode = (pi: ExtensionAPI) => {
     let pinned = false;
     let register: (() => void) | undefined;
     let unbind: (() => void) | undefined;
     let refresh: ((options: LoadoutOptions) => void) | undefined;
-    // Only the Code Mode bit belongs to the session. Preserve all other
-    // selectedTools edits and let Pi enforce its registry and allowlists.
+    // Pin only the session's Code Mode bit. Apart from handing indirect
+    // MCP tools to search, keep other selectedTools edits and Pi's allowlists.
     const select = (names: string[]) => {
       if (mode === 'auto' || names.includes('codemode') === (mode !== 'off')) return names;
       return mode === 'off' ? names.filter(name => name !== 'codemode') : [...names, 'codemode'];
@@ -64,7 +43,16 @@ export function discoveryExtensions(preference: CodeMode, directory: string, glo
         // Pi snapshots executable tools before agent_start, but projects hidden
         // declarations afterwards. Lock the bit before any agent_start handler
         // can switch just one side of that request. Persist only once it starts.
-        if (!pinned) mode = effectiveMode(options.selectedTools);
+        if (!pinned) {
+          const previous = mode;
+          mode = effectiveMode(options.selectedTools);
+          if (previous !== 'off' && mode === 'off') switchToSearch?.(options);
+        }
+        // Neither search nor scripts can reach the listed servers when
+        // the corresponding CLI tools were explicitly excluded.
+        if (switchToSearch && mode === 'off' && !options.selectedTools.includes('tool_search')) {
+          delete options.sections[MCP_SERVERS_SECTION];
+        }
         refresh?.(options);
       });
     });
@@ -84,29 +72,23 @@ export function discoveryExtensions(preference: CodeMode, directory: string, glo
       get mode() { return mode === 'auto' || mode === 'off' ? undefined : mode; },
     });
     if (!shared && bridge.allowBackground) syncCommand = ctx => syncScriptJobCommand(pi, bridge, ctx);
-    // Auto registers early for defaultTools and --tools. An explicit default
-    // waits for the saved branch, which may have the opposite preference.
-    const snapshot = (names: string[]): Listing => {
-      const mode = effectiveMode(names);
-      bridge.setCodeMode?.(mode !== 'off');
-      return { names, mode, tools: mode === 'off' ? [] : pi.getAllTools(),
-        pending: mode === 'off' ? [] : pi.getPendingNamespaces() };
-    };
-    let rendering: Listing | undefined;
+    let rendering: string[] | undefined;
     const api: ExtensionAPI = {
       ...pi,
-      getActiveTools: () => rendering?.names ?? pi.getActiveTools(),
-      getPendingNamespaces: () => rendering?.pending ?? pi.getPendingNamespaces(),
+      getActiveTools: () => rendering ?? pi.getActiveTools(),
       // Codemode builds discovery docs from tool metadata, outside pi-trim's system-message hook.
       getAllTools() {
         const envRule = /^You can inspect PI_\* environment variables for current model and session details\.?$/;
-        return (rendering?.tools ?? pi.getAllTools()).map(tool => {
+        if (rendering && !rendering.includes('codemode')) return [];
+        return pi.getAllTools().map(tool => {
           const rules = tool.promptGuidelines;
           if (!rules?.length) return tool;
           return { ...tool, promptGuidelines: rules.filter(rule => !envRule.test(rule.trim())) };
         });
       },
       registerTool(tool) {
+        // Auto registers early for defaultTools and --tools. An explicit
+        // default waits for the saved branch, which may have the opposite mode.
         if (preference === 'auto') pi.registerTool(tool);
         else register = () => pi.registerTool(tool);
       },
@@ -120,23 +102,21 @@ export function discoveryExtensions(preference: CodeMode, directory: string, glo
             // Render before MCP so it can skip duplicate namespaces. At the
             // actual request boundary Pi has resolved explicit selectedTools
             // vs live activation, and direct servers may have registered.
-            let listed = snapshot(pi.getActiveTools());
-            const render = (systemPromptOptions: LoadoutOptions) => {
-              // The prompt section and the set of hidden declarations must
-              // come from the same registry snapshot.
-              rendering = listed;
+            const render = (systemPromptOptions: LoadoutOptions, names: string[]) => {
+              bridge.setCodeMode?.(names.includes('codemode'));
+              rendering = names;
               try {
                 return handler(systemPromptOptions === event.systemPromptOptions ? event : { ...event, systemPromptOptions }, ctx);
               } finally { rendering = undefined; }
             };
             refresh = options => {
-              const next = snapshot(options.selectedTools);
-              if (sameListing(listed, next)) return;
-              listed = next;
-              const result = render(options);
+              // Pi returns live schema, guideline and namespace references. Even
+              // a re-registration can edit them in place. Render the final
+              // registry instead of trying to infer changes from object identity.
+              const result = render(options, options.selectedTools);
               if (result?.then) throw new Error('Unsupported asynchronous Pi Code Mode discovery');
             };
-            return render(event.systemPromptOptions);
+            return render(event.systemPromptOptions, pi.getActiveTools());
           });
         },
       }),
@@ -144,19 +124,58 @@ export function discoveryExtensions(preference: CodeMode, directory: string, glo
   };
   const mcp = async (pi: ExtensionAPI) => {
     let autoEnableCodemode: boolean | undefined;
+    let files: McpServerEntry[] = [];
+    let registered = new Map<string, McpServerEntry>();
+    // MCP activates discovery at session_start, before other extensions can
+    // remove Code Mode from the first request. Redirect its session-local
+    // configs as well as this already-rendered prompt. Both indirect exposures
+    // register the same deferred tools; do not reconnect or re-register them.
+    switchToSearch = options => {
+      if (autoEnableCodemode === false && !pi.getActiveTools().includes('codemode')) return;
+      // File definitions take precedence over extension registrations, even
+      // when the names only coincide after Pi normalizes their namespaces.
+      const servers = new Map(registered);
+      for (const entry of files) servers.set(mcpNamespace(entry.name), entry);
+      const entries = [...servers.values()];
+      if (!entries.some(({ config }) => config.enabled !== false && (
+        (config.exposure ?? 'codemode') === 'codemode' || Object.values(config.toolExposure ?? {}).includes('codemode')
+      ))) return;
+      const tools = pi.getAllTools();
+      if (!tools.some(tool => tool.name === 'tool_search' && tool.reachesTools && tool.exposure !== 'hidden')) return;
+      if (!options.selectedTools.includes('tool_search')) options.selectedTools = [...options.selectedTools, 'tool_search'];
+      const namespaces = new Map(tools.map(tool => [tool.namespace?.name, tool.namespace]));
+      const section = renderServersSection(entries.map(entry => {
+        // Change only the projected copies that the live MCP extension owns.
+        Object.assign(entry.config, applyMcpExposure(entry.config, 'off', autoEnableCodemode));
+        return { entry, connection: namespaces.get(mcpNamespace(entry.name)) };
+      }));
+      if (section) options.sections[MCP_SERVERS_SECTION] = section;
+    };
     await createMcpExtension({
       loadConfig: ctx => {
         const config = loadPiNMcpConfig({
           codeMode: mode, globalDir: globalAgentDir(), agentDir: directory, cwd: ctx.cwd, projectTrusted: ctx.isProjectTrusted(),
         });
         autoEnableCodemode = config.autoEnableCodemode;
+        files = config.servers;
         return config;
       },
     })({
       ...pi,
-      getMcpServers: () => pi.getMcpServers().map(server => ({
-        ...server, config: applyMcpExposure(server.config, mode, autoEnableCodemode),
-      })),
+      getMcpServers() {
+        const previous = registered;
+        registered = new Map();
+        return pi.getMcpServers().map(server => {
+          // Match Pi's ordered comparison (toolExposure pattern order matters).
+          // Unchanged connections keep the original projected config object.
+          const key = mcpNamespace(server.name);
+          const prior = previous.get(key);
+          const projected = applyMcpExposure(server.config, mode, autoEnableCodemode);
+          const config = prior && JSON.stringify(prior.config) === JSON.stringify(projected) ? prior.config : { ...projected };
+          registered.set(key, { name: server.name, config, source: server.extensionPath, scope: 'extension' });
+          return { ...server, config };
+        });
+      },
     });
     // Publish /bg to the command catalog even before the first request.
     pi.on('session_start', (_, ctx) => syncCommand?.(ctx));

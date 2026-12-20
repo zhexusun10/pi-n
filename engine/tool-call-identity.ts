@@ -228,8 +228,12 @@ export class ToolCallIds {
       const mapped = { ...event, toolCallId: id, ...(parent ? {
         parentToolCallId: script ? bindDescendant(script, parent) : this.binding(parent).id,
       } : {}) };
-      if (mapped.type === 'tool_execution_end' && mapped.toolName === 'codemode') {
-        mapped.result = { ...mapped.result, details: projectCalls(mapped.result?.details, binding) };
+      if (mapped.toolName === 'codemode') {
+        if (mapped.type === 'tool_execution_update' && mapped.partialResult) {
+          mapped.partialResult = { ...mapped.partialResult, details: projectCalls(mapped.partialResult.details, binding) };
+        } else if (mapped.type === 'tool_execution_end') {
+          mapped.result = { ...mapped.result, details: projectCalls(mapped.result?.details, binding) };
+        }
       }
       // The file-based Planner transport hashes the ID passed to execute().
       if (mapped.type === 'tool_execution_start' && (mapped.toolName === 'read_graph' || mapped.toolName === 'edit_graph')) {

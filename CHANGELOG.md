@@ -22,10 +22,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- RPC calls keep their streamed identity, usage and file evidence when a provider repeats an ID or an extension reorders, removes or inserts calls. An inserted copy no longer takes the original call's place.
+- `--no-mcp` now prevents Pi^n from connecting to MCP servers. If an extension turns off Code Mode before the first request, eligible MCP tools remain available through tool search.
+- Code Mode picks up in-place changes to tool parameters. Streamed child calls keep the same IDs as their final results when a provider reuses a call ID.
+- Timed-out foreground scripts retain usage reported by cancelled tools. A malformed result from an extension now fails a background script instead of leaving it running indefinitely.
+- Compile can resume a revised node paused before its new session starts. Editing a node task now keeps messages and images queued before its first run.
+- RPC calls keep their streamed identity, usage and file evidence when a provider repeats an ID or an extension reorders, removes or inserts calls. An inserted copy no longer takes the original call's place. Removed calls no longer leave interrupted cards in Direct or Planner.
+- A failed result filter no longer hides successful writes or edits from **File changes**. Background Bash commands report an error instead of hanging if an extension returns unreadable text.
 - Changing session mode no longer drops running RPC results, file observations or background notifications. Failed filters and malformed nested results return a generic error without losing recorded usage.
 - Literal messages starting with `/` now move running tools to the background when sent as steers, just like other messages.
-- Failed RPC startup cancels its background jobs and records their usage before the session can be retried.
+- Failed RPC startup stops pending prompts and drains background scripts, including their usage, even before a launch receipt is issued.
 - SDK sessions can start and steer background scripts from another session's result handler without installing the queue identity adapter.
 - The workbench follows window resizing without the sidebar lagging behind or the conversation sliding a second time when split view returns.
 - **Expand cards** and **Collapse cards** keep the conversation footer in view instead of jumping to earlier cards after a link click, a small scroll, or an instant toggle with reduced motion.
@@ -33,7 +38,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Ambient Hook cards wait for the opening reply to load. Sidebar previews hide generated instructions even when the title cuts through the separator, without stripping the prefix from ordinary titles.
 - Scrolling up while a card expands now stops the automatic reveal even if you started above the latest message.
 - The sidebar keeps its bottom fade while you drag a conversation card if more conversations remain below.
-- Code Mode uses the first request’s final tool selection, even when an extension tries to switch modes during startup. `/bg` follows that selection.
+- Code Mode and `/bg` follow the first request’s final tool selection, even when an extension switches modes or registers more tools during startup.
 - Background scripts work independently of the Bash timeout plugin and remain stoppable when the host rebinds the session. Inline scripts remove temporary logs before returning.
 - Code Mode keeps calls, usage, Bash exit codes and file observations separate across sessions and parallel calls, even if a provider repeats a call ID in one reply.
 - Background scripts filter the actual result instead of the launch receipt. If a result extension fails, the notification and background log show an error instead of unfiltered output.

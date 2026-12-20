@@ -48,6 +48,7 @@ function parseObservation(event: unknown) {
   }
   if (!entries && !incomplete) return undefined;
   return {
+    applied: record.piNFileMutationApplied === true,
     items: entries?.filter(item => item !== undefined),
     created: !incomplete && entries?.length === 1 && entries[0]?.status === "added",
   };
@@ -60,9 +61,10 @@ export function settledFileActivity(
 ): FileActivity {
   const kind = fileToolKind(toolName);
   if (kind !== "write" && kind !== "edit") return {};
-  if (failed) return { createdFile: undefined, fileChanges: undefined };
-
   const observation = parseObservation(event);
+  // A failed post-write filter still leaves the measured filesystem change.
+  if (failed && !observation?.applied) return { createdFile: undefined, fileChanges: undefined };
+
   let createdFile: boolean | undefined;
   if (kind === "write") {
     // The tool's exclusive-create result takes precedence over sampled existence.
@@ -86,5 +88,6 @@ export function fileActivityPathKey(item: TranscriptItem): string | undefined {
 }
 
 export function isConfirmedFileCreation(item: TranscriptItem): boolean {
-  return item.status === "success" && !item.isError && item.createdFile === true;
+  return item.createdFile === true && ((item.status === "success" && !item.isError) ||
+    (item.status === "error" && item.fileChanges?.length === 1 && item.fileChanges[0].status === "added"));
 }

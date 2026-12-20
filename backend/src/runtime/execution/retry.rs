@@ -58,9 +58,12 @@ impl Runtime {
                 .feedback_workspace
                 .as_ref()
                 .is_none_or(|input| input.additional_sources.is_empty())
+            // A graph revision starts a fresh session. Activity on its retired
+            // predecessor is not evidence that this opening reached Pi.
             && !self.state.executions.iter().any(|e| {
                 e.node == previous.node
                     && !same_session(e)
+                    && !self.state.superseded_execution_ids.contains(&e.id)
                     && (e.status == "completed" || self.execution_has_session_activity(e))
             });
         let mut interrupted = stopped;

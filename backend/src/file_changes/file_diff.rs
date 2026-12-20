@@ -1023,10 +1023,7 @@ impl TranscriptDiffAccumulator {
                         self.push_measured(id, measured);
                         continue;
                     }
-                    let exit_code = event["result"]["details"]["exitCode"].as_i64();
-                    let is_error = event["isError"].as_bool().unwrap_or(false)
-                        || event["result"]["isError"].as_bool().unwrap_or(false)
-                        || exit_code.is_some_and(|code| code != 0);
+                    let is_error = super::operations::operation_failed(&event);
                     if let Some(op) = pending_ops.remove(id) {
                         if !is_error {
                             self.committed.push(op);

@@ -418,6 +418,118 @@ fn dag_turn_resolving_private_conflict_preserves_failed_handoff_across_restart()
 }
 
 #[test]
+fn dag_turn_revised_opening_pause_requires_evidence_from_the_new_session() {
+    for active in [false, true] {
+        let mut plan = planned(&["worker"], &[], &[]);
+        let (_temp, _source, mut rt) = adaptive(false, plan.clone(), true, 1);
+        let original = rt.jobs().unwrap().remove(0);
+        finish_shared(&mut rt, &original, "");
+        assert!(rt.jobs().unwrap().is_empty());
+
+        plan.nodes[0].task = "revised task".into();
+        rt.revise_graph(plan, PlanningSummary::default()).unwrap();
+        rt.intervene("worker", "queued detail").unwrap();
+        let revised = rt.jobs().unwrap().remove(0);
+        assert_ne!(revised.execution.session_id, original.execution.session_id);
+        rt.emit(EventKind::Prepared {
+            execution_id: revised.execution.id.clone(),
+            head: String::new(),
+        })
+        .unwrap();
+        if active {
+            rt.emit(EventKind::Output {
+                execution_id: revised.execution.id.clone(),
+                text: "{\"type\":\"tool_execution_start\",\"toolName\":\"bash\"}\n".into(),
+            })
+            .unwrap();
+        }
+        rt.request_execution_stop(Some("worker")).unwrap();
+        rt.finish(&revised.execution, Err("paused".into())).unwrap();
+        assert!(rt.jobs().unwrap().is_empty());
+        rt.state = rt.store.load(&rt.state.run_id).unwrap();
+        rt.resume_node("worker").unwrap();
+        let retry = rt.jobs().unwrap().remove(0);
+        assert_eq!(retry.execution.session_id, revised.execution.session_id);
+        assert_eq!(retry.initial_recovery, !active);
+        assert_eq!(retry.continuation, active);
+        if active {
+            assert!(retry.task.is_empty());
+        } else {
+            assert_eq!(retry.task, revised.task);
+            assert_eq!(retry.task, "revised task\n\nqueued detail");
+        }
+    }
+}
+
+#[test]
+fn dag_turn_revised_opening_task_card_keeps_claimed_messages() {
+    let plan = planned(&["worker"], &[], &[]);
+    let (_temp, _source, mut rt) = adaptive(false, plan, true, 1);
+    let image = ImageAttachment {
+        r#type: "image".into(),
+        mime_type: "image/png".into(),
+        data: "AAAA".into(),
+        name: None,
+        original_path: None,
+    };
+    rt.intervene("worker", "first constraint").unwrap();
+    rt.intervene_with_images("worker", "second constraint", Some(vec![image.clone()]))
+        .unwrap();
+    let claims = |rt: &Runtime| {
+        rt.state.nodes["worker"]
+            .pending_messages
+            .iter()
+            .map(|message| message.sequence)
+            .collect::<Vec<_>>()
+    };
+    let original_claims = claims(&rt);
+    let job = rt.jobs().unwrap().remove(0);
+    let e = &job.execution;
+    let dir = rt.root.join("sessions").join(&e.id);
+    fs::create_dir_all(&dir).unwrap();
+    let entries = [
+        serde_json::json!({"type":"session", "version":3, "piNFormat":1, "piNRunId":rt.state.run_id, "id":e.session_id, "cwd":e.worktree}),
+        serde_json::json!({"type":"message", "id":"opening", "parentId":null,
+            "message":{"role":"user", "content":[{"type":"text","text":job.task},image], "timestamp":e.started_at}}),
+    ];
+    fs::write(
+        dir.join(format!("test_{}.jsonl", e.session_id)),
+        entries
+            .iter()
+            .map(|entry| format!("{entry}\n"))
+            .collect::<String>(),
+    )
+    .unwrap();
+    rt.emit(EventKind::Output {
+        execution_id: e.id.clone(),
+        text: format!("{}\n", entries[1]),
+    })
+    .unwrap();
+    finish_shared(&mut rt, &job, "");
+    assert!(rt.jobs().unwrap().is_empty());
+
+    // The task card knows the graph task, not the combined Pi prompt.
+    rt.edit_node_message("worker", &e.id, "worker", "updated task", None)
+        .unwrap();
+    rt.state = rt.store.load(&rt.state.run_id).unwrap();
+    assert_eq!(rt.state.graph.nodes[0].task, "updated task");
+    assert!(matches!(
+        &rt.state.events.last().unwrap().kind,
+        EventKind::ConversationEdited {
+            first_turn: true,
+            from_output_offset: Some(0),
+            ..
+        }
+    ));
+    assert_eq!(claims(&rt), original_claims);
+    let next = rt.jobs().unwrap().remove(0);
+    assert_eq!(next.task, job.task.replacen("worker", "updated task", 1));
+    assert_eq!(next.images, Some(vec![image]));
+    assert!(claims(&rt).is_empty());
+    assert!(rt.state.is_standalone(&next.execution));
+}
+
+#[test]
 fn dag_turn_recovery_after_prepared_replays_only_an_unstarted_task() {
     for (private, active) in [(false, false), (true, false), (true, true)] {
         let plan = planned(&["worker"], if private { &["worker"] } else { &[] }, &[]);

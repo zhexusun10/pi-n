@@ -16,6 +16,21 @@ use std::{
 
 pub(crate) const FIELD: &str = "piNFileEvidence";
 pub(crate) const INCOMPLETE: &str = "piNFileCoverageIncomplete";
+pub(crate) const MUTATION_APPLIED: &str = "piNFileMutationApplied";
+
+// The RPC adapter emits this bit only for an executed write/edit whose
+// result filter failed. Its error is real, but the file was not rolled back.
+pub(crate) fn operation_failed(event: &Value) -> bool {
+    if event[MUTATION_APPLIED] == true
+        && matches!(event["toolName"].as_str(), Some("write" | "edit"))
+    {
+        return false;
+    }
+    event["isError"] == true
+        || event["result"]["isError"] == true
+        || event["result"]["details"]["exitCode"].as_i64().is_some_and(|code| code != 0)
+}
+
 // Both the execution event and the duplicate toolResult carry the launch
 // receipt. Keep the original command pending for its eventual terminal event.
 pub(super) fn is_background_receipt(event: &Value) -> bool {

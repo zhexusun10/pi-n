@@ -25,6 +25,7 @@ export { parseArgs as parsePiArgs } from '../pi/packages/coding-agent/src/cli/ar
 // Private path, MCP-config and CLI-setup touchpoints remain centralized here.
 export { CODEMODE_OPTIONS_PREFIX } from '../pi/packages/codemode/src/source.ts';
 export { loadMcpConfig } from '../pi/packages/coding-agent/src/extensions/mcp/config.ts';
+export { MCP_SERVERS_SECTION, renderServersSection } from '../pi/packages/coding-agent/src/extensions/mcp/index.ts';
 export type { LoadedMcpConfig, McpServerEntry } from '../pi/packages/coding-agent/src/index.ts';
 export { validateMcpServerConfig } from '../pi/packages/coding-agent/src/core/mcp-servers.ts';
 export { mcpNamespace } from '../pi/packages/mcp/src/index.ts';
@@ -313,11 +314,14 @@ export function bindCodeModeLoadout(ctx: ExtensionContext, select: (names: strin
   if (!session) throw new Error('Code Mode needs a bound Pi session');
   const target = session as unknown as {
     _preparePromptAndToolLoadout(options: LoadoutOptions, ...rest: unknown[]): unknown;
+    _setActiveTools(names: string[]): void;
   };
   const prepare = target._preparePromptAndToolLoadout;
-  if (typeof prepare !== 'function') throw new Error('Unsupported Pi Code Mode loadout boundary');
-  const setActive = session.setActiveToolsByName;
-  session.setActiveToolsByName = names => setActive.call(session, select(names));
+  const setActive = target._setActiveTools;
+  if (typeof prepare !== 'function' || typeof setActive !== 'function') throw new Error('Unsupported Pi Code Mode loadout boundary');
+  // Tool registration recomputes the allowlist through _setActiveTools,
+  // bypassing setActiveToolsByName even after the first request is pinned.
+  target._setActiveTools = names => setActive.call(session, select(names));
   target._preparePromptAndToolLoadout = (options, ...rest) => {
     const selected = select(options.selectedTools);
     // Explicit CLI exclusions still win over a forced or restored mode.
@@ -328,7 +332,7 @@ export function bindCodeModeLoadout(ctx: ExtensionContext, select: (names: strin
   };
   return () => {
     target._preparePromptAndToolLoadout = prepare;
-    session.setActiveToolsByName = setActive;
+    target._setActiveTools = setActive;
   };
 }
 
@@ -374,8 +378,15 @@ export function claimToolCallId(manager: ExtensionContext['sessionManager'], raw
   return session && toolExecution(session)?.ids.allocate(raw) || raw;
 }
 
+type UsageAPI = Pick<ExtensionAPI, 'appendUsage'>;
+function appendScriptUsage(api: UsageAPI, usage: Parameters<UsageAPI['appendUsage']>[0]['usage']) {
+  try { api.appendUsage({ kind: 'codemode', provider: 'Tools', model: 'summaries', usage }); }
+  catch (error) { console.warn('Could not record codemode usage', error); }
+}
+
 type ScriptScope = {
   manager: ExtensionToolContext['sessionManager'];
+  api?: UsageAPI;
   binding: CallBinding;
   job: ScriptJob;
   runner?: { owner: NestedToolCallRunner; scoped: NestedToolCallRunner };
@@ -422,6 +433,10 @@ function scriptRunner(runner: NestedToolCallRunner, script: ScriptScope) {
         recorder.addUsage = usage => {
           const meter = lateMeter(script.job);
           if (meter) meter.record(usage);
+          // A child that ignored cancellation can outlive the bounded drain.
+          // Once Pi took this exact scope, a new charge cannot reach its
+          // parent result, even if a later reply reuses the same native ID.
+          else if (script.api && owner.get(id) !== scope) appendScriptUsage(script.api, usage);
           else addUsage(usage);
         };
       }
@@ -489,10 +504,10 @@ export function toolCallState<T>(pi: ExtensionAPI) {
   };
 }
 
-export function scriptContext(ctx: ExtensionToolContext, script: ScriptJob): ExtensionToolContext & { drain(): Promise<void> } {
+export function scriptContext(ctx: ExtensionToolContext, script: ScriptJob, api?: UsageAPI): ExtensionToolContext & { drain(): Promise<void> } {
   const parent = script.toolCallId;
   const scope: ScriptScope = {
-    manager: ctx.sessionManager, job: script,
+    manager: ctx.sessionManager, job: script, api,
     binding: script.binding ?? { raw: parent, id: executionToolCallId(ctx.sessionManager, parent) },
   };
   const pending = new Set<Promise<unknown>>();
@@ -622,7 +637,7 @@ class SessionJobs {
         // A failed initial bind is retryable. shutdown() would permanently
         // close both registries and cancel unrelated native-mode jobs.
         const stops = [...this.pending].flatMap(([id, job]) => job.rpc ? [this.stop(id)] : []);
-        await Promise.all(stops);
+        await Promise.all([this.foreground.stopRpcLaunches(), ...stops]);
       },
       detach: disposing => {
         if (!disposing) return this.detach();
@@ -667,9 +682,7 @@ class SessionJobs {
   }
 
   private recordUsage(usage: Parameters<ExtensionAPI['appendUsage']>[0]['usage']) {
-    if (this.disposed) return;
-    try { this.api.appendUsage({ kind: 'codemode', provider: 'Tools', model: 'summaries', usage }); }
-    catch (error) { console.warn('Could not record background codemode usage', error); }
+    if (!this.disposed) appendScriptUsage(this.api, usage);
   }
 
   isCodemode(id: string) {
@@ -1279,13 +1292,9 @@ Agent.prototype.continue = function () {
 const bindExtensions = AgentSession.prototype.bindExtensions;
 AgentSession.prototype.bindExtensions = async function (bindings) {
   sessionsByManager.set(this.sessionManager, this);
-  const rollback = bindToolExecution(this, bindings.mode, detachSessionJobs, bindNestedResults);
-  try { await bindExtensions.call(this, bindings); }
-  catch (error) {
-    try { await rollback?.(() => jobsBySession.get(this)?.stopRpcJobs()); }
-    catch (cleanupError) { console.warn('Could not stop startup jobs', cleanupError); }
-    throw error;
-  }
+  const startup = bindToolExecution(this, bindings.mode, detachSessionJobs, bindNestedResults);
+  const bind = () => bindExtensions.call(this, bindings);
+  return startup ? startup(bind, () => jobsBySession.get(this)?.stopRpcJobs()) : bind();
 };
 
 // A host may subscribe before deciding on RPC mode. Resolve the live pipeline
@@ -1294,7 +1303,12 @@ const subscribeSession = AgentSession.prototype.subscribe;
 AgentSession.prototype.subscribe = function (listener) {
   return subscribeSession.call(this, event => {
     const execution = toolExecution(this);
-    listener(execution?.ids.project(event, sessionScript(this.sessionManager)?.binding) ?? event);
+    const projected = execution?.ids.project(event, sessionScript(this.sessionManager)?.binding) ?? event;
+    if (event.type === 'tool_execution_end' && event.isError && execution?.fileMutationApplied(event.result, event.toolCallId)) {
+      const applied = { ...projected, piNFileMutationApplied: true };
+      return listener(applied);
+    }
+    listener(projected);
   });
 };
 

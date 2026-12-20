@@ -1,5 +1,5 @@
 use super::host::BackgroundJobs;
-use crate::file_changes::operations::{ToolEvidence, FIELD, INCOMPLETE};
+use crate::file_changes::operations::{operation_failed, ToolEvidence, FIELD, INCOMPLETE};
 use serde_json::{json, Value};
 use std::{path::PathBuf, sync::mpsc::Sender};
 
@@ -26,8 +26,7 @@ impl EvidenceBridge {
         if let Some(id) = event["toolCallId"].as_str() {
             // Failed Bash calls can still have completed earlier commands in
             // the same invocation. Failed write/edit calls stay uncommitted.
-            let failed = event["isError"] == true || event["result"]["isError"] == true;
-            if failed && matches!(event["toolName"].as_str(), Some("write" | "edit")) {
+            if matches!(event["toolName"].as_str(), Some("write" | "edit")) && operation_failed(event) {
                 self.evidence.discard(id);
             } else {
                 let complete = self.evidence.take_complete(id);
@@ -686,6 +685,35 @@ mod tests {
                 .collect();
             assert_eq!(added, expected);
         }
+    }
+
+    #[test]
+    fn filtered_write_and_edit_keep_observed_changes_without_claiming_tool_success() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let mut bridge = EvidenceBridge::new(root.to_owned());
+        let mut log = String::new();
+        for (tool, text) in [("write", "first\n"), ("edit", "first\nsecond\n")] {
+            let args = json!({"path":"notes.txt"});
+            assert!(bridge.evidence.begin(root, tool, tool, &args));
+            fs::write(root.join("notes.txt"), text).unwrap();
+            bridge.evidence.finish(root, tool);
+            let start = json!({"type":"tool_execution_start","toolName":tool,"toolCallId":tool,"args":args});
+            let mut end = json!({"type":"tool_execution_end","toolName":tool,"toolCallId":tool,
+                "isError":true,"result":{"isError":true},"piNFileMutationApplied":true});
+            bridge.insert_result(&mut end);
+            assert_eq!(end["isError"], true);
+            assert_eq!(end[FIELD]["notes.txt"]["item"]["additions"], 1);
+            log.push_str(&format!("{start}\n{end}\n"));
+        }
+        fs::write(root.join("notes.txt"), "later edit\n").unwrap();
+        let root = root.to_str().unwrap();
+        let summary = parse_jsonl_file_changes(&log, "task", "exec", root, root, false);
+        assert_eq!((summary.total_files, summary.total_additions), (1, 2));
+        let diff = compute_transcript_file_diff(&log, "notes.txt", root, root, false, 100).unwrap();
+        let added: Vec<_> = diff.lines.iter().filter(|line| line.kind == DiffLineKind::Added)
+            .map(|line| line.text.as_str()).collect();
+        assert_eq!(added, ["first", "second"]);
     }
 
     #[test]

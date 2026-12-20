@@ -245,6 +245,29 @@ test('a model root cannot take a sibling’s nested recorder slot', async t => {
   for (const m of results) assert.equal(m.nestedCalls?.calls[0].id, m.toolCallId + '/1');
 });
 
+test('Code Mode progress and final child IDs follow the same alias on a reused provider ID', async t => {
+  const bridge = createBashTimeoutBridge('direct');
+  const h = await createHarness({
+    initialActiveToolNames: ['codemode', 'meter'],
+    extensionFactories: [pi => createCodemodeExtension()(withBackgroundCodemode(pi, bridge, false)), meter],
+  });
+  t.after(async () => { await bridge.jobs?.shutdown(); h.cleanup(); });
+  await h.session.bindExtensions({ mode: 'rpc' });
+  const call = () => fauxAssistantMessage(fauxToolCall('codemode', {
+    code: 'return await tools.meter({ tag: "A" })',
+  }, { id: 'dup' }), { stopReason: 'toolUse' });
+  h.setResponses([call(), call(), fauxAssistantMessage('done')]);
+  await h.session.prompt('run', { source: 'rpc' });
+  const [, root] = started(h, 'codemode');
+  assert.notEqual(root.id, 'dup');
+  const updates = h.eventsOfType('tool_execution_update').filter(e => e.toolCallId === root.id);
+  assert.deepEqual(updates.flatMap(e => e.partialResult.details.calls.map((c: { id: string }) => c.id)),
+    [root.id + '/?', root.id + '/1']);
+  const end = h.eventsOfType('tool_execution_end').find(e => e.toolCallId === root.id);
+  assert.equal(end?.result.details.calls[0].id, root.id + '/1');
+  assert.equal(getToolResult(h, 'codemode').nestedCalls?.calls[0].id, 'dup/1');
+});
+
 test('plain RPC projects reused IDs across turns without rewriting provider or persisted call/result pairs', async t => {
   t.after(installQueueIdentity());
   const h = await createHarness({ initialActiveToolNames: ['meter'], extensionFactories: [meter] });

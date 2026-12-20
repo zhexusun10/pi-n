@@ -837,6 +837,12 @@ test('MCP is available only to allowed roles and respects global/dedicated built
     for (const role of ['planner', 'node']) {
       const resources = await executionResources([], f.own, role);
       assert.ok(resources.extensionFactories.some(factory => typeof factory === 'object' && factory.name === 'pi-n-mcp'));
+      const disabled = await executionResources(['--no-mcp'], f.own, role);
+      assert.ok(!disabled.extensionFactories.some(factory => typeof factory === 'object' && factory.name === 'pi-n-mcp'));
+      assert.ok(!disabled.args.includes('builtin:mcp'));
+      assert.ok(disabled.args.includes('builtin:codemode'), 'local scripts do not depend on MCP');
+      const literal = await executionResources(['--', '--no-mcp'], f.own, role);
+      assert.ok(literal.extensionFactories.some(factory => typeof factory === 'object' && factory.name === 'pi-n-mcp'));
     }
     writeFileSync(join(f.global, 'settings.json'), JSON.stringify({ extensions: ['-builtin:mcp'] }));
     for (const role of ['planner', 'node', 'merger']) {
@@ -1311,6 +1317,38 @@ test('Code Mode resolves first-request tool edits before listing tools, pinning 
   }
 });
 
+test('an allowlist refresh during agent_start cannot restore Code Mode or /bg after selection', async t => {
+  const { createHarness } = await import('../pi/packages/coding-agent/test/suite/harness.ts');
+  const { discoveryExtensions } = await import('../engine/codemode-discovery.ts');
+  const { obj } = await import('../engine/pi-compat.ts');
+  const { fauxAssistantMessage, getCurrentTools } = await import('../pi/packages/ai/src/index.ts');
+  const f = fixture();
+  t.after(() => f.close());
+  const bridge = createBashTimeoutBridge('direct');
+  const discovery = discoveryExtensions('auto', f.own, () => f.global, bridge, false);
+  const h = await createHarness({
+    initialActiveToolNames: ['read', 'codemode'], allowedToolNames: ['read', 'codemode'],
+    extensionFactories: [pi => {
+      pi.on('before_agent_start', ({ systemPromptOptions }) => { systemPromptOptions.selectedTools = ['read']; });
+      pi.on('agent_start', () => pi.registerTool({
+        name: 'late', label: 'Late', description: 'Late', parameters: obj({}),
+        async execute() { return { content: [], details: {} }; },
+      }));
+    }, discovery.codemode],
+  });
+  t.after(async () => { await h.session.extensionRunner.emit({ type: 'session_shutdown', reason: 'quit' }); h.cleanup(); });
+  await h.session.bindExtensions({ mode: 'rpc' });
+  const requests: string[][] = [];
+  h.setResponses([context => {
+    requests.push(getCurrentTools(context.messages).map(tool => tool.name));
+    return fauxAssistantMessage('done');
+  }]);
+  await h.session.prompt('probe', { source: 'rpc' });
+  assert.deepEqual(requests, [['read']]);
+  assert.deepEqual(h.session.getActiveToolNames(), ['read']);
+  assert.equal(h.session.extensionRunner.getCommand('bg'), undefined);
+});
+
 test('Code Mode refreshes changed schemas, indirect tools and pending namespaces without active-name changes', async t => {
   const { createHarness } = await import('../pi/packages/coding-agent/test/suite/harness.ts');
   const { fauxAssistantMessage, fauxToolCall, getCurrentSystemPrompt, getCurrentTools } = await import('../pi/packages/ai/src/index.ts');
@@ -1355,6 +1393,42 @@ test('Code Mode refreshes changed schemas, indirect tools and pending namespaces
   assert.doesNotMatch(prompts[0], /oldArg/);
   assert.match(prompts[1], /- late\b/);
   assert.match(prompts[2], /- incoming \(connecting/);
+});
+
+test('Code Mode refreshes in-place schema edits before an Only request', async t => {
+  const { createHarness, getMessageText, getToolResult } = await import('../pi/packages/coding-agent/test/suite/harness.ts');
+  const { fauxAssistantMessage, fauxToolCall, getCurrentSystemPrompt } = await import('../pi/packages/ai/src/index.ts');
+  const { discoveryExtensions } = await import('../engine/codemode-discovery.ts');
+  const { obj } = await import('../engine/pi-compat.ts');
+  const f = fixture();
+  t.after(() => f.close());
+  const discovery = discoveryExtensions('only', f.own, () => f.global, createBashTimeoutBridge('node'), false);
+  const h = await createHarness({
+    initialActiveToolNames: ['probe'],
+    extensionFactories: [discovery.codemode, pi => {
+      const parameters = obj({ oldArg: { type: 'string' } });
+      const register = () => pi.registerTool({
+        name: 'probe', label: 'Probe', description: 'Check a value', parameters,
+        async execute() { return { content: [], details: {} }; },
+      });
+      register();
+      pi.on('before_agent_start', () => {
+        Object.assign(parameters, obj({ newArg: { type: 'string' } }));
+        register();
+      });
+    }],
+  });
+  t.after(h.cleanup);
+  await h.session.bindExtensions({ mode: 'rpc' });
+  let prompt = '';
+  h.setResponses([context => {
+    prompt = getCurrentSystemPrompt(context.messages);
+    return fauxAssistantMessage([fauxToolCall('codemode', { code: "return await api('probe')" })], { stopReason: 'toolUse' });
+  }, fauxAssistantMessage('done')]);
+  await h.session.prompt('check', { source: 'rpc' });
+  assert.match(getMessageText(getToolResult(h, 'codemode')), /newArg/);
+  assert.match(prompt, /newArg/);
+  assert.doesNotMatch(prompt, /oldArg/);
 });
 
 test('Auto pins Code Mode across late MCP and extension changes within and between RPC prompts', { timeout: 15000 }, async t => {
@@ -1544,6 +1618,76 @@ test('first prompt includes late MCP tools in Code Mode and discovers extension 
       harness.cleanup();
     }
   }
+});
+
+test('Auto hands MCP discovery to tool search when the first request removes Code Mode', async t => {
+  const { createHarness, getToolResult, getMessageText } = await import('../pi/packages/coding-agent/test/suite/harness.ts');
+  const { default: search } = await import('../pi/packages/coding-agent/src/extensions/tool-search/index.ts');
+  const { discoveryExtensions } = await import('../engine/codemode-discovery.ts');
+  const { fauxAssistantMessage, fauxToolCall, getCurrentTools, getCurrentSystemPrompt } = await import('../pi/packages/ai/src/index.ts');
+  const f = fixture();
+  t.after(() => f.close());
+  const stub = join(f.base, 'lookup.mjs');
+  writeFileSync(stub, `
+    import { createInterface } from 'node:readline';
+    for await (const line of createInterface({ input: process.stdin })) {
+      const { id, method, params } = JSON.parse(line);
+      if (id === undefined) continue;
+      let result = {};
+      if (method === 'initialize') result = { protocolVersion: params.protocolVersion, capabilities: { tools: {} },
+        serverInfo: { name: 'demo', version: '1.0.0' }, instructions: 'Find documents' };
+      if (method === 'tools/list') result = { tools: ['lookup', 'secret'].map(name => ({
+        name, description: 'Find documents', inputSchema: { type: 'object', properties: {} },
+      })) };
+      console.log(JSON.stringify({ jsonrpc: '2.0', id, result }));
+    }
+  `);
+  const server = { command: process.execPath, args: [stub], toolExposure: { secret: 'hidden' as const } };
+  const config = JSON.stringify({ mcpServers: { docs: server } });
+  writeFileSync(join(f.own, 'mcp.json'), config);
+  const discovery = discoveryExtensions('auto', f.own, () => f.global, createBashTimeoutBridge('direct'), false);
+  let initial: string[] | undefined;
+  const h = await createHarness({
+    initialActiveToolNames: ['read', 'bash'],
+    extensionFactories: [discovery.codemode, search, discovery.mcp, pi => {
+      pi.registerMcpServer('extra', { ...server, exposure: 'hidden', toolExposure: { lookup: 'codemode' } });
+      // A registry change returns fresh config copies for already connected servers.
+      pi.on('session_start', () => pi.registerMcpServer('late', { ...server, enabled: false }));
+      pi.on('before_agent_start', ({ systemPromptOptions }) => {
+        if (initial) return;
+        initial = pi.getActiveTools();
+        systemPromptOptions.selectedTools = ['read'];
+      });
+    }],
+  });
+  const { session } = h;
+  t.after(async () => {
+    await session.extensionRunner.emit({ type: 'session_shutdown', reason: 'quit' });
+    h.cleanup();
+  });
+  await session.bindExtensions({ mode: 'rpc' });
+  await t.waitFor(() => assert.ok(session.getToolDefinition('mcp__docs__lookup')));
+  const requests: { tools: string[]; prompt: string }[] = [];
+  h.setResponses([0, 1, 2].map(index => context => {
+    requests.push({ tools: getCurrentTools(context.messages).map(tool => tool.name),
+      prompt: getCurrentSystemPrompt(context.messages) });
+    return index ? fauxAssistantMessage('done') :
+      fauxAssistantMessage([fauxToolCall('tool_search', { query: 'lookup' })], { stopReason: 'toolUse' });
+  }));
+  await session.prompt('find tools', { source: 'rpc' });
+  await session.prompt('again', { source: 'rpc' });
+  assert.ok(initial?.includes('codemode'));
+  assert.deepEqual(requests[0].tools, ['read', 'tool_search']);
+  assert.equal(requests.length, 3);
+  for (const { tools, prompt } of requests) {
+    assert.ok(!tools.includes('codemode') && !tools.some(name => name.endsWith('__secret')));
+    assert.match(prompt, /mcp__docs \(tool_search\): Find documents/);
+    assert.match(prompt, /mcp__extra \(tool_search\)/);
+    assert.doesNotMatch(prompt, /<codemode>|mcp__late|mcp__\w+ \(codemode\)/);
+  }
+  assert.match(getMessageText(getToolResult(h, 'tool_search')), /mcp__docs__lookup/);
+  assert.ok(requests[1].tools.includes('mcp__extra__lookup'));
+  assert.equal(readFileSync(join(f.own, 'mcp.json'), 'utf8'), config);
 });
 
 test('MCP Code Mode defaults on for one server and Settings can select tool search', async () => {

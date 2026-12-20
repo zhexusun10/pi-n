@@ -42,6 +42,7 @@ interface ForegroundCall<T> extends Launch {
 interface Running {
   command: string;
   log?: string;
+  rpcLaunch?: boolean;
   background(): void;
   stop(): Promise<void>;
   signal: AbortSignal;
@@ -102,6 +103,12 @@ export class ForegroundJobs {
     return job.stop().then(() => true);
   }
 
+  // Before the 500 ms receipt, an explicit script is not in SessionJobs'
+  // pending map. Its caller rejects on abort before the usage/log cleanup.
+  async stopRpcLaunches() {
+    await Promise.all([...this.foreground].filter(job => job.rpcLaunch).map(job => job.stop()));
+  }
+
   async shutdown() {
     this.closed = true;
     const promoted = [...this.background.keys()];
@@ -127,7 +134,7 @@ export class ForegroundJobs {
     };
     const listener = signal && addAbortListener(signal, cancel);
     const job: Running = {
-      command: `codemode ${script.toolCallId}`, log: path, signal: controller.signal,
+      command: `codemode ${script.toolCallId}`, log: path, signal: controller.signal, rpcLaunch: !!script.binding,
       // Explicit scripts already have their own handoff timer.
       background() {},
       stop: async () => { cancel(); await done; },
@@ -220,27 +227,30 @@ export class ForegroundJobs {
     const settle = async (value: AgentToolResult<unknown>, output: () => Output, errorText?: string) => {
       abort?.[Symbol.dispose]();
       this.foreground.delete(job);
-      if (!id) return;
-      // Only a detached script holds an RPC lease through child cleanup. A
-      // finished foreground script must not be claimable during that wait.
+      // Close promotion first, then let cancelled children report usage
+      // before Pi snapshots the foreground result or we finish a detached job.
       if (call.drain) await call.drain();
+      if (!id) return;
       if (controller.signal.aborted) {
         this.background.delete(id);
         return;
       }
+      if (call.script && finalize) {
+        const { result } = await finalize(value, controller.signal);
+        call.script.result = result as ScriptJob['result'];
+        return this.finish(id, controller.signal, true, call.result(result as T));
+      }
       let display = output();
       if (finalize) {
         const { result: filtered, failed } = await finalize(value, controller.signal);
-        if (call.script) call.script.result = filtered as ScriptJob['result'];
         const text = filtered.content.flatMap(block => block.type === 'text' ? [block.text] : []).join('\n');
         if (failed) {
           display = { text, status: 'failed' };
         } else {
-          // Compare text as well as array identity: middleware can edit blocks
-          // in place. Never spill the original structured output after filtering.
-          if (filtered.content !== value.content || text !== (errorText ?? display.text)) {
-            display = { ...display, text, output: text };
-          }
+          // Use the guarded snapshot for both notification and overflow log.
+          // Keep the native failure prefix if the filter left its text intact.
+          display.output = text;
+          if (text !== errorText) display.text = text;
           if (!!filtered.isError !== !!value.isError) display.status = filtered.isError ? 'failed' : 'completed';
         }
       }

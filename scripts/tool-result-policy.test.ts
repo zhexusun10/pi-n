@@ -990,6 +990,7 @@ test('RPC owns a single set of hooks and restores native non-RPC, failed bind an
 
 for (const stage of ['input', 'before_agent_start'] as const) test(`failed initial RPC binding cancels startup during ${stage}`, { timeout: 10000 }, async t => {
   const entered = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
+  const dispositions: string[] = [];
   let turn: Promise<void> | undefined;
   const h = await createHarness({ tools: [], initialActiveToolNames: ['sensitive'], extensionFactories: [sensitive, pi => {
     const wait = async () => { entered.resolve(); await release.promise; };
@@ -997,7 +998,7 @@ for (const stage of ['input', 'before_agent_start'] as const) test(`failed initi
     else pi.on('before_agent_start', wait);
     pi.on('session_start', async () => {
       if (turn) return;
-      turn = h.session.prompt('startup', { source: 'rpc' });
+      turn = h.session.prompt('startup', { source: 'rpc', preflightResult: result => dispositions.push(result) });
       await entered.promise;
     });
   }] });
@@ -1019,6 +1020,7 @@ for (const stage of ['input', 'before_agent_start'] as const) test(`failed initi
   release.resolve();
   await binding;
   await turn;
+  assert.deepEqual(dispositions, ['handled']);
   assert.equal(session.isStreaming, false);
   assert.equal(h.eventsOfType('tool_execution_start').length, 0);
   assertNoLeaks({ messages: session.messages });

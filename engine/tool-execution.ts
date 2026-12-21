@@ -1,5 +1,6 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import type { AgentSession, ExtensionContext } from './pi-compat.ts';
+import { sharedStartup, type Bind } from './session-startup.ts';
 import { ToolCallIds } from './tool-call-identity.ts';
 import { isJobNotice } from './job-events.ts';
 import { bindNestedExecution } from './nested-execution.ts';
@@ -11,6 +12,7 @@ type RunnerBinding = ReturnType<typeof bindRunner>;
 type UserMessage = Extract<Parameters<Agent['steer']>[0], { role: 'user' }>;
 interface SessionHooks {
   release(session: AgentSession, disposing?: boolean): void;
+  stopStartupJobs(session: AgentSession): Promise<void> | undefined;
   restoreUser(original: UserMessage, replacement?: UserMessage): UserMessage | undefined;
 }
 
@@ -94,13 +96,12 @@ interface Execution {
   accepting: boolean;
   applies(): boolean;
   retain(): () => void;
+  bind(start: Bind): Promise<void>;
   rebind(rpc: boolean): void;
   dispose(): void;
 }
 
 const executions = new WeakMap<Agent, Execution>();
-// Input/auth hooks can outlive a failed bind without having started a Pi run.
-const startups = new AsyncLocalStorage<{ cancelled?: Agent }>();
 const loops = new AsyncLocalStorage<{ agent: Agent; owner?: Execution; ui?: ExtensionContext['ui'] }>();
 
 // A detached callback retains its original loop, even if a later native
@@ -121,7 +122,6 @@ export function toolRpcUI(ctx: ExtensionContext) {
 // Mode changes affect admission, not the callbacks already captured by Pi.
 // A detached operation inherits the loop's owner and retains it independently.
 export async function runToolExecution(agent: Agent, run: () => Promise<void>) {
-  if (startups.getStore()?.cancelled === agent) return;
   const execution = executions.get(agent);
   const owner = execution?.accepting ? execution : undefined;
   const ui = owner?.session.extensionRunner.createContext().ui;
@@ -147,7 +147,7 @@ export function disposeToolExecution(session: AgentSession) {
 }
 
 export function bindToolExecution(session: AgentSession, mode: Mode,
-  { release: onRelease, restoreUser }: SessionHooks) {
+  { release: onRelease, stopStartupJobs, restoreUser }: SessionHooks, start: Bind) {
   const { agent } = session;
   const current = executions.get(agent);
   // Pi retains the previous mode on a partial rebind, even after failed startup.
@@ -155,15 +155,14 @@ export function bindToolExecution(session: AgentSession, mode: Mode,
   if (current) {
     if (current.session !== session) throw new Error('An Agent cannot own two live RPC sessions.');
     current.rebind(rpc);
-    return;
+    return rpc ? current.bind(start) : start();
   }
-  if (!rpc) return;
+  if (!rpc) return start();
 
   // A bind inside an existing print/JSON turn must not abort its caller.
   const alreadyRunning = session.isStreaming || agent.state.isStreaming;
   const ids = new ToolCallIds(session.sessionManager);
   let leases = 0;
-  let reused = false;
   function applies() {
     const loop = loops.getStore();
     return loop?.agent === agent ? loop.owner === execution : execution.accepting;
@@ -185,13 +184,11 @@ export function bindToolExecution(session: AgentSession, mode: Mode,
   const { reload } = session;
   function refresh() {
     if (executions.get(agent) !== execution || session.extensionRunner === bound.runner) return;
-    reused = true;
     onRelease(session);
     bound.dispose();
     bound = bindRunner(session, ids, applies, close, restoreUser);
   }
   function rebind(accepting: boolean) {
-    reused = true;
     execution.accepting = accepting;
     if (accepting) refresh();
     else retireIfIdle();
@@ -219,38 +216,31 @@ export function bindToolExecution(session: AgentSession, mode: Mode,
     try { onRelease(session, disposing); }
     finally { bound.dispose(); }
   }
+  const bind = sharedStartup(async unclaimed => {
+    if (executions.get(agent) !== execution) return;
+    // before_agent_start can own a run before the Agent takes a lease.
+    const running = (!alreadyRunning && session.isStreaming) || (leases > 0 && agent.state.isStreaming);
+    try {
+      const cleanup = await Promise.allSettled([
+        running ? session.abort() : undefined,
+        running ? agent.waitForIdle() : undefined,
+        stopStartupJobs(session),
+      ]);
+      for (const task of cleanup) {
+        if (task.status === 'rejected') console.warn('Could not stop startup jobs', task.reason);
+      }
+    } finally {
+      if (unclaimed()) close();
+    }
+  });
   const execution: Execution = {
     session, ids, accepting: true, applies, retain, rebind, dispose: () => close(true),
+    bind,
     get promote() { return bound.promote; },
     get snapshot() { return bound.snapshot; },
     get fileMutationApplied() { return bound.fileMutationApplied; },
   };
   executions.set(agent, execution);
   session.reload = reloadWithTools;
-  return async (bind: () => Promise<void>, stopJobs: () => Promise<void> | undefined) => {
-    const startup: { cancelled?: Agent } = {};
-    try {
-      await startups.run(startup, bind);
-    } catch (error) {
-      if (!reused && executions.get(agent) === execution) {
-        startup.cancelled = agent;
-        // before_agent_start is already a session run, but has no Agent
-        // lease yet. Keep the hooks until both it and its jobs have drained.
-        const running = (!alreadyRunning && session.isStreaming) || (leases > 0 && agent.state.isStreaming);
-        try {
-          const cleanup = await Promise.allSettled([
-            running ? session.abort() : undefined,
-            running ? agent.waitForIdle() : undefined,
-            stopJobs(),
-          ]);
-          for (const task of cleanup) {
-            if (task.status === 'rejected') console.warn('Could not stop startup jobs', task.reason);
-          }
-        } finally {
-          if (!reused) close();
-        }
-      }
-      throw error;
-    }
-  };
+  return execution.bind(start);
 }

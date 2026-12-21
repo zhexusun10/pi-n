@@ -1,4 +1,5 @@
 import { sessionFor } from './session-owner.ts';
+import { sharedStartup, type Bind } from './session-startup.ts';
 import type { AgentSession, InlineExtension } from './pi-compat.ts';
 
 // SettingsManager rebuilds its effective settings on every save, even in
@@ -6,7 +7,7 @@ import type { AgentSession, InlineExtension } from './pi-compat.ts';
 // boundary, never on the SettingsManager prototype or in a settings file.
 const budget = { enabled: true, maxRetries: 5, baseDelayMs: 2000, maxAgentDelayMs: 2000 };
 
-type SessionRetries = { pending: number; bound: boolean; release(): void };
+type SessionRetries = { bind: ReturnType<typeof sharedStartup>; release(): void };
 const policies = new WeakMap<AgentSession, SessionRetries>();
 
 export const executionRetryPolicy = {
@@ -23,19 +24,8 @@ export const executionRetryPolicy = {
 
 // File extensions receive session_start before inline extensions. Bind the
 // CLI policy before Pi notifies either, leaving independent SDK sessions alone.
-export async function bindWithExecutionRetries(session: AgentSession, bind: () => Promise<void>) {
-  const policy = policies.get(session) ?? install(session);
-  if (policy.bound) return bind();
-  // Overlapping startup attempts share the policy. Only roll it back if
-  // every bind failed; a successful bind owns it until session shutdown.
-  policy.pending++;
-  try {
-    await bind();
-    policy.bound = true;
-  } finally {
-    policy.pending--;
-    if (!policy.bound && !policy.pending) policy.release();
-  }
+export function bindWithExecutionRetries(session: AgentSession, bind: Bind) {
+  return (policies.get(session) ?? install(session)).bind(bind);
 }
 
 export function releaseExecutionRetries(session: AgentSession) {
@@ -68,7 +58,7 @@ function install(session: AgentSession): SessionRetries {
       else Reflect.deleteProperty(settings, key);
     }
   }
-  const binding = { pending: 0, bound: false, release };
+  const binding = { bind: sharedStartup(release), release };
   policies.set(session, binding);
   return binding;
 }

@@ -1,15 +1,18 @@
 // One admission order and one receipt table per session. No access to jobs,
 // tool runners or retries. The session owner supplies their lifecycle callbacks.
 import { AsyncLocalStorage } from 'node:async_hooks';
-import { bindQueuePolling, contentText, queueDisplay, type AgentSession } from './pi-compat.ts';
+import { bindInputAdmission, bindQueuePolling, contentText, queueDisplay, type AgentSession } from './pi-compat.ts';
 import { decodeMailboxFrame, type MailboxInput } from './rpc-prompt.ts';
 import { bundledGoalRail, goalTask } from './goal.ts';
+import type { InputAdmission } from './session-startup.ts';
 
 type Agent = AgentSession['agent'];
-type UserMessage = Extract<Parameters<Agent['steer']>[0], { role: 'user' }>;
+type AgentMessage = Parameters<Agent['steer']>[0];
+type UserMessage = Extract<AgentMessage, { role: 'user' }>;
 type PromptOptions = NonNullable<Parameters<AgentSession['prompt']>[1]>;
 export type Transport = 'rpc' | 'mailbox';
 interface QueuePolicy {
+  admission: InputAdmission;
   transport(): Transport | undefined;
   run(work: () => Promise<void>): Promise<void>;
   isRpc(): boolean;
@@ -83,7 +86,7 @@ const queueInput = new AsyncLocalStorage<QueueInput | undefined>();
 type Goal = { session: AgentSession; original: string; task: string; started: () => void; run?: Promise<void> };
 const goals = new AsyncLocalStorage<Goal>();
 
-function identify(agent: AgentSession['agent'], message: Parameters<Agent['steer']>[0]) {
+function identify(agent: Agent, message: AgentMessage) {
   const scope = queueInput.getStore();
   if (scope?.active && !scope.claimed && scope.agent === agent && message.role === 'user') {
     scope.identities.set(message, { requestId: scope.requestId, planner: scope.planner });
@@ -135,29 +138,37 @@ export function bindSessionQueue(session: AgentSession, policy: QueuePolicy) {
 
   const agent = session.agent;
   const { prompt, continue: resume, followUp, steer: enqueue } = agent;
-  agent.prompt = (input: any, ...rest: any[]) => policy.run(() => {
+  const { admission } = policy;
+  bindInputAdmission(session, admission);
+  // before_agent_start can outlive a rejected bind, even after Pi committed
+  // to a run. Unwind it through Pi's finally block so a later queued message
+  // cannot keep a cancelled loop polling indefinitely.
+  function run(work: () => Promise<void>) {
+    return admission.commit(() => policy.run(work));
+  }
+  const promptAgent = prompt.bind(agent);
+  agent.prompt = (input: string | AgentMessage | AgentMessage[], images?: Parameters<Agent['prompt']>[1]) => run(() => {
+    if (typeof input === 'string') return promptAgent(input, images);
+    const user = Array.isArray(input) ? input.find(message => message.role === 'user')
+      : input.role === 'user' ? input : undefined;
     // Preserve the original /goal command for history. Only the task goes
     // into the provider context, including on later turns.
     const goal = goals.getStore();
     if (goal?.original && goal.session === session && Array.isArray(input)) {
-      const user = input.find(message => message.role === 'user');
-      if (user?.content[0]?.type === 'text' && user.content[0].text === goal.task) {
+      if (user && Array.isArray(user.content) && user.content[0]?.type === 'text' && user.content[0].text === goal.task) {
         user.content[0].text = goal.original;
-        user.piNGoal = true;
+        Object.assign(user, { piNGoal: true });
       }
       goal.original = '';
     }
     const scope = queueInput.getStore();
-    if (scope?.active && scope.agent === agent) {
-      const user = Array.isArray(input) ? input.find(message => message?.role === 'user') : input;
-      if (user?.role === 'user') {
-        identify(agent, user);
-        scope.prioritize?.(contentText(user.content, ''));
-      }
+    if (scope?.active && scope.agent === agent && user) {
+      identify(agent, user);
+      scope.prioritize?.(contentText(user.content, ''));
     }
-    return Reflect.apply(prompt, agent, [input, ...rest]);
+    return promptAgent(input);
   });
-  agent.continue = () => policy.run(() => resume.call(agent));
+  agent.continue = () => run(() => resume.call(agent));
 
   bindQueuePolling(agent, {
     isRpc: policy.isRpc, replacing: () => replacements > 0,
@@ -181,7 +192,8 @@ export function bindSessionQueue(session: AgentSession, policy: QueuePolicy) {
   const { prompt: submit, steer, followUp: later, clearQueue } = session;
   // Direct SDK submissions have no mailbox receipt, including nested
   // submissions made by an input hook while handling a tagged prompt.
-  session.followUp = (...args) => queueInput.run(undefined, () => later.call(session, ...args));
+  session.followUp = (...args) => admission.submit(
+    () => queueInput.run(undefined, () => later.call(session, ...args)), () => 'handled' as const);
   session.clearQueue = () => policy.transport() ? clearUnreadQueue(agent, () => clearQueue.call(session), identities) : clearQueue.call(session);
   session.prompt = async (text, options) => {
     const enabled = !!policy.transport();
@@ -190,17 +202,17 @@ export function bindSessionQueue(session: AgentSession, policy: QueuePolicy) {
     const input = options?.streamingBehavior === 'steer'
       && (options.source === 'rpc' || (options.preflightResult && watching.has(options.preflightResult)))
       ? { agent } : undefined;
-    return steerInput.run(input, () => enabled || (options && deferredInputs.has(options))
+    return admission.submit(() => steerInput.run(input, () => enabled || (options && deferredInputs.has(options))
       ? dispatch(text, options)
-      : submit.call(session, text, watchSteer(options)));
+      : submit.call(session, text, watchSteer(options))), () => options?.preflightResult?.('handled'));
   };
-  session.steer = async (text, images, options) => {
+  session.steer = (text, images, options) => admission.submit(async () => {
     const input: SteerInput | undefined = options?.source === 'rpc' ? { agent } : undefined;
     const disposition = await steerInput.run(input, () =>
       queueInput.run(undefined, () => steer.call(session, text, images, options)));
     if (input && disposition === 'queued') policy.steered(input.message);
     return disposition;
-  };
+  }, () => 'handled' as const);
 
   async function markedPrompt(text: string, options?: PromptOptions, frame?: MailboxInput) {
     // Pi may defer a prompt during agent_settled and replay the exact options

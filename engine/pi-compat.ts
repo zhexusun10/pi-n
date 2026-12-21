@@ -116,6 +116,28 @@ export function bindQueuePolling(agent: AgentSession['agent'], policy: {
   };
 }
 
+// Pi can finish checking auth after another turn starts, choosing a queue
+// instead of launching. These are its three commit points, immediately
+// before setting the active run or publishing either display queue. Public
+// Agent callbacks and preflight receipts happen after that publication.
+export function bindInputAdmission(session: AgentSession, admission: {
+  commit(work: () => Promise<void>): Promise<void>;
+  allowed(): boolean;
+}) {
+  const start = session['_startRun'];
+  const steer = session['_queueSteer'];
+  const followUp = session['_queueFollowUp'];
+  if (![start, steer, followUp].every(method => typeof method === 'function')) {
+    throw new Error('Unsupported Pi session input boundary');
+  }
+  // before_agent_start can still be awaiting an extension. Its callback
+  // precedes Agent.prompt and must not announce a cancelled turn as started.
+  session['_startRun'] = (trigger, started) => admission.commit(() =>
+    start.call(session, trigger, started && (() => { if (admission.allowed()) started(); })));
+  session['_queueSteer'] = (...args) => admission.commit(() => steer.call(session, ...args));
+  session['_queueFollowUp'] = (...args) => admission.commit(() => followUp.call(session, ...args));
+}
+
 // AgentSession exposes read-only display queues and only a whole-queue
 // clear. A selected, already transformed item must bypass input hooks.
 export function queueDisplay(session: AgentSession) {

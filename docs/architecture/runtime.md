@@ -53,6 +53,10 @@ The dependency direction follows session construction.
 3. `engine/session-queue.ts` orders admissions and owns the mapping from each accepted Pi message to its receipt. The host passes callbacks for starting an agent loop and notifying the job owner. The tool pipeline asks the queue to restore a receipt after extension edits.
 4. Extensions receive a manager. `engine/session-owner.ts` resolves it to a live session. Disposing an old owner cannot unregister a newer one. Awaited shutdown drains jobs. Direct SDK disposal releases tool, lookup and retry state before delegating to Pi.
 
+Each bind has its own startup attempt. `engine/session-startup.ts` keeps asynchronous input tied to that attempt. Rejection revokes its permission to submit to this session. Disposal revokes all further input. Overlapping binds can share a resource while it starts. The last unsuccessful bind rolls it back only if none succeeded. The retry budget follows the session and the tool pipeline follows RPC mode.
+
+Pi publishes queue updates before notifying the Agent and can change an opening prompt into a queued turn after checking auth. `bindInputAdmission` in `engine/pi-compat.ts` checks the host's permission on the created instance immediately before `_startRun`, `_queueSteer` or `_queueFollowUp`. The host checks again after asynchronous turn preparation. These pinned SDK hooks can retire when Pi exposes a public pre-commit callback covering both lanes and opening turns. The adapter leaves class prototypes and independent SDK sessions intact.
+
 The Pi bindings never import the host or its policies. `scripts/repo-contracts.test.mjs` follows their transitive dependencies and checks the two places allowed to construct a host session and a queue. The engine and browser graphs include side effects, path aliases and literal dynamic imports. Type-only references still obey the package boundaries. The browser may import only the dependency-free modules under `engine/contracts/`.
 
 ### RPC ownership and delivery
@@ -90,6 +94,7 @@ The launch passes its transport, retry policy and optional draft guard to the ne
 | --- | --- | --- |
 | Code Mode request selection | `_preparePromptAndToolLoadout` sees the final selection after all extension edits and also runs on continuations. | Pi builds the declarations and executes the selected tools. The loader's public actions coordinate extension changes during projection. The session's tool getter and setter stay intact. |
 | Interrupt and send | `createLoopConfig` is the point where a cancelled loop can still poll. `_startRun` accepts previously transformed input without replaying input hooks. | Public `Agent.prompt` starts the turn. Pi applies input transformations once and owns queue consumption. |
+| Startup cancellation | `_queueSteer`, `_queueFollowUp` and `_startRun` are the last points before Pi announces or starts input. | Pi selects the lane after input and auth, publishes queue changes, and manages the active run. |
 | Withdraw one message | `_steeringMessages`, `_followUpMessages` and `_emitQueueUpdate` keep the displayed queues aligned with the selected unread item. Pi exposes whole-queue clearing and read-only lists. | Public Agent queues supply the unread messages, including images. |
 | Nested tool events | `_emit` publishes child events to existing subscribers after the extension runner. | Pi's tool pipeline and recorder handle execution and child data. Piⁿ keeps a separate lifetime for detached calls that outlive their parent and may share a provider ID with a later call. |
 | Home promotion | A draft becomes persistent in place through the manager's directory, file and persistence fields. A catalog refresh compares extension and skill paths and file metadata before requesting a reload. | Pi flushes the first message, preserves the existing extension session and reloads resources. |
@@ -141,6 +146,7 @@ Choose the case that exercises the changed boundary. For example, run `node scri
 | Compile roles and home promotion | Rust backend library | `compile_tool_args_only_apply_role_restrictions` or `same_live_session_reaches_direct_and_planner_first_requests` |
 | Idle command isolation | `scripts/extension-commands.test.ts` | `standalone commands receive` |
 | Home and independent SDK sessions | `scripts/extension-commands.test.ts`, `scripts/execution-retry.test.ts` | `standalone commands guard only`, `execution reconnects` or `draining an RPC loop` |
+| Concurrent or failed startup | `scripts/session-startup.test.ts`, `scripts/tool-result-policy.test.ts` | `overlapping RPC startups`, `delayed startup auth` or `failed initial RPC binding` |
 | Session files and managed packages | `scripts/pi-compat.test.ts` | `owns its session files`, `Pi session admission covers`, `SDK branch extraction` or `package resolution uses` |
 | Queue batching and literal command arguments | `scripts/pi-compat.test.ts` | `delivers each queue`, `ordinary RPC lanes` or `literal slash steer deferred` |
 | Draft MCP routing and idle commands | `scripts/global-extensions.test.ts` | `MCP follows the first send`, `drafts retire only automatic MCP search` or `idle commands update` |

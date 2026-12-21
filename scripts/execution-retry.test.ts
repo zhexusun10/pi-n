@@ -79,6 +79,7 @@ test('saving unrelated settings during a failing request preserves the host retr
 });
 
 test('an unsuccessful initial bind cannot release retries adopted by a concurrent rebind', async t => {
+  const { boundToolExecution } = await import('../engine/tool-execution.ts');
   const { executionRetryPolicy } = await import('../engine/retry-policy.ts');
   const entered = Promise.withResolvers<void>();
   const finish = Promise.withResolvers<void>();
@@ -99,6 +100,7 @@ test('an unsuccessful initial bind cannot release retries adopted by a concurren
   session.extensionRunner.reportUnhandledMcpServers = () => { throw new Error('first bind failed'); };
   finish.resolve();
   await assert.rejects(initial, /first bind failed/);
+  assert.ok(boundToolExecution(session)?.accepting);
   assert.equal(settingsManager.getRetryEnabled(), true);
   assert.equal(settingsManager.getRetrySettings().maxRetries, 5);
   session.dispose();

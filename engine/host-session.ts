@@ -3,6 +3,7 @@
 import { getPromptCacheTtlMs, type AgentSession, type AssistantMessage } from './pi-compat.ts';
 import { reasoningDrop } from './contracts/reasoning-notice.ts';
 import { indexSession } from './session-owner.ts';
+import { createSessionStartup } from './session-startup.ts';
 import { bindWithExecutionRetries, releaseExecutionRetries } from './retry-policy.ts';
 import { bindSessionQueue, type Transport } from './session-queue.ts';
 import { detachSessionJobs, steerForeground, stopStartupJobs } from './session-jobs.ts';
@@ -24,7 +25,9 @@ const scopedSessions = new WeakSet<AgentSession>();
 export function bindHostSession(session: AgentSession, host: HostBinding = {}) {
   if (scopedSessions.has(session)) return;
   const { bindExtensions, subscribe, dispose } = session;
+  const startup = createSessionStartup();
   const queue = bindSessionQueue(session, {
+    admission: startup.admission,
     transport: () => host.transport,
     run: work => outsideToolCall(() => runToolExecution(session.agent, work)),
     isRpc: () => !!toolExecution(session),
@@ -35,6 +38,7 @@ export function bindHostSession(session: AgentSession, host: HostBinding = {}) {
   // Direct SDK disposal skips session_shutdown. A single host hook keeps
   // disposal independent of RPC rebinds, failed startup and retry policy.
   session.dispose = () => {
+    startup.dispose();
     try { disposeToolExecution(session); }
     finally {
       unindex();
@@ -43,12 +47,11 @@ export function bindHostSession(session: AgentSession, host: HostBinding = {}) {
     }
   };
   session.bindExtensions = async bindings => {
+    if (!startup.admission.allowed()) throw new Error('Cannot bind a closed session');
     if (bindings.mode === 'rpc') host.bindCommands?.(session);
-    const start = () => {
-      const startup = bindToolExecution(session, bindings.mode, { release: detachSessionJobs, restoreUser: queue.restore });
-      const bind = () => bindExtensions.call(session, bindings);
-      return startup ? startup(bind, () => stopStartupJobs(session)) : bind();
-    };
+    const start = () => bindToolExecution(session, bindings.mode, {
+      release: detachSessionJobs, stopStartupJobs, restoreUser: queue.restore,
+    }, () => startup.attempt(() => bindExtensions.call(session, bindings)));
     return host.retries ? bindWithExecutionRetries(session, start) : start();
   };
 

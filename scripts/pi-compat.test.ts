@@ -3975,7 +3975,9 @@ test('the mailbox tags rewritten user events without replacing Pi class methods'
   const { fauxAssistantMessage } = await import('../pi/packages/ai/src/index.ts');
   const methods = () => {
     const { prompt, subscribe, steer, followUp, clearQueue } = AgentSession.prototype;
-    return { prompt, subscribe, steer, followUp, clearQueue };
+    return { prompt, subscribe, steer, followUp, clearQueue,
+      start: AgentSession.prototype['_startRun'], queueSteer: AgentSession.prototype['_queueSteer'],
+      queueFollowUp: AgentSession.prototype['_queueFollowUp'] };
   };
   const native = methods();
   const h = await createHarness({ host: { transport: 'mailbox' }, extensionFactories: [pi => {

@@ -12,7 +12,9 @@ import { registerWorkspaceTools, workspacePathMapper } from '../engine/workspace
 import { registerToolFileEvidence } from '../engine/tool-file-evidence.ts';
 import { createHarness, createTestUiContext, getToolResult } from './fixtures/pi-session.ts';
 import { withBackgroundCodemode } from '../engine/codemode-background.ts';
-import { bindHostSession, createBashTimeoutBridge, obj, type ExtensionAPI } from '../engine/pi-compat.ts';
+import { bindHostSession } from '../engine/host-session.ts';
+import { createBashTimeoutBridge } from '../engine/bash-timeout.ts';
+import { obj, type ExtensionAPI } from '../engine/pi-compat.ts';
 import { createWorkspacePaths } from '../engine/workspace-paths.mjs';
 import { isCaseInsensitive } from '../engine/path-identity.mjs';
 

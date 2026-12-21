@@ -1,5 +1,5 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
-import { restoreQueueReceipt, type AgentSession, type ExtensionContext } from './pi-compat.ts';
+import type { AgentSession, ExtensionContext } from './pi-compat.ts';
 import { ToolCallIds } from './tool-call-identity.ts';
 import { isJobNotice } from './job-events.ts';
 import { bindNestedExecution } from './nested-execution.ts';
@@ -8,8 +8,14 @@ import { bindToolResults, editToolMessage } from './tool-result-policy.ts';
 type Agent = AgentSession['agent'];
 type Mode = Parameters<AgentSession['bindExtensions']>[0]['mode'];
 type RunnerBinding = ReturnType<typeof bindRunner>;
+type UserMessage = Extract<Parameters<Agent['steer']>[0], { role: 'user' }>;
+interface SessionHooks {
+  release(session: AgentSession, disposing?: boolean): void;
+  restoreUser(original: UserMessage, replacement?: UserMessage): UserMessage | undefined;
+}
 
-function bindRunner(session: AgentSession, ids: ToolCallIds, applies: () => boolean, close: () => void) {
+function bindRunner(session: AgentSession, ids: ToolCallIds, applies: () => boolean, close: () => void,
+  restoreUser: SessionHooks['restoreUser']) {
   const runner = session.extensionRunner;
   const results = bindToolResults(session, applies);
   const nested = bindNestedExecution(session, ids, results, applies);
@@ -22,7 +28,7 @@ function bindRunner(session: AgentSession, ids: ToolCallIds, applies: () => bool
     if (event.type === 'message_start') {
       if (event.message.role === 'user') {
         const { message } = event;
-        return forward(event).finally(() => { restoreQueueReceipt(session, message); });
+        return forward(event).finally(() => { restoreUser(message); });
       }
       if (event.message.role === 'toolResult') nested.commit(event.message);
       if ((event.message.role === 'toolResult' || isJobNotice(event.message)) && runner.hasHandlers(event.type)) {
@@ -44,7 +50,7 @@ function bindRunner(session: AgentSession, ids: ToolCallIds, applies: () => bool
     if (!applies()) return emitMessageEnd.call(runner, event);
     if (message.role === 'user') {
       const replacement = await emitMessageEnd.call(runner, event);
-      return restoreQueueReceipt(session, message, replacement?.role === 'user' ? replacement : undefined);
+      return restoreUser(message, replacement?.role === 'user' ? replacement : undefined);
     }
     if ((message.role === 'toolResult' || isJobNotice(message)) && runner.hasHandlers('message_end')) {
       const custom = message.role === 'toolResult' && results.replaced(message.toolName);
@@ -89,11 +95,9 @@ interface Execution {
   applies(): boolean;
   retain(): () => void;
   rebind(rpc: boolean): void;
+  dispose(): void;
 }
 
-// Extensions receive the manager, not its session. This mapping is shared
-// by loadout selection and job ownership, even before the first Agent loop.
-export const sessionsByManager = new WeakMap<object, AgentSession>();
 const executions = new WeakMap<Agent, Execution>();
 // Input/auth hooks can outlive a failed bind without having started a Pi run.
 const startups = new AsyncLocalStorage<{ cancelled?: Agent }>();
@@ -138,8 +142,12 @@ export function toolExecution(session: AgentSession | undefined) {
   return execution?.applies() ? execution : undefined;
 }
 
+export function disposeToolExecution(session: AgentSession) {
+  boundToolExecution(session)?.dispose();
+}
+
 export function bindToolExecution(session: AgentSession, mode: Mode,
-  onRelease: (session: AgentSession, disposing?: boolean) => void) {
+  { release: onRelease, restoreUser }: SessionHooks) {
   const { agent } = session;
   const current = executions.get(agent);
   // Pi retains the previous mode on a partial rebind, even after failed startup.
@@ -173,14 +181,14 @@ export function bindToolExecution(session: AgentSession, mode: Mode,
       retireIfIdle();
     };
   }
-  let bound = bindRunner(session, ids, applies, close);
-  const { reload, dispose } = session;
+  let bound = bindRunner(session, ids, applies, close, restoreUser);
+  const { reload } = session;
   function refresh() {
     if (executions.get(agent) !== execution || session.extensionRunner === bound.runner) return;
     reused = true;
     onRelease(session);
     bound.dispose();
-    bound = bindRunner(session, ids, applies, close);
+    bound = bindRunner(session, ids, applies, close, restoreUser);
   }
   function rebind(accepting: boolean) {
     reused = true;
@@ -208,23 +216,17 @@ export function bindToolExecution(session: AgentSession, mode: Mode,
     executions.delete(agent);
     execution.accepting = false;
     if (session.reload === reloadWithTools) session.reload = reload;
-    if (session.dispose === disposeWithTools) session.dispose = dispose;
     try { onRelease(session, disposing); }
     finally { bound.dispose(); }
   }
-  function disposeWithTools() {
-    try { close(true); }
-    finally { dispose.call(session); }
-  }
   const execution: Execution = {
-    session, ids, accepting: true, applies, retain, rebind,
+    session, ids, accepting: true, applies, retain, rebind, dispose: () => close(true),
     get promote() { return bound.promote; },
     get snapshot() { return bound.snapshot; },
     get fileMutationApplied() { return bound.fileMutationApplied; },
   };
   executions.set(agent, execution);
   session.reload = reloadWithTools;
-  session.dispose = disposeWithTools;
   return async (bind: () => Promise<void>, stopJobs: () => Promise<void> | undefined) => {
     const startup: { cancelled?: Agent } = {};
     try {

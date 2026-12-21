@@ -8,10 +8,13 @@ import { fileURLToPath } from 'node:url';
 import { discoveryExtensions, type CodeMode } from './codemode-discovery.ts';
 import { bundledGoalRail } from './goal.ts';
 import {
-  parsePiArgs, resolvePiCliInput, getHostManagers, SettingsManager, assertCurrentPiDirectories, assertCurrentPiSettings,
-  createBashTimeoutBridge, composerCommandsExtension, rpcQueueExtension, loadBundledSimpleTimeout, loadBundledWebSearch,
-  type BashTimeoutBridge, type InlineExtension, type CliResourceContext,
+  parsePiArgs, resolvePiCliInput, getHostManagers, SettingsManager, assertCurrentPiDirectories,
+  assertCurrentPiSettings, type InlineExtension,
 } from './pi-compat.ts';
+import { createBashTimeoutBridge, loadBundledSimpleTimeout, type BashTimeoutBridge } from './bash-timeout.ts';
+import { composerCommandsExtension, rpcQueueExtension } from './rpc-extensions.ts';
+import { loadBundledWebSearch } from './web-search.ts';
+import type { CliResourceContext } from './pi-cli-services.ts';
 import { fastId, readExtensionPreferences } from './extension-preferences.mjs';
 import { hasConfiguredDedicatedSearchApiInDir, publicConsentInDir } from './search-credentials.mjs';
 import workspacePolicy, { createWorkspacePolicy } from './prompt-extension.ts';

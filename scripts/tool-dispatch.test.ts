@@ -2,9 +2,9 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { withBackgroundCodemode } from '../engine/codemode-background.ts';
 import { ToolCallIds } from '../engine/tool-call-identity.ts';
-import {
-  createBashTimeoutBridge, createCodemodeExtension, executionToolCallId, obj, type ExtensionAPI,
-} from '../engine/pi-compat.ts';
+import { createBashTimeoutBridge } from '../engine/bash-timeout.ts';
+import { createCodemodeExtension, obj, type ExtensionAPI } from '../engine/pi-compat.ts';
+import { executionToolCallId } from '../engine/tool-context.ts';
 import { fauxAssistantMessage, fauxToolCall } from '../pi/packages/ai/src/index.ts';
 import { createHarness, getMessageText, getToolResult, type Harness } from './fixtures/pi-session.ts';
 

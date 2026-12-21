@@ -6,7 +6,8 @@ import { mkdtemp, mkdir, readFile, realpath, rm, writeFile } from 'node:fs/promi
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { createBashTimeoutBridge, createBashToolDefinition, loadBundledSimpleTimeout } from '../engine/pi-compat.ts';
+import { createBashTimeoutBridge, loadBundledSimpleTimeout } from '../engine/bash-timeout.ts';
+import { createBashToolDefinition } from '../engine/pi-compat.ts';
 import { scrubModelShellEnvironment } from '../engine/launch-binding.mjs';
 import workspacePolicy, { createWorkspacePolicy } from '../engine/prompt-extension.ts';
 import { loadExtensions } from '../pi/packages/coding-agent/src/core/extensions/loader.ts';

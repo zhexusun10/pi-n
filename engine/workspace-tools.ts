@@ -9,16 +9,10 @@ import {
   toHostInput,
 } from './path-identity.mjs';
 import {
-  resolveToCwd,
-  createReadToolDefinition,
-  createFindToolDefinition,
-  createGrepToolDefinition,
-  createLsToolDefinition,
-  createWriteToolDefinition,
-  createEditToolDefinition,
-  registerWorkspaceAdapter,
-  type ExtensionAPI,
+  resolveToCwd, createReadToolDefinition, createFindToolDefinition, createGrepToolDefinition,
+  createLsToolDefinition, createWriteToolDefinition, createEditToolDefinition, type ExtensionAPI,
 } from './pi-compat.ts';
+import { registerWorkspaceAdapter } from './tool-registry.ts';
 
 export type CaseSensitivityOptions = {
   workspaceCaseInsensitive?: boolean;

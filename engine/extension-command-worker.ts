@@ -6,7 +6,7 @@ const directory = configureAgentDir();
 verifyRuntimeBaseline({ installationRoot: root });
 const [{ executionResourcePlan }, { runPiCommandCli }] = await Promise.all([
   import('./global-extensions.ts'),
-  import('./pi-compat.ts'),
+  import('./pi-cli-services.ts'),
 ]);
 const args = ['--mode', 'rpc', '--no-session', '--no-context-files', '--no-skills', '--offline'];
 const model = process.argv[2];

@@ -45,6 +45,12 @@ function purgeEnvVarsForProvider(providerId) {
 // Versioned transport DTOs only. Provider implementation, credential storage and
 // refresh are owned by the injected upstream ModelRuntime, never by Pi^n.
 export class ProviderAuthAdapter {
+  /**
+   * @param {typeof import('./pi-provider-compat.ts').createPiNModelRuntime} createRuntime
+   * @param {{timeoutMs?: number, retentionMs?: number,
+   *   getDeviceId?: typeof import('./pi-provider-compat.ts').getProviderDeviceId,
+   *   getThinkingCapabilities?: typeof import('./pi-provider-compat.ts').getModelThinkingCapabilities}} [options]
+   */
   constructor(createRuntime, { timeoutMs = 600000, retentionMs = 60000, getDeviceId, getThinkingCapabilities } = {}) {
     this.createRuntime = createRuntime;
     this.timeoutMs = timeoutMs;

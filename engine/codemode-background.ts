@@ -1,9 +1,11 @@
 import {
-  CODEMODE_OPTIONS_PREFIX, claimForeground, contentText, removeScriptJobCommand, scriptContext, scriptToolOwner, startScriptJobs,
-  type AgentToolResult, type CodemodeToolDetails, type ExtensionAPI, type ExtensionContext, type SessionJobBridge, type ToolDefinition,
+  CODEMODE_OPTIONS_PREFIX, contentText, type AgentToolResult, type CodemodeToolDetails, type ExtensionAPI,
+  type ExtensionContext, type ToolDefinition,
 } from './pi-compat.ts';
+import { backgroundCommand, claimForeground, startScriptJobs, type SessionJobBridge } from './session-jobs.ts';
+import { removeScriptJobCommand, scriptToolOwner } from './tool-registry.ts';
+import { scriptContext } from './tool-context.ts';
 import type { CallBinding } from './tool-call-identity.ts';
-import { backgroundCommand } from './session-jobs.ts';
 import { launchDetails } from './job-events.ts';
 import { markWorkspaceTool } from './tool-outcome.ts';
 

@@ -4,7 +4,8 @@ import { isAbsolute } from 'node:path';
 import sessionEnvironment from './session-environment.json' with { type: 'json' };
 import { applyDisabledProviders, resolveAgentDir } from './agent-dir.mjs';
 import { prepareHostExtensions } from './global-extensions.ts';
-import { prepareHostImports, preparePiCli } from './pi-compat.ts';
+import { prepareHostImports } from './pi-compat.ts';
+import { preparePiCli } from './pi-cli-services.ts';
 import { samePath } from './path-identity.mjs';
 import { flushRuntimeCompileCache } from '../scripts/pi-baseline.mjs';
 

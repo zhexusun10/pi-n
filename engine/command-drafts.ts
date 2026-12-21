@@ -6,7 +6,8 @@ import { bindBashOutputDirectory } from './bash-output-path.mjs';
 import { resolveAgentDir } from './agent-dir.mjs';
 import { executionResources, workspacePolicyName } from './global-extensions.ts';
 import { applySourceBinding, clearRunBinding } from './prepared-host.ts';
-import { loadPlannerFactory, parsePiArgs, runPiCommandCli, type ExtensionAPI } from './pi-compat.ts';
+import { loadPlannerFactory, parsePiArgs, type ExtensionAPI } from './pi-compat.ts';
+import { runPiCommandCli } from './pi-cli-services.ts';
 
 // Re-scan on an explicit menu refresh, not on each keystroke or model switch.
 // Re-reading an unchanged catalog must not restart stateful extensions.

@@ -4,8 +4,10 @@ import type { McpServer } from '@agentclientprotocol/sdk';
 import { resolveAgentDir } from '../agent-dir.mjs';
 import { executionResourcePlan } from '../global-extensions.ts';
 import { controlLine } from '../prepared-host.ts';
-import { createBashTimeoutBridge, executionToolCallId, runPiCli, validateMcpServerConfig,
-  type InlineExtension } from '../pi-compat.ts';
+import { createBashTimeoutBridge } from '../bash-timeout.ts';
+import { executionToolCallId } from '../tool-context.ts';
+import { runPiCli } from '../pi-cli-services.ts';
+import { validateMcpServerConfig, type InlineExtension } from '../pi-compat.ts';
 
 function literalValues(entries: { name: string; value: string }[]) {
   // Pi's mcp.json syntax can execute !commands or expand ${VAR}. ACP sends literals.

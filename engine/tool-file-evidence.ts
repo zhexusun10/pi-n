@@ -1,4 +1,5 @@
-import { isBackgroundScriptCall, isPromotedResult, executionToolCallId, toolCallState, type ExtensionAPI } from './pi-compat.ts';
+import { isBackgroundScriptCall, isPromotedResult, executionToolCallId, toolCallState } from './tool-context.ts';
+import type { ExtensionAPI } from './pi-compat.ts';
 import { toolRpcUI } from './tool-execution.ts';
 
 type EvidenceUI = { confirm(title: string, message: string, options: { signal: AbortSignal }): Promise<boolean> };

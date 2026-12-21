@@ -2,7 +2,8 @@
 // creates and subscribes an independent SDK observer before returning, so
 // record the Piⁿ-facing events through a separate, pre-bind subscriber.
 import { createHarness as createSdkHarness, type Harness, type HarnessOptions } from '../../pi/packages/coding-agent/test/suite/harness.ts';
-import { bindHostSession, type AgentSessionEvent, type HostBinding } from '../../engine/pi-compat.ts';
+import { bindHostSession, type HostBinding } from '../../engine/host-session.ts';
+import type { AgentSessionEvent } from '../../engine/pi-compat.ts';
 
 export * from '../../pi/packages/coding-agent/test/suite/harness.ts';
 

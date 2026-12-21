@@ -7,19 +7,13 @@ import { registerToolFileEvidence } from './tool-file-evidence.ts';
 import { executionFacts } from './tool-outcome.ts';
 import { launchId, undeliveredJobs } from './job-events.ts';
 import { managedLaunch, managedBashOptions, managedBashCommand } from './launch-binding.mjs';
+import { canAdaptBash, piBashOptions, registerWorkspaceAdapter } from './tool-registry.ts';
 import {
-  canAdaptBash,
-  createBashToolDefinition,
-  createLocalBashOperations,
-  piBashOptions,
-  registerWorkspaceAdapter,
-  stoppedBackgroundJobs,
-  type BashToolOptions,
-  type BashTimeoutBridge,
-  type BashTimeoutPolicy,
-  type ExtensionAPI,
+  createBashToolDefinition, createLocalBashOperations, type BashToolOptions, type ExtensionAPI,
   type ExtensionContext,
 } from './pi-compat.ts';
+import { stoppedBackgroundJobs } from './session-jobs.ts';
+import type { BashTimeoutBridge, BashTimeoutPolicy } from './bash-timeout.ts';
 
 const INTERRUPTED_CONTINUATION = '__pi_n_continue_interrupted__';
 const NODE_HANDOFF_RULE = 'Be concise in your responses. Whoever picks up the work can see the files but not this conversation. Document decisions, constraints, or known issues they need to understand your work in the relevant files.';

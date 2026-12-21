@@ -1,11 +1,12 @@
 // Keep the session's tool policy separate from Pi's native discovery and execution.
 import { syncScriptJobCommand, withBackgroundCodemode } from './codemode-background.ts';
 import { applyMcpExposure, loadPiNMcpConfig } from './mcp-config.ts';
+import { bindDiscoveryLoadout, codeModeEntry, restoreCodeMode, scriptToolOwner } from './tool-registry.ts';
 import {
-  bindDiscoveryLoadout, codeModeEntry, createCodemodeExtension, createMcpExtension, restoreCodeMode, scriptToolOwner,
-  MCP_SERVERS_SECTION, mcpNamespace, renderServersSection,
-  type BashTimeoutBridge, type ExtensionAPI, type ExtensionContext, type LoadoutOptions, type McpServerEntry,
+  createCodemodeExtension, createMcpExtension, MCP_SERVERS_SECTION, mcpNamespace, renderServersSection,
+  type ExtensionAPI, type ExtensionContext, type LoadoutOptions, type McpServerEntry,
 } from './pi-compat.ts';
+import type { BashTimeoutBridge } from './bash-timeout.ts';
 
 export type CodeMode = 'off' | 'auto' | 'on' | 'only';
 type SearchFallback = 'auto' | 'handoff' | 'disabled';

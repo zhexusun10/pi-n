@@ -21,12 +21,17 @@ import { bundledTrim, bundledContinuity, bundledSimpleTimeout, bundledWebSearch,
 import { createWorkspacePolicy } from '../engine/prompt-extension.ts';
 import { buildSystemPromptState } from '../pi/packages/coding-agent/src/core/system-prompt.ts';
 import {
-  ModelRuntime, SettingsManager, resolveToCwd, getModelThinkingCapabilities, composerCommandsExtension, clearUnreadQueue,
-  createBashTimeoutBridge, createCodemodeExtension, createBashToolDefinition, createLocalBashOperations, loadBundledSimpleTimeout,
-  createReadToolDefinition, createWriteToolDefinition, createEditToolDefinition,
-  assertCurrentPiDirectories, assertCurrentPiSettings, getHostManagers, type SessionManager as HostSessionManager, type HostBinding,
-  obj, runPiCli, scriptContext, type TimeoutTool,
+  ModelRuntime, SettingsManager, resolveToCwd, getModelThinkingCapabilities, createCodemodeExtension,
+  createBashToolDefinition, createLocalBashOperations, createReadToolDefinition, createWriteToolDefinition,
+  createEditToolDefinition, assertCurrentPiDirectories, assertCurrentPiSettings, getHostManagers,
+  type SessionManager as HostSessionManager, obj,
 } from '../engine/pi-compat.ts';
+import { composerCommandsExtension } from '../engine/rpc-extensions.ts';
+import { clearUnreadQueue } from '../engine/session-queue.ts';
+import { createBashTimeoutBridge, loadBundledSimpleTimeout, type TimeoutTool } from '../engine/bash-timeout.ts';
+import { type HostBinding } from '../engine/host-session.ts';
+import { runPiCli } from '../engine/pi-cli-services.ts';
+import { scriptContext } from '../engine/tool-context.ts';
 
 const { SessionManager, DefaultPackageManager } = await getHostManagers();
 

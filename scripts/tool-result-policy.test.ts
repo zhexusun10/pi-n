@@ -4,9 +4,9 @@ import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { withBackgroundCodemode } from '../engine/codemode-background.ts';
 import { registerToolFileEvidence } from '../engine/tool-file-evidence.ts';
+import { createBashTimeoutBridge } from '../engine/bash-timeout.ts';
 import {
-  createBashTimeoutBridge, createCodemodeExtension, createEditToolDefinition, createWriteToolDefinition,
-  obj, type ExtensionAPI,
+  createCodemodeExtension, createEditToolDefinition, createWriteToolDefinition, obj, type ExtensionAPI,
 } from '../engine/pi-compat.ts';
 import type { AgentToolCallOutcome } from '../pi/packages/agent/src/index.ts';
 import { registerFauxProvider } from '../pi/packages/ai/src/compat.ts';

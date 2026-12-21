@@ -10,7 +10,8 @@ import { bundledTrim, bundledContinuity, bundledGoalRail, goalRailId, bundledSim
 import { pathKey } from '../engine/path-identity.mjs';
 import workspacePolicy from '../engine/prompt-extension.ts';
 import { loadPiNMcpConfig, projectMcpCatalog } from '../engine/mcp-config.ts';
-import { contentText, createBashTimeoutBridge, createBashToolDefinition, getHostManagers, loadMcpConfig, type ToolDefinition } from '../engine/pi-compat.ts';
+import { contentText, createBashToolDefinition, getHostManagers, loadMcpConfig, type ToolDefinition } from '../engine/pi-compat.ts';
+import { createBashTimeoutBridge } from '../engine/bash-timeout.ts';
 import { buildSystemPromptState, normalizeBuildSystemPromptOptions, diffSystemPromptSections } from '../pi/packages/coding-agent/src/core/system-prompt.ts';
 
 const root = fileURLToPath(new URL('..', import.meta.url));
@@ -745,7 +746,7 @@ test('Direct chooses background Bash from the session entry, not a later system 
   });
   delete process.env.PI_N_ACTIVE_RUN_ID;
   process.env.PI_TIMEOUT_SETTINGS = join(f.own, 'timeout.json');
-  const { loadBundledSimpleTimeout } = await import('../engine/pi-compat.ts');
+  const { loadBundledSimpleTimeout } = await import('../engine/bash-timeout.ts');
   const bridge = createBashTimeoutBridge('direct');
   const starts: Function[] = [];
   let enabled: boolean | undefined;
@@ -1130,7 +1131,7 @@ test('saved Code Mode controls native availability and /bg across opposite defau
   const { SessionManager } = await import('../pi/packages/coding-agent/src/index.ts');
   const { default: search } = await import('../pi/packages/coding-agent/src/extensions/tool-search/index.ts');
   const { discoveryExtensions } = await import('../engine/codemode-discovery.ts');
-  const { codeModeEntry } = await import('../engine/pi-compat.ts');
+  const { codeModeEntry } = await import('../engine/tool-registry.ts');
   const { fauxAssistantMessage, getCurrentSystemPrompt, getCurrentTools } = await import('../pi/packages/ai/src/index.ts');
   const f = fixture();
   t.after(() => f.close());
@@ -1844,7 +1845,8 @@ test('OpenAI drafts retire only automatic MCP search when the last deferred serv
 test('idle commands update /timeout and /bg immediately when managed Code Mode changes owner or activation', async t => {
   const { createHarness } = await import('./fixtures/pi-session.ts');
   const { discoveryExtensions } = await import('../engine/codemode-discovery.ts');
-  const { loadBundledSimpleTimeout, obj } = await import('../engine/pi-compat.ts');
+  const { loadBundledSimpleTimeout } = await import('../engine/bash-timeout.ts');
+  const { obj } = await import('../engine/pi-compat.ts');
   const f = fixture();
   t.after(() => f.close());
   for (const shared of [true, false]) {
@@ -1889,7 +1891,8 @@ test('idle commands update /timeout and /bg immediately when managed Code Mode c
 test('Code Mode uses native Bash with the session timeout and hides direct declarations only for the script-only setting', async () => {
   const { createHarness, getToolResult, getMessageText } = await import('./fixtures/pi-session.ts');
   const { DefaultResourceLoader } = await import('../pi/packages/coding-agent/src/index.ts');
-  const { parsePiArgs, restoreCodeMode } = await import('../engine/pi-compat.ts');
+  const { parsePiArgs } = await import('../engine/pi-compat.ts');
+  const { restoreCodeMode } = await import('../engine/tool-registry.ts');
   const { builtInExtensions } = await import('../pi/packages/coding-agent/src/extensions/index.ts');
   const { fauxAssistantMessage, fauxToolCall, getCurrentTools, getCurrentSystemPrompt } = await import('../pi/packages/ai/src/index.ts');
   const f = fixture();

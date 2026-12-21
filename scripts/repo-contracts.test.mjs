@@ -96,6 +96,53 @@ test('upstream Pi SDK/CLI imports stay isolated inside the engine Pi compatibili
   assert.deepEqual(violations, []);
 });
 
+test('engine runtime dependencies have no cycles and the Pi binding cannot load host policy', async () => {
+  const ts = await import('typescript');
+  const files = walkFiles(join(root, 'engine'), {
+    excludeDirs: new Set(['pi-dependencies', 'model-data', 'model-data-local', 'node_modules']),
+    extensions: ['.ts', '.mts', '.mjs', '.js'],
+  });
+  const edges = new Map();
+  for (const file of files) {
+    const source = ts.createSourceFile(file, readFileSync(file, 'utf8'), ts.ScriptTarget.Latest);
+    const dependencies = [];
+    for (const statement of source.statements) {
+      if (!ts.isImportDeclaration(statement) && !ts.isExportDeclaration(statement)) continue;
+      const specifier = statement.moduleSpecifier?.text;
+      if (!specifier?.startsWith('.')) continue;
+      const clause = statement.importClause ?? statement;
+      // Node strips individual type specifiers but still executes import {}.
+      if (clause.isTypeOnly) continue;
+      dependencies.push(rel(resolve(dirname(file), specifier)));
+    }
+    edges.set(rel(file), dependencies);
+  }
+
+  const done = new Set();
+  function visit(file, path = []) {
+    if (done.has(file)) return;
+    assert.ok(!path.includes(file), [...path, file].join(' -> '));
+    for (const next of edges.get(file) ?? []) visit(next, [...path, file]);
+    done.add(file);
+  }
+  for (const file of edges.keys()) visit(file);
+
+  for (const [file, dependencies] of edges) {
+    if (dependencies.includes('engine/session-queue.ts')) assert.equal(file, 'engine/host-session.ts');
+    if (dependencies.includes('engine/host-session.ts')) assert.equal(file, 'engine/pi-cli-services.ts');
+  }
+
+  // Importing the SDK for a standalone extension must not install the CLI,
+  // load background jobs, or require the host's message dispatch machinery.
+  for (const name of ['engine/pi-compat.ts', 'engine/pi-provider-compat.ts']) {
+    const dependencies = edges.get(name).filter(file => file.startsWith('engine/'));
+    for (const file of dependencies) {
+      assert.match(file, /^engine\/(?:contracts\/|(?:agent-dir|model-config-overlay|model-visibility)\.mjs$|pi-provider-compat\.ts$)/,
+        name + ' depends on ' + file);
+    }
+  }
+});
+
 test('local model overrides and credential/secret files are git-ignored and never tracked', () => {
   const gitignore = readFileSync(join(root, '.gitignore'), 'utf8');
   for (const required of ['engine/model-data-local/', '.env*', '!.env.example', '*.key', '*.p12', '*.pfx', '.pi-n/']) {

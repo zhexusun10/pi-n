@@ -1,6 +1,7 @@
 // Install Pi^n's process-local policy before upstream constructs a session.
 import { bindBashOutputDirectory } from './bash-output-path.mjs';
-import { parsePiArgs, runPiCli, preparePiCli, prepareHostImports, exportPiSessionBranch } from './pi-compat.ts';
+import { parsePiArgs, prepareHostImports, exportPiSessionBranch } from './pi-compat.ts';
+import { preparePiCli, runPiCli } from './pi-cli-services.ts';
 import { flushRuntimeCompileCache } from '../scripts/pi-baseline.mjs';
 import { executionResourcePlan, type PreparedExtensions } from './global-extensions.ts';
 import { applyLaunchBinding, managedLaunch, managedBashOptions } from './launch-binding.mjs';

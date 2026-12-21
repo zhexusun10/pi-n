@@ -19,6 +19,28 @@ test('an extension name cannot claim a host retry budget', async t => {
   assert.deepEqual(h.settingsManager.getSettings().retry, retry);
 });
 
+test('one session disposer retires retries and RPC ownership across mode changes', async t => {
+  const { sessionFor } = await import('../engine/session-owner.ts');
+  const { boundToolExecution } = await import('../engine/tool-execution.ts');
+  const retry = { enabled: false, provider: { maxRetries: 4 } };
+  const host = await createHarness({ host: { retries: true, transport: 'rpc' }, settings: { retry } });
+  t.after(host.cleanup);
+  const { session, sessionManager, settingsManager } = host;
+  const dispose = session.dispose;
+  for (const mode of ['rpc', 'print', 'rpc'] as const) {
+    await session.bindExtensions({ mode });
+    assert.equal(sessionFor(sessionManager), session);
+    assert.equal(session.dispose, dispose);
+    assert.equal(!!boundToolExecution(session), mode === 'rpc');
+    assert.equal(settingsManager.getProviderRetrySettings().maxRetries, 0);
+  }
+  // Direct SDK disposal has no session_shutdown extension callback.
+  session.dispose();
+  assert.equal(sessionFor(sessionManager), undefined);
+  assert.equal(boundToolExecution(session), undefined);
+  assert.deepEqual(settingsManager.getSettings().retry, retry);
+});
+
 test('saving unrelated settings during a failing request preserves the host retry budget', async t => {
   const { executionRetryPolicy } = await import('../engine/retry-policy.ts');
   const retry = { enabled: false, maxRetries: 12, provider: { maxRetries: 7, timeoutMs: 15000 } };

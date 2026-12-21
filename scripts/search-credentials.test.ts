@@ -3,7 +3,8 @@ import { test } from 'node:test';
 import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { createCodemodeExtension, loadBundledWebSearch } from '../engine/pi-compat.ts';
+import { createCodemodeExtension } from '../engine/pi-compat.ts';
+import { loadBundledWebSearch } from '../engine/web-search.ts';
 import { webSearchSettings } from '../engine/web-search-settings.ts';
 import { withPiNSearchPreferences } from '../engine/search-credentials.mjs';
 

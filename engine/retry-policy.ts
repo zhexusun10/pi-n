@@ -1,5 +1,5 @@
+import { sessionFor } from './session-owner.ts';
 import type { AgentSession, InlineExtension } from './pi-compat.ts';
-import { sessionsByManager } from './tool-execution.ts';
 
 // SettingsManager rebuilds its effective settings on every save, even in
 // the middle of a request. Keep the host budget on this manager's read
@@ -15,8 +15,8 @@ export const executionRetryPolicy = {
     pi.on('session_shutdown', (event, ctx) => {
       // A reload replaces the runner, keeping the session and settings.
       if (event.reason === 'reload') return;
-      const session = sessionsByManager.get(ctx.sessionManager);
-      if (session) policies.get(session)?.release();
+      const session = sessionFor(ctx.sessionManager);
+      if (session) releaseExecutionRetries(session);
     });
   },
 } satisfies InlineExtension;
@@ -38,6 +38,10 @@ export async function bindWithExecutionRetries(session: AgentSession, bind: () =
   }
 }
 
+export function releaseExecutionRetries(session: AgentSession) {
+  policies.get(session)?.release();
+}
+
 function install(session: AgentSession): SessionRetries {
   const settings = session.settingsManager;
   const { getProviderRetrySettings, getSettings } = settings;
@@ -55,16 +59,7 @@ function install(session: AgentSession): SessionRetries {
   const keys = Object.keys(policy) as (keyof typeof policy)[];
   const previous = keys.map(key => [key, Object.getOwnPropertyDescriptor(settings, key)] as const);
   Object.assign(settings, policy);
-  // This lease belongs to the session, not to an RPC runner. Install it
-  // before RPC hooks so a mode switch can remove those hooks independently.
-  // Direct SDK disposal does not emit session_shutdown.
-  const dispose = session.dispose;
-  function disposeWithRetries() {
-    release();
-    dispose.call(session);
-  }
   function release() {
-    if (session.dispose === disposeWithRetries) session.dispose = dispose;
     if (policies.get(session) !== binding) return;
     policies.delete(session);
     for (const [key, descriptor] of previous) {
@@ -74,7 +69,6 @@ function install(session: AgentSession): SessionRetries {
     }
   }
   const binding = { pending: 0, bound: false, release };
-  session.dispose = disposeWithRetries;
   policies.set(session, binding);
   return binding;
 }

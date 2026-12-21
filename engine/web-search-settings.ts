@@ -2,7 +2,7 @@
 // for both Settings and the runtime. Only the credential source crosses IPC.
 import { fileURLToPath } from 'node:url';
 import { setPublicSearchConsent } from './global-extensions.ts';
-import { loadBundledSearchModules } from './pi-compat.ts';
+import { loadBundledSearchModules } from './web-search.ts';
 import { publicConsent, readPiNKeenablePublic } from './search-credentials.mjs';
 import type * as Dedicated from '../node_modules/pi-better-web-search/lib/dedicated-config.ts';
 

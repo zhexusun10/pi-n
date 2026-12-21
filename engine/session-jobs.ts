@@ -1,13 +1,14 @@
 // Per-session RPC job ownership, detached deliveries and quiet stops.
+import { sessionFor } from './session-owner.ts';
 import { AsyncLocalStorage } from 'node:async_hooks';
-import type { AgentSession, ExtensionAPI, ExtensionContext } from './pi-compat.ts';
+import { writeRawStdout, type AgentSession, type ExtensionAPI, type ExtensionContext } from './pi-compat.ts';
 import { appendToolUsage } from './tool-usage.ts';
 import { ForegroundJobs } from './foreground-jobs.ts';
 import type { BashArguments } from './bash-capture.ts';
 import type { Handoff } from './steer-tools.ts';
 import { bindSteerTools } from './steer-tools.ts';
 import { jobResult, type Job, type JobEnd, type JobIdentity } from './job-events.ts';
-import { boundToolExecution, sessionsByManager, toolExecution } from './tool-execution.ts';
+import { boundToolExecution, toolExecution } from './tool-execution.ts';
 
 type SessionJobRegistry = Readonly<Pick<SessionJobs, 'bind' | 'rpc' | 'foreground' | 'launchBash' | 'isCodemode' | 'list' | 'stop' | 'shutdown'>>;
 
@@ -18,6 +19,16 @@ export interface SessionJobBridge {
 }
 
 type Command = Parameters<ExtensionAPI['registerCommand']>[1];
+
+export function startScriptJobs(pi: ExtensionAPI, bridge: SessionJobBridge, ctx: ExtensionContext) {
+  // A host can bind the same session again without shutting it down. Retain
+  // live stop handles and the original admission hook.
+  if (bridge.jobs) return bridge.jobs.bind(ctx);
+  const jobs = new SessionJobs(pi, writeRawStdout);
+  bridge.jobs = jobs;
+  jobs.bind(ctx);
+  pi.on('session_shutdown', () => jobs.shutdown());
+}
 
 export function backgroundCommand(bridge: SessionJobBridge, bash?: {
   current(): boolean | undefined;
@@ -74,7 +85,7 @@ export function detachSessionJobs(session: AgentSession, disposing?: boolean) {
 }
 
 function jobOwner(manager: object | undefined) {
-  const session = manager && sessionsByManager.get(manager);
+  const session = manager && sessionFor(manager);
   return session && toolExecution(session) && jobsBySession.get(session);
 }
 
@@ -94,7 +105,7 @@ export function steerForeground(session: AgentSession, message: object | undefin
 }
 
 export function stoppedBackgroundJobs(manager: ExtensionContext['sessionManager']): ReadonlyMap<string, JobIdentity> | undefined {
-  const session = sessionsByManager.get(manager);
+  const session = sessionFor(manager);
   return session && stoppedBySession.get(session);
 }
 
@@ -172,7 +183,7 @@ export class SessionJobs {
     // The previous RPC owner detaches itself once its last loop/job drains.
     // A new print/JSON turn must neither adopt nor cancel the old jobs.
     if (!this.rpcMode) return;
-    const session = sessionsByManager.get(ctx.sessionManager);
+    const session = sessionFor(ctx.sessionManager);
     if (session === this.session) return;
     this.detach();
     if (!session) return;

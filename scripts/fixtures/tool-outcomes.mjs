@@ -32,7 +32,8 @@ async function emit() {
   const { writeRawStdout, waitForRawStdoutBackpressure } = await import('../../pi/packages/coding-agent/src/core/output-guard.ts');
   const { toJsonEvent } = await import('../../pi/packages/coding-agent/src/modes/json-event.ts');
   const { serializeJsonLine } = await import('../../pi/packages/coding-agent/src/modes/rpc/jsonl.ts');
-  const { getHostManagers, createBashTimeoutBridge, loadBundledSimpleTimeout, createCodemodeExtension, obj } = await import('../../engine/pi-compat.ts');
+  const { getHostManagers, createCodemodeExtension, obj } = await import('../../engine/pi-compat.ts');
+  const { createBashTimeoutBridge, loadBundledSimpleTimeout } = await import('../../engine/bash-timeout.ts');
   const { withBackgroundCodemode } = await import('../../engine/codemode-background.ts');
   const { bindBashOutputDirectory } = await import('../../engine/bash-output-path.mjs');
   process.env.PI_TIMEOUT_SETTINGS = join(dir, 'timer.json');

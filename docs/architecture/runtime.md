@@ -53,7 +53,7 @@ The dependency direction follows session construction.
 3. `engine/session-queue.ts` orders admissions and owns the mapping from each accepted Pi message to its receipt. The host passes callbacks for starting an agent loop and notifying the job owner. The tool pipeline asks the queue to restore a receipt after extension edits.
 4. Extensions receive a manager. `engine/session-owner.ts` resolves it to a live session. Disposing an old owner cannot unregister a newer one. Awaited shutdown drains jobs. Direct SDK disposal releases tool, lookup and retry state before delegating to Pi.
 
-The Pi bindings never import the host or its policies. `scripts/repo-contracts.test.mjs` checks the runtime import graph, the adapter boundary and the two places allowed to construct a host session and a queue.
+The Pi bindings never import the host or its policies. `scripts/repo-contracts.test.mjs` follows their transitive dependencies and checks the two places allowed to construct a host session and a queue. The engine and browser graphs include side effects, path aliases and literal dynamic imports. Type-only references still obey the package boundaries. The browser may import only the dependency-free modules under `engine/contracts/`.
 
 ### RPC ownership and delivery
 

@@ -6,7 +6,7 @@ import { useWorkspaceTerminalControl } from "../../../hooks/useWorkspaceTerminal
 import { t } from "../../../i18n";
 import { ComposerModels } from "../../../services/composerCommands";
 import { useComposerButtons } from "../../../services/displayPreferences";
-import { LazyAmbientHookDialog } from "../../modals/lazyDialogs";
+import { LazyAmbientHookDialog } from "../../ambient-hook/LazyAmbientHookDialog";
 import { ComposerActionButton } from "./shared";
 
 interface Tool {

@@ -4,6 +4,7 @@ import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { dirname, join, relative, resolve } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
+import ts from 'typescript';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -28,6 +29,51 @@ function rel(filePath) {
   return relative(root, filePath).replaceAll('\\', '/');
 }
 
+// Match source dependencies as TypeScript parses them. A type-only reference
+// still crosses a package boundary, but cannot start a runtime cycle.
+function references(file, text) {
+  const source = ts.createSourceFile(file, text, ts.ScriptTarget.Latest);
+  const result = [];
+  function add(literal, typeOnly = false) {
+    if (!literal || !ts.isStringLiteralLike(literal)) return;
+    const specifier = literal.text;
+    const path = specifier.split(/[?#]/, 1)[0];
+    const target = path.startsWith('.') ? rel(resolve(dirname(file), path))
+      : path.startsWith('@/') ? rel(resolve(root, 'src', path.slice(2)))
+      : path.startsWith('/') ? path.slice(1) : specifier;
+    result.push({ specifier, target, typeOnly });
+  }
+  function visit(node) {
+    if (ts.isImportDeclaration(node) || ts.isExportDeclaration(node)) {
+      // Node strips individual type specifiers but still executes import {}.
+      add(node.moduleSpecifier, (node.importClause ?? node).isTypeOnly);
+    } else if (ts.isImportTypeNode(node)) {
+      add(node.argument.literal, true);
+    } else if (ts.isImportEqualsDeclaration(node) && ts.isExternalModuleReference(node.moduleReference)) {
+      add(node.moduleReference.expression, node.isTypeOnly);
+    } else if (ts.isCallExpression(node) && (node.expression.kind === ts.SyntaxKind.ImportKeyword ||
+        (ts.isIdentifier(node.expression) && node.expression.text === 'require'))) {
+      add(node.arguments[0]);
+    }
+    ts.forEachChild(node, visit);
+  }
+  visit(source);
+  return result;
+}
+
+const extensions = ['.ts', '.mts', '.tsx', '.mjs', '.js', '.cjs', '.cts'];
+const modules = new Map();
+function sourceModules() {
+  if (modules.size) return modules;
+  const excludeDirs = new Set(['pi-dependencies', 'model-data', 'model-data-local', 'node_modules']);
+  for (const dir of ['engine', 'src']) {
+    for (const file of walkFiles(join(root, dir), { excludeDirs, extensions })) {
+      modules.set(rel(file), references(file, readFileSync(file, 'utf8')));
+    }
+  }
+  return modules;
+}
+
 test('architecture boundaries keep domain code independent of HTTP, React views and shell source paths', () => {
   const violations = [];
   for (const file of walkFiles(join(root, 'backend/src'), { extensions: ['.rs'] })) {
@@ -35,12 +81,10 @@ test('architecture boundaries keep domain code independent of HTTP, React views 
     if (!/^(?:(?:runtime|store|engine|model)(?:\.rs|\/)|(?:api_contract|attachment_inputs|session_branch|hook_resources)\.rs$)/.test(name)) continue;
     if (/\b(?:crate|super)::server\b/.test(readFileSync(file, 'utf8'))) violations.push(rel(file));
   }
-  for (const file of walkFiles(join(root, 'src/services'), { extensions: ['.ts', '.tsx'] })) {
-    const source = readFileSync(file, 'utf8');
-    for (const [, specifier] of source.matchAll(/(?:from\s+|import\s*\(\s*|import\s+)['"](\.[^'"]+)['"]/g)) {
-      if (/^src\/(?:app|components|features|hooks)\//.test(rel(resolve(dirname(file), specifier)))) {
-        violations.push(`${rel(file)} -> ${specifier}`);
-      }
+  for (const [name, imports] of sourceModules()) {
+    if (!name.startsWith('src/services/')) continue;
+    for (const { specifier, target } of imports) {
+      if (/^src\/(?:app|components|features|hooks)\//.test(target)) violations.push(name + ' -> ' + specifier);
     }
   }
   for (const file of walkFiles(join(root, 'src-tauri/src'), { extensions: ['.rs'] })) {
@@ -49,97 +93,79 @@ test('architecture boundaries keep domain code independent of HTTP, React views 
   assert.deepEqual(violations, [], 'See docs/architecture/runtime.md before introducing a reverse dependency');
 });
 
+const bindings = ['engine/pi-compat.ts', 'engine/pi-provider-compat.ts'];
+
 test('upstream Pi SDK/CLI imports stay isolated inside the engine Pi compatibility bindings', () => {
-  const piImportPattern = /(?:from\s+['"]|import\s*\(\s*['"]|require\s*\(\s*['"])([^'"]*(?:\/pi\/|@earendil-works\/)[^'"]*)['"]/g;
   const violations = [];
-
-  const engineFiles = walkFiles(join(root, 'engine'), {
-    excludeDirs: new Set(['pi-dependencies', 'model-data', 'model-data-local', 'node_modules']),
-    extensions: ['.ts', '.mts', '.mjs', '.js'],
-  });
-  const backendFiles = walkFiles(join(root, 'backend/src'), { extensions: ['.rs'] });
-  for (const file of [...engineFiles, ...backendFiles]) {
-    const r = rel(file);
-    if (r === 'engine/pi-compat.ts' || r === 'engine/pi-provider-compat.ts') continue;
-    const text = readFileSync(file, 'utf8');
-    // Worker launchers start a Piⁿ entrypoint, which installs the verified
-    // resolver before loading Pi. A preload path bypasses that boundary.
-    if (/['"`][^'"\n`]*pi\/packages\/[^'"\n`]*\/src\//.test(text)) {
-      violations.push(`${r}: worker launcher depends on an upstream Pi source path`);
+  for (const [name, imports] of sourceModules()) {
+    if (bindings.includes(name)) continue;
+    if (name.startsWith('engine/contracts/') && imports.length) {
+      violations.push(name + ': shared transcript contracts must be dependency-free');
     }
-    if (r.startsWith('engine/contracts/') && /(?:from\s+|import\s*\(\s*|import\s+|require\s*\(\s*)['"]/.test(text)) {
-      violations.push(`${r}: shared transcript contracts must be dependency-free`);
-    }
-    for (const match of text.matchAll(piImportPattern)) {
-      violations.push(`${r}: forbidden Pi import "${match[1]}" (route through the appropriate engine Pi compatibility binding)`);
-    }
-  }
-
-  const srcFiles = walkFiles(join(root, 'src'), {
-    excludeDirs: new Set(['node_modules']),
-    extensions: ['.ts', '.tsx', '.mts', '.mjs', '.js'],
-  });
-  for (const file of srcFiles) {
-    const r = rel(file);
-    const text = readFileSync(file, 'utf8');
-    for (const [, specifier] of text.matchAll(/(?:from\s+|import\s*\(\s*|import\s+)['"](\.[^'"]+)['"]/g)) {
-      const target = rel(resolve(dirname(file), specifier));
-      if (target.startsWith('engine/') && !target.startsWith('engine/contracts/')) {
-        violations.push(`${r}: frontend may only import shared contracts from engine (${specifier})`);
+    for (const { specifier, target } of imports) {
+      if (name.startsWith('src/') && target.startsWith('engine/') && !target.startsWith('engine/contracts/')) {
+        violations.push(name + ': frontend may only import shared contracts from engine (' + specifier + ')');
+      }
+      if (name.startsWith('engine/') && target.startsWith('src/')) {
+        violations.push(name + ': engine must not import the frontend (' + specifier + ')');
+      }
+      if (/(?:^|\/)(?:pi|@earendil-works)\//.test(target)) {
+        violations.push(name + ': forbidden Pi import "' + specifier + '" (use a Pi compatibility binding)');
       }
     }
-    for (const match of text.matchAll(piImportPattern)) {
-      violations.push(`${r}: frontend must not import Pi directly ("${match[1]}")`);
-    }
   }
 
+  // Launcher arguments can embed a preload path without an import statement.
+  const backend = walkFiles(join(root, 'backend/src'), { extensions: ['.rs'] }).map(rel);
+  for (const name of [...sourceModules().keys(), ...backend]) {
+    if (bindings.includes(name)) continue;
+    const text = readFileSync(join(root, name), 'utf8');
+    if (/['"`][^'"\n`]*pi\/packages\/[^'"\n`]*\/src\//.test(text) ||
+        (name.endsWith('.rs') && /(?:from\s+|(?:import|require)\s*\(?\s*)['"][^'"]*(?:\/pi\/|@earendil-works\/)/.test(text))) {
+      violations.push(name + ': worker launcher depends on an upstream Pi source path');
+    }
+  }
   assert.deepEqual(violations, []);
 });
 
-test('engine runtime dependencies have no cycles and the Pi binding cannot load host policy', async () => {
-  const ts = await import('typescript');
-  const files = walkFiles(join(root, 'engine'), {
-    excludeDirs: new Set(['pi-dependencies', 'model-data', 'model-data-local', 'node_modules']),
-    extensions: ['.ts', '.mts', '.mjs', '.js'],
-  });
+function runtimeGraph() {
+  const files = sourceModules();
   const edges = new Map();
-  for (const file of files) {
-    const source = ts.createSourceFile(file, readFileSync(file, 'utf8'), ts.ScriptTarget.Latest);
-    const dependencies = [];
-    for (const statement of source.statements) {
-      if (!ts.isImportDeclaration(statement) && !ts.isExportDeclaration(statement)) continue;
-      const specifier = statement.moduleSpecifier?.text;
-      if (!specifier?.startsWith('.')) continue;
-      const clause = statement.importClause ?? statement;
-      // Node strips individual type specifiers but still executes import {}.
-      if (clause.isTypeOnly) continue;
-      dependencies.push(rel(resolve(dirname(file), specifier)));
+  const suffixes = ['', ...extensions, ...extensions.map(ext => '/index' + ext)];
+  for (const [name, imports] of files) {
+    const dependencies = new Set();
+    for (const { target, typeOnly } of imports) {
+      if (typeOnly || !/^(?:engine|src)\//.test(target)) continue;
+      const suffix = suffixes.find(s => files.has(target + s));
+      if (suffix !== undefined) dependencies.add(target + suffix);
     }
-    edges.set(rel(file), dependencies);
+    edges.set(name, dependencies);
   }
+  return edges;
+}
 
-  const done = new Set();
+test('engine runtime dependencies and browser imports have no cycles and the Pi binding cannot load host policy', () => {
+  const edges = runtimeGraph();
+  const seen = new Set();
   function visit(file, path = []) {
-    if (done.has(file)) return;
+    if (seen.has(file)) return;
     assert.ok(!path.includes(file), [...path, file].join(' -> '));
-    for (const next of edges.get(file) ?? []) visit(next, [...path, file]);
-    done.add(file);
-  }
-  for (const file of edges.keys()) visit(file);
-
-  for (const [file, dependencies] of edges) {
-    if (dependencies.includes('engine/session-queue.ts')) assert.equal(file, 'engine/host-session.ts');
-    if (dependencies.includes('engine/host-session.ts')) assert.equal(file, 'engine/pi-cli-services.ts');
+    for (const dependency of edges.get(file)) visit(dependency, [...path, file]);
+    seen.add(file);
   }
 
-  // Importing the SDK for a standalone extension must not install the CLI,
-  // load background jobs, or require the host's message dispatch machinery.
-  for (const name of ['engine/pi-compat.ts', 'engine/pi-provider-compat.ts']) {
-    const dependencies = edges.get(name).filter(file => file.startsWith('engine/'));
-    for (const file of dependencies) {
-      assert.match(file, /^engine\/(?:contracts\/|(?:agent-dir|model-config-overlay|model-visibility)\.mjs$|pi-provider-compat\.ts$)/,
-        name + ' depends on ' + file);
-    }
+  // Visit bindings first. Inspect their entire dependency closure, including
+  // the lazy imports of helpers that appear harmless at the first hop.
+  for (const name of bindings) visit(name);
+  for (const file of seen) {
+    if (!bindings.includes(file)) assert.match(file,
+      /^engine\/(?:contracts\/|(?:agent-dir|path-identity|model-config-overlay|model-visibility)\.mjs$)/,
+      'Pi binding reaches ' + file);
+  }
+  for (const [name, dependencies] of edges) {
+    visit(name);
+    if (dependencies.has('engine/session-queue.ts')) assert.equal(name, 'engine/host-session.ts');
+    if (dependencies.has('engine/host-session.ts')) assert.equal(name, 'engine/pi-cli-services.ts');
   }
 });
 

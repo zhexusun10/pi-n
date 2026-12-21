@@ -14,11 +14,9 @@ function isDefaultAttemptExpanded(execution: Execution, latestId: string | undef
 }
 
 interface RecordExpansionOptions {
-  isUnrunNode: boolean;
   selected: string;
   runId: string;
   handleChatScroll: () => void;
-  setScrollBottomVisible: (visible: boolean) => void;
   setUserScrolledUp: (scrolled: boolean) => void;
   shouldFollowOutput: () => boolean;
   chatScrollRef: React.RefObject<HTMLDivElement | null>;
@@ -33,7 +31,7 @@ interface RecordExpansionOptions {
 }
 
 export function useRecordExpansion({
-  isUnrunNode, selected, runId, handleChatScroll, setScrollBottomVisible, setUserScrolledUp,
+  selected, runId, handleChatScroll, setUserScrolledUp,
   shouldFollowOutput, chatScrollRef, suppressAutoScrollRef, expandedCardTimerRef, expandedCardObserverRef,
   conversationGenerationRef, userScrolledAwayRef, userGestureUpRef, lastScrollTopRef, prevScrollHeightRef,
 }: RecordExpansionOptions) {
@@ -58,9 +56,10 @@ export function useRecordExpansion({
     // Expanding a collapsed card summary strip must always open strictly downward
     // from its clicked header position instead of pinning to the bottom or shifting
     // the strip upward. A single card opened at Latest follows its own growth.
-    const followOutput = !insideActivitySummary && shouldFollowOutput();
+    const wasFollowing = shouldFollowOutput();
+    const followOutput = !insideActivitySummary && wasFollowing;
     suppressAutoScrollRef.current = true;
-    if (insideActivitySummary && expanded) {
+    if (insideActivitySummary && expanded && !wasFollowing) {
       userScrolledAwayRef.current = true;
       userGestureUpRef.current = true;
     }
@@ -84,23 +83,12 @@ export function useRecordExpansion({
         prevScrollHeightRef.current = scroll.scrollHeight;
       }
       suppressAutoScrollRef.current = false;
-      if (insideActivitySummary && expanded && scroll) {
-        setScrollBottomVisible(!isUnrunNode && distanceFromBottom(scroll) > scroll.clientHeight / 2);
-        return;
-      }
       handleChatScroll();
     };
 
     // Follow the card during its opening animation without pulling a tall
     // card's already-visible header to the top of a short conversation pane.
-    if (isActivitySummary) {
-      // Keep the clicked summary strip anchored in place so its cards always
-      // expand downward and collapse back up without pushing the strip upward.
-      expandedCardTimerRef.current = setTimeout(() => {
-        expandedCardTimerRef.current = null;
-        finishResize();
-      }, SUMMARY_DISCLOSURE_DURATION_MS + 100);
-    } else if (expanded && card) {
+    if (expanded && card) {
       const scrollContent = chatScrollRef.current?.firstElementChild;
       // Measure the layout box, not a new card's entrance translateY.
       const anchor = card.closest(".card-reveal") ?? card;
@@ -121,6 +109,8 @@ export function useRecordExpansion({
         if (revealTop !== prevTop) scroll.dispatchEvent(new Event(TRANSCRIPT_SCROLL_ADJUSTED_EVENT));
       };
       const reveal = () => {
+        // A summary always opens downward from its clicked header.
+        if (isActivitySummary) return;
         const scroll = chatScrollRef.current;
         if (!scroll || !scroll.contains(card)) return;
         if (followOutput) {
@@ -173,44 +163,52 @@ export function useRecordExpansion({
         }
         advance(scroll, delta);
       };
-      const observer = new ResizeObserver(reveal);
-      observer.observe(card);
-      if (followOutput && scrollContent) observer.observe(scrollContent);
+      const observer = isActivitySummary ? null : new ResizeObserver(reveal);
+      observer?.observe(card);
+      if (followOutput && scrollContent) observer?.observe(scrollContent);
       const composer = chatScrollRef.current?.parentElement?.querySelector(".pane-bottom-chat");
-      if (composer) observer.observe(composer);
-      const onCardBodyFrame = () => {
-        if (expandedCardObserverRef.current !== observer) {
+      if (composer) observer?.observe(composer);
+      const finishExpansion = () => {
+        reveal();
+        cardFrameCleanupRef.current?.();
+        cardFrameCleanupRef.current = null;
+        observer?.disconnect();
+        expandedCardObserverRef.current = null;
+        clearTimeout(timer);
+        expandedCardTimerRef.current = null;
+        finishResize();
+      };
+      // Keep a fallback for a body that unmounts before its final frame.
+      // Readers above Latest still get the full window for async hydration.
+      const timer = setTimeout(finishExpansion, 400);
+      expandedCardTimerRef.current = timer;
+      expandedCardObserverRef.current = observer;
+      const onCardBodyFrame = (event: Event) => {
+        if (expandedCardTimerRef.current !== timer) {
           card.removeEventListener(COLLAPSIBLE_BODY_FRAME_EVENT, onCardBodyFrame);
           return;
         }
-        reveal();
+        if (wasFollowing && event instanceof CustomEvent && event.detail?.expanded) finishExpansion();
+        else reveal();
       };
       card.addEventListener(COLLAPSIBLE_BODY_FRAME_EVENT, onCardBodyFrame);
       cardFrameCleanupRef.current = () => {
         card.removeEventListener(COLLAPSIBLE_BODY_FRAME_EVENT, onCardBodyFrame);
         const scroll = chatScrollRef.current;
-        if (!followOutput || !scroll || expandedCardObserverRef.current !== observer) return;
+        if (!wasFollowing || !scroll || expandedCardTimerRef.current !== timer) return;
         // A scroll gesture or explicit follow request takes precedence.
         if (userScrolledAwayRef.current || shouldFollowOutput()) return;
-        if (!scroll.contains(anchor) || distanceFromBottom(scroll) <= 2 || growthBelowCard() <= 2) {
+        // A short summary may have opened entirely within the viewport.
+        // Only keep the reading anchor if it actually left Latest behind.
+        if (!scroll.contains(anchor) || distanceFromBottom(scroll) <= 2 || (followOutput && growthBelowCard() <= 2)) {
           setUserScrolledUp(false);
         } else {
-          // Output arrived below the opening card. A final reply should not
-          // reclaim the bottom until the reader returns to Latest.
+          // Preserve the clicked summary or the card that was still opening
+          // when output arrived below it.
           userScrolledAwayRef.current = true;
           userGestureUpRef.current = true;
         }
       };
-      expandedCardObserverRef.current = observer;
-      expandedCardTimerRef.current = setTimeout(() => {
-        reveal();
-        cardFrameCleanupRef.current?.();
-        cardFrameCleanupRef.current = null;
-        observer.disconnect();
-        if (expandedCardObserverRef.current === observer) expandedCardObserverRef.current = null;
-        expandedCardTimerRef.current = null;
-        finishResize();
-      }, 400);
     } else {
       // During collapse, remain bottom-pinned while the card's height shrinks
       // and while any concurrent streaming sibling grows below it.
@@ -255,9 +253,9 @@ export function useRecordExpansion({
         }
         expandedCardTimerRef.current = null;
         finishResize();
-      }, 300);
+      }, isActivitySummary ? SUMMARY_DISCLOSURE_DURATION_MS + 100 : 300);
     }
-  }, [handleChatScroll, isUnrunNode, setScrollBottomVisible, setUserScrolledUp, shouldFollowOutput]);
+  }, [handleChatScroll, setUserScrolledUp, shouldFollowOutput]);
 
   const followExecutionExpansion = useCallback((panelEl: HTMLElement, hasExpandedBelow: boolean) => {
     if (expandedCardObserverRef.current) {

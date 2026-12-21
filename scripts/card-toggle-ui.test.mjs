@@ -174,6 +174,68 @@ for (const scenario of ["previous link click", "reduced motion", "small scroll d
   });
 }
 
+for (const scenario of ["return during footer expansion", "open tool", "instant tool", "short summary"]) {
+  test(`new cards keep following the bottom after expansion: ${scenario}`, async () => {
+    const { page, context } = await fixture(620, 1, { settled: false, reducedMotion: scenario === "instant tool" });
+    try {
+      const scroll = page.locator(".initial-query-scroll");
+      const input = page.locator(".pane-bottom-chat textarea");
+      const gap = () => scroll.evaluate(el => el.scrollHeight - el.clientHeight - el.scrollTop);
+      const short = scenario === "short summary";
+      await page.evaluate(short => window.changesAudit.setPlannerItems([
+        ...Array.from({ length: short ? 0 : 16 }, (_, i) => ({
+          id: `reply_${i}`, type: "text", role: "assistant", content: `Progress ${i}`, status: "success",
+        })),
+        ...Array.from({ length: short ? 2 : 40 }, (_, i) => ({
+          id: `tool_${i}`, type: "tool_call", toolName: "bash", args: { command: `echo ${i}` }, result: "ok", status: "success",
+        })),
+      ]), short);
+      await page.getByTestId("activity-summary-trigger").waitFor();
+      await input.fill("Keep this draft");
+      await input.evaluate(el => el.setSelectionRange(5, 9));
+      await page.clock.install();
+      await page.clock.pauseAt(await page.evaluate(() => Date.now() + 400));
+      if (short) {
+        await page.getByTestId("activity-summary-trigger").click();
+        await page.clock.runFor(480);
+      } else {
+        await page.getByTestId("collapse-cards-trigger").click();
+        if (scenario === "return during footer expansion") {
+          await page.clock.runFor(112);
+          const wheel = deltaY => scroll.evaluate((el, deltaY) => {
+            el.dispatchEvent(new WheelEvent("wheel", { bubbles: true, deltaY }));
+            el.scrollTop += deltaY;
+            el.dispatchEvent(new Event("scroll"));
+          }, deltaY);
+          await wheel(-56);
+          await page.clock.runFor(32);
+          assert.ok(await gap() > 50);
+          await wheel(1000);
+          await page.clock.runFor(520);
+        } else {
+          await page.clock.runFor(520);
+          await page.locator(".tool-call-header").last().click();
+          // The disclosure has settled, but its 400 ms fallback hasn't fired.
+          await page.clock.runFor(scenario === "instant tool" ? 32 : 320);
+          assert.ok(await page.locator(".tool-call-body").isVisible());
+        }
+      }
+      assert.ok(await gap() <= 2, "the reader is at the bottom before the next batch");
+      await page.evaluate(() => window.changesAudit.setPlannerItems(rows => [...rows, {
+        id: "new_thought", type: "thinking", role: "assistant", content: "New reasoning.\n\n".repeat(30), status: "running",
+      }, { id: "new_tool", type: "tool_call", toolName: "bash", args: { command: "pwd" }, status: "running" }]));
+      for (const ms of [64, 128, 360]) {
+        await page.clock.runFor(ms);
+        const distance = await gap();
+        assert.ok(distance <= 2, `new cards left the footer ${distance}px below the viewport`);
+      }
+      assert.equal(await page.locator(".thinking-card").count(), 1);
+      assert.equal(await scroll.getAttribute("data-transcript-following"), "true");
+      assert.deepEqual(await input.evaluate(el => [document.activeElement === el, el.selectionStart, el.selectionEnd]), [true, 5, 9]);
+    } finally { await context.close(); }
+  });
+}
+
 test("only the summary label changes color on hover", async () => {
   const { page, context } = await fixture();
   try {

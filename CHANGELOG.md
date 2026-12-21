@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- If you’re at the bottom when cards finish expanding, incoming cards no longer push the conversation footer out of view.
 - Pause and Stop return only confirmed unread messages and images to the right draft. A failed stop or a message read while stopping no longer leaves a duplicate ready to send.
 - Repeated messages stay separate from older edits and queued input. Markdown exports keep each message with its reply, even when Pi rewrites the text or takes a Steer before a queued message.
 - Editing a Planner follow-up added by an extension keeps earlier replies. Older edits with an unknown cutoff no longer bring back discarded output.

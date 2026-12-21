@@ -9,6 +9,12 @@ import { quantizeTransitionStep, scrollPixelStep } from "../services/pixelQuanti
  * bottom session-details panel (`会话信息`) and footer. */
 export const COLLAPSIBLE_BODY_FRAME_EVENT = "pi-n:collapsible-body-frame";
 
+// The scroll owner can hand off to live output as soon as the body is
+// unclipped, including instant opens with no animation frames.
+function reportExpanded(outer: HTMLElement) {
+  outer.dispatchEvent(new CustomEvent(COLLAPSIBLE_BODY_FRAME_EVENT, { bubbles: true, detail: { expanded: true } }));
+}
+
 function easeOutCubic(t: number): number {
   const inv = 1 - t;
   return 1 - inv * inv * inv;
@@ -91,6 +97,7 @@ export function CollapsibleCardBody({ expanded, children, collapseGap = 0, durat
     const outer = outerRef.current;
     const inner = innerRef.current;
     if (reduceMotion || durationMs <= 0) {
+      const opening = expanded && (!prevExpandedRef.current || rafIdRef.current !== null);
       if (rafIdRef.current !== null) {
         cancelAnimationFrame(rafIdRef.current);
         rafIdRef.current = null;
@@ -102,6 +109,7 @@ export function CollapsibleCardBody({ expanded, children, collapseGap = 0, durat
         outer.style.overflow = "";
         outer.style.contain = "";
         outer.style.marginTop = "";
+        if (opening) reportExpanded(outer);
       }
       if (!expanded) setRendered(false);
       return;
@@ -266,7 +274,7 @@ export function CollapsibleCardBody({ expanded, children, collapseGap = 0, durat
         outer.style.overflow = "";
         outer.style.contain = "";
         outer.style.marginTop = "";
-        outer.dispatchEvent(new Event(COLLAPSIBLE_BODY_FRAME_EVENT, { bubbles: true }));
+        reportExpanded(outer);
       } else {
         outer.style.height = "0px";
         outer.style.opacity = "0";

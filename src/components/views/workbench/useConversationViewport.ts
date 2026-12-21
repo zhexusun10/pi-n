@@ -473,6 +473,11 @@ export function useConversationViewport({
         if (remainingScroll(el) <= 2) {
           userGestureUpRef.current = false;
           setUserScrolledUp(false);
+        } else if (suppressAutoScrollRef.current) {
+          // The transition owns scrollTop until handoff. Its final position
+          // becomes the new baseline, so the scroll handler won't see this
+          // downward movement. Let it check the bottom again on release.
+          userGestureUpRef.current = false;
         }
       }
     };
@@ -653,7 +658,7 @@ export function useConversationViewport({
   }, [conversationViewKey, pinContentBottom, resumeFollowingAfterLayoutScroll, scheduleContentPin, stopLatestScroll, setUserScrolledUp, shouldFollowOutput]);
 
   const { collapsedAttemptIds, openedAttemptIds, handleExpandableContentChange, handleToggleAttempt, isAttemptExpanded } = useRecordExpansion({
-    isUnrunNode, selected, runId: state.runId, handleChatScroll, setScrollBottomVisible, setUserScrolledUp,
+    selected, runId: state.runId, handleChatScroll, setUserScrolledUp,
     shouldFollowOutput, chatScrollRef, suppressAutoScrollRef, expandedCardTimerRef, expandedCardObserverRef,
     conversationGenerationRef, userScrolledAwayRef, userGestureUpRef, lastScrollTopRef, prevScrollHeightRef,
   });

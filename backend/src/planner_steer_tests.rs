@@ -99,9 +99,10 @@ fn planner_steer_tracks_rpc_and_consumption_by_identity_across_replay() {
         &user("same instruction".into()),
     );
     assert_eq!(
-        planner_steer_status(&service.runtime.lock().unwrap().state, &planning_id, &first)
-            .as_deref(),
-        Some("queued"),
+        DeliveryTarget::Planner(planning_id.as_str())
+            .request(&first)
+            .status(&service.runtime.lock().unwrap().state),
+        Some(DeliveryStatus::Queued),
         "plain repeated text is not evidence of which request was consumed"
     );
     observe_planner_steer_line(
@@ -126,12 +127,16 @@ fn planner_steer_tracks_rpc_and_consumption_by_identity_across_replay() {
     let runtime = service.runtime.lock().unwrap();
     let replay = runtime.store.load(&run_id).unwrap();
     assert_eq!(
-        planner_steer_status(&replay, &planning_id, &first).as_deref(),
-        Some("queued")
+        DeliveryTarget::Planner(planning_id.as_str())
+            .request(&first)
+            .status(&replay),
+        Some(DeliveryStatus::Queued)
     );
     assert_eq!(
-        planner_steer_status(&replay, &planning_id, &second).as_deref(),
-        Some("consumed")
+        DeliveryTarget::Planner(planning_id.as_str())
+            .request(&second)
+            .status(&replay),
+        Some(DeliveryStatus::Consumed)
     );
 }
 
@@ -224,19 +229,21 @@ sys.stdin.read()
     submit(); // The same request ID must not enqueue a second Pi command.
     wait_until(|| {
         received.exists()
-            && planner_steer_status(&service.runtime.lock().unwrap().state, &planning_id, &id)
-                .as_deref()
-                == Some("queued")
+            && DeliveryTarget::Planner(planning_id.as_str())
+                .request(&id)
+                .status(&service.runtime.lock().unwrap().state)
+                == Some(DeliveryStatus::Queued)
     });
-    let before_release =
-        planner_steer_status(&service.runtime.lock().unwrap().state, &planning_id, &id);
+    let before_release = DeliveryTarget::Planner(planning_id.as_str())
+        .request(&id)
+        .status(&service.runtime.lock().unwrap().state);
     fs::write(&release, "go").unwrap();
     let result = worker.join().unwrap();
     assert!(
         elapsed < Duration::from_secs(3),
         "HTTP acceptance must not wait for the tool"
     );
-    assert_eq!(before_release.as_deref(), Some("queued"));
+    assert_eq!(before_release, Some(DeliveryStatus::Queued));
     assert_eq!(result.unwrap(), "done");
     let command: serde_json::Value = serde_json::from_slice(&fs::read(received).unwrap()).unwrap();
     assert_eq!(command["id"], id);
@@ -247,8 +254,10 @@ sys.stdin.read()
     }));
     let runtime = service.runtime.lock().unwrap();
     assert_eq!(
-        planner_steer_status(&runtime.state, &planning_id, &id).as_deref(),
-        Some("consumed")
+        DeliveryTarget::Planner(planning_id.as_str())
+            .request(&id)
+            .status(&runtime.state),
+        Some(DeliveryStatus::Consumed)
     );
     assert_eq!(
         runtime
@@ -282,10 +291,16 @@ fn planner_ack_timeout_is_unknown_and_a_late_ack_can_still_resolve_it() {
             images: None,
         })
         .unwrap();
-    expire_planner_steer_confirmation(&service, &run_id, &planning_id, &id);
+    expire_steer_confirmation(
+        &service,
+        &run_id,
+        DeliveryTarget::Planner(planning_id.as_str()).request(&id),
+    );
     assert_eq!(
-        planner_steer_status(&service.runtime.lock().unwrap().state, &planning_id, &id).as_deref(),
-        Some("unknown")
+        DeliveryTarget::Planner(planning_id.as_str())
+            .request(&id)
+            .status(&service.runtime.lock().unwrap().state),
+        Some(DeliveryStatus::Unknown)
     );
     observe_planner_steer_line(
         &service,
@@ -295,10 +310,16 @@ fn planner_ack_timeout_is_unknown_and_a_late_ack_can_still_resolve_it() {
             "data":{"disposition":"queued"}})
         .to_string(),
     );
-    expire_planner_steer_confirmation(&service, &run_id, &planning_id, &id);
+    expire_steer_confirmation(
+        &service,
+        &run_id,
+        DeliveryTarget::Planner(planning_id.as_str()).request(&id),
+    );
     assert_eq!(
-        planner_steer_status(&service.runtime.lock().unwrap().state, &planning_id, &id).as_deref(),
-        Some("queued")
+        DeliveryTarget::Planner(planning_id.as_str())
+            .request(&id)
+            .status(&service.runtime.lock().unwrap().state),
+        Some(DeliveryStatus::Queued)
     );
 }
 
@@ -369,8 +390,10 @@ fn planner_rejection_is_durable_and_is_not_mistaken_for_a_queued_message() {
     let runtime = service.runtime.lock().unwrap();
     let replay = runtime.store.load(&run_id).unwrap();
     assert_eq!(
-        planner_steer_status(&replay, &planning_id, &id).as_deref(),
-        Some("failed")
+        DeliveryTarget::Planner(planning_id.as_str())
+            .request(&id)
+            .status(&replay),
+        Some(DeliveryStatus::Failed)
     );
     assert!(replay.events.iter().any(|event| matches!(&event.kind, EventKind::PlannerSteerStatus {
         request_id, error: Some(error), .. } if request_id == &id && error == "compaction in progress")));

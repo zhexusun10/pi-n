@@ -238,26 +238,30 @@ fn queue_action(body: &Value, service: &Arc<Service>, send_now: bool) -> ApiResu
     // settled or the backend restarted since it completed the original recall.
     let target = target(body, service)?;
     let instance = rpc::session(&target)?;
-    let (events, pending) = {
+    let (owner, through_sequence, pending) = {
         let runtime = service.runtime.lock()?;
         if runtime.state.run_id != run {
             return Err(ApiError::conflict("Run changed while withdrawing messages"));
         }
+        // A Planner RPC instance is addressed by Run. Its durable deliveries
+        // belong to a particular attempt, even if it finishes during the call.
+        let owner = if node.is_none() {
+            let planning = runtime
+                .state
+                .planning
+                .as_ref()
+                .ok_or_else(ApiError::planner_inactive)?;
+            DeliveryTarget::Planner(planning.planning_id.clone())
+        } else {
+            DeliveryTarget::Execution(target.clone())
+        };
         let command = if let Some(id) = selected.as_deref() {
-            if !runtime.state.events.iter().any(|event| match &event.kind {
-                EventKind::Steered {
-                    request_id: Some(request_id),
-                    execution_id,
-                    ..
-                } => request_id == id && execution_id == &target,
-                EventKind::PlannerSteerSubmitted { request_id, planning_id, .. } => {
-                    node.is_none()
-                        && request_id == id
-                        && runtime.state.planning.as_ref()
-                            .is_some_and(|planning| &planning.planning_id == planning_id)
-                }
-                _ => false,
-            }) {
+            if !owner
+                .borrowed()
+                .request(id)
+                .status(&runtime.state)
+                .is_some_and(DeliveryStatus::pending)
+            {
                 return Err(ApiError::conflict("This message is no longer queued"));
             }
             crate::engine::mailbox::queue_action(id, send_now)
@@ -265,7 +269,13 @@ fn queue_action(body: &Value, service: &Arc<Service>, send_now: bool) -> ApiResu
             json!({"type":"clear_queue"})
         };
         let pending = rpc::start_request(&target, &instance, command)?;
-        (runtime.state.events.clone(), pending)
+        // The log is append-only. Retain its boundary without copying the
+        // conversation, attachments or tool output across the RPC wait.
+        (
+            owner,
+            runtime.state.events.last().map_or(0, |e| e.sequence),
+            pending,
+        )
     };
     let result = pending.wait()?;
     let mut runtime = service.runtime.lock()?;
@@ -290,8 +300,8 @@ fn queue_action(body: &Value, service: &Arc<Service>, send_now: bool) -> ApiResu
     };
     let messages = record_withdrawal(
         &mut runtime,
-        &target,
-        &events,
+        owner.borrowed(),
+        through_sequence,
         &cleared,
         Some((request_id, node)),
     )?;
@@ -317,20 +327,12 @@ struct WithdrawnQueueEntry {
 // extensions may rewrite different submissions to the same instruction.
 fn record_withdrawal(
     runtime: &mut Runtime,
-    target: &str,
-    events: &[crate::model::Event],
+    target: DeliveryTarget<&str>,
+    through_sequence: i64,
     cleared: &Value,
     receipt: Option<(String, Option<String>)>,
 ) -> Result<Vec<RecalledMessage>, String> {
-    let withdrawn: BTreeSet<i64> = events
-        .iter()
-        .flat_map(|event| match &event.kind {
-            EventKind::SteersWithdrawn {
-                message_sequences, ..
-            } => message_sequences.clone(),
-            _ => vec![],
-        })
-        .collect();
+    let withdrawn = runtime.state.withdrawn_steer_sequences();
     let mut sequences = BTreeSet::new();
     let mut kinds = Vec::new();
     let mut messages = Vec::new();
@@ -347,81 +349,59 @@ fn record_withdrawal(
             if !seen.insert(id.to_string()) {
                 continue;
             }
-            if let Some(event) = events.iter().find(|event| match &event.kind {
-                EventKind::Steered {
-                    request_id: Some(request_id),
-                    execution_id,
-                    ..
-                } => request_id == id && execution_id == target,
-                EventKind::PlannerSteerSubmitted { request_id, .. } => {
-                    target.starts_with("planner:") && request_id == id
-                }
-                _ => false,
+            let key = target.request(id);
+            if let Some(event) = runtime.state.events.iter().rev().find(|event| {
+                event.sequence <= through_sequence
+                    && event.kind.delivery() == Some((key, DeliveryStatus::Submitted))
             }) {
-                match &event.kind {
+                // Resolve the original draft at admission, but recheck the most
+                // recent status under the commit lock for both kinds of owner.
+                if withdrawn.contains(&event.sequence) {
+                    continue;
+                }
+                let Some(change) =
+                    key.transition(&runtime.state, &kinds, DeliveryStatus::Withdrawn, None)
+                else {
+                    continue;
+                };
+                let (instruction, images) = match &event.kind {
                     EventKind::Steered {
                         instruction,
                         images,
                         ..
                     } => {
-                        if withdrawn.contains(&event.sequence) {
-                            continue;
-                        }
                         sequences.insert(event.sequence);
-                        kinds.push(EventKind::NodeSteerStatus {
-                            execution_id: target.into(), request_id: id.into(),
-                            status: crate::model::DeliveryStatus::Withdrawn, error: None,
-                        });
-                        messages.push(RecalledMessage {
-                            text: instruction.clone(),
-                            images: images.clone(),
-                        });
+                        (instruction, images)
                     }
                     EventKind::PlannerSteerSubmitted {
-                        planning_id,
-                        request_id,
                         instruction,
                         images,
                         ..
-                    } => {
-                        if planner_steer_status(&runtime.state, planning_id, request_id)
-                            .is_some_and(|status| {
-                                matches!(
-                                    status.as_str(),
-                                    "consumed" | "withdrawn" | "handled" | "failed"
-                                )
-                            })
-                        {
-                            continue;
-                        }
-                        kinds.push(EventKind::PlannerSteerStatus {
-                            planning_id: planning_id.clone(),
-                            request_id: request_id.clone(),
-                            status: "withdrawn".into(),
-                            error: None,
-                        });
-                        messages.push(RecalledMessage {
-                            text: instruction.clone(),
-                            images: images.clone(),
-                        });
-                    }
+                    } => (instruction, images),
                     _ => unreachable!(),
-                }
+                };
+                kinds.push(change);
+                messages.push(RecalledMessage {
+                    text: instruction.clone(),
+                    images: images.clone(),
+                });
                 continue;
             }
         }
-        // Extension-owned input has no Pi^n identity.
-        // Return the removed content, but never suppress a same-text card.
+        // A cleared entry without a matching submission belongs to Pi or an
+        // extension. Return that content without suppressing a durable card.
         messages.push(RecalledMessage {
             text: entry.text,
             images: entry.images,
         });
     }
-    if !sequences.is_empty() {
-        kinds.push(EventKind::SteersWithdrawn {
-            execution_id: target.into(),
-            message_sequences: sequences.into_iter().collect(),
-        });
+    if let DeliveryTarget::Execution(id) = target {
+        if !sequences.is_empty() {
+            kinds.push(EventKind::SteersWithdrawn {
+                execution_id: id.into(),
+                message_sequences: sequences.into_iter().collect(),
+            });
+        }
     }
     if let Some((request_id, node)) = receipt {
         kinds.push(EventKind::QueueWithdrawalRecorded {
@@ -470,8 +450,8 @@ mod tests {
         // An extension rewrote the queued draft to the already-read text.
         let removed = record_withdrawal(
             &mut runtime,
-            "worker",
-            &events,
+            DeliveryTarget::Execution("worker"),
+            events.last().unwrap().sequence,
             &json!({"messages":[{"requestId":ids[1], "text":"same"}]}),
             None,
         )
@@ -483,8 +463,8 @@ mod tests {
         let events = runtime.state.events.clone();
         assert!(record_withdrawal(
             &mut runtime,
-            "worker",
-            &events,
+            DeliveryTarget::Execution("worker"),
+            events.last().unwrap().sequence,
             &json!({"messages":[]}),
             None
         )
@@ -498,6 +478,62 @@ mod tests {
         let replay = runtime.store.load(&runtime.state.run_id).unwrap();
         assert!(matches!(&replay.events.last().unwrap().kind,
             EventKind::SteersWithdrawn { message_sequences, .. } if message_sequences == &vec![latest]));
+    }
+
+    #[test]
+    fn withdrawal_cannot_revive_a_consumed_or_terminal_request_while_waiting_for_pi() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut runtime = Runtime::open(temp.path()).unwrap();
+        runtime.state.run_id = Uuid::new_v4().to_string();
+        for id in ["read", "failed", "handled", "pending"] {
+            runtime
+                .emit(EventKind::Steered {
+                    execution_id: "worker".into(),
+                    node: "worker".into(),
+                    instruction: id.into(),
+                    request_id: Some(id.into()),
+                    images: None,
+                })
+                .unwrap();
+        }
+        let events = runtime.state.events.clone();
+        for (id, status) in [
+            ("read", DeliveryStatus::Consumed),
+            ("failed", DeliveryStatus::Failed),
+            ("handled", DeliveryStatus::Handled),
+            ("pending", DeliveryStatus::Unknown),
+        ] {
+            runtime
+                .emit(EventKind::NodeSteerStatus {
+                    execution_id: "worker".into(),
+                    request_id: id.into(),
+                    status,
+                    error: None,
+                })
+                .unwrap();
+        }
+        let removed = record_withdrawal(
+            &mut runtime,
+            DeliveryTarget::Execution("worker"),
+            events.last().unwrap().sequence,
+            &json!({"messages":[
+                {"requestId":"read","text":"same"}, {"requestId":"failed","text":"same"},
+                {"requestId":"handled","text":"same"}, {"requestId":"pending","text":"same"}
+            ]}),
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            removed
+                .iter()
+                .map(|item| item.text.as_str())
+                .collect::<Vec<_>>(),
+            ["pending"]
+        );
+        assert_eq!(
+            runtime.state.withdrawn_steer_sequences(),
+            BTreeSet::from([events[3].sequence])
+        );
     }
 
     #[test]
@@ -530,8 +566,8 @@ mod tests {
             let events = runtime.state.events.clone();
             let removed = record_withdrawal(
                 &mut runtime,
-                target,
-                &events,
+                DeliveryTarget::Execution(target),
+                events.last().unwrap().sequence,
                 &json!({"messages":[
                     {"requestId":ids[1],"text":"same"}, {"requestId":ids[2],"text":"same"},
                     {"text":"same"}, {"requestId":ids[3],"text":"same"}
@@ -594,22 +630,28 @@ mod tests {
                 .unwrap();
         }
         let events = runtime.state.events.clone();
-        let removed = record_withdrawal(&mut runtime, "planner:plan", &events,
+        let removed = record_withdrawal(&mut runtime, DeliveryTarget::Planner("plan"), events.last().unwrap().sequence,
             &json!({"messages":[{"requestId":ids[1], "text":"extension replaced the entire input"}]}), None).unwrap();
         assert_eq!(removed[0].text, "same");
         assert_eq!(removed[0].images.as_ref().unwrap()[0].data, "image-data");
         assert_eq!(
-            planner_steer_status(&runtime.state, "plan", &ids[0]).as_deref(),
-            Some("submitted")
+            DeliveryTarget::Planner("plan")
+                .request(&ids[0])
+                .status(&runtime.state),
+            Some(DeliveryStatus::Submitted)
         );
         assert_eq!(
-            planner_steer_status(&runtime.state, "plan", &ids[1]).as_deref(),
-            Some("withdrawn")
+            DeliveryTarget::Planner("plan")
+                .request(&ids[1])
+                .status(&runtime.state),
+            Some(DeliveryStatus::Withdrawn)
         );
         let replay = runtime.store.load(&runtime.state.run_id).unwrap();
         assert_eq!(
-            planner_steer_status(&replay, "plan", &ids[1]).as_deref(),
-            Some("withdrawn")
+            DeliveryTarget::Planner("plan")
+                .request(&ids[1])
+                .status(&replay),
+            Some(DeliveryStatus::Withdrawn)
         );
     }
 
@@ -633,8 +675,8 @@ mod tests {
         let events = runtime.state.events.clone();
         record_withdrawal(
             &mut runtime,
-            "old-attempt",
-            &events,
+            DeliveryTarget::Execution("old-attempt"),
+            events.last().unwrap().sequence,
             &json!({"messages":[{"requestId":message_id,"text":"rewritten"}]}),
             Some((id.clone(), Some("worker".into()))),
         )

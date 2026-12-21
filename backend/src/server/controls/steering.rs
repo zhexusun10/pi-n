@@ -328,14 +328,14 @@ impl ControlRequest {
                 runtime.emit(EventKind::PlannerSteerStatus {
                     planning_id,
                     request_id: id,
-                    status: "failed".into(),
+                    status: DeliveryStatus::Failed,
                     error: Some(error),
                 })?;
             } else {
                 receipts::watch(
                     service,
                     planner_run,
-                    receipts::Target::Planner(planning_id),
+                    DeliveryTarget::Planner(planning_id),
                     id,
                 );
             }
@@ -512,7 +512,7 @@ impl ControlRequest {
         receipts::watch(
             service,
             &runtime.state.run_id,
-            receipts::Target::Execution(execution_id),
+            DeliveryTarget::Execution(execution_id),
             request_id,
         );
         Ok(runtime.state.clone())

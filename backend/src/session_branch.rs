@@ -457,9 +457,12 @@ pub(crate) fn legacy_planner_steers(state: &crate::model::Snapshot) -> LegacyPla
             } => {
                 submitted.insert((planning_id, request_id), event.timestamp);
             }
-            EventKind::PlannerSteerStatus { planning_id, request_id, status, .. }
-                if status == "consumed" =>
-            {
+            EventKind::PlannerSteerStatus {
+                planning_id,
+                request_id,
+                status,
+                ..
+            } if *status == crate::model::DeliveryStatus::Consumed => {
                 if let Some(start) = submitted.remove(&(planning_id, request_id)) {
                     consumed.insert(request_id.clone(), [start, event.timestamp]);
                 }
@@ -1127,9 +1130,16 @@ mod tests {
         let event = |sequence, timestamp, kind| Event { sequence, timestamp, kind };
         state.events.push(event(1, 10, serde_json::from_value(submitted.clone()).unwrap()));
         assert!(legacy_planner_steers(&state).is_empty());
-        state.events.push(event(2, 30, EventKind::PlannerSteerStatus {
-            planning_id: "plan".into(), request_id: request.clone(), status: "consumed".into(), error: None,
-        }));
+        state.events.push(event(
+            2,
+            30,
+            EventKind::PlannerSteerStatus {
+                planning_id: "plan".into(),
+                request_id: request.clone(),
+                status: crate::model::DeliveryStatus::Consumed,
+                error: None,
+            },
+        ));
         let receipts = legacy_planner_steers(&state);
         assert_eq!(receipts[&request], [10, 30]);
         let mut modern = submitted;

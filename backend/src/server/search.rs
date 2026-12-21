@@ -688,7 +688,7 @@ struct RawUserCandidate {
     text: String,
     node: Option<String>,
     execution_id: Option<String>,
-    request_id: Option<String>,
+    planner_request: Option<(String, String)>,
     timestamp: Option<u64>,
     is_planner: bool,
     is_edit: bool,
@@ -745,7 +745,7 @@ fn load_run_search_data(
     let mut planning_goals: Vec<PlanningGoalRecord> = Vec::new();
     let mut seen_planning_goals: HashSet<String> = HashSet::new();
     let mut withdrawn_sequences: HashSet<i64> = HashSet::new();
-    let mut inactive_planner_requests: HashSet<String> = HashSet::new();
+    let mut inactive_planner_requests = HashSet::new();
     let mut planner_edits: Vec<PlannerEditRecord> = Vec::new();
     let mut edits: Vec<EditRecord> = Vec::new();
     let mut fresh_restarts: HashMap<String, i64> = HashMap::new();
@@ -859,17 +859,23 @@ fn load_run_search_data(
                     text: instruction.clone(),
                     node: None,
                     execution_id: None,
-                    request_id: Some(request_id.clone()),
+                    planner_request: Some((planning_id.clone(), request_id.clone())),
                     timestamp: Some(timestamp),
                     is_planner: true,
                     is_edit: false,
                 });
             }
             EventKind::PlannerSteerStatus {
-                request_id, status, ..
+                planning_id,
+                request_id,
+                status,
+                ..
             } => {
-                if matches!(status.as_str(), "withdrawn" | "failed") {
-                    inactive_planner_requests.insert(request_id.clone());
+                let key = (planning_id.clone(), request_id.clone());
+                if matches!(status, DeliveryStatus::Withdrawn | DeliveryStatus::Failed) {
+                    inactive_planner_requests.insert(key);
+                } else {
+                    inactive_planner_requests.remove(&key);
                 }
             }
             EventKind::PlannerConversationEdited {
@@ -891,7 +897,7 @@ fn load_run_search_data(
                         text: instruction.clone(),
                         node: None,
                         execution_id: None,
-                        request_id: None,
+                        planner_request: None,
                         timestamp: Some(timestamp),
                         is_planner: true,
                         is_edit: true,
@@ -921,9 +927,14 @@ fn load_run_search_data(
                     let Ok(entry) = serde_json::from_str::<serde_json::Value>(line) else { return };
                     let Some(text) = crate::session_branch::user_text(&entry) else { return };
                     candidates.push(RawUserCandidate {
-                        sequence, text, node: (!planner).then(|| "task".into()), execution_id: Some(execution_id.clone()),
-                        request_id: None, timestamp: entry["message"]["timestamp"].as_u64(),
-                        is_planner: planner, is_edit: false,
+                        sequence,
+                        text,
+                        node: (!planner).then(|| "task".into()),
+                        execution_id: Some(execution_id.clone()),
+                        planner_request: None,
+                        timestamp: entry["message"]["timestamp"].as_u64(),
+                        is_planner: planner,
+                        is_edit: false,
                     });
                 }).is_err() {
                     return Ok(None);
@@ -954,7 +965,7 @@ fn load_run_search_data(
                     text: instruction.clone(),
                     node: Some(node.clone()),
                     execution_id: Some(execution_id.clone()),
-                    request_id: None,
+                    planner_request: None,
                     timestamp: Some(timestamp),
                     is_planner: false,
                     is_edit: false,
@@ -968,7 +979,7 @@ fn load_run_search_data(
                     text: instruction.clone(),
                     node: Some(node.clone()),
                     execution_id: None,
-                    request_id: None,
+                    planner_request: None,
                     timestamp: Some(timestamp),
                     is_planner: false,
                     is_edit: false,
@@ -986,7 +997,7 @@ fn load_run_search_data(
                         text: instruction.clone(),
                         node: Some(target.clone()),
                         execution_id: None,
-                        request_id: None,
+                        planner_request: None,
                         timestamp: Some(timestamp),
                         is_planner: false,
                         is_edit: false,
@@ -1015,7 +1026,7 @@ fn load_run_search_data(
                         text: instruction.clone(),
                         node: Some(target.clone()),
                         execution_id: None,
-                        request_id: None,
+                        planner_request: None,
                         timestamp: Some(timestamp),
                         is_planner: false,
                         is_edit: true,
@@ -1132,8 +1143,8 @@ fn load_run_search_data(
         }
         if cand.is_planner {
             if cand
-                .request_id
-                .as_deref()
+                .planner_request
+                .as_ref()
                 .is_some_and(|id| inactive_planner_requests.contains(id))
             {
                 continue;

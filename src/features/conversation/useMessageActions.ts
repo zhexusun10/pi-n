@@ -3,7 +3,7 @@ import type { usePlannerLifecycle } from "../../hooks/usePlannerLifecycle";
 import { useStableCallback } from "../../hooks/useStableCallback";
 import { t, localizeError } from "../../i18n";
 import { selectedMergerNode } from "../../lib/graphNodeIdentity";
-import { nodeInstructionText, plannerSteerOwner } from "../../lib/steerDelivery";
+import { nodeInstructionText, plannerSteerOwner, plannerSteerReceipt } from "../../lib/steerDelivery";
 import { createUuid } from "../../lib/uuid";
 import type { QueuedMessageSelection } from "../../services/composerDrafts";
 import { ApiRequestError } from "../../services/apiClient";
@@ -223,16 +223,10 @@ export function useMessageActions(state: Snapshot, operations: RunOperations, pl
       // card, because preserving an uncertain copy is safer than a second copy
       // that could be sent again.
       const recoverPlannerSteer = async (runId: string, requestId?: string) => {
-        if (!requestId) return { recorded: false, status: undefined, error: undefined };
+        if (!requestId) return plannerSteerReceipt([]);
         try {
           const snapshot = await runtimeService.snapshotForRun(runId);
-          const events = (snapshot.events ?? []).filter(event => event.request_id === requestId);
-          const latest = [...events].reverse().find(event => event.type === "planner_steer_status");
-          return {
-            recorded: events.some(event => event.type === "planner_steer_submitted"),
-            status: latest?.status,
-            error: latest?.error,
-          };
+          return plannerSteerReceipt(snapshot.events ?? [], requestId);
         } catch {
           return null; // An unreadable log is not proof of either acceptance or rejection.
         }
@@ -243,14 +237,9 @@ export function useMessageActions(state: Snapshot, operations: RunOperations, pl
             runId: planningRunId, instruction: text, streamingBehavior: options?.mode, literalSlash: options?.literalSlash,
             images: options?.images, requestId: message.plannerSteerId,
           });
-          const events = snapshot.events ?? [];
-          const submitted = events.some(event => event.type === "planner_steer_submitted" && event.request_id === message.plannerSteerId);
-          const latest = [...events].reverse().find(event => event.type === "planner_steer_status" && event.request_id === message.plannerSteerId);
-          const status: ChatMessage["plannerSteerStatus"] | undefined = !submitted ? "unknown"
-            : latest?.status === "queued" || latest?.status === "accepted" || latest?.status === "consumed" || latest?.status === "handled" || latest?.status === "failed" || latest?.status === "unknown"
-              ? latest.status : "submitted";
-          const owner = plannerSteerOwner({ recorded: submitted, status });
-          if (submitted && owner !== "composer") {
+          const receipt = plannerSteerReceipt(snapshot.events ?? [], message.plannerSteerId);
+          const owner = plannerSteerOwner(receipt);
+          if (owner === "pending") {
             noteRunMessage(planningRunId, snapshot.config?.repository || state.config?.repository || config.repository);
           }
           // Retire only the optimistic card when detached. The receipt still
@@ -259,12 +248,12 @@ export function useMessageActions(state: Snapshot, operations: RunOperations, pl
           // A rejected or unrecorded submission never became a Planner turn, so
           // it is still the user's draft rather than a delivered message.
           if (owner === "composer") {
-            return revertToComposer(latest?.error
-              ? t("提交失败：{0}", localizeError(latest.error))
+            return revertToComposer(receipt.error
+              ? t("提交失败：{0}", localizeError(receipt.error))
               : t("Planner 未接收这条消息，请检查后重试。"));
           }
           setSessionEntries(prev => prev.map(entry => entry.id === message.id
-            ? { ...entry, plannerSteerStatus: status, plannerSteerError: latest?.error } : entry));
+            ? { ...entry, plannerSteerStatus: receipt.status, plannerSteerError: receipt.error } : entry));
           return true;
         } catch (error) {
           const failure = error instanceof Error ? error.message : String(error);
@@ -280,6 +269,11 @@ export function useMessageActions(state: Snapshot, operations: RunOperations, pl
           const durable = await recoverPlannerSteer(planningRunId, message.plannerSteerId);
           const recorded = durable !== null && plannerSteerOwner(durable) === "pending";
           if (!isCurrent()) { removeMessage(message); return recorded; }
+          if (recorded && durable?.status && durable.status !== "submitted" && durable.status !== "unknown") {
+            setSessionEntries(prev => prev.map(entry => entry.id === message.id
+              ? { ...entry, plannerSteerStatus: durable.status, plannerSteerError: durable.error } : entry));
+            return true;
+          }
           if (!durable || recorded) {
             setSessionEntries(prev => prev.map(entry => entry.id === message.id
               ? { ...entry, plannerSteerStatus: "unknown", plannerSteerError: durable?.error ?? failure } : entry));

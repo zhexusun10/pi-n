@@ -1,10 +1,15 @@
-//! Correlate delivery evidence by execution and request, never by user text.
+//! Durable delivery belongs to a single Planner attempt or execution.
+//! The mailbox translates Pi frames. These rules also apply to local
+//! timeouts, queue actions and replay, none of which need a Pi frame.
 use super::{EventKind, Snapshot};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DeliveryStatus {
+    /// The submission event itself. Never emit a second status for it.
+    #[serde(skip)]
+    Submitted,
     Queued,
     Accepted,
     Consumed,
@@ -15,28 +20,9 @@ pub enum DeliveryStatus {
 }
 
 impl DeliveryStatus {
-    pub(crate) fn response(event: &serde_json::Value) -> Option<(&str, Self, Option<String>)> {
-        if event["type"] != "response" || event["command"] != "prompt" {
-            return None;
-        }
-        let status = if event["success"] != true {
-            Self::Failed
-        } else {
-            match event["data"]["disposition"].as_str() {
-                Some("queued") => Self::Queued,
-                Some("handled") => Self::Handled,
-                _ => Self::Accepted,
-            }
-        };
-        Some((
-            event["id"].as_str()?,
-            status,
-            event["error"].as_str().map(str::to_owned),
-        ))
-    }
-
     pub(crate) fn as_str(self) -> &'static str {
         match self {
+            Self::Submitted => "submitted",
             Self::Queued => "queued",
             Self::Accepted => "accepted",
             Self::Consumed => "consumed",
@@ -47,161 +33,297 @@ impl DeliveryStatus {
         }
     }
 
-    fn terminal(self) -> bool {
+    pub(crate) fn pending(self) -> bool {
         matches!(
             self,
-            Self::Consumed | Self::Handled | Self::Failed | Self::Withdrawn
+            Self::Submitted | Self::Queued | Self::Accepted | Self::Unknown
         )
+    }
+
+    pub(crate) fn excluded_from_prompt(self) -> bool {
+        matches!(self, Self::Handled | Self::Failed | Self::Withdrawn)
+    }
+
+    fn accepts(self, next: Self) -> bool {
+        if self == next {
+            return false;
+        }
+        match next {
+            Self::Submitted => false,
+            // A deadline can only report a missing acknowledgement.
+            Self::Unknown => self == Self::Submitted,
+            // The exact user object reached Pi. An acknowledgement can arrive
+            // before or after it, including a transport error during shutdown.
+            // A confirmed withdrawal already returned this exact item to
+            // the composer. Neither role can return it and also consume it.
+            Self::Consumed => self != Self::Withdrawn,
+            _ => self.pending(),
+        }
+    }
+}
+
+/// Borrow IDs while folding the log. Only timers and pending RPC calls need
+/// to own a copy of the target across the Run lock boundary.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Hash)]
+pub(crate) enum DeliveryTarget<T = String> {
+    Planner(T),
+    Execution(T),
+}
+
+impl DeliveryTarget<String> {
+    pub(crate) fn borrowed(&self) -> DeliveryTarget<&str> {
+        match self {
+            Self::Planner(id) => DeliveryTarget::Planner(id),
+            Self::Execution(id) => DeliveryTarget::Execution(id),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Hash)]
+pub(crate) struct DeliveryKey<'a> {
+    pub target: DeliveryTarget<&'a str>,
+    pub request_id: &'a str,
+}
+
+impl<'a> DeliveryTarget<&'a str> {
+    pub(crate) fn request(self, request_id: &'a str) -> DeliveryKey<'a> {
+        DeliveryKey {
+            target: self,
+            request_id,
+        }
+    }
+}
+
+impl EventKind {
+    pub(crate) fn delivery(&self) -> Option<(DeliveryKey<'_>, DeliveryStatus)> {
+        let (target, id, status) = match self {
+            Self::Steered {
+                execution_id,
+                request_id: Some(id),
+                ..
+            } => (
+                DeliveryTarget::Execution(execution_id.as_str()),
+                id,
+                DeliveryStatus::Submitted,
+            ),
+            Self::PlannerSteerSubmitted {
+                planning_id,
+                request_id,
+                ..
+            } => (
+                DeliveryTarget::Planner(planning_id.as_str()),
+                request_id,
+                DeliveryStatus::Submitted,
+            ),
+            Self::NodeSteerStatus {
+                execution_id,
+                request_id,
+                status,
+                ..
+            } => (
+                DeliveryTarget::Execution(execution_id.as_str()),
+                request_id,
+                *status,
+            ),
+            Self::PlannerSteerStatus {
+                planning_id,
+                request_id,
+                status,
+                ..
+            } => (
+                DeliveryTarget::Planner(planning_id.as_str()),
+                request_id,
+                *status,
+            ),
+            _ => return None,
+        };
+        Some((target.request(id), status))
+    }
+}
+
+impl DeliveryKey<'_> {
+    pub(crate) fn status(self, state: &Snapshot) -> Option<DeliveryStatus> {
+        // Ignore orphan acknowledgements. Only a submission creates a request.
+        let mut latest = None;
+        for event in state.events.iter().rev() {
+            let Some((key, status)) = event.kind.delivery() else {
+                continue;
+            };
+            if self != key {
+                continue;
+            }
+            if status == DeliveryStatus::Submitted {
+                return Some(latest.unwrap_or(status));
+            }
+            latest.get_or_insert(status);
+        }
+        None
+    }
+
+    /// Earlier receipts in the same database transaction count as evidence.
+    pub(crate) fn transition(
+        self,
+        state: &Snapshot,
+        batch: &[EventKind],
+        next: DeliveryStatus,
+        error: Option<String>,
+    ) -> Option<EventKind> {
+        let previous = batch
+            .iter()
+            .rev()
+            .filter_map(EventKind::delivery)
+            .find_map(|(key, status)| (key == self).then_some(status))
+            .or_else(|| self.status(state))?;
+        if !previous.accepts(next) {
+            return None;
+        }
+        Some(self.event(next, error))
+    }
+
+    fn event(self, status: DeliveryStatus, error: Option<String>) -> EventKind {
+        let request_id = self.request_id.to_owned();
+        match self.target {
+            DeliveryTarget::Planner(id) => EventKind::PlannerSteerStatus {
+                planning_id: id.into(),
+                request_id,
+                status,
+                error,
+            },
+            DeliveryTarget::Execution(id) => EventKind::NodeSteerStatus {
+                execution_id: id.into(),
+                request_id,
+                status,
+                error,
+            },
+        }
     }
 }
 
 impl Snapshot {
-    /// End-to-end latency to the durable receipt, not just the pipe write.
     pub(crate) fn trace_delivery(&self, event: &super::Event) {
-        let (id, status, role) = match &event.kind {
-            EventKind::NodeSteerStatus {
-                request_id, status, ..
-            } => (request_id, status.as_str(), "execution"),
-            EventKind::PlannerSteerStatus {
-                request_id, status, ..
-            } => (request_id, status.as_str(), "planner"),
-            _ => return,
+        let Some((key, status)) = event.kind.delivery() else {
+            return;
         };
-        let sent = self.events.iter().rev().find(|prior| match &prior.kind {
-            EventKind::Steered {
-                request_id: Some(key),
-                ..
-            } => role == "execution" && key == id,
-            EventKind::PlannerSteerSubmitted { request_id, .. } => {
-                role == "planner" && request_id == id
-            }
-            _ => false,
-        });
+        if status == DeliveryStatus::Submitted {
+            return;
+        }
+        let role = match key.target {
+            DeliveryTarget::Planner(_) => "planner",
+            DeliveryTarget::Execution(_) => "execution",
+        };
+        let sent = self
+            .events
+            .iter()
+            .rev()
+            .find(|prior| prior.kind.delivery() == Some((key, DeliveryStatus::Submitted)));
         if let Some(sent) = sent {
             let elapsed = super::now().saturating_sub(sent.timestamp);
             let metric = match status {
-                "consumed" => "steer_consumption_ms",
-                "accepted" | "handled" | "queued" | "failed" => "steer_ack_ms",
+                DeliveryStatus::Consumed => "steer_consumption_ms",
+                DeliveryStatus::Accepted
+                | DeliveryStatus::Handled
+                | DeliveryStatus::Queued
+                | DeliveryStatus::Failed => "steer_ack_ms",
                 _ => "steer_status_ms",
             };
+            let status = status.as_str();
             eprintln!("[Pi^n] [Delivery] role={role} status={status} {metric}={elapsed}");
         }
     }
 
-    /// Only inspect complete engine records. Streamed evidence and the display
-    /// record that proves it are appended in the same SQLite transaction.
-    pub(crate) fn with_delivery_evidence(&self, mut batch: Vec<EventKind>) -> Vec<EventKind> {
-        let mut evidence = Vec::new();
-        for event in &batch {
-            match event {
-                EventKind::Output { execution_id, text }
-                    if text.starts_with('{')
-                        && (text.contains("\"piNRequestId\"") || text.contains("\"response\"")) =>
-                {
-                    let Ok(frame) = serde_json::from_str::<serde_json::Value>(text) else {
-                        continue;
-                    };
-                    let (id, status, error) = if let Some(reply) = DeliveryStatus::response(&frame)
-                    {
-                        reply
-                    } else if frame["type"] == "message_start" && frame["message"]["role"] == "user"
-                    {
-                        let Some(id) = frame["piNRequestId"].as_str() else {
-                            continue;
-                        };
-                        (id, DeliveryStatus::Consumed, None)
-                    } else {
-                        continue;
-                    };
-                    let previous = evidence
-                        .iter()
-                        .rev()
-                        .chain(self.events.iter().rev().map(|e| &e.kind))
-                        .find_map(|kind| match kind {
-                            EventKind::NodeSteerStatus {
-                                execution_id: target,
-                                request_id,
-                                status,
-                                ..
-                            } if target == execution_id && request_id == id => Some(Some(*status)),
-                            EventKind::Steered {
-                                execution_id: target,
-                                request_id: Some(request_id),
-                                ..
-                            } if target == execution_id && request_id == id => Some(None),
-                            _ => None,
-                        });
-                    let Some(previous) = previous else { continue };
-                    if previous == Some(status)
-                        || (previous.is_some_and(DeliveryStatus::terminal)
-                            && status != DeliveryStatus::Consumed)
-                    {
-                        continue;
-                    }
-                    evidence.push(EventKind::NodeSteerStatus {
-                        execution_id: execution_id.clone(),
-                        request_id: id.into(),
-                        status,
-                        error,
-                    });
-                }
-                EventKind::Finished { execution_id, .. }
-                | EventKind::Failed {
-                    execution_id: Some(execution_id),
-                    ..
-                }
-                | EventKind::MergerFinished { execution_id, .. }
-                | EventKind::MergerFailed { execution_id, .. } => {
-                    let mut seen = evidence
-                        .iter()
-                        .filter_map(|e| match e {
-                            EventKind::NodeSteerStatus {
-                                execution_id: target,
-                                request_id,
-                                ..
-                            } if target == execution_id => Some(request_id.clone()),
-                            _ => None,
-                        })
-                        .collect::<std::collections::BTreeSet<_>>();
-                    for record in self.events.iter().rev() {
-                        match &record.kind {
-                            EventKind::NodeSteerStatus {
-                                execution_id: target,
-                                request_id,
-                                ..
-                            } if target == execution_id => {
-                                seen.insert(request_id.clone());
-                            }
-                            EventKind::Steered {
-                                execution_id: target,
-                                request_id: Some(request_id),
-                                ..
-                            } if target == execution_id && !seen.contains(request_id) => {
-                                evidence.push(EventKind::NodeSteerStatus {
-                                    execution_id: execution_id.clone(),
-                                    request_id: request_id.clone(),
-                                    status: DeliveryStatus::Unknown,
-                                    error: None,
-                                });
-                            }
-                            EventKind::Started { execution, .. }
-                            | EventKind::MergerStarted { execution }
-                                if execution.id == *execution_id =>
-                            {
-                                break
-                            }
-                            _ => {}
-                        }
-                    }
-                }
-                _ => {}
+    /// Closing an execution retires only the submissions still missing a
+    /// response. Use the same transaction as its final output.
+    pub(crate) fn finish_delivery(&self, execution_id: &str, batch: &mut Vec<EventKind>) {
+        let target = DeliveryTarget::Execution(execution_id);
+        let mut seen: std::collections::BTreeSet<String> = batch
+            .iter()
+            .filter_map(EventKind::delivery)
+            .filter(|(key, _)| key.target == target)
+            .map(|(key, _)| key.request_id.to_owned())
+            .collect();
+        for event in self.events.iter().rev() {
+            if matches!(&event.kind, EventKind::Started { execution, .. } | EventKind::MergerStarted { execution }
+                if execution.id == execution_id)
+            {
+                break;
+            }
+            let Some((key, status)) = event.kind.delivery() else {
+                continue;
+            };
+            if key.target == target
+                && seen.insert(key.request_id.to_owned())
+                && status == DeliveryStatus::Submitted
+            {
+                batch.push(key.event(DeliveryStatus::Unknown, None));
             }
         }
-        if evidence.is_empty() {
-            return batch;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::Event;
+
+    #[test]
+    fn acknowledgements_are_scoped_to_the_attempt_and_cannot_reopen_a_delivery() {
+        use DeliveryStatus::*;
+        let mut state = Snapshot::default();
+        let mut batch = Vec::new();
+        let owner = DeliveryTarget::Planner("plan").request("same");
+        let other = DeliveryTarget::Planner("other").request("same");
+        let worker = DeliveryTarget::Execution("plan").request("same");
+        state.events.push(Event {
+            sequence: 1,
+            timestamp: 1,
+            kind: EventKind::PlannerSteerSubmitted {
+                receipt_in_metadata: true,
+                planning_id: "plan".into(),
+                request_id: "same".into(),
+                instruction: "example".into(),
+                images: None,
+            },
+        });
+        for foreign in [other, worker] {
+            assert!(foreign.transition(&state, &batch, Queued, None).is_none());
         }
-        // Keep terminal events adjacent to their feedback/block barriers.
-        evidence.append(&mut batch);
-        evidence
+        for status in [Unknown, Queued, Consumed] {
+            batch.push(owner.transition(&state, &batch, status, None).unwrap());
+        }
+        for status in [
+            Unknown, Queued, Accepted, Consumed, Handled, Failed, Withdrawn,
+        ] {
+            assert!(
+                owner.transition(&state, &batch, status, None).is_none(),
+                "{status:?}"
+            );
+        }
+        assert!(!Queued.accepts(Unknown));
+        assert!(Failed.accepts(Consumed));
+        assert!(!Withdrawn.accepts(Consumed));
+    }
+
+    #[test]
+    fn planner_and_execution_receipts_keep_the_same_wire_status_on_replay() {
+        for status in [
+            "queued",
+            "accepted",
+            "consumed",
+            "handled",
+            "failed",
+            "withdrawn",
+            "unknown",
+        ] {
+            for (kind, field) in [
+                ("planner_steer_status", "planning_id"),
+                ("node_steer_status", "execution_id"),
+            ] {
+                let value = serde_json::json!({"type":kind,field:"attempt","request_id":"same","status":status});
+                let event: EventKind = serde_json::from_value(value.clone()).unwrap();
+                let (_, current) = event.delivery().unwrap();
+                assert_eq!(current.as_str(), status);
+                assert_eq!(serde_json::to_value(event).unwrap(), value);
+            }
+        }
     }
 }

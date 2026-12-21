@@ -1208,7 +1208,7 @@ fn deliver(
                                 ..
                             } = &event.kind
                             {
-                                if *id == request_id && status == "failed" {
+                                if *id == request_id && *status == DeliveryStatus::Failed {
                                     return Err(error
                                         .clone()
                                         .unwrap_or_else(|| "Planner steer failed".into()));

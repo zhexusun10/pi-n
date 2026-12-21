@@ -6,6 +6,7 @@ mod failure;
 mod feedback;
 mod metrics;
 pub use delivery::DeliveryStatus;
+pub(crate) use delivery::{DeliveryKey, DeliveryTarget};
 pub use failure::{ExecutionFailure, FailureKind};
 mod recovery_hints;
 mod reducer;
@@ -855,7 +856,7 @@ pub enum EventKind {
     PlannerSteerStatus {
         planning_id: String,
         request_id: String,
-        status: String,
+        status: DeliveryStatus,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         error: Option<String>,
     },

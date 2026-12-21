@@ -786,7 +786,7 @@ impl Runtime {
     }
 
     fn append_committed(&mut self, events: Vec<EventKind>, baselines: Option<&mut crate::file_changes::DeferredBaselines>) -> Result<(), String> {
-        let events = self.state.with_delivery_evidence(events);
+        let events = engine::mailbox::with_delivery_evidence(&self.state, events);
         let mut has_non_output = false;
         let mut targets = BTreeMap::<String, (usize, bool)>::new();
         for kind in &events {

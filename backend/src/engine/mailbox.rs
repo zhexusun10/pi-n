@@ -2,6 +2,7 @@
 //! Dropping an unsent reservation never writes to Pi or leaves a handoff lease.
 use super::*;
 use crate::api_contract::StreamingBehavior;
+use crate::model::{DeliveryKey, DeliveryStatus, DeliveryTarget, EventKind, Snapshot};
 
 pub(crate) const ACK_WINDOW: Duration = Duration::from_secs(10);
 
@@ -31,6 +32,85 @@ impl RpcFrame<'_> {
     pub(super) fn command(&self) -> Value {
         serde_json::json!({"type": "prompt", "message": self.encode()})
     }
+}
+
+/// A prompt response acknowledges admission. Only the exact marked user
+/// object at message_start proves consumption. The second, persistent ID
+/// belongs to Planner sessions only.
+pub(crate) fn receipt<'a>(
+    target: DeliveryTarget<&'a str>,
+    frame: &'a Value,
+) -> Option<(DeliveryKey<'a>, DeliveryStatus, Option<String>)> {
+    match frame["type"].as_str()? {
+        "response" if frame["command"] == "prompt" => {
+            let key = target.request(frame["id"].as_str()?);
+            let status = if frame["success"] != true {
+                DeliveryStatus::Failed
+            } else {
+                match frame["data"]["disposition"].as_str() {
+                    Some("queued") => DeliveryStatus::Queued,
+                    Some("handled") => DeliveryStatus::Handled,
+                    _ => DeliveryStatus::Accepted,
+                }
+            };
+            Some((key, status, frame["error"].as_str().map(str::to_owned)))
+        }
+        "message_start" if frame["message"]["role"] == "user" => {
+            let id = frame["piNRequestId"].as_str()?;
+            if matches!(target, DeliveryTarget::Planner(_))
+                && (frame["message"]["piNPlannerSteerId"].as_str() != Some(id)
+                    || uuid::Uuid::parse_str(id).is_err())
+            {
+                return None;
+            }
+            Some((target.request(id), DeliveryStatus::Consumed, None))
+        }
+        _ => None,
+    }
+}
+
+/// Execution output and the evidence it carries share one SQLite transaction.
+/// Planner streams arrive through a separate reader that uses the same decoder.
+pub(crate) fn with_delivery_evidence(
+    state: &Snapshot,
+    mut batch: Vec<EventKind>,
+) -> Vec<EventKind> {
+    let mut evidence = Vec::new();
+    for event in &batch {
+        match event {
+            EventKind::Output { execution_id, text }
+                if text.starts_with('{')
+                    && (text.contains("\"piNRequestId\"") || text.contains("\"response\"")) =>
+            {
+                let Ok(frame) = serde_json::from_str::<Value>(text) else {
+                    continue;
+                };
+                let target = DeliveryTarget::Execution(execution_id.as_str());
+                let Some((key, next, error)) = receipt(target, &frame) else {
+                    continue;
+                };
+                if let Some(change) = key.transition(state, &evidence, next, error) {
+                    evidence.push(change);
+                }
+            }
+            EventKind::Finished { execution_id, .. }
+            | EventKind::Failed {
+                execution_id: Some(execution_id),
+                ..
+            }
+            | EventKind::MergerFinished { execution_id, .. }
+            | EventKind::MergerFailed { execution_id, .. } => {
+                state.finish_delivery(execution_id, &mut evidence)
+            }
+            _ => {}
+        }
+    }
+    if evidence.is_empty() {
+        return batch;
+    }
+    // Keep terminal events adjacent to their feedback/block barriers.
+    evidence.append(&mut batch);
+    evidence
 }
 
 pub(crate) fn queue_action(request_id: &str, send_now: bool) -> Value {

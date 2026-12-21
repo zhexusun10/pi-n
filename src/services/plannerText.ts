@@ -1,4 +1,5 @@
 import type { GraphEvent } from "../types";
+import { plannerDeliveries } from "../lib/steerDelivery";
 import { isQueueRequestId, restoreLegacyPlannerMessage, stripPiImageDimensionHints, type LegacyPlannerSteers } from "../../engine/contracts/planner-steer";
 
 export { restoreLegacyPlannerMessage, stripPiImageDimensionHints, type LegacyPlannerSteers };
@@ -23,19 +24,13 @@ export type LegacyPlannerReceipts = Readonly<Record<string, LegacyPlannerSteers>
  * prompts too. Only the owning attempt's durable submission and consumption
  * confirm a legacy delivery. Keep the same bounds as session recovery. */
 export function legacyPlannerReceipts(events: readonly GraphEvent[]): LegacyPlannerReceipts | undefined {
-  const submitted = new Map<string, GraphEvent>();
+  if (!events.some(event => event.type === "planner_steer_submitted" && !event.receipt_in_metadata)) return;
   const receipts: Record<string, Record<string, [number, number]>> = Object.create(null);
-  for (const event of events) {
-    const { planning_id: source, request_id: id } = event;
-    if (!source || !isQueueRequestId(id) || !Number.isSafeInteger(event.timestamp)) continue;
-    if (event.type === "planner_steer_submitted" && !event.receipt_in_metadata) {
-      submitted.set(id, event);
-    } else if (event.type === "planner_steer_status" && event.status === "consumed") {
-      const start = submitted.get(id);
-      if (start?.planning_id !== source) continue;
-      submitted.delete(id);
-      (receipts[source] ??= Object.create(null))[id] = [start.timestamp, event.timestamp];
-    }
+  for (const [id, { submission, receipt, status }] of plannerDeliveries(events)) {
+    const source = submission.planning_id;
+    if (submission.receipt_in_metadata || status !== "consumed" || !source || !isQueueRequestId(id)
+      || !receipt || !Number.isSafeInteger(submission.timestamp) || !Number.isSafeInteger(receipt.timestamp)) continue;
+    (receipts[source] ??= Object.create(null))[id] = [submission.timestamp, receipt.timestamp];
   }
   return Object.keys(receipts).length ? receipts : undefined;
 }

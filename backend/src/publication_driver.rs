@@ -10,50 +10,34 @@ pub(super) fn merger_query(state: &Snapshot) -> String {
         return objective;
     }
     let withdrawn = state.withdrawn_steer_sequences();
-    let planner_statuses: std::collections::BTreeMap<_, _> = state
+    let deliveries: std::collections::BTreeMap<_, _> = state
         .events
         .iter()
-        .filter_map(|event| match &event.kind {
-            EventKind::PlannerSteerStatus {
-                planning_id,
-                request_id,
-                status,
-                ..
-            } => Some(((planning_id.as_str(), request_id.as_str()), status.as_str())),
-            _ => None,
-        })
+        .filter_map(|event| event.kind.delivery())
         .collect();
-    let node_statuses: std::collections::BTreeMap<_, _> = state.events.iter().filter_map(|event| match &event.kind {
-        EventKind::NodeSteerStatus { execution_id, request_id, status, .. } => Some(((execution_id, request_id), *status)),
-        _ => None,
-    }).collect();
     let requests: Vec<String> = state
         .events
         .iter()
         .filter(|event| !withdrawn.contains(&event.sequence))
+        .filter(|event| {
+            !event.kind.delivery().is_some_and(|(key, _)| {
+                deliveries
+                    .get(&key)
+                    .is_some_and(|status| status.excluded_from_prompt())
+            })
+        })
         .filter_map(|event| match &event.kind {
             EventKind::Steered {
                 execution_id,
                 instruction,
-                request_id,
                 ..
             } if !state.superseded_execution_ids.contains(execution_id)
-                && !request_id.as_ref().is_some_and(|id| matches!(node_statuses.get(&(execution_id, id)),
-                    Some(DeliveryStatus::Failed | DeliveryStatus::Handled)))
                 && !instruction.trim().is_empty() =>
             {
                 Some(instruction.clone())
             }
-            EventKind::PlannerSteerSubmitted {
-                planning_id,
-                request_id,
-                instruction,
-                ..
-            } if !instruction.trim().is_empty()
-                && !matches!(
-                    planner_statuses.get(&(planning_id.as_str(), request_id.as_str())),
-                    Some(&"failed" | &"withdrawn" | &"handled")
-                ) =>
+            EventKind::PlannerSteerSubmitted { instruction, .. }
+                if !instruction.trim().is_empty() =>
             {
                 Some(instruction.clone())
             }
@@ -428,11 +412,11 @@ mod tests {
         }
     }
 
-    fn planner_status(id: &str, status: &str) -> EventKind {
+    fn planner_status(id: &str, status: DeliveryStatus) -> EventKind {
         EventKind::PlannerSteerStatus {
             planning_id: "plan".into(),
             request_id: id.into(),
-            status: status.into(),
+            status,
             error: None,
         }
     }
@@ -780,7 +764,7 @@ mod tests {
         state = self::state(vec![
             planner_steer("first", "Keep the old API"),
             steer("a-1", "a", "不要修改数据库 schema"),
-            planner_status("first", "consumed"),
+            planner_status("first", DeliveryStatus::Consumed),
             steer("merge-1", "merger", "Preserve the source-side validation"),
         ]);
         let query = merger_query(&state);
@@ -811,12 +795,12 @@ mod tests {
             },
             steer("old-a", "a", "superseded node request"),
             planner_steer("failed", "failed Planner request"),
-            planner_status("failed", "failed"),
+            planner_status("failed", DeliveryStatus::Failed),
             planner_steer("withdrawn", "withdrawn Planner request"),
-            planner_status("withdrawn", "queued"),
-            planner_status("withdrawn", "withdrawn"),
+            planner_status("withdrawn", DeliveryStatus::Queued),
+            planner_status("withdrawn", DeliveryStatus::Withdrawn),
             planner_steer("handled", "extension command"),
-            planner_status("handled", "handled"),
+            planner_status("handled", DeliveryStatus::Handled),
             steer("a-1", "a", "  "),
             EventKind::Output {
                 execution_id: "a-1".into(),
@@ -853,7 +837,9 @@ mod tests {
         runtime
             .emit(planner_steer("first", "Keep the old API"))
             .unwrap();
-        runtime.emit(planner_status("first", "consumed")).unwrap();
+        runtime
+            .emit(planner_status("first", DeliveryStatus::Consumed))
+            .unwrap();
         runtime.emit(steer("a-1", "a", "Keep the schema")).unwrap();
         let before = merger_query(&runtime.state);
         let restored = runtime.store.load(&runtime.state.run_id).unwrap();

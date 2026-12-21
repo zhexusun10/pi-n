@@ -100,6 +100,14 @@ RPC subscribes before extension binding. Both subscribers and the extension runn
 
 The queued object supplies the same RPC `piNRequestId` to all subscribers. Only the Planner receipt, `piNPlannerSteerId`, goes into the session file. Restore it after extension edits and acknowledge consumption when the IDs agree on `message_start`. Omit that metadata from provider context. Older Planner sessions copied a suffix from the prompt into the outer RPC request ID, including for literal examples. Require a legacy submission and consumption in the same Run spanning the message timestamp. Apply this rule to history, Markdown export, edits and model context. Keep the source file and offsets intact.
 
+### Delivery evidence
+
+`backend/src/engine/mailbox.rs` translates Pi's prompt responses and user message starts into delivery evidence. `backend/src/model/delivery.rs` owns the key (Planner attempt or execution, request ID) and admissible transitions. A submission creates the request. A missing response can time out once. A later receipt can settle that uncertainty. A confirmed withdrawal is final. Each execution commits its output and evidence together.
+
+Queue actions retain the owner and the last event sequence at dispatch. On return, the original submission must be inside that boundary and the latest committed status must still allow withdrawal. This keeps attachments with their original message without copying the full log across the RPC wait. A retry reads the persisted withdrawal receipt.
+
+The browser projects the committed receipts. `src/lib/steerDelivery.ts` joins Planner submissions to their attempt for acknowledgement, reconnect, live cards and legacy replay. Transcript visibility controls the handoff to a rendered row. A new Planner attempt cannot revive an older consumed card.
+
 The RPC queue policy batches Steer and follow-up separately for Planner, Node and Merger. Only Planner and Node mount the composer commands. A switch out of RPC restores the session’s configured queue modes.
 
 Pi rebuilds effective settings whenever preferences are saved, even during a request. Bind the CLI retry budget to the current settings manager before the first extension sees `session_start`. The budget belongs to the session, not an RPC loop. Keep it through reloads and mode switches, even while an earlier loop drains. Release it on shutdown or disposal, or if all initial binding attempts fail. Pi owns retry classification, timing and provider timeouts. Neither the prototype nor persisted settings carry the host budget.

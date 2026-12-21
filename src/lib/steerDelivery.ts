@@ -17,6 +17,39 @@ export function newExecutionSteer(message: ChatMessage, executionId: string, req
   return { ...copy, delivery: "steered", executionId, steerRequestId: requestId };
 }
 
+export type PlannerSteerStatus = NonNullable<ChatMessage["plannerSteerStatus"]>;
+type RecordedStatus = Exclude<PlannerSteerStatus, "submitting">;
+type PlannerDelivery = { submission: GraphEvent; status: RecordedStatus; receipt?: GraphEvent };
+
+function isReceipt(status: string | undefined): status is Exclude<RecordedStatus, "submitted"> {
+  return status === "queued" || status === "accepted" || status === "consumed" || status === "handled"
+    || status === "failed" || status === "unknown" || status === "withdrawn";
+}
+
+/** The server owns transitions and reserves a request ID for the Run. Join
+ * each committed receipt to its submission in the same Planner attempt. */
+export function plannerDeliveries(events: readonly GraphEvent[], onlyId?: string) {
+  const result = new Map<string, PlannerDelivery>();
+  for (const event of events) {
+    const id = event.request_id;
+    if (!id || (onlyId !== undefined && id !== onlyId)) continue;
+    if (event.type === "planner_steer_submitted") {
+      result.set(id, { submission: event, status: "submitted" });
+    } else if (event.type === "planner_steer_status" && isReceipt(event.status)) {
+      const row = result.get(id);
+      if (!row || row.submission.planning_id !== event.planning_id) continue;
+      row.status = event.status;
+      row.receipt = event;
+    }
+  }
+  return result;
+}
+
+export function plannerSteerReceipt(events: readonly GraphEvent[], id?: string) {
+  const row = id ? plannerDeliveries(events, id).get(id) : undefined;
+  return { recorded: !!row, status: row?.status, error: row?.receipt?.error };
+}
+
 /** Who owns the text of a Planner steer send. Exactly one surface may show an
  * instruction: the composer keeps one the Planner did not record (so it can be
  * edited and resent), while a recorded submission keeps its pending card and

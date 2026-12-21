@@ -5,56 +5,28 @@ mod merger;
 mod receipts;
 mod steering;
 
-pub(super) fn planner_steer_status(
-    state: &Snapshot,
-    planning_id: &str,
-    request_id: &str,
-) -> Option<String> {
-    let mut status = None;
-    for event in &state.events {
-        match &event.kind {
-            EventKind::PlannerSteerSubmitted {
-                planning_id: plan,
-                request_id: id,
-                ..
-            } if plan == planning_id && id == request_id => status = Some("submitted".to_string()),
-            EventKind::PlannerSteerStatus {
-                planning_id: plan,
-                request_id: id,
-                status: next,
-                ..
-            } if plan == planning_id && id == request_id && status.is_some() => {
-                status = Some(next.clone())
-            }
-            _ => {}
-        }
-    }
-    status
-}
-
-pub(super) fn expire_planner_steer_confirmation(
+fn record_delivery(
     service: &Arc<Service>,
     owner: &str,
-    planning_id: &str,
-    request_id: &str,
+    key: DeliveryKey<'_>,
+    status: DeliveryStatus,
+    error: Option<String>,
 ) {
     let Ok(mut runtime) = service.runtime.lock() else {
         return;
     };
-    if runtime.state.run_id != owner
-        || planner_steer_status(&runtime.state, planning_id, request_id).as_deref()
-            != Some("submitted")
-    {
+    if runtime.state.run_id != owner {
         return;
     }
-    if let Err(error) = runtime.emit(EventKind::PlannerSteerStatus {
-        planning_id: planning_id.into(),
-        request_id: request_id.into(),
-        status: "unknown".into(),
-        error: None,
-    }) {
-        eprintln!("[Pi^n] Cannot record Planner steer confirmation timeout: {error}");
+    if let Some(change) = key.transition(&runtime.state, &[], status, error) {
+        if let Err(error) = runtime.emit(change) {
+            eprintln!("[Pi^n] Cannot record steer status: {error}");
+        }
     }
+}
+
+pub(super) fn expire_steer_confirmation(service: &Arc<Service>, run: &str, key: DeliveryKey<'_>) {
+    record_delivery(service, run, key, DeliveryStatus::Unknown, None);
 }
 
 /// Translate Pi's asynchronous RPC response and exact marked user turn into
@@ -82,50 +54,9 @@ pub(super) fn observe_planner_steer_value(
     planning_id: &str,
     value: &serde_json::Value,
 ) {
-    let (request_id, next, error) = match value["type"].as_str() {
-        Some("response") if value["command"] == "prompt" => {
-            let Some((id, status, error)) = DeliveryStatus::response(value) else {
-                return;
-            };
-            (id.to_owned(), status.as_str(), error)
-        }
-        Some("message_start") if value["message"]["role"] == "user" => {
-            // The input adapter assigns both fields to the same queued
-            // object. A user quoting the transport syntax is not a receipt.
-            let Some(id) = value["message"]["piNPlannerSteerId"].as_str() else {
-                return;
-            };
-            if value["piNRequestId"].as_str() != Some(id) || Uuid::parse_str(id).is_err() {
-                return;
-            }
-            (id.to_owned(), "consumed", None)
-        }
-        _ => return,
-    };
-    let Ok(mut runtime) = service.runtime.lock() else {
-        return;
-    };
-    if runtime.state.run_id != owner {
-        return;
-    }
-    let Some(current) = planner_steer_status(&runtime.state, planning_id, &request_id) else {
-        return;
-    };
-    if current == next
-        || (matches!(
-            current.as_str(),
-            "consumed" | "handled" | "failed" | "withdrawn"
-        ) && next != "consumed")
-    {
-        return;
-    }
-    if let Err(error) = runtime.emit(EventKind::PlannerSteerStatus {
-        planning_id: planning_id.to_string(),
-        request_id,
-        status: next.to_string(),
-        error,
-    }) {
-        eprintln!("[Pi^n] Cannot record Planner steer status: {error}");
+    let target = DeliveryTarget::Planner(planning_id);
+    if let Some((key, status, error)) = crate::engine::mailbox::receipt(target, value) {
+        record_delivery(service, owner, key, status, error);
     }
 }
 

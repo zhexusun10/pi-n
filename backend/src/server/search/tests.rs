@@ -842,7 +842,7 @@ fn legacy_planner_steer_search_indexes_submitted_text_without_the_rpc_receipt() 
             request_id: id.into(), instruction: instruction.clone(), images: None,
         },
         EventKind::PlannerSteerStatus {
-            planning_id: planning_id.into(), request_id: id.into(), status: "consumed".into(), error: None,
+            planning_id: planning_id.into(), request_id: id.into(), status: DeliveryStatus::Consumed, error: None,
         },
     ]).unwrap();
     let planning = root.join("planning").join(planning_id);
@@ -914,7 +914,7 @@ fn search_excludes_withdrawn_planner_steers_abandoned_planner_edits_and_survives
             EventKind::PlannerSteerStatus {
                 planning_id: pid_old.clone(),
                 request_id: "p-req-withdrawn".into(),
-                status: "withdrawn".into(),
+                status: DeliveryStatus::Withdrawn,
                 error: None,
             },
         )

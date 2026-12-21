@@ -1,7 +1,7 @@
 import type { ChatMessage, GraphEvent } from "../types";
+import { plannerDeliveries, type PlannerSteerStatus } from "../lib/steerDelivery";
 import { plannerUserRows, type LegacyPlannerReceipts } from "./plannerText";
 
-export type PlannerSteerStatus = "submitting" | "submitted" | "queued" | "accepted" | "consumed" | "handled" | "failed" | "unknown" | "withdrawn";
 export interface PlannerSteerRow { id: string; planningId?: string; message: ChatMessage; status: PlannerSteerStatus; error?: string }
 
 const PLANNER_TURN_EVENTS = new Set([
@@ -61,20 +61,11 @@ export function plannerSteerRows(events: readonly GraphEvent[], messages: readon
   const abandoned = abandonedPlannerSteerIds(events);
   const rows = new Map<string, PlannerSteerRow>();
   const local = new Map(messages.filter(message => message.plannerSteerId).map(message => [message.plannerSteerId!, message]));
-  for (const event of events) {
-    const id = event.request_id;
-    if (!id || abandoned.has(id)) continue;
-    if (event.type === "planner_steer_submitted") {
-      const message = local.get(id) ?? { id: `msg-${id}`, role: "user" as const, text: event.instruction || "",
-        images: event.images, timestamp: event.timestamp, plannerSteerId: id };
-      rows.set(id, { id, planningId: event.planning_id, message, status: "submitted" });
-    } else if (event.type === "planner_steer_status") {
-      const row = rows.get(id);
-      if (row && ["queued", "accepted", "consumed", "handled", "failed", "unknown", "withdrawn"].includes(event.status || "")) {
-        row.status = event.status as PlannerSteerStatus;
-        row.error = event.error;
-      }
-    }
+  for (const [id, { submission, status, receipt }] of plannerDeliveries(events)) {
+    if (abandoned.has(id)) continue;
+    const message = local.get(id) ?? { id: `msg-${id}`, role: "user" as const, text: submission.instruction || "",
+      images: submission.images, timestamp: submission.timestamp, plannerSteerId: id };
+    rows.set(id, { id, planningId: submission.planning_id, message, status, error: receipt?.error });
   }
   for (const [id, message] of local) {
     if (!abandoned.has(id) && !rows.has(id)) {
@@ -87,14 +78,14 @@ export function plannerSteerRows(events: readonly GraphEvent[], messages: readon
     // conversation, so rebuilding its bubble from the durable submission would
     // show the same instruction in the pending area and in the input.
     if (options.revertedIds?.has(row.id)) return [];
+    const active = options.planning && (!row.planningId || !options.activePlanningId || row.planningId === options.activePlanningId);
     if (row.status === "consumed") {
       // The durable transcript owns a consumed turn. Keep a local handoff bubble
       // only while the turn is still live and its exact row has not rendered;
       // once the turn settles, a tail window that starts after the steer must
       // not leave a stale "taken by Planner" card at the bottom.
-      if (!local.has(row.id) || !options.planning) return [];
-    } else if (["submitting", "submitted", "queued", "accepted"].includes(row.status) &&
-      (!options.planning || (row.planningId && options.activePlanningId && row.planningId !== options.activePlanningId))) {
+      if (!local.has(row.id) || !active) return [];
+    } else if (!active && ["submitting", "submitted", "queued", "accepted"].includes(row.status)) {
       row = { ...row, status: "unknown" };
     }
     return [row];

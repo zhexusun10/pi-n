@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { legacyPlannerReceipts, plannerMessageSteerId, plannerContentText, stripPlannerContext } from "../src/services/plannerText.ts";
-import { plannerSteerOwner, withoutSteerIdentity } from "../src/lib/steerDelivery.ts";
+import { plannerSteerOwner, plannerSteerReceipt, withoutSteerIdentity } from "../src/lib/steerDelivery.ts";
 import { plannerSteerRows, planningOutputSteerIds } from "../src/services/plannerSteers.ts";
 import { plannerSteerContext } from "../engine/planner-steer.ts";
 import { firstPlannerUserIsSteer, plannerHistoryMessageSources, plannerUserTurns, skipsFirstPersistedTurn, withoutLiveFirstTurn } from "../src/services/plannerUserTurns.ts";
@@ -298,6 +298,24 @@ test("repeated Planner steers hand off by ID, not by equal text", () => {
   assert.deepEqual(plannerSteerRows(events, messages, { ...options, planning: false, visibleIds: new Set<string>() })
     .map(row => row.status), ["unknown"],
     "a settled turn's consumed handoff card does not outlive a tail window that starts later");
+});
+
+test("a Planner receipt belongs to the attempt that submitted it, even during recovery", () => {
+  const submission = { type: "planner_steer_submitted", sequence: 2, timestamp: 2, planning_id: "active",
+    request_id: "same", instruction: "again" };
+  const status = { type: "planner_steer_status", sequence: 3, timestamp: 3, planning_id: "active",
+    request_id: "same", status: "queued" };
+  const events = [
+    { ...status, sequence: 1, timestamp: 1, status: "failed" }, submission, status,
+    { ...status, sequence: 4, timestamp: 4, planning_id: "other", status: "withdrawn" },
+  ];
+  assert.deepEqual(plannerSteerReceipt(events, "same"), { recorded: true, status: "queued", error: undefined });
+  assert.equal(plannerSteerReceipt([events[0]], "same").recorded, false);
+  const options = { planning: true, activePlanningId: "active", visibleIds: new Set<string>() };
+  assert.deepEqual(plannerSteerRows(events, [], options).map(row => [row.id, row.status]), [["same", "queued"]]);
+  const local = [{ id: "optimistic", role: "user" as const, text: "again", plannerSteerId: "same" }];
+  assert.deepEqual(plannerSteerRows([submission, { ...status, status: "consumed" }], local,
+    { ...options, activePlanningId: "next" }), [], "a new attempt cannot revive an old consumed card");
 });
 
 test("confirmed Planner withdrawal hides only its request, including after reload", () => {

@@ -311,12 +311,11 @@ test("Planner prefix windows keep raw offsets across projections, paging, card h
   const { signal } = new AbortController();
   const cursors: (number | undefined)[] = [];
   try {
-    runtimeService.getPlanningOutput = async (planningId, role, offset, _, tail, before, limit, mode) => {
-      assert.equal(tail, true);
-      assert.equal(offset, 0);
-      cursors.push(before);
-      return { planningId, role, startOffset: 0, nextOffset: before!, totalBytes: 800,
-        content: before ? "小" : "", running: true, complete: false, projection: String(mode) };
+    runtimeService.getPlanningOutput = async (planningId, query) => {
+      assert.equal(query.kind, "tail");
+      cursors.push(query.before);
+      return { planningId, role: "planner", startOffset: 0, nextOffset: query.before!, totalBytes: 800,
+        content: query.before ? "小" : "", running: true, complete: false, projection: query.projection };
     };
     const transcript = source(500);
     assert.equal(transcript.activeLiveId, undefined);
@@ -336,7 +335,7 @@ test("Planner prefix windows keep raw offsets across projections, paging, card h
     assert.equal((await transcript.read("p1", { signal, before: 700 })).nextOffset, 500);
     assert.deepEqual(cursors, [500, 120, 500, 120, 0, 500]);
     await assert.rejects(transcript.hydrate("p1", [[455, 505]], signal));
-    runtimeService.getPlanningOutput = async (planningId, role) => ({ planningId, role, startOffset: 500,
+    runtimeService.getPlanningOutput = async planningId => ({ planningId, role: "planner", startOffset: 500,
       nextOffset: 800, totalBytes: 800, content: "abandoned", running: false, complete: true, projection: "cards" });
     await assert.rejects(transcript.read("p1", { signal, projection: "cards" }));
     invalidateTranscriptCaches("run");

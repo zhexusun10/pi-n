@@ -277,6 +277,8 @@ Only Pi initiates cache warming. The output reader observes `usage/cache_warm` e
 
 ## Snapshot protocol
 
+`src/services/transcriptQueries.ts` encodes forward reads, tail reads, full execution logs and range hydration. It checks the Run and execution ID or the Planner attempt and role before handing pages to viewers, notifications and exports. Readers own their branch boundaries, cursor continuity and projection changes.
+
 `src/services/runCompletion.ts` identifies the successful result that triggered a notification. A later publication or launch can close the turn and supply its completion key. The reply still belongs to the committed Planner attempt, worker or Merger. Only snapshots without a terminal source need clock ordering. The notification hook rechecks that key after reading the reply, so an edit or a new turn retires an in-flight result.
 
 A wire version is opaque and scoped to a Run and backend lifetime. An event sequence orders durable content; the client revision fences simultaneous reads at equal sequence. A displayed Planner preview is **never** a delta base. Cold history has a separate version namespace and does not create a scheduler merely to read a settled projection.

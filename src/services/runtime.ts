@@ -3,9 +3,10 @@ import { isManagedAttachmentPath } from "../utils/attachmentPath";
 import { DesktopBackendError, fetchApi, getTauriInvoke, isCurrentApiResponse, isTauriDesktop, probeDesktopBackendError, resolveBackendBaseUrl } from "./apiBase";
 import { invalidateTranscriptCaches } from "./transcriptCache";
 import { ApiRequestError, CompletedWithoutResultError, requestPolicy, jsonRequest, observeApiResponse, requestHeaders, responseError, recoverOperationResponse, retryLookupRead } from "./apiClient";
-import type { ApiCommand, ExecutionOutputPage, PlanningOutputPage, OperationOutcome, OperationStatus, ConversationSearchResponse, StorageUsage } from "./apiContract.generated";
+import type { ApiCommand, OperationOutcome, OperationStatus, ConversationSearchResponse, StorageUsage } from "./apiContract.generated";
 import { validateSnapshot } from "./snapshotDelta";
 import { createRunQueries } from "./runQueries";
+import { createTranscriptQueries } from "./transcriptQueries";
 import { createRunControl } from "./runControls";
 import { combineAbortSignals, RequestTimeoutError, withRequestTimeout } from "./requestTimeout";
 import type { Bootstrap, Config, GitBranchStatus, FileChangeSummary, Graph, HostPreflight, ManualNodeRequest, OpenWorkspaceFileRequest, Plan, PlanMode, PlanningSummary, ReplyCheckpoint, WorkspaceDirectory, SkillItem, Snapshot } from "../types";
@@ -165,6 +166,7 @@ export const runtimeService = {
   syncWorkspaceBranch: (repository: string, branch: string, upstream: string, operation: "fetch" | "pull", signal: AbortSignal) =>
     request<GitBranchStatus | null>("sync_workspace_branch", { repository, branch, upstream, operation }, signal),
   ...createRunQueries(request),
+  ...createTranscriptQueries(request),
   operationStatus: (operationId: string, signal?: AbortSignal) => request<OperationStatus>("operation_status", { operationId }, signal),
   conversationPreview: (runId: string, signal?: AbortSignal) =>
     request<{ firstPrompt: string; updatedAt: number } | null>("history", { runId, view: "sidebar" }, signal),
@@ -415,23 +417,6 @@ export const runtimeService = {
       reader.releaseLock();
     }
   },
-  getExecutionOutput: (runId: string, executionId: string, offset = 0, signal?: AbortSignal, full = false, tail = false, before?: number, limit?: number, endOffset?: number, summaryOnlyOrProjection: boolean | "summary" | "cards" = false) => {
-    const projection = summaryOnlyOrProjection === true ? "summary" : summaryOnlyOrProjection || undefined;
-    return request<ExecutionOutputPage>(
-      "get_execution_output", {
-        runId, executionId, offset, full,
-        ...(projection === "summary" ? { summaryOnly: true, projection: "summary" } : projection ? { projection } : {}),
-        ...(endOffset !== undefined ? { endOffset } : {}),
-        ...(limit !== undefined ? { limit } : {}),
-        ...(tail ? { tail: true, ...(before !== undefined ? { before } : {}) } : {}),
-      }, signal);
-  },
-  hydrateExecutionRanges: (runId: string, executionId: string, ranges: ReadonlyArray<readonly [number, number]>, signal?: AbortSignal, endOffset?: number) =>
-    request<ExecutionOutputPage>(
-      "get_execution_output", {
-        runId, executionId, ranges,
-        ...(endOffset !== undefined ? { endOffset } : {}),
-      }, signal),
   getFileChanges: async (
     runId: string,
     execution?: string | string[],
@@ -499,19 +484,6 @@ export const runtimeService = {
   },
   getPlanningSnapshot: (planningId: string, repository: string, signal?: AbortSignal) =>
     request<Snapshot>("get_planning_snapshot", { planningId, repository }, signal),
-  getPlanningOutput: (planningId: string, role: "planner", offset = 0, signal?: AbortSignal, tail = false, before?: number, limit?: number, summaryOnlyOrProjection: boolean | "summary" | "cards" = false) => {
-    const projection = summaryOnlyOrProjection === true ? "summary" : summaryOnlyOrProjection || undefined;
-    return request<PlanningOutputPage>(
-      "get_planning_output", {
-        planningId, role, offset,
-        ...(projection === "summary" ? { summaryOnly: true, projection: "summary" } : projection ? { projection } : {}),
-        ...(limit !== undefined ? { limit } : {}),
-        ...(tail ? { tail: true, ...(before !== undefined ? { before } : {}) } : {}),
-      }, signal);
-  },
-  hydratePlanningRanges: (planningId: string, role: "planner", ranges: ReadonlyArray<readonly [number, number]>, signal?: AbortSignal) =>
-    request<PlanningOutputPage>(
-      "get_planning_output", { planningId, role, ranges }, signal),
   getPlanning: (planningId: string, signal?: AbortSignal) => request<PlanningSummary>("get_planning", { planningId }, signal),
   listPlannings: (repository?: string, signal?: AbortSignal) => request<PlanningSummary[]>("list_plannings", repository ? { repository } : {}, signal),
   activePlannings: (repository: string, signal?: AbortSignal) =>

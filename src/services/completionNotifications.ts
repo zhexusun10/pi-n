@@ -67,35 +67,12 @@ function normalizeOutputChunk(chunk: FinalOutputChunk): { content: string; leadi
 
 const defaultFetcher: FinalOutputFetcher = {
   async getExecutionOutput(runId, executionId, signal) {
-    const page = await runtimeService.getExecutionOutput(
-      runId,
-      executionId,
-      0,
-      signal,
-      false,
-      true,
-      undefined,
-      NOTIFICATION_TAIL_BYTES,
-    );
-    return {
-      content: page?.content ?? "",
-      leadingFragment: (page?.startOffset ?? 0) > 0,
-    };
+    const page = await runtimeService.getExecutionOutput(runId, executionId, { kind: "tail", limit: NOTIFICATION_TAIL_BYTES }, signal);
+    return { content: page.content, leadingFragment: page.startOffset > 0 };
   },
   async getPlanningOutput(planningId, signal) {
-    const page = await runtimeService.getPlanningOutput(
-      planningId,
-      "planner",
-      0,
-      signal,
-      true,
-      undefined,
-      NOTIFICATION_TAIL_BYTES,
-    );
-    return {
-      content: page?.content ?? "",
-      leadingFragment: (page?.startOffset ?? 0) > 0,
-    };
+    const page = await runtimeService.getPlanningOutput(planningId, { kind: "tail", limit: NOTIFICATION_TAIL_BYTES }, signal);
+    return { content: page.content, leadingFragment: page.startOffset > 0 };
   },
 };
 

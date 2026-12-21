@@ -347,9 +347,10 @@ function ExecutionHistory({
     setLoadingOlder(true); setShowOlderLoading(preserveReading); setError("");
     if (preserveReading) markTranscriptPrepend(wrapperRef.current);
     try {
-      const page = await runtimeService.getExecutionOutput(runId, execution.id, 0, signal, false, true, before.start, reservation?.bytes ?? olderLimit, endOffset, beforeProj ?? false);
+      const page = await runtimeService.getExecutionOutput(runId, execution.id, {
+        kind: "tail", before: before.start, limit: reservation?.bytes ?? olderLimit, endOffset, projection: beforeProj,
+      }, signal);
       if (signal.aborted) return;
-      if (page.runId !== runId || page.executionId !== execution.id) throw new Error(t("执行记录与请求不匹配"));
       const currentAfterAwait = windowRef.current;
       // Discard stale older pages if the window switched projection while awaiting.
       if (!currentAfterAwait || normalizeTranscriptProjection(currentAfterAwait) !== beforeProj || currentAfterAwait.start !== before.start) return;
@@ -398,19 +399,9 @@ function ExecutionHistory({
     const abort = new AbortController();
     const signal = combineAbortSignals(abort.signal, lifetime.current);
     const promise = runtimeService.getExecutionOutput(
-      runId,
-      execution.id,
-      0,
-      signal,
-      false,
-      true,
-      undefined,
-      OLDER_TRANSCRIPT_BYTES,
-      endOffset,
-      false,
+      runId, execution.id, { kind: "tail", limit: OLDER_TRANSCRIPT_BYTES, endOffset }, signal,
     ).then(page => {
       if (signal.aborted) return;
-      if (page.runId !== runId || page.executionId !== execution.id) return;
       const win = windowFromPage(page, page.status !== "running");
       const latest = windowRef.current;
       // A newer live poll can win the race. Discard the stale prefetch and
@@ -465,19 +456,9 @@ function ExecutionHistory({
       ? SUMMARY_OLDER_TRANSCRIPT_BYTES
       : OLDER_TRANSCRIPT_BYTES;
     void runtimeService.getExecutionOutput(
-      runId,
-      execution.id,
-      0,
-      signal,
-      false,
-      true,
-      currentWin.end,
-      prefetchLimit,
-      endOffset,
-      prefetchProj ?? false,
+      runId, execution.id, { kind: "tail", before: currentWin.end, limit: prefetchLimit, endOffset, projection: prefetchProj }, signal,
     ).then(page => {
       if (signal.aborted) return;
-      if (page.runId !== runId || page.executionId !== execution.id) return;
       const win = windowFromPage(page, true);
       const actualProj = normalizeTranscriptProjection(win);
       if (prefetchProj === "cards" && actualProj !== "cards") setCardsUnsupported(true);
@@ -563,20 +544,12 @@ function ExecutionHistory({
           : (upgradingFromSummary
             ? (targetProjection === "cards" ? SUMMARY_OLDER_TRANSCRIPT_BYTES : OLDER_TRANSCRIPT_BYTES)
             : INITIAL_TRANSCRIPT_BYTES);
-        const page = await runtimeService.getExecutionOutput(
-          runId,
-          execution.id,
-          offset,
-          signal,
-          upgradeFullRange,
-          !before && !upgradeFullRange,
-          undefined,
-          !before && !upgradeFullRange ? initialLimit : undefined,
-          endOffset,
-          targetProjection ?? false,
-        );
+        const page = await runtimeService.getExecutionOutput(runId, execution.id,
+          upgradeFullRange ? { kind: "full", endOffset }
+            : before ? { kind: "forward", offset, endOffset, projection: targetProjection }
+            : { kind: "tail", limit: initialLimit, endOffset, projection: targetProjection }, signal);
         if (signal.aborted) return null;
-        if (page.runId !== runId || page.executionId !== execution.id || page.nextOffset < offset || (!page.complete && page.nextOffset === offset)) {
+        if (page.nextOffset < offset || (!page.complete && page.nextOffset === offset)) {
           throw new Error(t("执行记录与请求不匹配"));
         }
         const latest = windowRef.current;
@@ -682,7 +655,7 @@ function ExecutionHistory({
     }
     for (const key of keys) hydratingKeysRef.current.add(key);
     setHydratingKeys(new Set(hydratingKeysRef.current));
-    void runtimeService.hydrateExecutionRanges(runId, execution.id, ranges, signal, endOffset)
+    void runtimeService.getExecutionOutput(runId, execution.id, { kind: "hydrate", ranges, endOffset }, signal)
       .then(page => {
         if (signal.aborted) return;
         if (page.projection !== "hydrated") {

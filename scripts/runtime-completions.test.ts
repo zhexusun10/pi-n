@@ -229,6 +229,56 @@ test("targeted snapshot reads reject a different conversation even inside the sa
   } finally { globalThis.fetch = original; }
 });
 
+test("transcript queries reject pages from another Run, execution, Planner attempt or role including hydration", async () => {
+  const original = globalThis.fetch;
+  const range = [[0, 12]] as const;
+  const page = { content: "not our data", startOffset: 0, nextOffset: 12, totalBytes: 12, complete: true };
+  const execution = { ...page, runId: "r", executionId: "e", status: "completed" };
+  const planner = { ...page, planningId: "p", role: "planner", running: false };
+  try {
+    for (const override of [{ runId: "other" }, { executionId: "another" }, { executionId: undefined }]) {
+      globalThis.fetch = async () => response({ ...execution, ...override });
+      await assert.rejects(runtimeService.getExecutionOutput("r", "e", { kind: "forward", offset: 0 }), /不匹配|match/i);
+      await assert.rejects(runtimeService.getExecutionOutput("r", "e", { kind: "hydrate", ranges: range }), /不匹配|match/i);
+    }
+    for (const override of [{ planningId: "other" }, { role: "worker" }, { planningId: undefined }]) {
+      globalThis.fetch = async () => response({ ...planner, ...override });
+      await assert.rejects(runtimeService.getPlanningOutput("p", { kind: "tail" }), /不匹配|match/i);
+      await assert.rejects(runtimeService.getPlanningOutput("p", { kind: "hydrate", ranges: range }), /不匹配|match/i);
+    }
+    globalThis.fetch = async () => response(execution);
+    await assert.rejects(runtimeService.getExecutionOutput("r", "e", { kind: "full", endOffset: 10 }), /不匹配|match/i);
+  } finally { globalThis.fetch = original; }
+});
+
+test("transcript queries keep tail, forward, full and hydration wire ranges distinct", async () => {
+  const original = globalThis.fetch;
+  const requests: unknown[] = [];
+  try {
+    globalThis.fetch = async (_url, init) => {
+      const { compact, detail, ...body } = JSON.parse(String(init?.body));
+      requests.push(body);
+      return response({ ...body, content: "", startOffset: 0, nextOffset: 0, totalBytes: 0, complete: true });
+    };
+    await runtimeService.getExecutionOutput("r", "e", { kind: "tail", before: 120, endOffset: 250, limit: 100, projection: "cards" });
+    await runtimeService.getExecutionOutput("r", "e", { kind: "full", endOffset: 250 });
+    await runtimeService.getExecutionOutput("r", "e", { kind: "hydrate", ranges: [[0, 10]], endOffset: 250 });
+    await runtimeService.getPlanningOutput("p", { kind: "forward", offset: 12, limit: 200 });
+    await runtimeService.getPlanningOutput("p", { kind: "tail", before: 0, projection: "summary" });
+    await runtimeService.getPlanningOutput("p", { kind: "hydrate", ranges: [[0, 10]] });
+    const execution = { runId: "r", executionId: "e", endOffset: 250 };
+    const planner = { planningId: "p", role: "planner" };
+    assert.deepEqual(requests, [
+      { ...execution, tail: true, before: 120, offset: 0, full: false, limit: 100, projection: "cards" },
+      { ...execution, full: true, offset: 0 },
+      { ...execution, ranges: [[0, 10]] },
+      { ...planner, offset: 12, limit: 200 },
+      { ...planner, tail: true, before: 0, offset: 0, projection: "summary", summaryOnly: true },
+      { ...planner, ranges: [[0, 10]] },
+    ]);
+  } finally { globalThis.fetch = original; }
+});
+
 test("only explicit missing-Run responses make deletion idempotent and invalidate that Run's transcript", async () => {
   const original = globalThis.fetch;
   const key = "missing-run:execution", otherKey = "retained-run:execution";

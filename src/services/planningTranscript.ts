@@ -44,8 +44,8 @@ export function planningTranscript(runId: string, planningIds: string[], { branc
     const end = endOf(id);
     const tail = offset === undefined || end !== undefined;
     const cursor = end === undefined ? before : Math.min(before ?? end, end);
-    const page = await runtimeService.getPlanningOutput(id, "planner", tail ? 0 : offset, signal, tail, cursor, limit, projection);
-    if (page.planningId !== id || page.role !== "planner") throw new Error(t("执行记录与请求不匹配"));
+    const page = await runtimeService.getPlanningOutput(id, tail
+      ? { kind: "tail", before: cursor, limit, projection } : { kind: "forward", offset, limit, projection }, signal);
     if (end === undefined) return page;
     const totalBytes = Math.min(page.totalBytes, end);
     if (page.nextOffset !== Math.min(cursor ?? end, totalBytes)) throw new Error(t("执行记录与请求不匹配"));
@@ -55,10 +55,8 @@ export function planningTranscript(runId: string, planningIds: string[], { branc
   async function hydrate(id: string, ranges: [number, number][], signal: AbortSignal) {
     const end = endOf(id);
     if (end !== undefined && ranges.some(([, stop]) => stop > end)) throw new Error(t("执行记录与请求不匹配"));
-    const page = await runtimeService.hydratePlanningRanges(id, "planner", ranges, signal);
-    if (page.planningId !== id || page.role !== "planner" || (end !== undefined && page.nextOffset > end)) {
-      throw new Error(t("执行记录与请求不匹配"));
-    }
+    const page = await runtimeService.getPlanningOutput(id, { kind: "hydrate", ranges }, signal);
+    if (end !== undefined && page.nextOffset > end) throw new Error(t("执行记录与请求不匹配"));
     return page;
   }
 

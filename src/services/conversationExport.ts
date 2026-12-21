@@ -97,11 +97,8 @@ async function plannerExport(snapshot: Snapshot, trace: boolean) {
     if (serial && !planning?.roles?.planner) continue;
     starts.set(id, planning?.createdAt ?? 0);
   }
-  const read = (id: string) => readLog(async (offset, limit) => {
-    const page = await runtimeService.getPlanningOutput(id, "planner", offset, undefined, false, undefined, limit);
-    if (page.planningId !== id || page.role !== "planner") throw new Error(t("执行记录与请求不匹配"));
-    return page;
-  }, history?.prefixes.get(id)?.end_offset);
+  const read = (id: string) => readLog((offset, limit) =>
+    runtimeService.getPlanningOutput(id, { kind: "forward", offset, limit }), history?.prefixes.get(id)?.end_offset);
 
   const edits = plannerReplayEdits(history);
   if (!history || !edits.length) return { history, receipts, starts, read };
@@ -162,11 +159,8 @@ async function renderConversation(id: string, trace: boolean) {
       } else if (item.role === "assistant") messages.push({ role: "Assistant", text: item.content, time });
     }
   };
-  const readExecution = (executionId: string, endOffset?: number) => readLog(async (offset, limit, end) => {
-    const page = await runtimeService.getExecutionOutput(id, executionId, offset, undefined, false, false, undefined, limit, end);
-    if (page.runId !== id || page.executionId !== executionId) throw new Error(t("执行记录与请求不匹配"));
-    return page;
-  }, endOffset);
+  const readExecution = (executionId: string, endOffset?: number) => readLog((offset, limit, end) =>
+    runtimeService.getExecutionOutput(id, executionId, { kind: "forward", offset, limit, endOffset: end }), endOffset);
   if (inheritedId && branch?.planner_history_bytes !== undefined) {
     add("execution", inheritedId, await readExecution(inheritedId, branch.planner_history_bytes), branch.timestamp);
   }

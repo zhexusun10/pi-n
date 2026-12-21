@@ -498,6 +498,48 @@ test('the private mailbox decodes once across settlement, literal frames and nes
     [undefined, undefined, undefined, id, undefined]);
 });
 
+test('Pi settlement keeps the original RPC transport even when the host switches to a mailbox', async t => {
+  const { createHarness, getUserTexts } = await import('./fixtures/pi-session.ts');
+  const { fauxAssistantMessage } = await import('../pi/packages/ai/src/index.ts');
+  const host: HostBinding = { transport: 'rpc' };
+  const literal = mailboxFrame({ kind: 'refresh' });
+  const h = await createHarness({ host, extensionFactories: [pi => {
+    pi.on('agent_settled', async () => {
+      if (host.transport !== 'rpc') return;
+      await h.session.prompt(literal, { source: 'rpc' });
+      host.transport = 'mailbox';
+    });
+  }] });
+  t.after(h.cleanup);
+  await h.session.bindExtensions({ mode: 'rpc' });
+  h.setResponses([fauxAssistantMessage('first'), fauxAssistantMessage('second')]);
+  await h.session.prompt('opening', { source: 'rpc' });
+  assert.deepEqual(getUserTexts(h), ['opening', literal]);
+});
+
+test('a deferred RPC opening keeps concurrent mailbox input in Pi delivery order', { timeout: 10000 }, async t => {
+  const { createHarness, getUserTexts } = await import('./fixtures/pi-session.ts');
+  const { fauxAssistantMessage } = await import('../pi/packages/ai/src/index.ts');
+  const id = '12345678-1234-4123-8123-123456789abc';
+  let queued: PromiseSettledResult<void>[] | undefined;
+  const h = await createHarness({ host: { transport: 'mailbox' }, extensionFactories: [pi => {
+    pi.on('agent_settled', async () => {
+      if (queued) return;
+      queued = await Promise.allSettled([
+        h.session.prompt('next', { source: 'rpc' }),
+        h.session.prompt(queueFrame('after', id), queueOptions()),
+      ]);
+    });
+  }] });
+  t.after(h.cleanup);
+  await h.session.bindExtensions({ mode: 'rpc' });
+  h.setResponses(['one', 'two', 'three'].map(text => fauxAssistantMessage(text)));
+  await h.session.prompt('opening', { source: 'rpc' });
+  assert.deepEqual(queued?.map(result => result.status), ['fulfilled', 'fulfilled']);
+  assert.deepEqual(getUserTexts(h), ['opening', 'next', 'after']);
+  assert.deepEqual(h.eventsOfType('message_start').flatMap(event => 'piNRequestId' in event ? [event.piNRequestId] : []), [id]);
+});
+
 test('ordinary RPC clients keep literal private frames while a sibling session uses a mailbox', async t => {
   const { createHarness, getUserTexts } = await import('./fixtures/pi-session.ts');
   const { fauxAssistantMessage } = await import('../pi/packages/ai/src/index.ts');

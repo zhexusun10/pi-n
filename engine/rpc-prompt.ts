@@ -8,8 +8,10 @@ export type MailboxInput =
   | { kind: 'text'; text: string; literal: boolean }
   | { kind: 'queue'; text: string; literal: boolean; requestId: string; planner: boolean };
 
+export type MailboxAction = { kind: 'send' | 'withdraw'; requestId: string };
+
 type MailboxFrame = MailboxInput
-  | { kind: 'send' | 'withdraw'; requestId: string }
+  | MailboxAction
   | { kind: 'refresh' }
   | { kind: 'promote'; binding: unknown };
 

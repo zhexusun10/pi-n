@@ -5,7 +5,8 @@ export type Bind = () => Promise<void>;
 // An async callback can outlive session_start. A small token identifies
 // which session the failed attempt may no longer submit to. A timer that
 // retains that token does not retain the session, Agent or tool pipeline.
-const attempts = new AsyncLocalStorage<{ rejected?: symbol }>();
+type Attempt = { rejected: boolean; pending?: Set<() => void> };
+const attempts = new AsyncLocalStorage<ReadonlyMap<symbol, Attempt> | undefined>();
 
 export function createSessionStartup() {
   const owner = Symbol();
@@ -13,15 +14,35 @@ export function createSessionStartup() {
   let disposed = false;
 
   async function attempt(start: Bind) {
-    const scope: { rejected?: symbol } = {};
-    try { await attempts.run(scope, start); }
-    catch (error) { scope.rejected = owner; throw error; }
+    // A nested session can bind before its parent finishes. It replaces
+    // only its own permission and inherits the other sessions' lifetimes.
+    const pending = new Set<() => void>();
+    const scope: Attempt = { rejected: false, pending };
+    const bindings = new Map(attempts.getStore()).set(owner, scope);
+    try { await attempts.run(bindings, start); }
+    catch (error) {
+      scope.rejected = true;
+      for (const release of pending) release();
+      throw error;
+    } finally {
+      // A timer can keep the permission token, never the callbacks.
+      delete scope.pending;
+    }
   }
   function allowed() {
-    return !disposed && attempts.getStore()?.rejected !== owner;
+    return !disposed && !attempts.getStore()?.get(owner)?.rejected;
   }
   function commit<T>(work: () => Promise<T>) {
     return allowed() ? work() : Promise.reject(abandoned);
+  }
+  // Check again when an input reaches the head of the queue. A pending
+  // startup can lose its place without waiting for an extension to return.
+  function claim(release?: () => void) {
+    if (!allowed()) throw abandoned;
+    const scope = attempts.getStore()?.get(owner);
+    if (!release || !scope?.pending) return;
+    scope.pending.add(release);
+    return () => scope.pending?.delete(release);
   }
   async function submit<T>(work: () => Promise<T>, cancelled: () => T) {
     try {
@@ -31,9 +52,15 @@ export function createSessionStartup() {
       return cancelled();
     }
   }
+  // Deferred input may be invoked from a different turn. Carry just its
+  // permissions, without capturing the caller's jobs or model request.
+  function capture(): typeof submit {
+    const bindings = attempts.getStore();
+    return (work, cancelled) => attempts.run(bindings, () => submit(work, cancelled));
+  }
   return {
     attempt,
-    admission: { allowed, commit, submit },
+    admission: { allowed, commit, submit, capture, claim },
     dispose() { disposed = true; },
   };
 }

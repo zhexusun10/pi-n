@@ -2,7 +2,7 @@
 // tool runners or retries. The session owner supplies their lifecycle callbacks.
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { bindInputAdmission, bindQueuePolling, contentText, queueDisplay, type AgentSession } from './pi-compat.ts';
-import { decodeMailboxFrame, type MailboxInput } from './rpc-prompt.ts';
+import { decodeMailboxFrame, type MailboxAction, type MailboxInput } from './rpc-prompt.ts';
 import { bundledGoalRail, goalTask } from './goal.ts';
 import type { InputAdmission } from './session-startup.ts';
 
@@ -97,11 +97,58 @@ function identify(agent: Agent, message: AgentMessage) {
   }
 }
 
+// Order just the RPC input checks. Once Pi accepts an input the next one can
+// proceed while the model is still running. Controls and native RPC steers
+// wait for earlier checks without taking a slot of their own.
+function orderRpcInputs(admission: InputAdmission) {
+  let tail: Promise<boolean> | undefined;
+  return async (order: 'opening' | 'queued' | 'waitOnly', submit: (accepted: () => void) => Promise<void>) => {
+    const previous = tail;
+    let slot = order === 'waitOnly' ? undefined : Promise.withResolvers<boolean>();
+    if (slot) tail = slot.promise;
+    const ready = previous ? await previous : true;
+    const opening = order === 'opening';
+    let unclaim: (() => void) | undefined;
+    function finish(allowNext: boolean) {
+      if (!slot) return;
+      unclaim?.();
+      if (tail === slot.promise) tail = undefined;
+      slot.resolve(allowNext);
+      slot = undefined;
+    }
+    const accept = () => finish(true);
+    const reject = () => finish(ready && !opening);
+    try {
+      // Only the head can release its slot. A cancelled waiter must not
+      // let anyone jump ahead of a still-valid input.
+      unclaim = admission.claim(slot && reject);
+      // Steers depend on their opening. A new opening only needs to wait
+      // for its predecessor to finish, even if that predecessor failed.
+      if (!opening && !ready) throw new Error('Pi rejected the initial prompt');
+      await submit(accept);
+      // A successful return without a receipt means Pi deferred the input
+      // during agent_settled. It owns delivery order and the eventual receipt.
+      accept();
+    } catch (error) {
+      reject();
+      throw error;
+    }
+  };
+}
+
 export function bindSessionQueue(session: AgentSession, policy: QueuePolicy) {
   const display = queueDisplay(session);
   let replacements = 0;
   const identities = new WeakMap<object, QueueIdentity>();
-  const deferredInputs = new WeakMap<PromptOptions, MailboxInput>();
+  // During agent_settled Pi re-enters the public method with the options
+  // it received. Give each submission a private copy, even if the caller
+  // reuses an options object or supplies none.
+  const deferredInputs = new WeakMap<object, { submit: InputAdmission['submit']; frame?: MailboxInput }>();
+  function handoff<T extends object>(options: T, frame?: MailboxInput): T {
+    const copy = { ...options };
+    deferredInputs.set(copy, { submit: policy.admission.capture(), frame });
+    return copy;
+  }
 
   // Pi applies message_end replacements in place before persistence. Keep
   // extension edits to the body and restore only the receipt owned by the
@@ -189,22 +236,30 @@ export function bindSessionQueue(session: AgentSession, policy: QueuePolicy) {
     const input = steerInput.getStore();
     if (input?.agent === agent && message.role === 'user') input.message = message;
   };
-  const { prompt: submit, steer, followUp: later, clearQueue } = session;
+  const { prompt: submit, steer, followUp: later, clearQueue, sendCustomMessage } = session;
   // Direct SDK submissions have no mailbox receipt, including nested
   // submissions made by an input hook while handling a tagged prompt.
   session.followUp = (...args) => admission.submit(
     () => queueInput.run(undefined, () => later.call(session, ...args)), () => 'handled' as const);
+  session.sendCustomMessage = (message, options) => {
+    const deferred = options && deferredInputs.get(options);
+    return (deferred?.submit ?? admission.submit)(
+      () => sendCustomMessage.call(session, message, handoff(options ?? {})), () => undefined);
+  };
   session.clearQueue = () => policy.transport() ? clearUnreadQueue(agent, () => clearQueue.call(session), identities) : clearQueue.call(session);
   session.prompt = async (text, options) => {
-    const enabled = !!policy.transport();
     // Pi replays literal slash input as extension text after agent_settled.
     // The preflight callback still belongs to the original RPC steer.
     const input = options?.streamingBehavior === 'steer'
       && (options.source === 'rpc' || (options.preflightResult && watching.has(options.preflightResult)))
       ? { agent } : undefined;
-    return admission.submit(() => steerInput.run(input, () => enabled || (options && deferredInputs.has(options))
-      ? dispatch(text, options)
-      : submit.call(session, text, watchSteer(options))), () => options?.preflightResult?.('handled'));
+    const deferred = options && deferredInputs.get(options);
+    // Pi replays a prepared input. Only the original caller goes through
+    // transport decoding, command selection and ordering.
+    return (deferred?.submit ?? admission.submit)(
+      () => steerInput.run(input, () => deferred || !policy.transport()
+        ? markedPrompt(text, options, deferred?.frame) : dispatch(text, options)),
+      () => options?.preflightResult?.('handled'));
   };
   session.steer = (text, images, options) => admission.submit(async () => {
     const input: SteerInput | undefined = options?.source === 'rpc' ? { agent } : undefined;
@@ -215,12 +270,10 @@ export function bindSessionQueue(session: AgentSession, policy: QueuePolicy) {
   }, () => 'handled' as const);
 
   async function markedPrompt(text: string, options?: PromptOptions, frame?: MailboxInput) {
-    // Pi may defer a prompt during agent_settled and replay the exact options
-    // object. Preserve its identity without tagging caller-owned options.
-    options = watchSteer(options);
-    if (frame) {
-      options = frame.literal ? { ...options, expandPromptTemplates: false, source: 'extension' } : { ...options };
-      deferredInputs.set(options, frame);
+    options = handoff(watchSteer(options) ?? {}, frame);
+    if (frame?.literal) {
+      options.expandPromptTemplates = false;
+      options.source = 'extension';
     }
     const scope = frame?.kind === 'queue' ? {
       agent: session.agent, identities, requestId: frame.requestId, planner: frame.planner, claimed: false, active: true,
@@ -231,7 +284,8 @@ export function bindSessionQueue(session: AgentSession, policy: QueuePolicy) {
       if (scope) scope.active = false;
     }
   }
-  let preflight: Promise<boolean> | undefined;
+  const inOrder = orderRpcInputs(admission);
+
   // pi-goal-rail launches a nested, fire-and-forget sendUserMessage. Bind the
   // RPC receipt to that actual turn, including auth errors and queue ordering.
   async function dispatch(text: string, options?: PromptOptions) {
@@ -244,53 +298,34 @@ export function bindSessionQueue(session: AgentSession, policy: QueuePolicy) {
       // The outer RPC owns this promise; don't also emit a send_user_message error.
       return;
     }
-    const carried = options && deferredInputs.get(options);
-    if (options?.source !== 'rpc' || carried) return markedPrompt(text, options, carried);
+    if (options?.source !== 'rpc') return markedPrompt(text, options);
     const frame = policy.transport() === 'mailbox' ? decodeMailboxFrame(text) : undefined;
     if (frame?.kind === 'refresh' || frame?.kind === 'promote') throw new Error('Expected a home draft');
     const input = frame?.kind === 'text' || frame?.kind === 'queue' ? frame : undefined;
     if (input) text = input.text;
     const action = frame?.kind === 'send' || frame?.kind === 'withdraw' ? frame : undefined;
-    // Pi runs RPC input hooks concurrently. Reserve a place before awaiting the
-    // previous input, but don't serialize model replies or extension commands.
-    const previous = preflight;
-    const opening = options.streamingBehavior === undefined;
-    if (!action && (opening || input?.kind === 'queue')) {
-      const { promise, resolve } = Promise.withResolvers<boolean>();
-      preflight = promise;
-      const finish = (allowNext: boolean) => {
-        if (preflight === promise) preflight = undefined;
-        resolve(allowNext);
+    const order = !action && options.streamingBehavior === undefined ? 'opening'
+      : input?.kind === 'queue' ? 'queued' : 'waitOnly';
+    return inOrder(order, async release => {
+      if (action) return applyAction(action, options);
+      if (order === 'waitOnly') return markedPrompt(text, options, input);
+      const preflightResult: NonNullable<PromptOptions['preflightResult']> = disposition => {
+        options.preflightResult?.(disposition);
+        release();
       };
-      let allowNext = false;
-      try {
-        if (previous && !(await previous)) throw new Error('Pi rejected the initial prompt');
-        // A rejected opening cancels its waiting steers. An individual steer
-        // failing its own preflight must not discard subsequent messages.
-        allowNext = !opening;
-        const task = input?.literal ? undefined : goalTask(text, process.env.PI_N_MODE === 'planner');
-        const command = task === undefined ? undefined : session.extensionRunner.getCommand('goal');
-        if (command?.sourceInfo.path === bundledGoalRail) {
-          if (!opening || !task) throw new Error('Use /goal <task> in an idle conversation');
-          if (options.images?.length) throw new Error('Goal commands cannot include attachments');
-          const launch: Goal = { session, original: text, task, started: () => {
-            options.preflightResult?.('started');
-            finish(true);
-          } };
-          await goals.run(launch, () => command.handler(task, session.extensionRunner.createCommandContext()));
-          if (!launch.run) throw new Error('Goal did not start');
-          return await launch.run;
-        }
-        return await markedPrompt(text, { ...options, preflightResult(disposition) {
-          options.preflightResult?.(disposition);
-          finish(true);
-        } }, input);
-      } finally {
-        finish(allowNext);
-      }
-    }
-    if (previous && !(await previous)) throw new Error('Pi rejected the initial prompt');
-    if (!action) return markedPrompt(text, options, input);
+      const task = input?.literal ? undefined : goalTask(text, process.env.PI_N_MODE === 'planner');
+      const command = task === undefined ? undefined : session.extensionRunner.getCommand('goal');
+      if (command?.sourceInfo.path !== bundledGoalRail) return markedPrompt(text, { ...options, preflightResult }, input);
+      if (order !== 'opening' || !task) throw new Error('Use /goal <task> in an idle conversation');
+      if (options.images?.length) throw new Error('Goal commands cannot include attachments');
+      const launch: Goal = { session, original: text, task, started: () => preflightResult('started') };
+      await goals.run(launch, () => command.handler(task, session.extensionRunner.createCommandContext()));
+      if (!launch.run) throw new Error('Goal did not start');
+      await launch.run;
+    });
+  }
+
+  async function applyAction(action: MailboxAction, options: PromptOptions) {
     const { requestId } = action;
     const picked = takeUnreadQueueItem(session.agent, message => identities.get(message)?.requestId === requestId);
     if (!picked) throw new Error('This message is no longer queued');

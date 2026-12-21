@@ -1,4 +1,4 @@
-import { reasoningDrop } from "../../engine/reasoning-notice";
+import { reasoningDrop } from "../../engine/contracts/reasoning-notice";
 import type { TranscriptItem, TranscriptNoticeInfo } from "../types";
 
 const CACHE_MISS_NOISE_FLOOR_TOKENS = 1024;

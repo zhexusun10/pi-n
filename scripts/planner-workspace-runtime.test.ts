@@ -41,7 +41,7 @@ test.afterEach(() => {
 });
 
 test('Planner includes the Code Mode guideline once in its own rules only while active', async () => {
-  const { createHarness } = await import('../pi/packages/coding-agent/test/suite/harness.ts');
+  const { createHarness } = await import('./fixtures/pi-session.ts');
   const { createCodemodeExtension } = await import('../engine/pi-compat.ts');
   const { fauxAssistantMessage, getCurrentSystemPrompt } = await import('../pi/packages/ai/src/index.ts');
   const { default: planner } = await import('../backend/resources/planner.ts');
@@ -130,4 +130,63 @@ test('graph feedback rule handles customPrompt without pre-initialized sections 
   await beforeStart(forcedOptions);
   await beforeStart(forcedOptions);
   assert.equal(forcedOptions.forceSystemPrompt.split('<ACCEPT>').length - 1, 1);
+});
+
+test('legacy Planner steers use only the admitted Run receipts when resuming a persisted Pi session', async t => {
+  const { mkdtempSync, rmSync, writeFileSync, readFileSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const { getHostManagers } = await import('../engine/pi-compat.ts');
+  const { SessionManager } = await getHostManagers();
+  const { createHarness } = await import('./fixtures/pi-session.ts');
+  const { contentText, fauxAssistantMessage } = await import('../pi/packages/ai/src/index.ts');
+  const root = mkdtempSync(join(tmpdir(), 'pi-n-steer-replay-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const run = '11111111-1111-4111-8111-111111111111';
+  const id = '22222222-2222-4222-8222-222222222222';
+  const path = join(root, 'request.json');
+  process.env.PI_N_ACTIVE_RUN_ID = run;
+  process.env.PI_N_MODE = 'planner';
+  process.env.PI_N_PLANNER_LEGACY_REQUEST = path;
+  const admit = (runId: string) => writeFileSync(path, JSON.stringify({ runId, legacyPlannerSteers: { [id]: [10, 30] } }));
+  const marker = '\n\n<pi-n-steer-id>' + id + '</pi-n-steer-id>';
+  const marked = 'literal' + marker;
+  const source = SessionManager.create(root, root, { id: run });
+  for (const timestamp of [1, 20, 40]) source.appendMessage({
+    role: 'user', content: [{ type: 'text', text: timestamp === 20 ? 'inspect' + marker : marked }], timestamp,
+  });
+  source.appendMessage(fauxAssistantMessage('done'));
+  const file = source.getSessionFile()!;
+  const original = readFileSync(file);
+  admit('different-run');
+  assert.deepEqual(SessionManager.open(file, root).getBranch(), source.getBranch());
+  admit(run);
+  const sessionManager = SessionManager.open(file, root);
+  const branch = sessionManager.getBranch();
+  assert.ok(branch[1].type === 'message');
+  assert.equal('piNPlannerSteerId' in branch[1].message && branch[1].message.piNPlannerSteerId, id);
+  assert.deepEqual(readFileSync(file), original);
+  const h = await createHarness({ sessionManager, extensionFactories: [workspacePolicy] });
+  t.after(h.cleanup);
+  h.session.agent.state.messages = sessionManager.buildSessionContext().messages;
+  await h.session.bindExtensions({ mode: 'rpc' });
+  const received: string[][] = [];
+  h.setResponses([({ messages }) => {
+    received.push(messages.filter(m => m.role === 'user').map(m => contentText(m.content)));
+    return fauxAssistantMessage('ok');
+  }]);
+  await h.session.prompt(marked, { source: 'rpc' });
+  assert.deepEqual(received, [[marked, 'inspect', marked, marked]]);
+  h.settingsManager.applyOverrides({ compaction: { keepRecentTokens: 1 } });
+  const summaries: string[] = [];
+  const summary = ({ messages }: { messages: readonly unknown[] }) => {
+    summaries.push(JSON.stringify(messages));
+    return fauxAssistantMessage('summary');
+  };
+  h.setResponses([summary, summary]);
+  await h.session.compact();
+  const compactInput = summaries.join('\n');
+  assert.ok(compactInput.includes('inspect'));
+  assert.ok(compactInput.includes(JSON.stringify(marked).slice(1, -1)));
+  assert.ok(!compactInput.includes(JSON.stringify('inspect' + marker).slice(1, -1)));
+  assert.deepEqual(readFileSync(file).subarray(0, original.length), original);
 });

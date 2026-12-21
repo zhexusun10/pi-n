@@ -8,6 +8,7 @@ import { ambientHookSummary } from "./ambientHookMessage";
 import { deduceRouteType } from "./executionRoute";
 import { triggerBrowserDownload } from "./imageActions";
 import { runtimeService } from "./runtime";
+import { legacyPlannerReceipts } from "./plannerText";
 import { parseTranscriptChunkLines } from "./transcriptParser";
 
 const PAGE = 512 * 1024;
@@ -70,6 +71,7 @@ async function renderConversation(id: string, trace: boolean) {
   const inheritedId = branch?.execution_id;
   const transferred = branch?.planner_history_bytes !== undefined;
   const turns = trace ? [] : humanTurns(snapshot, transferred);
+  const receipts = trace ? undefined : legacyPlannerReceipts(snapshot.events);
   const messages = turns.map(({ text, time }) => ({ role: "User", text: ambientHookSummary(text), time }));
   // The Direct header isn't a receipt for a later Planner reply.
   const remaining = transferred ? turns.filter(turn => turn.time !== 0) : [...turns];
@@ -83,7 +85,8 @@ async function renderConversation(id: string, trace: boolean) {
       source, byteOffset: 0, leadingFragment: false, inTagThinking: false, inFinalResponse: false,
       finalResponseSuppressed: false, seenFirstUser: false, pendingUserStart: false, assistantStartIndex: 0,
       userMessageStarts: new Set(), compacting: false,
-    }, { showUserTurns: true, skipFirstUser: false, userTurnTexts: inherited ? undefined : turns.map(turn => turn.text), userTurnRequestIds: [] });
+    }, { showUserTurns: true, skipFirstUser: false, userTurnTexts: inherited ? undefined : turns.map(turn => turn.text),
+      ...(kind === "execution" ? { userTurnRequestIds: [] } : { legacyPlannerSteers: receipts?.[source] }) });
     for (const item of currentItems) {
       if (item.type !== "text" || !item.content?.trim() || item.rawOutput || item.isError) continue;
       if (item.role === "user") {

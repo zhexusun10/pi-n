@@ -8,9 +8,9 @@ import { fileURLToPath } from 'node:url';
 import { discoveryExtensions, type CodeMode } from './codemode-discovery.ts';
 import { bundledGoalRail } from './goal.ts';
 import {
-  parsePiArgs, resolvePiCliInput, DefaultPackageManager, SettingsManager, assertCurrentPiDirectories, assertCurrentPiSettings,
-  createBashTimeoutBridge, composerCommandsExtension, loadBundledSimpleTimeout, loadBundledWebSearch,
-  type BashTimeoutBridge, type InlineExtension,
+  parsePiArgs, resolvePiCliInput, getHostManagers, SettingsManager, assertCurrentPiDirectories, assertCurrentPiSettings,
+  createBashTimeoutBridge, composerCommandsExtension, rpcQueueExtension, loadBundledSimpleTimeout, loadBundledWebSearch,
+  type BashTimeoutBridge, type InlineExtension, type CliResourceContext,
 } from './pi-compat.ts';
 import { fastId, readExtensionPreferences } from './extension-preferences.mjs';
 import { hasConfiguredDedicatedSearchApiInDir, publicConsentInDir } from './search-credentials.mjs';
@@ -206,6 +206,7 @@ async function resolveGlobal() {
   const settings = existsSync(path) ? JSON.parse(readFileSync(path, 'utf8').replace(/^\uFEFF/, '')) : {};
   assertCurrentPiSettings(settings);
   const settingsManager = SettingsManager.inMemory(settings, { projectTrusted: false });
+  const { DefaultPackageManager } = await getHostManagers();
   const manager = new DefaultPackageManager({ cwd: agentDir, agentDir, settingsManager, builtinExtensions: builtins });
   // Settings must not install missing packages on the UI or agent startup path.
   return manager.resolve(async () => 'skip');
@@ -315,24 +316,22 @@ export async function prepareHostExtensions(directory: string, role: string) {
 
 export type PreparedExtensions = Awaited<ReturnType<typeof prepareHostExtensions>>;
 
-// Ask Pi whether "--" separates options or is itself a value. Probe the
-// end of argv the same way: if a trailing option would consume "--", leave
-// that option last so it cannot swallow our flags or lose its diagnostic.
-function endOfOptions(args: string[]) {
-  let start = 0;
-  for (let i = 0; i <= args.length; i++) {
-    if (i < args.length && args[i] !== '--') continue;
-    const { messages } = parsePiArgs([...args.slice(start, i), '--', '--no-extensions']);
-    if (messages.at(-1) === '--no-extensions') return i;
-    start = i + 1;
-  }
-  return args.length - 1;
+// Pi owns argv, explicit paths and project trust. The launch can prewarm a
+// Bash bridge for the first binding only. Session switches get fresh adapters.
+export function executionResourcePlan(input: string[], defaultDirectory: string, role = process.env.PI_N_MODE,
+  prepared?: PreparedExtensions) {
+  return (context: CliResourceContext) => {
+    const initial = prepared;
+    prepared = undefined;
+    return executionResources(input, defaultDirectory, role, initial, context);
+  };
 }
 
 export async function executionResources(input: string[], defaultDirectory: string, role = process.env.PI_N_MODE,
-  prepared?: PreparedExtensions) {
+  prepared?: PreparedExtensions, context?: CliResourceContext) {
   const { args, agentDir } = resolvePiCliInput(input);
   const directory = agentDir ?? defaultDirectory;
+  const cwd = context?.cwd ?? process.cwd();
   // Standalone main-composer commands share Direct's settings surface, not
   // the foreground-only policy of a Compile node or Merger.
   const mainCommands = !process.env.PI_N_AGENT_KIND && process.env.PI_N_COMMAND_PROJECT !== undefined;
@@ -359,17 +358,21 @@ export async function executionResources(input: string[], defaultDirectory: stri
     name: workspacePolicyName,
     factory: bashTimeoutBridge ? createWorkspacePolicy(bashTimeoutBridge) : workspacePolicy,
   }];
-  if ((role === 'planner' || role === 'node') && parsed.mode === 'rpc') {
-    extensionFactories.push(composerCommandsExtension);
+  if (parsed.mode === 'rpc') {
+    extensionFactories.push(rpcQueueExtension);
+    if (role === 'planner' || role === 'node') extensionFactories.push(composerCommandsExtension);
   }
   const extensions: string[] = [];
   const skills: string[] = [];
   const allowed = (role === 'planner' || role === 'node') && (discoverExtensions || discoverSkills);
   if (allowed) {
     const projectTrusted = parsed.projectTrustOverride ?? false;
-    assertCurrentPiDirectories(process.cwd(), directory, projectTrusted);
-    const settingsManager = SettingsManager.create(process.cwd(), directory, { projectTrusted });
-    const manager = new DefaultPackageManager({ cwd: process.cwd(), agentDir: directory, settingsManager, builtinExtensions: builtins });
+    // A bound session may have resolved trust through a remembered decision,
+    // a prompt or an extension. A standalone preview has only explicit flags.
+    if (!context) assertCurrentPiDirectories(cwd, directory, projectTrusted);
+    const settingsManager = context?.settingsManager ?? SettingsManager.create(cwd, directory, { projectTrusted });
+    const { DefaultPackageManager } = await getHostManagers();
+    const manager = new DefaultPackageManager({ cwd, agentDir: directory, settingsManager, builtinExtensions: builtins });
     // Independent discovery only. Both inputs remain fresh for this binding;
     // precedence and factory initialization are applied after both complete.
     const [global, local] = await Promise.all([resolveGlobal(), manager.resolve(async () => 'skip')]);
@@ -470,19 +473,19 @@ export async function executionResources(input: string[], defaultDirectory: stri
     const discovery = discoveryExtensions(codeMode, directory, globalAgentDir, bridge, simpleTimeoutEnabled,
       openaiCodeModeOnly(preferences));
     const index = extensions.indexOf('builtin:codemode');
-    if (codeMode === 'auto' && index >= 0) {
+    if (discoverExtensions && codeMode === 'auto') {
       // Preserve Pi's built-in opt-out and replacement semantics.
       extensionFactories.push({ name: 'codemode', builtin: true, replaceable: true, factory: discovery.codemode });
     } else if (discoverExtensions && codeMode !== 'auto') {
       if (index >= 0) extensions.splice(index, 1);
       extensionFactories.push({ name: 'pi-n-codemode', replaceable: true, factory: discovery.codemode });
     }
-    if (extensions.includes('builtin:mcp')) {
+    // Bind a replacement for Pi's built-in, leaving activation to the paths
+    // selected after trust resolution. Pi delays built-ins until its final pass.
+    if (discoverExtensions && !parsed.noMcp) {
+      extensionFactories.push({ name: 'mcp', builtin: true, replaceable: true, factory: discovery.mcp });
+    } else if (extensions.includes('builtin:mcp')) {
       extensions.splice(extensions.indexOf('builtin:mcp'), 1);
-      // Pi's --no-mcp filter applies only to builtin:mcp, not our inline replacement.
-      // Pi omits a replaceable extension when another extension supplies /mcp.
-      // Its session_start handler would otherwise connect a second client.
-      if (!parsed.noMcp) extensionFactories.push({ name: 'pi-n-mcp', replaceable: true, factory: discovery.mcp });
     }
   }
   if (simpleTimeoutEnabled && bashTimeoutBridge) {
@@ -501,12 +504,5 @@ export async function executionResources(input: string[], defaultDirectory: stri
     extensions.push(bundledGoalRail);
   }
   extensions.push(bundledTrim);
-  // Keep explicit CLI resources first, before our selection and mandatory trim.
-  const optionsEnd = endOfOptions(args);
-  return {
-    // Only explicit, selected resources reach Pi; no automatic second loading.
-    args: [...(agentDir ? ['--agent-dir', agentDir] : []), ...args.slice(0, optionsEnd), '--no-extensions', '--no-skills',
-      ...extensions.flatMap(path => ['--extension', path]), ...skills.flatMap(path => ['--skill', path]), ...args.slice(optionsEnd)],
-    extensionFactories,
-  };
+  return { extensions, skills, extensionFactories };
 }

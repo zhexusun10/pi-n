@@ -334,7 +334,8 @@ impl ControlRequest {
         let worker_execution = execution;
         let worker_previous = previous;
         let worker_config = config;
-        let worker_instruction = crate::engine::rpc_prompt(instruction.trim(), self.literal_slash.unwrap_or_default()).into_owned();
+        let worker_instruction = instruction.trim().to_owned();
+        let literal_slash = self.literal_slash.unwrap_or_default();
         let worker_images = images;
         let spawned =
             thread::Builder::new()
@@ -346,7 +347,7 @@ impl ControlRequest {
                             crate::graph_merge::continue_merger_for_node_scoped(
                                 &worker_previous,
                                 &worker_execution,
-                                &worker_instruction,
+                                crate::engine::PiPrompt { text: &worker_instruction, literal_slash },
                                 worker_images.as_deref(),
                                 &worker_config,
                                 &session_dir,

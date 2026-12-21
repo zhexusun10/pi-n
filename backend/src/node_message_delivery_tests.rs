@@ -260,7 +260,8 @@ print(json.dumps({'type':'tool_execution_start'}), flush=True)
 for index, expected in enumerate(['stale browser message', 'same', 'same']):
     message = json.loads(sys.stdin.readline())
     assert message['streamingBehavior'] == 'steer'
-    assert message['message'] == expected + '\n\n<pi-n-node-steer-id>' + message['id'] + '</pi-n-node-steer-id>'
+    frame = json.loads(message['message'].removeprefix('\0pi-n-v1:'))
+    assert frame == dict(kind='queue', text=expected, literal=False, requestId=message['id'], planner=False)
     assert message['images'][0]['data'] == str(index)
     # A long tool turn may not acknowledge promptly. Control must return after
     # delivery instead of blocking the HTTP worker on this response.
@@ -314,7 +315,7 @@ sys.stdin.read()
                 role: crate::engine::PiRole::NodeAgent,
                 config: &config,
                 cwd: &repository,
-                task: "original",
+                task: "original".into(),
                 session_dir: &root.join("sessions").join(&job.execution.id),
                 extension: None,
                 tools: None,

@@ -40,7 +40,7 @@ pub(super) fn run_validated_merger(
     mut validate: impl FnMut() -> Result<(), ResolutionError>,
 ) -> Result<(), String> {
     let _operation = process_control::OperationControl::begin()?;
-    let mut task = request.task.to_owned();
+    let mut repair = String::new();
     for turn in 0..=MAX_REPAIR_TURNS {
         process_control::check_current_owner_stop()?;
         let mut output_error = None;
@@ -49,7 +49,7 @@ pub(super) fn run_validated_merger(
                 role: request.role,
                 config: request.config,
                 cwd: request.cwd,
-                task: &task,
+                task: if turn == 0 { request.task } else { repair.as_str().into() },
                 session_dir: request.session_dir,
                 extension: request.extension,
                 tools: request.tools,
@@ -82,7 +82,7 @@ pub(super) fn run_validated_merger(
                         "Merger validation still failed after {MAX_REPAIR_TURNS} repair turns: {error}"
                     ));
                 }
-                task = format!(
+                repair = format!(
                     "Merge validation failed:\n\n{error}\n\nFix the remaining issue."
                 );
                 output(format!(

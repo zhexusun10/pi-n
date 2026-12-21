@@ -131,6 +131,7 @@ try {
     // In production Pi resolves the registry and project settings before
     // session_start. This standalone fixture has no enclosing session.
     loaded.runtime.getSettings = () => ({});
+    loaded.runtime.getActiveTools = () => [];
     loaded.runtime.getAllTools = () => ["bash", "read", "write", "edit", "find", "grep", "ls"]
       .map(name => ({ name, sourceInfo: { source: "builtin" } })) as ReturnType<typeof loaded.runtime.getAllTools>;
     for (const hook of loaded.extensions.at(-1)?.handlers.get("session_start") ?? []) {

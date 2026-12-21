@@ -820,7 +820,7 @@ mod tests {
             role: crate::engine::PiRole::Planner,
             config: &config,
             cwd: root.path(),
-            task: "inspect",
+            task: "inspect".into(),
             session_dir: &root.path().join("planner-sessions").join(&run),
             extension: None,
             tools: None,

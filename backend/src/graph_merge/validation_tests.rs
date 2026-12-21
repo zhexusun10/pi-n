@@ -446,7 +446,7 @@ fn simple_turn(
             role: PiRole::Merger,
             config: &config,
             cwd: temp.path(),
-            task: "repair",
+            task: "repair".into(),
             session_dir: &session,
             extension: None,
             tools: None,

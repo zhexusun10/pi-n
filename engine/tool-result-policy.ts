@@ -259,8 +259,9 @@ export function bindToolResults(session: AgentSession, applies: () => boolean) {
       // two calls share an ID or the original tool returned a frozen object.
       commits.set(result.content, { snapshot: result, failed: filtered.failed });
     }
-    // A rejected review cannot undo a committed file mutation.
-    if (!decision.execution.replacement && decision.execution.status === 'completed' && decision.verdict === 'failed' &&
+    // Keep the backend's before/after samples when review fails after a
+    // successful write or edit, including one executed by an extension.
+    if (decision.execution.status === 'completed' && decision.verdict === 'failed' &&
         (toolCall.name === 'write' || toolCall.name === 'edit')) {
       appliedMutations.set(result.content, toolCall.id);
     }

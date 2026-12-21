@@ -303,16 +303,10 @@ impl ControlRequest {
                 .filter(|planning| planning.status.as_deref() == Some("running"))
                 .map(|planning| planning.planning_id.clone())
                 .ok_or_else(ApiError::planner_inactive)?;
-            // Do not alter slash-command parsing; handled commands have an RPC
-            // disposition but no user message whose consumption can be marked.
-            let transport = if command {
-                message
-            } else {
-                format!("{message}{}", planner_steer_marker(&id))
-            };
             let reservation = crate::engine::mailbox::Reservation::planner(
                 planner_run,
-                &crate::engine::rpc_prompt(&transport, self.literal_slash.unwrap_or_default()),
+                &message,
+                self.literal_slash.unwrap_or_default(),
                 images.as_deref(),
                 &id,
                 self.streaming_behavior.unwrap_or_default(),
@@ -323,6 +317,7 @@ impl ControlRequest {
                 events.push(EventKind::PlannerReworkNoteInjected);
             }
             events.push(EventKind::PlannerSteerSubmitted {
+                receipt_in_metadata: true,
                 planning_id: planning_id.clone(),
                 request_id: id.clone(),
                 instruction: instruction.trim().to_string(),
@@ -492,7 +487,8 @@ impl ControlRequest {
         // still serialized with withdrawal. A failed transaction drops the lease.
         let reservation = crate::engine::mailbox::Reservation::node(
             &execution_id,
-            &crate::engine::rpc_prompt(instruction.trim(), self.literal_slash.unwrap_or_default()),
+            instruction.trim(),
+            self.literal_slash.unwrap_or_default(),
             images.as_deref(),
             &request_id,
             self.streaming_behavior.unwrap_or_default(),

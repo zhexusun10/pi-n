@@ -88,7 +88,8 @@ async function open({ params, client, method, signal }, v2 = false) {
   if (!create) {
     if (fork && v2 && (previous?.active || previous?.syncing || previous?.mode === 'compile')) throw invalid('Only idle Direct sessions can be forked');
     if (fork && params.cursorId != null && (!v2 || params.cursorId !== previous?.cursorId)) throw invalid('Only the latest end cursor is supported');
-    const { SessionManager } = await import('../pi-compat.ts');
+    const { getHostManagers } = await import('../pi-compat.ts');
+    const { SessionManager } = await getHostManagers();
     // Never interpret a client-supplied sessionId as a path or a prefix.
     file = SessionManager.findById(cwd, params.sessionId, directory);
     plannerFile = SessionManager.findById(cwd, params.sessionId, plannerDirectory);
@@ -188,7 +189,8 @@ for (const app of [v1, v2]) {
     .onNotification('session/cancel', ({ params }) => sessions.get(params.sessionId)?.cancel())
     .onRequest('session/list', async ({ params }) => {
       requireAccess();
-      const { SessionManager } = await import('../pi-compat.ts');
+      const { getHostManagers } = await import('../pi-compat.ts');
+      const { SessionManager } = await getHostManagers();
       const list = dir => params.cwd ? SessionManager.list(project(params.cwd), dir) : SessionManager.listAll(dir);
       const history = await list(directory);
       if (statSync(plannerDirectory, { throwIfNoEntry: false })) history.push(...await list(plannerDirectory));

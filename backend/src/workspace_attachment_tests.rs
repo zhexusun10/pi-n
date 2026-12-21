@@ -801,6 +801,7 @@ fn graph_planner_images_persist_under_run_attachments_and_support_session_branch
         &cwd,
         "Refine spacing",
         None,
+        &Default::default(),
     )
     .unwrap();
     assert!(!followup_branch.first_user_turn);
@@ -812,6 +813,7 @@ fn graph_planner_images_persist_under_run_attachments_and_support_session_branch
         &cwd,
         "Implement this layout",
         None,
+        &Default::default(),
     )
     .unwrap();
     assert!(initial_branch.first_user_turn);

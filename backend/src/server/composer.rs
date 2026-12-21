@@ -260,8 +260,7 @@ fn queue_action(body: &Value, service: &Arc<Service>, send_now: bool) -> ApiResu
             }) {
                 return Err(ApiError::conflict("This message is no longer queued"));
             }
-            let action = if send_now { "send" } else { "withdraw" };
-            json!({"type":"prompt", "streamingBehavior":"pi-n-queue-action", "message":format!("{action} {id}")})
+            crate::engine::mailbox::queue_action(id, send_now)
         } else {
             json!({"type":"clear_queue"})
         };
@@ -383,6 +382,7 @@ fn record_withdrawal(
                         request_id,
                         instruction,
                         images,
+                        ..
                     } => {
                         if planner_steer_status(&runtime.state, planning_id, request_id)
                             .is_some_and(|status| {
@@ -579,6 +579,7 @@ mod tests {
         for id in &ids {
             runtime
                 .emit(EventKind::PlannerSteerSubmitted {
+                    receipt_in_metadata: true,
                     planning_id: "plan".into(),
                     request_id: id.clone(),
                     instruction: "same".into(),

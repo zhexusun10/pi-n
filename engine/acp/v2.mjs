@@ -88,7 +88,8 @@ export class Session extends BaseSession {
       }
       if (!restored && params.configOptions?.length) this.defaults(params);
       if (restored || params.replayFrom) {
-        const { SessionManager } = await import('../pi-compat.ts');
+        const { getHostManagers } = await import('../pi-compat.ts');
+        const { SessionManager } = await getHostManagers();
         const { file, directory, plannerFile, plannerDirectory } = this.options;
         const load = (path, dir) => path && (path === restored?.getSessionFile() ? restored : SessionManager.open(path, dir));
         // Both contexts belong to the same ACP session for retry purposes,

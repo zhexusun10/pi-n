@@ -71,6 +71,7 @@ fn planner_steer_tracks_rpc_and_consumption_by_identity_across_replay() {
         for id in [&first, &second] {
             runtime
                 .emit(EventKind::PlannerSteerSubmitted {
+                    receipt_in_metadata: true,
                     planning_id: planning_id.clone(),
                     request_id: id.clone(),
                     instruction: "same instruction".into(),
@@ -107,7 +108,7 @@ fn planner_steer_tracks_rpc_and_consumption_by_identity_across_replay() {
         &service,
         &run_id,
         &planning_id,
-        &user(format!("quoted{}", planner_steer_marker(&first))),
+        &user(format!("quoted\n\n<pi-n-steer-id>{first}</pi-n-steer-id>")),
     );
     let mismatched = serde_json::json!({
         "type":"message_start", "piNRequestId":second,
@@ -157,7 +158,7 @@ pathlib.Path({received:?}).write_text(json.dumps(command))
 print(json.dumps({{'type':'response','command':'prompt','id':command['id'],'success':True,'data':{{'disposition':'queued'}}}}), flush=True)
 while not pathlib.Path({release:?}).exists(): time.sleep(0.01)
 print(json.dumps({{'type':'tool_execution_end','toolCallId':'tool','toolName':'bash'}}), flush=True)
-body = command['message'].removeprefix('\0pi-n-literal-slash:').rsplit('\n\n<pi-n-steer-id>', 1)[0]
+body = json.loads(command['message'].removeprefix('\0pi-n-v1:'))['text']
 message = {{'role':'user','piNPlannerSteerId':command['id'],'content':[{{'type':'text','text':body}}]}}
 for event in ['message_start', 'message_end']:
     print(json.dumps({{'type':event,'piNRequestId':command['id'],'message':message}}), flush=True)
@@ -180,7 +181,7 @@ sys.stdin.read()
                     role: crate::engine::PiRole::Planner,
                     config: &config,
                     cwd: &root,
-                    task: "goal",
+                    task: "goal".into(),
                     session_dir: &session,
                     extension: None,
                     tools: None,
@@ -239,9 +240,11 @@ sys.stdin.read()
     assert_eq!(result.unwrap(), "done");
     let command: serde_json::Value = serde_json::from_slice(&fs::read(received).unwrap()).unwrap();
     assert_eq!(command["id"], id);
-    let prefix = if literal { "\0pi-n-literal-slash:" } else { "" };
-    assert_eq!(command["message"], format!("{prefix}{text}{}", planner_steer_marker(&id)));
     assert_eq!(command["streamingBehavior"], if literal { "followUp" } else { "steer" });
+    let data = command["message"].as_str().unwrap().strip_prefix("\0pi-n-v1:").unwrap();
+    assert_eq!(serde_json::from_str::<serde_json::Value>(data).unwrap(), serde_json::json!({
+        "kind": "queue", "text": text, "literal": literal, "requestId": id, "planner": true
+    }));
     let runtime = service.runtime.lock().unwrap();
     assert_eq!(
         planner_steer_status(&runtime.state, &planning_id, &id).as_deref(),
@@ -272,6 +275,7 @@ fn planner_ack_timeout_is_unknown_and_a_late_ack_can_still_resolve_it() {
         .lock()
         .unwrap()
         .emit(EventKind::PlannerSteerSubmitted {
+            receipt_in_metadata: true,
             planning_id: planning_id.clone(),
             request_id: id.clone(),
             instruction: "inspect".into(),
@@ -307,6 +311,7 @@ fn retrying_without_images_is_idempotent_for_an_empty_image_list() {
         .lock()
         .unwrap()
         .emit(EventKind::PlannerSteerSubmitted {
+            receipt_in_metadata: true,
             planning_id: planning_id.clone(),
             request_id: id.clone(),
             instruction: "inspect".into(),
@@ -346,6 +351,7 @@ fn planner_rejection_is_durable_and_is_not_mistaken_for_a_queued_message() {
         .lock()
         .unwrap()
         .emit(EventKind::PlannerSteerSubmitted {
+            receipt_in_metadata: true,
             planning_id: planning_id.clone(),
             request_id: id.clone(),
             instruction: "inspect".into(),

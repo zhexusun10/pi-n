@@ -819,7 +819,7 @@ fn literal_slash_follows_the_exact_direct_input_across_restart_and_retry() {
     runtime.resume_node("task").unwrap();
     let retry = runtime.jobs().unwrap().remove(0);
     assert!(retry.literal_slash);
-    assert_eq!(crate::engine::rpc_prompt(&retry.task, retry.literal_slash), format!("\0pi-n-literal-slash:{text}"));
+    assert_eq!(retry.task, text);
     consume_input(&mut runtime, &retry);
     runtime.finish(&retry.execution, Ok((String::new(), "done".into()))).unwrap();
     for literal in [false, true] {

@@ -571,17 +571,20 @@ pub fn steer_nowait(
     send_steer(execution_id, instruction, images, false, None)
 }
 
-/// Node/Merger IDs are stripped by the adapter before extension input hooks,
-/// then attached to the actual queued message object, not its mutable text.
+/// Node and Merger receipts travel separately from the user message.
 pub fn steer_node_with_id(
     execution_id: &str,
     instruction: &str,
     images: Option<Vec<crate::model::ImageAttachment>>,
     request_id: &str,
 ) -> Result<(), String> {
-    let transport =
-        format!("{instruction}\n\n<pi-n-node-steer-id>{request_id}</pi-n-node-steer-id>");
-    send_steer(execution_id, &transport, images, false, Some(request_id))
+    send_steer(
+        execution_id,
+        instruction,
+        images,
+        false,
+        Some((request_id, mailbox::Delivery::Node(Default::default()))),
+    )
 }
 
 /// The Planner's durable request ID also identifies Pi's asynchronous response.
@@ -596,18 +599,8 @@ pub fn steer_planner_for_run_with_id(
         instruction,
         images,
         false,
-        Some(request_id),
+        Some((request_id, mailbox::Delivery::Planner(Default::default()))),
     )
-}
-
-// Private RPC framing only. The host removes this prefix before Pi parses
-// commands, expands templates or writes the user turn into its session.
-pub(crate) fn rpc_prompt(text: &str, literal_slash: bool) -> std::borrow::Cow<'_, str> {
-    if literal_slash {
-        format!("\0pi-n-literal-slash:{text}").into()
-    } else {
-        text.into()
-    }
 }
 
 fn send_steer(
@@ -615,18 +608,20 @@ fn send_steer(
     instruction: &str,
     images: Option<Vec<crate::model::ImageAttachment>>,
     acknowledge: bool,
-    request_id: Option<&str>,
+    receipt: Option<(&str, mailbox::Delivery)>,
 ) -> Result<(), String> {
-    let id = request_id
-        .map(str::to_owned)
-        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+    let (id, delivery) = match receipt {
+        Some((id, delivery)) => (id.to_owned(), delivery),
+        None => (uuid::Uuid::new_v4().to_string(), mailbox::Delivery::Plain),
+    };
     let reserve = |reply| {
         mailbox::Reservation::reserve(
             execution_id,
             instruction,
+            false,
             images.as_deref(),
             &id,
-            crate::api_contract::StreamingBehavior::Steer,
+            delivery,
             reply,
         )
     };
@@ -856,11 +851,25 @@ impl PiModelConfig {
     }
 }
 
+/// The caller owns the original text and whether a slash is literal. Only the
+/// RPC mailbox encodes those fields, after the execution transport is chosen.
+#[derive(Clone, Copy)]
+pub struct PiPrompt<'a> {
+    pub text: &'a str,
+    pub literal_slash: bool,
+}
+
+impl<'a> From<&'a str> for PiPrompt<'a> {
+    fn from(text: &'a str) -> Self {
+        Self { text, literal_slash: false }
+    }
+}
+
 pub struct PiRequest<'request> {
     pub role: PiRole,
     pub config: &'request Config,
     pub cwd: &'request Path,
-    pub task: &'request str,
+    pub task: PiPrompt<'request>,
     pub session_dir: &'request Path,
     pub extension: Option<&'request Path>,
     /// Optional Node tool selection. An empty list disables tools for any role.
@@ -1606,7 +1615,7 @@ fn run_pi_with_timeout(
             // Closing stdin asks RPC Pi to shut down cleanly after agent_end.
         });
     } else {
-        let task = request.task.as_bytes().to_vec();
+        let task = request.task.text.as_bytes().to_vec();
         // Large tasks can fill the pipe before an unresponsive child reads stdin.
         thread::spawn(move || {
             let _ = input_sender.send(stdin.write_all(&task));
@@ -2629,7 +2638,7 @@ pub fn execute(
     run_id: &str,
     config: &Config,
     execution: &Execution,
-    task: &str,
+    task: PiPrompt<'_>,
     feedback_source: bool,
     agent_kind: AgentKind,
     resume_execution_id: Option<&str>,
@@ -2641,7 +2650,7 @@ pub fn execute(
 ) -> Result<String, String> {
     #[cfg(feature = "fixture")]
     if config.engine == crate::fixture::ENGINE {
-        return crate::fixture::execute(execution, task, feedback_source, on_output);
+        return crate::fixture::execute(execution, task.text, feedback_source, on_output);
     }
     if agent_kind == AgentKind::Serial
         && !source_native_agent(
@@ -2656,9 +2665,9 @@ pub fn execute(
         );
     }
     let task = if continuation {
-        "__pi_n_continue_interrupted__".to_string()
+        "__pi_n_continue_interrupted__".into()
     } else {
-        task.into()
+        task
     };
     let session_dir = root
         .join("sessions")
@@ -2695,7 +2704,7 @@ pub fn execute(
             role: PiRole::NodeAgent,
             config: &effective_config,
             cwd: Path::new(&execution.worktree),
-            task: &task,
+            task,
             session_dir: &session_dir,
             extension: None,
             tools: None,
@@ -2790,7 +2799,7 @@ pub fn repair_feedback_verdict(
             run_id,
             config,
             execution,
-            prompt,
+            prompt.into(),
             true,
             agent_kind,
             resume_execution_id,

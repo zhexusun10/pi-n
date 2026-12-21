@@ -3,10 +3,10 @@ import { test } from 'node:test';
 import { withBackgroundCodemode } from '../engine/codemode-background.ts';
 import { ToolCallIds } from '../engine/tool-call-identity.ts';
 import {
-  createBashTimeoutBridge, createCodemodeExtension, executionToolCallId, installQueueIdentity, obj, type ExtensionAPI,
+  createBashTimeoutBridge, createCodemodeExtension, executionToolCallId, obj, type ExtensionAPI,
 } from '../engine/pi-compat.ts';
 import { fauxAssistantMessage, fauxToolCall } from '../pi/packages/ai/src/index.ts';
-import { createHarness, getMessageText, getToolResult, type Harness } from '../pi/packages/coding-agent/test/suite/harness.ts';
+import { createHarness, getMessageText, getToolResult, type Harness } from './fixtures/pi-session.ts';
 
 function meter(pi: ExtensionAPI) {
   pi.registerTool({
@@ -125,11 +125,11 @@ test('a late extension child keeps its original RPC owner after Pi reuses the ro
 });
 
 for (const edit of ['reverse', 'remove-first']) test(`Code Mode keeps streamed IDs after message_end ${edit}`, { timeout: 10000 }, async t => {
-  t.after(installQueueIdentity());
   const bridge = createBashTimeoutBridge('direct');
   const reached = Promise.withResolvers<void>(), resume = Promise.withResolvers<void>();
   const incoming: string[] = [];
   const h = await createHarness({
+    host: { transport: 'mailbox' },
     initialActiveToolNames: ['codemode', 'meter'],
     extensionFactories: [
       pi => { pi.on('message_end', async ({ message }) => {
@@ -364,8 +364,7 @@ test('Code Mode progress and final child IDs follow the same alias on a reused p
 });
 
 test('plain RPC projects reused IDs across turns without rewriting provider or persisted call/result pairs', async t => {
-  t.after(installQueueIdentity());
-  const h = await createHarness({ initialActiveToolNames: ['meter'], extensionFactories: [meter] });
+  const h = await createHarness({ host: { transport: 'mailbox' }, initialActiveToolNames: ['meter'], extensionFactories: [meter] });
   t.after(h.cleanup);
   await h.session.bindExtensions({ mode: 'rpc' });
   const reply = (tag: string) => fauxAssistantMessage(fauxToolCall('meter', { tag }, { id: 'dup' }), { stopReason: 'toolUse' });

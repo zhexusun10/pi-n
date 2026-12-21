@@ -27,19 +27,18 @@ else if (action === 'check') await check();
 else throw new Error('Expected emit or check');
 
 async function emit() {
-  const { createHarness } = await import('../../pi/packages/coding-agent/test/suite/harness.ts');
-  const { SessionManager } = await import('../../pi/packages/coding-agent/src/index.ts');
+  const { createHarness } = await import('./pi-session.ts');
   const { fauxAssistantMessage, fauxToolCall } = await import('../../pi/packages/ai/src/index.ts');
   const { writeRawStdout, waitForRawStdoutBackpressure } = await import('../../pi/packages/coding-agent/src/core/output-guard.ts');
   const { toJsonEvent } = await import('../../pi/packages/coding-agent/src/modes/json-event.ts');
   const { serializeJsonLine } = await import('../../pi/packages/coding-agent/src/modes/rpc/jsonl.ts');
-  const { installQueueIdentity, createBashTimeoutBridge, loadBundledSimpleTimeout, createCodemodeExtension, obj } = await import('../../engine/pi-compat.ts');
+  const { getHostManagers, createBashTimeoutBridge, loadBundledSimpleTimeout, createCodemodeExtension, obj } = await import('../../engine/pi-compat.ts');
   const { withBackgroundCodemode } = await import('../../engine/codemode-background.ts');
   const { bindBashOutputDirectory } = await import('../../engine/bash-output-path.mjs');
   process.env.PI_TIMEOUT_SETTINGS = join(dir, 'timer.json');
   bindBashOutputDirectory({ mode: 'rpc', sessionDir: dir });
-  const restore = installQueueIdentity();
   const bridge = createBashTimeoutBridge('direct');
+  const { SessionManager } = await getHostManagers();
   const manager = SessionManager.create(dir, dir);
   const charge = input => {
     const base = fauxAssistantMessage('').usage;
@@ -47,7 +46,7 @@ async function emit() {
   };
   let scenario, ready, release, reviewing, resume, filtered;
   let child = 0;
-  const h = await createHarness({ sessionManager: manager, initialActiveToolNames: ['bash'],
+  const h = await createHarness({ host: { transport: 'mailbox' }, sessionManager: manager, initialActiveToolNames: ['bash'],
     extensionFactories: [
       await loadBundledSimpleTimeout(bridge),
       pi => createCodemodeExtension()(withBackgroundCodemode(pi, bridge, true)),
@@ -171,7 +170,7 @@ async function emit() {
     const { createWorkspacePolicy } = await import('../../engine/prompt-extension.ts');
     process.env.PI_N_MODE = 'node';
     process.env.PI_N_AGENT_KIND = 'serial';
-    const reopened = await createHarness({ sessionManager: SessionManager.open(manager.getSessionFile()),
+    const reopened = await createHarness({ host: { transport: 'mailbox' }, sessionManager: SessionManager.open(manager.getSessionFile()),
       extensionFactories: [createWorkspacePolicy()] });
     try {
       reopened.session.subscribe(event => writeRawStdout(serializeJsonLine(toJsonEvent(event))));
@@ -193,7 +192,6 @@ async function emit() {
     resume?.resolve();
     await bridge.jobs?.shutdown();
     h.cleanup();
-    restore();
   }
 }
 

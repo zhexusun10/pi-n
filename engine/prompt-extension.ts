@@ -4,7 +4,7 @@ import { feedbackInputContext } from './feedback-input.ts';
 import { goalContext } from './goal.ts';
 import { createTrackedWriteToolDefinition, registerWorkspaceTools } from './workspace-tools.ts';
 import { registerToolFileEvidence } from './tool-file-evidence.ts';
-import { executionFacts, markWorkspaceTool } from './tool-outcome.ts';
+import { executionFacts } from './tool-outcome.ts';
 import { launchId, undeliveredJobs } from './job-events.ts';
 import { managedLaunch, managedBashOptions, managedBashCommand } from './launch-binding.mjs';
 import {
@@ -12,6 +12,7 @@ import {
   createBashToolDefinition,
   createLocalBashOperations,
   piBashOptions,
+  registerWorkspaceAdapter,
   stoppedBackgroundJobs,
   type BashToolOptions,
   type BashTimeoutBridge,
@@ -33,12 +34,25 @@ function findLastIndex<T>(items: readonly T[], predicate: (item: T) => boolean):
 
 export function createWorkspacePolicy(bashTimeoutBridge?: BashTimeoutBridge) {
   return function workspacePolicy(pi: ExtensionAPI, phase?: 'bound') {
-  // Pi chooses the effective built-ins after loading all extensions. A home
-  // Planner is already running when it receives its workspace on admission.
-  function onBind(bind: (manager?: object) => void) {
-    pi.on('session_start', (_, ctx) => bind(ctx.sessionManager));
-    if (phase === 'bound') bind();
+  // Pi resolves built-ins and replacements after loading the factories. An
+  // earlier extension can start a turn inside session_start. Bind before Pi
+  // snapshots that turn's tools, even if our session_start is still waiting.
+  const adapters: ((manager?: object) => void)[] = [];
+  function bindTools(manager?: object) {
+    for (const install of adapters) install(manager);
   }
+  let startup: 'pending' | 'early' | 'bound' = phase ?? 'pending';
+  const stopEarlyBind = startup === 'pending' ? pi.on('before_agent_start', (_, ctx) => {
+    if (startup !== 'pending') return;
+    bindTools(ctx.sessionManager);
+    startup = 'early';
+  }) : undefined;
+  pi.on('session_start', (_, ctx) => {
+    // A later rebind refreshes the session's shell settings.
+    if (startup !== 'early') bindTools(ctx.sessionManager);
+    startup = 'bound';
+    stopEarlyBind?.();
+  });
   const continuation = process.env.PI_N_CONTINUE_INTERRUPTED === 'true';
   const cwd = process.cwd();
   registerToolFileEvidence(pi);
@@ -233,7 +247,7 @@ export function createWorkspacePolicy(bashTimeoutBridge?: BashTimeoutBridge) {
   if (graph && !project) throw new Error('Graph execution is missing its host-owned project binding');
   if (activePaths && project) {
     const alias = process.env.PI_N_SOURCE_ALIAS || project;
-    onBind(() => registerWorkspaceTools(pi, activePaths.root, project, alias, view));
+    adapters.push(() => registerWorkspaceTools(pi, activePaths.root, project, alias, view));
 
     // Normalize model-facing paths only; never change stored files, tool input
     // contents, provider signatures, or image bytes.
@@ -254,7 +268,7 @@ export function createWorkspacePolicy(bashTimeoutBridge?: BashTimeoutBridge) {
       if (content !== message.content) return { message: { ...message, content } };
     });
   } else if (process.env.PI_N_MODE === 'node') {
-    pi.on('session_start', () => {
+    adapters.push(() => {
       // The source session may supply its own write tool. Only wrap Pi's
       // built-in, and inherit the session's existing tool selection.
       if (pi.getAllTools().some(tool => tool.name === 'write' && tool.sourceInfo.source === 'builtin')) {
@@ -262,10 +276,10 @@ export function createWorkspacePolicy(bashTimeoutBridge?: BashTimeoutBridge) {
         const render = write.renderResult;
         // The native renderer expects no details. The creation flag belongs
         // to the file activity record, including when writes overlap Bash.
-        pi.registerTool<typeof write.parameters, { piNCreatedFile: boolean } | undefined>(markWorkspaceTool({
-          ...write, defaultActive: false,
+        registerWorkspaceAdapter<typeof write.parameters, { piNCreatedFile: boolean } | undefined>(pi, {
+          ...write,
           renderResult: render && ((result, ...rest) => render({ ...result, details: undefined }, ...rest)),
-        }));
+        });
       }
     });
   }
@@ -302,9 +316,8 @@ export function createWorkspacePolicy(bashTimeoutBridge?: BashTimeoutBridge) {
 
     const registerBashTool = (policy?: BashTimeoutPolicy) => {
       const tool = policy?.(scope, view) ?? createBashToolDefinition(cwd, { ...piBashOptions(pi), ...scope });
-      pi.registerTool(markWorkspaceTool<typeof tool>({
+      registerWorkspaceAdapter(pi, {
         ...tool,
-        defaultActive: false,
         async execute(...[id, params, signal, onUpdate, ctx]: Parameters<typeof tool.execute>) {
           try {
             const result = await tool.execute(id, params, signal,
@@ -318,14 +331,16 @@ export function createWorkspacePolicy(bashTimeoutBridge?: BashTimeoutBridge) {
             throw error;
           }
         },
-      }));
+      });
     };
-    onBind(manager => {
+    adapters.push(manager => {
       if (!canAdaptBash(pi, manager)) return;
       registerBashTool(bashTimeoutBridge?.getPolicy());
       bashTimeoutBridge?.setBashHost(registerBashTool);
     });
   }
+  // A home Planner receives its workspace after startup, on Run admission.
+  if (phase === 'bound') bindTools();
   };
 }
 

@@ -56,6 +56,9 @@ export function discoveryExtensions(preference: CodeMode, directory: string, glo
   bridge: BashTimeoutBridge, shared: boolean, openaiCodeModeOnly = true) {
   let mode = preference;
   let syncCommand: ((ctx: ExtensionContext, active?: boolean) => void) | undefined;
+  let canSwitchOff = false;
+  let syncDraftMcp: (() => void) | undefined;
+  let automaticSearch = false;
   let projectMcp: ProjectMcp | undefined;
   let unbind: (() => void) | undefined;
   // Rebinding the same session keeps its pending edits and search decision.
@@ -85,6 +88,10 @@ export function discoveryExtensions(preference: CodeMode, directory: string, glo
         }
         previouslyActive.clear();
         projectMcp?.(options, projection, fallback);
+      }, () => {
+        // If an extension deactivates search, its next activation is its own.
+        if (automaticSearch && !pi.getActiveTools().includes('tool_search')) automaticSearch = false;
+        syncCommand?.(ctx);
       });
   }
 
@@ -148,6 +155,7 @@ export function discoveryExtensions(preference: CodeMode, directory: string, glo
     pi.on('session_start', (_, ctx) => {
       const restored = restoreCodeMode(ctx.sessionManager);
       saved = !!restored;
+      canSwitchOff = !saved && openaiCodeModeOnly && preference === 'off';
       if (!shared && bridge.allowBackground) {
         syncCommand = (ctx, active) => syncScriptJobCommand(pi, bridge, ctx, active ?? projecting);
       }
@@ -175,6 +183,7 @@ export function discoveryExtensions(preference: CodeMode, directory: string, glo
       const next = initialMode(model.provider);
       if (next === mode) return;
       activate(ctx, next);
+      syncDraftMcp?.();
       const active = scriptToolOwner(ctx.sessionManager) === 'workspace' && pi.getActiveTools().includes('codemode');
       bridge.setCodeMode?.(active);
       syncCommand?.(ctx, active);
@@ -182,6 +191,7 @@ export function discoveryExtensions(preference: CodeMode, directory: string, glo
     pi.on('message_start', ({ message }, ctx) => { if (message.role === 'assistant') release(ctx); });
     pi.on('session_shutdown', () => {
       releaseLoadout();
+      canSwitchOff = false;
       addedToAuto = false;
       projecting = deferred = undefined;
       syncCommand = undefined;
@@ -249,14 +259,44 @@ export function discoveryExtensions(preference: CodeMode, directory: string, glo
     let autoEnableCodemode: boolean | undefined;
     let files: McpServerEntry[] = [];
     const registered = new Map<string, McpServerEntry>();
-    // Both indirect exposures are searchable. Project the route for this
-    // request without rewriting live configs or reconnecting any servers.
-    const project = (options: LoadoutOptions, projection: ScriptProjection | undefined, fallback: SearchFallback) => {
-      if (!files.length && !registered.size) return;
+    const activeServers = () => {
       // File definitions take precedence over extension registrations, even
       // when the names only coincide after Pi normalizes their namespaces.
       const servers = new Map(registered);
       for (const entry of files) servers.set(mcpNamespace(entry.name), entry);
+      return servers;
+    };
+    // Pi registers both indirect exposures as deferred tools. Only the discovery
+    // route changes. Keep server configs stable so registry updates don't reconnect.
+    // Track actual additions from either Pi's deferred servers or our Off
+    // preview. A server change can transfer the need for search between them.
+    const setMcpTools = (names: string[]) => {
+      const addingSearch = names.includes('tool_search') && !pi.getActiveTools().includes('tool_search');
+      pi.setActiveTools(names);
+      if (addingSearch) automaticSearch = pi.getActiveTools().includes('tool_search');
+    };
+    const syncSearch = () => {
+      const active = pi.getActiveTools();
+      const exposures = new Set([...activeServers().values()].flatMap(({ config }) =>
+        config.enabled === false ? [] : [config.exposure ?? 'codemode', ...Object.values(config.toolExposure ?? {})]));
+      if (exposures.has('deferred')) return;
+      if (mode === 'off' && exposures.has('codemode')) {
+        if (active.includes('tool_search') || !pi.getAllTools().some(tool =>
+          tool.name === 'tool_search' && tool.reachesTools && tool.exposure !== 'hidden')) return;
+        setMcpTools([...active, 'tool_search']);
+      } else if (automaticSearch) {
+        automaticSearch = false;
+        pi.setActiveTools(active.filter(name => name !== 'tool_search'));
+        // Reverting a preview isn't an extension narrowing its selection.
+        // Keep the normal fallback if the CLI excluded the script tool.
+        previouslyActive.delete('tool_search');
+      }
+    };
+    // Both indirect exposures are searchable. Project the route for this
+    // request without rewriting live configs or reconnecting any servers.
+    const project = (options: LoadoutOptions, projection: ScriptProjection | undefined, fallback: SearchFallback) => {
+      if (!files.length && !registered.size) return;
+      const servers = activeServers();
       const tools = pi.getAllTools();
       // A name alone is not a discovery route. A replacement can explicitly
       // opt in via Pi's reachesTools, but it owns its own prompt section.
@@ -298,18 +338,23 @@ export function discoveryExtensions(preference: CodeMode, directory: string, glo
         return [{ entry: { ...entry, config }, connection: namespaces.get(name) }];
       }));
     };
+    pi.on('before_agent_start', () => syncDraftMcp?.());
     await createMcpExtension({
       loadConfig: ctx => {
+        syncDraftMcp = canSwitchOff ? syncSearch : undefined;
         const config = loadPiNMcpConfig({
-          codeMode: mode, globalDir: globalAgentDir(), agentDir: directory, cwd: ctx.cwd, projectTrusted: ctx.isProjectTrusted(),
+          codeMode: syncDraftMcp ? 'auto' : mode, globalDir: globalAgentDir(), agentDir: directory,
+          cwd: ctx.cwd, projectTrusted: ctx.isProjectTrusted(),
         });
         autoEnableCodemode = config.autoEnableCodemode;
         files = config.servers;
         registered.clear();
-        return config;
+        // Both Off and Only set activation explicitly.
+        return syncDraftMcp ? { ...config, autoEnableCodemode: false } : config;
       },
     })({
       ...pi,
+      setActiveTools: setMcpTools,
       // bindExtensions replays session_start even on a UI/mode rebind.
       // Restarting Pi's MCP client would orphan the previous connections
       // and replace the ready promises already held by running scripts.
@@ -320,6 +365,8 @@ export function discoveryExtensions(preference: CodeMode, directory: string, glo
           pi.on('session_shutdown', () => {
             owner = undefined;
             projectMcp = undefined;
+            syncDraftMcp = undefined;
+            automaticSearch = false;
             releaseLoadout();
           });
           return pi.on('session_start', (event, ctx) => {
@@ -336,11 +383,13 @@ export function discoveryExtensions(preference: CodeMode, directory: string, glo
       }),
       getMcpServers() {
         registered.clear();
-        return pi.getMcpServers().map(server => {
-          const config = applyMcpExposure(server.config, mode, autoEnableCodemode);
+        const servers = pi.getMcpServers().map(server => {
+          const config = applyMcpExposure(server.config, syncDraftMcp ? 'auto' : mode, autoEnableCodemode);
           registered.set(mcpNamespace(server.name), { name: server.name, config, source: server.extensionPath, scope: 'extension' });
           return { ...server, config };
         });
+        syncSearch();
+        return servers;
       },
     });
     // This runs after Pi's asynchronous MCP handler and before later extensions.

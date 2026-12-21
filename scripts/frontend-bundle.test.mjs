@@ -60,8 +60,8 @@ test("production entry keeps the graph and Markdown engines out of the initial J
     "the workbench is reachable through a dynamic import");
   for (const name of startup) {
     const modules = chunks.get(name).modules.map(id => id.replaceAll("\\", "/"));
-    assert.ok(!modules.some(id => !/\.css(?:\?|$)/.test(id) && /\/node_modules\/(?:@xyflow\/|katex\/|marked\/)/.test(id)),
-      `${name} must not eagerly import the graph/Markdown engines`);
+    assert.ok(!modules.some(id => !/\.css(?:\?|$)/.test(id) && /\/node_modules\/(?:@xyflow\/|@xterm\/|katex\/|marked\/)/.test(id)),
+      `${name} must not eagerly import the graph, terminal or Markdown engines`);
     const deferred = /\/src\/(?:hooks\/useGraphElements|lib\/graphLayout|services\/(?:transcriptParser|codeModeGroups|ambientHook)|utils\/imageCompress|components\/ambient-hook\/AmbientHookDialog|components\/terminal\/WorkspaceTerminalHost)\.tsx?$/;
     for (const id of modules) assert.doesNotMatch(id, deferred, `${name} should defer ${id} until the feature is used`);
   }
@@ -70,10 +70,10 @@ test("production entry keeps the graph and Markdown engines out of the initial J
     const modules = chunks.get(name).modules.map(id => id.replaceAll("\\", "/"));
     assert.ok(!modules.some(id => !/\.css(?:\?|$)/.test(id) && /\/node_modules\/(?:@xyflow|katex)\//.test(id)), name);
   }
-  for (const dialog of chunks.values()) {
-    if (!/Modal-[\w-]+\.js$/.test(dialog.fileName)) continue;
-    for (const dependency of dialog.imports) assert.ok(startup.has(dependency),
-      `${dialog.fileName} cannot retry a cached failure of static dependency ${dependency}`);
+  for (const chunk of chunks.values()) {
+    if (!/(?:Modal|WorkspaceTerminalHost|XtermSurface)-[\w-]+\.js$/.test(chunk.fileName)) continue;
+    for (const dependency of chunk.imports) assert.ok(startup.has(dependency),
+      `${chunk.fileName} cannot retry a cached failure of static dependency ${dependency}`);
   }
   for (const item of chunks.values()) assert.ok(item.size < 500_000,
     `${item.fileName} is ${(item.size / 1000).toFixed(1)} kB, exceeding the default Vite warning limit`);
@@ -380,13 +380,17 @@ test("terminal layout and hidden input styles survive desktop CSP, a failed lazy
   } finally { await context.close(); }
 });
 
-for (const name of ["WorkspaceTerminalHost", "XtermSurface"]) {
+for (const name of ["WorkspaceTerminalHost", "XtermSurface", "@xterm/xterm"]) {
   test(`a failed terminal chunk (${name}) releases the shell, preserves the composer and can be retried`,
     { timeout: 30_000 }, () => verifyTerminalRetry(name));
 }
 
 async function verifyTerminalRetry(name) {
-  const chunk = [...chunks.values()].find(item => item.modules.some(id => id.replaceAll("\\", "/").endsWith(`/terminal/${name}.tsx`)));
+  const chunk = [...chunks.values()].find(item => item.modules.some(id => {
+    const file = id.replaceAll("\\", "/");
+    return name === "@xterm/xterm" ? file.includes("/node_modules/@xterm/xterm/") && !file.endsWith(".css")
+      : file.endsWith(`/terminal/${name}.tsx`);
+  }));
   assert.ok(chunk, `${name} must be part of the build`);
   const { context, page, errors } = await setupPage();
   const created = Promise.withResolvers();
@@ -407,6 +411,8 @@ async function verifyTerminalRetry(name) {
     // Both modulepreload and the actual dynamic import can fetch this chunk.
     if (!unavailable) return route.continue();
     await created.promise;
+    // A truncated script stays rejected in the module map even after the server recovers.
+    if (name === "@xterm/xterm") return route.fulfill({ contentType: "application/javascript", body: "export const truncated =" });
     await route.fulfill({ status: 503, body: "temporarily unavailable" });
   });
   try {

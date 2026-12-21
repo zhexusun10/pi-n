@@ -5,12 +5,13 @@ import { test, type TestContext } from 'node:test';
 import { withBackgroundCodemode } from '../engine/codemode-background.ts';
 import { registerToolFileEvidence } from '../engine/tool-file-evidence.ts';
 import {
-  createBashTimeoutBridge, createCodemodeExtension, installQueueIdentity, obj, type ExtensionAPI,
+  createBashTimeoutBridge, createCodemodeExtension, createEditToolDefinition, createWriteToolDefinition,
+  obj, type ExtensionAPI,
 } from '../engine/pi-compat.ts';
 import type { AgentToolCallOutcome } from '../pi/packages/agent/src/index.ts';
 import { registerFauxProvider } from '../pi/packages/ai/src/compat.ts';
 import { fauxAssistantMessage, fauxText, fauxToolCall, type Message, type ToolCall, type Usage } from '../pi/packages/ai/src/index.ts';
-import { createHarness, createTestUiContext, getMessageText, getToolResult, type Harness } from '../pi/packages/coding-agent/test/suite/harness.ts';
+import { createHarness, createTestUiContext, getMessageText, getToolResult, type Harness } from './fixtures/pi-session.ts';
 
 function usage(input: number): Usage {
   const base = fauxAssistantMessage('').usage;
@@ -74,11 +75,11 @@ for (const [role, failing] of [
   ['direct', 'codemode'], ['planner', 'codemode'], ['node', 'codemode'],
   ['direct', 'sensitive'], ['planner', 'sensitive'], ['node', 'sensitive'],
 ]) test(`foreground ${role} Code Mode fails closed when ${failing} tool_result throws`, { timeout: 10000 }, async t => {
-  t.after(installQueueIdentity());
   const bridge = createBashTimeoutBridge(role);
   const seen: string[] = [];
   let raw = '';
   const h = await createHarness({
+    host: { transport: 'mailbox' },
     tools: [], initialActiveToolNames: ['codemode', 'sensitive'],
     extensionFactories: [pi => createCodemodeExtension()(withBackgroundCodemode(pi, bridge, false)), sensitive, pi => {
       pi.on('tool_result', event => {
@@ -536,10 +537,10 @@ test('ordinary tool errors and valid structured, image and usage transformations
 });
 
 test('RPC without jobs isolates concurrent result filters after repeated bind', { timeout: 10000 }, async t => {
-  t.after(installQueueIdentity());
   const filtering = Promise.withResolvers<void>(), badEnded = Promise.withResolvers<void>();
   const seen: string[] = [];
   const h = await createHarness({
+    host: { transport: 'mailbox' },
     tools: [], initialActiveToolNames: ['sensitive'],
     extensionFactories: [sensitive, pi => {
       // Keep the good filter open across the other invocation's error, independent of diagnostics.
@@ -692,10 +693,17 @@ function enableSourceEvidence(t: TestContext) {
   }
 }
 
-for (const failure of ['throw', 'error result']) test(`failed result filters preserve committed write and nested edit evidence only on the RPC event (${failure})`, async t => {
+for (const replacement of [false, true]) for (const failure of ['throw', 'error result']) test(
+  `failed result filters preserve committed write and nested edit evidence only on the RPC event (${failure})${replacement ? ' with replacements' : ''}`, async t => {
   enableSourceEvidence(t);
   const h = await createHarness({ initialActiveToolNames: ['write', 'edit', 'relay'], extensionFactories: [
     registerToolFileEvidence, pi => {
+      if (replacement) pi.on('session_start', (_, ctx) => {
+        // Use Pi's real executors through the extension registry. Both calls
+        // change the sampled file before a later hook rejects the result.
+        pi.registerTool(createWriteToolDefinition(ctx.cwd));
+        pi.registerTool(createEditToolDefinition(ctx.cwd));
+      });
       pi.registerTool({
         name: 'relay', label: 'Relay', description: 'Edit a file', parameters: obj({}),
         async execute(_id, _args, _signal, _update, ctx) {
@@ -1111,10 +1119,10 @@ test('direct disposal aborts an outstanding promoted call and releases both Agen
 });
 
 test('RPC without jobs filters ctx.executeTool before returning to its caller after reload', { timeout: 10000 }, async t => {
-  t.after(installQueueIdentity());
   const seen: string[] = [];
   let outcome: AgentToolCallOutcome | undefined;
   const h = await createHarness({
+    host: { transport: 'mailbox' },
     tools: [], initialActiveToolNames: ['relay', 'sensitive'],
     extensionFactories: [sensitive, pi => {
       pi.registerTool({

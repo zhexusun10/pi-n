@@ -111,7 +111,13 @@ fn run_planner(
         fallback_edit: None,
         snapshots: Vec::new(),
     };
-    let environment = tools.environment()?;
+    let mut environment = tools.environment()?;
+    if !turn.input.legacy_steers.is_empty() {
+        environment.push((
+            "PI_N_PLANNER_LEGACY_REQUEST",
+            turn.directory.join("request.json").to_string_lossy().into_owned(),
+        ));
+    }
     tools.allow_current_batch()?;
     let extra_args = model
         .thinking
@@ -124,7 +130,10 @@ fn run_planner(
             role: PiRole::Planner,
             config: &planner_config,
             cwd: &turn.input.repository,
-            task: &crate::engine::rpc_prompt(&task, turn.input.request.literal_slash),
+            task: crate::engine::PiPrompt {
+                text: &task,
+                literal_slash: turn.input.request.literal_slash,
+            },
             session_dir: &session.directory,
             extension: Some(&lifecycle.service.extension),
             tools: None,

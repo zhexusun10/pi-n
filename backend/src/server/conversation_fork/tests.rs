@@ -147,6 +147,7 @@ fn compile_transfer_keeps_the_selected_history_without_importing_a_worker() {
         std::path::Path::new(&config.repository),
         "Opening",
         Some(5),
+        &Default::default(),
     )
     .is_err());
     assert!(import(&child, None, "graph").is_err());

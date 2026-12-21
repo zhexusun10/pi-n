@@ -10,13 +10,12 @@ import { loadPlannerFactory, parsePiArgs, runPiCommandCli, type ExtensionAPI } f
 
 // Re-scan on an explicit menu refresh, not on each keystroke or model switch.
 // Re-reading an unchanged catalog must not restart stateful extensions.
-function catalogResources(args: string[]) {
-  const { extensions = [], skills = [] } = parsePiArgs(args);
-  const stamp = JSON.stringify([extensions.map(path => {
+function catalogStamp({ extensions, skills }: Awaited<ReturnType<typeof executionResources>>) {
+  const fingerprint = (path: string) => {
     const file = isAbsolute(path) ? statSync(path, { throwIfNoEntry: false }) : undefined;
     return [path, file?.mtimeMs, file?.size];
-  }), skills]);
-  return { extensions, skills, stamp };
+  };
+  return JSON.stringify([extensions.map(fingerprint), skills.map(fingerprint)]);
 }
 
 export async function runHomeSession(args: string[]) {
@@ -50,13 +49,19 @@ export async function runHomeSession(args: string[]) {
       mount = () => install(pi, 'bound');
     };
   }
-  let { stamp } = catalogResources(resources.args);
-  await runPiCommandCli(resources.args, { extensionFactories: resources.extensionFactories }, {
+  let stamp = catalogStamp(resources);
+  let pending: typeof resources | undefined = resources;
+  await runPiCommandCli(args, async context => {
+    const current = pending ?? await executionResources(args, resolveAgentDir(), role, undefined, context);
+    pending = undefined;
+    stamp = catalogStamp(current);
+    return current;
+  }, {
     async refresh() {
-      const next = catalogResources((await executionResources(args, resolveAgentDir(), role)).args);
-      if (next.stamp === stamp) return;
-      stamp = next.stamp;
-      return next;
+      const next = await executionResources(args, resolveAgentDir(), role);
+      if (catalogStamp(next) === stamp) return false;
+      pending = next;
+      return true;
     },
     async promote(binding, session) {
       const task = parsePiArgs(applySourceBinding(binding, role, cwd));

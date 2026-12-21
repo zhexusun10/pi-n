@@ -159,10 +159,6 @@ fn catalog_fingerprint(agent_dir: &Path) -> Vec<(PathBuf, Option<(u64, i64, u32)
 fn discovery_command(root: &Path, agent_dir: &Path) -> Result<Command, String> {
     let mut command = Command::new(crate::native::trusted_node()?);
     command
-        .arg("--import")
-        // --import expects a module specifier, not a Windows C:\\ filesystem path.
-        // Resolve this relative specifier against the explicit installation cwd.
-        .arg("./pi/packages/coding-agent/src/experimental/source-resolver.ts")
         .arg(crate::native::host_path(
             &root.join("engine/extensions-host.ts"),
         ))
@@ -389,13 +385,10 @@ mod tests {
     }
 
     #[test]
-    fn node_import_works_from_unicode_roots_with_spaces_and_url_characters() {
+    fn discovery_works_from_unicode_roots_with_spaces_and_url_characters() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("扩展 loader # %");
-        let resolver = root.join("pi/packages/coding-agent/src/experimental");
-        fs::create_dir_all(&resolver).unwrap();
         fs::create_dir_all(root.join("engine")).unwrap();
-        fs::write(resolver.join("source-resolver.ts"), "export {};").unwrap();
         fs::write(
             root.join("engine/extensions-host.ts"),
             "import {readFileSync} from 'node:fs'; process.stdout.write(readFileSync(0, 'utf8'));",

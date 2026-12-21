@@ -943,7 +943,7 @@ fn production_continue_fails_closed_when_an_active_session_is_missing() {
         &retry.run_id,
         &retry.config,
         &retry.execution,
-        &retry.task,
+        retry.task.as_str().into(),
         retry.feedback_source,
         crate::engine::AgentKind::Serial,
         retry.resume_execution_id.as_deref(),

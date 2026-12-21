@@ -78,7 +78,8 @@ pub(super) fn start(
     rpc: NodeRpc,
     initial_id: &str,
 ) -> Result<NodeRpcGuard, String> {
-    let mut prompt = serde_json::json!({"id":initial_id,"type":"prompt","message":request.task});
+    let message = mailbox::rpc_prompt(request.task);
+    let mut prompt = serde_json::json!({"id":initial_id,"type":"prompt","message":message});
     if let Some(images) = request.images.filter(|items| !items.is_empty()) {
         prompt["images"] = crate::model::ImageAttachment::rpc_payload(images);
     }
@@ -335,7 +336,7 @@ mod tests {
             role: PiRole::NodeAgent,
             config: &config,
             cwd: Path::new("."),
-            task: "initial",
+            task: PiPrompt { text: "/initial", literal_slash: true },
             session_dir: Path::new("."),
             session_id: None,
             tools: None,
@@ -359,7 +360,7 @@ mod tests {
         let guard = start(&request, id.clone(), rpc.clone(), "opening").unwrap();
         assert!(start(&request, id.clone(), rpc, "duplicate").is_err());
         use crate::api_contract::StreamingBehavior;
-        let lease = mailbox::Reservation::node(&id, "unsent", None, "one", StreamingBehavior::Steer)
+        let lease = mailbox::Reservation::node(&id, "unsent", false, None, "one", StreamingBehavior::Steer)
             .unwrap();
         assert_eq!(pending.lock().unwrap().len(), 1);
         drop(lease); // failed SQLite transaction
@@ -368,19 +369,27 @@ mod tests {
             ("two", StreamingBehavior::default()),
             ("three", StreamingBehavior::FollowUp),
         ] {
-            mailbox::Reservation::node(&id, "sent", None, request_id, behavior)
+            mailbox::Reservation::node(&id, "sent", false, None, request_id, behavior)
                 .unwrap()
                 .send()
                 .unwrap();
         }
         let opening: Value = serde_json::from_str(&receiver.try_recv().unwrap()).unwrap();
         assert_eq!(opening["id"], "opening");
+        let payload = opening["message"].as_str().unwrap().strip_prefix("\0pi-n-v1:").unwrap();
+        assert_eq!(serde_json::from_str::<Value>(payload).unwrap(), serde_json::json!({
+            "kind": "text", "text": "/initial", "literal": true
+        }));
         for (request_id, behavior) in [("two", "steer"), ("three", "followUp")] {
             let frame: Value = serde_json::from_str(&receiver.try_recv().unwrap()).unwrap();
             assert_eq!(frame["id"], request_id);
             assert_eq!(frame["streamingBehavior"], behavior);
+            let data = frame["message"].as_str().unwrap().strip_prefix("\0pi-n-v1:").unwrap();
+            assert_eq!(serde_json::from_str::<Value>(data).unwrap(), serde_json::json!({
+                "kind": "queue", "text": "sent", "literal": false, "requestId": request_id, "planner": false
+            }));
         }
-        let stale = mailbox::Reservation::node(&id, "stale", None, "four", StreamingBehavior::Steer)
+        let stale = mailbox::Reservation::node(&id, "stale", false, None, "four", StreamingBehavior::Steer)
             .unwrap();
         drop(guard);
         assert!(stale.send().is_err());

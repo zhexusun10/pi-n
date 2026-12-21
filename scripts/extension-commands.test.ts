@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { test } from 'node:test';
+import { test, type TestContext } from 'node:test';
 import { randomUUID } from 'node:crypto';
 import { mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync, existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -7,7 +7,7 @@ import { join } from 'node:path';
 import { ExtensionCommands } from '../engine/extension-commands.ts';
 import { pathKey } from '../engine/path-identity.mjs';
 
-async function fixture(run: (host: ExtensionCommands, paths: { base: string; own: string; global: string; a: string; b: string }) => Promise<void>) {
+async function fixture(t: TestContext, run: (host: ExtensionCommands, paths: { base: string; own: string; global: string; a: string; b: string }) => Promise<void>) {
   const base = realpathSync.native(mkdtempSync(join(tmpdir(), 'pi-n-extension-commands-')));
   const paths = { base, own: join(base, 'own'), global: join(base, 'global'), a: join(base, 'project-a'), b: join(base, 'project-b') };
   for (const directory of [paths.own, paths.global, paths.a, paths.b]) mkdirSync(directory);
@@ -41,12 +41,16 @@ async function fixture(run: (host: ExtensionCommands, paths: { base: string; own
   const previous = Object.fromEntries(Object.keys(env).map(key => [key, process.env[key]]));
   Object.assign(process.env, env);
   const host = new ExtensionCommands();
-  try { await run(host, paths); }
-  finally {
-    await host.close();
-    for (const [key, value] of Object.entries(previous)) { if (value === undefined) delete process.env[key]; else process.env[key] = value; }
-    rmSync(base, { recursive: true, force: true });
-  }
+  // A timed-out async body can keep running after the next test begins.
+  // Let the test runner close its workers and restore the environment first.
+  t.after(async () => {
+    try { await host.close(); }
+    finally {
+      for (const [key, value] of Object.entries(previous)) { if (value === undefined) delete process.env[key]; else process.env[key] = value; }
+      rmSync(base, { recursive: true, force: true });
+    }
+  });
+  await run(host, paths);
 }
 async function start(host: ExtensionCommands, repository: string, text: string, model?: string) {
   const fields = { repository, instance: host.instance, commandId: randomUUID() };
@@ -69,7 +73,7 @@ const dialog = (state: any, method: string) => state.events.findLast((event: any
 const respond = (host: ExtensionCommands, fields: object, prompt: any, response: object) =>
   host.dispatch({ ...fields, operation: 'respond', response: { id: prompt.id, ...response } });
 
-test('standalone command discovery loads user extensions, bundled commands and MCP without a conversation', { timeout: 30_000 }, () => fixture(async (host, paths) => {
+test('standalone command discovery loads user extensions, bundled commands and MCP without a conversation', { timeout: 30_000 }, t => fixture(t, async (host, paths) => {
   const catalog: any = await host.dispatch({ repository: paths.a, operation: 'catalog' });
   const names = catalog.commands.map((command: any) => command.name);
   for (const name of ['custom-settings', 'timeout', 'pi-better-web-search', 'web-search-provider', 'web-search-api', 'mcp', 'project-a-command']) assert.ok(names.includes(name), name);
@@ -79,6 +83,10 @@ test('standalone command discovery loads user extensions, bundled commands and M
   const help = await start(host, '', '/pi-better-web-search help');
   const helpResult = await poll(host, help, state => state.status === 'complete');
   assert.ok(helpResult.events.some((event: any) => /web-search-provider/.test(event.message ?? '')));
+  for (const directory of [paths.own, paths.a]) assert.equal(existsSync(join(directory, 'sessions')), false);
+}));
+
+test('standalone command preferences persist between independent workers without a conversation', { timeout: 30_000 }, t => fixture(t, async (host, paths) => {
   const timeoutCmd = await start(host, '', '/timeout 90s');
   const timeoutResult = await poll(host, timeoutCmd, state => state.status === 'complete');
   assert.ok(timeoutResult.events.some((event: any) => /90s/.test(event.message ?? '')));
@@ -88,6 +96,10 @@ test('standalone command discovery loads user extensions, bundled commands and M
   const bgCmd = await start(host, '', '/bg');
   const bgResult = await poll(host, bgCmd, state => state.status === 'complete');
   assert.equal(dialog(bgResult, 'notify').message, 'Background jobs for new sessions: off');
+  for (const directory of [paths.own, paths.a]) assert.equal(existsSync(join(directory, 'sessions')), false);
+}));
+
+test('standalone command discovery keeps the Compile node menu foreground-only', { timeout: 30_000 }, t => fixture(t, async (host, paths) => {
   const nodeCatalog: any = await host.dispatch({ operation: 'catalog', repository: paths.a, nodeScope: true });
   assert.ok(!nodeCatalog.commands.some((item: any) => item.name === 'bg'));
   const timeout = { repository: paths.a, instance: host.instance, commandId: randomUUID() };
@@ -96,6 +108,10 @@ test('standalone command discovery loads user extensions, bundled commands and M
   assert.ok(menu.options.every((option: string) => !/background/i.test(option)));
   await respond(host, timeout, menu, { cancelled: true });
   await poll(host, timeout, state => state.status === 'complete');
+  for (const directory of [paths.own, paths.a]) assert.equal(existsSync(join(directory, 'sessions')), false);
+}));
+
+test('standalone command dialogs retain the selected project without a conversation', { timeout: 30_000 }, t => fixture(t, async (host, paths) => {
   const fields = await start(host, paths.a, '/custom-settings');
   const choice = dialog(await poll(host, fields, state => !!dialog(state, 'select')), 'select');
   await respond(host, fields, choice, { value: 'Inspect' });
@@ -106,7 +122,7 @@ test('standalone command discovery loads user extensions, bundled commands and M
   for (const directory of [paths.own, paths.a]) assert.equal(existsSync(join(directory, 'sessions')), false);
 }));
 
-test('standalone commands receive only their own project and role, without an outer Compile binding', () => fixture(async (host, paths) => {
+test('standalone commands receive only their own project and role, without an outer Compile binding', t => fixture(t, async (host, paths) => {
   const outer = { PI_N_ACTIVE_RUN_ID: randomUUID(), PI_N_GRAPH_PATH: join(paths.b, 'graph.json'),
     PI_N_PLANNER_RPC_TOKEN: 'outer', PI_N_ACP_COMPILE: '1', PI_N_ORIGINAL_ROOT: paths.b,
     PI_SESSION_FILE: join(paths.b, 'session.jsonl') };
@@ -129,7 +145,7 @@ test('standalone commands receive only their own project and role, without an ou
   }
 }));
 
-test('standalone /timeout binds an idle Run or an existing Compile node session', { timeout: 30_000 }, () => fixture(async (host, paths) => {
+test('standalone /timeout binds an idle Run or an existing Compile node session', { timeout: 30_000 }, t => fixture(t, async (host, paths) => {
   const timeoutRunId = randomUUID();
   const timeoutNodeSessionId = randomUUID();
   const main = { repository: paths.a, instance: host.instance, commandId: randomUUID(), operation: 'execute',
@@ -161,7 +177,7 @@ test('standalone /timeout binds an idle Run or an existing Compile node session'
   assert.equal(existsSync(join(paths.own, 'sessions')), false);
 }));
 
-test('idle Planner can start with retired project settings while trusted discovery still rejects them', () => fixture(async (host, paths) => {
+test('idle Planner can start with retired project settings while trusted discovery still rejects them', t => fixture(t, async (host, paths) => {
   const path = join(paths.a, '.pi/settings.json');
   const bytes = '{"queueMode":"all"}\n';
   writeFileSync(path, bytes);
@@ -172,7 +188,7 @@ test('idle Planner can start with retired project settings while trusted discove
   assert.equal(readFileSync(path, 'utf8'), bytes);
 }));
 
-test('idle Planner ignores project extensions and MCP during command discovery and execution', { timeout: 30_000 }, () => fixture(async (host, paths) => {
+test('idle Planner ignores project extensions and MCP during command discovery and execution', { timeout: 30_000 }, t => fixture(t, async (host, paths) => {
   const repository = paths.a;
   for (const [mode, nodeScope, trusted] of [['graph', false, false], ['serial', false, true], ['graph', true, true]] as const) {
     const catalog: any = await host.dispatch({ operation: 'catalog', repository, mode, nodeScope });
@@ -196,7 +212,7 @@ test('idle Planner ignores project extensions and MCP during command discovery a
   assert.equal(JSON.parse(readFileSync(file, 'utf8')).defaultTimeoutSeconds, 75);
 }));
 
-test('standalone Fast can update the selected Run while its Planner is idle', { timeout: 30_000 }, () => fixture(async (host, paths) => {
+test('standalone Fast can update the selected Run while its Planner is idle', { timeout: 30_000 }, t => fixture(t, async (host, paths) => {
   writeFileSync(join(paths.own, 'extensions.json'), JSON.stringify({ overrides: { 'pi-n:fast': true }, fastScope: 'session' }));
   const fastRunId = randomUUID();
   const fields = { repository: paths.a, instance: host.instance, commandId: randomUUID() };
@@ -209,7 +225,7 @@ test('standalone Fast can update the selected Run while its Planner is idle', { 
   assert.equal(existsSync(join(paths.own, 'sessions')), false);
 }));
 
-test('standalone commands use the selected model without exposing session entries', { timeout: 30_000 }, () => fixture(async (host, paths) => {
+test('standalone commands use the selected model without exposing session entries', { timeout: 30_000 }, t => fixture(t, async (host, paths) => {
   writeFileSync(join(paths.a, '.pi/extensions/inspect.ts'), `export default function(pi) {
     pi.registerCommand('inspect-model', { handler: async (_args, ctx) => {
       pi.appendEntry('private', 'private command data');
@@ -224,7 +240,7 @@ test('standalone commands use the selected model without exposing session entrie
   assert.equal(existsSync(join(paths.own, 'sessions')), false);
 }));
 
-test('project extension and MCP discovery follows the selected project and preserves configuration bytes', { timeout: 30_000 }, () => fixture(async (host, paths) => {
+test('project extension and MCP discovery follows the selected project and preserves configuration bytes', { timeout: 30_000 }, t => fixture(t, async (host, paths) => {
   const before = readFileSync(join(paths.a, '.pi/mcp.json'), 'utf8');
   for (const [repository, own, other] of [[paths.a, 'a', 'b'], [paths.b, 'b', 'a']]) {
     const catalog: any = await host.dispatch({ repository, operation: 'catalog' });
@@ -240,7 +256,7 @@ test('project extension and MCP discovery follows the selected project and prese
   assert.equal(readFileSync(join(paths.a, '.pi/mcp.json'), 'utf8'), before);
 }));
 
-test('standalone command replies reject stale host, project and dialog identities and cancel pending input', { timeout: 30_000 }, () => fixture(async (host, paths) => {
+test('standalone command replies reject stale host, project and dialog identities and cancel pending input', { timeout: 30_000 }, t => fixture(t, async (host, paths) => {
   const fields = await start(host, paths.a, '/custom-settings');
   const choice = dialog(await poll(host, fields, state => !!dialog(state, 'select')), 'select');
   await assert.rejects(respond(host, fields, choice, { value: 'invalid' }), /Invalid selection/);
@@ -254,7 +270,7 @@ test('standalone command replies reject stale host, project and dialog identitie
   assert.equal((await host.dispatch({ ...fields, operation: 'poll' }) as any).status, 'cancelled');
 }));
 
-test('unknown commands and commands requiring history never become model prompts', { timeout: 30_000 }, () => fixture(async (host, paths) => {
+test('unknown commands and commands requiring history never become model prompts', { timeout: 30_000 }, t => fixture(t, async (host, paths) => {
   const unknown = await start(host, paths.a, '/not-registered');
   const failed = await poll(host, unknown, state => state.status === 'failed');
   assert.match(failed.error, /active session|unavailable/);
@@ -264,7 +280,7 @@ test('unknown commands and commands requiring history never become model prompts
   assert.equal(existsSync(join(paths.own, 'sessions')), false);
 }));
 
-test('standalone commands guard only their draft, including startup and Pi runtime actions', { timeout: 30_000 }, () => fixture(async (host, paths) => {
+test('standalone commands guard only their draft, including startup and Pi runtime actions', { timeout: 30_000 }, t => fixture(t, async (host, paths) => {
   const marker = join(paths.base, 'session-replacement.json');
   writeFileSync(join(paths.a, '.pi/extensions/replace.ts'), `import { writeFileSync } from 'node:fs';
     import { createAgentSession, DefaultResourceLoader, SessionManager } from '@earendil-works/pi-coding-agent';
@@ -286,7 +302,12 @@ test('standalone commands guard only their draft, including startup and Pi runti
           await resourceLoader.reload();
           const { session } = await createAgentSession({ resourceLoader, sessionManager: SessionManager.inMemory(ctx.cwd) });
           try {
+            const methods = () => [session.prompt, session.clearQueue, session.steer, session.followUp,
+              session.agent.prompt, session.agent.steer, session.agent.followUp, session.agent.createLoopConfig];
+            const native = methods();
             await session.bindExtensions({ mode: 'rpc' });
+            checks.native = methods().every((method, index) => method === native[index]);
+            checks.queue = session.clearQueue();
             session.modelRuntime.streamSimple(model, { messages: [] }, { signal });
             await session.prompt('local only', { preflightResult: result => { checks.nested = result; } });
           } finally { session.dispose(); }
@@ -297,13 +318,14 @@ test('standalone commands guard only their draft, including startup and Pi runti
   const fields = await start(host, paths.a, '/replace-session');
   await poll(host, fields, state => state.status === 'complete');
   assert.deepEqual(JSON.parse(readFileSync(marker, 'utf8')), {
-    startup: 'This operation requires an active conversation.',
+    startup: 'This operation requires an active conversation.', native: true,
+    queue: { steering: [], followUp: [] },
     newSession: { cancelled: true }, fork: { cancelled: true }, switchSession: { cancelled: true }, nested: 'handled',
   });
   assert.equal(existsSync(join(paths.own, 'sessions')), false);
 }));
 
-test('bundled pi-better-web-search login, status, and api menu work over Pi^n RPC UI', { timeout: 30_000 }, () => fixture(async (host, paths) => {
+test('bundled pi-better-web-search login, status, and api menu work over Pi^n RPC UI', { timeout: 30_000 }, t => fixture(t, async (host, paths) => {
   const statusStart = await start(host, '', '/pi-better-web-search status');
   const statusResult = await poll(host, statusStart, state => state.status === 'complete');
   const statusMsg = statusResult.events.map((event: any) => event.message ?? '').join('\n');
@@ -328,13 +350,13 @@ test('bundled pi-better-web-search login, status, and api menu work over Pi^n RP
   assert.equal(existsSync(join(paths.own, 'sessions')), false);
 }));
 
-test('failed worker spawn settles catalog and close without hanging', { timeout: 15_000 }, () => fixture(async (host, paths) => {
+test('failed worker spawn settles catalog and close without hanging', { timeout: 15_000 }, t => fixture(t, async (host, paths) => {
   const missingRepo = join(paths.own, 'does-not-exist-repo');
   await assert.rejects(host.dispatch({ operation: 'catalog', repository: missingRepo }), /Extension command worker stopped|disconnected/);
   await host.close();
 }));
 
-test('non-slash text fails immediately without spawning a worker', { timeout: 5_000 }, () => fixture(async (host, paths) => {
+test('non-slash text fails immediately without spawning a worker', { timeout: 5_000 }, t => fixture(t, async (host, paths) => {
   const invalid = await start(host, paths.a, 'plain text without leading slash');
   const failed = await poll(host, invalid, state => state.status === 'failed');
   assert.match(failed.error, /active session|unavailable/);

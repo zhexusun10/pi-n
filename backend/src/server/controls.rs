@@ -5,12 +5,6 @@ mod merger;
 mod receipts;
 mod steering;
 
-/// Private mailbox framing. Piⁿ decodes it before input hooks and stores
-/// the ID as message metadata, never as part of the user text.
-pub(super) fn planner_steer_marker(request_id: &str) -> String {
-    format!("\n\n<pi-n-steer-id>{request_id}</pi-n-steer-id>")
-}
-
 pub(super) fn planner_steer_status(
     state: &Snapshot,
     planning_id: &str,
@@ -475,6 +469,7 @@ pub(super) fn edit_planner(
                 std::path::Path::new(&cwd),
                 old_text.trim(),
                 message_timestamp,
+                &crate::session_branch::legacy_planner_steers(state),
             )?)
         }
         None => {

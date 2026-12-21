@@ -47,10 +47,8 @@ impl Bridge {
         let root = crate::native::installation_root();
         let mut command = Command::new(crate::native::trusted_node()?);
         command
-            // Use the same audited Pi source loader as the execution and
-            // extension hosts; no tsx install/download on the startup path.
-            .arg("--import")
-            .arg("./pi/packages/coding-agent/src/experimental/source-resolver.ts")
+            // The host verifies the installation and installs the source
+            // resolver before importing any Pi modules.
             .arg(crate::native::host_path(
                 &root.join("engine/provider-host.ts"),
             ))
@@ -461,8 +459,6 @@ mod tests {
             .request_with(request(), || {
                 let mut command = Command::new("node");
                 command
-                    .arg("--import")
-                    .arg("./pi/packages/coding-agent/src/experimental/source-resolver.ts")
                     .arg("engine/provider-host.ts")
                     .current_dir(&root)
                     .env("PI_CODING_AGENT_DIR", directory.path())
@@ -541,8 +537,6 @@ mod tests {
                 || {
                     let mut command = Command::new("node");
                     command
-                        .arg("--import")
-                        .arg("./pi/packages/coding-agent/src/experimental/source-resolver.ts")
                         .arg(crate::native::host_path(
                             &root.join("engine/provider-host.ts"),
                         ))

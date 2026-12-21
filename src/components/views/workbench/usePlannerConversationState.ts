@@ -19,6 +19,7 @@ import {
   skipsFirstPersistedTurn,
   withoutLiveFirstTurn,
 } from "../../../services/plannerUserTurns";
+import { legacyPlannerReceipts } from "../../../services/plannerText";
 import { plannerSteerRows, planningOutputSteerIds } from "../../../services/plannerSteers";
 import { mergePlannerTurns, plannerTurnSummaries } from "../../../services/sessionMetrics";
 
@@ -98,6 +99,7 @@ export function usePlannerConversationState({
     routeType,
     representedIds: plannerStream.representedPlanningIds,
   }).filter(id => id !== interruptedLivePlanningId), [routeType, isPlanning, backgroundReview, recoveredPlanningId, state.events, savedPlannerId, showLivePlanner, plannerStream.isContinuation, plannerStream.representedPlanningIds, interruptedLivePlanningId]);
+  const plannerReceipts = useMemo(() => legacyPlannerReceipts(state.events), [state.events]);
   const plannerEdits = useMemo(() => plannerConversationEdits(state.events), [state.events]);
   // A post-task review continues this Planner conversation as a new section:
   // the saved replay separates its durable output from the graph's turns.
@@ -151,14 +153,14 @@ export function usePlannerConversationState({
   // one persisted turn, so this must not short-circuit to an empty list or the
   // replay renders the goal a second time.
   const activeSavedPlannerOutput = useMemo(
-    () => activePlannerOutput(savedPlannerOutput, plannerEdits, { firstPlanningId: savedPlannerIds[0], planningIds: savedPlannerIds }),
-    [savedPlannerOutput, plannerEdits, savedPlannerIds],
+    () => activePlannerOutput(savedPlannerOutput, plannerEdits, { firstPlanningId: savedPlannerIds[0], planningIds: savedPlannerIds, receipts: plannerReceipts }),
+    [savedPlannerOutput, plannerEdits, savedPlannerIds, plannerReceipts],
   );
-  const persistedTurnHistory = useMemo(() => plannerUserTurns(activeSavedPlannerOutput), [activeSavedPlannerOutput]);
+  const persistedTurnHistory = useMemo(() => plannerUserTurns(activeSavedPlannerOutput, plannerReceipts), [activeSavedPlannerOutput, plannerReceipts]);
   // Only hide an optimistic turn when the transcript really replays that turn.
   // A partial window that starts at a steer keeps the header out of history, so
   // skipping its first row would drop the user's message instead of a duplicate.
-  const firstPersistedUserIsSteer = useMemo(() => firstPlannerUserIsSteer(activeSavedPlannerOutput), [activeSavedPlannerOutput]);
+  const firstPersistedUserIsSteer = useMemo(() => firstPlannerUserIsSteer(activeSavedPlannerOutput, plannerReceipts), [activeSavedPlannerOutput, plannerReceipts]);
   const historyStartsAtBeginning = useMemo(
     () => plannerOutputStartsAtActiveGoal(activeSavedPlannerOutput, savedPlannerIds[0], plannerEdits),
     [activeSavedPlannerOutput, savedPlannerIds, plannerEdits],
@@ -213,7 +215,7 @@ export function usePlannerConversationState({
     });
   }, [routeType, useSavedPlanner, savedPlannerShowsUserTurns, persistedTurnHistory, skipFirstPersistedTurn,
     plannerMessages, plannerMessageSources, renderLivePlanner, plannerStream.items]);
-  const savedPlannerSteerIds = useMemo(() => planningOutputSteerIds(activeSavedPlannerOutput), [activeSavedPlannerOutput]);
+  const savedPlannerSteerIds = useMemo(() => planningOutputSteerIds(activeSavedPlannerOutput, plannerReceipts), [activeSavedPlannerOutput, plannerReceipts]);
   const visiblePlannerSteerIds = useMemo(() => {
     const ids = new Set<string>();
     if (renderLivePlanner) for (const item of livePlannerItems) {
@@ -242,6 +244,7 @@ export function usePlannerConversationState({
     showPlannerDetails,
     savedPlannerIds,
     plannerEdits,
+    plannerReceipts,
     reviewPlannerIds,
     savedPlannerKey,
     readySavedPlannerKey,

@@ -7,13 +7,22 @@ import { SettingsManager } from '../pi/packages/coding-agent/src/core/settings-m
 import { DefaultResourceLoader } from '../pi/packages/coding-agent/src/core/resource-loader.ts';
 import { retryDelayMs, isRetryableAssistantError } from '../pi/packages/ai/src/utils/retry.ts';
 import { fauxAssistantMessage } from '../pi/packages/ai/src/index.ts';
-import { createHarness } from '../pi/packages/coding-agent/test/suite/harness.ts';
+import { createHarness } from './fixtures/pi-session.ts';
+
+test('an extension name cannot claim a host retry budget', async t => {
+  const retry = { enabled: false, provider: { maxRetries: 7 } };
+  const h = await createHarness({ host: { transport: 'rpc' }, settings: { retry },
+    extensionFactories: [{ name: 'pi-n-retry', factory() {} }],
+  });
+  t.after(h.cleanup);
+  await h.session.bindExtensions({ mode: 'rpc' });
+  assert.deepEqual(h.settingsManager.getSettings().retry, retry);
+});
 
 test('saving unrelated settings during a failing request preserves the host retry budget', async t => {
-  await import('../engine/pi-compat.ts');
   const { executionRetryPolicy } = await import('../engine/retry-policy.ts');
   const retry = { enabled: false, maxRetries: 12, provider: { maxRetries: 7, timeoutMs: 15000 } };
-  const h = await createHarness({ settings: { retry }, extensionFactories: [executionRetryPolicy] });
+  const h = await createHarness({ host: { retries: true }, settings: { retry }, extensionFactories: [executionRetryPolicy] });
   t.after(h.cleanup);
   const { session, settingsManager } = h;
   const runner = session.extensionRunner;
@@ -48,12 +57,11 @@ test('saving unrelated settings during a failing request preserves the host retr
 });
 
 test('an unsuccessful initial bind cannot release retries adopted by a concurrent rebind', async t => {
-  await import('../engine/pi-compat.ts');
   const { executionRetryPolicy } = await import('../engine/retry-policy.ts');
   const entered = Promise.withResolvers<void>();
   const finish = Promise.withResolvers<void>();
   let first = true;
-  const h = await createHarness({ settings: { retry: { enabled: false } }, extensionFactories: [executionRetryPolicy, pi => {
+  const h = await createHarness({ host: { retries: true }, settings: { retry: { enabled: false } }, extensionFactories: [executionRetryPolicy, pi => {
     pi.on('session_start', async () => {
       if (!first) return;
       first = false;
@@ -76,10 +84,9 @@ test('an unsuccessful initial bind cannot release retries adopted by a concurren
 });
 
 for (const mode of ['print', 'json'] as const) test(`draining an RPC loop keeps the live ${mode} session's retry budget`, async t => {
-  await import('../engine/pi-compat.ts');
   const { executionRetryPolicy } = await import('../engine/retry-policy.ts');
   const retry = { enabled: false, maxRetries: 12, provider: { maxRetries: 7, timeoutMs: 15000 } };
-  const h = await createHarness({ settings: { retry }, extensionFactories: [executionRetryPolicy] });
+  const h = await createHarness({ host: { retries: true }, settings: { retry }, extensionFactories: [executionRetryPolicy] });
   t.after(h.cleanup);
   const { session, settingsManager } = h;
   await session.bindExtensions({ mode: 'rpc' });
@@ -108,7 +115,6 @@ test('execution reconnects five times with fixed two second waits only in its ow
     SettingsManager.prototype.getRetrySettings, SettingsManager.prototype.getProviderRetrySettings,
   ];
   const nativeMethods = settingsClass();
-  await import('../engine/pi-compat.ts');
   const { executionRetryPolicy } = await import('../engine/retry-policy.ts');
   const retry = { enabled: false, maxRetries: 20, baseDelayMs: 10000, provider: { maxRetries: 10, timeoutMs: 15000 } };
   const sdk = SettingsManager.inMemory({ retry });
@@ -124,7 +130,7 @@ test('execution reconnects five times with fixed two second waits only in its ow
     ],
   });
   await resourceLoader.reload();
-  const h = await createHarness({ settings: { retry }, resourceLoader });
+  const h = await createHarness({ host: { retries: true }, settings: { retry }, resourceLoader });
   t.after(h.cleanup);
   await h.session.bindExtensions({ mode: 'rpc' });
   const settings = h.settingsManager;

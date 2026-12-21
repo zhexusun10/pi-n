@@ -1,16 +1,9 @@
-const requestId = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
-const piImageDimensionHint = /(?:\r?\n){1,2}\[Image: original \d+x\d+, displayed at \d+x\d+\.(?: Multiply coordinates by [\d.]+ to map to original image\.)?\]$/;
-const piSkillExpansion = /^<skill name="([^"]+)" location="[^"]+">[\s\S]*?\r?\n<\/skill>(?:\r?\n\r?\n([\s\S]*))?$/;
+import type { GraphEvent } from "../types";
+import { isQueueRequestId, restoreLegacyPlannerMessage, stripPiImageDimensionHints, type LegacyPlannerSteers } from "../../engine/contracts/planner-steer";
 
-/** Pi appends a coordinate-scaling note when it resizes an attached image.
- * Strip that synthetic suffix for display and inline-turn matching. */
-export function stripPiImageDimensionHints(text: string): string {
-  let value = text;
-  while (piImageDimensionHint.test(value)) {
-    value = value.replace(piImageDimensionHint, "");
-  }
-  return value;
-}
+export { restoreLegacyPlannerMessage, stripPiImageDimensionHints, type LegacyPlannerSteers };
+
+const piSkillExpansion = /^<skill name="([^"]+)" location="[^"]+">[\s\S]*?\r?\n<\/skill>(?:\r?\n\r?\n([\s\S]*))?$/;
 
 /** Match a normalized transcript user turn against requested inline steer texts,
  * collapsing Pi's `<skill ...>` expansion back to `/skill:<name>` when needed. */
@@ -24,12 +17,35 @@ export function matchRequestedUserTurn(display: string, requested?: readonly str
   return requested.includes(command) ? command : null;
 }
 
+export type LegacyPlannerReceipts = Readonly<Record<string, LegacyPlannerSteers>>;
+
+/** The old adapter copied marker text into piNRequestId for ordinary RPC
+ * prompts too. Only the owning attempt's durable submission and consumption
+ * confirm a legacy delivery. Keep the same bounds as session recovery. */
+export function legacyPlannerReceipts(events: readonly GraphEvent[]): LegacyPlannerReceipts | undefined {
+  const submitted = new Map<string, GraphEvent>();
+  const receipts: Record<string, Record<string, [number, number]>> = Object.create(null);
+  for (const event of events) {
+    const { planning_id: source, request_id: id } = event;
+    if (!source || !isQueueRequestId(id) || !Number.isSafeInteger(event.timestamp)) continue;
+    if (event.type === "planner_steer_submitted" && !event.receipt_in_metadata) {
+      submitted.set(id, event);
+    } else if (event.type === "planner_steer_status" && event.status === "consumed") {
+      const start = submitted.get(id);
+      if (start?.planning_id !== source) continue;
+      submitted.delete(id);
+      (receipts[source] ??= Object.create(null))[id] = [start.timestamp, event.timestamp];
+    }
+  }
+  return Object.keys(receipts).length ? receipts : undefined;
+}
+
 /** Only a delivered Planner user message owns an ID. Its text may be
  * transformed by an extension or quote any number of transport markers. */
 export function plannerMessageSteerId(message: unknown): string | undefined {
   if (!message || typeof message !== "object" || !("piNPlannerSteerId" in message)) return;
   const id = message.piNPlannerSteerId;
-  return typeof id === "string" && requestId.test(id) ? id : undefined;
+  return isQueueRequestId(id) ? id : undefined;
 }
 
 function plannerTextParts(content: unknown): string[] {
@@ -82,4 +98,44 @@ export function stripPlannerContext(text: string): string {
     }
   }
   return lines.slice(index).join("\n");
+}
+
+/** Read complete Planner user rows after paging has joined raw JSONL bytes.
+ * A start/end pair counts once and each revision restarts the pairing. */
+export function* plannerUserRows(lines: readonly string[], receipts?: LegacyPlannerReceipts) {
+  const started = new Set<string>();
+  let pendingStart = false;
+  let segmentStart = 0;
+  let bounds: LegacyPlannerSteers | undefined;
+  for (const [line, raw] of lines.entries()) {
+    if (raw.startsWith('{"type":"pi_n_planning_source"')) {
+      pendingStart = false;
+      started.clear();
+      segmentStart = line;
+      bounds = undefined;
+      if (receipts) {
+        try { bounds = receipts[JSON.parse(raw).planningId]; }
+        catch { /* An incomplete source cannot establish a delivery. */ }
+      }
+      continue;
+    }
+    if (!raw.includes('"user"')) continue;
+    let event;
+    try { event = JSON.parse(raw); }
+    catch { continue; } // A paged or live line may still be incomplete.
+    if (event?.message?.role !== "user" || !["message_start", "message_end", "message"].includes(event.type)) continue;
+    const message = restoreLegacyPlannerMessage(event.message, bounds);
+    const id = message.id;
+    if (event.type === "message_end") {
+      if (pendingStart || (id && started.has(id))) {
+        pendingStart = false;
+        continue;
+      }
+    } else if (event.type === "message_start") {
+      pendingStart = true;
+      if (id) started.add(id);
+    }
+    const timestamp = typeof message.timestamp === "number" ? message.timestamp : undefined;
+    yield { line, segmentStart, timestamp, content: message.content, steerId: plannerMessageSteerId(message) };
+  }
 }

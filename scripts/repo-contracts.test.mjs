@@ -57,10 +57,19 @@ test('upstream Pi SDK/CLI imports stay isolated inside the engine Pi compatibili
     excludeDirs: new Set(['pi-dependencies', 'model-data', 'model-data-local', 'node_modules']),
     extensions: ['.ts', '.mts', '.mjs', '.js'],
   });
-  for (const file of engineFiles) {
+  const backendFiles = walkFiles(join(root, 'backend/src'), { extensions: ['.rs'] });
+  for (const file of [...engineFiles, ...backendFiles]) {
     const r = rel(file);
     if (r === 'engine/pi-compat.ts' || r === 'engine/pi-provider-compat.ts') continue;
     const text = readFileSync(file, 'utf8');
+    // Worker launchers start a Piⁿ entrypoint, which installs the verified
+    // resolver before loading Pi. A preload path bypasses that boundary.
+    if (/['"`][^'"\n`]*pi\/packages\/[^'"\n`]*\/src\//.test(text)) {
+      violations.push(`${r}: worker launcher depends on an upstream Pi source path`);
+    }
+    if (r.startsWith('engine/contracts/') && /(?:from\s+|import\s*\(\s*|import\s+|require\s*\(\s*)['"]/.test(text)) {
+      violations.push(`${r}: shared transcript contracts must be dependency-free`);
+    }
     for (const match of text.matchAll(piImportPattern)) {
       violations.push(`${r}: forbidden Pi import "${match[1]}" (route through the appropriate engine Pi compatibility binding)`);
     }
@@ -73,6 +82,12 @@ test('upstream Pi SDK/CLI imports stay isolated inside the engine Pi compatibili
   for (const file of srcFiles) {
     const r = rel(file);
     const text = readFileSync(file, 'utf8');
+    for (const [, specifier] of text.matchAll(/(?:from\s+|import\s*\(\s*|import\s+)['"](\.[^'"]+)['"]/g)) {
+      const target = rel(resolve(dirname(file), specifier));
+      if (target.startsWith('engine/') && !target.startsWith('engine/contracts/')) {
+        violations.push(`${r}: frontend may only import shared contracts from engine (${specifier})`);
+      }
+    }
     for (const match of text.matchAll(piImportPattern)) {
       violations.push(`${r}: frontend must not import Pi directly ("${match[1]}")`);
     }

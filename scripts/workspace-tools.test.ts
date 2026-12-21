@@ -10,9 +10,9 @@ import { createAgentSession, DefaultResourceLoader, SessionManager, SettingsMana
 import workspacePolicy from '../engine/prompt-extension.ts';
 import { registerWorkspaceTools, workspacePathMapper } from '../engine/workspace-tools.ts';
 import { registerToolFileEvidence } from '../engine/tool-file-evidence.ts';
-import { createHarness, createTestUiContext, getToolResult } from '../pi/packages/coding-agent/test/suite/harness.ts';
+import { createHarness, createTestUiContext, getToolResult } from './fixtures/pi-session.ts';
 import { withBackgroundCodemode } from '../engine/codemode-background.ts';
-import { createBashTimeoutBridge, obj, type ExtensionAPI } from '../engine/pi-compat.ts';
+import { bindHostSession, createBashTimeoutBridge, obj, type ExtensionAPI } from '../engine/pi-compat.ts';
 import { createWorkspacePaths } from '../engine/workspace-paths.mjs';
 import { isCaseInsensitive } from '../engine/path-identity.mjs';
 
@@ -198,6 +198,7 @@ test('workspace adapters respect Pi defaultTools, modifiers and exclusions acros
   await resourceLoader.reload();
   const { session } = await createAgentSession({ cwd: root, agentDir: root, settingsManager, resourceLoader,
     sessionManager: SessionManager.inMemory(root), tools: ['-read', '+edit'], excludeTools: ['write'] });
+  bindHostSession(session);
   t.after(() => session.dispose());
   await session.bindExtensions({ mode: 'rpc' });
   assert.deepEqual(session.getActiveToolNames(), ['ls', 'edit']);
@@ -298,6 +299,7 @@ test('Direct sessions track built-in writes without changing tool selection', as
     await resourceLoader.reload();
     const { session } = await createAgentSession({ cwd: root, agentDir: root, resourceLoader, settingsManager,
       sessionManager: SessionManager.inMemory(root) });
+    bindHostSession(session);
     try {
       await session.bindExtensions({});
       assert.deepEqual(session.getActiveToolNames(), [activeTool]);
@@ -341,6 +343,7 @@ test('Graph assistant path display does not rewrite live or replayed tool argume
   const sessionManager = SessionManager.inMemory(workspace);
   const { session } = await createAgentSession({ cwd: workspace, agentDir: root, settingsManager, resourceLoader,
     sessionManager, model: fauxProvider().getModel(), tools: ['write', 'bash'] });
+  bindHostSession(session);
   try {
     await session.bindExtensions({});
     const path = join(source, 'config.txt');

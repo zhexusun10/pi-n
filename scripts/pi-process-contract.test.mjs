@@ -5,14 +5,12 @@ import { createInterface } from 'node:readline';
 import { mkdtempSync, rmSync, mkdirSync, writeFileSync, readFileSync, readdirSync, symlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve as resolvePath } from 'node:path';
-import { pathToFileURL } from 'node:url';
 import { test } from 'node:test';
 import { root, lock } from './pi-baseline.mjs';
 
 // Exercise the same CLI and IPC entrypoints the Rust host launches, without
 // loading user credentials or contacting a provider. This catches SDK imports,
 // CLI flags and DTO drift that a types-only compatibility probe cannot see.
-const resolverUrl = pathToFileURL(join(root, 'pi/packages/coding-agent/src/experimental/source-resolver.ts')).href;
 
 // Ensure direct `node --test scripts/pi-process-contract.test.mjs` runs inside
 // an outer Pi^n/Pi shell do not leak outer Run/session bindings into child probes.
@@ -51,7 +49,7 @@ test('Provider/Auth private readiness loads code only and preserves authenticati
   const auth = join(directory, 'auth.json');
   const original = '{ "sentinel": { "type": "api_key", "key": "isolated-not-a-real-key" } }\n';
   writeFileSync(auth, original);
-  const child = spawn(process.execPath, ['--import', resolverUrl, join(root, 'engine/provider-host.ts')], {
+  const child = spawn(process.execPath, [join(root, 'engine/provider-host.ts')], {
     cwd: root, env: { ...process.env, PI_CODING_AGENT_DIR: directory, PI_N_ISOLATED_PI_MODELS: '1', PI_OFFLINE: '1' },
     stdio: ['pipe', 'pipe', 'pipe'],
   });
@@ -85,7 +83,7 @@ test('Provider/Auth Codex browser login exposes method and callback prompts and 
   const auth = join(directory, 'auth.json');
   const original = '{}\n';
   writeFileSync(auth, original);
-  const child = spawn(process.execPath, ['--import', resolverUrl, join(root, 'engine/provider-host.ts')], {
+  const child = spawn(process.execPath, [join(root, 'engine/provider-host.ts')], {
     cwd: root, env: { ...process.env, PI_CODING_AGENT_DIR: directory, PI_N_ISOLATED_PI_MODELS: '1', PI_OFFLINE: '1' },
     stdio: ['pipe', 'pipe', 'pipe'],
   });
@@ -142,7 +140,7 @@ test('Provider/Auth OpenAI OAuth exposes its browser URL and callback prompt', {
   const directory = mkdtempSync(join(tmpdir(), 'pi-n-openai-login-'));
   const auth = join(directory, 'auth.json');
   writeFileSync(auth, '{}\n');
-  const child = spawn(process.execPath, ['--import', resolverUrl, join(root, 'engine/provider-host.ts')], {
+  const child = spawn(process.execPath, [join(root, 'engine/provider-host.ts')], {
     cwd: root, env: { ...process.env, PI_CODING_AGENT_DIR: directory, PI_N_ISOLATED_PI_MODELS: '1', PI_OFFLINE: '1' },
     stdio: ['pipe', 'pipe', 'pipe'],
   });
@@ -203,7 +201,7 @@ test('Settings IPC discovers extensions and persists removal/restoration without
     const file = join(global, 'extensions/probe.ts');
     const code = 'throw new Error("must not execute at discovery");';
     writeFileSync(file, code);
-    const call = fields => JSON.parse(execFileSync(process.execPath, ['--import', resolverUrl, join(root, 'engine/extensions-host.ts')], {
+    const call = fields => JSON.parse(execFileSync(process.execPath, [join(root, 'engine/extensions-host.ts')], {
       encoding: 'utf8', timeout: 30000, input: JSON.stringify({ version: 1, ...fields }),
       env: { ...process.env, PI_CODING_AGENT_DIR: join(dir, 'own'), PI_N_GLOBAL_PI_AGENT_DIR: global, PI_N_ISOLATED_PI_MODELS: '1' },
     })).result;
@@ -1311,7 +1309,7 @@ test('Provider refresh and Pi CLI use the same refreshed local model overlay', {
   // Managed execution replaces HOME; the explicit host path must still win.
   const env = { ...process.env, HOME: directory, USERPROFILE: directory, PI_CODING_AGENT_DIR: agent, PI_N_UPSTREAM_PI_MODELS: source,
     PI_N_ISOLATED_PI_MODELS: '0', PI_OFFLINE: '1' };
-  const child = spawn(process.execPath, ['--import', resolverUrl, join(root, 'engine/provider-host.ts')], {
+  const child = spawn(process.execPath, [join(root, 'engine/provider-host.ts')], {
     cwd: root, env, stdio: ['pipe', 'pipe', 'pipe'],
   });
   const exit = new Promise(resolve => child.once('close', resolve));
@@ -1440,7 +1438,7 @@ test('Provider/Auth IPC returns a catalog after input EOF without exposing crede
         return nextLoad(url, context);
       }});
     `)}`;
-    const output = execFileSync(process.execPath, ['--import', resolverUrl, '--import', requireModelsOnly, join(root, 'engine/provider-host.ts')], {
+    const output = execFileSync(process.execPath, ['--import', requireModelsOnly, join(root, 'engine/provider-host.ts')], {
       cwd: root,
       encoding: 'utf8',
       timeout: 45000,

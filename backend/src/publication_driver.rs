@@ -420,6 +420,7 @@ mod tests {
 
     fn planner_steer(id: &str, instruction: &str) -> EventKind {
         EventKind::PlannerSteerSubmitted {
+            receipt_in_metadata: true,
             planning_id: "plan".into(),
             request_id: id.into(),
             instruction: instruction.into(),

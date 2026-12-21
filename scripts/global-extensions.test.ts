@@ -4,13 +4,13 @@ import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync, existsSync
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { createInterface } from 'node:readline';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { bundledTrim, bundledContinuity, bundledGoalRail, goalRailId, bundledSimpleTimeout, bundledWebSearch, bundledFast, fastId, continuityId, simpleTimeoutId, simpleTimeoutName, extensionCatalog, executionResources, prepareHostExtensions, setExtensionEnabled, mcpAutoCodemodeId, openaiCodeModeOnlyId, trimId, webSearchId, webSearchExtension, workspacePolicyName } from '../engine/global-extensions.ts';
 import { pathKey } from '../engine/path-identity.mjs';
 import workspacePolicy from '../engine/prompt-extension.ts';
 import { loadPiNMcpConfig, projectMcpCatalog } from '../engine/mcp-config.ts';
-import { contentText, createBashTimeoutBridge, createBashToolDefinition, DefaultPackageManager, loadMcpConfig, type ToolDefinition } from '../engine/pi-compat.ts';
+import { contentText, createBashTimeoutBridge, createBashToolDefinition, getHostManagers, loadMcpConfig, type ToolDefinition } from '../engine/pi-compat.ts';
 import { buildSystemPromptState, normalizeBuildSystemPromptOptions, diffSystemPromptSections } from '../pi/packages/coding-agent/src/core/system-prompt.ts';
 
 const root = fileURLToPath(new URL('..', import.meta.url));
@@ -44,8 +44,8 @@ test('Planner and Node discovery use Pi flag parsing for trust, resource switche
     const discover = async (args: string[], role = 'node') => {
       const result = await executionResources(args, f.own, role);
       return {
-        local: result.args.includes(local),
-        skills: result.args.includes('--skill'),
+        local: result.extensions.includes(local),
+        skills: result.skills.length > 0,
         rpc: result.extensionFactories.some(item => typeof item === 'object' && item.name === 'pi-n-composer-commands'),
       };
     };
@@ -73,16 +73,15 @@ test('CLI resource forwarding preserves literal -- values, explicit resources an
         '-e', 'explicit.ts', '--skill', 'explicit-skill'];
       for (const tail of [[], ['--', '--approve', '--mode', 'json', '--', '@file']]) {
         const input = [...flags, ...tail];
-        const { args } = await executionResources(input, f.own, 'planner');
-        const { resumeFlags, extensions, skills, noExtensions, noSkills, ...forwarded } = parseArgs(args);
-        const { resumeFlags: _flags, extensions: _extensions, skills: _skills, ...original } = parseArgs(input);
-        assert.deepEqual(forwarded, original, input.join(' '));
-        assert.deepEqual([noExtensions, noSkills], [true, true]);
-        assert.equal(extensions?.[0], 'explicit.ts');
-        assert.equal(extensions?.at(-1), bundledTrim);
-        assert.equal(skills?.[0], 'explicit-skill');
-        assert.ok(skills!.length > 1);
-        assert.ok(resumeFlags.includes(bundledTrim));
+        const original = parseArgs(input);
+        const paths = await executionResources(Object.freeze(input) as string[], f.own, 'planner');
+        assert.deepEqual(parseArgs(input), original);
+        assert.deepEqual(original.extensions, ['explicit.ts']);
+        assert.deepEqual(original.skills, ['explicit-skill']);
+        assert.ok(!paths.extensions.includes('explicit.ts'), 'Pi owns explicit extensions');
+        assert.ok(!paths.skills.includes('explicit-skill'), 'Pi owns explicit skills');
+        assert.ok(paths.extensions.includes(bundledTrim));
+        assert.ok(paths.skills.length);
       }
     }
   } finally { f.close(); }
@@ -107,16 +106,20 @@ test('missing CLI values never consume the resource policy or load a disabled ex
     assert.equal(existsSync(loaded), false, 'Pi must not fall back to automatic discovery');
     assert.equal(child.status, 1, child.stderr);
     assert.match(child.stderr, /--name requires a value/);
+    const help = spawnSync(process.execPath, [join(root, 'engine/entrypoint.mjs'), '--offline', '--help', '--no-approve'], {
+      cwd: f.workspace, encoding: 'utf8', timeout: 20_000,
+      env: { ...process.env, PI_CODING_AGENT_DIR: f.own, PI_N_GLOBAL_PI_AGENT_DIR: f.global,
+        PI_N_MODE: 'node', PI_N_AGENT_KIND: 'serial', PI_N_EXECUTION_KIND: 'source', PI_N_ISOLATED_PI_MODELS: '1' },
+    });
+    assert.equal(help.status, 0, help.stderr);
+    assert.equal(existsSync(loaded), false, 'help loads extensions for flags and must observe the same policy');
     for (const flag of ['--name', '-n', '-e', '--extension', '--skill', '--system-prompt']) {
       const input = [...flags, flag];
       const before = parseArgs(input);
-      const after = parseArgs((await executionResources(input, f.own, 'node')).args);
-      assert.deepEqual(after.diagnostics, before.diagnostics, flag);
-      assert.deepEqual(after.unknownFlags, before.unknownFlags, flag);
-      if (!before.diagnostics.length) {
-        assert.equal(after.noExtensions, true, flag);
-        assert.ok(after.extensions?.includes(bundledTrim));
-      }
+      const paths = await executionResources(input, f.own, 'node');
+      assert.deepEqual(parseArgs(input), before, flag);
+      assert.ok(!paths.extensions.includes(extension));
+      assert.ok(paths.extensions.includes(bundledTrim));
     }
   } finally { f.close(); }
 });
@@ -134,10 +137,10 @@ test('CLI discovery respects --agent-dir without rebinding the caller or interpr
       writeFileSync(path, 'export default function() {}');
     }
     const flags = ['--no-approve', '--agent-dir', '--approve', '--', '--agent-dir', 'literal'];
-    const { args } = await executionResources(flags, f.own, 'node');
-    assert.ok(args.includes(selected));
-    assert.ok(!args.includes(project));
-    assert.deepEqual(args.slice(-3), ['--', '--agent-dir', 'literal']);
+    const { extensions } = await executionResources(flags, f.own, 'node');
+    assert.ok(extensions.includes(selected));
+    assert.ok(!extensions.includes(project));
+    assert.deepEqual(flags.slice(-3), ['--', '--agent-dir', 'literal']);
     await assert.rejects(executionResources(['--agent-dir'], f.own, 'node'), /--agent-dir requires a directory/);
     assert.equal(process.env.PI_CODING_AGENT_DIR, previous);
   } finally {
@@ -180,6 +183,7 @@ test('task discovery overlaps global and local reads without running factories',
   const f = fixture();
   const probe = (await extensionCatalog(f.own)).extensions.find(extension => !extension.bundled)!;
   await setExtensionEnabled(f.own, probe.id, true);
+  const { DefaultPackageManager } = await getHostManagers();
   const original = DefaultPackageManager.prototype.resolve;
   let release!: () => void;
   const gate = new Promise<void>(resolve => { release = resolve; });
@@ -196,8 +200,8 @@ test('task discovery overlaps global and local reads without running factories',
       new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error('Discovery serialized behind the first read')), 5000); }),
     ]);
     assert.equal(calls, 2);
-    assert.ok(resources.args.includes(f.extension), 'fresh discovery retains the throwing factory without executing it');
-    assert.ok(resources.args.includes(bundledTrim));
+    assert.ok(resources.extensions.includes(f.extension), 'fresh discovery retains the throwing factory without executing it');
+    assert.ok(resources.extensions.includes(bundledTrim));
   } finally {
     clearTimeout(timer);
     release();
@@ -216,18 +220,18 @@ test('global auto-discovery defaults external extensions to disabled and persist
     const probe = catalog.extensions.find(extension => !extension.bundled)!;
     assert.ok(probe);
     assert.equal(probe.enabled, false, 'discovered external extensions start unmounted in the available list');
-    assert.ok(!(await executionResources([], f.own, 'node')).args.includes(f.extension), 'unselected external extensions are not mounted');
+    assert.ok(!(await executionResources([], f.own, 'node')).extensions.includes(f.extension), 'unselected external extensions are not mounted');
     assert.equal(catalog.extensions.filter(extension => extension.id === trimId).length, 1);
     catalog = await setExtensionEnabled(f.own, probe.id, true);
     assert.equal(catalog.extensions.find(extension => extension.id === probe.id)?.enabled, true);
     const enabled = await executionResources([], f.own, 'planner');
-    assert.ok(enabled.args.includes(f.extension));
-    assert.ok(enabled.args.includes(join(f.global, 'skills/probe/SKILL.md')) || enabled.args.includes(join(f.global, 'skills/probe')));
+    assert.ok(enabled.extensions.includes(f.extension));
+    assert.ok(enabled.skills.includes(join(f.global, 'skills/probe/SKILL.md')) || enabled.skills.includes(join(f.global, 'skills/probe')));
     await setExtensionEnabled(f.own, probe.id, false);
     assert.equal((await extensionCatalog(f.own)).extensions.find(extension => extension.id === probe.id)?.enabled, false);
-    assert.ok(!(await executionResources([], f.own, 'node')).args.includes(f.extension));
+    assert.ok(!(await executionResources([], f.own, 'node')).extensions.includes(f.extension));
     await setExtensionEnabled(f.own, probe.id, true);
-    assert.ok((await executionResources([], f.own, 'node')).args.includes(f.extension));
+    assert.ok((await executionResources([], f.own, 'node')).extensions.includes(f.extension));
     assert.equal(readFileSync(join(f.global, 'settings.json'), 'utf8'), settings);
     assert.ok(existsSync(f.extension));
     await assert.rejects(setExtensionEnabled(f.own, 'not-a-discovered-extension', true), /Unknown Pi extension/);
@@ -238,7 +242,7 @@ test('pi-goal-rail defaults on only for Direct, Planner and idle command discove
   const f = fixture();
   const previous = { ...process.env };
   const mounted = async (role: string, flags: string[] = []) =>
-    (await executionResources(flags, f.own, role)).args.includes(bundledGoalRail);
+    (await executionResources(flags, f.own, role)).extensions.includes(bundledGoalRail);
   try {
     const row = (await extensionCatalog(f.own)).extensions.find(item => item.id === goalRailId);
     assert.ok(row?.bundled && row.enabled && !row.required);
@@ -273,17 +277,15 @@ test('Merger loads continuity and simple-timeout as exceptions; trim is mandator
     writeFileSync(join(f.global, 'settings.json'), 'invalid json');
     for (const role of ['merger']) {
       const resources = await executionResources([], f.own, role);
-      assert.ok(resources.args.includes(bundledTrim));
-      assert.ok(resources.args.includes('--no-extensions'));
-      assert.ok(resources.args.includes('--no-skills'));
-      assert.ok(!resources.args.includes('--skill'));
+      assert.ok(resources.extensions.includes(bundledTrim));
+      assert.deepEqual(resources.skills, []);
       assert.deepEqual(
         resources.extensionFactories.map(factory => typeof factory === 'object' ? factory.name : ''),
         [workspacePolicyName, simpleTimeoutName],
         'Merger loads workspace policy and bundled pi-simple-timeout, no MCP factory',
       );
-      assert.ok(resources.args.includes(bundledContinuity), 'Merger loads continuity as an exception');
-      assert.equal(resources.args.filter(arg => arg === '--extension').length, 2);
+      assert.ok(resources.extensions.includes(bundledContinuity), 'Merger loads continuity as an exception');
+      assert.equal(resources.extensions.length, 2);
     }
     writeFileSync(join(f.global, 'settings.json'), '{}');
     const legacy = JSON.stringify({ overrides: { [trimId]: false } });
@@ -299,7 +301,7 @@ test('Merger loads continuity and simple-timeout as exceptions; trim is mandator
     assert.equal(readFileSync(join(f.own, 'extensions.json'), 'utf8'), legacy);
     writeFileSync(join(f.own, 'extensions.json'), JSON.stringify({ overrides: {} }));
     for (const role of ['merger', 'planner', 'node']) {
-      assert.equal((await executionResources([], f.own, role)).args.filter(arg => arg === bundledTrim).length, 1);
+      assert.equal((await executionResources([], f.own, role)).extensions.filter(arg => arg === bundledTrim).length, 1);
     }
   } finally { f.close(); }
 });
@@ -323,7 +325,7 @@ test('mandatory workspace policy reuses native ESM code but binds fresh tools an
     for (const workspace of [f.workspace, second]) {
       process.chdir(workspace);
       const resources = await executionResources(['--no-extensions', '--no-skills'], f.own, 'node');
-      assert.ok(!resources.args.some(arg => arg.endsWith('prompt-extension.ts')), 'do not reload the SDK graph through jiti');
+      assert.ok(!resources.extensions.some(arg => arg.endsWith('prompt-extension.ts')), 'do not reload the SDK graph through jiti');
       assert.deepEqual(resources.extensionFactories, [{ name: workspacePolicyName, factory: workspacePolicy }]);
       const tools: ToolDefinition[] = [];
       workspacePolicy({
@@ -606,9 +608,9 @@ test('bundled continuity defaults on, supports persistent removal/restore and ob
     assert.equal(continuity.enabled, true);
     assert.equal((await extensionCatalog(f.own)).extensions.find(extension => extension.id === trimId)?.required, true);
     for (const role of ['planner', 'node', 'merger']) {
-      assert.equal((await executionResources([], f.own, role)).args.filter(arg => arg === bundledContinuity).length, 1);
+      assert.equal((await executionResources([], f.own, role)).extensions.filter(arg => arg === bundledContinuity).length, 1);
       for (const flag of ['--no-extensions', '-ne']) {
-        assert.ok(!(await executionResources([flag], f.own, role)).args.includes(bundledContinuity));
+        assert.ok(!(await executionResources([flag], f.own, role)).extensions.includes(bundledContinuity));
       }
     }
     const removed = await setExtensionEnabled(f.own, continuityId, false);
@@ -616,12 +618,12 @@ test('bundled continuity defaults on, supports persistent removal/restore and ob
     assert.equal(JSON.parse(readFileSync(join(f.own, 'extensions.json'), 'utf8')).overrides[continuityId], false);
     for (const role of ['planner', 'node', 'merger']) {
       const resources = await executionResources([], f.own, role);
-      assert.ok(!resources.args.includes(bundledContinuity));
-      assert.ok(resources.args.includes(bundledTrim), 'removal must not affect mandatory trim');
+      assert.ok(!resources.extensions.includes(bundledContinuity));
+      assert.ok(resources.extensions.includes(bundledTrim), 'removal must not affect mandatory trim');
     }
     assert.equal((await extensionCatalog(f.own)).extensions.find(extension => extension.id === continuityId)?.enabled, false);
     await setExtensionEnabled(f.own, continuityId, true);
-    assert.equal((await executionResources([], f.own, 'node')).args.filter(arg => arg === bundledContinuity).length, 1);
+    assert.equal((await executionResources([], f.own, 'node')).extensions.filter(arg => arg === bundledContinuity).length, 1);
     assert.equal(readFileSync(join(f.global, 'settings.json'), 'utf8'), settings);
     assert.ok(existsSync(bundledContinuity), 'removal must not uninstall the bundled package');
   } finally { f.close(); }
@@ -646,23 +648,23 @@ test('bundled Fast requires explicit opt-in even with an enabled standalone copy
     for (const enabled of [undefined, true, false]) {
       if (enabled !== undefined) await setExtensionEnabled(f.own, fastId, enabled);
       for (const role of ['planner', 'node']) {
-        const { args } = await executionResources([], f.own, role);
-        assert.equal(args.filter(path => path === bundledFast).length, enabled ? 1 : 0);
-        assert.ok(!args.includes(legacy));
-        assert.ok(args.includes(f.extension), 'unrelated selected extensions stay mounted');
+        const { extensions } = await executionResources([], f.own, role);
+        assert.equal(extensions.filter(path => path === bundledFast).length, enabled ? 1 : 0);
+        assert.ok(!extensions.includes(legacy));
+        assert.ok(extensions.includes(f.extension), 'unrelated selected extensions stay mounted');
       }
     }
     const configured = await setExtensionEnabled(f.own, fastId, false, { fastScope: 'global' });
     const pending = configured.extensions.find(item => item.id === fastId)!;
     assert.equal(pending.enabled, false);
     assert.equal(pending.fastScope, 'global');
-    assert.ok(!(await executionResources([], f.own, 'planner')).args.includes(bundledFast));
+    assert.ok(!(await executionResources([], f.own, 'planner')).extensions.includes(bundledFast));
     const global = await setExtensionEnabled(f.own, fastId, true);
     assert.equal(global.extensions.find(item => item.id === fastId)?.fastScope, 'global');
     await setExtensionEnabled(f.own, webSearchId, false);
     assert.equal((await extensionCatalog(f.own)).extensions.find(item => item.id === fastId)?.fastScope, 'global');
-    assert.ok(!(await executionResources([], f.own, 'merger')).args.includes(bundledFast));
-    assert.ok(!(await executionResources(['--no-extensions'], f.own, 'node')).args.includes(bundledFast));
+    assert.ok(!(await executionResources([], f.own, 'merger')).extensions.includes(bundledFast));
+    assert.ok(!(await executionResources(['--no-extensions'], f.own, 'node')).extensions.includes(bundledFast));
     const removed = await setExtensionEnabled(f.own, fastId, false);
     assert.equal(removed.extensions.find(item => item.id === fastId)?.fastScope, 'session');
     assert.equal(readFileSync(config, 'utf8'), '{"enabled":true}');
@@ -1020,43 +1022,41 @@ test('MCP is available only to allowed roles and respects global/dedicated built
   try {
     for (const role of ['planner', 'node']) {
       const resources = await executionResources([], f.own, role);
-      assert.ok(resources.extensionFactories.some(factory => typeof factory === 'object' && factory.name === 'pi-n-mcp'));
+      assert.ok(resources.extensionFactories.some(factory => typeof factory === 'object' && factory.name === 'mcp' && factory.builtin));
       const disabled = await executionResources(['--no-mcp'], f.own, role);
-      assert.ok(!disabled.extensionFactories.some(factory => typeof factory === 'object' && factory.name === 'pi-n-mcp'));
-      assert.ok(!disabled.args.includes('builtin:mcp'));
-      assert.ok(disabled.args.includes('builtin:codemode'), 'local scripts do not depend on MCP');
+      assert.ok(!disabled.extensionFactories.some(factory => typeof factory === 'object' && factory.name === 'mcp' && factory.builtin));
+      assert.ok(!disabled.extensions.includes('builtin:mcp'));
+      assert.ok(disabled.extensions.includes('builtin:codemode'), 'local scripts do not depend on MCP');
       const literal = await executionResources(['--', '--no-mcp'], f.own, role);
-      assert.ok(literal.extensionFactories.some(factory => typeof factory === 'object' && factory.name === 'pi-n-mcp'));
+      assert.ok(literal.extensionFactories.some(factory => typeof factory === 'object' && factory.name === 'mcp' && factory.builtin));
     }
     writeFileSync(join(f.global, 'settings.json'), JSON.stringify({ extensions: ['-builtin:mcp'] }));
     for (const role of ['planner', 'node', 'merger']) {
-      const factories = (await executionResources([], f.own, role)).extensionFactories;
-      assert.ok(!factories.some(factory => typeof factory === 'object' && factory.name === 'pi-n-mcp'));
+      const { extensions, extensionFactories: factories } = await executionResources([], f.own, role);
+      assert.ok(!extensions.includes('builtin:mcp'));
       assert.deepEqual(
         factories.map(factory => typeof factory === 'object' ? factory.name : ''),
         role === 'merger'
           ? [workspacePolicyName, simpleTimeoutName]
-          : [workspacePolicyName, webSearchExtension.name, 'codemode', simpleTimeoutName],
+          : [workspacePolicyName, webSearchExtension.name, 'codemode', 'mcp', simpleTimeoutName],
       );
     }
     writeFileSync(join(f.global, 'settings.json'), '{}');
     writeFileSync(join(f.own, 'settings.json'), JSON.stringify({ extensions: ['-builtin:mcp'] }));
-    assert.deepEqual(
-      (await executionResources([], f.own, 'node')).extensionFactories.map(factory => typeof factory === 'object' ? factory.name : ''),
-      [workspacePolicyName, webSearchExtension.name, 'codemode', simpleTimeoutName],
-    );
+    const excluded = await executionResources([], f.own, 'node');
+    assert.ok(!excluded.extensions.includes('builtin:mcp'), 'registration alone must not load MCP');
     const withoutExtensions = await executionResources(['--no-extensions'], f.own, 'node');
-    assert.ok(!withoutExtensions.args.includes(f.extension));
-    assert.ok(withoutExtensions.args.includes('--skill'), 'disabling extensions alone does not disable skills');
+    assert.ok(!withoutExtensions.extensions.includes(f.extension));
+    assert.ok(withoutExtensions.skills.length > 0, 'disabling extensions alone does not disable skills');
     assert.deepEqual(withoutExtensions.extensionFactories, [{ name: workspacePolicyName, factory: workspacePolicy }]);
   } finally { f.close(); }
 });
 
 test('Pi lets extensions replace /mcp and Code Mode without a second client or prompt owner', async t => {
-  const { createHarness } = await import('../pi/packages/coding-agent/test/suite/harness.ts');
+  const { createHarness } = await import('./fixtures/pi-session.ts');
   const { DefaultResourceLoader } = await import('../pi/packages/coding-agent/src/index.ts');
   const { builtInExtensions } = await import('../pi/packages/coding-agent/src/extensions/index.ts');
-  const { obj, parsePiArgs } = await import('../engine/pi-compat.ts');
+  const { obj } = await import('../engine/pi-compat.ts');
   const { fauxAssistantMessage, getCurrentSystemPrompt } = await import('../pi/packages/ai/src/index.ts');
   const f = fixture();
   const previous = { PI_N_AGENT_KIND: process.env.PI_N_AGENT_KIND, PI_TIMEOUT_SETTINGS: process.env.PI_TIMEOUT_SETTINGS };
@@ -1075,7 +1075,7 @@ test('Pi lets extensions replace /mcp and Code Mode without a second client or p
     const resources = await executionResources([], f.own, 'node');
     const loader = new DefaultResourceLoader({
       cwd: f.workspace, agentDir: f.own, noExtensions: true, noSkills: true,
-      additionalExtensionPaths: parsePiArgs(resources.args).extensions,
+      additionalExtensionPaths: resources.extensions,
       extensionFactories: [...builtInExtensions, ...resources.extensionFactories, pi => {
         pi.registerCommand('mcp', { description: 'Custom MCP', async handler() {} });
         pi.on('before_agent_start', ({ systemPromptOptions }) => {
@@ -1126,7 +1126,7 @@ test('Pi lets extensions replace /mcp and Code Mode without a second client or p
 });
 
 test('saved Code Mode controls native availability and /bg across opposite defaults and Pi exclusions', async t => {
-  const { createHarness } = await import('../pi/packages/coding-agent/test/suite/harness.ts');
+  const { createHarness } = await import('./fixtures/pi-session.ts');
   const { SessionManager } = await import('../pi/packages/coding-agent/src/index.ts');
   const { default: search } = await import('../pi/packages/coding-agent/src/extensions/tool-search/index.ts');
   const { discoveryExtensions } = await import('../engine/codemode-discovery.ts');
@@ -1183,7 +1183,7 @@ test('saved Code Mode controls native availability and /bg across opposite defau
 });
 
 test('a late codemode replacement keeps its own activation, instructions and command state', async t => {
-  const { createHarness } = await import('../pi/packages/coding-agent/test/suite/harness.ts');
+  const { createHarness } = await import('./fixtures/pi-session.ts');
   const { discoveryExtensions } = await import('../engine/codemode-discovery.ts');
   const { obj } = await import('../engine/pi-compat.ts');
   const { fauxAssistantMessage, fauxToolCall, getCurrentSystemPrompt, getCurrentTools } = await import('../pi/packages/ai/src/index.ts');
@@ -1231,7 +1231,7 @@ test('a late codemode replacement keeps its own activation, instructions and com
 });
 
 test('discovery preserves later prompt section edits across continuations and refreshes on a new prompt', async t => {
-  const { createHarness } = await import('../pi/packages/coding-agent/test/suite/harness.ts');
+  const { createHarness } = await import('./fixtures/pi-session.ts');
   const { discoveryExtensions } = await import('../engine/codemode-discovery.ts');
   const { fauxAssistantMessage, fauxToolCall, getCurrentSystemPrompt } = await import('../pi/packages/ai/src/index.ts');
   const f = fixture();
@@ -1275,7 +1275,7 @@ test('discovery preserves later prompt section edits across continuations and re
 
 for (const section of ['codemode', 'mcp_servers'] as const) test(
   `discovery refreshes the native part of a decorated ${section} section across loadout changes`, async t => {
-    const { createHarness } = await import('../pi/packages/coding-agent/test/suite/harness.ts');
+    const { createHarness } = await import('./fixtures/pi-session.ts');
     const { default: search } = await import('../pi/packages/coding-agent/src/extensions/tool-search/index.ts');
     const { discoveryExtensions } = await import('../engine/codemode-discovery.ts');
     const { obj } = await import('../engine/pi-compat.ts');
@@ -1346,7 +1346,7 @@ for (const section of ['codemode', 'mcp_servers'] as const) test(
   });
 
 test('MCP discovery stays independent when Pi omits the replaced Code Mode factory', async t => {
-  const { createHarness } = await import('../pi/packages/coding-agent/test/suite/harness.ts');
+  const { createHarness } = await import('./fixtures/pi-session.ts');
   const { DefaultResourceLoader } = await import('../pi/packages/coding-agent/src/index.ts');
   const { default: search } = await import('../pi/packages/coding-agent/src/extensions/tool-search/index.ts');
   const { discoveryExtensions } = await import('../engine/codemode-discovery.ts');
@@ -1390,7 +1390,7 @@ test('MCP discovery stays independent when Pi omits the replaced Code Mode facto
 
 for (const [exposure, append] of [['codemode', false], ['deferred', false], ['codemode', true]] as const) test(
   `MCP discovery survives a mid-turn Code Mode replacement (${exposure}${append ? ', appended rule' : ''})`, async t => {
-    const { createHarness, getMessageText, getToolResult } = await import('../pi/packages/coding-agent/test/suite/harness.ts');
+    const { createHarness, getMessageText, getToolResult } = await import('./fixtures/pi-session.ts');
     const { default: search } = await import('../pi/packages/coding-agent/src/extensions/tool-search/index.ts');
     const { discoveryExtensions } = await import('../engine/codemode-discovery.ts');
     const { obj } = await import('../engine/pi-compat.ts');
@@ -1457,11 +1457,11 @@ test('selection also works when dedicated and global Pi directories are identica
   try {
     const probe = (await extensionCatalog(f.global)).extensions.find(extension => !extension.bundled)!;
     assert.equal(probe.enabled, false);
-    assert.ok(!(await executionResources([], f.global, 'node')).args.includes(f.extension));
+    assert.ok(!(await executionResources([], f.global, 'node')).extensions.includes(f.extension));
     await setExtensionEnabled(f.global, probe.id, true);
-    assert.equal((await executionResources([], f.global, 'node')).args.filter(path => path === f.extension).length, 1);
+    assert.equal((await executionResources([], f.global, 'node')).extensions.filter(path => path === f.extension).length, 1);
     await setExtensionEnabled(f.global, probe.id, false);
-    assert.ok(!(await executionResources([], f.global, 'node')).args.includes(f.extension));
+    assert.ok(!(await executionResources([], f.global, 'node')).extensions.includes(f.extension));
   } finally { f.close(); }
 });
 
@@ -1492,11 +1492,11 @@ for (const [name, id, bundled, toggles] of [
           ? resources.extensionFactories.filter(factory => factory === webSearchExtension).length
           : id === simpleTimeoutId
             ? resources.extensionFactories.filter(factory => typeof factory === 'object' && factory.name === simpleTimeoutName).length
-            : resources.args.filter(arg => arg === bundled).length;
+            : resources.extensions.filter(arg => arg === bundled).length;
         assert.equal(count, enabled ? 1 : 0);
         for (const pkg of packages) {
-          assert.ok(!resources.args.includes(join(pkg, 'a.ts')));
-          assert.ok(!resources.args.includes(join(pkg, 'b.ts')));
+          assert.ok(!resources.extensions.includes(join(pkg, 'a.ts')));
+          assert.ok(!resources.extensions.includes(join(pkg, 'b.ts')));
         }
       }
     } finally { f.close(); }
@@ -1522,18 +1522,18 @@ test('duplicate extension package or skill in dedicated directory shadows extern
     writeFileSync(join(ownSkill, 'SKILL.md'), '---\nname: own-skill\ndescription: dedicated probe\n---\n');
 
     // Global-origin package stays unmounted until opted in, then the dedicated copy shadows global.
-    assert.ok(!(await executionResources([], f.own, 'node')).args.includes(join(ownPkg, 'index.ts')));
+    assert.ok(!(await executionResources([], f.own, 'node')).extensions.includes(join(ownPkg, 'index.ts')));
     const discovered = (await extensionCatalog(f.own)).extensions.find(ext => ext.name === pkgName)!;
     assert.ok(discovered);
     await setExtensionEnabled(f.own, discovered.id, true);
 
     const resources = await executionResources([], f.own, 'node');
-    assert.ok(resources.args.includes(join(ownPkg, 'index.ts')));
-    assert.ok(!resources.args.includes(join(globalPkg, 'index.ts')));
-    assert.equal(resources.args.filter(arg => arg.endsWith('index.ts') && arg.includes(pkgName)).length, 1);
+    assert.ok(resources.extensions.includes(join(ownPkg, 'index.ts')));
+    assert.ok(!resources.extensions.includes(join(globalPkg, 'index.ts')));
+    assert.equal(resources.extensions.filter(arg => arg.endsWith('index.ts') && arg.includes(pkgName)).length, 1);
 
-    assert.ok(resources.args.some(arg => arg.startsWith(ownSkill)));
-    assert.ok(!resources.args.some(arg => arg.startsWith(join(f.global, 'skills/probe'))));
+    assert.ok(resources.skills.some(arg => arg.startsWith(ownSkill)));
+    assert.ok(!resources.skills.some(arg => arg.startsWith(join(f.global, 'skills/probe'))));
   } finally { f.close(); }
 });
 
@@ -1553,8 +1553,8 @@ test('scoped skill packages keep their full name instead of colliding on the dir
     writeFileSync(join(f.global, 'settings.json'), JSON.stringify({ packages: [packages[1].directory] }));
 
     const resources = await executionResources([], f.own, 'node');
-    assert.ok(resources.args.includes(join(packages[0].directory, 'skills/probe/SKILL.md')));
-    assert.ok(resources.args.includes(join(packages[1].directory, 'skills/probe/SKILL.md')),
+    assert.ok(resources.skills.includes(join(packages[0].directory, 'skills/probe/SKILL.md')));
+    assert.ok(resources.skills.includes(join(packages[1].directory, 'skills/probe/SKILL.md')),
       'a different scoped package with the same directory basename must not be shadowed');
   } finally { f.close(); }
 });
@@ -1636,7 +1636,7 @@ test('Code Mode preferences migrate legacy choices and persist across other sett
 });
 
 test('OpenAI Code Mode only pins the first provider’s mode across model switches and restarts', async t => {
-  const { createHarness } = await import('../pi/packages/coding-agent/test/suite/harness.ts');
+  const { createHarness } = await import('./fixtures/pi-session.ts');
   const { fauxAssistantMessage, getCurrentTools, getCurrentSystemPrompt } = await import('../pi/packages/ai/src/index.ts');
   const f = fixture();
   t.after(() => f.close());
@@ -1709,8 +1709,185 @@ test('OpenAI Code Mode only pins the first provider’s mode across model switch
   } finally { draft.cleanup(); }
 });
 
+test('MCP follows the first send across Off and OpenAI draft changes without reconnecting', async t => {
+  const { createHarness } = await import('./fixtures/pi-session.ts');
+  const { default: search } = await import('../pi/packages/coding-agent/src/extensions/tool-search/index.ts');
+  const { discoveryExtensions } = await import('../engine/codemode-discovery.ts');
+  const { fauxAssistantMessage, getCurrentTools, getCurrentSystemPrompt } = await import('../pi/packages/ai/src/index.ts');
+  const f = fixture();
+  t.after(() => f.close());
+  const server = { command: process.execPath, args: [lookupServer(f.base)] };
+  for (const variant of ['default', 'reverse', 'reverse excluded', 'excluded', 'explicit search', 'deferred']) {
+    const reverse = variant.startsWith('reverse');
+    const excluded = variant.endsWith('excluded');
+    const provider = reverse ? 'openai' : 'anthropic';
+    const first = reverse ? 'anthropic' : 'openai';
+    writeFileSync(join(f.own, 'mcp.json'), JSON.stringify({
+      ...(reverse ? { autoEnableCodemode: false } : {}),
+      mcpServers: { docs: { ...server, exposure: reverse ? 'codemode' : undefined, toolExposure: {
+        secret: variant === 'deferred' ? 'deferred' : 'hidden',
+      } } },
+    }));
+    const discovery = discoveryExtensions('off', f.own, () => f.global, createBashTimeoutBridge('direct'), false);
+    let addServer!: () => void;
+    let refreshed = false;
+    const h = await createHarness({
+      provider, initialActiveToolNames: variant === 'explicit search' ? ['read', 'tool_search'] : ['read'],
+      excludedToolNames: excluded ? ['codemode'] : undefined,
+      extensionFactories: [discovery.codemode, search, discovery.mcp, pi => {
+        pi.registerMcpServer('extra', { ...server, exposure: 'hidden', toolExposure: { lookup: 'codemode' } });
+        addServer = () => pi.registerMcpServer('late', { ...server, enabled: false });
+        pi.on('mcp_servers_change', ({ servers }) => { refreshed = servers.some(server => server.name === 'late'); });
+      }],
+    });
+    const { session } = h;
+    const select = async (provider: string) => {
+      await h.authStorage.modify(provider, async () => ({ type: 'api_key', key: 'faux-key' }));
+      await session.setModel({ ...h.getModel(), provider });
+    };
+    try {
+      await session.bindExtensions({ mode: 'rpc' });
+      const lookup = (name: string) => session.getToolDefinition('mcp__' + name + '__lookup');
+      await t.waitFor(() => assert.ok(lookup('docs') && lookup('extra')));
+      const original = lookup('extra');
+      await select(first);
+      // Pi compares the registered configs on every registry refresh.
+      addServer();
+      await t.waitFor(() => assert.ok(refreshed));
+      const searchOnly = reverse || excluded;
+      const expected = searchOnly ? ['read', 'tool_search'] : variant === 'default' ? ['codemode'] : ['tool_search', 'codemode'];
+      const requests: { tools: string[]; prompt: string }[] = [];
+      h.setResponses([1, 2].map(() => context => {
+        requests.push({ tools: getCurrentTools(context.messages).map(tool => tool.name), prompt: getCurrentSystemPrompt(context.messages) });
+        return fauxAssistantMessage('done');
+      }));
+      await session.prompt('first', { source: 'rpc' });
+      await select(provider);
+      await session.prompt('pinned', { source: 'rpc' });
+      assert.deepEqual(requests.map(r => r.tools), [expected, expected], variant);
+      for (const name of ['docs', 'extra']) {
+        assert.equal(lookup(name)?.exposure, 'deferred');
+        for (const { prompt } of requests) {
+          assert.ok(prompt.includes('mcp__' + name + (searchOnly ? ' (tool_search)' : ': Find documents')), variant);
+        }
+      }
+      assert.equal(lookup('extra'), original, variant);
+      assert.equal(session.getToolDefinition('mcp__extra__secret')?.exposure, 'hidden');
+    } finally {
+      await session.extensionRunner.emit({ type: 'session_shutdown', reason: 'quit' });
+      h.cleanup();
+    }
+  }
+});
+
+test('OpenAI drafts retire only automatic MCP search when the last deferred server goes away', async t => {
+  const { createHarness } = await import('./fixtures/pi-session.ts');
+  const { default: search } = await import('../pi/packages/coding-agent/src/extensions/tool-search/index.ts');
+  const { discoveryExtensions } = await import('../engine/codemode-discovery.ts');
+  const { fauxAssistantMessage, getCurrentTools, getCurrentSystemPrompt } = await import('../pi/packages/ai/src/index.ts');
+  const f = fixture();
+  t.after(() => f.close());
+  const server = { command: process.execPath, args: [lookupServer(f.base)] };
+  const temporary = { ...server, exposure: 'deferred' as const };
+  for (const variant of ['late', 'startup', 'auto', 'explicit', 'disabled', 'excluded', 'remaining']) {
+    const d = discoveryExtensions(variant === 'auto' ? 'auto' : 'off', f.own, () => f.global, createBashTimeoutBridge('direct'), false);
+    let api!: import('../engine/pi-compat.ts').ExtensionAPI;
+    let removed = false;
+    const h = await createHarness({
+      provider: 'anthropic', initialActiveToolNames: ['read'],
+      excludedToolNames: variant === 'excluded' ? ['tool_search'] : undefined,
+      extensionFactories: [d.codemode, search, d.mcp, pi => {
+        api = pi;
+        pi.registerMcpServer('docs', server);
+        if (variant === 'startup') pi.registerMcpServer('temp', temporary);
+        if (variant === 'remaining') pi.registerMcpServer('other', temporary);
+        pi.on('mcp_servers_change', ({ servers }) => {
+          removed = !servers.some(({ name, config }) => name === 'temp' && config.enabled !== false);
+        });
+      }],
+    });
+    const { session } = h;
+    try {
+      await session.bindExtensions({ mode: 'rpc' });
+      const lookup = (name: string) => session.getToolDefinition('mcp__' + name + '__lookup');
+      await t.waitFor(() => assert.ok(lookup('docs')));
+      const original = lookup('docs');
+      if (variant !== 'startup') api.registerMcpServer('temp', temporary);
+      await t.waitFor(() => assert.ok(lookup('temp')));
+      if (variant === 'explicit') {
+        api.setActiveTools(['read']);
+        api.setActiveTools(['read', 'tool_search']);
+      }
+      await session.bindExtensions({ mode: 'rpc' });
+      if (variant === 'disabled') api.registerMcpServer('temp', { ...temporary, enabled: false });
+      else api.unregisterMcpServer('temp');
+      await t.waitFor(() => assert.ok(removed));
+      await h.authStorage.modify('openai', async () => ({ type: 'api_key', key: 'faux-key' }));
+      await session.setModel({ ...h.getModel(), provider: 'openai' });
+      const requests: string[][] = [];
+      h.setResponses([context => {
+        requests.push(getCurrentTools(context.messages).map(tool => tool.name));
+        assert.doesNotMatch(getCurrentSystemPrompt(context.messages), /mcp__temp/);
+        return fauxAssistantMessage('done');
+      }]);
+      await session.prompt('first', { source: 'rpc' });
+      const keepSearch = variant === 'explicit' || variant === 'remaining';
+      assert.deepEqual(requests, [keepSearch ? ['tool_search', 'codemode'] : ['codemode']], variant);
+      assert.equal(lookup('docs'), original);
+    } finally {
+      await session.extensionRunner.emit({ type: 'session_shutdown', reason: 'quit' });
+      h.cleanup();
+    }
+  }
+});
+
+test('idle commands update /timeout and /bg immediately when managed Code Mode changes owner or activation', async t => {
+  const { createHarness } = await import('./fixtures/pi-session.ts');
+  const { discoveryExtensions } = await import('../engine/codemode-discovery.ts');
+  const { loadBundledSimpleTimeout, obj } = await import('../engine/pi-compat.ts');
+  const f = fixture();
+  t.after(() => f.close());
+  for (const shared of [true, false]) {
+    const bridge = createBashTimeoutBridge('direct');
+    const discovery = discoveryExtensions('auto', f.own, () => f.global, bridge, shared);
+    const h = await createHarness({
+      initialActiveToolNames: ['read', 'bash', 'codemode'],
+      extensionFactories: [pi => {
+        pi.registerCommand('change', { async handler(action) {
+          if (action === 'replace') {
+            pi.registerTool({ name: 'codemode', label: 'Custom', description: 'Custom', parameters: obj({}),
+              async execute() { return { content: [], details: {} }; } });
+          } else pi.setActiveTools(action === 'on' ? ['read', 'bash', 'codemode'] : ['read', 'bash']);
+        } });
+      }, discovery.codemode, ...(shared ? [await loadBundledSimpleTimeout(bridge)] : [])],
+    });
+    const { session } = h;
+    try {
+      await session.bindExtensions({ mode: 'rpc' });
+      for (const action of ['off', 'on', 'replace']) {
+        await session.prompt('/change ' + action, { source: 'rpc' });
+        const managed = action === 'on';
+        const bg = session.extensionRunner.getCommand('bg');
+        if (!shared) {
+          assert.equal(!!bg, managed, action);
+          continue;
+        }
+        assert.equal((await bg?.getArgumentCompletions?.(''))?.some(choice => choice.value === 'on'), !managed, action);
+        let offered: boolean | undefined;
+        await session.extensionRunner.getCommand('timeout')!.handler('', {
+          hasUI: true, ui: { select(_: string, choices: string[]) { offered = choices.some(choice => /background/i.test(choice)); } },
+        } as any);
+        assert.equal(offered, !managed, action);
+      }
+    } finally {
+      await session.extensionRunner.emit({ type: 'session_shutdown', reason: 'quit' });
+      h.cleanup();
+    }
+  }
+});
+
 test('Code Mode uses native Bash with the session timeout and hides direct declarations only for the script-only setting', async () => {
-  const { createHarness, getToolResult, getMessageText } = await import('../pi/packages/coding-agent/test/suite/harness.ts');
+  const { createHarness, getToolResult, getMessageText } = await import('./fixtures/pi-session.ts');
   const { DefaultResourceLoader } = await import('../pi/packages/coding-agent/src/index.ts');
   const { parsePiArgs, restoreCodeMode } = await import('../engine/pi-compat.ts');
   const { builtInExtensions } = await import('../pi/packages/coding-agent/src/extensions/index.ts');
@@ -1737,10 +1914,10 @@ test('Code Mode uses native Bash with the session timeout and hides direct decla
       await setExtensionEnabled(f.own, mcpAutoCodemodeId, codeMode !== 'off', { codeMode });
       const restricted = role === 'planner' ? ['--exclude-tools', 'write,edit'] : [];
       const resources = await executionResources(restricted, f.own, process.env.PI_N_MODE);
-      const args = parsePiArgs(resources.args);
+      const args = parsePiArgs(restricted);
       const resourceLoader = new DefaultResourceLoader({
         cwd: f.workspace, agentDir: f.own, noExtensions: true, noSkills: true,
-        additionalExtensionPaths: args.extensions,
+        additionalExtensionPaths: resources.extensions,
         extensionFactories: [...builtInExtensions, ...resources.extensionFactories],
       });
       await resourceLoader.reload();
@@ -1888,12 +2065,11 @@ test('Code Mode uses native Bash with the session timeout and hides direct decla
 });
 
 test('Code Mode resolves first-request tool edits and defers agent_start switches until the next request', { timeout: 15000 }, async t => {
-  const { createHarness, getMessageText, getToolResult } = await import('../pi/packages/coding-agent/test/suite/harness.ts');
+  const { createHarness, getMessageText, getToolResult } = await import('./fixtures/pi-session.ts');
   const { DefaultResourceLoader } = await import('../pi/packages/coding-agent/src/index.ts');
   const { builtInExtensions } = await import('../pi/packages/coding-agent/src/extensions/index.ts');
-  const { installQueueIdentity, obj, parsePiArgs } = await import('../engine/pi-compat.ts');
+  const { obj } = await import('../engine/pi-compat.ts');
   const { fauxAssistantMessage, fauxToolCall, getCurrentTools, getCurrentSystemPrompt } = await import('../pi/packages/ai/src/index.ts');
-  t.after(installQueueIdentity());
   const f = fixture();
   const env = { PI_N_AGENT_KIND: 'serial', PI_N_MODE: 'node', PI_CODING_AGENT_DIR: f.own,
     PI_N_EXECUTION_KIND: 'source', PI_TIMEOUT_SETTINGS: join(f.own, 'timeout.json') };
@@ -1922,9 +2098,8 @@ test('Code Mode resolves first-request tool edits and defers agent_start switche
       [webSearchId]: false, [simpleTimeoutId]: timeout,
     } }));
     const resources = await executionResources([], f.own, 'node');
-    const args = parsePiArgs(resources.args);
     const loader = new DefaultResourceLoader({
-      cwd: f.workspace, agentDir: f.own, noExtensions: true, noSkills: true, additionalExtensionPaths: args.extensions,
+      cwd: f.workspace, agentDir: f.own, noExtensions: true, noSkills: true, additionalExtensionPaths: resources.extensions,
       extensionFactories: [...builtInExtensions, pi => {
         // A dynamic registration happens after Pi's load-time replacement pass.
         if (edit === 'hidden') pi.on('session_start', () => pi.registerTool({
@@ -1939,9 +2114,9 @@ test('Code Mode resolves first-request tool edits and defers agent_start switche
       }],
     });
     await loader.reload();
-    const h = await createHarness({ resourceLoader: loader, settings: { codemode: { mode: 'only' } },
+    const h = await createHarness({ host: { transport: 'mailbox' }, resourceLoader: loader, settings: { codemode: { mode: 'only' } },
       initialActiveToolNames: edit === 'remove' ? ['bash', 'read', 'codemode'] : ['bash', 'read'],
-      excludedToolNames: edit === 'excluded' ? ['codemode'] : args.excludeTools });
+      excludedToolNames: edit === 'excluded' ? ['codemode'] : undefined });
     const { session } = h;
     const setActive = session.setActiveToolsByName;
     const { beforeToolCall, afterToolCall } = session.agent;
@@ -1989,7 +2164,7 @@ test('Code Mode resolves first-request tool edits and defers agent_start switche
 });
 
 test('Auto preserves agent_start switches across a Pi registry rebuild without changing the in-flight Only projection', async t => {
-  const { createHarness } = await import('../pi/packages/coding-agent/test/suite/harness.ts');
+  const { createHarness } = await import('./fixtures/pi-session.ts');
   const { discoveryExtensions } = await import('../engine/codemode-discovery.ts');
   const { obj } = await import('../engine/pi-compat.ts');
   const { fauxAssistantMessage, fauxToolCall, getCurrentTools } = await import('../pi/packages/ai/src/index.ts');
@@ -2040,7 +2215,7 @@ test('Auto preserves agent_start switches across a Pi registry rebuild without c
 });
 
 test('an agent_start allowlist refresh reaches the next request, not the current one', async t => {
-  const { createHarness } = await import('../pi/packages/coding-agent/test/suite/harness.ts');
+  const { createHarness } = await import('./fixtures/pi-session.ts');
   const { discoveryExtensions } = await import('../engine/codemode-discovery.ts');
   const { obj } = await import('../engine/pi-compat.ts');
   const { fauxAssistantMessage, getCurrentTools } = await import('../pi/packages/ai/src/index.ts');
@@ -2083,7 +2258,7 @@ test('an agent_start allowlist refresh reaches the next request, not the current
 });
 
 test('Code Mode refreshes changed schemas, indirect tools and pending namespaces without active-name changes', async t => {
-  const { createHarness } = await import('../pi/packages/coding-agent/test/suite/harness.ts');
+  const { createHarness } = await import('./fixtures/pi-session.ts');
   const { fauxAssistantMessage, fauxToolCall, getCurrentSystemPrompt, getCurrentTools } = await import('../pi/packages/ai/src/index.ts');
   const { discoveryExtensions } = await import('../engine/codemode-discovery.ts');
   const { obj } = await import('../engine/pi-compat.ts');
@@ -2133,7 +2308,7 @@ test('Code Mode refreshes changed schemas, indirect tools and pending namespaces
 });
 
 test('Code Mode refreshes in-place schema edits before an Only request', async t => {
-  const { createHarness, getMessageText, getToolResult } = await import('../pi/packages/coding-agent/test/suite/harness.ts');
+  const { createHarness, getMessageText, getToolResult } = await import('./fixtures/pi-session.ts');
   const { fauxAssistantMessage, fauxToolCall, getCurrentSystemPrompt } = await import('../pi/packages/ai/src/index.ts');
   const { discoveryExtensions } = await import('../engine/codemode-discovery.ts');
   const { obj } = await import('../engine/pi-compat.ts');
@@ -2169,12 +2344,10 @@ test('Code Mode refreshes in-place schema edits before an Only request', async t
 });
 
 test('Auto follows late MCP and extension changes within and between RPC prompts', { timeout: 15000 }, async t => {
-  const { createHarness } = await import('../pi/packages/coding-agent/test/suite/harness.ts');
+  const { createHarness } = await import('./fixtures/pi-session.ts');
   const { DefaultResourceLoader } = await import('../pi/packages/coding-agent/src/index.ts');
-  const { installQueueIdentity, parsePiArgs } = await import('../engine/pi-compat.ts');
   const { builtInExtensions } = await import('../pi/packages/coding-agent/src/extensions/index.ts');
   const { fauxAssistantMessage, fauxToolCall, getCurrentTools, getCurrentSystemPrompt } = await import('../pi/packages/ai/src/index.ts');
-  t.after(installQueueIdentity());
   const f = fixture();
   const env = { PI_N_AGENT_KIND: 'serial', PI_N_MODE: 'node', PI_CODING_AGENT_DIR: f.own,
     PI_N_EXECUTION_KIND: 'source', PI_TIMEOUT_SETTINGS: join(f.own, 'timeout.json') };
@@ -2191,9 +2364,8 @@ test('Auto follows late MCP and extension changes within and between RPC prompts
       [webSearchId]: false, [simpleTimeoutId]: timeout,
     } }));
     const resources = await executionResources([], f.own, 'node');
-    const args = parsePiArgs(resources.args);
     const loader = new DefaultResourceLoader({
-      cwd: f.workspace, agentDir: f.own, noExtensions: true, noSkills: true, additionalExtensionPaths: args.extensions,
+      cwd: f.workspace, agentDir: f.own, noExtensions: true, noSkills: true, additionalExtensionPaths: resources.extensions,
       extensionFactories: [...builtInExtensions, ...resources.extensionFactories, pi => {
         pi.on('tool_result', async event => {
           if (event.toolName !== 'read') return;
@@ -2205,8 +2377,8 @@ test('Auto follows late MCP and extension changes within and between RPC prompts
       }],
     });
     await loader.reload();
-    const harness = await createHarness({ resourceLoader: loader, initialActiveToolNames: ['bash', 'read'],
-      excludedToolNames: args.excludeTools, settings: { codemode: { mode: timeout ? 'on' : 'only' } } });
+    const harness = await createHarness({ host: { transport: 'mailbox' }, resourceLoader: loader, initialActiveToolNames: ['bash', 'read'],
+      settings: { codemode: { mode: timeout ? 'on' : 'only' } } });
     const { session } = harness;
     try {
       await session.bindExtensions({ mode: 'rpc' });
@@ -2254,7 +2426,7 @@ test('Auto follows late MCP and extension changes within and between RPC prompts
 });
 
 test('Auto keeps a running script stoppable after deactivation without the Bash plugin', { timeout: 15000 }, async t => {
-  const { createHarness } = await import('../pi/packages/coding-agent/test/suite/harness.ts');
+  const { createHarness } = await import('./fixtures/pi-session.ts');
   const { discoveryExtensions } = await import('../engine/codemode-discovery.ts');
   const { fauxAssistantMessage, fauxToolCall, getCurrentTools } = await import('../pi/packages/ai/src/index.ts');
   const f = fixture();
@@ -2289,9 +2461,8 @@ test('Auto keeps a running script stoppable after deactivation without the Bash 
 });
 
 test('first prompt includes late MCP tools in Code Mode and discovers extension servers with auto activation disabled', async t => {
-  const { createHarness, getToolResult, getMessageText } = await import('../pi/packages/coding-agent/test/suite/harness.ts');
+  const { createHarness, getToolResult, getMessageText } = await import('./fixtures/pi-session.ts');
   const { DefaultResourceLoader } = await import('../pi/packages/coding-agent/src/index.ts');
-  const { parsePiArgs } = await import('../engine/pi-compat.ts');
   const { builtInExtensions } = await import('../pi/packages/coding-agent/src/extensions/index.ts');
   const { fauxAssistantMessage, fauxToolCall, getCurrentTools, getCurrentSystemPrompt } = await import('../pi/packages/ai/src/index.ts');
   const f = fixture();
@@ -2331,10 +2502,9 @@ test('first prompt includes late MCP tools in Code Mode and discovers extension 
     writeFileSync(join(f.global, 'mcp.json'), JSON.stringify(registered ? { autoEnableCodemode: !deferred }
       : { mcpServers: { demo: { ...server, exposure: source === 'default' ? undefined : 'direct' } } }));
     const resources = await executionResources([], f.own, 'node');
-    const args = parsePiArgs(resources.args);
     let register!: () => void;
     const resourceLoader = new DefaultResourceLoader({
-      cwd: f.workspace, agentDir: f.own, noExtensions: true, noSkills: true, additionalExtensionPaths: args.extensions,
+      cwd: f.workspace, agentDir: f.own, noExtensions: true, noSkills: true, additionalExtensionPaths: resources.extensions,
       extensionFactories: [...builtInExtensions, ...resources.extensionFactories, pi => {
         register = () => pi.registerMcpServer('demo', server);
         if (source === 'extension') register();
@@ -2342,7 +2512,7 @@ test('first prompt includes late MCP tools in Code Mode and discovers extension 
     });
     await resourceLoader.reload();
     assert.deepEqual(resourceLoader.getExtensions().errors, []);
-    const harness = await createHarness({ resourceLoader, excludedToolNames: args.excludeTools,
+    const harness = await createHarness({ resourceLoader,
       settings: { codemode: { mode: source === 'demoted' || !timeout ? 'only' : 'on' } } });
     const { session } = harness;
     try {
@@ -2422,7 +2592,7 @@ function lookupServer(base: string) {
 
 for (const selection of ['on', 'off', 'off without search', 'setActiveTools without search']) test(`Auto respects MCP discovery when the first request switches Code Mode ${selection}`, async t => {
   const enable = selection === 'on';
-  const { createHarness } = await import('../pi/packages/coding-agent/test/suite/harness.ts');
+  const { createHarness } = await import('./fixtures/pi-session.ts');
   const { default: search } = await import('../pi/packages/coding-agent/src/extensions/tool-search/index.ts');
   const { discoveryExtensions } = await import('../engine/codemode-discovery.ts');
   const { fauxAssistantMessage, getCurrentTools, getCurrentSystemPrompt } = await import('../pi/packages/ai/src/index.ts');
@@ -2480,7 +2650,7 @@ for (const [first, finish] of [
   ['tool_search', 'setActiveTools'], ['tool_search', 'selectedTools'],
   ['codemode', 'setActiveTools'], ['bash', 'selectedTools'],
 ] as const) test(`Auto respects split MCP selection: remove ${first} then narrow with ${finish}`, async t => {
-  const { createHarness } = await import('../pi/packages/coding-agent/test/suite/harness.ts');
+  const { createHarness } = await import('./fixtures/pi-session.ts');
   const { default: search } = await import('../pi/packages/coding-agent/src/extensions/tool-search/index.ts');
   const { discoveryExtensions } = await import('../engine/codemode-discovery.ts');
   const { fauxAssistantMessage, fauxToolCall, getCurrentTools, getCurrentSystemPrompt } = await import('../pi/packages/ai/src/index.ts');
@@ -2536,7 +2706,7 @@ for (const [first, finish] of [
 for (const narrow of [false, true]) test(narrow
   ? 'Auto respects a narrowed tool selection that leaves out Code Mode'
   : 'Auto hands MCP discovery to tool search when the first request removes only Code Mode', async t => {
-  const { createHarness, getToolResult, getMessageText } = await import('../pi/packages/coding-agent/test/suite/harness.ts');
+  const { createHarness, getToolResult, getMessageText } = await import('./fixtures/pi-session.ts');
   const { default: search } = await import('../pi/packages/coding-agent/src/extensions/tool-search/index.ts');
   const { discoveryExtensions } = await import('../engine/codemode-discovery.ts');
   const { fauxAssistantMessage, fauxToolCall, getCurrentTools, getCurrentSystemPrompt } = await import('../pi/packages/ai/src/index.ts');
@@ -2607,7 +2777,7 @@ for (const narrow of [false, true]) test(narrow
 });
 
 test('MCP discovery uses the active search tool for mixed explicit exposures without enabling Code Mode', async t => {
-  const { createHarness } = await import('../pi/packages/coding-agent/test/suite/harness.ts');
+  const { createHarness } = await import('./fixtures/pi-session.ts');
   const { default: search } = await import('../pi/packages/coding-agent/src/extensions/tool-search/index.ts');
   const { discoveryExtensions } = await import('../engine/codemode-discovery.ts');
   const { fauxAssistantMessage, fauxToolCall, getCurrentTools, getCurrentSystemPrompt } = await import('../pi/packages/ai/src/index.ts');
@@ -2640,7 +2810,7 @@ test('MCP discovery uses the active search tool for mixed explicit exposures wit
 });
 
 test('MCP discovery withdraws the last registered namespace from the next request in the same turn', async t => {
-  const { createHarness } = await import('../pi/packages/coding-agent/test/suite/harness.ts');
+  const { createHarness } = await import('./fixtures/pi-session.ts');
   const { default: search } = await import('../pi/packages/coding-agent/src/extensions/tool-search/index.ts');
   const { discoveryExtensions } = await import('../engine/codemode-discovery.ts');
   const { fauxAssistantMessage, fauxToolCall, getCurrentSystemPrompt } = await import('../pi/packages/ai/src/index.ts');
@@ -2664,7 +2834,7 @@ test('MCP discovery withdraws the last registered namespace from the next reques
 });
 
 test('MCP discovery keeps the original connection across a Code Mode handoff and registry changes', async t => {
-  const { createHarness } = await import('../pi/packages/coding-agent/test/suite/harness.ts');
+  const { createHarness } = await import('./fixtures/pi-session.ts');
   const { default: search } = await import('../pi/packages/coding-agent/src/extensions/tool-search/index.ts');
   const { discoveryExtensions } = await import('../engine/codemode-discovery.ts');
   const { fauxAssistantMessage } = await import('../pi/packages/ai/src/index.ts');
@@ -3061,4 +3231,212 @@ export default function (pi) {
       }
     }
   } finally { f.close(); }
+});
+
+test('CLI restores project extensions and skills from the selected session and keeps explicit CLI paths', { timeout: 50_000 }, t => {
+  const f = fixture();
+  t.after(f.close);
+  const resumed = join(f.base, 'resumed');
+  for (const [cwd, name] of [[f.workspace, 'launch'], [resumed, 'resumed']]) {
+    const local = join(cwd, '.pi');
+    mkdirSync(join(local, 'extensions'), { recursive: true });
+    mkdirSync(join(local, 'skills', name), { recursive: true });
+    writeFileSync(join(local, 'extensions/project.ts'), `export default pi => {
+      pi.registerCommand('project-${name}', { description: 'Project probe', handler: async () => {} });
+    }`);
+    writeFileSync(join(local, 'skills', name, 'SKILL.md'), `---\nname: ${name}\ndescription: Project skill\n---\nUse ${name}.\n`);
+  }
+  writeFileSync(join(f.workspace, 'explicit.ts'), `export default pi => {
+    pi.registerCommand('project-explicit', { description: 'Explicit probe', handler: async () => {} });
+  }`);
+  const file = join(f.base, 'session.jsonl');
+  writeFileSync(file, JSON.stringify({ type: 'session', version: 3, piNFormat: 1, cwd: resumed,
+    id: '11111111-1111-4111-8111-111111111111', timestamp: new Date().toISOString() }) + '\n');
+  const commands = (trust: string) => {
+    const output = execFileSync(process.execPath, [join(root, 'engine/entrypoint.mjs'),
+      '--mode', 'rpc', '--session', file, '--offline', '--no-context-files', '--extension', './explicit.ts', trust], {
+      cwd: f.workspace, encoding: 'utf8', timeout: 20_000, input: '{"id":"ready","type":"get_commands"}\n',
+      env: { ...process.env, PI_CODING_AGENT_DIR: f.own, PI_N_GLOBAL_PI_AGENT_DIR: f.global, PI_N_ACTIVE_RUN_ID: undefined,
+        PI_N_MODE: 'node', PI_N_AGENT_KIND: 'serial', PI_N_EXECUTION_KIND: 'source', PI_N_ISOLATED_PI_MODELS: '1' },
+    });
+    const reply = JSON.parse(output.split('\n').find(line => line.includes('"id":"ready"'))!);
+    return reply.data.commands.map((cmd: { name: string }) => cmd.name)
+      .filter((name: string) => /^(project-|skill:(launch|resumed)$)/.test(name)).sort();
+  };
+  assert.deepEqual(commands('--approve'), ['project-explicit', 'project-resumed', 'skill:resumed']);
+  assert.deepEqual(commands('--no-approve'), ['project-explicit']);
+});
+
+test('CLI keeps Pi’s sessionDir lookup before trust without applying other project preferences', { timeout: 30_000 }, t => {
+  const f = fixture();
+  t.after(f.close);
+  const directory = join(f.base, 'project-sessions');
+  const file = join(f.workspace, '.pi/settings.json');
+  const bytes = JSON.stringify({ sessionDir: directory, queueMode: 'all', defaultModel: 'untrusted' });
+  mkdirSync(join(f.workspace, '.pi'), { recursive: true });
+  writeFileSync(file, bytes);
+  const result = spawnSync(process.execPath, [join(root, 'engine/entrypoint.mjs'),
+    '--mode', 'rpc', '--offline', '--no-approve', '--no-extensions', '--no-skills', '--no-context-files'], {
+    cwd: f.workspace, encoding: 'utf8', timeout: 20_000, input: '{"id":"ready","type":"get_state"}\n',
+    env: { ...process.env, PI_CODING_AGENT_DIR: f.own, PI_N_GLOBAL_PI_AGENT_DIR: f.global,
+      PI_N_ACTIVE_RUN_ID: undefined, PI_N_ISOLATED_PI_MODELS: '1', PI_N_MODE: 'planner' },
+  });
+  assert.equal(result.status, 0, result.stderr);
+  const response = result.stdout.trim().split('\n').map(line => JSON.parse(line)).find(message => message.id === 'ready');
+  assert.equal(response?.success, true, result.stdout);
+  assert.equal(pathKey(dirname(response.data.sessionFile)), pathKey(directory));
+  assert.notEqual(response.data.model?.id, 'untrusted');
+  assert.doesNotMatch(result.stderr, /Unsupported Pi settings/);
+  assert.equal(readFileSync(file, 'utf8'), bytes);
+});
+
+test('CLI settings validation follows the selected session directory and trust', { timeout: 50_000 }, t => {
+  const f = fixture();
+  t.after(f.close);
+  const cwd = join(f.base, 'resumed');
+  const project = join(cwd, '.pi/settings.json');
+  mkdirSync(join(cwd, '.pi'), { recursive: true });
+  const bytes = '{"queueMode":"all","websockets":true}\n';
+  writeFileSync(project, bytes);
+  const file = join(f.base, 'session.jsonl');
+  writeFileSync(file, JSON.stringify({ type: 'session', version: 3, piNFormat: 1, cwd,
+    id: '11111111-1111-4111-8111-111111111111', timestamp: new Date().toISOString() }) + '\n');
+  const start = (trust: string) => spawnSync(process.execPath, [join(root, 'engine/entrypoint.mjs'),
+    '--mode', 'rpc', '--session', file, '--offline', '--no-extensions', '--no-skills', '--no-context-files', trust], {
+    cwd: f.workspace, encoding: 'utf8', timeout: 20_000, input: '{"id":"ready","type":"get_state"}\n',
+    env: { ...process.env, PI_CODING_AGENT_DIR: f.own, PI_N_GLOBAL_PI_AGENT_DIR: f.global,
+      PI_N_ACTIVE_RUN_ID: undefined, PI_N_ISOLATED_PI_MODELS: '1' },
+  });
+  const trusted = start('--approve');
+  assert.equal(trusted.status, 1, trusted.stderr);
+  assert.match(trusted.stderr, /Unsupported Pi settings/);
+  const untrusted = start('--no-approve');
+  assert.equal(untrusted.status, 0, untrusted.stderr);
+  assert.match(untrusted.stdout, /"success":true/);
+  assert.equal(readFileSync(project, 'utf8'), bytes);
+});
+
+test('CLI settings validation protects reloads and saves without changing independent SDK settings', { timeout: 30_000 }, async t => {
+  const f = fixture();
+  t.after(f.close);
+  const path = join(f.own, 'settings.json');
+  const probe = join(f.base, 'probe.ts');
+  const result = join(f.base, 'result.json');
+  writeFileSync(path, '{"transport":"sse"}');
+  writeFileSync(probe, `import { writeFileSync } from 'node:fs';
+    import { SettingsManager } from '@earendil-works/pi-coding-agent';
+    export default function(pi) {
+      pi.on('session_start', (event, ctx) => {
+        if (event.reason !== 'reload') return;
+        const sdk = SettingsManager.create(ctx.cwd, process.env.PI_CODING_AGENT_DIR);
+        writeFileSync(${JSON.stringify(result)}, JSON.stringify([pi.getSettings().transport, sdk.getSettings().transport]));
+      });
+    }`);
+  const child = spawn(process.execPath, [join(root, 'engine/entrypoint.mjs'), '--mode', 'rpc', '--no-session',
+    '--no-approve', '--no-skills', '--no-extensions', '--no-context-files', '--offline', '--extension', probe], {
+    cwd: f.workspace, timeout: 25_000, env: { ...process.env, PI_CODING_AGENT_DIR: f.own,
+      PI_N_GLOBAL_PI_AGENT_DIR: f.global, PI_N_ISOLATED_PI_MODELS: '1' },
+  });
+  let stderr = '';
+  child.stderr.on('data', data => { stderr = (stderr + data).slice(-4000); });
+  const closed = new Promise<void>(resolve => child.once('close', () => resolve()));
+  const lines = createInterface({ input: child.stdout })[Symbol.asyncIterator]();
+  const request = async (type: string, fields = {}) => {
+    child.stdin.write(JSON.stringify({ id: type, type, ...fields }) + '\n');
+    for (;;) {
+      const line = await lines.next();
+      assert.ok(!line.done, stderr);
+      const event = JSON.parse(line.value);
+      if (event.type !== 'response' || event.id !== type) continue;
+      assert.equal(event.success, true, line.value);
+      return;
+    }
+  };
+  try {
+    await request('get_state');
+    const legacy = '\uFEFF{"websockets":true,"queueMode":"one-at-a-time"}\n';
+    writeFileSync(path, legacy);
+    await request('set_steering_mode', { mode: 'all' });
+    await request('prompt', { message: '/reload' });
+    assert.equal(readFileSync(path, 'utf8'), legacy);
+    assert.deepEqual(JSON.parse(readFileSync(result, 'utf8')), ['sse', 'websocket']);
+    writeFileSync(path, '{"transport":"websocket"}');
+    await request('prompt', { message: '/reload' });
+    assert.deepEqual(JSON.parse(readFileSync(result, 'utf8')), ['websocket', 'websocket']);
+  } finally {
+    child.stdin.end();
+    await closed;
+  }
+});
+
+test('CLI discovery follows Pi’s final trust decision and refreshes paths on reload', { timeout: 40_000 }, async t => {
+  const { RpcClient } = await import('../pi/packages/coding-agent/src/index.ts');
+  const f = fixture();
+  t.after(f.close);
+  const project = join(f.workspace, '.pi');
+  const extension = join(project, 'extensions/local.ts');
+  const skill = join(project, 'skills/local/SKILL.md');
+  mkdirSync(join(project, 'extensions'), { recursive: true });
+  mkdirSync(join(project, 'skills/local'), { recursive: true });
+  const command = (name: string) => `export default pi => {
+    pi.registerCommand('${name}', { description: 'Project probe', handler: async () => {} });
+  }`;
+  writeFileSync(join(f.workspace, 'explicit.ts'), command('probe-explicit'));
+  writeFileSync(extension, command('probe-project'));
+  writeFileSync(skill, '---\nname: local\ndescription: Local skill\n---\nUse local.\n');
+  writeFileSync(join(project, 'settings.json'), JSON.stringify({ extensions: ['-builtin:mcp'] }));
+  writeFileSync(join(f.own, 'settings.json'), JSON.stringify({ defaultProjectTrust: 'always' }));
+  const client = new RpcClient({
+    cliPath: join(root, 'engine/entrypoint.mjs'), cwd: f.workspace,
+    args: ['--no-session', '--offline', '--no-context-files', '--system-prompt', '--', '-e', './explicit.ts'],
+    env: { PI_CODING_AGENT_DIR: f.own, PI_N_GLOBAL_PI_AGENT_DIR: f.global, PI_N_ISOLATED_PI_MODELS: '1',
+      PI_N_MODE: 'node', PI_N_AGENT_KIND: 'serial', PI_N_EXECUTION_KIND: 'source', PI_N_ACTIVE_RUN_ID: '' },
+  });
+  const commands = async () => (await client.getCommands()).map(cmd => cmd.name)
+    .filter(name => /^(probe-|mcp$|skill:local$)/.test(name)).sort();
+  try {
+    await client.start();
+    assert.deepEqual(await commands(), ['probe-explicit', 'probe-project', 'skill:local']);
+    rmSync(extension);
+    rmSync(skill);
+    writeFileSync(join(project, 'extensions/other.ts'), command('probe-other'));
+    writeFileSync(join(project, 'settings.json'), '{}');
+    await client.prompt('/reload');
+    assert.deepEqual(await commands(), ['mcp', 'probe-explicit', 'probe-other']);
+    writeFileSync(join(project, 'settings.json'), JSON.stringify({ extensions: ['-builtin:mcp'] }));
+    await client.prompt('/reload');
+    assert.deepEqual(await commands(), ['probe-explicit', 'probe-other']);
+  } finally {
+    await client.stop();
+  }
+});
+
+test('CLI package changes honor project trust before modifying project settings', { timeout: 40_000 }, t => {
+  const f = fixture();
+  t.after(f.close);
+  mkdirSync(join(f.workspace, '.pi'));
+  const path = join(f.workspace, '.pi/settings.json');
+  const plugin = join(f.workspace, 'plugin.ts');
+  writeFileSync(plugin, 'export default function() {}');
+  const legacy = '{"queueMode":"all"}\n';
+  writeFileSync(path, legacy);
+  const install = (flag: string) => spawnSync(process.execPath,
+    [join(root, 'engine/entrypoint.mjs'), 'install', plugin, '--local', flag], {
+      cwd: f.workspace, encoding: 'utf8', timeout: 15_000, env: { ...process.env, PI_CODING_AGENT_DIR: f.own,
+        PI_N_GLOBAL_PI_AGENT_DIR: f.global, PI_N_ISOLATED_PI_MODELS: '1', PI_OFFLINE: '1' },
+    });
+  const denied = install('--no-approve');
+  assert.equal(denied.status, 1, denied.stderr);
+  assert.match(denied.stderr, /Project is not trusted/);
+  assert.equal(readFileSync(path, 'utf8'), legacy);
+  const rejected = install('--approve');
+  assert.equal(rejected.status, 1, rejected.stderr);
+  assert.match(rejected.stderr, /Unsupported Pi settings/);
+  assert.equal(readFileSync(path, 'utf8'), legacy);
+  writeFileSync(path, '{"steeringMode":"all"}');
+  const current = install('--approve');
+  assert.equal(current.status, 0, current.stderr);
+  const settings = JSON.parse(readFileSync(path, 'utf8'));
+  assert.equal(settings.steeringMode, 'all');
+  assert.equal(settings.packages.length, 1);
 });

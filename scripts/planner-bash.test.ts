@@ -89,7 +89,7 @@ test('Serial and Node Agent identities select different Bash implementations at 
 });
 
 test('managed Bash preserves Pi shell settings and tool selection across Code Mode changes', { timeout: 30_000 }, async t => {
-  const { createHarness, getToolResult } = await import('../pi/packages/coding-agent/test/suite/harness.ts');
+  const { createHarness, getToolResult } = await import('./fixtures/pi-session.ts');
   const { fauxAssistantMessage, fauxToolCall } = await import('../pi/packages/ai/src/index.ts');
   const directory = await realpath(await mkdtemp(join(tmpdir(), 'pi-n-bash-settings-')));
   const keys = ['PI_N_MODE', 'PI_N_AGENT_KIND', 'PI_N_EXECUTION_KIND', 'PI_N_ORIGINAL_ROOT', 'PI_N_SOURCE_ALIAS', 'PI_TIMEOUT_SETTINGS'];
@@ -152,8 +152,131 @@ test('managed Bash preserves Pi shell settings and tool selection across Code Mo
   }
 });
 
+test('workspace adapters preserve an extension’s narrower --tools selection on startup, rebind and Bash policy changes', async t => {
+  const { createHarness } = await import('./fixtures/pi-session.ts');
+  const { isWorkspaceTool } = await import('../engine/tool-outcome.ts');
+  const directory = await realpath(await mkdtemp(join(tmpdir(), 'pi-n-adapter-selection-')));
+  const previous = { ...process.env };
+  t.after(async () => {
+    for (const key of Object.keys(process.env)) if (!(key in previous)) delete process.env[key];
+    Object.assign(process.env, previous);
+    await rm(directory, { recursive: true, force: true });
+  });
+  Object.assign(process.env, { PI_N_MODE: 'node', PI_N_ORIGINAL_ROOT: root, PI_N_SOURCE_ALIAS: root,
+    PI_TIMEOUT_SETTINGS: join(directory, 'timeout.json') });
+  for (const direct of [false, true]) {
+    process.env.PI_N_EXECUTION_KIND = direct ? 'source' : 'graph';
+    process.env.PI_N_AGENT_KIND = direct ? 'serial' : 'node';
+    const bridge = createBashTimeoutBridge(direct ? 'direct' : 'node');
+    const h = await createHarness({
+      allowedToolNames: ['read', 'edit', 'write', 'bash'],
+      extensionFactories: [
+        pi => { pi.on('session_start', () => pi.setActiveTools(['read'])); },
+        createWorkspacePolicy(bridge),
+        await loadBundledSimpleTimeout(bridge),
+      ],
+    });
+    try {
+      const { session } = h;
+      const check = () => {
+        assert.deepEqual(session.getActiveToolNames(), ['read']);
+        assert.deepEqual(session.getCallableToolNames(), ['read']);
+        for (const name of ['bash', 'write']) assert.ok(isWorkspaceTool(session.getToolDefinition(name)), name);
+      };
+      await session.bindExtensions({ mode: 'rpc' });
+      check();
+      await session.bindExtensions({ mode: 'rpc' });
+      check();
+      for (const enabled of [true, false]) {
+        bridge.setCodeMode!(enabled);
+        check();
+      }
+      session.setActiveToolsByName(['read', 'bash']);
+      bridge.setCodeMode!(true);
+      assert.deepEqual(session.getActiveToolNames(), ['read', 'bash']);
+    } finally {
+      await bridge.jobs?.shutdown();
+      h.cleanup();
+    }
+  }
+});
+
+test('turns started by earlier session_start handlers use the graph workspace on initial bind and reload', { timeout: 30_000 }, async t => {
+  const { createHarness, getToolResult } = await import('./fixtures/pi-session.ts');
+  const { createAssistantMessageEventStream, fauxAssistantMessage, fauxToolCall } = await import('../pi/packages/ai/src/index.ts');
+  const { DefaultResourceLoader } = await import('../pi/packages/coding-agent/src/index.ts');
+  const directory = await realpath(await mkdtemp(join(tmpdir(), 'pi-n-early-workspace-')));
+  const previous = { ...process.env };
+  const project = join(directory, 'project'), workspace = join(directory, 'work');
+  t.after(async () => {
+    process.chdir(root);
+    for (const key of Object.keys(process.env)) if (!(key in previous)) delete process.env[key];
+    Object.assign(process.env, previous);
+    await rm(directory, { recursive: true, force: true, maxRetries: 5, retryDelay: 250 });
+  });
+  for (const dir of [project, workspace]) await mkdir(dir);
+  const input = join(project, 'input.txt'), output = join(project, 'output.txt');
+  await writeFile(input, 'source');
+  await writeFile(output, 'unchanged');
+  await writeFile(join(workspace, 'input.txt'), 'workspace');
+  process.chdir(workspace);
+  Object.assign(process.env, { PI_N_MODE: 'node', PI_N_AGENT_KIND: 'node', PI_N_EXECUTION_KIND: 'graph',
+    PI_N_ORIGINAL_ROOT: project, PI_N_SOURCE_ALIAS: project });
+  const custom = async () => ({ content: [], details: {} });
+  const selected = ['read', 'bash', 'write'];
+  let waitForTurn = true;
+  let settled: PromiseWithResolvers<void>;
+  const loader = new DefaultResourceLoader({
+    cwd: workspace, agentDir: directory, noExtensions: true, noSkills: true, noPromptTemplates: true, noThemes: true,
+    extensionFactories: [
+      pi => {
+        pi.on('session_start', async () => {
+          pi.registerTool({ name: 'ls', label: 'custom', description: 'custom',
+            parameters: { type: 'object', properties: {} }, execute: custom });
+          pi.setActiveTools(selected);
+          pi.sendUserMessage('run');
+          if (waitForTurn) await settled.promise;
+        });
+        pi.on('agent_settled', () => settled.resolve());
+      },
+      createWorkspacePolicy(),
+    ],
+  });
+  await loader.reload();
+  const h = await createHarness({ resourceLoader: loader, allowedToolNames: [...selected, 'ls', 'edit'], excludedToolNames: ['edit'] });
+  const { session } = h;
+  try {
+    for (const step of ['startup', 'rebind', 'reload', 'immediate']) {
+      waitForTurn = step !== 'immediate';
+      settled = Promise.withResolvers<void>();
+      // Pi clears registered transports on reload. Drive only the provider
+      // stream here so all turns use the same SDK and extension lifecycle.
+      const responses = [fauxAssistantMessage([
+        fauxToolCall('read', { path: input }),
+        fauxToolCall('bash', { command: `cat ${quote(shellPath(input))}` }),
+        fauxToolCall('write', { path: output, content: step }),
+      ], { stopReason: 'toolUse' }), fauxAssistantMessage('done')];
+      session.agent.streamFunction = async () => {
+        const stream = createAssistantMessageEventStream();
+        stream.end(responses.shift()!);
+        return stream;
+      };
+      if (step === 'startup' || step === 'rebind') await session.bindExtensions({ mode: 'rpc' });
+      else await session.reload();
+      await settled.promise;
+      await session.waitForIdle();
+      assert.equal(await readFile(output, 'utf8'), 'unchanged', step);
+      assert.equal(await readFile(join(workspace, 'output.txt'), 'utf8'), step);
+      for (const name of ['read', 'bash']) assert.equal(text(getToolResult(h, name)), 'workspace', step);
+      assert.deepEqual(session.getCallableToolNames(), selected);
+      assert.equal(session.getToolDefinition('ls')?.execute, custom);
+      assert.equal(session.getToolDefinition('edit'), undefined);
+    }
+  } finally { h.cleanup(); }
+});
+
 test('Pi replacements keep Bash, user_bash and file tools without workspace conflicts', async t => {
-  const { createHarness } = await import('../pi/packages/coding-agent/test/suite/harness.ts');
+  const { createHarness } = await import('./fixtures/pi-session.ts');
   const { DefaultResourceLoader } = await import('../pi/packages/coding-agent/src/index.ts');
   const { isWorkspaceTool } = await import('../engine/tool-outcome.ts');
   const directory = await realpath(await mkdtemp(join(tmpdir(), 'pi-n-override-tools-')));
@@ -267,7 +390,7 @@ test('source-direct Graph Node Bash restores its requested cwd after BASH_ENV', 
 });
 
 test('Pi filters excluded Planner adapters and builtins while retaining graph tools, read and Bash', { timeout: 30_000 }, async t => {
-  const { createHarness } = await import('../pi/packages/coding-agent/test/suite/harness.ts');
+  const { createHarness } = await import('./fixtures/pi-session.ts');
   const directory = await realpath(await mkdtemp(join(tmpdir(), 'pi-n-planner-files-')));
   try {
     await writeFile(join(directory, 'plan.txt'), 'read-only');

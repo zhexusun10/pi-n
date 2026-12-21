@@ -753,7 +753,9 @@ test("live summary updates glide to the new width without replaying on mount or 
     const bash = { id: "cmd", type: "tool_call", toolName: "bash", status: "running" };
     const update = async () => {
       await page.evaluate(item => window.changesAudit.setPlannerItems([item]), bash);
-      await expect(trigger).toHaveText("1 command");
+      // React may still be committing the previous two rows. Wait for the
+      // complete list so the width measurement starts on the new single row.
+      await expect(trigger).toHaveText(["1 command"]);
       return trigger.evaluate(async (button, item) => {
         const arrow = button.querySelector(".activity-summary-chevron");
         const x = () => arrow.getBoundingClientRect().left - button.getBoundingClientRect().left;

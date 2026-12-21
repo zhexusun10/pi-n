@@ -393,7 +393,7 @@ pub fn branch_before_user(
         old_text,
         started_at,
         completed_at,
-        false,
+        None,
         None,
     )?
     .commit()
@@ -442,12 +442,79 @@ pub(crate) fn without_image_dimension_hints(mut text: &str) -> &str {
     }
 }
 
-pub fn branch_before_planner_user(
+/// Timestamp bounds belong to the actual submission, not to the turn that
+/// resumes it. A later turn can quote a real receipt verbatim.
+pub(crate) type LegacyPlannerSteers = HashMap<String, [u64; 2]>;
+
+pub(crate) fn legacy_planner_steers(state: &crate::model::Snapshot) -> LegacyPlannerSteers {
+    use crate::model::EventKind;
+    let mut submitted = HashMap::new();
+    let mut consumed = HashMap::new();
+    for event in &state.events {
+        match &event.kind {
+            EventKind::PlannerSteerSubmitted {
+                planning_id, request_id, receipt_in_metadata: false, ..
+            } => {
+                submitted.insert((planning_id, request_id), event.timestamp);
+            }
+            EventKind::PlannerSteerStatus { planning_id, request_id, status, .. }
+                if status == "consumed" =>
+            {
+                if let Some(start) = submitted.remove(&(planning_id, request_id)) {
+                    consumed.insert(request_id.clone(), [start, event.timestamp]);
+                }
+            }
+            _ => {}
+        }
+    }
+    consumed
+}
+
+/// Old extensions could append another text block after the marked block.
+/// Match the displayed block boundaries only for a confirmed Planner steer.
+fn legacy_planner_user_text(entry: &Value, receipts: &LegacyPlannerSteers) -> Option<String> {
+    if receipts.is_empty() || entry["type"] != "message" {
+        return None;
+    }
+    let message = &entry["message"];
+    if message["role"] != "user" || message.get("piNPlannerSteerId").is_some() {
+        return None;
+    }
+    let at = message["timestamp"].as_u64()?;
+    let mut parts: Vec<&str> = match &message["content"] {
+        Value::String(text) => vec![text],
+        Value::Array(blocks) => blocks.iter()
+            .filter(|part| part["type"] == "text")
+            .filter_map(|part| part["text"].as_str())
+            .collect(),
+        _ => return None,
+    };
+    let mut found = false;
+    for part in &mut parts {
+        let text = without_image_dimension_hints(*part);
+        *part = text;
+        if found {
+            continue;
+        }
+        let Some((body, suffix)) = text.rsplit_once("\n\n<pi-n-steer-id>") else {
+            continue;
+        };
+        let receipt = suffix.strip_suffix("</pi-n-steer-id>").and_then(|id| receipts.get(id));
+        if receipt.is_some_and(|[start, end]| *start <= at && at <= *end) {
+            *part = body;
+            found = true;
+        }
+    }
+    found.then(|| crate::engine::feedback_input::strip(&parts.join("\n")))
+}
+
+pub(crate) fn branch_before_planner_user(
     session_dir: &Path,
     session_id: &str,
     cwd: &Path,
     old_text: &str,
     message_timestamp: Option<u64>,
+    receipts: &LegacyPlannerSteers,
 ) -> Result<PreparedBranch, String> {
     let selector = message_timestamp.map(|timestamp| OutputUserTurn {
         occurrence: None,
@@ -461,7 +528,7 @@ pub fn branch_before_planner_user(
         old_text,
         0,
         u64::MAX,
-        true,
+        Some(receipts),
         selector.as_ref(),
     )?
     .commit()
@@ -588,7 +655,7 @@ pub fn prepare_node_user_branch(
         old_text,
         started_at,
         completed_at,
-        false,
+        None,
         selector,
     )
 }
@@ -616,9 +683,10 @@ fn prepare_user_branch(
     old_text: &str,
     started_at: u64,
     completed_at: u64,
-    planner: bool,
+    planner_receipts: Option<&LegacyPlannerSteers>,
     selector: Option<&OutputUserTurn>,
 ) -> Result<UserBranch, String> {
+    let planner = planner_receipts.is_some();
     Uuid::parse_str(session_id).map_err(|_| "Invalid Pi session identity")?;
     let suffix = format!("_{session_id}.jsonl");
     let files: Vec<_> = fs::read_dir(session_dir)
@@ -689,7 +757,9 @@ fn prepare_user_branch(
     };
     let mut matches = Vec::new();
     for entry in values.iter().skip(1).skip(inherited) {
-        let content = user_text(entry);
+        let content = planner_receipts
+            .and_then(|receipts| legacy_planner_user_text(entry, receipts))
+            .or_else(|| user_text(entry));
         let matches_text = content.as_deref().is_some_and(|text| {
             let normalized = without_image_dimension_hints(text);
             let direct = text == old_text
@@ -1029,7 +1099,7 @@ mod tests {
         assert!(rebind_session_cwd_by_header(&directory, &run, temp.path())
             .unwrap_err()
             .contains("another Run"));
-        assert!(branch_before_planner_user(&directory, &run, temp.path(), "goal", None)
+        assert!(branch_before_planner_user(&directory, &run, temp.path(), "goal", None, &Default::default())
             .err()
             .expect("foreign run header must be rejected")
             .contains("another Run"));
@@ -1043,6 +1113,60 @@ mod tests {
         assert_eq!(without_image_dimension_hints(&text), "");
         let output = json!({"type":"message_start", "message":{"role":"user", "content":text}});
         assert_eq!(unique_output_user_turn_offset(&output.to_string(), ""), Some(0));
+    }
+
+    #[test]
+    fn legacy_planner_steer_requires_an_owned_receipt_in_the_right_time_window() {
+        use crate::model::{Event, EventKind, Snapshot};
+        let temp = tempfile::tempdir().unwrap();
+        let id = Uuid::new_v4().to_string();
+        let request = Uuid::new_v4().to_string();
+        let mut state = Snapshot::default();
+        let submitted = json!({"type":"planner_steer_submitted", "planning_id":"plan",
+            "request_id":request, "instruction":"inspect"});
+        let event = |sequence, timestamp, kind| Event { sequence, timestamp, kind };
+        state.events.push(event(1, 10, serde_json::from_value(submitted.clone()).unwrap()));
+        assert!(legacy_planner_steers(&state).is_empty());
+        state.events.push(event(2, 30, EventKind::PlannerSteerStatus {
+            planning_id: "plan".into(), request_id: request.clone(), status: "consumed".into(), error: None,
+        }));
+        let receipts = legacy_planner_steers(&state);
+        assert_eq!(receipts[&request], [10, 30]);
+        let mut modern = submitted;
+        modern["receipt_in_metadata"] = json!(true);
+        state.events[0].kind = serde_json::from_value(modern).unwrap();
+        assert!(legacy_planner_steers(&state).is_empty());
+
+        let path = temp.path().join(format!("test_{id}.jsonl"));
+        let marked = format!("inspect\n\n<pi-n-steer-id>{request}</pi-n-steer-id>");
+        let single = json!({"type":"message",
+            "message":{"role":"user", "timestamp":20, "content":marked}});
+        assert_eq!(legacy_planner_user_text(&single, &receipts).as_deref(), Some("inspect"));
+        let rows = [
+            json!({"type":"session", "id":id, "cwd":temp.path()}),
+            json!({"type":"message", "id":"goal", "parentId":null,
+                "message":{"role":"user", "timestamp":1, "content":marked}}),
+            json!({"type":"message", "id":"old", "parentId":"goal",
+                "message":{"role":"user", "timestamp":20,
+                    "content":[
+                        {"type":"text", "text":format!("{marked}\n\n[Image: original 3000x2000, displayed at 1500x1000.]")},
+                        {"type":"image", "mimeType":"image/png", "data":"abc"},
+                        {"type":"text", "text":"extension note"}
+                    ]}}),
+            json!({"type":"message", "id":"quote", "parentId":"old",
+                "message":{"role":"user", "timestamp":40, "content":marked}}),
+        ];
+        let raw = rows.iter().map(|row| format!("{row}\n")).collect::<String>();
+        fs::write(&path, &raw).unwrap();
+        let branch = |text, time| branch_before_planner_user(
+            temp.path(), &id, temp.path(), text, time, &receipts,
+        );
+        let old = branch("inspect\nextension note", None).unwrap();
+        assert_eq!(old.selected_timestamp, Some(20));
+        old.rollback().unwrap();
+        assert!(branch("inspect", Some(40)).is_err());
+        branch(&marked, Some(40)).unwrap().rollback().unwrap();
+        assert_eq!(fs::read_to_string(path).unwrap(), raw);
     }
 
     #[test]
@@ -1069,7 +1193,7 @@ mod tests {
         )
         .unwrap();
         let branch =
-            branch_before_planner_user(temp.path(), &id, temp.path(), "inspect", None).unwrap();
+            branch_before_planner_user(temp.path(), &id, temp.path(), "inspect", None, &Default::default()).unwrap();
         assert!(!branch.first_user_turn);
         let marker: Value =
             serde_json::from_str(fs::read_to_string(path).unwrap().lines().last().unwrap())
@@ -1432,7 +1556,7 @@ mod tests {
                 json!({"type":"message", "id":"turn", "parentId":null,
                     "message":{"role":"user", "content":format!("{note}\n\nrevise"), "timestamp":1}}),
             ].iter().map(|entry| format!("{entry}\n")).collect::<String>()).unwrap();
-            branch_before_planner_user(dir.path(), &id, dir.path(), "revise", None).unwrap().rollback().unwrap();
+            branch_before_planner_user(dir.path(), &id, dir.path(), "revise", None, &Default::default()).unwrap().rollback().unwrap();
         }
     }
 
@@ -1448,7 +1572,7 @@ mod tests {
             json!({"type":"message", "id":"next", "parentId":"root",
                 "message":{"role":"user", "content":"Current graph node status:\n- task: completed\n\nlater", "timestamp":2}}),
         ].iter().map(|entry| format!("{entry}\n")).collect::<String>()).unwrap();
-        let branch = branch_before_planner_user(dir.path(), &id, dir.path(), "later", None).unwrap();
+        let branch = branch_before_planner_user(dir.path(), &id, dir.path(), "later", None, &Default::default()).unwrap();
         let value: Value =
             serde_json::from_str(fs::read_to_string(&path).unwrap().lines().last().unwrap())
                 .unwrap();
@@ -1472,7 +1596,7 @@ mod tests {
             json!({"type":"message", "id":"active", "parentId":"edit",
                 "message":{"role":"user", "content":"go", "timestamp":9}}),
         ].iter().map(|entry| format!("{entry}\n")).collect::<String>()).unwrap();
-        let branch = branch_before_planner_user(dir.path(), &id, dir.path(), "go", None).unwrap();
+        let branch = branch_before_planner_user(dir.path(), &id, dir.path(), "go", None, &Default::default()).unwrap();
         // The active equal-text turn is identified, and the abandoned one precedes it in the tree.
         assert_eq!(branch.selected_timestamp, Some(9));
         assert_eq!(branch.selected_occurrence, 1);
@@ -1482,9 +1606,9 @@ mod tests {
             "message":{"role":"user", "content":"go", "timestamp":12}})).unwrap();
         drop(file);
         let before = fs::read_to_string(&path).unwrap();
-        assert!(branch_before_planner_user(dir.path(), &id, dir.path(), "go", Some(5)).is_err());
+        assert!(branch_before_planner_user(dir.path(), &id, dir.path(), "go", Some(5), &Default::default()).is_err());
         assert_eq!(fs::read_to_string(&path).unwrap(), before);
-        let branch = branch_before_planner_user(dir.path(), &id, dir.path(), "go", Some(12)).unwrap();
+        let branch = branch_before_planner_user(dir.path(), &id, dir.path(), "go", Some(12), &Default::default()).unwrap();
         assert!(!branch.first_user_turn);
         assert_eq!(branch.selected_timestamp, Some(12));
         assert_eq!(branch.selected_occurrence, 2);

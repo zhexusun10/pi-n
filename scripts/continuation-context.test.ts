@@ -1,17 +1,18 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import workspacePolicy from '../engine/prompt-extension.ts';
-import { SessionManager } from '../engine/pi-compat.ts';
+import { getHostManagers, type SessionManager as HostSessionManager } from '../engine/pi-compat.ts';
 import { transformMessages } from '../pi/packages/ai/src/api/transform-messages.ts';
 import { convertToLlm } from '../pi/packages/coding-agent/src/core/messages.ts';
 
+const { SessionManager } = await getHostManagers();
 const marker = { role: 'custom', customType: 'pi-n-interrupted-continuation', content: [] };
 const user = { role: 'user', content: 'task' };
 const toolCall = { role: 'assistant', stopReason: 'toolUse', timestamp: 42, content: [{ type: 'toolCall', id: 'call-1', name: 'bash' }] };
 const toolResult = { role: 'toolResult', toolCallId: 'call-1', content: [{ type: 'text', text: 'done' }] };
 const final = { role: 'assistant', stopReason: 'stop', content: 'finished' };
 
-function project(messages: unknown[], continuation = true, sessionManager?: SessionManager) {
+function project(messages: unknown[], continuation = true, sessionManager?: HostSessionManager) {
   const previousMode = process.env.PI_N_MODE;
   const previousContinuation = process.env.PI_N_CONTINUE_INTERRUPTED;
   const previousKind = process.env.PI_N_EXECUTION_KIND;
@@ -100,7 +101,7 @@ test('cold context distinguishes lost and stopped jobs on the active branch with
     assert.deepEqual(rest, unchanged);
     assert.deepEqual(manager.getEntries(), saved);
   }
-  assert.deepEqual(project([lost], true, {} as SessionManager), [lost], 'without branch data a receipt is left alone');
+  assert.deepEqual(project([lost], true, {} as HostSessionManager), [lost], 'without branch data a receipt is left alone');
 });
 
 test('Planner continuation handles the private marker without adding a user prompt and repairs context', () => {

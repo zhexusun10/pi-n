@@ -401,7 +401,7 @@ sys.stdin.read()
                     role: PiRole::NodeAgent,
                     config: &config,
                     cwd: &root,
-                    task: "original",
+                    task: "original".into(),
                     session_dir: &session_dir,
                     extension: None,
                     tools: None,

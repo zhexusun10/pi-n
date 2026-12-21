@@ -819,6 +819,47 @@ fn search_respects_conversation_edited_output_prefix_and_excludes_abandoned_suff
 }
 
 #[test]
+fn legacy_planner_steer_search_indexes_submitted_text_without_the_rpc_receipt() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let db = root.join("events.sqlite");
+    let mut store = Store::open(&db).unwrap();
+    let repo = root.join("repo");
+    fs::create_dir(&repo).unwrap();
+    let repo = repo.to_str().unwrap();
+    let id = "12345678-1234-4234-8234-123456789abc";
+    let quoted = "12345678-1234-4234-8234-123456789def";
+    let instruction = format!("inspect\n\n<pi-n-steer-id>{quoted}</pi-n-steer-id>");
+    let planning_id = "33333333-3333-3333-3333-333333333333";
+    let mut state = Snapshot { run_id: "old".into(), ..Default::default() };
+    store.append_batch(&mut state, vec![
+        EventKind::Created {
+            goal: "opening".into(), graph: Graph::default(), config: test_config(repo),
+            planning_id: None, planning: None,
+        },
+        EventKind::PlannerSteerSubmitted {
+            receipt_in_metadata: false, planning_id: planning_id.into(),
+            request_id: id.into(), instruction: instruction.clone(), images: None,
+        },
+        EventKind::PlannerSteerStatus {
+            planning_id: planning_id.into(), request_id: id.into(), status: "consumed".into(), error: None,
+        },
+    ]).unwrap();
+    let planning = root.join("planning").join(planning_id);
+    fs::create_dir_all(&planning).unwrap();
+    let row = serde_json::json!({
+        "type":"message_start", "piNRequestId":id,
+        "message":{"role":"user", "content":format!("{instruction}\n\n<pi-n-steer-id>{id}</pi-n-steer-id>")}
+    });
+    fs::write(planning.join("planner.jsonl"), format!("{row}\n")).unwrap();
+    let search = |text| search_workspace_root(root, repo, text, RoleFilter::All, 10).unwrap().matches;
+    assert_eq!(search(quoted).len(), 1);
+    assert!(search(id).is_empty());
+    forget_search_index(&db);
+    crate::store::forget_catalog(&db);
+}
+
+#[test]
 fn search_excludes_withdrawn_planner_steers_abandoned_planner_edits_and_survives_invalid_utf8() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();
@@ -859,6 +900,7 @@ fn search_excludes_withdrawn_planner_steers_abandoned_planner_edits_and_survives
         .append(
             &mut s1,
             EventKind::PlannerSteerSubmitted {
+                receipt_in_metadata: true,
                 planning_id: pid_old.clone(),
                 request_id: "p-req-withdrawn".into(),
                 instruction: "撤回的规划插话".into(),

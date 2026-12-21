@@ -9,10 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- Dragging the sidebar past its collapse threshold now slides it smoothly to the edge, even if you release mid-animation.
+- Dragging the sidebar past its collapse threshold now slides it smoothly to the edge, even on a fast drag or a mid-animation release.
 - Simplified the Fast extension description and removed the explanatory text under **Enable ACP access** in Settings.
 - Direct and Compile sessions started with any `openai` or `openai-codex` model now default to Code Mode only. Switching models keeps the session’s original mode. Turn off the override in Settings → Harness.
-
 - Opening messages, follow-ups and queued messages fade in over 300 ms without moving or scaling. The fade respects reduced motion and does not replay when a queued message joins the transcript.
 - Collapsed card summaries now fade in updated labels and icons. The arrow glides with the text and rotates when you expand or collapse a group.
 - Compile uses Pi’s edit argument handling, including single replacements and batches. If a call supplies both `edits` and a top-level `oldText`/`newText` pair, Pi includes the pair in the batch before permission checks.
@@ -20,28 +19,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- On macOS, the maximized terminal’s controls stay below the title bar on Home. Retrying a failed terminal download now loads a fresh copy without losing the draft.
+- On macOS, the maximized terminal’s controls stay below the title bar on Home. Retrying a failed or incomplete terminal download now loads a fresh copy without losing the draft.
 - Switching between Ambient Hook filters with identical results no longer replays the list animation or resets the scroll position and open details.
 - Changes to reduced motion take effect immediately for conversation transitions and live summary labels and icons, without a reload.
 - The session keeps its five-retry limit across startup, reload, preference changes and mode switches, even when an earlier RPC request finishes later. Providers no longer retry on top of that limit.
-- Planner can start in an untrusted project with older Pi settings. Global settings and project files subject to startup migrations still undergo the usual checks.
+- Pi keeps the initial session directory lookup when a project has older settings. Trusted session restores use the selected project’s settings, extensions and skills. Reloads, preference saves, package commands and sign-in leave unsupported settings files intact.
 - Code Mode and MCP refresh tool listings without losing notes added by extensions or advertising tools that are no longer available. Explicit section replacements and deletions are respected. Rebinding a session no longer reactivates tool search after an extension narrowed the selection.
-- Planner keeps delivery receipts when extensions rewrite a queued message. Earlier and later subscribers receive the same request ID.
-- Withdrawing or sending one queued message preserves other Steer and follow-up messages with identical text, including text rewritten by an extension. Ordinary and deferred prompts keep literal text that resembles a queue identifier. Planner also preserves it in model requests, history, search and edits without marking another message as delivered.
-- Commands in a Home draft or standalone command window can no longer create, switch or fork a conversation before the first send. Independent Pi SDK sessions keep their own model access, queue settings and retry limits.
+- Planner keeps delivery receipts when extensions rewrite a queued message. Earlier and later subscribers receive the same request ID. Older Planner conversations hide verified delivery IDs during resume, edits and export while preserving literal examples.
+- Withdrawing or sending one queued message preserves other Steer and follow-up messages with identical text, including text rewritten by an extension. Ordinary prompts, deferred messages and slash-command arguments keep literal text that resembles a queue identifier. Planner also preserves it in model requests, history, search and edits without marking another message as delivered.
+- Commands in a Home draft or standalone command window can no longer create, switch or fork a conversation before the first send. Extensions can create independent Pi SDK sessions with their own file format, package lookup, models, cache policy, queues and retry limits.
 - Forking a missing session now fails before creating an empty conversation.
-- Compile workspace adapters no longer turn file tools or Bash back on after Pi settings, command-line options or a session reload left them inactive. They also respect extension replacements. Workspace image reads follow Pi’s image resizing preference.
+- Compile workspace adapters no longer turn file tools or Bash back on after Pi settings, command-line options or a session reload left them inactive. They respect extension replacements and narrower selections, including with an explicit `--tools` list. Workspace image reads follow Pi’s image resizing preference.
+- Compile reads and writes in the isolated workspace even when an extension starts a turn during session startup.
 - Extensions that replace `bash`, `codemode`, `write` or `edit` can handle their own reported errors in Pi’s result hooks. Replacing a tool while the model is responding no longer changes how an earlier request’s results are interpreted.
+- A successful write or edit by a replacement tool stays in the file summary and diff even when a later result filter rejects it.
 - A third-party Bash result with its own job metadata no longer causes Direct to skip the final file change check.
-- Replacing Code Mode clears the built-in script instructions and restores ordinary Bash controls. MCP discovery stays available through eligible tools, including on the next request in the same turn. Running jobs remain stoppable.
+- Replacing or disabling Code Mode clears its built-in script instructions and immediately updates `/timeout` and `/bg`, including between prompts. MCP discovery stays available through eligible tools, including on the next request in the same turn. Running jobs remain stoppable.
 - Cold starts, prewarmed sessions and idle extension commands no longer inherit an outer Run’s identity, Planner connection or command target.
 - Managed Bash honors Pi’s shell command prefix once for foreground commands, background jobs and Code Mode. It also uses the configured shell when the execution environment has not selected one.
 - In Auto, narrowing the active tools no longer brings back tool search, even when several extensions change the selection in steps. Removing only Code Mode still lets eligible MCP servers use tool search.
-- Withdrawing a Steer before Pi acknowledges it no longer sends running tools to the background. Interrupting with Ctrl+Enter preserves unread Steer and follow-up messages. Queue handling leaves independent Pi agents in the same process alone.
+- Switching a draft between OpenAI and other providers before the first send now applies the selected model’s MCP discovery settings without reconnecting servers. Removing a temporary server now clears automatic tool search while keeping explicit selections.
+- Merger now delivers pending Steer messages together and batches follow-ups after the reply, matching Planner and Node.
+- Withdrawing a Steer before Pi acknowledges it no longer sends running tools to the background. A literal slash message deferred between turns still moves running tools to the background when delivered as a Steer. Interrupting with Ctrl+Enter preserves unread Steer and follow-up messages.
 - Late calls from extensions keep their original tool cards and file observations when the model reuses a call ID.
-- Extension discovery follows Pi’s project trust flags. Prompt text such as `--approve` after `--` can no longer enable project extensions. A literal `--` supplied as an option value no longer turns later flags into prompt text.
-- Missing CLI values such as a trailing `--name` no longer consume the extension policy and load disabled extensions.
-- The CLI now uses the directory selected by `--agent-dir` for startup, extensions and skills as well as the Pi session.
+- Extension and skill discovery follows Pi’s final project trust decision and `--agent-dir`, including on reload. Literal prompt text after `--` and option values cannot grant project trust. Missing flag values and `--help` no longer load disabled extensions.
 - The composer model name no longer flickers when switching between Direct and Compile with the same model and different thinking levels or while Fast status refreshes.
 
 ## [2.8.5] - 2026-12-20

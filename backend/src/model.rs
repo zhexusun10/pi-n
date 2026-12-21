@@ -842,6 +842,9 @@ pub enum EventKind {
     },
     /// A Planner steer has been accepted by Pi^n, but not necessarily by Pi.
     PlannerSteerSubmitted {
+        /// Earlier Planners appended the receipt to user text instead of using message metadata.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        receipt_in_metadata: bool,
         planning_id: String,
         request_id: String,
         instruction: String,

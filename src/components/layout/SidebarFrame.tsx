@@ -34,11 +34,16 @@ export function SidebarFrame({ collapse, onToggle, onKeyDown, children }: Props)
   const id = useId();
   const [preferredWidth, setPreferredWidth] = useState(readWidth);
   const [preview, setPreview] = useState<number | null>(null);
+  const [snapWidth, setSnapWidth] = useState<number | null>(null);
   const drag = useRef<{ id: number; x: number; width: number; max: number } | null>(null);
   const dragged = useRef(false);
   const closed = preview === null ? collapsed : preview === 0;
-  // Keep the sliding content at its drag width if released mid-snap.
-  const width = preview ?? (collapse === "manual" ? MIN_WIDTH : preferredWidth);
+  // A fast drag can skip the minimum. Keep the last rendered content width
+  // while the frame slides shut, including after pointer release.
+  const width = (closed && collapse !== "auto" ? snapWidth : preview) ?? preferredWidth;
+  const captureSnapWidth = () => {
+    if (preview !== 0) setSnapWidth(preview);
+  };
 
   const save = (value: number | null) => {
     setPreferredWidth(value);
@@ -73,7 +78,9 @@ export function SidebarFrame({ collapse, onToggle, onKeyDown, children }: Props)
       if (collapsed && !dragged.current && Math.abs(delta) < 5) return;
       dragged.current = true;
       const next = start.width + delta;
-      setPreview(Math.min(start.max, next <= (collapsed ? 0 : COLLAPSE_AT) ? 0 : Math.round(next)));
+      const size = Math.min(start.max, next <= (collapsed ? 0 : COLLAPSE_AT) ? 0 : Math.round(next));
+      if (size === 0) captureSnapWidth();
+      setPreview(size);
     },
     onPointerUp(event) {
       const start = drag.current;
@@ -81,6 +88,7 @@ export function SidebarFrame({ collapse, onToggle, onKeyDown, children }: Props)
       const next = start.width + event.clientX - start.x;
       cancelDrag();
       if (next <= COLLAPSE_AT) {
+        captureSnapWidth();
         if (!collapsed) onToggle();
         return;
       }

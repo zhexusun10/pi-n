@@ -5,6 +5,7 @@
 import { clampThinkingLevel, getSupportedThinkingLevels, type AnyModel, type Api, type Model, type ModelThinkingLevel } from '../pi/packages/ai/src/index.ts';
 import { ModelConfig } from '../pi/packages/coding-agent/src/core/model-config.ts';
 import { ModelRuntime } from '../pi/packages/coding-agent/src/core/model-runtime.ts';
+import type { SettingsStorage } from '../pi/packages/coding-agent/src/core/settings-manager.ts';
 import { stripJsonComments } from '../pi/packages/coding-agent/src/utils/json.ts';
 import { resolveAgentDir } from './agent-dir.mjs';
 import { overlayRuntimeOptions } from './model-config-overlay.mjs';
@@ -51,8 +52,6 @@ export function getModelThinkingCapabilities(model: Model<Api>) {
 }
 
 const parseModels = (content: string) => JSON.parse(stripJsonComments(content.replace(/^\uFEFF/, '')));
-// Capture the original factory before runPiCli installs Pi^n's factory for the CLI.
-const createRuntime = ModelRuntime.create.bind(ModelRuntime);
 const openAIContextFloor = 500_000;
 
 function withContextFloor<T extends AnyModel | undefined>(model: T): T {
@@ -62,7 +61,7 @@ function withContextFloor<T extends AnyModel | undefined>(model: T): T {
 }
 
 export async function createPiNModelRuntime(options: Parameters<typeof ModelRuntime.create>[0] = {}) {
-  const runtime = await createRuntime(await overlayRuntimeOptions(options, resolveAgentDir(), parseModels,
+  const runtime = await ModelRuntime.create(await overlayRuntimeOptions(options, resolveAgentDir(), parseModels,
     async (path: string) => !(await ModelConfig.load(path)).getError()));
 
   // Apply only at request time, after Pi has selected a physical model.
@@ -99,7 +98,43 @@ export async function createPiNModelRuntime(options: Parameters<typeof ModelRunt
   return runtime;
 }
 
+export function assertCurrentPiSettings(settings: Record<string, any>) {
+  if (!settings || typeof settings !== 'object' || Array.isArray(settings)) return;
+  if (['queueMode', 'websockets', 'apiKeys', 'showCacheMissNotices'].some(key => Object.hasOwn(settings, key)) ||
+      (settings.skills !== null && typeof settings.skills === 'object' && !Array.isArray(settings.skills)) ||
+      (settings.retry && typeof settings.retry === 'object' && Object.hasOwn(settings.retry, 'maxDelayMs'))) {
+    throw new Error('Unsupported Pi settings format; update settings explicitly before using Pi^n');
+  }
+}
+
+// Pi re-reads and migrates settings on every save, including a device ID write.
+// Check the bytes under its lock for each Pi^n owner, leaving SDK callers alone.
+export function guardPiSettingsStorage(storage: SettingsStorage, selectingSession = false): SettingsStorage {
+  return {
+    withLock(scope, apply) {
+      storage.withLock(scope, current => {
+        // Before Pi chooses the session cwd its startup manager reads the
+        // project's sessionDir even without trust. Leave that lookup to Pi.
+        // Validate the original bytes before returning any write to storage.
+        const next = apply(current);
+        const lookup = selectingSession && scope === 'project' && next === undefined;
+        if (current && !lookup) assertCurrentPiSettings(JSON.parse(current.replace(/^\uFEFF/, '')));
+        return next;
+      });
+    },
+  };
+}
+
 export async function getProviderDeviceId() {
-  const { SettingsManager } = await import('../pi/packages/coding-agent/src/core/settings-manager.ts');
-  return SettingsManager.create(process.cwd()).getOrCreateDeviceId();
+  // Catalog requests do not need settings or a session. Only sign-in needs
+  // this module, and its device ID never reads project preferences.
+  const { FileSettingsStorage, SettingsManager } = await import('../pi/packages/coding-agent/src/core/settings-manager.ts');
+  const storage = new FileSettingsStorage(process.cwd(), resolveAgentDir());
+  const settings = SettingsManager.fromStorage(guardPiSettingsStorage(storage), { projectTrusted: false });
+  const id = settings.getOrCreateDeviceId();
+  // Pi records load and queued write failures instead of rejecting flush().
+  await settings.flush();
+  const [failure] = settings.drainErrors();
+  if (failure) throw failure.error;
+  return id;
 }

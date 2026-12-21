@@ -829,30 +829,48 @@ test("the sidebar edge resizes live and remembers its width across collapse and 
   } finally { await context.close(); }
 });
 
-test("sidebar snap slides to the edge without jumping on release", async () => {
+for (const dragWidth of [null, 90]) {
+  test(`sidebar snap slides to the edge without jumping on release (${dragWidth ? "slow" : "fast"} drag)`,
+    () => checkSidebarSnap(dragWidth));
+}
+
+async function checkSidebarSnap(dragWidth) {
   const { context, page, errors } = await openApp(async () => false, "en", "no-preference");
   try {
     const sidebar = page.locator(".sidebar");
     const content = sidebar.locator(".sidebar-content");
-    await page.mouse.move((await sidebar.boundingBox()).width, 200);
+    const startWidth = (await sidebar.boundingBox()).width;
+    await page.mouse.move(startWidth, 200);
     await page.mouse.down();
-    await page.mouse.move(90, 200);
-    await expect(sidebar).toHaveCSS("width", "90px");
-    await page.mouse.move(70, 200);
-    const midSnap = await page.locator(".sidebar.is-collapsed").evaluate(el => {
-      for (const animation of el.getAnimations({ subtree: true })) {
-        if (!["width", "visibility"].includes(animation.transitionProperty)) continue;
-        animation.pause();
-        animation.currentTime = animation.effect.getComputedTiming().endTime / 4;
-      }
-      return el.getBoundingClientRect().width;
+    if (dragWidth) {
+      await page.mouse.move(dragWidth, 200);
+      await expect(sidebar).toHaveCSS("width", `${dragWidth}px`);
+    }
+    const contentWidth = dragWidth ? 240 : startWidth;
+    assert.equal(await content.evaluate(el => el.getBoundingClientRect().width), contentWidth);
+    // Pause in the same frame as the snap, even when a browser round trip
+    // would take longer than the transition.
+    await sidebar.evaluate(el => {
+      const observer = new MutationObserver(() => {
+        if (!el.classList.contains("is-collapsed")) return;
+        observer.disconnect();
+        for (const animation of el.getAnimations({ subtree: true })) {
+          if (!["width", "visibility"].includes(animation.transitionProperty)) continue;
+          animation.pause();
+          animation.currentTime = animation.effect.getComputedTiming().endTime / 4;
+        }
+      });
+      observer.observe(el, { attributeFilter: ["class"] });
     });
-    assert.ok(midSnap > 0 && midSnap < 90, "the sidebar starts sliding before release");
+    await page.mouse.move(70, 200);
+    const midSnap = (await page.locator(".sidebar.is-collapsed").boundingBox()).width;
+    assert.ok(midSnap > 0 && midSnap < (dragWidth ?? startWidth), "the sidebar starts sliding before release");
+    assert.equal(await content.evaluate(el => el.getBoundingClientRect().width), contentWidth);
     await page.mouse.up();
     await page.locator(".sidebar-expand").waitFor();
     assert.equal((await sidebar.boundingBox()).width, midSnap);
     await expect(content).toHaveCSS("visibility", "visible");
-    await expect(content).toHaveCSS("width", "240px");
+    assert.equal(await content.evaluate(el => el.getBoundingClientRect().width), contentWidth);
     await sidebar.evaluate(el => el.getAnimations({ subtree: true }).forEach(animation => {
       if (animation.playState === "paused") animation.play();
     }));
@@ -860,7 +878,7 @@ test("sidebar snap slides to the edge without jumping on release", async () => {
     await expect(content).toHaveCSS("visibility", "hidden");
     assert.deepEqual(errors, []);
   } finally { await context.close(); }
-});
+}
 
 test("touch cancellation restores the sidebar and tapping the bar reopens it", { timeout: 30_000 }, async () => {
   const { context, page, errors } = await openApp(async () => false);

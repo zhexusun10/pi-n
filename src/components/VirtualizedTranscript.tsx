@@ -2,6 +2,7 @@ import { t } from "../i18n";
 import React, { useEffect, useLayoutEffect, useRef, useState, useMemo, useCallback } from "react";
 import { rowOffsets, rowAt, visibleRows, visibleTranscriptRows, activitySummaryAnchor, matchActivitySummary, stabilizeActivitySummaryIds, type ActivitySummaryAnchor } from "../services/transcriptLayout";
 import { type ChatMessage, type FileAttachment, type ImageAttachment, TranscriptItem } from "../types";
+import type { LegacyPlannerReceipts } from "../services/plannerText";
 import { plannerUserTurnKey } from "../services/plannerUserTurns";
 import { distanceFromBottom, type TranscriptRestoreAnchor } from "../services/conversationScroll";
 import type { ThinkingTagState } from "../services/thinkingTranscript";
@@ -64,6 +65,7 @@ interface VirtualizedTranscriptProps {
   userTurnTexts?: readonly string[];
   /** Authoritative request IDs for steers rendered inline even if rewritten. */
   userTurnRequestIds?: readonly string[];
+  plannerReceipts?: LegacyPlannerReceipts;
   /** The source execution is terminal: unterminated live markers display as interrupted, not running. */
   settled?: boolean;
   /** In a composed Planning transcript only this revision is still live. Older
@@ -205,6 +207,7 @@ export const VirtualizedTranscript: React.FC<VirtualizedTranscriptProps> = React
   skipLeadingUserTurn = false,
   userTurnTexts,
   userTurnRequestIds,
+  plannerReceipts,
   settled = false,
   liveSource,
   sourceOrder,
@@ -259,12 +262,13 @@ export const VirtualizedTranscript: React.FC<VirtualizedTranscriptProps> = React
   const byteOffsetRef = useRef(startOffset);
   const leadingFragmentRef = useRef(startOffset > 0);
   const inputStartRef = useRef(startOffset);
-  const userTurnTextsKey = JSON.stringify(userTurnTexts ?? null);
-  const userTurnRequestIdsKey = JSON.stringify(userTurnRequestIds ?? null);
-  // Divider placement is part of the parse identity: a newly known review turn
-  // must rebuild the composed rows even when every loaded segment is unchanged.
-  const dividerKey = dividerSources?.size ? `:${[...dividerSources].sort().join("\u0000")}` : "";
-  const parseOptionsRef = useRef(`${showUserTurns}:${skipFirstUser}:${skipLeadingUserTurn}:${userTurnTextsKey}:${userTurnRequestIdsKey}:${executionId ?? ""}${dividerKey}`);
+  // New review dividers or delivery evidence change parsed rows even when
+  // the exact same revision bytes are still mounted.
+  const parseOptions = JSON.stringify([
+    showUserTurns, skipFirstUser, skipLeadingUserTurn, userTurnTexts, userTurnRequestIds, executionId,
+    dividerSources?.size ? [...dividerSources].sort() : null, plannerReceipts,
+  ]);
+  const parseOptionsRef = useRef(parseOptions);
   const settledRef = useRef(settled);
   const liveSourceRef = useRef(liveSource);
   const sharedViewport = inline || compact;
@@ -347,7 +351,6 @@ export const VirtualizedTranscript: React.FC<VirtualizedTranscriptProps> = React
       return false;
     }
 
-    const parseOptions = `${showUserTurns}:${skipFirstUser}:${skipLeadingUserTurn}:${userTurnTextsKey}:${userTurnRequestIdsKey}:${executionId ?? ""}${dividerKey}`;
     // Steady-state renders hand back the identical string; skip all scanning.
     // A changed live revision still rebuilds the composed rows from cached
     // segment states so older turns can settle without re-reading their JSONL.
@@ -422,6 +425,7 @@ export const VirtualizedTranscript: React.FC<VirtualizedTranscriptProps> = React
           // already renders, and only when its window reaches byte zero.
           skipFirstUser: showUserTurns && skipFirstUser && index === 0 && segment.startOffset === 0,
           userTurnTexts,
+          legacyPlannerSteers: plannerReceipts?.[segment.source],
           executionId,
         };
         const state = states.get(segment.source);
@@ -683,7 +687,7 @@ export const VirtualizedTranscript: React.FC<VirtualizedTranscriptProps> = React
     }
     lastRawOutputRef.current = rawOutput;
     return itemsRef.current !== previousItems;
-  }, [showUserTurns, skipFirstUser, skipLeadingUserTurn, userTurnTextsKey, userTurnRequestIdsKey, executionId, dividerKey, startOffset, settled, liveSource, inline, suppressInitialAppear, allowAppear, parseCacheKey]);
+  }, [parseOptions, startOffset, settled, liveSource, inline, suppressInitialAppear, allowAppear, parseCacheKey]);
 
   const computeCompacting = (): boolean => {
     if (segmentedRef.current) {
@@ -728,7 +732,7 @@ export const VirtualizedTranscript: React.FC<VirtualizedTranscriptProps> = React
   useLayoutEffect(() => {
     saveParseRef.current = () => {
       if (!parseCacheKey || lastRawOutputRef.current !== output || inputStartRef.current !== startOffset ||
-        parseOptionsRef.current !== `${showUserTurns}:${skipFirstUser}:${skipLeadingUserTurn}:${userTurnTextsKey}:${userTurnRequestIdsKey}:${executionId ?? ""}${dividerKey}`) return;
+        parseOptionsRef.current !== parseOptions) return;
       if (segmentedRef.current) {
         const first = segmentStartsRef.current.keys().next().value;
         // Chronological writes keep the newest revisions most recent in LRU.
@@ -738,7 +742,7 @@ export const VirtualizedTranscript: React.FC<VirtualizedTranscriptProps> = React
           writeTranscriptParse(parseCacheKey, source, { text: state.text, startOffset: state.startOffset,
             parsedChars: state.parsedChars, items: state.items, state }, {
             showUserTurns, skipFirstUser: showUserTurns && skipFirstUser && source === first && state.startOffset === 0, userTurnTexts,
-            executionId,
+            legacyPlannerSteers: plannerReceipts?.[source], executionId,
           });
         }
       } else if (settled) {

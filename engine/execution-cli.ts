@@ -2,7 +2,7 @@
 import { bindBashOutputDirectory } from './bash-output-path.mjs';
 import { parsePiArgs, runPiCli, preparePiCli, prepareHostImports, exportPiSessionBranch } from './pi-compat.ts';
 import { flushRuntimeCompileCache } from '../scripts/pi-baseline.mjs';
-import { executionResources, type PreparedExtensions } from './global-extensions.ts';
+import { executionResourcePlan, type PreparedExtensions } from './global-extensions.ts';
 import { applyLaunchBinding, managedLaunch, managedBashOptions } from './launch-binding.mjs';
 import { resolveAgentDir } from './agent-dir.mjs';
 import { execFileSync, spawn } from 'node:child_process';
@@ -61,13 +61,10 @@ if (args[0] === '--pi-n-run-result') {
   });
   process.exit(code);
 }
-const parsed = parsePiArgs(args);
-const standalone = parsed.version || parsed.help ||
-  ['install', 'remove', 'update', 'list', 'config', 'mcp', 'auth'].includes(args[0]);
-if (!standalone) {
-  applyLaunchBinding();
-  if (process.env.PI_N_MODE) bindBashOutputDirectory(parsed);
-}
-const resources = standalone ? { args } : await executionResources(args, resolveAgentDir(), process.env.PI_N_MODE || 'node', preparedExtensions);
+// Pi decides whether this invocation needs a session. Even --help can
+// load extensions to obtain their flags, while auth and version need none.
+applyLaunchBinding();
+if (process.env.PI_N_MODE) bindBashOutputDirectory(parsePiArgs(args));
+const discover = executionResourcePlan(args, resolveAgentDir(), process.env.PI_N_MODE || 'node', preparedExtensions);
 preparedExtensions = undefined;
-await runPiCli(resources.args, { extensionFactories: 'extensionFactories' in resources ? resources.extensionFactories : [] });
+await runPiCli(args, { discover, mailbox: !!process.env.PI_N_MODE });

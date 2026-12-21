@@ -204,7 +204,7 @@ impl Draft {
         if body["refresh"] == true && body["draftId"].is_string() {
             send_parked_rpc(
                 host,
-                json!({"type":"prompt", "streamingBehavior":"pi-n-refresh", "message":""}),
+                mailbox::RpcFrame::Refresh.command(),
                 TIMEOUT,
             )?;
         }
@@ -571,7 +571,7 @@ pub(super) fn claim(
         let binding = process_prewarm::binding(slot.role, command)?;
         let reply = send_parked_rpc(
             &mut host,
-            json!({"type":"prompt", "streamingBehavior":"pi-n-promote", "message":binding.to_string()}),
+            mailbox::RpcFrame::Promote { binding: &binding }.command(),
             TIMEOUT,
         )?;
         if reply["data"]["disposition"] != "handled" {

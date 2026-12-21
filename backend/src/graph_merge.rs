@@ -723,7 +723,7 @@ pub(crate) fn resolve_with_merger_for_node_revision(
             role: PiRole::Merger,
             config: &merger_config,
             cwd: repository,
-            task: "Resolve merge conflicts",
+            task: "Resolve merge conflicts".into(),
             session_dir: &directory,
             extension: None,
             tools: None,
@@ -835,7 +835,7 @@ pub fn continue_merger_for_node(
     continue_merger_for_node_scoped(
         previous,
         execution,
-        instruction,
+        instruction.into(),
         images,
         config,
         session_dir,
@@ -849,7 +849,7 @@ pub fn continue_merger_for_node(
 pub(crate) fn continue_merger_for_node_scoped(
     previous: &Execution,
     execution: &Execution,
-    instruction: &str,
+    instruction: crate::engine::PiPrompt<'_>,
     images: Option<&[ImageAttachment]>,
     config: &Config,
     session_dir: &Path,

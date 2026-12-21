@@ -3,7 +3,7 @@
 import { randomUUID } from 'node:crypto';
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { createInterface } from 'node:readline';
-import { fileURLToPath, pathToFileURL } from 'node:url';
+import { fileURLToPath } from 'node:url';
 import { resolve } from 'node:path';
 import { resolveAgentDir } from './agent-dir.mjs';
 import { globalAgentDir } from './global-extensions.ts';
@@ -30,8 +30,7 @@ type Job = {
   timer?: ReturnType<typeof setTimeout>;
   error?: string;
 };
-const root = fileURLToPath(new URL('../', import.meta.url));
-const resolver = pathToFileURL(resolve(root, 'pi/packages/coding-agent/src/experimental/source-resolver.ts')).href;
+const workerMain = fileURLToPath(new URL('./extension-command-worker.ts', import.meta.url));
 const blocked = new Set(['quit', 'exit', 'new', 'tree', 'fork', 'clone', 'resume', 'import', 'sessions', 'login', 'logout', 'settings', 'model', 'thinking', 'name', 'scoped-models', 'compact']);
 const available = (command: Event) => typeof command.name === 'string' && command.source === 'extension' && !blocked.has(command.name.toLowerCase().split('/')[0]);
 
@@ -44,7 +43,7 @@ class Worker {
   constructor(repository: string, model: string, event: (value: Event) => void, scope: CommandScope) {
     const env = { ...process.env };
     for (const key of Object.keys(env)) if (outerBinding.has(key.toUpperCase())) delete env[key];
-    this.child = spawn(process.execPath, ['--import', resolver, resolve(root, 'engine/extension-command-worker.ts'), model], {
+    this.child = spawn(process.execPath, [workerMain, model], {
       cwd: repository || (process.env.PI_CODING_AGENT_DIR ? resolveAgentDir() : globalAgentDir()), windowsHide: true,
       env: { ...env, PI_N_MODE: scope.role === 'planner' ? 'planner' : 'node',
         PI_N_EXECUTION_KIND: 'source', PI_N_COMMAND_PROJECT: repository ? '1' : '0',

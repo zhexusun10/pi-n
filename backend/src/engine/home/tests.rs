@@ -289,7 +289,7 @@ fn same_live_session_reaches_direct_and_planner_first_requests() {
             tools: None,
             extra_args: vec!["--thinking", "off"],
             environment,
-            task: "Hello",
+            task: "Hello".into(),
             system_prompt: planner.then_some("HOME PLANNER POLICY"),
             images: None,
         };

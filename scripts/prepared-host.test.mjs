@@ -197,7 +197,9 @@ test('prepared queue identities survive async input rewriting without recalling 
   const extension = join(directory, 'rewrite.ts');
   const settleGate = join(directory, 'release-settle');
   const inputGate = join(directory, 'release-input');
-  const extensionInput = `extension injected\n\n<pi-n-node-steer-id>${randomUUID()}</pi-n-node-steer-id>`;
+  const frame = (text, requestId) =>
+    '\0pi-n-v1:' + JSON.stringify({ kind: 'queue', text, requestId, planner: false, literal: false });
+  const extensionInput = frame(`extension injected\n\n<pi-n-node-steer-id>${randomUUID()}</pi-n-node-steer-id>`, randomUUID());
   let release, releaseNext;
   const hold = new Promise(resolve => { release = resolve; });
   const nextHold = new Promise(resolve => { releaseNext = resolve; });
@@ -231,7 +233,9 @@ test('prepared queue identities survive async input rewriting without recalling 
         ctx.ui.notify('settlement held', 'info');
         while (!existsSync(${JSON.stringify(settleGate)})) await new Promise(resolve => setTimeout(resolve, 10));
       });
-      pi.registerCommand('queue-noop', { description: 'No-op', handler: async () => {} });
+      pi.registerCommand('queue-noop', { description: 'No-op', handler: async (args, ctx) => {
+        if (args) ctx.ui.notify('command args:' + args, 'info');
+      } });
       pi.on('input', async (event, ctx) => {
         if (event.text.startsWith('deferred queued')) {
           ctx.ui.notify('deferred input:' + event.text, 'info');
@@ -259,14 +263,19 @@ test('prepared queue identities survive async input rewriting without recalling 
     assert.equal(bound.success, true, bound.error);
     const ids = [randomUUID(), randomUUID(), randomUUID()];
     const marked = (text, id) => `${text}\n\n<pi-n-node-steer-id>${id}</pi-n-node-steer-id>`;
-    const first = await value.request({ type: 'prompt', message: marked('read first', ids[0]), streamingBehavior: 'steer' });
+    const submit = (text, requestId) => value.request({ type: 'prompt', streamingBehavior: 'steer', message: frame(text, requestId) });
+    const first = await submit('read first', ids[0]);
     assert.equal(first.data.disposition, 'started');
     await value.wait(() => requestBody, 'model began reading the first turn');
-    const replies = await Promise.all([1, 2].map(index => value.request({ type: 'prompt',
-      message: marked(index === 1 ? 'first queued' : 'second queued', ids[index]), streamingBehavior: 'steer' })));
+    const replies = await Promise.all([1, 2].map(index =>
+      submit(index === 1 ? 'first queued' : 'second queued', ids[index])));
     for (const reply of replies) assert.equal(reply.data.disposition, 'queued', reply.error);
-    const noop = await value.request({ type: 'prompt', message: marked('/queue-noop', randomUUID()), streamingBehavior: 'steer' });
-    assert.equal(noop.data.disposition, 'handled', 'identity must not break slash-command dispatch');
+    const args = marked('inspect', randomUUID());
+    const noop = await value.request({ type: 'prompt', message: '/queue-noop ' + args, streamingBehavior: 'steer' });
+    assert.ok(value.events.some(event => event.type === 'extension_ui_request' && event.message === 'command args:' + args));
+    assert.equal(noop.data.disposition, 'handled');
+    const tagged = await submit('/queue-noop', randomUUID());
+    assert.equal(tagged.data.disposition, 'handled', 'identity must not break slash-command dispatch');
     const cleared = await value.request({ type: 'clear_queue' });
     assert.equal(cleared.success, true, cleared.error);
     const owned = cleared.data.messages.filter(message => message.requestId);
@@ -274,13 +283,13 @@ test('prepared queue identities survive async input rewriting without recalling 
       'a delayed input hook must preserve submission order and identity even after rewriting to identical text');
     assert.deepEqual(cleared.data.messages.filter(message => !message.requestId), [{ text: extensionInput, images: [] }],
       'nested extension input must not inherit an ID or interpret literal marker-shaped content');
-    assert.ok(!JSON.stringify(requestBody).includes('pi-n-node-steer-id'), 'private identity never enters model context');
+    assert.ok(ids.every(id => !JSON.stringify(requestBody).includes(id)), 'private identity never enters model context');
     assert.deepEqual((await value.request({ type: 'clear_queue' })).data.messages, []);
     release();
     await value.wait(() => value.events.find(event => event.type === 'extension_ui_request' && event.message === 'settlement held'));
     const deferredId = randomUUID();
     const literal = marked('deferred queued', randomUUID()); // literal user text, not this send's envelope
-    const deferredReply = value.request({ type: 'prompt', message: marked(literal, deferredId), streamingBehavior: 'steer' })
+    const deferredReply = submit(literal, deferredId)
       .catch(error => ({ success: false, error: String(error) }));
     await value.request({ type: 'get_state' }); // ordered after Pi has deferred the prompt
     await writeFile(settleGate, 'release');

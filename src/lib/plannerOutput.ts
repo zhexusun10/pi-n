@@ -1,6 +1,6 @@
 // Planner output filtering logic
 // Extracted for use in tests without requiring TSX support
-import { plannerContentText, stripPlannerContext } from "../services/plannerText";
+import { plannerUserRows, plannerContentText, stripPlannerContext, type LegacyPlannerReceipts } from "../services/plannerText";
 
 export type PlannerEvent = {
   type?: string;
@@ -159,7 +159,6 @@ export function plannerConversationEdits(events: ReadonlyArray<PlannerEvent>): P
   });
 }
 
-interface PlannerUserRow { line: number; text: string; timestamp?: number; segmentStart: number }
 interface PlannerSourceSegment { line: number; planningId: string }
 
 function plannerSourceSegments(lines: readonly string[]): PlannerSourceSegment[] {
@@ -174,33 +173,6 @@ function plannerSourceSegments(lines: readonly string[]): PlannerSourceSegment[]
     } catch { /* Ignore malformed marker line. */ }
   });
   return segments;
-}
-
-/** One row per user turn, in log order. A start/end pair counts once and each
- * planning source restarts the pairing, exactly like `plannerUserTurns`. */
-function plannerUserRows(lines: readonly string[]): PlannerUserRow[] {
-  const rows: PlannerUserRow[] = [];
-  const started = new Set<string>();
-  let pendingStart = false;
-  let segmentStart = 0;
-  lines.forEach((line, index) => {
-    if (line.startsWith('{"type":"pi_n_planning_source"')) { pendingStart = false; started.clear(); segmentStart = index; return; }
-    if (!line.includes('"message_start"') && !line.includes('"message_end"')) return;
-    try {
-      const event = JSON.parse(line);
-      if ((event.type !== "message_start" && event.type !== "message_end") || event.message?.role !== "user") return;
-      const id = event.message.id;
-      if (event.type === "message_end") {
-        if (pendingStart || (id && started.has(id))) { pendingStart = false; return; }
-      } else {
-        pendingStart = true;
-        if (id) started.add(id);
-      }
-      const timestamp = typeof event.message.timestamp === "number" ? event.message.timestamp : undefined;
-      rows.push({ line: index, text: stripPlannerContext(plannerContentText(event.message.content)), timestamp, segmentStart });
-    } catch { /* Incomplete JSONL lines are still being written. */ }
-  });
-  return rows;
 }
 
 /** Occurrence counts cover the whole log, so they only apply when the output
@@ -228,13 +200,15 @@ export function plannerOutputStartsAtActiveGoal(
 export function activePlannerOutput(
   output: string,
   edits: PlannerEdit[],
-  options: { firstPlanningId?: string; planningIds?: readonly string[] } = {},
+  options: { firstPlanningId?: string; planningIds?: readonly string[]; receipts?: LegacyPlannerReceipts } = {},
 ): string {
   if (!edits.some(edit => edit.old_instruction !== undefined || edit.firstTurn)) return output;
   const lines = output.split("\n");
   const removed = new Array<boolean>(lines.length).fill(false);
   const segments = plannerSourceSegments(lines);
-  const rows = plannerUserRows(lines);
+  const rows = Array.from(plannerUserRows(lines, options.receipts), ({ line, segmentStart, timestamp, content }) => ({
+    line, segmentStart, timestamp, text: stripPlannerContext(plannerContentText(content)),
+  }));
   const complete = startsAtConversationBeginning(lines[0], options.firstPlanningId ?? options.planningIds?.[0]);
   const positions = new Map(options.planningIds?.map((id, index) => [id, index]));
   const end = lines.length - Number(lines.at(-1) === "");
@@ -262,7 +236,7 @@ export function activePlannerOutput(
     const occurrence = edit.fromOccurrence !== undefined && complete ? textual[edit.fromOccurrence] : undefined;
     const timed = timestamp === undefined ? [] : candidates.filter(item => item.timestamp === timestamp);
     const timedMatch = timed.length === 1 ? timed[0] : textual.find(item => timed.includes(item));
-    const lacksConflictingTimestamp = (item: PlannerUserRow) => timestamp === undefined || item.timestamp === undefined;
+    const lacksConflictingTimestamp = (item: typeof rows[number]) => timestamp === undefined || item.timestamp === undefined;
     const row = timedMatch
       ?? (occurrence && lacksConflictingTimestamp(occurrence) ? occurrence : undefined)
       ?? textual.find(item => !removed[item.line] && lacksConflictingTimestamp(item));

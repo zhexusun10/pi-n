@@ -552,7 +552,7 @@ fn perform_with_merger_inner(
         &job.run_id,
         &job.config,
         &execution_view,
-        &engine::rpc_prompt(&prompt, job.literal_slash),
+        engine::PiPrompt { text: &prompt, literal_slash: job.literal_slash },
         job.feedback_source,
         job.agent_kind,
         session.origin(),

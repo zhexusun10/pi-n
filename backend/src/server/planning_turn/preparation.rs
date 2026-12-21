@@ -42,7 +42,7 @@ pub(super) fn prepare(lifecycle: &Lifecycle, input: Admitted) -> ApiResult<Turn>
         )
         .map_err(ApiError::internal)?;
     }
-    let record = serde_json::json!({
+    let mut record = serde_json::json!({
         "formatVersion": 1,
         // A copied review draft is provisional until PlannerReviewStarted.
         // Recovery must not expose a rejected start as a foreground revision.
@@ -57,6 +57,13 @@ pub(super) fn prepare(lifecycle: &Lifecycle, input: Admitted) -> ApiResult<Turn>
         "continuePlanningId": request.continue_planning_id,
         "continuationInitial": input.kind == TurnKind::InitialRetry
     });
+    // Only previous versions wrote queue envelopes into Pi's user text.
+    // Reuse the turn record so even long histories need no new file or
+    // unbounded environment variable. A fresh Run has no previous receipts.
+    if !input.legacy_steers.is_empty() {
+        record["legacyPlannerSteers"] =
+            serde_json::to_value(&input.legacy_steers).map_err(ApiError::internal)?;
+    }
     fs::write(
         directory.join("request.json"),
         serde_json::to_vec(&record).map_err(ApiError::internal)?,

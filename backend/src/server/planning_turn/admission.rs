@@ -29,6 +29,7 @@ pub(super) struct Admitted {
     pub repository: PathBuf,
     pub source: Arc<Mutex<()>>,
     pub original_goal: String,
+    pub legacy_steers: crate::session_branch::LegacyPlannerSteers,
     pub original_graph: Option<Graph>,
     pub continuation: Option<RetainedDraft>,
     pub started: Instant,
@@ -36,15 +37,18 @@ pub(super) struct Admitted {
 }
 
 pub(super) fn admit(lifecycle: &Lifecycle, mut request: TurnRequest) -> ApiResult<Admitted> {
-    let (kind, original_graph, original_goal, root) = {
+    let (kind, original_graph, original_goal, legacy_steers, root) = {
         let runtime = lifecycle.service.runtime.lock()?;
         let (kind, graph) = bind_run(&runtime, &mut request)?;
-        let goal = if kind == TurnKind::New {
-            request.goal.clone()
+        let (goal, receipts) = if kind == TurnKind::New {
+            (request.goal.clone(), Default::default())
         } else {
-            runtime.state.original_goal.clone()
+            (
+                runtime.state.original_goal.clone(),
+                crate::session_branch::legacy_planner_steers(&runtime.state),
+            )
         };
-        (kind, graph, goal, runtime.root.clone())
+        (kind, graph, goal, receipts, runtime.root.clone())
     };
     let started = Instant::now();
     let created_at = std::time::SystemTime::now()
@@ -83,6 +87,7 @@ pub(super) fn admit(lifecycle: &Lifecycle, mut request: TurnRequest) -> ApiResul
         repository,
         source,
         original_goal,
+        legacy_steers,
         original_graph,
         continuation,
         started,

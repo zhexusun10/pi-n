@@ -1,6 +1,5 @@
 import { mkdir, open, writeFile } from 'node:fs/promises';
 import { isAbsolute, resolve } from 'node:path';
-import { markWorkspaceTool } from './tool-outcome.ts';
 import {
   isCaseInsensitive,
   mapPhysicalPath,
@@ -17,6 +16,7 @@ import {
   createLsToolDefinition,
   createWriteToolDefinition,
   createEditToolDefinition,
+  registerWorkspaceAdapter,
   type ExtensionAPI,
 } from './pi-compat.ts';
 
@@ -101,9 +101,8 @@ export function registerWorkspaceTools(
       : factory(workspace);
     if (!builtins.has(tool.name)) continue;
     const search = ['grep', 'find', 'ls'].includes(tool.name);
-    pi.registerTool(markWorkspaceTool({
+    registerWorkspaceAdapter(pi, {
       ...tool,
-      defaultActive: false,
       async execute(id: string, params: any, signal?: AbortSignal, update?: any, ctx?: any) {
         if (signal?.aborted) throw new Error('Operation aborted');
         // Pi searches the current directory for an empty or omitted path.
@@ -119,6 +118,6 @@ export function registerWorkspaceTools(
           throw error;
         }
       },
-    }) as any);
+    } as any);
   }
 }

@@ -38,13 +38,12 @@ export default defineConfig({
           if (path.endsWith("/src/components/CollapsibleCardBody.tsx") ||
               path.endsWith("/src/services/displayPreferences.ts")) return "ui-vendor";
           if (/\/node_modules\/(?:tailwind-merge|clsx|lucide-react)\//.test(path)) return "ui-vendor";
-          // Keep React Flow in the lazy GraphCanvas module. A failed static
-          // vendor dependency would remain rejected even after a canvas retry.
+          // Keep React Flow and xterm inside their respective lazy components.
+          // A failed static dependency would stay rejected on a component retry.
           if (/\/node_modules\/(?:motion|motion-dom|motion-utils|framer-motion)\//.test(path)) return "motion";
           if (/\/node_modules\/marked\//.test(path)) return "marked";
           if (/\/node_modules\/(?:sanitize-html|htmlparser2|entities|postcss|domhandler|domutils|domelementtype|launder|parse-srcset|is-plain-object|escape-string-regexp|nanoid|source-map-js|picocolors)\//.test(path)) return "markdown-sanitize";
           if (/\/node_modules\/katex\//.test(path)) return "katex";
-          if (/\/node_modules\/@xterm\//.test(path)) return "xterm";
         },
       },
     },

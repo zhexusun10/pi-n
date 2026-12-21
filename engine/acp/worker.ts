@@ -2,7 +2,7 @@
 // ACP itself lives in the parent: Pi output and extension logs never share its stdout.
 import type { McpServer } from '@agentclientprotocol/sdk';
 import { resolveAgentDir } from '../agent-dir.mjs';
-import { executionResources } from '../global-extensions.ts';
+import { executionResourcePlan } from '../global-extensions.ts';
 import { controlLine } from '../prepared-host.ts';
 import { createBashTimeoutBridge, executionToolCallId, runPiCli, validateMcpServerConfig,
   type InlineExtension } from '../pi-compat.ts';
@@ -55,13 +55,17 @@ export async function runAcpWorker(args: string[]) {
   };
   // Neither adapter owns background work after the foreground turn ends.
   // Use the existing foreground-only timeout policy without changing user settings.
-  const resources = await executionResources(args, resolveAgentDir(), 'node', {
+  const discover = executionResourcePlan(args, resolveAgentDir(), 'node', {
     role: 'direct', bridge: createBashTimeoutBridge('node'), search: undefined, timeout: undefined,
   });
   // MCP registration errors must never prevent the approval hook from loading.
-  const extensions = [...resources.extensionFactories, policy];
+  const extensions: InlineExtension[] = [policy];
   if (servers.length) extensions.push({ name: 'pi-n-acp-mcp', factory(pi) {
     for (const { name, config } of servers) pi.registerMcpServer(name, config);
   } });
-  await runPiCli(resources.args, { extensionFactories: extensions });
+  await runPiCli(args, { async discover(context) {
+    const resources = await discover(context);
+    resources.extensionFactories.push(...extensions);
+    return resources;
+  } });
 }

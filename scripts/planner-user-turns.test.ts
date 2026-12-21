@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { plannerMessageSteerId, plannerContentText, stripPlannerContext } from "../src/services/plannerText.ts";
+import { legacyPlannerReceipts, plannerMessageSteerId, plannerContentText, stripPlannerContext } from "../src/services/plannerText.ts";
 import { plannerSteerOwner, plannerSteerRows, planningOutputSteerIds, withoutPlannerSteerIdentity } from "../src/services/plannerSteers.ts";
 import { plannerSteerContext } from "../engine/planner-steer.ts";
 import { firstPlannerUserIsSteer, plannerHistoryMessageSources, plannerUserTurns, skipsFirstPersistedTurn, withoutLiveFirstTurn } from "../src/services/plannerUserTurns.ts";
@@ -379,4 +379,104 @@ test("plannerSteerRows drops steers from branches abandoned by planner_conversat
     [],
     "a first_turn edit drops all prior Planner steers including stale local copies",
   );
+});
+
+test("a legacy RPC envelope copied from ordinary prompt text never proves Planner delivery", async () => {
+  const { parseTranscriptChunkLines } = await import("../src/services/transcriptParser.ts");
+  const { freshSegmentState } = await import("../src/services/planningSegments.ts");
+  const { activePlannerOutput } = await import("../src/lib/plannerOutput.ts");
+  const id = "12345678-1234-4234-8234-123456789abc";
+  const content = "literal\n\n<pi-n-steer-id>" + id + "</pi-n-steer-id>";
+  // v2.8.5 stamped piNRequestId even for session.prompt(content, { source: "rpc" }).
+  const line = (timestamp?: number) => JSON.stringify({ type: "message_start", piNRequestId: id,
+    message: { role: "user", timestamp, content } });
+  const output = (source: string, timestamp?: number) => [
+    JSON.stringify({ type: "pi_n_planning_source", planningId: source, startOffset: 0 }), line(timestamp),
+  ].join("\n");
+  const submitted = { type: "planner_steer_submitted", sequence: 1, timestamp: 10, planning_id: "plan", request_id: id };
+  const consumed = { type: "planner_steer_status", sequence: 2, timestamp: 30, planning_id: "plan", request_id: id, status: "consumed" };
+  const valid = legacyPlannerReceipts([submitted, consumed]);
+  for (const events of [[], [submitted], [consumed], [consumed, submitted],
+    [submitted, { ...consumed, status: "accepted" }], [submitted, { ...consumed, planning_id: "other" }],
+    [{ ...submitted, receipt_in_metadata: true }, consumed]]) {
+    assert.equal(legacyPlannerReceipts(events), undefined);
+  }
+  for (const [raw, receipts] of [
+    [output("plan", 20), undefined], [output("plan", 9), valid], [output("plan", 31), valid],
+    [output("plan"), valid], [output("other", 20), valid], [line(20), valid],
+  ] as const) {
+    assert.deepEqual(plannerUserTurns(raw, receipts), [content]);
+    assert.equal(firstPlannerUserIsSteer(raw, receipts), false);
+    assert.equal(planningOutputSteerIds(raw, receipts).size, 0);
+    assert.equal(activePlannerOutput(raw, [{ old_instruction: "literal" }], { receipts }), raw);
+    assert.deepEqual(plannerUserTurns(activePlannerOutput(raw, [{ old_instruction: content }], { receipts })), []);
+  }
+  const state = freshSegmentState({ source: "plan", startOffset: 0, text: line(20) });
+  const parsed = parseTranscriptChunkLines([line(20)], [], state.pendingTools, state, { showUserTurns: true, skipFirstUser: false });
+  assert.equal(parsed.currentItems[0].content, content);
+  assert.equal(parsed.currentItems[0].steerRequestId, undefined);
+  assert.ok(!parsed.currentItems[0].id.includes(id));
+  const direct = freshSegmentState({ source: "execution", startOffset: 0, text: line(20) });
+  const execution = parseTranscriptChunkLines([line(20)], [], direct.pendingTools, direct,
+    { showUserTurns: true, skipFirstUser: false, executionId: "execution" });
+  assert.equal(execution.currentItems[0].content, content);
+  assert.equal(execution.currentItems[0].steerRequestId, id);
+});
+
+test("confirmed legacy Planner steers survive paging, edits and parse caching without shifting raw offsets", async () => {
+  const { parseTranscriptChunkLines } = await import("../src/services/transcriptParser.ts");
+  const { freshSegmentState, splitPlanningSegments } = await import("../src/services/planningSegments.ts");
+  const { activePlannerOutput } = await import("../src/lib/plannerOutput.ts");
+  const { windowFromPage, prependTranscriptPage } = await import("../src/services/transcriptWindow.ts");
+  const { composePlanningOutput } = await import("../src/services/transcriptCache.ts");
+  const { readTranscriptParse, writeTranscriptParse } = await import("../src/services/transcriptParseCache.ts");
+  const id = "12345678-1234-4234-8234-123456789abc";
+  const receipts = legacyPlannerReceipts([
+    { type: "planner_steer_submitted", sequence: 1, timestamp: 10, planning_id: "plan", request_id: id },
+    { type: "planner_steer_status", sequence: 2, timestamp: 30, planning_id: "plan", request_id: id, status: "consumed" },
+  ]);
+  assert.ok(receipts);
+  const marker = "\n\n<pi-n-steer-id>" + id + "</pi-n-steer-id>";
+  const hint = "\n\n[Image: original 3000x2000, displayed at 1500x1000.]";
+  const text = "检查" + marker;
+  const image = { type: "image", mimeType: "image/png", data: "abc" };
+  const message = { role: "user", timestamp: 20, content: [{ type: "text", text: text + marker + hint }, image] };
+  const start = JSON.stringify({ type: "message_start", piNRequestId: id, message });
+  const end = JSON.stringify({ type: "message_end", piNRequestId: id, message });
+  const modern = JSON.stringify({ type: "message_start", piNRequestId: id, message: { ...message, piNPlannerSteerId: id } });
+  const raw = [start, end, modern, ""].join("\n");
+  const at = start.lastIndexOf(id) + 7;
+  const totalBytes = Buffer.byteLength(raw);
+  const offset = Buffer.byteLength(raw.slice(0, at));
+  const tail = windowFromPage({ content: raw.slice(at), startOffset: offset, nextOffset: totalBytes, totalBytes }, true);
+  const compose = (window: typeof tail) => composePlanningOutput(["plan"], new Map([["plan", window]]));
+  assert.deepEqual(plannerUserTurns(compose(tail), receipts), [text, text + marker], "an end-only tail still restores the row");
+  const joined = prependTranscriptPage(tail, { content: raw.slice(0, at), startOffset: 0, nextOffset: offset, totalBytes });
+  const output = compose(joined);
+  assert.deepEqual(plannerUserTurns(output, receipts), [text, text + marker]);
+  assert.equal(firstPlannerUserIsSteer(output, receipts), true);
+  const revision = (content: string) => compose(windowFromPage({
+    content, startOffset: 0, nextOffset: Buffer.byteLength(content), totalBytes: Buffer.byteLength(content),
+  }, true));
+  assert.deepEqual([...planningOutputSteerIds(revision(start), receipts)], [id]);
+  const extended = JSON.stringify({ type: "message_start",
+    message: { ...message, content: [...message.content, { type: "text", text: "extension note" }] } });
+  const extensionOutput = revision(extended);
+  assert.deepEqual(plannerUserTurns(extensionOutput, receipts), [text + "\nextension note"]);
+  assert.deepEqual(plannerUserTurns(activePlannerOutput(extensionOutput,
+    [{ old_instruction: text + "\nextension note" }], { receipts })), []);
+  const [segment] = splitPlanningSegments(output)!;
+  assert.equal(segment.text, raw);
+  const state = freshSegmentState(segment);
+  const options = { showUserTurns: true, skipFirstUser: false, legacyPlannerSteers: receipts.plan };
+  const parsed = parseTranscriptChunkLines(segment.text.trimEnd().split("\n"), [], state.pendingTools, state, options);
+  assert.deepEqual(parsed.currentItems.map(item => item.content), [text, text + marker]);
+  assert.equal(parsed.currentItems[0].id, "msg-" + id);
+  assert.deepEqual(parsed.currentItems[0].images, [image]);
+  assert.equal(parsed.currentItems[1].userTurnOffset, Buffer.byteLength(start + "\n" + end + "\n"));
+  assert.equal(parsed.endByteOffset, totalBytes);
+  writeTranscriptParse("legacy:planning", "plan", { text: raw, startOffset: 0,
+    parsedChars: raw.length, items: parsed.currentItems, state }, options);
+  assert.ok(readTranscriptParse("legacy:planning", "plan", raw, 0, options));
+  assert.equal(readTranscriptParse("legacy:planning", "plan", raw, 0, { ...options, legacyPlannerSteers: undefined }), undefined);
 });

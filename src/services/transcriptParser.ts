@@ -1,7 +1,7 @@
 import type { ImageAttachment, TranscriptItem } from "../types";
 import { utf8Bytes } from "../lib/BoundedLruCache";
 import { extensionErrorText } from "./extensionErrors";
-import { matchRequestedUserTurn, plannerMessageSteerId, plannerContentText, stripPlannerContext } from "./plannerText";
+import { matchRequestedUserTurn, restoreLegacyPlannerMessage, type LegacyPlannerSteers, plannerMessageSteerId, plannerContentText, stripPlannerContext } from "./plannerText";
 import { closeThinkingItems, finalizeThinkingItems, finishThinkingTags, updateThinkingItems, visitThinkingTagDelta, type ThinkingTagState } from "./thinkingTranscript";
 import { createCompactionTranscriptItem, extractCompactionInfo } from "./compactionEvent";
 import {
@@ -67,6 +67,8 @@ export interface TranscriptParseOptions {
   /** Authoritative request IDs for steers rendered inline even if a Pi
    * extension or prompt template rewrites the user message text. */
   userTurnRequestIds?: readonly string[];
+  /** Confirmed legacy Planner deliveries for just this planning revision. */
+  legacyPlannerSteers?: LegacyPlannerSteers;
   /** Execution attempt owning tool calls parsed from this transcript. */
   executionId?: string;
 }
@@ -345,10 +347,11 @@ export function parseTranscriptChunkLines(
         state.seenFirstUser = true;
         return;
       }
-      const steerId = plannerMessageSteerId(message);
-      const rawText = stripPlannerContext(plannerContentText(message.content)).trim();
+      const user = restoreLegacyPlannerMessage(message, options.legacyPlannerSteers);
+      const steerId = plannerMessageSteerId(user);
+      const rawText = stripPlannerContext(plannerContentText(user.content)).trim();
       if (entryId && currentItems.some(item => item.id === `session_user_${entryId}`)) return;
-      const images = imageContent(message.content);
+      const images = imageContent(user.content);
       const text = matchRequestedUserTurn(rawText, options.userTurnTexts);
       if (text === null || (!text && !images)) return;
       const first = !state.seenFirstUser;
@@ -462,9 +465,13 @@ export function parseTranscriptChunkLines(
         settleTurn();
         if (!options.showUserTurns) continue;
         const messageId = event.message.id;
-        const piNRequestId = typeof event.piNRequestId === "string" && event.piNRequestId
-          ? event.piNRequestId
-          : undefined;
+        const user = restoreLegacyPlannerMessage(event.message, options.legacyPlannerSteers);
+        const steerId = plannerMessageSteerId(user);
+        // Only execution logs use the outer request ID as delivery evidence.
+        // A legacy Planner derived that field from arbitrary prompt text.
+        const execution = options.executionId !== undefined || options.userTurnRequestIds !== undefined;
+        const piNRequestId = execution && typeof event.piNRequestId === "string" && event.piNRequestId
+          ? event.piNRequestId : undefined;
         if (!piNRequestId && options.skipLeadingUserTurn && !state.seenFirstUser && !leadingFragment && currentItems.length === 0) {
           if (event.type === "message_start") {
             state.pendingUserStart = true;
@@ -475,8 +482,7 @@ export function parseTranscriptChunkLines(
           state.seenFirstUser = true;
           continue;
         }
-        const content = event.message.content;
-        const steerId = plannerMessageSteerId(event.message);
+        const content = user.content;
         const rawDisplay = stripPlannerContext(plannerContentText(content)).trim();
         if (event.type === "message_end") {
           if (state.pendingUserStart || (messageId && state.userMessageStarts.has(messageId))) {

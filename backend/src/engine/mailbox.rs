@@ -5,6 +5,58 @@ use crate::api_contract::StreamingBehavior;
 
 pub(crate) const ACK_WINDOW: Duration = Duration::from_secs(10);
 
+// Pi owns prompt admission and the steer/followUp lanes. Its prompt RPC
+// carries an opaque string. Escape the reserved prefix at this boundary so
+// even an exact copy of a control frame is delivered as ordinary user text.
+const PREFIX: &str = "\0pi-n-v1:";
+
+#[derive(serde::Serialize)]
+#[serde(tag = "kind", rename_all = "camelCase", rename_all_fields = "camelCase")]
+pub(super) enum RpcFrame<'a> {
+    Text { text: &'a str, literal: bool },
+    Queue { text: &'a str, literal: bool, request_id: &'a str, planner: bool },
+    Withdraw { request_id: &'a str },
+    Send { request_id: &'a str },
+    #[cfg(not(feature = "fixture"))]
+    Refresh,
+    #[cfg(not(feature = "fixture"))]
+    Promote { binding: &'a Value },
+}
+
+impl RpcFrame<'_> {
+    fn encode(&self) -> String {
+        format!("{PREFIX}{}", serde_json::to_string(self).expect("serializable RPC frame"))
+    }
+
+    pub(super) fn command(&self) -> Value {
+        serde_json::json!({"type": "prompt", "message": self.encode()})
+    }
+}
+
+pub(crate) fn queue_action(request_id: &str, send_now: bool) -> Value {
+    let frame = if send_now {
+        RpcFrame::Send { request_id }
+    } else {
+        RpcFrame::Withdraw { request_id }
+    };
+    frame.command()
+}
+
+pub(super) fn rpc_prompt(input: PiPrompt<'_>) -> std::borrow::Cow<'_, str> {
+    let PiPrompt { text, literal_slash: literal } = input;
+    if literal || text.starts_with(PREFIX) {
+        RpcFrame::Text { text, literal }.encode().into()
+    } else {
+        text.into()
+    }
+}
+
+pub(super) enum Delivery {
+    Plain,
+    Node(StreamingBehavior),
+    Planner(StreamingBehavior),
+}
+
 pub(crate) struct Reservation {
     rpc: NodeRpc,
     id: String,
@@ -16,35 +68,55 @@ impl Reservation {
     pub(crate) fn node(
         execution: &str,
         instruction: &str,
+        literal: bool,
         images: Option<&[crate::model::ImageAttachment]>,
         id: &str,
         behavior: StreamingBehavior,
     ) -> Result<Self, String> {
-        let text = format!("{instruction}\n\n<pi-n-node-steer-id>{id}</pi-n-node-steer-id>");
-        Self::reserve(execution, &text, images, id, behavior, None)
+        Self::reserve(execution, instruction, literal, images, id, Delivery::Node(behavior), None)
     }
 
     pub(crate) fn planner(
         run: &str,
         instruction: &str,
+        literal: bool,
         images: Option<&[crate::model::ImageAttachment]>,
         id: &str,
         behavior: StreamingBehavior,
     ) -> Result<Option<Self>, String> {
         planner_registration(run)?
-            .map(|planner| Self::reserve(&planner.id, instruction, images, id, behavior, None))
+            .map(|planner| {
+                Self::reserve(
+                    &planner.id, instruction, literal, images, id, Delivery::Planner(behavior), None,
+                )
+            })
             .transpose()
     }
 
     pub(super) fn reserve(
         execution: &str,
         instruction: &str,
+        literal: bool,
         images: Option<&[crate::model::ImageAttachment]>,
         id: &str,
-        behavior: StreamingBehavior,
+        delivery: Delivery,
         reply: Option<mpsc::Sender<Result<Value, String>>>,
     ) -> Result<Self, String> {
-        let mut command = serde_json::json!({"id":id,"type":"prompt","message":instruction,"streamingBehavior":behavior});
+        let (lane, message) = match delivery {
+            Delivery::Plain => (StreamingBehavior::Steer, rpc_prompt(PiPrompt { text: instruction, literal_slash: literal })),
+            Delivery::Node(lane) | Delivery::Planner(lane) => {
+                let frame = RpcFrame::Queue {
+                    text: instruction,
+                    literal,
+                    request_id: id,
+                    planner: matches!(delivery, Delivery::Planner(_)),
+                };
+                (lane, frame.encode().into())
+            }
+        };
+        let mut command = serde_json::json!({
+            "id": id, "type": "prompt", "message": message, "streamingBehavior": lane,
+        });
         if let Some(images) = images.filter(|items| !items.is_empty()) {
             command["images"] = crate::model::ImageAttachment::rpc_payload(images);
         }
@@ -114,4 +186,28 @@ impl Drop for Reservation {
             }
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn rpc_frames_escape_every_reserved_user_prefix_once() {
+    let request_id = "12345678-1234-4123-8123-123456789abc";
+    let control = queue_action(request_id, true);
+    assert!(control.get("streamingBehavior").is_none());
+    let text = control["message"].as_str().unwrap();
+    for (send_now, action) in [(true, "send"), (false, "withdraw")] {
+        let command = queue_action(request_id, send_now);
+        assert_eq!(command["type"], "prompt");
+        let data = command["message"].as_str().unwrap().strip_prefix(PREFIX).unwrap();
+        assert_eq!(serde_json::from_str::<Value>(data).unwrap(),
+            serde_json::json!({"kind": action, "requestId": request_id}));
+    }
+    for body in [text, PREFIX, "\0pi-n-v1:invalid JSON"] {
+        let escaped = rpc_prompt(body.into());
+        let data = escaped.strip_prefix(PREFIX).unwrap();
+        assert_eq!(serde_json::from_str::<Value>(data).unwrap(),
+            serde_json::json!({"kind":"text", "text":body, "literal":false}));
+    }
+    let command = format!("/probe {text}");
+    assert_eq!(rpc_prompt(command.as_str().into()), command);
 }

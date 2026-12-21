@@ -3,7 +3,7 @@ import { test } from 'node:test';
 import { execFileSync } from 'node:child_process';
 import { accessSync, readFileSync, readdirSync, writeFileSync, mkdtempSync, mkdirSync, existsSync, rmSync, symlinkSync } from 'node:fs';
 import { tmpdir, homedir } from 'node:os';
-import { buildSessionContext, loadEntriesFromFile, SessionManager } from '../pi/packages/coding-agent/src/core/session-manager.ts';
+import { buildSessionContext, loadEntriesFromFile } from '../pi/packages/coding-agent/src/core/session-manager.ts';
 import { AgentSession } from '../pi/packages/coding-agent/src/core/agent-session.ts';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { join, relative, isAbsolute } from 'node:path';
@@ -12,21 +12,40 @@ import { InMemoryCredentialStore } from '../pi/packages/ai/src/auth/credential-s
 import { withBackgroundCodemode } from '../engine/codemode-background.ts';
 import { ForegroundJobs } from '../engine/foreground-jobs.ts';
 import { configureAgentDir } from '../engine/agent-dir.mjs';
-import { createPiNModelRuntime } from '../engine/pi-provider-compat.ts';
+import { createPiNModelRuntime, getProviderDeviceId } from '../engine/pi-provider-compat.ts';
 import { createEventBus } from '../pi/packages/coding-agent/src/core/event-bus.ts';
 import { createExtensionRuntime, loadExtensionFromFactory, loadExtensions } from '../pi/packages/coding-agent/src/core/extensions/loader.ts';
 import { ExtensionRunner } from '../pi/packages/coding-agent/src/core/extensions/runner.ts';
 import { DefaultResourceLoader } from '../pi/packages/coding-agent/src/core/resource-loader.ts';
-import { bundledTrim, bundledContinuity, bundledSimpleTimeout, bundledWebSearch, bundledFast, fastId, prepareHostExtensions, simpleTimeoutName, workspacePolicyName } from '../engine/global-extensions.ts';
+import { bundledTrim, bundledContinuity, bundledSimpleTimeout, bundledWebSearch, bundledFast, fastId, executionResources, prepareHostExtensions, simpleTimeoutName, workspacePolicyName } from '../engine/global-extensions.ts';
 import { createWorkspacePolicy } from '../engine/prompt-extension.ts';
 import { buildSystemPromptState } from '../pi/packages/coding-agent/src/core/system-prompt.ts';
 import {
   ModelRuntime, SettingsManager, resolveToCwd, getModelThinkingCapabilities, composerCommandsExtension, clearUnreadQueue,
   createBashTimeoutBridge, createCodemodeExtension, createBashToolDefinition, createLocalBashOperations, loadBundledSimpleTimeout,
   createReadToolDefinition, createWriteToolDefinition, createEditToolDefinition,
-  assertCurrentPiDirectories, assertCurrentPiSettings, DefaultPackageManager, installQueueIdentity,
+  assertCurrentPiDirectories, assertCurrentPiSettings, getHostManagers, type SessionManager as HostSessionManager, type HostBinding,
   obj, runPiCli, scriptContext, type TimeoutTool,
 } from '../engine/pi-compat.ts';
+
+const { SessionManager, DefaultPackageManager } = await getHostManagers();
+
+test('Piⁿ owns its session files and package policy without taking over an extension’s SDK', async t => {
+  const sdk = await import('../pi/packages/coding-agent/src/index.ts');
+  const root = mkdtempSync(join(tmpdir(), 'pi-n-independent-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const native = sdk.SessionManager.inMemory(root);
+  const header = native.getHeader()!;
+  assert.equal('piNFormat' in header, false);
+  const file = join(root, 'native.jsonl');
+  const contents = JSON.stringify(header) + '\n';
+  writeFileSync(file, contents);
+  assert.equal(sdk.SessionManager.open(file).getSessionId(), header.id);
+  assert.throws(() => SessionManager.open(file), /Unsupported Pi\^n Pi session/);
+  assert.equal(readFileSync(file, 'utf8'), contents);
+  assert.equal(Reflect.get(SessionManager.inMemory(root).getHeader()!, 'piNFormat'), 1);
+  assert.notEqual(sdk.DefaultPackageManager, DefaultPackageManager);
+});
 
 test('Pi session export CLI writes only the resumable active branch without changing its source', () => {
   const root = mkdtempSync(join(tmpdir(), 'pi-n-export-'));
@@ -169,6 +188,39 @@ test('Pi settings and startup directories reject retired inputs without changing
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 
+test('Provider/Auth checks settings on device ID load and save without changing native SDK reads', async t => {
+  const agent = mkdtempSync(join(tmpdir(), 'pi-n-provider-settings-'));
+  const previous = process.env.PI_CODING_AGENT_DIR;
+  process.env.PI_CODING_AGENT_DIR = agent;
+  t.after(() => {
+    if (previous === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = previous;
+    rmSync(agent, { recursive: true, force: true });
+  });
+  const path = join(agent, 'settings.json');
+  const legacy = '\uFEFF{"websockets":true,"queueMode":"all"}\n';
+  writeFileSync(path, legacy);
+  await assert.rejects(getProviderDeviceId(), /Unsupported Pi settings/);
+  assert.equal(readFileSync(path, 'utf8'), legacy);
+  assert.equal(SettingsManager.create(agent, agent).getSettings().transport, 'websocket');
+
+  writeFileSync(path, '{"transport":"sse"}');
+  const id = await getProviderDeviceId();
+  assert.deepEqual(JSON.parse(readFileSync(path, 'utf8')), { transport: 'sse', deviceId: id });
+  assert.equal(await getProviderDeviceId(), id);
+
+  // Simulate another writer replacing settings after load, before Pi's queued save.
+  writeFileSync(path, '{}');
+  const getId = SettingsManager.prototype.getOrCreateDeviceId;
+  t.mock.method(SettingsManager.prototype, 'getOrCreateDeviceId', function (this: SettingsManager) {
+    const value = getId.call(this);
+    writeFileSync(path, legacy);
+    return value;
+  });
+  await assert.rejects(getProviderDeviceId(), /Unsupported Pi settings/);
+  assert.equal(readFileSync(path, 'utf8'), legacy);
+});
+
 test('runPiCli validates --agent-dir overrides before upstream startup migrations', async () => {
   const root = mkdtempSync(join(tmpdir(), 'pi-n-cli-agent-dir-'));
   try {
@@ -281,7 +333,7 @@ test('edit delegates argument normalization to the pinned Pi definition', async 
   }
 });
 
-test('package resolution uses managed installs without probing a global npm installation', t => {
+test('package resolution uses managed installs without probing a global npm installation', async t => {
   const dir = mkdtempSync(join(tmpdir(), 'pi-n-package-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const probe = join(dir, 'probe.cjs');
@@ -293,13 +345,40 @@ test('package resolution uses managed installs without probing a global npm inst
   mkdirSync(path, { recursive: true });
   assert.equal(manager.getInstalledPath('npm:fixture-package', 'user'), path);
   assert.equal(existsSync(probe + '.called'), false);
+
+  const sdk = await import('../pi/packages/coding-agent/src/index.ts');
+  const native = new sdk.DefaultPackageManager({ cwd: dir, agentDir: dir, settingsManager });
+  native.getInstalledPath('npm:missing-native-package', 'user');
+  assert.equal(existsSync(probe + '.called'), true, 'the native SDK keeps its own package lookup');
+});
+
+test('CLI commands and session loaders share the managed package policy', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'pi-n-cli-package-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const agent = join(dir, 'agent');
+  mkdirSync(agent);
+  const probe = join(dir, 'probe.cjs');
+  writeFileSync(probe, "require('node:fs').writeFileSync(__filename + '.called', 'called')");
+  writeFileSync(join(agent, 'settings.json'), JSON.stringify({
+    packages: ['npm:fixture-package'], npmCommand: [process.execPath, probe],
+  }));
+  for (const args of [['list'], ['--mode', 'rpc', '--no-session', '--offline', '--no-extensions', '--no-skills']]) {
+    const output = execFileSync(process.execPath, [
+      fileURLToPath(new URL('../engine/entrypoint.mjs', import.meta.url)), ...args, '--no-approve',
+    ], {
+      cwd: dir, timeout: 20_000, encoding: 'utf8', input: '{"type":"get_state"}\n',
+      env: { ...process.env, PI_CODING_AGENT_DIR: agent, PI_N_GLOBAL_PI_AGENT_DIR: join(dir, 'global'),
+        PI_N_MODE: 'node', PI_N_ISOLATED_PI_MODELS: '1', PI_OFFLINE: '1' },
+    });
+    assert.match(output, args[0] === 'list' ? /npm:fixture-package/ : /"success":true/);
+    assert.equal(existsSync(probe + '.called'), false, args.join(' '));
+  }
 });
 
 test('reasoning drops use Pi’s active branch at successful message_end without changing session messages', async t => {
-  const { createHarness } = await import('../pi/packages/coding-agent/test/suite/harness.ts');
+  const { createHarness } = await import('./fixtures/pi-session.ts');
   const { fauxAssistantMessage } = await import('../pi/packages/ai/src/index.ts');
-  t.after(installQueueIdentity());
-  const h = await createHarness({ settings: { retry: { enabled: false } } });
+  const h = await createHarness({ host: { transport: 'mailbox' }, settings: { retry: { enabled: false } } });
   t.after(() => h.cleanup());
   const reply = async (count: number, stopReason: 'stop' | 'error' | 'aborted' = 'stop', anthropic = false) => {
     h.setResponses([{
@@ -339,9 +418,8 @@ test('RPC queue handling leaves independent Pi agents and their abort polling un
   const agent = new Agent({ streamFn: () => { throw new Error('no model calls'); } });
   const methods = () => [agent.prompt, agent.steer, agent.followUp, agent['createLoopConfig']];
   const native = methods();
-  t.after(installQueueIdentity());
-  const { createHarness } = await import('../pi/packages/coding-agent/test/suite/harness.ts');
-  const h = await createHarness();
+  const { createHarness } = await import('./fixtures/pi-session.ts');
+  const h = await createHarness({ host: { transport: 'mailbox' } });
   t.after(h.cleanup);
   await h.session.bindExtensions({ mode: 'rpc' });
   await h.session.steer('queued', undefined, { source: 'rpc' });
@@ -350,15 +428,20 @@ test('RPC queue handling leaves independent Pi agents and their abort polling un
   assert.equal(agent.hasQueuedMessages(), false);
 });
 
+// Mirror the Rust mailbox codec. All Pi options have their native types.
+const mailboxFrame = (value: object) => '\0pi-n-v1:' + JSON.stringify(value);
+const queueFrame = (text: string, requestId: string, options: { literal?: boolean; planner?: boolean } = {}) =>
+  mailboxFrame({ kind: 'queue', text, literal: false, requestId, planner: false, ...options });
+const queueOptions = (streamingBehavior: 'steer' | 'followUp' = 'steer') => ({ source: 'rpc' as const, streamingBehavior });
+
 for (const installedFirst of [true, false]) test(`bound RPC prompts follow queue adapter install and removal (installed first: ${installedFirst})`, async t => {
-  const { createHarness, getUserTexts } = await import('../pi/packages/coding-agent/test/suite/harness.ts');
+  const { createHarness, getUserTexts } = await import('./fixtures/pi-session.ts');
   const { fauxAssistantMessage } = await import('../pi/packages/ai/src/index.ts');
-  let restore = installedFirst ? installQueueIdentity() : undefined;
-  t.after(() => restore?.());
-  const h = await createHarness();
+  const host: HostBinding = installedFirst ? { transport: 'mailbox' } : {};
+  const h = await createHarness({ host });
   t.after(h.cleanup);
   await h.session.bindExtensions({ mode: 'rpc' });
-  restore ??= installQueueIdentity();
+  host.transport = 'mailbox';
   const id = '12345678-1234-4123-8123-123456789abc';
   const input = `text\n\n<pi-n-node-steer-id>${id}</pi-n-node-steer-id>`;
   const ids: string[] = [];
@@ -368,12 +451,11 @@ for (const installedFirst of [true, false]) test(`bound RPC prompts follow queue
     }
   });
   h.setResponses([fauxAssistantMessage('one'), fauxAssistantMessage('two')]);
-  const options = { source: 'rpc', streamingBehavior: 'steer' } as const;
+  const options = queueOptions();
+  await h.session.prompt(queueFrame(input, id), options);
+  delete host.transport;
   await h.session.prompt(input, options);
-  restore();
-  restore = undefined;
-  await h.session.prompt(input, options);
-  assert.deepEqual(getUserTexts(h), ['text', input]);
+  assert.deepEqual(getUserTexts(h), [input, input]);
   assert.deepEqual(ids, [id]);
   // The harness subscribes before binding, even when installation is late.
   for (const type of ['message_start', 'message_end'] as const) {
@@ -382,26 +464,77 @@ for (const installedFirst of [true, false]) test(`bound RPC prompts follow queue
   }
 });
 
+test('the private mailbox decodes once across settlement, literal frames and nested extensions', async t => {
+  const { createHarness, getUserTexts } = await import('./fixtures/pi-session.ts');
+  const { fauxAssistantMessage } = await import('../pi/packages/ai/src/index.ts');
+  const id = '12345678-1234-4123-8123-123456789abc';
+  const quoted = mailboxFrame({ kind: 'withdraw', requestId: id });
+  let defer: (() => Promise<void>) | undefined;
+  const h = await createHarness({ host: { transport: 'mailbox' }, extensionFactories: [pi => {
+    pi.on('agent_settled', async () => {
+      const submit = defer;
+      defer = undefined;
+      await submit?.();
+    });
+  }] });
+  t.after(h.cleanup);
+  const { session } = h;
+  await session.bindExtensions({ mode: 'rpc' });
+  const body = mailboxFrame({ kind: 'text', literal: false, text: quoted });
+  h.setResponses(Array.from({ length: 5 }, () => fauxAssistantMessage('done')));
+  for (const [i, message] of [body, queueFrame(quoted, id)].entries()) {
+    defer = () => session.prompt(message, i ? queueOptions() : { source: 'rpc' });
+    await session.prompt('opening', { source: 'rpc' });
+  }
+  await session.prompt(quoted, { source: 'extension' });
+  assert.deepEqual(getUserTexts(h), ['opening', quoted, 'opening', quoted, quoted]);
+  const starts = h.eventsOfType('message_start').filter(event => event.message.role === 'user');
+  assert.deepEqual(starts.map(e => 'piNRequestId' in e ? e.piNRequestId : undefined),
+    [undefined, undefined, undefined, id, undefined]);
+});
+
+test('ordinary RPC clients keep literal private frames while a sibling session uses a mailbox', async t => {
+  const { createHarness, getUserTexts } = await import('./fixtures/pi-session.ts');
+  const { fauxAssistantMessage } = await import('../pi/packages/ai/src/index.ts');
+  const rpc = await createHarness({ host: { transport: 'rpc' } });
+  t.after(rpc.cleanup);
+  const mailbox = await createHarness({ host: { transport: 'mailbox' } });
+  t.after(mailbox.cleanup);
+  const text = mailboxFrame({ kind: 'refresh' });
+  const frame = mailboxFrame({ kind: 'text', literal: true, text });
+  await Promise.all([rpc, mailbox].map(async h => {
+    await h.session.bindExtensions({ mode: 'rpc' });
+    h.setResponses([fauxAssistantMessage('done')]);
+    await h.session.prompt(frame, { source: 'rpc' });
+  }));
+  assert.deepEqual(getUserTexts(rpc), [frame]);
+  assert.deepEqual(getUserTexts(mailbox), [text]);
+  rpc.setResponses([fauxAssistantMessage('done')]);
+  await rpc.session.prompt(text, { source: 'rpc' });
+  assert.deepEqual(getUserTexts(rpc), [frame, text]);
+});
+
 test('ordinary RPC prompts keep literal queue markers without claiming a request identity', async t => {
-  const { createHarness, getUserTexts } = await import('../pi/packages/coding-agent/test/suite/harness.ts');
+  const { createHarness, getUserTexts } = await import('./fixtures/pi-session.ts');
   const { fauxAssistantMessage, contentText } = await import('../pi/packages/ai/src/index.ts');
-  t.after(installQueueIdentity());
   const inputs: string[] = [];
-  const h = await createHarness({ extensionFactories: [pi => {
+  const h = await createHarness({ host: { transport: 'mailbox' }, extensionFactories: [pi => {
     pi.on('input', event => { inputs.push(event.text); });
   }] });
   t.after(h.cleanup);
   await h.session.bindExtensions({ mode: 'rpc' });
   const quoted = '22222222-2222-4222-8222-222222222222';
-  const body = ['node-', ''].map(kind =>
-    `Example here:\n\n<pi-n-${kind}steer-id>${quoted}</pi-n-${kind}steer-id>`);
+  const lanes = [undefined, 'steer', 'followUp'] as const;
+  const cases = lanes.flatMap(streamingBehavior => ['node-', ''].map(kind => ({ streamingBehavior,
+    text: `Example here:\n\n<pi-n-${kind}steer-id>${quoted}</pi-n-${kind}steer-id>` })));
+  const body = cases.map(item => item.text);
   const model: string[] = [];
   h.setResponses(body.map(() => ({ messages }) => {
     const user = messages.findLast(message => message.role === 'user')!;
     model.push(contentText(user.content));
     return fauxAssistantMessage('done');
   }));
-  for (const text of body) await h.session.prompt(text, { source: 'rpc' });
+  for (const { text, streamingBehavior } of cases) await h.session.prompt(text, { source: 'rpc', streamingBehavior });
   assert.deepEqual(inputs, body);
   assert.deepEqual(getUserTexts(h), body);
   assert.deepEqual(model, body);
@@ -410,18 +543,36 @@ test('ordinary RPC prompts keep literal queue markers without claiming a request
   }
 });
 
+test('ordinary RPC lanes and direct queue submissions preserve marker-shaped text and command arguments', async t => {
+  const { createHarness } = await import('./fixtures/pi-session.ts');
+  const args: string[] = [];
+  const h = await createHarness({ host: { transport: 'mailbox' }, extensionFactories: [pi => {
+    pi.registerCommand('probe', { description: 'Inspect arguments', handler: async text => { args.push(text); } });
+  }] });
+  t.after(h.cleanup);
+  await h.session.bindExtensions({ mode: 'rpc' });
+  const id = '12345678-1234-4123-8123-123456789abc';
+  const texts = ['node-', ''].map(kind => `inspect\n\n<pi-n-${kind}steer-id>${id}</pi-n-${kind}steer-id>`);
+  await h.session.prompt('/probe ' + texts[0], { source: 'rpc', streamingBehavior: 'steer' });
+  await h.session.prompt('/probe ' + texts[1], { source: 'rpc', streamingBehavior: 'followUp' });
+  assert.deepEqual(args, texts);
+  await h.session.steer(texts[0], undefined, { source: 'rpc' });
+  await h.session.followUp(texts[1], undefined, { source: 'rpc' });
+  const queue = h.session.clearQueue() as { messages?: unknown[] };
+  assert.deepEqual(queue.messages, texts.map(text => ({ text, images: [], requestId: undefined })));
+  await assert.rejects(h.session.prompt(queueFrame('invalid', 'bad id'), queueOptions()), /Invalid Pi queue receipt/);
+});
+
 test('Planner stores the actual queued identity separately from literal marker text', async t => {
-  const { createHarness, getUserTexts } = await import('../pi/packages/coding-agent/test/suite/harness.ts');
+  const { createHarness, getUserTexts } = await import('./fixtures/pi-session.ts');
   const { fauxAssistantMessage, contentText } = await import('../pi/packages/ai/src/index.ts');
   const previous = process.env.PI_N_MODE;
   process.env.PI_N_MODE = 'planner';
   t.after(() => { if (previous === undefined) delete process.env.PI_N_MODE; else process.env.PI_N_MODE = previous; });
-  t.after(installQueueIdentity());
   const id = '11111111-1111-4111-8111-111111111111';
   const literal = 'Example:\n\n<pi-n-steer-id>22222222-2222-4222-8222-222222222222</pi-n-steer-id>';
-  const queued = literal + '\n\n<pi-n-steer-id>' + id + '</pi-n-steer-id>';
   const inputs: string[] = [];
-  const h = await createHarness({ extensionFactories: [createWorkspacePolicy(), pi => {
+  const h = await createHarness({ host: { transport: 'mailbox' }, extensionFactories: [createWorkspacePolicy(), pi => {
     pi.on('input', event => { inputs.push(event.text); });
   }] });
   t.after(h.cleanup);
@@ -429,7 +580,7 @@ test('Planner stores the actual queued identity separately from literal marker t
   const requests: string[][] = [];
   h.setResponses([0, 1].map(index => async ({ messages }) => {
     requests.push(messages.flatMap(m => m.role === 'user' ? [contentText(m.content)] : []));
-    if (!index) await h.session.prompt(queued, { source: 'rpc', streamingBehavior: 'steer' });
+    if (!index) await h.session.prompt(queueFrame(literal, id, { planner: true }), queueOptions());
     return fauxAssistantMessage('done');
   }));
   await h.session.prompt(literal, { source: 'rpc' });
@@ -446,14 +597,14 @@ test('Planner stores the actual queued identity separately from literal marker t
 });
 
 test('Planner receipts survive extension edits and cannot be copied to an ordinary user message', async t => {
-  const { createHarness, getUserTexts } = await import('../pi/packages/coding-agent/test/suite/harness.ts');
+  const { createHarness, getUserTexts } = await import('./fixtures/pi-session.ts');
   const { fauxAssistantMessage, contentText } = await import('../pi/packages/ai/src/index.ts');
   const previous = process.env.PI_N_MODE;
   process.env.PI_N_MODE = 'planner';
   t.after(() => { if (previous === undefined) delete process.env.PI_N_MODE; else process.env.PI_N_MODE = previous; });
   const id = '11111111-1111-4111-8111-111111111111';
   const fake = { piNRequestId: id, piNPlannerSteerId: id };
-  const h = await createHarness({ extensionFactories: [createWorkspacePolicy(), pi => {
+  const h = await createHarness({ host: { transport: 'mailbox' }, extensionFactories: [createWorkspacePolicy(), pi => {
     pi.on('message_start', ({ message }) => {
       if (message.role === 'user') Object.assign(message, fake);
     });
@@ -466,7 +617,6 @@ test('Planner receipts survive extension edits and cannot be copied to an ordina
   }] });
   t.after(h.cleanup);
   await h.session.bindExtensions({ mode: 'rpc' });
-  t.after(installQueueIdentity());
   const live: unknown[] = [];
   h.session.subscribe(event => {
     if ((event.type === 'message_start' || event.type === 'message_end') && event.message.role === 'user') {
@@ -476,7 +626,7 @@ test('Planner receipts survive extension edits and cannot be copied to an ordina
     }
   });
   h.setResponses([async () => {
-    await h.session.prompt(`selected\n\n<pi-n-steer-id>${id}</pi-n-steer-id>`, { source: 'rpc', streamingBehavior: 'steer' });
+    await h.session.prompt(queueFrame('selected', id, { planner: true }), queueOptions());
     return fauxAssistantMessage('one');
   }, fauxAssistantMessage('two')]);
   await h.session.prompt('opening', { source: 'rpc' });
@@ -488,17 +638,18 @@ test('Planner receipts survive extension edits and cannot be copied to an ordina
 });
 
 for (const when of ['streaming', 'settled']) test(`queue uninstall preserves only previously accepted identities during ${when}`, async t => {
-  const { createHarness, getUserTexts } = await import('../pi/packages/coding-agent/test/suite/harness.ts');
+  const { createHarness, getUserTexts } = await import('./fixtures/pi-session.ts');
   const { fauxAssistantMessage } = await import('../pi/packages/ai/src/index.ts');
   const previous = process.env.PI_N_AGENT_KIND;
   process.env.PI_N_AGENT_KIND = 'serial';
   t.after(() => { if (previous === undefined) delete process.env.PI_N_AGENT_KIND; else process.env.PI_N_AGENT_KIND = previous; });
   const id = '12345678-1234-4123-8123-123456789abc';
-  const input = `queued\n\n<pi-n-node-steer-id>${id}</pi-n-node-steer-id>`;
-  const options = { source: 'rpc', streamingBehavior: 'steer' } as const;
+  const input = 'queued';
+  const options = queueOptions();
   let enqueue: () => Promise<void>;
   let after: string[] | undefined;
-  const h = await createHarness({ extensionFactories: [pi => {
+  const host: HostBinding = {};
+  const h = await createHarness({ host, extensionFactories: [pi => {
     pi.on('agent_settled', async () => {
       if (when === 'settled' && !after) await enqueue();
     });
@@ -506,8 +657,7 @@ for (const when of ['streaming', 'settled']) test(`queue uninstall preserves onl
   t.after(h.cleanup);
   const { session } = h;
   await session.bindExtensions({ mode: 'rpc' });
-  const restore = installQueueIdentity();
-  t.after(restore);
+  host.transport = 'mailbox';
   const capture = () => {
     const ids: string[] = [];
     session.subscribe(event => {
@@ -520,8 +670,8 @@ for (const when of ['streaming', 'settled']) test(`queue uninstall preserves onl
   };
   const before = capture();
   enqueue = async () => {
-    await session.prompt(input, options);
-    restore();
+    await session.prompt(queueFrame(input, id), options);
+    delete host.transport;
     after = capture();
   };
   h.setResponses([async () => {
@@ -530,16 +680,15 @@ for (const when of ['streaming', 'settled']) test(`queue uninstall preserves onl
   }, fauxAssistantMessage('two'), fauxAssistantMessage('three')]);
   await session.prompt('opening', { source: 'rpc' });
   await session.prompt(input, options);
-  assert.deepEqual(getUserTexts(h), ['opening', 'queued', input]);
+  assert.deepEqual(getUserTexts(h), ['opening', input, input]);
   assert.deepEqual(before, [id, id]);
   assert.deepEqual(after, [id, id]);
 });
 
 test('RPC steers wait for opening preflight and keep their order through async input hooks', { timeout: 10_000 }, async t => {
-  const { createHarness, getUserTexts } = await import('../pi/packages/coding-agent/test/suite/harness.ts');
+  const { createHarness, getUserTexts } = await import('./fixtures/pi-session.ts');
   const { fauxAssistantMessage } = await import('../pi/packages/ai/src/index.ts');
-  t.after(installQueueIdentity());
-  const harness = await createHarness({ extensionFactories: [pi => {
+  const harness = await createHarness({ host: { transport: 'mailbox' }, extensionFactories: [pi => {
     pi.on('input', async event => {
       if (event.text !== 'second') await new Promise<void>(resolve => setImmediate(resolve));
       return { action: 'continue' };
@@ -553,8 +702,8 @@ test('RPC steers wait for opening preflight and keep their order through async i
   const ids = [1, 2].map(n => `12345678-1234-4123-8123-123456789ab${n}`);
   const opening = harness.session.prompt('opening', { source: 'rpc', preflightResult: result => dispositions.push(`opening:${result}`) });
   await Promise.all(['first', 'second'].map((text, i) =>
-    harness.session.prompt(`${text}\n\n<pi-n-node-steer-id>${ids[i]}</pi-n-node-steer-id>`, {
-      source: 'rpc', streamingBehavior: 'steer', preflightResult: result => dispositions.push(`${text}:${result}`),
+    harness.session.prompt(queueFrame(text, ids[i]), {
+      ...queueOptions(), preflightResult: result => dispositions.push(`${text}:${result}`),
     })));
   queued.resolve();
   await opening;
@@ -564,46 +713,40 @@ test('RPC steers wait for opening preflight and keep their order through async i
 });
 
 test('RPC steers cannot replace a rejected opening prompt', async t => {
-  const { createHarness } = await import('../pi/packages/coding-agent/test/suite/harness.ts');
-  t.after(installQueueIdentity());
+  const { createHarness } = await import('./fixtures/pi-session.ts');
   const inputs: string[] = [];
-  const harness = await createHarness({ withConfiguredAuth: false, extensionFactories: [pi => {
+  const harness = await createHarness({ host: { transport: 'mailbox' }, withConfiguredAuth: false, extensionFactories: [pi => {
     pi.on('input', event => { inputs.push(event.text); return { action: 'continue' }; });
   }] });
   t.after(() => harness.cleanup());
   const { session } = harness;
   await Promise.all([
     assert.rejects(session.prompt('opening', { source: 'rpc' }), /No API key/),
-    ...[1, 2].map(n => assert.rejects(session.prompt(`later ${n}\n\n<pi-n-node-steer-id>12345678-1234-4123-8123-123456789ab${n}</pi-n-node-steer-id>`, {
-      source: 'rpc', streamingBehavior: 'steer',
-    }), /initial prompt/)),
+    ...[1, 2].map(n => assert.rejects(session.prompt(queueFrame(`later ${n}`, `12345678-1234-4123-8123-123456789ab${n}`), queueOptions()), /initial prompt/)),
   ]);
   assert.deepEqual(inputs, ['opening']);
 });
 
 test('literal slash RPC bypasses both command dispatch and goal input hooks, including queued turns', async t => {
-  const { createHarness, getUserTexts } = await import('../pi/packages/coding-agent/test/suite/harness.ts');
+  const { createHarness, getUserTexts } = await import('./fixtures/pi-session.ts');
   const { fauxAssistantMessage } = await import('../pi/packages/ai/src/index.ts');
   const { bundledGoalRail } = await import('../engine/goal.ts');
   const { loadPlannerFactory } = await import('../engine/pi-compat.ts');
-  t.after(installQueueIdentity());
   let executed = 0;
-  const harness = await createHarness({ extensionFactories: [
+  const harness = await createHarness({ host: { transport: 'mailbox' }, extensionFactories: [
     { path: bundledGoalRail, factory: await loadPlannerFactory(bundledGoalRail) },
     pi => pi.registerCommand('probe', { handler: async () => { executed++; } }),
   ] });
   t.after(() => harness.cleanup());
-  const prefix = '\0pi-n-literal-slash:';
   const texts = ['/goal', '/goal explain this', '/goal\nwhat is this?', '/probe not a command'];
   const replies: string[] = [];
   const options = { source: 'rpc' as const, preflightResult: (result: string) => replies.push(result) };
   const id = '12345678-1234-4123-8123-123456789abc';
   harness.setResponses([...texts.map(() => fauxAssistantMessage('reply')), async () => {
-    await harness.session.prompt(`${prefix}/goal queued\n\n<pi-n-node-steer-id>${id}</pi-n-node-steer-id>`,
-      { ...options, streamingBehavior: 'followUp' });
+    await harness.session.prompt(queueFrame('/goal queued', id, { literal: true }), { ...options, ...queueOptions('followUp') });
     return fauxAssistantMessage('finished');
   }, fauxAssistantMessage('next')]);
-  for (const text of texts) await harness.session.prompt(prefix + text, options);
+  for (const text of texts) await harness.session.prompt(mailboxFrame({ kind: 'text', text, literal: true }), options);
   await harness.session.prompt('work', options);
   assert.deepEqual(getUserTexts(harness), [...texts, 'work', '/goal queued']);
   assert.deepEqual(replies, [...texts.map(() => 'started'), 'started', 'queued']);
@@ -614,11 +757,10 @@ test('literal slash RPC bypasses both command dispatch and goal input hooks, inc
 });
 
 test('RPC /goal rejects a failed model preflight without acknowledging or draining a queued turn', async t => {
-  const { createHarness } = await import('../pi/packages/coding-agent/test/suite/harness.ts');
+  const { createHarness } = await import('./fixtures/pi-session.ts');
   const { bundledGoalRail } = await import('../engine/goal.ts');
   const { loadPlannerFactory } = await import('../engine/pi-compat.ts');
-  t.after(installQueueIdentity());
-  const harness = await createHarness({ withConfiguredAuth: false, extensionFactories: [
+  const harness = await createHarness({ host: { transport: 'mailbox' }, withConfiguredAuth: false, extensionFactories: [
     { path: bundledGoalRail, factory: await loadPlannerFactory(bundledGoalRail) },
   ] });
   t.after(() => harness.cleanup());
@@ -628,15 +770,14 @@ test('RPC /goal rejects a failed model preflight without acknowledging or draini
   await assert.rejects(session.prompt('/goal', options), /idle conversation/);
   await Promise.all([
     assert.rejects(session.prompt('/goal check this task', options), /No API key/),
-    assert.rejects(session.prompt('later\n\n<pi-n-node-steer-id>12345678-1234-4123-8123-123456789abc</pi-n-node-steer-id>',
-      { ...options, streamingBehavior: 'followUp' }), /initial prompt/),
+    assert.rejects(session.prompt(queueFrame('later', '12345678-1234-4123-8123-123456789abc'), { ...options, ...queueOptions('followUp') }), /initial prompt/),
   ]);
   assert.deepEqual(replies, []);
   assert.equal(harness.eventsOfType('agent_start').length, 0);
 });
 
-test('Pi sessions deliver each queue in order in a single model request only for the RPC composer', async t => {
-  const { createHarness } = await import('../pi/packages/coding-agent/test/suite/harness.ts');
+for (const role of ['merger', 'node', 'planner']) test(`RPC ${role} delivers each queue in order in a single model request`, async t => {
+  const { createHarness } = await import('./fixtures/pi-session.ts');
   const { contentText, createAssistantMessageEventStream, fauxAssistantMessage } = await import('../pi/packages/ai/src/index.ts');
   const modes = { steeringMode: 'one-at-a-time', followUpMode: 'one-at-a-time' } as const;
   const root = mkdtempSync(join(tmpdir(), 'pi-n-queue-'));
@@ -647,7 +788,9 @@ test('Pi sessions deliver each queue in order in a single model request only for
   const sdk = SettingsManager.create(root, root);
   assert.equal(sdk.getSteeringMode(), modes.steeringMode);
   assert.equal(sdk.getFollowUpMode(), modes.followUpMode);
-  const h = await createHarness({ settings: modes, extensionFactories: [composerCommandsExtension], tools: [] });
+  const { extensionFactories } = await executionResources(['--mode', 'rpc', '--no-extensions', '--no-skills'], root, role);
+  assert.equal(extensionFactories.includes(composerCommandsExtension), role !== 'merger');
+  const h = await createHarness({ settings: modes, extensionFactories, tools: [] });
   t.after(h.cleanup);
   const { session } = h;
   assert.equal(session.steeringMode, modes.steeringMode);
@@ -999,7 +1142,7 @@ test('workspace policy preserves Code Mode structured results through Pi tool_re
 });
 
 test('bundled pi-simple-timeout cooperates with pi-n-workspace-policy without bash tool conflicts', { timeout: 15_000 }, async t => {
-  const { createHarness } = await import('../pi/packages/coding-agent/test/suite/harness.ts');
+  const { createHarness } = await import('./fixtures/pi-session.ts');
   async function bind(loader: DefaultResourceLoader) {
     await loader.reload();
     const h = await createHarness({ resourceLoader: loader });
@@ -1388,9 +1531,8 @@ test('codemode preserves Pi options and delivers background results with the Bas
 });
 
 for (const launch of ['explicit', 'steer']) test(`stopping a background codemode job keeps replay metadata and usage (${launch})`, { timeout: 15000 }, async t => {
-  const { createHarness, getToolResult } = await import('../pi/packages/coding-agent/test/suite/harness.ts');
+  const { createHarness, getToolResult } = await import('./fixtures/pi-session.ts');
   const { fauxAssistantMessage, fauxToolCall } = await import('../pi/packages/ai/src/index.ts');
-  t.after(installQueueIdentity());
   const bridge = createBashTimeoutBridge('direct');
   const started = Promise.withResolvers<void>();
   const priorMode = process.env.PI_N_MODE;
@@ -1398,6 +1540,7 @@ for (const launch of ['explicit', 'steer']) test(`stopping a background codemode
   t.after(() => { if (priorMode === undefined) delete process.env.PI_N_MODE; else process.env.PI_N_MODE = priorMode; });
   let resultHooks = 0;
   const harness = await createHarness({
+    host: { transport: 'mailbox' },
     initialActiveToolNames: ['codemode'],
     extensionFactories: [createWorkspacePolicy(), pi => {
       withBackgroundCodemode(pi, bridge, false).registerTool({
@@ -1469,7 +1612,7 @@ for (const launch of ['explicit', 'steer']) test(`stopping a background codemode
   assert.equal(session.agent.afterToolCall, afterToolCall);
 });
 
-function savedJobResult(manager: SessionManager, jobId: string) {
+function savedJobResult(manager: HostSessionManager, jobId: string) {
   const entries = manager.getBranch().flatMap(e => e.type === 'custom' && e.customType === 'pi-n:background-result'
     && (e.data as any).jobId === jobId ? [(e.data as any).piNJobResult] : []);
   assert.equal(entries.length, 1, 'one durable outcome per completed job');
@@ -1477,13 +1620,13 @@ function savedJobResult(manager: SessionManager, jobId: string) {
 }
 
 for (const caller of ['direct', 'delegate', 'nested']) test(`explicit background codemode filters the actual result once before logging or delivery (${caller})`, { timeout: 15000 }, async t => {
-  const { createHarness, getMessageText, getToolResult } = await import('../pi/packages/coding-agent/test/suite/harness.ts');
+  const { createHarness, getMessageText, getToolResult } = await import('./fixtures/pi-session.ts');
   const { fauxAssistantMessage, fauxToolCall } = await import('../pi/packages/ai/src/index.ts');
-  t.after(installQueueIdentity());
   const bridge = createBashTimeoutBridge('direct');
   const release = Promise.withResolvers<void>();
   const seen: string[] = [];
   const harness = await createHarness({
+    host: { transport: 'mailbox' },
     initialActiveToolNames: ['codemode', 'hold'],
     extensionFactories: [
       pi => createCodemodeExtension()(withBackgroundCodemode(pi, bridge, false)),
@@ -1518,6 +1661,7 @@ for (const caller of ['direct', 'delegate', 'nested']) test(`explicit background
     // A model tool or one of its nested calls can run another Pi session
     // in-process. Neither the IDs nor the depth belong to the new session.
     const parent = await createHarness({
+      host: { transport: 'mailbox' },
       provider: 'parent-host', initialActiveToolNames: ['outer', 'middle', 'delegate'],
       extensionFactories: [pi => {
         pi.registerTool({
@@ -1570,9 +1714,8 @@ for (const caller of ['direct', 'delegate', 'nested']) test(`explicit background
 for (const launch of ['explicit', 'steer', 'steer past the call limit']) test(`${launch} background codemode meters calls crossing or following the receipt without recounting early calls`, { timeout: 15000 }, async t => {
   const { NESTED_CALL_LIMITS } = await import('../pi/packages/coding-agent/src/core/nested-tool-calls.ts');
   const padding = launch === 'steer past the call limit' ? NESTED_CALL_LIMITS.maxCalls - 1 : 0;
-  const { createHarness } = await import('../pi/packages/coding-agent/test/suite/harness.ts');
+  const { createHarness } = await import('./fixtures/pi-session.ts');
   const { fauxAssistantMessage, fauxToolCall } = await import('../pi/packages/ai/src/index.ts');
-  t.after(installQueueIdentity());
   const bridge = createBashTimeoutBridge('direct');
   const release = Promise.withResolvers<void>();
   const delivered = Promise.withResolvers<void>();
@@ -1581,6 +1724,7 @@ for (const launch of ['explicit', 'steer', 'steer past the call limit']) test(`$
   const second = Promise.withResolvers<void>();
   let calls = 0;
   const harness = await createHarness({
+    host: { transport: 'mailbox' },
     initialActiveToolNames: ['codemode', 'metered'],
     extensionFactories: [
       pi => createCodemodeExtension()(withBackgroundCodemode(pi, bridge, false)),
@@ -1629,7 +1773,7 @@ for (const launch of ['explicit', 'steer', 'steer past the call limit']) test(`$
 });
 
 for (const role of ['direct', 'node']) test(`foreground codemode records child usage during timeout cleanup (${role})`, { timeout: 10000 }, async t => {
-  const { createHarness, getMessageText, getToolResult } = await import('../pi/packages/coding-agent/test/suite/harness.ts');
+  const { createHarness, getMessageText, getToolResult } = await import('./fixtures/pi-session.ts');
   const { fauxAssistantMessage, fauxToolCall } = await import('../pi/packages/ai/src/index.ts');
   const bridge = createBashTimeoutBridge(role);
   const cleaned = Promise.withResolvers<void>();
@@ -1661,7 +1805,7 @@ for (const role of ['direct', 'node']) test(`foreground codemode records child u
 });
 
 for (const launch of ['direct', 'node', 'explicit', 'steer']) test(`codemode reconciles cancelled model usage once (${launch})`, { timeout: 10000 }, async t => {
-  const { createHarness, getToolResult } = await import('../pi/packages/coding-agent/test/suite/harness.ts');
+  const { createHarness, getToolResult } = await import('./fixtures/pi-session.ts');
   const { fauxAssistantMessage, fauxToolCall } = await import('../pi/packages/ai/src/index.ts');
   const bridge = createBashTimeoutBridge(launch === 'node' ? 'node' : 'direct');
   const h = await createHarness({
@@ -1723,15 +1867,15 @@ for (const launch of ['direct', 'node', 'explicit', 'steer']) test(`codemode rec
 });
 
 test('a foreground codemode result cannot be promoted while an aborted child is cleaning up', { timeout: 10000 }, async t => {
-  const { createHarness, getToolResult } = await import('../pi/packages/coding-agent/test/suite/harness.ts');
+  const { createHarness, getToolResult } = await import('./fixtures/pi-session.ts');
   const { fauxAssistantMessage, fauxToolCall } = await import('../pi/packages/ai/src/index.ts');
-  t.after(installQueueIdentity());
   const bridge = createBashTimeoutBridge('direct');
   const running = Promise.withResolvers<void>();
   const returned = Promise.withResolvers<void>();
   const release = Promise.withResolvers<void>();
   const cleaned = Promise.withResolvers<void>();
   const harness = await createHarness({
+    host: { transport: 'mailbox' },
     initialActiveToolNames: ['codemode', 'slow_cleanup'],
     extensionFactories: [
       pi => withBackgroundCodemode(pi, bridge, false).registerTool({
@@ -1784,9 +1928,8 @@ test('a foreground codemode result cannot be promoted while an aborted child is 
 });
 
 test('codemode keeps same-ID tool dispatch and usage in the owning session', { timeout: 10000 }, async t => {
-  const { createHarness, getMessageText, getToolResult } = await import('../pi/packages/coding-agent/test/suite/harness.ts');
+  const { createHarness, getMessageText, getToolResult } = await import('./fixtures/pi-session.ts');
   const { fauxAssistantMessage, fauxToolCall } = await import('../pi/packages/ai/src/index.ts');
-  t.after(installQueueIdentity());
   const bridge = createBashTimeoutBridge('direct');
   const visits: string[] = [];
   const echo = (host: string, tokens: number) => ({
@@ -1798,6 +1941,7 @@ test('codemode keeps same-ID tool dispatch and usage in the owning session', { t
     },
   });
   const child = await createHarness({
+    host: { transport: 'mailbox' },
     provider: 'inner-host', initialActiveToolNames: ['relay', 'echo'],
     extensionFactories: [pi => {
       pi.registerTool(echo('child', 3));
@@ -1815,6 +1959,7 @@ test('codemode keeps same-ID tool dispatch and usage in the owning session', { t
   child.setResponses([fauxAssistantMessage([fauxToolCall('relay', {}, { id: 'same' })], { stopReason: 'toolUse' }),
     fauxAssistantMessage('done')]);
   const parent = await createHarness({
+    host: { transport: 'mailbox' },
     provider: 'outer-host', initialActiveToolNames: ['delegate', 'echo', 'codemode'],
     extensionFactories: [
       pi => createCodemodeExtension()(withBackgroundCodemode(pi, bridge, false)),
@@ -1843,14 +1988,14 @@ test('codemode keeps same-ID tool dispatch and usage in the owning session', { t
 });
 
 for (const source of ['prompt', 'custom']) test(`a background codemode tool can start a fresh same-ID turn in its own session (${source})`, { timeout: 10000 }, async t => {
-  const { createHarness, getToolResult } = await import('../pi/packages/coding-agent/test/suite/harness.ts');
+  const { createHarness, getToolResult } = await import('./fixtures/pi-session.ts');
   const { fauxAssistantMessage, fauxToolCall } = await import('../pi/packages/ai/src/index.ts');
-  t.after(installQueueIdentity());
   const bridge = createBashTimeoutBridge('direct');
   const release = Promise.withResolvers<void>();
   const delivered = Promise.withResolvers<void>();
   const usage = (n: number) => ({ ...fauxAssistantMessage('').usage, input: n, totalTokens: n });
   const harness = await createHarness({
+    host: { transport: 'mailbox' },
     initialActiveToolNames: ['codemode', 'reenter', 'relay', 'metered'],
     extensionFactories: [
       pi => createCodemodeExtension()(withBackgroundCodemode(pi, bridge, false)),
@@ -1906,9 +2051,8 @@ for (const source of ['prompt', 'custom']) test(`a background codemode tool can 
 });
 
 test('a promoted codemode result cannot suppress same-ID Bash evidence in a child session', { timeout: 10000 }, async t => {
-  const { createHarness, createTestUiContext, getToolResult } = await import('../pi/packages/coding-agent/test/suite/harness.ts');
+  const { createHarness, createTestUiContext, getToolResult } = await import('./fixtures/pi-session.ts');
   const { fauxAssistantMessage, fauxToolCall } = await import('../pi/packages/ai/src/index.ts');
-  t.after(installQueueIdentity());
   const env = { PI_N_MODE: 'node', PI_N_EXECUTION_KIND: 'source', PI_N_AGENT_KIND: 'node' };
   for (const [key, value] of Object.entries(env)) {
     const old = process.env[key];
@@ -1917,6 +2061,7 @@ test('a promoted codemode result cannot suppress same-ID Bash evidence in a chil
   }
   const observations: string[] = [];
   const child = await createHarness({
+    host: { transport: 'mailbox' },
     provider: 'child-host', initialActiveToolNames: ['bash'], extensionFactories: [createWorkspacePolicy()],
   });
   t.after(() => child.cleanup());
@@ -1932,6 +2077,7 @@ test('a promoted codemode result cannot suppress same-ID Bash evidence in a chil
   const release = Promise.withResolvers<void>();
   const delivered = Promise.withResolvers<void>();
   const parent = await createHarness({
+    host: { transport: 'mailbox' },
     initialActiveToolNames: ['codemode'],
     extensionFactories: [pi => {
       withBackgroundCodemode(pi, bridge, false).registerTool({
@@ -1963,12 +2109,12 @@ test('a promoted codemode result cannot suppress same-ID Bash evidence in a chil
 });
 
 test('foreground-only Code Mode repairs duplicate IDs even if an extension shifts content indexes', { timeout: 10000 }, async t => {
-  const { createHarness } = await import('../pi/packages/coding-agent/test/suite/harness.ts');
+  const { createHarness } = await import('./fixtures/pi-session.ts');
   const { fauxAssistantMessage, fauxToolCall } = await import('../pi/packages/ai/src/index.ts');
-  t.after(installQueueIdentity());
   for (const role of ['node', 'direct']) {
     const bridge = createBashTimeoutBridge(role);
     const harness = await createHarness({
+      host: { transport: 'mailbox' },
       initialActiveToolNames: ['codemode', 'meter'],
       extensionFactories: [
         pi => { pi.on('message_end', ({ message }) => {
@@ -2005,13 +2151,13 @@ test('foreground-only Code Mode repairs duplicate IDs even if an extension shift
 });
 
 test('background codemode does not expose a nested tool result when its filter throws', { timeout: 10000 }, async t => {
-  const { createHarness, getToolResult } = await import('../pi/packages/coding-agent/test/suite/harness.ts');
+  const { createHarness, getToolResult } = await import('./fixtures/pi-session.ts');
   const { fauxAssistantMessage, fauxToolCall } = await import('../pi/packages/ai/src/index.ts');
-  t.after(installQueueIdentity());
   const bridge = createBashTimeoutBridge('direct');
   const release = Promise.withResolvers<void>();
   const delivered = Promise.withResolvers<string>();
   const harness = await createHarness({
+    host: { transport: 'mailbox' },
     initialActiveToolNames: ['codemode', 'sensitive'],
     extensionFactories: [
       pi => createCodemodeExtension()(withBackgroundCodemode(pi, bridge, false)),
@@ -2045,9 +2191,8 @@ test('background codemode does not expose a nested tool result when its filter t
 });
 
 for (const mode of ['explicit', 'steer']) test(`parallel codemode calls with duplicate IDs have separate receipts and meters (${mode})`, { timeout: 10000 }, async t => {
-  const { createHarness } = await import('../pi/packages/coding-agent/test/suite/harness.ts');
+  const { createHarness } = await import('./fixtures/pi-session.ts');
   const { fauxAssistantMessage, fauxToolCall } = await import('../pi/packages/ai/src/index.ts');
-  t.after(installQueueIdentity());
   const bridge = createBashTimeoutBridge('direct');
   const preflight = Promise.withResolvers<void>(), resume = Promise.withResolvers<void>();
   const metered = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
@@ -2055,6 +2200,7 @@ for (const mode of ['explicit', 'steer']) test(`parallel codemode calls with dup
   const delivered = Promise.withResolvers<void>();
   let calls = 0, results = 0;
   const harness = await createHarness({
+    host: { transport: 'mailbox' },
     initialActiveToolNames: ['codemode', 'meter'],
     extensionFactories: [pi => {
       pi.on('tool_call', async event => {
@@ -2138,9 +2284,8 @@ for (const mode of ['explicit', 'steer']) test(`parallel codemode calls with dup
 });
 
 test('Bash evidence survives replaced event input and reload during a promoted result', { timeout: 10000 }, async t => {
-  const { createHarness, createTestUiContext, getToolResult } = await import('../pi/packages/coding-agent/test/suite/harness.ts');
+  const { createHarness, createTestUiContext, getToolResult } = await import('./fixtures/pi-session.ts');
   const { fauxAssistantMessage, fauxToolCall } = await import('../pi/packages/ai/src/index.ts');
-  t.after(installQueueIdentity());
   const dir = mkdtempSync(join(tmpdir(), 'pi-n-evidence-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const env = { PI_N_MODE: 'node', PI_N_EXECUTION_KIND: 'source', PI_N_AGENT_KIND: 'node', PI_TIMEOUT_SETTINGS: join(dir, 'timer.json') };
@@ -2154,6 +2299,7 @@ test('Bash evidence survives replaced event input and reload during a promoted r
   const filtering = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
   const observations: string[] = [];
   const harness = await createHarness({
+    host: { transport: 'mailbox' },
     initialActiveToolNames: ['bash'],
     extensionFactories: [pi => {
       pi.on('tool_call', async event => {
@@ -2193,13 +2339,13 @@ test('Bash evidence survives replaced event input and reload during a promoted r
 });
 
 for (const failure of ['agent', 'extension', 'explicit', 'lazy text', 'lazy details']) test(`promoted codemode keeps the usage but not the output when result processing throws (${failure})`, { timeout: 10000 }, async t => {
-  const { createHarness } = await import('../pi/packages/coding-agent/test/suite/harness.ts');
+  const { createHarness } = await import('./fixtures/pi-session.ts');
   const { fauxAssistantMessage, fauxToolCall } = await import('../pi/packages/ai/src/index.ts');
-  t.after(installQueueIdentity());
   const bridge = createBashTimeoutBridge('direct');
   const started = Promise.withResolvers<void>();
   const release = Promise.withResolvers<void>();
   const h = await createHarness({
+    host: { transport: 'mailbox' },
     initialActiveToolNames: ['codemode'],
     extensionFactories: [pi => withBackgroundCodemode(pi, bridge, false).registerTool({
       name: 'codemode', label: 'Script', description: 'Test sandbox', parameters: obj({ code: { type: 'string' } }),
@@ -2246,12 +2392,12 @@ for (const failure of ['agent', 'extension', 'explicit', 'lazy text', 'lazy deta
 });
 
 test('a promoted codemode script keeps its deadline, partial output and child cancellation', { timeout: 10000 }, async t => {
-  const { createHarness, getToolResult } = await import('../pi/packages/coding-agent/test/suite/harness.ts');
+  const { createHarness, getToolResult } = await import('./fixtures/pi-session.ts');
   const { fauxAssistantMessage, fauxToolCall } = await import('../pi/packages/ai/src/index.ts');
-  t.after(installQueueIdentity());
   const bridge = createBashTimeoutBridge('direct');
   const running = Promise.withResolvers<AbortSignal>();
   const harness = await createHarness({
+    host: { transport: 'mailbox' },
     initialActiveToolNames: ['codemode', 'hold'],
     extensionFactories: [
       pi => createCodemodeExtension()(withBackgroundCodemode(pi, bridge, false)),
@@ -2317,14 +2463,14 @@ test('resumed tool calls reserve saved IDs and nested suffixes without changing 
 });
 
 test('background codemode keeps reused call IDs separate while an extension holds the receipt', { timeout: 15000 }, async t => {
-  const { createHarness } = await import('../pi/packages/coding-agent/test/suite/harness.ts');
+  const { createHarness } = await import('./fixtures/pi-session.ts');
   const { fauxAssistantMessage, fauxToolCall } = await import('../pi/packages/ai/src/index.ts');
-  t.after(installQueueIdentity());
   const bridge = createBashTimeoutBridge('direct');
   const release = [Promise.withResolvers<void>(), Promise.withResolvers<void>()];
   const delivered = [Promise.withResolvers<void>(), Promise.withResolvers<void>()];
   let calls = 0, receipts = 0, deliveries = 0;
   const harness = await createHarness({
+    host: { transport: 'mailbox' },
     initialActiveToolNames: ['codemode', 'metered'],
     extensionFactories: [
       pi => {
@@ -2382,7 +2528,7 @@ test('background codemode keeps reused call IDs separate while an extension hold
 });
 
 test('Direct /timeout affects the current and new sessions without changing the Bash declaration', { timeout: 15_000 }, async t => {
-  const { createHarness, getMessageText, getToolResult } = await import('../pi/packages/coding-agent/test/suite/harness.ts');
+  const { createHarness, getMessageText, getToolResult } = await import('./fixtures/pi-session.ts');
   const { fauxAssistantMessage, fauxToolCall, getCurrentTools } = await import('../pi/packages/ai/src/index.ts');
   const keys = ['PI_TIMEOUT_SETTINGS', 'PI_CODING_AGENT_DIR', 'PI_N_ACTIVE_RUN_ID', 'PI_N_MODE', 'PI_N_AGENT_KIND'];
   const previous = new Map(keys.map(key => [key, process.env[key]]));
@@ -2520,9 +2666,8 @@ test('a prewarmed session uses explicit Bash timeout state, never tool descripti
 });
 
 for (const phase of ['streaming', 'preflight']) test(`RPC steer during ${phase} only detaches the model call and filters its final result once`, { timeout: 15000 }, async t => {
-  const { createHarness, getMessageText, getToolResult } = await import('../pi/packages/coding-agent/test/suite/harness.ts');
+  const { createHarness, getMessageText, getToolResult } = await import('./fixtures/pi-session.ts');
   const { fauxAssistantMessage, fauxToolCall } = await import('../pi/packages/ai/src/index.ts');
-  t.after(installQueueIdentity());
   const dir = mkdtempSync(join(tmpdir(), 'pi-n-steer-filter-'));
   const previous = process.env.PI_TIMEOUT_SETTINGS;
   process.env.PI_TIMEOUT_SETTINGS = join(dir, 'timer.json');
@@ -2537,6 +2682,7 @@ for (const phase of ['streaming', 'preflight']) test(`RPC steer during ${phase} 
     const delivered = Promise.withResolvers<unknown>();
     const seen: string[] = [];
     const harness = await createHarness({
+      host: { transport: 'mailbox' },
       initialActiveToolNames: [name],
       extensionFactories: [
         name === 'bash' ? await loadBundledSimpleTimeout(bridge) : pi => createCodemodeExtension()(withBackgroundCodemode(pi, bridge, false)),
@@ -2568,8 +2714,8 @@ for (const phase of ['streaming', 'preflight']) test(`RPC steer during ${phase} 
       await preparing.promise;
       assert.equal(session.agent.state.pendingToolCalls.size, phase === 'streaming' ? 0 : 1);
       const id = '12345678-1234-4123-8123-123456789abc';
-      const input = literal ? `\0pi-n-literal-slash:/goal literal\n\n<pi-n-node-steer-id>${id}</pi-n-node-steer-id>` : 'new instruction';
-      await session.prompt(input, { source: 'rpc', streamingBehavior: 'steer' });
+      const input = literal ? queueFrame('/goal literal', id, { literal: true }) : 'new instruction';
+      await session.prompt(input, queueOptions());
       release.resolve();
       await turn;
       if (literal) {
@@ -2601,7 +2747,7 @@ for (const phase of ['streaming', 'preflight']) test(`RPC steer during ${phase} 
 });
 
 test('promoted Bash settles with a generic error when filtered text throws on access', { timeout: 10000 }, async t => {
-  const { createHarness, getToolResult } = await import('../pi/packages/coding-agent/test/suite/harness.ts');
+  const { createHarness, getToolResult } = await import('./fixtures/pi-session.ts');
   const { fauxAssistantMessage, fauxToolCall } = await import('../pi/packages/ai/src/index.ts');
   const dir = mkdtempSync(join(tmpdir(), 'pi-n-bash-filter-'));
   const previous = process.env.PI_TIMEOUT_SETTINGS;
@@ -2637,11 +2783,11 @@ test('promoted Bash settles with a generic error when filtered text throws on ac
 });
 
 test('only unread RPC steers from this reply promote calls, even before the first delta', { timeout: 10000 }, async t => {
-  const { createHarness, getMessageText, getUserTexts } = await import('../pi/packages/coding-agent/test/suite/harness.ts');
+  const { createHarness, getMessageText, getUserTexts } = await import('./fixtures/pi-session.ts');
   const { fauxAssistantMessage, fauxToolCall } = await import('../pi/packages/ai/src/index.ts');
-  t.after(installQueueIdentity());
   const bridge = createBashTimeoutBridge('direct');
   const h = await createHarness({
+    host: { transport: 'mailbox' },
     initialActiveToolNames: ['codemode'],
     extensionFactories: [pi => createCodemodeExtension()(withBackgroundCodemode(pi, bridge, false))],
   });
@@ -2656,8 +2802,8 @@ test('only unread RPC steers from this reply promote calls, even before the firs
   h.setResponses([
     async () => {
       await session.steer('same text', undefined, { source: 'extension' });
-      await session.prompt(`same text\n\n<pi-n-node-steer-id>${id}</pi-n-node-steer-id>`, { source: 'rpc', streamingBehavior: 'steer' });
-      await session.prompt(`withdraw ${id}`, { source: 'rpc', streamingBehavior: 'pi-n-queue-action' as any });
+      await session.prompt(queueFrame('same text', id), queueOptions());
+      await session.prompt(mailboxFrame({ kind: 'withdraw', requestId: id }), { source: 'rpc' });
       return request('withdrawn');
     },
     async () => {
@@ -2678,9 +2824,8 @@ test('only unread RPC steers from this reply promote calls, even before the firs
 });
 
 for (const name of ['bash', 'codemode'] as const) test(`RPC ${name} preflight honors only steers still unread at launch`, { timeout: 15000 }, async t => {
-  const { createHarness, getMessageText, getToolResult } = await import('../pi/packages/coding-agent/test/suite/harness.ts');
+  const { createHarness, getMessageText, getToolResult } = await import('./fixtures/pi-session.ts');
   const { fauxAssistantMessage, fauxToolCall } = await import('../pi/packages/ai/src/index.ts');
-  t.after(installQueueIdentity());
   const dir = mkdtempSync(join(tmpdir(), 'pi-n-preflight-recall-'));
   const previous = process.env.PI_TIMEOUT_SETTINGS;
   process.env.PI_TIMEOUT_SETTINGS = join(dir, 'timer.json');
@@ -2693,6 +2838,7 @@ for (const name of ['bash', 'codemode'] as const) test(`RPC ${name} preflight ho
     const bridge = createBashTimeoutBridge('direct');
     const ready = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
     const h = await createHarness({
+      host: { transport: 'mailbox' },
       initialActiveToolNames: [name],
       extensionFactories: [
         name === 'bash' ? await loadBundledSimpleTimeout(bridge) : pi => createCodemodeExtension()(withBackgroundCodemode(pi, bridge, false)),
@@ -2713,12 +2859,11 @@ for (const name of ['bash', 'codemode'] as const) test(`RPC ${name} preflight ho
       // An unrelated identical message can be ahead of the real RPC steer.
       await session.steer('same', undefined, { source: 'extension' });
       for (const id of action === 'withdraw' ? ids.slice(0, 1) : ids) {
-        await session.prompt(`same\n\n<pi-n-node-steer-id>${id}</pi-n-node-steer-id>`, { source: 'rpc', streamingBehavior: 'steer' });
+        await session.prompt(queueFrame('same', id), queueOptions());
       }
       if (action === 'clear') session.clearQueue();
-      else await session.prompt(`withdraw ${ids[action === 'keep-first' ? 1 : 0]}`, {
-        source: 'rpc', streamingBehavior: 'pi-n-queue-action' as any,
-      });
+      else await session.prompt(mailboxFrame({ kind: 'withdraw', requestId: ids[action === 'keep-first' ? 1 : 0] }),
+        { source: 'rpc' });
       release.resolve();
       await turn;
       const result = getToolResult(h, name);
@@ -2734,8 +2879,57 @@ for (const name of ['bash', 'codemode'] as const) test(`RPC ${name} preflight ho
   }
 });
 
+test('a literal slash steer deferred during settlement still transfers the next foreground wait', { timeout: 10_000 }, async t => {
+  const { createHarness, getMessageText, getToolResult, getUserTexts } = await import('./fixtures/pi-session.ts');
+  const { fauxAssistantMessage, fauxToolCall } = await import('../pi/packages/ai/src/index.ts');
+  const bridge = createBashTimeoutBridge('direct');
+  const ready = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
+  const deferred = Promise.withResolvers<void>(), resume = Promise.withResolvers<void>();
+  const ack = Promise.withResolvers<string>();
+  const id = '12345678-1234-4123-8123-123456789abc';
+  let first = true;
+  const h = await createHarness({ host: { transport: 'mailbox' }, initialActiveToolNames: ['codemode'], extensionFactories: [pi => {
+    pi.on('agent_settled', async () => {
+      if (!first) return;
+      first = false;
+      await h.session.prompt(queueFrame('/goal literal', id, { literal: true }), { ...queueOptions(), preflightResult: ack.resolve });
+    });
+    pi.on('input', async event => {
+      if (event.text !== '/goal literal') return;
+      deferred.resolve();
+      await resume.promise;
+    });
+    withBackgroundCodemode(pi, bridge, false).registerTool({
+      name: 'codemode', label: 'Script', description: 'Wait', parameters: obj({ code: { type: 'string' } }),
+      async execute() {
+        ready.resolve();
+        await release.promise;
+        return { content: [{ type: 'text', text: 'inline' }], details: { calls: [] } };
+      },
+    });
+  }] });
+  t.after(async () => { resume.resolve(); release.resolve(); await bridge.jobs?.shutdown(); h.cleanup(); });
+  const { session } = h;
+  await session.bindExtensions({ mode: 'rpc' });
+  session.sendCustomMessage = async () => {};
+  h.setResponses([fauxAssistantMessage('opening reply'),
+    fauxAssistantMessage(fauxToolCall('codemode', { code: 'wait' }), { stopReason: 'toolUse' }),
+    fauxAssistantMessage('done')]);
+  const opening = session.prompt('opening', { source: 'rpc' });
+  await deferred.promise;
+  const next = session.prompt('next', { source: 'rpc' });
+  await ready.promise;
+  resume.resolve();
+  assert.equal(await ack.promise, 'queued');
+  release.resolve();
+  await Promise.all([opening, next]);
+  assert.match(getMessageText(getToolResult(h, 'codemode')), /Started background/);
+  assert.deepEqual(getUserTexts(h), ['opening', 'next', '/goal literal']);
+  assert.equal(h.eventsOfType('message_start').filter(event => 'piNRequestId' in event && event.piNRequestId === id).length, 1);
+});
+
 test('a recalled RPC steer cannot detach a running script on a late queue acknowledgement', { timeout: 5000 }, async t => {
-  const { createHarness, getMessageText, getToolResult } = await import('../pi/packages/coding-agent/test/suite/harness.ts');
+  const { createHarness, getMessageText, getToolResult } = await import('./fixtures/pi-session.ts');
   const { fauxAssistantMessage, fauxToolCall } = await import('../pi/packages/ai/src/index.ts');
   const bridge = createBashTimeoutBridge('direct');
   const ready = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
@@ -2771,13 +2965,13 @@ test('a recalled RPC steer cannot detach a running script on a late queue acknow
 });
 
 test('RPC steer cannot promote a later sequential codemode call with the same ID', { timeout: 10000 }, async t => {
-  const { createHarness, getMessageText, getToolResult } = await import('../pi/packages/coding-agent/test/suite/harness.ts');
+  const { createHarness, getMessageText, getToolResult } = await import('./fixtures/pi-session.ts');
   const { fauxAssistantMessage, fauxToolCall } = await import('../pi/packages/ai/src/index.ts');
-  t.after(installQueueIdentity());
   const bridge = createBashTimeoutBridge('direct');
   const ready = Promise.withResolvers<void>();
   const release = Promise.withResolvers<void>();
   const harness = await createHarness({
+    host: { transport: 'mailbox' },
     initialActiveToolNames: ['codemode'],
     extensionFactories: [pi => withBackgroundCodemode(pi, bridge, false).registerTool({
       name: 'codemode', label: 'Script', description: 'Test sandbox', parameters: obj({ code: { type: 'string' } }),
@@ -2801,9 +2995,8 @@ test('RPC steer cannot promote a later sequential codemode call with the same ID
 });
 
 test('RPC steer never gives a nested extension Bash caller a launch receipt', { timeout: 10000 }, async t => {
-  const { createHarness, getMessageText, getToolResult } = await import('../pi/packages/coding-agent/test/suite/harness.ts');
+  const { createHarness, getMessageText, getToolResult } = await import('./fixtures/pi-session.ts');
   const { fauxAssistantMessage, fauxToolCall } = await import('../pi/packages/ai/src/index.ts');
-  t.after(installQueueIdentity());
   const dir = mkdtempSync(join(tmpdir(), 'pi-n-steer-nested-'));
   const previous = process.env.PI_TIMEOUT_SETTINGS;
   process.env.PI_TIMEOUT_SETTINGS = join(dir, 'timer.json');
@@ -2814,6 +3007,7 @@ test('RPC steer never gives a nested extension Bash caller a launch receipt', { 
   const bridge = createBashTimeoutBridge('direct');
   const ready = Promise.withResolvers<void>();
   const harness = await createHarness({
+    host: { transport: 'mailbox' },
     initialActiveToolNames: ['bash', 'parent'],
     extensionFactories: [await loadBundledSimpleTimeout(bridge), pi => pi.registerTool({
       name: 'parent', label: 'Parent', description: 'Run a command', parameters: obj({}),
@@ -2851,7 +3045,7 @@ test('a promoted Bash timeout retains the line limit and the original log', asyn
     if (prior === undefined) delete process.env.PI_TIMEOUT_SETTINGS; else process.env.PI_TIMEOUT_SETTINGS = prior;
     rmSync(dir, { recursive: true, force: true });
   });
-  const { createHarness } = await import('../pi/packages/coding-agent/test/suite/harness.ts');
+  const { createHarness } = await import('./fixtures/pi-session.ts');
   const factory = await loadBundledSimpleTimeout(createBashTimeoutBridge('direct'));
   const h = await createHarness({ extensionFactories: [factory] });
   t.after(h.cleanup);
@@ -2954,9 +3148,8 @@ test('foreground Bash hands cancellation to the background job only when steer w
 });
 
 test('background Bash waits for compaction and the end of settlement before waking the original session', { timeout: 10_000 }, async t => {
-  const { createHarness, getMessageText } = await import('../pi/packages/coding-agent/test/suite/harness.ts');
+  const { createHarness, getMessageText } = await import('./fixtures/pi-session.ts');
   const { fauxAssistantMessage, fauxToolCall } = await import('../pi/packages/ai/src/index.ts');
-  t.after(installQueueIdentity());
   const prior = process.env.PI_TIMEOUT_SETTINGS;
   const dir = mkdtempSync(join(tmpdir(), 'pi-n-wake-'));
   process.env.PI_TIMEOUT_SETTINGS = join(dir, 'timeout.json');
@@ -2969,7 +3162,7 @@ test('background Bash waits for compaction and the end of settlement before waki
   const prepared = await prepareHostExtensions(dir, 'direct');
   assert.ok(prepared?.timeout);
   const filtered: string[] = [];
-  const harness = await createHarness({ initialActiveToolNames: ['bash'], extensionFactories: [
+  const harness = await createHarness({ host: { transport: 'mailbox' }, initialActiveToolNames: ['bash'], extensionFactories: [
     prepared.timeout,
     pi => {
       pi.on('agent_settled', async () => { settling.resolve(); await release.promise; });
@@ -3038,9 +3231,8 @@ test('background Bash waits for compaction and the end of settlement before waki
 });
 
 test('background Bash still wakes the session if Planner cannot format its display', { timeout: 10_000 }, async t => {
-  const { createHarness, getToolResult } = await import('../pi/packages/coding-agent/test/suite/harness.ts');
+  const { createHarness, getToolResult } = await import('./fixtures/pi-session.ts');
   const { fauxAssistantMessage, fauxToolCall } = await import('../pi/packages/ai/src/index.ts');
-  t.after(installQueueIdentity());
   const prior = process.env.PI_TIMEOUT_SETTINGS;
   const dir = mkdtempSync(join(tmpdir(), 'pi-n-display-'));
   process.env.PI_TIMEOUT_SETTINGS = join(dir, 'timeout.json');
@@ -3050,7 +3242,7 @@ test('background Bash still wakes the session if Planner cannot format its displ
   });
   const bridge = createBashTimeoutBridge('planner');
   let projections = 0;
-  const harness = await createHarness({ initialActiveToolNames: ['bash'], extensionFactories: [
+  const harness = await createHarness({ host: { transport: 'mailbox' }, initialActiveToolNames: ['bash'], extensionFactories: [
     pi => bridge.setBashHost(policy => {
       if (policy) pi.registerTool(policy(undefined, () => {
         projections++;
@@ -3231,7 +3423,7 @@ test('bundled pi-trim defaults to aggressive and honors branch modes on tree cha
 });
 
 test('Pi Code Mode boundaries expose the scoped recorder and retain model charges past the drain limit', async t => {
-  const { createHarness } = await import('../pi/packages/coding-agent/test/suite/harness.ts');
+  const { createHarness } = await import('./fixtures/pi-session.ts');
   const { NestedCallRecorder } = await import('../pi/packages/coding-agent/src/core/nested-tool-calls.ts');
   const { fauxAssistantMessage } = await import('../pi/packages/ai/src/index.ts');
   // These upstream details have no public equivalent. Fail a Pi upgrade
@@ -3330,6 +3522,95 @@ test('Azure provider rename requires credential migration while preserving its e
   assert.equal(migrated?.auth.apiKey, 'migrated-test-key');
   assert.deepEqual(await credentials.read('azure-openai-responses'), { type: 'api_key', key: 'legacy-test-key' },
     'upgrading must not rewrite user credentials');
+});
+
+test('package trust extensions use the native SDK even when they create the first model runtime', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'pi-n-package-models-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const agent = join(root, 'agent'), log = join(root, 'models.json');
+  mkdirSync(join(root, '.pi/extensions'), { recursive: true });
+  writeFileSync(join(root, '.pi/extensions/project.ts'), 'export default function() {}');
+  mkdirSync(join(agent, 'extensions'), { recursive: true });
+  writeFileSync(join(agent, 'extensions/probe.ts'), `import { writeFileSync } from 'node:fs';
+    import { ModelRuntime } from '@earendil-works/pi-coding-agent';
+    export default async function() {
+      const sdk = await ModelRuntime.create({ modelsPath: null, refreshOnCreate: false });
+      writeFileSync(${JSON.stringify(log)}, JSON.stringify(sdk.getModels('openai-codex').map(m => m.contextWindow)));
+    }`);
+  execFileSync(process.execPath, [fileURLToPath(new URL('../engine/entrypoint.mjs', import.meta.url)), 'list'], {
+    cwd: root, timeout: 20_000, env: { ...process.env, PI_CODING_AGENT_DIR: agent, PI_OFFLINE: '1' },
+  });
+  const native = await ModelRuntime.create({ credentials: new InMemoryCredentialStore(), modelsPath: null, refreshOnCreate: false });
+  assert.deepEqual(JSON.parse(readFileSync(log, 'utf8')), native.getModels('openai-codex').map(m => m.contextWindow));
+});
+
+test('CLI model policies follow session replacements without altering SDK runtimes created by extensions', { timeout: 45_000 }, async t => {
+  const { RpcClient } = await import('../pi/packages/coding-agent/src/index.ts');
+  const native = await ModelRuntime.create({ credentials: new InMemoryCredentialStore(), modelsPath: null, refreshOnCreate: false });
+  const model = native.getModels('openai-codex').find(m => m.contextWindow < 500_000);
+  assert.ok(model);
+  const root = mkdtempSync(join(tmpdir(), 'pi-n-model-ownership-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const probe = join(root, 'probe.ts'), log = join(root, 'windows.jsonl'), source = join(root, 'source.jsonl');
+  const overlay = join(root, 'upstream-models.json');
+  writeFileSync(overlay, JSON.stringify({ providers: { fixture: {
+    api: 'openai-completions', baseUrl: 'http://127.0.0.1:1/v1', apiKey: 'offline-fixture',
+    models: [{ id: 'host', contextWindow: 32768, maxTokens: 4096 }],
+  } } }));
+  const timestamp = new Date().toISOString();
+  writeFileSync(source, [
+    { type: 'session', version: 3, piNFormat: 1, cwd: root, id: '11111111-1111-4111-8111-111111111111', timestamp },
+    { type: 'message', id: 'first', parentId: null, timestamp, message: { role: 'user', content: 'first', timestamp: 1 } },
+  ].map(line => JSON.stringify(line)).join('\n') + '\n');
+  writeFileSync(probe, `import { appendFileSync } from 'node:fs';
+    import { createAgentSession, ModelRuntime, SessionManager } from '@earendil-works/pi-coding-agent';
+    export default function(pi) {
+      pi.on('session_start', async (event, ctx) => {
+        const model = ${JSON.stringify([model.provider, model.id])};
+        const sdk = await ModelRuntime.create({ modelsPath: null, refreshOnCreate: false });
+        const { session } = await createAgentSession({ sessionManager: SessionManager.inMemory(ctx.cwd) });
+        try {
+          appendFileSync(${JSON.stringify(log)}, JSON.stringify([event.reason, ctx.modelRegistry.find(...model).contextWindow,
+            sdk.getModel(...model).contextWindow, session.modelRuntime.getModel(...model).contextWindow,
+            !!ctx.modelRegistry.find('fixture', 'host'), !!session.modelRuntime.getModel('fixture', 'host'),
+            ctx.sessionManager.getHeader().piNFormat, 'piNFormat' in session.sessionManager.getHeader()]) + '\\n');
+        } finally { session.dispose(); }
+      });
+    }`);
+  // Load the SDK first as a separate consumer could. Host setup and
+  // session switches must work with the upstream factories left read-only.
+  const entry = join(root, 'cli.mjs');
+  writeFileSync(entry, `
+    import '${new URL('../pi/packages/coding-agent/src/experimental/source-resolver.ts', import.meta.url).href}';
+    const sdk = await import('${new URL('../pi/packages/coding-agent/src/index.ts', import.meta.url).href}');
+    for (const [owner, key] of [
+      [sdk.ModelRuntime, 'create'],
+      [sdk.SessionManager, 'open'],
+      [sdk.SessionManager, 'forkFrom'],
+      [sdk.SessionManager.prototype, 'newSession'],
+      [sdk.DefaultPackageManager.prototype, 'getLegacyGlobalNpmInstallPath'],
+      [sdk.DefaultResourceLoader.prototype, 'reload'],
+      [sdk.AgentSessionRuntime.prototype, 'setRebindSession'],
+    ]) Object.defineProperty(owner, key, { writable: false });
+    await import('${new URL('../engine/entrypoint.mjs', import.meta.url).href}');
+  `);
+  const client = new RpcClient({
+    cliPath: entry, cwd: root,
+    args: ['--offline', '--no-session', '--no-approve', '--no-skills', '--no-extensions', '--no-context-files', '--extension', probe],
+    env: { PI_CODING_AGENT_DIR: join(root, 'agent'), PI_N_ISOLATED_PI_MODELS: '0',
+      PI_N_UPSTREAM_PI_MODELS: overlay, PI_N_ACTIVE_RUN_ID: '' },
+  });
+  try {
+    await client.start();
+    await client.newSession();
+    await client.switchSession(source);
+    await client.clone();
+    await client.prompt('/reload');
+    await client.fork('first');
+    assert.deepEqual(readFileSync(log, 'utf8').trim().split('\n').map(line => JSON.parse(line)),
+      ['startup', 'new', 'resume', 'fork', 'reload', 'fork']
+        .map(reason => [reason, 500_000, model.contextWindow, model.contextWindow, true, false, 1, false]));
+  } finally { await client.stop(); }
 });
 
 test('Pi-n raises only smaller OpenAI and Codex windows across catalog refresh and model selection', async () => {
@@ -3509,11 +3790,10 @@ test('refreshed catalog exposes reviewed API changes and does not resurrect reti
 });
 
 test('queued message actions select by identity and dispatch the prepared input through public Agent.prompt', async t => {
-  const { createHarness, getUserTexts } = await import('../pi/packages/coding-agent/test/suite/harness.ts');
+  const { createHarness, getUserTexts } = await import('./fixtures/pi-session.ts');
   const { fauxAssistantMessage } = await import('../pi/packages/ai/src/index.ts');
-  t.after(installQueueIdentity());
   const inputs: string[] = [];
-  const h = await createHarness({ extensionFactories: [pi => {
+  const h = await createHarness({ host: { transport: 'mailbox' }, extensionFactories: [pi => {
     pi.on('input', ({ text }) => {
       inputs.push(text);
       return { action: 'transform', text: text === 'middle' ? text : 'same' };
@@ -3524,16 +3804,17 @@ test('queued message actions select by identity and dispatch the prepared input 
   const prompt = t.mock.method(session.agent, 'prompt');
   await session.bindExtensions({ mode: 'rpc' });
   const ids = [1, 2, 3, 4].map(n => `12345678-1234-4123-8123-123456789ab${n}`);
-  const marked = (text: string, index: number) => `${text}\n\n<pi-n-node-steer-id>${ids[index]}</pi-n-node-steer-id>`;
   const image = { type: 'image' as const, mimeType: 'image/png',
     data: readFileSync(new URL('../src-tauri/icons/32x32.png', import.meta.url)).toString('base64') };
-  await session.steer(marked('first', 0), undefined, { source: 'rpc' });
-  await session.steer(marked('middle', 1), undefined, { source: 'rpc' });
-  await session.steer(marked('last', 2), undefined, { source: 'rpc' });
-  await session.followUp(marked('selected', 3), [image], { source: 'rpc' });
+  // Model the interval after an interrupted run has queued messages,
+  // before a new model request starts consuming them.
+  const active = t.mock.getter(session, 'isStreaming', () => true);
+  for (const [i, text] of ['first', 'middle', 'last'].entries()) await session.prompt(queueFrame(text, ids[i]), queueOptions());
+  await session.prompt(queueFrame('selected', ids[3]), { ...queueOptions('followUp'), images: [image] });
+  active.mock.restore();
   const replies: string[] = [];
-  const action = (verb: string, id: string) => session.prompt(`${verb} ${id}`, {
-    source: 'rpc', streamingBehavior: 'pi-n-queue-action' as any, preflightResult: status => replies.push(status),
+  const action = (kind: string, requestId: string) => session.prompt(mailboxFrame({ kind, requestId }), {
+    source: 'rpc', preflightResult: status => replies.push(status),
   });
   await action('withdraw', ids[2]);
   assert.deepEqual(session.getSteeringMessages(), ['same', 'middle']);
@@ -3558,16 +3839,14 @@ test('queued message actions select by identity and dispatch the prepared input 
 });
 
 test('Queue waits through tool results for the final reply before delivering the marked input', { timeout: 15_000 }, async () => {
-  const { createHarness } = await import('../pi/packages/coding-agent/test/suite/harness.ts');
+  const { createHarness } = await import('./fixtures/pi-session.ts');
   const { fauxAssistantMessage, fauxToolCall, contentText } = await import('../pi/packages/ai/src/index.ts');
   const { obj } = await import('../pi/packages/schema/src/index.ts');
   const id = '12345678-1234-4123-8123-123456789abc';
-  const restore = installQueueIdentity();
-  const harness = await createHarness({ initialActiveToolNames: ['queue_tool'], tools: [{
+  const harness = await createHarness({ host: { transport: 'mailbox' }, initialActiveToolNames: ['queue_tool'], tools: [{
     name: 'queue_tool', label: 'Queue', description: 'Queue while working', parameters: obj({}),
     async execute() {
-      await harness.session.prompt(`later\n\n<pi-n-node-steer-id>${id}</pi-n-node-steer-id>`,
-        { source: 'rpc', streamingBehavior: 'followUp' });
+      await harness.session.prompt(queueFrame('later', id), queueOptions('followUp'));
       return { content: [{ type: 'text', text: 'tool result' }], details: {} };
     },
   }] });
@@ -3583,14 +3862,13 @@ test('Queue waits through tool results for the final reply before delivering the
     assert.ok(previous.role === 'assistant' && next.role === 'user');
     assert.equal(contentText(previous.content), 'final reply');
     assert.equal(contentText(next.content), 'later');
-  } finally { harness.cleanup(); restore(); }
+  } finally { harness.cleanup(); }
 });
 
 test('an RPC abort from turn_end leaves the next Steer and follow-up unread', async t => {
-  const { createHarness, getUserTexts } = await import('../pi/packages/coding-agent/test/suite/harness.ts');
+  const { createHarness, getUserTexts } = await import('./fixtures/pi-session.ts');
   const { fauxAssistantMessage } = await import('../pi/packages/ai/src/index.ts');
-  t.after(installQueueIdentity());
-  const h = await createHarness();
+  const h = await createHarness({ host: { transport: 'mailbox' } });
   t.after(h.cleanup);
   const { session } = h;
   await session.bindExtensions({ mode: 'rpc' });
@@ -3616,12 +3894,11 @@ test('an RPC abort from turn_end leaves the next Steer and follow-up unread', as
 for (const behavior of ['steer', 'followUp', 'abort'] as const) test(behavior === 'abort'
   ? 'RPC abort between tools and interrupt-and-send preserves both unread queues'
   : `an interrupted tool turn cannot drain the next steer ahead of the selected queued message (${behavior})`, { timeout: 15_000 }, async () => {
-  const { createHarness, getUserTexts } = await import('../pi/packages/coding-agent/test/suite/harness.ts');
+  const { createHarness, getUserTexts } = await import('./fixtures/pi-session.ts');
   const { fauxAssistantMessage, fauxToolCall } = await import('../pi/packages/ai/src/index.ts');
   const { obj } = await import('../pi/packages/schema/src/index.ts');
   const entered = Promise.withResolvers<void>();
-  const restore = installQueueIdentity();
-  const harness = await createHarness({ initialActiveToolNames: ['wait_tool'], tools: [{
+  const harness = await createHarness({ host: { transport: 'mailbox' }, initialActiveToolNames: ['wait_tool'], tools: [{
     name: 'wait_tool', label: 'Wait', description: 'Wait until interrupted', parameters: obj({}),
     async execute(_id, _args, signal) {
       entered.resolve();
@@ -3637,8 +3914,8 @@ for (const behavior of ['steer', 'followUp', 'abort'] as const) test(behavior ==
     const original = session.prompt('initial');
     await Promise.race([entered.promise, original.then(() => assert.fail('tool did not start'))]);
     const ids = [1, 2].map(n => `12345678-1234-4123-8123-123456789ab${n}`);
-    for (const [index, id] of ids.entries()) await session.prompt(`queued ${index}\n\n<pi-n-node-steer-id>${id}</pi-n-node-steer-id>`,
-      { source: 'rpc', streamingBehavior: index === 0 && behavior !== 'steer' ? 'followUp' : 'steer' });
+    for (const [index, id] of ids.entries()) await session.prompt(queueFrame(`queued ${index}`, id),
+      queueOptions(index === 0 && behavior !== 'steer' ? 'followUp' : 'steer'));
     if (behavior === 'abort') {
       // Ctrl+Enter first sends an ordinary abort RPC and awaits its receipt.
       await session.abort();
@@ -3648,7 +3925,7 @@ for (const behavior of ['steer', 'followUp', 'abort'] as const) test(behavior ==
       assert.deepEqual(unread.messages?.map(m => m.requestId), [ids[1], ids[0]]);
       return;
     }
-    await session.prompt(`send ${ids[0]}`, { source: 'rpc', streamingBehavior: 'pi-n-queue-action' as any });
+    await session.prompt(mailboxFrame({ kind: 'send', requestId: ids[0] }), { source: 'rpc' });
     await original;
     assert.deepEqual(getUserTexts(harness), ['initial', 'queued 0', 'queued 1']);
     assert.equal(harness.eventsOfType('tool_execution_end').length, 1);
@@ -3656,11 +3933,11 @@ for (const behavior of ['steer', 'followUp', 'abort'] as const) test(behavior ==
     assert.ok(aborted >= 0);
     assert.deepEqual(harness.events.slice(aborted + 1).filter(event => event.type === 'message_start' && event.message.role === 'user')
       .map(event => (event as any).piNRequestId), ids);
-  } finally { harness.cleanup(); restore(); }
+  } finally { harness.cleanup(); }
 });
 
 test('Direct settlement vetoes LRU eviction for an in-process localhost listener', async t => {
-  const { createHarness } = await import('../pi/packages/coding-agent/test/suite/harness.ts');
+  const { createHarness } = await import('./fixtures/pi-session.ts');
   const { fauxAssistantMessage } = await import('../pi/packages/ai/src/index.ts');
   const { createServer } = await import('node:http');
   const server = createServer();
@@ -3670,9 +3947,8 @@ test('Direct settlement vetoes LRU eviction for an in-process localhost listener
     if (kind === undefined) delete process.env.PI_N_AGENT_KIND;
     else process.env.PI_N_AGENT_KIND = kind;
   });
-  t.after(installQueueIdentity());
   process.env.PI_N_AGENT_KIND = 'serial';
-  const h = await createHarness();
+  const h = await createHarness({ host: { transport: 'mailbox' } });
   t.after(h.cleanup);
   await h.session.bindExtensions({ mode: 'rpc' });
   h.setResponses([fauxAssistantMessage('one'), fauxAssistantMessage('two')]);
@@ -3689,27 +3965,25 @@ test('Direct settlement vetoes LRU eviction for an in-process localhost listener
   assert.equal(await settled(), false);
 });
 
-test('installQueueIdentity tags rewritten user events without replacing Pi class methods', async t => {
-  const { createHarness, getUserTexts } = await import('../pi/packages/coding-agent/test/suite/harness.ts');
+test('the mailbox tags rewritten user events without replacing Pi class methods', async t => {
+  const { createHarness, getUserTexts } = await import('./fixtures/pi-session.ts');
   const { fauxAssistantMessage } = await import('../pi/packages/ai/src/index.ts');
   const methods = () => {
     const { prompt, subscribe, steer, followUp, clearQueue } = AgentSession.prototype;
     return { prompt, subscribe, steer, followUp, clearQueue };
   };
   const native = methods();
-  t.after(installQueueIdentity());
-  const h = await createHarness({ extensionFactories: [pi => {
+  const h = await createHarness({ host: { transport: 'mailbox' }, extensionFactories: [pi => {
     pi.on('input', event => ({ action: 'transform', text: 'REWRITTEN:' + event.text }));
   }] });
   t.after(h.cleanup);
   await h.session.bindExtensions({ mode: 'rpc' });
   const ids = ['87654321-4321-4321-8321-cba987654321', '12345678-1234-4123-8123-123456789abc'];
-  const mark = (text: string, n: number) => text + '\n\n<pi-n-node-steer-id>' + ids[n] + '</pi-n-node-steer-id>';
   h.setResponses([async () => {
-    await h.session.steer(mark('steer', 1), undefined, { source: 'rpc' });
+    await h.session.prompt(queueFrame('steer', ids[1]), queueOptions());
     return fauxAssistantMessage('one');
   }, fauxAssistantMessage('two'), fauxAssistantMessage('three')]);
-  await h.session.prompt(mark('idle', 0), { source: 'rpc', streamingBehavior: 'followUp' });
+  await h.session.prompt(queueFrame('idle', ids[0]), queueOptions('followUp'));
   await h.session.prompt('unmarked', { source: 'rpc' });
   for (const type of ['message_start', 'message_end'] as const) {
     const users = h.eventsOfType(type).filter(e => e.message.role === 'user');

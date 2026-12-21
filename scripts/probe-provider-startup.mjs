@@ -7,7 +7,6 @@ import { mkdir, mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
-import { pathToFileURL } from 'node:url';
 import { root } from './pi-baseline.mjs';
 
 const [runsArg = '5', runtimeArg = root] = process.argv.slice(2);
@@ -15,7 +14,6 @@ const runs = Number(runsArg);
 assert.ok(Number.isInteger(runs) && runs >= 1 && runs <= 20,
   'Usage: node scripts/probe-provider-startup.mjs [runs 1..20] [staged runtime directory]');
 const runtime = resolve(runtimeArg);
-const loader = pathToFileURL(join(runtime, 'pi/packages/coding-agent/src/experimental/source-resolver.ts')).href;
 const host = join(runtime, 'engine/provider-host.ts');
 const scratch = await mkdtemp(join(tmpdir(), 'pi-n-provider-startup-'));
 const hostEnv = Object.fromEntries(Object.entries(process.env).filter(([key]) =>
@@ -25,7 +23,7 @@ async function sample(index) {
   const isolated = join(scratch, String(index));
   await mkdir(isolated);
   const started = performance.now();
-  const child = spawn(process.execPath, ['--import', loader, host], {
+  const child = spawn(process.execPath, [host], {
     cwd: runtime,
     env: { ...hostEnv, HOME: isolated, USERPROFILE: isolated,
       PI_CODING_AGENT_DIR: join(isolated, 'agent'), PI_N_ISOLATED_PI_MODELS: '1', PI_OFFLINE: '1',

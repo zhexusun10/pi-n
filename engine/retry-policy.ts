@@ -25,7 +25,7 @@ export const executionRetryPolicy = {
 // CLI policy before Pi notifies either, leaving independent SDK sessions alone.
 export async function bindWithExecutionRetries(session: AgentSession, bind: () => Promise<void>) {
   const policy = policies.get(session) ?? install(session);
-  if (!policy || policy.bound) return bind();
+  if (policy.bound) return bind();
   // Overlapping startup attempts share the policy. Only roll it back if
   // every bind failed; a successful bind owns it until session shutdown.
   policy.pending++;
@@ -38,9 +38,7 @@ export async function bindWithExecutionRetries(session: AgentSession, bind: () =
   }
 }
 
-function install(session: AgentSession): SessionRetries | undefined {
-  const path = `<inline:${executionRetryPolicy.name}>`;
-  if (!session.resourceLoader.getExtensions().extensions.some(ext => ext.path === path)) return;
+function install(session: AgentSession): SessionRetries {
   const settings = session.settingsManager;
   const { getProviderRetrySettings, getSettings } = settings;
   const policy = {

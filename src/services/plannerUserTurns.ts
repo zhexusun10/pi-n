@@ -1,6 +1,6 @@
 import type { ChatMessage, PlanningSummary } from "../types";
 import { stripLeadingAttachmentPrefix } from "../utils/attachmentPath";
-import { plannerMessageSteerId, plannerContentText, stripPlannerContext } from "./plannerText";
+import { plannerUserRows, plannerContentText, stripPlannerContext, type LegacyPlannerReceipts } from "./plannerText";
 
 /** A live continuation seeds the stream with the message being edited. The
  * first turn is already rendered as the conversation header, so drop that
@@ -15,57 +15,20 @@ export function withoutLiveFirstTurn<T extends { id?: string; role?: string }>(i
 // only `message_end` misses a turn whose process was aborted after the start
 // was flushed, so its optimistic bubble would render a second time next to the
 // saved replay.
-export function plannerUserTurns(output: string): string[] {
+export function plannerUserTurns(output: string, receipts?: LegacyPlannerReceipts): string[] {
   const turns: string[] = [];
-  const started = new Set<string>();
-  let pendingStart = false;
-  for (const line of output.split("\n")) {
-    // Each planning revision is a separate JSONL stream. An interrupted user
-    // start in one revision cannot consume an end-only turn in the next one.
-    if (line.startsWith('{"type":"pi_n_planning_source"')) {
-      pendingStart = false;
-      started.clear();
-      continue;
-    }
-    if (!line.includes('"message_start"') && !line.includes('"message_end"')) continue;
-    try {
-      const event = JSON.parse(line);
-      if ((event.type !== "message_start" && event.type !== "message_end") || event.message?.role !== "user") continue;
-      const content = event.message.content;
-      if (!Array.isArray(content) && typeof content !== "string") continue;
-      const messageId = event.message.id;
-      if (event.type === "message_end") {
-        // A start already rendered this turn; the end only confirms it.
-        if (pendingStart || (messageId && started.has(messageId))) {
-          pendingStart = false;
-          continue;
-        }
-      } else {
-        pendingStart = true;
-        if (messageId) started.add(messageId);
-      }
-      const text = stripPlannerContext(plannerContentText(content)).trim();
-      if (text || (Array.isArray(content) && content.some(part => part?.type === "image" &&
-        typeof part.mimeType === "string" && typeof part.data === "string"))) turns.push(text);
-    } catch {
-      // Incomplete JSONL lines are still being written by the Planner.
-    }
+  for (const { content } of plannerUserRows(output.split("\n"), receipts)) {
+    const text = stripPlannerContext(plannerContentText(content)).trim();
+    if (text || (Array.isArray(content) && content.some(part => part?.type === "image" &&
+      typeof part.mimeType === "string" && typeof part.data === "string"))) turns.push(text);
   }
   return turns;
 }
 
 /** A paged window can start at a steer identical to the original goal. Its
  * transport identity proves it is not the header even when the text matches. */
-export function firstPlannerUserIsSteer(output: string): boolean {
-  for (const line of output.split("\n")) {
-    if (!line.includes('"message_start"') && !line.includes('"message_end"')) continue;
-    try {
-      const event = JSON.parse(line);
-      if ((event.type !== "message_start" && event.type !== "message_end") || event.message?.role !== "user") continue;
-      return !!plannerMessageSteerId(event.message);
-    } catch { /* An incomplete live JSONL line cannot establish identity. */ }
-  }
-  return false;
+export function firstPlannerUserIsSteer(output: string, receipts?: LegacyPlannerReceipts): boolean {
+  return !!plannerUserRows(output.split("\n"), receipts).next().value?.steerId;
 }
 
 /** Prompt attachments travel ahead of the user's text; editing a saved

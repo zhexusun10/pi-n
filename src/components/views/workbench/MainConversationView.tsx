@@ -6,6 +6,7 @@ import type {
   ChatMessage, Config, Execution, ImageAttachment, PlanRouteType, PlanningSummary,
   RuntimeActivity, SessionContext, Snapshot, TokenUsage, TranscriptItem, WorkspaceDirectory,
 } from "../../../types";
+import type { LegacyPlannerReceipts } from "../../../services/plannerText";
 import type { PlannerEdit } from "../../../lib/plannerOutput";
 import { openingEditTime } from "../../../services/conversationBranch";
 import type { ViewScrollState } from "../../../services/conversationScroll";
@@ -123,6 +124,7 @@ export interface MainConversationViewProps {
   setReadySavedPlannerViewKey: (key: string) => void;
   setSavedPlannerRecord: React.Dispatch<React.SetStateAction<{ key: string; text: string; hasLatestOutput: boolean }>>;
   plannerEdits: PlannerEdit[];
+  plannerReceipts?: LegacyPlannerReceipts;
   renderLivePlanner: boolean;
   livePlannerItems: TranscriptItem[];
   displayedLivePlannerItems: TranscriptItem[];
@@ -246,6 +248,7 @@ export const MainConversationView: React.FC<MainConversationViewProps> = ({
   setReadySavedPlannerViewKey,
   setSavedPlannerRecord,
   plannerEdits,
+  plannerReceipts,
   renderLivePlanner,
   livePlannerItems,
   displayedLivePlannerItems,
@@ -520,7 +523,7 @@ export const MainConversationView: React.FC<MainConversationViewProps> = ({
                   cardsCollapsed={effectiveCardsCollapsed}
                   cardsTransition={useSavedPlanner ? cardsTransition : "idle"}
                   staged={!useSavedPlanner}
-                  edits={plannerEdits}
+                  edits={plannerEdits} plannerReceipts={plannerReceipts}
                   onEditUser={onEditMessageSubmit ? (text, replacement, _offset, images, piMessageTimestamp, editedImages) =>
                     onEditMessageSubmit({
                       id: `planner-history-${piMessageTimestamp ?? text}`, role: "user", parentId: null,

@@ -1,5 +1,5 @@
 import type { ChatMessage, GraphEvent } from "../types";
-import { plannerMessageSteerId } from "./plannerText";
+import { plannerUserRows, type LegacyPlannerReceipts } from "./plannerText";
 import { createUuid } from "../lib/uuid";
 
 export type PlannerSteerStatus = "submitting" | "submitted" | "queued" | "accepted" | "consumed" | "handled" | "failed" | "unknown" | "withdrawn";
@@ -127,18 +127,13 @@ export function plannerSteerRows(events: readonly GraphEvent[], messages: readon
   });
 }
 
-export function planningOutputSteerIds(output: string): Set<string> {
+export function planningOutputSteerIds(output: string, receipts?: LegacyPlannerReceipts): Set<string> {
   const ids = new Set<string>();
-  for (const line of output.split("\n")) {
-    // Only a user row the transcript renders proves handoff, not an
-    // aggregate or queue update mentioning the same request.
-    if (!line.includes('"piNPlannerSteerId"')) continue;
-    try {
-      const event = JSON.parse(line);
-      if (!["message_start", "message_end", "message"].includes(event.type) || event.message?.role !== "user") continue;
-      const id = plannerMessageSteerId(event.message);
-      if (id) ids.add(id);
-    } catch { /* A live or paged JSONL record may still be incomplete. */ }
+  // Only a rendered user row proves handoff. Queue updates and aggregate
+  // messages can mention the same ID before or after that row.
+  if (!receipts && !output.includes('"piNPlannerSteerId"')) return ids;
+  for (const { steerId } of plannerUserRows(output.split("\n"), receipts)) {
+    if (steerId) ids.add(steerId);
   }
   return ids;
 }

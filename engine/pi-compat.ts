@@ -1,8 +1,6 @@
 // Pi^n's source-level CLI and session binding. Provider-only startup uses the
 // separate, narrow pi-provider-compat.ts binding instead of the SDK barrel.
 export {
-  SettingsManager,
-  DefaultPackageManager,
   createMcpExtension,
   createCodemodeExtension,
   createBashToolDefinition,
@@ -22,9 +20,12 @@ import { type AssistantMessage, contentText, getPromptCacheTtlMs } from '../pi/p
 export { contentText };
 import type { ScriptJob } from './codemode-background.ts';
 import { writeRawStdout } from '../pi/packages/coding-agent/src/core/output-guard.ts';
-import { ModelRuntime, createPiNModelRuntime } from './pi-provider-compat.ts';
-export { ModelRuntime, getModelThinkingCapabilities } from './pi-provider-compat.ts';
+import { FileSettingsStorage, SettingsManager } from '../pi/packages/coding-agent/src/core/settings-manager.ts';
+export { SettingsManager };
+import { assertCurrentPiSettings, createPiNModelRuntime, guardPiSettingsStorage } from './pi-provider-compat.ts';
+export { ModelRuntime, assertCurrentPiSettings, getModelThinkingCapabilities } from './pi-provider-compat.ts';
 
+import { registerHooks } from 'node:module';
 import { applyAgentDirArg } from '../pi/packages/coding-agent/src/cli/agent-dir-arg.ts';
 import { parseArgs as parsePiArgs } from '../pi/packages/coding-agent/src/cli/args.ts';
 export { parsePiArgs };
@@ -38,15 +39,17 @@ export { validateMcpServerConfig } from '../pi/packages/coding-agent/src/core/mc
 export { isMcpServerOverride, mcpNamespace } from '../pi/packages/mcp/src/index.ts';
 export { CONFIG_DIR_NAME } from '../pi/packages/coding-agent/src/config.ts';
 export { resolveToCwd } from '../pi/packages/coding-agent/src/core/tools/path-utils.ts';
-import type { AgentSessionEvent, BashToolOptions, BeforeAgentStartEvent, ExtensionAPI, ExtensionContext, ExtensionToolContext, MainOptions, InlineExtension } from '../pi/packages/coding-agent/src/index.ts';
-import { AgentSession, SessionManager, DefaultPackageManager, createBashToolDefinition,
+import type { AgentSessionEvent, BashToolOptions, BeforeAgentStartEvent, ExtensionAPI, ExtensionContext, ExtensionToolContext, MainOptions, InlineExtension, ToolDefinition } from '../pi/packages/coding-agent/src/index.ts';
+import { type AgentSession, SessionManager as SdkSessionManager, DefaultPackageManager as SdkPackageManager, type createAgentSessionServices, createAgentSessionFromServices, createBashToolDefinition,
   getAgentDir } from '../pi/packages/coding-agent/src/index.ts';
 import type { Agent } from '../pi/packages/agent/src/index.ts';
 export { runToolCall } from '../pi/packages/agent/src/index.ts';
 export { NestedCallRecorder, type NestedToolExecutionEvent } from '../pi/packages/coding-agent/src/core/nested-tool-calls.ts';
 import { combineUsage } from '../pi/packages/coding-agent/src/core/usage-totals.ts';
 export { combineUsage };
-import { reasoningDrop } from './reasoning-notice.ts';
+import { reasoningDrop } from './contracts/reasoning-notice.ts';
+import { decodeMailboxFrame, type MailboxInput } from './rpc-prompt.ts';
+import { restoreLegacyPlannerMessage } from './contracts/planner-steer.ts';
 import { bindWithExecutionRetries, executionRetryPolicy } from './retry-policy.ts';
 import { bindDescendant } from './tool-call-identity.ts';
 import { bindToolExecution, runToolExecution, sessionsByManager, toolExecution, toolLoopScope } from './tool-execution.ts';
@@ -187,6 +190,19 @@ export function canAdaptBash(pi: ExtensionAPI, manager?: object) {
     !!manager && isWorkspaceTool(sessionsByManager.get(manager)?.getToolDefinition('bash'));
 }
 
+// Pi refreshes the whole registry on each registration. An explicit --tools
+// allowlist then reactivates every match, even with defaultActive: false.
+// Preserve the live selection, including edits made since the last bind.
+export function registerWorkspaceAdapter<P extends ToolDefinition['parameters'], D>(
+  pi: ExtensionAPI, tool: ToolDefinition<P, D>,
+) {
+  const selected = pi.getActiveTools?.();
+  pi.registerTool(markWorkspaceTool({ ...tool, defaultActive: false }));
+  if (!selected) return;
+  const active = pi.getActiveTools();
+  if (active.length !== selected.length || active.some((name, i) => name !== selected[i])) pi.setActiveTools(selected);
+}
+
 export type BashTimeoutPolicy = (workspace?: BashToolOptions, view?: (text: string) => string) => TimeoutTool;
 
 export interface BashTimeoutBridge extends SessionJobBridge {
@@ -282,7 +298,7 @@ export type LoadoutOptions = BeforeAgentStartEvent['systemPromptOptions'];
 // Patch only the session that mounted our extension and release it on reload.
 export function bindDiscoveryLoadout(ctx: ExtensionContext, select: (names: string[], replaced: boolean) => string[],
   live: (names: string[]) => string[], projected: () => boolean | undefined,
-  refresh: (options: LoadoutOptions, replaced: boolean) => void) {
+  refresh: (options: LoadoutOptions, replaced: boolean) => void, syncCommand: () => void) {
   const session = sessionsByManager.get(ctx.sessionManager);
   if (!session) throw new Error('Code Mode needs a bound Pi session');
   const prepare = session['_preparePromptAndToolLoadout'];
@@ -304,15 +320,20 @@ export function bindDiscoveryLoadout(ctx: ExtensionContext, select: (names: stri
     const next = live(names);
     return next === names ? names : available(next);
   };
-  runtime.setActiveTools = names => setActiveTools(select(names, replaced()));
+  runtime.setActiveTools = names => {
+    setActiveTools(select(names, replaced()));
+    syncCommand();
+  };
   runtime.refreshTools = () => {
     // A registration may activate a tool matching a CLI allowlist. Keep an
     // unrelated refresh from replacing a pending script activation.
     refreshTools();
     const current = projected();
-    if (current === undefined || replaced()) return;
-    const names = getActiveTools();
-    if (current !== names.includes('codemode')) setActiveTools(select(names, false));
+    if (current !== undefined && !replaced()) {
+      const names = getActiveTools();
+      if (current !== names.includes('codemode')) setActiveTools(select(names, false));
+    }
+    syncCommand();
   };
   session['_preparePromptAndToolLoadout'] = (options, ...rest) => {
     const external = replaced();
@@ -495,7 +516,10 @@ export async function loadBundledSimpleTimeout(bridge: BashTimeoutBridge) {
     };
     let backgroundEnabled = bridge.allowBackground && controller.getBackgroundDefault();
     let codeMode = false;
-    const usesScripts = (ctx: ExtensionContext) => scriptToolOwner(ctx.sessionManager) === 'workspace' &&
+    // A command may change activation or replace the script tool between
+    // prompts. Menus and completions must not consult the last Bash schema.
+    let boundManager: ExtensionContext['sessionManager'] | undefined;
+    const scriptsActive = () => !!boundManager && scriptToolOwner(boundManager) === 'workspace' &&
       pi.getActiveTools().includes('codemode');
 
     function register(ctx: ExtensionContext, baseOptions: BashToolOptions, active: boolean) {
@@ -529,7 +553,7 @@ export async function loadBundledSimpleTimeout(bridge: BashTimeoutBridge) {
           return tool;
         };
         if (bridge.hasBashHost()) bridge.setPolicy(policy);
-        else pi.registerTool(markWorkspaceTool(policy()));
+        else registerWorkspaceAdapter(pi, policy());
       };
       bridge.setCodeMode = enabled => { if (enabled !== codeMode) select(enabled); };
       select(active);
@@ -541,23 +565,51 @@ export async function loadBundledSimpleTimeout(bridge: BashTimeoutBridge) {
         entry.customType === 'pi-timeout:background' && typeof entry.data === 'boolean');
       backgroundEnabled = bridge.allowBackground && (entry?.type === 'custom' ? entry.data === true : controller.getBackgroundDefault());
       if (!entry) pi.appendEntry('pi-timeout:background', backgroundEnabled);
-      register(ctx, piBashOptions(pi), usesScripts(ctx));
+      boundManager = ctx.sessionManager;
+      register(ctx, piBashOptions(pi), scriptsActive());
     });
-    pi.on('before_agent_start', (_, ctx) => bridge.setCodeMode?.(usesScripts(ctx)));
+    pi.on('before_agent_start', () => bridge.setCodeMode?.(scriptsActive()));
     pi.on('session_shutdown', async () => {
+      boundManager = undefined;
       await jobs.shutdown();
       if (bridge.jobs === jobs) bridge.reset();
     });
-    const registerCommand = timeoutCommands(pi, bridge.allowBackground, () => codeMode, config);
+    const registerCommand = timeoutCommands(pi, bridge.allowBackground, scriptsActive, config);
     commands.registerTimeoutCommand({ ...pi, registerCommand }, controller);
     registerCommand('bg', backgroundCommand(bridge, {
-      current: () => codeMode ? undefined : backgroundEnabled,
+      current: () => scriptsActive() ? undefined : backgroundEnabled,
       next: controller.getBackgroundDefault,
       set: (enabled, ctx) => commands.applyBackground(enabled, controller, ctx),
     }));
   };
 }
 export type { InlineExtension } from '../pi/packages/coding-agent/src/index.ts';
+// All RPC conversations share the mailbox, including Merger sessions
+// which deliberately omit the interactive composer commands.
+export const rpcQueueExtension: InlineExtension = {
+  name: 'pi-n-rpc-queue', hidden: true,
+  factory: pi => {
+    let batching = false;
+    pi.on('session_start', (_event, ctx) => {
+      // On reload Pi reads settings again. A mode-only rebind skips that
+      // step, so return the queues to Pi's settings when leaving RPC.
+      const session = sessionsByManager.get(ctx.sessionManager);
+      if (ctx.mode !== 'rpc') {
+        if (batching && session) {
+          session.agent.steeringMode = session.settingsManager.getSteeringMode();
+          session.agent.followUpMode = session.settingsManager.getFollowUpMode();
+        }
+        batching = false;
+        return;
+      }
+      if (session) {
+        session.agent.steeringMode = session.agent.followUpMode = 'all';
+        batching = true;
+      }
+    });
+  },
+};
+
 // RPC does not dispatch interactive-mode builtins. Delegate command actions
 // through the SDK, keeping their idle/settle boundaries inside Pi.
 export const composerCommandsExtension: InlineExtension = {
@@ -604,23 +656,8 @@ export const composerCommandsExtension: InlineExtension = {
       });
       pi.on('agent_settled', () => { active = false; });
     }
-    let batching = false;
     pi.on('session_start', (_event, ctx) => {
-      // On reload Pi reads settings again. A mode-only rebind skips that
-      // step, so return the queues to Pi's settings when leaving RPC.
-      const session = sessionsByManager.get(ctx.sessionManager);
-      if (ctx.mode !== 'rpc') {
-        if (batching && session) {
-          session.agent.steeringMode = session.settingsManager.getSteeringMode();
-          session.agent.followUpMode = session.settingsManager.getFollowUpMode();
-        }
-        batching = false;
-        return;
-      }
-      if (session) {
-        session.agent.steeringMode = session.agent.followUpMode = 'all';
-        batching = true;
-      }
+      if (ctx.mode !== 'rpc') return;
       // Pi's RPC custom() otherwise returns undefined silently. Arbitrary TUI
       // factories cannot run in a browser; make that limitation visible.
       ctx.ui.custom = async () => {
@@ -756,8 +793,9 @@ type UserMessage = Extract<Parameters<Agent['steer']>[0], { role: 'user' }>;
 // extension edits to the body and restore only the receipt owned by the
 // original queued object. The transport ID never belongs in a Pi message.
 export function restoreQueueReceipt(session: AgentSession, original: UserMessage, replacement?: UserMessage) {
-  const identity = scopedSessions.get(session)?.identity(original);
-  if (!queueEnabled && !identity) return replacement;
+  const queue = scopedSessions.get(session);
+  const identity = queue?.identity(original);
+  if (!queue?.enabled() && !identity) return replacement;
   const expected = identity?.planner ? identity.requestId : undefined;
   const message = replacement ?? original;
   if (!('piNRequestId' in message) && ('piNPlannerSteerId' in message
@@ -770,10 +808,8 @@ export function restoreQueueReceipt(session: AgentSession, original: UserMessage
   return replacement ? target : undefined;
 }
 
-function bindSessionLoops(session: AgentSession) {
-  const bound = scopedSessions.get(session);
-  if (bound) return bound;
-  const queue = createSessionQueue(session);
+function bindSessionLoops(session: AgentSession, host: HostBinding) {
+  const queue = createSessionQueue(session, host);
   scopedSessions.set(session, queue);
   const agent = session.agent;
   const { prompt, continue: resume, followUp, steer: enqueue } = agent;
@@ -833,62 +869,83 @@ function bindSessionLoops(session: AgentSession) {
     if (input?.agent === agent && message.role === 'user') input.message = message;
   };
   const { prompt: submit, steer, followUp: later, clearQueue } = session;
-  session.followUp = (...args) => (queueEnabled ? queue.followUp : later).call(session, ...args);
-  session.clearQueue = () => queueEnabled ? queue.clear() : clearQueue.call(session);
-  session.prompt = (text, options) => {
-    const input = options?.source === 'rpc' && options.streamingBehavior === 'steer' ? { agent } : undefined;
-    return steerInput.run(input, () => queueEnabled || queue.deferred(options)
+  // Direct SDK submissions have no mailbox receipt, including nested
+  // submissions made by an input hook while handling a tagged prompt.
+  session.followUp = (...args) => queueInput.run(undefined, () => later.call(session, ...args));
+  session.clearQueue = () => queue.enabled() ? queue.clear() : clearQueue.call(session);
+  session.prompt = async (text, options) => {
+    const enabled = queue.enabled();
+    // Pi replays literal slash input as extension text after agent_settled.
+    // The preflight callback still belongs to the original RPC steer.
+    const input = options?.streamingBehavior === 'steer'
+      && (options.source === 'rpc' || (options.preflightResult && watching.has(options.preflightResult)))
+      ? { agent } : undefined;
+    return steerInput.run(input, () => enabled || queue.deferred(options)
       ? queue.prompt.call(session, text, options)
       : submit.call(session, text, watchSteer(session, options)));
   };
   session.steer = async (text, images, options) => {
     const input: SteerInput | undefined = options?.source === 'rpc' ? { agent } : undefined;
-    const disposition = await steerInput.run(input, () => (queueEnabled ? queue.steer : steer).call(session, text, images, options));
+    const disposition = await steerInput.run(input, () =>
+      queueInput.run(undefined, () => steer.call(session, text, images, options)));
     if (input && disposition === 'queued') steerForeground(session, input.message);
     return disposition;
   };
   return queue;
 }
 
-// Pi exposes the manager, not the AgentSession, to extensions in every mode.
-// RPC also needs the execution boundary in place before session_start runs.
-const bindExtensions = AgentSession.prototype.bindExtensions;
-const commandBinding = new AsyncLocalStorage<(session: AgentSession) => void>();
-AgentSession.prototype.bindExtensions = async function (bindings) {
-  sessionsByManager.set(this.sessionManager, this);
-  bindSessionLoops(this);
-  if (bindings.mode === 'rpc') commandBinding.getStore()?.(this);
-  return bindWithExecutionRetries(this, () => {
-    const startup = bindToolExecution(this, bindings.mode, detachSessionJobs);
-    const bind = () => bindExtensions.call(this, bindings);
-    return startup ? startup(bind, () => stopStartupJobs(this)) : bind();
-  });
+// A launch owns exactly the sessions made from its service objects. Their
+// transport can close while previously admitted prompts are still draining.
+export type HostBinding = {
+  transport?: 'rpc' | 'mailbox';
+  retries?: boolean;
+  bindCommands?: (session: AgentSession) => void;
 };
+const serviceOwners = new WeakMap<Awaited<ReturnType<typeof createAgentSessionServices>>, HostBinding>();
 
-// A host may subscribe before deciding on RPC mode. Resolve the live pipeline
-// for each event, independently of queue tags and background capabilities.
-const subscribeSession = AgentSession.prototype.subscribe;
-AgentSession.prototype.subscribe = function (listener) {
-  // Pi RPC subscribes before bindExtensions. Both paths reuse the same owner.
-  if (queueEnabled) bindSessionLoops(this);
-  let project: Listener | undefined;
-  return subscribeSession.call(this, event => {
-    // Listeners may predate the RPC binding or outlive the CLI adapter.
-    const queue = scopedSessions.get(this);
-    const deliver = queue ? (project ??= queue.project(listener)) : listener;
-    const execution = toolExecution(this);
-    const projected = execution?.ids.project(event, nestedBinding(this.sessionManager)) ?? event;
-    if (projected.type === 'message_end' && projected.message.role === 'toolResult' && hasEditedBody(projected.message)) {
-      const edited = { ...projected, message: { ...projected.message, piNResultBody: true } };
-      return deliver(edited);
-    }
-    if (event.type === 'tool_execution_end' && event.isError && execution?.fileMutationApplied(event.result, event.toolCallId)) {
-      const applied = { ...projected, piNFileMutationApplied: true };
-      return deliver(applied);
-    }
-    deliver(projected);
-  });
-};
+// Install before the CLI can subscribe or start extensions. A separate session
+// created by an extension never enters this factory, even in the same process.
+export function bindHostSession(session: AgentSession, host: HostBinding = {}) {
+  if (scopedSessions.has(session)) return;
+  const { bindExtensions, subscribe } = session;
+  const queue = bindSessionLoops(session, host);
+  sessionsByManager.set(session.sessionManager, session);
+  session.bindExtensions = async bindings => {
+    if (bindings.mode === 'rpc') host.bindCommands?.(session);
+    const start = () => {
+      const startup = bindToolExecution(session, bindings.mode, detachSessionJobs);
+      const bind = () => bindExtensions.call(session, bindings);
+      return startup ? startup(bind, () => stopStartupJobs(session)) : bind();
+    };
+    return host.retries ? bindWithExecutionRetries(session, start) : start();
+  };
+
+  // Subscribers can predate the first RPC binding or outlive a mode switch.
+  session.subscribe = listener => {
+    const deliver = queue.project(listener);
+    return subscribe.call(session, event => {
+      const execution = toolExecution(session);
+      const projected = execution?.ids.project(event, nestedBinding(session.sessionManager)) ?? event;
+      if (projected.type === 'message_end' && projected.message.role === 'toolResult' && hasEditedBody(projected.message)) {
+        const edited = { ...projected, message: { ...projected.message, piNResultBody: true } };
+        return deliver(edited);
+      }
+      if (event.type === 'tool_execution_end' && event.isError && execution?.fileMutationApplied(event.result, event.toolCallId)) {
+        const applied = { ...projected, piNFileMutationApplied: true };
+        return deliver(applied);
+      }
+      deliver(projected);
+    });
+  };
+}
+
+export async function createCliSession(options: Parameters<typeof createAgentSessionFromServices>[0]) {
+  const host = serviceOwners.get(options.services);
+  if (!host) throw new Error('Missing Pi CLI session owner');
+  const created = await createAgentSessionFromServices(options);
+  bindHostSession(created.session, host);
+  return created;
+}
 
 // A queued RPC steer transfers the current waits whether or not the host
 // uses queue identity tags. Pi can defer prompt() and replay the same callback.
@@ -905,88 +962,54 @@ function watchSteer(session: AgentSession, options?: PromptOptions): PromptOptio
   watching.add(preflightResult);
   return { ...options, preflightResult };
 }
-// The CLI owns its transport. Activation never replaces SDK class methods.
-let queueEnabled = 0;
-export function installQueueIdentity() {
-  queueEnabled++;
-  let active = true;
-  return () => {
-    if (active) queueEnabled--;
-    active = false;
-  };
-}
 
 type Listener = Parameters<AgentSession['subscribe']>[0];
-// The private queue envelope is removed before slash parsing or extension input
-// hooks. Async-local scope follows only that submission through async rewriting;
-// nested, unmarked extension submissions explicitly start an unowned scope.
-function createSessionQueue(session: AgentSession) {
+function createSessionQueue(session: AgentSession, host: HostBinding) {
   const identities = new WeakMap<object, QueueIdentity>();
-  const deferredInputs = new WeakMap<object, { requestId: string; text: string; planner: boolean }>();
-  const literalPrefix = '\0pi-n-literal-slash:';
-  const marker = /\n\n<pi-n-(node-|)steer-id>([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})<\/pi-n-\1steer-id>$/;
-  // The mailbox always specifies a lane, even when its message starts an
-  // idle turn. Opening prompts have no lane and their entire text is literal.
-  const hasQueueLane = (options?: PromptOptions) =>
-    options?.streamingBehavior === 'steer' || options?.streamingBehavior === 'followUp';
-  const wrap = <T extends (this: AgentSession, text: string, ...args: any[]) => Promise<any>>(original: T, mayDefer = false): T => function (this: AgentSession, text: string, ...args: any[]) {
-    // Pi defers prompt(text, options) during agent_settled and calls prompt
-    // again after the first promise returns. Carry identity on its private
-    // options object, without decoding already-cleaned user text a second time.
-    const saved = mayDefer && args[0] && typeof args[0] === 'object' ? deferredInputs.get(args[0]) : undefined;
-    const carried = saved?.text === text ? saved : undefined;
-    const source = mayDefer ? args[0]?.source : args[1]?.source;
-    // steer() and followUp() are themselves queue submissions. prompt()
-    // also carries ordinary messages and private, non-queue RPC actions.
-    const match = !carried && source === 'rpc' && (!mayDefer || hasQueueLane(args[0])) ? marker.exec(text) : null;
-    const requestId = carried?.requestId ?? match?.[2];
-    const planner = carried?.planner ?? (match?.[1] === '');
-    const scope = requestId ? { agent: this.agent, identities, requestId, planner, claimed: false, active: true } : undefined;
-    let input = match ? text.slice(0, match.index) : text;
-    // Install the watcher after preflight ordering has supplied its callback.
-    // Pi replays this exact options object after agent_settled.
-    if (mayDefer) args[0] = watchSteer(this, args[0]);
-    if (mayDefer && !carried && source === 'rpc' && input.startsWith(literalPrefix)) {
-      // Use Pi's literal sendUserMessage semantics. Disabling expansion alone
-      // would still let /goal's input hook dispatch pasted or multiline prose.
-      input = input.slice(literalPrefix.length);
-      args[0] = { ...args[0], expandPromptTemplates: false, source: 'extension' };
+  const deferredInputs = new WeakMap<PromptOptions, MailboxInput>();
+  const { prompt, clearQueue } = session;
+  async function markedPrompt(text: string, options?: PromptOptions, frame?: MailboxInput) {
+    // Pi may defer a prompt during agent_settled and replay the exact options
+    // object. Preserve its identity without tagging caller-owned options.
+    options = watchSteer(session, options);
+    if (frame) {
+      options = frame.literal ? { ...options, expandPromptTemplates: false, source: 'extension' } : { ...options };
+      deferredInputs.set(options, frame);
     }
-    if (mayDefer && requestId) {
-      // Key the exact options object that Pi will save for a deferred prompt.
-      const options = { ...args[0] };
-      deferredInputs.set(options, { requestId, text: input, planner });
-      args[0] = options;
-    }
+    const scope = frame?.kind === 'queue' ? {
+      agent: session.agent, identities, requestId: frame.requestId, planner: frame.planner, claimed: false, active: true,
+    } : undefined;
     try {
-      return queueInput.run(scope, () => original.call(this, input, ...args))
-        .finally(() => { if (scope) scope.active = false; });
-    } catch (error) {
+      await queueInput.run(scope, () => prompt.call(session, text, options));
+    } finally {
       if (scope) scope.active = false;
-      throw error;
     }
-  } as T;
-  const { prompt, steer, followUp, clearQueue } = session;
-  const markedPrompt = wrap(prompt, true);
+  }
   let preflight: Promise<boolean> | undefined;
   // pi-goal-rail launches a nested, fire-and-forget sendUserMessage. Bind the
   // RPC receipt to that actual turn, including auth errors and queue ordering.
-  const dispatch: AgentSession['prompt'] = async function (this: AgentSession, text, options) {
+  const dispatch = async function (this: AgentSession, text: string, options?: PromptOptions) {
     const goal = goals.getStore();
     if (goal?.session === this && !goal.run && options?.source === 'extension' && text === goal.task) {
-      goal.run = markedPrompt.call(this, text, { ...options, preflightResult(disposition) {
+      goal.run = markedPrompt(text, { ...options, preflightResult(disposition) {
         if (disposition !== 'started') throw new Error('Goal did not start');
         goal.started();
       } });
       // The outer RPC owns this promise; don't also emit a send_user_message error.
       return;
     }
-    if (options?.source !== 'rpc' || deferredInputs.has(options)) return markedPrompt.call(this, text, options);
+    const carried = options && deferredInputs.get(options);
+    if (options?.source !== 'rpc' || carried) return markedPrompt(text, options, carried);
+    const frame = host.transport === 'mailbox' ? decodeMailboxFrame(text) : undefined;
+    if (frame?.kind === 'refresh' || frame?.kind === 'promote') throw new Error('Expected a home draft');
+    const input = frame?.kind === 'text' || frame?.kind === 'queue' ? frame : undefined;
+    if (input) text = input.text;
+    const action = frame?.kind === 'send' || frame?.kind === 'withdraw' ? frame : undefined;
     // Pi runs RPC input hooks concurrently. Reserve a place before awaiting the
     // previous input, but don't serialize model replies or extension commands.
     const previous = preflight;
     const opening = options.streamingBehavior === undefined;
-    if (opening || (hasQueueLane(options) && marker.test(text))) {
+    if (!action && (opening || input?.kind === 'queue')) {
       const { promise, resolve } = Promise.withResolvers<boolean>();
       preflight = promise;
       const finish = (allowNext: boolean) => {
@@ -999,7 +1022,7 @@ function createSessionQueue(session: AgentSession) {
         // A rejected opening cancels its waiting steers. An individual steer
         // failing its own preflight must not discard subsequent messages.
         allowNext = !opening;
-        const task = goalTask(text, process.env.PI_N_MODE === 'planner');
+        const task = input?.literal ? undefined : goalTask(text, process.env.PI_N_MODE === 'planner');
         const command = task === undefined ? undefined : this.extensionRunner.getCommand('goal');
         if (command?.sourceInfo.path === bundledGoalRail) {
           if (!opening || !task) throw new Error('Use /goal <task> in an idle conversation');
@@ -1012,23 +1035,17 @@ function createSessionQueue(session: AgentSession) {
           if (!launch.run) throw new Error('Goal did not start');
           return await launch.run;
         }
-        return await markedPrompt.call(this, text, { ...options, preflightResult(disposition) {
+        return await markedPrompt(text, { ...options, preflightResult(disposition) {
           options.preflightResult?.(disposition);
           finish(true);
-        } });
+        } }, input);
       } finally {
         finish(allowNext);
       }
     }
     if (previous && !(await previous)) throw new Error('Pi rejected the initial prompt');
-    // Only Pi^n's backend sends this private RPC option. Using the stock RPC
-    // prompt response keeps process handoff and reply ordering on the same pipe.
-    if (String(options.streamingBehavior) !== 'pi-n-queue-action') {
-      return markedPrompt.call(this, text, options);
-    }
-    const command = /^(withdraw|send) ([\da-f-]{36})$/.exec(text);
-    if (!command) throw new Error('Invalid queued message action');
-    const [, action, requestId] = command;
+    if (!action) return markedPrompt(text, options, input);
+    const { requestId } = action;
     const picked = takeUnreadQueueItem(this.agent, message => identities.get(message)?.requestId === requestId);
     if (!picked) throw new Error('This message is no longer queued');
     const { message, steering, later } = picked;
@@ -1039,7 +1056,7 @@ function createSessionQueue(session: AgentSession) {
     const labels = display();
     const index = labels.length - 1 - later;
     if (labels[index] === promptText) labels.splice(index, 1);
-    if (action === 'withdraw') {
+    if (action.kind === 'withdraw') {
       this['_emitQueueUpdate']();
       options.preflightResult?.('handled');
       return;
@@ -1085,7 +1102,7 @@ function createSessionQueue(session: AgentSession) {
         const identity = identities.get(event.message);
         if (identity) return listener({ piNRequestId: identity.requestId, ...event } as unknown as typeof event);
       }
-      if (!queueEnabled) {
+      if (!host.transport) {
         streamingAssistant = false;
         return listener(event);
       }
@@ -1118,19 +1135,96 @@ function createSessionQueue(session: AgentSession) {
     };
   }
   return {
-    prompt: dispatch, steer: wrap(steer), followUp: wrap(followUp), project,
+    prompt: dispatch, project, enabled: () => !!host.transport,
     identity: (message: object) => identities.get(message),
     deferred: (options?: PromptOptions) => !!options && deferredInputs.has(options),
     clear: () => clearUnreadQueue(session.agent, () => clearQueue.call(session), identities),
   };
 }
 
-let preparedCli: Promise<[typeof import('../pi/packages/coding-agent/src/cli/setup.ts'), typeof import('../pi/packages/coding-agent/src/index.ts')]> | undefined;
+// Upstream constructs these managers internally, including on session changes.
+// ESM query URLs give the host private constructors. Ordinary SDK imports keep
+// their own classes even when an extension starts another session in-process.
+const piSource = new URL('../pi/packages/coding-agent/src/', import.meta.url);
+const piModule = (path: string) => new URL(path, piSource).href;
+const hostModule = (path: string) => piModule(path) + '?pi-n';
+export type SessionManager = SdkSessionManager;
+let hostManagers: ReturnType<typeof createHostManagers> | undefined;
+
+// A workspace tool can be loaded by Pi's extension loader on its own. Only
+// native host entrypoints need file or package managers and their policies.
+export function getHostManagers() {
+  return hostManagers ??= createHostManagers();
+}
+
+async function createHostManagers() {
+  const [sessionModule, packageModule] = await Promise.all([
+    import(hostModule('core/session-manager.ts')),
+    import(hostModule('core/package-manager.ts')),
+  ]);
+  const SessionManager: typeof SdkSessionManager = sessionModule.SessionManager;
+  const DefaultPackageManager: typeof SdkPackageManager = packageModule.DefaultPackageManager;
+  if (SessionManager === SdkSessionManager || DefaultPackageManager === SdkPackageManager) {
+    throw new Error('Piⁿ requires isolated Pi managers');
+  }
+  bindSessionFiles(SessionManager);
+  // Restrict fallback only for the host's managed package directory.
+  DefaultPackageManager.prototype['getLegacyGlobalNpmInstallPath'] = () => undefined;
+  return { SessionManager, DefaultPackageManager };
+}
+
+// Pi's main() has no service factory option. Link only the CLI and the
+// import paths to its manager constructors. Leave SDK, extension, tool and
+// provider modules on their ordinary URLs. No hooks remain at execution time.
+async function loadHostCli() {
+  await getHostManagers();
+  const entry = hostModule('main.ts');
+  const bindings = new URL('./pi-cli-services.ts', import.meta.url).href;
+  const commands = ['main.ts', 'cli/auth-check.ts', 'package-manager-cli.ts'];
+  const commandUrls = new Set(commands.map(hostModule));
+  const paths = [
+    ...commands, 'core/agent-session-runtime.ts', 'core/export-html/index.ts',
+    'modes/index.ts', 'modes/interactive/interactive-mode.ts', 'core/session-manager.ts',
+    'core/agent-session-services.ts', 'core/resource-loader.ts', 'core/package-manager.ts',
+  ];
+  const scoped = new Map(paths.map(path => [piModule(path), hostModule(path)]));
+  const parents = new Set(scoped.values());
+  let linked = false;
+  const hooks = registerHooks({
+    resolve(specifier, context, nextResolve) {
+      const parent = context.parentURL;
+      if (!parent || !parents.has(parent) || !specifier.startsWith('.')) return nextResolve(specifier, context);
+      const target = new URL(specifier, parent).href;
+      if (parent === entry && target === piModule('core/agent-session-services.ts')) {
+        linked = true;
+        return { url: bindings, shortCircuit: true };
+      }
+      if (commandUrls.has(parent) &&
+          (target === piModule('core/model-runtime.ts') || target === piModule('core/settings-manager.ts'))) {
+        return { url: bindings, shortCircuit: true };
+      }
+      const url = scoped.get(target);
+      return url ? { url, shortCircuit: true } : nextResolve(specifier, context);
+    },
+  });
+  try {
+    const [cli, services]: [typeof import('../pi/packages/coding-agent/src/main.ts'),
+      typeof import('../pi/packages/coding-agent/src/core/agent-session-services.ts')] = await Promise.all([
+      import(entry), import(hostModule('core/agent-session-services.ts')),
+    ]);
+    if (!linked) throw new Error('Unsupported Pi CLI session services binding');
+    return { main: cli.main, createServices: services.createAgentSessionServices };
+  } finally {
+    hooks.deregister();
+  }
+}
+
+let preparedCli: Promise<[typeof import('../pi/packages/coding-agent/src/cli/setup.ts'), Awaited<ReturnType<typeof loadHostCli>>]> | undefined;
 // Import/code preparation only: no resources, extensions, sessions or model calls.
 export function preparePiCli() {
   return preparedCli ??= Promise.all([
     import('../pi/packages/coding-agent/src/cli/setup.ts'),
-    import('../pi/packages/coding-agent/src/index.ts'),
+    loadHostCli(),
   ]).catch(error => {
     preparedCli = undefined;
     throw error;
@@ -1138,30 +1232,26 @@ export function preparePiCli() {
 }
 // Only the Rust-owned home RPC can promote a draft. The ordinary standalone
 // command host never receives this capability.
-export async function runPiCommandCli(args: string[], options: MainOptions = {},
+export async function runPiCommandCli(args: string[], discover: CliDiscovery,
   home?: {
     promote: (binding: unknown, session: AgentSession) => Promise<string>;
-    refresh: () => Promise<{ extensions: string[]; skills: string[] } | undefined>;
+    refresh: () => Promise<boolean>;
   }) {
   // The RPC host handles new/switch/fork on AgentSessionRuntime. Let Pi
   // cancel those actions at its public boundary, including on /reload.
-  const guardName = 'pi-n-command-session';
   let live = false;
   const cancel = () => live ? undefined : { cancel: true };
   const restore: (() => void)[] = [];
   const release = () => { for (const reset of restore.splice(0)) reset(); };
-  const guard: InlineExtension = { name: guardName, hidden: true, factory(pi) {
+  const guard: InlineExtension = { name: 'pi-n-command-session', hidden: true, factory(pi) {
     pi.on('session_before_switch', cancel);
     pi.on('session_before_fork', cancel);
     pi.on('session_before_tree', cancel);
     pi.on('session_before_compact', cancel);
   } };
   function bind(session: AgentSession) {
-    // File extensions can receive session_start before inline extensions.
-    // Identify the command host before dispatch, even if another SDK session
-    // is created in the same async scope. A reload retains the same session.
+    // A reload retains the same session. Promotion permanently drops the guard.
     if (live || restore.length) return;
-    if (!session.resourceLoader.getExtensions().extensions.some(ext => ext.path === `<inline:${guardName}>`)) return;
     const blocked = () => { throw new Error('This operation requires an active conversation.'); };
     function replace<T extends object, K extends keyof T>(target: T, key: K, value: T[K]) {
       const own = Object.getOwnPropertyDescriptor(target, key);
@@ -1183,24 +1273,18 @@ export async function runPiCommandCli(args: string[], options: MainOptions = {},
     });
     const prompt = session.prompt;
     replace(session, 'prompt', async function (this: AgentSession, text, promptOptions) {
-      const action = String(promptOptions?.streamingBehavior);
-      if (home && promptOptions?.source === 'rpc' && (action === 'pi-n-promote' || action === 'pi-n-refresh')) {
+      const action = home && promptOptions?.source === 'rpc' ? decodeMailboxFrame(text) : undefined;
+      if (home && (action?.kind === 'promote' || action?.kind === 'refresh')) {
         const manager = this.sessionManager;
         if (!this.isIdle || manager.isPersisted() || this.messages.some(message => message.role === 'user' || message.role === 'assistant')) {
           throw new Error('Expected an idle draft');
         }
-        if (action === 'pi-n-refresh') {
-          const paths = await home.refresh();
-          if (paths) {
-            // Pi disables automatic discovery for our explicit allowlist. Feed
-            // its reload mechanism the updated CLI paths, not just the old set.
-            Object.assign(this.resourceLoader, { additionalExtensionPaths: paths.extensions, additionalSkillPaths: paths.skills });
-            await this.reload();
-          }
-          promptOptions.preflightResult?.('handled');
+        if (action.kind === 'refresh') {
+          if (await home.refresh()) await this.reload();
+          promptOptions?.preflightResult?.('handled');
           return;
         }
-        const directory = await home.promote(JSON.parse(text), this);
+        const directory = await home.promote(action.binding, this);
         const header = manager.getHeader()!;
         if (!directory || header.id !== process.env.PI_N_ACTIVE_RUN_ID) throw new Error('Draft session identity mismatch');
         // Enable Pi's ordinary first-message flush on the *same* manager. No
@@ -1211,7 +1295,7 @@ export async function runPiCommandCli(args: string[], options: MainOptions = {},
         markNewSession(manager);
         release();
         live = true;
-        promptOptions.preflightResult?.('handled');
+        promptOptions?.preflightResult?.('handled');
         return;
       }
       // Pi only dispatches slash commands with expansion enabled and a literal
@@ -1222,9 +1306,9 @@ export async function runPiCommandCli(args: string[], options: MainOptions = {},
     });
   }
   try {
-    await commandBinding.run(bind, () => runPiCli(args, {
-      ...options, extensionFactories: [guard, ...(options.extensionFactories ?? [])],
-    }));
+    await runPiCli(args, {
+      discover, mailbox: !!home, bindCommands: bind, extensionFactories: [guard],
+    });
   } finally { release(); }
 }
 
@@ -1236,16 +1320,116 @@ export async function loadPlannerFactory(path: string) {
     .import<import('../pi/packages/coding-agent/src/index.ts').ExtensionFactory>(path, { default: true });
 }
 
-export { SessionManager };
 export const PI_N_SESSION_FORMAT = 1;
 
-export function assertCurrentPiSettings(settings: Record<string, any>) {
-  if (!settings || typeof settings !== 'object' || Array.isArray(settings)) return;
-  if (['queueMode', 'websockets', 'apiKeys', 'showCacheMissNotices'].some(key => Object.hasOwn(settings, key)) ||
-      (settings.skills !== null && typeof settings.skills === 'object' && !Array.isArray(settings.skills)) ||
-      (settings.retry && typeof settings.retry === 'object' && Object.hasOwn(settings.retry, 'maxDelayMs'))) {
-    throw new Error('Unsupported Pi settings format; update settings explicitly before using Pi^n');
+function checkSettingsFile(path: string) {
+  if (!existsSync(path)) return;
+  try { assertCurrentPiSettings(JSON.parse(readFileSync(path, 'utf8').replace(/^\uFEFF/, ''))); }
+  catch (error) {
+    // Pi owns syntax and filesystem diagnostics.
+    if (!(error instanceof SyntaxError || (error as NodeJS.ErrnoException).code)) throw error;
   }
+}
+
+// Package commands and sign-in also use settings without creating a session.
+// Put the same guard under every CLI manager's file lock. An approval can
+// happen later, after the pre-trust extensions have supplied their decision.
+export function createCliSettings(cwd: string, agentDir = getAgentDir(),
+  options: Parameters<typeof SettingsManager.create>[2] = {}) {
+  const checkProject = () => checkSettingsFile(join(resolvePiPath(cwd), '.pi', 'settings.json'));
+  if (options.projectTrusted) checkProject();
+  const storage = new FileSettingsStorage(cwd, agentDir);
+  const settings = SettingsManager.fromStorage(guardPiSettingsStorage(storage, options.projectTrusted === undefined), options);
+  const setTrusted = settings.setProjectTrusted.bind(settings);
+  settings.setProjectTrusted = trusted => {
+    if (trusted && !settings.isProjectTrusted()) checkProject();
+    setTrusted(trusted);
+  };
+  return settings;
+}
+
+// Pi chooses the session directory and trust before requesting services.
+// Merge only host policy into public SDK options. Pi constructs and reloads
+// its own loader, resolves built-in replacements and applies CLI exclusions.
+export type CliResourceContext = { cwd: string; settingsManager: SettingsManager };
+type CliDiscovery = (context: CliResourceContext) => Promise<{ extensions: string[]; skills: string[]; extensionFactories: InlineExtension[] }>;
+const launches = new WeakMap<InlineExtension, {
+  discover?: CliDiscovery;
+  host: HostBinding;
+}>();
+
+export async function createCliSessionServices(options: Parameters<typeof createAgentSessionServices>[0]) {
+  const { cwd, agentDir = getAgentDir(), resourceLoaderOptions: loader } = options;
+  const owner = loader?.extensionFactories?.find(input => launches.has(input));
+  const launch = owner && launches.get(owner);
+  if (!launch || !options.settingsManager) throw new Error('Missing Pi CLI service owner');
+  const { settingsManager } = options;
+  const context = { cwd, settingsManager };
+  const { discover } = launch;
+  const additions = await discover?.(context);
+  // Pi keeps these SDK option arrays for the lifetime of this loader.
+  // Explicit command-line resources retain their order on every refresh.
+  const explicitExtensions = loader?.additionalExtensionPaths ?? [];
+  const explicitSkills = loader?.additionalSkillPaths ?? [];
+  const extensions = [...explicitExtensions, ...(additions?.extensions ?? [])];
+  const skills = [...explicitSkills, ...(additions?.skills ?? [])];
+  async function refreshPaths() {
+    if (!discover) return;
+    const next = await discover(context);
+    extensions.splice(explicitExtensions.length, extensions.length, ...next.extensions);
+    skills.splice(explicitSkills.length, skills.length, ...next.skills);
+  }
+
+  const reloadOptions = options.resourceLoaderReloadOptions;
+  const resolveTrust = reloadOptions?.resolveProjectTrust;
+  const [, { createServices }] = await preparePiCli();
+  const services = await createServices({
+    ...options, settingsManager,
+    modelRuntime: options.modelRuntime ?? await createPiNModelRuntime({
+      authPath: join(agentDir, 'auth.json'), modelsPath: join(agentDir, 'models.json'), signal: options.modelRuntimeSignal,
+    }),
+    resourceLoaderOptions: !additions ? loader : {
+      ...loader, noExtensions: true, noSkills: true,
+      additionalExtensionPaths: extensions, additionalSkillPaths: skills,
+      extensionFactories: [...(loader?.extensionFactories ?? []), ...additions.extensionFactories],
+    },
+    resourceLoaderReloadOptions: !resolveTrust ? reloadOptions : {
+      ...reloadOptions,
+      async resolveProjectTrust(input) {
+        // Pi runs the pre-trust pass without project code. Re-evaluate paths
+        // only after Pi has allowed this project and before its final pass.
+        const approved = await resolveTrust(input);
+        if (approved) {
+          settingsManager.setProjectTrusted(true);
+          await refreshPaths();
+        }
+        return approved;
+      },
+    },
+  });
+  if (discover) {
+    // Decorate the SDK's public ResourceLoader, keeping the native instance,
+    // its event bus and all SDK methods intact. Only paths change on reload.
+    const source = services.resourceLoader;
+    services.resourceLoader = {
+      getExtensions: () => source.getExtensions(),
+      getSkills: () => source.getSkills(),
+      getPrompts: () => source.getPrompts(),
+      getThemes: () => source.getThemes(),
+      getAgentsFiles: () => source.getAgentsFiles(),
+      getSystemPrompt: () => source.getSystemPrompt(),
+      getSystemPromptSource: () => source.getSystemPromptSource(),
+      getAppendSystemPrompt: () => source.getAppendSystemPrompt(),
+      getAppendSystemPromptSources: () => source.getAppendSystemPromptSources(),
+      extendResources: paths => source.extendResources(paths),
+      async reload(options) {
+        await refreshPaths();
+        await source.reload(options);
+      },
+    };
+  }
+  serviceOwners.set(services, launch.host);
+  return services;
 }
 
 // Run before Pi's CLI or resource loading. These inputs would otherwise be
@@ -1257,16 +1441,7 @@ export function assertCurrentPiDirectories(cwd: string, agentDir: string, projec
     // Startup moves commands regardless of project trust. Settings only become
     // input when the SDK is allowed to load their scope.
     if (existsSync(join(directory, 'commands'))) throw new Error('Unsupported Pi commands directory; use prompts/');
-    const settings = join(directory, 'settings.json');
-    if (readSettings && existsSync(settings)) {
-      let parsed;
-      try { parsed = JSON.parse(readFileSync(settings, 'utf8').replace(/^\uFEFF/, '')); }
-      catch (error) {
-        if (error instanceof SyntaxError || (error as NodeJS.ErrnoException).code) continue;
-        throw error;
-      }
-      assertCurrentPiSettings(parsed);
-    }
+    if (readSettings) checkSettingsFile(join(directory, 'settings.json'));
   }
   if (existsSync(agentDir)) for (const name of readdirSync(agentDir).filter(name => name.endsWith('.jsonl'))) {
     let value;
@@ -1367,7 +1542,7 @@ export function exportPiSessionBranch(path: string, sessionId: string, runId: st
     seen.add(e.id);
   }
   if (!seen.size) throw new Error('Pi session has no entries yet');
-  return serializeSessionBranch(SessionManager.inMemory(header.cwd, undefined, entries));
+  return serializeSessionBranch(SdkSessionManager.inMemory(header.cwd, undefined, entries));
 }
 
 export function assertCurrentSessionFile(path: string) {
@@ -1376,82 +1551,96 @@ export function assertCurrentSessionFile(path: string) {
   assertCurrentSessionHeader(header);
 }
 
-// open() may read and repair a file before constructing its manager when
-// the header exceeds Pi's scan limit. Check ownership before that first read.
-const openSession = SessionManager.open;
-SessionManager.open = function (path, ...args) {
-  const resolved = resolvePiPath(path);
-  if (existsSync(resolved)) assertCurrentSessionFile(resolved);
-  return openSession.call(this, resolved, ...args);
-};
-// continueRecent and setSessionFile bypass open(). An empty existing file
-// would otherwise be initialized before any entry-level check could run.
-const sessionPrototype = SessionManager.prototype;
-const setSessionFile = sessionPrototype['_setSessionFile'];
-sessionPrototype['_setSessionFile'] = function (path, ...args) {
-  const resolved = resolvePiPath(path);
-  if (existsSync(resolved)) assertCurrentSessionFile(resolved);
-  return setSessionFile.call(this, resolved, ...args);
-};
-// Check exactly what Pi is about to migrate, including preloaded entries.
-// A headerless in-memory tree gets a new header from Pi.
-const loadEntries = sessionPrototype['_loadEntries'];
-sessionPrototype['_loadEntries'] = function (entries, ...args) {
-  const persisted = this.isPersisted();
-  const header = persisted ? entries[0] : entries.find(entry => entry.type === 'session');
-  if (persisted || header) assertCurrentSessionHeader(header);
-  return loadEntries.call(this, entries, ...args);
-};
-const newSession = SessionManager.prototype.newSession;
-SessionManager.prototype.newSession = function (...args) {
-  const result = newSession.apply(this, args);
-  markNewSession(this);
-  return result;
-};
-const createBranchedSession = sessionPrototype.createBranchedSession;
-sessionPrototype.createBranchedSession = function (...args) {
-  assertCurrentSessionHeader(this.getHeader());
-  const ownRewrite = Object.getOwnPropertyDescriptor(this, '_rewriteFile');
-  const rewrite = this['_rewriteFile'];
-  // This synchronous SDK operation constructs a fresh header itself. Tag that
-  // header before its first write, without changing the SDK's branch algorithm.
-  if (this.isPersisted()) this['_rewriteFile'] = () => {
-    markNewSession(this);
-    return rewrite.call(this);
+function bindSessionFiles(SessionManager: typeof SdkSessionManager) {
+  // open() may read and repair a file before constructing its manager when
+  // the header exceeds Pi's scan limit. Check ownership before that first read.
+  const openSession = SessionManager.open;
+  SessionManager.open = function (path, ...args) {
+    const resolved = resolvePiPath(path);
+    if (existsSync(resolved)) assertCurrentSessionFile(resolved);
+    return openSession.call(this, resolved, ...args);
   };
-  try {
-    const result = createBranchedSession.apply(this, args);
-    markNewSession(this); // In-memory and not-yet-flushed branches do not rewrite.
+  // continueRecent and setSessionFile bypass open(). An empty existing file
+  // would otherwise be initialized before any entry-level check could run.
+  const sessionPrototype = SessionManager.prototype;
+  const setSessionFile = sessionPrototype['_setSessionFile'];
+  sessionPrototype['_setSessionFile'] = function (path, ...args) {
+    const resolved = resolvePiPath(path);
+    if (existsSync(resolved)) assertCurrentSessionFile(resolved);
+    return setSessionFile.call(this, resolved, ...args);
+  };
+  // Check exactly what Pi is about to migrate, including preloaded entries.
+  // A headerless in-memory tree gets a new header from Pi.
+  const loadEntries = sessionPrototype['_loadEntries'];
+  sessionPrototype['_loadEntries'] = function (entries, ...args) {
+    const persisted = this.isPersisted();
+    const header = persisted ? entries[0] : entries.find(entry => entry.type === 'session');
+    if (persisted || header) assertCurrentSessionHeader(header);
+    // Current v3 sessions are append-only. Project the legacy envelope before
+    // Pi builds its index so compaction and extensions see the same clean turn
+    // as the provider. Do not touch exports, nested SDK sessions or other Runs.
+    const path = process.env.PI_N_PLANNER_LEGACY_REQUEST;
+    const run = process.env.PI_N_ACTIVE_RUN_ID;
+    if (path && run && persisted && process.env.PI_N_MODE === 'planner'
+        && header?.type === 'session' && header.id === run) {
+      const request = JSON.parse(readFileSync(path, 'utf8'));
+      if (request.runId === run && request.legacyPlannerSteers) {
+        entries = entries.map(entry => {
+          if (entry.type !== 'message' || entry.message?.role !== 'user') return entry;
+          const message = restoreLegacyPlannerMessage(entry.message, request.legacyPlannerSteers);
+          return message === entry.message ? entry : { ...entry, message };
+        });
+      }
+    }
+    return loadEntries.call(this, entries, ...args);
+  };
+  const newSession = SessionManager.prototype.newSession;
+  SessionManager.prototype.newSession = function (...args) {
+    const result = newSession.apply(this, args);
+    markNewSession(this);
     return result;
-  } finally {
-    if (ownRewrite) Object.defineProperty(this, '_rewriteFile', ownRewrite);
-    else Reflect.deleteProperty(this, '_rewriteFile');
-  }
-};
-SessionManager.forkFrom = function (source, cwd, directory, options) {
-  // Validate before upstream can create a target file. Seed the current header
-  // ourselves because upstream forkFrom constructs an unmarked Pi-only header.
-  // Pi's open() creates a new session for a missing path. A fork must fail.
-  const parentSession = resolvePiPath(source);
-  if (!existsSync(parentSession)) throw new Error('Cannot fork a missing session');
-  const original = SessionManager.open(parentSession);
-  assertCurrentSessionHeader(original.getHeader());
-  const target = SessionManager.create(cwd, directory, { ...options, parentSession });
-  const header = target.getHeader()!;
-  Object.assign(header, { piNInheritedEntries: original.getEntryCount() });
-  const path = target.getSessionFile()!;
-  mkdirSync(target.getSessionDir(), { recursive: true });
-  const fd = openSync(path, 'wx');
-  try {
-    writeFileSync(fd, `${JSON.stringify(header)}\n`);
-    for (const entry of original.getEntries()) writeFileSync(fd, `${JSON.stringify(entry)}\n`);
-  } finally { closeSync(fd); }
-  return SessionManager.open(path, target.getSessionDir());
-};
-
-// Let Pi resolve all managed packages. A missing user package must not
-// start a global npm/pnpm probe or load a different installation.
-DefaultPackageManager.prototype['getLegacyGlobalNpmInstallPath'] = () => undefined;
+  };
+  const createBranchedSession = sessionPrototype.createBranchedSession;
+  sessionPrototype.createBranchedSession = function (...args) {
+    assertCurrentSessionHeader(this.getHeader());
+    const ownRewrite = Object.getOwnPropertyDescriptor(this, '_rewriteFile');
+    const rewrite = this['_rewriteFile'];
+    // This synchronous SDK operation constructs a fresh header itself. Tag that
+    // header before its first write, without changing the SDK's branch algorithm.
+    if (this.isPersisted()) this['_rewriteFile'] = () => {
+      markNewSession(this);
+      return rewrite.call(this);
+    };
+    try {
+      const result = createBranchedSession.apply(this, args);
+      markNewSession(this); // In-memory and not-yet-flushed branches do not rewrite.
+      return result;
+    } finally {
+      if (ownRewrite) Object.defineProperty(this, '_rewriteFile', ownRewrite);
+      else Reflect.deleteProperty(this, '_rewriteFile');
+    }
+  };
+  SessionManager.forkFrom = function (source, cwd, directory, options) {
+    // Validate before upstream can create a target file. Seed the current header
+    // ourselves because upstream forkFrom constructs an unmarked Pi-only header.
+    // Pi's open() creates a new session for a missing path. A fork must fail.
+    const parentSession = resolvePiPath(source);
+    if (!existsSync(parentSession)) throw new Error('Cannot fork a missing session');
+    const original = SessionManager.open(parentSession);
+    assertCurrentSessionHeader(original.getHeader());
+    const target = SessionManager.create(cwd, directory, { ...options, parentSession });
+    const header = target.getHeader()!;
+    Object.assign(header, { piNInheritedEntries: original.getEntryCount() });
+    const path = target.getSessionFile()!;
+    mkdirSync(target.getSessionDir(), { recursive: true });
+    const fd = openSync(path, 'wx');
+    try {
+      writeFileSync(fd, `${JSON.stringify(header)}\n`);
+      for (const entry of original.getEntries()) writeFileSync(fd, `${JSON.stringify(entry)}\n`);
+    } finally { closeSync(fd); }
+    return SessionManager.open(path, target.getSessionDir());
+  };
+}
 
 // Pi's CLI pre-pass handles repeated overrides, relative paths and the
 // separator before parseArgs. Its API sets the environment synchronously;
@@ -1469,22 +1658,23 @@ export function resolvePiCliInput(args: string[]): { args: string[]; agentDir?: 
   }
 }
 
-export async function runPiCli(args: string[], options: MainOptions = {}) {
+export async function runPiCli(args: string[], {
+  discover, mailbox = false, bindCommands, ...options
+}: MainOptions & { discover?: CliDiscovery; mailbox?: boolean; bindCommands?: HostBinding['bindCommands'] } = {}) {
   const input = resolvePiCliInput(args);
-  // Explicitly untrusted project settings cannot configure this session.
-  // Startup migrations still inspect commands regardless of trust.
-  assertCurrentPiDirectories(process.cwd(), input.agentDir ?? resolveAgentDir(),
-    parsePiArgs(input.args).projectTrustOverride !== false);
+  // The CLI migrates global files and command directories before selecting
+  // the session. Check project settings only for the selected, trusted cwd.
+  assertCurrentPiDirectories(process.cwd(), input.agentDir ?? resolveAgentDir(), false);
   const [{ setupCli }, { main }] = await preparePiCli();
   setupCli();
-  // Use the same model overlay and context windows as the Provider/Auth host.
-  const create = ModelRuntime.create;
-  const restoreQueueIdentity = installQueueIdentity();
-  ModelRuntime.create = createPiNModelRuntime;
+  const policy = { ...executionRetryPolicy };
+  const host: HostBinding = { transport: mailbox ? 'mailbox' : 'rpc', retries: true, bindCommands };
+  launches.set(policy, { discover, host });
   try {
-    await main(args, { ...options, extensionFactories: [executionRetryPolicy, ...(options.extensionFactories ?? [])] });
+    await main(args, { ...options, extensionFactories: [policy, ...(options.extensionFactories ?? [])] });
   } finally {
-    ModelRuntime.create = create;
-    restoreQueueIdentity();
+    launches.delete(policy);
+    delete host.transport;
+    delete host.bindCommands;
   }
 }

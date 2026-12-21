@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { legacyPlannerReceipts, plannerMessageSteerId, plannerContentText, stripPlannerContext } from "../src/services/plannerText.ts";
-import { plannerSteerOwner, plannerSteerRows, planningOutputSteerIds, withoutPlannerSteerIdentity } from "../src/services/plannerSteers.ts";
+import { plannerSteerOwner, withoutSteerIdentity } from "../src/lib/steerDelivery.ts";
+import { plannerSteerRows, planningOutputSteerIds } from "../src/services/plannerSteers.ts";
 import { plannerSteerContext } from "../engine/planner-steer.ts";
 import { firstPlannerUserIsSteer, plannerHistoryMessageSources, plannerUserTurns, skipsFirstPersistedTurn, withoutLiveFirstTurn } from "../src/services/plannerUserTurns.ts";
 import type { ChatMessage, PlanningSummary } from "../src/types.ts";
@@ -266,16 +267,16 @@ test("editing or branching a steer starts a new turn without its delivery identi
   const steer = { id: "msg-1", role: "user" as const, text: "inspect",
     plannerSteerId: "12345678-1234-4234-8234-123456789abc", plannerSteerStatus: "consumed" as const,
     plannerSteerError: "stale" };
-  const edited = withoutPlannerSteerIdentity({ ...steer, text: "edited" });
+  const edited = withoutSteerIdentity({ ...steer, text: "edited" });
   assert.equal(edited.plannerSteerId, undefined);
   assert.equal(edited.plannerSteerStatus, undefined);
   assert.equal(edited.plannerSteerError, undefined);
   assert.equal(edited.text, "edited");
   assert.equal(steer.plannerSteerId, "12345678-1234-4234-8234-123456789abc", "the pending card is not mutated");
   const plain = { id: "msg-2", role: "user" as const, text: "goal" };
-  assert.equal(withoutPlannerSteerIdentity(plain), plain, "a message without identity is reused");
+  assert.equal(withoutSteerIdentity(plain), plain, "a message without identity is reused");
   const node = { ...plain, steerRequestId: "node-submission" };
-  assert.equal(withoutPlannerSteerIdentity(node).steerRequestId, undefined, "a Node edit must get a new submission ID too");
+  assert.equal(withoutSteerIdentity(node).steerRequestId, undefined, "a Node edit must get a new submission ID too");
   assert.equal(node.steerRequestId, "node-submission");
 });
 

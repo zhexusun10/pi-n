@@ -1,11 +1,11 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { nodeSteerReceipts, projectLiveSteerWithdrawals, projectWithdrawnSteers, inlineSteerKey, isPendingSteer, isUncommittedSteer, liveSteerConsumed, nodeInstructionText, numberSteers, steerFallbackPosition, steerRollbackKey, type InlineUserTurnWindow, type LiveSteerMarker } from "../src/lib/pendingSteers.ts";
+import { projectLiveSteerWithdrawals, projectWithdrawnSteers, isPendingSteer, isUncommittedSteer, liveSteerConsumed, numberSteers, steerFallbackPosition, type InlineUserTurnWindow, type LiveSteerMarker } from "../src/lib/pendingSteers.ts";
 import { matchRequestedUserTurn, stripPiImageDimensionHints } from "../src/services/plannerText.ts";
 import { parseTranscriptChunkLines } from "../src/services/transcriptParser.ts";
 import { ComposerDrafts } from "../src/services/composerDrafts.ts";
 import { ambientHookSummary } from "../src/services/ambientHookMessage.ts";
-import { newExecutionSteer } from "../src/services/plannerSteers.ts";
+import { inlineSteerKey, newExecutionSteer, nodeInstructionText, nodeSteerReceipts, steerRollbackKey } from "../src/lib/steerDelivery.ts";
 import { emptySnapshot, type ChatMessage } from "../src/types.ts";
 
 const steer = (id: string, text: string, executionId: string, extra: Partial<ChatMessage> = {}): ChatMessage => ({

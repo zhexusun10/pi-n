@@ -1,5 +1,5 @@
 import type { GraphEvent, Snapshot } from "../types";
-import { nodeSteerReceipts } from "../lib/pendingSteers";
+import { nodeSteerReceipts } from "../lib/steerDelivery";
 
 /** Index the projected (withdrawals already removed) log. Pending messages
  * belong to the current node snapshot, not to this event-array lifetime. */

@@ -15,7 +15,8 @@ before(async () => {
   await build({
     logLevel: "error",
     build: { outDir: directory, emptyOutDir: true, reportCompressedSize: false },
-    plugins: [{ name: "bundle-regression-metadata", generateBundle(_options, bundle) {
+    // Vite still rewrites preload dependencies during generateBundle. Inspect the emitted chunks.
+    plugins: [{ name: "bundle-regression-metadata", writeBundle(_options, bundle) {
       for (const item of Object.values(bundle)) if (item.type === "chunk") chunks.set(item.fileName, {
         fileName: item.fileName, size: Buffer.byteLength(item.code), isEntry: item.isEntry,
         imports: item.imports, dynamicImports: item.dynamicImports, modules: Object.keys(item.modules),
@@ -62,7 +63,7 @@ test("production entry keeps the graph and Markdown engines out of the initial J
     const modules = chunks.get(name).modules.map(id => id.replaceAll("\\", "/"));
     assert.ok(!modules.some(id => !/\.css(?:\?|$)/.test(id) && /\/node_modules\/(?:@xyflow\/|@xterm\/|katex\/|marked\/)/.test(id)),
       `${name} must not eagerly import the graph, terminal or Markdown engines`);
-    const deferred = /\/src\/(?:hooks\/useGraphElements|lib\/graphLayout|services\/(?:transcriptParser|codeModeGroups|ambientHook)|utils\/imageCompress|components\/ambient-hook\/AmbientHookDialog|components\/terminal\/WorkspaceTerminalHost)\.tsx?$/;
+    const deferred = /\/src\/(?:hooks\/useGraphElements|lib\/(?:graphLayout|pendingSteers)|services\/(?:transcriptParser|codeModeGroups|ambientHook|plannerSteers)|utils\/imageCompress|components\/ambient-hook\/AmbientHookDialog|components\/terminal\/WorkspaceTerminalHost)\.tsx?$/;
     for (const id of modules) assert.doesNotMatch(id, deferred, `${name} should defer ${id} until the feature is used`);
   }
   for (const name of startup) assert.doesNotMatch(name, /\/i18n-en-/);

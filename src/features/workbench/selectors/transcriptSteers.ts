@@ -1,7 +1,8 @@
 import type { ChatMessage } from "../../../types";
 import type { ConversationExecution, ConversationTurnShape } from "../../../services/conversationBranch";
 import type { ExecutionEventIndex } from "../../../services/executionIndex";
-import { inlineSteerKey, nodeInstructionText, steerFallbackPosition,
+import { inlineSteerKey, nodeInstructionText } from "../../../lib/steerDelivery";
+import { steerFallbackPosition,
   type InlineSteerAttachment, type InlineUserTurnWindow, type LiveSteerMarker } from "../../../lib/pendingSteers";
 import { retainedExecutionSteers } from "./conversationProjection";
 

@@ -1,5 +1,6 @@
 import type { ChatMessage, GraphNode, Snapshot } from "../../../types";
-import { numberSteers, steerRollbackKey } from "../../../lib/pendingSteers";
+import { numberSteers } from "../../../lib/pendingSteers";
+import { steerRollbackKey } from "../../../lib/steerDelivery";
 import {
   activeLocalNodeMessages, activeNodeEventFilter, buildConversationTurns, claimRecordedTurns,
   versionIndexForEdit, versionsForEdit, type ConversationExecution, type ConversationTurnShape,

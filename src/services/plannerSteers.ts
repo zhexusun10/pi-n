@@ -1,34 +1,8 @@
 import type { ChatMessage, GraphEvent } from "../types";
 import { plannerUserRows, type LegacyPlannerReceipts } from "./plannerText";
-import { createUuid } from "../lib/uuid";
 
 export type PlannerSteerStatus = "submitting" | "submitted" | "queued" | "accepted" | "consumed" | "handled" | "failed" | "unknown" | "withdrawn";
 export interface PlannerSteerRow { id: string; planningId?: string; message: ChatMessage; status: PlannerSteerStatus; error?: string }
-
-/** Steer delivery identity describes one submitted request. A copy that starts
- * a new turn (an edit, an activated version, or a restored branch) must not keep
- * either Planner or Node identity, or it could alias the old pending/withdrawn turn. */
-export function withoutPlannerSteerIdentity<T extends ChatMessage>(message: T): T {
-  if (!message.plannerSteerId && !message.steerRequestId) return message;
-  const { plannerSteerId: _id, plannerSteerStatus: _status, plannerSteerError: _error, steerRequestId: _nodeId, ...rest } = message;
-  return rest as T;
-}
-
-/** A live execution edit/version resend is a new delivery, not the old turn's
- * transport identity or its display occurrence. Keep history/version fields. */
-export function newExecutionSteer(message: ChatMessage, executionId: string, requestId = createUuid()): ChatMessage {
-  const { steerOrdinal: _ordinal, inlineSteerOrdinal: _inlineOrdinal, ...copy } = withoutPlannerSteerIdentity(message);
-  return { ...copy, delivery: "steered", executionId, steerRequestId: requestId };
-}
-
-/** Who owns the text of a Planner steer send. Exactly one surface may show an
- * instruction: the composer keeps one the Planner did not record (so it can be
- * edited and resent), while a recorded submission keeps its pending card and
- * clears the input. A failed RPC is a rejection, not a delivery. */
-export function plannerSteerOwner(send: { recorded: boolean; status?: string }): "composer" | "pending" {
-  if (!send.recorded) return "composer";
-  return send.status === "failed" ? "composer" : "pending";
-}
 
 const PLANNER_TURN_EVENTS = new Set([
   "created", "graph_revised", "planner_workspace_selected",

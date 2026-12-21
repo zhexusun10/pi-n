@@ -5,7 +5,7 @@ import { emptySnapshot, type ChatMessage, type GraphEvent, type Snapshot } from 
 import { indexExecutionEvents } from '../src/services/executionIndex.ts';
 import { projectNodeMessages, projectSerialTurns } from '../src/features/workbench/selectors/conversationProjection.ts';
 import { indexTranscriptSteers } from '../src/features/workbench/selectors/transcriptSteers.ts';
-import { inlineSteerKey } from '../src/lib/pendingSteers.ts';
+import { inlineSteerKey } from '../src/lib/steerDelivery.ts';
 
 test('Direct and node projections share message claims and transcript identity without leaking Merger steers', () => {
   const node = { id: 'merger', task: 'original' };

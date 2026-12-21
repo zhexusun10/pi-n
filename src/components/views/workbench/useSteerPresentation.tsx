@@ -10,9 +10,10 @@ import type { ExecutionEventIndex } from "../../../services/executionIndex";
 import { indexTranscriptSteers, type SteersForExecution } from "../../../features/workbench/selectors/transcriptSteers";
 import { AnimatedUserTurn } from "../../AnimatedUserTurn";
 import { createUuid } from "../../../lib/uuid";
+import { inlineSteerKey, nodeInstructionText, steerRollbackKey } from "../../../lib/steerDelivery";
 import {
-  projectLiveSteerWithdrawals, inlineSteerKey, isPendingSteer, isUncommittedSteer, liveSteerConsumed,
-  nodeInstructionText, steerRollbackKey, type InlineUserTurnWindow, type LiveSteerMarker,
+  projectLiveSteerWithdrawals, isPendingSteer, isUncommittedSteer, liveSteerConsumed,
+  type InlineUserTurnWindow, type LiveSteerMarker,
 } from "../../../lib/pendingSteers";
 import { EditableUserBubble } from "../ChatBubbles";
 

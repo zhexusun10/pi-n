@@ -1,17 +1,5 @@
 import type { ChatMessage, FileAttachment, ImageAttachment, Snapshot, GraphEvent } from "../types";
-
-/** The latest durable receipt wins even when the transcript is not mounted.
- * Never infer consumption from identical text or from a different execution. */
-export function nodeSteerReceipts(events: readonly GraphEvent[]) {
-  const receipts = new Map<string, GraphEvent>();
-  for (const event of events) {
-    if (event.type === "node_steer_status" && event.execution_id && event.request_id) {
-      receipts.set(`${event.execution_id}\u0000${event.request_id}`, event);
-    }
-  }
-  return (message: ChatMessage) => message.executionId && message.steerRequestId
-    ? receipts.get(`${message.executionId}\u0000${message.steerRequestId}`) : undefined;
-}
+import { nodeInstructionText } from "./steerDelivery";
 
 /** Remove only runtime-confirmed withdrawals, including their optimistic twins.
  * Submission ordinals count all accepted events; transcript ordinals count only
@@ -84,11 +72,6 @@ export function projectLiveSteerWithdrawals(markers: LiveSteerMarker[], events: 
     const shift = recalled.filter(value => value < ordinal).length;
     return [shift ? { ...marker, key: `${key}\u0000${ordinal - shift}`, occurrence: Math.max(1, marker.occurrence - shift) } : marker];
   });
-}
-
-/** A node instruction without the `[@node]` addressing prefix the bubble adds. */
-export function nodeInstructionText(text: string): string {
-  return text.replace(/^\[@[^\]]+\]\s*/, "").trim();
 }
 
 /** Distinguish repeated accepted/optimistic texts without depending on their
@@ -270,23 +253,4 @@ export function steerFallbackPosition(
   // A complete window proves this turn is still absent even if the execution
   // has just settled. Keep it at the tail while the final page catches up.
   return (running || complete) && isUncommittedSteer(message, windows) ? "after" : "before";
-}
-
-/** Presentation identity also counts attachment steers, without changing the
- * text-only ordinal used for safe pause recovery. */
-export function inlineSteerKey(message: ChatMessage): string | null {
-  if (message.delivery !== "steered" || !message.executionId) return null;
-  if (message.steerRequestId) return `${message.executionId}\u0000id:${message.steerRequestId}`;
-  if (message.inlineSteerOrdinal === undefined) return null;
-  return `${message.executionId}\u0000${nodeInstructionText(message.text)}\u0000${message.inlineSteerOrdinal}`;
-}
-
-/**
- * Stable identity for a steer across its optimistic card and its later durable
- * `Steered` event. Rolling back one form must also suppress the other.
- */
-export function steerRollbackKey(message: ChatMessage): string | null {
-  if (message.delivery !== "steered" || !message.executionId) return null;
-  if (message.steerRequestId) return `${message.executionId}\u0000id:${message.steerRequestId}`;
-  return `${message.executionId}\u0000${nodeInstructionText(message.text)}${message.steerOrdinal === undefined ? "" : `\u0000${message.steerOrdinal}`}`;
 }

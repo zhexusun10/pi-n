@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { useConversationTranscriptCache } from "../../hooks/useConversationTranscriptCache";
-import { steerRollbackKey } from "../../lib/pendingSteers";
+import { steerRollbackKey } from "../../lib/steerDelivery";
 import { resetPresentedCardIds } from "../../services/cardAnimations";
 import { ambientHookSummary } from "../../services/ambientHookMessage";
 import { ComposerDrafts, RunComposerDrafts } from "../../services/composerDrafts";

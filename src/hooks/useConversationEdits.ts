@@ -7,9 +7,9 @@ import { runtimeService } from "../services/runtime";
 import {
   applySelectedVersionToEntries, branchEditedMessageEntries, executionIdForMessage,
   executionIdForVersion, findBranchTargetIndex, nodeConversationExecutions, openingEditTime,
-  sessionEntriesAfterNodeEdit, stripNodePrefix,
+  sessionEntriesAfterNodeEdit,
 } from "../services/conversationBranch";
-import { newExecutionSteer, withoutPlannerSteerIdentity } from "../services/plannerSteers";
+import { newExecutionSteer, nodeInstructionText, withoutSteerIdentity } from "../lib/steerDelivery";
 import { selectedMergerNode } from "../lib/graphNodeIdentity";
 import { createUuid } from "../lib/uuid";
 
@@ -146,7 +146,7 @@ export function useConversationEdits({
     }
 
     const parsedExisting = parseMessageAttachmentsAndText(targetMsg.text, targetMsg.files, targetMsg.images);
-    const cleanExisting = stripNodePrefix(parsedExisting.cleanText);
+    const cleanExisting = nodeInstructionText(parsedExisting.cleanText);
 
     const attachmentPrefix = extractLeadingAttachmentPrefix(targetMsg.text);
     const oldBackendText = prependAttachmentPrefix(attachmentPrefix, cleanExisting);
@@ -154,7 +154,7 @@ export function useConversationEdits({
 
     const isPlannerHistoryInitial = routeType === "graph" && !targetMsg.node &&
       targetMsg.piMessageTimestamp === undefined && targetMsg.id.startsWith("planner-history-") &&
-      stripNodePrefix(targetMsg.text) === state.originalGoal.trim() &&
+      nodeInstructionText(targetMsg.text) === state.originalGoal.trim() &&
       !state.events.some(event => event.type === "conversation_branched" && event.planner_history_bytes !== undefined);
     const isInitialGoal = targetMsg.id === "msg-initial-goal" || isPlannerHistoryInitial || (!targetMsg.node && (
       (sessionEntries.length > 0 && sessionEntries[0].id === targetMsg.id) ||
@@ -173,7 +173,7 @@ export function useConversationEdits({
         setError(t("无法定位要切换的对话版本，请重新加载对话后重试。"));
         return false;
       }
-      const selectedText = stripNodePrefix(selectedVersionData.text);
+      const selectedText = nodeInstructionText(selectedVersionData.text);
       if (!selectedText && !selectedVersionData.images?.length) return false;
 
       if (isMergerMessage) {
@@ -193,7 +193,7 @@ export function useConversationEdits({
           setError(t("merger 已结束，只能查看执行记录"));
           return false;
         }
-        let selectedMessage: ChatMessage = withoutPlannerSteerIdentity({
+        let selectedMessage: ChatMessage = withoutSteerIdentity({
           ...targetMsg,
           text: selectedText,
           images: selectedVersionData.images,
@@ -233,7 +233,7 @@ export function useConversationEdits({
       const selectedExecution = selectedExecutionId
         ? state.executions.find(item => item.id === selectedExecutionId)
         : undefined;
-      const selectedMessage = withoutPlannerSteerIdentity({
+      const selectedMessage = withoutSteerIdentity({
         ...targetMsg,
         text: selectedText,
         images: selectedVersionData.images,
@@ -324,7 +324,7 @@ export function useConversationEdits({
         ...(current.versions ?? [{ id: "v1", text: current.text, files: current.files, images: current.images, timestamp: current.timestamp || Date.now() }]),
         { id: `v${Date.now()}`, text: backendGoal, files: parsedExisting.attachments, images: nextImages, timestamp: Date.now(), subsequentEntries: [] },
       ];
-      const updatedPlannerMessage: ChatMessage = withoutPlannerSteerIdentity({
+      const updatedPlannerMessage: ChatMessage = withoutSteerIdentity({
         ...current, id: current.id || targetMsg.id, parentId: previousEntry?.id ?? null,
         text: backendGoal, files: parsedExisting.attachments, images: nextImages, runId: state.runId,
         piMessageTimestamp: undefined,
@@ -449,7 +449,7 @@ export function useConversationEdits({
       const requestId = running ? createUuid() : undefined;
       const { rolledBackEntries } = branchEditedMessageEntries(
         baseEntries, targetMsg, cleanExisting, backendGoal, parsedExisting.attachments,
-        msg => running ? newExecutionSteer(msg, targetMerger.id, requestId) : withoutPlannerSteerIdentity({
+        msg => running ? newExecutionSteer(msg, targetMerger.id, requestId) : withoutSteerIdentity({
           ...msg, delivery: undefined, executionId: undefined,
         }),
         nextImages,
@@ -482,7 +482,7 @@ export function useConversationEdits({
       cleanExisting,
       backendGoal,
       parsedExisting.attachments,
-      msg => withoutPlannerSteerIdentity({
+      msg => withoutSteerIdentity({
         ...msg,
         delivery: state.nodes[targetMsg.node || selected]?.status === "completed" ? undefined : msg.delivery,
       }),

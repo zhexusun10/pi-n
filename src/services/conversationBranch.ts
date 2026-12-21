@@ -1,6 +1,5 @@
 import type { ChatMessage, ChatMessageVersion, Execution, FileAttachment, GraphEvent, ImageAttachment, Snapshot } from "../types";
-import { nodeInstructionText } from "../lib/pendingSteers";
-import { withoutPlannerSteerIdentity } from "./plannerSteers";
+import { nodeInstructionText, withoutSteerIdentity } from "../lib/steerDelivery";
 import { indexExecutionEvents } from "./executionIndex";
 
 export function openingEditTime(events: readonly GraphEvent[], type: "conversation_edited" | "planner_conversation_edited") {
@@ -8,10 +7,6 @@ export function openingEditTime(events: readonly GraphEvent[], type: "conversati
     const event = events[i];
     if (event.type === type && event.first_turn) return event.timestamp;
   }
-}
-
-export function stripNodePrefix(text: string): string {
-  return text.replace(/^\[@[^\]]+\]\s*/, "").trim();
 }
 
 function editBoundary(edit: GraphEvent, node: string | undefined, events: readonly GraphEvent[]): number {
@@ -85,7 +80,7 @@ export function localMessagesAfterEdit(
   const isActiveReplacement = (message: ChatMessage) =>
     edit.target === node &&
     Boolean(edit.instruction || edit.images?.length) &&
-    stripNodePrefix(message.text) === stripNodePrefix(edit.instruction ?? "") &&
+    nodeInstructionText(message.text) === nodeInstructionText(edit.instruction ?? "") &&
     (sourceIds.has(message.id) || Boolean(message.steerRequestId && sourceRequests.has(message.steerRequestId)));
   const matchesAbandonedEvent = (message: ChatMessage) =>
     !isActiveReplacement(message) &&
@@ -93,7 +88,7 @@ export function localMessagesAfterEdit(
   // An edited copy keeps its display ID after retiring its transport identity.
   // Follow the durable edit chain to distinguish equal text in different turns.
   const boundary = edit.target === node && edit.old_instruction !== undefined
-    ? messages.findIndex(message => stripNodePrefix(message.text) === edit.old_instruction &&
+    ? messages.findIndex(message => nodeInstructionText(message.text) === edit.old_instruction &&
       (!sourceIds.size || sourceIds.has(message.id) ||
         (message.steerRequestId && sourceRequests.has(message.steerRequestId))))
     : -1;
@@ -332,7 +327,7 @@ export function applySelectedVersionToEntries(
 ): ChatMessage[] {
   const index = findBranchTargetIndex(entries, targetMsg, cleanExisting);
   if (index < 0) return appendWhenMissing ? [...entries, selectedMessage] : [selectedMessage];
-  const subsequent = (subsequentEntries ?? []).map(withoutPlannerSteerIdentity);
+  const subsequent = (subsequentEntries ?? []).map(withoutSteerIdentity);
   return [...entries.slice(0, index), selectedMessage, ...subsequent];
 }
 
@@ -437,7 +432,7 @@ export function executionIdForMessage(state: Snapshot, event: GraphEvent): strin
 }
 
 export function executionIdForVersion(state: Snapshot, node: string, text: string): string | undefined {
-  const clean = stripNodePrefix(text);
+  const clean = nodeInstructionText(text);
   const edited = state.events.slice().reverse().find(event =>
     event.type === "conversation_edited" && event.target === node &&
     event.instruction?.trim() === clean);
@@ -567,7 +562,7 @@ function matchesRecordedTurn(message: ChatMessage, event: GraphEvent, ordinal: n
     return message.steerRequestId === event.request_id &&
       (event.type !== "steered" || !message.executionId || message.executionId === event.execution_id);
   }
-  if (message.text.replace(/^\[@[^\]]+\]\s*/, "").trim() !== (event.instruction ?? "").trim()) return false;
+  if (nodeInstructionText(message.text) !== (event.instruction ?? "").trim()) return false;
   if (ordinal === undefined || message.delivery !== "steered") return true;
   if (event.execution_id && message.executionId && message.executionId !== event.execution_id) return false;
   if (message.images?.length || message.files?.length || event.images?.length) return true;

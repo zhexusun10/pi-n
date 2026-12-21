@@ -5,10 +5,11 @@ import { resolveAgentDir } from './agent-dir.mjs';
 import {
   assertCurrentPiDirectories, createAgentSessionFromServices as createSession, createCliSettings,
   getAgentDir, persistDraft, linkPiCli, resolvePiCliInput, type AgentSession, type InlineExtension,
-  type MainOptions, type SettingsManager as PiSettings, type createAgentSessionServices as createServices,
+  type MainOptions, type createAgentSessionServices as createServices,
 } from './pi-compat.ts';
 import { createPiNModelRuntime } from './pi-provider-compat.ts';
 import { bindHostSession, type HostBinding } from './host-session.ts';
+import type { CliDiscovery } from './global-extensions.ts';
 import { executionRetryPolicy } from './retry-policy.ts';
 import { decodeMailboxFrame } from './rpc-prompt.ts';
 
@@ -35,8 +36,6 @@ export async function createAgentSessionFromServices(options: Parameters<typeof 
 // Pi chooses the session directory and trust before requesting services.
 // Merge only host policy into public SDK options. Pi constructs and reloads
 // its own loader, resolves built-in replacements and applies CLI exclusions.
-export type CliResourceContext = { cwd: string; settingsManager: PiSettings };
-type CliDiscovery = (context: CliResourceContext) => Promise<{ extensions: string[]; skills: string[]; extensionFactories: InlineExtension[] }>;
 const launches = new WeakMap<InlineExtension, {
   discover?: CliDiscovery;
   host: HostBinding;
@@ -49,8 +48,7 @@ export async function createAgentSessionServices(options: Parameters<typeof crea
   if (!launch || !options.settingsManager) throw new Error('Missing Pi CLI service owner');
   const { settingsManager } = options;
   const context = { cwd, settingsManager };
-  const { discover } = launch;
-  const additions = await discover?.(context);
+  const additions = await launch.discover?.(context);
   // Pi keeps these SDK option arrays for the lifetime of this loader.
   // Explicit command-line resources retain their order on every refresh.
   const explicitExtensions = loader?.additionalExtensionPaths ?? [];
@@ -58,8 +56,8 @@ export async function createAgentSessionServices(options: Parameters<typeof crea
   const extensions = [...explicitExtensions, ...(additions?.extensions ?? [])];
   const skills = [...explicitSkills, ...(additions?.skills ?? [])];
   async function refreshPaths() {
-    if (!discover) return;
-    const next = await discover(context);
+    if (!additions) return;
+    const next = await additions.refreshPaths(context);
     extensions.splice(explicitExtensions.length, extensions.length, ...next.extensions);
     skills.splice(explicitSkills.length, skills.length, ...next.skills);
   }
@@ -91,25 +89,14 @@ export async function createAgentSessionServices(options: Parameters<typeof crea
       },
     },
   });
-  if (discover) {
-    // Decorate the SDK's public ResourceLoader, keeping the native instance,
-    // its event bus and all SDK methods intact. Only paths change on reload.
+  if (additions) {
+    // Keep the loader and its full public API. Only the host-created
+    // instance needs a fresh list of paths before Pi performs a reload.
     const source = services.resourceLoader;
-    services.resourceLoader = {
-      getExtensions: () => source.getExtensions(),
-      getSkills: () => source.getSkills(),
-      getPrompts: () => source.getPrompts(),
-      getThemes: () => source.getThemes(),
-      getAgentsFiles: () => source.getAgentsFiles(),
-      getSystemPrompt: () => source.getSystemPrompt(),
-      getSystemPromptSource: () => source.getSystemPromptSource(),
-      getAppendSystemPrompt: () => source.getAppendSystemPrompt(),
-      getAppendSystemPromptSources: () => source.getAppendSystemPromptSources(),
-      extendResources: paths => source.extendResources(paths),
-      async reload(options) {
-        await refreshPaths();
-        await source.reload(options);
-      },
+    const reload = source.reload.bind(source);
+    source.reload = async options => {
+      await refreshPaths();
+      return reload(options);
     };
   }
   serviceOwners.set(services, launch.host);

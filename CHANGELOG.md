@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Reloading project extensions after changing the Harness default keeps the current session’s Code Mode selection. New commands and skills still appear on reload.
+
 ## [2.8.6] - 2026-12-21
 
 ### Changed

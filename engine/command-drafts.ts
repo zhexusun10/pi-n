@@ -4,14 +4,14 @@ import { readFileSync, statSync } from 'node:fs';
 import { isAbsolute } from 'node:path';
 import { bindBashOutputDirectory } from './bash-output-path.mjs';
 import { resolveAgentDir } from './agent-dir.mjs';
-import { executionResources, workspacePolicyName } from './global-extensions.ts';
+import { executionResources, workspacePolicyName, type ResourcePaths } from './global-extensions.ts';
 import { applySourceBinding, clearRunBinding } from './prepared-host.ts';
 import { loadPlannerFactory, parsePiArgs, type ExtensionAPI } from './pi-compat.ts';
 import { runPiCommandCli } from './pi-cli-services.ts';
 
 // Re-scan on an explicit menu refresh, not on each keystroke or model switch.
 // Re-reading an unchanged catalog must not restart stateful extensions.
-function catalogStamp({ extensions, skills }: Awaited<ReturnType<typeof executionResources>>) {
+function catalogStamp({ extensions, skills }: ResourcePaths) {
   const fingerprint = (path: string) => {
     const file = isAbsolute(path) ? statSync(path, { throwIfNoEntry: false }) : undefined;
     return [path, file?.mtimeMs, file?.size];
@@ -51,15 +51,23 @@ export async function runHomeSession(args: string[]) {
     };
   }
   let stamp = catalogStamp(resources);
-  let pending: typeof resources | undefined = resources;
+  let pending: ResourcePaths | undefined;
+  let initialBinding = true;
   await runPiCommandCli(args, async context => {
-    const current = pending ?? await executionResources(args, resolveAgentDir(), role, undefined, context);
-    pending = undefined;
-    stamp = catalogStamp(current);
-    return current;
+    if (!initialBinding) return executionResources(args, resolveAgentDir(), role, undefined, context);
+    initialBinding = false;
+    return {
+      ...resources,
+      async refreshPaths(live = context) {
+        const paths = pending ?? await resources.refreshPaths(live);
+        pending = undefined;
+        stamp = catalogStamp(paths);
+        return paths;
+      },
+    };
   }, {
     async refresh() {
-      const next = await executionResources(args, resolveAgentDir(), role);
+      const next = await resources.refreshPaths();
       if (catalogStamp(next) === stamp) return false;
       pending = next;
       return true;

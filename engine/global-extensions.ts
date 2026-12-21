@@ -14,7 +14,6 @@ import {
 import { createBashTimeoutBridge, loadBundledSimpleTimeout, type BashTimeoutBridge } from './bash-timeout.ts';
 import { composerCommandsExtension, rpcQueueExtension } from './rpc-extensions.ts';
 import { loadBundledWebSearch } from './web-search.ts';
-import type { CliResourceContext } from './pi-cli-services.ts';
 import { fastId, readExtensionPreferences } from './extension-preferences.mjs';
 import { hasConfiguredDedicatedSearchApiInDir, publicConsentInDir } from './search-credentials.mjs';
 import workspacePolicy, { createWorkspacePolicy } from './prompt-extension.ts';
@@ -319,6 +318,13 @@ export async function prepareHostExtensions(directory: string, role: string) {
 
 export type PreparedExtensions = Awaited<ReturnType<typeof prepareHostExtensions>>;
 
+export type CliResourceContext = { cwd: string; settingsManager: SettingsManager };
+export type ResourcePaths = { extensions: string[]; skills: string[] };
+export type CliDiscovery = (context: CliResourceContext) => Promise<ResourcePaths & {
+  extensionFactories: InlineExtension[];
+  refreshPaths(live: CliResourceContext): Promise<ResourcePaths>;
+}>;
+
 // Pi owns argv, explicit paths and project trust. The launch can prewarm a
 // Bash bridge for the first binding only. Session switches get fresh adapters.
 export function executionResourcePlan(input: string[], defaultDirectory: string, role = process.env.PI_N_MODE,
@@ -334,7 +340,6 @@ export async function executionResources(input: string[], defaultDirectory: stri
   prepared?: PreparedExtensions, context?: CliResourceContext) {
   const { args, agentDir } = resolvePiCliInput(input);
   const directory = agentDir ?? defaultDirectory;
-  const cwd = context?.cwd ?? process.cwd();
   // Standalone main-composer commands share Direct's settings surface, not
   // the foreground-only policy of a Compile node or Merger.
   const mainCommands = !process.env.PI_N_AGENT_KIND && process.env.PI_N_COMMAND_PROJECT !== undefined;
@@ -346,13 +351,21 @@ export async function executionResources(input: string[], defaultDirectory: stri
   const preferences = readExtensionState(directory);
   const state = preferences.overrides;
   // The Merger has a fixed allowlist and never mounts Pi's Code Mode or MCP extensions.
-  const codeMode = role === 'planner' || role === 'node' ? resolveCodeMode(preferences) : 'auto';
+  const workspace = role === 'planner' || role === 'node';
+  const codeMode = workspace ? resolveCodeMode(preferences) : 'auto';
   const parsed = parsePiArgs(args);
   // Only Pi can distinguish an option from a flag value or literal prompt.
-  const discoverExtensions = !parsed.noExtensions;
-  const discoverSkills = !parsed.noSkills;
-  const simpleTimeoutAllowed = role === 'planner' || role === 'node' || role === 'merger';
-  const simpleTimeoutEnabled = simpleTimeoutAllowed && discoverExtensions && (getOverride(state, simpleTimeoutId) ?? bundledDefault(simpleTimeoutId));
+  const extensions = !parsed.noExtensions;
+  const selection = {
+    directory, projectTrusted: parsed.projectTrustOverride ?? false,
+    discoverExtensions: workspace && extensions, discoverSkills: workspace && !parsed.noSkills,
+    builtinCodeMode: codeMode === 'auto', builtinMcp: !parsed.noMcp,
+    continuity: extensions && (workspace || role === 'merger'),
+    // Idle commands use Direct's policy. Compile nodes and Merger never run goals.
+    goals: extensions && (boundRole === 'planner' || boundRole === 'direct'),
+  };
+  const simpleTimeoutEnabled = extensions && (workspace || role === 'merger')
+    && (getOverride(state, simpleTimeoutId) ?? bundledDefault(simpleTimeoutId));
   // A home Planner installs the workspace bash tool only at Run admission.
   // Keep its timeout settings on the bridge even before that host exists.
   const bridge = prepared?.bridge ?? createBashTimeoutBridge(acpPlanner ? 'node' : boundRole);
@@ -363,13 +376,56 @@ export async function executionResources(input: string[], defaultDirectory: stri
   }];
   if (parsed.mode === 'rpc') {
     extensionFactories.push(rpcQueueExtension);
-    if (role === 'planner' || role === 'node') extensionFactories.push(composerCommandsExtension);
+    if (workspace) extensionFactories.push(composerCommandsExtension);
   }
+  if (selection.discoverExtensions) {
+    if (getOverride(state, webSearchId) ?? bundledDefault(webSearchId)) {
+      extensionFactories.push(prepared?.search ?? webSearchExtension);
+    }
+    const discovery = discoveryExtensions(codeMode, directory, globalAgentDir, bridge, simpleTimeoutEnabled,
+      openaiCodeModeOnly(preferences));
+    if (selection.builtinCodeMode) {
+      // Preserve Pi's built-in opt-out and replacement semantics.
+      extensionFactories.push({ name: 'codemode', builtin: true, replaceable: true, factory: discovery.codemode });
+    } else {
+      extensionFactories.push({ name: 'pi-n-codemode', replaceable: true, factory: discovery.codemode });
+    }
+    // Bind a replacement for Pi's built-in, leaving activation to the paths
+    // selected after trust resolution. Pi delays built-ins until its final pass.
+    if (selection.builtinMcp) {
+      extensionFactories.push({ name: 'mcp', builtin: true, replaceable: true, factory: discovery.mcp });
+    }
+  }
+  if (simpleTimeoutEnabled && bashTimeoutBridge) {
+    extensionFactories.push(prepared?.timeout ?? {
+      name: simpleTimeoutName, factory: async pi => (await loadBundledSimpleTimeout(bashTimeoutBridge))(pi),
+    });
+  }
+
+  // Pi retains the selected factories for this loader. A trust decision or a
+  // reload rescans files and overrides without constructing another set of
+  // clients, script policies or Bash bridges from a different Harness choice.
+  const paths = await resourcePaths(selection, state, context);
+  return {
+    ...paths, extensionFactories,
+    refreshPaths: (live = context) => resourcePaths(selection, readExtensionState(directory).overrides, live),
+  };
+}
+
+type ResourceSelection = {
+  directory: string; projectTrusted: boolean;
+  discoverExtensions: boolean; discoverSkills: boolean;
+  builtinCodeMode: boolean; builtinMcp: boolean;
+  continuity: boolean; goals: boolean;
+};
+
+async function resourcePaths(selection: ResourceSelection, state: ExtensionState['overrides'],
+  context?: CliResourceContext): Promise<ResourcePaths> {
+  const { directory, projectTrusted, discoverExtensions, discoverSkills } = selection;
   const extensions: string[] = [];
   const skills: string[] = [];
-  const allowed = (role === 'planner' || role === 'node') && (discoverExtensions || discoverSkills);
-  if (allowed) {
-    const projectTrusted = parsed.projectTrustOverride ?? false;
+  if (discoverExtensions || discoverSkills) {
+    const cwd = context?.cwd ?? process.cwd();
     // A bound session may have resolved trust through a remembered decision,
     // a prompt or an extension. A standalone preview has only explicit flags.
     if (!context) assertCurrentPiDirectories(cwd, directory, projectTrusted);
@@ -411,6 +467,8 @@ export async function executionResources(input: string[], defaultDirectory: stri
     for (const { resource, isLocal } of candidateList) {
       if (isBundled(resource)) continue; // Use only the selected bundled copies, never global/project duplicates.
       const builtin = resource.path.startsWith('builtin:');
+      if (resource.path === 'builtin:codemode' && !selection.builtinCodeMode) continue;
+      if (resource.path === 'builtin:mcp' && !selection.builtinMcp) continue;
       const id = identity(resource.path);
       const key = resourceKey(resource, pkgCache);
       const pkg = extensionPackageName(resource, pkgCache);
@@ -465,47 +523,16 @@ export async function executionResources(input: string[], defaultDirectory: stri
         }
       }
     }
-    // Web search is enabled by default for Planner/Node and only augments roles
-    // that already receive user extensions.
-    if (discoverExtensions && (getOverride(state, webSearchId) ?? bundledDefault(webSearchId))) {
-      extensionFactories.push(prepared?.search ?? webSearchExtension);
-    }
     if (discoverExtensions && (getOverride(state, fastId) ?? bundledDefault(fastId))) {
       extensions.push(bundledFast);
     }
-    const discovery = discoveryExtensions(codeMode, directory, globalAgentDir, bridge, simpleTimeoutEnabled,
-      openaiCodeModeOnly(preferences));
-    const index = extensions.indexOf('builtin:codemode');
-    if (discoverExtensions && codeMode === 'auto') {
-      // Preserve Pi's built-in opt-out and replacement semantics.
-      extensionFactories.push({ name: 'codemode', builtin: true, replaceable: true, factory: discovery.codemode });
-    } else if (discoverExtensions && codeMode !== 'auto') {
-      if (index >= 0) extensions.splice(index, 1);
-      extensionFactories.push({ name: 'pi-n-codemode', replaceable: true, factory: discovery.codemode });
-    }
-    // Bind a replacement for Pi's built-in, leaving activation to the paths
-    // selected after trust resolution. Pi delays built-ins until its final pass.
-    if (discoverExtensions && !parsed.noMcp) {
-      extensionFactories.push({ name: 'mcp', builtin: true, replaceable: true, factory: discovery.mcp });
-    } else if (extensions.includes('builtin:mcp')) {
-      extensions.splice(extensions.indexOf('builtin:mcp'), 1);
-    }
   }
-  if (simpleTimeoutEnabled && bashTimeoutBridge) {
-    extensionFactories.push(prepared?.timeout ?? {
-      name: simpleTimeoutName, factory: async pi => (await loadBundledSimpleTimeout(bashTimeoutBridge))(pi),
-    });
-  }
-  const continuityAllowed = role === 'planner' || role === 'node' || role === 'merger';
-  if (continuityAllowed && discoverExtensions && (getOverride(state, continuityId) ?? bundledDefault(continuityId))) {
+  if (selection.continuity && (getOverride(state, continuityId) ?? bundledDefault(continuityId))) {
     extensions.push(bundledContinuity);
   }
-  // Idle conversations discover commands via a short-lived catalog worker.
-  // Only Direct and Planner sessions run goals, never Compile nodes or Merger.
-  const goalAllowed = boundRole === 'planner' || boundRole === 'direct';
-  if (goalAllowed && discoverExtensions && (getOverride(state, goalRailId) ?? bundledDefault(goalRailId))) {
+  if (selection.goals && (getOverride(state, goalRailId) ?? bundledDefault(goalRailId))) {
     extensions.push(bundledGoalRail);
   }
   extensions.push(bundledTrim);
-  return { extensions, skills, extensionFactories };
+  return { extensions, skills };
 }

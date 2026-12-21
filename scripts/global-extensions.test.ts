@@ -3372,6 +3372,41 @@ test('CLI settings validation protects reloads and saves without changing indepe
   }
 });
 
+test('reload refreshes project paths without changing the live Code Mode factory selection', { timeout: 40_000 }, async t => {
+  const { RpcClient } = await import('../pi/packages/coding-agent/src/index.ts');
+  const f = fixture();
+  t.after(f.close);
+  const log = join(f.workspace, 'loadout.jsonl');
+  const preferences = join(f.own, 'extensions.json');
+  const project = join(f.workspace, '.pi/extensions');
+  mkdirSync(project, { recursive: true });
+  writeFileSync(join(project, 'probe.ts'), `
+    import { appendFileSync } from 'node:fs';
+    export default pi => pi.on('session_start', event => {
+      const tools = pi.getAllTools().filter(tool => tool.name === 'codemode');
+      appendFileSync(${JSON.stringify(log)}, JSON.stringify([event.reason, tools.length]) + '\\n');
+    });`);
+  writeFileSync(preferences, JSON.stringify({ codeMode: 'auto', overrides: {} }));
+  const client = new RpcClient({
+    cliPath: join(root, 'engine/entrypoint.mjs'), cwd: f.workspace,
+    args: ['--no-session', '--offline', '--no-context-files', '--tools', '+codemode', '--approve'],
+    env: { PI_CODING_AGENT_DIR: f.own, PI_N_GLOBAL_PI_AGENT_DIR: f.global, PI_N_ISOLATED_PI_MODELS: '1',
+      PI_N_MODE: 'node', PI_N_AGENT_KIND: 'serial', PI_N_EXECUTION_KIND: 'source', PI_N_ACTIVE_RUN_ID: '' },
+  });
+  try {
+    await client.start();
+    await client.getState();
+    writeFileSync(preferences, JSON.stringify({ codeMode: 'off', overrides: {} }));
+    writeFileSync(join(project, 'added.ts'), `export default pi => pi.registerCommand('new-command', { handler() {} });`);
+    await client.prompt('/reload');
+    assert.ok((await client.getCommands()).some(c => c.name === 'new-command'));
+    assert.deepEqual(readFileSync(log, 'utf8').trim().split('\n').map(line => JSON.parse(line)),
+      [['startup', 1], ['reload', 1]]);
+  } finally {
+    await client.stop();
+  }
+});
+
 test('CLI discovery follows Pi’s final trust decision and refreshes paths on reload', { timeout: 40_000 }, async t => {
   const { RpcClient } = await import('../pi/packages/coding-agent/src/index.ts');
   const f = fixture();

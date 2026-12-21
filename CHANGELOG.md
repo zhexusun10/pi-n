@@ -12,7 +12,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Completion notifications follow the committed Planner, worker or Merger reply even when timestamps disagree. Editing a Planner turn retires its pending notification.
 - A failed extension startup can no longer block a retry, send delayed input or withdraw a later message. Overlapping startup attempts keep the active session’s tools and retry settings.
 - Messages sent while Pi finishes a turn keep their order and original text, even if the session switches transports before delivery.
-- Edited Planner conversations reopen at the last retained reply, even after a long discarded turn. Replay, pending messages, search, Markdown export and final merge follow the selected branch. Repeated or extension-modified messages keep their own identity. Raw traces retain the original history.
+- Edited Planner conversations reopen at the last retained reply, even after a long discarded turn. Replay, pending messages, search, Markdown export and final merge follow the selected branch. Raw traces retain the original history.
+- Editing a Planner message keeps earlier turns intact even when an extension rewrote two different requests to identical text.
 - Recalling queued messages now rechecks delivery before returning drafts. Switching Planner turns no longer brings back a consumed message as a pending card.
 - Recalling a message keeps repeated text and image messages attached to the right execution, including when replaying older conversations without request IDs.
 - Reloading project extensions after changing the Harness default keeps the current session’s Code Mode selection. New commands and skills still appear on reload.

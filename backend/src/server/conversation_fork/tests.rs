@@ -141,7 +141,7 @@ fn compile_transfer_keeps_the_selected_history_without_importing_a_worker() {
     let saved = fs::read_to_string(&file).unwrap();
     assert!(saved.contains("Opening") && saved.contains("AAAA") && saved.contains("same"));
     assert!(!saved.contains("Follow-up") && !saved.contains("abandoned"));
-    assert!(crate::session_branch::branch_before_planner_user(
+    assert!(crate::session_branch::prepare_planner_user_branch(
         dir,
         run,
         std::path::Path::new(&config.repository),

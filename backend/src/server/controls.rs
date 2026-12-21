@@ -408,18 +408,17 @@ pub(super) fn edit_planner(
     };
     let branch = match session_file {
         Some(file) => {
-            let header = fs::read_to_string(&file).map_err(|error| error.to_string())?;
-            let cwd = serde_json::from_str::<serde_json::Value>(
-                header.lines().next().ok_or("Empty Planner session")?,
-            )
-            .map_err(|error| error.to_string())?["cwd"]
-                .as_str()
-                .ok_or("Missing Planner cwd")?
-                .to_string();
-            Some(crate::session_branch::branch_before_planner_user(
+            let mut header = String::new();
+            BufReader::new(fs::File::open(file).map_err(ApiError::internal)?)
+                .read_line(&mut header)
+                .map_err(ApiError::internal)?;
+            let header: serde_json::Value =
+                serde_json::from_str(&header).map_err(|error| error.to_string())?;
+            let cwd = header["cwd"].as_str().ok_or("Missing Planner cwd")?;
+            Some(crate::session_branch::prepare_planner_user_branch(
                 &session_dir,
                 &session_id,
-                std::path::Path::new(&cwd),
+                std::path::Path::new(cwd),
                 old_text.trim(),
                 selector,
                 &crate::session_branch::legacy_planner_steers(state),
@@ -453,7 +452,10 @@ pub(super) fn edit_planner(
         branch.as_ref(),
         old_text.trim(),
         first_turn,
-    );
+    )?;
+    let branch = branch
+        .map(crate::session_branch::UserBranch::commit)
+        .transpose()?;
     if let Err(error) = runtime.emit(EventKind::PlannerConversationEdited {
         literal_slash: crate::session_branch::literal_slash_for_edit(branch.as_ref(), &instruction, has_images),
         old_instruction: old_text.trim().into(),

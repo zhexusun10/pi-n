@@ -125,6 +125,8 @@ For Direct, Node and Merger, a withdrawal references an earlier submission in th
 
 Pi owns the active session tree. The Planner log writer records the original UTF-8 byte position with a confirmed consumption receipt after appending the user frame. When editing a steer, the browser returns its request ID and the recorded Pi timestamp. The session reader validates the selected entry on the active path and identifies its retained ancestors. This also handles a Steer overtaking a Follow-up or an extension rewriting two different messages to the same text.
 
+An ordinary revision opens with a user message that has no queue receipt. `backend/src/server/controls/planner_edit.rs` uses the attempt's start time to locate the possible logs and checks the Pi timestamp on the opening user frame. An extension can turn two different goals into the same message. Only a missing record with one compatible goal can use the text fallback. The server resolves ownership before it appends the branch marker. The session reader rechecks the validated file and active path when it commits.
+
 The Run owns the relationship between that path and its events. `backend/src/model/planner_history.rs` records the removed attempts, input event sequences and optional retained log prefix in `planner_conversation_edited`. An edit can be superseded even if its replacement never started. Search includes the prefix boundary in its cache check. Publication filters inputs through the same branch. `src/lib/plannerHistory.ts` projects that record for transcript paging, pending cards and Markdown export. Full traces, accounting, the session tree and source logs retain all attempts.
 
 `src/services/planningTranscript.ts` treats each retained prefix as a settled file. Its byte end identifies the mounted reader, cached pages and readiness state. Read backward from that end for raw text, summaries and cards. Hydration uses the original byte ranges. Only a named live attempt can continue reading past a cached end while waiting for the writer.
@@ -158,6 +160,7 @@ Choose the case that exercises the changed boundary. For example, run `node scri
 | Idle command isolation | `scripts/extension-commands.test.ts` | `standalone commands receive` |
 | Home and independent SDK sessions | `scripts/extension-commands.test.ts`, `scripts/execution-retry.test.ts` | `standalone commands guard only`, `execution reconnects` or `draining an RPC loop` |
 | Concurrent or failed startup | `scripts/session-startup.test.ts`, `scripts/tool-result-policy.test.ts` | `overlapping RPC startups`, `RPC preflight`, `Pi settlement replays`, `delayed startup auth` or `failed initial RPC binding` |
+| Rewritten Planner turns | Rust backend library with `fixture` | `edit_planner_api_aligns_a_rewritten_opening` or `editing_a_transformed_planner_steer` |
 | Session files and managed packages | `scripts/pi-compat.test.ts` | `owns its session files`, `Pi session admission covers`, `SDK branch extraction` or `package resolution uses` |
 | Queue batching and literal command arguments | `scripts/pi-compat.test.ts` | `delivers each queue`, `ordinary RPC lanes` or `literal slash steer deferred` |
 | Draft MCP routing and idle commands | `scripts/global-extensions.test.ts` | `MCP follows the first send`, `drafts retire only automatic MCP search` or `idle commands update` |

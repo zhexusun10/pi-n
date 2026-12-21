@@ -795,7 +795,7 @@ fn graph_planner_images_persist_under_run_attachments_and_support_session_branch
     .unwrap();
 
     // Follow-up turn with context header + injected `@<image_path>` matches clean user text.
-    let followup_branch = crate::session_branch::branch_before_planner_user(
+    let followup_branch = crate::session_branch::prepare_planner_user_branch(
         &session_dir,
         &session_id,
         &cwd,
@@ -803,11 +803,13 @@ fn graph_planner_images_persist_under_run_attachments_and_support_session_branch
         None,
         &Default::default(),
     )
+    .unwrap()
+    .commit()
     .unwrap();
     assert!(!followup_branch.first_user_turn);
 
     // Initial turn with injected `@<image_path>` also matches clean user text.
-    let initial_branch = crate::session_branch::branch_before_planner_user(
+    let initial_branch = crate::session_branch::prepare_planner_user_branch(
         &session_dir,
         &session_id,
         &cwd,
@@ -815,6 +817,8 @@ fn graph_planner_images_persist_under_run_attachments_and_support_session_branch
         None,
         &Default::default(),
     )
+    .unwrap()
+    .commit()
     .unwrap();
     assert!(initial_branch.first_user_turn);
 }

@@ -21,7 +21,6 @@ pub struct PreparedBranch {
     /// Chronological position of the edited turn among every user turn in the
     /// session tree whose text matched, abandoned branches included.
     pub selected_occurrence: usize,
-    pub(crate) planner_steer: Option<PlannerSteerBranch>,
     /// Only the goal extension's actual launch marks the persisted user entry.
     selected_goal: bool,
 }
@@ -527,54 +526,61 @@ fn legacy_planner_user<'a>(
     found.map(|id| (id, crate::engine::feedback_input::strip(&parts.join("\n"))))
 }
 
-/// Locate the first raw frame for one already identified queued user. Use
-/// the original byte lengths even for UTF-8 and partially compacted logs.
+/// Preserve the original byte positions, including non-JSON output and UTF-8.
+/// An ordinary opening only needs the first user frame from its own log.
+fn planner_user_frames(log: impl std::io::BufRead) -> impl Iterator<Item = (u64, Value)> {
+    let mut offset = 0;
+    log.split(b'\n')
+        .map_while(Result::ok)
+        .filter_map(move |line| {
+            let start = offset;
+            offset += line.len() as u64 + 1;
+            if !std::str::from_utf8(&line).ok()?.contains("\"user\"") {
+                return None;
+            }
+            let frame: Value = serde_json::from_slice(&line).ok()?;
+            (frame["message"]["role"] == "user"
+                && matches!(
+                    frame["type"].as_str(),
+                    Some("message_start" | "message_end" | "message")
+                ))
+            .then_some((start, frame))
+        })
+}
+
+pub(crate) fn planner_opening_timestamp(log: impl std::io::BufRead) -> Option<u64> {
+    let (_, frame) = planner_user_frames(log).next()?;
+    let message = &frame["message"];
+    if message["piNPlannerSteerId"].is_string() || frame["piNRequestId"].is_string() {
+        return None;
+    }
+    message["timestamp"].as_u64()
+}
+
 pub(crate) fn planner_steer_offset(
-    mut log: impl std::io::BufRead,
+    log: impl std::io::BufRead,
     request_id: &str,
     timestamp: Option<u64>,
 ) -> Option<u64> {
-    let mut offset = 0;
-    let mut line = Vec::new();
-    loop {
-        line.clear();
-        let read = log.read_until(b'\n', &mut line).ok()?;
-        if read == 0 {
-            return None;
-        }
-        if let Ok(text) = std::str::from_utf8(&line) {
-            if text.contains(request_id) && text.contains("\"user\"") {
-                if let Ok(frame) = serde_json::from_str::<Value>(text) {
-                    let message = &frame["message"];
-                    let matches = message["piNPlannerSteerId"].as_str() == Some(request_id)
-                        || (message.get("piNPlannerSteerId").is_none()
-                            && frame["piNRequestId"].as_str() == Some(request_id)
-                            && timestamp.is_some()
-                            && message["timestamp"].as_u64() == timestamp);
-                    if matches
-                        && message["role"] == "user"
-                        && matches!(
-                            frame["type"].as_str(),
-                            Some("message_start" | "message_end" | "message")
-                        )
-                    {
-                        return Some(offset);
-                    }
-                }
-            }
-        }
-        offset += read as u64;
-    }
+    planner_user_frames(log).find_map(|(offset, frame)| {
+        let message = &frame["message"];
+        let matches = message["piNPlannerSteerId"].as_str() == Some(request_id)
+            || (message.get("piNPlannerSteerId").is_none()
+                && frame["piNRequestId"].as_str() == Some(request_id)
+                && timestamp.is_some()
+                && message["timestamp"].as_u64() == timestamp);
+        matches.then_some(offset)
+    })
 }
 
-pub(crate) fn branch_before_planner_user(
+pub(crate) fn prepare_planner_user_branch(
     session_dir: &Path,
     session_id: &str,
     cwd: &Path,
     old_text: &str,
     selector: Option<OutputUserTurn>,
     receipts: &LegacyPlannerSteers,
-) -> Result<PreparedBranch, String> {
+) -> Result<UserBranch, String> {
     prepare_user_branch(
         session_dir,
         session_id,
@@ -584,8 +590,7 @@ pub(crate) fn branch_before_planner_user(
         u64::MAX,
         Some(receipts),
         selector.as_ref(),
-    )?
-    .commit()
+    )
 }
 
 /// Identifies a durable user row independently of equal-text turns. Only an
@@ -698,9 +703,9 @@ pub struct UserBranch {
     validated_len: usize,
     validated_hash: git2::Oid,
     selected_id: String,
-    selected_timestamp: Option<u64>,
+    pub(crate) selected_timestamp: Option<u64>,
     selected_occurrence: usize,
-    planner_steer: Option<PlannerSteerBranch>,
+    pub(crate) planner_steer: Option<PlannerSteerBranch>,
     parent: Option<String>,
     pub first_user_turn: bool,
     pub first_in_execution: bool,
@@ -1086,7 +1091,6 @@ impl UserBranch {
             first_user_turn: self.first_user_turn,
             selected_timestamp: self.selected_timestamp,
             selected_occurrence: self.selected_occurrence,
-            planner_steer: self.planner_steer,
             selected_goal: entries.get(self.selected_id.as_str())
                 .is_some_and(|entry| entry["message"]["piNGoal"] == true),
         };
@@ -1197,10 +1201,17 @@ mod tests {
         assert!(rebind_session_cwd_by_header(&directory, &run, temp.path())
             .unwrap_err()
             .contains("another Run"));
-        assert!(branch_before_planner_user(&directory, &run, temp.path(), "goal", None, &Default::default())
-            .err()
-            .expect("foreign run header must be rejected")
-            .contains("another Run"));
+        assert!(prepare_planner_user_branch(
+            &directory,
+            &run,
+            temp.path(),
+            "goal",
+            None,
+            &Default::default()
+        )
+        .err()
+        .expect("foreign run header must be rejected")
+        .contains("another Run"));
         assert_eq!(fs::read_to_string(file).unwrap(), original);
     }
 
@@ -1270,7 +1281,7 @@ mod tests {
         let raw = rows.iter().map(|row| format!("{row}\n")).collect::<String>();
         fs::write(&path, &raw).unwrap();
         let branch = |text, time| {
-            branch_before_planner_user(
+            prepare_planner_user_branch(
                 temp.path(),
                 &id,
                 temp.path(),
@@ -1287,9 +1298,14 @@ mod tests {
                 .map(|steer| steer.request_id.as_str()),
             Some(request.as_str())
         );
-        old.rollback().unwrap();
+        old.commit().unwrap().rollback().unwrap();
         assert!(branch("inspect", Some(40)).is_err());
-        branch(&marked, Some(40)).unwrap().rollback().unwrap();
+        branch(&marked, Some(40))
+            .unwrap()
+            .commit()
+            .unwrap()
+            .rollback()
+            .unwrap();
         assert_eq!(fs::read_to_string(path).unwrap(), raw);
     }
 
@@ -1316,8 +1332,17 @@ mod tests {
                 .collect::<String>(),
         )
         .unwrap();
-        let branch =
-            branch_before_planner_user(temp.path(), &id, temp.path(), "inspect", None, &Default::default()).unwrap();
+        let branch = prepare_planner_user_branch(
+            temp.path(),
+            &id,
+            temp.path(),
+            "inspect",
+            None,
+            &Default::default(),
+        )
+        .unwrap()
+        .commit()
+        .unwrap();
         assert!(!branch.first_user_turn);
         let marker: Value =
             serde_json::from_str(fs::read_to_string(path).unwrap().lines().last().unwrap())
@@ -1680,7 +1705,12 @@ mod tests {
                 json!({"type":"message", "id":"turn", "parentId":null,
                     "message":{"role":"user", "content":format!("{note}\n\nrevise"), "timestamp":1}}),
             ].iter().map(|entry| format!("{entry}\n")).collect::<String>()).unwrap();
-            branch_before_planner_user(dir.path(), &id, dir.path(), "revise", None, &Default::default()).unwrap().rollback().unwrap();
+            prepare_planner_user_branch(dir.path(), &id, dir.path(), "revise", None, &Default::default())
+                .unwrap()
+                .commit()
+                .unwrap()
+                .rollback()
+                .unwrap();
         }
     }
 
@@ -1696,7 +1726,17 @@ mod tests {
             json!({"type":"message", "id":"next", "parentId":"root",
                 "message":{"role":"user", "content":"Current graph node status:\n- task: completed\n\nlater", "timestamp":2}}),
         ].iter().map(|entry| format!("{entry}\n")).collect::<String>()).unwrap();
-        let branch = branch_before_planner_user(dir.path(), &id, dir.path(), "later", None, &Default::default()).unwrap();
+        let branch = prepare_planner_user_branch(
+            dir.path(),
+            &id,
+            dir.path(),
+            "later",
+            None,
+            &Default::default(),
+        )
+        .unwrap()
+        .commit()
+        .unwrap();
         let value: Value =
             serde_json::from_str(fs::read_to_string(&path).unwrap().lines().last().unwrap())
                 .unwrap();
@@ -1720,7 +1760,17 @@ mod tests {
             json!({"type":"message", "id":"active", "parentId":"edit",
                 "message":{"role":"user", "content":"go", "timestamp":9}}),
         ].iter().map(|entry| format!("{entry}\n")).collect::<String>()).unwrap();
-        let branch = branch_before_planner_user(dir.path(), &id, dir.path(), "go", None, &Default::default()).unwrap();
+        let branch = prepare_planner_user_branch(
+            dir.path(),
+            &id,
+            dir.path(),
+            "go",
+            None,
+            &Default::default(),
+        )
+        .unwrap()
+        .commit()
+        .unwrap();
         // The active equal-text turn is identified, and the abandoned one precedes it in the tree.
         assert_eq!(branch.selected_timestamp, Some(9));
         assert_eq!(branch.selected_occurrence, 1);
@@ -1730,7 +1780,7 @@ mod tests {
             "message":{"role":"user", "content":"go", "timestamp":12}})).unwrap();
         drop(file);
         let before = fs::read_to_string(&path).unwrap();
-        assert!(branch_before_planner_user(
+        assert!(prepare_planner_user_branch(
             dir.path(),
             &id,
             dir.path(),
@@ -1740,7 +1790,7 @@ mod tests {
         )
         .is_err());
         assert_eq!(fs::read_to_string(&path).unwrap(), before);
-        let branch = branch_before_planner_user(
+        let branch = prepare_planner_user_branch(
             dir.path(),
             &id,
             dir.path(),
@@ -1748,6 +1798,8 @@ mod tests {
             OutputUserTurn::planner(Some(12), None),
             &Default::default(),
         )
+        .unwrap()
+        .commit()
         .unwrap();
         assert!(!branch.first_user_turn);
         assert_eq!(branch.selected_timestamp, Some(12));

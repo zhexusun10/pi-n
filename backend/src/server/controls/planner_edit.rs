@@ -3,9 +3,7 @@
 use super::*;
 use std::path::Path;
 
-fn legacy_offset(root: &Path, plan: &str, request: &str, timestamp: Option<u64>) -> Option<u64> {
-    // Compatibility for existing sessions and a crash after append but before
-    // the consumption event. New receipts avoid a file scan under the Run lock.
+fn planner_log(root: &Path, plan: &str) -> Option<std::io::BufReader<fs::File>> {
     if !is_valid_planning_id(plan) {
         return None;
     }
@@ -16,67 +14,99 @@ fn legacy_offset(root: &Path, plan: &str, request: &str, timestamp: Option<u64>)
     if !log.is_file() {
         return None;
     }
-    let file = fs::File::open(log).ok()?;
-    crate::session_branch::planner_steer_offset(std::io::BufReader::new(file), request, timestamp)
+    Some(std::io::BufReader::new(fs::File::open(log).ok()?))
 }
 
-// A regular Planner turn has no queue receipt. Pick the attempt that was
-// open at the Pi timestamp. Old sessions can lack start times, in which
-// case only an unambiguous matching goal can establish the source.
+// A regular opening has no queue receipt. The attempt's start time narrows
+// the search to its log. Pi's actual user frame identifies the opening even
+// if an extension changed the submitted goal to match a different turn.
 fn opening_attempt<'a>(
     state: &'a Snapshot,
+    root: &Path,
     prior: &PlannerBranch,
     selected: Option<u64>,
     text: &str,
-) -> Option<&'a str> {
+) -> ApiResult<Option<&'a str>> {
     fn clean(s: &str) -> &str {
         crate::attachment_inputs::strip_leading_managed_mentions(s.trim())
     }
     let target = clean(text);
-    let mut matches = BTreeSet::new();
-    let mut latest = None;
+    let mut starts = std::collections::BTreeMap::new();
+    let mut goals = BTreeSet::new();
     for event in &state.events {
-        let Some(summary) = event.planning_summary() else {
+        let Some(id) = event.planner_id() else {
             continue;
         };
-        let id = summary.planning_id.as_str();
         if prior.removed_planning_ids.contains(id) {
             continue;
         }
-        if let (Some(at), Some(start)) = (selected, summary.created_at) {
-            if start > at {
+        let start = starts.entry(id).or_insert(None);
+        if let Some(summary) = event.planning_summary() {
+            *start = start.or(summary.created_at);
+            if summary
+                .goal
+                .as_deref()
+                .is_some_and(|goal| clean(goal) == target)
+            {
+                goals.insert(id);
+            }
+        }
+    }
+
+    if let Some(at) = selected {
+        // Old attempts may lack a start time. Keep them eligible for an
+        // exact match, including when no two summaries can be ordered.
+        let latest = starts
+            .values()
+            .flatten()
+            .copied()
+            .filter(|start| *start <= at)
+            .max();
+        let mut exact = None;
+        let mut checked = false;
+        for (id, start) in starts {
+            if start.is_some() && start != latest {
+                goals.remove(id);
                 continue;
             }
-            if latest.is_none_or(|(time, _)| start > time) {
-                latest = Some((start, id));
+            let Some(opening) =
+                planner_log(root, id).and_then(crate::session_branch::planner_opening_timestamp)
+            else {
+                continue;
+            };
+            checked = true;
+            goals.remove(id);
+            if opening == at && exact.replace(id).is_some() {
+                return Err(ApiError::conflict(
+                    "Multiple Planner attempts claim the selected opening",
+                ));
             }
         }
-        if summary
-            .goal
-            .as_deref()
-            .is_some_and(|goal| clean(goal) == target)
-        {
-            matches.insert(id);
+        if exact.is_some() {
+            return Ok(exact);
+        }
+        // Only a turn with no saved opening and no conflicting time can
+        // fall back to its original goal.
+        if (checked || latest.is_some()) && goals.len() != 1 {
+            return Err(ApiError::conflict(
+                "Cannot align the selected Planner opening with its saved attempt",
+            ));
         }
     }
-    if let Some((_, id)) = latest {
-        if matches.contains(id) {
-            return Some(id);
-        }
-    }
-    if matches.len() == 1 {
-        return matches.first().copied();
-    }
-    None
+    Ok(if goals.len() == 1 {
+        goals.first().copied()
+    } else {
+        None
+    })
 }
 
 pub(super) fn resolve_cut(
     state: &Snapshot,
     root: &Path,
-    branch: Option<&crate::session_branch::PreparedBranch>,
+    branch: Option<&crate::session_branch::UserBranch>,
     text: &str,
     first_turn: bool,
-) -> Option<PlannerCut> {
+) -> ApiResult<Option<PlannerCut>> {
     let prior = state.planner_branch();
     let timestamp = branch.and_then(|row| row.selected_timestamp);
     let target = if first_turn {
@@ -87,11 +117,19 @@ pub(super) fn resolve_cut(
             retained: &steer.retained_requests,
         }
     } else {
-        PlannerEditTarget::Attempt(opening_attempt(state, &prior, timestamp, text)?)
+        let Some(id) = opening_attempt(state, root, &prior, timestamp, text)? else {
+            return Ok(None);
+        };
+        PlannerEditTarget::Attempt(id)
     };
-    let mut cut = prior.cut(&state.events, target)?;
+    let mut cut = prior
+        .cut(&state.events, target)
+        .ok_or_else(|| ApiError::conflict("The selected Planner turn is no longer active"))?;
     if let Some(prefix) = cut.prefix.as_mut().filter(|p| p.end_offset.is_none()) {
-        prefix.end_offset = legacy_offset(root, &prefix.planning_id, &prefix.request_id, timestamp);
+        // Existing sessions and a crash between append and the consumption event.
+        prefix.end_offset = planner_log(root, &prefix.planning_id).and_then(|log| {
+            crate::session_branch::planner_steer_offset(log, &prefix.request_id, timestamp)
+        });
     }
-    Some(cut)
+    Ok(Some(cut))
 }

@@ -867,6 +867,19 @@ fn editing_a_transformed_planner_steer_keeps_only_the_consumed_prefix_after_rest
 #[cfg(feature = "fixture")]
 #[test]
 fn edit_planner_api_branches_the_same_run_and_keeps_the_previous_turn() {
+    edit_repeated_planner_turns(false, [Some(2), Some(3)]);
+}
+
+#[cfg(feature = "fixture")]
+#[test]
+fn edit_planner_api_aligns_a_rewritten_opening_with_its_log_before_matching_older_goals() {
+    edit_repeated_planner_turns(true, [Some(2), Some(3)]);
+    edit_repeated_planner_turns(true, [Some(2), Some(2)]);
+    edit_repeated_planner_turns(true, [None, None]);
+}
+
+#[cfg(feature = "fixture")]
+fn edit_repeated_planner_turns(rewrite: bool, starts: [Option<u64>; 2]) {
     let temp = tempfile::TempDir::new().unwrap();
     let root = temp.path().join("runtime");
     let repository = crate::fixture::repository(temp.path()).unwrap();
@@ -903,8 +916,27 @@ fn edit_planner_api_branches_the_same_run_and_keeps_the_previous_turn() {
     let mut plans = Vec::new();
     let mut inputs = Vec::new();
     // During a revision a steer can arrive before the graph commit.
-    for at in [2, 3] {
+    for (at, created_at) in [2, 3].into_iter().zip(starts) {
         let plan = Uuid::new_v4().to_string();
+        let goal = if rewrite && at == 3 {
+            "plain request"
+        } else {
+            "/goal explain"
+        };
+        if rewrite {
+            // Both openings now have identical text in Pi. Only the earlier
+            // one had that text when submitted to the application.
+            let dir = root.join("planning").join(&plan);
+            fs::create_dir_all(&dir).unwrap();
+            let message = serde_json::json!({
+                "type":"message_start", "message":{"role":"user","content":"/goal explain","timestamp":at}
+            });
+            fs::write(
+                dir.join("planner.jsonl"),
+                format!("[stderr] prep\n{message}\n"),
+            )
+            .unwrap();
+        }
         runtime
             .emit(EventKind::PlannerSteerSubmitted {
                 planning_id: plan.clone(),
@@ -919,8 +951,8 @@ fn edit_planner_api_branches_the_same_run_and_keeps_the_previous_turn() {
             .emit(EventKind::GraphRevised {
                 planning: PlanningSummary {
                     planning_id: plan.clone(),
-                    created_at: Some(at),
-                    goal: Some("/goal explain".into()),
+                    created_at,
+                    goal: Some(goal.into()),
                     ..Default::default()
                 },
                 planning_id: plan.clone(),
@@ -938,13 +970,37 @@ fn edit_planner_api_branches_the_same_run_and_keeps_the_previous_turn() {
         planning: AtomicBool::new(false),
         extension: temp.path().join("unused.ts"),
     });
+    let edit_turn = |timestamp| {
+        dispatch(
+            &service,
+            "edit_planner",
+            serde_json::json!({
+                "runId":run_id, "oldText":"/goal explain", "instruction":"/goal explain again",
+                "messageTimestamp": timestamp, "compact":true, "detail":"metadata",
+            }),
+        )
+    };
+    if rewrite {
+        let log = root.join("planning").join(&plans[1]).join("planner.jsonl");
+        let saved = fs::read(&log).unwrap();
+        let before = fs::read(&path).unwrap();
+        let events = service.runtime.lock().unwrap().state.events.len();
+        // A conflicting attempt log cannot authorize a branch through a
+        // different, older occurrence. Reject before appending either record.
+        fs::copy(
+            root.join("planning").join(&plans[0]).join("planner.jsonl"),
+            &log,
+        )
+        .unwrap();
+        assert!(edit_turn(3).is_err());
+        assert_eq!(fs::read(&path).unwrap(), before);
+        assert_eq!(service.runtime.lock().unwrap().state.events.len(), events);
+        fs::write(&log, saved).unwrap();
+    }
     // Identical text in two turns: only the entry actually launched by Goal
     // can invoke it again. The projected receipt drives the replacement request.
     for (timestamp, literal) in [(3, true), (2, false)] {
-        let result = dispatch(&service, "edit_planner", serde_json::json!({
-            "runId":run_id, "oldText":"/goal explain", "instruction":"/goal explain again",
-            "messageTimestamp": timestamp, "compact":true, "detail":"metadata",
-        })).unwrap();
+        let result = edit_turn(timestamp).unwrap();
         let edit = result["events"].as_array().unwrap().last().unwrap();
         assert_eq!(edit["from_message_timestamp"], timestamp);
         assert_eq!(edit["literal_slash"], literal);

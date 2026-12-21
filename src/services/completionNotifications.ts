@@ -1,4 +1,4 @@
-import type { Execution, Snapshot } from "../types";
+import type { Snapshot } from "../types";
 import { getTauriInvoke, isTauriDesktop } from "./apiBase";
 import { runtimeService } from "./runtime";
 
@@ -53,97 +53,6 @@ export function formatNotificationBody(rawText: string, maxChars = DEFAULT_MAX_B
   return `${truncated}…`;
 }
 
-export type OutputSource =
-  | { kind: "execution"; execution: Execution }
-  | { kind: "planning"; planningId: string };
-
-function executionTimestamp(execution: Execution): number {
-  return execution.completedAt ?? execution.startedAt ?? 0;
-}
-
-function parseTimestampMs(raw?: string | number | null): number {
-  if (typeof raw === "number" && Number.isFinite(raw)) return raw;
-  if (typeof raw === "string" && raw.trim()) {
-    const parsed = Date.parse(raw);
-    if (Number.isFinite(parsed)) return parsed;
-  }
-  return 0;
-}
-
-function latestPlanningInfo(snapshot: Snapshot): { planningId: string; timestamp: number } | null {
-  let planningId = "";
-  let timestamp = 0;
-
-  for (let i = (snapshot.events?.length ?? 0) - 1; i >= 0; i -= 1) {
-    const event = snapshot.events[i];
-    if (event.type === "planning_completed") {
-      const id = event.planning_id || event.planning?.planningId || "";
-      if (id) {
-        planningId = id;
-        timestamp = event.timestamp ?? 0;
-        break;
-      }
-    }
-  }
-
-  const fallbackId = snapshot.planning?.planningId || snapshot.planningId || "";
-  if (!planningId && fallbackId) {
-    planningId = fallbackId;
-    timestamp = Math.max(
-      parseTimestampMs(snapshot.planning?.roles?.planner?.lastEvent),
-      parseTimestampMs(snapshot.planning?.createdAt),
-    );
-  } else if (planningId && snapshot.planning?.planningId === planningId) {
-    timestamp = Math.max(
-      timestamp,
-      parseTimestampMs(snapshot.planning?.roles?.planner?.lastEvent),
-      parseTimestampMs(snapshot.planning?.createdAt),
-    );
-  }
-
-  return planningId ? { planningId, timestamp } : null;
-}
-
-/**
- * Selects ordered transcript sources (primary first, optional fallback second)
- * representing where the agent wrote its most recent output for this snapshot.
- */
-export function selectFinalOutputSources(snapshot: Snapshot | null): OutputSource[] {
-  if (!snapshot) return [];
-  const superseded = new Set(snapshot.supersededExecutionIds);
-  let latestExecution: Execution | null = null;
-  let latestExecutionTs = -1;
-  for (const executions of [snapshot.executions, snapshot.mergers]) {
-    for (const execution of executions ?? []) {
-      if (superseded.has(execution.id)) continue;
-      const ts = executionTimestamp(execution);
-      if (!latestExecution || ts >= latestExecutionTs) {
-        latestExecution = execution;
-        latestExecutionTs = ts;
-      }
-    }
-  }
-
-  const planning = latestPlanningInfo(snapshot);
-  const sources: OutputSource[] = [];
-
-  if (snapshot.phase === "awaiting_approval" || !latestExecution) {
-    if (planning) sources.push({ kind: "planning", planningId: planning.planningId });
-    if (latestExecution) sources.push({ kind: "execution", execution: latestExecution });
-    return sources;
-  }
-
-  if (planning && planning.timestamp > latestExecutionTs) {
-    sources.push({ kind: "planning", planningId: planning.planningId });
-    sources.push({ kind: "execution", execution: latestExecution });
-    return sources;
-  }
-
-  sources.push({ kind: "execution", execution: latestExecution });
-  if (planning) sources.push({ kind: "planning", planningId: planning.planningId });
-  return sources;
-}
-
 export type FinalOutputChunk = string | { content: string; leadingFragment?: boolean };
 
 export interface FinalOutputFetcher {
@@ -196,15 +105,13 @@ export async function resolveFinalAgentOutput(
   fetcher: FinalOutputFetcher = defaultFetcher,
   signal?: AbortSignal,
 ): Promise<string> {
-  if (signal?.aborted) return "";
-  const sources = selectFinalOutputSources(snapshot);
-  if (!sources.length) return "";
+  if (signal?.aborted || snapshot?.runId !== runId) return "";
   // Permission checks and click listeners don't need a transcript parser. If the
   // chunk is unavailable, the caller can still send the default completion text.
   const parser = await import("./notificationTranscript").catch(() => null);
   if (!parser) return "";
   const { extractLastAssistantTextFromTranscript } = parser;
-  for (const source of sources) {
+  for (const source of parser.selectFinalOutputSources(snapshot)) {
     if (signal?.aborted) return "";
     try {
       let content = "";

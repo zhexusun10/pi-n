@@ -1,5 +1,69 @@
-import type { TranscriptItem } from "../types";
+import type { Execution, Snapshot, TranscriptItem } from "../types";
 import { parseTranscriptChunkLines, type ParseTranscriptChunkState } from "./transcriptParser";
+import { runCompletionEvidence } from "./runCompletion";
+import { plannerBranch } from "../lib/plannerHistory";
+
+export type OutputSource =
+  | { kind: "execution"; execution: Execution }
+  | { kind: "planning"; planningId: string };
+
+function executionTimestamp(execution: Execution): number {
+  return execution.completedAt ?? execution.startedAt ?? 0;
+}
+
+function parseTimestampMs(raw?: string | number | null): number {
+  if (typeof raw === "number" && Number.isFinite(raw)) return raw;
+  if (typeof raw === "string" && raw.trim()) {
+    const parsed = Date.parse(raw);
+    if (Number.isFinite(parsed)) return parsed;
+  }
+  return 0;
+}
+
+/** A retained prefix is useful history but no longer a completed answer.
+ * Never read its discarded end as a fallback for a different agent. */
+function fallbackPlanningId(snapshot: Snapshot) {
+  const id = snapshot.planning?.planningId || snapshot.planningId;
+  if (!id || (snapshot.planning?.status && snapshot.planning.status !== "success")) return;
+  if (snapshot.events.some(event => event.type === "planner_conversation_edited")) {
+    const branch = plannerBranch(snapshot.events);
+    if (branch.removedPlanningIds.has(id) || branch.prefixes.has(id)) return;
+  }
+  return id;
+}
+
+/** The event that earned the notification selects the primary answer.
+ * Only lightweight snapshots lacking a terminal source need clock ordering. */
+export function selectFinalOutputSources(snapshot: Snapshot | null): OutputSource[] {
+  if (!snapshot) return [];
+  const source = runCompletionEvidence(snapshot)?.source;
+  const superseded = new Set(snapshot.supersededExecutionIds);
+  let execution: Execution | undefined;
+  for (const attempts of [snapshot.executions, snapshot.mergers]) {
+    for (const attempt of attempts ?? []) {
+      if (superseded.has(attempt.id) || attempt.status !== "completed") continue;
+      if (source?.kind === "execution") {
+        if (attempt.id === source.executionId) execution = attempt;
+      } else if (!execution || executionTimestamp(attempt) >= executionTimestamp(execution)) {
+        execution = attempt;
+      }
+    }
+  }
+  const planningId = source?.kind === "planning" ? source.planningId : fallbackPlanningId(snapshot);
+  const sources: OutputSource[] = [];
+  if (execution) sources.push({ kind: "execution", execution });
+  if (planningId) {
+    const planning: OutputSource = { kind: "planning", planningId };
+    const primary = source ? source.kind === "planning" :
+      snapshot.phase === "awaiting_approval" || !execution || Math.max(
+        parseTimestampMs(snapshot.planning?.roles?.planner?.lastEvent),
+        parseTimestampMs(snapshot.planning?.createdAt),
+      ) > executionTimestamp(execution);
+    if (primary) sources.unshift(planning);
+    else sources.push(planning);
+  }
+  return sources;
+}
 
 /** Read only the final visible assistant reply from a notification tail. */
 export function extractLastAssistantTextFromTranscript(content: string, leadingFragment = false): string {

@@ -73,6 +73,58 @@ test("focused desktop completion uses the workspace selected at delivery", { tim
   } finally { release.resolve(); await context.close(); }
 });
 
+test("a Planner edit during notification loading retires the discarded review and delivers only its replacement", { timeout: 20_000 }, async () => {
+  const context = await browser.newContext();
+  const release = Promise.withResolvers();
+  const reads = [];
+  try {
+    await context.addInitScript(() => {
+      document.hasFocus = () => false;
+      window.sentNotifications = [];
+      window.Notification = class {
+        static permission = "granted";
+        constructor(_title, options) { window.sentNotifications.push(options.body); }
+      };
+    });
+    await context.route("**/api/get_planning_output", async route => {
+      const { planningId } = route.request().postDataJSON();
+      reads.push(planningId);
+      if (planningId === "review") await release.promise;
+      const content = executionOutput(planningId).result.content;
+      await route.fulfill({ json: { result: { planningId, role: "planner", content, startOffset: 0, nextOffset: content.length,
+        totalBytes: content.length, complete: true, running: false } } }).catch(() => {});
+    });
+    const page = await context.newPage();
+    page.setDefaultTimeout(5_000);
+    await page.goto(`${origin}/__notifications`);
+    await page.waitForFunction(() => document.querySelector("[data-working]")?.textContent === "true");
+    const completion = (planningId, sequence) => ({ type: "planner_review_finished", sequence, timestamp: 10,
+      planning: { planningId, status: "success", createdAt: 1, roles: {}, totalPlanningDuration: 0, modelDuration: 0 } });
+    const events = [{ type: "finished", execution_id: "worker", sequence: 2, timestamp: 100 }, completion("review", 3)];
+    const commit = () => page.evaluate(events => window.notificationsAudit.snapshot({
+      planType: "graph", phase: "completed", events,
+      planning: events.findLast(e => e.planning).planning,
+      executions: [{ id: "worker", node: "task", startedAt: 5, completedAt: 100, status: "completed", output: "" }],
+    }), events);
+    const request = page.waitForRequest(req => req.url().endsWith("/get_planning_output"));
+    await commit();
+    await request;
+    events.push({ type: "planner_conversation_edited", sequence: 4, timestamp: 11,
+      planner_cut: { removed_planning_ids: ["review"], removed_input_sequences: [] } });
+    await commit();
+    const returned = page.waitForResponse(res => res.url().endsWith("/get_planning_output"));
+    release.resolve();
+    await returned;
+    await page.evaluate(() => new Promise(requestAnimationFrame));
+    assert.deepEqual(await page.evaluate(() => window.sentNotifications), []);
+    events.push(completion("replacement", 5));
+    await commit();
+    await page.waitForFunction(() => window.sentNotifications.length > 0);
+    assert.deepEqual(await page.evaluate(() => window.sentNotifications), ["replacement"]);
+    assert.deepEqual(reads, ["review", "replacement"]);
+  } finally { release.resolve(); await context.close(); }
+});
+
 for (const interruption of ["restart", "batched restart", "local restart", "rejected local request", "disable", "delete", "unmount"]) {
   test(`a delayed completion notification is retired on ${interruption}`, { timeout: 15_000 }, async () => {
     const context = await browser.newContext();

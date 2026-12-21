@@ -277,6 +277,8 @@ Only Pi initiates cache warming. The output reader observes `usage/cache_warm` e
 
 ## Snapshot protocol
 
+`src/services/runCompletion.ts` identifies the successful result that triggered a notification. A later publication or launch can close the turn and supply its completion key. The reply still belongs to the committed Planner attempt, worker or Merger. Only snapshots without a terminal source need clock ordering. The notification hook rechecks that key after reading the reply, so an edit or a new turn retires an in-flight result.
+
 A wire version is opaque and scoped to a Run and backend lifetime. An event sequence orders durable content; the client revision fences simultaneous reads at equal sequence. A displayed Planner preview is **never** a delta base. Cold history has a separate version namespace and does not create a scheduler merely to read a settled projection.
 
 Named `snapshot` metadata reads can request `withVersion: true`. A versioned reply uses the `snapshot_if_changed` envelope; a legacy server or a busy live owner may return plain metadata instead. Install a cursor only when the matching navigation read wins. A live preview overlays the durable base, and detaching restores that base locally. A busy poll never acknowledges a push or advances the watchdog; retry per Run after 50, 100, 200, 400, then 800 ms until a successful read.

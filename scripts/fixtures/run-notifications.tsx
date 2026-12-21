@@ -29,6 +29,7 @@ function Notifications() {
 
 const root = createRoot(document.getElementById("root")!);
 (window as any).notificationsAudit = { commit, remove: () => store.remove("run"), unmount: () => root.unmount(),
+  snapshot: (snapshot: Partial<typeof emptySnapshot>) => store.commit({ ...emptySnapshot, runId: "run", ...snapshot }),
   startLocal: () => store.indicators.beginLocalWork("local", "run"),
   finishLocal: () => { store.indicators.endLocalWork("local"); commit("second", false); },
   rejectLocal: () => store.indicators.endLocalWork("local"),

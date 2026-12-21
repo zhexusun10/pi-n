@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { extractLastAssistantTextFromTranscript } from '../src/services/notificationTranscript.ts';
+import { extractLastAssistantTextFromTranscript, selectFinalOutputSources } from '../src/services/notificationTranscript.ts';
 import {
   DESKTOP_NOTIFICATION_CLICKED_EVENT,
   formatNotificationBody,
@@ -10,12 +10,12 @@ import {
   openDesktopNotificationSettings,
   requestBrowserNotificationPermission,
   resolveFinalAgentOutput,
-  selectFinalOutputSources,
   sendCompletionNotification,
   subscribeDesktopNotificationClicks,
   type DesktopNotificationClickPayload,
 } from '../src/services/completionNotifications.ts';
 import { RunSnapshotStore } from '../src/services/runSnapshotStore.ts';
+import { runCompletionEvidence } from '../src/services/runCompletion.ts';
 import { emptySnapshot, type Execution, type Snapshot } from '../src/types.ts';
 
 function makeExecution(overrides: Partial<Execution> = {}): Execution {
@@ -216,7 +216,9 @@ test('selectFinalOutputSources and resolveFinalAgentOutput pick the newest compl
   const snapshot = makeSnapshot({
     executions: [olderExec, newerExec],
     planningId: 'plan-1',
-    events: [{ sequence: 1, timestamp: 3000, type: 'planning_completed', planning_id: 'plan-1' }],
+    events: [{ sequence: 1, timestamp: 3000, type: 'created', planning_id: 'plan-1',
+      planning: { planningId: 'plan-1', status: 'success', roles: {}, totalPlanningDuration: 0, modelDuration: 0 } },
+      { sequence: 2, timestamp: 5000, type: 'finished', execution_id: 'exec-new' }],
   });
   const sources = selectFinalOutputSources(snapshot);
   assert.equal(sources[0].kind, 'execution');
@@ -227,7 +229,8 @@ test('selectFinalOutputSources and resolveFinalAgentOutput pick the newest compl
   const reviewSnapshot = makeSnapshot({
     executions: [newerExec],
     planningId: 'plan-review',
-    events: [{ sequence: 2, timestamp: 9000, type: 'planning_completed', planning_id: 'plan-review' }],
+    events: [{ sequence: 2, timestamp: 9000, type: 'planner_review_finished',
+      planning: { planningId: 'plan-review', status: 'success', roles: {}, totalPlanningDuration: 0, modelDuration: 0 } }],
   });
   const reviewSources = selectFinalOutputSources(reviewSnapshot);
   assert.equal(reviewSources[0].kind, 'planning');
@@ -255,6 +258,45 @@ test('selectFinalOutputSources and resolveFinalAgentOutput pick the newest compl
   assert.equal(fallbackText, 'Fallback execution reply');
 });
 
+test('completion notifications use the Planner review that committed after a worker even if their clocks disagree', async () => {
+  const planning = { planningId: 'review', status: 'success', createdAt: 100, roles: {}, totalPlanningDuration: 0, modelDuration: 0 };
+  const snapshot = makeSnapshot({ planType: 'graph', planning, executions: [makeExecution({ id: 'worker', completedAt: 900 })],
+    events: [{ type: 'finished', execution_id: 'worker', sequence: 4, timestamp: 900 },
+      { type: 'planner_review_finished', planning, sequence: 5, timestamp: 800 }] });
+  assert.equal(runCompletionEvidence(snapshot)?.key, 'event:5');
+  const answer = (text: string) => JSON.stringify({ type: 'message_end', message: { role: 'assistant', content: [{ type: 'text', text }] } });
+  assert.equal(await resolveFinalAgentOutput(snapshot.runId, snapshot, {
+    async getExecutionOutput(_run, id) { return answer(id); },
+    async getPlanningOutput(id) { return answer(id); },
+  }), 'review');
+
+  const merged = { ...snapshot, mergers: [makeExecution({ id: 'merge', completedAt: 700 })],
+    events: [...snapshot.events, { type: 'merger_finished', execution_id: 'merge', sequence: 6, timestamp: 700 },
+      { type: 'publication_completed', sequence: 7, timestamp: 720 }] };
+  assert.equal(runCompletionEvidence(merged)?.key, 'event:7');
+  assert.equal(await resolveFinalAgentOutput(merged.runId, merged, {
+    async getExecutionOutput(_run, id) { return answer(id); },
+    async getPlanningOutput(id) { return answer(id); },
+  }), 'merge');
+});
+
+test('completion notifications never reuse an abandoned Planner reply after an edit', async () => {
+  const planning = { planningId: 'old', status: 'success', createdAt: 100, roles: {}, totalPlanningDuration: 0, modelDuration: 0 };
+  for (const whole of [true, false]) {
+    const snapshot = makeSnapshot({ planType: 'graph', planning, phase: 'awaiting_approval',
+      events: [{ type: 'graph_revised', planning, sequence: 1, timestamp: 100 },
+        { type: 'planner_conversation_edited', sequence: 2, timestamp: 200, planner_cut: {
+          removed_planning_ids: whole ? ['old'] : [], removed_input_sequences: [],
+          prefix: whole ? undefined : { planning_id: 'old', request_id: 'edited', end_offset: 500 },
+        } }] });
+    assert.equal(runCompletionEvidence(snapshot), undefined);
+    assert.deepEqual(selectFinalOutputSources(snapshot), []);
+    const next = { ...snapshot, phase: 'completed', executions: [makeExecution()],
+      events: [...snapshot.events, { type: 'finished', sequence: 3, timestamp: 300, execution_id: 'exec-1' }] };
+    assert.deepEqual(selectFinalOutputSources(next).map(source => source.kind), ['execution']);
+  }
+});
+
 test('completion notifications skip execution attempts superseded by an edit or retry', async () => {
   const snapshot = makeSnapshot({
     executions: [makeExecution({ id: 'current', completedAt: 1000 })],
@@ -270,6 +312,11 @@ test('completion notifications skip execution attempts superseded by an edit or 
     async getPlanningOutput() { return ''; },
   });
   assert.equal(body, 'current');
+  assert.deepEqual(requested, ['current']);
+  assert.equal(await resolveFinalAgentOutput('different-run', snapshot, {
+    async getExecutionOutput(_runId, id) { requested.push(id); return ''; },
+    async getPlanningOutput(id) { requested.push(id); return ''; },
+  }), '');
   assert.deepEqual(requested, ['current']);
 });
 

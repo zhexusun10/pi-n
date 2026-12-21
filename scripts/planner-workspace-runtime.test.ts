@@ -18,6 +18,7 @@ function loadPolicy(mode: 'planner' | 'node', kind: 'graph' | 'source', isolate 
   const optional: string[] = [];
   const handlers = new Map<string, Array<(event: any) => any>>();
   workspacePolicy({
+    getAllTools: () => ['bash', 'edit', 'read', 'write', 'find', 'grep', 'ls'].map(name => ({ name, sourceInfo: { source: 'builtin' } })),
     on(name: string, handler: (event: any) => any) {
       const list = handlers.get(name) ?? [];
       list.push(handler);
@@ -26,7 +27,7 @@ function loadPolicy(mode: 'planner' | 'node', kind: 'graph' | 'source', isolate 
     registerTool(tool: { name: string; defaultActive?: boolean }) {
       (tool.defaultActive === false ? optional : tools).push(tool.name);
     },
-  } as any);
+  } as any, 'bound');
   const beforeStart = async (systemPromptOptions: any) => {
     for (const handler of handlers.get('before_agent_start') ?? []) await handler({ systemPromptOptions });
   };
@@ -74,14 +75,13 @@ test('Planner includes the Code Mode guideline once in its own rules only while 
 });
 
 test('Planner keeps one source binding and never mounts a workspace switch', async () => {
-  process.env.PI_N_PLANNER_WRITE_TOOLS = 'true';
   // Even a stale launch environment must not make a private target available.
   process.env.PI_N_PLANNER_WORKSPACES = 'invalid old catalog';
   process.env.PI_N_PLANNER_WORKSPACES_FILE = join(process.cwd(), 'missing-catalog.json');
   for (const isolate of [true, false]) {
     const { tools, optional, beforeStart } = loadPolicy('planner', 'source', isolate);
-    assert.deepEqual(optional.sort(), ['find', 'grep', 'ls']);
-    assert.deepEqual(tools.sort(), ['bash', 'edit', 'read', 'write']);
+    assert.deepEqual(optional.sort(), ['bash', 'edit', 'find', 'grep', 'ls', 'read', 'write']);
+    assert.deepEqual(tools, [], 'workspace adapters inherit the active tools selected by Pi');
     const options = { cwd: process.cwd(), appendSystemPrompt: `Inspect ${process.cwd()}/file.txt` };
     await beforeStart(options);
     assert.equal(options.cwd, '.');
@@ -106,16 +106,18 @@ test('shared-source Graph nodes retain the existing Graph rules and feedback pro
 test('the mandatory Planner extension removes steer identity from every model context', async () => {
   const { handlers } = loadPolicy('planner', 'source');
   const id = '12345678-1234-4234-8234-123456789abc';
-  const marked = `inspect 🚀\n\n<pi-n-steer-id>${id}</pi-n-steer-id>`;
+  const text = 'inspect 🚀';
   const image = { type: 'image', mimeType: 'image/png', data: 'abc' };
-  const stored = [{ role: 'user', content: [{ type: 'text', text: marked }, image] }];
+  const stored = [{ role: 'user', piNPlannerSteerId: id, content: [{ type: 'text', text }, image] }];
   let messages: any[] = stored;
   for (const handler of handlers.get('context') ?? []) {
     messages = (await handler({ type: 'context', messages }))?.messages ?? messages;
   }
   assert.equal(messages[0].content[0].text, 'inspect 🚀');
   assert.deepEqual(messages[0].content[1], image);
-  assert.equal(stored[0].content[0].text, marked, 'the durable Pi session is not rewritten');
+  assert.ok(!('piNPlannerSteerId' in messages[0]));
+  assert.equal(stored[0].piNPlannerSteerId, id, 'the durable Pi session is not rewritten');
+  assert.deepEqual(stored[0].content[0], { type: 'text', text });
 });
 
 test('graph feedback rule handles customPrompt without pre-initialized sections and avoids duplicating forced rules', async () => {

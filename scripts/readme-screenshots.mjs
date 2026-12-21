@@ -1124,6 +1124,7 @@ try {
     const extensionCatalog = {
       globalDirectory: paths.join(home, '.pi', 'agent'),
       codeMode: 'auto',
+      openaiCodeModeOnly: true,
       searchSettings: { providers: [], locked: null, publicAllowed: true, search: null, fetch: null },
       extensions: [
         {
@@ -1671,17 +1672,14 @@ try {
     await page.getByRole('navigation').getByRole('button', { name: 'Harness', exact: true }).click();
     const harness = page.locator('[aria-labelledby="harness-settings-title"]');
     await harness.getByText('project-docs', { exact: true }).waitFor();
-    await harness.getByRole('combobox', { name: 'Code Mode' }).click();
-    const modes = page.getByRole('listbox', { name: 'Code Mode' });
-    await modes.waitFor();
-    assert.equal(await modes.getByRole('option').count(), 4);
-    // Include the portaled menu and leave a margin around the borderless section.
+    // Keep the menu closed so it doesn't cover the OpenAI switch.
+    assert.equal(await harness.getByRole('combobox', { name: 'Code Mode' }).innerText(), zh ? '自动' : 'Auto');
+    assert.ok(await harness.getByRole('checkbox', { name: /OpenAI/ }).isChecked());
     const clip = await harness.evaluate(section => {
       const { x, y, width, height } = section.getBoundingClientRect();
       return { x: x - 20, y: y + 2, width: width + 40, height: height - 5 };
     });
     await capture('harness', { clip });
-    await page.keyboard.press('Escape');
 
     // Stage a Direct-only layout without changing any of the workbench shots.
     await page.getByRole('button', { name: 'UI', exact: true }).click();

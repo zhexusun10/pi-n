@@ -107,8 +107,19 @@ fn planner_steer_tracks_rpc_and_consumption_by_identity_across_replay() {
         &service,
         &run_id,
         &planning_id,
-        &user(format!("same instruction{}\n\n[Image: original 3000x2000, displayed at 1500x1000. Multiply coordinates by 2.00 to map to original image.]", planner_steer_marker(&second))),
+        &user(format!("quoted{}", planner_steer_marker(&first))),
     );
+    let mismatched = serde_json::json!({
+        "type":"message_start", "piNRequestId":second,
+        "message":{"role":"user", "piNPlannerSteerId":first, "content":"same instruction"}
+    });
+    observe_planner_steer_line(&service, &run_id, &planning_id, &mismatched.to_string());
+    let actual = serde_json::json!({
+        "type":"message_start", "piNRequestId":second,
+        "message":{"role":"user", "piNPlannerSteerId":second,
+            "content":[{"type":"text", "text":"same instruction\n\n[Image: original 3000x2000, displayed at 1500x1000. Multiply coordinates by 2.00 to map to original image.]"}]}
+    });
+    observe_planner_steer_line(&service, &run_id, &planning_id, &actual.to_string());
     // A late RPC response must not regress a consumed turn back to queued.
     observe_planner_steer_line(&service, &run_id, &planning_id, &response(&second));
     let runtime = service.runtime.lock().unwrap();
@@ -146,9 +157,10 @@ pathlib.Path({received:?}).write_text(json.dumps(command))
 print(json.dumps({{'type':'response','command':'prompt','id':command['id'],'success':True,'data':{{'disposition':'queued'}}}}), flush=True)
 while not pathlib.Path({release:?}).exists(): time.sleep(0.01)
 print(json.dumps({{'type':'tool_execution_end','toolCallId':'tool','toolName':'bash'}}), flush=True)
-message = {{'role':'user','content':[{{'type':'text','text':command['message'].removeprefix('\0pi-n-literal-slash:')}}]}}
-print(json.dumps({{'type':'message_start','message':message}}), flush=True)
-print(json.dumps({{'type':'message_end','message':message}}), flush=True)
+body = command['message'].removeprefix('\0pi-n-literal-slash:').rsplit('\n\n<pi-n-steer-id>', 1)[0]
+message = {{'role':'user','piNPlannerSteerId':command['id'],'content':[{{'type':'text','text':body}}]}}
+for event in ['message_start', 'message_end']:
+    print(json.dumps({{'type':event,'piNRequestId':command['id'],'message':message}}), flush=True)
 print(json.dumps({{'type':'message_end','message':{{'role':'assistant','content':[{{'type':'text','text':'done'}}]}}}}), flush=True)
 print(json.dumps({{'type':'agent_settled'}}), flush=True)
 sys.stdin.read()

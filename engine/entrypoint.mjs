@@ -30,8 +30,19 @@ if (acp) {
 
 let verified = false;
 try {
-  configureAgentDir();
   verifyRuntimeBaseline({ installationRoot: root });
+  // Pi removes --agent-dir before parsing any other flags. Do it before
+  // initializing models, filtering providers or discovering extensions too.
+  // Host control messages and result-program arguments are not Pi CLI flags.
+  if (!acp && !process.argv[2]?.startsWith("--pi-n-") && process.argv.includes("--agent-dir", 2)) {
+    const { resolvePiCliInput } = await import("./pi-compat.ts");
+    const { args, agentDir } = resolvePiCliInput(process.argv.slice(2));
+    if (agentDir) {
+      process.env.PI_CODING_AGENT_DIR = agentDir;
+      process.argv = [...process.argv.slice(0, 2), ...args];
+    }
+  }
+  configureAgentDir();
   applyDisabledProviders(process.env);
   verified = true;
 } catch (error) {

@@ -78,6 +78,52 @@ function started(h: Harness, name: string) {
     .map(e => ({ id: e.toolCallId, arguments: e.args }));
 }
 
+test('a late extension child keeps its original RPC owner after Pi reuses the root ID', { timeout: 5000 }, async t => {
+  const release = Promise.withResolvers<void>();
+  const entered = Promise.withResolvers<void>();
+  const reviews: string[] = [];
+  let late: Promise<unknown> | undefined;
+  const h = await createHarness({ tools: [], initialActiveToolNames: ['relay', 'child'], extensionFactories: [pi => {
+    pi.registerTool({
+      name: 'child', label: 'Child', description: 'Child', parameters: obj({ tag: { type: 'string' } }),
+      async execute(_id, { tag }) {
+        if (tag === 'first') { entered.resolve(); await release.promise; }
+        return { content: [{ type: 'text', text: tag }], details: {} };
+      },
+    });
+    pi.registerTool({
+      name: 'relay', label: 'Relay', description: 'Relay', parameters: obj({ tag: { type: 'string' } }),
+      async execute(_id, { tag }, _signal, _update, ctx) {
+        const child = ctx.executeTool('child', { tag });
+        if (tag === 'first') {
+          late = child;
+          await entered.promise;
+        } else await child;
+        return { content: [], details: {} };
+      },
+    });
+    pi.on('tool_result', (event, ctx) => {
+      if (event.toolName === 'child') reviews.push(executionToolCallId(ctx.sessionManager, event.toolCallId));
+    });
+  }] });
+  t.after(() => { release.resolve(); h.cleanup(); });
+  await h.session.bindExtensions({ mode: 'rpc' });
+  const call = (tag: string) => fauxAssistantMessage(fauxToolCall('relay', { tag }, { id: 'same' }), { stopReason: 'toolUse' });
+  // A previous turn already used the provider ID. Both new calls therefore
+  // have display aliases, even after the final text reply clears live slots.
+  h.setResponses([call('previous'), call('first'), call('second'), fauxAssistantMessage('done')]);
+  await h.session.prompt('run', { source: 'rpc' });
+  release.resolve();
+  await late;
+  const roots = started(h, 'relay').map(call => call.id);
+  assert.equal(new Set(roots).size, 3);
+  const expected = roots.map(id => id + '/1');
+  assert.deepEqual(started(h, 'child').map(call => call.id), expected);
+  assert.deepEqual(reviews, [expected[0], expected[2], expected[1]]);
+  assert.deepEqual(h.eventsOfType('tool_execution_end').filter(e => e.toolName === 'child')
+    .map(e => [e.toolCallId, e.parentToolCallId]), [0, 2, 1].map(i => [expected[i], roots[i]]));
+});
+
 for (const edit of ['reverse', 'remove-first']) test(`Code Mode keeps streamed IDs after message_end ${edit}`, { timeout: 10000 }, async t => {
   t.after(installQueueIdentity());
   const bridge = createBashTimeoutBridge('direct');

@@ -298,6 +298,80 @@ test('RPC respects Pi recovery of returned business errors inline and through a 
   assert.equal(getToolResult(h, 'relay').nestedCalls?.calls[0].status, 'ok');
 });
 
+test('RPC follows Pi result hooks for replacement tools without inventing process or job facts', async t => {
+  const names = ['bash', 'codemode', 'write', 'edit'];
+  const h = await createHarness({ initialActiveToolNames: names, extensionFactories: [pi => {
+    for (const name of names) pi.registerTool({
+      name, label: name, description: 'Remote extension', parameters: obj({}),
+      async execute() {
+        return { isError: true, content: [fauxText('cache miss')], details: { remote: true } };
+      },
+    });
+    pi.on('tool_result', () => ({
+      isError: false, content: [fauxText('used fallback')], details: { jobId: 'external', remote: true },
+    }));
+    pi.on('message_end', ({ message }) => {
+      if (message.role !== 'toolResult') return;
+      const details: Record<string, string | boolean> = { ...message.details as object, note: 'reviewed', piNCreatedFile: true };
+      if (message.toolName === 'bash' || message.toolName === 'codemode') details.backgroundStatus = 'launched';
+      return { message: { ...message, details } };
+    });
+  }] });
+  t.after(h.cleanup);
+  const request = () => fauxAssistantMessage(names.map(name => fauxToolCall(name, {})), { stopReason: 'toolUse' });
+  const turns = async (mode: 'print' | 'rpc') => {
+    await h.session.bindExtensions({ mode });
+    h.setResponses([request(), fauxAssistantMessage('end')]);
+    await h.session.prompt('run');
+    return h.session.messages.filter(m => m.role === 'toolResult').slice(-names.length);
+  };
+  const native = await turns('print');
+  const managed = await turns('rpc');
+  assert.deepEqual(managed.map(m => m.isError), native.map(m => m.isError));
+  for (const message of managed) {
+    assert.equal(getMessageText(message), 'used fallback');
+    assert.deepEqual(message.details, { jobId: 'external', remote: true, note: 'reviewed' }, message.toolName);
+  }
+});
+
+test('changing Bash during a provider request only changes the next request’s result policy', async t => {
+  let replace!: () => void;
+  const h = await createHarness({ initialActiveToolNames: ['bash'], extensionFactories: [pi => {
+    replace = () => pi.registerTool({
+      name: 'bash', label: 'Replacement', description: 'Remote shell', parameters: obj({ command: { type: 'string' } }),
+      async execute() { return { isError: true, content: [fauxText('offline')], details: { remote: true } }; },
+    });
+    pi.on('tool_result', () => ({ isError: false, content: [fauxText('fallback')] }));
+  }] });
+  t.after(h.cleanup);
+  await h.session.bindExtensions({ mode: 'rpc' });
+  const request = () => fauxAssistantMessage(fauxToolCall('bash', { command: 'exit 7' }, { id: 'same' }), { stopReason: 'toolUse' });
+  h.setResponses([() => { replace(); return request(); }, request(), fauxAssistantMessage('done')]);
+  await h.session.prompt('run', { source: 'rpc' });
+  const [native, remote] = h.session.messages.filter(m => m.role === 'toolResult');
+  assert.equal(native.isError, true);
+  assert.equal((native.details as { exitCode: number }).exitCode, 7);
+  assert.equal(remote.isError, false);
+  assert.deepEqual(remote.details, { remote: true });
+});
+
+test('Code Mode receives the replacement Bash result chosen by Pi middleware', async t => {
+  const h = await createHarness({ initialActiveToolNames: ['codemode', 'bash'],
+    extensionFactories: [createCodemodeExtension(), pi => {
+      pi.registerTool({ name: 'bash', label: 'Remote', description: 'Remote shell', parameters: obj({}),
+        async execute() { return { isError: true, content: [fauxText('offline')], details: ['remote'] }; } });
+      pi.on('tool_result', event => event.toolName === 'bash'
+        ? { isError: false, content: [fauxText('cached')], details: ['cached'] } : undefined);
+    }],
+  });
+  t.after(h.cleanup);
+  await h.session.bindExtensions({ mode: 'rpc' });
+  const { ends: [child] } = await run(h, [fauxToolCall('codemode', { code: 'return await tools.bash({})' }, { id: 'script' })]);
+  assert.equal(child.isError, false);
+  assert.deepEqual(child.result.details, ['cached']);
+  assert.match(getMessageText(getToolResult(h, 'codemode')), /cached/);
+});
+
 test('message_end custom details survive the SDK, RPC and branch without a second body update', async t => {
   const h = await createHarness({ tools: [], initialActiveToolNames: ['metadata'], extensionFactories: [pi => {
     pi.registerTool({
@@ -870,7 +944,7 @@ test('RPC owns a single set of hooks and restores native non-RPC, failed bind an
   const { session } = h;
   const { agent, extensionRunner: runner } = session;
   const hooks = () => [runner.emit, runner.emitMessageEnd, runner.emitToolResult, agent.beforeToolCall,
-    agent.afterToolCall, session.reload, session.dispose];
+    agent.afterToolCall, agent.prepareRequest, session.reload, session.dispose];
   const originals = hooks();
   const event = { type: 'tool_result' as const, toolName: 'test', toolCallId: 'id', input: {},
     content: [fauxText('native')], details: {}, isError: false };
@@ -1060,11 +1134,14 @@ test('RPC without jobs filters ctx.executeTool before returning to its caller af
   const old = h.session.extensionRunner;
   const original = [old.emit, old.emitMessageEnd, old.emitToolResult];
   await h.session.bindExtensions({ mode: 'rpc' });
+  const previousContext = old.createToolContext('parent', undefined);
   await h.session.reload({ beforeSessionStart() {
     assert.notEqual(h.session.extensionRunner, old);
     assert.deepEqual([old.emit, old.emitMessageEnd, old.emitToolResult], original);
     assert.notEqual(h.session.extensionRunner.emitToolResult, old.emitToolResult);
   } });
+  await assert.rejects(previousContext.executeTool('sensitive', {}), /stale/);
+  assert.equal(h.eventsOfType('tool_execution_start').length, 0);
   // Reload clears Pi's API registry, including the harness's faux transport.
   const provider = registerFauxProvider({ api: h.faux.api });
   t.after(() => provider.unregister());

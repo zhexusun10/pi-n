@@ -197,6 +197,9 @@ try {
   if (process.platform === 'win32') command('taskkill', ['/PID', String(killed.ready.pid), '/T', '/F']); else process.kill(killed.ready.pid, 'SIGKILL');
   await until(async () => (await server.api('snapshot', { runId: killed.runId })).executions[0].status === 'failed', 'killed worker did not settle');
   const interrupted = await startWorker(server, 'hold'); await stop(server.child); server = await backend();
+  // Startup is lazy: opening the interrupted Run recovers its orphaned writer.
+  // A raw log read alone still sees a running execution and returns a bounded page.
+  await server.api('load_run', { runId: interrupted.runId });
   for (const worker of [failed, killed, interrupted]) {
     const { page } = await verifyLog(server, worker, worker === failed ? 'fail' : 'hold');
     assert.ok(page.content.startsWith(worker.before), 'restart lost committed log bytes');

@@ -140,8 +140,7 @@ export function AcpIntegrationSettings({ disabled }: { disabled: boolean }) {
     </div>
     <div className="settings-group-surface" aria-busy={saving}>
       <label className="settings-toggle-row">
-        <span><strong>{t('启用 ACP 接入')}</strong>
-          <small>{t('默认使用 Direct。选择 Compile 后只显示 Planner 对话，Piⁿ 会自动批准并执行任务图。无需安装 T3 Code，启用不会启动后台服务。')}</small></span>
+        <span><strong>{t('启用 ACP 接入')}</strong></span>
         <input type="checkbox" aria-label={t('启用 ACP 接入')} checked={enabled ?? false} disabled={locked}
           onChange={e => void change({ enabled: e.target.checked })} />
       </label>

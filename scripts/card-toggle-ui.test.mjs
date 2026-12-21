@@ -1751,6 +1751,12 @@ test("Code Mode renders failed calls even if the script supplied non-string comm
         visibleLabel: label && label.getBoundingClientRect().width > 1 ? label.textContent : null,
       };
     });
+    // A script can handle a failed child and still return successfully.
+    assert.equal(await script.locator("> .tool-call-header .tool-status.warning").innerText(), "Contains warnings/errors");
+    await page.evaluate(() => window.changesAudit.setPlannerItems(items => items.map(item =>
+      item.id === "script" ? { ...item, status: "error" } : item)));
+    await script.locator("> .tool-call-header .tool-status.error").waitFor();
+    await script.evaluate(card => Promise.all(card.getAnimations().map(animation => animation.finished)));
     const parentStyle = await failureStyle(script);
     assert.equal(parentStyle.visibleLabel, "Failed");
     await script.locator("> .tool-call-header").click();

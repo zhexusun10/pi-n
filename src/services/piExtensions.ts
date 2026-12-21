@@ -3,6 +3,7 @@ import { ApiRequestError, jsonRequest, type ApiRequestOptions } from './apiClien
 import { createUuid } from '../lib/uuid';
 
 export const MCP_AUTO_CODEMODE_ID = 'pi-n:mcp-auto-codemode';
+export const OPENAI_CODEMODE_ONLY_ID = 'pi-n:openai-codemode-only';
 export type CodeMode = 'off' | 'auto' | 'on' | 'only';
 
 export const FAST_ID = 'pi-n:fast';
@@ -43,6 +44,7 @@ export interface ExtensionCatalog {
   extensions: PiExtension[];
   codeMode?: CodeMode;
   mcpAutoCodemode?: boolean;
+  openaiCodeModeOnly?: boolean;
   webSearch?: WebSearchExtensionStatus;
   searchSettings?: WebSearchSettings;
 }
@@ -97,16 +99,19 @@ function changeRow(id: string, change: SelectionChange) {
 const remember = (catalog: ExtensionCatalog, settled?: SelectionChange) => {
   cachedCatalog = catalog;
   const codeMode = catalogCodeMode(catalog);
+  const openaiCodeModeOnly = catalog.openaiCodeModeOnly ?? true;
   const changes = new Map(settings.changes);
   for (const [id, change] of changes) {
     const row = catalog.extensions.find(item => item.id === id);
     const resolved = id === MCP_AUTO_CODEMODE_ID
       ? codeMode === undefined || codeMode === change.codeMode
-      : !row || (row.enabled === change.enabled && (change.fastScope === undefined || row.fastScope === change.fastScope));
+      : id === OPENAI_CODEMODE_ONLY_ID
+        ? openaiCodeModeOnly === change.enabled
+        : !row || (row.enabled === change.enabled && (change.fastScope === undefined || row.fastScope === change.fastScope));
     if (change === settled || (change.error && resolved)) changes.delete(id);
   }
   publish(changes);
-  const fingerprint = JSON.stringify([codeMode, catalog.extensions.map(({ id, path, enabled, fastScope }) => [id, path, enabled, fastScope])]);
+  const fingerprint = JSON.stringify([codeMode, openaiCodeModeOnly, catalog.extensions.map(({ id, path, enabled, fastScope }) => [id, path, enabled, fastScope])]);
   if (fingerprint !== selectionFingerprint) {
     selectionFingerprint = fingerprint;
     selectionRevision++;

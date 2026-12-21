@@ -1,6 +1,5 @@
 // Install Pi^n's process-local policy before upstream constructs a session.
 import { bindBashOutputDirectory } from './bash-output-path.mjs';
-import { configureExecutionRetries } from './retry-policy.ts';
 import { parsePiArgs, runPiCli, preparePiCli, prepareHostImports, exportPiSessionBranch } from './pi-compat.ts';
 import { flushRuntimeCompileCache } from '../scripts/pi-baseline.mjs';
 import { executionResources, type PreparedExtensions } from './global-extensions.ts';
@@ -8,7 +7,6 @@ import { applyLaunchBinding, managedLaunch, managedBashOptions } from './launch-
 import { resolveAgentDir } from './agent-dir.mjs';
 import { execFileSync, spawn } from 'node:child_process';
 
-configureExecutionRetries();
 process.env.PYTHONDONTWRITEBYTECODE = '1';
 let args = process.argv.slice(2);
 if (args[0] === '--pi-n-export-session') {

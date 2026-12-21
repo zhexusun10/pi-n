@@ -444,7 +444,7 @@ test("actual App preserves scrollback and reuses bounded history on Node/Convers
     const top = await page.locator(`[data-transcript-id="${anchor.id}"]`).evaluate(row => row.getBoundingClientRect().top);
     assert.ok(Math.abs(top - boundaryTop) <= 3, `landing the older page moved the reading anchor ${top - boundaryTop}px`);
     await page.emulateMedia({ reducedMotion: "no-preference" });
-    const latest = page.getByRole("button", { name: "Latest", exact: true });
+    const latest = page.getByRole("button", { name: "Jump to latest message", exact: true });
     await latest.waitFor({ state: "visible" }); await latest.click();
     await page.waitForFunction(() => document.querySelector(".initial-query-scroll").dataset.transcriptScrollMode === "latest");
     await page.waitForTimeout(100);

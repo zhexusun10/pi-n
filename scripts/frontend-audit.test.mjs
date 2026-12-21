@@ -680,30 +680,22 @@ test("clicking a tool card leaves keyboard focus in the composer", { timeout: 30
     assert.equal(await input.evaluate(element => document.activeElement === element), true,
       "a tool disclosure click must not move Enter/Space handling away from the composer");
     assert.equal(await input.inputValue(), "Unsaved draft");
-    const runningHighlight = await card.evaluate(element => {
+    const highlight = await card.evaluate(element => {
       const hadRunning = element.classList.contains("running");
+      const transition = element.style.transition;
+      element.style.transition = "none";
+      element.classList.remove("running");
+      const idle = getComputedStyle(element).borderColor;
       element.classList.add("running");
-      const cardStyle = getComputedStyle(element);
-      const before = getComputedStyle(element, "::before");
-      const hardInsetRingRe = /inset[^,]*0px\s+0px\s+0px\s+1px|0px\s+0px\s+0px\s+1px\s+inset/;
-      const result = {
-        innerRadius: parseFloat(cardStyle.borderTopLeftRadius) - parseFloat(cardStyle.borderTopWidth),
-        hasPseudoOverlay: before.content !== "none",
-        overlayRadius: parseFloat(before.borderTopLeftRadius),
-        hasRunningShadow: cardStyle.boxShadow !== "none",
-        hasHardInsetRing: hardInsetRingRe.test(cardStyle.boxShadow) || hardInsetRingRe.test(before.boxShadow),
-      };
-      if (!hadRunning) element.classList.remove("running");
-      return result;
+      const { borderWidth, borderStyle, borderColor, boxShadow } = getComputedStyle(element);
+      element.classList.toggle("running", hadRunning);
+      element.style.transition = transition;
+      return { idle, borderWidth, borderStyle, borderColor, boxShadow };
     });
-    assert.equal(runningHighlight.hasRunningShadow, true,
-      `running tool card must render its active edge glow: ${JSON.stringify(runningHighlight)}`);
-    if (runningHighlight.hasPseudoOverlay) {
-      assert.equal(runningHighlight.overlayRadius, runningHighlight.innerRadius,
-        `running glow overlay radius must match the card's inner border curve: ${JSON.stringify(runningHighlight)}`);
-    }
-    assert.equal(runningHighlight.hasHardInsetRing, false,
-      "running glow highlight must not draw a detached inner 1px stroke");
+    assert.notEqual(highlight.borderColor, highlight.idle, "running cards have a distinct accent border");
+    assert.equal(highlight.borderWidth, "1px");
+    assert.equal(highlight.borderStyle, "solid");
+    assert.equal(highlight.boxShadow, "none", "the active border is a single stroke without a second ring");
     assert.deepEqual(errors, []);
   } finally { await context.close(); }
 });

@@ -120,7 +120,7 @@ test('Planner continuation handles the private marker without adding a user prom
     assert.deepEqual(sent[0][0].content, []);
     assert.equal(sent[0][0].display, false);
     assert.equal(sent[0][1].triggerTurn, true);
-    let messages: any[] = [{ role: 'user', content: 'goal\n\n<pi-n-steer-id>00000000-0000-0000-0000-000000000000</pi-n-steer-id>' }, toolCall, marker];
+    let messages: any[] = [{ role: 'user', content: 'goal', piNPlannerSteerId: '00000000-0000-0000-0000-000000000000' }, toolCall, marker];
     for (const context of hooks.get('context') ?? []) messages = context({ messages })?.messages ?? messages;
     assert.deepEqual(messages, [{ role: 'user', content: 'goal' }, toolCall],
       'the original tool call is retained and the private marker is absent');

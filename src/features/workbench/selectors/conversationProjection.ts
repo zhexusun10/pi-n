@@ -53,6 +53,8 @@ function recordedTurns({ state, index }: ProjectionInput, node: string, kind: Ki
     const versions = edit ? versionsForEdit(state, event, index) : undefined;
     return {
       id: local?.id ?? `event-${event.sequence}`, parentId: null, role: "user", timestamp: local?.timestamp ?? event.timestamp,
+      // A fast receipt can land in the same commit as the optimistic send.
+      animateAppear: local?.animateAppear,
       text: event.instruction || "", images: event.images, files: local?.files, node, runId: state.runId,
       executionId: index.executionId(state.nodes, event), steerRequestId: event.request_id,
       pendingExecution: pending && pendingSequences.has(event.sequence),

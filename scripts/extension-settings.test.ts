@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { catalogCodeMode, MCP_AUTO_CODEMODE_ID, piExtensions } from '../src/services/piExtensions.ts';
+import { catalogCodeMode, MCP_AUTO_CODEMODE_ID, OPENAI_CODEMODE_ONLY_ID, piExtensions } from '../src/services/piExtensions.ts';
 
 test('extension settings use local JSON POSTs and return the persisted remove/add catalogs', async () => {
   const original = globalThis.fetch;
@@ -99,14 +99,16 @@ test('Code Mode preserves legacy choices and invalidates the command catalog for
   assert.equal(catalogCodeMode({ ...base, mcpAutoCodemode: true }), 'auto');
   assert.equal(catalogCodeMode({ ...base, mcpAutoCodemode: false, codeMode: 'only' }), 'only');
   let codeMode = 'auto';
+  let openaiCodeModeOnly = true;
   let fail = false;
   globalThis.fetch = async (_url, init) => {
     const body = JSON.parse(String(init?.body));
     if (body.operation === 'set_enabled') {
       if (fail) return Response.json({ errorInfo: { message: 'busy', retryable: true } }, { status: 503 });
-      codeMode = body.codeMode;
+      if (body.id === OPENAI_CODEMODE_ONLY_ID) openaiCodeModeOnly = body.enabled;
+      else codeMode = body.codeMode;
     }
-    return Response.json({ result: { ...base, codeMode } });
+    return Response.json({ result: { ...base, codeMode, openaiCodeModeOnly } });
   };
   try {
     await piExtensions.catalog(true);
@@ -126,6 +128,14 @@ test('Code Mode preserves legacy choices and invalidates the command catalog for
     assert.equal(piExtensions.getSelectionRevision(), before + 1);
     await write('on');
     assert.equal(piExtensions.getSelectionRevision(), before + 2);
+    fail = true;
+    await assert.rejects(piExtensions.setEnabled(OPENAI_CODEMODE_ONLY_ID, false), /busy/);
+    await piExtensions.catalog(true);
+    assert.equal(piExtensions.getSettingsSnapshot().changes.get(OPENAI_CODEMODE_ONLY_ID)?.enabled, false);
+    fail = false;
+    await piExtensions.setEnabled(OPENAI_CODEMODE_ONLY_ID, false);
+    assert.equal(piExtensions.getSelectionRevision(), before + 3);
+    assert.equal(piExtensions.getCachedCatalog()?.codeMode, 'on');
   } finally { globalThis.fetch = original; }
 });
 

@@ -68,10 +68,9 @@ export async function createPiNModelRuntime(options: Parameters<typeof ModelRunt
   // Apply only at request time, after Pi has selected a physical model.
   // Retention, the session key itself and all authentication remain Pi-owned.
   const cachePolicy = promptCachePolicy();
-  // Home temporarily guards the prototype against inference until promotion.
-  // Resolve it on each call, never pin the draft guard (or bypass a live one).
+  const streamSimple = runtime.streamSimple.bind(runtime);
   runtime.streamSimple = (model, context, options) =>
-    ModelRuntime.prototype.streamSimple.call(runtime, cachePolicy(model), context, options);
+    streamSimple(cachePolicy(model), context, options);
 
   // Apply the floor on read, after Pi merges built-ins, remote refreshes, local
   // overrides and extensions. Never mutate shared models or credential stores.

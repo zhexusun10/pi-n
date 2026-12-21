@@ -449,7 +449,7 @@ fn simple_turn(
             task: "repair",
             session_dir: &session,
             extension: None,
-            tools: Some("read,write,bash,edit"),
+            tools: None,
             session_id: Some(&id),
             extra_args: vec![],
             environment: vec![],

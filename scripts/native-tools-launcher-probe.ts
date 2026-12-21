@@ -18,9 +18,10 @@ export default async function () {
     const extension = await import(pathToFileURL(join(runtime, 'engine/prompt-extension.ts')).href);
     const { buildSystemPrompt, normalizeBuildSystemPromptOptions } = await import(pathToFileURL(join(runtime, 'pi/packages/coding-agent/src/core/system-prompt.ts')).href);
     extension.default({
+      getAllTools: () => ['bash', 'edit', 'read', 'write', 'find', 'grep', 'ls'].map(name => ({ name, sourceInfo: { source: 'builtin' } })),
       registerTool(tool: any) { tools.set(tool.name, tool); },
       on(event: string, callback: any) { hooks.set(event, [...(hooks.get(event) || []), callback]); },
-    });
+    }, 'bound');
     async function call(name: string, params: any, signal?: AbortSignal) {
       const tool = tools.get(name);
       assert.ok(tool, `${name} registered by production adapter`);

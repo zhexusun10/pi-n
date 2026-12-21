@@ -349,14 +349,17 @@ fn extractor_keeps_partial_streamed_text_when_aborted_without_message_end() {
 }
 
 #[test]
-fn clean_user_message_strips_attachments_and_steer_markers() {
+fn clean_user_message_strips_attachments_but_preserves_quoted_markers() {
     let raw = concat!(
             "<file name=\"big.txt\">secret_file_body</file>\n\n",
             "@/tmp/data/attachment-inputs/11111111-1111-1111-1111-111111111111/22222222-2222-2222-2222-222222222222/spec.pdf ",
             "帮我检查这个逻辑\n\n",
             "<pi-n-steer-id>11111111-1111-1111-1111-111111111111</pi-n-steer-id>"
         );
-    assert_eq!(clean_user_message(raw), "帮我检查这个逻辑");
+    assert_eq!(
+        clean_user_message(raw),
+        "帮我检查这个逻辑\n\n<pi-n-steer-id>11111111-1111-1111-1111-111111111111</pi-n-steer-id>"
+    );
 }
 
 #[test]

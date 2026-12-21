@@ -1,5 +1,5 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
-import type { AgentSession, ExtensionContext } from './pi-compat.ts';
+import { restoreQueueReceipt, type AgentSession, type ExtensionContext } from './pi-compat.ts';
 import { ToolCallIds } from './tool-call-identity.ts';
 import { isJobNotice } from './job-events.ts';
 import { bindNestedExecution } from './nested-execution.ts';
@@ -20,6 +20,10 @@ function bindRunner(session: AgentSession, ids: ToolCallIds, applies: () => bool
     if (event.type === 'session_shutdown' && event.reason !== 'reload') return forward(event).finally(close);
     if (!applies()) return forward(event);
     if (event.type === 'message_start') {
+      if (event.message.role === 'user') {
+        const { message } = event;
+        return forward(event).finally(() => { restoreQueueReceipt(session, message); });
+      }
       if (event.message.role === 'toolResult') nested.commit(event.message);
       if ((event.message.role === 'toolResult' || isJobNotice(event.message)) && runner.hasHandlers(event.type)) {
         return forward({ ...event, message: structuredClone(event.message) });
@@ -38,8 +42,13 @@ function bindRunner(session: AgentSession, ids: ToolCallIds, applies: () => bool
   const dispatch: typeof emitMessageEnd = async event => {
     const { message } = event;
     if (!applies()) return emitMessageEnd.call(runner, event);
+    if (message.role === 'user') {
+      const replacement = await emitMessageEnd.call(runner, event);
+      return restoreQueueReceipt(session, message, replacement?.role === 'user' ? replacement : undefined);
+    }
     if ((message.role === 'toolResult' || isJobNotice(message)) && runner.hasHandlers('message_end')) {
-      return editToolMessage(message, emitMessageEnd.bind(runner));
+      const custom = message.role === 'toolResult' && results.replaced(message.toolName);
+      return editToolMessage(message, emitMessageEnd.bind(runner), custom);
     }
     if (message?.role !== 'assistant') return emitMessageEnd.call(runner, event);
 

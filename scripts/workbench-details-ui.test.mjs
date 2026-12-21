@@ -330,7 +330,8 @@ test("follow-up send and completion keep the bottom session-details bar free of 
         const summary = document.querySelector(".workspace-details-summary");
         const working = document.querySelector(".workspace-details > .working-indicator");
         const inner = working?.querySelector(".working-indicator-inner")?.getBoundingClientRect();
-        const followUp = document.querySelector(".serial-turns-container > .planner-follow-up");
+        // A transform on the bubble can move the text without moving its row.
+        const followUp = document.querySelector(".serial-turns-container > .planner-follow-up .chat-bubble-user");
         const output = document.querySelector('[data-execution-id="exec-2"] .execution-transcript-content');
         if (summary) {
           const summaryTop = summary.getBoundingClientRect().top;
@@ -476,7 +477,7 @@ test("follow-up send and completion keep the bottom session-details bar free of 
         const summary = document.querySelector(".workspace-details-summary");
         const working = document.querySelector(".workspace-details > .working-indicator");
         const inner = working?.querySelector(".working-indicator-inner");
-        const followUps = document.querySelectorAll(".chat-message-row.user.planner-follow-up");
+        const followUps = document.querySelectorAll(".chat-message-row.user.planner-follow-up .chat-bubble-user");
         const lastFollow = followUps[followUps.length - 1];
         if (working && summary) {
           window.__multiSamples.push({

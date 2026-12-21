@@ -23,7 +23,6 @@ import { ExecutionTranscript, ExecutionTranscriptPlaceholder } from "../../Execu
 import { PlanningActivity } from "../../PlanningActivity";
 import { PlannerTranscript } from "../../PlannerTranscript";
 import { AnimatedUserTurn } from "../../AnimatedUserTurn";
-import { markUserTurnPresented } from "../../../services/messageAnimations";
 import { canContinuePlanner } from "../../../services/planningRecovery";
 import type { ComposerDrafts, RecalledMessage } from "../../../services/composerDrafts";
 import type { SerialTurn } from "../../../features/workbench/selectors/conversationProjection";
@@ -344,12 +343,8 @@ export const MainConversationView: React.FC<MainConversationViewProps> = ({
               return (
                 <React.Fragment key={turn.id}>
                   {turn.userMessage && (
-                    <motion.div
-                      className={`chat-message-row user${turn.isInitial ? "" : " planner-follow-up"}`}
-                      initial={isConversationReady && isPlanning && turn.isInitial ? { opacity: 0 } : false}
-                      animate={{ opacity: 1, y: 0, scale: 1 }}
-                      transition={{ duration: 0.25, ease: [0.16, 1, 0.3, 1] }}
-                    >
+                    <AnimatedUserTurn id={turn.userMessage.id} animateAppear={turn.userMessage.animateAppear}
+                      className={`chat-message-row user${turn.isInitial ? "" : " planner-follow-up"}`}>
                       <EditableUserBubble
                         text={turn.userMessage.text.trim()}
                         timestamp={turn.userMessage.timestamp ?? (turn.isInitial ? openingTime : undefined)}
@@ -367,7 +362,7 @@ export const MainConversationView: React.FC<MainConversationViewProps> = ({
                         currentVersionIndex={turn.userMessage.currentVersionIndex}
                         onSwitchVersion={(idx) => onSwitchMessageVersion?.(turn.userMessage!, idx)}
                       />
-                    </motion.div>
+                    </AnimatedUserTurn>
                   )}
                   {turn.steerMessages
                     ?.filter(steer => !turn.executions.some(exec => exec.id === steer.executionId))
@@ -570,19 +565,19 @@ export const MainConversationView: React.FC<MainConversationViewProps> = ({
             {pendingPlannerSteers.length > 0 && (
               <div className="planner-steer-list" aria-label={t("Planner 待处理消息")} aria-live="polite">
                 {pendingPlannerSteers.map(row => {
-                  markUserTurnPresented(`msg-${row.id}`);
                   const label = plannerSteerLabel(row);
                   const notice = row.status === "failed" || row.status === "unknown" || row.status === "handled";
                   return (
                     <div className={`planner-steer-entry ${row.status}`} key={row.id}>
-                      <div className="chat-message-row user planner-steer-message">
+                      <AnimatedUserTurn id={`msg-${row.id}`} animateAppear={row.message.animateAppear}
+                        className="chat-message-row user planner-steer-message">
                         <EditableUserBubble text={row.message.text.trim()} timestamp={row.message.timestamp}
                           images={row.message.images} files={row.message.files} queued={row.status === "queued"}
                           deliveryLabel={notice ? undefined : label}
                           onQueueAction={row.status === "queued" && onPlannerQueueAction
                             ? action => onPlannerQueueAction(row.id, action) : undefined}
                           editing={false} draft="" onDraftChange={() => {}} onCancel={() => {}} onSend={() => false} />
-                      </div>
+                      </AnimatedUserTurn>
                       {notice && <div className="planner-steer-state">{label}</div>}
                     </div>
                   );

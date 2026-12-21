@@ -110,6 +110,10 @@ fn same_live_session_reaches_direct_and_planner_first_requests() {
             .env("PI_SESSION_ID", "outer-session")
             .env("PI_MODEL", "outer-model")
             .env("PI_N_ACTIVE_RUN_ID", "outer-run")
+            .env("PI_N_COMMAND_PROJECT", "1")
+            .env("PI_N_COMMAND_RUN_ID", "outer-command")
+            .env("PI_N_TIMEOUT_RUN_ID", "outer-command")
+            .env("PI_N_TIMEOUT_NODE_SESSION_ID", "outer-node")
             .env("PI_N_ISOLATED_PI_MODELS", "1")
             .env("PI_N_ISOLATED_PI_SEARCH", "1")
             .env("PI_OFFLINE", "1");
@@ -338,7 +342,7 @@ fn same_live_session_reaches_direct_and_planner_first_requests() {
                 .as_array()
                 .unwrap()
                 .iter()
-                .any(|tool| tool["function"]["name"] == "write"));
+                .any(|tool| matches!(tool["function"]["name"].as_str(), Some("write" | "edit"))));
         }
         let saved = fs::read_to_string(node_session_file(&session_dir, &session).unwrap()).unwrap();
         let header: Value = serde_json::from_str(saved.lines().next().unwrap()).unwrap();

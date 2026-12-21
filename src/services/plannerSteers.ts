@@ -1,5 +1,5 @@
 import type { ChatMessage, GraphEvent } from "../types";
-import { plannerContentSteerId } from "./plannerText";
+import { plannerMessageSteerId } from "./plannerText";
 import { createUuid } from "../lib/uuid";
 
 export type PlannerSteerStatus = "submitting" | "submitted" | "queued" | "accepted" | "consumed" | "handled" | "failed" | "unknown" | "withdrawn";
@@ -130,13 +130,13 @@ export function plannerSteerRows(events: readonly GraphEvent[], messages: readon
 export function planningOutputSteerIds(output: string): Set<string> {
   const ids = new Set<string>();
   for (const line of output.split("\n")) {
-    // queue_update and aggregate events can contain the marker before Pi takes
-    // the turn. Only a user row that the transcript renders proves handoff.
-    if (!line.includes("pi-n-steer-id")) continue;
+    // Only a user row the transcript renders proves handoff, not an
+    // aggregate or queue update mentioning the same request.
+    if (!line.includes('"piNPlannerSteerId"')) continue;
     try {
       const event = JSON.parse(line);
       if (!["message_start", "message_end", "message"].includes(event.type) || event.message?.role !== "user") continue;
-      const id = plannerContentSteerId(event.message.content);
+      const id = plannerMessageSteerId(event.message);
       if (id) ids.add(id);
     } catch { /* A live or paged JSONL record may still be incomplete. */ }
   }

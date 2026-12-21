@@ -1,6 +1,5 @@
 import React, { useRef, useState, useEffect, useLayoutEffect, useCallback, useMemo } from "react";
 import { ChevronsDownUp, ChevronsUpDown, ChevronLeft } from "lucide-react";
-import { useReducedMotion } from "motion/react";
 import { t } from "../../i18n";
 import { useStableCallback } from "../../hooks/useStableCallback";
 import {
@@ -17,7 +16,7 @@ import { ComposerDrafts } from "../../services/composerDrafts";
 import { projectWithdrawnSteers } from "../../lib/pendingSteers";
 import { indexExecutionEvents } from "../../services/executionIndex";
 import { indexOriginalImagePathsFromEvents } from "../../services/originalImagePreview";
-import { useCollapseCards, useExecutionOverview } from "../../services/displayPreferences";
+import { useCollapseCards, useExecutionOverview, usePrefersReducedMotion } from "../../services/displayPreferences";
 import { shouldDeferOlderExecutions } from "../../services/transcriptPaging";
 import type { GraphCanvas } from "../graph/GraphCanvas";
 import type { ConfirmModalState } from "../modals/ConfirmModal";
@@ -167,7 +166,7 @@ export const GraphWorkbench: React.FC<GraphWorkbenchProps> = React.memo(function
   const showRightPane = hasRightPane && !graphPaneCollapsed;
   const rightPaneClosing = rightPaneClosingRunKey === currentRunKey && !showRightPane;
   const showingChangesPane = showRightPane && changesPaneOpen;
-  const reduceMotion = useReducedMotion();
+  const reduceMotion = usePrefersReducedMotion();
   const freezeExitingPane = () => {
     viewport.captureInstantPaneAnchor();
     const pane = graphPaneRef.current;

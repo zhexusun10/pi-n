@@ -73,9 +73,56 @@ fn process_failure_tail_is_bounded_and_preserves_utf8() {
 }
 
 #[test]
-fn planner_file_tools_follow_the_saved_setting() {
-    assert!(planner_tool_args(true).is_empty());
-    assert_eq!(planner_tool_args(false), ["--exclude-tools", "write,edit"]);
+fn cold_and_resumed_hosts_drop_parent_state_before_binding_a_task() {
+    let mut command = std::process::Command::new("pi");
+    command
+        .env("PI_N_ACTIVE_RUN_ID", "outer")
+        .env("PI_N_PLANNER_RPC_TOKEN", "outer-token")
+        .env("PI_N_COMMAND_PROJECT", "1")
+        .env("PI_N_CONTINUE_INTERRUPTED", "true")
+        .env("PI_N_AGENT_KIND", "serial");
+    bind_session_environment(&mut command, &[]);
+    assert!(command.get_envs().all(|(_, value)| value.is_none()));
+    bind_session_environment(
+        &mut command,
+        &[
+            ("PI_N_ACTIVE_RUN_ID", "current".into()),
+            ("PI_N_AGENT_KIND", "node".into()),
+            ("PI_N_COMMAND_RUN_ID", "stale".into()),
+            ("PI_N_TIMEOUT_RUN_ID", "stale".into()),
+        ],
+    );
+    let active: HashMap<_, _> = command
+        .get_envs()
+        .filter_map(|(key, value)| Some((key.to_str()?, value?.to_str()?)))
+        .collect();
+    assert_eq!(
+        active,
+        HashMap::from([("PI_N_ACTIVE_RUN_ID", "current"), ("PI_N_AGENT_KIND", "node")])
+    );
+}
+
+#[test]
+fn compile_tool_args_only_apply_role_restrictions() {
+    for requested in [None, Some("+codemode")] {
+        assert!(PiRole::Planner.tool_args(true, requested).is_empty());
+        assert_eq!(
+            PiRole::Planner.tool_args(false, requested),
+            ["--exclude-tools", "write,edit"]
+        );
+        assert_eq!(
+            PiRole::Merger.tool_args(false, requested),
+            ["--tools", "read,write,bash,edit"]
+        );
+    }
+    assert!(PiRole::NodeAgent.tool_args(false, None).is_empty());
+    assert_eq!(
+        PiRole::NodeAgent.tool_args(false, Some("+codemode")),
+        ["--tools", "+codemode"]
+    );
+    for role in [PiRole::Planner, PiRole::NodeAgent, PiRole::Merger] {
+        assert_eq!(role.tool_args(true, Some("")), ["--no-tools"]);
+    }
 }
 
 #[cfg(feature = "fixture")]

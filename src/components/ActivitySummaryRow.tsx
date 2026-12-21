@@ -1,8 +1,7 @@
 import React, { memo, useCallback, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { useReducedMotion } from "motion/react";
+import { usePrefersReducedMotion } from "../services/displayPreferences";
 import {
   AlertCircle,
-  ChevronDown,
   ChevronRight,
   Code2,
   FileCode,
@@ -160,6 +159,64 @@ function renderSummaryIcon(icon: ActivitySummaryIcon) {
   }
 }
 
+interface SummaryLabelProps {
+  icon: ActivitySummaryIcon;
+  text: string;
+  animate: boolean;
+}
+
+const labelMotion = { duration: 180, easing: "cubic-bezier(0.2, 0, 0, 1)" };
+
+class SummaryLabel extends React.PureComponent<SummaryLabelProps> {
+  private label = React.createRef<HTMLSpanElement>();
+  private icon = React.createRef<HTMLSpanElement>();
+  private labelAnimation?: Animation;
+  private iconAnimation?: Animation;
+
+  // Sample before React replaces the text, including any in-flight width.
+  // This avoids measuring every row on mount or when scrolling through history.
+  getSnapshotBeforeUpdate(prev: SummaryLabelProps) {
+    if (!prev.animate || !this.props.animate || prev.text === this.props.text) return null;
+    return getComputedStyle(this.label.current!).width;
+  }
+
+  componentDidUpdate(prev: SummaryLabelProps, _state: unknown, fromWidth: string | null) {
+    if (!this.props.animate) {
+      this.labelAnimation?.cancel();
+      this.iconAnimation?.cancel();
+      return;
+    }
+    if (!prev.animate) return;
+
+    if (fromWidth !== null) {
+      this.labelAnimation?.cancel();
+      // Let flex layout clamp the new width before moving the chevron to it.
+      const label = this.label.current!;
+      const width = getComputedStyle(label).width;
+      this.labelAnimation = label.animate([
+        { width: fromWidth, opacity: 0.55 },
+        { width, opacity: 1 },
+      ], labelMotion);
+    }
+    if (prev.icon !== this.props.icon) {
+      this.iconAnimation?.cancel();
+      this.iconAnimation = this.icon.current!.animate([
+        { opacity: 0, transform: "translateY(2px)" },
+        { opacity: 1, transform: "none" },
+      ], labelMotion);
+    }
+  }
+
+  render() {
+    return <>
+      <span ref={this.icon} className="activity-summary-icon-wrap" aria-hidden="true">
+        {renderSummaryIcon(this.props.icon)}
+      </span>
+      <span ref={this.label} className="activity-summary-text">{this.props.text}</span>
+    </>;
+  }
+}
+
 const SummaryChildCard = memo(function SummaryChildCard({
   item,
   expanded,
@@ -229,7 +286,7 @@ export const ActivitySummaryRow: React.FC<ActivitySummaryRowProps> = memo(({
   const bodyClipRef = useRef<HTMLDivElement>(null);
   const bodyTrackRef = useRef<HTMLDivElement>(null);
   const bodyInnerRef = useRef<HTMLDivElement>(null);
-  const reduceMotion = useReducedMotion();
+  const reduceMotion = usePrefersReducedMotion();
   const [localExpanded, setLocalExpanded] = useState(false);
   const [childExpanded, setChildExpanded] = useState<Map<string, boolean>>(() => new Map());
   const collapseSnapshotRef = useRef<{ items: readonly TranscriptItem[]; summaryOpen?: boolean } | null>(null);
@@ -342,19 +399,8 @@ export const ActivitySummaryRow: React.FC<ActivitySummaryRowProps> = memo(({
       aria-expanded={isExpanded}
       aria-busy={summary.isRunning}
     >
-      <span className="activity-summary-icon-wrap" aria-hidden="true">
-        {renderSummaryIcon(summary.icon)}
-      </span>
-      <span className="activity-summary-text">{summary.text}</span>
-      {isExpanded ? <ChevronDown
-        size={13}
-        className="activity-summary-chevron"
-        aria-hidden="true"
-      /> : <ChevronRight
-        size={13}
-        className="activity-summary-chevron"
-        aria-hidden="true"
-      />}
+      <SummaryLabel icon={summary.icon} text={summary.text} animate={!reduceMotion && transitionPhase === "idle"} />
+      <ChevronRight size={13} className="activity-summary-chevron" aria-hidden="true" />
     </button>
   );
 

@@ -26,7 +26,7 @@ export async function runHomeSession(args: string[]) {
   const planner = role === 'planner';
   const initial = parsePiArgs(args);
   if ((!planner && role !== 'node') || !initial.sessionId || initial.mode !== 'rpc' || !initial.noSession
-      || !args.includes(planner ? '--no-approve' : '--approve')) throw new Error('Invalid home session');
+      || initial.projectTrustOverride !== (role === 'node')) throw new Error('Invalid home session');
   clearRunBinding();
   if (!planner) process.env.PI_N_AGENT_KIND = 'serial';
   process.env.PI_N_EXECUTION_KIND = 'source';
@@ -39,15 +39,15 @@ export async function runHomeSession(args: string[]) {
   if (planner) {
     const policy = resources.extensionFactories.find(item => item.name === workspacePolicyName);
     if (!policy || typeof policy === 'function') throw new Error('Missing Planner workspace policy');
-    const factory = policy.factory;
-    const install = async (pi: ExtensionAPI) => {
+    const factory: (pi: ExtensionAPI, phase?: 'bound') => void = policy.factory;
+    const install = async (pi: ExtensionAPI, phase?: 'bound') => {
       const graph = await loadPlannerFactory(plannerPath!);
       await graph(pi);
-      await factory(pi);
+      await factory(pi, phase);
     };
     policy.factory = pi => {
       if (plannerPath) return install(pi); // explicit /reload after promotion
-      mount = () => install(pi);
+      mount = () => install(pi, 'bound');
     };
   }
   let { stamp } = catalogResources(resources.args);
@@ -65,6 +65,7 @@ export async function runHomeSession(args: string[]) {
       else process.env.PI_OFFLINE = offline;
       if (task.sessionId !== session.sessionId || !task.sessionDir || !isAbsolute(task.sessionDir)
           || task.sessionId !== process.env.PI_N_ACTIVE_RUN_ID || task.noSession
+          || task.projectTrustOverride !== initial.projectTrustOverride
           || task.model !== `${session.model?.provider}/${session.model?.id}`) {
         throw new Error('Home session does not match the Run');
       }

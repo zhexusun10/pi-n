@@ -8,8 +8,8 @@ import { fileURLToPath } from 'node:url';
 import { discoveryExtensions, type CodeMode } from './codemode-discovery.ts';
 import { bundledGoalRail } from './goal.ts';
 import {
-  parsePiArgs, DefaultPackageManager, SettingsManager, createBashTimeoutBridge,
-  composerCommandsExtension, loadBundledSimpleTimeout, loadBundledWebSearch,
+  parsePiArgs, resolvePiCliInput, DefaultPackageManager, SettingsManager, assertCurrentPiDirectories, assertCurrentPiSettings,
+  createBashTimeoutBridge, composerCommandsExtension, loadBundledSimpleTimeout, loadBundledWebSearch,
   type BashTimeoutBridge, type InlineExtension,
 } from './pi-compat.ts';
 import { fastId, readExtensionPreferences } from './extension-preferences.mjs';
@@ -23,6 +23,7 @@ export const workspacePolicyName = 'pi-n-workspace-policy';
 export const simpleTimeoutName = 'pi-simple-timeout';
 
 export const mcpAutoCodemodeId = 'pi-n:mcp-auto-codemode';
+export const openaiCodeModeOnlyId = 'pi-n:openai-codemode-only';
 const builtins = ['llama.cpp', 'codemode', 'tool-search', 'mcp'];
 export const trimId = 'npm:pi-trim';
 export const bundledTrim = fileURLToPath(new URL('../node_modules/pi-trim/extensions/index.ts', import.meta.url));
@@ -180,6 +181,9 @@ function readExtensionState(directory: string): ExtensionState {
 function resolveCodeMode(state: ExtensionState): CodeMode {
   return state.codeMode ?? (getOverride(state.overrides, mcpAutoCodemodeId) === false ? 'off' : 'auto');
 }
+function openaiCodeModeOnly(state: ExtensionState) {
+  return getOverride(state.overrides, openaiCodeModeOnlyId) ?? true;
+}
 function writeExtensionState(directory: string, persisted: ExtensionState) {
   mkdirSync(directory, { recursive: true, mode: 0o700 });
   const target = join(directory, 'extensions.json');
@@ -199,7 +203,9 @@ export function setPublicSearchConsent(directory: string, keenablePublic: boolea
 async function resolveGlobal() {
   const agentDir = globalAgentDir();
   const path = join(agentDir, 'settings.json');
-  const settingsManager = SettingsManager.inMemory(existsSync(path) ? JSON.parse(readFileSync(path, 'utf8').replace(/^\uFEFF/, '')) : {}, { projectTrusted: false });
+  const settings = existsSync(path) ? JSON.parse(readFileSync(path, 'utf8').replace(/^\uFEFF/, '')) : {};
+  assertCurrentPiSettings(settings);
+  const settingsManager = SettingsManager.inMemory(settings, { projectTrusted: false });
   const manager = new DefaultPackageManager({ cwd: agentDir, agentDir, settingsManager, builtinExtensions: builtins });
   // Settings must not install missing packages on the UI or agent startup path.
   return manager.resolve(async () => 'skip');
@@ -241,6 +247,7 @@ export async function extensionCatalog(directory: string) {
     globalDirectory,
     codeMode,
     mcpAutoCodemode: codeMode !== 'off',
+    openaiCodeModeOnly: openaiCodeModeOnly(persisted),
     extensions,
     webSearch: {
       keenablePublic: webSearchEnabled && publicConsentInDir(directory, persisted.webSearch?.keenablePublic),
@@ -256,7 +263,9 @@ export async function setExtensionEnabled(
 ) {
   if (id === trimId) throw new Error('Bundled pi-trim is required and cannot be changed');
   const catalog = await extensionCatalog(directory);
-  if (id !== mcpAutoCodemodeId && !catalog.extensions.some(extension => extension.id === id)) throw new Error('Unknown Pi extension');
+  if (id !== mcpAutoCodemodeId && id !== openaiCodeModeOnlyId && !catalog.extensions.some(extension => extension.id === id)) {
+    throw new Error('Unknown Pi extension');
+  }
   const persisted = readExtensionState(directory);
   if (options?.codeMode !== undefined && (id !== mcpAutoCodemodeId || !isCodeMode(options.codeMode)
     || enabled !== (options.codeMode !== 'off'))) throw new Error('Invalid Pi^n Code Mode');
@@ -306,8 +315,24 @@ export async function prepareHostExtensions(directory: string, role: string) {
 
 export type PreparedExtensions = Awaited<ReturnType<typeof prepareHostExtensions>>;
 
-export async function executionResources(args: string[], directory: string, role = process.env.PI_N_MODE,
+// Ask Pi whether "--" separates options or is itself a value. Probe the
+// end of argv the same way: if a trailing option would consume "--", leave
+// that option last so it cannot swallow our flags or lose its diagnostic.
+function endOfOptions(args: string[]) {
+  let start = 0;
+  for (let i = 0; i <= args.length; i++) {
+    if (i < args.length && args[i] !== '--') continue;
+    const { messages } = parsePiArgs([...args.slice(start, i), '--', '--no-extensions']);
+    if (messages.at(-1) === '--no-extensions') return i;
+    start = i + 1;
+  }
+  return args.length - 1;
+}
+
+export async function executionResources(input: string[], defaultDirectory: string, role = process.env.PI_N_MODE,
   prepared?: PreparedExtensions) {
+  const { args, agentDir } = resolvePiCliInput(input);
+  const directory = agentDir ?? defaultDirectory;
   // Standalone main-composer commands share Direct's settings surface, not
   // the foreground-only policy of a Compile node or Merger.
   const mainCommands = !process.env.PI_N_AGENT_KIND && process.env.PI_N_COMMAND_PROJECT !== undefined;
@@ -321,8 +346,9 @@ export async function executionResources(args: string[], directory: string, role
   // The Merger has a fixed allowlist and never mounts Pi's Code Mode or MCP extensions.
   const codeMode = role === 'planner' || role === 'node' ? resolveCodeMode(preferences) : 'auto';
   const parsed = parsePiArgs(args);
-  const discoverExtensions = !args.includes('--no-extensions') && !args.includes('-ne');
-  const discoverSkills = !args.includes('--no-skills') && !args.includes('-ns');
+  // Only Pi can distinguish an option from a flag value or literal prompt.
+  const discoverExtensions = !parsed.noExtensions;
+  const discoverSkills = !parsed.noSkills;
   const simpleTimeoutAllowed = role === 'planner' || role === 'node' || role === 'merger';
   const simpleTimeoutEnabled = simpleTimeoutAllowed && discoverExtensions && (getOverride(state, simpleTimeoutId) ?? bundledDefault(simpleTimeoutId));
   // A home Planner installs the workspace bash tool only at Run admission.
@@ -333,14 +359,16 @@ export async function executionResources(args: string[], directory: string, role
     name: workspacePolicyName,
     factory: bashTimeoutBridge ? createWorkspacePolicy(bashTimeoutBridge) : workspacePolicy,
   }];
-  if ((role === 'planner' || role === 'node') && args.some((arg, index) => arg === '--mode' && args[index + 1] === 'rpc')) {
+  if ((role === 'planner' || role === 'node') && parsed.mode === 'rpc') {
     extensionFactories.push(composerCommandsExtension);
   }
   const extensions: string[] = [];
   const skills: string[] = [];
   const allowed = (role === 'planner' || role === 'node') && (discoverExtensions || discoverSkills);
   if (allowed) {
-    const settingsManager = SettingsManager.create(process.cwd(), directory, { projectTrusted: args.includes('--approve') });
+    const projectTrusted = parsed.projectTrustOverride ?? false;
+    assertCurrentPiDirectories(process.cwd(), directory, projectTrusted);
+    const settingsManager = SettingsManager.create(process.cwd(), directory, { projectTrusted });
     const manager = new DefaultPackageManager({ cwd: process.cwd(), agentDir: directory, settingsManager, builtinExtensions: builtins });
     // Independent discovery only. Both inputs remain fresh for this binding;
     // precedence and factory initialization are applied after both complete.
@@ -439,19 +467,22 @@ export async function executionResources(args: string[], directory: string, role
     if (discoverExtensions && (getOverride(state, fastId) ?? bundledDefault(fastId))) {
       extensions.push(bundledFast);
     }
-    const discovery = discoveryExtensions(codeMode, directory, globalAgentDir, bridge, simpleTimeoutEnabled);
+    const discovery = discoveryExtensions(codeMode, directory, globalAgentDir, bridge, simpleTimeoutEnabled,
+      openaiCodeModeOnly(preferences));
     const index = extensions.indexOf('builtin:codemode');
     if (codeMode === 'auto' && index >= 0) {
       // Preserve Pi's built-in opt-out and replacement semantics.
       extensionFactories.push({ name: 'codemode', builtin: true, replaceable: true, factory: discovery.codemode });
     } else if (discoverExtensions && codeMode !== 'auto') {
       if (index >= 0) extensions.splice(index, 1);
-      extensionFactories.push({ name: 'pi-n-codemode', factory: discovery.codemode });
+      extensionFactories.push({ name: 'pi-n-codemode', replaceable: true, factory: discovery.codemode });
     }
     if (extensions.includes('builtin:mcp')) {
       extensions.splice(extensions.indexOf('builtin:mcp'), 1);
       // Pi's --no-mcp filter applies only to builtin:mcp, not our inline replacement.
-      if (!parsed.noMcp) extensionFactories.push({ name: 'pi-n-mcp', factory: discovery.mcp });
+      // Pi omits a replaceable extension when another extension supplies /mcp.
+      // Its session_start handler would otherwise connect a second client.
+      if (!parsed.noMcp) extensionFactories.push({ name: 'pi-n-mcp', replaceable: true, factory: discovery.mcp });
     }
   }
   if (simpleTimeoutEnabled && bashTimeoutBridge) {
@@ -470,13 +501,11 @@ export async function executionResources(args: string[], directory: string, role
     extensions.push(bundledGoalRail);
   }
   extensions.push(bundledTrim);
-  // Leave --tools, --exclude-tools and defaultTools to Pi, including the
-  // Planner's explicit write restrictions. Registration is not activation.
-  const separator = args.indexOf('--');
-  const optionsEnd = separator === -1 ? args.length : separator;
+  // Keep explicit CLI resources first, before our selection and mandatory trim.
+  const optionsEnd = endOfOptions(args);
   return {
     // Only explicit, selected resources reach Pi; no automatic second loading.
-    args: [...args.slice(0, optionsEnd), '--no-extensions', '--no-skills',
+    args: [...(agentDir ? ['--agent-dir', agentDir] : []), ...args.slice(0, optionsEnd), '--no-extensions', '--no-skills',
       ...extensions.flatMap(path => ['--extension', path]), ...skills.flatMap(path => ['--skill', path]), ...args.slice(optionsEnd)],
     extensionFactories,
   };

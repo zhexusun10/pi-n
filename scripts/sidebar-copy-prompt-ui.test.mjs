@@ -829,6 +829,39 @@ test("the sidebar edge resizes live and remembers its width across collapse and 
   } finally { await context.close(); }
 });
 
+test("sidebar snap slides to the edge without jumping on release", async () => {
+  const { context, page, errors } = await openApp(async () => false, "en", "no-preference");
+  try {
+    const sidebar = page.locator(".sidebar");
+    const content = sidebar.locator(".sidebar-content");
+    await page.mouse.move((await sidebar.boundingBox()).width, 200);
+    await page.mouse.down();
+    await page.mouse.move(90, 200);
+    await expect(sidebar).toHaveCSS("width", "90px");
+    await page.mouse.move(70, 200);
+    const midSnap = await page.locator(".sidebar.is-collapsed").evaluate(el => {
+      for (const animation of el.getAnimations({ subtree: true })) {
+        if (!["width", "visibility"].includes(animation.transitionProperty)) continue;
+        animation.pause();
+        animation.currentTime = animation.effect.getComputedTiming().endTime / 4;
+      }
+      return el.getBoundingClientRect().width;
+    });
+    assert.ok(midSnap > 0 && midSnap < 90, "the sidebar starts sliding before release");
+    await page.mouse.up();
+    await page.locator(".sidebar-expand").waitFor();
+    assert.equal((await sidebar.boundingBox()).width, midSnap);
+    await expect(content).toHaveCSS("visibility", "visible");
+    await expect(content).toHaveCSS("width", "240px");
+    await sidebar.evaluate(el => el.getAnimations({ subtree: true }).forEach(animation => {
+      if (animation.playState === "paused") animation.play();
+    }));
+    await expect(sidebar).toHaveCSS("width", "0px");
+    await expect(content).toHaveCSS("visibility", "hidden");
+    assert.deepEqual(errors, []);
+  } finally { await context.close(); }
+});
+
 test("touch cancellation restores the sidebar and tapping the bar reopens it", { timeout: 30_000 }, async () => {
   const { context, page, errors } = await openApp(async () => false);
   try {
@@ -3439,7 +3472,15 @@ test("ambienthook manager refreshes empty projects, reports stale state and open
     await expect(dialog.getByRole("button", { name: "刷新" })).toHaveCount(0);
     result = [hook];
     await page.evaluate(() => window.dispatchEvent(new Event("focus")));
-    await expect(dialog.getByRole("button", { name: "检查发布", exact: true })).toHaveAttribute("aria-expanded", "true");
+    const disclosure = dialog.getByRole("button", { name: "检查发布", exact: true });
+    await expect(disclosure).toHaveAttribute("aria-expanded", "true");
+    const original = await disclosure.elementHandle();
+    for (const name of [/^已启用/, /^全部/]) {
+      const filter = dialog.getByRole("button", { name });
+      await filter.click();
+      await expect(filter).toHaveAttribute("aria-pressed", "true");
+      assert.ok(await original.evaluate(button => button.isConnected), "Identical results should not remount the Hook");
+    }
     const pause = dialog.getByRole("button", { name: "暂停", exact: true });
     await expect(pause).toBeEnabled();
     result = null;

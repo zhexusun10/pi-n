@@ -13,8 +13,9 @@ export {
   createGrepToolDefinition,
   createLsToolDefinition,
   createWriteToolDefinition,
+  createEditToolDefinition,
 } from '../pi/packages/coding-agent/src/index.ts';
-export type { AgentSession, AgentSessionEvent, ExtensionAPI, BashOperations, ExtensionContext, ExtensionToolContext, SessionStartEvent, ToolDefinition, AgentToolResult, CodemodeToolDetails } from '../pi/packages/coding-agent/src/index.ts';
+export type { AgentSession, AgentSessionEvent, ExtensionAPI, BashOperations, BashToolOptions, ExtensionContext, ExtensionToolContext, SessionStartEvent, ToolDefinition, AgentToolResult, CodemodeToolDetails } from '../pi/packages/coding-agent/src/index.ts';
 
 export { obj, str } from '../pi/packages/schema/src/index.ts';
 import { type AssistantMessage, contentText, getPromptCacheTtlMs } from '../pi/packages/ai/src/index.ts';
@@ -24,27 +25,32 @@ import { writeRawStdout } from '../pi/packages/coding-agent/src/core/output-guar
 import { ModelRuntime, createPiNModelRuntime } from './pi-provider-compat.ts';
 export { ModelRuntime, getModelThinkingCapabilities } from './pi-provider-compat.ts';
 
-export { parseArgs as parsePiArgs } from '../pi/packages/coding-agent/src/cli/args.ts';
+import { applyAgentDirArg } from '../pi/packages/coding-agent/src/cli/agent-dir-arg.ts';
+import { parseArgs as parsePiArgs } from '../pi/packages/coding-agent/src/cli/args.ts';
+export { parsePiArgs };
 
 // Private path, MCP-config and CLI-setup touchpoints remain centralized here.
 export { CODEMODE_OPTIONS_PREFIX } from '../pi/packages/codemode/src/source.ts';
-export { loadMcpConfig } from '../pi/packages/coding-agent/src/extensions/mcp/config.ts';
+export { loadMcpConfig, OVERRIDE_KEYS as MCP_OVERRIDE_KEYS } from '../pi/packages/coding-agent/src/extensions/mcp/config.ts';
 export { MCP_SERVERS_SECTION, renderServersSection } from '../pi/packages/coding-agent/src/extensions/mcp/index.ts';
 export type { LoadedMcpConfig, McpServerEntry } from '../pi/packages/coding-agent/src/index.ts';
 export { validateMcpServerConfig } from '../pi/packages/coding-agent/src/core/mcp-servers.ts';
-export { mcpNamespace } from '../pi/packages/mcp/src/index.ts';
+export { isMcpServerOverride, mcpNamespace } from '../pi/packages/mcp/src/index.ts';
 export { CONFIG_DIR_NAME } from '../pi/packages/coding-agent/src/config.ts';
 export { resolveToCwd } from '../pi/packages/coding-agent/src/core/tools/path-utils.ts';
-import type { AgentSessionEvent, BashOperations, BashToolOptions, BeforeAgentStartEvent, ExtensionAPI, ExtensionContext, ExtensionToolContext, MainOptions, InlineExtension } from '../pi/packages/coding-agent/src/index.ts';
-import { AgentSession, SessionManager, SettingsManager, InteractiveMode, DefaultPackageManager, createBashToolDefinition,
-  createEditToolDefinition as piEditTool, getAgentDir } from '../pi/packages/coding-agent/src/index.ts';
-import { Agent, type AgentLoopConfig } from '../pi/packages/agent/src/index.ts';
+import type { AgentSessionEvent, BashToolOptions, BeforeAgentStartEvent, ExtensionAPI, ExtensionContext, ExtensionToolContext, MainOptions, InlineExtension } from '../pi/packages/coding-agent/src/index.ts';
+import { AgentSession, SessionManager, DefaultPackageManager, createBashToolDefinition,
+  getAgentDir } from '../pi/packages/coding-agent/src/index.ts';
+import type { Agent } from '../pi/packages/agent/src/index.ts';
 export { runToolCall } from '../pi/packages/agent/src/index.ts';
 export { NestedCallRecorder, type NestedToolExecutionEvent } from '../pi/packages/coding-agent/src/core/nested-tool-calls.ts';
 import { combineUsage } from '../pi/packages/coding-agent/src/core/usage-totals.ts';
 export { combineUsage };
-import { bindDescendant, type CallBinding } from './tool-call-identity.ts';
+import { reasoningDrop } from './reasoning-notice.ts';
+import { bindWithExecutionRetries, executionRetryPolicy } from './retry-policy.ts';
+import { bindDescendant } from './tool-call-identity.ts';
 import { bindToolExecution, runToolExecution, sessionsByManager, toolExecution, toolLoopScope } from './tool-execution.ts';
+import { isWorkspaceTool, markWorkspaceTool } from './tool-outcome.ts';
 import { meteredScriptContext } from './codemode-usage.ts';
 import type { UsageAPI } from './tool-usage.ts';
 import {
@@ -52,7 +58,7 @@ import {
   type SessionJobBridge,
 } from './session-jobs.ts';
 export { claimForeground, stoppedBackgroundJobs, type SessionJobBridge } from './session-jobs.ts';
-import { hasEditedBody, inToolPhase, newAgentExecution, promotedBinding } from './tool-result-policy.ts';
+import { hasEditedBody, inToolPhase, nestedBinding, newAgentExecution, promotedBinding } from './tool-result-policy.ts';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { join } from 'node:path';
 import { existsSync, fstatSync, readFileSync, readdirSync, mkdirSync, openSync, readSync, writeFileSync, closeSync } from 'node:fs';
@@ -165,10 +171,23 @@ type TimeoutModule = typeof import('../node_modules/pi-simple-timeout/lib/bash-t
 type TimeoutFactory = TimeoutModule['createDefaultTimeoutBashToolDefinition'];
 export type TimeoutTool = ReturnType<TimeoutFactory>;
 
-export interface BashTimeoutPolicy {
-  definition: TimeoutTool;
-  createScopedTool(cwd: string, operations: BashOperations, view?: (text: string) => string): TimeoutTool;
+// Pi's settings already reflect project trust. Never reopen settings by cwd.
+export function piBashOptions(pi: ExtensionAPI): BashToolOptions {
+  const settings = pi.getSettings?.();
+  return {
+    commandPrefix: settings?.shellCommandPrefix,
+    shellPath: settings?.shellPath ? normalizePath(settings.shellPath) : undefined,
+  };
 }
+
+// Wait for Pi to resolve CLI filters and extension precedence. A rebind may
+// replace our own adapter, but never claim another extension's Bash.
+export function canAdaptBash(pi: ExtensionAPI, manager?: object) {
+  return pi.getAllTools().some(tool => tool.name === 'bash' && tool.sourceInfo.source === 'builtin') ||
+    !!manager && isWorkspaceTool(sessionsByManager.get(manager)?.getToolDefinition('bash'));
+}
+
+export type BashTimeoutPolicy = (workspace?: BashToolOptions, view?: (text: string) => string) => TimeoutTool;
 
 export interface BashTimeoutBridge extends SessionJobBridge {
   setCodeMode?: (active: boolean) => void;
@@ -203,7 +222,7 @@ export function createBashTimeoutBridge(role = 'node'): BashTimeoutBridge {
 
 // The plugin offers its Bash background switch in both /bg and the /timeout
 // menu. Keep the latter foreground-only for workers and during Code Mode.
-function timeoutCommands(pi: ExtensionAPI, allowBackground: boolean,
+function timeoutCommands(pi: ExtensionAPI, allowBackground: boolean, inCodeMode: () => boolean,
   config: typeof import('../node_modules/pi-simple-timeout/lib/config.ts')): ExtensionAPI['registerCommand'] {
   return (name, command) => {
     if (name === 'bg') {
@@ -221,7 +240,7 @@ function timeoutCommands(pi: ExtensionAPI, allowBackground: boolean,
       ...command,
       description: 'Configure the foreground bash timeout (default: 120s)',
       handler: (args, ctx) => {
-        if (args.trim() || !ctx.hasUI || (allowBackground && !pi.getActiveTools?.().includes('codemode'))) {
+        if (args.trim() || !ctx.hasUI || (allowBackground && !inCodeMode())) {
           return command.handler(args, ctx);
         }
         const select: typeof ctx.ui.select = async (title, choices, opts) => {
@@ -236,12 +255,20 @@ function timeoutCommands(pi: ExtensionAPI, allowBackground: boolean,
 }
 
 // The RPC owner closes the original file observation. Never consume another
-// call's observation or workspace exit code while filtering a detached result.
+// call's observation while filtering a detached result.
 export function isPromotedResult(manager: object | undefined, id: string) {
   return !!promotedBinding(manager, id);
 }
 
 export const codeModeEntry = 'pi-n:code-mode';
+
+// An extension can own the name even after initial registration. Only the
+// script executor mounted by this host needs its job and Bash adapters.
+export function scriptToolOwner(manager: ExtensionContext['sessionManager']) {
+  const tool = sessionsByManager.get(manager)?.getToolDefinition('codemode');
+  if (!tool) return undefined;
+  return isWorkspaceTool(tool) ? 'workspace' : 'extension';
+}
 
 export function restoreCodeMode(manager: Pick<ExtensionContext['sessionManager'], 'getBranch'>) {
   const saved = manager.getBranch().find(entry => entry.type === 'custom' && entry.customType === codeModeEntry);
@@ -253,46 +280,57 @@ export type LoadoutOptions = BeforeAgentStartEvent['systemPromptOptions'];
 // Pi resolves selectedTools *after* all before_agent_start handlers. This
 // synchronous boundary is shared by the first request and every continuation.
 // Patch only the session that mounted our extension and release it on reload.
-export function bindCodeModeLoadout(ctx: ExtensionContext, select: (names: string[]) => string[],
-  live: (names: string[]) => string[], refresh: (options: LoadoutOptions) => void) {
+export function bindDiscoveryLoadout(ctx: ExtensionContext, select: (names: string[], replaced: boolean) => string[],
+  live: (names: string[]) => string[], projected: () => boolean | undefined,
+  refresh: (options: LoadoutOptions, replaced: boolean) => void) {
   const session = sessionsByManager.get(ctx.sessionManager);
   if (!session) throw new Error('Code Mode needs a bound Pi session');
-  const target = session as unknown as {
-    _preparePromptAndToolLoadout(options: LoadoutOptions, ...rest: unknown[]): unknown;
-    _setActiveTools(names: string[]): void;
+  const prepare = session['_preparePromptAndToolLoadout'];
+  if (typeof prepare !== 'function') throw new Error('Unsupported Pi Code Mode loadout boundary');
+  const { runtime } = session.resourceLoader.getExtensions();
+  const { getActiveTools, setActiveTools, refreshTools } = runtime;
+  const replaced = () => scriptToolOwner(ctx.sessionManager) === 'extension';
+  const available = (names: string[]) => {
+    if (!names.includes('codemode')) return names;
+    const tool = session.getToolDefinition('codemode');
+    return tool && tool.exposure !== 'hidden' ? names : names.filter(name => name !== 'codemode');
   };
-  const prepare = target._preparePromptAndToolLoadout;
-  const setActive = target._setActiveTools;
-  if (typeof prepare !== 'function' || typeof setActive !== 'function') throw new Error('Unsupported Pi Code Mode loadout boundary');
-  // Pi rebuilds its registry from getActiveToolNames(). It and extensions
-  // must see the *next* selection even while the current request is being
-  // projected. Otherwise a registration silently discards a pending switch.
-  const getActive = session.getActiveToolNames;
-  const available = (names: string[]) => names.includes('codemode') && !session.getToolDefinition('codemode')
-    ? names.filter(name => name !== 'codemode') : names;
-  session.getActiveToolNames = () => {
-    const names = getActive.call(session);
+  // Pi's extension actions present the next selection to other extensions.
+  // The session keeps Pi's own executable tools and declaration mask together
+  // until the model request has consumed them.
+  runtime.getActiveTools = () => {
+    const names = getActiveTools();
+    if (replaced()) return names;
     const next = live(names);
     return next === names ? names : available(next);
   };
-  target._setActiveTools = names => setActive.call(session, select(names));
-  target._preparePromptAndToolLoadout = (options, ...rest) => {
-    // Explicit CLI exclusions still win over a forced or restored mode.
-    options.selectedTools = available(select(options.selectedTools));
-    refresh(options);
+  runtime.setActiveTools = names => setActiveTools(select(names, replaced()));
+  runtime.refreshTools = () => {
+    // A registration may activate a tool matching a CLI allowlist. Keep an
+    // unrelated refresh from replacing a pending script activation.
+    refreshTools();
+    const current = projected();
+    if (current === undefined || replaced()) return;
+    const names = getActiveTools();
+    if (current !== names.includes('codemode')) setActiveTools(select(names, false));
+  };
+  session['_preparePromptAndToolLoadout'] = (options, ...rest) => {
+    const external = replaced();
+    // Pi ignores excluded and hidden tools even in a forced or restored mode.
+    const selected = select(options.selectedTools, external);
+    options.selectedTools = external ? selected : available(selected);
+    refresh(options, external);
     return prepare.call(session, options, ...rest);
   };
   return () => {
-    target._preparePromptAndToolLoadout = prepare;
-    target._setActiveTools = setActive;
-    session.getActiveToolNames = getActive;
+    session['_preparePromptAndToolLoadout'] = prepare;
+    Object.assign(runtime, { getActiveTools, setActiveTools, refreshTools });
   };
 }
 
 type ScriptScope = {
   manager: ExtensionToolContext['sessionManager'];
   job: ScriptJob;
-  binding: CallBinding;
 };
 const scriptCalls = new AsyncLocalStorage<ScriptScope>();
 
@@ -305,14 +343,14 @@ function sessionScript(manager: object | undefined) {
 
 export function isBackgroundScriptCall(manager: ExtensionContext['sessionManager'], nativeId: string): boolean {
   const script = sessionScript(manager);
-  return !!script?.job.background && nativeId.startsWith(script.binding.raw + '/');
+  return !!script?.job.background && nativeId.startsWith(script.job.toolCallId + '/');
 }
 
 export function executionToolCallId(manager: ExtensionContext['sessionManager'], nativeId: string): string {
   const promoted = promotedBinding(manager, nativeId);
   if (promoted) return promoted.id;
-  const script = sessionScript(manager);
-  if (script && nativeId.startsWith(script.binding.raw + '/')) return bindDescendant(script.binding, nativeId);
+  const root = nestedBinding(manager);
+  if (root && nativeId.startsWith(root.raw + '/')) return bindDescendant(root, nativeId);
   const session = sessionsByManager.get(manager);
   return session && toolExecution(session)?.ids.binding(nativeId).id || nativeId;
 }
@@ -344,11 +382,9 @@ export function toolCallState<T>(pi: ExtensionAPI) {
 }
 
 export function scriptContext(ctx: ExtensionToolContext, script: ScriptJob, api?: UsageAPI): ExtensionToolContext & { drain(): Promise<void> } {
-  const parent = script.toolCallId;
   const owner = toolExecution(sessionsByManager.get(ctx.sessionManager));
-  const binding = script.binding ?? owner?.ids.binding(parent) ?? { raw: parent, id: parent };
-  const scope: ScriptScope = { manager: ctx.sessionManager, job: script, binding };
-  if (owner && script.binding) script.snapshot = owner.snapshot(binding);
+  const scope: ScriptScope = { manager: ctx.sessionManager, job: script };
+  if (owner && script.binding) script.snapshot = owner.snapshot(script.binding);
   return meteredScriptContext(ctx, script, api, combineUsage,
     (...args) => scriptCalls.run(scope, () => ctx.executeTool(...args)));
 }
@@ -459,65 +495,60 @@ export async function loadBundledSimpleTimeout(bridge: BashTimeoutBridge) {
     };
     let backgroundEnabled = bridge.allowBackground && controller.getBackgroundDefault();
     let codeMode = false;
+    const usesScripts = (ctx: ExtensionContext) => scriptToolOwner(ctx.sessionManager) === 'workspace' &&
+      pi.getActiveTools().includes('codemode');
 
-    function register(cwd: string, baseOptions: BashToolOptions, active: boolean) {
+    function register(ctx: ExtensionContext, baseOptions: BashToolOptions, active: boolean) {
+      const { cwd, sessionManager } = ctx;
       // The executor only calls start(). Its types require the concrete
       // plugin registry even though the runtime accepts a start capability.
       const options: Parameters<TimeoutFactory>[0] = {
         cwd, baseOptions, getDefaultTimeoutSeconds: timeout.currentSeconds, backgroundEnabled,
         backgroundJobs: jobs as unknown as Parameters<TimeoutFactory>[0]['backgroundJobs'],
       };
-      const apply = (policy: BashTimeoutPolicy) => {
-        if (bridge.hasBashHost()) bridge.setPolicy(policy);
-        else pi.registerTool(policy.definition);
-      };
       const select = (enabled: boolean) => {
         codeMode = enabled;
-        if (enabled) return apply({
-          definition: timedNativeBash(options),
-          createScopedTool: (cwd, operations) => timedNativeBash({ ...options, cwd, baseOptions: { operations } }),
-        });
-        const tool = createTool(options);
-        // /timeout changes execution, never the serialized tool prefix.
-        const { properties } = tool.parameters;
-        const description = backgroundEnabled
-          ? 'Timeout in seconds (optional). Foreground commands use the session setting. Background commands have no default.'
-          : sessionTimeoutDescription;
-        tool.parameters = Type.With(tool.parameters, { properties: {
-          ...properties, timeout: Type.With(properties.timeout, { description }),
-        } });
-        if (backgroundEnabled) {
-          tool.description += ' In Pi^n, unfinished background jobs keep the execution open. Set a timeout for jobs that may not exit on their own.';
-        }
-        apply({
-          definition: tool,
-          createScopedTool: (cwd, operations, view) => createTool({ ...options, cwd, baseOptions: { operations } }, view),
-        });
+        if (!canAdaptBash(pi, sessionManager)) return;
+        // Build the declared and executed tool together. Workspace bindings
+        // augment Pi's session options before the plugin builds its executor.
+        const policy: BashTimeoutPolicy = (workspace, view) => {
+          const scoped = workspace ? { ...options, baseOptions: { ...baseOptions, ...workspace } } : options;
+          if (enabled) return timedNativeBash(scoped);
+          const tool = createTool(scoped, view);
+          // /timeout changes execution, never the serialized tool prefix.
+          const { properties } = tool.parameters;
+          const description = backgroundEnabled
+            ? 'Timeout in seconds (optional). Foreground commands use the session setting. Background commands have no default.'
+            : sessionTimeoutDescription;
+          tool.parameters = Type.With(tool.parameters, { properties: {
+            ...properties, timeout: Type.With(properties.timeout, { description }),
+          } });
+          if (backgroundEnabled) {
+            tool.description += ' In Pi^n, unfinished background jobs keep the execution open. Set a timeout for jobs that may not exit on their own.';
+          }
+          return tool;
+        };
+        if (bridge.hasBashHost()) bridge.setPolicy(policy);
+        else pi.registerTool(markWorkspaceTool(policy()));
       };
       bridge.setCodeMode = enabled => { if (enabled !== codeMode) select(enabled); };
       select(active);
     }
 
-    register(process.cwd(), {}, false);
     pi.on('session_start', (_, ctx) => {
       if (bridge.allowBackground) jobs.bind(ctx);
       const entry = ctx.sessionManager.getBranch().findLast(entry => entry.type === 'custom' &&
         entry.customType === 'pi-timeout:background' && typeof entry.data === 'boolean');
       backgroundEnabled = bridge.allowBackground && (entry?.type === 'custom' ? entry.data === true : controller.getBackgroundDefault());
       if (!entry) pi.appendEntry('pi-timeout:background', backgroundEnabled);
-      // Keep Pi's actual trust decision. Never reconstruct it from the cwd.
-      const settings = pi.getSettings?.();
-      register(ctx.cwd, {
-        commandPrefix: settings?.shellCommandPrefix,
-        shellPath: settings?.shellPath ? normalizePath(settings.shellPath) : undefined,
-      }, pi.getActiveTools().includes('codemode'));
+      register(ctx, piBashOptions(pi), usesScripts(ctx));
     });
-    pi.on('before_agent_start', () => bridge.setCodeMode?.(pi.getActiveTools().includes('codemode')));
+    pi.on('before_agent_start', (_, ctx) => bridge.setCodeMode?.(usesScripts(ctx)));
     pi.on('session_shutdown', async () => {
       await jobs.shutdown();
       if (bridge.jobs === jobs) bridge.reset();
     });
-    const registerCommand = timeoutCommands(pi, bridge.allowBackground, config);
+    const registerCommand = timeoutCommands(pi, bridge.allowBackground, () => codeMode, config);
     commands.registerTimeoutCommand({ ...pi, registerCommand }, controller);
     registerCommand('bg', backgroundCommand(bridge, {
       current: () => codeMode ? undefined : backgroundEnabled,
@@ -573,8 +604,23 @@ export const composerCommandsExtension: InlineExtension = {
       });
       pi.on('agent_settled', () => { active = false; });
     }
+    let batching = false;
     pi.on('session_start', (_event, ctx) => {
-      if (ctx.mode !== 'rpc') return;
+      // On reload Pi reads settings again. A mode-only rebind skips that
+      // step, so return the queues to Pi's settings when leaving RPC.
+      const session = sessionsByManager.get(ctx.sessionManager);
+      if (ctx.mode !== 'rpc') {
+        if (batching && session) {
+          session.agent.steeringMode = session.settingsManager.getSteeringMode();
+          session.agent.followUpMode = session.settingsManager.getFollowUpMode();
+        }
+        batching = false;
+        return;
+      }
+      if (session) {
+        session.agent.steeringMode = session.agent.followUpMode = 'all';
+        batching = true;
+      }
       // Pi's RPC custom() otherwise returns undefined silently. Arbitrary TUI
       // factories cannot run in a browser; make that limitation visible.
       ctx.ui.custom = async () => {
@@ -601,84 +647,70 @@ export const composerCommandsExtension: InlineExtension = {
     });
   },
 };
-// Pi's display lists include turns already drained into prepareNextTurn (for
-// example while compaction awaits). clearQueue cannot recall those turns. Take
-// the actual public Agent queues synchronously, before clearing the display
-// lists, and return only messages that were still removable.
-export function clearUnreadQueue(agent: AgentSession['agent'], clearDisplayQueue: () => unknown, identities?: WeakMap<object, string>) {
-  const steeringMode = agent.steeringMode;
-  const followUpMode = agent.followUpMode;
+// Pi's public peek returns one lane, preferring steering. Lift just that
+// lane synchronously and restore the modes before invoking any callbacks.
+function takeSteering(agent: AgentSession['agent']) {
+  const { steeringMode, followUpMode } = agent;
   try {
-    agent.steeringMode = 'all';
-    agent.followUpMode = 'all';
+    agent.steeringMode = agent.followUpMode = 'all';
     const first = agent.peekQueuedMessages();
     agent.clearSteeringQueue();
     const followUp = agent.peekQueuedMessages();
-    const followUpSet = new Set(followUp);
-    const steering = first.filter(message => !followUpSet.has(message));
-    clearDisplayQueue();
-    // Alt+Q recalls user input, not extension-owned control/context messages.
-    for (const message of steering) if (message.role !== 'user') agent.steer(message);
-    for (const message of followUp) if (message.role !== 'user') agent.followUp(message);
-    const text = (messages: typeof first) => messages.filter(message => message.role === 'user')
-      .map(message => contentText(message.content, ''));
-    const result = { steering: text(steering), followUp: text(followUp) };
-    if (!identities) return result;
-    // Identity lives on the queued object, separately from the text that input
-    // hooks/templates are allowed to rewrite. Never infer it from equal text.
-    return { ...result, messages: [...steering, ...followUp].filter(message => message.role === 'user').map(message => ({
-      requestId: identities.get(message), text: contentText(message.content, ''),
-      images: Array.isArray(message.content) ? message.content.filter(part => part.type === 'image') : [],
-    })) };
+    const same = first.length === followUp.length && first.every((item, i) => item === followUp[i]);
+    return { steering: same ? [] : first, followUp };
   } finally {
     agent.steeringMode = steeringMode;
     agent.followUpMode = followUpMode;
   }
 }
 
-/** Select one actual unread object, never a matching display string. `peek`
- * prefers steering, so temporarily lift that lane to inspect both queues. */
+// The display includes turns already drained into prepareNextTurn. Only
+// objects still in the Agent queues can be withdrawn or sent immediately.
+export function clearUnreadQueue(agent: AgentSession['agent'], clearDisplayQueue: () => unknown, identities?: WeakMap<object, QueueIdentity>) {
+  const { steering, followUp } = takeSteering(agent);
+  clearDisplayQueue();
+  // Alt+Q recalls user input, not extension-owned control/context messages.
+  for (const message of steering) if (message.role !== 'user') agent.steer(message);
+  for (const message of followUp) if (message.role !== 'user') agent.followUp(message);
+  const text = (messages: typeof steering) => messages.filter(message => message.role === 'user')
+    .map(message => contentText(message.content, ''));
+  const result = { steering: text(steering), followUp: text(followUp) };
+  if (!identities) return result;
+  return { ...result, messages: [...steering, ...followUp].filter(message => message.role === 'user').map(message => ({
+    requestId: identities.get(message)?.requestId, text: contentText(message.content, ''),
+    images: Array.isArray(message.content) ? message.content.filter(part => part.type === 'image') : [],
+  })) };
+}
+
 export function takeUnreadQueueItem(agent: AgentSession['agent'], matches: (message: object) => boolean) {
-  const { steeringMode, followUpMode } = agent;
-  agent.steeringMode = 'all';
-  agent.followUpMode = 'all';
-  try {
-    const next = agent.peekQueuedMessages();
-    agent.clearSteeringQueue();
-    const followUps = agent.peekQueuedMessages();
-    const followUpSet = new Set(followUps);
-    const steering = next.filter(message => !followUpSet.has(message));
-    const userSteer = steering.find(message => message.role === 'user' && matches(message));
-    const message = userSteer ?? followUps.find(message => message.role === 'user' && matches(message));
-    for (const queued of steering) if (queued !== message) agent.steer(queued);
-    if (message && !userSteer) {
-      agent.clearFollowUpQueue();
-      for (const queued of followUps) if (queued !== message) agent.followUp(queued);
-    }
-    if (message?.role === 'user') return { message, steering: Boolean(userSteer) };
-  } finally {
-    agent.steeringMode = steeringMode;
-    agent.followUpMode = followUpMode;
+  const { steering, followUp } = takeSteering(agent);
+  const find = (lane: typeof steering) => lane.find(message => message.role === 'user' && matches(message));
+  const steer = find(steering);
+  const message = steer ?? find(followUp);
+  for (const queued of steering) if (queued !== message) agent.steer(queued);
+  if (message && !steer) {
+    agent.clearFollowUpQueue();
+    for (const queued of followUp) if (queued !== message) agent.followUp(queued);
   }
+  if (message?.role !== 'user') return;
+  // Unrendered turns can precede this lane in Pi's display. Count from
+  // the unread tail to disambiguate equal labels after input transforms.
+  const lane = steer ? steering : followUp;
+  const later = lane.slice(lane.indexOf(message) + 1).filter(item => item.role === 'user').length;
+  return { message, steering: !!steer, later };
 }
 
-// Pi exposes no reasoning-drop event. Use its TUI decision before message_end
-// is persisted, when getBranch() still ends at the previous assistant reply.
-// The sink observes insertion only; never render terminal components in RPC.
-function piShowsReasoningDrop(session: AgentSession, message: AssistantMessage): boolean {
-  if (message.stopReason === 'error' || message.stopReason === 'aborted' || !message.diagnostics?.length) return false;
-  let shown = false;
-  try {
-    Reflect.apply(InteractiveMode.prototype['maybeShowThinkingDropNotice'], {
-      sessionManager: session.sessionManager,
-      settingsManager: { getNotices: () => ({ reasoningDrops: true }) },
-      chatContainer: { addChild() { shown = true; } },
-    }, [message]);
-    return shown;
-  } catch {
-    // Malformed historical diagnostics must not interrupt message persistence.
-    return false;
-  }
+// The session's live branch still ends at the preceding response during
+// message_end. A withheld block may be reported on every subsequent request.
+function hasNewReasoningDrop(session: AgentSession, message: AssistantMessage) {
+  if (message.stopReason === 'error' || message.stopReason === 'aborted') return false;
+  const current = reasoningDrop(message.diagnostics);
+  if (!current) return false;
+  const last = session.sessionManager.getBranch().findLast(entry =>
+    entry.type === 'message' && entry.message.role === 'assistant');
+  const previous = last?.type === 'message' && last.message.role === 'assistant'
+    ? reasoningDrop(last.message.diagnostics) : null;
+  return !previous || current.provider !== previous.provider || current.droppedCount > previous.droppedCount;
 }
 
 // AgentSession exposes subscriptions but not a public way to publish an
@@ -691,77 +723,170 @@ const startLoop = (agent: Agent, run: () => Promise<void>) =>
   scriptCalls.exit(() => newAgentExecution(() => runToolExecution(agent, run)));
 // Scope only the Agent belonging to a bound session. A separate SDK agent
 // in the same process never inherits global tool or loop overrides.
-const scopedSessions = new WeakSet<AgentSession>();
+const scopedSessions = new WeakMap<AgentSession, ReturnType<typeof createSessionQueue>>();
 // Pair the queued disposition with the exact user object, even with concurrent
 // input hooks, rewritten text or no queue identity adapter installed.
 type SteerInput = { agent: AgentSession['agent']; message?: object };
 const steerInput = new AsyncLocalStorage<SteerInput | undefined>();
-function bindSessionLoops(session: AgentSession) {
-  if (scopedSessions.has(session)) return;
-  scopedSessions.add(session);
-  // An SDK host can install/remove queue or prewarm adapters after binding.
-  // Preserve own overrides, but keep inherited methods dynamically dispatched.
-  function delegate<T extends object, K extends keyof T>(target: T, key: K): () => T[K] {
-    if (Object.hasOwn(target, key)) {
-      const original = target[key];
-      return () => original;
-    }
-    const prototype: T = Object.getPrototypeOf(target);
-    return () => prototype[key];
+
+type QueueIdentity = { requestId: string; planner: boolean };
+type QueueInput = QueueIdentity & {
+  agent: AgentSession['agent']; identities: WeakMap<object, QueueIdentity>;
+  claimed: boolean; active: boolean; prioritize?: (label: string) => void;
+};
+const queueInput = new AsyncLocalStorage<QueueInput | undefined>();
+type Goal = { session: AgentSession; original: string; task: string; started: () => void; run?: Promise<void> };
+const goals = new AsyncLocalStorage<Goal>();
+const replacing = new WeakSet<AgentSession['agent']>();
+
+function identify(agent: AgentSession['agent'], message: Parameters<Agent['steer']>[0]) {
+  const scope = queueInput.getStore();
+  if (scope?.active && !scope.claimed && scope.agent === agent && message.role === 'user') {
+    scope.identities.set(message, { requestId: scope.requestId, planner: scope.planner });
+    // Planner history also replays the saved Pi user message without the
+    // RPC event envelope. Never derive its identity from rendered text.
+    if (scope.planner) Object.assign(message, { piNPlannerSteerId: scope.requestId });
+    scope.claimed = true;
   }
+}
+
+type UserMessage = Extract<Parameters<Agent['steer']>[0], { role: 'user' }>;
+
+// Pi applies message_end replacements in place before persistence. Keep
+// extension edits to the body and restore only the receipt owned by the
+// original queued object. The transport ID never belongs in a Pi message.
+export function restoreQueueReceipt(session: AgentSession, original: UserMessage, replacement?: UserMessage) {
+  const identity = scopedSessions.get(session)?.identity(original);
+  if (!queueEnabled && !identity) return replacement;
+  const expected = identity?.planner ? identity.requestId : undefined;
+  const message = replacement ?? original;
+  if (!('piNRequestId' in message) && ('piNPlannerSteerId' in message
+    ? message.piNPlannerSteerId === expected && expected !== undefined : expected === undefined)) return replacement;
+  // A handler may mutate the original or return a frozen replacement.
+  const target = replacement ? { ...replacement } : original;
+  Reflect.deleteProperty(target, 'piNRequestId');
+  if (expected) Object.assign(target, { piNPlannerSteerId: expected });
+  else Reflect.deleteProperty(target, 'piNPlannerSteerId');
+  return replacement ? target : undefined;
+}
+
+function bindSessionLoops(session: AgentSession) {
+  const bound = scopedSessions.get(session);
+  if (bound) return bound;
+  const queue = createSessionQueue(session);
+  scopedSessions.set(session, queue);
   const agent = session.agent;
-  const prompt = delegate(agent, 'prompt');
-  const resume = delegate(agent, 'continue');
-  agent.prompt = (...args: unknown[]) => startLoop(agent, () => Reflect.apply(prompt(), agent, args));
-  agent.continue = () => startLoop(agent, () => resume().call(agent));
-  const enqueue = delegate(agent, 'steer');
+  const { prompt, continue: resume, followUp, steer: enqueue } = agent;
+  agent.prompt = (input: any, ...rest: any[]) => startLoop(agent, () => {
+    // Preserve the original /goal command for history. Only the task goes
+    // into the provider context, including on later turns.
+    const goal = goals.getStore();
+    if (goal?.original && goal.session === session && Array.isArray(input)) {
+      const user = input.find(message => message.role === 'user');
+      if (user?.content[0]?.type === 'text' && user.content[0].text === goal.task) {
+        user.content[0].text = goal.original;
+        user.piNGoal = true;
+      }
+      goal.original = '';
+    }
+    const scope = queueInput.getStore();
+    if (scope?.active && scope.agent === agent) {
+      const user = Array.isArray(input) ? input.find(message => message?.role === 'user') : input;
+      if (user?.role === 'user') {
+        identify(agent, user);
+        scope.prioritize?.(contentText(user.content, ''));
+      }
+    }
+    return Reflect.apply(prompt, agent, [input, ...rest]);
+  });
+  agent.continue = () => startLoop(agent, () => resume.call(agent));
+
+  // Pi polls again after an interrupted tool settles. Both RPC interrupt
+  // paths (abort then prompt, or send a queue item) leave unread input with
+  // the session. A native loop still uses Pi's own polling behavior.
+  const createLoopConfig = agent['createLoopConfig'];
+  agent['createLoopConfig'] = options => {
+    const scope = queueInput.getStore();
+    if (scope?.active && scope.agent === agent && scope.prioritize && scope.claimed) {
+      // Preserve public Agent.prompt dispatch. Use the same first-poll
+      // exception Pi uses for continue() after draining a steering batch.
+      delete scope.prioritize;
+      options = { ...options, skipInitialSteeringPoll: true };
+    }
+    const config = createLoopConfig.call(agent, options);
+    const signal = agent.signal;
+    const rpc = !!toolExecution(session);
+    for (const key of ['getSteeringMessages', 'getFollowUpMessages'] as const) {
+      const poll = config[key];
+      if (poll) config[key] = () => signal?.aborted && (rpc || replacing.has(agent)) ? Promise.resolve([]) : poll();
+    }
+    return config;
+  };
+  agent.followUp = message => {
+    identify(agent, message);
+    followUp.call(agent, message);
+  };
   agent.steer = message => {
-    enqueue().call(agent, message);
+    identify(agent, message);
+    enqueue.call(agent, message);
     const input = steerInput.getStore();
     if (input?.agent === agent && message.role === 'user') input.message = message;
   };
-  const submit = delegate(session, 'prompt');
-  const steer = delegate(session, 'steer');
+  const { prompt: submit, steer, followUp: later, clearQueue } = session;
+  session.followUp = (...args) => (queueEnabled ? queue.followUp : later).call(session, ...args);
+  session.clearQueue = () => queueEnabled ? queue.clear() : clearQueue.call(session);
   session.prompt = (text, options) => {
-    const watched = watchSteer(session, options);
-    const input = watched?.preflightResult && watching.has(watched.preflightResult) ? { agent } : undefined;
-    return steerInput.run(input, () => submit().call(session, text, watched));
+    const input = options?.source === 'rpc' && options.streamingBehavior === 'steer' ? { agent } : undefined;
+    return steerInput.run(input, () => queueEnabled || queue.deferred(options)
+      ? queue.prompt.call(session, text, options)
+      : submit.call(session, text, watchSteer(session, options)));
   };
   session.steer = async (text, images, options) => {
     const input: SteerInput | undefined = options?.source === 'rpc' ? { agent } : undefined;
-    const disposition = await steerInput.run(input, () => steer().call(session, text, images, options));
+    const disposition = await steerInput.run(input, () => (queueEnabled ? queue.steer : steer).call(session, text, images, options));
     if (input && disposition === 'queued') steerForeground(session, input.message);
     return disposition;
   };
+  return queue;
 }
 
 // Pi exposes the manager, not the AgentSession, to extensions in every mode.
 // RPC also needs the execution boundary in place before session_start runs.
 const bindExtensions = AgentSession.prototype.bindExtensions;
+const commandBinding = new AsyncLocalStorage<(session: AgentSession) => void>();
 AgentSession.prototype.bindExtensions = async function (bindings) {
   sessionsByManager.set(this.sessionManager, this);
   bindSessionLoops(this);
-  const startup = bindToolExecution(this, bindings.mode, detachSessionJobs);
-  const bind = () => bindExtensions.call(this, bindings);
-  return startup ? startup(bind, () => stopStartupJobs(this)) : bind();
+  if (bindings.mode === 'rpc') commandBinding.getStore()?.(this);
+  return bindWithExecutionRetries(this, () => {
+    const startup = bindToolExecution(this, bindings.mode, detachSessionJobs);
+    const bind = () => bindExtensions.call(this, bindings);
+    return startup ? startup(bind, () => stopStartupJobs(this)) : bind();
+  });
 };
 
 // A host may subscribe before deciding on RPC mode. Resolve the live pipeline
 // for each event, independently of queue tags and background capabilities.
 const subscribeSession = AgentSession.prototype.subscribe;
 AgentSession.prototype.subscribe = function (listener) {
+  // Pi RPC subscribes before bindExtensions. Both paths reuse the same owner.
+  if (queueEnabled) bindSessionLoops(this);
+  let project: Listener | undefined;
   return subscribeSession.call(this, event => {
+    // Listeners may predate the RPC binding or outlive the CLI adapter.
+    const queue = scopedSessions.get(this);
+    const deliver = queue ? (project ??= queue.project(listener)) : listener;
     const execution = toolExecution(this);
-    const projected = execution?.ids.project(event, sessionScript(this.sessionManager)?.binding) ?? event;
+    const projected = execution?.ids.project(event, nestedBinding(this.sessionManager)) ?? event;
     if (projected.type === 'message_end' && projected.message.role === 'toolResult' && hasEditedBody(projected.message)) {
       const edited = { ...projected, message: { ...projected.message, piNResultBody: true } };
-      return listener(edited);
+      return deliver(edited);
     }
     if (event.type === 'tool_execution_end' && event.isError && execution?.fileMutationApplied(event.result, event.toolCallId)) {
       const applied = { ...projected, piNFileMutationApplied: true };
-      return listener(applied);
+      return deliver(applied);
     }
-    listener(projected);
+    deliver(projected);
   });
 };
 
@@ -780,34 +905,47 @@ function watchSteer(session: AgentSession, options?: PromptOptions): PromptOptio
   watching.add(preflightResult);
   return { ...options, preflightResult };
 }
-// The private Node envelope is removed before slash parsing or extension input
+// The CLI owns its transport. Activation never replaces SDK class methods.
+let queueEnabled = 0;
+export function installQueueIdentity() {
+  queueEnabled++;
+  let active = true;
+  return () => {
+    if (active) queueEnabled--;
+    active = false;
+  };
+}
+
+type Listener = Parameters<AgentSession['subscribe']>[0];
+// The private queue envelope is removed before slash parsing or extension input
 // hooks. Async-local scope follows only that submission through async rewriting;
 // nested, unmarked extension submissions explicitly start an unowned scope.
-export function installQueueIdentity() {
-  type SessionAgent = AgentSession['agent'];
-  const context = new AsyncLocalStorage<{ agent: SessionAgent; requestId: string; claimed: boolean; active: boolean; priority?: boolean } | undefined>();
-  const identities = new WeakMap<object, string>();
-  const deferredInputs = new WeakMap<object, { agent: SessionAgent; requestId: string; text: string }>();
+function createSessionQueue(session: AgentSession) {
+  const identities = new WeakMap<object, QueueIdentity>();
+  const deferredInputs = new WeakMap<object, { requestId: string; text: string; planner: boolean }>();
   const literalPrefix = '\0pi-n-literal-slash:';
   const marker = /\n\n<pi-n-(node-|)steer-id>([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})<\/pi-n-\1steer-id>$/;
+  // The mailbox always specifies a lane, even when its message starts an
+  // idle turn. Opening prompts have no lane and their entire text is literal.
+  const hasQueueLane = (options?: PromptOptions) =>
+    options?.streamingBehavior === 'steer' || options?.streamingBehavior === 'followUp';
   const wrap = <T extends (this: AgentSession, text: string, ...args: any[]) => Promise<any>>(original: T, mayDefer = false): T => function (this: AgentSession, text: string, ...args: any[]) {
     // Pi defers prompt(text, options) during agent_settled and calls prompt
     // again after the first promise returns. Carry identity on its private
     // options object, without decoding already-cleaned user text a second time.
     const saved = mayDefer && args[0] && typeof args[0] === 'object' ? deferredInputs.get(args[0]) : undefined;
-    const carried = saved?.agent === this.agent && saved.text === text ? saved : undefined;
+    const carried = saved?.text === text ? saved : undefined;
     const source = mayDefer ? args[0]?.source : args[1]?.source;
-    // Only the RPC boundary owns the envelope. Extension/interactive input may
-    // legitimately quote marker-shaped text and must never gain its identity.
-    const match = !carried && source === 'rpc' ? marker.exec(text) : null;
+    // steer() and followUp() are themselves queue submissions. prompt()
+    // also carries ordinary messages and private, non-queue RPC actions.
+    const match = !carried && source === 'rpc' && (!mayDefer || hasQueueLane(args[0])) ? marker.exec(text) : null;
     const requestId = carried?.requestId ?? match?.[2];
-    const scope = requestId ? { agent: this.agent, requestId, claimed: false, active: true } : undefined;
-    // Planner's existing marker also proves transcript consumption. Preserve
-    // it for that protocol; Node/Merger identity never enters the transcript.
-    let input = match?.[1] ? text.slice(0, match.index) : text;
-    // Literal slash messages are still user steers. Watch the RPC source
-    // before changing it solely to bypass command and input-hook dispatch.
-    if (mayDefer && !carried) args[0] = watchSteer(this, args[0]);
+    const planner = carried?.planner ?? (match?.[1] === '');
+    const scope = requestId ? { agent: this.agent, identities, requestId, planner, claimed: false, active: true } : undefined;
+    let input = match ? text.slice(0, match.index) : text;
+    // Install the watcher after preflight ordering has supplied its callback.
+    // Pi replays this exact options object after agent_settled.
+    if (mayDefer) args[0] = watchSteer(this, args[0]);
     if (mayDefer && !carried && source === 'rpc' && input.startsWith(literalPrefix)) {
       // Use Pi's literal sendUserMessage semantics. Disabling expansion alone
       // would still let /goal's input hook dispatch pasted or multiline prose.
@@ -817,52 +955,23 @@ export function installQueueIdentity() {
     if (mayDefer && requestId) {
       // Key the exact options object that Pi will save for a deferred prompt.
       const options = { ...args[0] };
-      deferredInputs.set(options, { agent: this.agent, requestId, text: input });
+      deferredInputs.set(options, { requestId, text: input, planner });
       args[0] = options;
     }
     try {
-      return context.run(scope, () => original.call(this, input, ...args))
+      return queueInput.run(scope, () => original.call(this, input, ...args))
         .finally(() => { if (scope) scope.active = false; });
     } catch (error) {
       if (scope) scope.active = false;
       throw error;
     }
   } as T;
-  const prompt = AgentSession.prototype.prompt;
-  const sessionSteer = AgentSession.prototype.steer;
-  const sessionFollowUp = AgentSession.prototype.followUp;
-  const subscribe = AgentSession.prototype.subscribe;
-  const agentPrompt = Agent.prototype.prompt;
-  // The pinned Pi loop polls its queues again after an interrupted tool
-  // finishes. That run must not drain input belonging to its replacement.
-  const loop = Agent.prototype as unknown as { createLoopConfig(options?: { skipInitialSteeringPoll?: boolean }): AgentLoopConfig };
-  const createLoopConfig = loop.createLoopConfig;
-  loop.createLoopConfig = function (this: Agent, options) {
-    const config = createLoopConfig.call(this, options);
-    const signal = this.signal;
-    for (const key of ['getSteeringMessages', 'getFollowUpMessages'] as const) {
-      const poll = config[key];
-      if (poll) config[key] = () => signal?.aborted ? Promise.resolve([]) : poll();
-    }
-    return config;
-  };
-  const steer = Agent.prototype.steer;
-  const followUp = Agent.prototype.followUp;
-  const clearQueue = AgentSession.prototype.clearQueue;
-  const identify = (agent: SessionAgent, message: Parameters<Agent['steer']>[0]) => {
-    const scope = context.getStore();
-    if (scope?.active && !scope.claimed && scope.agent === agent && message.role === 'user') {
-      identities.set(message, scope.requestId);
-      scope.claimed = true;
-    }
-  };
+  const { prompt, steer, followUp, clearQueue } = session;
   const markedPrompt = wrap(prompt, true);
-  const preflights = new WeakMap<AgentSession, Promise<boolean>>();
+  let preflight: Promise<boolean> | undefined;
   // pi-goal-rail launches a nested, fire-and-forget sendUserMessage. Bind the
   // RPC receipt to that actual turn, including auth errors and queue ordering.
-  type Goal = { session: AgentSession; original: string; task: string; started: () => void; run?: Promise<void> };
-  const goals = new AsyncLocalStorage<Goal>();
-  AgentSession.prototype.prompt = async function (text, options) {
+  const dispatch: AgentSession['prompt'] = async function (this: AgentSession, text, options) {
     const goal = goals.getStore();
     if (goal?.session === this && !goal.run && options?.source === 'extension' && text === goal.task) {
       goal.run = markedPrompt.call(this, text, { ...options, preflightResult(disposition) {
@@ -875,13 +984,13 @@ export function installQueueIdentity() {
     if (options?.source !== 'rpc' || deferredInputs.has(options)) return markedPrompt.call(this, text, options);
     // Pi runs RPC input hooks concurrently. Reserve a place before awaiting the
     // previous input, but don't serialize model replies or extension commands.
-    const previous = preflights.get(this);
+    const previous = preflight;
     const opening = options.streamingBehavior === undefined;
-    if (opening || marker.test(text)) {
+    if (opening || (hasQueueLane(options) && marker.test(text))) {
       const { promise, resolve } = Promise.withResolvers<boolean>();
-      preflights.set(this, promise);
+      preflight = promise;
       const finish = (allowNext: boolean) => {
-        if (preflights.get(this) === promise) preflights.delete(this);
+        if (preflight === promise) preflight = undefined;
         resolve(allowNext);
       };
       let allowNext = false;
@@ -920,35 +1029,39 @@ export function installQueueIdentity() {
     const command = /^(withdraw|send) ([\da-f-]{36})$/.exec(text);
     if (!command) throw new Error('Invalid queued message action');
     const [, action, requestId] = command;
-    const picked = takeUnreadQueueItem(this.agent, message => identities.get(message) === requestId);
+    const picked = takeUnreadQueueItem(this.agent, message => identities.get(message)?.requestId === requestId);
     if (!picked) throw new Error('This message is no longer queued');
-    const { message, steering } = picked;
+    const { message, steering, later } = picked;
     const promptText = contentText(message.content, '');
-    // These Pi display lists aren't delivery receipts. The selection above is
-    // already exact, including when multiple unread messages have equal text.
-    const session = this as unknown as {
-      _steeringMessages: string[];
-      _followUpMessages: string[];
-      _emitQueueUpdate(): void;
-      _startRun(trigger: { messageType: 'user'; prompt: string; images?: unknown[] }, onStarted: () => void): Promise<void>;
-    };
-    const display = steering ? session._steeringMessages : session._followUpMessages;
-    const index = display.indexOf(promptText);
-    if (index !== -1) display.splice(index, 1);
-    session._emitQueueUpdate();
+    // Pi exposes these display lists as read-only and can clear only both
+    // entire queues. Never rebuild a lane through input handlers.
+    const display = () => steering ? this['_steeringMessages'] : this['_followUpMessages'];
+    const labels = display();
+    const index = labels.length - 1 - later;
+    if (labels[index] === promptText) labels.splice(index, 1);
     if (action === 'withdraw') {
+      this['_emitQueueUpdate']();
       options.preflightResult?.('handled');
       return;
     }
     let started = false;
     try {
-      await this.abort();
+      replacing.add(this.agent);
+      try { await this.abort(); }
+      finally { replacing.delete(this.agent); }
       // The input has already passed hooks/templates. Start it as the opening
       // turn after abort, retaining its original identity and the other queues.
       const images = Array.isArray(message.content) ? message.content.filter(part => part.type === 'image') : undefined;
-      const scope = { agent: this.agent, requestId, claimed: false, active: true, priority: true };
+      const scope: QueueInput = {
+        agent: this.agent, identities, requestId, claimed: false, active: true,
+        planner: identities.get(message)!.planner,
+        // Pi consumes the first equal display label at message_start, steering
+        // first. Give the selected turn its own normalized label so delivery
+        // cannot remove a different pending message with identical text.
+        prioritize: label => { this['_steeringMessages'].unshift(label); },
+      };
       try {
-        await context.run(scope, () => session._startRun({ messageType: 'user', prompt: promptText, images }, () => {
+        await queueInput.run(scope, () => this['_startRun']({ messageType: 'user', prompt: promptText, images }, () => {
           started = true;
           options.preflightResult?.('started');
         }));
@@ -957,17 +1070,25 @@ export function installQueueIdentity() {
       if (!started) {
         if (steering) this.agent.steer(message);
         else this.agent.followUp(message);
-        (steering ? session._steeringMessages : session._followUpMessages).push(promptText);
-        session._emitQueueUpdate();
+        display().push(promptText);
+        this['_emitQueueUpdate']();
       }
       throw error;
     }
   };
-  AgentSession.prototype.steer = wrap(sessionSteer);
-  AgentSession.prototype.followUp = wrap(sessionFollowUp);
-  AgentSession.prototype.subscribe = function (listener) {
+  function project(listener: Listener): Listener {
     let streamingAssistant = false;
-    return subscribe.call(this, event => {
+    return event => {
+      // Uninstalling the adapter stops new admissions. An already accepted
+      // turn still carries its identity for every subscriber until delivery.
+      if ((event.type === 'message_start' || event.type === 'message_end') && event.message?.role === 'user') {
+        const identity = identities.get(event.message);
+        if (identity) return listener({ piNRequestId: identity.requestId, ...event } as unknown as typeof event);
+      }
+      if (!queueEnabled) {
+        streamingAssistant = false;
+        return listener(event);
+      }
       // An extension can serve localhost from inside the agent itself. OS job
       // and process-group checks alone cannot distinguish that from an idle host.
       if (event.type === 'agent_settled' && process.env.PI_N_AGENT_KIND === 'serial') {
@@ -983,9 +1104,9 @@ export function installQueueIdentity() {
         // Add only to the outbound display event. Never rewrite Pi's messages
         // or model payload. Unknown TTLs must remain unknown on replay.
         const m = event.message;
-        const reasoningDrop = streamingAssistant && piShowsReasoningDrop(this, m);
+        const reasoningDrop = streamingAssistant && hasNewReasoningDrop(session, m);
         streamingAssistant = false;
-        const model = this.modelRuntime.getPhysicalModel(m.provider, m.responseModel ?? m.model);
+        const model = session.modelRuntime.getPhysicalModel(m.provider, m.responseModel ?? m.model);
         const ttl = model && getPromptCacheTtlMs(model, undefined);
         const read = model?.cost?.cacheRead;
         if (ttl || read || reasoningDrop) return listener({ ...event, message: { ...m,
@@ -993,53 +1114,14 @@ export function installQueueIdentity() {
           ...(ttl ? { piNCacheTtlMs: ttl } : {}), ...(read ? { piNCacheReadPerMillion: read } : {}),
         } } as typeof event);
       }
-      if ((event.type === 'message_start' || event.type === 'message_end') && event.message?.role === 'user') {
-        const requestId = identities.get(event.message);
-        if (requestId) return listener({ piNRequestId: requestId, ...event } as unknown as typeof event);
-      }
       return listener(event);
-    });
-  };
-  Agent.prototype.prompt = function (input: any, ...rest: any[]) {
-    // Preserve the exact slash command in Pi's session and output. The context
-    // hook projects just the task for providers, including on later turns.
-    const goal = goals.getStore();
-    if (goal?.original && goal.session.agent === this && Array.isArray(input)) {
-      const user = input.find(message => message.role === 'user');
-      if (user?.content[0]?.type === 'text' && user.content[0].text === goal.task) {
-        user.content[0].text = goal.original;
-        user.piNGoal = true;
-      }
-      goal.original = ''; // Never tag an extension's later turn with this command.
-    }
-    if (Array.isArray(input)) {
-      for (const message of input) if (message && typeof message === 'object') identify(this as unknown as SessionAgent, message);
-    } else if (input && typeof input === 'object') {
-      identify(this as unknown as SessionAgent, input);
-    }
-    const scope = context.getStore();
-    if (Array.isArray(input) && scope?.active && scope.priority && scope.agent === this) {
-      scope.priority = false;
-      // Pi would otherwise drain the next regular steer into the same opening
-      // request. Let the selected message run first; leave the rest in order.
-      const agent = this as unknown as { runPromptMessages(input: unknown[], options: { skipInitialSteeringPoll: boolean }): Promise<void> };
-      return agent.runPromptMessages(input, { skipInitialSteeringPoll: true });
-    }
-    return agentPrompt.call(this, input, ...rest);
-  };
-  Agent.prototype.steer = function (message) { identify(this as unknown as SessionAgent, message); steer.call(this, message); };
-  Agent.prototype.followUp = function (message) { identify(this as unknown as SessionAgent, message); followUp.call(this, message); };
-  AgentSession.prototype.clearQueue = function () { return clearUnreadQueue(this.agent, () => clearQueue.call(this), identities); };
-  return () => {
-    AgentSession.prototype.prompt = prompt;
-    AgentSession.prototype.steer = sessionSteer;
-    AgentSession.prototype.followUp = sessionFollowUp;
-    AgentSession.prototype.subscribe = subscribe;
-    Agent.prototype.prompt = agentPrompt;
-    loop.createLoopConfig = createLoopConfig;
-    Agent.prototype.steer = steer;
-    Agent.prototype.followUp = followUp;
-    AgentSession.prototype.clearQueue = clearQueue;
+    };
+  }
+  return {
+    prompt: dispatch, steer: wrap(steer), followUp: wrap(followUp), project,
+    identity: (message: object) => identities.get(message),
+    deferred: (options?: PromptOptions) => !!options && deferredInputs.has(options),
+    clear: () => clearUnreadQueue(session.agent, () => clearQueue.call(session), identities),
   };
 }
 
@@ -1061,75 +1143,89 @@ export async function runPiCommandCli(args: string[], options: MainOptions = {},
     promote: (binding: unknown, session: AgentSession) => Promise<string>;
     refresh: () => Promise<{ extensions: string[]; skills: string[] } | undefined>;
   }) {
-  const needsSession = () => { throw new Error('This operation requires an active conversation.'); };
-  const prompt = AgentSession.prototype.prompt;
-  // A custom trigger bypasses prompt(). Reject it *before* Pi records a
-  // failed turn, while still allowing passive and next-turn plugin context.
-  const sendCustomMessage = AgentSession.prototype.sendCustomMessage;
-  AgentSession.prototype.sendCustomMessage = async function (message, options) {
-    if (options?.triggerTurn && options.deliverAs !== 'nextTurn') needsSession();
-    return sendCustomMessage.call(this, message, options);
-  };
-  const restore = [() => { AgentSession.prototype.sendCustomMessage = sendCustomMessage; }];
+  // The RPC host handles new/switch/fork on AgentSessionRuntime. Let Pi
+  // cancel those actions at its public boundary, including on /reload.
+  const guardName = 'pi-n-command-session';
   let live = false;
-  AgentSession.prototype.prompt = async function (text, promptOptions) {
-    if (live) return prompt.call(this, text, promptOptions);
-    const action = String(promptOptions?.streamingBehavior);
-    if (home && promptOptions?.source === 'rpc' && (action === 'pi-n-promote' || action === 'pi-n-refresh')) {
-      const manager = this.sessionManager;
-      if (!this.isIdle || manager.isPersisted() || this.messages.some(message => message.role === 'user' || message.role === 'assistant')) {
-        throw new Error('Expected an idle draft');
-      }
-      if (action === 'pi-n-refresh') {
-        const paths = await home.refresh();
-        if (paths) {
-          // Pi disables automatic discovery for our explicit allowlist. Feed
-          // its reload mechanism the updated CLI paths, not just the old set.
-          Object.assign(this.resourceLoader, { additionalExtensionPaths: paths.extensions, additionalSkillPaths: paths.skills });
-          await this.reload();
+  const cancel = () => live ? undefined : { cancel: true };
+  const restore: (() => void)[] = [];
+  const release = () => { for (const reset of restore.splice(0)) reset(); };
+  const guard: InlineExtension = { name: guardName, hidden: true, factory(pi) {
+    pi.on('session_before_switch', cancel);
+    pi.on('session_before_fork', cancel);
+    pi.on('session_before_tree', cancel);
+    pi.on('session_before_compact', cancel);
+  } };
+  function bind(session: AgentSession) {
+    // File extensions can receive session_start before inline extensions.
+    // Identify the command host before dispatch, even if another SDK session
+    // is created in the same async scope. A reload retains the same session.
+    if (live || restore.length) return;
+    if (!session.resourceLoader.getExtensions().extensions.some(ext => ext.path === `<inline:${guardName}>`)) return;
+    const blocked = () => { throw new Error('This operation requires an active conversation.'); };
+    function replace<T extends object, K extends keyof T>(target: T, key: K, value: T[K]) {
+      const own = Object.getOwnPropertyDescriptor(target, key);
+      target[key] = value;
+      restore.push(() => {
+        if (target[key] !== value) return;
+        if (own) Object.defineProperty(target, key, own);
+        else Reflect.deleteProperty(target, key);
+      });
+    }
+    // complete and completeSimple delegate to the corresponding stream.
+    for (const key of ['stream', 'streamSimple', 'classify', 'generateImages'] as const) {
+      replace(session.modelRuntime, key, blocked);
+    }
+    const send = session.sendCustomMessage;
+    replace(session, 'sendCustomMessage', async function (message, options) {
+      if (options?.triggerTurn && options.deliverAs !== 'nextTurn') blocked();
+      return send.call(session, message, options);
+    });
+    const prompt = session.prompt;
+    replace(session, 'prompt', async function (this: AgentSession, text, promptOptions) {
+      const action = String(promptOptions?.streamingBehavior);
+      if (home && promptOptions?.source === 'rpc' && (action === 'pi-n-promote' || action === 'pi-n-refresh')) {
+        const manager = this.sessionManager;
+        if (!this.isIdle || manager.isPersisted() || this.messages.some(message => message.role === 'user' || message.role === 'assistant')) {
+          throw new Error('Expected an idle draft');
         }
+        if (action === 'pi-n-refresh') {
+          const paths = await home.refresh();
+          if (paths) {
+            // Pi disables automatic discovery for our explicit allowlist. Feed
+            // its reload mechanism the updated CLI paths, not just the old set.
+            Object.assign(this.resourceLoader, { additionalExtensionPaths: paths.extensions, additionalSkillPaths: paths.skills });
+            await this.reload();
+          }
+          promptOptions.preflightResult?.('handled');
+          return;
+        }
+        const directory = await home.promote(JSON.parse(text), this);
+        const header = manager.getHeader()!;
+        if (!directory || header.id !== process.env.PI_N_ACTIVE_RUN_ID) throw new Error('Draft session identity mismatch');
+        // Enable Pi's ordinary first-message flush on the *same* manager. No
+        // replacement, branch, entry copying, second session_start or early file.
+        const stamp = header.timestamp.replace(/[:.]/g, '-');
+        Object.assign(manager, { customSessionDir: directory, sessionDir: directory,
+          sessionFile: join(directory, `${stamp}_${header.id}.jsonl`), persist: true });
+        markNewSession(manager);
+        release();
+        live = true;
         promptOptions.preflightResult?.('handled');
         return;
       }
-      const directory = await home.promote(JSON.parse(text), this);
-      const header = manager.getHeader()!;
-      if (!directory || header.id !== process.env.PI_N_ACTIVE_RUN_ID) throw new Error('Draft session identity mismatch');
-      // Enable Pi's ordinary first-message flush on the *same* manager. No
-      // replacement, branch, entry copying, second session_start or early file.
-      const stamp = header.timestamp.replace(/[:.]/g, '-');
-      Object.assign(manager, { customSessionDir: directory, sessionDir: directory,
-        sessionFile: join(directory, `${stamp}_${header.id}.jsonl`), persist: true });
-      markNewSession(manager);
-      for (const reset of restore.splice(0)) reset();
-      live = true;
-      promptOptions.preflightResult?.('handled');
-      return;
-    }
-    // Pi only dispatches slash commands with expansion enabled and a literal
-    // space separator. A slash-shaped sendUserMessage is otherwise a prompt.
-    const name = text.startsWith('/') && promptOptions?.expandPromptTemplates !== false ? text.slice(1).split(' ', 1)[0] : undefined;
-    if (!name || !this.extensionRunner.getCommand(name)) throw new Error('Only registered extension commands can run without a conversation.');
-    return prompt.call(this, text, promptOptions);
-  };
-  // Commands can manage configuration and credentials. They cannot create a
-  // conversation, compact nonexistent history, or start an inference request.
-  for (const [prototype, names] of [
-    [AgentSession.prototype, ['compact', 'newSession', 'fork', 'navigateTree', 'switchSession']],
-    [ModelRuntime.prototype, ['stream', 'streamSimple', 'complete', 'classify', 'generateImages']],
-  ] as const) {
-    for (const name of names) {
-      const object = prototype as unknown as Record<string, unknown>;
-      const original = object[name];
-      if (typeof original !== 'function') continue;
-      object[name] = needsSession;
-      restore.push(() => { object[name] = original; });
-    }
+      // Pi only dispatches slash commands with expansion enabled and a literal
+      // space separator. A slash-shaped sendUserMessage is otherwise a prompt.
+      const name = text.startsWith('/') && promptOptions?.expandPromptTemplates !== false ? text.slice(1).split(' ', 1)[0] : undefined;
+      if (!name || !this.extensionRunner.getCommand(name)) throw new Error('Only registered extension commands can run without a conversation.');
+      return prompt.call(this, text, promptOptions);
+    });
   }
-  try { await runPiCli(args, options); }
-  finally {
-    AgentSession.prototype.prompt = prompt;
-    for (const reset of restore) reset();
-  }
+  try {
+    await commandBinding.run(bind, () => runPiCli(args, {
+      ...options, extensionFactories: [guard, ...(options.extensionFactories ?? [])],
+    }));
+  } finally { release(); }
 }
 
 export async function loadPlannerFactory(path: string) {
@@ -1142,18 +1238,6 @@ export async function loadPlannerFactory(path: string) {
 
 export { SessionManager };
 export const PI_N_SESSION_FORMAT = 1;
-
-// Keep the current edits normalization, but never fold retired top-level edits
-// into a second replacement, even when a valid edits array was also supplied.
-export function createEditToolDefinition(...args: Parameters<typeof piEditTool>) {
-  const tool = piEditTool(...args);
-  return { ...tool, prepareArguments(input: unknown) {
-    if (input && typeof input === 'object' && ('oldText' in input || 'newText' in input)) {
-      throw new Error('Unsupported edit input: use path and edits[]');
-    }
-    return tool.prepareArguments ? tool.prepareArguments(input) : input;
-  } };
-}
 
 export function assertCurrentPiSettings(settings: Record<string, any>) {
   if (!settings || typeof settings !== 'object' || Array.isArray(settings)) return;
@@ -1292,29 +1376,30 @@ export function assertCurrentSessionFile(path: string) {
   assertCurrentSessionHeader(header);
 }
 
-// These private touchpoints are deliberately confined to the pinned binding.
-// Guard every SDK load, including continue/fork/setSessionFile and RPC switching,
-// before upstream's _loadEntries can migrate and rewrite the original file.
+// open() may read and repair a file before constructing its manager when
+// the header exceeds Pi's scan limit. Check ownership before that first read.
 const openSession = SessionManager.open;
 SessionManager.open = function (path, ...args) {
   const resolved = resolvePiPath(path);
   if (existsSync(resolved)) assertCurrentSessionFile(resolved);
-  // The SDK constructor can create sessionDir before _setSessionFile runs.
   return openSession.call(this, resolved, ...args);
 };
-const sessionPrototype = SessionManager.prototype as any;
-const setSessionFile = sessionPrototype._setSessionFile;
-sessionPrototype._setSessionFile = function (path: string, ...args: any[]) {
+// continueRecent and setSessionFile bypass open(). An empty existing file
+// would otherwise be initialized before any entry-level check could run.
+const sessionPrototype = SessionManager.prototype;
+const setSessionFile = sessionPrototype['_setSessionFile'];
+sessionPrototype['_setSessionFile'] = function (path, ...args) {
   const resolved = resolvePiPath(path);
   if (existsSync(resolved)) assertCurrentSessionFile(resolved);
   return setSessionFile.call(this, resolved, ...args);
 };
-const loadEntries = sessionPrototype._loadEntries;
-sessionPrototype._loadEntries = function (entries: any[], ...args: any[]) {
-  const header = entries.find(entry => entry.type === 'session');
-  // Current SDK callers may restore a headerless entry tree in memory. That
-  // path creates a fresh header and never invokes file/version migration.
-  if (this.persist || header) assertCurrentSessionHeader(this.persist ? entries[0] : header);
+// Check exactly what Pi is about to migrate, including preloaded entries.
+// A headerless in-memory tree gets a new header from Pi.
+const loadEntries = sessionPrototype['_loadEntries'];
+sessionPrototype['_loadEntries'] = function (entries, ...args) {
+  const persisted = this.isPersisted();
+  const header = persisted ? entries[0] : entries.find(entry => entry.type === 'session');
+  if (persisted || header) assertCurrentSessionHeader(header);
   return loadEntries.call(this, entries, ...args);
 };
 const newSession = SessionManager.prototype.newSession;
@@ -1324,15 +1409,15 @@ SessionManager.prototype.newSession = function (...args) {
   return result;
 };
 const createBranchedSession = sessionPrototype.createBranchedSession;
-sessionPrototype.createBranchedSession = function (...args: any[]) {
+sessionPrototype.createBranchedSession = function (...args) {
   assertCurrentSessionHeader(this.getHeader());
   const ownRewrite = Object.getOwnPropertyDescriptor(this, '_rewriteFile');
-  const rewrite = this._rewriteFile;
+  const rewrite = this['_rewriteFile'];
   // This synchronous SDK operation constructs a fresh header itself. Tag that
   // header before its first write, without changing the SDK's branch algorithm.
-  this._rewriteFile = function (...writeArgs: any[]) {
+  if (this.isPersisted()) this['_rewriteFile'] = () => {
     markNewSession(this);
-    return rewrite.apply(this, writeArgs);
+    return rewrite.call(this);
   };
   try {
     const result = createBranchedSession.apply(this, args);
@@ -1340,17 +1425,19 @@ sessionPrototype.createBranchedSession = function (...args: any[]) {
     return result;
   } finally {
     if (ownRewrite) Object.defineProperty(this, '_rewriteFile', ownRewrite);
-    else delete this._rewriteFile;
+    else Reflect.deleteProperty(this, '_rewriteFile');
   }
 };
 SessionManager.forkFrom = function (source, cwd, directory, options) {
   // Validate before upstream can create a target file. Seed the current header
   // ourselves because upstream forkFrom constructs an unmarked Pi-only header.
-  const original = SessionManager.open(source);
+  // Pi's open() creates a new session for a missing path. A fork must fail.
+  const parentSession = resolvePiPath(source);
+  if (!existsSync(parentSession)) throw new Error('Cannot fork a missing session');
+  const original = SessionManager.open(parentSession);
   assertCurrentSessionHeader(original.getHeader());
-  const target = SessionManager.create(cwd, directory, options);
+  const target = SessionManager.create(cwd, directory, { ...options, parentSession });
   const header = target.getHeader()!;
-  header.parentSession = resolvePiPath(source);
   Object.assign(header, { piNInheritedEntries: original.getEntryCount() });
   const path = target.getSessionFile()!;
   mkdirSync(target.getSessionDir(), { recursive: true });
@@ -1362,46 +1449,41 @@ SessionManager.forkFrom = function (source, cwd, directory, options) {
   return SessionManager.open(path, target.getSessionDir());
 };
 
-const piSettings = SettingsManager as any;
-const migrateSettings = piSettings.migrateSettings;
-piSettings.migrateSettings = function (settings: Record<string, any>) {
-  assertCurrentPiSettings(settings);
-  return migrateSettings.call(this, settings);
-};
-const createSettings = SettingsManager.create;
-SettingsManager.create = function (cwd, agentDir = resolveAgentDir(), ...args) {
-  assertCurrentPiDirectories(cwd, agentDir, args[0]?.projectTrusted !== false);
-  const settings = createSettings.call(this, cwd, agentDir, ...args);
-  // Pi reads these on session creation and /reload. Batch each queue at its
-  // own delivery point without writing to the user's Pi settings.
-  settings.getSteeringMode = () => 'all';
-  settings.getFollowUpMode = () => 'all';
-  return settings;
-};
-const packagePrototype = DefaultPackageManager.prototype as any;
-packagePrototype.getNpmInstallPath = function (source: unknown, scope: unknown) {
-  return this.getManagedNpmInstallPath(source, scope);
-};
+// Let Pi resolve all managed packages. A missing user package must not
+// start a global npm/pnpm probe or load a different installation.
+DefaultPackageManager.prototype['getLegacyGlobalNpmInstallPath'] = () => undefined;
 
-function resolveCliAgentDir(args: string[]): string | undefined {
-  let agentDir: string | undefined;
-  for (let i = 0; i < args.length; i++) {
-    if (args[i] === '--') break;
-    if (args[i] === '--agent-dir') agentDir = args[++i] || undefined;
+// Pi's CLI pre-pass handles repeated overrides, relative paths and the
+// separator before parseArgs. Its API sets the environment synchronously;
+// only the launcher should keep that binding, never a discovery caller.
+export function resolvePiCliInput(args: string[]): { args: string[]; agentDir?: string } {
+  if (!args.includes('--agent-dir')) return { args };
+  const previous = process.env.PI_CODING_AGENT_DIR;
+  try {
+    const parsed = applyAgentDirArg(args);
+    if (parsed.kind === 'error') throw new Error(parsed.message);
+    return { args: parsed.args, agentDir: parsed.agentDir ? resolveAgentDir() : undefined };
+  } finally {
+    if (previous === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = previous;
   }
-  return agentDir;
 }
 
 export async function runPiCli(args: string[], options: MainOptions = {}) {
-  assertCurrentPiDirectories(process.cwd(), resolveCliAgentDir(args) ?? resolveAgentDir());
+  const input = resolvePiCliInput(args);
+  // Explicitly untrusted project settings cannot configure this session.
+  // Startup migrations still inspect commands regardless of trust.
+  assertCurrentPiDirectories(process.cwd(), input.agentDir ?? resolveAgentDir(),
+    parsePiArgs(input.args).projectTrustOverride !== false);
   const [{ setupCli }, { main }] = await preparePiCli();
   setupCli();
   // Use the same model overlay and context windows as the Provider/Auth host.
   const create = ModelRuntime.create;
   const restoreQueueIdentity = installQueueIdentity();
   ModelRuntime.create = createPiNModelRuntime;
-  try { await main(args, options); }
-  finally {
+  try {
+    await main(args, { ...options, extensionFactories: [executionRetryPolicy, ...(options.extensionFactories ?? [])] });
+  } finally {
     ModelRuntime.create = create;
     restoreQueueIdentity();
   }

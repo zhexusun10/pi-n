@@ -86,7 +86,7 @@ export default function AmbientHookManager({ repository, onClose }: { repository
   const [confirmDelete, setConfirmDelete] = useState<{ id: string; name: string } | null>(null);
   const filterId = useId();
   const [filter, setFilter] = useState<Filter>("all");
-  const [backward, setBackward] = useState(false);
+  const [listSlide, setListSlide] = useState({ key: 0, x: 12 });
   const [query, setQuery] = useState("");
   // A single registration can show its activity without an extra click.
   const [expanded, setExpanded] = useState<string | null>();
@@ -159,8 +159,11 @@ export default function AmbientHookManager({ repository, onClose }: { repository
           <motion.div className="hook-manager-filters" layoutScroll>
             {filterKeys.map((key, index) => <button key={key} type="button" aria-pressed={filter === key}
               onClick={() => {
-                setBackward(index < filterKeys.indexOf(filter));
                 setFilter(key);
+                const next = results.filter(hook => matches(hook, key));
+                if (next.length === shown.length && next.every((hook, i) => hook === shown[i])) return;
+                const x = index < filterKeys.indexOf(filter) ? -12 : 12;
+                setListSlide(prev => ({ key: prev.key + 1, x }));
                 list.current?.scrollTo(0, 0);
               }}>
               {t(filters[key])}<span>{results.filter(hook => matches(hook, key)).length}</span>
@@ -188,7 +191,7 @@ export default function AmbientHookManager({ repository, onClose }: { repository
                 <strong>{t("此项目暂无 Hook")}</strong><p>{t("编写完成后，Hook 会在这里显示。")}</p>
               </>}
             </div>}
-          <AnimatePresence key={filter} mode="popLayout">
+          <AnimatePresence key={listSlide.key} mode="popLayout">
             {shown.map((hook, index) => {
               const { id, status, activity } = hook;
               const name = hook.name || `Ambient Hook · ${id.slice(0, 8)}`;
@@ -201,7 +204,7 @@ export default function AmbientHookManager({ repository, onClose }: { repository
               const problem = hook.error || hook.listenerRuntime?.map(listenerWarning).find(Boolean);
               return <motion.section className="hook-manager-item" key={id} aria-label={name}
                 layout={reduceMotion ? false : "position"} layoutDependency={shown.length}
-                initial={reduceMotion ? false : { opacity: 0, x: backward ? -12 : 12 }}
+                initial={reduceMotion ? false : { opacity: 0, x: listSlide.x }}
                 animate={{ opacity: 1, x: 0, transition: { ...slide, delay: reduceMotion ? 0 : Math.min(index, 4) * 0.022 } }}
                 exit={reduceMotion ? undefined : { opacity: 0, x: -10, transition: { duration: 0.14 } }}
                 transition={{ layout: slide }}>

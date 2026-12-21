@@ -8,11 +8,17 @@ import { resolve } from 'node:path';
 import { resolveAgentDir } from './agent-dir.mjs';
 import { globalAgentDir } from './global-extensions.ts';
 import { samePath } from './path-identity.mjs';
+import sessionEnvironment from './session-environment.json' with { type: 'json' };
 
 type Event = Record<string, any>;
 type CommandScope = { role: 'planner' | 'direct' | 'node'; fastRunId?: string; timeoutRunId?: string; timeoutNodeSessionId?: string };
 const commandRole = (request: Event): CommandScope['role'] =>
   request.nodeScope === true ? 'node' : request.mode === 'graph' ? 'planner' : 'direct';
+// An idle command gets its project from cwd and its target from the request.
+const outerBinding = new Set([
+  ...sessionEnvironment.clearOnly, ...sessionEnvironment.task,
+  'PI_N_ORIGINAL_ROOT', 'PI_N_WORKSPACE_ROOT', 'PI_N_SOURCE_ALIAS', 'PI_N_SOURCE_CASE_INSENSITIVE',
+]);
 const validSessionId = (id: unknown): id is string =>
   typeof id === 'string' && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(id);
 type Job = {
@@ -36,9 +42,11 @@ class Worker {
   private pending = new Map<string, { resolve: (value: any) => void; reject: (error: Error) => void }>();
   private closed = false;
   constructor(repository: string, model: string, event: (value: Event) => void, scope: CommandScope) {
+    const env = { ...process.env };
+    for (const key of Object.keys(env)) if (outerBinding.has(key.toUpperCase())) delete env[key];
     this.child = spawn(process.execPath, ['--import', resolver, resolve(root, 'engine/extension-command-worker.ts'), model], {
       cwd: repository || (process.env.PI_CODING_AGENT_DIR ? resolveAgentDir() : globalAgentDir()), windowsHide: true,
-      env: { ...process.env, PI_N_MODE: scope.role === 'planner' ? 'planner' : 'node',
+      env: { ...env, PI_N_MODE: scope.role === 'planner' ? 'planner' : 'node',
         PI_N_EXECUTION_KIND: 'source', PI_N_COMMAND_PROJECT: repository ? '1' : '0',
         PI_N_AGENT_KIND: scope.role === 'node' ? 'node' : '', PI_N_COMMAND_RUN_ID: scope.fastRunId ?? '',
         PI_N_TIMEOUT_RUN_ID: scope.timeoutRunId, PI_N_TIMEOUT_NODE_SESSION_ID: scope.timeoutNodeSessionId },

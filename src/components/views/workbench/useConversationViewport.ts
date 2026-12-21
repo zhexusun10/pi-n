@@ -14,6 +14,7 @@ import {
   isScrollbarPointer, observeScrollGestures, scrollKeyDirection, transcriptReadingTarget,
 } from "../../../services/transcriptScroll";
 import { TRANSCRIPT_REVEAL_FALLBACK_MS } from "../../../services/transcriptPaging";
+import { MESSAGE_FADE_MS } from "../../../services/messageAnimations";
 import { smoothScrollToLatest } from "../../../services/smoothConversationScroll";
 import type { PlannerStreamState } from "../../../services/plannerStream";
 import { waitForTranscriptImages } from "./pendingTranscriptImages";
@@ -129,7 +130,8 @@ export function useConversationViewport({
   // without a duplicate inner opacity layer.
   const conversationRevealStyle: React.CSSProperties = {
     opacity: isConversationReady ? 1 : 0,
-    transition: isConversationReady && !reduceMotion ? "opacity 0.28s cubic-bezier(0.4, 0, 0.2, 1), var(--scrollbar-fade)" : "none",
+    transition: isConversationReady && !reduceMotion
+      ? `opacity ${MESSAGE_FADE_MS}ms cubic-bezier(0.4, 0, 0.2, 1), var(--scrollbar-fade)` : "none",
   };
   const activeConversationViewRef = useRef(conversationViewKey);
   const conversationGenerationRef = useRef(0);

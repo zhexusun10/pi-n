@@ -740,9 +740,9 @@ test("Planner shows generated tools immediately and moves a queued steer only wh
     await page.getByText("Running...", { exact: true }).waitFor({ state: "detached" });
     const workingTop = () => page.locator(".working-indicator-inner").evaluate(el => el.getBoundingClientRect().top);
     const queuedTop = await workingTop();
-    const marked = `STEER WHILE TOOL RUNS\n\n<pi-n-steer-id>${requestId}</pi-n-steer-id>`;
-    emit({ type: "message_start", message: { role: "user", content: [{ type: "text", text: marked }] } });
-    emit({ type: "message_end", message: { role: "user", content: [{ type: "text", text: marked }] } });
+    const delivered = { role: "user", piNPlannerSteerId: requestId, content: [{ type: "text", text: "STEER WHILE TOOL RUNS" }] };
+    emit({ type: "message_start", piNRequestId: requestId, message: delivered });
+    emit({ type: "message_end", piNRequestId: requestId, message: delivered });
     await page.locator(".planner-transcript .chat-bubble-user", { hasText: "STEER WHILE TOOL RUNS" }).waitFor();
     assert.equal(await page.locator(".chat-bubble-user", { hasText: "STEER WHILE TOOL RUNS" }).count(), 1);
     assert.equal(await page.locator(".planner-steer-list").count(), 0);
@@ -769,12 +769,14 @@ test("Planner shows generated tools immediately and moves a queued steer only wh
 
 test("recovered Planner keeps repeated queued steers separate and marks unread delivery unknown after interruption", { timeout: 45_000 }, async () => {
   const id = "12345678-1234-4234-8234-123456789abc";
+  const delivered = line({ type: "message_start", piNRequestId: id, message: { role: "user", piNPlannerSteerId: id,
+    content: [{ type: "text", text: "REPEATED INSTRUCTION" }] } });
   let output = Buffer.from([
     line({ type: "message_start", message: { role: "user", content: [{ type: "text", text: "ORIGINAL GOAL" }] } }),
     line({ type: "message_end", message: { role: "user", content: [{ type: "text", text: "ORIGINAL GOAL" }] } }),
     line({ type: "tool_execution_start", toolCallId: "tool", toolName: "bash", args: { command: "long" } }),
-    line({ type: "queue_update", steering: ["REPEATED INSTRUCTION\n\n<pi-n-steer-id>12345678-1234-4234-8234-123456789abd</pi-n-steer-id>"] }),
-    line({ type: "message_start", message: { role: "user", content: [{ type: "text", text: `REPEATED INSTRUCTION\n\n<pi-n-steer-id>${id}</pi-n-steer-id>` }] } }),
+    line({ type: "queue_update", steering: ["REPEATED INSTRUCTION"] }),
+    delivered,
   ].join(""));
   let running = true;
   const { context, page, errors } = await newPage(route => {
@@ -800,7 +802,7 @@ test("recovered Planner keeps repeated queued steers separate and marks unread d
     assert.equal(await page.locator(".planner-steer-list .chat-bubble-user", { hasText: "REPEATED INSTRUCTION" }).count(), 1);
     // A paged window that begins with a steer identical to the goal must not
     // mistake that marked turn for the separately rendered header.
-    output = Buffer.from(line({ type: "message_start", message: { role: "user", content: [{ type: "text", text: `REPEATED INSTRUCTION\n\n<pi-n-steer-id>${id}</pi-n-steer-id>` }] } }));
+    output = Buffer.from(delivered);
     running = true;
     await page.goto(`${origin}/__steer-recovery?sameGoal=true`, { waitUntil: "domcontentloaded" });
     await expect(queued).toHaveText("Queued");

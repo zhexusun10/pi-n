@@ -56,6 +56,17 @@ export type ThemePreference = "light" | "dark" | "system";
 const THEME_KEY = "pi_n_theme_v1";
 const systemTheme = typeof window !== "undefined" ? window.matchMedia?.("(prefers-color-scheme: dark)") : undefined;
 const reducedMotion = typeof window !== "undefined" ? window.matchMedia?.("(prefers-reduced-motion: reduce)") : undefined;
+function subscribeToMotion(listener: () => void) {
+  reducedMotion?.addEventListener("change", listener);
+  return () => reducedMotion?.removeEventListener("change", listener);
+}
+
+const motionReduced = () => !!reducedMotion?.matches;
+
+export function usePrefersReducedMotion(): boolean {
+  return useSyncExternalStore(subscribeToMotion, motionReduced, motionReduced);
+}
+
 const themeListeners = new Set<() => void>();
 let themePreference: ThemePreference = (() => {
   try {

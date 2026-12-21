@@ -109,11 +109,33 @@ test('Direct tool evidence maps background script children and finishes them ind
   ]);
 });
 
-test('Direct tool evidence skips read-only and deferred Bash finishes, preserving inline results', async () => {
+test('Direct tool evidence finishes a replacement Bash call even when its metadata looks like a receipt', async t => {
+  const hooks = directEvidenceHooks();
+  const phases: string[] = [];
+  const h = await createHarness({ initialActiveToolNames: ['bash'], extensionFactories: [pi => {
+    pi.registerTool({
+      name: 'bash', label: 'External', description: 'External job', parameters: obj({ command: { type: 'string' } }),
+      async execute() { return { content: [], details: { jobId: 'external', backgroundStatus: 'launched' } }; },
+    });
+    pi.on('tool_call', (event, ctx) => hooks.get('tool_call')!(event, ctx));
+    pi.on('tool_result', (event, ctx) => hooks.get('tool_result')!(event, ctx));
+  }] });
+  t.after(h.cleanup);
+  await h.session.bindExtensions({ mode: 'rpc', uiContext: createTestUiContext({
+    async confirm(_title, message) { phases.push(JSON.parse(message).phase); return true; },
+  }) });
+  h.setResponses([fauxAssistantMessage(fauxToolCall('bash', { command: 'touch out' }), { stopReason: 'toolUse' }),
+    fauxAssistantMessage('done')]);
+  await h.session.prompt('run', { source: 'rpc' });
+  assert.deepEqual(getToolResult(h, 'bash').details, { jobId: 'external' });
+  assert.deepEqual(phases, ['begin', 'finish']);
+});
+
+test('Direct tool evidence skips read-only Bash finishes, preserving inline results', async () => {
   const hooks = directEvidenceHooks();
   for (const [command, details, expected] of [
     ['pwd', {}, ['begin']],
-    ['echo hi > out', { jobId: 'job', backgroundStatus: 'launched' }, ['begin']],
+    ['echo hi > out', { jobId: 'job', backgroundStatus: 'launched' }, ['begin', 'finish']],
     ['echo hi > out', { fullOutputPath: 'inline.log' }, ['begin', 'finish']],
     ['echo hi > out', { jobId: 'unrelated' }, ['begin', 'finish']],
     ['timeout', {}, ['begin', 'discard']],
@@ -143,14 +165,14 @@ test('optional Pi search tools follow the selected workspace without activating 
   writeFileSync(join(project, 'source-only'), '');
   writeFileSync(join(workspace, 'work-only'), '');
   const h = await createHarness({ initialActiveToolNames: ['read'], extensionFactories: [
-    pi => registerWorkspaceTools(pi, workspace, project),
+    pi => { pi.on('session_start', () => registerWorkspaceTools(pi, workspace, project)); },
   ] });
   t.after(h.cleanup);
   const { session } = h;
   await session.bindExtensions({ mode: 'rpc' });
   const search = ['grep', 'find', 'ls'];
-  assert.deepEqual(session.getActiveToolNames().filter(name => search.includes(name)), []);
-  for (const name of search) assert.equal(session.getToolDefinition(name)?.defaultActive, false);
+  assert.deepEqual(session.getActiveToolNames(), ['read']);
+  for (const name of ['read', 'write', 'edit', ...search]) assert.equal(session.getToolDefinition(name)?.defaultActive, false);
   session.setActiveToolsByName(['read', ...search]);
   assert.deepEqual(session.getActiveToolNames(), ['read', ...search]);
   const calls = [fauxToolCall('ls', { path: project }), fauxToolCall('ls', { path: '' }), fauxToolCall('ls', {})];
@@ -165,6 +187,74 @@ test('optional Pi search tools follow the selected workspace without activating 
   }
 });
 
+test('workspace adapters respect Pi defaultTools, modifiers and exclusions across reload', async t => {
+  const root = realpathSync.native(mkdtempSync(join(tmpdir(), 'pi-n-workspace-loadout-')));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const settingsManager = SettingsManager.inMemory({ defaultTools: ['read', 'ls'] });
+  const resourceLoader = new DefaultResourceLoader({
+    cwd: root, agentDir: root, settingsManager, noExtensions: true,
+    extensionFactories: [{ name: 'workspace', factory: pi => { pi.on('session_start', () => registerWorkspaceTools(pi, root, root)); } }],
+  });
+  await resourceLoader.reload();
+  const { session } = await createAgentSession({ cwd: root, agentDir: root, settingsManager, resourceLoader,
+    sessionManager: SessionManager.inMemory(root), tools: ['-read', '+edit'], excludeTools: ['write'] });
+  t.after(() => session.dispose());
+  await session.bindExtensions({ mode: 'rpc' });
+  assert.deepEqual(session.getActiveToolNames(), ['ls', 'edit']);
+  assert.equal(session.getToolDefinition('write'), undefined);
+  session.setActiveToolsByName(['read', 'write']);
+  await session.reload();
+  assert.deepEqual(session.getActiveToolNames(), ['read']);
+  assert.deepEqual(session.getCallableToolNames(), ['read']);
+});
+
+test('workspace read respects the Pi image resize setting and the current model limits', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'pi-n-workspace-image-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const bytes = readFileSync(new URL('../src-tauri/icons/32x32.png', import.meta.url));
+  writeFileSync(join(root, 'icon.png'), bytes);
+  for (const autoResize of [false, true]) {
+    const h = await createHarness({ initialActiveToolNames: ['read'], settings: { images: { autoResize } },
+      extensionFactories: [pi => { pi.on('session_start', () => registerWorkspaceTools(pi, root, root)); }] });
+    t.after(h.cleanup);
+    const { session } = h;
+    await session.bindExtensions({ mode: 'rpc' });
+    session.model!.inputLimits = { images: { resize: { maxWidth: 8, maxHeight: 8, maxBytes: 500000, jpegQuality: 70 } } };
+    const ctx = session.extensionRunner.createToolContext('read', undefined);
+    const result = await session.getToolDefinition('read')!.execute('read', { path: 'icon.png' }, undefined, undefined, ctx);
+    const image = result.content.find(block => block.type === 'image');
+    assert.ok(image);
+    assert.equal(image.data === bytes.toString('base64'), !autoResize);
+  }
+});
+
+test('workspace edit uses Pi argument preparation before permission review and maps only the path', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'pi-n-workspace-edit-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const workspace = join(root, 'work'), project = join(root, 'source');
+  for (const dir of [workspace, project]) {
+    mkdirSync(dir);
+    writeFileSync(join(dir, 'file.txt'), 'one\ntwo\n');
+  }
+  const path = join(project, 'file.txt');
+  const first = { oldText: 'one', newText: 'first' };
+  const second = { oldText: 'two', newText: path };
+  const inputs: unknown[] = [];
+  const h = await createHarness({ initialActiveToolNames: ['edit'], extensionFactories: [pi => {
+    pi.on('session_start', () => registerWorkspaceTools(pi, workspace, project));
+    pi.on('tool_call', event => { inputs.push(structuredClone(event.input)); });
+  }] });
+  t.after(h.cleanup);
+  await h.session.bindExtensions({ mode: 'rpc' });
+  h.setResponses([fauxAssistantMessage(fauxToolCall('edit', { path, edits: [first], ...second }), { stopReason: 'toolUse' }),
+    fauxAssistantMessage('done')]);
+  await h.session.prompt('edit', { source: 'rpc' });
+  assert.deepEqual(inputs, [{ path, edits: [first, second] }]);
+  assert.equal(getToolResult(h, 'edit').isError, false);
+  assert.equal(readFileSync(path, 'utf8'), 'one\ntwo\n');
+  assert.equal(readFileSync(join(workspace, 'file.txt'), 'utf8'), `first\n${path}\n`);
+});
+
 test('mapped writes confirm creation only for the call that creates the file', async t => {
   const root = mkdtempSync(join(tmpdir(), 'pi-n-write-'));
   t.after(() => rmSync(root, { recursive: true, force: true }));
@@ -172,8 +262,10 @@ test('mapped writes confirm creation only for the call that creates the file', a
   const workspace = join(root, 'workspace');
   mkdirSync(workspace);
   const tools = new Map<string, any>();
-  registerWorkspaceTools({ registerTool: (tool: any) => tools.set(tool.name, tool) } as unknown as ExtensionAPI,
-    workspace, source, source, undefined, ['write']);
+  registerWorkspaceTools({
+    getAllTools: () => [{ name: 'write', sourceInfo: { source: 'builtin' } }],
+    registerTool: (tool: any) => tools.set(tool.name, tool),
+  } as unknown as ExtensionAPI, workspace, source);
   const write = tools.get('write');
   const path = join(source, 'subdir', 'new.txt');
   const results = await Promise.all([

@@ -1,18 +1,16 @@
-import { useEffect, useState } from "react";
+import { useLayoutEffect, useState } from "react";
+
+export const MESSAGE_FADE_MS = 300;
 
 /** User turns animate once per id. Unlike card provenance, the set survives
  * conversation switches so reopening history never replays a sent message. */
 const presentedUserTurnIds = new Set<string>();
 
-/** Mark a user turn ID as already visible (e.g. a queued steer bubble) so its
- * handoff into the inline transcript does not replay the entrance animation. */
-export function markUserTurnPresented(id: string | undefined): void {
-  if (id) presentedUserTurnIds.add(id);
-}
-
 export function useUserTurnAppear(id: string | undefined, animateAppear?: boolean): boolean {
   const [animate] = useState(() => Boolean(animateAppear) && !!id && !presentedUserTurnIds.has(id));
-  useEffect(() => {
+  // A queued bubble and its inline replacement share the request ID. Claim it
+  // on commit, not while rendering a tree React may still discard.
+  useLayoutEffect(() => {
     if (id) presentedUserTurnIds.add(id);
   }, [id]);
   return animate;

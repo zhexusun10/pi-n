@@ -1,6 +1,6 @@
 import type { ChatMessage, PlanningSummary } from "../types";
 import { stripLeadingAttachmentPrefix } from "../utils/attachmentPath";
-import { plannerContentSteerId, plannerContentText, stripPlannerContext } from "./plannerText";
+import { plannerMessageSteerId, plannerContentText, stripPlannerContext } from "./plannerText";
 
 /** A live continuation seeds the stream with the message being edited. The
  * first turn is already rendered as the conversation header, so drop that
@@ -62,7 +62,7 @@ export function firstPlannerUserIsSteer(output: string): boolean {
     try {
       const event = JSON.parse(line);
       if ((event.type !== "message_start" && event.type !== "message_end") || event.message?.role !== "user") continue;
-      return !!plannerContentSteerId(event.message.content);
+      return !!plannerMessageSteerId(event.message);
     } catch { /* An incomplete live JSONL line cannot establish identity. */ }
   }
   return false;

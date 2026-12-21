@@ -47,7 +47,7 @@ interface ForegroundCall<T> extends Launch {
 interface Running {
   command: string;
   log?: string;
-  rpcLaunch: boolean;
+  binding?: Handoff['binding'];
   life: ToolLifecycle;
   detach(reason: LaunchPolicy): void;
   stop(source: 'job' | 'shutdown'): Promise<boolean>;
@@ -101,8 +101,10 @@ export class ForegroundJobs {
     this.completed = completed;
   }
 
-  steer() {
-    for (const job of this.jobs.values()) job.detach('steer');
+  steer(pending?: WeakSet<Handoff['binding']>) {
+    for (const job of this.jobs.values()) {
+      if (!pending || (job.binding && pending.has(job.binding))) job.detach('steer');
+    }
   }
 
   list() {
@@ -115,7 +117,7 @@ export class ForegroundJobs {
   }
 
   async stopRpcLaunches() {
-    await Promise.all([...this.jobs.values()].filter(job => job.rpcLaunch).map(job => job.stop('shutdown')));
+    await Promise.all([...this.jobs.values()].filter(job => job.binding).map(job => job.stop('shutdown')));
   }
 
   async shutdown() {
@@ -153,7 +155,7 @@ export class ForegroundJobs {
     };
     const listener = call.signal && addAbortListener(call.signal, () => cancel('caller'));
     const job: Running = {
-      command: call.command, life, log: path, rpcLaunch: !!call.handoff,
+      command: call.command, life, log: path, binding: call.handoff?.binding,
       detach: reason => {
         if (!life.detach(reason)) return;
         listener?.[Symbol.dispose]();

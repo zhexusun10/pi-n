@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { plannerContentSteerId, plannerContentText, plannerSteerId, stripPlannerContext } from "../src/services/plannerText.ts";
+import { plannerMessageSteerId, plannerContentText, stripPlannerContext } from "../src/services/plannerText.ts";
 import { plannerSteerOwner, plannerSteerRows, planningOutputSteerIds, withoutPlannerSteerIdentity } from "../src/services/plannerSteers.ts";
 import { plannerSteerContext } from "../engine/planner-steer.ts";
 import { firstPlannerUserIsSteer, plannerHistoryMessageSources, plannerUserTurns, skipsFirstPersistedTurn, withoutLiveFirstTurn } from "../src/services/plannerUserTurns.ts";
@@ -210,39 +210,52 @@ test("a partial transcript window keeps a later steer when the header is absent"
   assert.equal(skipsFirstPersistedTurn(['<file name="a.txt">content</file>Steer'], "Initial goal"), false);
 });
 
+test("an ordinary turn quoting a Planner marker stays literal in display and replay", () => {
+  const quoted = "Example:\n\n<pi-n-steer-id>12345678-1234-4234-8234-123456789abc</pi-n-steer-id>";
+  const output = JSON.stringify({ type: "message_start", message: { role: "user", content: quoted } });
+  assert.equal(firstPlannerUserIsSteer(output), false);
+  assert.deepEqual([...planningOutputSteerIds(output)], []);
+  assert.deepEqual(plannerUserTurns(output), [quoted]);
+  assert.equal(stripPlannerContext(quoted), quoted);
+});
+
 test("Planner transport identity survives replay but is absent from model context", () => {
   const id = "12345678-1234-4234-8234-123456789abc";
-  const text = `Current graph node status:\n- worker: completed\n\ninspect 🚀\n\n<pi-n-steer-id>${id}</pi-n-steer-id>`;
+  const text = "Current graph node status:\n- worker: completed\n\ninspect 🚀";
   const image = { type: "image", mimeType: "image/png", data: "abc" };
-  const messages = [{ role: "user", content: [{ type: "text", text }, image] },
+  const messages = [{ role: "user", piNPlannerSteerId: id, content: [{ type: "text", text }, image] },
     { role: "assistant", content: [{ type: "text", text }] }];
   const projected = plannerSteerContext(messages);
-  assert.equal(projected[0].content[0].text, text.replace(/\n\n<pi-n-steer-id>.*$/, ""));
+  assert.ok(!("piNPlannerSteerId" in projected[0]));
+  assert.equal(projected[0].content[0].text, text);
   assert.equal(projected[0].content[1], image);
   assert.equal(projected[1], messages[1], "assistant output is never rewritten");
-  assert.equal(plannerSteerId(text), id);
+  assert.equal(plannerMessageSteerId(messages[0]), id);
   const hint = "[Image: original 3000x2000, displayed at 1500x1000. Multiply coordinates by 2.00 to map to original image.]";
   const suffix = `\n\n${hint}\n${hint}`;
   const resized = [{ type: "text", text: text + suffix }, image];
-  assert.equal(plannerContentSteerId(resized), id);
+  const resizedTurn = { ...messages[0], content: resized };
+  assert.equal(plannerMessageSteerId(resizedTurn), id);
   assert.equal(stripPlannerContext(plannerContentText(resized)), "inspect 🚀");
-  assert.equal(plannerSteerContext([{ role: "user", content: resized }])[0].content[0].text,
-    text.slice(0, text.indexOf("\n\n<pi-n-steer-id>")) + suffix);
+  assert.equal(plannerSteerContext([resizedTurn])[0].content, resized, "keep the original text, resize hints and image");
   const literal = { role: "user", content: text + "\nmore text" };
   assert.equal(plannerSteerContext([literal])[0], literal);
   const extended = [{ type: "text", text }, { type: "text", text: "extension note" }];
-  assert.equal(plannerContentSteerId(extended), id, "a later extension text block does not hide the identity");
+  assert.equal(plannerMessageSteerId({ ...messages[0], content: extended }), id, "extra text does not hide the identity");
   assert.equal(stripPlannerContext(plannerContentText(extended)), "inspect 🚀\nextension note");
-  assert.equal(plannerContentSteerId([...extended, { type: "text", text: `other\n\n<pi-n-steer-id>12345678-1234-4234-8234-123456789abd</pi-n-steer-id>` }]), undefined,
-    "conflicting identities do not prove which request was consumed");
+  const quote = "other\n\n<pi-n-steer-id>12345678-1234-4234-8234-123456789abd</pi-n-steer-id>";
+  const blocks = [...extended, { type: "text", text: quote }];
+  assert.equal(plannerMessageSteerId({ role: "user", content: blocks }), undefined);
+  assert.equal(plannerMessageSteerId({ ...messages[0], content: blocks }), id, "quoted IDs cannot replace a real delivery");
+  assert.ok(plannerContentText(blocks).endsWith(quote));
   assert.equal(stripPlannerContext(text), "inspect 🚀");
   const output = JSON.stringify({ type: "message_start", message: messages[0] });
   assert.deepEqual(plannerUserTurns(output), ["inspect 🚀"]);
   assert.equal(firstPlannerUserIsSteer(output), true, "a partial window's marked steer is never the header, even with identical text");
   assert.equal(firstPlannerUserIsSteer(JSON.stringify({ type: "message_start", message: { role: "user", content: [{ type: "text", text: "inspect 🚀" }] } }) + "\n" + output), false);
   assert.deepEqual([...planningOutputSteerIds(output)], [id]);
-  assert.equal(planningOutputSteerIds(JSON.stringify({ type: "queue_update", steering: [text] })).size, 0,
-    "a queued marker in Pi's queue update is not a consumed transcript row");
+  assert.equal(planningOutputSteerIds(JSON.stringify({ type: "queue_update", steering: [messages[0]] })).size, 0,
+    "a queue update is not a consumed transcript row");
   assert.equal(planningOutputSteerIds(JSON.stringify({ type: "agent_end", messages: [messages[0]] })).size, 0,
     "an aggregate event does not itself render the user turn");
   assert.equal(stripPlannerContext("literal <pi-n-steer-id>not-a-uuid</pi-n-steer-id>"),

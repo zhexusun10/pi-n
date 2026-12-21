@@ -1,27 +1,9 @@
+import { reasoningDrop } from "../../engine/reasoning-notice";
 import type { TranscriptItem, TranscriptNoticeInfo } from "../types";
 
 const CACHE_MISS_NOISE_FLOOR_TOKENS = 1024;
 const CACHE_MISS_NOTICE_MIN_TOKENS = 20_000;
 const CACHE_MISS_NOTICE_MIN_COST = 0.1;
-
-interface ReasoningDropKind {
-  provider: string;
-  droppedType: string;
-  noun: "thinking" | "reasoning";
-}
-
-const REASONING_DROP_DIAGNOSTICS: Readonly<Record<string, ReasoningDropKind>> = {
-  anthropic_input_transformations: {
-    provider: "Anthropic",
-    droppedType: "thinking_dropped",
-    noun: "thinking",
-  },
-  openai_input_transformations: {
-    provider: "OpenAI",
-    droppedType: "reasoning",
-    noun: "reasoning",
-  },
-};
 
 export interface NoticePreviousRequest {
   promptTokens: number;
@@ -72,39 +54,6 @@ export function resetNoticeCacheTracking(tracker: NoticeTrackerState): void {
   tracker.prevRequest = undefined;
 }
 
-/** Format the diagnostics only when Pi emitted a notice on the live branch. */
-function extractDroppedReasoningNotice(message: any): TranscriptNoticeInfo | null {
-  if (message.piNReasoningDrop !== true) return null;
-  const diagnostics = message?.diagnostics;
-  if (!Array.isArray(diagnostics)) return null;
-  for (const diagnostic of diagnostics) {
-    if (!diagnostic || typeof diagnostic !== "object" || typeof diagnostic.type !== "string") continue;
-    const kind = Object.hasOwn(REASONING_DROP_DIAGNOSTICS, diagnostic.type)
-      ? REASONING_DROP_DIAGNOSTICS[diagnostic.type]
-      : undefined;
-    if (!kind) continue;
-    const transformations = diagnostic.details?.transformations;
-    if (!Array.isArray(transformations)) continue;
-    const dropped = transformations.filter(
-      (entry: unknown): entry is Record<string, unknown> =>
-        typeof entry === "object" && entry !== null && (entry as Record<string, unknown>).type === kind.droppedType,
-    );
-    if (dropped.length === 0) continue;
-    const reasons = new Set<string>();
-    for (const entry of dropped) {
-      if (typeof entry.reason === "string" && entry.reason.trim()) reasons.add(entry.reason.trim());
-    }
-    return {
-      kind: "reasoning_drop",
-      provider: kind.provider,
-      droppedCount: dropped.length,
-      droppedNoun: kind.noun,
-      ...(reasons.size > 0 ? { reasons: [...reasons] } : {}),
-    };
-  }
-  return null;
-}
-
 /** Inspect a finalized assistant message for reasoning-drop and significant prompt cache-miss notices. */
 export function collectAssistantMessageNotices(
   tracker: NoticeTrackerState,
@@ -113,7 +62,8 @@ export function collectAssistantMessageNotices(
   if (!message || typeof message !== "object" || message.role !== "assistant") return [];
   const notices: TranscriptNoticeInfo[] = [];
 
-  const dropped = extractDroppedReasoningNotice(message);
+  // The browser may have only a partial branch. Replay the live session's decision.
+  const dropped = message.piNReasoningDrop === true && reasoningDrop(message.diagnostics);
   if (dropped) notices.push(dropped);
 
   // Significant prompt cache misses (mirrors Pi's detectCacheMiss + InteractiveMode thresholds).

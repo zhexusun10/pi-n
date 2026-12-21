@@ -46,14 +46,17 @@
   isolation: isolate;
   -webkit-user-select: none;
   user-select: none;
-  transition: --sidebar-open 220ms var(--sidebar-anim-ease);
+  --sidebar-slide-duration: 220ms;
+  transition: --sidebar-open var(--sidebar-slide-duration) var(--sidebar-anim-ease);
 }
 
 .sidebar.is-collapsed {
   --sidebar-open: 0;
+  /* Snap from the last painted width, even if a fast drag skipped the minimum. */
+  transition-property: width;
 }
 
-.sidebar.is-resizing,
+.sidebar.is-resizing:not(.is-collapsed),
 .sidebar[data-collapse="auto"] {
   transition: none;
 }
@@ -85,6 +88,12 @@
 
 .sidebar.is-collapsed .sidebar-content {
   visibility: hidden;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .sidebar.is-collapsed:not([data-collapse="auto"]) .sidebar-content {
+    transition: visibility 0s var(--sidebar-slide-duration);
+  }
 }
 
 .has-desktop-titlebar .app-shell.is-tauri-macos .sidebar-content {

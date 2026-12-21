@@ -100,7 +100,7 @@ Collapse the cards to compare benchmark results with the SQL index and TypeScrip
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="readme-harness-dark.webp">
-    <img src="readme-harness.webp" width="650" alt="The Code Mode menu in Harness settings shows Off, Auto (selected by default), Always on, and Code Mode only above the project’s MCP server list.">
+    <img src="readme-harness.webp" width="650" alt="Harness settings with Code Mode set to Auto, Code Mode only enabled for OpenAI models, and the project’s MCP servers listed below.">
   </picture>
 </p>
 <p align="center">

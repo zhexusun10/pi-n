@@ -581,9 +581,10 @@ test("Planner restores the visible row after visiting a node in a virtualized hi
     await page.waitForTimeout(200);
     const anchor = await scroll.evaluate(element => {
       const top = element.getBoundingClientRect().top;
+      // The first visible row start is stable; a paragraph clipped at the top can rewrap above it.
       const row = [...element.querySelectorAll(".planning-activity [data-transcript-id]")].find(item => {
         const bounds = item.getBoundingClientRect();
-        return bounds.bottom > top + 20 && bounds.top < top + element.clientHeight - 20;
+        return bounds.top >= top && bounds.top < top + element.clientHeight;
       });
       return row && { id: row.dataset.transcriptId, top: row.getBoundingClientRect().top - top };
     });

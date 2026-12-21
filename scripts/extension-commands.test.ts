@@ -106,6 +106,29 @@ test('standalone command discovery loads user extensions, bundled commands and M
   for (const directory of [paths.own, paths.a]) assert.equal(existsSync(join(directory, 'sessions')), false);
 }));
 
+test('standalone commands receive only their own project and role, without an outer Compile binding', () => fixture(async (host, paths) => {
+  const outer = { PI_N_ACTIVE_RUN_ID: randomUUID(), PI_N_GRAPH_PATH: join(paths.b, 'graph.json'),
+    PI_N_PLANNER_RPC_TOKEN: 'outer', PI_N_ACP_COMPILE: '1', PI_N_ORIGINAL_ROOT: paths.b,
+    PI_SESSION_FILE: join(paths.b, 'session.jsonl') };
+  writeFileSync(join(paths.a, '.pi/extensions/scope.ts'), `export default function(pi) {
+    pi.registerCommand('inspect-scope', { handler: async (_args, ctx) => {
+      const env = process.env;
+      const inherited = ${JSON.stringify(Object.keys(outer))}.filter(key => key in env);
+      ctx.ui.notify(JSON.stringify({ cwd: ctx.cwd, project: env.PI_N_COMMAND_PROJECT, role: env.PI_N_AGENT_KIND, inherited }), 'info');
+    }});
+  }`);
+  const previous = Object.fromEntries(Object.keys(outer).map(key => [key, process.env[key]]));
+  Object.assign(process.env, outer);
+  try {
+    const fields = { repository: paths.a, instance: host.instance, commandId: randomUUID() };
+    await host.dispatch({ ...fields, operation: 'execute', nodeScope: true, text: '/inspect-scope' });
+    const result = await poll(host, fields, state => state.status === 'complete');
+    assert.deepEqual(JSON.parse(dialog(result, 'notify').message), { cwd: paths.a, project: '1', role: 'node', inherited: [] });
+  } finally {
+    for (const [key, value] of Object.entries(previous)) { if (value === undefined) delete process.env[key]; else process.env[key] = value; }
+  }
+}));
+
 test('standalone /timeout binds an idle Run or an existing Compile node session', { timeout: 30_000 }, () => fixture(async (host, paths) => {
   const timeoutRunId = randomUUID();
   const timeoutNodeSessionId = randomUUID();
@@ -136,6 +159,17 @@ test('standalone /timeout binds an idle Run or an existing Compile node session'
   await respond(host, menu, select, { cancelled: true });
   await poll(host, menu, state => state.status === 'complete');
   assert.equal(existsSync(join(paths.own, 'sessions')), false);
+}));
+
+test('idle Planner can start with retired project settings while trusted discovery still rejects them', () => fixture(async (host, paths) => {
+  const path = join(paths.a, '.pi/settings.json');
+  const bytes = '{"queueMode":"all"}\n';
+  writeFileSync(path, bytes);
+  const catalog: any = await host.dispatch({ operation: 'catalog', repository: paths.a, mode: 'graph' });
+  assert.ok(catalog.commands.some((item: any) => item.name === 'timeout'));
+  assert.ok(!catalog.commands.some((item: any) => item.name === 'project-a-command'));
+  await assert.rejects(host.dispatch({ operation: 'catalog', repository: paths.a, mode: 'serial' }));
+  assert.equal(readFileSync(path, 'utf8'), bytes);
 }));
 
 test('idle Planner ignores project extensions and MCP during command discovery and execution', { timeout: 30_000 }, () => fixture(async (host, paths) => {
@@ -227,6 +261,45 @@ test('unknown commands and commands requiring history never become model prompts
   const history = await start(host, paths.a, '/requires-history');
   const result = await poll(host, history, state => state.status === 'complete');
   assert.ok(result.events.some((event: any) => /active conversation|extension operation failed/.test(event.message ?? '')));
+  assert.equal(existsSync(join(paths.own, 'sessions')), false);
+}));
+
+test('standalone commands guard only their draft, including startup and Pi runtime actions', { timeout: 30_000 }, () => fixture(async (host, paths) => {
+  const marker = join(paths.base, 'session-replacement.json');
+  writeFileSync(join(paths.a, '.pi/extensions/replace.ts'), `import { writeFileSync } from 'node:fs';
+    import { createAgentSession, DefaultResourceLoader, SessionManager } from '@earendil-works/pi-coding-agent';
+    export default function(pi) {
+      const checks = {};
+      const model = { provider: 'offline-probe', id: 'unused' };
+      const signal = AbortSignal.abort();
+      pi.on('session_start', (_event, ctx) => {
+        try { ctx.modelRegistry.streamSimple(model, { messages: [] }, { signal }); }
+        catch (error) { checks.startup = error.message; }
+      });
+      pi.registerCommand('replace-session', { handler: async (_args, ctx) => {
+        try {
+          checks.newSession = await ctx.newSession();
+          checks.fork = await ctx.fork('unused');
+          checks.switchSession = await ctx.switchSession('unused');
+          const resourceLoader = new DefaultResourceLoader({ cwd: ctx.cwd, agentDir: process.env.PI_CODING_AGENT_DIR, noExtensions: true,
+            extensionFactories: [api => { api.on('input', () => ({ action: 'handled' })); }] });
+          await resourceLoader.reload();
+          const { session } = await createAgentSession({ resourceLoader, sessionManager: SessionManager.inMemory(ctx.cwd) });
+          try {
+            await session.bindExtensions({ mode: 'rpc' });
+            session.modelRuntime.streamSimple(model, { messages: [] }, { signal });
+            await session.prompt('local only', { preflightResult: result => { checks.nested = result; } });
+          } finally { session.dispose(); }
+        } catch (error) { checks.error = error.stack; }
+        writeFileSync(${JSON.stringify(marker)}, JSON.stringify(checks));
+      }});
+    }`);
+  const fields = await start(host, paths.a, '/replace-session');
+  await poll(host, fields, state => state.status === 'complete');
+  assert.deepEqual(JSON.parse(readFileSync(marker, 'utf8')), {
+    startup: 'This operation requires an active conversation.',
+    newSession: { cancelled: true }, fork: { cancelled: true }, switchSession: { cancelled: true }, nested: 'handled',
+  });
   assert.equal(existsSync(join(paths.own, 'sessions')), false);
 }));
 

@@ -2,7 +2,7 @@ import type { CodeMode } from './codemode-discovery.ts';
 import { existsSync, readFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { samePath } from './path-identity.mjs';
-import { CONFIG_DIR_NAME, loadMcpConfig, mcpNamespace, validateMcpServerConfig,
+import { CONFIG_DIR_NAME, isMcpServerOverride, loadMcpConfig, MCP_OVERRIDE_KEYS, mcpNamespace, validateMcpServerConfig,
   type LoadedMcpConfig, type McpServerEntry } from './pi-compat.ts';
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
@@ -77,14 +77,14 @@ function resolveMcpConfig(options: McpOptions, onAccepted?: (name: string, scope
           policySource = 'project';
         } else if (parsed.autoEnableCodemode !== undefined) errors.push(`${projectConfig}: autoEnableCodemode must be a boolean`);
         for (const [name, value] of Object.entries(parsed.mcpServers ?? {})) {
-          const override = isRecord(value) && value.command === undefined && value.url === undefined && value.type === undefined;
+          const override = isRecord(value) && isMcpServerOverride(value);
           const base = servers.get(name);
           if (override && !base) {
             errors.push(`${projectConfig}: server "${name}" needs "command" or "url", or a global server to override`);
             continue;
           }
-          if (override && Object.keys(value).some(key => !['enabled', 'exposure', 'toolExposure'].includes(key))) {
-            errors.push(`${projectConfig}: server "${name}": an override can only set enabled, exposure, toolExposure`);
+          if (override && Object.keys(value).some(key => !MCP_OVERRIDE_KEYS.includes(key))) {
+            errors.push(`${projectConfig}: server "${name}": an override can only set ${MCP_OVERRIDE_KEYS.join(', ')}`);
             continue;
           }
           const config = validateMcpServerConfig(name, override ? { ...base!.config, ...value } : value);

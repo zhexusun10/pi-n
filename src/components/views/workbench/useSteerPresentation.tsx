@@ -8,7 +8,7 @@ import type { ComposerDrafts, QueuedMessageAction, QueuedMessageSelection, Recal
 import type { ConversationTurnShape } from "../../../services/conversationBranch";
 import type { ExecutionEventIndex } from "../../../services/executionIndex";
 import { indexTranscriptSteers, type SteersForExecution } from "../../../features/workbench/selectors/transcriptSteers";
-import { markUserTurnPresented } from "../../../services/messageAnimations";
+import { AnimatedUserTurn } from "../../AnimatedUserTurn";
 import { createUuid } from "../../../lib/uuid";
 import {
   projectLiveSteerWithdrawals, inlineSteerKey, isPendingSteer, isUncommittedSteer, liveSteerConsumed,
@@ -144,7 +144,6 @@ export function useSteerPresentation({ state, sourceEvents, index, allExecutions
     await composerDrafts.queueAction(composerDraftKey, requestId => onWithdrawMessages(node, requestId, selection), selection);
   }
   function renderSteerBubble(steer: ChatMessage) {
-    if (steer.steerRequestId) markUserTurnPresented(`msg-${steer.steerRequestId}`);
     const queued = queuedSteerTarget(steer);
     const receipt = index.receiptFor(steer);
     const running = steer.executionId && executionById.get(steer.executionId)?.status === "running";
@@ -154,7 +153,8 @@ export function useSteerPresentation({ state, sourceEvents, index, allExecutions
       : status === "handled" ? t("已由扩展处理，未必进入对话")
       : status === "accepted" ? t("Agent 已接收，等待处理") : undefined;
     const uncommitted = isUncommittedSteer(steer, windows);
-    return <div key={steer.id} className="chat-message-row user planner-follow-up queued-steer-message">
+    return <AnimatedUserTurn key={steer.id} id={steer.steerRequestId ? `msg-${steer.steerRequestId}` : steer.id}
+      animateAppear={steer.animateAppear} className="chat-message-row user planner-follow-up queued-steer-message">
       <EditableUserBubble text={nodeInstructionText(steer.text)} timestamp={steer.timestamp} images={steer.images} files={steer.files}
         editing={editingMessage?.id === steer.id} draft={editPrefillText ?? ""} onDraftChange={onEditPrefillTextChange ?? (() => {})}
         onEdit={onEditMessage && !label && !readOnly && (selectedMerger || steer.delivery !== "node_messaged") && !(running && uncommitted)
@@ -167,7 +167,7 @@ export function useSteerPresentation({ state, sourceEvents, index, allExecutions
         disabled={locked} versions={steer.versions} currentVersionIndex={steer.currentVersionIndex}
         onSwitchVersion={idx => onSwitchMessageVersion?.(steer, idx)} />
       {label && status !== "accepted" && <div className="planner-steer-state">{label}</div>}
-    </div>;
+    </AnimatedUserTurn>;
   }
   function restoreUncommittedSteerDrafts(node?: string) {
     // A collapsed historical attempt can look unread just because it is unmounted.

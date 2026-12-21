@@ -259,7 +259,8 @@ test('prepared queue identities survive async input rewriting without recalling 
     assert.equal(bound.success, true, bound.error);
     const ids = [randomUUID(), randomUUID(), randomUUID()];
     const marked = (text, id) => `${text}\n\n<pi-n-node-steer-id>${id}</pi-n-node-steer-id>`;
-    assert.equal((await value.request({ type: 'prompt', message: marked('read first', ids[0]) })).success, true);
+    const first = await value.request({ type: 'prompt', message: marked('read first', ids[0]), streamingBehavior: 'steer' });
+    assert.equal(first.data.disposition, 'started');
     await value.wait(() => requestBody, 'model began reading the first turn');
     const replies = await Promise.all([1, 2].map(index => value.request({ type: 'prompt',
       message: marked(index === 1 ? 'first queued' : 'second queued', ids[index]), streamingBehavior: 'steer' })));
@@ -285,8 +286,11 @@ test('prepared queue identities survive async input rewriting without recalling 
     await writeFile(settleGate, 'release');
     const observedInput = await value.wait(() => value.events.find(event => event.type === 'extension_ui_request' && event.message?.startsWith('deferred input:')));
     assert.equal(observedInput.message, `deferred input:${literal}`, 'deferred dispatch must not strip a second envelope from literal user text');
-    assert.equal((await value.request({ type: 'prompt', message: 'next active turn' })).success, true);
+    // No queue lane: the exact same bytes are ordinary user text.
+    const ordinary = marked('next active turn', randomUUID());
+    assert.equal((await value.request({ type: 'prompt', message: ordinary })).success, true);
     await value.wait(() => modelCalls === 2);
+    assert.ok(JSON.stringify(requestBody).includes(JSON.stringify(ordinary)), 'the model sees the complete ordinary input');
     await writeFile(inputGate, 'release');
     const deferredResult = await deferredReply;
     assert.equal(deferredResult.data?.disposition, 'queued', deferredResult.error);
@@ -295,7 +299,9 @@ test('prepared queue identities survive async input rewriting without recalling 
     releaseNext();
     await value.wait(() => value.events.filter(event => event.type === 'agent_settled').length === 2, 'both read turns completed');
     const users = value.events.filter(event => event.type === 'message_start' && event.message?.role === 'user');
-    assert.deepEqual(users.map(event => event.message.content[0].text), ['read first', 'next active turn'],
+    assert.equal(users[0].piNRequestId, ids[0], 'an idle mailbox delivery still owns its ID');
+    assert.ok(!('piNRequestId' in users[1]), 'ordinary input cannot claim the quoted ID');
+    assert.deepEqual(users.map(event => event.message.content[0].text), ['read first', ordinary],
       'read turns stay; recalled turns never enter the transcript');
   } finally {
     // Pi waits for hooks on SIGTERM. An early assertion must not leave the
@@ -361,6 +367,7 @@ export default function(pi) {
   appendFileSync(${JSON.stringify(marker)}, JSON.stringify({
     ...identity, run: env.PI_N_ACTIVE_RUN_ID, execution: env.PI_N_NODE_EXECUTION_ID,
     nodeName: env.PI_N_NODE_NAME, graph: env.PI_N_GRAPH_PATH, continuation: env.PI_N_CONTINUE_INTERRUPTED,
+    commandProject: env.PI_N_COMMAND_PROJECT, commandRun: env.PI_N_COMMAND_RUN_ID, timeoutRun: env.PI_N_TIMEOUT_RUN_ID,
     feedback: env.PI_N_FEEDBACK_SOURCE, unremovableNodes: env.PI_N_UNREMOVABLE_NODES,
   }) + '\\n');
   pi.on('agent_start', () => appendFileSync(${JSON.stringify(bashSources)}, JSON.stringify({
@@ -380,6 +387,7 @@ export default function(pi) {
       PI_TIMEOUT_SETTINGS: join(agent, 'pi-timeout.json'),
       PI_N_ISOLATED_PI_MODELS: '1', PI_OFFLINE: '1', PI_N_ACTIVE_RUN_ID: 'outer-must-not-leak',
       PI_N_AGENT_KIND: 'outer-agent-kind-must-not-leak',
+      PI_N_COMMAND_PROJECT: '1', PI_N_COMMAND_RUN_ID: 'outer-command', PI_N_TIMEOUT_RUN_ID: 'outer-command',
       PI_N_GRAPH_PATH: join(other, 'outer-graph.json'), PI_N_NODE_NAME: 'outer-node-must-not-leak',
       PI_N_CONTINUE_INTERRUPTED: 'outer-continuation-must-not-leak', PI_N_FEEDBACK_SOURCE: 'outer-feedback-must-not-leak',
       PI_N_FEEDBACK_ENABLED: 'true',
@@ -424,7 +432,7 @@ export default function(pi) {
         ...(role === 'node' ? { PI_N_AGENT_KIND: 'serial' } : { PI_N_AGENT_KIND: null }),
         PI_N_WORKSPACE_ROOT: source, PI_N_ORIGINAL_ROOT: source, PI_N_GRAPH_PATH: graph,
         PI_N_ACTIVE_RUN_ID: `run-${role}`, PI_N_NODE_EXECUTION_ID: `execution-${role}`,
-        ...(role === 'planner' ? { PI_N_UNREMOVABLE_NODES: JSON.stringify(['published']), PI_N_PLANNER_WRITE_TOOLS: 'true' } : {}),
+        ...(role === 'planner' ? { PI_N_UNREMOVABLE_NODES: JSON.stringify(['published']) } : {}),
         PI_N_FEEDBACK_SOURCE: role === 'node' ? 'true' : null,
         PI_N_FEEDBACK_ENABLED: role === 'planner' ? 'false' : null,
         ...(role === 'node' ? { PI_N_NODE_NAME: null, PI_N_CONTINUE_INTERRUPTED: 'false' } : {}),
@@ -540,6 +548,8 @@ export default function(pi) {
     assert.equal(new Set(sessionIds).size, 2);
     const loaded = (await readFile(marker, 'utf8')).trim().split(/\r?\n/).map(JSON.parse);
     assert.deepEqual(loaded.map(value => value.role).sort(), ['node', 'planner']);
+    assert.ok(loaded.every(value => value.commandProject === undefined && value.commandRun === undefined && value.timeoutRun === undefined),
+      'an outer command worker cannot select Fast or timeout settings for this session');
     assert.equal(loaded.find(value => value.role === 'node').nodeName, undefined, 'node extensions must not inherit an outer node identity');
     assert.equal(loaded.find(value => value.role === 'node').agentKind, 'serial');
     assert.equal(loaded.find(value => value.role === 'planner').agentKind, undefined, 'the prepared Planner must not inherit a node agent kind');
@@ -596,7 +606,8 @@ export default function(pi) {
     assert.deepEqual(await readdir(other), [], 'outer Run graph path must never be touched');
 
     // A failed bind must not initialize resources, create a session or invoke a model.
-    for (const change of [{ role: 'node' }, { cwd: other }, { environment: { NODE_OPTIONS: '--eval bad' } }]) {
+    for (const change of [{ role: 'node' }, { cwd: other }, { environment: { NODE_OPTIONS: '--eval bad' } },
+      { environment: { ...plannerBinding.environment, PI_N_COMMAND_PROJECT: '1', PI_N_COMMAND_RUN_ID: 'stale' } }]) {
       const value = host('planner', source, env);
       children.push(value);
       assert.equal((await value.request({ type: 'pi_n_prepare', role: 'planner' })).success, true);

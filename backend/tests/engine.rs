@@ -173,7 +173,6 @@ fn planner_and_node_allow_resources_while_merger_disables_skills() {
     let script_path = temp.path().join("fake-pi.sh");
     let script = r#"cat >/dev/null
 echo "ARGS: $@"
-echo "PLANNER_WRITE_TOOLS: ${PI_N_PLANNER_WRITE_TOOLS:-unset}"
 echo "FEEDBACK_ENABLED: ${PI_N_FEEDBACK_ENABLED:-unset}"
 printf '%s\n' '{"type":"message_end","message":{"role":"assistant","stopReason":"stop","content":[{"type":"text","text":"OK"}]}}'
 "#;
@@ -229,7 +228,7 @@ printf '%s\n' '{"type":"message_end","message":{"role":"assistant","stopReason":
             task: "task",
             session_dir: &temp.path().join("session-planner"),
             extension: None,
-            tools: Some("edit_graph,read_graph,read,bash,write,edit"),
+            tools: None,
             session_id: Some("planner-session"),
             extra_args: Vec::new(),
             environment: Vec::new(),
@@ -243,7 +242,6 @@ printf '%s\n' '{"type":"message_end","message":{"role":"assistant","stopReason":
     assert!(planner_out.contains("--no-approve"));
     assert!(!planner_out.contains("--exclude-tools"));
     assert!(!planner_out.contains("--tools"));
-    assert!(planner_out.contains("PLANNER_WRITE_TOOLS: true"));
     assert!(planner_out.contains("FEEDBACK_ENABLED: false"));
     // Config excludes only file mutations, not optional search or extension tools.
     let read_only_config = Config {
@@ -262,7 +260,7 @@ printf '%s\n' '{"type":"message_end","message":{"role":"assistant","stopReason":
             task: "task",
             session_dir: &temp.path().join("session-planner-read-only"),
             extension: None,
-            tools: Some("edit_graph,read_graph,read,bash,write,edit"),
+            tools: None,
             session_id: Some("planner-session-read-only"),
             extra_args: Vec::new(),
             environment: Vec::new(),
@@ -274,7 +272,6 @@ printf '%s\n' '{"type":"message_end","message":{"role":"assistant","stopReason":
     assert!(read_only_planner_out.contains("FEEDBACK_ENABLED: true"));
     assert!(read_only_planner_out.contains("--exclude-tools write,edit "));
     assert!(!read_only_planner_out.contains("--tools"));
-    assert!(read_only_planner_out.contains("PLANNER_WRITE_TOOLS: false"));
     let mut merger_out = String::new();
     let _ = run_pi(
         PiRequest {
@@ -284,7 +281,7 @@ printf '%s\n' '{"type":"message_end","message":{"role":"assistant","stopReason":
             task: "task",
             session_dir: &temp.path().join("session-merger"),
             extension: None,
-            tools: Some("read,write,bash,edit"),
+            tools: None,
             session_id: None,
             extra_args: Vec::new(),
             environment: Vec::new(),

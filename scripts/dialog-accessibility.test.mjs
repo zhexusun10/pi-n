@@ -33,6 +33,7 @@ async function fixture(t, options = {}) {
     const results = {
       provider_auth: { providers: [{ id: "test", name: "Test provider", configured: true, authSource: "local", methods: [] }], models: [], warning: null },
       pi_extensions: { globalDirectory: "/fixture/extensions", extensions: [] },
+      storage_usage: { dataBytes: 1024, workspaceBytes: 0, engineBytes: 0, partial: false },
     };
     if (!Object.hasOwn(results, command)) errors.push(`Unexpected API: ${command}`);
     await route.fulfill({ json: { result: results[command] ?? {} } });

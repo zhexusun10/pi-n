@@ -973,7 +973,8 @@ for (const viewportWidth of [1000, 1280]) test(`toggling File changes resizes th
   await context.addInitScript(width => {
     localStorage.setItem("pi_n_language_v1", "en");
     localStorage.setItem("pi_n_collapse_cards_v1", "0");
-    if (width > 1000) localStorage.setItem("pi_n_changes_split_ratio", "0.6");
+    // Make the split narrow enough to force a line break with different platform fonts.
+    if (width > 1000) localStorage.setItem("pi_n_changes_split_ratio", "0.5");
   }, viewportWidth);
   const errors = [];
   let page;

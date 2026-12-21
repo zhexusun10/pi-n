@@ -36,8 +36,9 @@ export function SidebarFrame({ collapse, onToggle, onKeyDown, children }: Props)
   const [preview, setPreview] = useState<number | null>(null);
   const drag = useRef<{ id: number; x: number; width: number; max: number } | null>(null);
   const dragged = useRef(false);
-  const width = preview ?? preferredWidth;
-  const hidden = collapsed && !preview;
+  const closed = preview === null ? collapsed : preview === 0;
+  // Keep the sliding content at its drag width if released mid-snap.
+  const width = preview ?? (collapse === "manual" ? MIN_WIDTH : preferredWidth);
 
   const save = (value: number | null) => {
     setPreferredWidth(value);
@@ -94,7 +95,7 @@ export function SidebarFrame({ collapse, onToggle, onKeyDown, children }: Props)
   };
 
   return (
-    <aside className={`sidebar${hidden ? " is-collapsed" : ""}${preview !== null ? " is-resizing" : ""}`}
+    <aside className={`sidebar${closed ? " is-collapsed" : ""}${preview !== null ? " is-resizing" : ""}`}
       data-collapse={collapse}
       aria-label={t("侧边栏")}
       style={{

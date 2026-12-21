@@ -2,12 +2,27 @@
 // facts *before* extensions can mutate details or replace structuredContent.
 import type { AgentToolResult } from './pi-compat.ts';
 
+// Pi permits extensions to replace built-ins by name. Keep ownership on the
+// executor itself so registration order and copied declarations don't grant
+// another extension the workspace adapter's job or process semantics.
+const workspaceExecutors = new WeakSet<object>();
+
+export function markWorkspaceTool<T extends { execute: object }>(tool: T): T {
+  workspaceExecutors.add(tool.execute);
+  return tool;
+}
+
+export function isWorkspaceTool(tool: { execute: object } | undefined) {
+  return !!tool && workspaceExecutors.has(tool.execute);
+}
+
 type Result = AgentToolResult<unknown>;
 export interface ExecutionFacts {
   readonly status: 'completed' | 'failed' | 'timed_out';
   readonly exitCode: number | null;
   readonly truncated?: boolean;
   readonly recoverable?: true;
+  readonly replacement?: true;
 }
 export interface ToolDecision {
   readonly execution: ExecutionFacts;
@@ -22,16 +37,17 @@ export function bashFailure(message: string) {
 }
 
 export function executionFacts(name: string, result: Result, isError: boolean,
-  source?: { forwarded: boolean; aborted: boolean }): ExecutionFacts {
-  if (name !== 'bash') {
+  source?: { forwarded: boolean; aborted: boolean; replacement?: boolean }): ExecutionFacts {
+  if (source?.replacement || name !== 'bash') {
     // A returned business error belongs to the tool and its result handlers.
     // Pi's synthetic rejection has isError on the outcome, not on the result.
     // A relay returning a settled child is not reporting a fresh error.
     const reported = isError && result.isError === true && !source?.forwarded && !source?.aborted;
     // A script failure or rejected mutation is an execution fact, including
     // Planner graph edits rejected before compilation.
-    const recoverable = reported && !['codemode', 'write', 'edit', 'edit_graph'].includes(name);
-    return { status: isError ? 'failed' : 'completed', exitCode: null, ...(recoverable ? { recoverable } : {}) };
+    const recoverable = reported && (source?.replacement || !['codemode', 'write', 'edit', 'edit_graph'].includes(name));
+    return { status: isError ? 'failed' : 'completed', exitCode: null,
+      ...(source?.replacement ? { replacement: true as const } : {}), ...(recoverable ? { recoverable } : {}) };
   }
   const details = result.details as { exitCode?: unknown; bashStatus?: unknown; truncation?: { truncated?: unknown } } | undefined;
   const native = result.structuredContent as { exit_code?: unknown; truncated?: unknown } | undefined;
@@ -67,9 +83,16 @@ export function resolveResult(name: string, execution: ExecutionFacts, filtered:
   const decision = decide(execution, filtered);
   const result = { ...filtered.result, isError: decision.verdict === 'failed' };
   if (name === 'bash' || name === 'codemode') {
-    // These fields belong to execution and handoff, not to extensions.
-    // Only a real receipt (which bypasses review) may claim a job.
+    // Only a real receipt (which bypasses review) may claim a Pi-n job.
+    // A replacement may have its own job ID and arbitrary JSON details.
     const details = result.details as Record<string, unknown> | undefined;
+    if (execution.replacement) {
+      if (details?.backgroundStatus !== undefined) {
+        const { backgroundStatus: _status, ...rest } = details;
+        result.details = rest;
+      }
+      return { result, decision };
+    }
     if (name === 'bash' || details?.backgroundStatus !== undefined || details?.jobId !== undefined) {
       const safe = { ...details };
       delete safe.backgroundStatus;

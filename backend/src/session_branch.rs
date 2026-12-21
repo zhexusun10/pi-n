@@ -399,20 +399,6 @@ pub fn branch_before_user(
     .commit()
 }
 
-fn without_planner_steer_marker(text: &str) -> &str {
-    let Some((prefix, tail)) = text.rsplit_once("\n\n<pi-n-steer-id>") else {
-        return text;
-    };
-    let Some(id) = tail.strip_suffix("</pi-n-steer-id>") else {
-        return text;
-    };
-    if Uuid::parse_str(id).is_ok() {
-        prefix
-    } else {
-        text
-    }
-}
-
 pub(crate) fn without_image_dimension_hints(mut text: &str) -> &str {
     loop {
         let Some((prefix, hint)) = text.rsplit_once("[Image: original ") else {
@@ -705,13 +691,7 @@ fn prepare_user_branch(
     for entry in values.iter().skip(1).skip(inherited) {
         let content = user_text(entry);
         let matches_text = content.as_deref().is_some_and(|text| {
-            // Pi appends resize hints after the private steer marker.
             let normalized = without_image_dimension_hints(text);
-            let normalized = if planner {
-                without_planner_steer_marker(normalized)
-            } else {
-                normalized
-            };
             let direct = text == old_text
                 || normalized == old_text
                 || (planner
@@ -1066,16 +1046,19 @@ mod tests {
     }
 
     #[test]
-    fn planner_steer_marker_does_not_break_editing_the_recorded_turn() {
+    fn planner_steer_identity_does_not_break_editing_the_recorded_turn() {
         let temp = tempfile::tempdir().unwrap();
         let id = Uuid::new_v4().to_string();
         let steer = Uuid::new_v4().to_string();
         let path = temp.path().join(format!("test_{id}.jsonl"));
         let entries = [
             json!({"type":"session", "id":id, "cwd":temp.path()}),
-            json!({"type":"message", "id":"goal", "parentId":null, "message":{"role":"user","content":"goal"}}),
+            // Stripping a literal suffix would make the two turns ambiguous.
+            json!({"type":"message", "id":"goal", "parentId":null, "message":{"role":"user",
+                "content":format!("inspect\n\n<pi-n-steer-id>{steer}</pi-n-steer-id>")}}),
             json!({"type":"message", "id":"steer", "parentId":"goal", "message":{"role":"user",
-                "content":format!("inspect\n\n<pi-n-steer-id>{steer}</pi-n-steer-id>\n\n[Image: original 3000x2000, displayed at 1500x1000. Multiply coordinates by 2.00 to map to original image.]")}}),
+                "piNPlannerSteerId":steer,
+                "content":"inspect\n\n[Image: original 3000x2000, displayed at 1500x1000. Multiply coordinates by 2.00 to map to original image.]"}}),
         ];
         fs::write(
             &path,

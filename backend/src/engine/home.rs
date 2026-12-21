@@ -102,7 +102,7 @@ fn launch(
         command
             .env("PI_N_MODE", "planner")
             .args(["--no-approve", "--no-context-files"])
-            .args(planner_tool_args(slot.write_tools));
+            .args(slot.role.tool_args(slot.write_tools, None));
     } else {
         command.env("PI_N_MODE", "node").arg("--approve");
     }

@@ -37,6 +37,25 @@ test("collapse cards preference is shared across conversations and persists acro
   } finally { await context.close(); }
 });
 
+test("switching conversations follows live reduced motion changes without remounting the workbench", { timeout: 30_000 }, async () => {
+  const { page, context, errors } = await fixture("planner&cards=1&settled=1");
+  try {
+    const workbench = await page.locator(".workbench").elementHandle();
+    const duration = () => page.locator(".initial-query-scroll.conversation-ready")
+      .evaluate(el => parseFloat(getComputedStyle(el).transitionDuration));
+    assert.equal(await duration(), 0);
+    for (const [preference, target, seconds] of [["no-preference", "worker", 0.3], ["reduce", "", 0]]) {
+      await page.emulateMedia({ reducedMotion: preference });
+      await expect.poll(duration).toBe(seconds);
+      await page.evaluate(id => window.changesAudit.select(id), target);
+      await expect(page.getByTestId("tool-call-card")).toHaveCount(target ? 0 : 4);
+      assert.equal(await duration(), seconds);
+      assert.ok(await workbench.evaluate(el => el.isConnected));
+    }
+    assert.deepEqual(errors, []);
+  } finally { await context.close(); }
+});
+
 test("collapse and expand cards animate height progressively when motion is enabled", { timeout: 30_000 }, async () => {
   const context = await ui.browser.newContext({ viewport: { width: 1280, height: 850 }, locale: "en-US", reducedMotion: "no-preference" });
   await context.addInitScript(() => localStorage.setItem("pi_n_language_v1", "en"));
@@ -721,6 +740,57 @@ test("clicking a collapsed card summary strip always expands downward without sh
       `lower-viewport summary strip shifted upward instead of expanding downward: ${JSON.stringify({ before: scrolledExpand.before, after: scrolledExpand.after, samples: scrolledExpand.samples })}`);
     assert.ok(scrolledExpand.samples.every(s => Math.abs(s.top - scrolledExpand.before.top) <= 1.5),
       `lower-viewport summary strip shifted mid-animation: ${JSON.stringify(scrolledExpand.samples)}`);
+    assert.deepEqual(errors, []);
+  } finally { await context.close(); }
+});
+
+test("live summary updates glide to the new width without replaying on mount or with reduced motion", { timeout: 30_000 }, async () => {
+  const { page, context, errors } = await fixture("planner&cards=1&settled=0");
+  try {
+    await page.getByTestId("collapse-cards-trigger").click();
+    const trigger = page.getByTestId("activity-summary-trigger");
+    await expect(trigger).toHaveCount(2);
+    const bash = { id: "cmd", type: "tool_call", toolName: "bash", status: "running" };
+    const update = async () => {
+      await page.evaluate(item => window.changesAudit.setPlannerItems([item]), bash);
+      await expect(trigger).toHaveText("1 command");
+      return trigger.evaluate(async (button, item) => {
+        const arrow = button.querySelector(".activity-summary-chevron");
+        const x = () => arrow.getBoundingClientRect().left - button.getBoundingClientRect().left;
+        const start = x();
+        const initial = button.getAnimations({ subtree: true }).length;
+        const changed = new Promise(resolve => {
+          const observer = new MutationObserver(() => { observer.disconnect(); resolve(); });
+          observer.observe(button, { characterData: true, subtree: true });
+        });
+        window.changesAudit.setPlannerItems([item, { id: "read", type: "tool_call", toolName: "read", status: "running" }]);
+        await changed;
+        const animations = button.getAnimations({ subtree: true });
+        const icon = button.querySelector(".activity-summary-icon-wrap").getAnimations().length;
+        for (const animation of animations) {
+          animation.pause();
+          animation.currentTime = animation.effect.getTiming().duration / 3;
+        }
+        const middle = x();
+        for (const animation of animations) animation.finish();
+        return { initial, start, middle, end: x(), icon, count: animations.length };
+      }, bash);
+    };
+    assert.equal((await update()).count, 0);
+    await page.emulateMedia({ reducedMotion: "no-preference" });
+    await page.reload();
+    await page.locator(".initial-query-scroll.conversation-ready").waitFor();
+    const result = await update();
+    assert.equal(result.initial, 0);
+    assert.equal(result.icon, 1);
+    assert.ok(result.start < result.middle && result.middle < result.end, JSON.stringify(result));
+    // Keep the very same row mounted while the system preference changes.
+    const mounted = await trigger.elementHandle();
+    await page.emulateMedia({ reducedMotion: "reduce" });
+    assert.equal((await update()).count, 0, "turning on reduced motion must take effect without reloading");
+    await page.emulateMedia({ reducedMotion: "no-preference" });
+    assert.ok((await update()).count > 0, "animations resume on the next update");
+    assert.ok(await mounted.evaluate(button => button.isConnected));
     assert.deepEqual(errors, []);
   } finally { await context.close(); }
 });

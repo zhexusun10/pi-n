@@ -510,12 +510,25 @@ for (const mode of ["serial", "graph"]) {
   });
 
   test(`${mode}: Working stays in place as a steer is acknowledged and moves into the transcript`, { timeout: 30_000 }, async () => {
-    const context = await browser.newContext({ viewport: { width: 1280, height: 900 } });
+    const context = await browser.newContext({ viewport: { width: 1280, height: 900 }, reducedMotion: "no-preference" });
     await context.route("**/api/*", route => route.fulfill({ json: { result: {} } }));
     const page = await fixturePage(context);
     try {
       await page.goto(`${origin}/__steer?mode=${mode}`);
       await page.getByText("OUTPUT BEFORE STEER", { exact: true }).waitFor();
+      await page.locator(".conversation-ready").waitFor();
+      // Record starts rather than racing a short animation after Enter.
+      await page.evaluate(() => {
+        window.bubbleEntrances = [];
+        const animate = Element.prototype.animate;
+        Element.prototype.animate = function (...args) {
+          const animation = animate.apply(this, args);
+          if (this.matches(".chat-bubble-body")) {
+            window.bubbleEntrances.push({ text: this.textContent, duration: animation.effect.getTiming().duration });
+          }
+          return animation;
+        };
+      });
       const input = page.locator(".pane-bottom-chat textarea").first();
       await input.fill("STEER NOW");
       await input.press("Enter");
@@ -523,15 +536,19 @@ for (const mode of ["serial", "graph"]) {
       const id = await page.evaluate(() => window.steerAudit.events[0].request_id);
       const top = () => page.locator(".working-indicator-inner").evaluate(el => el.getBoundingClientRect().top);
       const queued = await top();
+      const expectedEntrances = [{ text: "STEER NOW", duration: 300 }];
+      assert.deepEqual(await page.evaluate(() => window.bubbleEntrances), expectedEntrances);
       await page.evaluate(id => window.steerAudit.receive(id, "accepted"), id);
       await page.locator(".planner-steer-state").waitFor();
       assert.equal(await top(), queued, "the acceptance label shares the queue toolbar");
       await page.evaluate(id => window.steerAudit.receive(id, "consumed"), id);
       await page.locator(".planner-steer-state").waitFor({ state: "detached" });
       assert.equal(await top(), queued, "consumed before the transcript catches up");
+      await page.emulateMedia({ reducedMotion: "reduce" });
       await input.fill("SECOND STEER");
       await input.press("Enter");
       await page.locator(".queued-steer-message", { hasText: "SECOND STEER" }).waitFor();
+      await page.emulateMedia({ reducedMotion: "no-preference" });
       const bothQueued = await top();
       await page.evaluate(id => window.steerAudit.appendUser("STEER NOW", id), id);
       await page.locator(".planner-user-turn", { hasText: "STEER NOW" }).waitFor();
@@ -539,6 +556,8 @@ for (const mode of ["serial", "graph"]) {
       await page.evaluate(() => window.steerAudit.appendUser("SECOND STEER", window.steerAudit.events.at(-1).request_id));
       await page.locator(".planner-user-turn", { hasText: "SECOND STEER" }).waitFor();
       assert.equal(await top(), bothQueued, "both steers inline");
+      assert.deepEqual(await page.evaluate(() => window.bubbleEntrances), expectedEntrances,
+        "reduced motion skips the second entrance and neither message replays when it moves inline");
     } finally { await context.close(); }
   });
 

@@ -1,7 +1,7 @@
 import type { PlanStreamEvent, PlannerAgentEvent, Snapshot } from "../../../types";
 import { PlannerGraphEditQueue, plannerEdgeEdits, plannerNodeEdits } from "../../../lib/plannerGraphEdits";
 import { closeThinkingItems, finishThinkingTags, visitThinkingTagDelta, type ThinkingTagState } from "../../../services/thinkingTranscript";
-import { plannerContentSteerId } from "../../../services/plannerText";
+import { plannerMessageSteerId } from "../../../services/plannerText";
 import { toolNameUpdate } from "../../../services/toolCallUpdates";
 import { toolReadImage } from "../../../services/toolOutput";
 import { toolOutcome, type ToolEnd } from "../../../services/toolOutcome";
@@ -52,7 +52,7 @@ export function createPlannerTurn() {
       case "message_start": {
         const message = event.message;
         if (message?.role === "user") {
-          const id = plannerContentSteerId(message.content);
+          const id = plannerMessageSteerId(message);
           return afterText(prev => applyPlannerUserMessageStart(prev, message.content, id, message.timestamp));
         }
         if (message?.role === "assistant") {

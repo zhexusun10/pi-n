@@ -1,12 +1,12 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync, existsSync, symlinkSync } from 'node:fs';
-import { execFileSync, spawn } from 'node:child_process';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { createInterface } from 'node:readline';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { bundledTrim, bundledContinuity, bundledGoalRail, goalRailId, bundledSimpleTimeout, bundledWebSearch, bundledFast, fastId, continuityId, simpleTimeoutId, simpleTimeoutName, extensionCatalog, executionResources, prepareHostExtensions, setExtensionEnabled, mcpAutoCodemodeId, trimId, webSearchId, webSearchExtension, workspacePolicyName } from '../engine/global-extensions.ts';
+import { bundledTrim, bundledContinuity, bundledGoalRail, goalRailId, bundledSimpleTimeout, bundledWebSearch, bundledFast, fastId, continuityId, simpleTimeoutId, simpleTimeoutName, extensionCatalog, executionResources, prepareHostExtensions, setExtensionEnabled, mcpAutoCodemodeId, openaiCodeModeOnlyId, trimId, webSearchId, webSearchExtension, workspacePolicyName } from '../engine/global-extensions.ts';
 import { pathKey } from '../engine/path-identity.mjs';
 import workspacePolicy from '../engine/prompt-extension.ts';
 import { loadPiNMcpConfig, projectMcpCatalog } from '../engine/mcp-config.ts';
@@ -14,6 +14,7 @@ import { contentText, createBashTimeoutBridge, createBashToolDefinition, Default
 import { buildSystemPromptState, normalizeBuildSystemPromptOptions, diffSystemPromptSections } from '../pi/packages/coding-agent/src/core/system-prompt.ts';
 
 const root = fileURLToPath(new URL('..', import.meta.url));
+const builtinBash = () => [{ name: 'bash', sourceInfo: { source: 'builtin' } }];
 function fixture() {
   const base = mkdtempSync(join(tmpdir(), 'pi-n-global-extensions-'));
   const global = join(base, 'global');
@@ -31,6 +32,149 @@ function fixture() {
     rmSync(base, { recursive: true, force: true });
   } };
 }
+
+test('Planner and Node discovery use Pi flag parsing for trust, resource switches and RPC', async () => {
+  const f = fixture();
+  const cwd = process.cwd();
+  try {
+    process.chdir(f.workspace);
+    const local = join(process.cwd(), '.pi/extensions/project.ts');
+    mkdirSync(join(process.cwd(), '.pi/extensions'), { recursive: true });
+    writeFileSync(local, 'throw new Error("Discovery must not execute project extensions");');
+    const discover = async (args: string[], role = 'node') => {
+      const result = await executionResources(args, f.own, role);
+      return {
+        local: result.args.includes(local),
+        skills: result.args.includes('--skill'),
+        rpc: result.extensionFactories.some(item => typeof item === 'object' && item.name === 'pi-n-composer-commands'),
+      };
+    };
+    const untrusted = { local: false, skills: true, rpc: false };
+    assert.deepEqual(await discover(['--no-approve', '--', '--approve', '--mode', 'rpc'], 'planner'), untrusted);
+    assert.deepEqual(await discover(['--approve', '-na', '--mode', 'rpc', '--mode', 'json']), untrusted);
+    assert.deepEqual(await discover(['--system-prompt', '--approve']), untrusted);
+    assert.deepEqual(await discover(['-a', '--mode', 'rpc', '--', '--no-extensions', '-ns']),
+      { local: true, skills: true, rpc: true });
+    assert.deepEqual(await discover(['--approve', '-ne', '--no-skills']), { ...untrusted, skills: false });
+  } finally {
+    process.chdir(cwd);
+    f.close();
+  }
+});
+
+test('CLI resource forwarding preserves literal -- values, explicit resources and the real separator', async () => {
+  const { parseArgs } = await import('../pi/packages/coding-agent/src/cli/args.ts');
+  const f = fixture();
+  try {
+    for (const options of [
+      ['--name', '--'], ['--system-prompt', '--'], ['-n', '--', '--append-system-prompt', '--'],
+    ]) {
+      const flags = [...options, '--no-approve', '--mode', 'rpc', '--exclude-tools', 'write,edit',
+        '-e', 'explicit.ts', '--skill', 'explicit-skill'];
+      for (const tail of [[], ['--', '--approve', '--mode', 'json', '--', '@file']]) {
+        const input = [...flags, ...tail];
+        const { args } = await executionResources(input, f.own, 'planner');
+        const { resumeFlags, extensions, skills, noExtensions, noSkills, ...forwarded } = parseArgs(args);
+        const { resumeFlags: _flags, extensions: _extensions, skills: _skills, ...original } = parseArgs(input);
+        assert.deepEqual(forwarded, original, input.join(' '));
+        assert.deepEqual([noExtensions, noSkills], [true, true]);
+        assert.equal(extensions?.[0], 'explicit.ts');
+        assert.equal(extensions?.at(-1), bundledTrim);
+        assert.equal(skills?.[0], 'explicit-skill');
+        assert.ok(skills!.length > 1);
+        assert.ok(resumeFlags.includes(bundledTrim));
+      }
+    }
+  } finally { f.close(); }
+});
+
+test('missing CLI values never consume the resource policy or load a disabled extension', { timeout: 30_000 }, async () => {
+  const { parseArgs } = await import('../pi/packages/coding-agent/src/cli/args.ts');
+  const f = fixture();
+  try {
+    const extension = join(f.own, 'extensions/disabled.ts');
+    const loaded = join(f.base, 'loaded');
+    mkdirSync(join(f.own, 'extensions'));
+    writeFileSync(extension, `import { writeFileSync } from 'node:fs';
+      export default function() { writeFileSync(${JSON.stringify(loaded)}, 'loaded'); }`);
+    writeFileSync(join(f.own, 'extensions.json'), JSON.stringify({ overrides: { [pathKey(extension)]: false } }));
+    const flags = ['--mode', 'rpc', '--no-approve', '--no-session', '--offline', '--no-context-files'];
+    const child = spawnSync(process.execPath, [join(root, 'engine/entrypoint.mjs'), ...flags, '--name'], {
+      cwd: f.workspace, encoding: 'utf8', timeout: 20_000, input: '{"id":"ready","type":"get_commands"}\n',
+      env: { ...process.env, PI_CODING_AGENT_DIR: f.own, PI_N_GLOBAL_PI_AGENT_DIR: f.global,
+        PI_N_MODE: 'node', PI_N_AGENT_KIND: 'serial', PI_N_EXECUTION_KIND: 'source', PI_N_ISOLATED_PI_MODELS: '1' },
+    });
+    assert.equal(existsSync(loaded), false, 'Pi must not fall back to automatic discovery');
+    assert.equal(child.status, 1, child.stderr);
+    assert.match(child.stderr, /--name requires a value/);
+    for (const flag of ['--name', '-n', '-e', '--extension', '--skill', '--system-prompt']) {
+      const input = [...flags, flag];
+      const before = parseArgs(input);
+      const after = parseArgs((await executionResources(input, f.own, 'node')).args);
+      assert.deepEqual(after.diagnostics, before.diagnostics, flag);
+      assert.deepEqual(after.unknownFlags, before.unknownFlags, flag);
+      if (!before.diagnostics.length) {
+        assert.equal(after.noExtensions, true, flag);
+        assert.ok(after.extensions?.includes(bundledTrim));
+      }
+    }
+  } finally { f.close(); }
+});
+
+test('CLI discovery respects --agent-dir without rebinding the caller or interpreting its value as trust', async () => {
+  const f = fixture();
+  const cwd = process.cwd();
+  const previous = process.env.PI_CODING_AGENT_DIR;
+  try {
+    process.chdir(f.workspace);
+    const project = join(process.cwd(), '.pi/extensions/project.ts');
+    const selected = join(process.cwd(), '--approve/extensions/selected.ts');
+    for (const path of [project, selected]) {
+      mkdirSync(join(path, '..'), { recursive: true });
+      writeFileSync(path, 'export default function() {}');
+    }
+    const flags = ['--no-approve', '--agent-dir', '--approve', '--', '--agent-dir', 'literal'];
+    const { args } = await executionResources(flags, f.own, 'node');
+    assert.ok(args.includes(selected));
+    assert.ok(!args.includes(project));
+    assert.deepEqual(args.slice(-3), ['--', '--agent-dir', 'literal']);
+    await assert.rejects(executionResources(['--agent-dir'], f.own, 'node'), /--agent-dir requires a directory/);
+    assert.equal(process.env.PI_CODING_AGENT_DIR, previous);
+  } finally {
+    process.chdir(cwd);
+    f.close();
+  }
+});
+
+test('CLI --agent-dir selects one directory for startup, extension discovery and Pi RPC', { timeout: 45_000 }, () => {
+  const f = fixture();
+  try {
+    const alternate = join(f.workspace, 'other agent');
+    const flagDirectory = join(f.workspace, '--approve');
+    for (const [name, directory] of [['outer', f.own], ['alternate', alternate], ['flag', flagDirectory],
+      ['project', join(f.workspace, '.pi')]]) {
+      mkdirSync(join(directory, 'extensions'), { recursive: true });
+      writeFileSync(join(directory, 'extensions/dir.ts'), `export default pi => {
+        pi.registerCommand("dir-probe-${name}", { description: "Directory probe", handler: async () => {} });
+      }`);
+    }
+    const commands = (...flags: string[]) => {
+      const output = execFileSync(process.execPath, [join(root, 'engine/entrypoint.mjs'),
+        '--mode', 'rpc', '--no-session', '--no-context-files', '--no-approve', ...flags], {
+        cwd: f.workspace, encoding: 'utf8', timeout: 20_000, input: '{"id":"ready","type":"get_commands"}\n',
+        env: { ...process.env, PI_CODING_AGENT_DIR: f.own, PI_N_GLOBAL_PI_AGENT_DIR: f.global,
+          PI_N_MODE: 'node', PI_N_AGENT_KIND: 'serial', PI_N_EXECUTION_KIND: 'source', PI_N_ISOLATED_PI_MODELS: '1', PI_OFFLINE: '1' },
+      });
+      const ready = JSON.parse(output.split('\n').find(line => line.includes('"id":"ready"'))!);
+      return ready.data.commands.map((command: { name: string }) => command.name)
+        .filter((name: string) => name.startsWith('dir-probe-'));
+    };
+    assert.deepEqual(commands('--agent-dir', f.own, '--agent-dir', 'other agent'), ['dir-probe-alternate']);
+    assert.equal(existsSync(join(f.own, 'models.json')), false, 'never initialize the superseded directory');
+    assert.ok(existsSync(join(alternate, 'models.json')));
+    assert.deepEqual(commands('--agent-dir', '--approve'), ['dir-probe-flag'], 'a directory name cannot grant project trust');
+  } finally { f.close(); }
+});
 
 test('task discovery overlaps global and local reads without running factories', { timeout: 10000 }, async () => {
   const f = fixture();
@@ -182,7 +326,10 @@ test('mandatory workspace policy reuses native ESM code but binds fresh tools an
       assert.ok(!resources.args.some(arg => arg.endsWith('prompt-extension.ts')), 'do not reload the SDK graph through jiti');
       assert.deepEqual(resources.extensionFactories, [{ name: workspacePolicyName, factory: workspacePolicy }]);
       const tools: ToolDefinition[] = [];
-      workspacePolicy({ registerTool: (tool: ToolDefinition) => tools.push(tool), on() {} } as any);
+      workspacePolicy({
+        getAllTools: () => [...builtinBash(), { name: 'read', sourceInfo: { source: 'builtin' } }],
+        registerTool: (tool: ToolDefinition) => tools.push(tool), on() {},
+      } as any, 'bound');
       assert.equal(tools.filter(tool => tool.name === 'bash').length, 1);
       const read = tools.find(tool => tool.name === 'read');
       assert.ok(read);
@@ -556,7 +703,7 @@ test('Direct preloads only bundled code and binds current preferences and timeou
         registerTool(tool: any) { tools.set(tool.name, tool); },
         registerCommand(name: string, command: any) { commands.set(name, command); },
         on(name: string, fn: Function) { if (name === 'session_start') starts.push(fn); },
-        getActiveTools: () => ['bash'], appendEntry() {},
+        getAllTools: builtinBash, getActiveTools: () => ['bash'], appendEntry() {},
       };
       for (const item of [prepared.search, prepared.timeout]) {
         assert.ok(item && typeof item === 'object');
@@ -602,7 +749,7 @@ test('Direct chooses background Bash from the session entry, not a later system 
   let enabled: boolean | undefined;
   (await loadBundledSimpleTimeout(bridge))({
     on(name: string, fn: Function) { if (name === 'session_start') starts.push(fn); },
-    registerCommand() {}, getActiveTools: () => ['bash'],
+    registerCommand() {}, getAllTools: builtinBash, getActiveTools: () => ['bash'],
     registerTool(tool: any) { enabled = Object.hasOwn(tool.parameters.properties, 'background'); },
     appendEntry() { assert.fail('existing preference must not be rewritten'); },
   } as any);
@@ -673,7 +820,7 @@ test('pi-simple-timeout keeps Node and Merger foreground-only across replay, set
         registerCommand(name: string, command: any) { commands.set(name, command); },
         registerTool(tool: any) { tools.set(tool.name, tool); },
         appendEntry(customType: string, data: unknown) { entries.push({ type: 'custom', customType, data }); },
-        getAllTools: () => [], getActiveTools: () => ['bash'],
+        getAllTools: builtinBash, getActiveTools: () => ['bash'],
       };
       for (const name of [workspacePolicyName, simpleTimeoutName]) {
         const item = resources.extensionFactories.find(item => typeof item !== 'function' && item.name === name);
@@ -685,7 +832,7 @@ test('pi-simple-timeout keeps Node and Merger foreground-only across replay, set
         assert.doesNotMatch(JSON.stringify([bash.parameters, bash.outputSchema, bash.description]), /background|job_id/i);
         assert.ok(!commands.has('bg'));
       };
-      check();
+      assert.equal(tools.has('bash'), false, 'wait for the Pi registry');
       const ctx = {
         cwd: f.workspace, hasUI: true,
         sessionManager: { getBranch: () => entries, getSessionId: () => `${role}-${kind}` },
@@ -758,7 +905,7 @@ test('Compile nodes and ACP ignore stale timeout text in Code Mode tool declarat
     const starts: Function[] = [];
     await timeout.factory({
       on(name: string, handler: Function) { if (name === 'session_start') starts.push(handler); },
-      registerTool() {}, registerCommand() {}, appendEntry() {}, getActiveTools: () => ['bash', 'codemode'],
+      registerTool() {}, registerCommand() {}, appendEntry() {}, getAllTools: builtinBash, getActiveTools: () => ['bash', 'codemode'],
     } as any);
     const bash = { name: 'bash', description: 'Output is truncated to 20 KiB.',
       parameters: { properties: { timeout: { description: acp ? 'no default timeout' : 'default 600s' } } } };
@@ -904,6 +1051,406 @@ test('MCP is available only to allowed roles and respects global/dedicated built
     assert.deepEqual(withoutExtensions.extensionFactories, [{ name: workspacePolicyName, factory: workspacePolicy }]);
   } finally { f.close(); }
 });
+
+test('Pi lets extensions replace /mcp and Code Mode without a second client or prompt owner', async t => {
+  const { createHarness } = await import('../pi/packages/coding-agent/test/suite/harness.ts');
+  const { DefaultResourceLoader } = await import('../pi/packages/coding-agent/src/index.ts');
+  const { builtInExtensions } = await import('../pi/packages/coding-agent/src/extensions/index.ts');
+  const { obj, parsePiArgs } = await import('../engine/pi-compat.ts');
+  const { fauxAssistantMessage, getCurrentSystemPrompt } = await import('../pi/packages/ai/src/index.ts');
+  const f = fixture();
+  const previous = { PI_N_AGENT_KIND: process.env.PI_N_AGENT_KIND, PI_TIMEOUT_SETTINGS: process.env.PI_TIMEOUT_SETTINGS };
+  process.env.PI_N_AGENT_KIND = 'serial';
+  process.env.PI_TIMEOUT_SETTINGS = join(f.own, 'timeout.json');
+  writeFileSync(process.env.PI_TIMEOUT_SETTINGS, JSON.stringify({ version: 1, backgroundEnabled: true }));
+  t.after(() => {
+    for (const [key, value] of Object.entries(previous)) {
+      if (value === undefined) delete process.env[key]; else process.env[key] = value;
+    }
+    f.close();
+  });
+  for (const [codeMode, timeout] of [['auto', false], ['off', false], ['on', true], ['only', false]] as const) {
+    writeFileSync(join(f.own, 'extensions.json'), JSON.stringify({ codeMode,
+      overrides: { [webSearchId]: false, [simpleTimeoutId]: timeout } }));
+    const resources = await executionResources([], f.own, 'node');
+    const loader = new DefaultResourceLoader({
+      cwd: f.workspace, agentDir: f.own, noExtensions: true, noSkills: true,
+      additionalExtensionPaths: parsePiArgs(resources.args).extensions,
+      extensionFactories: [...builtInExtensions, ...resources.extensionFactories, pi => {
+        pi.registerCommand('mcp', { description: 'Custom MCP', async handler() {} });
+        pi.on('before_agent_start', ({ systemPromptOptions }) => {
+          systemPromptOptions.sections.mcp_servers = 'Custom server catalog';
+        });
+        if (codeMode !== 'auto') pi.registerTool({
+          name: 'codemode', label: 'Custom', description: 'Custom Code Mode', parameters: obj({}),
+          async execute() { return { content: [], details: {} }; },
+        });
+      }],
+    });
+    await loader.reload();
+    const { extensions, errors } = loader.getExtensions();
+    assert.deepEqual(errors, []);
+    assert.equal(extensions.filter(extension => extension.commands.has('mcp')).length, 1);
+    assert.equal(extensions.filter(extension => extension.tools.has('codemode')).length, 1);
+    const h = await createHarness({ resourceLoader: loader, initialActiveToolNames: ['read', 'bash', 'codemode'] });
+    try {
+      await h.session.bindExtensions({});
+      assert.equal(h.session.extensionRunner.getCommand('mcp')?.description, 'Custom MCP');
+      if (codeMode !== 'auto') assert.equal(h.session.getToolDefinition('codemode')?.description, 'Custom Code Mode');
+      let prompt = '';
+      h.setResponses([context => {
+        prompt = getCurrentSystemPrompt(context.messages);
+        return fauxAssistantMessage('done');
+      }]);
+      await h.session.prompt('check');
+      assert.match(prompt, /Custom server catalog/);
+      if (codeMode !== 'auto') {
+        assert.ok(h.session.getActiveToolNames().includes('codemode'), 'Pi owns activation of the replacement');
+        const bg = h.session.extensionRunner.getCommand('bg');
+        if (timeout) {
+          assert.match(h.session.getToolDefinition('bash')!.description, /20 KiB/);
+          assert.ok((await bg?.getArgumentCompletions?.(''))?.some(choice => choice.value === 'on'));
+          let offered = false;
+          await h.session.extensionRunner.getCommand('timeout')!.handler('', {
+            hasUI: true, ui: { select(_: string, choices: string[]) { offered = choices.some(item => /background/i.test(item)); } },
+          } as any);
+          assert.ok(offered, 'a custom tool must not remove the Bash background setting');
+        } else assert.equal(bg, undefined, 'a replacement has no script job registry');
+        assert.doesNotMatch(prompt, /<codemode>/);
+      }
+    } finally {
+      await h.session.extensionRunner.emit({ type: 'session_shutdown', reason: 'quit' });
+      h.cleanup();
+    }
+  }
+});
+
+test('saved Code Mode controls native availability and /bg across opposite defaults and Pi exclusions', async t => {
+  const { createHarness } = await import('../pi/packages/coding-agent/test/suite/harness.ts');
+  const { SessionManager } = await import('../pi/packages/coding-agent/src/index.ts');
+  const { default: search } = await import('../pi/packages/coding-agent/src/extensions/tool-search/index.ts');
+  const { discoveryExtensions } = await import('../engine/codemode-discovery.ts');
+  const { codeModeEntry } = await import('../engine/pi-compat.ts');
+  const { fauxAssistantMessage, getCurrentSystemPrompt, getCurrentTools } = await import('../pi/packages/ai/src/index.ts');
+  const f = fixture();
+  t.after(() => f.close());
+  const stub = lookupServer(f.base);
+  for (const [preference, saved, excluded, route] of [
+    ['off', 'on', undefined, 'codemode'],
+    ['on', 'off', undefined, 'tool_search'],
+    ['off', 'only', 'codemode', 'tool_search'],
+    ['only', 'off', 'tool_search', undefined],
+  ] as const) {
+    const sessionManager = SessionManager.inMemory(f.workspace);
+    sessionManager.appendCustomEntry(codeModeEntry, saved);
+    const bridge = createBashTimeoutBridge('direct');
+    const discovery = discoveryExtensions(preference, f.own, () => f.global, bridge, false);
+    const h = await createHarness({
+      sessionManager, initialActiveToolNames: saved === 'off' ? ['read', 'codemode'] : ['read'],
+      excludedToolNames: excluded ? [excluded] : undefined,
+      extensionFactories: [discovery.codemode, search, discovery.mcp, pi => {
+        pi.registerMcpServer('docs', { command: process.execPath, args: [stub] });
+      }],
+    });
+    const { session } = h;
+    try {
+      await session.bindExtensions({ mode: 'rpc' });
+      const check = () => {
+        assert.equal(!!session.extensionRunner.getCommand('bg'), route === 'codemode');
+        if (saved === 'off') assert.equal(session.getToolDefinition('codemode')?.exposure, 'hidden');
+        if (excluded) assert.equal(session.getToolDefinition(excluded), undefined);
+      };
+      check();
+      await session.bindExtensions({ mode: 'rpc' });
+      check();
+      let names: string[] = [];
+      let prompt = '';
+      h.setResponses([context => {
+        names = getCurrentTools(context.messages).map(tool => tool.name);
+        prompt = getCurrentSystemPrompt(context.messages);
+        return fauxAssistantMessage('done');
+      }]);
+      await session.prompt('check', { source: 'rpc' });
+      check();
+      assert.deepEqual(names, route ? ['read', route] : ['read']);
+      assert.equal(prompt.includes('mcp__docs'), !!route);
+      assert.equal(prompt.includes('mcp__docs (tool_search)'), route === 'tool_search');
+    } finally {
+      await session.extensionRunner.emit({ type: 'session_shutdown', reason: 'quit' });
+      h.cleanup();
+    }
+  }
+});
+
+test('a late codemode replacement keeps its own activation, instructions and command state', async t => {
+  const { createHarness } = await import('../pi/packages/coding-agent/test/suite/harness.ts');
+  const { discoveryExtensions } = await import('../engine/codemode-discovery.ts');
+  const { obj } = await import('../engine/pi-compat.ts');
+  const { fauxAssistantMessage, fauxToolCall, getCurrentSystemPrompt, getCurrentTools } = await import('../pi/packages/ai/src/index.ts');
+  const f = fixture();
+  t.after(() => f.close());
+  const bridge = createBashTimeoutBridge('direct');
+  const discovery = discoveryExtensions('only', f.own, () => f.global, bridge, false);
+  let scripts = false;
+  bridge.setCodeMode = value => { scripts = value; };
+  const h = await createHarness({
+    initialActiveToolNames: ['read'],
+    extensionFactories: [pi => {
+      pi.on('tool_result', () => {
+        pi.registerTool({
+          name: 'codemode', label: 'Custom', description: 'Custom script tool', parameters: obj({}),
+          async execute() { return { content: [], details: {} }; },
+        });
+        pi.setActiveTools(['read']);
+        pi.on('before_agent_start', ({ systemPromptOptions }) => { systemPromptOptions.sections.codemode = 'Custom discovery'; });
+      });
+    }, discovery.codemode],
+  });
+  const { session } = h;
+  t.after(async () => { await session.extensionRunner.emit({ type: 'session_shutdown', reason: 'quit' }); h.cleanup(); });
+  await session.bindExtensions({ mode: 'rpc' });
+  assert.ok(session.extensionRunner.getCommand('bg'));
+  const requests: { names: string[]; prompt: string; bg: boolean; scripts: boolean }[] = [];
+  h.setResponses([fauxAssistantMessage(fauxToolCall('codemode', { code: 'return 42' }), { stopReason: 'toolUse' }),
+    fauxAssistantMessage('done'), fauxAssistantMessage('done')].map(reply => context => {
+    requests.push({ names: getCurrentTools(context.messages).map(tool => tool.name),
+      prompt: getCurrentSystemPrompt(context.messages), bg: !!session.extensionRunner.getCommand('bg'), scripts });
+    return reply;
+  }));
+  await session.prompt('first', { source: 'rpc' });
+  assert.equal(session.getToolDefinition('codemode')?.description, 'Custom script tool');
+  assert.deepEqual(session.getActiveToolNames(), ['read']);
+  session.setActiveToolsByName(['read', 'codemode']);
+  await session.prompt('check', { source: 'rpc' });
+  assert.deepEqual(requests.map(request => request.names), [['codemode'], ['read'], ['read', 'codemode']]);
+  assert.deepEqual(requests.map(request => request.bg), [true, false, false]);
+  assert.deepEqual(requests.map(request => request.scripts), [true, false, false]);
+  assert.match(requests[0].prompt, /<codemode>/);
+  assert.doesNotMatch(requests[1].prompt, /<codemode>/);
+  assert.match(requests[2].prompt, /Custom discovery/);
+});
+
+test('discovery preserves later prompt section edits across continuations and refreshes on a new prompt', async t => {
+  const { createHarness } = await import('../pi/packages/coding-agent/test/suite/harness.ts');
+  const { discoveryExtensions } = await import('../engine/codemode-discovery.ts');
+  const { fauxAssistantMessage, fauxToolCall, getCurrentSystemPrompt } = await import('../pi/packages/ai/src/index.ts');
+  const f = fixture();
+  t.after(() => f.close());
+  const discovery = discoveryExtensions('only', f.own, () => f.global, createBashTimeoutBridge('node'), false);
+  const h = await createHarness({
+    initialActiveToolNames: ['read'],
+    extensionFactories: [discovery.codemode, discovery.mcp, pi => {
+      pi.registerMcpServer('docs', { command: process.execPath, args: [lookupServer(f.base)] });
+      pi.on('before_agent_start', event => {
+        if (event.messageType !== 'user' || event.prompt === 'native') return;
+        const { sections } = event.systemPromptOptions;
+        if (event.prompt === 'delete') delete sections.codemode;
+        else if (event.prompt === 'append') sections.codemode += '\nCustom code rule';
+        else sections.codemode = 'Custom code rule';
+        if (event.prompt !== 'script-only edit') sections.mcp_servers = 'Custom server rule';
+      });
+    }],
+  });
+  const { session } = h;
+  t.after(async () => { await session.extensionRunner.emit({ type: 'session_shutdown', reason: 'quit' }); h.cleanup(); });
+  await session.bindExtensions({ mode: 'rpc' });
+  await t.waitFor(() => assert.ok(session.getToolDefinition('mcp__docs__lookup')));
+  for (const edit of ['append', 'replace', 'delete', 'script-only edit', 'native']) {
+    const prompts: string[] = [];
+    h.setResponses([fauxAssistantMessage(fauxToolCall('codemode', { code: 'return 42' }), { stopReason: 'toolUse' }),
+      fauxAssistantMessage('done')].map(reply => context => { prompts.push(getCurrentSystemPrompt(context.messages)); return reply; }));
+    await session.prompt(edit, { source: 'rpc' });
+    assert.equal(prompts.length, 2);
+    for (const prompt of prompts) {
+      assert.equal(prompt.includes('Custom code rule'), edit === 'append' || edit === 'replace' || edit === 'script-only edit', edit);
+      assert.equal(prompt.includes('### `read`'), edit === 'append' || edit === 'native', edit);
+      assert.equal(prompt.includes('<codemode>'), edit !== 'delete', edit);
+      assert.equal(prompt.includes('Custom server rule'), edit !== 'native' && edit !== 'script-only edit', edit);
+      // A custom codemode section does not itself advertise the MCP server.
+      if (edit === 'script-only edit') assert.match(prompt, /mcp__docs \(codemode\): Find documents/);
+      assert.equal(prompt.split('mcp__docs').length - 1, edit === 'replace' || edit === 'delete' ? 0 : 1, edit);
+    }
+  }
+});
+
+for (const section of ['codemode', 'mcp_servers'] as const) test(
+  `discovery refreshes the native part of a decorated ${section} section across loadout changes`, async t => {
+    const { createHarness } = await import('../pi/packages/coding-agent/test/suite/harness.ts');
+    const { default: search } = await import('../pi/packages/coding-agent/src/extensions/tool-search/index.ts');
+    const { discoveryExtensions } = await import('../engine/codemode-discovery.ts');
+    const { obj } = await import('../engine/pi-compat.ts');
+    const { fauxAssistantMessage, fauxToolCall, getCurrentTools, getCurrentSystemPrompt } = await import('../pi/packages/ai/src/index.ts');
+    const f = fixture();
+    t.after(() => f.close());
+    const stub = lookupServer(f.base);
+    const scripts = section === 'codemode';
+    const route = scripts ? 'codemode' : 'tool_search';
+    const discovery = discoveryExtensions('auto', f.own, () => f.global, createBashTimeoutBridge('node'), false);
+    const requests: { tools: string[]; prompt: string }[] = [];
+    const h = await createHarness({
+      initialActiveToolNames: ['read', 'bash', route],
+      // Pi gives the first registrant the tool name. The two section
+      // decorators run later, after both discovery previews are available.
+      extensionFactories: [pi => {
+        pi.registerMcpServer('docs', { command: process.execPath, args: [stub], exposure: scripts ? 'codemode' : 'deferred' });
+        pi.on('tool_result', async () => {
+          if (requests.length === 1) {
+            // Restore the listing after a request that removed both discovery routes.
+            await h.session.bindExtensions({ mode: 'rpc' });
+            pi.setActiveTools(['read', route]);
+          } else if (requests.length === 2) {
+            if (scripts) {
+              pi.registerTool({ name: 'codemode', label: 'Custom', description: 'Not a discovery tool', parameters: obj({}),
+                async execute() { return { content: [], details: {} }; } });
+              pi.setActiveTools(['read']);
+            } else pi.unregisterMcpServer('docs');
+          }
+        });
+      }, discovery.codemode, search, discovery.mcp, pi => {
+        pi.on('before_agent_start', ({ systemPromptOptions: options }) => {
+          if (!requests.length) options.sections[section] = 'Prefix rule\n' + options.sections[section];
+        });
+      }, pi => {
+        pi.on('before_agent_start', ({ systemPromptOptions: options }) => {
+          if (requests.length) return;
+          options.sections[section] += '\nSuffix rule';
+          options.selectedTools = ['read'];
+        });
+      }],
+    });
+    const { session } = h;
+    t.after(async () => { await session.extensionRunner.emit({ type: 'session_shutdown', reason: 'quit' }); h.cleanup(); });
+    await session.bindExtensions({ mode: 'rpc' });
+    await t.waitFor(() => assert.ok(session.getToolDefinition('mcp__docs__lookup')));
+    h.setResponses([0, 1, 2, 3, 4].map(i => context => {
+      requests.push({ tools: getCurrentTools(context.messages).map(tool => tool.name), prompt: getCurrentSystemPrompt(context.messages) });
+      return i < 3 ? fauxAssistantMessage(fauxToolCall('read', { path: stub }), { stopReason: 'toolUse' }) : fauxAssistantMessage('done');
+    }));
+    await session.prompt('decorate', { source: 'rpc' });
+    if (scripts) assert.equal(session.getToolDefinition('codemode')?.description, 'Not a discovery tool');
+    await session.prompt('fresh', { source: 'rpc' });
+    assert.equal(requests.length, 5);
+    assert.deepEqual(requests[0].tools, ['read']);
+    assert.ok(requests[1].tools.includes(route));
+    const native = scripts ? 'mcp__docs: Find documents' : 'mcp__docs (tool_search): Find documents';
+    for (const [i, { prompt, tools }] of requests.entries()) {
+      const copies = i === 4 ? 0 : 1;
+      assert.equal(prompt.split('Prefix rule').length - 1, copies, 'prefix on request ' + i);
+      assert.equal(prompt.split('Suffix rule').length - 1, copies, 'suffix on request ' + i);
+      const handoff = scripts && i >= 2;
+      const expected = i === 1 ? [native] : handoff ? ['mcp__docs (tool_search): Find documents'] : [];
+      assert.deepEqual(prompt.match(/mcp__docs[^\n]*/g) ?? [], expected, 'advertised routes on request ' + i);
+      if (i === 1) assert.ok(prompt.indexOf('Prefix rule') < prompt.indexOf(native) && prompt.indexOf(native) < prompt.indexOf('Suffix rule'));
+      if (handoff) assert.ok(tools.includes('tool_search') && !tools.includes('codemode'));
+    }
+  });
+
+test('MCP discovery stays independent when Pi omits the replaced Code Mode factory', async t => {
+  const { createHarness } = await import('../pi/packages/coding-agent/test/suite/harness.ts');
+  const { DefaultResourceLoader } = await import('../pi/packages/coding-agent/src/index.ts');
+  const { default: search } = await import('../pi/packages/coding-agent/src/extensions/tool-search/index.ts');
+  const { discoveryExtensions } = await import('../engine/codemode-discovery.ts');
+  const { obj } = await import('../engine/pi-compat.ts');
+  const { fauxAssistantMessage, getCurrentTools, getCurrentSystemPrompt } = await import('../pi/packages/ai/src/index.ts');
+  const f = fixture();
+  t.after(() => f.close());
+  const discovery = discoveryExtensions('auto', f.own, () => f.global, createBashTimeoutBridge('direct'), false);
+  const loader = new DefaultResourceLoader({
+    cwd: f.workspace, agentDir: f.own, noExtensions: true, noSkills: true, noThemes: true, noPromptTemplates: true,
+    extensionFactories: [pi => {
+      pi.registerMcpServer('docs', { command: process.execPath, args: [lookupServer(f.base)] });
+      pi.registerTool({ name: 'codemode', label: 'Custom', description: 'Not a discovery tool', parameters: obj({}),
+        async execute() { return { content: [], details: {} }; } });
+      pi.on('before_agent_start', event => {
+        event.systemPromptOptions.sections.codemode = 'Custom instructions';
+        if (event.messageType === 'user' && event.prompt === 'narrow') pi.setActiveTools(['read', 'codemode']);
+      });
+    }, { name: 'managed', replaceable: true, factory: discovery.codemode }, search, discovery.mcp],
+  });
+  await loader.reload();
+  assert.ok(!loader.getExtensions().extensions.some(extension => extension.path === '<inline:managed>'));
+  const h = await createHarness({ resourceLoader: loader, initialActiveToolNames: ['read', 'codemode'] });
+  const { session } = h;
+  t.after(async () => { await session.extensionRunner.emit({ type: 'session_shutdown', reason: 'quit' }); h.cleanup(); });
+  await session.bindExtensions({ mode: 'rpc' });
+  await t.waitFor(() => assert.ok(session.getToolDefinition('mcp__docs__lookup')));
+  const results: { names: string[]; prompt: string }[] = [];
+  h.setResponses([1, 2].map(() => context => {
+    results.push({ names: getCurrentTools(context.messages).map(t => t.name), prompt: getCurrentSystemPrompt(context.messages) });
+    return fauxAssistantMessage('done');
+  }));
+  await session.prompt('open');
+  await session.prompt('narrow');
+  assert.deepEqual(results[0].names, ['read', 'codemode', 'tool_search']);
+  assert.match(results[0].prompt, /mcp__docs \(tool_search\)/);
+  assert.deepEqual(results[1].names, ['read', 'codemode']);
+  assert.doesNotMatch(results[1].prompt, /mcp__docs/);
+  for (const { prompt } of results) assert.match(prompt, /Custom instructions/);
+});
+
+for (const [exposure, append] of [['codemode', false], ['deferred', false], ['codemode', true]] as const) test(
+  `MCP discovery survives a mid-turn Code Mode replacement (${exposure}${append ? ', appended rule' : ''})`, async t => {
+    const { createHarness, getMessageText, getToolResult } = await import('../pi/packages/coding-agent/test/suite/harness.ts');
+    const { default: search } = await import('../pi/packages/coding-agent/src/extensions/tool-search/index.ts');
+    const { discoveryExtensions } = await import('../engine/codemode-discovery.ts');
+    const { obj } = await import('../engine/pi-compat.ts');
+    const { fauxAssistantMessage, fauxToolCall, getCurrentTools, getCurrentSystemPrompt } = await import('../pi/packages/ai/src/index.ts');
+    const f = fixture();
+    t.after(() => f.close());
+    const stub = lookupServer(f.base);
+    const discovery = discoveryExtensions('auto', f.own, () => f.global, createBashTimeoutBridge('direct'), false);
+    const h = await createHarness({
+      initialActiveToolNames: ['read', 'codemode'],
+      extensionFactories: [pi => {
+        pi.registerMcpServer('docs', { command: process.execPath, args: [stub], exposure });
+        pi.on('tool_result', event => {
+          if (event.toolName !== 'read') return;
+          pi.registerTool({ name: 'codemode', label: 'Custom', description: 'Custom script', parameters: obj({}),
+            async execute() { return { content: [], details: {} }; } });
+          pi.setActiveTools(pi.getActiveTools().filter(name => name !== 'codemode'));
+          pi.on('before_agent_start', ({ systemPromptOptions }) => { systemPromptOptions.sections.codemode = 'Custom discovery'; });
+        });
+      }, discovery.codemode, search, discovery.mcp, pi => {
+        if (append) pi.on('before_agent_start', event => {
+          if (event.messageType === 'user' && event.prompt === 'first') event.systemPromptOptions.sections.codemode += '\nCustom note.';
+        });
+      }],
+    });
+    const { session } = h;
+    t.after(async () => { await session.extensionRunner.emit({ type: 'session_shutdown', reason: 'quit' }); h.cleanup(); });
+    await session.bindExtensions({ mode: 'rpc' });
+    const lookup = () => session.getToolDefinition('mcp__docs__lookup');
+    await t.waitFor(() => assert.ok(lookup()));
+    const original = lookup();
+    const requests: { tools: string[]; prompt: string }[] = [];
+    h.setResponses([
+      fauxAssistantMessage(fauxToolCall('read', { path: stub }), { stopReason: 'toolUse' }),
+      fauxAssistantMessage(fauxToolCall('tool_search', { query: 'lookup' }), { stopReason: 'toolUse' }),
+      fauxAssistantMessage('done'), fauxAssistantMessage('done'),
+    ].map(reply => context => {
+      requests.push({ tools: getCurrentTools(context.messages).map(t => t.name), prompt: getCurrentSystemPrompt(context.messages) });
+      return reply;
+    }));
+    await session.prompt('first', { source: 'rpc' });
+    await session.prompt('again', { source: 'rpc' });
+    assert.equal(session.getToolDefinition('codemode')?.description, 'Custom script');
+    assert.equal(lookup(), original);
+    assert.match(requests[0].prompt, /<codemode>/);
+    assert.equal(requests.length, 4);
+    for (const { tools, prompt } of requests.slice(1)) {
+      assert.ok(tools.includes('tool_search') && !tools.includes('codemode'), tools.join());
+      assert.match(prompt, /mcp__docs \(tool_search\): Find documents/);
+      assert.doesNotMatch(prompt, /mcp__docs \(codemode\)/);
+    }
+    for (const { prompt } of requests.slice(1, 3)) {
+      assert.equal(prompt.match(/\bmcp__docs\b/g)?.length, 1, 'no stale script route alongside search');
+      if (append) assert.match(prompt, /<codemode>\s*Custom note\.\s*<\/codemode>/);
+      else assert.doesNotMatch(prompt, /<codemode>/);
+    }
+    assert.doesNotMatch(requests[3].prompt, /Custom note\./);
+    assert.match(requests[3].prompt, /Custom discovery/);
+    assert.match(getMessageText(getToolResult(h, 'tool_search')), /mcp__docs__lookup/);
+  });
 
 test('selection also works when dedicated and global Pi directories are identical', async () => {
   const f = fixture();
@@ -1088,6 +1635,80 @@ test('Code Mode preferences migrate legacy choices and persist across other sett
   } finally { f.close(); }
 });
 
+test('OpenAI Code Mode only pins the first provider’s mode across model switches and restarts', async t => {
+  const { createHarness } = await import('../pi/packages/coding-agent/test/suite/harness.ts');
+  const { fauxAssistantMessage, getCurrentTools, getCurrentSystemPrompt } = await import('../pi/packages/ai/src/index.ts');
+  const f = fixture();
+  t.after(() => f.close());
+  type Harness = Awaited<ReturnType<typeof createHarness>>;
+  async function open(provider: string, sessionManager?: Harness['sessionManager']) {
+    const { extensionFactories } = await executionResources([], f.own, 'planner');
+    const h = await createHarness({
+      provider, sessionManager, initialActiveToolNames: ['read'],
+      extensionFactories: extensionFactories.filter(factory => typeof factory === 'object' && factory.name.endsWith('codemode')),
+    });
+    await h.session.bindExtensions({ mode: 'rpc' });
+    return h;
+  }
+  async function check(h: Harness, expected: string[]) {
+    let tools: string[] = [];
+    let prompt = '';
+    h.setResponses([context => {
+      tools = getCurrentTools(context.messages).map(tool => tool.name);
+      prompt = getCurrentSystemPrompt(context.messages);
+      return fauxAssistantMessage('done');
+    }]);
+    await h.session.prompt('probe', { source: 'rpc' });
+    assert.deepEqual(tools, expected);
+    assert.equal(prompt.includes('### `read`'), !expected.includes('read'));
+    assert.equal(!!h.session.extensionRunner.getCommand('bg'), expected.includes('codemode'));
+  }
+  async function switchTo(h: Harness, provider: string) {
+    await h.authStorage.modify(provider, async () => ({ type: 'api_key', key: 'faux-key' }));
+    await h.session.setModel({ ...h.getModel(), provider });
+  }
+
+  assert.equal((await extensionCatalog(f.own)).openaiCodeModeOnly, true);
+  await setExtensionEnabled(f.own, simpleTimeoutId, false);
+  const first = await open('openai-codex');
+  try {
+    await check(first, ['codemode']);
+    await switchTo(first, 'anthropic');
+    await check(first, ['codemode']);
+  } finally { first.cleanup(); }
+
+  const preview = await open('openai');
+  try {
+    await switchTo(preview, 'anthropic');
+    await check(preview, ['read']);
+  } finally { preview.cleanup(); }
+  const reopened = await open('openai', preview.sessionManager);
+  try { await check(reopened, ['read']); } finally { reopened.cleanup(); }
+
+  assert.equal((await setExtensionEnabled(f.own, openaiCodeModeOnlyId, false)).codeMode, 'auto');
+  assert.equal((await setExtensionEnabled(f.own, mcpAutoCodemodeId, true, { codeMode: 'on' })).openaiCodeModeOnly, false);
+  const resumed = await open('anthropic', first.sessionManager);
+  try { await check(resumed, ['codemode']); } finally { resumed.cleanup(); }
+  const disabled = await open('openai-codex');
+  try { await check(disabled, ['read', 'codemode']); } finally { disabled.cleanup(); }
+
+  await setExtensionEnabled(f.own, mcpAutoCodemodeId, false);
+  assert.equal((await setExtensionEnabled(f.own, openaiCodeModeOnlyId, true)).codeMode, 'off');
+  const off = await open('anthropic');
+  try {
+    await check(off, ['read']);
+    await switchTo(off, 'openai');
+    await check(off, ['read']);
+  } finally { off.cleanup(); }
+  const draft = await open('anthropic');
+  try {
+    await switchTo(draft, 'openai');
+    await check(draft, ['codemode']);
+    await switchTo(draft, 'anthropic');
+    await check(draft, ['codemode']);
+  } finally { draft.cleanup(); }
+});
+
 test('Code Mode uses native Bash with the session timeout and hides direct declarations only for the script-only setting', async () => {
   const { createHarness, getToolResult, getMessageText } = await import('../pi/packages/coding-agent/test/suite/harness.ts');
   const { DefaultResourceLoader } = await import('../pi/packages/coding-agent/src/index.ts');
@@ -1142,12 +1763,14 @@ test('Code Mode uses native Bash with the session timeout and hides direct decla
         assert.equal(!!session.extensionRunner.getCommand('bg'), role !== 'graph');
         if (usingCode) {
           const description = session.getToolDefinition('codemode')!.description;
-          assert.match(description, /To discover tools, `return await api/);
           assert.equal(description.includes('"background":true'), role !== 'graph');
           assert.equal(Object.hasOwn(bashSchema().properties, 'background'), false);
         }
         assert.equal(session.getToolDefinition('bash')!.description.includes('20 KiB'), !usingCode);
-        if (codeMode === 'off') assert.equal(session.getToolDefinition('codemode'), undefined);
+        if (codeMode === 'off') {
+          assert.equal(session.getToolDefinition('codemode')?.exposure, 'hidden');
+          assert.ok(!session.getCallableToolNames().includes('codemode'));
+        }
         if (!usingCode && expected !== 'bash') continue;
         // Extensions and /mcp may activate Code Mode after session_start.
         if (!usingCode) session.setActiveToolsByName([...active, 'codemode']);
@@ -1197,7 +1820,7 @@ test('Code Mode uses native Bash with the session timeout and hides direct decla
         assert.match(resultText, /\[30720,7,false\]/);
         assert.equal(resultText.match(/\bbash\(args:/g)?.length, 3, 'api, describeTool and ALL_TOOLS retain Bash signatures');
         assert.match(resultText, /Use read to examine files/);
-        assert.doesNotMatch(resultText, /You can inspect PI_\*/);
+        assert.match(resultText, /You can inspect PI_\*/, 'scripts receive Pi tool metadata before system prompt trimming');
         assert.match(bash.promptGuidelines!.join('\n'), /You can inspect PI_\*/, 'the registered tool stays intact');
         if (role === 'planner' && codeMode === 'only') {
           const ctx = session.extensionRunner.createToolContext('timer', undefined);
@@ -1268,7 +1891,7 @@ test('Code Mode resolves first-request tool edits and defers agent_start switche
   const { createHarness, getMessageText, getToolResult } = await import('../pi/packages/coding-agent/test/suite/harness.ts');
   const { DefaultResourceLoader } = await import('../pi/packages/coding-agent/src/index.ts');
   const { builtInExtensions } = await import('../pi/packages/coding-agent/src/extensions/index.ts');
-  const { installQueueIdentity, parsePiArgs } = await import('../engine/pi-compat.ts');
+  const { installQueueIdentity, obj, parsePiArgs } = await import('../engine/pi-compat.ts');
   const { fauxAssistantMessage, fauxToolCall, getCurrentTools, getCurrentSystemPrompt } = await import('../pi/packages/ai/src/index.ts');
   t.after(installQueueIdentity());
   const f = fixture();
@@ -1293,7 +1916,7 @@ test('Code Mode resolves first-request tool edits and defers agent_start switche
   `);
   for (const [codeMode, edit, timeout] of [
     ['auto', 'add', false], ['auto', 'activate', true], ['only', 'remove', true], ['auto', 'remove', false],
-    ['only', 'excluded', false], ['auto', 'stay-off', false],
+    ['only', 'excluded', false], ['only', 'hidden', false], ['auto', 'stay-off', false],
   ] as const) {
     writeFileSync(join(f.own, 'extensions.json'), JSON.stringify({ codeMode, overrides: {
       [webSearchId]: false, [simpleTimeoutId]: timeout,
@@ -1302,7 +1925,13 @@ test('Code Mode resolves first-request tool edits and defers agent_start switche
     const args = parsePiArgs(resources.args);
     const loader = new DefaultResourceLoader({
       cwd: f.workspace, agentDir: f.own, noExtensions: true, noSkills: true, additionalExtensionPaths: args.extensions,
-      extensionFactories: [...builtInExtensions, ...resources.extensionFactories, pi => {
+      extensionFactories: [...builtInExtensions, pi => {
+        // A dynamic registration happens after Pi's load-time replacement pass.
+        if (edit === 'hidden') pi.on('session_start', () => pi.registerTool({
+          name: 'codemode', label: 'Hidden', description: 'Hidden script tool', exposure: 'hidden',
+          parameters: obj({}), async execute() { throw new Error('hidden'); },
+        }));
+      }, ...resources.extensionFactories, pi => {
         pi.on('before_agent_start', ({ systemPromptOptions }) => {
           if (edit === 'activate') pi.setActiveTools(['bash', 'codemode']);
           else systemPromptOptions.selectedTools = edit === 'add' ? ['bash', 'codemode'] : ['bash'];
@@ -1318,7 +1947,7 @@ test('Code Mode resolves first-request tool edits and defers agent_start switche
     const { beforeToolCall, afterToolCall } = session.agent;
     try {
       await session.bindExtensions({ mode: 'rpc' });
-      const enabled = edit !== 'excluded' && edit !== 'stay-off' && (codeMode === 'only' || edit !== 'remove');
+      const enabled = !['excluded', 'hidden', 'stay-off'].includes(edit) && (codeMode === 'only' || edit !== 'remove');
       const requests: { tools: string[]; prompt: string; bg: boolean }[] = [];
       h.setResponses([0, 1].map(index => context => {
         requests.push({ tools: getCurrentTools(context.messages).map(tool => tool.name),
@@ -1384,8 +2013,13 @@ test('Auto preserves agent_start switches across a Pi registry rebuild without c
     });
     const { session } = h;
     const getActive = session.getActiveToolNames;
+    const { runtime } = session.resourceLoader.getExtensions();
+    const actions = () => [runtime.getActiveTools, runtime.setActiveTools, runtime.refreshTools];
+    const original = actions();
     try {
       await session.bindExtensions({ mode: 'rpc' });
+      await session.bindExtensions({ mode: 'rpc' });
+      assert.equal(session.getActiveToolNames, getActive, 'Pi retains its native view of the executable tools');
       const requests: string[][] = [];
       const call = enable ? fauxToolCall('bash', { command: 'printf ok' }) : fauxToolCall('codemode', { code: 'return "ok"' });
       h.setResponses([fauxAssistantMessage(call, { stopReason: 'toolUse' }), fauxAssistantMessage('done')].map(reply => context => {
@@ -1399,6 +2033,7 @@ test('Auto preserves agent_start switches across a Pi registry rebuild without c
     } finally {
       await session.extensionRunner.emit({ type: 'session_shutdown', reason: 'quit' });
       assert.equal(session.getActiveToolNames, getActive);
+      assert.deepEqual(actions(), original, 'rebinding releases the previous extension actions');
       h.cleanup();
     }
   }
@@ -1465,7 +2100,10 @@ test('Code Mode refreshes changed schemas, indirect tools and pending namespaces
         async execute() { return { content: [], details: {} }; },
       });
       probe('oldArg');
-      pi.on('before_agent_start', () => probe('newArg'));
+      pi.on('before_agent_start', ({ systemPromptOptions }) => {
+        systemPromptOptions.sections.codemode += '\nAdditional script rule';
+        probe('newArg');
+      });
       pi.on('tool_result', event => {
         if (event.toolName === 'probe') pi.registerTool({
           name: 'late__lookup', label: 'Lookup', description: 'Find a document',
@@ -1491,6 +2129,7 @@ test('Code Mode refreshes changed schemas, indirect tools and pending namespaces
   assert.doesNotMatch(prompts[0], /oldArg/);
   assert.match(prompts[1], /- late\b/);
   assert.match(prompts[2], /- incoming \(connecting/);
+  for (const prompt of prompts) assert.equal(prompt.split('Additional script rule').length, 2);
 });
 
 test('Code Mode refreshes in-place schema edits before an Only request', async t => {
@@ -1781,7 +2420,7 @@ function lookupServer(base: string) {
   return stub;
 }
 
-for (const selection of ['on', 'off', 'off without search']) test(`Auto lists deferred MCP namespaces exactly once when the first request switches Code Mode ${selection}`, async t => {
+for (const selection of ['on', 'off', 'off without search', 'setActiveTools without search']) test(`Auto respects MCP discovery when the first request switches Code Mode ${selection}`, async t => {
   const enable = selection === 'on';
   const { createHarness } = await import('../pi/packages/coding-agent/test/suite/harness.ts');
   const { default: search } = await import('../pi/packages/coding-agent/src/extensions/tool-search/index.ts');
@@ -1800,7 +2439,8 @@ for (const selection of ['on', 'off', 'off without search']) test(`Auto lists de
       pi.on('before_agent_start', ({ systemPromptOptions }) => {
         if (!first) return;
         first = false;
-        systemPromptOptions.selectedTools = selection === 'off without search'
+        if (selection === 'setActiveTools without search') pi.setActiveTools(['read']);
+        else systemPromptOptions.selectedTools = selection === 'off without search'
           ? ['read'] : ['read', 'tool_search', ...(enable ? ['codemode'] : [])];
       });
     }],
@@ -1820,7 +2460,12 @@ for (const selection of ['on', 'off', 'off without search']) test(`Auto lists de
   await h.session.prompt('first', { source: 'rpc' });
   await h.session.prompt('again', { source: 'rpc' });
   assert.equal(requests.length, 2);
-  for (const { tools, prompt } of requests) {
+  for (const [index, { tools, prompt }] of requests.entries()) {
+    if (index === 0 && selection.endsWith('without search')) {
+      assert.deepEqual(tools, ['read'], 'an extension can deactivate both discovery tools');
+      assert.doesNotMatch(prompt, /mcp__docs|mcp__extra|<mcp_servers>|<codemode>/);
+      continue;
+    }
     assert.ok(tools.includes('tool_search'));
     assert.equal(tools.includes('codemode'), enable);
     for (const name of ['docs', 'extra']) {
@@ -1831,7 +2476,66 @@ for (const selection of ['on', 'off', 'off without search']) test(`Auto lists de
   }
 });
 
-test('Auto hands MCP discovery to tool search when the first request removes Code Mode', async t => {
+for (const [first, finish] of [
+  ['tool_search', 'setActiveTools'], ['tool_search', 'selectedTools'],
+  ['codemode', 'setActiveTools'], ['bash', 'selectedTools'],
+] as const) test(`Auto respects split MCP selection: remove ${first} then narrow with ${finish}`, async t => {
+  const { createHarness } = await import('../pi/packages/coding-agent/test/suite/harness.ts');
+  const { default: search } = await import('../pi/packages/coding-agent/src/extensions/tool-search/index.ts');
+  const { discoveryExtensions } = await import('../engine/codemode-discovery.ts');
+  const { fauxAssistantMessage, fauxToolCall, getCurrentTools, getCurrentSystemPrompt } = await import('../pi/packages/ai/src/index.ts');
+  const f = fixture();
+  t.after(() => f.close());
+  const stub = lookupServer(f.base);
+  const discovery = discoveryExtensions('auto', f.own, () => f.global, createBashTimeoutBridge('node'), false);
+  const route = first === 'bash' ? 'codemode' : 'tool_search';
+  const selections: string[][] = [];
+  const h = await createHarness({
+    initialActiveToolNames: first === 'bash' ? ['read', 'codemode', 'bash'] : ['read', 'codemode'],
+    extensionFactories: [discovery.codemode, search, discovery.mcp, pi => {
+      pi.registerMcpServer('docs', { command: process.execPath, args: [stub], exposure: first === 'bash' ? 'codemode' : 'deferred' });
+      // A UI rebind must not turn a narrowed selection back into an MCP handoff.
+      if (first === 'bash') pi.on('tool_result', async () => { await h.session.bindExtensions({ mode: 'rpc' }); });
+      pi.on('before_agent_start', () => {
+        if (selections.length) return;
+        const active = pi.getActiveTools();
+        selections.push(active);
+        pi.setActiveTools(active.filter(name => name !== first));
+      });
+    }, pi => {
+      pi.on('before_agent_start', ({ systemPromptOptions }) => {
+        if (selections.length !== 1) return;
+        selections.push(pi.getActiveTools());
+        if (finish === 'selectedTools') systemPromptOptions.selectedTools = ['read'];
+        else pi.setActiveTools(['read']);
+      });
+    }],
+  });
+  t.after(async () => { await h.session.extensionRunner.emit({ type: 'session_shutdown', reason: 'quit' }); h.cleanup(); });
+  await h.session.bindExtensions({ mode: 'rpc' });
+  await t.waitFor(() => assert.ok(h.session.getToolDefinition('mcp__docs__lookup')));
+  const requests: { tools: string[]; prompt: string }[] = [];
+  h.setResponses([0, 1, 2].map(index => context => {
+    requests.push({ tools: getCurrentTools(context.messages).map(t => t.name), prompt: getCurrentSystemPrompt(context.messages) });
+    return index ? fauxAssistantMessage('done') :
+      fauxAssistantMessage(fauxToolCall('read', { path: stub }), { stopReason: 'toolUse' });
+  }));
+  await h.session.prompt('first', { source: 'rpc' });
+  await h.session.prompt('next', { source: 'rpc' });
+  assert.ok(selections[0].includes(first));
+  assert.deepEqual(selections[1], selections[0].filter(name => name !== first));
+  assert.equal(requests.length, 3);
+  for (const { tools, prompt } of requests.slice(0, 2)) {
+    assert.deepEqual(tools, ['read'], 'respect the combined selection, including on continuation');
+    assert.doesNotMatch(prompt, /mcp__docs|<mcp_servers>|<codemode>/);
+  }
+  assert.ok(requests[2].tools.includes(route), 'Pi may restore discovery on the next prompt');
+  assert.match(requests[2].prompt, /mcp__docs/);
+});
+
+for (const narrow of [false, true]) test(narrow
+  ? 'Auto respects a narrowed tool selection that leaves out Code Mode'
+  : 'Auto hands MCP discovery to tool search when the first request removes only Code Mode', async t => {
   const { createHarness, getToolResult, getMessageText } = await import('../pi/packages/coding-agent/test/suite/harness.ts');
   const { default: search } = await import('../pi/packages/coding-agent/src/extensions/tool-search/index.ts');
   const { discoveryExtensions } = await import('../engine/codemode-discovery.ts');
@@ -1842,11 +2546,16 @@ test('Auto hands MCP discovery to tool search when the first request removes Cod
   const server = { command: process.execPath, args: [stub], toolExposure: { secret: 'hidden' as const } };
   const config = JSON.stringify({ mcpServers: { docs: server } });
   writeFileSync(join(f.own, 'mcp.json'), config);
-  const discovery = discoveryExtensions('auto', f.own, () => f.global, createBashTimeoutBridge('direct'), false);
+  const bridge = createBashTimeoutBridge('direct');
+  const discovery = discoveryExtensions('auto', f.own, () => f.global, bridge, false);
   let initial: string[] | undefined;
   const h = await createHarness({
-    initialActiveToolNames: ['read', 'bash'],
+    initialActiveToolNames: narrow ? ['read', 'bash'] : ['read'],
     extensionFactories: [discovery.codemode, search, discovery.mcp, pi => {
+      // The timeout adapter rebuilds the Bash definition during a switch.
+      if (narrow) bridge.setCodeMode = active => {
+        if (!active) pi.registerTool(createBashToolDefinition(f.workspace));
+      };
       pi.registerMcpServer('extra', { ...server, exposure: 'hidden', toolExposure: { lookup: 'codemode' } });
       // A registry change returns fresh config copies for already connected servers.
       pi.on('session_start', () => pi.registerMcpServer('late', { ...server, enabled: false }));
@@ -1868,12 +2577,18 @@ test('Auto hands MCP discovery to tool search when the first request removes Cod
   h.setResponses([0, 1, 2].map(index => context => {
     requests.push({ tools: getCurrentTools(context.messages).map(tool => tool.name),
       prompt: getCurrentSystemPrompt(context.messages) });
-    return index ? fauxAssistantMessage('done') :
+    return index || narrow ? fauxAssistantMessage('done') :
       fauxAssistantMessage([fauxToolCall('tool_search', { query: 'lookup' })], { stopReason: 'toolUse' });
   }));
   await session.prompt('find tools', { source: 'rpc' });
   await session.prompt('again', { source: 'rpc' });
   assert.ok(initial?.includes('codemode'));
+  if (narrow) {
+    assert.deepEqual(requests[0].tools, ['read']);
+    assert.doesNotMatch(requests[0].prompt, /<codemode>|<mcp_servers>|mcp__docs|mcp__extra/);
+    assert.ok(requests[1].tools.includes('codemode'), 'Pi can auto-activate scripts again on the next prompt');
+    return;
+  }
   assert.deepEqual(requests[0].tools, ['read', 'tool_search']);
   assert.equal(requests.length, 3);
   for (const { tools, prompt } of requests.slice(0, 2)) {
@@ -2324,8 +3039,7 @@ export default function (pi) {
         input: '{"id":"ready","type":"get_commands"}\n',
         env: { ...process.env, PI_CODING_AGENT_DIR: f.own, PI_N_GLOBAL_PI_AGENT_DIR: f.global,
           PI_N_MODE: role, PI_N_TEST_RESULT: result, PI_N_ISOLATED_PI_MODELS: '1',
-          PI_N_EXECUTION_KIND: 'source', PI_OFFLINE: '1',
-          ...(role === 'planner' ? { PI_N_PLANNER_WRITE_TOOLS: 'true' } : {}) },
+          PI_N_EXECUTION_KIND: 'source', PI_OFFLINE: '1' },
       });
       assert.ok(output.includes('"success":true'), output);
       const allowed = role === 'planner' || role === 'node';

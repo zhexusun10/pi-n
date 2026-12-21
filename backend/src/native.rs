@@ -2165,11 +2165,15 @@ export default async function () {
   try {
     assert.equal(realpathSync(process.cwd()), realpathSync(process.env.EXPECTED_CWD));
     const { default: policy } = await import(pathToFileURL(join(process.env.PI_N_TEST_RUNTIME, 'engine/prompt-extension.ts')).href);
-    const tools = new Map(), hooks = new Map();
-    policy({ registerTool(tool) { tools.set(tool.name, tool); }, on(name, hook) { hooks.set(name, hook); } });
+    const tools = new Map(), beforeStart = [];
+    policy({
+      getAllTools: () => ['bash', 'edit', 'read', 'write', 'find', 'grep', 'ls'].map(name => ({ name, sourceInfo: { source: 'builtin' } })),
+      registerTool(tool) { tools.set(tool.name, tool); },
+      on(name, hook) { if (name === 'before_agent_start') beforeStart.push(hook); },
+    }, 'bound');
     const names = [...tools.keys()].sort();
-    assert.deepEqual(names.filter(name => tools.get(name).defaultActive === false), ['find', 'grep', 'ls']);
-    assert.deepEqual(names.filter(name => tools.get(name).defaultActive !== false), ['bash', 'edit', 'read', 'write']);
+    assert.deepEqual(names, ['bash', 'edit', 'find', 'grep', 'ls', 'read', 'write']);
+    assert.ok(names.every(name => tools.get(name).defaultActive === false));
     const bash = tools.get('bash');
     const text = result => result.content.filter(part => part.type === 'text').map(part => part.text).join('\n').trim();
     await bash.execute('planner-cwd', { command: 'printf frontier > planner-probe.txt' });
@@ -2183,7 +2187,7 @@ export default async function () {
     await tools.get('edit').execute('edit', { path: modelPath, edits: [{ oldText: 'first', newText: 'second' }] });
     assert.equal(readFileSync('planner-plan.md', 'utf8'), 'planned: second\n');
     const options = { cwd: process.cwd(), appendSystemPrompt: 'Existing instructions.' };
-    await hooks.get('before_agent_start')({ systemPromptOptions: options });
+    for (const hook of beforeStart) await hook({ systemPromptOptions: options });
     assert.equal(options.cwd, '.');
     assert.equal(options.appendSystemPrompt, 'Existing instructions.');
     process.exit(0);
@@ -2211,7 +2215,6 @@ export default async function () {
                 .env("PI_N_MODE", "planner")
                 .env("PI_N_EXECUTION_KIND", "source")
                 .env("PI_N_ISOLATE_PARALLEL_NODES", isolate)
-                .env("PI_N_PLANNER_WRITE_TOOLS", "true")
                 .env("PI_N_TEST_RUNTIME", &engine)
                 .env("EXPECTED_CWD", &source)
                 .env("PI_N_ORIGINAL_ROOT", &source)

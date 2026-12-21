@@ -3,7 +3,9 @@ import { SlidersHorizontal } from "lucide-react";
 import { SettingsRefreshButton } from "./ui/SettingsRefreshButton";
 import { SettingsSelect } from "./ui/SettingsSelect";
 import { localizeError, t } from "../i18n";
-import { catalogCodeMode, MCP_AUTO_CODEMODE_ID, piExtensions, type CodeMode, type ProjectMcpCatalog } from "../services/piExtensions";
+import {
+  catalogCodeMode, MCP_AUTO_CODEMODE_ID, OPENAI_CODEMODE_ONLY_ID, piExtensions, type CodeMode, type ProjectMcpCatalog,
+} from "../services/piExtensions";
 
 function ProjectMcpServers({ repository, preference }: { repository: string; preference: CodeMode }) {
   const [list, setList] = useState<ProjectMcpCatalog | null>(null);
@@ -75,6 +77,10 @@ export function HarnessSettings({ disabled, repository }: { disabled: boolean; r
   const requested = change?.codeMode;
   const saving = !!change && !change.error;
   const mode = (saving && requested) || value || "auto";
+  const openaiChange = changes.get(OPENAI_CODEMODE_ONLY_ID);
+  const savingOpenai = !!openaiChange && !openaiChange.error;
+  const openaiOnly = savingOpenai ? openaiChange.enabled : catalog?.openaiCodeModeOnly ?? true;
+  const openaiLabel = t("为OpenAI模型开启仅Code Mode");
   const descriptions: Partial<Record<CodeMode, string>> = {
     off: t("禁用脚本调用，默认通过搜索查找 MCP 工具。"),
     auto: t("默认在启用至少一个 MCP 服务时开启。"),
@@ -83,12 +89,15 @@ export function HarnessSettings({ disabled, repository }: { disabled: boolean; r
   const update = (codeMode: CodeMode) => {
     void piExtensions.setEnabled(MCP_AUTO_CODEMODE_ID, codeMode !== "off", { codeMode }).catch(() => {});
   };
+  const updateOpenai = (enabled: boolean) => {
+    void piExtensions.setEnabled(OPENAI_CODEMODE_ONLY_ID, enabled).catch(() => {});
+  };
   return <section className="settings-card" aria-labelledby="harness-settings-title">
     <div className="settings-card-title">
       <SlidersHorizontal size={16} /><h4 id="harness-settings-title">{t("Harness 设置")}</h4>
     </div>
     <p className="section-desc">{t("以下默认设置适用于 Direct 和 Compile 的新会话。")}</p>
-    <div className="settings-group-surface" aria-busy={saving}>
+    <div className="settings-group-surface" aria-busy={saving || savingOpenai}>
       <div className="settings-toggle-row settings-select-row">
         <span><strong>Code Mode</strong>
           {descriptions[mode] && <small>{descriptions[mode]}</small>}
@@ -105,6 +114,15 @@ export function HarnessSettings({ disabled, repository }: { disabled: boolean; r
       {change?.error && <p role="alert" className="settings-language-error">{localizeError(change.error)}{" "}
         {change.retryable && requested && <button type="button" className="secondary" disabled={disabled}
           onClick={() => update(requested)}>{t("重试")}</button>}
+      </p>}
+      <label className="settings-toggle-row">
+        <span><strong>{openaiLabel}</strong></span>
+        <input type="checkbox" aria-label={openaiLabel} checked={openaiOnly} disabled={disabled || savingOpenai || !value}
+          onChange={event => updateOpenai(event.target.checked)} />
+      </label>
+      {openaiChange?.error && <p role="alert" className="settings-language-error">{localizeError(openaiChange.error)}{" "}
+        {openaiChange.retryable && <button type="button" className="secondary" disabled={disabled}
+          onClick={() => updateOpenai(openaiChange.enabled)}>{t("重试")}</button>}
       </p>}
     </div>
     {!catalog && loadError && <p role="alert" className="settings-language-error">{localizeError(loadError)}{" "}

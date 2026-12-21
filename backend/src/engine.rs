@@ -391,17 +391,9 @@ fn prepare_warm_node(
     if !key.4.is_empty() {
         command.args(["--thinking", &key.4]);
     }
+    // A warmed Direct session uses the saved header for its Run identity.
+    bind_session_environment(&mut command, &[]);
     command
-        .env_remove("PI_MODEL")
-        .env_remove("PI_THINKING")
-        .env_remove("PI_PROVIDER")
-        .env_remove("PI_REASONING_LEVEL")
-        .env_remove("PI_SESSION_ID")
-        .env_remove("PI_SESSION_FILE")
-        // A warmed Serial session is not bound from the later launch command.
-        // It must never inherit a surrounding feedback node's protocol flag.
-        .env_remove("PI_N_FEEDBACK_SOURCE")
-        .env_remove("PI_N_CONTINUE_INTERRUPTED")
         .env("PI_N_MODE", "node")
         .env("PI_N_AGENT_KIND", "serial")
         .env("PI_N_EXECUTION_KIND", "source")
@@ -762,6 +754,18 @@ pub enum PiRole {
 }
 
 impl PiRole {
+    /// Pi resolves the loadout, including defaults, extension tools and MCP.
+    /// Express role restrictions once, including for drafts promoted in place.
+    fn tool_args(self, planner_write_tools: bool, requested: Option<&str>) -> Vec<&str> {
+        match (self, requested) {
+            (_, Some(tools)) if tools.trim().is_empty() => vec!["--no-tools"],
+            (Self::Planner, _) if !planner_write_tools => vec!["--exclude-tools", "write,edit"],
+            (Self::Merger, _) => vec!["--tools", "read,write,bash,edit"],
+            (Self::NodeAgent, Some(tools)) => vec!["--tools", tools],
+            (Self::Planner, _) | (Self::NodeAgent, None) => vec![],
+        }
+    }
+
     pub fn name(&self) -> &'static str {
         match self {
             PiRole::Planner => "Planner",
@@ -859,6 +863,7 @@ pub struct PiRequest<'request> {
     pub task: &'request str,
     pub session_dir: &'request Path,
     pub extension: Option<&'request Path>,
+    /// Optional Node tool selection. An empty list disables tools for any role.
     pub tools: Option<&'request str>,
     pub session_id: Option<&'request str>,
     pub extra_args: Vec<&'request str>,
@@ -866,16 +871,6 @@ pub struct PiRequest<'request> {
     /// Appended to Pi's default prompt for Merger; replaces it for other roles.
     pub system_prompt: Option<&'request str>,
     pub images: Option<&'request [crate::model::ImageAttachment]>,
-}
-
-/// Pi owns tool selection. Only the Planner's file mutation restriction
-/// needs a denylist, shared by fresh and prewarmed sessions.
-fn planner_tool_args(write_tools: bool) -> &'static [&'static str] {
-    if write_tools {
-        &[]
-    } else {
-        &["--exclude-tools", "write,edit"]
-    }
 }
 
 pub fn clean_model_error(error: &str) -> String {
@@ -970,6 +965,32 @@ fn remove_stray_blank_sessions(
 pub fn run_pi(request: PiRequest<'_>, on_output: impl FnMut(String)) -> Result<String, String> {
     // All roles run until completion or explicit cancellation.
     run_pi_with_timeout(request, on_output, None)
+}
+
+// The backend can itself be started by a Pi tool or an idle command worker.
+// Never let that parent's session, command target or Planner endpoint select
+// the new execution. Install this request's bindings after clearing the old ones.
+fn bind_session_environment(command: &mut std::process::Command, environment: &[(&str, String)]) {
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct SessionEnvironment {
+        task: Vec<String>,
+        clear_only: Vec<String>,
+    }
+    static KEYS: OnceLock<SessionEnvironment> = OnceLock::new();
+    let keys = KEYS.get_or_init(|| {
+        serde_json::from_str(include_str!("../../engine/session-environment.json"))
+            .expect("Invalid session environment keys")
+    });
+    for key in &keys.task {
+        command.env_remove(key);
+    }
+    for (key, value) in environment {
+        command.env(key, value);
+    }
+    for key in &keys.clear_only {
+        command.env_remove(key);
+    }
 }
 
 fn run_pi_with_timeout(
@@ -1179,19 +1200,11 @@ fn run_pi_with_timeout(
         // User extensions/MCP/skills remain excluded at the host launcher boundary.
         command.args(["--no-skills", "--no-approve"]);
     }
-    // An allowlist would also hide tools contributed by user extensions/MCP.
-    if request.role == PiRole::Planner {
-        command.args(planner_tool_args(config.planner_write_tools));
-    }
-    match request.tools {
-        Some(tools) if tools.trim().is_empty() => {
-            command.arg("--no-tools");
-        }
-        Some(tools) if request.role != PiRole::Planner => {
-            command.args(["--tools", tools]);
-        }
-        _ => {}
-    }
+    command.args(
+        request
+            .role
+            .tool_args(config.planner_write_tools, request.tools),
+    );
     if let Some(_extension) = request.extension {
         #[cfg(feature = "fixture")]
         let extension = _extension.to_str().ok_or("Invalid extension path")?;
@@ -1253,27 +1266,8 @@ fn run_pi_with_timeout(
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    // Strip external Pi environment variables so child Pi instances
-    // are completely isolated from outer Pi CLI sessions or shell exports.
-    command.env_remove("PI_MODEL");
-    command.env_remove("PI_THINKING");
-    command.env_remove("PI_PROVIDER");
-    command.env_remove("PI_REASONING_LEVEL");
-    command.env_remove("PI_SESSION_ID");
-    command.env_remove("PI_SESSION_FILE");
     crate::native::clear_git_environment(&mut command);
-    // Only the current request may identify its agent. Never inherit a parent's
-    // Serial/Node selection into Planner or unrelated Node work.
-    command.env_remove("PI_N_AGENT_KIND");
-    // Only an explicit per-turn binding may activate the feedback protocol.
-    command.env_remove("PI_N_FEEDBACK_SOURCE");
-    command.env_remove("PI_N_FEEDBACK_ENABLED");
-    for (key, value) in &request.environment {
-        command.env(key, value);
-    }
-    // Never pass a node label, even when Pi^n was started inside another
-    // execution or a role-specific request accidentally includes one.
-    command.env_remove("PI_N_NODE_NAME");
+    bind_session_environment(&mut command, &request.environment);
     #[cfg(not(feature = "fixture"))]
     if !crate::path_identity::same_path(request.cwd, Path::new(&config.repository)) {
         // Git environment cleanup above must not erase the external project
@@ -1311,16 +1305,6 @@ fn run_pi_with_timeout(
         command.env(
             "PI_N_FEEDBACK_ENABLED",
             config.feedback_enabled.to_string(),
-        );
-        // The workspace extension owns its tool registration, so it must see
-        // the same decision that controls --exclude-tools above.
-        command.env(
-            "PI_N_PLANNER_WRITE_TOOLS",
-            if config.planner_write_tools {
-                "true"
-            } else {
-                "false"
-            },
         );
     }
     #[cfg(not(feature = "fixture"))]
@@ -1362,7 +1346,6 @@ fn run_pi_with_timeout(
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    command.env_remove("PI_N_LAUNCH_BINDING");
     // Node Agents and publication/Git Mergers use the same validated native
     // launch boundary when a managed environment is available.
     let managed = matches!(request.role, PiRole::NodeAgent | PiRole::Merger)

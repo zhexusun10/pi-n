@@ -1,5 +1,6 @@
 import { mkdir, open, writeFile } from 'node:fs/promises';
 import { isAbsolute, resolve } from 'node:path';
+import { markWorkspaceTool } from './tool-outcome.ts';
 import {
   isCaseInsensitive,
   mapPhysicalPath,
@@ -87,20 +88,22 @@ export function registerWorkspaceTools(
   project: string,
   alias = project,
   view: (value: any) => any = value => value,
-  names?: readonly string[],
   options: CaseSensitivityOptions = {},
 ) {
+  const builtins = new Set(pi.getAllTools().filter(tool => tool.sourceInfo.source === 'builtin').map(tool => tool.name));
   const physical = workspacePathMapper(workspace, project, alias, options);
-  // Map optional search tools through the same workspace boundary. Registering
-  // their adapters as extensions must not add them to Pi's default loadout.
+  // The SDK already chose the built-ins from settings, CLI flags and the
+  // restored branch. Replacing their executors must never activate them.
   for (const factory of [createReadToolDefinition, createTrackedWriteToolDefinition, createEditToolDefinition,
     createGrepToolDefinition, createFindToolDefinition, createLsToolDefinition]) {
-    const tool = factory(workspace);
-    if (names && !names.includes(tool.name)) continue;
+    const tool = factory === createReadToolDefinition
+      ? createReadToolDefinition(workspace, { autoResizeImages: pi.getSettings?.().images?.autoResize })
+      : factory(workspace);
+    if (!builtins.has(tool.name)) continue;
     const search = ['grep', 'find', 'ls'].includes(tool.name);
-    pi.registerTool({
+    pi.registerTool(markWorkspaceTool({
       ...tool,
-      ...(search ? { defaultActive: false } : {}),
+      defaultActive: false,
       async execute(id: string, params: any, signal?: AbortSignal, update?: any, ctx?: any) {
         if (signal?.aborted) throw new Error('Operation aborted');
         // Pi searches the current directory for an empty or omitted path.
@@ -110,12 +113,12 @@ export function registerWorkspaceTools(
         try {
           return view(await (tool.execute as any)(id, mapped, signal,
             update ? (value: any) => update(view(value)) : undefined,
-            ctx ? { ...ctx, cwd: workspace } : ctx));
+            ctx && ctx.cwd !== workspace ? Object.create(ctx, { cwd: { value: workspace } }) : ctx));
         } catch (error) {
           if (error instanceof Error) error.message = view(error.message);
           throw error;
         }
       },
-    } as any);
+    }) as any);
   }
 }

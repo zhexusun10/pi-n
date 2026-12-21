@@ -426,8 +426,11 @@ h3 {
 
 /* The workbench clips at the window edge so messages can scroll behind the
    transparent drag strip. Keep controls below it, including absolute overlays. */
-.has-desktop-titlebar .app-shell.is-tauri-macos:not(.landing-active) .main {
+.has-desktop-titlebar .app-shell.is-tauri-macos .main {
   --workbench-titlebar-inset: var(--desktop-titlebar-inset);
+}
+
+.has-desktop-titlebar .app-shell.is-tauri-macos:not(.landing-active) .main {
   background: var(--bg-surface);
 }
 

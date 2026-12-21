@@ -88,8 +88,9 @@ export function claimForeground(jobs: SessionJobRegistry, manager: object | unde
 export function steerForeground(session: AgentSession, message: object | undefined) {
   if (!toolExecution(session)) return;
   const owner = jobsBySession.get(session);
-  owner?.tools.steer(message);
-  owner?.foreground.steer();
+  if (!owner) return;
+  const pending = owner.tools.steer(message);
+  if (pending) owner.foreground.steer(pending);
 }
 
 export function stoppedBackgroundJobs(manager: ExtensionContext['sessionManager']): ReadonlyMap<string, JobIdentity> | undefined {

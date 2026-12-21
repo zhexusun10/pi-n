@@ -1,6 +1,7 @@
 // One-use process preparation. Do not construct a Pi session or run extension
 // factories until Rust supplies the actual Run's binding.
 import { isAbsolute } from 'node:path';
+import sessionEnvironment from './session-environment.json' with { type: 'json' };
 import { applyDisabledProviders, resolveAgentDir } from './agent-dir.mjs';
 import { prepareHostExtensions } from './global-extensions.ts';
 import { prepareHostImports, preparePiCli } from './pi-compat.ts';
@@ -8,26 +9,22 @@ import { samePath } from './path-identity.mjs';
 import { flushRuntimeCompileCache } from '../scripts/pi-baseline.mjs';
 
 const roles = new Set(['planner', 'node']);
+// Rust uses the same keys when building cold launches. The task may bind
+// its own Run and Planner state, but never an idle command's target.
+const parentSessionEnvironment = [...sessionEnvironment.clearOnly, ...sessionEnvironment.task];
 const bindingEnvironment = new Set([
-  'PI_N_MODE', 'PI_N_AGENT_KIND', 'PI_N_EXECUTION_KIND', 'PI_N_ISOLATE_PARALLEL_NODES', 'PI_N_SOURCE_ALIAS', 'PI_N_SOURCE_CASE_INSENSITIVE',
-  'PI_N_WORKSPACE_ROOT', 'PI_N_ORIGINAL_ROOT', 'PI_N_GRAPH_PATH', 'PI_N_UNREMOVABLE_NODES',
-  'PI_N_PLANNER_RUN_ID', 'PI_N_ACTIVE_RUN_ID', 'PI_N_ACP_COMPILE', 'PI_N_PLANNER_WRITE_TOOLS', 'PI_N_PLANNER_RPC_URL', 'PI_N_PLANNER_RPC_TOKEN', 'PI_N_NODE_EXECUTION_ID',
-  'PI_N_COMPILER_PATH', 'PI_CODING_AGENT_DIR', 'PI_N_TRUSTED_GIT', 'PI_N_BASELINE_CONTEXT', 'PI_N_VERIFIED_BASELINE', 'PI_N_LAUNCH_BINDING', 'PI_N_UPSTREAM_PI_MODELS',
-  'PI_N_ENVIRONMENT_DATA', 'PI_N_CONTINUE_INTERRUPTED', 'PI_N_FEEDBACK_SOURCE', 'PI_N_FEEDBACK_ENABLED', 'PI_N_PREVIOUS_AGENT_ENVIRONMENT_HINTS', 'PYTHONDONTWRITEBYTECODE',
+  ...sessionEnvironment.task,
+  'PI_N_MODE', 'PI_N_EXECUTION_KIND', 'PI_N_SOURCE_ALIAS', 'PI_N_SOURCE_CASE_INSENSITIVE',
+  'PI_N_WORKSPACE_ROOT', 'PI_N_ORIGINAL_ROOT', 'PI_CODING_AGENT_DIR', 'PI_N_TRUSTED_GIT',
+  'PI_N_BASELINE_CONTEXT', 'PI_N_VERIFIED_BASELINE', 'PI_N_UPSTREAM_PI_MODELS', 'PYTHONDONTWRITEBYTECODE',
   'TMPDIR', 'TMP', 'TEMP', 'XDG_RUNTIME_DIR',
 ]);
-const parentSessionEnvironment = [
-  'PI_MODEL', 'PI_THINKING', 'PI_PROVIDER', 'PI_REASONING_LEVEL', 'PI_SESSION_ID', 'PI_SESSION_FILE', 'PI_N_NODE_NAME',
-];
 const clearedEnvironment = new Set([
   ...parentSessionEnvironment,
   'GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE', 'GIT_COMMON_DIR', 'GIT_OBJECT_DIRECTORY',
   'GIT_ALTERNATE_OBJECT_DIRECTORIES', 'GIT_CONFIG_GLOBAL', 'GIT_CONFIG_SYSTEM', 'GIT_CONFIG_COUNT',
-  'GIT_CONFIG_PARAMETERS', 'GIT_CEILING_DIRECTORIES', 'PI_N_LAUNCH_BINDING', 'PI_N_SOURCE_CASE_INSENSITIVE',
-  'PI_N_BASELINE_CONTEXT', 'PI_N_VERIFIED_BASELINE',
-  'PI_N_RUNTIME_CACHE_DIR',
-  'PI_N_AGENT_KIND', 'PI_N_EXECUTION_KIND', 'PI_N_ISOLATE_PARALLEL_NODES', 'PI_N_FEEDBACK_SOURCE', 'PI_N_FEEDBACK_ENABLED',
-  'PI_N_PREVIOUS_AGENT_ENVIRONMENT_HINTS',
+  'GIT_CONFIG_PARAMETERS', 'GIT_CEILING_DIRECTORIES', 'PI_N_SOURCE_CASE_INSENSITIVE',
+  'PI_N_BASELINE_CONTEXT', 'PI_N_VERIFIED_BASELINE', 'PI_N_RUNTIME_CACHE_DIR', 'PI_N_EXECUTION_KIND',
 ]);
 const valueArguments = new Set([
   '--mode', '--model', '--thinking', '--session-id', '--session-dir', '--system-prompt',
@@ -133,13 +130,7 @@ export function applySourceBinding(binding: unknown, role: string, cwd: string):
 
 // Do not inherit an outer Run's identity into a new source process.
 export function clearRunBinding() {
-  for (const key of [
-    ...parentSessionEnvironment, 'PI_N_AGENT_KIND', 'PI_N_GRAPH_PATH', 'PI_N_UNREMOVABLE_NODES', 'PI_N_PLANNER_RUN_ID',
-    'PI_N_ACTIVE_RUN_ID', 'PI_N_ACP_COMPILE',
-    'PI_N_PLANNER_WRITE_TOOLS', 'PI_N_PLANNER_RPC_URL', 'PI_N_PLANNER_RPC_TOKEN', 'PI_N_NODE_EXECUTION_ID',
-    'PI_N_COMPILER_PATH', 'PI_N_ENVIRONMENT_DATA', 'PI_N_CONTINUE_INTERRUPTED', 'PI_N_FEEDBACK_SOURCE',
-    'PI_N_FEEDBACK_ENABLED', 'PI_N_PREVIOUS_AGENT_ENVIRONMENT_HINTS', 'PI_N_ISOLATE_PARALLEL_NODES', 'PI_N_LAUNCH_BINDING',
-  ]) delete process.env[key];
+  for (const key of parentSessionEnvironment) delete process.env[key];
 }
 
 export async function bindPreparedHost(role: string) {

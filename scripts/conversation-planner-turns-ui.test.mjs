@@ -880,6 +880,8 @@ test("an edited Planner follow-up keeps its turn and the failure notice", { time
       case "list_files": result = { files: [] }; break;
       case "list_skills": result = { skills: [] }; break;
       case "provider_auth": result = { providers: [{ id: "test", name: "Test", configured, methods: [] }], models: [], warning: null }; break;
+      case "pi_extensions": result = { globalDirectory: "/mock/extensions", extensions: [] }; break;
+      case "storage_usage": result = { dataBytes: 1024, workspaceBytes: 0, engineBytes: 0, partial: false }; break;
       case "edit_planner":
         editRequests++;
         editTarget = body;
@@ -890,9 +892,10 @@ test("an edited Planner follow-up keeps its turn and the failure notice", { time
         await editResponse.promise;
         break;
       case "get_planning_output": {
-        const content = outputs[body.planningId] ?? "";
-        result = { planningId: body.planningId, role: "planner", content: body.offset ? "" : content,
-          startOffset: 0, nextOffset: Buffer.byteLength(content), totalBytes: Buffer.byteLength(content), complete: true, running: false };
+        const bytes = Buffer.from(outputs[body.planningId] ?? "");
+        const startOffset = body.offset ?? 0;
+        result = { planningId: body.planningId, role: "planner", content: bytes.subarray(startOffset).toString(),
+          startOffset, nextOffset: bytes.length, totalBytes: bytes.length, complete: true, running: false };
         break;
       }
       case "get_execution_output": result = { runId: body.runId, executionId: body.executionId, content: "",

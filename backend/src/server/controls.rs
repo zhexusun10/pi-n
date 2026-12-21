@@ -5,9 +5,8 @@ mod merger;
 mod receipts;
 mod steering;
 
-/// The identity marker lives in Pi's session and event stream, not its model
-/// context. An extension that removes it makes delivery unknown, never guessed
-/// from text (which may be repeated or transformed).
+/// Private mailbox framing. Piⁿ decodes it before input hooks and stores
+/// the ID as message metadata, never as part of the user text.
 pub(super) fn planner_steer_marker(request_id: &str) -> String {
     format!("\n\n<pi-n-steer-id>{request_id}</pi-n-steer-id>")
 }
@@ -97,27 +96,15 @@ pub(super) fn observe_planner_steer_value(
             (id.to_owned(), status.as_str(), error)
         }
         Some("message_start") if value["message"]["role"] == "user" => {
-            let texts: Vec<&str> = match &value["message"]["content"] {
-                serde_json::Value::String(text) => vec![text],
-                serde_json::Value::Array(parts) => parts
-                    .iter()
-                    .filter_map(|part| part["text"].as_str())
-                    .collect(),
-                _ => vec![],
+            // The input adapter assigns both fields to the same queued
+            // object. A user quoting the transport syntax is not a receipt.
+            let Some(id) = value["message"]["piNPlannerSteerId"].as_str() else {
+                return;
             };
-            let ids: BTreeSet<String> = texts
-                .iter()
-                .filter_map(|text| {
-                    let text = crate::session_branch::without_image_dimension_hints(text);
-                    let (_, tail) = text.rsplit_once("\n\n<pi-n-steer-id>")?;
-                    let id = tail.strip_suffix("</pi-n-steer-id>")?;
-                    Uuid::parse_str(id).ok().map(|_| id.to_string())
-                })
-                .collect();
-            if ids.len() != 1 {
+            if value["piNRequestId"].as_str() != Some(id) || Uuid::parse_str(id).is_err() {
                 return;
             }
-            (ids.into_iter().next().unwrap(), "consumed", None)
+            (id.to_owned(), "consumed", None)
         }
         _ => return,
     };

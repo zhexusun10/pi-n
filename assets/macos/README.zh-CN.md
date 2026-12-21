@@ -100,7 +100,7 @@
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="readme-harness-zh-dark.webp">
-    <img src="readme-harness-zh.webp" width="650" alt="Harness 设置中的 Code Mode 菜单，含关闭、自动（默认）、始终开启、仅 Code Mode 四个选项，下方列出当前项目的 MCP 服务。">
+    <img src="readme-harness-zh.webp" width="650" alt="Harness 设置中 Code Mode 选为自动，已为 OpenAI 模型开启仅 Code Mode，下方列出当前项目的 MCP 服务。">
   </picture>
 </p>
 <p align="center">

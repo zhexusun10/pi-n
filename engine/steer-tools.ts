@@ -23,16 +23,11 @@ export function bindSteerTools(session: AgentSession, owner: { ids: ToolCallIds;
 
   // A steer can be recalled during generation or permission checks. Test
   // the exact queued message at launch, including behind another steer.
-  function hasUnreadSteer(binding: CallBinding) {
-    const current = targets;
-    if (!current) return false;
+  function unread() {
     const mode = agent.steeringMode;
     try {
       agent.steeringMode = 'all';
-      return agent.peekQueuedMessages().some(message => {
-        const target = current.get(message);
-        return target === 'reply' || target?.has(binding);
-      });
+      return agent.peekQueuedMessages();
     } finally {
       agent.steeringMode = mode;
     }
@@ -61,10 +56,15 @@ export function bindSteerTools(session: AgentSession, owner: { ids: ToolCallIds;
       if (!message) return;
       const pending = agent.state.pendingToolCalls;
       if (!generating && !pending.size) return;
+      // Pi may yield between enqueue and acknowledgement. A recalled or
+      // consumed message no longer owns a handoff, even for running tools.
+      if (!unread().some(queued => queued === message)) return;
       // Before dispatch there are no bindings yet. After that, scope each
       // steer to the calls pending when it was accepted, not later siblings.
       targets ??= new WeakMap();
-      targets.set(message, pending.size ? new WeakSet(Array.from(pending, id => ids.binding(id))) : 'reply');
+      const calls = pending.size ? new WeakSet(Array.from(pending, id => ids.binding(id))) : undefined;
+      targets.set(message, calls ?? 'reply');
+      return calls;
     },
     dispose() {
       if (agent.beforeToolCall === prepare) agent.beforeToolCall = before;
@@ -75,7 +75,11 @@ export function bindSteerTools(session: AgentSession, owner: { ids: ToolCallIds;
       const context = prepared.get(binding);
       if (!context || context.toolCall.name !== name) return;
       prepared.delete(binding);
-      return { binding, steered: hasUnreadSteer(binding), promote: () => promote(binding, context) };
+      const steered = !!targets && unread().some(message => {
+        const target = targets?.get(message);
+        return target === 'reply' || target?.has(binding);
+      });
+      return { binding, steered, promote: () => promote(binding, context) };
     },
   };
 }

@@ -4,16 +4,16 @@ import { feedbackInputContext } from './feedback-input.ts';
 import { goalContext } from './goal.ts';
 import { createTrackedWriteToolDefinition, registerWorkspaceTools } from './workspace-tools.ts';
 import { registerToolFileEvidence } from './tool-file-evidence.ts';
+import { executionFacts, markWorkspaceTool } from './tool-outcome.ts';
 import { launchId, undeliveredJobs } from './job-events.ts';
 import { managedLaunch, managedBashOptions, managedBashCommand } from './launch-binding.mjs';
 import {
+  canAdaptBash,
   createBashToolDefinition,
   createLocalBashOperations,
-  executionToolCallId,
-  isPromotedResult,
-  toolCallState,
+  piBashOptions,
   stoppedBackgroundJobs,
-  type BashOperations,
+  type BashToolOptions,
   type BashTimeoutBridge,
   type BashTimeoutPolicy,
   type ExtensionAPI,
@@ -32,7 +32,13 @@ function findLastIndex<T>(items: readonly T[], predicate: (item: T) => boolean):
 }
 
 export function createWorkspacePolicy(bashTimeoutBridge?: BashTimeoutBridge) {
-  return function workspacePolicy(pi: ExtensionAPI) {
+  return function workspacePolicy(pi: ExtensionAPI, phase?: 'bound') {
+  // Pi chooses the effective built-ins after loading all extensions. A home
+  // Planner is already running when it receives its workspace on admission.
+  function onBind(bind: (manager?: object) => void) {
+    pi.on('session_start', (_, ctx) => bind(ctx.sessionManager));
+    if (phase === 'bound') bind();
+  }
   const continuation = process.env.PI_N_CONTINUE_INTERRUPTED === 'true';
   const cwd = process.cwd();
   registerToolFileEvidence(pi);
@@ -73,7 +79,7 @@ export function createWorkspacePolicy(bashTimeoutBridge?: BashTimeoutBridge) {
       // its associated tool results from this request, not from saved history.
       // Leave ordinary tool-use turns, including missing results, untouched so
       // Pi's provider adapter performs its own native normalization.
-      const messages = feedbackInputContext(goalContext(event.messages)).filter(message =>
+      const messages = plannerSteerContext(feedbackInputContext(goalContext(event.messages))).filter(message =>
         !(message.role === 'custom' && message.customType === 'pi-n-interrupted-continuation'));
       const lastAssistant = findLastIndex(messages, message => message.role === 'assistant');
       const lastUser = findLastIndex(messages, message => message.role === 'user');
@@ -120,10 +126,7 @@ export function createWorkspacePolicy(bashTimeoutBridge?: BashTimeoutBridge) {
   }
 
   const planner = process.env.PI_N_MODE === 'planner';
-  // Correlation is retained in Pi's stored user turn for replay and recovery,
-  // but must not change the prompt sent to the model on this or later turns.
   if (planner) {
-    pi.on('context', event => ({ messages: plannerSteerContext(event.messages) }));
     pi.on('context_with_system', ({ messages }, ctx) => {
       // A Direct transfer retains the conversation but not its old system
       // messages. Pi writes the first Planner loadout just before the new
@@ -136,7 +139,6 @@ export function createWorkspacePolicy(bashTimeoutBridge?: BashTimeoutBridge) {
       return { messages: [messages[first], ...messages.slice(0, first), ...messages.slice(first + 1)] };
     });
   }
-  const plannerWriteTools = process.env.PI_N_PLANNER_WRITE_TOOLS === 'true';
   const graph = process.env.PI_N_EXECUTION_KIND === 'graph';
   const project = process.env.PI_N_ORIGINAL_ROOT || (planner && !graph ? cwd : undefined);
   const activePaths = (planner || graph) && project
@@ -226,12 +228,12 @@ export function createWorkspacePolicy(bashTimeoutBridge?: BashTimeoutBridge) {
       }
     });
   }
-  // Only the Planner's write/edit adapters depend on its mutation setting.
-  // The graph tools belong to the Planner extension.
+  // Pi filters the adapters and builtins together, including the Planner's
+  // --exclude-tools write,edit. Path mapping never grants a tool.
   if (graph && !project) throw new Error('Graph execution is missing its host-owned project binding');
   if (activePaths && project) {
-    registerWorkspaceTools(pi, activePaths.root, project, process.env.PI_N_SOURCE_ALIAS || project, view,
-      planner && !plannerWriteTools ? ['read', 'grep', 'find', 'ls'] : undefined);
+    const alias = process.env.PI_N_SOURCE_ALIAS || project;
+    onBind(() => registerWorkspaceTools(pi, activePaths.root, project, alias, view));
 
     // Normalize model-facing paths only; never change stored files, tool input
     // contents, provider signatures, or image bytes.
@@ -260,10 +262,10 @@ export function createWorkspacePolicy(bashTimeoutBridge?: BashTimeoutBridge) {
         const render = write.renderResult;
         // The native renderer expects no details. The creation flag belongs
         // to the file activity record, including when writes overlap Bash.
-        pi.registerTool<typeof write.parameters, { piNCreatedFile: boolean } | undefined>({
+        pi.registerTool<typeof write.parameters, { piNCreatedFile: boolean } | undefined>(markWorkspaceTool({
           ...write, defaultActive: false,
           renderResult: render && ((result, ...rest) => render({ ...result, details: undefined }, ...rest)),
-        });
+        }));
       }
     });
   }
@@ -272,108 +274,56 @@ export function createWorkspacePolicy(bashTimeoutBridge?: BashTimeoutBridge) {
   // before factories run, including when a prepared host is claimed.
   const serialAgent = process.env.PI_N_AGENT_KIND === 'serial';
   const launch = managedLaunch();
-  if (!serialAgent && (launch || graph || planner)) {
-    const localOps = createLocalBashOperations(launch ? { shellPath: launch.shell } : undefined);
-    pi.on('user_bash', async () => ({ operations: {
-      exec: (command, workingDirectory, options) => {
-        const workspaceCwd = activePaths?.root || workingDirectory;
-        return localOps.exec(
-          managedBashCommand(activePaths ? activePaths.command(command) : command, workspaceCwd),
-          workspaceCwd,
-          managedBashOptions(options, managedShell),
-        );
-      },
-    } }));
-  }
-  // Serial leaves Pi's default Bash definition and execution path untouched.
-  if (!serialAgent) {
-    const toolCallExitCodes = toolCallState<{ exitCode: number | null; command: string; truncated?: boolean }>(pi);
-    const localOps = createLocalBashOperations(launch ? { shellPath: launch.shell } : undefined);
-    const baseBashTool = createBashToolDefinition(cwd);
-    const registerBashTool = (timeoutPolicy?: BashTimeoutPolicy) => {
-      const definition = timeoutPolicy?.definition ?? baseBashTool;
-      pi.registerTool({
-        ...definition,
-        // Activation belongs to the workspace, not the plugin's Serial override.
-        defaultActive: baseBashTool.defaultActive,
-        async execute(
-          toolCallId: string,
-          rawParams: unknown,
-          signal?: AbortSignal,
-          onUpdate?: (update: any) => void,
-          ctx?: any,
-        ) {
-          // Preserve native bash semantics. Callers can request errexit/pipefail
-          // explicitly; injecting them changes otherwise valid shell programs.
-          const params = rawParams as { command: string; timeout?: number; [key: string]: unknown };
-          const rawCmd = params.command;
-
-          let callExitCode: number | null = null;
-          const scopedOps: BashOperations = {
-            exec: async (command, cwd, options) => {
-              const workspaceCwd = activePaths?.root || cwd;
-              const res = await localOps.exec(
-                managedBashCommand(command, workspaceCwd),
-                workspaceCwd,
-                managedBashOptions(options, managedShell),
-              );
-              callExitCode = res.exitCode;
-              return res;
-            },
-          };
-
-          const scopedBashTool = timeoutPolicy?.createScopedTool(cwd, scopedOps, view)
-            ?? createBashToolDefinition(cwd, { operations: scopedOps });
-          let result: any;
-          let execError: any;
-          try {
-            const mapped = {
-              ...params,
-              command: activePaths ? activePaths.command(rawCmd) : rawCmd,
-            };
-            const toolContext = activePaths && ctx ? { ...ctx, cwd: activePaths.root } : ctx;
-            result = view(await scopedBashTool.execute(toolCallId, mapped, signal,
-              onUpdate ? update => onUpdate(view(update)) : undefined, toolContext));
-          } catch (err) {
-            execError = err;
-          }
-
-          const exitCode = callExitCode;
-          const isTruncated = !!(result?.details?.truncation?.truncated || result?.details?.truncated || result?.structuredContent?.truncated);
-          if (!result?.details?.jobId) {
-            toolCallExitCodes.set(executionToolCallId(ctx?.sessionManager, toolCallId), { exitCode, command: rawCmd, truncated: isTruncated });
-          }
-
-          if (execError) {
-            if (execError instanceof Error && activePaths) execError.message = view(execError.message);
-            throw execError;
-          }
-
-          return {
-            ...result,
-            details: view({
-              ...result?.details,
-              exitCode,
-              command: rawCmd,
-              truncated: isTruncated,
-            }),
-          };
-        },
-      } as any);
+  if (!serialAgent && (managedShell || launch)) {
+    // Pi expands its command prefix first. Map the complete command once at
+    // spawn, including when the timeout extension runs it in the background.
+    const spawnHook: NonNullable<BashToolOptions['spawnHook']> = ({ command, cwd, env }) => {
+      const workspace = activePaths?.root ?? cwd;
+      return {
+        command: managedBashCommand(activePaths ? activePaths.command(command) : command, workspace),
+        cwd: workspace,
+        env: managedBashOptions({ env }, managedShell).env,
+      };
     };
-    registerBashTool(bashTimeoutBridge?.getPolicy());
-    bashTimeoutBridge?.setBashHost(registerBashTool);
+    const scope: BashToolOptions = launch ? { spawnHook, shellPath: launch.shell } : { spawnHook };
+    if (launch || graph || planner) {
+      // Pi's user_bash path already applies the session command prefix and
+      // accepts operations instead of BashToolOptions.
+      pi.on('user_bash', () => {
+        const local = createLocalBashOperations({ shellPath: launch?.shell ?? piBashOptions(pi).shellPath });
+        return { operations: {
+          exec(command, cwd, options) {
+            const scoped = spawnHook({ command, cwd, env: options.env ?? process.env });
+            return local.exec(scoped.command, scoped.cwd, { ...options, env: scoped.env });
+          },
+        } };
+      });
+    }
 
-    pi.on("tool_result", async (event, ctx) => {
-      if (event.toolName !== "bash" || isPromotedResult(ctx?.sessionManager, event.toolCallId)) return;
-      const id = executionToolCallId(ctx?.sessionManager, event.toolCallId);
-      const recorded = toolCallExitCodes.take(id);
-      // Strictly preserve null when unknown; NEVER guess 0 without provenance
-      const details: Record<string, unknown> = { ...((event.details || {}) as Record<string, unknown>) };
-      details.exitCode = recorded ? recorded.exitCode : null;
-      details.command = recorded?.command ?? event.input?.command;
-      details.truncated = recorded?.truncated ?? !!(details.truncation as any)?.truncated;
-      return { details: view(details), isError: event.isError };
+    const registerBashTool = (policy?: BashTimeoutPolicy) => {
+      const tool = policy?.(scope, view) ?? createBashToolDefinition(cwd, { ...piBashOptions(pi), ...scope });
+      pi.registerTool(markWorkspaceTool<typeof tool>({
+        ...tool,
+        defaultActive: false,
+        async execute(...[id, params, signal, onUpdate, ctx]: Parameters<typeof tool.execute>) {
+          try {
+            const result = await tool.execute(id, params, signal,
+              onUpdate ? update => onUpdate(view(update)) : undefined, ctx);
+            // Pi supplies the exit code in structuredContent. Project it for
+            // display without claiming another extension's tool_result.
+            const { exitCode, truncated = false } = executionFacts('bash', result, !!result.isError);
+            return view({ ...result, details: { ...result.details, exitCode, command: params.command, truncated } });
+          } catch (error) {
+            if (error instanceof Error && activePaths) error.message = view(error.message);
+            throw error;
+          }
+        },
+      }));
+    };
+    onBind(manager => {
+      if (!canAdaptBash(pi, manager)) return;
+      registerBashTool(bashTimeoutBridge?.getPolicy());
+      bashTimeoutBridge?.setBashHost(registerBashTool);
     });
   }
   };

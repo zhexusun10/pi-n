@@ -139,6 +139,16 @@
   color: var(--text-tertiary);
 }
 
+.activity-summary-trigger[aria-expanded="true"] .activity-summary-chevron {
+  transform: rotate(90deg);
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .activity-summary-row:not([data-transition]) .activity-summary-chevron {
+    transition: transform 180ms cubic-bezier(0.2, 0, 0, 1);
+  }
+}
+
 /* A 26px summary plus its 10px gap spans whole device pixels. Keep the
    replacement cards on that same grid, both in the reveal track and as
    ordinary rows. Fractional borders would otherwise change the rounding of

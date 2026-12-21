@@ -16,11 +16,13 @@ export type CallSnapshot = NestedCallRecorder['snapshot'];
 
 class Ledger {
   readonly recorder = new NestedCallRecorder();
+  readonly binding: CallBinding;
   private readonly api: UsageAPI;
   private committed?: 'codemode' | 'nested';
 
-  constructor(api: UsageAPI) {
+  constructor(api: UsageAPI, binding: CallBinding) {
     this.api = api;
+    this.binding = binding;
   }
 
   // The result message is the only commit point, even when the job finishes
@@ -61,7 +63,7 @@ export function bindNestedExecution(session: AgentSession, ids: ToolCallIds,
   function root(binding: CallBinding) {
     let parent = roots.get(binding);
     if (!parent) {
-      parent = { id: binding.raw, next: 1, exclusive: false, ledger: new Ledger(api) };
+      parent = { id: binding.raw, next: 1, exclusive: false, ledger: new Ledger(api, binding) };
       roots.set(binding, parent);
     }
     return parent;
@@ -73,7 +75,11 @@ export function bindNestedExecution(session: AgentSession, ids: ToolCallIds,
   }
 
   function children(ctx: ExtensionToolContext, parent: Parent, signal?: AbortSignal): ExtensionToolContext['executeTool'] {
-    return (name, args, options = {}) => nestedExecution(async () => {
+    // Read Pi's guarded context on each invocation. A retained context
+    // from before reload must fail before publishing a child event.
+    return async (name, args, options = {}) => nestedExecution({
+      manager: ctx.sessionManager, binding: parent.ledger.binding,
+    }, async () => {
       const id = parent.id + '/' + parent.next++;
       const parentToolCallId = parent.id;
       const toolCall = { type: 'toolCall' as const, id, name, arguments: (args ?? {}) as Parameters<typeof runToolCall>[0]['arguments'] };
@@ -102,7 +108,7 @@ export function bindNestedExecution(session: AgentSession, ids: ToolCallIds,
           assistantMessage, context: { messages, tools }, tools: ctx.tools,
           signal: options.signal ?? signal,
           beforeToolCall: ({ args }) => runner.emitToolCall({ type: 'tool_call', ...identity, input: args as Record<string, unknown> }),
-          afterToolCall: (context, signal) => results.nested(context, parentToolCallId, signal),
+          afterToolCall: results.nested(name, parentToolCallId),
           onUpdate: partialResult => {
             options.onUpdate?.(partialResult);
             return emit({ type: 'tool_execution_update', ...identity, args: toolCall.arguments, partialResult });

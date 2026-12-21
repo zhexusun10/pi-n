@@ -190,10 +190,10 @@ export class ToolCallIds {
     return { raw: id, id };
   }
 
-  project(event: AgentSessionEvent, script?: CallBinding): AgentSessionEvent {
+  project(event: AgentSessionEvent, root?: CallBinding): AgentSessionEvent {
     const cached = this.projected.get(event);
     if (cached) return cached;
-    const result = this.map(event, script);
+    const result = this.map(event, root);
     if (event.type === 'message_end' && result.type === 'message_end' && event.message !== result.message) {
       this.displayed.set(event.message, result.message);
     }
@@ -201,7 +201,7 @@ export class ToolCallIds {
     return result;
   }
 
-  private map(event: AgentSessionEvent, script?: CallBinding): AgentSessionEvent {
+  private map(event: AgentSessionEvent, root?: CallBinding): AgentSessionEvent {
     if (event.type === 'message_update' || (event.type === 'message_start' && event.message.role === 'assistant')) {
       return this.stream(event, true);
     }
@@ -231,12 +231,12 @@ export class ToolCallIds {
     }
     if (event.type === 'tool_execution_start' || event.type === 'tool_execution_update' || event.type === 'tool_execution_end') {
       const raw = event.toolCallId;
-      const binding = script ?? this.binding(raw);
+      const binding = root ?? this.binding(raw);
       const id = bindDescendant(binding, raw);
       if (id === raw) return event;
       const parent = event.parentToolCallId;
       const mapped = { ...event, toolCallId: id, ...(parent ? {
-        parentToolCallId: script ? bindDescendant(script, parent) : this.binding(parent).id,
+        parentToolCallId: root ? bindDescendant(root, parent) : this.binding(parent).id,
       } : {}) };
       if (mapped.toolName === 'codemode') {
         if (mapped.type === 'tool_execution_update' && mapped.partialResult) {

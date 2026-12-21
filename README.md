@@ -125,7 +125,7 @@ The model can [chain tool calls](docs/user-guide.md#code-mode) using JavaScript.
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="assets/macos/readme-harness-dark.webp">
-    <img src="assets/macos/readme-harness.webp" width="650" alt="The Code Mode menu in Harness settings shows Off, Auto (selected by default), Always on, and Code Mode only above the project’s MCP server list.">
+    <img src="assets/macos/readme-harness.webp" width="650" alt="Harness settings with Code Mode set to Auto, Code Mode only enabled for OpenAI models, and the project’s MCP servers listed below.">
   </picture>
 </p>
 

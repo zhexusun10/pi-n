@@ -1,7 +1,7 @@
 import type { ImageAttachment, TranscriptItem } from "../types";
 import { utf8Bytes } from "../lib/BoundedLruCache";
 import { extensionErrorText } from "./extensionErrors";
-import { matchRequestedUserTurn, plannerContentSteerId, plannerContentText, stripPlannerContext } from "./plannerText";
+import { matchRequestedUserTurn, plannerMessageSteerId, plannerContentText, stripPlannerContext } from "./plannerText";
 import { closeThinkingItems, finalizeThinkingItems, finishThinkingTags, updateThinkingItems, visitThinkingTagDelta, type ThinkingTagState } from "./thinkingTranscript";
 import { createCompactionTranscriptItem, extractCompactionInfo } from "./compactionEvent";
 import {
@@ -345,7 +345,7 @@ export function parseTranscriptChunkLines(
         state.seenFirstUser = true;
         return;
       }
-      const steerId = plannerContentSteerId(message.content);
+      const steerId = plannerMessageSteerId(message);
       const rawText = stripPlannerContext(plannerContentText(message.content)).trim();
       if (entryId && currentItems.some(item => item.id === `session_user_${entryId}`)) return;
       const images = imageContent(message.content);
@@ -476,7 +476,7 @@ export function parseTranscriptChunkLines(
           continue;
         }
         const content = event.message.content;
-        const steerId = plannerContentSteerId(content);
+        const steerId = plannerMessageSteerId(event.message);
         const rawDisplay = stripPlannerContext(plannerContentText(content)).trim();
         if (event.type === "message_end") {
           if (state.pendingUserStart || (messageId && state.userMessageStarts.has(messageId))) {

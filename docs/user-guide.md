@@ -17,6 +17,8 @@ In **Settings → Compile mode settings**, **Enable Feedback** defaults off; the
 
 Choose a default for new Direct and Compile sessions in **Settings → Harness**. Each session keeps this setting across reloads and restarts. **Auto** follows Pi’s active tools: MCP discovery or an extension can switch Code Mode on or off for the next model request, even during the same turn. A running background script stays accessible through `/bg` if Code Mode turns off. The Merger keeps its fixed tool set.
 
+**Code Mode only for OpenAI models** is on by default. If the first message uses any model from `openai` or `openai-codex`, the session uses Code Mode only, even without MCP servers. Other sessions use the general mode below. Switching models later does not change either choice. Turn off this option to use the general mode for all new sessions.
+
 | Mode | How the model calls tools |
 |---|---|
 | Off | Call tools directly. MCP servers and individual tools configured for Code Mode use tool search instead. Direct and hidden exposures stay unchanged. |
@@ -25,6 +27,10 @@ Choose a default for new Direct and Compile sessions in **Settings → Harness**
 | Code Mode only | Call direct tools through JavaScript. Pi hides their separate declarations and lists them in the script instructions. |
 
 Pi’s optional `grep`, `find` and `ls` tools are available but inactive by default. Enable them through Pi’s `defaultTools`, `--tools` or an extension. Explicit tool exclusions and the Planner’s write setting still apply inside scripts.
+
+The Harness modes control Pi’s built-in script tool. If an extension replaces `codemode`, Pi uses the extension’s activation rules and instructions, even in Off mode. Use `--exclude-tools codemode` to exclude the name entirely. Existing background jobs remain accessible through `/bg` until they finish.
+
+In Auto, if an extension turns off only Code Mode, eligible MCP tools remain available through tool search. If the extension narrows the selection further or removes both discovery tools, Piⁿ respects that selection for the request. An extension that replaces `/mcp` manages its own connections.
 
 The Harness panel previews MCP settings without connecting to servers. In Auto mode, setting `autoEnableCodemode` to `false` in `mcp.json` defaults servers to tool search and preserves explicit `exposure` and `toolExposure` rules.
 

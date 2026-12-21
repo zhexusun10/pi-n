@@ -85,6 +85,7 @@ function Fixture() {
       const ordinal = messages.filter(message => message.text === text).length;
       setMessages(previous => [...previous, { id: `msg-${options?.requestId ?? ordinal}`, role: "user", text, node: "task", runId: "steer-run",
         delivery: "steered", executionId: "exec", steerRequestId: options?.requestId, steerOrdinal: ordinal, inlineSteerOrdinal: ordinal,
+        animateAppear: true,
         images: options?.images, files: options?.files?.map(file => ({ name: file.name, size: file.size, type: file.type })) }]);
       setEvents(previous => [...previous, { type: "steered", sequence: previous.length + 1, timestamp: Date.now(),
         node: "task", execution_id: "exec", instruction: text, request_id: options?.requestId, images: options?.images }]);

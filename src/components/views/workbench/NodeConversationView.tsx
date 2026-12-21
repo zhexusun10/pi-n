@@ -7,6 +7,7 @@ import type {
 } from "../../../types";
 import type { ConfirmModalState } from "../../modals/ConfirmModal";
 import { PromptBox, type PromptBoxSubmitOptions } from "../../ui/chatgpt-prompt-input";
+import { AnimatedUserTurn } from "../../AnimatedUserTurn";
 import { EditableUserBubble } from "../ChatBubbles";
 import { NodeTaskCard } from "../NodeTaskCard";
 import { ExecutionTranscript, ExecutionTranscriptPlaceholder } from "../../ExecutionTranscript";
@@ -302,7 +303,8 @@ export const NodeConversationView: React.FC<NodeConversationViewProps> = ({
           return (
             <React.Fragment key={turn.id}>
               {turn.userMessage && (
-                <div className={`chat-message-row user${turn.isInitial ? "" : " planner-follow-up"}`}>
+                <AnimatedUserTurn id={turn.userMessage.id} animateAppear={turn.userMessage.animateAppear}
+                  className={`chat-message-row user${turn.isInitial ? "" : " planner-follow-up"}`}>
                   <EditableUserBubble
                     text={turn.userMessage.text.replace(/^\[@[^\]]+\]\s*/, "").trim()}
                     timestamp={turn.userMessage.timestamp}
@@ -321,7 +323,7 @@ export const NodeConversationView: React.FC<NodeConversationViewProps> = ({
                     currentVersionIndex={turn.userMessage.currentVersionIndex}
                     onSwitchVersion={(idx) => onSwitchMessageVersion?.(turn.userMessage!, idx)}
                   />
-                </div>
+                </AnimatedUserTurn>
               )}
               {turn.executions.map((exec) => {
                 const isExpanded = !showExecutionRecords || isAttemptExpanded(exec, latestId);

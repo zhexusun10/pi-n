@@ -495,7 +495,10 @@ test("a partially loaded transcript never rolls back a repeated consumed steer",
   const config = { repository: "/a", model: "test/old", thinkingLevel: "medium", maxParallel: 1, maxFeedback: 0, autoApprove: false };
   const line = (role, text) => JSON.stringify({ type: "message_end", message: { role, content: [{ type: "text", text }] } }) + "\n";
   const output = line("assistant", "Opening answer") + line("user", "again") +
-    ["first", "second", "third"].map(index => line("assistant", `${index} ${"x".repeat(250_000)}`)).join("") +
+    // Keep the tail boundary between identical turns without laying out 750k unbroken glyphs.
+    ["first", "second", "third"].map(index => JSON.stringify({ type: "message_end", padding: "x".repeat(250_000),
+      message: { role: "assistant", content: [{ type: "text", text: `${index} ${"Line of history.\n\n".repeat(60)}` }] },
+    }) + "\n").join("") +
     line("user", "again") + line("assistant", "Tail visible reply");
   const bytes = Buffer.from(output);
   const live = { id: "live-exec", node: "task", status: "running", revision: 1, attempt: 1, sessionId: "s", worktree: "/a", before: "", after: null, startedAt: 1, completedAt: null, output: "", outputBytes: bytes.length };
@@ -798,10 +801,8 @@ for (const kind of ["publication", "node"]) {
     const showInitialOutput = async () => {
       // A failed predecessor defaults to collapsed after a continuation starts.
       // This test inspects ordering, so explicitly open that retained history.
-      if (current.mergers.length > 1) {
-        const expand = page.locator('.session-label-toggle[aria-expanded="false"]').filter({ hasText: "#1" });
-        if (await expand.count()) await expand.click();
-      }
+      const expand = page.locator('.session-label-toggle[aria-expanded="false"]').filter({ hasText: "#1" });
+      if (await expand.count()) await expand.click();
       await page.getByText("Initial merger output", { exact: true }).waitFor();
     };
     const openMerger = async () => {
@@ -831,6 +832,7 @@ for (const kind of ["publication", "node"]) {
       await composer.press("Enter");
       // Optimistic turn must stay below the initial merger output before the RPC resolves.
       await page.getByText("Follow-up merger instruction", { exact: true }).waitFor();
+      await showInitialOutput();
       await assertOrder(["Initial merger output", "Follow-up merger instruction"], "optimistic follow-up stays below initial merger output");
 
       continueGate.resolve();
@@ -874,6 +876,9 @@ for (const kind of ["publication", "node"]) {
       await editor.fill("Edited merger instruction");
       await editor.press("Enter");
       await editor.waitFor({ state: "hidden" });
+      // While submitting, the editor previews the new text in the original row.
+      // Wait for the receipt to restore that row before checking the new steer.
+      await page.getByText("Steer running continuation", { exact: true }).waitFor();
       await page.getByText("Edited merger instruction", { exact: true }).waitFor();
       const sends = current.events.filter(event => event.type === "steered" && event.request_id);
       assert.equal(new Set(sends.map(event => event.request_id)).size, 2);

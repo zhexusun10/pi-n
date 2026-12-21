@@ -1624,18 +1624,9 @@ fn strip_ansi_sgr(input: &str) -> String {
     out
 }
 
-/// Remove attached file XML payloads, managed attachment path mentions, and
-/// internal steer markers from stored user message text so only the user's own
-/// message text is searched.
+/// Strip attachment payloads and managed paths, never quoted queue markers.
 fn clean_user_message(raw: &str) -> String {
     let mut text = raw.trim();
-
-    // Strip trailing `<pi-n-steer-id>...</pi-n-steer-id>` if present.
-    if let Some(idx) = text.rfind("<pi-n-steer-id>") {
-        if text[idx..].ends_with("</pi-n-steer-id>") {
-            text = text[..idx].trim_end();
-        }
-    }
 
     // Strip leading `[@node]` prefix if present.
     if let Some(rest) = text.strip_prefix("[@") {

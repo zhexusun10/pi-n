@@ -61,6 +61,7 @@ async function app(handler, projects = [{ id: repository, path: repository, name
     calls.push({ command, body });
     if (await handler(route, command, body)) return;
     const defaults = { bootstrap, history: fast, snapshot: fast, load_run: fast, snapshot_if_changed: { version: "fixed", snapshot: null },
+      conversation_revisions: body.runIds?.map(() => 0),
       get_execution_output: { runId: body.runId, executionId: body.executionId, content: "", startOffset: 0,
         nextOffset: 0, totalBytes: 0, complete: true, status: "completed" },
       get_file_changes: { runId: body.runId, executionId: null, executionIds: body.executionIds ?? null,
@@ -348,8 +349,8 @@ test("Integrations enables optional ACP without installing T3, copies the comman
     await nav.click();
     const card = page.getByRole('region', { name: 'Integrations' });
     assert.equal(await card.evaluate(section => section.previousElementSibling?.getAttribute('aria-labelledby')), 'autostart-settings-title');
-    assert.match(await card.innerText(), /Compile shows only the Planner conversation and automatically approves and runs graphs/);
     const toggle = card.getByRole('checkbox', { name: 'Enable ACP access' });
+    assert.equal(await toggle.evaluate(input => input.labels[0].innerText.trim()), 'Enable ACP access');
     await until(() => toggle.isEnabled());
     assert.equal(await toggle.isChecked(), false);
     assert.equal(await card.getByRole('combobox').count(), 0);
@@ -471,8 +472,8 @@ test("Settings dropdowns close on a second click without changing the selection"
   } finally { await context.close(); }
 });
 
-test("Harness offers four Code Mode options and persists the selection across Settings reopens", async () => {
-  let codeMode;
+test("Harness offers four Code Mode options and persists the OpenAI override independently across Settings reopens", async () => {
+  let codeMode, openaiCodeModeOnly;
   const writes = [];
   const refresh = Promise.withResolvers();
   let failDiscovery = false;
@@ -494,12 +495,15 @@ test("Harness offers four Code Mode options and persists the selection across Se
         ] } } });
       return true;
     }
-    if (body.operation === "set_enabled") {
+    if (body.operation === "set_enabled" && body.id === "pi-n:openai-codemode-only") {
+      assert.equal(body.codeMode, undefined);
+      openaiCodeModeOnly = body.enabled;
+    } else if (body.operation === "set_enabled") {
       assert.equal(body.id, "pi-n:mcp-auto-codemode");
       writes.push([body.codeMode, body.enabled]);
       codeMode = body.codeMode;
     }
-    await route.fulfill({ json: { result: { extensions: [], mcpAutoCodemode: codeMode !== "off", codeMode } } });
+    await route.fulfill({ json: { result: { extensions: [], mcpAutoCodemode: codeMode !== "off", codeMode, openaiCodeModeOnly } } });
     return true;
   });
   try {
@@ -507,6 +511,10 @@ test("Harness offers four Code Mode options and persists the selection across Se
     await page.getByRole("navigation").getByRole("button", { name: "Harness", exact: true }).click();
     const harness = page.getByRole("region", { name: "Harness settings" });
     await harness.getByRole("heading", { name: "Project MCP servers", exact: true }).waitFor();
+    const override = harness.getByRole("checkbox", { name: "Code Mode only for OpenAI models" });
+    assert.equal(await override.isChecked(), true);
+    await override.uncheck();
+    await until(async () => openaiCodeModeOnly === false && await override.isEnabled());
     const field = harness.getByRole("combobox", { name: "Code Mode" });
     assert.equal(await field.innerText(), "Auto");
     const description = harness.locator(".settings-select-row small");
@@ -554,6 +562,10 @@ test("Harness offers four Code Mode options and persists the selection across Se
     await page.locator(".settings-modal").getByRole("button", { name: "Cancel", exact: true }).click();
     await page.locator(".settings-modal").waitFor({ state: "detached" });
     await openSettings(page);
+    assert.equal(await field.innerText(), "Code Mode only");
+    assert.equal(await override.isChecked(), false);
+    await override.check();
+    await until(async () => openaiCodeModeOnly === true && await override.isEnabled());
     assert.equal(await field.innerText(), "Code Mode only");
   } finally { refresh.resolve(); await context.close(); }
 });
@@ -1371,7 +1383,7 @@ test("sidebar keeps the live dot through planning, follow-ups and standalone Mer
 test("sidebar shows the pulse immediately on submit, clears it on detached completion, and keeps scrollable cards unclipped", { timeout: 30_000 }, async () => {
   let releasePlan;
   const planGate = new Promise(resolve => { releasePlan = resolve; });
-  const manySummaries = Array.from({ length: 18 }, (_, i) => ({
+  const manySummaries = Array.from({ length: 50 }, (_, i) => ({
     runId: `hist-${i}`,
     repository,
     title: `Conversation card ${i} with a longer title to verify layout and scrolling`,
@@ -3187,8 +3199,13 @@ test("home and workbench sends show the bubble without a flight overlay", { time
     };
     await send(".landing-screen textarea", first);
     const workbench = await page.locator(".workbench").elementHandle();
+    const openingFade = () => page.locator(".conversation-ready").evaluate(el =>
+      parseFloat(getComputedStyle(el).transitionDuration));
+    const duration = await openingFade();
+    assert.equal(duration, 0.3, "the opening message shares the 300ms follow-up fade");
     release();
     await page.locator('[data-run-id="fresh"]').waitFor();
+    assert.equal(await openingFade(), duration, "confirming the run must not change its entrance timing");
     await send(".pane-bottom-chat textarea", "Next turn");
     assert.ok(await workbench.evaluate(el => el.isConnected), "a follow-up must not remount the workbench");
     assert.equal(await page.evaluate(() => window.sawFlight), false);

@@ -31,7 +31,6 @@ delete process.env.PI_N_AGENT_KIND;
 delete process.env.PI_N_EXECUTION_KIND;
 delete process.env.PI_N_ORIGINAL_ROOT;
 delete process.env.PI_N_SOURCE_ALIAS;
-process.env.PI_N_PLANNER_WRITE_TOOLS = "true";
 // Planner behavior must not depend on the host's feedback retry setting.
 process.env.PI_N_MAX_FEEDBACK = "0";
 writeFileSync(process.env.PI_N_GRAPH_PATH, JSON.stringify({ nodes: [], edges: [] }));
@@ -126,7 +125,19 @@ function graphResult(response: any) {
 }
 
 try {
-  const adapterPath = join(source, "engine/prompt-extension.ts");
+  async function loadWorkspace(paths: string[] = []) {
+    const adapterPath = join(source, "engine/prompt-extension.ts");
+    const loaded = await loadExtensions([...paths, adapterPath], repository);
+    // In production Pi resolves the registry and project settings before
+    // session_start. This standalone fixture has no enclosing session.
+    loaded.runtime.getSettings = () => ({});
+    loaded.runtime.getAllTools = () => ["bash", "read", "write", "edit", "find", "grep", "ls"]
+      .map(name => ({ name, sourceInfo: { source: "builtin" } })) as ReturnType<typeof loaded.runtime.getAllTools>;
+    for (const hook of loaded.extensions.at(-1)?.handlers.get("session_start") ?? []) {
+      await hook({ type: "session_start", reason: "startup" }, { sessionManager: { getBranch: () => [] } });
+    }
+    return loaded;
+  }
   // Opt-in is independent of the retry budget. Recreate the extension in both
   // directions, as cold and prepared Planner launches do for each turn.
   for (const enabled of [undefined, "true", "false", "true", undefined]) {
@@ -245,7 +256,7 @@ try {
   }
   process.env.PI_N_FEEDBACK_ENABLED = "true";
   writeFileSync(process.env.PI_N_GRAPH_PATH!, JSON.stringify({ nodes: [], edges: [] }));
-  const loaded = await loadExtensions([join(source, "backend/resources/planner.ts"), adapterPath], repository);
+  const loaded = await loadWorkspace([join(source, "backend/resources/planner.ts")]);
   assert.deepEqual(loaded.errors, []);
   const plannerTools = loaded.extensions[1].tools;
   assert.deepEqual([...plannerTools.keys()].sort(), ["bash", "edit", "find", "grep", "ls", "read", "write"]);
@@ -1851,7 +1862,7 @@ fn main() {
   // Graph mutations remain self-contained; the shared adapter owns read/bash/write/edit.
   process.env.PI_N_MODE = "planner";
   writeFileSync(join(root, "pi-n-planner.ts"), readFileSync(join(source, "backend/resources/planner.ts")));
-  const extracted = await loadExtensions([join(root, "pi-n-planner.ts"), adapterPath], repository);
+  const extracted = await loadWorkspace([join(root, "pi-n-planner.ts")]);
   assert.deepEqual(extracted.errors, []);
   assert.deepEqual([...extracted.extensions[0].tools.keys()].sort(), ["edit_graph", "read_graph"]);
   const listed = await extracted.extensions[1].tools.get("bash")!.definition.execute("extracted", { command: "ls" }, undefined, undefined, context);
@@ -1867,7 +1878,7 @@ fn main() {
   // Merger uses the same namespace without the Planner extension.
   {
     process.env.PI_N_MODE = "merger";
-    const roleExtension = await loadExtensions([adapterPath], repository);
+    const roleExtension = await loadWorkspace();
     assert.deepEqual(roleExtension.errors, []);
     const hooks = roleExtension.extensions[0].handlers;
     assert.equal(hooks.has("before_agent_start"), true, "Execution roles receive the relative-path convention");
@@ -1882,10 +1893,10 @@ fn main() {
   }
   // Exercise the production node adapter with real read/write/edit/bash tools.
   process.env.PI_N_MODE = "node";
-  const worker = await loadExtensions([adapterPath], repository);
+  const worker = await loadWorkspace();
   assert.deepEqual(worker.errors, []);
   const workerExtension = worker.extensions[0];
-  assert.deepEqual([...workerExtension.tools.keys()].sort(), ["bash"], "Without a graph binding the node adapter registers only Bash; Pi owns the native file tools");
+  assert.deepEqual([...workerExtension.tools.keys()].sort(), ["bash", "write"], "Source nodes adapt Bash and track writes");
   const workerOptions = normalizeBuildSystemPromptOptions({ customPrompt: "base", cwd: repository });
   const workerAddendum = workerOptions.appendSystemPrompt;
   assert.equal(await workerExtension.handlers.get("before_agent_start")![0]({ systemPromptOptions: workerOptions }), undefined);
@@ -1932,7 +1943,7 @@ fn main() {
   // Ordinary shell programs must have native semantics, for Node and Merger.
   for (const mode of ["node", "merger"]) {
     process.env.PI_N_MODE = mode;
-    const loaded = await loadExtensions([adapterPath], repository);
+    const loaded = await loadWorkspace();
     assert.deepEqual(loaded.errors, []);
     const adapter = loaded.extensions[0];
     assert.equal(adapter.handlers.has("tool_call"), false, "No implicit shell command rewriting");

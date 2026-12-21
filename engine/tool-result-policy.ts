@@ -3,7 +3,7 @@ import { isDeepStrictEqual } from 'node:util';
 import type { AgentSession, AgentToolResult } from './pi-compat.ts';
 import type { CallBinding } from './tool-call-identity.ts';
 import type { JobNotice } from './job-events.ts';
-import { executionFacts, resolveResult, type ExecutionFacts } from './tool-outcome.ts';
+import { executionFacts, isWorkspaceTool, resolveResult, type ExecutionFacts } from './tool-outcome.ts';
 
 type Agent = AgentSession['agent'];
 type Runner = AgentSession['extensionRunner'];
@@ -17,10 +17,18 @@ export type Promote = (binding: CallBinding, context: Prepared) => Finalize;
 // A result owns at most its immediate runner emission. Nested calls, recursive
 // emissions (even with the same ID) and new agent loops have separate owners.
 type Invocation = { runner: Runner; manager: object; id: string; parent?: string; binding?: CallBinding; failed: boolean };
-const phase = new AsyncLocalStorage<{ invocation?: Invocation; emitting?: boolean }>();
-export const nestedExecution = <T>(run: () => T) => phase.run({}, run);
+type NestedOwner = { manager: object; binding: CallBinding };
+const phase = new AsyncLocalStorage<{ invocation?: Invocation; emitting?: boolean; root?: NestedOwner }>();
+export const nestedExecution = <T>(root: NestedOwner, run: () => T) => phase.run({ root }, run);
 export const newAgentExecution = <T>(run: () => T) => phase.exit(run);
 export const inToolPhase = () => phase.getStore() !== undefined;
+
+// A child can finish after the next reply reused its parent's provider ID.
+// Its executor, result handlers and subscribers belong to the same dispatch.
+export function nestedBinding(manager: object) {
+  const root = phase.getStore()?.root;
+  if (root && root.manager === manager) return root.binding;
+}
 
 export function promotedBinding(manager: object | undefined, id: string) {
   const current = phase.getStore()?.invocation;
@@ -91,11 +99,13 @@ const editedBodies = new WeakSet<object>();
 
 // Pi allows message_end to replace details, not just add keys. Restore only
 // the facts already published by this tool, including their absence.
-function editedDetails(message: ToolMessage, replacement: ToolMessage): ToolMessage['details'] {
-  const { toolName, details } = message;
+function editedDetails(message: ToolMessage, replacement: ToolMessage, custom: boolean): ToolMessage['details'] {
+  const { details } = message;
+  const toolName = custom ? undefined : message.toolName;
   const reserved = (key: string) => /^piN[A-Z]/.test(key) || key === 'truncation' || key === 'displayTruncated' ||
+    ((message.toolName === 'bash' || message.toolName === 'codemode') && key === 'backgroundStatus') ||
     ((toolName === 'bash' || toolName === 'codemode') &&
-      ['jobId', 'backgroundStatus', 'fullOutputPath', 'fullOutputError'].includes(key)) ||
+      ['jobId', 'fullOutputPath', 'fullOutputError'].includes(key)) ||
     (toolName === 'bash' && ['exitCode', 'bashStatus', 'command', 'truncated'].includes(key)) ||
     (toolName === 'codemode' && key === 'calls') ||
     (toolName === 'edit' && ['diff', 'patch', 'firstChangedLine'].includes(key));
@@ -115,7 +125,7 @@ function editedDetails(message: ToolMessage, replacement: ToolMessage): ToolMess
 
 // Pi chains replacements in extension order. Identity, verdict, nested calls,
 // charges and job acknowledgements have already been committed.
-export async function editToolMessage(message: ToolMessage | JobNotice, edit: MessageEnd) {
+export async function editToolMessage(message: ToolMessage | JobNotice, edit: MessageEnd, custom = false) {
   const replacement = await edit({ type: 'message_end', message: structuredClone(message) });
   if (!replacement || replacement.role !== message.role) return;
   let content: ToolMessage['content'];
@@ -131,7 +141,7 @@ export async function editToolMessage(message: ToolMessage | JobNotice, edit: Me
   }
   const changed = !isDeepStrictEqual(content, message.content);
   if (message.role === 'toolResult' && replacement.role === 'toolResult') {
-    const details = editedDetails(message, replacement);
+    const details = editedDetails(message, replacement, custom);
     if (!changed && isDeepStrictEqual(details, message.details)) return;
     if (changed) editedBodies.add(content);
     return { ...message, content, details };
@@ -152,6 +162,26 @@ export function bindToolResults(session: AgentSession, applies: () => boolean) {
   const commits = new WeakMap<Result['content'], { snapshot: Result; failed: boolean }>();
   const nestedUsage = new WeakSet<object>();
   const settledFailures = new WeakSet<object>();
+  // Pi snapshots the executable tools in prepareRequest. An extension
+  // registering a replacement during streaming affects the next request.
+  // Nested calls resolve against the live registry at their own dispatch.
+  const special = ['bash', 'codemode', 'write', 'edit'];
+  const builtin = new Set(session.getAllTools().filter(t => special.includes(t.name) && t.sourceInfo.source === 'builtin')
+    .map(t => session.getToolDefinition(t.name)?.execute));
+  function isReplacement(name: string) {
+    if (!special.includes(name)) return false;
+    const tool = session.getToolDefinition(name);
+    return !!tool && !isWorkspaceTool(tool) && !builtin.has(tool.execute);
+  }
+  const prepare = agent.prepareRequest;
+  const replacements = new Set<string>();
+  const capture: NonNullable<Agent['prepareRequest']> = (request, signal) => {
+    if (applies()) {
+      replacements.clear();
+      for (const name of special) if (isReplacement(name)) replacements.add(name);
+    }
+    return prepare?.(request, signal);
+  };
   // Only the RPC execution event needs this bit. Never trust a filter's
   // details or attach the flag to Pi's saved or model-facing error result.
   const appliedMutations = new WeakMap<object, string>();
@@ -175,7 +205,7 @@ export function bindToolResults(session: AgentSession, applies: () => boolean) {
       const original = source();
       if (original && !nestedUsage.has(original)) usage = checkedUsage(JSON.parse(JSON.stringify(original)));
       if (current()) {
-        const result = await phase.run({ invocation, emitting }, run);
+        const result = await phase.run({ root: phase.getStore()?.root, invocation, emitting }, run);
         if (!invocation.failed && current()) return { result, failed: false };
       }
     } catch {
@@ -197,7 +227,7 @@ export function bindToolResults(session: AgentSession, applies: () => boolean) {
       // from this exact SDK dispatch into the extension call, once.
       if (owner.invocation.parent !== undefined) event = { ...event, parentToolCallId: owner.invocation.parent };
       // Already inside the agent or promoted callback. Don't filter twice.
-      try { return await phase.run({ invocation: owner.invocation, emitting: true }, run); }
+      try { return await phase.run({ ...owner, emitting: true }, run); }
       catch (error) {
         // A host afterToolCall can catch the rejection and return its own patch.
         owner.invocation.failed = true;
@@ -210,12 +240,13 @@ export function bindToolResults(session: AgentSession, applies: () => boolean) {
   // Inline, nested and detached calls share this exact transaction. Observe
   // the native result before any handler can mutate it, then decide once.
   const finalize = async (context: ResultContext, signal: AbortSignal | undefined,
-    scope: { parent?: string; binding?: CallBinding; execution?: ExecutionFacts } = {}) => {
+    scope: { parent?: string; binding?: CallBinding; execution?: ExecutionFacts; replacement?: boolean } = {}) => {
     const { toolCall, isError } = context;
     let execution = scope.execution;
     const filtered = await process(toolCall, () => context.result.usage, async () => {
       execution ??= executionFacts(toolCall.name, context.result, isError, {
         forwarded: settledFailures.has(context.result.content), aborted: !!signal?.aborted,
+        replacement: scope.replacement ?? replacements.has(toolCall.name),
       });
       return snapshotResult(context.result, await after?.(context, signal), nestedUsage);
     }, scope);
@@ -229,7 +260,7 @@ export function bindToolResults(session: AgentSession, applies: () => boolean) {
       commits.set(result.content, { snapshot: result, failed: filtered.failed });
     }
     // A rejected review cannot undo a committed file mutation.
-    if (decision.execution.status === 'completed' && decision.verdict === 'failed' &&
+    if (!decision.execution.replacement && decision.execution.status === 'completed' && decision.verdict === 'failed' &&
         (toolCall.name === 'write' || toolCall.name === 'edit')) {
       appliedMutations.set(result.content, toolCall.id);
     }
@@ -247,11 +278,15 @@ export function bindToolResults(session: AgentSession, applies: () => boolean) {
       finalize({ ...context, result, isError: !!result.isError }, signal, { binding, execution });
   };
   runner.emitToolResult = guarded;
+  agent.prepareRequest = capture;
   agent.afterToolCall = complete;
   return {
     promote,
-    nested: async (context: ResultContext, parent: string, signal?: AbortSignal) =>
-      (await finalize(context, signal, { parent })).result,
+    replaced: (name: string) => replacements.has(name),
+    nested(name: string, parent: string): After {
+      const replacement = isReplacement(name);
+      return async (context, signal) => (await finalize(context, signal, { parent, replacement })).result;
+    },
     fileMutationApplied(result: Result, id: string) {
       return appliedMutations.get(result?.content) === id;
     },
@@ -278,6 +313,7 @@ export function bindToolResults(session: AgentSession, applies: () => boolean) {
       active = false;
       unsubscribe();
       if (runner.emitToolResult === guarded) runner.emitToolResult = emit;
+      if (agent.prepareRequest === capture) agent.prepareRequest = prepare;
       if (agent.afterToolCall === complete) agent.afterToolCall = after;
     },
   };

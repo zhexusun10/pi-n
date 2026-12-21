@@ -127,7 +127,7 @@ fn run_planner(
             task: &crate::engine::rpc_prompt(&task, turn.input.request.literal_slash),
             session_dir: &session.directory,
             extension: Some(&lifecycle.service.extension),
-            tools: Some("edit_graph,read_graph,read,bash,write,edit"),
+            tools: None,
             session_id: Some(&session.id),
             extra_args,
             environment,

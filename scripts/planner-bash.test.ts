@@ -6,21 +6,22 @@ import { mkdtemp, mkdir, readFile, realpath, rm, writeFile } from 'node:fs/promi
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { createBashToolDefinition } from '../engine/pi-compat.ts';
+import { createBashTimeoutBridge, createBashToolDefinition, loadBundledSimpleTimeout } from '../engine/pi-compat.ts';
 import { scrubModelShellEnvironment } from '../engine/launch-binding.mjs';
-import workspacePolicy from '../engine/prompt-extension.ts';
+import workspacePolicy, { createWorkspacePolicy } from '../engine/prompt-extension.ts';
 import { loadExtensions } from '../pi/packages/coding-agent/src/core/extensions/loader.ts';
 import { buildSystemPrompt, normalizeBuildSystemPromptOptions } from '../pi/packages/coding-agent/src/core/system-prompt.ts';
 import { getShellConfig } from '../pi/packages/coding-agent/src/utils/shell.ts';
 
 const root = resolve('.');
+const builtins = (...names: string[]) => names.map(name => ({ name, sourceInfo: { source: 'builtin' } }));
 const quote = (value: string) => `'${value.replaceAll("'", "'\\''")}'`;
 const shellPath = (value: string) => process.platform === 'win32' ? value.replaceAll('\\', '/') : value;
-const text = (result: any) => result.content.filter((part: any) => part.type === 'text').map((part: any) => part.text).join('\n');
+const text = (result: any): string => result.content.filter((part: any) => part.type === 'text').map((part: any) => part.text).join('\n');
 
-async function plannerTools(source: string, workspace = source, writeTools = true) {
+async function plannerTools(source: string, workspace = source) {
   const previous = process.cwd();
-  const keys = ['PI_N_MODE', 'PI_N_AGENT_KIND', 'PI_N_EXECUTION_KIND', 'PI_N_ORIGINAL_ROOT', 'PI_N_SOURCE_ALIAS', 'PI_N_LAUNCH_BINDING', 'PI_N_PLANNER_WRITE_TOOLS'];
+  const keys = ['PI_N_MODE', 'PI_N_AGENT_KIND', 'PI_N_EXECUTION_KIND', 'PI_N_ORIGINAL_ROOT', 'PI_N_SOURCE_ALIAS', 'PI_N_LAUNCH_BINDING'];
   const environment = Object.fromEntries(keys.map(key => [key, process.env[key]]));
   try {
     process.chdir(workspace);
@@ -28,7 +29,7 @@ async function plannerTools(source: string, workspace = source, writeTools = tru
     // Windows); capture that exact spelling for prompt/history inputs.
     const boundCwd = process.cwd();
     Object.assign(process.env, { PI_N_MODE: 'planner', PI_N_EXECUTION_KIND: workspace === source ? 'source' : 'graph',
-      PI_N_ORIGINAL_ROOT: source, PI_N_SOURCE_ALIAS: source, PI_N_PLANNER_WRITE_TOOLS: String(writeTools) });
+      PI_N_ORIGINAL_ROOT: source, PI_N_SOURCE_ALIAS: source });
     delete process.env.PI_N_AGENT_KIND;
     delete process.env.PI_N_LAUNCH_BINDING;
     const loaded = await loadExtensions([join(root, 'backend/resources/planner.ts')], workspace);
@@ -36,14 +37,13 @@ async function plannerTools(source: string, workspace = source, writeTools = tru
     const tools = new Map<string, any>([...loaded.extensions[0].tools].map(([name, tool]) => [name, tool.definition]));
     const hooks = new Map<string, any[]>();
     workspacePolicy({
+      getAllTools: () => builtins('bash', 'read', 'edit', 'write', 'find', 'ls', 'grep'),
       registerTool(tool: any) { assert.ok(!tools.has(tool.name), 'one owner per tool'); tools.set(tool.name, tool); },
       on(name: string, hook: any) { hooks.set(name, [...(hooks.get(name) ?? []), hook]); },
-    } as any);
+    } as any, 'bound');
     const names = [...tools.keys()].sort();
-    assert.deepEqual(names.filter(name => tools.get(name).defaultActive === false), ['find', 'grep', 'ls']);
-    assert.deepEqual(names.filter(name => tools.get(name).defaultActive !== false), writeTools
-      ? ['bash', 'edit', 'edit_graph', 'read', 'read_graph', 'write']
-      : ['bash', 'edit_graph', 'read', 'read_graph'], 'the setting controls only write/edit mounting');
+    assert.deepEqual(names.filter(name => tools.get(name).defaultActive === false), ['bash', 'edit', 'find', 'grep', 'ls', 'read', 'write']);
+    assert.deepEqual(names.filter(name => tools.get(name).defaultActive !== false), ['edit_graph', 'read_graph']);
     // ctx.cwd mirrors what production Pi passes to tools: its own process.cwd().
     return { boundCwd, tools, hooks, context: { cwd: boundCwd, sessionManager: { getSessionId: () => 'planner-test', getSessionFile: () => undefined } } as any };
   } finally {
@@ -58,32 +58,166 @@ test('Serial and Node Agent identities select different Bash implementations at 
   const keys = ['PI_N_MODE', 'PI_N_AGENT_KIND', 'PI_N_EXECUTION_KIND', 'PI_N_CONTINUE_INTERRUPTED', 'PI_N_LAUNCH_BINDING'];
   const previous = Object.fromEntries(keys.map(key => [key, process.env[key]]));
   try {
+    for (const key of keys) delete process.env[key];
+    workspacePolicy({ registerTool() { assert.fail('unmanaged Pi has no workspace adapters'); }, on() {} } as any, 'bound');
     Object.assign(process.env, { PI_N_MODE: 'node', PI_N_EXECUTION_KIND: 'source', PI_N_CONTINUE_INTERRUPTED: 'false' });
-    delete process.env.PI_N_LAUNCH_BINDING;
     for (const [agentKind, adapted] of [['serial', false], ['node', true]] as const) {
       process.env.PI_N_AGENT_KIND = agentKind;
       const tools: string[] = [];
-      const hooks = new Map<string, unknown[]>();
+      const hooks = new Map<string, Array<(event: unknown, ctx: unknown) => unknown>>();
       workspacePolicy({
+        getAllTools: () => builtins('bash'),
         registerTool(tool: { name: string }) { tools.push(tool.name); },
-        on(name: string, handler: unknown) { hooks.set(name, [...(hooks.get(name) ?? []), handler]); },
-      } as any);
+        on(name: string, handler: (event: unknown, ctx: unknown) => unknown) { hooks.set(name, [...(hooks.get(name) ?? []), handler]); },
+      } as any, 'bound');
       assert.deepEqual(tools, adapted ? ['bash'] : []);
       assert.equal(hooks.has('user_bash'), false);
-      // Direct (source) mode registers the passive file-evidence observer for both
-      // Serial and Node agents; only Node adds the Bash exit-code tool_result hook.
-      const toolResultHooks = hooks.get('tool_result') ?? [];
-      assert.equal(toolResultHooks.length, adapted ? 2 : 1);
-      const bashHookResults = await Promise.all(toolResultHooks.map(hook =>
-        (hook as (event: any, ctx: any) => Promise<unknown>)(
-          { toolName: 'bash', toolCallId: 'probe', input: { command: 'echo hi' }, details: {}, isError: false },
-          { mode: 'rpc' },
-        )));
-      assert.equal(bashHookResults.some(Boolean), adapted);
+      // Source file evidence is passive. A Bash result supplied by another
+      // extension retains its own metadata.
+      const event = { toolName: 'bash', toolCallId: 'probe', input: { command: 'echo hi' },
+        details: { exitCode: 13, command: 'remote', truncated: true }, isError: true };
+      for (const hook of hooks.get('tool_result') ?? []) {
+        assert.equal(await hook(event, { mode: 'rpc' }), undefined);
+      }
+      assert.deepEqual(event.details, { exitCode: 13, command: 'remote', truncated: true });
     }
   } finally {
     for (const [key, value] of Object.entries(previous)) {
       if (value === undefined) delete process.env[key]; else process.env[key] = value;
+    }
+  }
+});
+
+test('managed Bash preserves Pi shell settings and tool selection across Code Mode changes', { timeout: 30_000 }, async t => {
+  const { createHarness, getToolResult } = await import('../pi/packages/coding-agent/test/suite/harness.ts');
+  const { fauxAssistantMessage, fauxToolCall } = await import('../pi/packages/ai/src/index.ts');
+  const directory = await realpath(await mkdtemp(join(tmpdir(), 'pi-n-bash-settings-')));
+  const keys = ['PI_N_MODE', 'PI_N_AGENT_KIND', 'PI_N_EXECUTION_KIND', 'PI_N_ORIGINAL_ROOT', 'PI_N_SOURCE_ALIAS', 'PI_TIMEOUT_SETTINGS'];
+  const previous = Object.fromEntries(keys.map(key => [key, process.env[key]]));
+  t.after(async () => {
+    for (const [key, value] of Object.entries(previous)) {
+      if (value === undefined) delete process.env[key]; else process.env[key] = value;
+    }
+    await rm(directory, { recursive: true, force: true, maxRetries: 5, retryDelay: 250 });
+  });
+  delete process.env.PI_N_AGENT_KIND;
+  Object.assign(process.env, { PI_N_MODE: 'planner', PI_N_EXECUTION_KIND: 'source', PI_N_ORIGINAL_ROOT: root,
+    PI_N_SOURCE_ALIAS: root, PI_TIMEOUT_SETTINGS: join(directory, 'timeout.json') });
+  for (const plugin of [false, true]) {
+    const bridge = plugin ? createBashTimeoutBridge('planner') : undefined;
+    const h = await createHarness({
+      settings: { shellCommandPrefix: 'printf prefix-' }, initialActiveToolNames: ['read'],
+      extensionFactories: [createWorkspacePolicy(bridge), ...(bridge ? [await loadBundledSimpleTimeout(bridge)] : [])],
+    });
+    const { session, settingsManager } = h;
+    try {
+      await session.bindExtensions({ mode: 'rpc' });
+      const command = 'printf once';
+      const run = () => session.getToolDefinition('bash')!.execute('same', { command }, undefined, undefined,
+        session.extensionRunner.createToolContext('same', undefined));
+      for (const active of bridge ? [false, true, false] : [false]) {
+        bridge?.setCodeMode!(active);
+        assert.deepEqual(session.getActiveToolNames(), ['read']);
+        const result = await run();
+        assert.equal(text(result), 'prefix-once');
+        assert.equal((result.structuredContent as any).output, 'prefix-once');
+        assert.equal((result.details as any).command, command);
+        assert.equal((result.details as any).exitCode, 0);
+      }
+      if (bridge) {
+        session.setActiveToolsByName(['read', 'bash']);
+        h.setResponses([fauxAssistantMessage(fauxToolCall('bash', { command, background: true }), { stopReason: 'toolUse' }),
+          fauxAssistantMessage('done')]);
+        // Keep this quick command inline even on a busy runner.
+        t.mock.timers.enable({ apis: ['setTimeout'] });
+        try {
+          await session.prompt('run', { source: 'rpc' });
+          const log = (getToolResult(h, 'bash').details as any).fullOutputPath;
+          try { assert.equal(await readFile(log, 'utf8'), 'prefix-once'); }
+          finally { await rm(log, { force: true }); }
+        } finally { t.mock.timers.reset(); }
+      }
+      const user = await session.extensionRunner.emitUserBash({ type: 'user_bash', command, cwd: root, excludeFromContext: false });
+      assert.ok(user && 'operations' in user);
+      assert.equal((await session.executeBash(command, undefined, { operations: user.operations })).output, 'prefix-once');
+
+      const missing = join(directory, 'missing-shell');
+      settingsManager.applyOverrides({ shellPath: pathToFileURL(missing).href });
+      await session.bindExtensions({ mode: 'rpc' });
+      await assert.rejects(run, error => error instanceof Error && shellPath(error.message).includes(shellPath(missing)));
+    } finally {
+      await bridge?.jobs?.shutdown();
+      h.cleanup();
+    }
+  }
+});
+
+test('Pi replacements keep Bash, user_bash and file tools without workspace conflicts', async t => {
+  const { createHarness } = await import('../pi/packages/coding-agent/test/suite/harness.ts');
+  const { DefaultResourceLoader } = await import('../pi/packages/coding-agent/src/index.ts');
+  const { isWorkspaceTool } = await import('../engine/tool-outcome.ts');
+  const directory = await realpath(await mkdtemp(join(tmpdir(), 'pi-n-override-tools-')));
+  const previous = { ...process.env };
+  t.after(async () => {
+    for (const key of Object.keys(process.env)) if (!(key in previous)) delete process.env[key];
+    Object.assign(process.env, previous);
+    await rm(directory, { recursive: true, force: true });
+  });
+  Object.assign(process.env, { PI_N_EXECUTION_KIND: 'source', PI_N_ORIGINAL_ROOT: root, PI_N_SOURCE_ALIAS: root,
+    PI_TIMEOUT_SETTINGS: join(directory, 'timeout.json') });
+  for (const role of ['direct', 'planner', 'home'] as const) {
+    process.env.PI_N_MODE = role === 'direct' ? 'node' : 'planner';
+    process.env.PI_N_AGENT_KIND = role === 'direct' ? 'serial' : 'planner';
+    const bridge = createBashTimeoutBridge(role === 'direct' ? 'direct' : 'planner');
+    const policy = createWorkspacePolicy(bridge);
+    const custom = async () => ({ content: [{ type: 'text' as const, text: 'custom' }], details: {} });
+    const names = ['bash', 'read', 'write', 'grep'];
+    let promote: (() => void) | undefined;
+    const loader = new DefaultResourceLoader({
+      cwd: directory, agentDir: directory, noExtensions: true, noSkills: true, noPromptTemplates: true, noThemes: true,
+      extensionFactories: [
+        pi => {
+          for (const name of names) pi.registerTool({ name, label: name, description: name,
+            parameters: { type: 'object', properties: {} }, execute: custom });
+          pi.on('user_bash', () => ({ operations: { async exec(command, _cwd, { onData }) {
+            onData(Buffer.from('custom:' + command));
+            return { exitCode: 0 };
+          } } }));
+        },
+        { name: 'workspace', factory: pi => {
+          if (role === 'home' && !promote) promote = () => policy(pi, 'bound');
+          else policy(pi);
+        } },
+        { name: 'timer', factory: await loadBundledSimpleTimeout(bridge) },
+      ],
+    });
+    await loader.reload();
+    const h = await createHarness({ resourceLoader: loader, excludedToolNames: ['ls'] });
+    try {
+      const { session } = h;
+      await session.bindExtensions({ mode: 'rpc' });
+      promote?.();
+      for (const operation of ['start', 'rebind', 'reload']) {
+        if (operation === 'rebind') await session.bindExtensions({ mode: 'rpc' });
+        if (operation === 'reload') await session.reload();
+        const { errors, extensions } = loader.getExtensions();
+        assert.deepEqual(errors, []);
+        for (const enabled of [true, false]) {
+          bridge.setCodeMode?.(enabled);
+          for (const name of names) {
+            assert.equal(session.getToolDefinition(name)?.execute, custom);
+            assert.equal(extensions.filter(ext => ext.tools.has(name)).length, 1, name);
+          }
+          assert.equal(extensions.some(ext => ext.tools.has('ls')), false);
+          assert.equal(isWorkspaceTool(session.getToolDefinition('edit')), role !== 'direct');
+        }
+        const user = await session.extensionRunner.emitUserBash({ type: 'user_bash', command: 'example', cwd: root, excludeFromContext: false });
+        assert.ok(user && 'operations' in user);
+        assert.equal((await session.executeBash('example', undefined, { operations: user.operations })).output, 'custom:example');
+      }
+    } finally {
+      await bridge.jobs?.shutdown();
+      h.cleanup();
     }
   }
 });
@@ -109,9 +243,10 @@ test('source-direct Graph Node Bash restores its requested cwd after BASH_ENV', 
 
     const tools = new Map<string, any>();
     workspacePolicy({
+      getAllTools: () => builtins('bash'),
       registerTool(tool: any) { tools.set(tool.name, tool); },
       on() {},
-    } as any);
+    } as any, 'bound');
     assert.deepEqual([...tools.keys()], ['bash']);
     const result = await tools.get('bash').execute('source-node-bash-env', {
       command: `printf '%s' "$BASH_ENV_TEST_VALUE"; printf node > source-node-relative.txt`,
@@ -131,13 +266,26 @@ test('source-direct Graph Node Bash restores its requested cwd after BASH_ENV', 
   }
 });
 
-test('Planner can withhold write and edit tools while retaining read and Bash', { timeout: 30_000 }, async () => {
+test('Pi filters excluded Planner adapters and builtins while retaining graph tools, read and Bash', { timeout: 30_000 }, async t => {
+  const { createHarness } = await import('../pi/packages/coding-agent/test/suite/harness.ts');
   const directory = await realpath(await mkdtemp(join(tmpdir(), 'pi-n-planner-files-')));
   try {
     await writeFile(join(directory, 'plan.txt'), 'read-only');
-    const { tools, context } = await plannerTools(directory, directory, false);
-    assert.equal(tools.has('write'), false);
-    assert.equal(tools.has('edit'), false);
+    const { tools, context } = await plannerTools(directory);
+    const h = await createHarness({
+      excludedToolNames: ['write', 'edit'],
+      extensionFactories: [pi => { for (const tool of tools.values()) pi.registerTool(tool); }],
+    });
+    t.after(h.cleanup);
+    await h.session.bindExtensions({ mode: 'rpc' });
+    for (const name of ['read', 'bash', 'read_graph', 'edit_graph']) {
+      assert.ok(h.session.getActiveToolNames().includes(name), name);
+    }
+    h.session.setActiveToolsByName([...h.session.getActiveToolNames(), 'write', 'edit']);
+    for (const name of ['write', 'edit']) {
+      assert.equal(h.session.getToolDefinition(name), undefined);
+      assert.ok(!h.session.getActiveToolNames().includes(name));
+    }
     assert.match(text(await tools.get('ls').execute('list', {}, undefined, undefined, context)), /plan\.txt/);
     assert.equal(text(await tools.get('read').execute('read', { path: './plan.txt' }, undefined, undefined, context)).trim(), 'read-only');
     assert.equal(text(await tools.get('bash').execute('bash', { command: 'printf ready' }, undefined, undefined, context)).trim(), 'ready');
@@ -209,7 +357,7 @@ test('Planner Bash restores the selected workspace after BASH_ENV while retainin
     process.env.BASH_ENV = 'startup-env.sh';
 
     for (const selectedWorkspace of [source, workspace]) {
-      const { tools, context } = await plannerTools(source, selectedWorkspace, false);
+      const { tools, context } = await plannerTools(source, selectedWorkspace);
       const result = await tools.get('bash').execute('bash-env-cwd', {
         command: `printf '%s:%s:%s' "$BASH_ENV_TEST_VALUE" "$(type -t cd)" "$(type -t command)"; printf relative > startup-relative.txt`,
       }, undefined, undefined, context);
@@ -220,7 +368,7 @@ test('Planner Bash restores the selected workspace after BASH_ENV while retainin
 
     // Pi-native Bash (used by Serial) is intentionally not given the workspace
     // adapter's cwd restoration and continues to honor BASH_ENV's native `cd`.
-    const { context } = await plannerTools(source, workspace, false);
+    const { context } = await plannerTools(source, workspace);
     const native = createBashToolDefinition(workspace);
     await native.execute('native-bash-env-cwd', { command: 'printf native > native-relative.txt' }, undefined, undefined, context);
     assert.equal(await readFile(join(startupCwd, 'native-relative.txt'), 'utf8'), 'native');
@@ -285,7 +433,9 @@ test('Planner keeps one visible path namespace across source, different worktree
         if (result?.messages) normalized = result;
       }
       assert.deepEqual(normalized.messages[0], user, 'no extra user instructions');
-      assert.equal(normalized.messages[1].content[0].text.replaceAll('\\', '/'), './value.txt');
+      const block = normalized.messages[1].content[0];
+      assert.ok(typeof block !== 'string');
+      assert.equal(block.text.replaceAll('\\', '/'), './value.txt');
       await assert.rejects(() => read.execute('missing', { path: 'missing.txt' }, undefined, undefined, context),
         (error: Error) => !error.message.includes(workspace) && !error.message.includes(shellPath(workspace))
           && !error.message.includes(boundCwd) && !error.message.includes(shellPath(boundCwd)));
@@ -316,7 +466,7 @@ test('Planner Bash never exposes Pi^n control paths to the model shell', { timeo
     // The host Git credential helper must survive so private-remote auth works.
     process.env.GIT_ASKPASS = 'C:\\ide\\git\\askpass.sh';
     process.env.VSCODE_GIT_ASKPASS_NODE = 'C:\\ide\\node.exe';
-    const { tools, context } = await plannerTools(directory, directory, false);
+    const { tools, context } = await plannerTools(directory);
     const output = text(await tools.get('bash').execute('bash', { command: 'env' }, undefined, undefined, context));
     assert.ok(!/^PI_N_/m.test(output), `model shell leaked Pi^n control variables:\n${output}`);
     assert.ok(!/[\\/]data[\\/]sessions/i.test(output), `model shell leaked the Run data path:\n${output}`);

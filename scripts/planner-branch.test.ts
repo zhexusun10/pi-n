@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { activePlannerOutput, plannerConversationEdits, plannerHistoryIds, plannerTurnIds, reviewPlanningIds } from '../src/lib/plannerOutput.ts';
+import { plannerBranch, plannerLogEnd, plannerReplayEdits } from '../src/lib/plannerHistory.ts';
 import { createPlanningRecovery, planningErrorForDisplay, recoveredPlanningForDisplay, runningPlanningFromSnapshot } from '../src/services/planningRecovery.ts';
 import { defaultConfig, emptySnapshot, type PlanningSummary, type Snapshot } from '../src/types.ts';
 
@@ -33,6 +34,64 @@ test('a recorded Planner cut follows the selected receipt across identical times
   assert.equal(activePlannerOutput(marker(0) + '\n' + retained, edits), marker(0) + '\n' + retained);
   assert.deepEqual(plannerHistoryIds({ events, savedPlannerId: 'abandoned', planning: false, live: false,
     continuation: false, backgroundReview: false, routeType: 'graph' }), ['first', 'replacement']);
+});
+
+test('a Planner inline cut without a queue ID uses the latest byte boundary, never the first untagged user', () => {
+  const marker = JSON.stringify({ type: 'pi_n_planning_source', planningId: 'p', startOffset: 20 });
+  const first = user('same') + '\n原答复🚀\n';
+  const second = user('same') + '\nsecond reply\n';
+  const end = 20 + Buffer.byteLength(first);
+  const cut = (end_offset?: number) => ({ type: 'planner_conversation_edited', old_instruction: 'same',
+    planner_cut: { removed_planning_ids: [], removed_input_sequences: [], prefix: { planning_id: 'p', end_offset } } });
+  const old = cut(end + Buffer.byteLength(second));
+  const log = marker + '\n' + first + second + user('same') + '\nold reply\n';
+  assert.equal(plannerLogEnd(undefined, 'p'), undefined, 'the trace is uncut');
+  for (const endOffset of [end, 0, undefined]) {
+    const branch = plannerBranch([old, cut(endOffset)]);
+    assert.equal(plannerLogEnd(branch, 'p'), endOffset ?? 0);
+    assert.equal(plannerLogEnd(branch, 'unrelated'), undefined);
+    assert.equal(branch.prefixes.get('p')?.unavailable, endOffset === undefined);
+    assert.equal(branch.edits.at(-1)?.cut?.prefix?.end_offset, endOffset, 'keep the original cut intact');
+    assert.deepEqual(plannerReplayEdits(branch), [], 'even an unresolved cut is not a legacy edit');
+    assert.equal(activePlannerOutput(log, branch.edits), endOffset ? marker + '\n' + first : '');
+  }
+  for (const firstCut of [cut(end), cut()]) {
+    const branch = plannerBranch([firstCut, old]);
+    assert.equal(plannerLogEnd(branch, 'p'), firstCut.planner_cut.prefix.end_offset ?? 0, 'a later cut cannot grow a prefix');
+    assert.doesNotMatch(activePlannerOutput(log, branch.edits), /second reply|old reply/);
+  }
+  assert.equal(activePlannerOutput('assistant-only tail', plannerConversationEdits([cut()])), '');
+  assert.equal(activePlannerOutput(log, plannerConversationEdits([{ type: 'planner_conversation_edited', old_instruction: 'same',
+    planner_cut: { removed_planning_ids: [], removed_input_sequences: [] } }])), log);
+});
+
+test('a shorter Planner branch retires the superseded replacement prompt and its attempt', () => {
+  const events = [
+    { type: 'created', planning_id: 'original' },
+    { type: 'planner_conversation_edited', sequence: 2, instruction: 'stale prompt', planner_cut: {
+      removed_planning_ids: [], removed_input_sequences: [], prefix: { planning_id: 'original', end_offset: 800 } } },
+    { type: 'graph_revised', planning_id: 'old' },
+    { type: 'planner_conversation_edited', sequence: 4, instruction: 'new prompt', planner_cut: {
+      removed_planning_ids: ['old'], removed_input_sequences: [2], prefix: { planning_id: 'original', end_offset: 50 } } },
+    { type: 'graph_revised', planning_id: 'live' },
+  ];
+  const branch = plannerBranch(events);
+  assert.deepEqual([...branch.replacements], [['live', { instruction: 'new prompt', sequence: 4 }]]);
+  assert.equal(plannerLogEnd(branch, 'original'), 50);
+  assert.deepEqual(plannerTurnIds(events), ['original', 'old', 'live'], 'the trace keeps both attempts');
+});
+
+test('a legacy edit cannot prune an equal-text modern replacement after its own attempt is removed', () => {
+  const branch = plannerBranch([
+    { type: 'created', planning_id: 'first' },
+    { type: 'planner_conversation_edited', sequence: 2, old_instruction: 'again', instruction: 'abandoned' },
+    { type: 'graph_revised', planning_id: 'middle' },
+    { type: 'planner_conversation_edited', sequence: 4, instruction: 'again',
+      planner_cut: { removed_planning_ids: ['middle'], removed_input_sequences: [2] } },
+    { type: 'graph_revised', planning_id: 'new' },
+  ]);
+  const log = [source('new'), user('again'), 'retained'].join('\n');
+  assert.equal(activePlannerOutput(log, plannerReplayEdits(branch), { planningIds: ['first', 'new'] }), log);
 });
 
 test('planning notice hides a user stop but not a planner failure', () => {
@@ -121,6 +180,11 @@ test('legacy Planner replay removes only the selected goal source and keeps the 
   const replay = (middle: string[]) => activePlannerOutput([...first, ...middle, ...next].join('\n'), [edit]);
   assert.equal(replay([marker('edited'), turn(20), 'old']), [...first, ...next].join('\n'));
   assert.equal(replay([turn(20), 'old']), [...first, ...next].join('\n'));
+  // Continue can resume the assistant without sending another opening.
+  const resumed = [marker('resume'), JSON.stringify({ type: 'message_end', message: {
+    role: 'assistant', content: [{ type: 'text', text: 'retained reply' }],
+  } })];
+  assert.equal(replay([...resumed, turn(20), 'old']), [...first, ...resumed, ...next].join('\n'));
   for (const [start, steer] of [[500, undefined], [0, '55555555-5555-4555-8555-555555555555']] as const) {
     const head = [marker('edited', start), 'prior reply'];
     assert.equal(replay([...head, turn(20, steer), 'old']), [...first, ...head, ...next].join('\n'));

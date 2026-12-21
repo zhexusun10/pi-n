@@ -1,9 +1,14 @@
 import type { ChatMessage, GraphEvent } from "../types";
 import { plannerBranch, type PlannerBranch } from "../lib/plannerHistory";
-import { plannerDeliveries, type PlannerSteerStatus } from "../lib/steerDelivery";
+import { plannerDeliveries, requestKey, type PlannerSteerStatus } from "../lib/steerDelivery";
 import { plannerUserRows, type LegacyPlannerReceipts } from "./plannerText";
 
 export interface PlannerSteerRow { id: string; planningId?: string; message: ChatMessage; status: PlannerSteerStatus; error?: string }
+
+/** A row in an old log cannot take over the active attempt's card. */
+export function plannerRowKey(planningId: string | undefined, id: string) {
+  return planningId ? requestKey(planningId, id) : id;
+}
 
 /** Fold durable status evidence by request ID, never by instruction text. */
 export function plannerSteerRows(events: readonly GraphEvent[], messages: readonly ChatMessage[], options: {
@@ -14,11 +19,17 @@ export function plannerSteerRows(events: readonly GraphEvent[], messages: readon
    * not render a second copy of it. */
   revertedIds?: ReadonlySet<string>;
 }): PlannerSteerRow[] {
-  const { removedInputSequences } = options.branch ?? plannerBranch(events);
+  const { removedInputSequences, removedPlanningIds } = options.branch ?? plannerBranch(events);
   const rows = new Map<string, PlannerSteerRow>();
-  const local = new Map(messages.filter(message => message.plannerSteerId).map(message => [message.plannerSteerId!, message]));
+  const local = new Map<string, ChatMessage>();
+  for (const message of messages) {
+    if (message.role === "user" && message.plannerSteerId && !message.steerRequestId) local.set(message.plannerSteerId, message);
+  }
   for (const [id, { submission, status, receipt }] of plannerDeliveries(events)) {
-    if (removedInputSequences.has(submission.sequence)) {
+    const source = local.get(id)?.plannerSource;
+    if (source && source.planningId !== submission.planning_id) local.delete(id);
+    if (removedInputSequences.has(submission.sequence) ||
+        (submission.planning_id && removedPlanningIds.has(submission.planning_id))) {
       local.delete(id);
       continue;
     }
@@ -32,12 +43,13 @@ export function plannerSteerRows(events: readonly GraphEvent[], messages: readon
     }
   }
   return [...rows.values()].flatMap(row => {
-    if (row.status === "withdrawn" || options.visibleIds.has(row.id)) return [];
+    const key = plannerRowKey(row.planningId ?? options.activePlanningId, row.id);
+    if (row.status === "withdrawn" || options.visibleIds.has(key)) return [];
     // A steer the send returned to the composer left no turn in the
     // conversation, so rebuilding its bubble from the durable submission would
     // show the same instruction in the pending area and in the input.
-    if (options.revertedIds?.has(row.id)) return [];
-    const active = options.planning && (!row.planningId || !options.activePlanningId || row.planningId === options.activePlanningId);
+    if (row.status === "failed" && options.revertedIds?.has(row.id)) return [];
+    const active = options.planning && (!row.planningId || row.planningId === options.activePlanningId);
     if (row.status === "consumed") {
       // The durable transcript owns a consumed turn. Keep a local handoff bubble
       // only while the turn is still live and its exact row has not rendered;

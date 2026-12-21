@@ -3,12 +3,12 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { bindInputAdmission, bindQueuePolling, contentText, queueDisplay, type AgentSession } from './pi-compat.ts';
 import { decodeMailboxFrame, type MailboxAction, type MailboxInput } from './rpc-prompt.ts';
+import { bindQueueAccess, setRpcQueueMode, type UserMessage } from './queue-access.ts';
 import { bundledGoalRail, goalTask } from './goal.ts';
 import type { InputAdmission } from './session-startup.ts';
 
 type Agent = AgentSession['agent'];
 type AgentMessage = Parameters<Agent['steer']>[0];
-type UserMessage = Extract<AgentMessage, { role: 'user' }>;
 type PromptOptions = NonNullable<Parameters<AgentSession['prompt']>[1]>;
 export type Transport = 'rpc' | 'mailbox';
 interface QueuePolicy {
@@ -19,83 +19,18 @@ interface QueuePolicy {
   steered(message?: object): void;
 }
 
-// Pi's public peek returns one lane, preferring steering. Lift just that
-// lane synchronously and restore the modes before invoking any callbacks.
-function takeSteering(agent: AgentSession['agent']) {
-  const { steeringMode, followUpMode } = agent;
-  try {
-    agent.steeringMode = agent.followUpMode = 'all';
-    const first = agent.peekQueuedMessages();
-    agent.clearSteeringQueue();
-    const followUp = agent.peekQueuedMessages();
-    const same = first.length === followUp.length && first.every((item, i) => item === followUp[i]);
-    return { steering: same ? [] : first, followUp };
-  } finally {
-    agent.steeringMode = steeringMode;
-    agent.followUpMode = followUpMode;
-  }
-}
-
-// The display includes turns already drained into prepareNextTurn. Only
-// objects still in the Agent queues can be withdrawn or sent immediately.
-export function clearUnreadQueue(agent: AgentSession['agent'], clearDisplayQueue: () => unknown, identities?: WeakMap<object, QueueIdentity>) {
-  const { steering, followUp } = takeSteering(agent);
-  clearDisplayQueue();
-  // Alt+Q recalls user input, not extension-owned control/context messages.
-  for (const message of steering) if (message.role !== 'user') agent.steer(message);
-  for (const message of followUp) if (message.role !== 'user') agent.followUp(message);
-  const text = (messages: typeof steering) => messages.filter(message => message.role === 'user')
-    .map(message => contentText(message.content, ''));
-  const result = { steering: text(steering), followUp: text(followUp) };
-  if (!identities) return result;
-  return { ...result, messages: [...steering, ...followUp].filter(message => message.role === 'user').map(message => ({
-    requestId: identities.get(message)?.requestId, text: contentText(message.content, ''),
-    images: Array.isArray(message.content) ? message.content.filter(part => part.type === 'image') : [],
-  })) };
-}
-
-function takeUnreadQueueItem(agent: AgentSession['agent'], matches: (message: object) => boolean) {
-  const { steering, followUp } = takeSteering(agent);
-  const find = (lane: typeof steering) => lane.find(message => message.role === 'user' && matches(message));
-  const steer = find(steering);
-  const message = steer ?? find(followUp);
-  for (const queued of steering) if (queued !== message) agent.steer(queued);
-  if (message && !steer) {
-    agent.clearFollowUpQueue();
-    for (const queued of followUp) if (queued !== message) agent.followUp(queued);
-  }
-  if (message?.role !== 'user') return;
-  // Unrendered turns can precede this lane in Pi's display. Count from
-  // the unread tail to disambiguate equal labels after input transforms.
-  const lane = steer ? steering : followUp;
-  const later = lane.slice(lane.indexOf(message) + 1).filter(item => item.role === 'user').length;
-  return { message, steering: !!steer, later };
-}
-
-// Pair the queued disposition with the exact user object, even with concurrent
-// input hooks, rewritten text or no queue identity adapter installed.
-type SteerInput = { agent: AgentSession['agent']; message?: object };
-const steerInput = new AsyncLocalStorage<SteerInput | undefined>();
-
 type QueueIdentity = { requestId: string; planner: boolean };
-type QueueInput = QueueIdentity & {
-  agent: AgentSession['agent']; identities: WeakMap<object, QueueIdentity>;
-  claimed: boolean; active: boolean; prioritize?: (label: string) => void;
+type QueueInput = {
+  agent: Agent;
+  identity?: QueueIdentity;
+  message?: UserMessage;
+  direct?: boolean;
+  opening?: boolean;
+  prioritize?: (label: string) => void;
 };
 const queueInput = new AsyncLocalStorage<QueueInput | undefined>();
 type Goal = { session: AgentSession; original: string; task: string; started: () => void; run?: Promise<void> };
 const goals = new AsyncLocalStorage<Goal>();
-
-function identify(agent: Agent, message: AgentMessage) {
-  const scope = queueInput.getStore();
-  if (scope?.active && !scope.claimed && scope.agent === agent && message.role === 'user') {
-    scope.identities.set(message, { requestId: scope.requestId, planner: scope.planner });
-    // Planner history also replays the saved Pi user message without the
-    // RPC event envelope. Never derive its identity from rendered text.
-    if (scope.planner) Object.assign(message, { piNPlannerSteerId: scope.requestId });
-    scope.claimed = true;
-  }
-}
 
 // Order just the RPC input checks. Once Pi accepts an input the next one can
 // proceed while the model is still running. Controls and native RPC steers
@@ -143,10 +78,10 @@ export function bindSessionQueue(session: AgentSession, policy: QueuePolicy) {
   // During agent_settled Pi re-enters the public method with the options
   // it received. Give each submission a private copy, even if the caller
   // reuses an options object or supplies none.
-  const deferredInputs = new WeakMap<object, { submit: InputAdmission['submit']; frame?: MailboxInput }>();
-  function handoff<T extends object>(options: T, frame?: MailboxInput): T {
+  const deferredInputs = new WeakMap<object, { submit: InputAdmission['submit']; input?: QueueInput }>();
+  function handoff<T extends object>(options: T, input?: QueueInput): T {
     const copy = { ...options };
-    deferredInputs.set(copy, { submit: policy.admission.capture(), frame });
+    deferredInputs.set(copy, { submit: policy.admission.capture(), input });
     return copy;
   }
 
@@ -168,25 +103,34 @@ export function bindSessionQueue(session: AgentSession, policy: QueuePolicy) {
     return replacement ? target : undefined;
   }
 
-  // A queued RPC steer transfers the current waits whether or not the host
-  // uses queue identity tags. Pi can defer prompt() and replay the same callback.
-  const watching = new WeakSet<NonNullable<PromptOptions['preflightResult']>>();
-  function watchSteer(options?: PromptOptions): PromptOptions | undefined {
-    if (options?.source !== 'rpc' || options.streamingBehavior !== 'steer') return options;
-    const report = options.preflightResult;
-    if (report && watching.has(report)) return options;
-    const preflightResult: NonNullable<PromptOptions['preflightResult']> = disposition => {
-      if (disposition === 'queued') policy.steered(steerInput.getStore()?.message);
-      report?.(disposition);
-    };
-    watching.add(preflightResult);
-    return { ...options, preflightResult };
+  const { agent } = session;
+  const queue = bindQueueAccess(agent);
+  const { prompt, continue: resume } = agent;
+  const { admission } = policy;
+  function identify(input: QueueInput, message: UserMessage) {
+    input.message = message;
+    const identity = input.identity;
+    if (!identity) return;
+    identities.set(message, identity);
+    if (identity.planner) Object.assign(message, { piNPlannerSteerId: identity.requestId });
   }
 
-  const agent = session.agent;
-  const { prompt, continue: resume, followUp, steer: enqueue } = agent;
-  const { admission } = policy;
-  bindInputAdmission(session, admission);
+  bindInputAdmission(session, {
+    allowed: admission.allowed,
+    commit: work => admission.commit(() => {
+      const input = queueInput.getStore();
+      if (input?.agent !== agent || (!input.direct && !session.isStreaming)) return work();
+      const { task, item, cleared } = queue.post(work);
+      if (item) {
+        identify(input, item.message);
+        if (cleared) {
+          display.restore(item.steering, contentText(item.message.content, ''));
+          display.publish();
+        }
+      }
+      return task;
+    }),
+  });
   // before_agent_start can outlive a rejected bind, even after Pi committed
   // to a run. Unwind it through Pi's finally block so a later queued message
   // cannot keep a cancelled loop polling indefinitely.
@@ -209,8 +153,11 @@ export function bindSessionQueue(session: AgentSession, policy: QueuePolicy) {
       goal.original = '';
     }
     const scope = queueInput.getStore();
-    if (scope?.active && scope.agent === agent && user) {
-      identify(agent, user);
+    // Only Pi's prepared opening can inherit a receipt. A raw Agent call
+    // from an input hook or a failed preparation cannot claim it.
+    if (scope?.agent === agent && scope.opening && user) {
+      scope.opening = false;
+      identify(scope, user);
       scope.prioritize?.(contentText(user.content, ''));
     }
     return promptAgent(input);
@@ -221,74 +168,95 @@ export function bindSessionQueue(session: AgentSession, policy: QueuePolicy) {
     isRpc: policy.isRpc, replacing: () => replacements > 0,
     skipInitialSteer() {
       const scope = queueInput.getStore();
-      if (!scope?.active || scope.agent !== agent || !scope.prioritize || !scope.claimed) return false;
+      if (scope?.agent !== agent || !scope.prioritize || !scope.message) return false;
       delete scope.prioritize;
       return true;
     },
   });
-  agent.followUp = message => {
-    identify(agent, message);
-    followUp.call(agent, message);
-  };
-  agent.steer = message => {
-    identify(agent, message);
-    enqueue.call(agent, message);
-    const input = steerInput.getStore();
-    if (input?.agent === agent && message.role === 'user') input.message = message;
-  };
   const { prompt: submit, steer, followUp: later, clearQueue, sendCustomMessage } = session;
-  // Direct SDK submissions have no mailbox receipt, including nested
-  // submissions made by an input hook while handling a tagged prompt.
   session.followUp = (...args) => admission.submit(
-    () => queueInput.run(undefined, () => later.call(session, ...args)), () => 'handled' as const);
+    () => queueInput.run({ agent, direct: true }, () => later.call(session, ...args)), () => 'handled' as const);
+  session.steer = (text, images, options) => admission.submit(async () => {
+    const input: QueueInput = { agent, direct: true };
+    const disposition = await queueInput.run(input, () => steer.call(session, text, images, options));
+    if (options?.source === 'rpc' && disposition === 'queued') policy.steered(input.message);
+    return disposition;
+  }, () => 'handled' as const);
   session.sendCustomMessage = (message, options) => {
     const deferred = options && deferredInputs.get(options);
     return (deferred?.submit ?? admission.submit)(
-      () => sendCustomMessage.call(session, message, handoff(options ?? {})), () => undefined);
+      () => queueInput.run(undefined, () => sendCustomMessage.call(session, message, handoff(options ?? {}))), () => undefined);
   };
-  session.clearQueue = () => policy.transport() ? clearUnreadQueue(agent, () => clearQueue.call(session), identities) : clearQueue.call(session);
+  session.clearQueue = () => {
+    if (!admission.allowed()) return { steering: [], followUp: [], messages: [] };
+    if (!policy.transport()) return clearQueue.call(session);
+    const { steering, followUp, hasCustom } = queue.clearUsers();
+    if (!hasCustom) clearQueue.call(session);
+    else {
+      // Pi's whole-session clear would drop extension context. Update the
+      // display only, with the original custom messages already in place.
+      for (const early of [true, false]) {
+        const labels = early ? session.getSteeringMessages() : session.getFollowUpMessages();
+        for (let i = labels.length - 1; i >= 0; i--) display.remove(early, 0, labels[i]);
+      }
+      display.publish();
+    }
+    const users = (lane: UserMessage[]) => lane.map(message => ({
+      requestId: identities.get(message)?.requestId, text: contentText(message.content, ''),
+      images: Array.isArray(message.content) ? message.content.filter(part => part.type === 'image') : [],
+    }));
+    const first = users(steering), later = users(followUp);
+    return { steering: first.map(item => item.text), followUp: later.map(item => item.text), messages: [...first, ...later] };
+  };
   session.prompt = async (text, options) => {
-    // Pi replays literal slash input as extension text after agent_settled.
-    // The preflight callback still belongs to the original RPC steer.
-    const input = options?.streamingBehavior === 'steer'
-      && (options.source === 'rpc' || (options.preflightResult && watching.has(options.preflightResult)))
-      ? { agent } : undefined;
+    // Replay Pi's already prepared options under the original attempt, even
+    // if the transport or literal slash source changed during settlement.
     const deferred = options && deferredInputs.get(options);
-    // Pi replays a prepared input. Only the original caller goes through
-    // transport decoding, command selection and ordering.
-    return (deferred?.submit ?? admission.submit)(
-      () => steerInput.run(input, () => deferred || !policy.transport()
-        ? markedPrompt(text, options, deferred?.frame) : dispatch(text, options)),
-      () => options?.preflightResult?.('handled'));
-  };
-  session.steer = (text, images, options) => admission.submit(async () => {
-    const input: SteerInput | undefined = options?.source === 'rpc' ? { agent } : undefined;
-    const disposition = await steerInput.run(input, () =>
-      queueInput.run(undefined, () => steer.call(session, text, images, options)));
-    if (input && disposition === 'queued') policy.steered(input.message);
-    return disposition;
-  }, () => 'handled' as const);
+    const cancelled = () => options?.preflightResult?.('handled');
+    if (deferred) return deferred.submit(
+      () => queueInput.run(deferred.input, () => submit.call(session, text, options)), cancelled);
 
-  async function markedPrompt(text: string, options?: PromptOptions, frame?: MailboxInput) {
-    options = handoff(watchSteer(options) ?? {}, frame);
+    const transport = policy.transport();
+    let input: MailboxInput | undefined;
+    if (transport === 'mailbox' && options?.source === 'rpc') {
+      const frame = decodeMailboxFrame(text);
+      if (frame?.kind === 'refresh' || frame?.kind === 'promote') throw new Error('Expected a home draft');
+      if (frame?.kind === 'text' || frame?.kind === 'queue') input = frame;
+      else if (frame) {
+        // For a withdrawal, 'handled' certifies actual removal. Propagate
+        // cancellation to Pi's RPC error path, even while awaiting preflight.
+        return admission.commit(() => queueInput.run(undefined, () =>
+          inOrder('waitOnly', () => applyAction(frame, options))));
+      }
+    }
+    return admission.submit(() => queueInput.run(undefined, () =>
+      transport ? dispatch(text, options, input) : markedPrompt(text, options)), cancelled);
+  };
+
+  function markedPrompt(text: string, options?: PromptOptions, frame?: MailboxInput) {
+    const identity = frame?.kind === 'queue' ? { requestId: frame.requestId, planner: frame.planner } : undefined;
+    const input: QueueInput | undefined = identity || options?.streamingBehavior ? { agent, identity } : undefined;
+    const prepared: PromptOptions = handoff(options ?? {}, input);
+    if (input) {
+      const steer = prepared.source === 'rpc' && prepared.streamingBehavior === 'steer';
+      const report = prepared.preflightResult;
+      prepared.preflightResult = disposition => {
+        if (steer && disposition === 'queued') policy.steered(input.message);
+        report?.(disposition);
+        input.opening = disposition === 'started';
+      };
+    }
     if (frame?.literal) {
-      options.expandPromptTemplates = false;
-      options.source = 'extension';
+      prepared.expandPromptTemplates = false;
+      prepared.source = 'extension';
     }
-    const scope = frame?.kind === 'queue' ? {
-      agent: session.agent, identities, requestId: frame.requestId, planner: frame.planner, claimed: false, active: true,
-    } : undefined;
-    try {
-      await queueInput.run(scope, () => submit.call(session, text, options));
-    } finally {
-      if (scope) scope.active = false;
-    }
+    return queueInput.run(input, () => submit.call(session, text, prepared));
   }
   const inOrder = orderRpcInputs(admission);
 
   // pi-goal-rail launches a nested, fire-and-forget sendUserMessage. Bind the
   // RPC receipt to that actual turn, including auth errors and queue ordering.
-  async function dispatch(text: string, options?: PromptOptions) {
+  async function dispatch(text: string, options?: PromptOptions, input?: MailboxInput) {
     const goal = goals.getStore();
     if (goal?.session === session && !goal.run && options?.source === 'extension' && text === goal.task) {
       goal.run = markedPrompt(text, { ...options, preflightResult(disposition) {
@@ -299,15 +267,9 @@ export function bindSessionQueue(session: AgentSession, policy: QueuePolicy) {
       return;
     }
     if (options?.source !== 'rpc') return markedPrompt(text, options);
-    const frame = policy.transport() === 'mailbox' ? decodeMailboxFrame(text) : undefined;
-    if (frame?.kind === 'refresh' || frame?.kind === 'promote') throw new Error('Expected a home draft');
-    const input = frame?.kind === 'text' || frame?.kind === 'queue' ? frame : undefined;
     if (input) text = input.text;
-    const action = frame?.kind === 'send' || frame?.kind === 'withdraw' ? frame : undefined;
-    const order = !action && options.streamingBehavior === undefined ? 'opening'
-      : input?.kind === 'queue' ? 'queued' : 'waitOnly';
+    const order = options.streamingBehavior === undefined ? 'opening' : input?.kind === 'queue' ? 'queued' : 'waitOnly';
     return inOrder(order, async release => {
-      if (action) return applyAction(action, options);
       if (order === 'waitOnly') return markedPrompt(text, options, input);
       const preflightResult: NonNullable<PromptOptions['preflightResult']> = disposition => {
         options.preflightResult?.(disposition);
@@ -325,50 +287,61 @@ export function bindSessionQueue(session: AgentSession, policy: QueuePolicy) {
     });
   }
 
+  function select(matches: (item: UserMessage) => boolean, remove: boolean) {
+    const next = !remove && queue.peekUser(matches);
+    if (next) return next;
+    let message: UserMessage | undefined;
+    const { steering, followUp } = queue.editUsers(item => {
+      if (message || !matches(item)) return false;
+      message = item;
+      return remove;
+    });
+    if (!message) throw new Error('This message is no longer queued');
+    if (remove) {
+      // Drained turns can precede these users in Pi's display. Count from
+      // the unread tail to disambiguate equal labels after input transforms.
+      const lane = steering.includes(message) ? steering : followUp;
+      display.remove(lane === steering, lane.length - 1 - lane.indexOf(message), contentText(message.content, ''));
+    }
+    return message;
+  }
+
   async function applyAction(action: MailboxAction, options: PromptOptions) {
-    const { requestId } = action;
-    const picked = takeUnreadQueueItem(session.agent, message => identities.get(message)?.requestId === requestId);
-    if (!picked) throw new Error('This message is no longer queued');
-    const { message, steering, later } = picked;
-    const promptText = contentText(message.content, '');
-    display.remove(steering, later, promptText);
-    if (action.kind === 'withdraw') {
+    const withdraw = action.kind === 'withdraw';
+    const message = select(item => identities.get(item)?.requestId === action.requestId, withdraw);
+    if (withdraw) {
       display.publish();
       options.preflightResult?.('handled');
       return;
     }
-    let started = false;
-    try {
-      replacements++;
-      try { await session.abort(); }
-      finally { replacements--; }
-      // The input has already passed hooks/templates. Start it as the opening
-      // turn after abort, retaining its original identity and the other queues.
-      const images = Array.isArray(message.content) ? message.content.filter(part => part.type === 'image') : undefined;
-      const scope: QueueInput = {
-        agent: session.agent, identities, requestId, claimed: false, active: true,
-        planner: identities.get(message)!.planner,
-        // Pi consumes the first equal display label at message_start, steering
-        // first. Give the selected turn its own normalized label so delivery
-        // cannot remove a different pending message with identical text.
-        prioritize: display.prioritize,
-      };
-      try {
-        await queueInput.run(scope, () => display.start({ messageType: 'user', prompt: promptText, images }, () => {
-          started = true;
-          options.preflightResult?.('started');
-        }));
-      } finally { scope.active = false; }
-    } catch (error) {
-      if (!started) {
-        if (steering) session.agent.steer(message);
-        else session.agent.followUp(message);
-        display.restore(steering, promptText);
-        display.publish();
-      }
-      throw error;
-    }
+    // Abort and Pi's asynchronous run preparation can fail or outlive this
+    // attempt. Leave the original in Pi until the new Agent.prompt commits:
+    // no rollback can reorder siblings, overwrite their IDs or undo a recall.
+    replacements++;
+    try { await session.abort(); }
+    finally { replacements--; }
+    admission.claim();
+    if (session.isStreaming || agent.state.isStreaming) throw new Error('Another prompt has already started');
+    // Do not run before_agent_start for a turn withdrawn during abort.
+    const selected = (item: UserMessage) => item === message;
+    select(selected, false);
+    const images = Array.isArray(message.content) ? message.content.filter(part => part.type === 'image') : undefined;
+    const scope: QueueInput = {
+      agent, identity: identities.get(message),
+      prioritize(label) {
+        select(selected, true);
+        // Pi removes the first matching label, steering first. Give this
+        // opening its own normalized label, even if a sibling has equal text.
+        display.prioritize(label);
+        options.preflightResult?.('started');
+      },
+    };
+    const trigger = { messageType: 'user' as const, prompt: contentText(message.content, ''), images };
+    await queueInput.run(scope, () => display.start(trigger, () => { scope.opening = true; }));
   }
 
-  return { restore, requestId: (message: object) => identities.get(message)?.requestId };
+  return {
+    restore, requestId: (message: object) => identities.get(message)?.requestId,
+    setRpcMode: (rpc: boolean) => setRpcQueueMode(session, rpc),
+  };
 }

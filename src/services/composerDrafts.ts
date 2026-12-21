@@ -8,6 +8,8 @@ import { ambientHookSummary } from "./ambientHookMessage";
 export interface RecalledMessage { text: string; images?: ImageAttachment[] }
 export type QueuedMessageAction = "send" | "withdraw";
 export interface QueuedMessageSelection { id: string; action: QueuedMessageAction }
+export type ExecutionQueue = { runId: string; node: string; executionId: string; planningId?: never };
+export type QueueOwner = ExecutionQueue | { runId: string; planningId: string; node?: never; executionId?: never };
 export interface ComposerDraftAttachment {
   file: File;
   imagePreview: string | null;
@@ -37,8 +39,20 @@ export function revokePreview(attachment: ComposerDraftAttachment | null | undef
  * only recalls/attachment changes notify subscribers. Failed recalls retain
  * their request identity so retrying cannot clear a newer queue. */
 export class ComposerDrafts {
-  private readonly texts = new Map<string, string>();
+  private readonly texts = new Map<string, { text: string }>();
   private storageKey?: string;
+  private readonly lifetime = new AbortController();
+  private readonly stopRecoveries = new Map<string, { id: string; active: boolean }>();
+
+  static viewKey(selected = "", mergerId = "") {
+    return JSON.stringify([selected, mergerId]);
+  }
+
+  dispose() {
+    this.lifetime.abort();
+    this.bindStorage(undefined);
+    this.clearAllAttachments();
+  }
 
   bindStorage(storageKey?: string) {
     this.storageKey = storageKey;
@@ -46,25 +60,25 @@ export class ComposerDrafts {
     // The user can type before run_started assigns the provisional Run its durable ID.
     if (this.texts.size) {
       updateDraftTexts(storageKey, drafts => {
-        for (const [key, text] of this.texts) drafts[key] = text;
+        for (const [key, { text }] of this.texts) drafts[key] = text;
       });
     }
     for (const [key, text] of Object.entries(loadDraftTexts(storageKey))) {
-      if (!this.texts.has(key)) this.texts.set(key, text);
+      if (!this.texts.has(key)) this.texts.set(key, { text });
     }
   }
 
-  get(key: string) { return this.texts.get(key); }
+  get(key: string) { return this.texts.get(key)?.text; }
   set(key: string, text: string) {
     // Re-mounting a recalled draft can echo its current text via onChange.
-    if (this.texts.get(key) === text) return;
-    this.texts.set(key, text);
-    // Save at mutation time, including recalls and rollbacks. Desktop shutdown
+    if (this.get(key) === text) return;
+    this.texts.set(key, { text });
+    // Save at mutation time, including recalled messages. Desktop shutdown
     // need not deliver an unload event or run React effect cleanups.
     if (this.storageKey) updateDraftTexts(this.storageKey, drafts => { drafts[key] = text; });
   }
   delete(key: string) {
-    const previous = this.texts.get(key);
+    const previous = this.get(key);
     if (!this.texts.delete(key)) return;
     // A different window may have edited this composer since we last saw it.
     if (this.storageKey) updateDraftTexts(this.storageKey, drafts => {
@@ -73,12 +87,17 @@ export class ComposerDrafts {
     });
   }
 
-  clearSubmitted(key: string, text: string | undefined, images: ImageAttachment[]) {
-    const current = this.recall(key);
-    if (this.get(key) !== text || current.images !== images) return;
-    this.delete(key);
-    // A new instance may already be displaying the draft after navigation.
-    this.update(key, { images: [], revision: current.revision + 1 });
+  // Retyping the same text after navigation creates a different draft.
+  // No additional write or persisted marker is needed to fence its receipt.
+  captureSubmission(key: string) {
+    const draft = this.texts.get(key);
+    const images = this.recall(key).images;
+    return () => {
+      const current = this.recall(key);
+      if (this.texts.get(key) !== draft || current.images !== images) return;
+      this.delete(key);
+      this.update(key, { images: [], revision: current.revision + 1 });
+    };
   }
 
   // Direct trusts project resources; a Planner must never adopt its process.
@@ -186,12 +205,42 @@ export class ComposerDrafts {
     this.attachmentLists.clear();
     this.notify();
   }
-  withdraw(key: string, work: (requestId: string) => Promise<RecalledMessage[]>): Promise<void> {
-    return this.queueAction(key, work);
+  // A stopped execution has one final queue. Coalesce repeated controls
+  // through completion without ever locking the interactive composer.
+  async recoverStopped(key: string, owner: ExecutionQueue, work: (signal: AbortSignal, requestId: string) => Promise<RecalledMessage[]>) {
+    const { signal } = this.lifetime;
+    const scope = JSON.stringify([owner.runId, owner.node, owner.executionId]);
+    const request = this.stopRecoveries.get(scope);
+    if (signal.aborted || request?.active) return;
+    // A failed read may have lost a committed receipt. Reuse its ID even
+    // when the next check comes from a later Stop of the same attempt.
+    const id = request?.id ?? createUuid();
+    this.stopRecoveries.set(scope, { id, active: true });
+    try {
+      const messages = await work(signal, id);
+      if (!signal.aborted && messages.length) this.appendRecall(key, messages);
+    } catch (error) {
+      this.stopRecoveries.set(scope, { id, active: false });
+      if (!signal.aborted) throw error;
+    }
   }
-  queueAction(key: string, work: (requestId: string) => Promise<RecalledMessage[]>, selected?: QueuedMessageSelection): Promise<void> {
+
+  private appendRecall(key: string, messages: RecalledMessage[], patch?: Partial<RecallState>) {
+    const current = this.recall(key);
+    const text = messages.map(message => {
+      // Reopen an unconsumed Hook request without paths or a stale destination.
+      const summary = ambientHookSummary(message.text);
+      return summary === message.text ? summary : `/ambienthook ${summary}`;
+    }).filter(Boolean).join("\n\n");
+    this.set(key, [this.get(key) ?? "", text].filter(Boolean).join("\n\n"));
+    this.update(key, { ...patch, revision: current.revision + 1,
+      images: [...current.images, ...messages.flatMap(message => message.images ?? [])] });
+  }
+
+  queueAction(key: string, owner: QueueOwner, work: (requestId: string) => Promise<RecalledMessage[]>,
+    selected?: QueuedMessageSelection): Promise<void> {
     const action = selected?.action ?? "withdraw";
-    const scope = JSON.stringify([key, action, selected?.id]);
+    const scope = JSON.stringify([owner.runId, owner.node, owner.executionId, owner.planningId, action, selected?.id]);
     const request = this.requests.get(scope) ?? { id: createUuid() };
     if (request.promise) return request.promise;
     if (this.recall(key).pending) return Promise.resolve();
@@ -206,20 +255,13 @@ export class ComposerDrafts {
     });
     request.promise = receipt.then(messages => {
       this.requests.delete(scope);
-      const current = this.recall(key);
-      if (action === "send" || !messages.length) { this.update(key, done); return; }
-      const text = messages.map(message => {
-        // Reopen an unconsumed Hook request as natural language, not a raw
-        // prompt with paths and a stale destination binding.
-        const summary = ambientHookSummary(message.text);
-        return summary === message.text ? summary : `/ambienthook ${summary}`;
-      }).filter(Boolean).join("\n\n");
-      this.set(key, [this.get(key) ?? "", text].filter(Boolean).join("\n\n"));
-      this.update(key, { ...done, revision: current.revision + 1,
-        images: [...current.images, ...messages.flatMap(message => message.images ?? [])] });
+      if (this.lifetime.signal.aborted) return;
+      if (action === "send" || !messages.length) this.update(key, done);
+      else this.appendRecall(key, messages, done);
     }, error => {
-      if (action === "send") this.requests.delete(scope);
-      else request.promise = undefined;
+      // An unconfirmed send may already have interrupted Pi. Keep the
+      // operation ID on retry, just as for a lost withdrawal receipt.
+      request.promise = undefined;
       this.update(key, done);
       throw error;
     });
@@ -264,11 +306,8 @@ export class RunComposerDrafts {
 
   remove(runId: string) {
     // Disarm late recall completions, and also remove drafts never opened this session.
-    const drafts = this.runs.get(runId);
-    drafts?.bindStorage(undefined);
+    this.runs.get(runId)?.dispose();
     this.runs.delete(runId);
-    // External drafts survive composer unmounts. Only deletion ends their ownership of preview URLs.
-    drafts?.clearAllAttachments();
     try { localStorage.removeItem(this.storageKey(runId)); } catch { }
   }
 }

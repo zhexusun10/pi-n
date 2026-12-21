@@ -1,33 +1,38 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 
-export type Bind = () => Promise<void>;
-
 // An async callback can outlive session_start. A small token identifies
 // which session the failed attempt may no longer submit to. A timer that
 // retains that token does not retain the session, Agent or tool pipeline.
-type Attempt = { rejected: boolean; pending?: Set<() => void> };
+type Attempt = { rejected: boolean };
 const attempts = new AsyncLocalStorage<ReadonlyMap<symbol, Attempt> | undefined>();
 
 export function createSessionStartup() {
   const owner = Symbol();
   const abandoned = new Error('Cancelled session startup');
+  // The session, not a captured token, holds preflight release callbacks.
+  // Disposal must also release inputs submitted outside any startup.
+  const claims = new Map<() => void, Attempt | undefined>();
   let disposed = false;
 
-  async function attempt(start: Bind) {
+  function check() {
+    if (!allowed()) throw new Error('Cannot start a closed session');
+  }
+  async function attempt(start: () => Promise<void>) {
+    check();
     // A nested session can bind before its parent finishes. It replaces
     // only its own permission and inherits the other sessions' lifetimes.
-    const pending = new Set<() => void>();
-    const scope: Attempt = { rejected: false, pending };
+    const scope: Attempt = { rejected: false };
     const bindings = new Map(attempts.getStore()).set(owner, scope);
-    try { await attempts.run(bindings, start); }
-    catch (error) {
-      scope.rejected = true;
-      for (const release of pending) release();
-      throw error;
-    } finally {
-      // A timer can keep the permission token, never the callbacks.
-      delete scope.pending;
-    }
+    return attempts.run(bindings, async () => {
+      try {
+        await start();
+        check();
+      } catch (error) {
+        scope.rejected = true;
+        for (const [release, claimant] of claims) if (claimant === scope) release();
+        throw error;
+      }
+    });
   }
   function allowed() {
     return !disposed && !attempts.getStore()?.get(owner)?.rejected;
@@ -39,10 +44,9 @@ export function createSessionStartup() {
   // startup can lose its place without waiting for an extension to return.
   function claim(release?: () => void) {
     if (!allowed()) throw abandoned;
-    const scope = attempts.getStore()?.get(owner);
-    if (!release || !scope?.pending) return;
-    scope.pending.add(release);
-    return () => scope.pending?.delete(release);
+    if (!release) return;
+    claims.set(release, attempts.getStore()?.get(owner));
+    return () => claims.delete(release);
   }
   async function submit<T>(work: () => Promise<T>, cancelled: () => T) {
     try {
@@ -59,31 +63,33 @@ export function createSessionStartup() {
     return (work, cancelled) => attempts.run(bindings, () => submit(work, cancelled));
   }
   return {
-    attempt,
+    attempt, check,
     admission: { allowed, commit, submit, capture, claim },
-    dispose() { disposed = true; },
+    dispose() {
+      disposed = true;
+      for (const release of claims.keys()) release();
+      claims.clear();
+    },
   };
 }
 
 export type InputAdmission = ReturnType<typeof createSessionStartup>['admission'];
 
-// Pi can bind a session again before an earlier session_start finishes.
-// Each resource has its own lifetime (session settings or one RPC pipeline).
-// A successful bind owns it until shutdown. Only the last failed attempt
-// rolls back, and asynchronous cleanup must recheck before releasing hooks.
+// Join only when Pi is about to start extensions. Reload can fail (or skip
+// startup entirely) before this point. Each resource belongs to the first
+// successful attempt; the last failure rolls back if nobody adopted it.
 export function sharedStartup(rollback: (unclaimed: () => boolean) => void | Promise<void>) {
   let pending = 0;
   let ready = false;
   const unclaimed = () => !ready && pending === 0;
-  return async (bind: Bind) => {
-    if (ready) return bind();
+  function finish(success: boolean) {
+    ready ||= success;
+    pending--;
+    if (unclaimed()) return rollback(unclaimed);
+  }
+  return () => {
+    if (ready) return;
     pending++;
-    try {
-      await bind();
-      ready = true;
-    } finally {
-      pending--;
-      if (unclaimed()) await rollback(unclaimed);
-    }
+    return finish;
   };
 }

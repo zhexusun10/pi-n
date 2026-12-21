@@ -2,7 +2,7 @@
 //! Dropping an unsent reservation never writes to Pi or leaves a handoff lease.
 use super::*;
 use crate::api_contract::StreamingBehavior;
-use crate::model::{DeliveryKey, DeliveryStatus, DeliveryTarget, EventKind, Snapshot};
+use crate::model::{DeliveryEvidence, DeliveryKey, DeliveryTarget, EventKind, Snapshot};
 
 pub(crate) const ACK_WINDOW: Duration = Duration::from_secs(10);
 
@@ -40,33 +40,54 @@ impl RpcFrame<'_> {
 pub(crate) fn receipt<'a>(
     target: DeliveryTarget<&'a str>,
     frame: &'a Value,
-) -> Option<(DeliveryKey<'a>, DeliveryStatus, Option<String>)> {
+    user_turn_offset: Option<u64>,
+) -> Option<(DeliveryKey<'a>, DeliveryEvidence<'a>)> {
+    use DeliveryEvidence::*;
     match frame["type"].as_str()? {
         "response" if frame["command"] == "prompt" => {
             let key = target.request(frame["id"].as_str()?);
-            let status = if frame["success"] != true {
-                DeliveryStatus::Failed
-            } else {
-                match frame["data"]["disposition"].as_str() {
-                    Some("queued") => DeliveryStatus::Queued,
-                    Some("handled") => DeliveryStatus::Handled,
-                    _ => DeliveryStatus::Accepted,
-                }
+            let evidence = match frame["success"].as_bool()? {
+                false => Failed(frame["error"].as_str()),
+                true => match frame["data"]["disposition"].as_str() {
+                    Some("queued") => Queued,
+                    Some("handled") => Handled,
+                    Some("started") | None => Accepted,
+                    _ => return None,
+                },
             };
-            Some((key, status, frame["error"].as_str().map(str::to_owned)))
+            Some((key, evidence))
         }
         "message_start" if frame["message"]["role"] == "user" => {
             let id = frame["piNRequestId"].as_str()?;
-            if matches!(target, DeliveryTarget::Planner(_))
-                && (frame["message"]["piNPlannerSteerId"].as_str() != Some(id)
-                    || uuid::Uuid::parse_str(id).is_err())
-            {
-                return None;
+            let planner_id = frame["message"].get("piNPlannerSteerId");
+            match target {
+                DeliveryTarget::Planner(_) => {
+                    if planner_id?.as_str()? != id || uuid::Uuid::parse_str(id).is_err() {
+                        return None;
+                    }
+                }
+                DeliveryTarget::Execution(_) if planner_id.is_some() => return None,
+                DeliveryTarget::Execution(_) => {}
             }
-            Some((target.request(id), DeliveryStatus::Consumed, None))
+            Some((target.request(id), Consumed { user_turn_offset }))
         }
         _ => None,
     }
+}
+
+/// OutputBuffer writes JSONL, interspersed with diagnostics. The terminal
+/// display suffix from Runtime::finish is arbitrary assistant text, not RPC.
+pub(crate) fn receipt_frames(text: &str) -> impl Iterator<Item = Value> + '_ {
+    text.lines()
+        .take_while(|line| *line != "── Final response ──")
+        .filter(|line| {
+            line.trim_start().starts_with('{')
+                && ((line.contains("\"piNRequestId\"") && line.contains("\"message_start\""))
+                    || (line.contains("\"command\"")
+                        && line.contains("\"response\"")
+                        && line.contains("\"prompt\"")))
+        })
+        .filter_map(|line| serde_json::from_str(line).ok())
 }
 
 /// Execution output and the evidence it carries share one SQLite transaction.
@@ -75,22 +96,22 @@ pub(crate) fn with_delivery_evidence(
     state: &Snapshot,
     mut batch: Vec<EventKind>,
 ) -> Vec<EventKind> {
+    // The common streaming batch has neither receipts nor a terminal event.
+    let stage = || state.deliveries().with_receipts(&batch);
+    let mut deliveries = None;
     let mut evidence = Vec::new();
     for event in &batch {
         match event {
-            EventKind::Output { execution_id, text }
-                if text.starts_with('{')
-                    && (text.contains("\"piNRequestId\"") || text.contains("\"response\"")) =>
-            {
-                let Ok(frame) = serde_json::from_str::<Value>(text) else {
-                    continue;
-                };
+            EventKind::Output { execution_id, text } => {
                 let target = DeliveryTarget::Execution(execution_id.as_str());
-                let Some((key, next, error)) = receipt(target, &frame) else {
-                    continue;
-                };
-                if let Some(change) = key.transition(state, &evidence, next, error) {
-                    evidence.push(change);
+                for frame in receipt_frames(text) {
+                    if let Some((key, receipt)) = receipt(target, &frame, None) {
+                        evidence.extend(
+                            deliveries
+                                .get_or_insert_with(stage)
+                                .transition(key, receipt),
+                        );
+                    }
                 }
             }
             EventKind::Finished { execution_id, .. }
@@ -100,17 +121,23 @@ pub(crate) fn with_delivery_evidence(
             }
             | EventKind::MergerFinished { execution_id, .. }
             | EventKind::MergerFailed { execution_id, .. } => {
-                state.finish_delivery(execution_id, &mut evidence)
+                deliveries
+                    .get_or_insert_with(stage)
+                    .finish(DeliveryTarget::Execution(execution_id), &mut evidence);
             }
             _ => {}
         }
     }
-    if evidence.is_empty() {
-        return batch;
+    if !evidence.is_empty() {
+        // Follow previously staged decisions without separating terminal
+        // events from their feedback/block barriers.
+        let at = batch
+            .iter()
+            .rposition(|kind| kind.delivery().is_some())
+            .map_or(0, |i| i + 1);
+        batch.splice(at..at, evidence);
     }
-    // Keep terminal events adjacent to their feedback/block barriers.
-    evidence.append(&mut batch);
-    evidence
+    batch
 }
 
 pub(crate) fn queue_action(request_id: &str, send_now: bool) -> Value {
@@ -266,6 +293,22 @@ impl Drop for Reservation {
             }
         }
     }
+}
+
+/// Exercise a process closing its pipe after reservation, without racing a child.
+#[cfg(all(test, feature = "fixture"))]
+pub(crate) fn closed_input(id: String, run_id: Option<String>) -> impl Drop {
+    let rpc = NodeRpc {
+        sender: mpsc::channel().0,
+        pending: Default::default(),
+        instance: uuid::Uuid::new_v4().to_string(),
+        ui: Default::default(),
+        revision_run_id: None,
+        run_id,
+    };
+    let mut registry = NODE_RPC.get_or_init(Default::default).lock().unwrap();
+    assert!(registry.insert(id.clone(), rpc).is_none());
+    NodeRpcGuard(id)
 }
 
 #[cfg(test)]

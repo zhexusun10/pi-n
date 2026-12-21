@@ -44,8 +44,8 @@ test("node follow-ups keep records expanded and completed nodes continue instead
         const next = execution(index + 2), sequence = current.events.length + 1;
         current = { ...current, nodes: { task: { ...current.nodes.task, revision: next.revision, instruction: body.instruction } },
           executions: [...current.executions, next], events: [...current.events,
-            { type: "invalidated", sequence, timestamp: next.startedAt, target: "task", nodes: ["task"], human: true, instruction: body.instruction },
-            { type: "started", sequence: sequence + 1, timestamp: next.startedAt, execution: next }] };
+            { type: "invalidated", sequence, timestamp: next.startedAt, target: "task", nodes: ["task"], human: true, request_id: body.requestId, instruction: body.instruction },
+            { type: "started", sequence: sequence + 1, timestamp: next.startedAt, execution: next, message_sequences: [sequence] }] };
         result = current; break;
       }
       default: errors.push(`Unexpected API: ${command}`); return route.fulfill({ status: 400, json: { error: command } });
@@ -159,14 +159,16 @@ for (const [planType, publicationPhase] of [["graph", null], ["serial", null], [
           actions.push(body.action);
           const sequence = current.events.length + 1;
           if (body.action === "intervene") {
-            const event = { type: "invalidated", sequence, timestamp: sequence + 2, target: "task", nodes: ["task"], human: true, instruction: body.instruction };
+            const event = { type: "invalidated", sequence, timestamp: sequence + 2, target: "task", nodes: ["task"], human: true, request_id: body.requestId, instruction: body.instruction };
             current = { ...current, phase: publicationPhase ?? "running", events: [...current.events, event],
               nodes: { task: { ...current.nodes.task, status: "dirty", pendingMessages: [...current.nodes.task.pendingMessages, { sequence, instruction: body.instruction }] } } };
           } else {
             assert.equal(body.action, "steer");
             assert.equal(body.executionId, "queue-batch");
             current = { ...current, events: [...current.events, { type: "steered", sequence, timestamp: sequence + 2,
-              node: "task", execution_id: body.executionId, instruction: body.instruction }] };
+              node: "task", execution_id: body.executionId, request_id: body.requestId, instruction: body.instruction },
+              { type: "node_steer_status", sequence: sequence + 1, timestamp: sequence + 3,
+                execution_id: body.executionId, request_id: body.requestId, status: "queued" }] };
           }
           result = current; break;
         }
@@ -250,7 +252,8 @@ for (const [planType, publicationPhase] of [["graph", null], ["serial", null], [
 for (const planType of ["graph", "serial"]) {
   test(`${planType}: Steers clear the composer before acknowledgement and remain editable inline after reload`, { timeout: 45_000 }, async () => {
     const config = { repository: "/a", model: "test/old", thinkingLevel: "medium", maxParallel: 1, maxFeedback: 0, autoApprove: false };
-    const output = (role, text) => JSON.stringify({ type: "message_end", message: { role, content: [{ type: "text", text }] } }) + "\n";
+    const output = (role, text, piNRequestId) => JSON.stringify({ type: piNRequestId ? "message_start" : "message_end",
+      piNRequestId, message: { role, content: [{ type: "text", text }] } }) + "\n";
     const live = { id: "steer-live", node: "task", status: "running", revision: 1, attempt: 1, sessionId: "s", worktree: "/a", before: "", after: null, startedAt: 1, completedAt: null,
       output: output("assistant", "Original agent response") + output("user", "Consumed steer") + output("assistant", "Earlier steer reply") +
         JSON.stringify({ type: "tool_execution_start", toolCallId: "retained-tool", toolName: "bash", args: { command: "echo retained" } }) + "\n" +
@@ -295,7 +298,8 @@ for (const planType of ["graph", "serial"]) {
           assert.equal(body.action, "steer");
           await gate.promise;
           current = { ...current, events: [...current.events, { type: "steered", sequence: 3, timestamp: 3,
-            node: "task", execution_id: live.id, instruction: body.instruction }] };
+            node: "task", execution_id: live.id, request_id: body.requestId, instruction: body.instruction },
+            { type: "node_steer_status", sequence: 4, timestamp: 4, execution_id: live.id, request_id: body.requestId, status: "queued" }] };
           result = current; break;
         case "edit_node": {
           edits.push(body);
@@ -339,7 +343,9 @@ for (const planType of ["graph", "serial"]) {
       assert.equal(await pending.locator(".chat-message-edit-btn").count(), 0, "an unread steer cannot branch a nonexistent Pi turn");
       gate.resolve();
       await page.waitForFunction(() => !document.querySelector(".pane-bottom-chat textarea")?.disabled);
-      current = { ...current, executions: [{ ...live, output: live.output + output("user", "Consumed steer") + output("assistant", "Steer reply") }] };
+      const { requestId } = controls[0];
+      current = { ...current, executions: [{ ...live, output: live.output + output("user", "Consumed steer", requestId) + output("assistant", "Steer reply") }],
+        events: [...current.events, { type: "node_steer_status", sequence: 5, timestamp: 5, execution_id: live.id, request_id: requestId, status: "consumed" }] };
       const rows = page.locator('[data-execution-id="steer-live"] .chat-message-row.user', { hasText: "Consumed steer" });
       const inline = rows.last();
       await page.waitForFunction(() => [...document.querySelectorAll('[data-execution-id="steer-live"] .chat-message-row.user')].filter(row => row.textContent.includes("Consumed steer")).length === 2);
@@ -401,55 +407,73 @@ for (const planType of ["graph", "serial"]) {
   });
 }
 
-test("pausing a node returns an unread steer to the composer and removes its card", { timeout: 45_000 }, async () => {
-  const gate = deferred();
-  let steerReceived = false;
-  const config = { repository: "/a", model: "test/old", thinkingLevel: "medium", maxParallel: 1, maxFeedback: 0, autoApprove: false };
-  const live = { id: "live-exec", node: "task", status: "running", revision: 1, attempt: 1, sessionId: "s", worktree: "/a", before: "", after: null, startedAt: 1, completedAt: null, output: "" };
-  let current = { runId: "pause-steer-run", config, planType: "graph", approved: true, paused: false, phase: "running",
-    originalGoal: "Pause steer goal", graph: { nodes: [{ id: "task", task: "Pause steer task" }], edges: [] },
-    nodes: { task: { status: "running", revision: 1, head: "", instruction: "", error: null, pendingMessages: [] } },
-    executions: [live], plan: null,
-    events: [{ type: "started", sequence: 1, timestamp: 1, execution: live, message_sequences: [] },
-      { type: "steered", sequence: 2, timestamp: 2, node: "task", execution_id: live.id, request_id: "prior", instruction: "Previous steer" },
-      { type: "node_steer_status", sequence: 3, timestamp: 3, execution_id: live.id, request_id: "prior", status: "accepted" }],
-    base: "", feedbackCounts: {} };
-  const empty = { ...current, runId: "", config: null, approved: false, phase: "draft", originalGoal: "", graph: { nodes: [], edges: [] }, nodes: {}, executions: [] };
-  const actions = [], errors = [];
+// Hold each write until the test supplies the server's receipt. In particular
+// a successful Stop, terminal drain and delivery evidence are independent.
+async function stopFixture(t, { direct = false, nodes = ["task"], merger } = {}) {
+  const config = { repository: "/a", model: "test/old", thinkingLevel: "medium", maxParallel: 3, maxFeedback: 0, autoApprove: false };
+  const attempt = (node, id) => ({ id, node, status: "running", revision: 1, attempt: 1, sessionId: id,
+    worktree: "/a", before: "", after: null, startedAt: 1, completedAt: null, output: "" });
+  const current = { runId: "pause-steer-run", config, planType: direct ? "serial" : "graph", approved: true, paused: false, phase: "running",
+    originalGoal: "Pause steer goal", graph: { nodes: nodes.map(id => ({ id, task: "Task " + id })), edges: [] },
+    nodes: Object.fromEntries(nodes.map(id => [id, { status: "running", revision: 1, head: "", instruction: "", error: null, pendingMessages: [] }])),
+    executions: nodes.map(node => attempt(node, "exec-" + node)), mergers: merger ? [attempt(merger, "merge-exec")] : [],
+    plan: null, events: [], base: "", feedbackCounts: {} };
+  const empty = { ...current, runId: "", config: null, approved: false, phase: "draft", originalGoal: "", graph: { nodes: [], edges: [] },
+    nodes: {}, executions: [], mergers: [], events: [] };
+  const other = { ...empty, runId: "other", config, planType: "graph", phase: "completed", originalGoal: "Another Run" };
+  const event = (type, fields) => {
+    const sequence = current.events.length + 1;
+    const entry = { type, sequence, timestamp: sequence, ...fields };
+    current.events.push(entry);
+    return entry;
+  };
+  for (const execution of current.executions) event("started", { execution: { ...execution }, message_sequences: [] });
+  for (const execution of current.mergers) event("merger_started", { execution: { ...execution } });
+  const receipt = ({ execution_id, request_id }, status) => event("node_steer_status", { execution_id, request_id, status });
+  const steer = (execution, instruction, status = "queued", request_id = crypto.randomUUID(), images) => {
+    const message = event("steered", { node: execution.node, execution_id: execution.id, request_id, instruction, images });
+    receipt(message, status);
+    return message;
+  };
+  const stopped = (...workers) => {
+    if (workers.length === current.executions.length && !merger) Object.assign(current, { paused: true, phase: "paused" });
+    event("execution_stop_requested", { execution_ids: workers.map(item => item.id) });
+    return current;
+  };
+  const withdraw = (execution, ...messages) => {
+    Object.assign(execution, { status: "failed", completedAt: 12 });
+    if (!merger) current.nodes[execution.node].status = "paused";
+    event(merger ? "merger_failed" : "failed", { execution_id: execution.id, node: execution.node, error: "Execution paused by user" });
+    for (const message of messages) receipt(message, "withdrawn");
+    event("steers_withdrawn", { execution_id: execution.id, message_sequences: messages.map(m => m.sequence) });
+    return { pending: false, executionId: execution.id, snapshot: current,
+      messages: messages.map(({ instruction, images }) => ({ text: instruction, images })) };
+  };
+  const controls = [], recoveries = [], errors = [];
   const context = await ui.browser.newContext({ viewport: { width: 1280, height: 900 }, locale: "en-US", reducedMotion: "reduce" });
+  t.after(() => context.close());
   await context.addInitScript(() => localStorage.setItem("pi_n_language_v1", "en"));
   await context.route("**/api/*", async route => {
     const command = new URL(route.request().url()).pathname.slice(5), body = route.request().postDataJSON();
     let result;
     switch (command) {
-      case "bootstrap": result = { config, snapshot: empty, runs: [current.runId], conversations: fixtureSummaries([current]), repositoryInfo: { path: "/a", name: "Alpha", branch: "main", head: "", clean: true }, dataPath: "/mock" }; break;
+      case "bootstrap": result = { config, snapshot: empty, runs: [current.runId, other.runId], conversations: fixtureSummaries([current, other]), repositoryInfo: { path: "/a", name: "Alpha", branch: "main", head: "", clean: true }, dataPath: "/mock" }; break;
       case "get_file_changes": result = fixtureFileChanges(body); break;
       case "extension_command": result = { instance: "standalone", commands: [] }; break;
-      case "load_run": case "history": case "snapshot": result = current; break;
-      case "snapshot_if_changed": result = { version: JSON.stringify(current), snapshot: current }; break;
+      case "load_run": case "history": case "snapshot": result = body.runId === other.runId ? other : current; break;
+      case "snapshot_if_changed": result = { version: "fixed", snapshot: null }; break;
       case "repository_status": result = { repository: body.repository, valid: true, error: null }; break;
       case "list_plannings": result = []; break;
       case "list_files": result = { files: [] }; break;
       case "list_skills": result = { skills: [] }; break;
+      case "get_merger_prompt": result = { prompt: "Merge work" }; break;
       case "provider_auth": result = catalog; break;
       case "pi_extensions": result = { globalDirectory: "mock", extensions: [] }; break;
-      case "get_execution_output": result = { runId: current.runId, executionId: body.executionId, content: "", startOffset: 0, nextOffset: 0, totalBytes: 0, complete: true, status: current.executions.find(item => item.id === body.executionId)?.status }; break;
-      case "control": {
-        if (body.action === "steer") {
-          steerReceived = true;
-          await gate.promise;
-        }
-        actions.push({ action: body.action, node: body.node });
-        if (body.action === "steer") {
-          const sequence = current.events.length + 1;
-          current = { ...current, events: [...current.events, { type: "steered", sequence, timestamp: sequence + 2, node: "task", execution_id: body.executionId, instruction: body.instruction }] };
-        } else if (body.action === "stop") {
-          current = { ...current, paused: true, phase: "paused", events: [...current.events,
-            { type: "execution_stop_requested", sequence: current.events.length + 1, timestamp: 7, execution_ids: [live.id] }],
-            nodes: { task: { ...current.nodes.task, status: "paused" } },
-            executions: current.executions.map(item => item.id === "live-exec" ? { ...item, status: "paused", completedAt: 5 } : item) };
-        }
-        result = current; break;
+      case "get_execution_output": result = fixtureExecutionPage(body, [current]); break;
+      case "control": case "composer_command": {
+        const requests = command === "control" ? controls : recoveries;
+        requests.push({ body, route, reply: result => route.fulfill({ json: { result } }) });
+        return;
       }
       default: errors.push(`Unexpected API: ${command}`); return route.fulfill({ status: 400, json: { error: command } });
     }
@@ -457,38 +481,172 @@ test("pausing a node returns an unread steer to the composer and removes its car
   });
   const page = await context.newPage(); page.setDefaultTimeout(10_000);
   page.on("pageerror", error => errors.push(String(error)));
-  try {
-    await page.goto(ui.origin, { waitUntil: "networkidle" });
-    await page.locator('[data-run-id="pause-steer-run"]').click();
-    await page.locator('[data-node-id="task"]').click();
-    const composer = page.locator(".pane-bottom-chat textarea");
-    await composer.fill("Unread steer instruction");
-    await composer.press("Enter");
-    await page.locator('.chat-message-row.user', { hasText: "Unread steer instruction" }).waitFor();
-    await waitFor(() => steerReceived);
-    assert.deepEqual(actions, [], "the optimistic card is visible before acknowledgement");
-    // The pending send now uses a disabled progress affordance, rather than
-    // repainting the same button as Stop before the request settles. It still
-    // must not allow an interrupt to race the unacknowledged Steer.
-    const sending = page.getByRole("button", { name: "Sending…", exact: true });
-    assert.equal(await sending.isDisabled(), true, "the send must settle before interruption");
-    assert.equal(await sending.getAttribute("aria-busy"), "true");
-    assert.equal(await page.getByRole("button", { name: "Click to interrupt execution" }).count(), 0);
-    await sending.evaluate(element => element.click());
-    assert.deepEqual(actions, []);
-    gate.resolve();
-    await waitFor(() => actions.length === 1);
-    assert.deepEqual(actions, [{ action: "steer", node: "task" }]);
-    await page.getByRole("button", { name: "Click to interrupt execution", exact: true }).click();
-    await page.waitForFunction(() => document.querySelector(".pane-bottom-chat textarea")?.value === "Unread steer instruction");
-    assert.equal(await page.locator('.chat-message-row.user', { hasText: "Unread steer instruction" }).count(), 0,
-      "the unread steer card is removed");
-    const prior = page.locator('.chat-message-row.user', { hasText: "Previous steer" });
-    assert.match(await prior.textContent({ timeout: 2000 }), /Delivery unknown/,
-      "an accepted steer without consumption evidence stays visible after the execution stops");
-    assert.deepEqual(actions, [{ action: "steer", node: "task" }, { action: "stop", node: "task" }]);
-    assert.deepEqual(errors, []);
-  } finally { gate.resolve(); await context.close(); }
+  const composer = page.locator(".pane-bottom-chat textarea");
+  const open = () => page.locator('[data-run-id="pause-steer-run"]').click();
+  const interrupt = () => page.getByRole("button", { name: "Click to interrupt execution", exact: true }).click();
+  const draft = value => page.waitForFunction(value => document.querySelector(".pane-bottom-chat textarea")?.value === value, value);
+  await page.goto(ui.origin, { waitUntil: "networkidle" });
+  return { current, page, open, interrupt, composer, draft, steer, receipt, stopped, withdraw, controls, recoveries, errors };
+}
+
+test("pausing a node returns an unread steer to the composer and removes its card", { timeout: 45_000 }, async t => {
+  const { current, page, open, interrupt, composer, draft, steer, receipt, stopped, withdraw, controls, recoveries, errors } = await stopFixture(t);
+  const [live] = current.executions;
+  steer(live, "Previous steer", "accepted");
+  const late = steer(live, "Consumed while stopping");
+  steer(live, "Uncertain steer", "unknown");
+  await open();
+  await page.locator('[data-node-id="task"]').click();
+  await composer.fill("Unread steer instruction");
+  await composer.press("Enter");
+  const card = text => page.locator('.chat-message-row.user', { hasText: text });
+  await card("Unread steer instruction").waitFor();
+  await waitFor(() => controls.length === 1);
+  const [send] = controls;
+  // No interrupt may race the unacknowledged Steer.
+  const sending = page.getByRole("button", { name: "Sending…", exact: true });
+  assert.equal(await sending.isDisabled(), true);
+  assert.equal(await sending.getAttribute("aria-busy"), "true");
+  assert.equal(await page.getByRole("button", { name: "Click to interrupt execution" }).count(), 0);
+  await sending.evaluate(element => element.click());
+  assert.equal(controls.length, 1);
+  assert.equal(send.body.action, "steer");
+  assert.equal(send.body.node, live.node);
+  assert.equal(send.body.executionId, live.id);
+  assert.match(send.body.requestId, /^[0-9a-f-]{36}$/);
+  const queued = steer(live, send.body.instruction, "queued", send.body.requestId);
+  await send.reply(current);
+  await interrupt();
+  await waitFor(() => controls.length === 2);
+  const stop = controls[1];
+  assert.deepEqual([stop.body.action, stop.body.node, stop.body.executionId], ["stop", live.node, live.id]);
+  assert.equal(await composer.inputValue(), "");
+  assert.equal(recoveries.length, 0, "Stop dispatch does not authorize recovery");
+  await stop.reply(stopped(live));
+  await waitFor(() => recoveries.length === 1);
+  await recoveries[0].reply({ pending: true });
+  await waitFor(() => recoveries.length === 2);
+  assert.equal(await card("Unread steer instruction").count(), 1, "a stop request is not a withdrawal");
+  assert.equal(await composer.inputValue(), "");
+  receipt(late, "consumed");
+  const result = withdraw(live, queued);
+  await recoveries[1].route.abort("connectionreset");
+  await waitFor(() => recoveries.length === 3);
+  const { body } = recoveries[0];
+  assert.match(body.requestId, /^[0-9a-f-]{36}$/);
+  assert.notEqual(body.requestId, queued.request_id);
+  assert.deepEqual([body.operation, body.detail, body.runId, body.node, body.executionId],
+    ["recover_stopped", "metadata", current.runId, live.node, live.id]);
+  assert.ok(recoveries.every(check => check.body.requestId === body.requestId));
+  await recoveries[2].reply(result);
+  await draft("Unread steer instruction");
+  assert.equal(await card("Unread steer instruction").count(), 0);
+  assert.equal(await card("Consumed while stopping").count(), 1, "a late receipt survives even with no transcript row");
+  assert.doesNotMatch(await card("Consumed while stopping").textContent(), /Delivery unknown/);
+  for (const title of ["Previous steer", "Uncertain steer"]) assert.match(await card(title).textContent(), /Delivery unknown/);
+  assert.equal(controls.length, 2, "no automatic resend");
+  assert.deepEqual(errors, []);
+});
+
+test("Direct Stop rejection leaves the queue alone; a delayed receipt follows its Run with duplicate text and images", { timeout: 45_000 }, async t => {
+  const { current, page, open, interrupt, composer, draft, steer, stopped, withdraw, controls, recoveries, errors } =
+    await stopFixture(t, { direct: true });
+  const [live] = current.executions;
+  const image = { type: "image", mimeType: "image/png", data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=" };
+  steer(live, "Unconfirmed plain text");
+  const first = steer(live, "Duplicate", "queued", crypto.randomUUID(), [image]);
+  const second = steer(live, "Duplicate", "queued", crypto.randomUUID(), [image]);
+  await open();
+  await composer.fill("before");
+  await interrupt();
+  await waitFor(() => controls.length === 1);
+  await controls[0].route.fulfill({ status: 409, json: { error: "Rejected Stop" } });
+  await page.getByRole("alert").filter({ hasText: "Rejected Stop" }).waitFor();
+  assert.equal(recoveries.length, 0);
+  assert.equal(await composer.inputValue(), "before");
+  const plain = page.locator(".queued-steer-message", { hasText: "Unconfirmed plain text" });
+  assert.equal(await plain.count(), 1);
+  assert.equal(await page.locator(".queued-steer-message", { hasText: "Duplicate" }).count(), 2);
+  await interrupt();
+  await waitFor(() => controls.length === 2);
+  assert.deepEqual(controls.map(({ body }) => [body.action, body.node]), [["stop", undefined], ["stop", undefined]]);
+  await controls[1].reply(stopped(live));
+  await waitFor(() => recoveries.length === 1);
+  assert.deepEqual([recoveries[0].body.node, recoveries[0].body.executionId], ["task", live.id]);
+  await composer.fill("typed while waiting");
+  await page.locator('[data-run-id="other"]').click();
+  await page.locator(".chat-messages-stream", { hasText: "Another Run" }).waitFor();
+  await composer.fill("other draft");
+  await recoveries[0].reply(withdraw(live, first, second));
+  await page.waitForFunction(() => Object.entries(localStorage).some(([key, value]) =>
+    key.endsWith("pi_n_composer_drafts:pause-steer-run") && value.includes("Duplicate")));
+  assert.equal(await composer.inputValue(), "other draft");
+  assert.equal(await page.locator(".run-item.chosen").getAttribute("data-run-id"), "other");
+  await open();
+  await draft("typed while waiting\n\nDuplicate\n\nDuplicate");
+  assert.equal(await page.locator(".prompt-box-preview-img").count(), 2);
+  assert.match(await plain.textContent(), /Delivery unknown/, "a queued request outside the withdrawal remains visible");
+  await page.reload({ waitUntil: "networkidle" });
+  await open();
+  await plain.waitFor();
+  assert.equal(recoveries.length, 1, "returning to historical Stop evidence must not initiate recovery");
+  assert.deepEqual(errors, []);
+});
+
+test("topology Pause confirms only workers with queue input and never writes into Planner", { timeout: 45_000 }, async t => {
+  const { current, page, open, composer, draft, steer, stopped, withdraw, controls, recoveries, errors } =
+    await stopFixture(t, { nodes: ["task", "merger", "empty"] });
+  const [a, b, empty] = current.executions;
+  const one = steer(a, "one"), two = steer(b, "two");
+  await open();
+  await composer.fill("Planner draft");
+  await page.locator(".graph-execution-control").click();
+  await waitFor(() => controls.length === 1);
+  assert.equal(controls[0].body.action, "pause");
+  assert.equal(recoveries.length, 0);
+  await controls[0].reply(stopped(a, b, empty));
+  await waitFor(() => recoveries.length === 2);
+  assert.deepEqual(recoveries.map(r => r.body.node).sort(), ["merger", "task"]);
+  assert.equal(new Set(recoveries.map(r => r.body.requestId)).size, 2);
+  await page.locator('[data-node-id="task"]').click();
+  await composer.fill("new task draft");
+  await recoveries.find(r => r.body.executionId === b.id).reply(withdraw(b, two));
+  await recoveries.find(r => r.body.executionId === a.id).reply(withdraw(a, one));
+  await draft("new task draft\n\none");
+  await page.locator('[data-node-id="merger"]').click();
+  await draft("two");
+  await page.locator(".back-to-query-btn").click();
+  await draft("Planner draft");
+  assert.equal(recoveries.length, 2);
+  assert.deepEqual(errors, []);
+});
+
+test("Merger Stop uses its literal wire node and original attempt composer, not the selected worker", { timeout: 45_000 }, async t => {
+  const { current, page, open, interrupt, composer, draft, steer, stopped, withdraw, controls, recoveries, errors } =
+    await stopFixture(t, { nodes: ["task", "merge:task"], merger: "merge:task" });
+  const [merger] = current.mergers;
+  const queued = steer(merger, "merger only");
+  steer(current.executions[1], "worker only");
+  const card = page.locator('.task-node[data-card-id="merger:task"]');
+  await open();
+  await card.click();
+  await composer.fill("original");
+  await interrupt();
+  await waitFor(() => controls.length === 1);
+  const [stop] = controls;
+  assert.deepEqual([stop.body.action, stop.body.node, stop.body.executionId], ["stop_merger", merger.node, merger.id]);
+  await page.locator('[data-node-id="merge:task"]').click();
+  await composer.fill("worker");
+  await stop.reply(stopped(merger));
+  await waitFor(() => recoveries.length === 1);
+  assert.deepEqual([recoveries[0].body.node, recoveries[0].body.executionId], [merger.node, merger.id]);
+  await recoveries[0].reply(withdraw(merger, queued));
+  await card.click();
+  await draft("original\n\nmerger only");
+  await page.locator('[data-node-id="merge:task"]').click();
+  await draft("worker");
+  assert.equal(recoveries.length, 1);
+  assert.deepEqual(errors, []);
 });
 
 test("a partially loaded transcript never rolls back a repeated consumed steer", { timeout: 45_000 }, async () => {
@@ -749,9 +907,13 @@ for (const kind of ["publication", "node"]) {
           assert.equal(body.operation, "withdraw");
           const queued = current.events.findLast(event => event.type === "steered" && event.instruction === "Edited merger instruction");
           assert.ok(queued?.request_id);
-          current = { ...current, events: [...current.events, { type: "steers_withdrawn", sequence: current.events.length + 1,
-            timestamp: 13, execution_id: queued.execution_id, message_sequences: [queued.sequence] }] };
-          result = { snapshot: current, messages: [{ text: queued.instruction }] };
+          current = { ...current, events: [...current.events,
+            { type: "node_steer_status", sequence: current.events.length + 1, timestamp: 13,
+              execution_id: queued.execution_id, request_id: queued.request_id, status: "withdrawn" },
+            { type: "steers_withdrawn", sequence: current.events.length + 2,
+              timestamp: 13, execution_id: queued.execution_id, message_sequences: [queued.sequence] }] };
+          assert.equal(body.executionId, queued.execution_id);
+          result = { snapshot: current, executionId: queued.execution_id, messages: [{ text: queued.instruction }] };
           break;
         }
         case "provider_auth": result = catalog; break;
@@ -780,13 +942,16 @@ for (const kind of ["publication", "node"]) {
             assert.equal(body.action, "steer");
             assert.equal(body.executionId, `${kind}-merger-2`);
             assert.match(body.requestId ?? "", /^[0-9a-f-]{36}$/, "every live send, including an edited turn, supplies its own identity");
-            const consumed = `${JSON.stringify({ type: "message_start", message: { role: "user", content: [{ type: "text", text: body.instruction }] } })}\n`;
+            const consumed = `${JSON.stringify({ type: "message_start", piNRequestId: body.requestId,
+              message: { role: "user", content: [{ type: "text", text: body.instruction }] } })}\n`;
             current = {
               ...current,
               mergers: current.mergers.map(merger => merger.id === body.executionId && body.instruction === "Steer running continuation"
                 ? { ...merger, output: merger.output + consumed } : merger),
               events: [...current.events, { type: "steered", sequence, timestamp: 12, node: mergerNode, execution_id: body.executionId,
-                instruction: body.instruction, request_id: body.requestId }],
+                instruction: body.instruction, request_id: body.requestId },
+                { type: "node_steer_status", sequence: sequence + 1, timestamp: 12, execution_id: body.executionId,
+                  request_id: body.requestId, status: body.instruction === "Steer running continuation" ? "consumed" : "queued" }],
             };
           }
           result = current;

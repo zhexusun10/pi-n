@@ -43,7 +43,8 @@ impl AgentHost {
         request: &PiRequest<'_>,
         mut turn: TurnBinding,
         output: &mut impl FnMut(String),
-    ) -> Result<String, String> {
+        operation: Option<&process_control::OperationControl>,
+    ) -> Result<String, ExecutionFailure> {
         if crate::runtime::trace_enabled() {
             eprintln!(
                 "[Pi^n] [Launch] role={} stage={} agent_launch_ms={}",
@@ -66,6 +67,7 @@ impl AgentHost {
             self.managed,
             self.source_role,
             self.resource_generation,
+            operation,
         )
     }
 }

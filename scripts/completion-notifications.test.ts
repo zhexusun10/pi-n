@@ -297,6 +297,26 @@ test('completion notifications never reuse an abandoned Planner reply after an e
   }
 });
 
+test('late Planner settlement cannot select a cut log as the notification source', async () => {
+  const planning = { planningId: 'old', status: 'success', roles: {}, totalPlanningDuration: 0, modelDuration: 0 };
+  const reads: string[] = [];
+  for (const end_offset of [undefined, 0, 500]) {
+    const snapshot = makeSnapshot({ planning, phase: 'awaiting_approval', planType: 'graph', events: [
+      { type: 'planner_conversation_edited', sequence: 1, timestamp: 1, planner_cut: {
+        removed_planning_ids: [], removed_input_sequences: [], prefix: { planning_id: 'old', end_offset },
+      } },
+      { type: 'planner_review_finished', planning, sequence: 2, timestamp: 2 },
+    ] });
+    assert.equal(runCompletionEvidence(snapshot), undefined);
+    assert.deepEqual(selectFinalOutputSources(snapshot), []);
+    await resolveFinalAgentOutput(snapshot.runId, snapshot, {
+      async getPlanningOutput(id) { reads.push(id); return ''; },
+      async getExecutionOutput() { return ''; },
+    });
+  }
+  assert.deepEqual(reads, []);
+});
+
 test('completion notifications skip execution attempts superseded by an edit or retry', async () => {
   const snapshot = makeSnapshot({
     executions: [makeExecution({ id: 'current', completedAt: 1000 })],

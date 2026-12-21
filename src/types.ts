@@ -140,14 +140,22 @@ export interface ReplyCheckpoint {
   timestamp?: number;
 }
 
+/** The owner and exclusive UTF-8 end are independent of queue delivery.
+ * An extension may add an inline user without submitting a request. */
+export interface PlannerPrefix {
+  planning_id: string;
+  request_id?: string;
+  end_offset?: number;
+}
+
 /** A durable edit removes whole attempts, individual inputs, and optionally
  * the suffix of a single attempt. Offsets refer to the original UTF-8 file. */
 export interface PlannerCut {
   removed_planning_ids: string[];
   removed_input_sequences: number[];
-  prefix?: { planning_id: string; request_id: string; end_offset?: number };
+  prefix?: PlannerPrefix;
 }
-export interface GraphEvent { planner_cut?: PlannerCut; user_turn_offset?: number; path?: string; required_bytes?: number; available_bytes?: number | null; opening_timestamp?: number; planner_history_bytes?: number; lineage?: { parent: string; ordinal: number; entry_id: string }[]; sequence: number; timestamp: number; type: string; node?: string; nodes?: string[]; heads?: string[]; consumers?: string[]; from?: string; to?: string; accepted?: boolean; count?: number; limit?: number; error?: string; execution?: Pick<Execution, "id" | "node">; instruction?: string; images?: ImageAttachment[]; target?: string; execution_id?: string; execution_ids?: string[]; requested_node?: string; actual_node?: string; reason?: string; queued?: boolean; message_sequences?: number[]; from_execution_id?: string; from_event_sequence?: number; from_output_offset?: number; old_instruction?: string; literal_slash?: boolean; from_message_timestamp?: number; from_occurrence?: number; first_turn?: boolean; fresh_restart?: boolean; selected_version?: number; human?: boolean; planning_id?: string; request_id?: string; receipt_in_metadata?: boolean; status?: string; planning?: PlanningSummary; plan_type?: string }
+export interface GraphEvent { invalidated?: string[]; retained_steer_sequences?: number[]; planner_cut?: PlannerCut; user_turn_offset?: number; path?: string; required_bytes?: number; available_bytes?: number | null; opening_timestamp?: number; planner_history_bytes?: number; lineage?: { parent: string; ordinal: number; entry_id: string }[]; sequence: number; timestamp: number; type: string; node?: string; nodes?: string[]; heads?: string[]; consumers?: string[]; from?: string; to?: string; accepted?: boolean; count?: number; limit?: number; error?: string; execution?: Pick<Execution, "id" | "node">; instruction?: string; images?: ImageAttachment[]; target?: string; execution_id?: string; execution_ids?: string[]; requested_node?: string; actual_node?: string; reason?: string; queued?: boolean; message_sequences?: number[]; from_execution_id?: string; from_event_sequence?: number; from_output_offset?: number; old_instruction?: string; literal_slash?: boolean; from_message_timestamp?: number; from_occurrence?: number; first_turn?: boolean; fresh_restart?: boolean; selected_version?: number; human?: boolean; planning_id?: string; request_id?: string; receipt_in_metadata?: boolean; status?: string; planning?: PlanningSummary; plan_type?: string }
 export interface Publication { repository: string; heads: string[]; status: "publishing" | "merging" | "completed" | "failed"; head: string | null; error: string | null; startedAt: number; completedAt: number | null }
 export interface TokenUsage {
   /** Included in totals, but not in the foreground cache hit rate. */
@@ -340,8 +348,13 @@ export interface ChatMessageVersion {
   files?: FileAttachment[];
   timestamp: number;
   executionId?: string;
-  subsequentEntries?: ChatMessage[];
 }
+
+/** A saved Planner selection is local to one immutable UTF-8 log. */
+export type PlannerTurnSource = {
+  planningId: string;
+  userTurnOffset: number;
+};
 
 export interface ChatMessage {
   id: string;
@@ -358,7 +371,8 @@ export interface ChatMessage {
   executionId?: string;
   /** Absolute cursor in executionId's durable log, never a text-match index. */
   userTurnOffset?: number;
-  /** Identity of a user turn selected from the durable Planner transcript. */
+  /** Transient edit selector, never inherited by a replacement or a version. */
+  plannerSource?: PlannerTurnSource;
   piMessageTimestamp?: number;
   /** A durable turn that has not yet been claimed by an execution. */
   pendingExecution?: boolean;
@@ -460,6 +474,10 @@ export interface TranscriptItem {
   compaction?: CompactionItemInfo;
   notice?: TranscriptNoticeInfo;
   userTurnOffset?: number;
+  /** Only Pi's original cursor is usable on a summary/cards projection. */
+  userTurnOffsetExplicit?: boolean;
+  /** A later prepend may supply this Planner row's matching start. */
+  plannerUserEnd?: boolean;
   piMessageTimestamp?: number;
   plannerSteerId?: string;
   steerRequestId?: string;

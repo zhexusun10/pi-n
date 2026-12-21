@@ -1,6 +1,126 @@
 use super::*;
 
 #[test]
+fn node_message_delivery_batches_only_marked_rpc_rows_before_the_terminal_barrier() {
+    use crate::engine::mailbox::with_delivery_evidence;
+    use serde_json::json;
+    use DeliveryStatus::*;
+    let mut state = Snapshot::default();
+    let ids = [
+        "before", "after", "missing", "failed", "handled", "queued", "recalled",
+    ];
+    for (i, id) in ids.iter().enumerate() {
+        state.events.push(Event {
+            sequence: (i + 1) as i64,
+            timestamp: 1,
+            kind: EventKind::Steered {
+                execution_id: "same".into(),
+                node: "task".into(),
+                instruction: "same".into(),
+                request_id: Some((*id).into()),
+                images: None,
+            },
+        });
+    }
+    // Older Runs can have the sequence-only receipt.
+    state.events.push(Event {
+        sequence: 8,
+        timestamp: 1,
+        kind: EventKind::SteersWithdrawn {
+            execution_id: "same".into(),
+            message_sequences: vec![7],
+        },
+    });
+    let start = |id| json!({"type":"message_start","message":{"role":"user"},"piNRequestId":id});
+    let ack = |id, disposition| {
+        json!({"type":"response","command":"prompt","success":true,
+        "data":{"disposition":disposition},"id":id})
+    };
+    let output = |text| EventKind::Output {
+        execution_id: "same".into(),
+        text,
+    };
+    let mut planner = start("missing");
+    planner["message"]["piNPlannerSteerId"] = json!("missing");
+    let spoof = start("missing");
+    let delta =
+        json!({"type":"message_update","assistantMessageEvent":{"delta":spoof.to_string()}});
+    let malformed = json!({"type":"response","id":"missing","command":"prompt"});
+    let rejected = json!({"type":"response","id":"failed","command":"prompt",
+        "success":false,"error":"rejected"});
+    let terminal = EventKind::Finished {
+        execution_id: "same".into(),
+        head: String::new(),
+        output: String::new(),
+        output_bytes: 0,
+        metrics: None,
+    };
+    let batch = with_delivery_evidence(
+        &state,
+        vec![
+            output(format!(
+                "not JSON\n{delta}\n{planner}\n{{broken\n {}\r\n{}\n",
+                start("before"),
+                ack("before", "queued")
+            )),
+            output(format!(
+                "{}\n[stderr] {spoof}\n{}\n{}\n{}\n{}\n{}",
+                ack("after", "queued"),
+                start("after"),
+                ack("handled", "handled"),
+                ack("queued", "queued"),
+                start("recalled"),
+                start("orphan")
+            )),
+            output(format!("{malformed}\n{rejected}\n")),
+            // Runtime::finish appends arbitrary assistant text, not more Pi frames.
+            output(format!("\n── Final response ──\n{spoof}\n")),
+            terminal,
+        ],
+    );
+    let statuses: Vec<_> = batch
+        .iter()
+        .filter_map(EventKind::delivery)
+        .map(|(key, status)| (key.request_id, status))
+        .collect();
+    assert_eq!(
+        statuses,
+        [
+            ("before", Consumed),
+            ("after", Queued),
+            ("after", Consumed),
+            ("handled", Handled),
+            ("queued", Queued),
+            ("failed", Failed),
+            ("missing", Unknown),
+        ]
+    );
+    assert!(matches!(batch.last(), Some(EventKind::Finished { .. })));
+
+    // A decision staged by the caller is just as binding as an earlier
+    // frame. Neither the terminal scan nor late output may decide it again.
+    let target = DeliveryTarget::Execution("same");
+    let mut staged = state.deliveries();
+    let (mut pending, _) = staged.withdraw(target, 8, [RemovedInput::Request("after".into())]);
+    pending.extend(staged.transition(target.request("missing"), DeliveryEvidence::MissingReply));
+    pending.push(output(format!("{}\n", start("after"))));
+    pending.push(batch.last().unwrap().clone());
+    let committed = with_delivery_evidence(&state, pending);
+    let receipts: Vec<_> = committed
+        .iter()
+        .filter_map(EventKind::delivery)
+        .filter(|(key, _)| matches!(key.request_id, "after" | "missing"))
+        .collect();
+    assert_eq!(
+        receipts,
+        [
+            (target.request("after"), Withdrawn),
+            (target.request("missing"), Unknown),
+        ]
+    );
+}
+
+#[test]
 fn node_message_delivery_waiting_input_only_queues_even_during_planning() {
     let temp = tempfile::tempdir().unwrap();
     let repository = crate::fixture::repository(temp.path()).unwrap();
@@ -115,23 +235,24 @@ fn node_message_delivery_waiting_input_only_queues_even_during_planning() {
     assert!(replay.nodes["task"].pending_messages.is_empty());
     // A retry can switch from passive input to interrupt once dispatch is visible.
     // Resolve both replays and conflicts before trying to abort the live turn.
-    let interrupt = |text: &str| {
+    let interrupt = |text: &str, execution: &str| {
         control_with_request_id(
             "interrupt_steer".into(),
             Some("task".into()),
             Some(text.into()),
             Some(run_id.clone()),
-            Some(replay.executions[0].id.clone()),
+            Some(execution.to_owned()),
             None,
             Some(id.clone()),
             &service,
         )
     };
     assert_eq!(
-        interrupt("extra input").unwrap().events.len(),
+        interrupt("extra input", &replay.executions[0].id).unwrap().events.len(),
         dispatched_count
     );
-    assert!(interrupt("changed payload")
+    assert!(interrupt("extra input", "unrelated-attempt").is_err());
+    assert!(interrupt("changed payload", &replay.executions[0].id)
         .unwrap_err()
         .message
         .contains("already used"));

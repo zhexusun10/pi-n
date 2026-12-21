@@ -12,7 +12,29 @@ struct Deadline {
     at: Instant,
 }
 
-pub(super) fn watch(service: &Arc<Service>, run: &str, target: DeliveryTarget, request: String) {
+/// Called under the same Run lock, after the durable submission. Only a
+/// successful enqueue starts a deadline. Planner returns the recorded rejection
+/// in its Snapshot; a node also reports it to the caller (including retries).
+pub(super) fn send(
+    service: &Arc<Service>,
+    runtime: &mut Runtime,
+    reservation: crate::engine::mailbox::Reservation,
+    target: DeliveryTarget,
+    request: String,
+) -> ApiResult<()> {
+    if let Err(error) = reservation.send() {
+        let key = target.borrowed().request(&request);
+        commit_delivery(runtime, key, DeliveryEvidence::Failed(Some(&error)))?;
+        if matches!(target, DeliveryTarget::Execution(_)) {
+            return Err(error.into());
+        }
+    } else {
+        watch(service, &runtime.state.run_id, target, request);
+    }
+    Ok(())
+}
+
+fn watch(service: &Arc<Service>, run: &str, target: DeliveryTarget, request: String) {
     static TIMER: OnceLock<SyncSender<Deadline>> = OnceLock::new();
     let timer = TIMER.get_or_init(|| {
         let (tx, rx) = sync_channel::<Deadline>(4096);

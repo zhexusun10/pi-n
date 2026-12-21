@@ -10,9 +10,9 @@ import {
 } from './path-identity.mjs';
 import {
   resolveToCwd, createReadToolDefinition, createFindToolDefinition, createGrepToolDefinition,
-  createLsToolDefinition, createWriteToolDefinition, createEditToolDefinition, type ExtensionAPI,
+  createLsToolDefinition, createWriteToolDefinition, createEditToolDefinition, type ExtensionAPI, type ToolDefinition,
 } from './pi-compat.ts';
-import { registerWorkspaceAdapter } from './tool-registry.ts';
+import { registerWorkspaceAdapters } from './tool-registry.ts';
 
 export type CaseSensitivityOptions = {
   workspaceCaseInsensitive?: boolean;
@@ -86,32 +86,36 @@ export function registerWorkspaceTools(
 ) {
   const builtins = new Set(pi.getAllTools().filter(tool => tool.sourceInfo.source === 'builtin').map(tool => tool.name));
   const physical = workspacePathMapper(workspace, project, alias, options);
+  const adapters: ToolDefinition[] = [];
   // The SDK already chose the built-ins from settings, CLI flags and the
   // restored branch. Replacing their executors must never activate them.
   for (const factory of [createReadToolDefinition, createTrackedWriteToolDefinition, createEditToolDefinition,
     createGrepToolDefinition, createFindToolDefinition, createLsToolDefinition]) {
-    const tool = factory === createReadToolDefinition
+    const tool = (factory === createReadToolDefinition
       ? createReadToolDefinition(workspace, { autoResizeImages: pi.getSettings?.().images?.autoResize })
-      : factory(workspace);
+      : factory(workspace)) as ToolDefinition;
     if (!builtins.has(tool.name)) continue;
     const search = ['grep', 'find', 'ls'].includes(tool.name);
-    registerWorkspaceAdapter(pi, {
+    adapters.push({
       ...tool,
-      async execute(id: string, params: any, signal?: AbortSignal, update?: any, ctx?: any) {
+      async execute(id, input, signal, update, ctx) {
         if (signal?.aborted) throw new Error('Operation aborted');
-        // Pi searches the current directory for an empty or omitted path.
+        // Pi validates the individual schemas. Only path is shared; search
+        // uses the current directory for an empty or omitted path.
+        const params = input as { path?: string };
         const mapped = search && !params?.path ? params : { ...params, path: physical(params?.path ?? '.') };
         // Mapping before native path resolution also covers Pi's own read
         // existence/Unicode checks. Native results stay intact.
         try {
-          return view(await (tool.execute as any)(id, mapped, signal,
-            update ? (value: any) => update(view(value)) : undefined,
+          return view(await tool.execute(id, mapped, signal,
+            update ? value => update(view(value)) : undefined,
             ctx && ctx.cwd !== workspace ? Object.create(ctx, { cwd: { value: workspace } }) : ctx));
         } catch (error) {
           if (error instanceof Error) error.message = view(error.message);
           throw error;
         }
       },
-    } as any);
+    });
   }
+  registerWorkspaceAdapters(pi, ...adapters);
 }

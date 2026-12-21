@@ -1,21 +1,20 @@
 import { useMemo, useState, type MutableRefObject } from "react";
-import type { ChatMessage, PlanRouteType, PlanningSummary, Snapshot, TranscriptItem } from "../../../types";
+import type { ChatMessage, PlanRouteType, PlanningSummary, Snapshot } from "../../../types";
 import { deduceRouteType } from "../../../services/executionRoute";
 import type { PlannerStreamState } from "../../../services/plannerStream";
 import { settleInterruptedItems } from "../../../services/transcriptSettle";
-import { plannerOutputStartsAtActiveGoal } from "../../../lib/plannerOutput";
-import { plannerBranch, plannerHistoryIds, reviewPlanningIds } from "../../../lib/plannerHistory";
+import { plannerBranch, plannerHistoryIds, plannerLogEnd, reviewPlanningIds } from "../../../lib/plannerHistory";
 import { planningTranscript } from "../../../services/planningTranscript";
 import {
-  firstPlannerUserIsSteer,
+  plannerConversationMessages,
   plannerHistoryMessageSources,
-  plannerUserTurnKey,
-  plannerUserTurns,
+  projectPlannerFollowUps,
+  recordedPlannerTurns,
   skipsFirstPersistedTurn,
   withoutLiveFirstTurn,
 } from "../../../services/plannerUserTurns";
 import { legacyPlannerReceipts } from "../../../services/plannerText";
-import { plannerSteerRows, planningOutputSteerIds } from "../../../services/plannerSteers";
+import { plannerRowKey, plannerSteerRows } from "../../../services/plannerSteers";
 import { mergePlannerTurns, plannerTurnSummaries } from "../../../services/sessionMetrics";
 
 interface UsePlannerConversationStateParams {
@@ -30,8 +29,6 @@ interface UsePlannerConversationStateParams {
   effectiveMessages: readonly ChatMessage[];
   revertedPlannerSteerIds: ReadonlySet<string>;
 }
-
-const STEER_ID_FORMAT = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 export function usePlannerConversationState({
   state,
@@ -52,11 +49,20 @@ export function usePlannerConversationState({
     return { id: branch.execution_id, node: "planner", status: "completed",
       completedAt: null, outputBytes: branch.planner_history_bytes };
   }, [routeType, state.events]);
+  const branch = useMemo(() => plannerBranch(state.events), [state.events]);
   const followingLog = plannerStream.runId === state.runId ? plannerStream.recoveringPlanningId : undefined;
-  const recoveredPlanningId = (isPlanning && followingLog) || restoredPlanningId;
+  const recovery = (isPlanning && followingLog) || restoredPlanningId;
+  const recoveredPlanningId = recovery && plannerLogEnd(branch, recovery) === undefined ? recovery : undefined;
+  // A settled stream can outlive its log. An edit retires that stream too;
+  // never bring it back while the newly bounded history is becoming ready.
+  const settledOwner = (plannerStream.stage === "completed"
+    ? plannerStream.representedPlanningIds?.at(-1) : failedPlanning?.planningId) || state.planning?.planningId || state.planningId;
+  const streamOwner = followingLog || (isPlanning
+    ? (state.planning?.status === "running" ? state.planning.planningId : undefined) : settledOwner);
+  const retiredStream = !!streamOwner && plannerLogEnd(branch, streamOwner) !== undefined;
   const backgroundReview = plannerStream.stage !== "planning" && state.events.some(event =>
     event.type === "planner_review_started" && event.planning?.planningId === state.planningId);
-  const showLivePlanner = Boolean(!backgroundReview && !recoveredPlanningId && (isPlanning ||
+  const showLivePlanner = Boolean(!retiredStream && !backgroundReview && !recoveredPlanningId && (isPlanning ||
     ((plannerStream.runId === state.runId || (provisionalRunIdRef.current && (plannerStream.runId === provisionalRunIdRef.current || state.runId === provisionalRunIdRef.current))) && plannerStream.items?.length > 0)));
   // The terminal receipt may identify a turn before the snapshot refresh
   // succeeds. Keep replaying that log until the Run catches up.
@@ -77,32 +83,28 @@ export function usePlannerConversationState({
   // holds the user turn, its partial output and the error. Keep those rows
   // visible until the next turn or a reload retires the stream, and replay the
   // earlier turns without this one so the failed turn is not rendered twice.
-  const interruptedLivePlanningId = !followingLog && !isPlanning && (plannerStream.stage === "error" || plannerStream.stage === "stopped")
-    ? (failedPlanning?.planningId || state.planning?.planningId || state.planningId || "")
-    : "";
+  const interruptedLivePlanningId = !retiredStream && !followingLog && !isPlanning && (plannerStream.stage === "error" || plannerStream.stage === "stopped")
+    ? settledOwner : undefined;
   // A run owns one Planner conversation, although each planning attempt has
   // its own durable output log. Replay every recorded turn after a reload —
   // including aborted revision turns — excluding turns still live-streaming.
-  const branch = useMemo(() => plannerBranch(state.events), [state.events]);
   const savedPlannerIds = useMemo(() => plannerHistoryIds({
     branch,
     events: state.events,
     savedPlannerId,
-    planning: isPlanning,
-    live: Boolean(showLivePlanner),
+    planning: isPlanning && !retiredStream,
+    live: showLivePlanner,
     continuation: plannerStream.isContinuation,
     backgroundReview,
     recoveredPlanningId,
     routeType,
     representedIds: plannerStream.representedPlanningIds,
-  }).filter(id => id !== interruptedLivePlanningId), [branch, routeType, isPlanning, backgroundReview, recoveredPlanningId, state.events, savedPlannerId, showLivePlanner, plannerStream.isContinuation, plannerStream.representedPlanningIds, interruptedLivePlanningId]);
+  }).filter(id => id !== interruptedLivePlanningId), [branch, routeType, isPlanning, retiredStream, backgroundReview, recoveredPlanningId, state.events, savedPlannerId, showLivePlanner, plannerStream.isContinuation, plannerStream.representedPlanningIds, interruptedLivePlanningId]);
   const plannerReceipts = useMemo(() => legacyPlannerReceipts(state.events), [state.events]);
-  const plannerActivityRunning = isPlanning || !!recoveredPlanningId;
+  const plannerActivityRunning = (isPlanning && !retiredStream) || !!recoveredPlanningId;
   // The persisted running summary is the most recent turn. A foreground
   // Planner that has not emitted it yet must not borrow a previous turn's ID.
-  const livePlanningId = plannerActivityRunning
-    ? (isPlanning && followingLog) || (state.planning?.status === "running" ? state.planning.planningId : recoveredPlanningId)
-    : undefined;
+  const livePlanningId = isPlanning && !retiredStream ? streamOwner || recoveredPlanningId : recoveredPlanningId;
   const transcript = useMemo(() => planningTranscript(transcriptRunId, savedPlannerIds, {
     branch, receipts: plannerReceipts, livePlanningId,
   }), [transcriptRunId, savedPlannerIds, branch, plannerReceipts, livePlanningId]);
@@ -115,21 +117,15 @@ export function usePlannerConversationState({
   const [savedPlannerRecord, setSavedPlannerRecord] = useState({ key: "", text: "", hasLatestOutput: false });
   const activeSavedPlannerOutput = useMemo(() => savedPlannerRecord.key === savedPlannerKey ? savedPlannerRecord.text
     : transcript.cachedOutput(), [savedPlannerRecord, savedPlannerKey, transcript]);
-  const plannerMessages = useMemo(() => effectiveMessages.filter((msg) => !msg.node || msg.node === "planner"), [effectiveMessages]);
+  const plannerMessages = useMemo(() => plannerConversationMessages(effectiveMessages), [effectiveMessages]);
   // Local messages can outlive this mount, while history initially loads only
   // the newest pages. Keep a known follow-up with its own revision rather than
   // appending it after newer replies until the older page is fetched.
   const plannerMessageSources = useMemo(() => plannerHistoryMessageSources(
-    plannerMessages, plannerTurnHistory, savedPlannerIds, reviewPlannerIds,
-  ), [plannerMessages, plannerTurnHistory, savedPlannerIds, reviewPlannerIds]);
-  const plannerSourceFallbacks = useMemo(() => {
-    const sources = new Map<string, ChatMessage[]>();
-    for (const message of plannerMessages) {
-      const source = plannerMessageSources.get(message.id);
-      if (source) sources.set(source, [...(sources.get(source) ?? []), message]);
-    }
-    return sources;
-  }, [plannerMessages, plannerMessageSources]);
+    plannerMessages, plannerTurnHistory, [...savedPlannerIds, ...branch.removedPlanningIds], reviewPlannerIds,
+  ), [plannerMessages, plannerTurnHistory, savedPlannerIds, branch, reviewPlannerIds]);
+  const recorded = useMemo(() => recordedPlannerTurns(activeSavedPlannerOutput, plannerReceipts),
+    [activeSavedPlannerOutput, plannerReceipts]);
   const livePlannerItems = useMemo(() => {
     const items = plannerStream.items ?? [];
     // The first turn is always rendered above the transcript. A continuation
@@ -147,23 +143,11 @@ export function usePlannerConversationState({
   const displayedLivePlannerItems = useMemo(() => plannerActivityRunning
     ? livePlannerItems : settleInterruptedItems(livePlannerItems),
     [plannerActivityRunning, livePlannerItems]);
-  // The history is also what tells the saved replay to skip the turn already
-  // rendered as the conversation header. A header-only conversation still has
-  // one persisted turn, so this must not short-circuit to an empty list or the
-  // replay renders the goal a second time.
-  const persistedTurnHistory = useMemo(() => plannerUserTurns(activeSavedPlannerOutput, plannerReceipts), [activeSavedPlannerOutput, plannerReceipts]);
-  // Only hide an optimistic turn when the transcript really replays that turn.
-  // A partial window that starts at a steer keeps the header out of history, so
-  // skipping its first row would drop the user's message instead of a duplicate.
-  const firstPersistedUserIsSteer = useMemo(() => firstPlannerUserIsSteer(activeSavedPlannerOutput, plannerReceipts), [activeSavedPlannerOutput, plannerReceipts]);
-  const historyStartsAtBeginning = useMemo(
-    () => plannerOutputStartsAtActiveGoal(activeSavedPlannerOutput, savedPlannerIds[0], branch.edits),
-    [activeSavedPlannerOutput, savedPlannerIds, branch],
-  );
-  // After a transfer the first Planner prompt is always a follow-up, even
-  // if its text is identical to the original Direct request.
-  const skipFirstPersistedTurn = !transferLog && historyStartsAtBeginning && !firstPersistedUserIsSteer &&
-    skipsFirstPersistedTurn(persistedTurnHistory, plannerMessages[0]?.text);
+  // A partial page, an inline steer or the first prompt after a Direct
+  // transfer cannot stand in for the opening rendered above the history.
+  const first = recorded[0];
+  const skipFirstPersistedTurn = !transferLog && !!first?.opening && first.source === savedPlannerIds[0] &&
+    skipsFirstPersistedTurn([first.text], plannerMessages[0]?.text);
   const effectiveRouteType = useMemo(() => {
     if (routeType !== "undecided") return routeType;
     return deduceRouteType(state);
@@ -185,42 +169,25 @@ export function usePlannerConversationState({
     (isPlanning || Boolean(interruptedLivePlanningId) || !savedPlannerReady || awaitingReceiptLog);
   // A saved transcript only replaces optimistic user turns while it actually
   // renders user rows; hiding a message the transcript suppresses would lose it.
-  const savedPlannerShowsUserTurns = !isPlanning || backgroundReview || !!recoveredPlanningId
+  const savedPlannerShowsUserTurns = !plannerActivityRunning || backgroundReview || !!recoveredPlanningId
     || Boolean(plannerStream.isContinuation);
-  const plannerFollowUps = useMemo(() => {
-    if (routeType === "serial") return [];
-    const replaysUserTurns = useSavedPlanner && savedPlannerShowsUserTurns;
-    // Count unmatched persisted turns by text, but consume those counts only
-    // in this calculation, never in a child render that can run twice.
-    const remaining = new Map<string, number>();
-    if (replaysUserTurns) for (const text of skipFirstPersistedTurn ? persistedTurnHistory.slice(1) : persistedTurnHistory) {
-      const key = plannerUserTurnKey(text);
-      remaining.set(key, (remaining.get(key) ?? 0) + 1);
-    }
-    return plannerMessages.slice(1).filter(message => {
-      if (message.plannerSteerId || (message.node && message.node !== "planner")) return false;
-      if (replaysUserTurns && plannerMessageSources.has(message.id)) return false;
-      if (renderLivePlanner && plannerStream.items?.some((item: TranscriptItem) =>
-        item.role === "user" && item.id === message.id)) return false;
-      const text = plannerUserTurnKey(message.text);
-      const count = remaining.get(text) ?? 0;
-      if (!count) return true;
-      remaining.set(text, count - 1);
-      return false;
-    });
-  }, [routeType, useSavedPlanner, savedPlannerShowsUserTurns, persistedTurnHistory, skipFirstPersistedTurn,
-    plannerMessages, plannerMessageSources, renderLivePlanner, plannerStream.items]);
-  const savedPlannerSteerIds = useMemo(() => planningOutputSteerIds(activeSavedPlannerOutput, plannerReceipts), [activeSavedPlannerOutput, plannerReceipts]);
+  const { followUps, fallbacks: plannerSourceFallbacks } = useMemo(() => projectPlannerFollowUps(
+    plannerMessages, plannerMessageSources, recorded, {
+      branch, replay: useSavedPlanner && savedPlannerShowsUserTurns, skipFirst: skipFirstPersistedTurn,
+      live: renderLivePlanner ? livePlannerItems : undefined,
+    }), [plannerMessages, plannerMessageSources, recorded, branch, useSavedPlanner, savedPlannerShowsUserTurns,
+      skipFirstPersistedTurn, renderLivePlanner, livePlannerItems]);
   const visiblePlannerSteerIds = useMemo(() => {
     const ids = new Set<string>();
     if (renderLivePlanner) for (const item of livePlannerItems) {
       if (item.role !== "user" || !item.id.startsWith("msg-")) continue;
-      const steerId = item.id.slice(4);
-      if (STEER_ID_FORMAT.test(steerId)) ids.add(steerId);
+      ids.add(plannerRowKey(livePlanningId, item.id.slice(4)));
     }
-    if (useSavedPlanner && savedPlannerShowsUserTurns) for (const id of savedPlannerSteerIds) ids.add(id);
+    if (useSavedPlanner && savedPlannerShowsUserTurns) for (const { steerId, source } of recorded) {
+      if (steerId && source) ids.add(plannerRowKey(source, steerId));
+    }
     return ids;
-  }, [renderLivePlanner, livePlannerItems, useSavedPlanner, savedPlannerShowsUserTurns, savedPlannerSteerIds]);
+  }, [renderLivePlanner, livePlannerItems, livePlanningId, useSavedPlanner, savedPlannerShowsUserTurns, recorded]);
   const pendingPlannerSteers = useMemo(() => plannerSteerRows(state.events, plannerMessages, {
     planning: plannerActivityRunning, activePlanningId: livePlanningId, visibleIds: visiblePlannerSteerIds,
     branch, revertedIds: revertedPlannerSteerIds,
@@ -238,6 +205,7 @@ export function usePlannerConversationState({
     plannerTurnHistory,
     showPlannerDetails,
     plannerTranscript: transcript,
+    livePlanningId,
     reviewPlannerIds,
     readySavedPlannerKey,
     setReadySavedPlannerKey,
@@ -245,7 +213,7 @@ export function usePlannerConversationState({
     setReadySavedPlannerViewKey,
     setSavedPlannerRecord,
     plannerMessages,
-    plannerFollowUps,
+    plannerFollowUps: routeType === "serial" ? [] : followUps,
     plannerSourceFallbacks,
     livePlannerItems,
     plannerActivityRunning,

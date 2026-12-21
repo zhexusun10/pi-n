@@ -702,17 +702,23 @@ struct RawUserCandidate {
     text: String,
     node: Option<String>,
     execution_id: Option<String>,
-    planner_request: Option<(String, String)>,
+    planning_id: Option<String>,
     timestamp: Option<u64>,
     is_planner: bool,
-    is_edit: bool,
 }
 
-struct PlannerEditRecord {
-    sequence: i64,
-    old_instruction: String,
-    first_turn: bool,
-    from_message_timestamp: Option<u64>,
+impl RawUserCandidate {
+    fn node(sequence: i64, node: &str, instruction: &str, timestamp: u64) -> Self {
+        Self {
+            sequence,
+            text: instruction.to_owned(),
+            node: Some(node.to_owned()),
+            execution_id: None,
+            planning_id: None,
+            timestamp: Some(timestamp),
+            is_planner: false,
+        }
+    }
 }
 
 struct PlanningGoalRecord {
@@ -727,14 +733,6 @@ struct PlanningOrderEntry {
     sequence: i64,
     planning_id: String,
     timestamp: Option<u64>,
-}
-
-struct EditRecord {
-    sequence: i64,
-    target: String,
-    from_event_sequence: i64,
-    from_execution_id: String,
-    from_output_offset: Option<usize>,
 }
 
 fn load_run_search_data(
@@ -759,27 +757,27 @@ fn load_run_search_data(
     let mut planning_goals: Vec<PlanningGoalRecord> = Vec::new();
     let mut seen_planning_goals: HashSet<String> = HashSet::new();
     let mut withdrawals = SteerWithdrawals::default();
-    let mut inactive_planner_requests = HashSet::new();
+    let mut submissions: HashMap<DeliveryTarget, HashMap<String, i64>> = HashMap::new();
+    let mut excluded = HashSet::new();
+    let mut execution_branch = state.execution_branch();
     let mut planner_branch = PlannerBranch::default();
-    let mut legacy_planner_edits: Vec<PlannerEditRecord> = Vec::new();
-    let mut edits: Vec<EditRecord> = Vec::new();
-    let mut fresh_restarts: HashMap<String, i64> = HashMap::new();
+    let mut abandoned_planner_ranges: Vec<std::ops::Range<i64>> = Vec::new();
+    let mut imports = Vec::new();
     let mut candidates: Vec<RawUserCandidate> = Vec::new();
     let mut executions: Vec<ExecSearchTarget> = Vec::new();
-
-    let mut record_planning_id = |id: &str, seq: i64, ts: u64| {
-        if !id.is_empty() && seen_planning_ids.insert(id.to_string()) {
-            planning_order.push(PlanningOrderEntry {
-                sequence: seq,
-                planning_id: id.to_string(),
-                timestamp: Some(ts),
-            });
-        }
-    };
 
     while let Some(row) = rows.next().map_err(|e| e.to_string())? {
         let sequence: i64 = row.get(0).map_err(|e| e.to_string())?;
         let timestamp: u64 = row.get(1).map_err(|e| e.to_string())?;
+        let mut record_planning_id = |id: &str, seq: i64, ts: u64| {
+            if !id.is_empty() && seen_planning_ids.insert(id.to_string()) {
+                planning_order.push(PlanningOrderEntry {
+                    sequence: seq,
+                    planning_id: id.to_string(),
+                    timestamp: Some(ts),
+                });
+            }
+        };
         for column in [2, 3] {
             if let Some(id) = row.get_ref(column).map_err(|e| e.to_string())?
                 .as_str_or_null().map_err(|e| e.to_string())?
@@ -794,7 +792,28 @@ fn load_run_search_data(
             return Ok(None);
         };
 
+        execution_branch.observe(&state, sequence, &kind);
         withdrawals.observe(sequence, &kind);
+        // The writer commits delivery transitions. Keep only the original
+        // sequence per owner/request, not the events, errors or attachments.
+        if let Some((key, status)) = kind.delivery() {
+            let owner = match key.target {
+                DeliveryTarget::Planner(id) => DeliveryTarget::Planner(id.to_owned()),
+                DeliveryTarget::Execution(id) => DeliveryTarget::Execution(id.to_owned()),
+            };
+            if status == DeliveryStatus::Submitted {
+                let requests = submissions.entry(owner).or_default();
+                if *requests.entry(key.request_id.to_owned()).or_insert(sequence) != sequence {
+                    excluded.insert(sequence);
+                }
+            } else if let Some(&input) = submissions.get(&owner).and_then(|r| r.get(key.request_id)) {
+                if status.excluded_from_prompt() {
+                    excluded.insert(input);
+                } else {
+                    excluded.remove(&input);
+                }
+            }
+        }
         match &kind {
             EventKind::PlanningStarted { goal, planning, .. } => {
                 if first_prompt_ts.is_none() {
@@ -863,36 +882,17 @@ fn load_run_search_data(
                     }
                 }
             }
-            EventKind::PlannerSteerSubmitted {
-                planning_id,
-                request_id,
-                instruction,
-                ..
-            } => {
+            EventKind::PlannerSteerSubmitted { planning_id, instruction, .. } => {
                 record_planning_id(planning_id, sequence, timestamp);
                 candidates.push(RawUserCandidate {
                     sequence,
                     text: instruction.clone(),
                     node: None,
                     execution_id: None,
-                    planner_request: Some((planning_id.clone(), request_id.clone())),
+                    planning_id: Some(planning_id.clone()),
                     timestamp: Some(timestamp),
                     is_planner: true,
-                    is_edit: false,
                 });
-            }
-            EventKind::PlannerSteerStatus {
-                planning_id,
-                request_id,
-                status,
-                ..
-            } => {
-                let key = (planning_id.clone(), request_id.clone());
-                if matches!(status, DeliveryStatus::Withdrawn | DeliveryStatus::Failed) {
-                    inactive_planner_requests.insert(key);
-                } else {
-                    inactive_planner_requests.remove(&key);
-                }
             }
             EventKind::PlannerConversationEdited {
                 old_instruction,
@@ -905,12 +905,35 @@ fn load_run_search_data(
                 if let Some(cut) = planner_cut {
                     planner_branch.apply(cut);
                 } else {
-                    legacy_planner_edits.push(PlannerEditRecord {
-                        sequence,
-                        old_instruction: old_instruction.clone(),
-                        first_turn: *first_turn,
-                        from_message_timestamp: *from_message_timestamp,
-                    });
+                    // Only pre-cut edits may use display text. Don't let
+                    // an equal identified submission move a goal's boundary
+                    // forward, or an already abandoned turn claim it again.
+                    let active = |seq| !abandoned_planner_ranges.iter().any(|r| r.contains(&seq));
+                    let start = if *first_turn {
+                        Some(i64::MIN)
+                    } else {
+                        let target = clean_user_message(old_instruction);
+                        let matches = |text: &str, created_at: Option<u64>| {
+                            !created_at.zip(*from_message_timestamp).is_some_and(|(start, at)| start > at)
+                                && (text == old_instruction || (!target.is_empty() && clean_user_message(text) == target))
+                        };
+                        let mut goals = planning_goals.iter().filter(|g| active(g.sequence)
+                            && planner_branch.planning_active(&g.planning_id)
+                            && matches(&g.goal, g.created_at));
+                        if let Some(goal) = goals.next() {
+                            // A submission can predate the summary naming the goal.
+                            let owner = planning_order.iter().find(|p| p.planning_id == goal.planning_id);
+                            goals.next().is_none().then_some(owner.map_or(goal.sequence, |p| p.sequence))
+                        } else {
+                            let mut pending = candidates.iter().filter(|c| c.is_planner && c.planning_id.is_none()
+                                && active(c.sequence) && planner_branch.input_active(c.sequence)
+                                && matches(&c.text, c.timestamp));
+                            pending.next().map(|c| c.sequence).filter(|_| pending.next().is_none())
+                        }
+                    };
+                    if let Some(start) = start {
+                        abandoned_planner_ranges.push(start..sequence);
+                    }
                 }
                 if !first_turn {
                     candidates.push(RawUserCandidate {
@@ -918,135 +941,45 @@ fn load_run_search_data(
                         text: instruction.clone(),
                         node: None,
                         execution_id: None,
-                        planner_request: None,
+                        planning_id: None,
                         timestamp: Some(timestamp),
                         is_planner: true,
-                        is_edit: true,
                     });
                 }
             }
             EventKind::ConversationBranched { execution_id, opening_timestamp, planner_history_bytes, .. } => {
                 first_prompt_ts = opening_timestamp.or(first_prompt_ts);
-                // Imported follow-ups live only in the fork's immutable Pi transcript.
-                // Ordinary worker prompts must never become searchable human input.
-                // A lost final block leaves no gap between the remaining rows.
-                // Compile has no task execution. The branch itself records
-                // the extent of the immutable history before the first Planner turn.
-                let planner = planner_history_bytes.is_some();
-                let end = if let Some(bytes) = planner_history_bytes {
-                    executions.push(ExecSearchTarget {
-                        execution_id: execution_id.clone(), source_kind: "planner", node: None,
-                        end_offset: Some(*bytes), recorded_bytes: *bytes, timestamp: Some(timestamp),
-                    });
-                    Some(*bytes)
-                } else {
-                    state.executions.iter().find(|exec| exec.id == *execution_id)
-                        .map(|exec| exec.output_bytes).filter(|bytes| *bytes != 0)
-                };
-                if visit_execution_lines(connection, run_id, execution_id, end, |line| {
-                    if !line.contains("\"user\"") { return; }
-                    let Ok(entry) = serde_json::from_str::<serde_json::Value>(line) else { return };
-                    let Some(text) = crate::session_branch::user_text(&entry) else { return };
-                    candidates.push(RawUserCandidate {
-                        sequence,
-                        text,
-                        node: (!planner).then(|| "task".into()),
-                        execution_id: Some(execution_id.clone()),
-                        planner_request: None,
-                        timestamp: entry["message"]["timestamp"].as_u64(),
-                        is_planner: planner,
-                        is_edit: false,
-                    });
-                }).is_err() {
-                    return Ok(None);
-                }
+                // Defer imported user rows until the final cursor is known.
+                // A Direct fork can itself be shortened by a later edit.
+                imports.push((execution_id.clone(), *planner_history_bytes, timestamp, sequence));
             }
-            EventKind::Started {
-                execution,
-                fresh_restart,
-                ..
-            } => {
-                if *fresh_restart {
-                    fresh_restarts.insert(execution.node.clone(), sequence);
-                }
+            EventKind::Started { execution, fresh_restart: true, message_sequences } => {
+                // Keep queued inputs claimed by this new session, not its predecessor.
+                candidates.retain(|c| c.node.as_ref() != Some(&execution.node)
+                    || message_sequences.as_ref().is_some_and(|ids| ids.contains(&c.sequence)));
             }
-            EventKind::Steered {
-                execution_id,
-                node,
-                instruction,
-                ..
-            } => {
+            EventKind::Steered { execution_id, node, instruction, .. } => {
                 candidates.push(RawUserCandidate {
                     sequence,
                     text: instruction.clone(),
                     node: Some(node.clone()),
                     execution_id: Some(execution_id.clone()),
-                    planner_request: None,
+                    planning_id: None,
                     timestamp: Some(timestamp),
                     is_planner: false,
-                    is_edit: false,
                 });
             }
-            EventKind::NodeMessaged {
-                node, instruction, ..
-            } => {
-                candidates.push(RawUserCandidate {
-                    sequence,
-                    text: instruction.clone(),
-                    node: Some(node.clone()),
-                    execution_id: None,
-                    planner_request: None,
-                    timestamp: Some(timestamp),
-                    is_planner: false,
-                    is_edit: false,
-                });
+            EventKind::NodeMessaged { node, instruction, .. }
+            | EventKind::Invalidated { target: node, instruction, human: true, .. } => {
+                candidates.push(RawUserCandidate::node(sequence, node, instruction, timestamp));
             }
-            EventKind::Invalidated {
-                target,
-                instruction,
-                human,
-                ..
-            } => {
-                if *human {
-                    candidates.push(RawUserCandidate {
-                        sequence,
-                        text: instruction.clone(),
-                        node: Some(target.clone()),
-                        execution_id: None,
-                        planner_request: None,
-                        timestamp: Some(timestamp),
-                        is_planner: false,
-                        is_edit: false,
-                    });
-                }
-            }
-            EventKind::ConversationEdited {
-                target,
-                instruction,
-                from_execution_id,
-                from_event_sequence,
-                from_output_offset,
-                first_turn,
-                ..
-            } => {
-                edits.push(EditRecord {
-                    sequence,
-                    target: target.clone(),
-                    from_event_sequence: *from_event_sequence,
-                    from_execution_id: from_execution_id.clone(),
-                    from_output_offset: *from_output_offset,
-                });
+            EventKind::ConversationEdited { target, instruction, from_event_sequence, first_turn, .. } => {
+                // The sequence range invalidates ordinary inputs. Steers
+                // instead belong to their exact execution prefix below.
+                candidates.retain(|c| c.node.as_ref() != Some(target)
+                    || c.execution_id.is_some() || c.sequence < *from_event_sequence);
                 if !first_turn || state.plan_type.as_deref() != Some("serial") {
-                    candidates.push(RawUserCandidate {
-                        sequence,
-                        text: instruction.clone(),
-                        node: Some(target.clone()),
-                        execution_id: None,
-                        planner_request: None,
-                        timestamp: Some(timestamp),
-                        is_planner: false,
-                        is_edit: true,
-                    });
+                    candidates.push(RawUserCandidate::node(sequence, target, instruction, timestamp));
                 }
             }
             _ => {}
@@ -1070,53 +1003,7 @@ fn load_run_search_data(
 
     let is_serial = state.plan_type.as_deref() == Some("serial");
 
-    // Resolve abandoned Planner sequence ranges `[start, edit_seq)` caused by
-    // `PlannerConversationEdited` so replaced Planner branches are excluded.
-    let mut abandoned_planner_ranges: Vec<(i64, i64)> = Vec::new();
-    for pedit in &legacy_planner_edits {
-        if pedit.first_turn {
-            abandoned_planner_ranges.push((i64::MIN, pedit.sequence));
-            continue;
-        }
-        let target_clean = clean_user_message(&pedit.old_instruction);
-        let matches = |text: &str, created_at: Option<u64>| {
-            if !target_clean.is_empty() {
-                return clean_user_message(text) == target_clean;
-            }
-            // Never claim a different file-only prompt just because stripping
-            // its managed path also produces an empty string.
-            (text.is_empty() || text == pedit.old_instruction)
-                && !created_at.zip(pedit.from_message_timestamp).is_some_and(|(start, at)| start > at)
-        };
-        let goal_start = planning_goals
-            .iter()
-            .rev()
-            .find(|g| g.sequence < pedit.sequence && matches(&g.goal, g.created_at))
-            .map(|g| g.sequence);
-        let steer_start = candidates
-            .iter()
-            .rev()
-            .find(|c| {
-                c.is_planner
-                    && c.sequence < pedit.sequence
-                    && matches(&c.text, c.timestamp)
-            })
-            .map(|c| c.sequence);
-        let start = match (goal_start, steer_start) {
-            (Some(a), Some(b)) => Some(a.max(b)),
-            (Some(a), None) => Some(a),
-            (None, Some(b)) => Some(b),
-            (None, None) => None,
-        };
-        if let Some(start_seq) = start {
-            abandoned_planner_ranges.push((start_seq, pedit.sequence));
-        }
-    }
-    let is_abandoned_planner_seq = |seq: i64| -> bool {
-        abandoned_planner_ranges
-            .iter()
-            .any(|&(start, end)| seq >= start && seq < end)
-    };
+    let is_abandoned_planner_seq = |seq| abandoned_planner_ranges.iter().any(|r| r.contains(&seq));
 
     // Build user messages list (chronological; searched newest-first).
     let mut user_messages: Vec<UserMessageRecord> = Vec::new();
@@ -1136,9 +1023,7 @@ fn load_run_search_data(
     for record in &planning_goals {
         if initial_planning_id.as_deref() == Some(record.planning_id.as_str())
             || review_planning_ids.contains(&record.planning_id)
-            || planner_branch
-                .removed_planning_ids
-                .contains(&record.planning_id)
+            || !planner_branch.planning_active(&record.planning_id)
             || is_abandoned_planner_seq(record.sequence)
         {
             continue;
@@ -1155,49 +1040,75 @@ fn load_run_search_data(
         }
     }
 
-    // Add non-withdrawn, active-branch user steers / follow-ups / edits.
-    let withdrawn_sequences = withdrawals.into_sequences();
+    let superseded: HashSet<&str> = state.superseded_execution_ids.iter().map(String::as_str).collect();
+    for (execution_id, planner_bytes, timestamp, sequence) in imports {
+        let planner = planner_bytes.is_some();
+        let end = if let Some(bytes) = planner_bytes {
+            if is_abandoned_planner_seq(sequence) {
+                continue;
+            }
+            executions.push(ExecSearchTarget {
+                execution_id: execution_id.clone(), source_kind: "planner", node: None,
+                end_offset: Some(bytes), recorded_bytes: bytes, timestamp: Some(timestamp),
+            });
+            Some(bytes)
+        } else if superseded.contains(execution_id.as_str()) {
+            let Some(end) = execution_branch.retained_end(&execution_id) else { continue };
+            Some(end)
+        } else {
+            state.executions.iter().find(|e| e.id == execution_id)
+                .map(|e| e.output_bytes).filter(|&bytes| bytes > 0)
+        };
+        // Only imported history has human follow-ups without Run events.
+        // Ordinary worker prompts must never become searchable human input.
+        if visit_execution_lines(connection, run_id, &execution_id, end, |line| {
+            if !line.contains("\"user\"") { return; }
+            let Ok(entry) = serde_json::from_str::<serde_json::Value>(line) else { return };
+            let Some(text) = crate::session_branch::user_text(&entry) else { return };
+            user_messages.push(UserMessageRecord {
+                text: clean_user_message(&text),
+                source_kind: if planner { "planner" } else { "serial" },
+                node: None,
+                execution_id: Some(execution_id.clone()),
+                timestamp: entry["message"]["timestamp"].as_u64(),
+            });
+        }).is_err() {
+            return Ok(None);
+        }
+    }
+
+    execution_branch.resolve_legacy(|id, end| {
+        let Some(requests) = submissions.get(&DeliveryTarget::Execution(id.to_owned())) else {
+            return HashSet::new();
+        };
+        let mut sequences = HashSet::new();
+        let mut final_response = false;
+        let result = visit_execution_lines(connection, run_id, id, Some(end), |line| {
+            final_response |= is_final_response_marker(line.trim());
+            if final_response || !line.contains("\"piNRequestId\"") { return; }
+            let Ok(frame) = serde_json::from_str::<serde_json::Value>(line) else { return };
+            if let Some(request) = crate::session_branch::execution_request_id(&frame) {
+                sequences.extend(requests.get(request));
+            }
+        });
+        if result.is_ok() { sequences } else { HashSet::new() }
+    });
+    excluded.extend(withdrawals.into_sequences());
+    let mergers: HashSet<_> = state.mergers.iter().map(|e| e.id.as_str()).collect();
     for cand in candidates {
-        if withdrawn_sequences.contains(&cand.sequence) {
+        if excluded.contains(&cand.sequence) {
             continue;
         }
-        if cand.is_planner {
-            if cand
-                .planner_request
-                .as_ref()
-                .is_some_and(|id| inactive_planner_requests.contains(id))
-            {
-                continue;
-            }
-            if planner_branch
-                .removed_input_sequences
-                .contains(&cand.sequence)
-                || is_abandoned_planner_seq(cand.sequence)
-            {
-                continue;
-            }
+        if cand.is_planner && (!planner_branch.input_active(cand.sequence)
+            || cand.planning_id.as_deref().is_some_and(|id| !planner_branch.planning_active(id))
+            || is_abandoned_planner_seq(cand.sequence))
+        {
+            continue;
         }
-        if let Some(node) = cand.node.as_deref() {
-            // Drop turns superseded by a later fresh restart on the same node.
-            if let Some(&restart_seq) = fresh_restarts.get(node) {
-                if cand.sequence < restart_seq {
-                    continue;
-                }
-            }
-            // Drop turns replaced by a later ConversationEdited on the same node.
-            let replaced = edits.iter().any(|edit| {
-                edit.target == node
-                    && cand.sequence < edit.sequence
-                    && cand.sequence >= edit.from_event_sequence
-            });
-            if replaced {
-                continue;
-            }
-            // For serial conversations, first_turn ConversationEdited updates
-            // `state.original_goal`, which we already included above.
-            if is_serial && cand.is_edit && clean_user_message(&cand.text) == clean_user_message(&state.original_goal) {
-                continue;
-            }
+        if cand.execution_id.as_deref().is_some_and(|id|
+            !execution_branch.steer_active(&superseded, id, cand.sequence))
+        {
+            continue;
         }
         let cleaned = clean_user_message(&cand.text);
         if cleaned.is_empty() {
@@ -1207,11 +1118,7 @@ fn load_run_search_data(
             ("planner", None)
         } else if is_serial {
             ("serial", None)
-        } else if cand
-            .node
-            .as_deref()
-            .is_some_and(|n| n == "merger" || n.starts_with("merge:"))
-        {
+        } else if cand.execution_id.as_deref().is_some_and(|id| mergers.contains(id)) {
             ("merger", cand.node)
         } else {
             ("node", cand.node)
@@ -1225,39 +1132,18 @@ fn load_run_search_data(
         });
     }
 
-    // Compute retained log prefixes for superseded executions referenced by
-    // active ConversationEdited anchors.
-    let mut retained_prefixes: HashMap<String, usize> = HashMap::new();
-    for edit in &edits {
-        if let Some(&restart_seq) = fresh_restarts.get(&edit.target) {
-            if edit.sequence < restart_seq {
-                continue;
-            }
-        }
-        if let Some(offset) = edit.from_output_offset.filter(|&o| o > 0) {
-            retained_prefixes
-                .entry(edit.from_execution_id.clone())
-                .and_modify(|existing| *existing = (*existing).min(offset))
-                .or_insert(offset);
-        }
-    }
-
-    let superseded: HashSet<&str> = state
-        .superseded_execution_ids
-        .iter()
-        .map(String::as_str)
-        .collect();
-
-    for exec in &state.executions {
+    for (exec, merger) in state.executions.iter().map(|e| (e, false))
+        .chain(state.mergers.iter().map(|e| (e, true)))
+    {
         let end_offset = if superseded.contains(exec.id.as_str()) {
-            match retained_prefixes.get(&exec.id).copied() {
-                Some(offset) => Some(offset),
-                None => continue,
-            }
+            let Some(end) = execution_branch.retained_end(&exec.id) else { continue };
+            Some(end)
         } else {
             None
         };
-        let (source_kind, node) = if is_serial {
+        let (source_kind, node) = if merger {
+            ("merger", Some(exec.node.clone()))
+        } else if is_serial {
             ("serial", None)
         } else {
             ("node", Some(exec.node.clone()))
@@ -1269,24 +1155,6 @@ fn load_run_search_data(
             end_offset,
             recorded_bytes: exec.output_bytes,
             timestamp: exec.completed_at.or(Some(exec.started_at)),
-        });
-    }
-    for merger in &state.mergers {
-        let end_offset = if superseded.contains(merger.id.as_str()) {
-            match retained_prefixes.get(&merger.id).copied() {
-                Some(offset) => Some(offset),
-                None => continue,
-            }
-        } else {
-            None
-        };
-        executions.push(ExecSearchTarget {
-            execution_id: merger.id.clone(),
-            source_kind: "merger",
-            node: Some(merger.node.clone()),
-            end_offset,
-            recorded_bytes: merger.output_bytes,
-            timestamp: merger.completed_at.or(Some(merger.started_at)),
         });
     }
     // Newest executions first.
@@ -1306,16 +1174,10 @@ fn load_run_search_data(
         .into_iter()
         .filter(|entry| {
             !is_abandoned_planner_seq(entry.sequence)
-                && !planner_branch
-                    .removed_planning_ids
-                    .contains(&entry.planning_id)
+                && planner_branch.planning_active(&entry.planning_id)
         })
         .map(|entry| PlannerSearchTarget {
-            // A missing log at edit time cannot certify a retained reply.
-            end_offset: planner_branch
-                .prefixes
-                .get(&entry.planning_id)
-                .map(|prefix| prefix.end_offset.unwrap_or(0)),
+            end_offset: planner_branch.end_offset(&entry.planning_id),
             id: entry.planning_id,
             timestamp: entry.timestamp,
         })

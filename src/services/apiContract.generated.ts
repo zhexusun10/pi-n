@@ -42,7 +42,7 @@ export const COMMAND_POLICIES = {
   "cancel_result": {"":{"read":false,"bounded":false,"mutatesSnapshot":false}},
   "clear_history": {"":{"read":false,"bounded":false,"mutatesSnapshot":true}},
   "compile_graph": {"":{"read":true,"bounded":true,"mutatesSnapshot":false}},
-  "composer_command": {"":{"read":false,"bounded":false,"mutatesSnapshot":false},"catalog":{"read":true,"bounded":true,"mutatesSnapshot":false},"poll":{"read":true,"bounded":true,"mutatesSnapshot":false},"send_queued":{"read":false,"bounded":false,"mutatesSnapshot":true},"withdraw":{"read":false,"bounded":false,"mutatesSnapshot":true}},
+  "composer_command": {"":{"read":false,"bounded":false,"mutatesSnapshot":false},"catalog":{"read":true,"bounded":true,"mutatesSnapshot":false},"poll":{"read":true,"bounded":true,"mutatesSnapshot":false},"recover_stopped":{"read":false,"bounded":false,"mutatesSnapshot":true},"send_queued":{"read":false,"bounded":false,"mutatesSnapshot":true},"withdraw":{"read":false,"bounded":false,"mutatesSnapshot":true}},
   "composer_models": {"":{"read":false,"bounded":true,"mutatesSnapshot":true}},
   "composer_rename": {"":{"read":false,"bounded":true,"mutatesSnapshot":true}},
   "control": {"":{"read":false,"bounded":false,"mutatesSnapshot":true}},

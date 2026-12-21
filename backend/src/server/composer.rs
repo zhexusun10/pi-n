@@ -133,8 +133,11 @@ fn target(body: &Value, service: &Arc<Service>) -> ApiResult<String> {
 
 pub(super) fn command(body: &Value, service: &Arc<Service>) -> ApiResult<Value> {
     let operation: String = argument(body, "operation")?;
-    if matches!(operation.as_str(), "withdraw" | "send_queued") {
-        return queue_action(body, service, operation == "send_queued");
+    match operation.as_str() {
+        "withdraw" => return queue_action(body, service, QueueAction::Withdraw),
+        "send_queued" => return queue_action(body, service, QueueAction::Send),
+        "recover_stopped" => return queue_action(body, service, QueueAction::RecoverStopped),
+        _ => {}
     }
     let target = target(body, service)?;
     if operation == "catalog" {
@@ -171,27 +174,63 @@ fn withdrawal_reply(
     body: &Value,
     state: &Snapshot,
     messages: &[RecalledMessage],
+    stopped: Option<&str>,
 ) -> ApiResult<Value> {
     let snapshot = if body["detail"] == "metadata" {
         crate::snapshot_view::snapshot_metadata(state)?
     } else {
         serde_json::to_value(state).map_err(|e| e.to_string())?
     };
-    Ok(json!({"messages":messages, "snapshot":snapshot}))
+    let mut reply = json!({"messages":messages});
+    reply["snapshot"] = snapshot;
+    // Only return the owner validated at dispatch or by the durable receipt.
+    // The current snapshot may already describe a later Planner attempt.
+    for field in ["planningId", "executionId"] {
+        if !body[field].is_null() {
+            reply[field] = body[field].clone();
+        }
+    }
+    if stopped.is_some() {
+        reply["pending"] = false.into();
+    }
+    Ok(reply)
 }
 
-fn queue_action(body: &Value, service: &Arc<Service>, send_now: bool) -> ApiResult<Value> {
+#[derive(PartialEq, Eq)]
+enum QueueAction {
+    Withdraw,
+    Send,
+    RecoverStopped,
+}
+
+fn queue_action(body: &Value, service: &Arc<Service>, action: QueueAction) -> ApiResult<Value> {
     let run: String = argument(body, "runId")?;
     let node: Option<String> = argument(body, "node")?;
     let selected: Option<String> = argument(body, "queuedMessageId")?;
+    let execution: Option<String> = argument(body, "executionId")?;
+    let planning: Option<String> = argument(body, "planningId")?;
+    let requested_owner = match (&node, execution, planning) {
+        (Some(name), id, None) if !name.is_empty() => id,
+        (None, None, id) => id,
+        _ => return Err("Inconsistent queue owner".into()),
+    };
+    let send_now = action == QueueAction::Send;
+    let stopped = if action == QueueAction::RecoverStopped {
+        if selected.is_some() || node.as_deref().is_none_or(str::is_empty) {
+            return Err("Recovery requires a node and the whole stopped execution".into());
+        }
+        let id = requested_owner.as_deref().filter(|id| !id.is_empty());
+        Some(id.ok_or("Missing execution identity")?)
+    } else {
+        None
+    };
     if send_now && selected.is_none() {
         return Err("Missing queued message ID".into());
     }
     if selected.as_deref().is_some_and(|id| !canonical_queue_id(id)) {
         return Err("Invalid queued message ID".into());
     }
-    let request_id: String = argument::<Option<String>>(body, "requestId")?
-        .unwrap_or_else(|| Uuid::new_v4().to_string());
+    let request_id: String = argument(body, "requestId")?;
     if !canonical_queue_id(&request_id) {
         return Err("Invalid queue action request ID".into());
     }
@@ -219,42 +258,77 @@ fn queue_action(body: &Value, service: &Arc<Service>, send_now: bool) -> ApiResu
             return Err(ApiError::conflict("Run changed while withdrawing messages"));
         }
         for event in &runtime.state.events {
-            if let EventKind::QueueWithdrawalRecorded {
+            let EventKind::QueueWithdrawalRecorded {
                 request_id: id,
                 node: owner,
+                scope,
                 messages,
-            } = &event.kind
-            {
-                if id == &request_id {
-                    if send_now || owner != &node {
-                        return Err(ApiError::conflict("Withdrawal request ID belongs to another conversation"));
-                    }
-                    return withdrawal_reply(body, &runtime.state, messages);
-                }
+            } = &event.kind else {
+                continue;
+            };
+            if id != &request_id {
+                continue;
             }
+            let same_action = match scope {
+                Some(WithdrawalScope::RecoverStopped { execution_id }) => {
+                    stopped == Some(execution_id.as_str())
+                }
+                Some(WithdrawalScope::Withdraw { owner_id, queued_message_id }) => {
+                    action == QueueAction::Withdraw
+                        && selected == *queued_message_id
+                        && requested_owner.as_ref() == Some(owner_id)
+                }
+                // Pre-scope receipts cannot prove a selected message or attempt.
+                None => action == QueueAction::Withdraw && selected.is_none() && requested_owner.is_none(),
+            };
+            if owner != &node || !same_action {
+                return Err(ApiError::conflict(
+                    "Withdrawal request ID belongs to another conversation or action",
+                ));
+            }
+            // Do not replay a stopped draft into an edited or newer attempt.
+            // The original receipt is sufficient for the payload, not ownership.
+            if let (Some(id), Some(name)) = (stopped, node.as_deref()) {
+                runtime.state.stop_boundary(name, id).map_err(ApiError::conflict)?
+                    .ok_or_else(|| ApiError::conflict("Stopped execution has not settled"))?;
+            }
+            return withdrawal_reply(body, &runtime.state, messages, stopped);
         }
+    }
+    if let Some(execution) = stopped {
+        return recover_stopped(
+            body, service, &run, node.ok_or("Missing node")?, execution, request_id,
+        );
     }
     // Replay the receipt before resolving a process: the old attempt may have
     // settled or the backend restarted since it completed the original recall.
-    let target = target(body, service)?;
-    let instance = rpc::session(&target)?;
+    let requested_owner = requested_owner.filter(|id| !id.is_empty()).ok_or("Missing queue owner")?;
     let (owner, through_sequence, pending) = {
         let runtime = service.runtime.lock()?;
         if runtime.state.run_id != run {
             return Err(ApiError::conflict("Run changed while withdrawing messages"));
         }
-        // A Planner RPC instance is addressed by Run. Its durable deliveries
-        // belong to a particular attempt, even if it finishes during the call.
-        let owner = if node.is_none() {
-            let planning = runtime
-                .state
-                .planning
-                .as_ref()
-                .ok_or_else(ApiError::planner_inactive)?;
-            DeliveryTarget::Planner(planning.planning_id.clone())
+        // Resolve and pin the RPC under the same lock as the admission
+        // boundary. A literal task named "merger" can run beside a Merger.
+        let (owner, target) = if let Some(name) = node.as_deref() {
+            let state = &runtime.state;
+            let mut attempts = state.executions.iter().chain(&state.mergers)
+                .filter(|e| e.id == requested_owner);
+            let Some(e) = attempts.next().filter(|e| e.node == name && e.status == "running")
+            else {
+                return Err(ApiError::conflict("The queued message owner has changed"));
+            };
+            if attempts.next().is_some() || state.superseded_execution_ids.contains(&e.id) {
+                return Err(ApiError::conflict("Invalid queue execution"));
+            }
+            (DeliveryTarget::Execution(requested_owner), e.id.clone())
         } else {
-            DeliveryTarget::Execution(target.clone())
+            let planning = runtime.state.planning.as_ref()
+                .filter(|p| p.status.as_deref() == Some("running") && p.planning_id == requested_owner)
+                .ok_or_else(ApiError::planner_inactive)?;
+            (DeliveryTarget::Planner(planning.planning_id.clone()), rpc::planner_id(&run)?)
         };
+        let instance = rpc::session(&target)?;
         let command = if let Some(id) = selected.as_deref() {
             if !owner
                 .borrowed()
@@ -286,127 +360,127 @@ fn queue_action(body: &Value, service: &Arc<Service>, send_now: bool) -> ApiResu
         if result["disposition"] != "started" {
             return Err("Pi did not start the queued message".into());
         }
-        return withdrawal_reply(body, &runtime.state, &[]);
+        return withdrawal_reply(body, &runtime.state, &[], None);
     }
-    let cleared = if let Some(id) = selected {
+    let cleared = if let Some(id) = &selected {
         if result["disposition"] != "handled" {
             return Err("Pi did not withdraw the queued message".into());
         }
-        // The exact unread object was removed. Restore its original durable
-        // input (not text or images rewritten by Pi input hooks).
-        json!({"messages":[{"requestId":id,"text":""}]})
+        // This action returns no content. Restore only the original admission.
+        vec![RemovedInput::Request(id.clone())]
     } else {
-        result
+        cleared_messages(result)?
+    };
+    let scope = WithdrawalScope::Withdraw {
+        owner_id: owner.borrowed().id().to_owned(),
+        queued_message_id: selected,
     };
     let messages = record_withdrawal(
         &mut runtime,
         owner.borrowed(),
         through_sequence,
-        &cleared,
-        Some((request_id, node)),
+        cleared,
+        Some((request_id, node, scope)),
     )?;
-    withdrawal_reply(body, &runtime.state, &messages)
+    withdrawal_reply(body, &runtime.state, &messages, None)
+}
+
+// The Run's queue-action guard serializes this claim with live recalls, but
+// Stop and the output writer never take it. No RPC, sleep or worker join.
+fn recover_stopped(
+    body: &Value,
+    service: &Arc<Service>,
+    run: &str,
+    node: String,
+    id: &str,
+    request_id: String,
+) -> ApiResult<Value> {
+    let mut runtime = service.runtime.lock()?;
+    if runtime.state.run_id != run {
+        return Err(ApiError::conflict("Run changed during stop recovery"));
+    }
+    let Some(boundary) = runtime.state.stop_boundary(&node, id).map_err(ApiError::conflict)? else {
+        return Ok(json!({"pending":true}));
+    };
+    let mut queued = runtime.state.queued_at_stop(boundary);
+    if !queued.is_empty() {
+        // Live previews and paginated transcripts can both omit a tagged
+        // user turn. Read only this owner's complete, sealed byte range.
+        let app = runtime.app.clone();
+        drop(runtime);
+        let consumed = app
+            .readers
+            .checkout()
+            .and_then(|reader| reader.sealed_execution_steer_offsets(run, id, boundary.bytes))
+            .map_err(ApiError::internal)?
+            .ok_or_else(|| ApiError::conflict("Stopped execution output is incomplete"))?;
+        queued.retain(|request| !consumed.contains_key(request));
+        runtime = service.runtime.lock()?;
+        if runtime.state.run_id != run || runtime.state.stop_boundary(&node, id) != Ok(Some(boundary)) {
+            return Err(ApiError::conflict("Execution changed during stop recovery"));
+        }
+    }
+    // Unlike a live clear, this sealed queue cannot grow. A competing
+    // request or a fully consumed queue has no new draft to acknowledge.
+    if queued.is_empty() {
+        return withdrawal_reply(body, &runtime.state, &[], Some(id));
+    }
+    let scope = WithdrawalScope::RecoverStopped { execution_id: id.to_owned() };
+    let messages = record_withdrawal(
+        &mut runtime,
+        DeliveryTarget::Execution(id),
+        boundary.stopped,
+        queued.into_iter().map(RemovedInput::Request).collect(),
+        Some((request_id, Some(node), scope)),
+    )?;
+    withdrawal_reply(body, &runtime.state, &messages, Some(id))
 }
 
 fn canonical_queue_id(id: &str) -> bool {
     Uuid::parse_str(id).is_ok_and(|parsed| parsed.to_string() == id)
 }
 
-#[derive(serde::Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct WithdrawnQueueEntry {
-    #[serde(default)]
-    request_id: Option<String>,
-    text: String,
-    #[serde(default)]
-    images: Option<Vec<crate::model::ImageAttachment>>,
+fn cleared_messages(mut result: Value) -> Result<Vec<RemovedInput>, String> {
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Entry {
+        request_id: Option<String>,
+        #[serde(flatten)]
+        message: RecalledMessage,
+    }
+    let messages = result
+        .get_mut("messages")
+        .ok_or("Missing queue withdrawal messages")?;
+    let entries: Vec<Entry> = serde_json::from_value(messages.take())
+        .map_err(|e| format!("Invalid queue withdrawal receipt: {e}"))?;
+    Ok(entries
+        .into_iter()
+        .map(|entry| RemovedInput::Reported {
+            request_id: entry.request_id,
+            message: entry.message,
+        })
+        .collect())
 }
 
-// The adapter reports only objects removed from the actual unread queues.
-// Resolve their stable IDs against acceptance at pipe-write time, never text:
-// extensions may rewrite different submissions to the same instruction.
+// One commit for validated withdrawals, execution replay references and
+// the retry receipt. Never hold an RPC lease or await Pi in this path.
 fn record_withdrawal(
     runtime: &mut Runtime,
     target: DeliveryTarget<&str>,
     through_sequence: i64,
-    cleared: &Value,
-    receipt: Option<(String, Option<String>)>,
+    cleared: Vec<RemovedInput>,
+    receipt: Option<(String, Option<String>, WithdrawalScope)>,
 ) -> Result<Vec<RecalledMessage>, String> {
-    let withdrawn = runtime.state.withdrawn_steer_sequences();
-    let mut sequences = BTreeSet::new();
-    let mut kinds = Vec::new();
-    let mut messages = Vec::new();
-    let queued: Vec<WithdrawnQueueEntry> = serde_json::from_value(
-        cleared
-            .get("messages")
-            .cloned()
-            .ok_or("Missing queue withdrawal messages")?,
-    )
-    .map_err(|e| format!("Invalid queue withdrawal receipt: {e}"))?;
-    let mut seen = BTreeSet::new();
-    for entry in queued {
-        if let Some(id) = entry.request_id.as_deref() {
-            if !seen.insert(id.to_string()) {
-                continue;
-            }
-            let key = target.request(id);
-            if let Some(event) = runtime.state.events.iter().rev().find(|event| {
-                event.sequence <= through_sequence
-                    && event.kind.delivery() == Some((key, DeliveryStatus::Submitted))
-            }) {
-                // Resolve the original draft at admission, but recheck the most
-                // recent status under the commit lock for both kinds of owner.
-                if withdrawn.contains(&event.sequence) {
-                    continue;
-                }
-                let Some(change) =
-                    key.transition(&runtime.state, &kinds, DeliveryStatus::Withdrawn, None)
-                else {
-                    continue;
-                };
-                let (instruction, images) = match &event.kind {
-                    EventKind::Steered {
-                        instruction,
-                        images,
-                        ..
-                    } => {
-                        sequences.insert(event.sequence);
-                        (instruction, images)
-                    }
-                    EventKind::PlannerSteerSubmitted {
-                        instruction,
-                        images,
-                        ..
-                    } => (instruction, images),
-                    _ => unreachable!(),
-                };
-                kinds.push(change);
-                messages.push(RecalledMessage {
-                    text: instruction.clone(),
-                    images: images.clone(),
-                });
-                continue;
-            }
-        }
-        // A cleared entry without a matching submission belongs to Pi or an
-        // extension. Return that content without suppressing a durable card.
-        messages.push(RecalledMessage {
-            text: entry.text,
-            images: entry.images,
-        });
-    }
-    if let DeliveryTarget::Execution(id) = target {
-        if !sequences.is_empty() {
-            kinds.push(EventKind::SteersWithdrawn {
-                execution_id: id.into(),
-                message_sequences: sequences.into_iter().collect(),
-            });
-        }
-    }
-    if let Some((request_id, node)) = receipt {
+    let (mut kinds, messages) =
+        runtime
+            .state
+            .deliveries()
+            .withdraw(target, through_sequence, cleared);
+    if let Some((request_id, node, scope)) = receipt {
         kinds.push(EventKind::QueueWithdrawalRecorded {
             request_id,
             node,
+            scope: Some(scope),
             messages: messages.clone(),
         });
     }
@@ -415,7 +489,7 @@ fn record_withdrawal(
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
     #[test]
@@ -452,10 +526,16 @@ mod tests {
             &mut runtime,
             DeliveryTarget::Execution("worker"),
             events.last().unwrap().sequence,
-            &json!({"messages":[{"requestId":ids[1], "text":"same"}]}),
+            cleared_messages(json!({"messages":[
+                {"requestId":ids[1], "text":"same"},
+                {"requestId":ids[1], "text":"duplicate"},
+                {"requestId":ids[3], "text":"after dispatch"}
+            ]}))
+            .unwrap(),
             None,
         )
         .unwrap();
+        assert_eq!(removed.len(), 1);
         assert_eq!(removed[0].text, "original draft");
         assert!(matches!(&runtime.state.events.last().unwrap().kind,
             EventKind::SteersWithdrawn { execution_id, message_sequences } if execution_id == "worker" && message_sequences == &vec![latest]));
@@ -465,7 +545,7 @@ mod tests {
             &mut runtime,
             DeliveryTarget::Execution("worker"),
             events.last().unwrap().sequence,
-            &json!({"messages":[]}),
+            cleared_messages(json!({"messages":[]})).unwrap(),
             None
         )
         .unwrap()
@@ -476,6 +556,16 @@ mod tests {
             "an empty queue never recalls a consumed turn"
         );
         let replay = runtime.store.load(&runtime.state.run_id).unwrap();
+        let receipts = replay.deliveries();
+        let target = DeliveryTarget::Execution("worker");
+        assert_eq!(
+            receipts.status(target.request(&ids[1])),
+            Some(DeliveryStatus::Withdrawn)
+        );
+        assert_eq!(
+            receipts.status(target.request(&ids[3])),
+            Some(DeliveryStatus::Submitted)
+        );
         assert!(matches!(&replay.events.last().unwrap().kind,
             EventKind::SteersWithdrawn { message_sequences, .. } if message_sequences == &vec![latest]));
     }
@@ -497,29 +587,35 @@ mod tests {
                 .unwrap();
         }
         let events = runtime.state.events.clone();
-        for (id, status) in [
-            ("read", DeliveryStatus::Consumed),
-            ("failed", DeliveryStatus::Failed),
-            ("handled", DeliveryStatus::Handled),
-            ("pending", DeliveryStatus::Unknown),
-        ] {
-            runtime
-                .emit(EventKind::NodeSteerStatus {
-                    execution_id: "worker".into(),
-                    request_id: id.into(),
-                    status,
-                    error: None,
-                })
-                .unwrap();
-        }
+        let mut staged = runtime.state.deliveries();
+        let changes = [
+            (
+                "read",
+                DeliveryEvidence::Consumed {
+                    user_turn_offset: None,
+                },
+            ),
+            ("failed", DeliveryEvidence::Failed(None)),
+            ("handled", DeliveryEvidence::Handled),
+            ("pending", DeliveryEvidence::MissingReply),
+        ]
+        .into_iter()
+        .map(|(id, evidence)| {
+            staged
+                .transition(DeliveryTarget::Execution("worker").request(id), evidence)
+                .unwrap()
+        })
+        .collect();
+        runtime.emit_outputs(changes).unwrap();
         let removed = record_withdrawal(
             &mut runtime,
             DeliveryTarget::Execution("worker"),
             events.last().unwrap().sequence,
-            &json!({"messages":[
+            cleared_messages(json!({"messages":[
                 {"requestId":"read","text":"same"}, {"requestId":"failed","text":"same"},
                 {"requestId":"handled","text":"same"}, {"requestId":"pending","text":"same"}
-            ]}),
+            ]}))
+            .unwrap(),
             None,
         )
         .unwrap();
@@ -568,10 +664,12 @@ mod tests {
                 &mut runtime,
                 DeliveryTarget::Execution(target),
                 events.last().unwrap().sequence,
-                &json!({"messages":[
+                cleared_messages(json!({"messages":[
                     {"requestId":ids[1],"text":"same"}, {"requestId":ids[2],"text":"same"},
-                    {"text":"same"}, {"requestId":ids[3],"text":"same"}
-                ]}),
+                    {"text":"same"}, {"requestId":ids[3],"text":"foreign"},
+                    {"requestId":"missing","text":"unproven"}
+                ]}))
+                .unwrap(),
                 None,
             )
             .unwrap();
@@ -580,7 +678,7 @@ mod tests {
                     .iter()
                     .map(|item| item.text.as_str())
                     .collect::<Vec<_>>(),
-                ["first original", "second original", "same", "same"]
+                ["first original", "second original", "same"]
             );
             assert_eq!(removed[0].images.as_ref().unwrap()[0].data, "1");
             assert_eq!(removed[1].images.as_ref().unwrap()[0].data, "2");
@@ -629,9 +727,14 @@ mod tests {
                 })
                 .unwrap();
         }
-        let events = runtime.state.events.clone();
-        let removed = record_withdrawal(&mut runtime, DeliveryTarget::Planner("plan"), events.last().unwrap().sequence,
-            &json!({"messages":[{"requestId":ids[1], "text":"extension replaced the entire input"}]}), None).unwrap();
+        let through = runtime.state.events.last().unwrap().sequence;
+        let request = Uuid::new_v4().to_string();
+        let scope = WithdrawalScope::Withdraw { owner_id: "plan".into(), queued_message_id: None };
+        let removed = record_withdrawal(
+            &mut runtime, DeliveryTarget::Planner("plan"), through,
+            cleared_messages(json!({"messages":[{"requestId":ids[1], "text":"extension replaced the entire input"}]})).unwrap(),
+            Some((request.clone(), None, scope)),
+        ).unwrap();
         assert_eq!(removed[0].text, "same");
         assert_eq!(removed[0].images.as_ref().unwrap()[0].data, "image-data");
         assert_eq!(
@@ -653,6 +756,31 @@ mod tests {
                 .status(&replay),
             Some(DeliveryStatus::Withdrawn)
         );
+        let body = json!({"operation":"withdraw", "detail":"metadata", "runId": replay.run_id,
+            "planningId":"plan", "requestId":request});
+        runtime.state = replay;
+        let service = Arc::new(Service {
+            runtime: Mutex::new(runtime),
+            driving: AtomicBool::new(false),
+            drive_signal: (Mutex::new(0), Condvar::new()),
+            planning: AtomicBool::new(false),
+            extension: temp.path().join("unused"),
+        });
+        let result = command(&body, &service).unwrap();
+        assert_eq!(result["planningId"], "plan");
+        assert!(result.get("executionId").is_none());
+        assert_eq!(result["messages"][0]["images"][0]["mimeType"], "image/png");
+        assert_eq!(result["snapshot"]["events"][2]["type"], "planner_steer_status");
+        assert_eq!(result["snapshot"]["events"][2]["request_id"], ids[1]);
+        for (field, value) in [
+            ("planningId", json!("next")), ("planningId", Value::Null),
+            ("executionId", json!("plan")), ("node", json!("planner")),
+            ("queuedMessageId", json!(ids[0])),
+        ] {
+            let mut other = body.clone();
+            other[field] = value;
+            assert!(command(&other, &service).is_err());
+        }
     }
 
     #[test]
@@ -677,8 +805,12 @@ mod tests {
             &mut runtime,
             DeliveryTarget::Execution("old-attempt"),
             events.last().unwrap().sequence,
-            &json!({"messages":[{"requestId":message_id,"text":"rewritten"}]}),
-            Some((id.clone(), Some("worker".into()))),
+            cleared_messages(json!({"messages":[{"requestId":message_id,"text":"rewritten"}]}))
+                .unwrap(),
+            Some((id.clone(), Some("worker".into()), WithdrawalScope::Withdraw {
+                owner_id: "old-attempt".into(),
+                queued_message_id: None,
+            })),
         )
         .unwrap();
         runtime
@@ -700,21 +832,36 @@ mod tests {
             planning: AtomicBool::new(false),
             extension: temp.path().join("unused"),
         });
-        let body = json!({"runId":run,"node":"worker","requestId":id,"operation":"withdraw","detail":"metadata"});
+        let body = json!({"runId":run,"node":"worker","executionId":"old-attempt",
+            "requestId":id,"operation":"withdraw","detail":"metadata"});
         for _ in 0..2 {
             let reply = command(&body, &service).unwrap();
             assert_eq!(reply["messages"][0]["text"], "recall this");
+            assert_eq!(reply["executionId"], "old-attempt");
             assert_eq!(service.runtime.lock().unwrap().state.events.len(), count);
+        }
+        for (field, value) in [
+            ("executionId", Value::Null),
+            ("planningId", json!("old-attempt")),
+            ("executionId", json!("new-attempt")),
+            ("queuedMessageId", json!(message_id)),
+            ("operation", json!("recover_stopped")),
+        ] {
+            let mut different = body.clone();
+            different[field] = value;
+            assert!(command(&different, &service).is_err());
         }
         let mut wrong_node = body.clone();
         wrong_node["node"] = json!("other");
         assert!(command(&wrong_node, &service)
-            .unwrap_err().message
+            .unwrap_err()
+            .message
             .contains("another conversation"));
         let mut wrong_run = body.clone();
         wrong_run["runId"] = json!("other-run");
         assert!(command(&wrong_run, &service)
-            .unwrap_err().message
+            .unwrap_err()
+            .message
             .contains("Run changed"));
         assert_eq!(
             service
@@ -726,6 +873,412 @@ mod tests {
                 .len(),
             1
         );
+    }
+
+    fn recovery_fixture(node: &str) -> (tempfile::TempDir, Arc<Service>, Execution, Value) {
+        let temp = tempfile::tempdir().unwrap();
+        let mut runtime = Runtime::open(temp.path()).unwrap();
+        runtime.state.run_id = Uuid::new_v4().to_string();
+        let execution: Execution = serde_json::from_value(json!({
+            "id":Uuid::new_v4(), "node":node, "sessionId":"session", "revision":1, "attempt":1,
+            "worktree":temp.path(), "before":"", "status":"running", "startedAt":1,
+        }))
+        .unwrap();
+        runtime
+            .emit_outputs(vec![
+                EventKind::Created {
+                    goal: "test".into(),
+                    graph: Graph {
+                        nodes: vec![Node { id: node.into(), task: "test".into(), isolated_workspace: None }],
+                        edges: vec![],
+                    },
+                    config: serde_json::from_value(json!({"repository":temp.path(), "model":"test"}))
+                        .unwrap(),
+                    planning_id: None,
+                    planning: None,
+                },
+                EventKind::Routed {
+                    plan_type: if node == "task" { "serial" } else { "graph" }.into(),
+                    images: None,
+                },
+                EventKind::Approved { base: String::new() },
+                EventKind::Started {
+                    execution: execution.clone(),
+                    message_sequences: None,
+                    fresh_restart: false,
+                },
+            ])
+            .unwrap();
+        let body = json!({
+            "runId":runtime.state.run_id, "node":node, "executionId":execution.id,
+            "requestId":Uuid::new_v4(), "operation":"recover_stopped", "detail":"metadata",
+        });
+        let service = Arc::new(Service {
+            runtime: Mutex::new(runtime),
+            driving: AtomicBool::new(false),
+            drive_signal: (Mutex::new(0), Condvar::new()),
+            planning: AtomicBool::new(false),
+            extension: temp.path().join("unused"),
+        });
+        (temp, service, execution, body)
+    }
+
+    fn ack(id: &str, disposition: &str) -> String {
+        let frame = json!({"type":"response", "command":"prompt", "id":id, "success":true,
+            "data":{"disposition":disposition}});
+        format!("{frame}\n")
+    }
+
+    pub(in crate::server) fn admit(
+        runtime: &mut Runtime, e: &Execution, image: &str, disposition: &str,
+    ) -> (String, i64) {
+        let id = Uuid::new_v4().to_string();
+        runtime
+            .emit(EventKind::Steered {
+                execution_id: e.id.clone(),
+                node: e.node.clone(),
+                instruction: "same".into(),
+                request_id: Some(id.clone()),
+                images: Some(vec![ImageAttachment {
+                    r#type: "image".into(),
+                    mime_type: "image/png".into(),
+                    data: image.into(),
+                    name: None,
+                    original_path: None,
+                }]),
+            })
+            .unwrap();
+        let sequence = runtime.state.events.last().unwrap().sequence;
+        if !disposition.is_empty() {
+            runtime
+                .emit(EventKind::Output { execution_id: e.id.clone(), text: ack(&id, disposition) })
+                .unwrap();
+        }
+        (id, sequence)
+    }
+
+    #[test]
+    fn recover_stopped_waits_for_the_final_drain_and_replays_only_proven_direct_drafts() {
+        let (_temp, service, e, body) = recovery_fixture("task");
+        let mut rt = service.runtime.lock().unwrap();
+        let (first, first_seq) = admit(&mut rt, &e, "first", "");
+        let (late, _) = admit(&mut rt, &e, "consumed", "queued");
+        let (accepted, _) = admit(&mut rt, &e, "started", "started");
+        let (unknown, _) = admit(&mut rt, &e, "uncertain", "");
+        let (tagged, _) = admit(&mut rt, &e, "outside live preview", "queued");
+        let (last, last_seq) = admit(&mut rt, &e, "last", "queued");
+        rt.emit(EventKind::Steered {
+            execution_id: e.id.clone(),
+            node: e.node.clone(),
+            instruction: "same".into(),
+            request_id: None,
+            images: None,
+        })
+        .unwrap();
+        let run = rt.state.run_id.clone();
+        drop(rt);
+        assert!(control(
+            "stop".into(),
+            Some(e.node.clone()),
+            None,
+            Some(run.clone()),
+            Some("another".into()),
+            None,
+            &service
+        )
+        .is_err());
+        assert!(command(&body, &service).is_err(), "a running queue does not prove a stop");
+        let stopped = control("stop".into(), None, None, Some(run.clone()), None, None, &service).unwrap();
+        let count = stopped.events.len();
+        for _ in 0..2 {
+            assert_eq!(command(&body, &service).unwrap(), json!({"pending":true}));
+        }
+        crate::process_control::clear_owner_stop(&crate::process_control::execution_owner(
+            &run, &e.node, &e.id,
+        ));
+        let mut rt = service.runtime.lock().unwrap();
+        assert_eq!(rt.state.events.len(), count, "pending polls never commit receipts");
+        let (after, _) = admit(&mut rt, &e, "after stop", "queued");
+        // A split JSONL record has no mailbox status. The durable turn still
+        // vetoes recovery after it has fallen out of the live preview.
+        let turn = |id: &str| {
+            json!({"type":"message_start","piNRequestId":id,
+            "message":{"role":"user","content":"rewritten"}})
+        };
+        let split = format!("{}\n", turn(&tagged));
+        for part in [&split[..15], &split[15..]] {
+            rt.emit(EventKind::Output { execution_id: e.id.clone(), text: part.into() }).unwrap();
+        }
+        let tail = format!("{}\n{}{}\n", "x".repeat(300_000), ack(&first, "queued"), turn(&late));
+        let bytes = rt.state.executions[0].output_bytes + tail.len();
+        rt.emit_outputs(vec![
+            EventKind::Output { execution_id: e.id.clone(), text: tail },
+            EventKind::Failed {
+                execution_id: Some(e.id.clone()),
+                node: e.node.clone(),
+                error: ExecutionFailure::new(FailureKind::UserPaused, "localized"),
+                output_bytes: bytes,
+                metrics: None,
+            },
+        ])
+        .unwrap();
+        assert!(!rt.state.executions[0].output.contains(&tagged));
+        drop(rt);
+
+        let result = command(&body, &service).unwrap();
+        assert_eq!(result["pending"], false);
+        assert_eq!(result["executionId"], e.id);
+        let messages = result["messages"].as_array().unwrap();
+        assert_eq!(messages.len(), 2);
+        for (item, image) in messages.iter().zip(["first", "last"]) {
+            assert_eq!(item["text"], "same");
+            assert_eq!(item["images"][0]["data"], image);
+        }
+        let mut rt = service.runtime.lock().unwrap();
+        assert_eq!(result["snapshot"], snapshot_metadata(&rt.state).unwrap());
+        rt.state = rt.store.load(&run).unwrap();
+        assert_eq!(rt.state.withdrawn_steer_sequences(), BTreeSet::from([first_seq, last_seq]));
+        let deliveries = rt.state.deliveries();
+        use DeliveryStatus::*;
+        for (id, status) in [
+            (&first, Withdrawn),
+            (&last, Withdrawn),
+            (&accepted, Accepted),
+            (&unknown, Unknown),
+            (&late, Consumed),
+            (&tagged, Queued),
+            (&after, Queued),
+        ] {
+            assert_eq!(deliveries.status(DeliveryTarget::Execution(e.id.as_str()).request(id)), Some(status));
+        }
+        let count = rt.state.events.len();
+        drop(rt);
+        assert_eq!(command(&body, &service).unwrap()["messages"], result["messages"]);
+        for (key, value) in [
+            ("runId", json!("wrong")),
+            ("executionId", json!("wrong")),
+            ("node", json!("other")),
+            ("operation", json!("withdraw")),
+            ("requestId", Value::Null),
+            ("requestId", json!(Uuid::new_v4().simple().to_string())),
+        ] {
+            let mut invalid = body.clone();
+            invalid[key] = value;
+            assert!(command(&invalid, &service).is_err(), "{invalid}");
+        }
+        assert_eq!(service.runtime.lock().unwrap().state.events.len(), count);
+        let mut other = body;
+        other["requestId"] = json!(Uuid::new_v4());
+        assert_eq!(command(&other, &service).unwrap()["messages"], json!([]));
+        assert_eq!(service.runtime.lock().unwrap().state.events.len(), count);
+    }
+
+    #[test]
+    fn recover_stopped_excludes_live_recalls_and_serializes_competing_claims() {
+        let (_temp, service, e, body) = recovery_fixture("worker");
+        let mut rt = service.runtime.lock().unwrap();
+        let (manual, seq) = admit(&mut rt, &e, "live", "queued");
+        let (stopped, other_seq) = admit(&mut rt, &e, "stopped", "queued");
+        let target = DeliveryTarget::Execution(e.id.as_str());
+        let scope =
+            WithdrawalScope::Withdraw { owner_id: e.id.clone(), queued_message_id: Some(manual.clone()) };
+        let receipt = (Uuid::new_v4().to_string(), Some(e.node.clone()), scope);
+        rt.request_execution_stop(Some(&e.node)).unwrap();
+        let live =
+            record_withdrawal(&mut rt, target, other_seq, vec![RemovedInput::Request(manual)], Some(receipt))
+                .unwrap();
+        assert_eq!(live[0].images.as_ref().unwrap()[0].data, "live");
+        rt.finish(&e, Err("process killed".into())).unwrap();
+        drop(rt);
+        thread::scope(|scope| {
+            let claims: Vec<_> = (0..2)
+                .map(|_| {
+                    let mut attempt = body.clone();
+                    attempt["requestId"] = json!(Uuid::new_v4());
+                    let service = &service;
+                    scope.spawn(move || command(&attempt, service).unwrap()["messages"].clone())
+                })
+                .collect();
+            let messages: Vec<_> = claims
+                .into_iter()
+                .flat_map(|claim| claim.join().unwrap().as_array().unwrap().clone())
+                .collect();
+            assert_eq!(messages.len(), 1);
+            assert_eq!(messages[0]["images"][0]["data"], "stopped");
+        });
+        let mut rt = service.runtime.lock().unwrap();
+        // A live response which lost the race cannot claim the same ID again.
+        let removed =
+            record_withdrawal(&mut rt, target, other_seq, vec![RemovedInput::Request(stopped)], None)
+                .unwrap();
+        assert!(removed.is_empty());
+        assert_eq!(rt.state.withdrawn_steer_sequences(), BTreeSet::from([seq, other_seq]));
+    }
+
+    #[test]
+    fn recover_stopped_rejects_non_user_failures_missing_output_and_replaced_attempts() {
+        for reason in ["no stop", "host", "provider", "lost output", "gap", "replacement", "edit"] {
+            let (_temp, service, e, body) = recovery_fixture("worker");
+            let mut rt = service.runtime.lock().unwrap();
+            admit(&mut rt, &e, "original", "queued");
+            if reason != "no stop" {
+                rt.request_execution_stop(None).unwrap();
+            }
+            if reason == "gap" {
+                rt.emit(EventKind::Output { execution_id: e.id.clone(), text: "x".repeat(100_000) + "\n" })
+                    .unwrap();
+            }
+            let kind = match reason {
+                "host" => FailureKind::HostInterrupted,
+                "provider" => FailureKind::Transport,
+                _ => FailureKind::UserPaused,
+            };
+            rt.emit(EventKind::Failed {
+                node: e.node.clone(),
+                execution_id: Some(e.id.clone()),
+                error: ExecutionFailure::new(kind, "Execution paused by user"),
+                output_bytes: 0,
+                metrics: None,
+            })
+            .unwrap();
+            match reason {
+                "lost output" | "gap" => {
+                    // Removing the admission block leaves the tail cursor intact for "gap".
+                    rt.store.remove_log_block_for_test(&rt.state.run_id, &e.id, 0);
+                }
+                "replacement" => {
+                    let replacement = Execution { id: Uuid::new_v4().to_string(), ..e.clone() };
+                    rt.emit(EventKind::Started {
+                        execution: replacement.clone(),
+                        message_sequences: None,
+                        fresh_restart: false,
+                    })
+                    .unwrap();
+                    admit(&mut rt, &replacement, "still live", "queued");
+                }
+                "edit" => {
+                    rt.emit(
+                        serde_json::from_value(json!({
+                            "type":"conversation_edited", "nodes":["worker"], "target":"worker",
+                            "from_execution_id":e.id, "from_event_sequence":1, "first_turn":true,
+                            "instruction":"edited", "old_instruction":"same"
+                        }))
+                        .unwrap(),
+                    )
+                    .unwrap();
+                }
+                _ => {}
+            }
+            let count = rt.state.events.len();
+            drop(rt);
+            assert!(command(&body, &service).is_err(), "{reason}");
+            assert_eq!(service.runtime.lock().unwrap().state.events.len(), count);
+        }
+    }
+
+    #[test]
+    fn recover_stopped_distinguishes_a_merger_from_the_literal_node() {
+        let (_temp, service, node, mut body) = recovery_fixture("merger");
+        let mut rt = service.runtime.lock().unwrap();
+        let (live, _) = admit(&mut rt, &node, "node", "queued");
+        let merger = Execution { id: Uuid::new_v4().to_string(), ..node.clone() };
+        let (owner, reservation) = reserve_merger_continuation(&mut rt, &merger).unwrap();
+        let (_, seq) = admit(&mut rt, &merger, "repair", "queued");
+        let (_, repeat) = admit(&mut rt, &merger, "repeat", "queued");
+        let run = rt.state.run_id.clone();
+        drop(rt);
+        let stop = |id| {
+            control(
+                "stop_merger".into(),
+                Some(node.node.clone()),
+                None,
+                Some(run.clone()),
+                Some(id),
+                None,
+                &service,
+            )
+        };
+        assert!(stop(node.id.clone()).is_err());
+        drop(reservation);
+        assert!(stop(merger.id.clone()).is_err(), "the reservation has already exited");
+        assert!(service.runtime.lock().unwrap().state.execution_stop_requests.is_empty());
+        let reservation =
+            crate::process_control::OperationControl::reserve_merger(&owner, &merger.id).unwrap();
+        let stopped = stop(merger.id.clone()).unwrap();
+        assert!(!stopped.stop_requested);
+        assert_eq!(stopped.execution_stop_requests, [merger.id.clone()]);
+        assert!(command(&body, &service).is_err());
+        body["executionId"] = json!(merger.id);
+        assert_eq!(command(&body, &service).unwrap(), json!({"pending":true}));
+        assert!(reservation.cancelled());
+        let mut rt = service.runtime.lock().unwrap();
+        rt.emit(EventKind::MergerFailed {
+            execution_id: merger.id.clone(),
+            error: ExecutionFailure::new(FailureKind::UserStopped, "已取消"),
+            output_bytes: 0,
+            metrics: None,
+        })
+        .unwrap();
+        rt.state = rt.store.load(&run).unwrap();
+        let rejected = |state: &Snapshot| state.stop_boundary(&merger.node, &merger.id).is_err();
+        let mut missing = rt.state.clone();
+        missing.events.retain(|event| !matches!(event.kind, EventKind::ExecutionStopRequested { .. }));
+        assert!(rejected(&missing));
+        let mut stale = rt.state.clone();
+        stale.mergers.push(Execution { id: Uuid::new_v4().to_string(), ..merger.clone() });
+        assert!(rejected(&stale));
+        let mut spoofed = rt.state.clone();
+        let original = serde_json::to_value(&spoofed.events.last().unwrap().kind).unwrap();
+        assert_eq!(original["error"], "已取消");
+        assert_eq!(original["failure_kind"], "user_stopped");
+        for (kind, diagnostic) in [
+            (None, "Execution cancelled by user"),
+            (None, "Pi exited with signal: 9 (SIGKILL)"),
+            (Some("transport"), "Execution cancelled by user"),
+            (Some("process_interrupted"), "Pi exited with signal: 9 (SIGKILL)"),
+            (Some("host_interrupted"), "Execution stopped by user"),
+        ] {
+            let terminal = &mut spoofed.events.last_mut().unwrap().kind;
+            let mut payload = original.clone();
+            payload["error"] = json!(diagnostic);
+            if let Some(kind) = kind {
+                payload["failure_kind"] = json!(kind);
+            } else {
+                payload.as_object_mut().unwrap().remove("failure_kind");
+            }
+            *terminal = serde_json::from_value(payload.clone()).unwrap();
+            assert_eq!(serde_json::to_value(&*terminal).unwrap(), payload);
+            assert!(rejected(&spoofed), "{diagnostic}: {kind:?}");
+        }
+        drop(rt);
+        let result = command(&body, &service).unwrap();
+        assert_eq!(result["messages"].as_array().unwrap().len(), 2);
+        assert_eq!(result["messages"][0]["images"][0]["data"], "repair");
+        assert_eq!(result["messages"][1]["images"][0]["data"], "repeat");
+        assert_eq!(command(&body, &service).unwrap()["messages"], result["messages"]);
+        let rt = service.runtime.lock().unwrap();
+        assert_eq!(rt.state.withdrawn_steer_sequences(), BTreeSet::from([seq, repeat]));
+        assert_eq!(
+            DeliveryTarget::Execution(node.id.as_str()).request(&live).status(&rt.state),
+            Some(DeliveryStatus::Queued)
+        );
+        drop(rt);
+        control(
+            "stop".into(),
+            Some(node.node.clone()),
+            None,
+            Some(run),
+            Some(node.id.clone()),
+            None,
+            &service,
+        )
+        .unwrap();
+        service.runtime.lock().unwrap().finish(&node, Err("killed".into())).unwrap();
+        body["executionId"] = json!(node.id);
+        assert!(command(&body, &service).is_err(), "a Merger receipt cannot be a node receipt");
+        body["requestId"] = json!(Uuid::new_v4());
+        let node_result = command(&body, &service).unwrap();
+        assert_eq!(node_result["messages"][0]["images"][0]["data"], "node");
     }
 
     #[test]

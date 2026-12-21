@@ -1,6 +1,6 @@
 // Inline extensions shared by RPC hosts. Pi owns the agent queues and all
 // commands continue to use the active session's extension context.
-import { sessionFor } from './session-owner.ts';
+import { syncQueueMode } from './session-owner.ts';
 import { writeRawStdout, type InlineExtension } from './pi-compat.ts';
 
 // All RPC conversations share the mailbox, including Merger sessions
@@ -8,24 +8,7 @@ import { writeRawStdout, type InlineExtension } from './pi-compat.ts';
 export const rpcQueueExtension: InlineExtension = {
   name: 'pi-n-rpc-queue', hidden: true,
   factory: pi => {
-    let batching = false;
-    pi.on('session_start', (_event, ctx) => {
-      // On reload Pi reads settings again. A mode-only rebind skips that
-      // step, so return the queues to Pi's settings when leaving RPC.
-      const session = sessionFor(ctx.sessionManager);
-      if (ctx.mode !== 'rpc') {
-        if (batching && session) {
-          session.agent.steeringMode = session.settingsManager.getSteeringMode();
-          session.agent.followUpMode = session.settingsManager.getFollowUpMode();
-        }
-        batching = false;
-        return;
-      }
-      if (session) {
-        session.agent.steeringMode = session.agent.followUpMode = 'all';
-        batching = true;
-      }
-    });
+    pi.on('session_start', (_, ctx) => syncQueueMode(ctx));
   },
 };
 

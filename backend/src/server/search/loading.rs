@@ -228,6 +228,10 @@ impl SearchRead<'_> {
         end_offset: Option<u64>,
         check_disk: bool,
     ) -> Result<Arc<[String]>, String> {
+        if end_offset == Some(0) {
+            // An unresolved prefix authorizes neither the old cache nor disk.
+            return Ok(Arc::default());
+        }
         self.cached(
             || Key::Planner(id.to_owned()),
             |index| {

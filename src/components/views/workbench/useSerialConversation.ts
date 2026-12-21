@@ -19,7 +19,7 @@ interface SerialConversationOptions extends ProjectionInput {
 
 export function useSerialConversation(options: SerialConversationOptions) {
   const { routeType, state, index, cardsCollapsed, allExecutions, config, envOverrides, effectiveMessages,
-    rolledBackSteerKeys, pendingRequest, isPlanning } = options;
+    pendingRequest, isPlanning } = options;
   const serialNode = routeType === "serial" ? state.graph.nodes[0] : undefined;
   const serialNodeState = serialNode ? state.nodes[serialNode.id] : undefined;
   // Keep durable append order, including edited prefixes. A clock adjustment
@@ -39,7 +39,7 @@ export function useSerialConversation(options: SerialConversationOptions) {
   );
   const serialTurns = useMemo(() => routeType === "serial" ? projectSerialTurns(options, serialNode, serialExecutions) : [],
     [routeType, serialNode, effectiveMessages, serialExecutions, state.originalGoal, state.runId,
-      serialNodeState?.pendingMessages, state.mergers, index, rolledBackSteerKeys]);
+      serialNodeState?.pendingMessages, state.mergers, index]);
   const last = serialTurns.at(-1);
   const waiting = last && !last.executions.length && !last.userMessage.executionId ? last.userMessage : undefined;
   const dependenciesReady = !serialNode || nodeDependenciesCompleted(state.graph, state.nodes, serialNode.id);

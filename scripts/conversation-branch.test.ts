@@ -1,16 +1,21 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { activeLocalNodeMessages, activeNodeConversationEvents, activeNodeExecutions, applySelectedVersionToEntries, branchEditedMessageEntries, buildConversationTurns, claimRecordedTurns, findBranchTargetIndex, localMessagesAfterEdit, localMessagesAfterEdits, nodeConversationExecutions, nodeConversationLineage, executionIdForMessage, executionIdForVersion, executionIdForEdit, sessionEntriesAfterNodeEdit, versionsForEdit } from '../src/services/conversationBranch.ts';
+import { activeLocalNodeMessages, activeNodeConversationEvents, activeNodeExecutions, branchEditedMessageEntries, buildConversationTurns, claimRecordedTurns, findBranchTargetIndex, localMessagesAfterEdit, localMessagesAfterEdits, nodeConversationExecutions, nodeConversationLineage, executionIdForMessage, executionIdForVersion, executionIdForEdit, sessionEntriesAfterNodeEdit, versionsForEdit, type ConversationTurnShape } from '../src/services/conversationBranch.ts';
 import { emptySnapshot, type ChatMessage, type GraphEvent, type Snapshot } from '../src/types.ts';
 import { indexExecutionEvents } from '../src/services/executionIndex.ts';
 import { projectNodeMessages, projectSerialTurns } from '../src/features/workbench/selectors/conversationProjection.ts';
 import { indexTranscriptSteers } from '../src/features/workbench/selectors/transcriptSteers.ts';
-import { inlineSteerKey } from '../src/lib/steerDelivery.ts';
+import { projectWithdrawnSteers } from '../src/lib/pendingSteers.ts';
+import { inlineSteerKey, newExecutionSteer, withoutSteerIdentity } from '../src/lib/steerDelivery.ts';
+
+const task = { id: 'task', task: 'Start' };
+const work = { id: 'e', node: task.id, revision: 1, attempt: 1, sessionId: 's', worktree: '',
+  before: '', after: null, status: 'running', output: '', startedAt: 10, completedAt: null,
+  workspaceLineage: [], input: null, result: null, outputBytes: 0, pid: null, metrics: null };
 
 test('Direct and node projections share message claims and transcript identity without leaking Merger steers', () => {
   const node = { id: 'merger', task: 'original' };
-  const attempt = { id: 'work', node: node.id, revision: 1, attempt: 1, sessionId: 's', worktree: '',
-    before: '', after: null, status: 'running', output: '', startedAt: 1, completedAt: null };
+  const attempt = { ...work, id: 'work', node: node.id, startedAt: 1 };
   const state: Snapshot = { ...emptySnapshot, runId: 'run', originalGoal: 'original', graph: { nodes: [node], edges: [] },
     executions: [attempt], mergers: [{ ...attempt, id: 'publish' }], events: [
       { sequence: 1, timestamp: 1, type: 'node_messaged', instruction: 'follow-up', node: node.id },
@@ -20,7 +25,7 @@ test('Direct and node projections share message claims and transcript identity w
     ] };
   const local: ChatMessage = { id: 'local', role: 'user', node: node.id, runId: 'run', text: 'same', executionId: 'work',
     delivery: 'steered', steerRequestId: 'b', files: [{ name: 'note.txt' }] };
-  const input = { state, index: indexExecutionEvents(state.events), effectiveMessages: [local], rolledBackSteerKeys: new Set<string>() };
+  const input = { state, index: indexExecutionEvents(state.events), effectiveMessages: [local] };
   const messages = projectNodeMessages(input, node.id, false);
   const turns = projectSerialTurns(input, node, state.executions);
   assert.equal(turns[0].userMessage.text, 'original');
@@ -59,8 +64,7 @@ test('Direct replay keeps image-only openings and follow-ups without using the s
   ] };
   const fallback: ChatMessage = { id: 'msg-initial-goal', role: 'user', text: 'Run title' };
   for (const effectiveMessages of [[], [fallback]]) {
-    const turns = projectSerialTurns({ state, index: indexExecutionEvents(state.events), effectiveMessages,
-      rolledBackSteerKeys: new Set() }, node, []);
+    const turns = projectSerialTurns({ state, index: indexExecutionEvents(state.events), effectiveMessages }, node, []);
     assert.deepEqual(turns.map(({ userMessage }) => [userMessage.text, userMessage.images]), [['', [image]], ['', [second]]]);
   }
 });
@@ -74,8 +78,7 @@ test('Direct keeps the routed image-only version when an edited opening is reloa
     { sequence: 3, timestamp: 3, type: 'conversation_edited', target: node.id, first_turn: true,
       from_event_sequence: 2, from_execution_id: 'first', old_instruction: '', instruction: node.task },
   ] };
-  const [turn] = projectSerialTurns({ state, index: indexExecutionEvents(state.events), effectiveMessages: [],
-    rolledBackSteerKeys: new Set() }, node, []);
+  const [turn] = projectSerialTurns({ state, index: indexExecutionEvents(state.events), effectiveMessages: [] }, node, []);
   assert.equal(turn.userMessage.images, undefined);
   assert.deepEqual(turn.userMessage.versions?.map(v => [v.text, v.images]), [['', [image]], [node.task, undefined]]);
 });
@@ -88,7 +91,7 @@ test('replaying a Direct opening retry never restores removed or replaced images
       { sequence: 1, timestamp: 1, type: 'routed', plan_type: 'serial', images: [image] },
       { sequence: 2, timestamp: 2, type: 'conversation_edited', target: node.id, first_turn: true, instruction: 'same', images },
     ] };
-    const input = { state, index: indexExecutionEvents(state.events), effectiveMessages: [], rolledBackSteerKeys: new Set<string>() };
+    const input = { state, index: indexExecutionEvents(state.events), effectiveMessages: [] };
     const [turn] = projectSerialTurns(input, node, []);
     assert.deepEqual(turn.userMessage.images, images);
     assert.equal(turn.userMessage.timestamp, 2);
@@ -105,6 +108,241 @@ test('event index keeps claims scoped to a node and pending edits unbound across
   const node = { status: 'dirty' as const, revision: 1, instruction: '', head: null, error: null };
   assert.equal(index.executionId({ a: { ...node, pendingMessages: [{ sequence: 2, instruction: 'edit' }] } }, edit), undefined);
   assert.equal(index.executionId({ a: node }, edit), 'correct');
+});
+
+const started: GraphEvent = { type: 'started', sequence: 1, timestamp: 10, execution: work };
+const run: Snapshot = { ...emptySnapshot, runId: 'r', graph: { nodes: [task], edges: [] },
+  originalGoal: task.task, executions: [work] };
+const image = (data: string) => ({ type: 'image' as const, data, mimeType: 'image/png' });
+const pending = (id: string, i: number): ChatMessage => ({
+  id: `msg-${id}`, steerRequestId: id, role: 'user', text: 'Repeat', runId: run.runId, node: task.id,
+  delivery: 'steered', executionId: work.id, ...(i % 2 ? { images: [image(id)] } : { files: [{ name: id }] }),
+});
+const sent = (id: string, i: number): GraphEvent => ({
+  type: 'steered', sequence: i + 2, timestamp: i + 11, node: task.id, execution_id: work.id,
+  request_id: id, instruction: 'Repeat', images: i % 2 ? [image(id)] : undefined,
+});
+function projection(events: GraphEvent[], locals: ChatMessage[], snapshot = run) {
+  const { state, messages } = projectWithdrawnSteers({ ...snapshot, events }, locals);
+  return { state, index: indexExecutionEvents(state.events), effectiveMessages: messages };
+}
+const idsOf = (rows: ChatMessage[]) => rows.map(row => row.steerRequestId);
+
+test('anonymous passive and edited turns leave every new equal-text Steer visible until its own receipt', () => {
+  const old = { ...work, id: 'old', startedAt: 1 };
+  const passive: GraphEvent = { type: 'node_messaged', node: task.id, sequence: 1, timestamp: 1, instruction: 'Repeat', queued: true };
+  const edit: GraphEvent = { type: 'conversation_edited', target: task.id, nodes: [task.id], sequence: 2, timestamp: 8,
+    instruction: 'Repeat', from_execution_id: old.id, from_event_sequence: 1, first_turn: false };
+  for (let n = 1; n <= 8; ++n) {
+    const ids = Array.from({ length: n }, (_, i) => `request-${i}`);
+    for (const input of [
+      projection([passive, { ...started, sequence: 2, message_sequences: [1] }], ids.map(pending)),
+      projection([{ ...started, execution: old }, edit, { ...started, sequence: 3 }], ids.map(pending),
+        { ...run, executions: [old, work], supersededExecutionIds: [old.id] }),
+    ]) {
+      const rows = projectNodeMessages(input, task.id, false);
+      assert.deepEqual(idsOf(rows), [undefined, ...ids]);
+      assert.equal(rows[0].files, undefined);
+      assert.equal(rows[0].images, undefined);
+      assert.deepEqual(idsOf(projectSerialTurns(input, task, [work]).flatMap(turn => turn.steerMessages ?? [])), ids);
+    }
+  }
+});
+
+test('stopping leaves submitted, queued, uncertain and late consumed cards visible until an exact withdrawal', () => {
+  const stopped = { ...work, status: 'paused' };
+  const ids = ['submitted', 'queued', 'accepted', 'unknown', 'consumed'];
+  const status = (request_id: string, sequence: number, value = request_id): GraphEvent => ({
+    type: 'node_steer_status', execution_id: work.id, request_id, status: value, sequence, timestamp: sequence,
+  });
+  const events = [started, ...ids.map(sent), status('queued', 7), status('accepted', 8), status('unknown', 9),
+    status('consumed', 10, 'queued'), { sequence: 11, timestamp: 11, type: 'execution_stop_requested', execution_ids: [work.id] },
+    status('consumed', 12)];
+  for (const local of [ids.map(pending), []]) {
+    for (const withdrawn of [false, true]) {
+      const input = projection(withdrawn ? [...events, status('queued', 13, 'withdrawn'),
+        { sequence: 14, timestamp: 14, type: 'steers_withdrawn', execution_id: work.id, message_sequences: [3] }] : events,
+        local, { ...run, executions: [stopped] });
+      const expected = withdrawn ? ids.filter(id => id !== 'queued') : ids;
+      assert.deepEqual(idsOf(projectNodeMessages(input, task.id, false)), expected);
+      const turns = projectSerialTurns(input, task, [stopped]);
+      const select = indexTranscriptSteers(input.index, turns, []);
+      for (const expanded of [false, true]) {
+        const windows = { e: { texts: [], turns: [], complete: true, steerOffsets: {}, steerOffsetsAuthoritative: true } };
+        const { fallbackSteers } = select(stopped, expanded, windows, new Set());
+        assert.deepEqual(idsOf(fallbackSteers.filter(row => row.position).map(row => row.steer)), expected);
+      }
+    }
+  }
+});
+
+test('all withdrawal subsets preserve the submitted ID vector across optimistic, persisted and cold projections', () => {
+  for (let n = 1; n <= 8; ++n) {
+    const ids = Array.from({ length: n }, (_, i) => `request-${i}`);
+    const events = [started, ...ids.map(sent)];
+    const local = ids.map(pending);
+    const persisted = local.slice().reverse().map(row => ({ ...row, text: 'rewritten' }));
+    const withImage = new Set(ids.filter((_, i) => i % 2));
+    const mid = projection(events.slice(0, 1 + Math.floor(n / 2)), local);
+    assert.deepEqual(idsOf(projectNodeMessages(mid, task.id, false)), ids);
+    for (let mask = 0; mask < 1 << n; ++mask) {
+      const expected = ids.filter((_, i) => !(mask & (1 << i)));
+      const recall: GraphEvent = { type: 'steers_withdrawn', sequence: n + 2, timestamp: 20, execution_id: work.id,
+        message_sequences: ids.flatMap((_, i) => mask & (1 << i) ? [i + 2] : []) };
+      for (const entries of [local, persisted, []]) {
+        const input = projection([...events, recall], entries);
+        const rows = projectNodeMessages(input, task.id, false);
+        assert.deepEqual(idsOf(rows), expected);
+        assert.deepEqual(rows.map(row => row.images?.[0].data ?? row.files?.[0].name),
+          expected.map(id => entries.length || withImage.has(id) ? id : undefined));
+      }
+      const foreign = projection([...events, { ...recall, execution_id: 'other' }], []);
+      assert.deepEqual(idsOf(projectNodeMessages(foreign, task.id, false)), ids);
+    }
+  }
+});
+
+test('exact scoped receipts bind a racing intervention once, including a withdrawal before the local kind changes', () => {
+  const local: ChatMessage = { ...pending('race', 0), delivery: undefined, executionId: undefined };
+  const submission = { ...sent('race', 0), instruction: 'rewritten' };
+  const events = [started, submission];
+  const before = projection(events, [local]);
+  const [row] = projectNodeMessages(before, task.id, false);
+  assert.deepEqual([row.id, row.delivery, row.executionId, row.files], [local.id, 'steered', work.id, local.files]);
+  assert.deepEqual(idsOf(projectSerialTurns(before, task, [work])[0].steerMessages ?? []), ['race']);
+  const recall: GraphEvent = { type: 'steers_withdrawn', sequence: 3, timestamp: 3, execution_id: work.id, message_sequences: [2] };
+  const after = projection([...events, recall], [local, { ...local, node: 'unrelated' }]);
+  assert.deepEqual(projectNodeMessages(after, task.id, false), []);
+  assert.deepEqual(after.effectiveMessages.map(row => row.node), ['unrelated']);
+});
+
+test('request, event sequence and legacy evidence cannot transfer local files or edits by equal text', () => {
+  const untagged = { ...sent('old', 0), request_id: undefined };
+  const named = pending('new', 0);
+  const legacy: ChatMessage = { ...named, id: 'legacy', steerRequestId: undefined, files: undefined, inlineSteerOrdinal: 0 };
+  const other = { ...sent('new', 1), execution_id: 'other' };
+  const locals: ChatMessage[] = [
+    named, { ...named, role: 'assistant' }, { ...named, node: 'wrong' }, { ...named, plannerSteerId: 'plan' },
+    { ...legacy, id: 'event-99' }, { ...legacy, delivery: 'node_messaged' }, { ...legacy, images: [image('x')] },
+    { ...legacy, files: named.files }, { ...legacy, delivery: undefined, versions: [{ id: 'v', text: 'edit', timestamp: 1 }] },
+  ];
+  assert.equal(claimRecordedTurns(locals, [untagged, other, sent('different', 2)]).size, 0);
+  assert.equal(claimRecordedTurns(locals, [sent('new', 0)]).get(2), named);
+  const sequence = { ...legacy, id: 'event-2', text: 'rewritten', files: named.files };
+  const stale = { ...named, id: 'event-2' };
+  const input = projection([started, untagged], [stale]);
+  assert.deepEqual(projectNodeMessages(input, task.id, false).map(row => row.id), ['event-2', 'msg-new']);
+  assert.equal(findBranchTargetIndex([stale], sequence), -1);
+  const overlap = [named, sequence];
+  assert.equal(claimRecordedTurns(overlap, [sent('new', 0)]).get(2), named);
+  assert.deepEqual(overlap, []);
+  assert.equal(claimRecordedTurns([sequence, legacy], [untagged]).get(2), sequence);
+  assert.equal(claimRecordedTurns([legacy], [sent('different', 0)]).size, 0);
+  assert.equal(claimRecordedTurns([{ ...legacy, images: [image('other')] }], [{ ...untagged, images: [image('a')] }]).size, 0);
+});
+
+test('many identical rewritten sends hand off by ID in Direct, task and Merger, including overlapping views', () => {
+  const ids = Array.from({ length: 2048 }, (_, i) => `r-${i}`);
+  const events = [started, ...ids.map(sent)];
+  const retry = { ...work, id: 'retry', attempt: 2 };
+  const local = ids.map(pending).reverse().map(row => ({ ...row, text: 'rewritten' }));
+  const turns = ids.slice().reverse().map(requestId => ({ text: 'rewritten', requestId }));
+  for (const merger of [false, true]) {
+    const state = merger ? { ...run, executions: [], mergers: [work] } : { ...run, executions: [work, retry] };
+    const entries = merger ? local.map(row => ({ ...row, conversationKind: 'merger' as const })) : local;
+    for (const copies of [entries, entries.slice(512), []]) {
+      const input = projection(events, copies, state);
+      const rows = projectNodeMessages(input, task.id, merger);
+      assert.deepEqual(idsOf(rows), ids);
+      if (!merger) {
+        const [initial] = projectSerialTurns(input, task, state.executions);
+        assert.deepEqual(idsOf(initial.steerMessages ?? []), ids);
+        assert.deepEqual(initial.executions, [work, retry]);
+      }
+      const select = indexTranscriptSteers(input.index, [{ id: 't', isInitial: true, executions: [work], steerMessages: rows }], []);
+      const { transcript, fallbackSteers } = select(work, true, { e: { turns, complete: true, texts: [] } }, new Set());
+      assert.deepEqual(transcript.inlineUserTurnRequestIds, ids);
+      assert.deepEqual(transcript.inlineUserTurnTexts, [], 'tagged sends cannot select anonymous transcript rows');
+      assert.equal(fallbackSteers.filter(row => row.position !== null).length, 0);
+      assert.deepEqual(select(retry, true, {}, new Set()).fallbackSteers, []);
+    }
+  }
+});
+
+test('an anonymous Merger opening cannot acknowledge any identified send by time or contents', () => {
+  const mergers = [{ ...work, status: 'failed', completedAt: 12 }, { ...work, id: 'continued', attempt: 2, startedAt: 15 }];
+  const opening = { ...sent('unused', 0), execution_id: 'continued', request_id: undefined, timestamp: 16 };
+  const copy: ChatMessage = { ...pending('opening', 0), files: undefined, conversationKind: 'merger', timestamp: 14,
+    executionId: undefined, delivery: undefined };
+  const live = { ...pending('live', 0), executionId: 'continued', timestamp: 17 };
+  const input = projection([opening], [copy, live, { ...copy, id: 'next', steerRequestId: 'next', timestamp: 20 }],
+    { ...run, executions: [], mergers });
+  const rows = projectNodeMessages(input, task.id, true);
+  assert.deepEqual(idsOf(rows), [undefined, 'opening', 'live', 'next']);
+  assert.equal(rows[0].files, undefined);
+  assert.equal(rows[0].id, 'event-2');
+});
+
+test('a version resend and its recall on a Merger retry never reparent the first live request', () => {
+  const retry = { ...work, id: 'retry', attempt: 2 };
+  const mergers = [{ ...work, status: 'failed' }, retry];
+  const state = { ...run, executions: [], mergers };
+  const original = { ...pending('a', 0), executionId: retry.id, id: 'event-2' };
+  const resend = newExecutionSteer(original, retry.id, 'b');
+  const selected = [original, resend];
+  const events = ['a', 'b'].map((id, i) => ({ ...sent(id, i), images: undefined, execution_id: retry.id }));
+  for (const entries of [selected, []]) {
+    const before = projection(events, entries, state);
+    const rows = projectNodeMessages(before, task.id, true);
+    assert.deepEqual(idsOf(rows), ['a', 'b']);
+    assert.deepEqual(projectNodeMessages(before, task.id, false), []);
+    const turns = buildConversationTurns<ConversationTurnShape>({ initialTurn: { id: 't', isInitial: true, executions: [mergers[0]] },
+      messages: rows, executions: mergers, allowSteerContinuation: true,
+      createFollowUpTurn: (row, executions) => ({ id: row.id, isInitial: false, executions }) });
+    assert.deepEqual(turns.map(turn => turn.executions.map(exec => exec.id)), [['e', 'retry']]);
+    const after = projection([...events, { type: 'steers_withdrawn', sequence: 4, timestamp: 4,
+      execution_id: retry.id, message_sequences: [3] }], entries, state);
+    assert.deepEqual(idsOf(projectNodeMessages(after, task.id, true)), ['a']);
+  }
+});
+
+test('a plain legacy log cannot acknowledge an unconfirmed send or steal a tagged attachment', () => {
+  const named = pending('new', 0);
+  const page = { e: { complete: false, start: 5, end: 50, texts: ['Repeat'], turns: [{ text: 'Repeat', offset: 30 }] } };
+  for (const [events, row] of [[[], { ...named, files: undefined }], [[sent('new', 0)], named],
+    [[sent('new', 0)], { ...named, files: undefined }]] as const) {
+    const marker = { key: inlineSteerKey(row)!, executionId: work.id, requestId: 'new', text: row.text, files: row.files,
+      afterOffset: 10, occurrence: 1 };
+    const select = indexTranscriptSteers(indexExecutionEvents(events),
+      [{ id: 'initial', isInitial: true, executions: [work], steerMessages: [row] }], [marker]);
+    assert.deepEqual(select(work, true, page, new Set()).transcript.inlineUserTurnTexts, []);
+    assert.equal(select(work, true, page, new Set()).fallbackSteers[0].position, 'after');
+    const visible = { e: { ...page.e, turns: [...page.e.turns, { text: 'rewritten', requestId: 'new', offset: 45 }] } };
+    assert.equal(select(work, true, visible, new Set()).fallbackSteers[0].position, null);
+  }
+});
+
+test('versions and retries cannot inherit another same-text edit or a superseded delivery', () => {
+  const original = { ...pending('original', 1), userTurnOffset: 11, steerOrdinal: 2, inlineSteerOrdinal: 3 };
+  const edit: GraphEvent = { type: 'conversation_edited', target: task.id, nodes: [task.id], sequence: 4, timestamp: 4,
+    from_event_sequence: 2, from_execution_id: work.id, old_instruction: 'Repeat', instruction: 'Repeat', images: [image('version')] };
+  const sibling = { ...edit, sequence: 5, from_event_sequence: 3, images: [image('other')] };
+  const selected = { ...edit, sequence: 6, selected_version: 0, images: original.images };
+  const events = [started, sent('original', 0), sent('other', 1), edit, sibling, selected];
+  const snapshot = { ...run, events };
+  assert.deepEqual(versionsForEdit(snapshot, selected).map(v => v.images?.[0].data), [undefined, 'version']);
+  const { updatedMsg } = branchEditedMessageEntries([original], original, 'Repeat', []);
+  const restored = withoutSteerIdentity(original);
+  for (const copy of [updatedMsg, restored]) {
+    assert.equal(copy.steerRequestId, undefined);
+    assert.equal(copy.delivery, undefined);
+    assert.equal(copy.userTurnOffset, undefined);
+    assert.equal(copy.inlineSteerOrdinal, undefined);
+  }
+  const retry = { ...original, id: 'msg-new', steerRequestId: 'new', executionId: 'retry' };
+  const conflict = { ...sent('new', 0), execution_id: 'other' };
+  assert.deepEqual(localMessagesAfterEdit([retry], edit, [conflict, edit]), [retry]);
+  assert.equal(findBranchTargetIndex([retry], { ...retry, steerRequestId: 'stale' }), -1);
 });
 
 test('same-text steer receipts preserve request identity and anonymous order', () => {
@@ -216,6 +454,29 @@ test('cursor edits retain bounded transcript prefixes and recutting an earlier t
     events: [...state.events, { type: 'started', sequence: 9, timestamp: 9, fresh_restart: true,
       execution: { ...third, id: 'fresh', sessionId: 'fresh-session' } }] } as Snapshot;
   assert.deepEqual(nodeConversationExecutions(restarted, 'task').map(execution => execution.id), ['fresh']);
+});
+
+test('a recut across forks retires later replies and narrows the exact steer index with its byte end', () => {
+  const later = { ...work, id: 'other', sessionId: 'fork' };
+  const live = { ...later, id: 'live' };
+  const edit = (sequence: number, id: string, end: number, retained: number[]) => ({
+    type: 'conversation_edited', sequence, timestamp: 10, target: task.id, nodes: [task.id],
+    from_execution_id: id, from_event_sequence: 1, from_output_offset: end, retained_steer_sequences: retained,
+  });
+  const state: Snapshot = { ...run, executions: [work, later, live], supersededExecutionIds: [work.id, later.id],
+    events: [started, ...['overtaken', 'kept', 'later'].map(sent), edit(5, work.id, 500, [3, 4]),
+      edit(6, later.id, 300, []), edit(7, work.id, 250, [3]), edit(8, work.id, 500, [2, 3, 4])] };
+  const attempts = nodeConversationExecutions(state, task.id);
+  assert.deepEqual(attempts.map(e => [e.id, e.historyEndOffset]), [[work.id, 250], [live.id, undefined]]);
+  const select = indexTranscriptSteers(indexExecutionEvents(state.events),
+    [{ id: 'root', isInitial: true, executions: attempts }], []);
+  const prefix = select(attempts[0], true, {}, new Set());
+  assert.deepEqual(prefix.transcript.inlineUserTurnRequestIds, ['kept']);
+  assert.deepEqual(prefix.fallbackSteers, []);
+  for (const type of ['manual_graph_revised', 'graph_revised']) {
+    const events = [...state.events, { type, sequence: 9, timestamp: 11, invalidated: [task.id] }];
+    assert.deepEqual(nodeConversationExecutions({ ...state, events }, task.id), [live]);
+  }
 });
 
 test('retained prefix ownership uses execution order even when start timestamps collide', () => {
@@ -403,20 +664,15 @@ test('editing and restoring a repeated turn prefers its message ID over earlier 
     { id: 'third', role: 'user', text: 'later request', timestamp: 30 },
   ];
   const target = entries[1];
-  assert.equal(findBranchTargetIndex(entries, target, 'same request'), 1);
-  const branched = branchEditedMessageEntries(entries, target, 'same request', 'revised request', undefined);
+  assert.equal(findBranchTargetIndex(entries, target), 1);
+  const branched = branchEditedMessageEntries(entries, target, 'revised request', undefined);
   assert.deepEqual(branched.previousEntries, [entries[0]]);
-  assert.deepEqual(branched.rolledBackEntries.map(entry => entry.id), ['first', 'second']);
-  assert.deepEqual(branched.updatedMsg.versions?.[0].subsequentEntries, [entries[2]]);
-
-  // Version selection must use the same identity rule, even when the displayed
-  // text is stale or equal to another turn's text.
-  const restored = applySelectedVersionToEntries(
-    entries, target, 'same request', { ...target, text: 'selected version' }, [entries[2]],
-  );
-  assert.deepEqual(restored.map(entry => [entry.id, entry.text]), [
-    ['first', '[@task] same request'], ['second', 'selected version'], ['third', 'later request'],
-  ]);
+  assert.equal(branched.updatedMsg.id, 'second');
+  assert.equal(JSON.stringify(branched.updatedMsg).includes('later request'), false);
+  const latest = { ...run, events: [started] };
+  assert.deepEqual(sessionEntriesAfterNodeEdit({ entries, snapshot: latest, targetNode: 'task',
+    targetMsg: target, updatedMsg: branched.updatedMsg, dropTargetNodeEntries: true }), entries,
+    'a response without a committed edit cannot roll back the local suffix');
   assert.deepEqual(entries.map(entry => entry.text), ['[@task] same request', '[@task] same request', 'later request']);
 });
 
@@ -427,31 +683,18 @@ test('message rollback uses stable IDs across node prefix display changes', () =
   ];
   const targetClean = 'continue solve the conflict';
   const targetMsg: ChatMessage = { id: 'msg-1', role: 'user', text: targetClean, timestamp: 10 };
-  assert.equal(findBranchTargetIndex(baseEntries, { ...targetMsg, id: 'different' }, targetClean), -1,
+  assert.equal(findBranchTargetIndex(baseEntries, { ...targetMsg, id: 'different' }), -1,
     'equal text never authorizes editing a different turn');
-  const targetIndex = findBranchTargetIndex(baseEntries, targetMsg, targetClean);
+  const targetIndex = findBranchTargetIndex(baseEntries, targetMsg);
   assert.equal(targetIndex, 0, 'stable ID survives display prefix normalization');
 
-  const branched = branchEditedMessageEntries(baseEntries, targetMsg, targetClean, 'revised resolution', undefined);
+  const branched = branchEditedMessageEntries(baseEntries, targetMsg, 'revised resolution', undefined);
   assert.equal(branched.previousEntries.length, 0);
-  assert.equal(branched.rolledBackEntries.length, 1);
   assert.equal(branched.updatedMsg.text, 'revised resolution');
   assert.equal(branched.updatedMsg.versions?.length, 2);
-  assert.equal(branched.updatedMsg.versions?.[0].subsequentEntries?.length, 1);
-  assert.equal(branched.updatedMsg.versions?.[0].subsequentEntries?.[0].id, 'msg-2');
-
-  const restored = applySelectedVersionToEntries(
-    branched.rolledBackEntries,
-    branched.updatedMsg,
-    'revised resolution',
-    { ...branched.updatedMsg, text: targetClean, currentVersionIndex: 0 },
-    branched.updatedMsg.versions?.[0].subsequentEntries,
-  );
-  assert.equal(restored.length, 2);
-  assert.equal(restored[1].id, 'msg-2');
-  assert.equal(restored[1].plannerSteerId, undefined, 'restored subsequent entries strip stale steer identity');
+  assert.equal(JSON.stringify(branched.updatedMsg).includes('steer-1'), false);
+  assert.equal(baseEntries[1].plannerSteerId, 'steer-1', 'the original evidence remains untouched');
 });
-
 
 test('a fresh restart supersedes prior attempts and their human turns', () => {
   const state: Snapshot = {
@@ -584,12 +827,12 @@ test('editing an older durable message not in local session entries prunes all l
     ['msg-initial-goal', 'initial goal'],
     ['msg-early', 'before edit'],
     ['msg-u4', 'after edit'],
-    ['event-4', 'edited old message'],
+    ['event-12', 'edited old message'],
   ]);
   // The active replacement survives localMessagesAfterEdits so it can match the durable conversation_edited event.
   assert.deepEqual(
     localMessagesAfterEdits(nextEntries, events, 'task', true).map(m => m.id),
-    ['msg-initial-goal', 'msg-early', 'msg-u4', 'event-4'],
+    ['msg-initial-goal', 'msg-early', 'msg-u4', 'event-12'],
   );
 });
 
@@ -630,7 +873,7 @@ test('earlier edit after a previous edit drops the previously edited copy and do
   assert.deepEqual(next.map(m => [m.id, m.node]), [
     ['msg-initial-goal', undefined],
     ['msg-other', 'other'],
-    ['event-2', 'a'],
+    ['event-9', 'a'],
   ]);
 });
 

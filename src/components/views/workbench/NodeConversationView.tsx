@@ -15,7 +15,7 @@ import { ExecutionTimeTookText, formatSessionStartTime } from "../../ExecutionTi
 import { executionTurnDurationMs } from "../../../services/transcriptDurations";
 import { SessionTokenUsage } from "../../SessionTokenUsage";
 import type { CardsTransitionPhase } from "../../ActivitySummaryRow";
-import type { ComposerDrafts, RecalledMessage } from "../../../services/composerDrafts";
+import type { ComposerDrafts } from "../../../services/composerDrafts";
 import type { SteersForExecution } from "../../../features/workbench/selectors/transcriptSteers";
 import { ExecutionRecordHeader } from "./ExecutionRecord";
 import { WorkspaceDetailsPanel } from "./WorkspaceDetailsPanel";
@@ -120,14 +120,12 @@ export interface NodeConversationViewProps {
   ) => void;
   followUpQueue?: Array<{ id: string; text: string; node?: string; timestamp: number }>;
   onCancelFollowUp?: (id: string) => void;
-  composerKey: string;
   composerDrafts: ComposerDrafts;
   composerDraftKey: string;
   handleComposerChange: (event: React.ChangeEvent<HTMLTextAreaElement>) => void;
   handleSendMessageWithScroll: (val: string, options?: PromptBoxSubmitOptions) => Promise<boolean>;
   onInterrupt?: (node?: string, executionId?: string, kind?: "node" | "merger") => void;
-  restoreUncommittedSteerDrafts: (targetNode?: string) => void;
-  withdrawMessages?: (requestId: string) => Promise<RecalledMessage[]>;
+  withdrawMessages?: () => Promise<void>;
   sendQueuedMessage?: () => Promise<void>;
   continueSelectedAgent?: () => boolean | void | Promise<boolean | void>;
   nodeComposerDisabled: boolean;
@@ -217,13 +215,11 @@ export const NodeConversationView: React.FC<NodeConversationViewProps> = ({
   handleInlineUserTurns,
   followUpQueue,
   onCancelFollowUp,
-  composerKey,
   composerDrafts,
   composerDraftKey,
   handleComposerChange,
   handleSendMessageWithScroll,
   onInterrupt,
-  restoreUncommittedSteerDrafts,
   withdrawMessages,
   sendQueuedMessage,
   continueSelectedAgent,
@@ -457,7 +453,7 @@ export const NodeConversationView: React.FC<NodeConversationViewProps> = ({
         </div>
       )}
       <PromptBox
-        key={composerKey}
+        key={composerDraftKey}
         defaultValue={composerDrafts?.get(composerDraftKey) ?? ""}
         onChange={handleComposerChange}
         layoutId="conversation-composer"
@@ -473,7 +469,6 @@ export const NodeConversationView: React.FC<NodeConversationViewProps> = ({
         isExecuting={isSelectedNodeWorking}
         isWorking={isSelectedNodeWorking}
         onInterrupt={onInterrupt ? () => {
-          restoreUncommittedSteerDrafts(conversationNode);
           const runningExecutionId = isMerger
             ? (selectedMergerRunning ? selectedMerger?.id : execution?.id)
             : attempts.find((item) => item.status === "running")?.id;

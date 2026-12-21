@@ -414,6 +414,54 @@ impl Store {
         })
     }
 
+    /// None means the log cannot prove absence of a turn. An empty map, in
+    /// contrast, is a complete sealed log with no tagged user turns.
+    pub(crate) fn sealed_execution_steer_offsets(
+        &self,
+        run: &str,
+        id: &str,
+        bytes: usize,
+    ) -> Result<Option<BTreeMap<String, usize>>, String> {
+        if bytes == 0 || i64::try_from(bytes).is_err() {
+            return Ok(None);
+        }
+        // A tail seek misses interior gaps. Verify the entire layout without
+        // fetching log bodies, on the same snapshot as the tagged-turn scan.
+        let tx = self.connection.unchecked_transaction().map_err(|e| e.to_string())?;
+        let complete: bool = tx
+            .query_row(
+                "SELECT coalesce(sum(stored) = ?3
+                            AND min(offset = expected AND bytes > 0 AND bytes = stored), 0)
+                 FROM (SELECT offset, bytes, octet_length(text) AS stored,
+                              lag(offset + bytes, 1, 0) OVER (ORDER BY offset) AS expected
+                       FROM execution_logs WHERE execution_id = ?1 AND run_id = ?2)",
+                params![id, run, bytes],
+                |row| row.get(0),
+            )
+            .map_err(|e| e.to_string())?;
+        if !complete {
+            return Ok(None);
+        }
+        // A torn user turn can end before its request ID. Raw stdout can
+        // acquire a newline even if the JSON object was never finished.
+        let (block, start) = self.log_line_start(run, id, bytes - 1)?;
+        let (record, _) = self.read_log_record::<serde::de::IgnoredAny>(run, id, block, start, bytes)?;
+        if record.is_none() {
+            // Only allow a terminated, non-object diagnostic. If one block
+            // of lookahead cannot establish that, don't infer nonconsumption.
+            if self.log_line_start(run, id, bytes)?.1 != bytes {
+                return Ok(None);
+            }
+            let end = start.saturating_add(CHUNK_BYTES).min(bytes);
+            let (head, next) = read_log_range(&tx, run, id, block, start, end)?;
+            let head = head.trim_start();
+            if head.starts_with('{') || (head.is_empty() && next < bytes) {
+                return Ok(None);
+            }
+        }
+        self.execution_steer_offsets(run, id, bytes).map(Some)
+    }
+
     /// Return the exact UTF-8 byte offset of each `piNRequestId`-tagged
     /// user turn in `0..end_offset`. Only records with a candidate marker
     /// (possibly split across chunks) need to be parsed.
@@ -488,7 +536,7 @@ impl Store {
                     let line = part.trim_end();
                     (serde_json::from_str::<TaggedTurn>(line).ok(), start + line.len())
                 } else {
-                    self.read_spanning_turn(run, id, first_block, line_start, end_offset)?
+                    self.read_log_record(run, id, first_block, line_start, end_offset)?
                 };
                 scanned = line_end;
                 let Some(turn) = event else { continue };
@@ -504,15 +552,15 @@ impl Store {
     }
 
     // OutputBuffer can serialize the ID after an entire image. Stream just
-    // this candidate line and let serde skip the content regardless of key order.
-    fn read_spanning_turn(
+    // this record and let serde skip the content regardless of key order.
+    fn read_log_record<T: serde::de::DeserializeOwned>(
         &self,
         run: &str,
         id: &str,
         first_block: usize,
         start: usize,
         end: usize,
-    ) -> Result<(Option<TaggedTurn>, usize), String> {
+    ) -> Result<(Option<T>, usize), String> {
         let mut chunks = self
             .connection
             .prepare_cached(
@@ -529,12 +577,12 @@ impl Store {
             end,
             json_end: start,
         };
-        let event = match serde_json::from_reader(BufReader::new(&mut line)) {
-            Ok(turn) => Some(turn),
+        let record = match serde_json::from_reader(BufReader::new(&mut line)) {
+            Ok(value) => Some(value),
             Err(e) if e.is_io() => return Err(e.to_string()),
             Err(_) => None, // Non-event text or a prefix ending inside the record.
         };
-        Ok((event, line.json_end))
+        Ok((record, line.json_end))
     }
 
     /// Return the block and byte offset of the last line starting at or before `at`.
@@ -626,5 +674,73 @@ impl Read for LogLine<'_> {
             self.chunk.set_position(start as u64);
         }
         self.chunk.read(buf)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    impl Store {
+        pub(crate) fn remove_log_block_for_test(&self, run: &str, id: &str, offset: usize) {
+            let removed = self.connection.execute(
+                "DELETE FROM execution_logs WHERE run_id=?1 AND execution_id=?2 AND offset=?3",
+                params![run, id, offset],
+            ).unwrap();
+            assert_eq!(removed, 1);
+        }
+    }
+
+    #[test]
+    fn sealed_execution_steer_offsets_require_complete_scoped_output() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("events.sqlite");
+        let writer = Store::open(&path).unwrap();
+        let reader = Store::open_reader(&path).unwrap();
+        let offsets = |end| reader.sealed_execution_steer_offsets("run", "attempt", end);
+        let mut bytes = 0;
+        let mut push = |part: &str| {
+            insert_chunks(&writer.connection, "run", "attempt", bytes, part).unwrap();
+            bytes += part.len();
+            bytes
+        };
+        let turn = |kind: &str, request: &str| {
+            serde_json::json!({
+                "type": kind, "piNRequestId": request, "message": {"role":"user", "content":"same"}
+            }).to_string()
+        };
+        let other = format!("{}\n{{\"type\":\n", turn("message_start", "other"));
+        insert_chunks(&writer.connection, "run", "other", 0, &other).unwrap();
+        assert_eq!(reader.sealed_execution_steer_offsets("run", "other", other.len()).unwrap(), None);
+        assert_eq!(offsets(0).unwrap(), None);
+        let first = push("{\"type\":\"response\"}\n[stderr] diagnostic\n");
+        assert_eq!(offsets(first).unwrap(), Some(BTreeMap::new()));
+        let middle = push(&format!("{}\n", turn("message_start", "a")));
+        let second = push(&format!("{}\n", turn("message_end", "a")));
+        let last = turn("message_start", "b");
+        let (prefix, suffix) = last.split_at(last.find("\"piNRequestId\"").unwrap());
+        assert_eq!(offsets(push(prefix)).unwrap(), None);
+        let end = push(suffix);
+        assert_eq!(reader.sealed_execution_steer_offsets("foreign", "attempt", end).unwrap(), None);
+        assert_eq!(reader.sealed_execution_steer_offsets("run", "missing", end).unwrap(), None);
+        assert_eq!(offsets(end - 1).unwrap(), None);
+        assert_eq!(offsets(end + 1).unwrap(), None);
+        assert_eq!(
+            offsets(end).unwrap(),
+            Some(BTreeMap::from([("a".into(), first), ("b".into(), second)]))
+        );
+
+        // A shifted block preserves both the byte sum and the tail cursor.
+        let db = &writer.connection;
+        db.execute(
+            "UPDATE execution_logs SET offset=offset+1 WHERE execution_id='attempt' AND offset=?1",
+            [middle],
+        ).unwrap();
+        assert_eq!(offsets(end).unwrap(), None);
+        writer.remove_log_block_for_test("run", "attempt", middle + 1);
+        assert_eq!(reader.log_bytes("run", "attempt").unwrap(), end);
+        assert_eq!(offsets(end).unwrap(), None);
+        db.execute("DROP TABLE execution_logs", []).unwrap();
+        assert!(offsets(end).is_err());
     }
 }

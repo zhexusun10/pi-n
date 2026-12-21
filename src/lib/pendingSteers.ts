@@ -1,56 +1,47 @@
-import type { ChatMessage, FileAttachment, ImageAttachment, Snapshot, GraphEvent } from "../types";
-import { nodeInstructionText, withdrawnSteerSequences } from "./steerDelivery";
+import type { ChatMessage, FileAttachment, ImageAttachment, Snapshot, GraphEvent, TranscriptItem } from "../types";
+import { isExecutionSteer, nodeInstructionText, recordedMessageLookup, requestKey, sameImages, withdrawnSteerSequences } from "./steerDelivery";
 import { numberSteers, positionCounter, textKey, type Position } from "./steerPositions";
 
-/** Index the event array once. An exact receipt carries its retained position
- * even when an extension changed the text in a local bubble. Only legacy
- * markers without a request ID need to shift by text occurrence. */
+/** Exact withdrawals are shared by local cards, cold replay and live markers.
+ * Only an anonymous legacy marker needs its display position shifted. */
 export function executionWithdrawals(events: readonly GraphEvent[]) {
   const removed = withdrawnSteerSequences(events);
-  const byId = new Map<string, Position | null>();
-  const bySequence = new Map<number, { owner: string; position: Position | null }>();
   const recalled = new Map<string, (Position & { sequence: number })[]>();
-  if (removed.size) {
-    const raw = positionCounter();
-    const visible = positionCounter();
-    for (const event of events) {
-      if (event.type !== "steered" || !event.execution_id) continue;
-      const owner = event.execution_id;
-      const key = textKey(owner, event.instruction ?? "");
-      const original = raw(key, !!event.images?.length);
-      const position = removed.has(event.sequence) ? null : visible(key, !!event.images?.length);
-      bySequence.set(event.sequence, { owner, position });
-      if (event.request_id) byId.set(`${owner}\u0000${event.request_id}`, position);
-      if (position === null) {
-        const list = recalled.get(key) ?? [];
-        list.push({ sequence: event.sequence, ...original });
-        recalled.set(key, list);
-      }
+  const requests = new Set<string>();
+  if (!removed.size) return { removed, recalled, requests };
+  const next = positionCounter();
+  for (const event of events) {
+    if (event.type !== "steered" || !event.execution_id) continue;
+    if (event.request_id) {
+      if (removed.has(event.sequence)) requests.add(requestKey(event.execution_id, event.request_id));
+      continue;
     }
+    const key = textKey(event.execution_id, event.instruction ?? "");
+    const position = next(key, !!event.images?.length);
+    if (!removed.has(event.sequence)) continue;
+    const list = recalled.get(key) ?? [];
+    list.push({ sequence: event.sequence, ...position });
+    recalled.set(key, list);
   }
-  // Preserve this array across local draft changes so the execution index
-  // only needs rebuilding when the durable history itself changes.
-  const visibleEvents = removed.size ? events.filter(event => !removed.has(event.sequence)) : undefined;
-  return { removed, byId, bySequence, recalled, visibleEvents };
+  // Keep the filtered event array stable across local draft changes.
+  const visibleEvents = events.filter(event => !removed.has(event.sequence));
+  return { removed, recalled, requests, visibleEvents, lookup: recordedMessageLookup(events) };
 }
 
 export type ExecutionWithdrawals = ReturnType<typeof executionWithdrawals>;
 
 export function projectWithdrawnSteers(source: Snapshot, messages: readonly ChatMessage[],
   withdrawals = executionWithdrawals(source.events)) {
-  const { visibleEvents, byId, bySequence, recalled } = withdrawals;
+  const { visibleEvents, removed, lookup, recalled } = withdrawals;
   if (!visibleEvents) return { state: source, messages };
-  const retained = numberSteers(messages).flatMap(message => {
-    if (message.delivery !== "steered" || !message.executionId) return [message];
-    const event = message.id.startsWith("event-") ? bySequence.get(Number(message.id.slice(6))) : undefined;
-    const recorded = message.steerRequestId ? byId.get(`${message.executionId}\u0000${message.steerRequestId}`)
-      : event?.owner === message.executionId ? event.position : undefined;
-    if (recorded === null) return [];
-    if (recorded) return [{ ...message, ...recorded }];
-    // Unconfirmed local cards are never removed by their text or position.
+  const retained = (recalled.size ? numberSteers(messages) : messages).flatMap(message => {
+    if (message.role !== "user" || message.plannerSteerId || (message.runId && message.runId !== source.runId)) return [message];
+    const recorded = lookup(message);
+    if (recorded && removed.has(recorded.sequence)) return [];
+    if (message.steerRequestId || !isExecutionSteer(message)) return [message];
     const previous = recalled.get(textKey(message.executionId, message.text));
-    if (!previous) return [message];
-    const inline = message.inlineSteerOrdinal!;
+    const inline = message.inlineSteerOrdinal;
+    if (!previous || inline === undefined) return [message];
     const text = message.steerOrdinal;
     return [{ ...message, inlineSteerOrdinal: inline - previous.filter(item => item.inlineSteerOrdinal < inline).length,
       steerOrdinal: text === undefined ? undefined : text - previous.filter(item =>
@@ -63,9 +54,9 @@ export function projectWithdrawnSteers(source: Snapshot, messages: readonly Chat
  * additional positions removed since the previous snapshot. */
 export function projectLiveSteerWithdrawals(markers: LiveSteerMarker[], source: readonly GraphEvent[] | ExecutionWithdrawals,
   previousRemoved: ReadonlySet<number>) {
-  const { byId, recalled } = "removed" in source ? source : executionWithdrawals(source);
+  const { requests, recalled } = "removed" in source ? source : executionWithdrawals(source);
   return markers.flatMap(marker => {
-    if (marker.requestId) return byId.get(`${marker.executionId}\u0000${marker.requestId}`) === null ? [] : [marker];
+    if (marker.requestId) return requests.has(requestKey(marker.executionId, marker.requestId)) ? [] : [marker];
     const key = textKey(marker.executionId, marker.text);
     const ordinal = Number(marker.key.slice(marker.key.lastIndexOf("\u0000") + 1));
     let prior = 0;
@@ -87,6 +78,7 @@ export function projectLiveSteerWithdrawals(markers: LiveSteerMarker[], source: 
  * complete view of what Pi consumed.
  */
 export interface InlineUserTurnWindow {
+  /** Anonymous, text-only turns used for legacy inline matching. */
   texts: readonly string[];
   complete: boolean;
   /** Byte cursors of the loaded transcript, and user rows in that window. */
@@ -95,7 +87,7 @@ export interface InlineUserTurnWindow {
   turns?: readonly { text: string; offset?: number; requestId?: string }[];
   /** Full-log byte offset index of piNRequestId-tagged user turns. */
   steerOffsets?: Readonly<Record<string, number>>;
-  /** True when absence from steerOffsets proves the steer is unread across 0..totalBytes. */
+  /** Whether the offset index covers the full log, for placement outside a partial window. */
   steerOffsetsAuthoritative?: boolean;
 }
 
@@ -115,149 +107,130 @@ export interface LiveSteerMarker {
 export interface InlineSteerAttachment {
   requestId?: string;
   text: string;
-  inlineSteerOrdinal: number;
+  inlineSteerOrdinal?: number;
   images?: ImageAttachment[];
   files?: FileAttachment[];
 }
 
-/** An offset proves consumption even outside the loaded page. Only the
- * rendered row releases the live bubble. A row tagged for another request
- * cannot serve as text evidence for this one. */
-export function steerEvidence(message: ChatMessage | LiveSteerMarker, window?: InlineUserTurnWindow) {
+type Turn = NonNullable<InlineUserTurnWindow["turns"]>[number];
+
+function liveOccurrence(marker: LiveSteerMarker, turns: readonly Turn[]) {
+  let remaining = marker.occurrence;
+  return turns.findIndex(turn => !turn.requestId && turn.text === marker.text && turn.offset !== undefined &&
+    turn.offset >= marker.afterOffset && --remaining === 0);
+}
+
+/** Only rendered execution user rows participate in handoff. An anonymous
+ * tail has no absolute ordinal: it needs a live cursor, not a first-text hit. */
+export function inlineSteerRows(items: readonly TranscriptItem[], recorded: readonly InlineSteerAttachment[] = [],
+  live: readonly LiveSteerMarker[] = [], start: number, executionId?: string) {
+  const users = items.filter(item => item.role === "user" && item.type === "text" && !item.plannerSteerId);
+  const turns = users.map(item => ({ text: item.content ?? "", offset: item.userTurnOffset, requestId: item.steerRequestId }));
+  const attachments = new Map<TranscriptItem, InlineSteerAttachment>();
+  const byRequest = new Map<string, InlineSteerAttachment>();
+  const anonymous = new Map<string, TranscriptItem[]>();
+  for (const item of users) {
+    if (item.steerRequestId) continue;
+    const text = item.content ?? "";
+    const list = anonymous.get(text) ?? [];
+    list.push(item);
+    anonymous.set(text, list);
+  }
+  for (const marker of live) {
+    if (marker.executionId !== executionId) continue;
+    if (marker.requestId) byRequest.set(marker.requestId, marker);
+    else if (marker.afterOffset >= start) {
+      const item = users[liveOccurrence(marker, turns)];
+      if (item && (!item.images?.length || sameImages(item.images, marker.images))) attachments.set(item, marker);
+    }
+  }
+  for (const steer of recorded) {
+    if (steer.requestId) {
+      const marker = byRequest.get(steer.requestId);
+      byRequest.set(steer.requestId, marker ? { ...steer, images: steer.images ?? marker.images, files: steer.files ?? marker.files } : steer);
+    } else if (start === 0 && steer.inlineSteerOrdinal !== undefined) {
+      const item = anonymous.get(steer.text)?.[steer.inlineSteerOrdinal];
+      if (item && !attachments.has(item) && (!item.images?.length || sameImages(item.images, steer.images))) attachments.set(item, steer);
+    }
+  }
+  const texts: string[] = [];
+  for (const item of users) {
+    if (item.steerRequestId) {
+      const steer = byRequest.get(item.steerRequestId);
+      if (steer) attachments.set(item, steer);
+      continue;
+    }
+    const metadata = attachments.get(item);
+    if (!item.images?.length && !item.files?.length && !metadata?.images?.length && !metadata?.files?.length) {
+      texts.push(item.content ?? "");
+    }
+  }
+  return { attachments, texts, turns };
+}
+
+// Windows are immutable reports. Index each once, including when the queue
+// controls query the same turns again after rendering the fallback cards.
+const visibleRequests = new WeakMap<readonly Turn[], Set<string>>();
+
+function steerEvidence(message: ChatMessage | LiveSteerMarker, window?: InlineUserTurnWindow) {
   const id = "key" in message ? message.requestId : message.steerRequestId;
+  const turns = window?.turns;
+  let visible = turns && visibleRequests.get(turns);
+  if (id && turns && !visible) {
+    visible = new Set<string>();
+    for (const turn of turns) if (turn.requestId) visible.add(turn.requestId);
+    visibleRequests.set(turns, visible);
+  }
   const offset = id && window?.steerOffsets && Object.hasOwn(window.steerOffsets, id)
     ? window.steerOffsets[id] : undefined;
-  const authoritative = !!id && !!window?.steerOffsetsAuthoritative;
-  let inline = false;
-  let allowText = !authoritative && offset === undefined;
-  if (id && window?.turns) {
-    const text = nodeInstructionText(message.text);
-    let sameText = false;
-    let untagged = false;
-    for (const turn of window.turns) {
-      if (turn.requestId === id) { inline = true; break; }
-      if (turn.text !== text) continue;
-      sameText = true;
-      if (!turn.requestId) untagged = true;
-    }
-    allowText = allowText && !inline && (!sameText || untagged);
-  }
-  return { inline, offset, authoritative, allowText };
+  return { inline: !!id && !!visible?.has(id), offset, authoritative: !!id && !!window?.steerOffsetsAuthoritative };
 }
 
 export function liveSteerConsumed(marker: LiveSteerMarker, window?: InlineUserTurnWindow): boolean {
   if (!window?.turns) return false;
-  const { inline, allowText } = steerEvidence(marker, window);
-  if (!allowText) return inline;
-  return window.turns.filter(turn => !turn.requestId && turn.text === marker.text && turn.offset !== undefined &&
-    turn.offset >= marker.afterOffset).length >= marker.occurrence;
+  if (marker.requestId) return steerEvidence(marker, window).inline;
+  return (window.start ?? 0) <= marker.afterOffset && liveOccurrence(marker, window.turns) >= 0;
 }
 
-function steerText(message: ChatMessage): string {
-  return nodeInstructionText(message.text);
-}
-
-function loadedOccurrences(message: ChatMessage, window: InlineUserTurnWindow): number {
-  return window.texts.filter(text => text === steerText(message)).length;
-}
-
-function inlineTurnOccurrences(message: ChatMessage, window: InlineUserTurnWindow): number {
-  const text = steerText(message);
-  if (window.turns) return window.turns.filter(turn => turn.text === text).length;
-  return window.texts.filter(item => item === text).length;
-}
-
-/**
- * A steer Pi has not committed to its session transcript yet.
- *
- * A running node accepts steers through its Pi RPC input, but Pi only consumes
- * them at its next safe boundary. Until the matching user turn appears in the
- * transcript, the message exists only as a durable `Steered` event or an
- * optimistic card. Editing such a turn branches the Pi session and fails with
- * "Cannot locate that user turn in the Pi conversation tree".
- *
- * A known-partial window cannot prove consumption, so it never reports the turn
- * as unread; that would resend an instruction Pi already consumed. An unknown
- * window (transcript not mounted) keeps the durable-event-only view. The
- * transcript only reports the steer texts it was asked to render inline, so
- * attachment-bearing steers cannot be verified here and are treated as
- * committed rather than rolled back by mistake.
- */
-export function isUncommittedSteer(
-  message: ChatMessage,
-  windows: Record<string, InlineUserTurnWindow>,
-): boolean {
-  if (message.delivery !== "steered" || !message.executionId) return false;
-  if (message.images?.length || message.files?.length) return false;
-  const window = windows[message.executionId];
-  const { inline, offset, authoritative, allowText } = steerEvidence(message, window);
-  if (inline || offset !== undefined) return false;
-  if (authoritative) return true;
-  if (window && !window.complete) return false;
-  if (!allowText) return true;
-  return (window?.texts ?? []).filter(text => text === steerText(message)).length <= (message.steerOrdinal ?? 0);
-}
-
-/**
- * Whether an accepted steer still needs its outer card because its consumed
- * turn is not rendered inline yet. Display only: unlike {@link isUncommittedSteer},
- * a partial window keeps the card instead of silently dropping a turn the
- * transcript has not loaded.
- */
-export function isPendingSteer(
-  message: ChatMessage,
-  windows: Record<string, InlineUserTurnWindow>,
-): boolean {
-  if (message.delivery !== "steered" || !message.executionId) return false;
-  const window = windows[message.executionId];
-  const { inline, allowText } = steerEvidence(message, window);
-  if (!allowText) return !inline;
+function legacyVisible(message: ChatMessage, window?: InlineUserTurnWindow) {
+  if (!window) return false;
+  const text = nodeInstructionText(message.text);
+  const anonymous = window.turns?.filter(turn => !turn.requestId && turn.text === text).length;
+  const plain = window.texts.filter(item => item === text).length;
   if (message.images?.length || message.files?.length) {
-    if (!window?.turns) return true;
-    if (!window.complete) return !window.turns.some(turn => turn.text === steerText(message));
-    return inlineTurnOccurrences(message, window) <= (message.inlineSteerOrdinal ?? 0);
+    return (anonymous ?? 0) > (window.complete ? message.inlineSteerOrdinal ?? 0 : plain);
   }
-  if (!window) return true;
-  if (!window.complete) return !window.texts.includes(steerText(message));
-  return loadedOccurrences(message, window) <= (message.steerOrdinal ?? 0);
+  return Math.min(anonymous ?? plain, plain) > (window.complete ? message.steerOrdinal ?? 0 : 0);
 }
 
-/** Place a pending steer after the output already visible. A complete window
- * that lacks the turn still proves it unread, so the card stays at the tail
- * even after settlement. A partial window, or an unloaded settled transcript,
- * cannot place the turn and falls back before the transcript. */
+/** Pending controls are separate from visibility: an indexed turn outside
+ * the loaded page still needs its card, but is no longer queued. */
+export function isPendingSteer(message: ChatMessage, windows: Record<string, InlineUserTurnWindow>): boolean {
+  if (!isExecutionSteer(message)) return false;
+  const window = windows[message.executionId];
+  if (!message.steerRequestId) return !legacyVisible(message, window);
+  const { inline, offset } = steerEvidence(message, window);
+  return !inline && offset === undefined;
+}
+
 export function steerFallbackPosition(
   message: ChatMessage,
   windows: Record<string, InlineUserTurnWindow>,
   running: boolean,
   expanded = true,
   live?: LiveSteerMarker,
-  stopped = false,
 ): "before" | "after" | null {
-  const window = message.executionId ? windows[message.executionId] : undefined;
-  const id = message.steerRequestId;
-  const { inline, offset: consumedOffset, authoritative } = steerEvidence(message, window);
-  // After an explicit stop, the event alone proves acceptance, not delivery.
-  // Keep confirmed turns outside a partial window in their original position.
-  if (stopped && consumedOffset === undefined && !inline) return null;
+  if (!isExecutionSteer(message)) return null;
+  const window = windows[message.executionId];
+  const { inline, offset, authoritative } = steerEvidence(message, window);
   if (!expanded) return "before";
-  if (id && window) {
-    if (inline) return null;
-    if (consumedOffset !== undefined) {
-      const start = window.start ?? 0;
-      if (consumedOffset < start) return "before";
-      if (window.end !== undefined && consumedOffset >= window.end) return "after";
-      return null;
-    }
-    if (authoritative) return "after";
+  if (inline) return null;
+  if (offset !== undefined) return offset < (window?.start ?? 0) ? "before" : "after";
+  if (authoritative) return "after";
+  if (live && live.executionId === message.executionId && live.requestId === message.steerRequestId) {
+    return liveSteerConsumed(live, window) ? null : "after";
   }
-  if (live) return liveSteerConsumed(live, window) ? null : "after";
-  if (!isPendingSteer(message, windows)) return null;
-  const complete = !!window?.complete;
-  if (message.images?.length || message.files?.length) {
-    return complete && window?.turns ? "after" : "before";
-  }
-  // A complete window proves this turn is still absent even if the execution
-  // has just settled. Keep it at the tail while the final page catches up.
-  return (running || complete) && isUncommittedSteer(message, windows) ? "after" : "before";
+  if (!message.steerRequestId && legacyVisible(message, window)) return null;
+  if (message.images?.length || message.files?.length) return window?.complete && window.turns ? "after" : "before";
+  return (window ? window.complete : running) ? "after" : "before";
 }

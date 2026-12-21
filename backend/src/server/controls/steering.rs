@@ -47,14 +47,14 @@ fn node_steer_recorded(
     let Some(id) = request_id else {
         return Ok(false);
     };
-    let Some(existing) = state.events.iter().find_map(|event| match &event.kind {
+    let Some((submission, bound, target, text, attachments)) = state.events.iter().find_map(|event| match &event.kind {
         EventKind::Steered {
             request_id: Some(request_id),
             execution_id,
             node,
             instruction,
             images,
-        } if request_id == id => Some((Some(execution_id), node, instruction, images)),
+        } if request_id == id => Some((event.sequence, Some(execution_id), node, instruction, images)),
         EventKind::NodeMessaged {
             request_id: Some(request_id),
             node,
@@ -70,42 +70,35 @@ fn node_steer_recorded(
             images,
             human: true,
             ..
-        } if request_id == id => Some((None, node, instruction, images)),
+        } if request_id == id => Some((event.sequence, None, node, instruction, images)),
         _ => None,
     }) else {
         return Ok(false);
     };
+    // A retry can change from passive input to Steer after dispatch. Only
+    // Started binds that input to an execution, never the node's latest ID.
+    let same_owner = match (execution_id, bound) {
+        (Some(id), Some(owner)) => id == owner,
+        (Some(id), None) => state.events.iter().any(|event| matches!(&event.kind,
+            EventKind::Started { execution, message_sequences: Some(ids), .. }
+                if execution.id == id && execution.node == *target && ids.contains(&submission))),
+        (None, Some(owner)) => !state.mergers.iter().any(|e| e.id == *owner),
+        (None, None) => true,
+    };
     let normalized_images = images.as_ref().filter(|items| !items.is_empty());
-    if node != Some(existing.1.as_str())
-        || instruction.map(str::trim) != Some(existing.2.as_str())
-        || execution_id
-            .is_some_and(|execution_id| existing.0.is_some_and(|bound| execution_id != bound))
-        || existing.3.as_ref().filter(|items| !items.is_empty()) != normalized_images
+    if !same_owner || node != Some(target.as_str())
+        || instruction.map(str::trim) != Some(text.as_str())
+        || attachments.as_ref().filter(|items| !items.is_empty()) != normalized_images
     {
         return Err(ApiError::conflict(
             "Steer request ID was already used for another message",
         ));
     }
-    if let Some((DeliveryStatus::Failed, error)) =
-        state
-            .events
-            .iter()
-            .rev()
-            .find_map(|event| match &event.kind {
-                EventKind::NodeSteerStatus {
-                    execution_id,
-                    request_id,
-                    status,
-                    error,
-                } if request_id == id && existing.0 == Some(execution_id) => Some((*status, error)),
-                _ => None,
-            })
-    {
-        return Err(ApiError::conflict(
-            error
-                .clone()
-                .unwrap_or_else(|| "Pi rejected this message".into()),
-        ));
+    if let Some(execution) = bound {
+        let key = DeliveryTarget::Execution(execution.as_str()).request(id);
+        if let Some(error) = key.failure(state) {
+            return Err(ApiError::conflict(error));
+        }
     }
     Ok(true)
 }
@@ -324,22 +317,13 @@ impl ControlRequest {
                 images,
             });
             runtime.emit_outputs(events)?;
-            if let Err(error) = reservation.send() {
-                runtime.emit(EventKind::PlannerSteerStatus {
-                    user_turn_offset: None,
-                    planning_id,
-                    request_id: id,
-                    status: DeliveryStatus::Failed,
-                    error: Some(error),
-                })?;
-            } else {
-                receipts::watch(
-                    service,
-                    planner_run,
-                    DeliveryTarget::Planner(planning_id),
-                    id,
-                );
-            }
+            receipts::send(
+                service,
+                &mut runtime,
+                reservation,
+                DeliveryTarget::Planner(planning_id),
+                id,
+            )?;
         }
         Ok(runtime.state.clone())
     }
@@ -501,21 +485,13 @@ impl ControlRequest {
             request_id: Some(request_id.clone()),
             images,
         })?;
-        if let Err(error) = reservation.send() {
-            runtime.emit(EventKind::NodeSteerStatus {
-                execution_id,
-                request_id,
-                status: DeliveryStatus::Failed,
-                error: Some(error.clone()),
-            })?;
-            return Err(error.into());
-        }
-        receipts::watch(
+        receipts::send(
             service,
-            &runtime.state.run_id,
+            &mut runtime,
+            reservation,
             DeliveryTarget::Execution(execution_id),
             request_id,
-        );
+        )?;
         Ok(runtime.state.clone())
     }
 }

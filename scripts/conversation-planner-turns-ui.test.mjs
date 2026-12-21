@@ -401,8 +401,8 @@ test("Planner scrollback reads the retained end and invalidates it on an earlier
   try {
     await page.goto(`${ui.origin}/__workspace-footer?mode=planner`, { waitUntil: "domcontentloaded" });
     await page.waitForFunction(() => !!window.audit?.setBatchSnapshot);
-    for (let i = 0; i < ends.length; i++) {
-      const requested = page.waitForRequest(req => req.url().endsWith("/get_planning_output") && req.postDataJSON()?.planningId === "cut-log");
+    for (let i = 0; i <= ends.length; i++) {
+      const requested = i < ends.length && page.waitForRequest(req => req.url().endsWith("/get_planning_output") && req.postDataJSON()?.planningId === "cut-log");
       await page.evaluate(positions => window.audit.setBatchSnapshot({
         phase: "awaiting_approval", planningId: "cut-log", planning: { planningId: "cut-log", roles: {} },
         events: [{ type: "created", sequence: 1, timestamp: 1, planning_id: "cut-log" },
@@ -412,7 +412,13 @@ test("Planner scrollback reads the retained end and invalidates it on an earlier
               removed_planning_ids: [], removed_input_sequences: [], prefix: { planning_id: "cut-log", request_id: "s" + index, end_offset },
             },
           }))],
-      }), ends.slice(0, i + 1));
+      }), [...ends, undefined].slice(0, i + 1));
+      if (!requested) {
+        await page.getByText("保留的第一条答复", { exact: true }).waitFor({ state: "detached" });
+        await page.locator('.planning-activity[aria-busy="false"]').waitFor();
+        assert.equal(await page.locator(".planning-activity-output").count(), 0);
+        break;
+      }
       const body = (await requested).postDataJSON();
       assert.equal(body.before, ends[i]);
       assert.equal(body.tail, true);
@@ -421,6 +427,77 @@ test("Planner scrollback reads the retained end and invalidates it on an earlier
       assert.equal(await page.getByText("ABANDONED_TAIL", { exact: true }).count(), 0);
     }
     assert.deepEqual(reads.map(body => body.before), ends);
+    assert.deepEqual(errors, []);
+  } finally { await context.close(); }
+});
+
+test("a task named planner cannot contribute a local turn to the Planner conversation", async t => {
+  const { context, page, errors } = await newPage(route => route.fulfill({ json: { result: {} } }));
+  t.after(() => context.close());
+  await page.goto(`${ui.origin}/__workspace-footer?mode=planner`, { waitUntil: "domcontentloaded" });
+  await page.waitForFunction(() => !!window.audit?.setMessages);
+  await page.evaluate(() => {
+    window.audit.setBatchSnapshot({ graph: { nodes: [{ id: "planner", task: "Work" }], edges: [] },
+      nodes: { planner: { status: "running", revision: 1 } } });
+    window.audit.setMessages([
+      { id: "opening", role: "user", text: "Initial task" },
+      { id: "worker", role: "user", text: "Task only", node: "planner", conversationKind: "task",
+        runId: "footer-run", executionId: "worker", delivery: "steered", steerRequestId: "worker" },
+      { id: "revision", role: "user", text: "Planner only" },
+    ]);
+  });
+  await page.getByText("Planner only", { exact: true }).waitFor();
+  assert.equal(await page.getByText("Task only", { exact: true }).count(), 0);
+  assert.deepEqual(errors, []);
+});
+
+test("mounted Planner history retires unavailable and removed sources without reviving local fallbacks", { timeout: 30_000 }, async () => {
+  const user = content => line({ type: "message_start", message: { role: "user", content } });
+  const outputs = {
+    first: user("Initial task") + assistant("VISIBLE_REPLY"),
+    inline: user("Repeat") + assistant("OLD_REPLY"),
+    replacement: assistant("OLD_REPLACEMENT_REPLY"),
+  };
+  const reads = [];
+  const { context, page, errors } = await newPage(route => {
+    const { planningId, offset } = route.request().postDataJSON();
+    if (!Object.hasOwn(outputs, planningId)) return route.fulfill({ json: { result: {} } });
+    const bytes = Buffer.from(outputs[planningId]);
+    reads.push(planningId);
+    return route.fulfill({ json: { result: { planningId, role: "planner", content: bytes.subarray(offset).toString(),
+      startOffset: offset, nextOffset: bytes.length, totalBytes: bytes.length, complete: true, running: false } } });
+  });
+  try {
+    await page.goto(`${ui.origin}/__workspace-footer?mode=planner`, { waitUntil: "domcontentloaded" });
+    await page.waitForFunction(() => !!window.audit?.setBatchSnapshot);
+    const turns = Object.keys(outputs).map((planningId, i) => ({
+      planningId, createdAt: i * 100 + 10, goal: ["Initial task", "Repeat", "OLD_PROMPT"][i], roles: {}, status: "success",
+    }));
+    const snapshot = { phase: "awaiting_approval", planningId: "replacement", planning: turns[2],
+      events: turns.map((planning, i) => ({ type: i ? "graph_revised" : "created", sequence: i + 1, timestamp: planning.createdAt, planning })) };
+    await page.evaluate(state => {
+      window.audit.setMessages(["Initial task", "Repeat", "OLD_PROMPT", "Repeat"].map((text, index) => ({
+        id: "message-" + index, role: "user", text, timestamp: index * 100,
+      })));
+      window.audit.setBatchSnapshot(state);
+    }, snapshot);
+    const text = value => page.getByText(value, { exact: true });
+    await text("VISIBLE_REPLY").waitFor();
+    await text("OLD_REPLY").waitFor();
+    await text("OLD_PROMPT").waitFor();
+    assert.equal(await text("Repeat").count(), 2, "the source-owned opening cannot also consume the next equal local prompt");
+    const before = reads.length;
+    await page.evaluate(state => window.audit.setBatchSnapshot(state), { ...snapshot, events: [...snapshot.events,
+      { type: "planner_conversation_edited", sequence: 4, timestamp: 400, instruction: "replacement pending",
+        old_instruction: "Repeat", planner_cut: { removed_planning_ids: ["replacement"], removed_input_sequences: [],
+          prefix: { planning_id: "inline", request_id: "missing" } } }] });
+    await text("OLD_REPLY").waitFor({ state: "detached" });
+    await page.locator('.planning-activity[aria-busy="false"]').waitFor();
+    await text("VISIBLE_REPLY").waitFor();
+    assert.equal(await text("OLD_REPLACEMENT_REPLY").count(), 0);
+    assert.equal(await text("OLD_PROMPT").count(), 0);
+    assert.equal(await text("Repeat").count(), 1, "only the unsaved prompt remains");
+    assert.deepEqual(reads.slice(before).filter(id => id !== "first"), []);
     assert.deepEqual(errors, []);
   } finally { await context.close(); }
 });
@@ -892,8 +969,9 @@ test("an edited Planner follow-up keeps its turn and the failure notice", { time
   const requestId = "11111111-1111-4111-8111-111111111111";
   // `edit-plan` is empty on purpose: the failed turn never reached the writer.
   const outputs = {
-    "old-plan": assistant("OLD TURN ANSWER"),
-    "follow-plan": line({ type: "message_end", message: { role: "user", timestamp: 200, piNPlannerSteerId: requestId, content: [{ type: "text", text: "FIRST FOLLOW UP" }] } }) + assistant("FOLLOW ANSWER"),
+    "old-plan": assistant("OLD TURN ANSWER") + line({ type: "message_end", piNByteOffset: 151,
+      message: { role: "user", timestamp: 200, piNPlannerSteerId: requestId, content: [{ type: "text", text: "FIRST FOLLOW UP" }] } }),
+    "follow-plan": assistant("FOLLOW ANSWER"),
     "edit-plan": "",
   };
   let edited = null;
@@ -940,7 +1018,7 @@ test("an edited Planner follow-up keeps its turn and the failure notice", { time
       case "get_planning_output": {
         const bytes = Buffer.from(outputs[body.planningId] ?? "");
         const startOffset = body.offset ?? 0;
-        result = { planningId: body.planningId, role: "planner", content: bytes.subarray(startOffset).toString(),
+        result = { planningId: body.planningId, role: "planner", projection: body.projection, content: bytes.subarray(startOffset).toString(),
           startOffset, nextOffset: bytes.length, totalBytes: bytes.length, complete: true, running: false };
         break;
       }
@@ -978,6 +1056,8 @@ test("an edited Planner follow-up keeps its turn and the failure notice", { time
     await liveFailure.getByText(failure.error, { exact: true }).waitFor();
     await page.waitForTimeout(1200);
     assert.equal(await liveFailure.count(), 1, "the live failure is retained once, not replaced by a banner or duplicated");
+    assert.equal(editTarget?.planningId, "old-plan", "the selected row need not be in the latest attempt");
+    assert.equal(editTarget?.userTurnOffset, 151, "the compact row carries the original log cursor");
     assert.equal(editTarget?.plannerSteerId, requestId, "the edit preserves identity even when timestamp and text collide");
     assert.equal(editTarget?.messageTimestamp, 200, "the edit selects the durable Pi user turn");
     assert.equal(edited?.goal, "EDITED FOLLOW UP", "the edit starts a replacement Planner turn");

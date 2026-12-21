@@ -24,7 +24,7 @@ import { PlanningActivity } from "../../PlanningActivity";
 import { PlannerTranscript } from "../../PlannerTranscript";
 import { AnimatedUserTurn } from "../../AnimatedUserTurn";
 import { canContinuePlanner } from "../../../services/planningRecovery";
-import type { ComposerDrafts, RecalledMessage } from "../../../services/composerDrafts";
+import type { ComposerDrafts } from "../../../services/composerDrafts";
 import type { SerialTurn } from "../../../features/workbench/selectors/conversationProjection";
 import type { SteersForExecution } from "../../../features/workbench/selectors/transcriptSteers";
 import { WorkspaceDetailsPanel } from "./WorkspaceDetailsPanel";
@@ -143,14 +143,12 @@ export interface MainConversationViewProps {
   locked: boolean;
   followUpQueue?: Array<{ id: string; text: string; node?: string; timestamp: number }>;
   onCancelFollowUp?: (id: string) => void;
-  composerKey: string;
   composerDrafts: ComposerDrafts;
   composerDraftKey: string;
   handleComposerChange: (event: React.ChangeEvent<HTMLTextAreaElement>) => void;
   handleSendMessageWithScroll: (val: string, options?: PromptBoxSubmitOptions) => Promise<boolean>;
-  onInterrupt?: (node?: string, executionId?: string, kind?: "node" | "merger") => void;
-  restoreUncommittedSteerDrafts: (targetNode?: string) => void;
-  withdrawMessages?: (requestId: string) => Promise<RecalledMessage[]>;
+  onInterrupt?: () => void;
+  withdrawMessages?: () => Promise<void>;
   sendQueuedMessage?: () => Promise<void>;
   canContinueNode: (node?: { canResume?: boolean }) => boolean;
   continueNode: (node: string) => void;
@@ -262,13 +260,11 @@ export const MainConversationView: React.FC<MainConversationViewProps> = ({
   locked,
   followUpQueue,
   onCancelFollowUp,
-  composerKey,
   composerDrafts,
   composerDraftKey,
   handleComposerChange,
   handleSendMessageWithScroll,
   onInterrupt,
-  restoreUncommittedSteerDrafts,
   withdrawMessages,
   sendQueuedMessage,
   canContinueNode,
@@ -510,11 +506,7 @@ export const MainConversationView: React.FC<MainConversationViewProps> = ({
                   cardsCollapsed={effectiveCardsCollapsed}
                   cardsTransition={useSavedPlanner ? cardsTransition : "idle"}
                   staged={!useSavedPlanner}
-                  onEditUser={onEditMessageSubmit ? (text, replacement, { images, piMessageTimestamp, plannerSteerId }, editedImages) =>
-                    onEditMessageSubmit({
-                      id: `planner-history-${plannerSteerId ?? piMessageTimestamp ?? text}`, role: "user", parentId: null,
-                      text, images, piMessageTimestamp, plannerSteerId, runId: state.runId
-                    }, replacement, undefined, editedImages) : undefined}
+                  onEditUser={onEditMessageSubmit}
                 />
               </div>
             )}
@@ -653,7 +645,7 @@ export const MainConversationView: React.FC<MainConversationViewProps> = ({
         </div>
       )}
       <PromptBox
-        key={composerKey}
+        key={composerDraftKey}
         defaultValue={composerDrafts?.get(composerDraftKey) ?? ""}
         onChange={handleComposerChange}
         layoutId="conversation-composer"
@@ -667,7 +659,7 @@ export const MainConversationView: React.FC<MainConversationViewProps> = ({
         onSubmit={handleSendMessageWithScroll}
         isExecuting={isMainViewWorking}
         isWorking={isMainViewWorking}
-        onInterrupt={onInterrupt ? () => { restoreUncommittedSteerDrafts(); onInterrupt(); } : undefined}
+        onInterrupt={onInterrupt}
         onWithdraw={withdrawMessages}
         onSendQueued={sendQueuedMessage}
         onContinue={isSerialExecution && serialNode && canContinueNode(serialNodeState) ? () => continueNode(serialNode.id)

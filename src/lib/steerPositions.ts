@@ -1,5 +1,5 @@
 import type { ChatMessage, GraphEvent } from "../types";
-import { nodeInstructionText } from "./steerDelivery";
+import { isExecutionSteer, nodeInstructionText } from "./steerDelivery";
 
 export type Position = { inlineSteerOrdinal: number; steerOrdinal?: number };
 
@@ -7,8 +7,7 @@ export function textKey(executionId: string, text: string) {
   return `${executionId}\u0000${nodeInstructionText(text)}`;
 }
 
-// The inline transcript counts attachments. Text-only pause recovery cannot
-// verify them. Both counters advance in the same submission order.
+// Only anonymous history needs occurrences. Tagged rows occupy no legacy slot.
 export function positionCounter() {
   const counts = new Map<string, { inline: number; text: number }>();
   return (key: string, attachments: boolean, prior?: ChatMessage): Position => {
@@ -25,29 +24,27 @@ export function positionCounter() {
 export function numberSteers(messages: readonly ChatMessage[]): ChatMessage[] {
   const position = positionCounter();
   return messages.map(message => {
-    if (message.delivery !== "steered" || !message.executionId) return message;
+    if (message.steerRequestId || !isExecutionSteer(message)) return message;
     const pos = position(textKey(message.executionId, message.text), !!(message.images?.length || message.files?.length), message);
     return pos.inlineSteerOrdinal === message.inlineSteerOrdinal && pos.steerOrdinal === message.steerOrdinal
       ? message : { ...message, ...pos };
   });
 }
 
-/** Optimistic submissions use raw event positions. Recall renumbering is
- * a projection only, so it never changes the next accepted position. */
+/** Older clients counted raw submissions. Never give a new request a
+ * second identity, or scan history on the normal send path. */
 export function nextSteerPosition(events: readonly GraphEvent[], messages: readonly ChatMessage[],
-  executionId: string, message: ChatMessage): Position {
+  executionId: string, message: ChatMessage): Partial<Position> {
+  if (message.steerRequestId) return {};
   const next = positionCounter();
   const key = textKey(executionId, message.text);
-  const accepted = new Set<string>();
   for (const event of events) {
-    if (event.type !== "steered" || event.execution_id !== executionId) continue;
-    if (event.request_id) accepted.add(event.request_id);
-    if (textKey(executionId, event.instruction ?? "") === key) next(key, !!event.images?.length);
+    if (event.type === "steered" && !event.request_id && event.execution_id === executionId &&
+        textKey(executionId, event.instruction ?? "") === key) next(key, !!event.images?.length);
   }
   for (const prior of messages) {
-    if (prior.delivery !== "steered" || prior.executionId !== executionId ||
-      (prior.steerRequestId ? accepted.has(prior.steerRequestId) : prior.inlineSteerOrdinal === undefined) ||
-      textKey(executionId, prior.text) !== key) continue;
+    if (prior.steerRequestId || prior.delivery !== "steered" || prior.executionId !== executionId ||
+        prior.inlineSteerOrdinal === undefined || textKey(executionId, prior.text) !== key) continue;
     next(key, !!(prior.images?.length || prior.files?.length), prior);
   }
   return next(key, !!(message.images?.length || message.files?.length));

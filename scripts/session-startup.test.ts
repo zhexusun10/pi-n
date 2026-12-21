@@ -1,8 +1,37 @@
 import assert from 'node:assert/strict';
-import test from 'node:test';
+import test, { type TestContext } from 'node:test';
+import { registerFauxProvider } from '../pi/packages/ai/src/compat.ts';
 import { fauxAssistantMessage } from '../pi/packages/ai/src/index.ts';
+import { createTestExtensionsResult } from '../pi/packages/coding-agent/test/utilities.ts';
+import type { ExtensionFactory } from '../engine/pi-compat.ts';
+import { executionRetryPolicy } from '../engine/retry-policy.ts';
+import { stoppedBackgroundJobs } from '../engine/session-owner.ts';
 import { boundToolExecution } from '../engine/tool-execution.ts';
-import { createHarness, type Harness } from './fixtures/pi-session.ts';
+import { createHarness, getAssistantTexts, getUserTexts, type Harness } from './fixtures/pi-session.ts';
+
+const startups = ['bind', 'reload'] as const;
+
+// Pi invalidates the old extension runtime and resets API providers on reload.
+// Reusing the harness's original API would test a stale ctx, not admission.
+function onReload(h: Harness, ...extensions: Parameters<typeof createTestExtensionsResult>[0]) {
+  const loader = h.session.resourceLoader;
+  loader.reload = async () => {
+    const fresh = await createTestExtensionsResult(extensions, h.tempDir);
+    loader.getExtensions = () => fresh;
+  };
+}
+
+function afterReload(t: TestContext, h: Harness) {
+  const provider = registerFauxProvider({ api: h.faux.api });
+  t.after(() => provider.unregister());
+  return provider;
+}
+
+function failReload(session: Harness['session']) {
+  return assert.rejects(session.reload({ beforeSessionStart() {
+    session.extensionRunner.reportUnhandledMcpServers = () => { throw new Error('after session_start'); };
+  } }), /after session_start/);
+}
 
 async function failBind(session: Harness['session']) {
   const runner = session.extensionRunner;
@@ -11,6 +40,91 @@ async function failBind(session: Harness['session']) {
   try { await assert.rejects(session.bindExtensions({ mode: 'rpc' }), /startup failed/); }
   finally { runner.reportUnhandledMcpServers = report; }
 }
+
+for (const mode of ['rpc', 'print', 'json', 'tui'] as const) test(`only a rejected reload revokes delayed extension input (${mode})`, async t => {
+  const h = await createHarness({ host: mode === 'rpc' ? { transport: 'rpc' } : {}, tools: [] });
+  t.after(h.cleanup);
+  const { session } = h;
+  const errors: string[] = [];
+  await session.bindExtensions({ mode, onError: event => errors.push(event.error) });
+
+  for (const reject of [true, false]) {
+    const release = Promise.withResolvers<void>();
+    let pending: Promise<void> | undefined;
+    onReload(h, pi => {
+      pi.on('session_start', ({ reason }) => {
+        if (reason !== 'reload') return;
+        pending = release.promise.then(() => pi.sendUserMessage('delayed input'));
+        // A handler exception is reported by Pi, not a failed startup.
+        if (!reject) throw new Error('handler error');
+      });
+    });
+    if (reject) await failReload(session);
+    else await session.reload();
+    assert.ok(pending);
+    afterReload(t, h).setResponses([fauxAssistantMessage('ok')]);
+    release.resolve();
+    await pending;
+    await new Promise(resolve => setImmediate(resolve)); // sendUserMessage is fire-and-forget
+    await session.waitForIdle();
+    assert.equal(h.eventsOfType('agent_start').length, reject ? 0 : 1);
+    assert.deepEqual(getUserTexts(h), reject ? [] : ['delayed input']);
+    assert.deepEqual(getAssistantTexts(h), reject ? [] : ['ok']);
+  }
+  assert.deepEqual(errors, ['handler error']);
+});
+
+test('reload retries an initial bind and follows runner replacement even if Pi fails before session_start', async t => {
+  const h = await createHarness({ host: { retries: true }, settings: { retry: { enabled: false } },
+    extensionFactories: [executionRetryPolicy] });
+  t.after(h.cleanup);
+  const { session, settingsManager } = h;
+  const { resourceLoader: loader, agent } = session;
+  const native = session.extensionRunner.emit;
+  const prepare = agent.prepareRequest;
+  await failBind(session);
+  assert.equal(settingsManager.getRetryEnabled(), false);
+  onReload(h, executionRetryPolicy);
+  await session.reload();
+  const owner = boundToolExecution(session);
+  assert.ok(owner?.accepting, 'Pi retained RPC mode after the rejected bind');
+  const policy = settingsManager.getRetrySettings;
+  assert.equal(settingsManager.getRetrySettings().maxRetries, 5);
+  const old = session.extensionRunner;
+  const stops = stoppedBackgroundJobs(old.getModelRegistry());
+  assert.ok(stops);
+  const hooks = [old.emit, agent.prepareRequest];
+
+  loader.reload = async () => { throw new Error('before replacement'); };
+  await assert.rejects(session.reload(), /before replacement/);
+  assert.equal(session.extensionRunner, old);
+  assert.deepEqual([old.emit, agent.prepareRequest], hooks);
+
+  onReload(h, executionRetryPolicy);
+  const getPrompt = loader.getSystemPrompt;
+  loader.getSystemPrompt = () => { throw new Error('after replacement'); };
+  await assert.rejects(session.reload({ beforeSessionStart() { assert.fail('not reached'); } }), /after replacement/);
+  loader.getSystemPrompt = getPrompt;
+  const next = session.extensionRunner;
+  assert.notEqual(next, old);
+  assert.equal(stoppedBackgroundJobs(old.getModelRegistry()), undefined, 'a replaced runner cannot query its successor');
+  assert.equal(stoppedBackgroundJobs(next.getModelRegistry()), undefined, 'this runner never reached startup');
+  assert.equal(old.emit, native);
+  assert.notEqual(next.emit, native, 'the finalizer follows Pi even without a startup callback');
+  assert.equal(settingsManager.getRetrySettings, policy);
+  assert.equal(boundToolExecution(session), owner);
+
+  await session.reload({ beforeSessionStart() {
+    assert.equal(next.emit, native);
+    assert.equal(stoppedBackgroundJobs(session.extensionRunner.getModelRegistry()), stops);
+    assert.notEqual(session.extensionRunner.emit, native);
+    assert.equal(boundToolExecution(session), owner);
+  } });
+  assert.equal(settingsManager.getRetrySettings, policy);
+  session.dispose();
+  assert.equal(agent.prepareRequest, prepare);
+  assert.equal(settingsManager.getRetryEnabled(), false);
+});
 
 test('overlapping RPC startups that both fail release tool hooks and retries together', async t => {
   const entered = Promise.withResolvers<void>();
@@ -28,7 +142,8 @@ test('overlapping RPC startups that both fail release tool hooks and retries tog
   t.after(() => { finish.resolve(); h.cleanup(); });
   const { session, settingsManager } = h;
   const runner = session.extensionRunner;
-  const hooks = () => [runner.emit, runner.emitMessageEnd, runner.emitToolResult, session.agent.prepareRequest, session.reload];
+  const reload = session.reload;
+  const hooks = () => [runner.emit, runner.emitMessageEnd, runner.emitToolResult, session.agent.prepareRequest];
   const native = hooks();
   const report = runner.reportUnhandledMcpServers;
   runner.reportUnhandledMcpServers = () => { throw new Error('startup failed'); };
@@ -43,22 +158,25 @@ test('overlapping RPC startups that both fail release tool hooks and retries tog
   assert.equal(settingsManager.getRetryEnabled(), false);
   assert.equal(!!boundToolExecution(session), false, 'no successful bind owns this pipeline');
   assert.deepEqual(hooks(), native);
+  assert.equal(session.reload, reload, 'the host, not the failed RPC pipeline, owns reload');
 
   runner.reportUnhandledMcpServers = report;
   await session.bindExtensions({});
   assert.ok(boundToolExecution(session)?.accepting, 'Pi retained RPC mode for the retry');
   assert.equal(settingsManager.getRetryEnabled(), true);
+  assert.equal(session.reload, reload);
   session.dispose();
+  assert.notEqual(session.reload, reload);
   assert.deepEqual(hooks(), native);
   assert.equal(settingsManager.getRetryEnabled(), false);
 });
 
-test('input from a failed startup cannot launch under an overlapping successful RPC binding', { timeout: 10000 }, async t => {
+for (const kind of ['binding', 'reload']) test(`input from a failed startup cannot launch under an overlapping successful RPC ${kind}`, { timeout: 10000 }, async t => {
   const entered = Promise.withResolvers<void>();
   const finish = Promise.withResolvers<void>();
   const release = Promise.withResolvers<void>();
   let turn: Promise<void> | undefined;
-  const h = await createHarness({ tools: [], extensionFactories: [pi => {
+  const h = await createHarness({ host: { retries: true }, settings: { retry: { enabled: false } }, tools: [], extensionFactories: [pi => {
     pi.on('input', async () => { entered.resolve(); await release.promise; });
     pi.on('session_start', async () => {
       if (turn) return;
@@ -68,13 +186,18 @@ test('input from a failed startup cannot launch under an overlapping successful 
   }] });
   t.after(() => { finish.resolve(); release.resolve(); h.cleanup(); });
   const { session } = h;
-  const runner = session.extensionRunner;
-  const report = runner.reportUnhandledMcpServers;
-  let requests = 0;
-  h.setResponses([() => { requests++; return fauxAssistantMessage('done'); }]);
   const initial = session.bindExtensions({ mode: 'rpc' });
   await entered.promise;
-  await session.bindExtensions({ mode: 'rpc' });
+  const owner = boundToolExecution(session);
+  if (kind === 'reload') {
+    onReload(h);
+    await session.reload();
+  } else await session.bindExtensions({ mode: 'rpc' });
+  let requests = 0;
+  const provider = kind === 'reload' ? afterReload(t, h) : h;
+  provider.setResponses([() => { requests++; return fauxAssistantMessage('done'); }]);
+  const runner = session.extensionRunner;
+  const report = runner.reportUnhandledMcpServers;
   runner.reportUnhandledMcpServers = () => { throw new Error('first bind failed'); };
   finish.resolve();
   await assert.rejects(initial, /first bind failed/);
@@ -83,22 +206,35 @@ test('input from a failed startup cannot launch under an overlapping successful 
   await turn;
   assert.equal(h.eventsOfType('agent_start').length, 0, 'the old input hook no longer owns a launch');
   assert.equal(requests, 0);
+  assert.equal(boundToolExecution(session), owner);
+  assert.equal(h.settingsManager.getRetryEnabled(), true);
   await session.prompt('current', { source: 'rpc' });
   assert.equal(requests, 1);
 });
 
-test('a failed startup cannot enqueue late Steers or Follow-ups after a retry', { timeout: 10000 }, async t => {
+for (const kind of startups) test(`a failed startup cannot enqueue late Steers or Follow-ups after a retry (${kind})`, { timeout: 10000 }, async t => {
   const release = Promise.withResolvers<void>();
   let stale: Promise<unknown[]> | undefined;
-  const h = await createHarness({ host: { transport: 'rpc' }, extensionFactories: [pi => {
+  function send() {
+    stale ??= Promise.all([session.steer('stale steer'), session.followUp('stale follow-up')]);
+  }
+  const extension: ExtensionFactory = pi => {
     pi.on('input', async event => { if (event.text.startsWith('stale')) await release.promise; });
-    pi.on('session_start', () => {
-      stale ??= Promise.all([h.session.steer('stale steer'), h.session.followUp('stale follow-up')]);
-    });
-  }] });
+    pi.on('session_start', send);
+  };
+  const h = await createHarness({ host: { transport: 'rpc' }, extensionFactories: kind === 'bind' ? [extension] : [] });
   t.after(() => { release.resolve(); h.cleanup(); });
   const { session } = h;
-  await failBind(session);
+  if (kind === 'reload') {
+    await session.bindExtensions({ mode: 'rpc' });
+    onReload(h, extension);
+    await assert.rejects(session.reload({ async beforeSessionStart() {
+      await Promise.resolve();
+      send();
+      throw new Error('observer failed');
+    } }), /observer failed/);
+  } else await failBind(session);
+  assert.ok(stale);
   await session.bindExtensions({ mode: 'rpc' });
   await session.steer('current');
   release.resolve();
@@ -220,7 +356,8 @@ test('a cancelled opening in the middle of RPC preflight cannot reorder or rejec
   assert.deepEqual(receipts, ['handled', 'handled', 'handled']);
 });
 
-test('a failed startup loses the right to withdraw messages while waiting for mailbox preflight', { timeout: 10000 }, async t => {
+for (const kind of startups) test(`a failed startup loses the right to withdraw messages while waiting for mailbox preflight (${kind})`, { timeout: 10000 }, async t => {
+  const reloading = Promise.withResolvers<void>();
   const entered = Promise.withResolvers<void>();
   const release = Promise.withResolvers<void>();
   const active = Promise.withResolvers<void>();
@@ -228,35 +365,51 @@ test('a failed startup loses the right to withdraw messages while waiting for ma
   const frame = (input: object) => '\0pi-n-v1:' + JSON.stringify(input);
   const requestId = '12345678-1234-4123-8123-123456789abc';
   let rebinding = false;
-  let stale: Promise<void> | undefined;
-  const h = await createHarness({ host: { transport: 'mailbox' }, tools: [], extensionFactories: [pi => {
+  const acknowledgements: string[] = [];
+  let stale: Promise<PromiseSettledResult<void>[]> | undefined;
+  const extension: ExtensionFactory = pi => {
     pi.on('input', async ({ text }) => {
       if (text !== 'keep') return;
       entered.resolve();
       await release.promise;
     });
-    pi.on('session_start', () => {
-      if (rebinding) stale = h.session.prompt(frame({ kind: 'withdraw', requestId }), { source: 'rpc' });
+    pi.on('session_start', async ({ reason }) => {
+      if (reason === 'reload') {
+        reloading.resolve();
+        await entered.promise;
+      } else if (!rebinding) return;
+      stale = Promise.allSettled(['withdraw', 'send'].map(action => session.prompt(frame({ kind: action, requestId }), {
+        source: 'rpc', preflightResult: result => acknowledgements.push(result),
+      })));
     });
-  }] });
+  };
+  const h = await createHarness({ host: { transport: 'mailbox' }, tools: [], extensionFactories: [extension] });
   t.after(() => { release.resolve(); done.resolve(); h.cleanup(); });
   const { session } = h;
   await session.bindExtensions({ mode: 'rpc' });
-  h.setResponses([async () => { active.resolve(); await done.promise; return fauxAssistantMessage('ok'); }]);
+  // Pi won't reload a streaming session. Start an unrelated turn while
+  // the new session_start is suspended, then hold its Steer in preflight.
+  onReload(h, extension);
+  const loading = kind === 'reload' ? failReload(session) : undefined;
+  if (loading) await reloading.promise;
+  const provider = loading ? afterReload(t, h) : h;
+  provider.setResponses([async () => { active.resolve(); await done.promise; return fauxAssistantMessage('ok'); }]);
   const running = session.prompt('initial', { source: 'rpc' });
   await active.promise;
   const valid = session.prompt(frame({ kind: 'queue', text: 'keep', literal: false, requestId, planner: false }),
     { source: 'rpc', streamingBehavior: 'steer' });
   await entered.promise;
   rebinding = true;
-  await failBind(session);
+  await (loading ?? failBind(session));
   assert.ok(stale);
   release.resolve();
-  await Promise.all([valid, stale]);
+  const [, actions] = await Promise.all([valid, stale]);
   const recalled = session.clearQueue();
   done.resolve();
   await running;
   assert.deepEqual(recalled.steering, ['keep']);
+  assert.deepEqual(acknowledgements, [], 'handled would authorize Rust to return a draft that Pi still owns');
+  assert.deepEqual(actions.map(result => result.status), ['rejected', 'rejected']);
 });
 
 test('deferred startup sends without input hooks cannot outlive their failed bind', async t => {
@@ -283,21 +436,22 @@ test('deferred startup sends without input hooks cannot outlive their failed bin
   assert.equal(h.eventsOfType('agent_start').length, 0);
 });
 
-test('Pi settlement replays each startup input under the submitting binding', { timeout: 10000 }, async t => {
+for (const kind of startups) test(`Pi settlement replays each startup input under the submitting binding (${kind})`, { timeout: 10000 }, async t => {
   const settling = Promise.withResolvers<void>();
   const release = Promise.withResolvers<void>();
   const receipts: string[] = [];
   const options = { source: 'rpc' as const, preflightResult: (value: string) => receipts.push(value) };
   const custom = { customType: 'startup', content: 'discarded notice', display: true };
   let rebinding = false;
-  const h = await createHarness({ host: { transport: 'rpc' }, tools: [], extensionFactories: [pi => {
+  const extension: ExtensionFactory = pi => {
     pi.on('agent_settled', async () => { settling.resolve(); await release.promise; });
     pi.on('session_start', async () => {
       if (!rebinding) return;
       await h.session.prompt('failed attempt', options);
       await h.session.sendCustomMessage(custom, { triggerTurn: true });
     });
-  }] });
+  };
+  const h = await createHarness({ host: { transport: 'rpc' }, tools: [], extensionFactories: [extension] });
   t.after(() => { release.resolve(); h.cleanup(); });
   const { session } = h;
   await session.bindExtensions({ mode: 'rpc' });
@@ -305,10 +459,14 @@ test('Pi settlement replays each startup input under the submitting binding', { 
   const initial = session.prompt('initial');
   await settling.promise;
   rebinding = true;
-  await failBind(session);
+  if (kind === 'reload') {
+    onReload(h, extension);
+    await failReload(session);
+    afterReload(t, h).setResponses([fauxAssistantMessage('current')]);
+  } else await failBind(session);
   rebinding = false;
   // A caller can reuse the same options. Only the SDK's private copy belongs
-  // to the failed bind. The later public submission must still run.
+  // to the failed startup. The later public submission must still run.
   await session.prompt('current attempt', options);
   release.resolve();
   await initial;
@@ -318,7 +476,7 @@ test('Pi settlement replays each startup input under the submitting binding', { 
   assert.match(JSON.stringify(session.messages), /current attempt/);
 });
 
-test('nested startups keep the submitting binding for each session', async t => {
+for (const kind of startups) test(`nested startups keep the submitting binding for each session (${kind})`, async t => {
   const release = Promise.withResolvers<void>();
   let pending: Promise<unknown[]> | undefined;
   const inner = await createHarness({ host: { transport: 'rpc' }, extensionFactories: [pi => {
@@ -329,15 +487,56 @@ test('nested startups keep the submitting binding for each session', async t => 
     });
   }] });
   t.after(inner.cleanup);
-  const outer = await createHarness({ host: { transport: 'rpc' }, extensionFactories: [pi => {
+  const extension: ExtensionFactory = pi => {
     pi.on('session_start', () => inner.session.bindExtensions({ mode: 'rpc' }));
-  }] });
+  };
+  const outer = await createHarness({ host: { transport: 'rpc' }, extensionFactories: kind === 'bind' ? [extension] : [] });
   t.after(() => { release.resolve(); outer.cleanup(); });
-  await failBind(outer.session);
+  if (kind === 'reload') {
+    await outer.session.bindExtensions({ mode: 'rpc' });
+    onReload(outer, extension);
+    await failReload(outer.session);
+  } else await failBind(outer.session);
   release.resolve();
   assert.deepEqual(await pending, ['handled', 'queued']);
   assert.deepEqual(outer.session.getSteeringMessages(), []);
   assert.deepEqual(inner.session.getSteeringMessages(), ['accepted']);
+});
+
+test('disposal during a reload observer releases preflight and prevents startup', { timeout: 10000 }, async t => {
+  const entered = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const h = await createHarness({ host: { transport: 'rpc', retries: true }, settings: { retry: { enabled: false } } });
+  t.after(() => { release.resolve(); h.cleanup(); });
+  const { session } = h;
+  await session.bindExtensions({ mode: 'rpc' });
+  let starts = 0;
+  onReload(h, pi => {
+    pi.on('input', async () => { entered.resolve(); await release.promise; });
+    pi.on('session_start', () => { starts++; });
+  });
+  const receipts: string[] = [];
+  const rpc = { source: 'rpc' as const, preflightResult: (result: string) => receipts.push(result) };
+  let turn: Promise<void> | undefined;
+  const pending = session.reload({ async beforeSessionStart() {
+    turn = session.prompt('in flight', rpc);
+    await release.promise;
+  } });
+  await entered.promise;
+  const waiting = session.prompt('waiting', rpc);
+  const replacement = session.reload.bind(session);
+  session.reload = replacement;
+  session.dispose();
+  await waiting;
+  assert.deepEqual(receipts, ['handled']);
+  release.resolve();
+  await assert.rejects(pending, /closed session/);
+  await turn;
+  assert.deepEqual(receipts, ['handled', 'handled']);
+  assert.equal(starts, 0);
+  assert.equal(boundToolExecution(session), undefined);
+  assert.equal(h.settingsManager.getRetryEnabled(), false);
+  assert.equal(session.reload, replacement, 'disposal must not undo a later wrapper');
 });
 
 test('disposed session startup callbacks lose only their own permission to send', async t => {

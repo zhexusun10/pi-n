@@ -1,7 +1,7 @@
 import type { Execution, Snapshot, TranscriptItem } from "../types";
 import { parseTranscriptChunkLines, type ParseTranscriptChunkState } from "./transcriptParser";
 import { runCompletionEvidence } from "./runCompletion";
-import { plannerBranch } from "../lib/plannerHistory";
+import { plannerBranch, plannerLogEnd, type PlannerBranch } from "../lib/plannerHistory";
 
 export type OutputSource =
   | { kind: "execution"; execution: Execution }
@@ -22,21 +22,18 @@ function parseTimestampMs(raw?: string | number | null): number {
 
 /** A retained prefix is useful history but no longer a completed answer.
  * Never read its discarded end as a fallback for a different agent. */
-function fallbackPlanningId(snapshot: Snapshot) {
+function fallbackPlanningId(snapshot: Snapshot, branch: PlannerBranch) {
   const id = snapshot.planning?.planningId || snapshot.planningId;
   if (!id || (snapshot.planning?.status && snapshot.planning.status !== "success")) return;
-  if (snapshot.events.some(event => event.type === "planner_conversation_edited")) {
-    const branch = plannerBranch(snapshot.events);
-    if (branch.removedPlanningIds.has(id) || branch.prefixes.has(id)) return;
-  }
-  return id;
+  if (plannerLogEnd(branch, id) === undefined) return id;
 }
 
 /** The event that earned the notification selects the primary answer.
  * Only lightweight snapshots lacking a terminal source need clock ordering. */
 export function selectFinalOutputSources(snapshot: Snapshot | null): OutputSource[] {
   if (!snapshot) return [];
-  const source = runCompletionEvidence(snapshot)?.source;
+  const branch = plannerBranch(snapshot.events);
+  const source = runCompletionEvidence(snapshot, branch)?.source;
   const superseded = new Set(snapshot.supersededExecutionIds);
   let execution: Execution | undefined;
   for (const attempts of [snapshot.executions, snapshot.mergers]) {
@@ -49,7 +46,7 @@ export function selectFinalOutputSources(snapshot: Snapshot | null): OutputSourc
       }
     }
   }
-  const planningId = source?.kind === "planning" ? source.planningId : fallbackPlanningId(snapshot);
+  const planningId = source?.kind === "planning" ? source.planningId : fallbackPlanningId(snapshot, branch);
   const sources: OutputSource[] = [];
   if (execution) sources.push({ kind: "execution", execution });
   if (planningId) {

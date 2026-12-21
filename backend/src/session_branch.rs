@@ -25,13 +25,6 @@ pub struct PreparedBranch {
     selected_goal: bool,
 }
 
-/// Only user entries on the retained parent chain precede this steer.
-/// Submission and acknowledgement order can both differ from that chain.
-pub(crate) struct PlannerSteerBranch {
-    pub request_id: String,
-    pub retained_requests: HashSet<String>,
-}
-
 /// Editing text must never turn a quoted command into a new invocation. Only
 /// an existing Goal can be resubmitted as another valid, attachment-free Goal.
 pub(crate) fn literal_slash_for_edit(
@@ -480,97 +473,145 @@ pub(crate) fn legacy_planner_steers(state: &crate::model::Snapshot) -> LegacyPla
     consumed
 }
 
-/// Old extensions could append another text block after the marked block.
-/// Match the displayed block boundaries only for a confirmed Planner steer.
-fn legacy_planner_user<'a>(
-    entry: &'a Value,
-    receipts: &LegacyPlannerSteers,
-) -> Option<(&'a str, String)> {
-    if receipts.is_empty() || entry["type"] != "message" {
+/// The same Pi user object is projected from the RPC log and the persisted
+/// tree. The outer RPC ID alone is never evidence (legacy prompts could quote it).
+#[derive(PartialEq, Eq)]
+pub(crate) struct PlannerUser {
+    pub timestamp: Option<u64>,
+    pub request_id: Option<String>,
+    pub legacy: bool,
+    text: String,
+}
+
+fn planner_user(message: &Value, receipts: &LegacyPlannerSteers) -> Option<PlannerUser> {
+    if message["role"] != "user" {
         return None;
     }
-    let message = &entry["message"];
-    if message["role"] != "user" || message.get("piNPlannerSteerId").is_some() {
+    let timestamp = message["timestamp"].as_u64();
+    let mut request = message["piNPlannerSteerId"].as_str();
+    if message.get("timestamp").is_some() && timestamp.is_none()
+        || message.get("piNPlannerSteerId").is_some() && request.is_none()
+    {
         return None;
     }
-    let at = message["timestamp"].as_u64()?;
     let mut parts: Vec<&str> = match &message["content"] {
         Value::String(text) => vec![text],
-        Value::Array(blocks) => blocks.iter()
+        Value::Array(blocks) => blocks
+            .iter()
             .filter(|part| part["type"] == "text")
             .filter_map(|part| part["text"].as_str())
             .collect(),
         _ => return None,
     };
-    let mut found = None;
+    // Old extensions could append another block after the marked block.
+    // Only a confirmed legacy delivery in its time window can strip a suffix.
+    let mut legacy = false;
     for part in &mut parts {
-        let text = without_image_dimension_hints(*part);
-        *part = text;
-        if found.is_some() {
+        *part = without_image_dimension_hints(part);
+        if request.is_some() || receipts.is_empty() {
             continue;
         }
-        let Some((body, suffix)) = text.rsplit_once("\n\n<pi-n-steer-id>") else {
+        let Some((body, suffix)) = part.rsplit_once("\n\n<pi-n-steer-id>") else {
             continue;
         };
         let Some(id) = suffix.strip_suffix("</pi-n-steer-id>") else {
             continue;
         };
-        if receipts
-            .get(id)
-            .is_some_and(|[start, end]| *start <= at && at <= *end)
+        if receipts.get(id).is_some_and(|[start, end]| timestamp.is_some_and(|at| *start <= at && at <= *end))
         {
             *part = body;
-            found = Some(id);
+            request = Some(id);
+            legacy = true;
         }
     }
-    found.map(|id| (id, crate::engine::feedback_input::strip(&parts.join("\n"))))
-}
-
-/// Preserve the original byte positions, including non-JSON output and UTF-8.
-/// An ordinary opening only needs the first user frame from its own log.
-fn planner_user_frames(log: impl std::io::BufRead) -> impl Iterator<Item = (u64, Value)> {
-    let mut offset = 0;
-    log.split(b'\n')
-        .map_while(Result::ok)
-        .filter_map(move |line| {
-            let start = offset;
-            offset += line.len() as u64 + 1;
-            if !std::str::from_utf8(&line).ok()?.contains("\"user\"") {
-                return None;
-            }
-            let frame: Value = serde_json::from_slice(&line).ok()?;
-            (frame["message"]["role"] == "user"
-                && matches!(
-                    frame["type"].as_str(),
-                    Some("message_start" | "message_end" | "message")
-                ))
-            .then_some((start, frame))
-        })
-}
-
-pub(crate) fn planner_opening_timestamp(log: impl std::io::BufRead) -> Option<u64> {
-    let (_, frame) = planner_user_frames(log).next()?;
-    let message = &frame["message"];
-    if message["piNPlannerSteerId"].is_string() || frame["piNRequestId"].is_string() {
-        return None;
-    }
-    message["timestamp"].as_u64()
-}
-
-pub(crate) fn planner_steer_offset(
-    log: impl std::io::BufRead,
-    request_id: &str,
-    timestamp: Option<u64>,
-) -> Option<u64> {
-    planner_user_frames(log).find_map(|(offset, frame)| {
-        let message = &frame["message"];
-        let matches = message["piNPlannerSteerId"].as_str() == Some(request_id)
-            || (message.get("piNPlannerSteerId").is_none()
-                && frame["piNRequestId"].as_str() == Some(request_id)
-                && timestamp.is_some()
-                && message["timestamp"].as_u64() == timestamp);
-        matches.then_some(offset)
+    Some(PlannerUser {
+        timestamp,
+        request_id: request.map(str::to_owned),
+        legacy,
+        text: crate::engine::feedback_input::strip(&parts.join("\n")),
     })
+}
+
+pub(crate) struct PlannerFrame {
+    pub offset: u64,
+    pub opening: bool,
+    pub entry_id: Option<String>,
+    pub user: PlannerUser,
+}
+
+/// Offsets refer to the original bytes, including stderr, CRLF and UTF-8.
+/// An interrupted start or an end on its own is one row. A paired end is
+/// never a second selectable cursor.
+pub(crate) fn planner_user_frames(
+    log: impl std::io::BufRead,
+    receipts: &LegacyPlannerSteers,
+) -> Result<Vec<PlannerFrame>, String> {
+    let mut frames: Vec<PlannerFrame> = Vec::new();
+    let mut offset = 0;
+    let mut pending = false;
+    let mut can_open = true;
+    for line in log.split(b'\n') {
+        let line = line.map_err(|e| e.to_string())?;
+        let start = offset;
+        offset += line.len() as u64 + 1;
+        let Ok(line) = std::str::from_utf8(&line) else { continue };
+        if !line.trim_start().starts_with('{')
+            || !(line.contains("\"user\"") || (can_open && line.contains("\"assistant\"")))
+        {
+            continue;
+        }
+        let frame: Value = serde_json::from_str(line).map_err(|_| "Invalid Planner message record")?;
+        let message = &frame["message"];
+        let (is_start, is_end, id) = match frame["type"].as_str() {
+            Some("message_start") => (true, false, &message["id"]),
+            Some("message_end") => (false, true, &message["id"]),
+            Some("message") => (false, false, &frame["id"]),
+            _ => continue,
+        };
+        if message["role"] != "user" {
+            if message["role"] == "assistant" {
+                can_open = false;
+            }
+            continue;
+        }
+        let entry_id = id.as_str().map(str::to_owned);
+        if !id.is_null() && entry_id.as_deref().is_none_or(str::is_empty) {
+            return Err("Invalid Planner entry identity".into());
+        }
+        let user = planner_user(message, receipts).ok_or("Invalid Planner user frame")?;
+        if user
+            .request_id
+            .as_ref()
+            .is_some_and(|id| frame.get("piNRequestId").is_some_and(|outer| outer != id))
+        {
+            return Err("Conflicting Planner user receipt".into());
+        }
+        if is_end && pending {
+            let previous = frames.last_mut().ok_or("Missing Planner user start")?;
+            if previous.user != user
+                || matches!((&previous.entry_id, &entry_id), (Some(a), Some(b)) if a != b)
+            {
+                return Err("Conflicting Planner user start and end".into());
+            }
+            previous.entry_id = previous.entry_id.take().or(entry_id);
+        } else {
+            // A resumed turn can start with a response, not a new prompt.
+            let opening = can_open && user.request_id.is_none();
+            frames.push(PlannerFrame { offset: start, opening, entry_id, user });
+            can_open = false;
+        }
+        pending = is_start;
+    }
+    let mut ids = HashSet::new();
+    let mut requests = HashSet::new();
+    for row in &frames {
+        if row.entry_id.as_ref().is_some_and(|id| !ids.insert(id))
+            || row.user.request_id.as_ref().is_some_and(|id| !requests.insert(id))
+        {
+            return Err("Duplicate Planner user identity in saved output".into());
+        }
+    }
+    Ok(frames)
 }
 
 pub(crate) fn prepare_planner_user_branch(
@@ -593,13 +634,14 @@ pub(crate) fn prepare_planner_user_branch(
     )
 }
 
-/// Identifies a durable user row independently of equal-text turns. Only an
-/// execution log with a known cursor can supply occurrence counts.
+/// A durable output row. Only a checked raw cursor supplies an ordinal.
+#[derive(Default)]
 pub struct OutputUserTurn {
     occurrence: Option<(usize, usize)>,
     timestamp: Option<u64>,
     entry_id: Option<String>,
-    pub(crate) planner_request: Option<String>,
+    planner_request: Option<String>,
+    pub(crate) planner_source: Option<(String, u64)>,
 }
 
 impl OutputUserTurn {
@@ -607,58 +649,188 @@ impl OutputUserTurn {
         (timestamp.is_some() || planner_request.is_some()).then_some(Self {
             timestamp,
             planner_request,
-            entry_id: None,
-            occurrence: None,
+            ..Self::default()
         })
+    }
+
+    pub(crate) fn planner_at(
+        timestamp: Option<u64>,
+        planner_request: Option<String>,
+        planning_id: Option<String>,
+        offset: Option<u64>,
+    ) -> Result<Option<Self>, String> {
+        match (planning_id, offset) {
+            (None, None) => Ok(Self::planner(timestamp, planner_request)),
+            (Some(id), Some(offset)) => Ok(Some(Self {
+                timestamp,
+                planner_request,
+                planner_source: Some((id, offset)),
+                ..Self::default()
+            })),
+            _ => Err("A Planner cursor requires both planningId and userTurnOffset".into()),
+        }
+    }
+
+    /// Bind the browser's selector to the actual frame before choosing an
+    /// equal-text session entry. A cursor never overrides contrary evidence.
+    pub(crate) fn bind_planner_frame(
+        &mut self,
+        frames: &[PlannerFrame],
+        offset: u64,
+        old_text: &str,
+    ) -> Result<(), String> {
+        let (index, frame) = frames
+            .iter()
+            .enumerate()
+            .find(|(_, row)| row.offset == offset)
+            .ok_or("Not a Planner user cursor")?;
+        if !matches_user_text(&frame.user.text, old_text, true)
+            || self.timestamp.is_some() && self.timestamp != frame.user.timestamp
+            || self.planner_request.is_some() && self.planner_request != frame.user.request_id
+        {
+            return Err("The selected Planner cursor identifies a different user turn".into());
+        }
+        self.timestamp = frame.user.timestamp;
+        self.planner_request = frame.user.request_id.clone();
+        self.entry_id = frame.entry_id.clone();
+        // Count exactly the same displayed users as the session matcher,
+        // including older prompts with a workspace or attachment prefix.
+        let equal = |row: &&PlannerFrame| {
+            row.user.timestamp == self.timestamp
+                && row.user.request_id == self.planner_request
+                && matches_user_text(&row.user.text, old_text, true)
+        };
+        self.occurrence =
+            Some((frames[..index].iter().filter(equal).count(), frames.iter().filter(equal).count()));
+        Ok(())
     }
 }
 
-fn output_user_turns(output: &str, old_text: &str) -> Vec<(usize, Option<u64>, Option<String>)> {
-    let normalized = |text: &str| text.trim().to_string();
-    let expected = normalized(old_text);
+pub(crate) struct ExecutionUser {
+    pub offset: usize,
+    pub request_id: Option<String>,
+    text: String,
+    start_text: Option<String>,
+    timestamp: Option<u64>,
+    entry_id: Option<String>,
+}
+
+impl ExecutionUser {
+    pub(crate) fn session_text(&self) -> &str {
+        without_image_dimension_hints(&self.text)
+    }
+
+    fn matches(&self, text: &str) -> bool {
+        self.text.trim() == text.trim() || self.session_text().trim() == text.trim()
+    }
+
+    pub(crate) fn select<'a>(
+        users: &'a [Self],
+        offset: Option<usize>,
+        text: &str,
+        original_matches: impl FnOnce(&str) -> bool,
+    ) -> Result<Option<&'a Self>, String> {
+        if let Some(offset) = offset {
+            // Only the identity at this cursor can also validate the original
+            // instruction when Pi's input hook changed the displayed text.
+            let row = users.iter().find(|row| row.offset == offset)
+                .ok_or("The selected output row is not a user turn")?;
+            if !row.matches(text)
+                && !row.start_text.as_deref().is_some_and(|start| without_image_dimension_hints(start).trim() == text.trim())
+                && !row.request_id.as_deref().is_some_and(original_matches)
+            {
+                return Err("The selected output row is not that user turn".into());
+            }
+            return Ok(Some(row));
+        }
+        let mut matches = users.iter().filter(|row| row.matches(text));
+        let row = matches.next();
+        if matches.next().is_some() {
+            return Err("Multiple identical user turns match this Pi conversation".into());
+        }
+        Ok(row)
+    }
+
+    pub(crate) fn selector(&self, users: &[Self]) -> OutputUserTurn {
+        let equal = |row: &&Self| row.matches(self.session_text());
+        let before = users.iter().take_while(|row| row.offset < self.offset);
+        OutputUserTurn {
+            occurrence: Some((before.filter(equal).count(), users.iter().filter(equal).count())),
+            timestamp: self.timestamp,
+            entry_id: self.entry_id.clone(),
+            ..Default::default()
+        }
+    }
+}
+
+/// Keep the raw cursor and the outer RPC identity together. Pi doesn't
+/// persist execution request IDs in its session tree. A paired end isn't
+/// another turn, and assistant display text is never RPC evidence.
+pub(crate) fn execution_users(output: &str) -> Result<Vec<ExecutionUser>, String> {
     let mut cursor = 0;
-    let mut turns = Vec::new();
+    let mut users: Vec<ExecutionUser> = Vec::new();
     let mut pending_start = false;
     for line in output.split_inclusive('\n') {
-        let at = cursor;
+        let offset = cursor;
         cursor += line.len();
-        let Ok(event) = serde_json::from_str::<Value>(line) else {
+        if line.trim_end() == "── Final response ──" {
+            break;
+        }
+        if !line.contains("\"user\"") {
             continue;
-        };
+        }
+        let Ok(mut event) = serde_json::from_str::<Value>(line) else { continue };
         let kind = event["type"].as_str().unwrap_or_default();
         if !matches!(kind, "message_start" | "message_end" | "message")
             || event["message"]["role"] != "user"
         {
             continue;
         }
-        if kind == "message_end" && pending_start {
-            pending_start = false;
-            continue;
-        }
+        let paired = kind == "message_end" && pending_start;
         pending_start = kind == "message_start";
-        let mut wrapped = event.clone();
-        wrapped["type"] = json!("message");
-        let text = user_text(&wrapped).unwrap_or_default();
-        if normalized(&text) != expected && normalized(without_image_dimension_hints(&text)) != expected {
-            continue;
+        let id = if kind == "message" { &event["id"] } else { &event["message"]["id"] };
+        let entry_id = id.as_str().map(str::to_owned);
+        if !id.is_null() && entry_id.as_deref().is_none_or(str::is_empty) {
+            return Err("Invalid execution user entry identity".into());
         }
-        let id = if kind == "message" {
-            event["id"].as_str()
+        let request_id = execution_request_id(&event).map(str::to_owned);
+        let timestamp = event["message"]["timestamp"].as_u64();
+        event["type"] = json!("message");
+        let text = user_text(&event).ok_or("Invalid execution user row")?;
+        if paired {
+            // A message_end hook can change the body before Pi persists it.
+            // Keep the start cursor but align the tree with the final body.
+            let row = users.last_mut().ok_or("Missing execution user start")?;
+            if matches!((&row.request_id, &request_id), (Some(a), Some(b)) if a != b)
+                || matches!((&row.entry_id, &entry_id), (Some(a), Some(b)) if a != b)
+            {
+                return Err("Conflicting execution user identities".into());
+            }
+            row.request_id = row.request_id.take().or(request_id);
+            row.entry_id = row.entry_id.take().or(entry_id);
+            row.timestamp = timestamp.or(row.timestamp);
+            if row.text != text {
+                row.start_text = Some(std::mem::replace(&mut row.text, text));
+            }
         } else {
-            event["message"]["id"].as_str()
-        };
-        turns.push((
-            at,
-            event["message"]["timestamp"].as_u64(),
-            id.map(str::to_owned),
-        ));
+            users.push(ExecutionUser { offset, text, request_id, entry_id, timestamp, start_text: None });
+        }
     }
-    turns
+    Ok(users)
+}
+
+pub(crate) fn execution_request_id(event: &Value) -> Option<&str> {
+    if !matches!(event["type"].as_str(), Some("message_start" | "message_end"))
+        || event["message"]["role"] != "user" || event["message"].get("piNPlannerSteerId").is_some()
+    {
+        return None;
+    }
+    event["piNRequestId"].as_str().filter(|id| !id.is_empty())
 }
 
 pub fn unique_output_user_turn_offset(output: &str, old_text: &str) -> Option<usize> {
-    let turns = output_user_turns(output, old_text);
-    (turns.len() == 1).then(|| turns[0].0)
+    ExecutionUser::select(&execution_users(output).ok()?, None, old_text, |_| false)
+        .ok().flatten().map(|row| row.offset)
 }
 
 /// Truncate a live in-memory transcript to a byte cursor, never splitting a
@@ -676,24 +848,11 @@ pub fn truncate_output(output: &str, end: Option<usize>) -> String {
     }
 }
 
-pub fn output_user_turn(
-    output: &str,
-    offset: usize,
-    old_text: &str,
-) -> Result<OutputUserTurn, String> {
-    let turns = output_user_turns(output, old_text);
-    let total_occurrences = turns.len();
-    turns
-        .into_iter()
-        .enumerate()
-        .find(|(_, (at, _, _))| *at == offset)
-        .map(|(occurrence, (_, timestamp, entry_id))| OutputUserTurn {
-            occurrence: Some((occurrence, total_occurrences)),
-            planner_request: None,
-            timestamp,
-            entry_id,
-        })
-        .ok_or_else(|| "The selected output row is not that user turn".into())
+pub fn output_user_turn(output: &str, offset: usize, old_text: &str) -> Result<OutputUserTurn, String> {
+    let users = execution_users(output)?;
+    let row = ExecutionUser::select(&users, Some(offset), old_text, |_| false)?
+        .ok_or("The selected output row is not that user turn")?;
+    Ok(row.selector(&users))
 }
 
 /// Read-only validation happens before stopping a writer. Only commit mutates
@@ -702,10 +861,14 @@ pub struct UserBranch {
     path: PathBuf,
     validated_len: usize,
     validated_hash: git2::Oid,
-    selected_id: String,
+    pub(crate) selected_id: String,
     pub(crate) selected_timestamp: Option<u64>,
-    selected_occurrence: usize,
-    pub(crate) planner_steer: Option<PlannerSteerBranch>,
+    pub(crate) selected_occurrence: usize,
+    pub(crate) planner_user: Option<PlannerUser>,
+    pub(crate) retained_requests: HashSet<String>,
+    pub(crate) active: bool,
+    /// Nearest editable user ancestor, excluding an inherited Direct prefix.
+    pub(crate) previous_user: Option<PlannerUser>,
     parent: Option<String>,
     pub first_user_turn: bool,
     pub first_in_execution: bool,
@@ -746,6 +909,52 @@ fn session_entries(values: &[Value]) -> Result<HashMap<&str, &Value>, String> {
         }
     }
     Ok(entries)
+}
+
+fn matches_user_text(text: &str, old_text: &str, planner: bool) -> bool {
+    let normalized = without_image_dimension_hints(text);
+    if text == old_text || normalized == old_text {
+        return true;
+    }
+    if !planner {
+        return false;
+    }
+    // Match the whole instruction, not arbitrary suffixes of a quoted or
+    // multiline prompt. Older Planner turns included a workspace/status list.
+    let matches = |body: &str| {
+        let body = body.trim();
+        body == old_text || crate::attachment_inputs::strip_leading_managed_mentions(body) == old_text
+    };
+    if matches(normalized) {
+        return true;
+    }
+    let mut body = normalized.strip_prefix("User query:\n").unwrap_or(normalized).trim_start();
+    if let Some((workspace, rest)) = body.split_once('\n') {
+        if workspace.starts_with("You are now at ") && workspace.ends_with("'s workspace.") {
+            body = rest.trim_start();
+        }
+    }
+    let rework = |line: &str| {
+        line == crate::planner_protocol::PLANNER_REWORK_NOTE
+            || line.starts_with("Modifying a completed node's task re-runs that node in a fresh session")
+    };
+    if let Some(status) = body.strip_prefix("Current graph node status:\n") {
+        body = status;
+        while let Some((line, rest)) = body.split_once('\n') {
+            if !line.starts_with("- ") && !line.starts_with("Already published in this run:") && !rework(line)
+            {
+                break;
+            }
+            body = rest;
+        }
+        body = body.trim_start();
+    }
+    if let Some((note, rest)) = body.split_once('\n') {
+        if rework(note) {
+            body = rest;
+        }
+    }
+    matches(body)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -828,42 +1037,29 @@ fn prepare_user_branch(
     } else {
         0
     };
+    let mut planner_users = HashMap::new();
+    let mut active_requests = HashSet::new();
     let mut matches = Vec::new();
     for entry in values.iter().skip(1).skip(inherited) {
-        let content = planner_receipts
-            .and_then(|receipts| legacy_planner_user(entry, receipts).map(|(_, text)| text))
-            .or_else(|| user_text(entry));
-        let matches_text = content.as_deref().is_some_and(|text| {
-            let normalized = without_image_dimension_hints(text);
-            let direct = text == old_text
-                || normalized == old_text
-                || (planner
-                    && crate::attachment_inputs::strip_leading_managed_mentions(normalized)
-                        == old_text);
-            if direct {
-                return true;
-            }
-            if planner
-                && (normalized.starts_with("Current graph node status:\n")
-                    || normalized.starts_with("User query:\n")
-                    || normalized.starts_with("You are now at ")
-                    || normalized.starts_with(crate::planner_protocol::PLANNER_REWORK_NOTE)
-                    || normalized.starts_with(
-                        "Modifying a completed node's task re-runs that node in a fresh session",
-                    ))
+        if entry["type"] != "message" || entry["message"]["role"] != "user" {
+            continue;
+        }
+        let id = entry["id"].as_str().ok_or("Pi session entry has no identity")?;
+        let matches_text = |text: &str| matches_user_text(text, old_text, planner);
+        let matched = if let Some(receipts) = planner_receipts {
+            let user = planner_user(&entry["message"], receipts).ok_or("Invalid Planner user")?;
+            if active_ids.contains(id)
+                && user.request_id.as_ref().is_some_and(|request| !active_requests.insert(request.clone()))
             {
-                if normalized.ends_with(&format!("\n{old_text}")) {
-                    return true;
-                }
-                return normalized.match_indices('\n').any(|(idx, _)| {
-                    crate::attachment_inputs::strip_leading_managed_mentions(
-                        &normalized[idx + 1..],
-                    ) == old_text
-                });
+                return Err("Multiple Pi user turns claim the same Planner request".into());
             }
-            false
-        });
-        if !matches_text {
+            let matched = matches_text(&user.text);
+            planner_users.insert(id, user);
+            matched
+        } else {
+            user_text(entry).as_deref().is_some_and(matches_text)
+        };
+        if !matched {
             continue;
         }
         let time = entry
@@ -874,25 +1070,25 @@ fn prepare_user_branch(
         if time < started_at || time > completed_at {
             continue;
         }
-        let id = entry
-            .get("id")
-            .and_then(Value::as_str)
-            .ok_or("Pi session entry has no identity")?;
-        let parent = entry
-            .get("parentId")
-            .and_then(Value::as_str)
-            .map(str::to_owned);
+        let parent = entry.get("parentId").and_then(Value::as_str).map(str::to_owned);
         matches.push((id, parent, active_ids.contains(id)));
     }
-    let planner_request = |id: &str| {
-        let receipts = planner_receipts?;
-        let entry = *entries.get(id)?;
-        entry["message"]["piNPlannerSteerId"]
-            .as_str()
-            .or_else(|| legacy_planner_user(entry, receipts).map(|(id, _)| id))
-    };
     let candidate = if let Some(selector) = selector {
-        let active: Vec<_> = matches.iter().filter(|(_, _, active)| *active).collect();
+        let active: Vec<_> = matches
+            .iter()
+            .filter(|(id, _, active)| {
+                if !active || !planner {
+                    return *active;
+                }
+                let user = &planner_users[id];
+                if selector.occurrence.is_some() {
+                    user.timestamp == selector.timestamp && user.request_id == selector.planner_request
+                } else {
+                    (selector.timestamp.is_none() || user.timestamp == selector.timestamp)
+                        && (selector.planner_request.is_none() || user.request_id == selector.planner_request)
+                }
+            })
+            .collect();
         // An explicit identity is authoritative. Falling back to time or
         // occurrence could edit an equal-text turn on a different branch.
         let by_id = selector
@@ -902,56 +1098,40 @@ fn prepare_user_branch(
                 active
                     .iter()
                     .copied()
-                    .find(|candidate| candidate.0 == id)
+                    .find(|row| row.0 == id)
                     .ok_or("The selected Pi user turn is no longer in the active branch")
             })
             .transpose()?;
         let by_time: Vec<_> = active
             .iter()
             .copied()
-            .filter(|candidate| {
-                selector.timestamp.is_some_and(|time| {
-                    entries
-                        .get(candidate.0)
-                        .is_some_and(|entry| entry["message"]["timestamp"].as_u64() == Some(time))
-                })
+            .filter(|row| {
+                selector.timestamp.is_some_and(|time| entries[row.0]["message"]["timestamp"] == time)
             })
             .collect();
-        let candidate = if let Some(request_id) = selector.planner_request.as_deref() {
-            let mut exact = active
-                .iter()
-                .copied()
-                .filter(|row| planner_request(row.0) == Some(request_id));
-            let selected = exact
-                .next()
-                .ok_or("The selected Planner request is no longer in the active branch")?;
-            if exact.next().is_some() {
-                return Err("Multiple Pi user turns claim the selected Planner request".into());
+        let candidate = if planner {
+            // Only trust position if the identical user counts agree. A
+            // contradictory ID is never a reason to switch to another row.
+            let ordinal = match selector.occurrence {
+                Some((index, count)) if count == active.len() => active.get(index).copied(),
+                None if active.len() == 1 => Some(active[0]),
+                _ => None,
+            };
+            if matches!((by_id, ordinal), (Some(id), Some(row)) if id.0 != row.0) {
+                return Err("Planner cursor and Pi entry identity disagree".into());
             }
-            selected
+            by_id.or(ordinal).ok_or("Cannot align this user with the active Planner path")?
         } else if let Some(candidate) = by_id {
             candidate
         } else if by_time.len() == 1 {
             by_time[0]
-        } else if let Some((index, _)) = selector
-            .occurrence
-            .filter(|(_, count)| active.len() == *count)
-        {
-            *active
-                .get(index)
-                .ok_or("The selected user turn is no longer in the active Pi branch")?
+        } else if let Some((index, _)) = selector.occurrence.filter(|(_, count)| active.len() == *count) {
+            *active.get(index).ok_or("The selected user turn is no longer in the active Pi branch")?
         } else {
-            return Err(
-                "Cannot unambiguously align this output row with the active Pi user turns".into(),
-            );
+            return Err("Cannot unambiguously align this output row with the active Pi user turns".into());
         };
-        let entry = entries
-            .get(candidate.0)
-            .ok_or("Missing selected Pi entry")?;
-        if selector
-            .timestamp
-            .is_some_and(|time| entry["message"]["timestamp"].as_u64() != Some(time))
-        {
+        let entry = entries.get(candidate.0).ok_or("Missing selected Pi entry")?;
+        if selector.timestamp.is_some_and(|time| entry["message"]["timestamp"].as_u64() != Some(time)) {
             return Err("The output row does not match the persisted Pi user turn".into());
         }
         candidate
@@ -970,12 +1150,13 @@ fn prepare_user_branch(
         }
     };
     let parent = candidate.1.clone();
+    if planner && !candidate.2 && parent.as_deref().is_some_and(|id| !active_ids.contains(id)) {
+        return Err("This saved Planner version no longer has an active parent".into());
+    }
     // One execution can contain the opening prompt and many consumed steers.
     // Only a turn with no user ancestor may replace the node's original task.
-    let mut planner_steer = planner_request(candidate.0).map(|request_id| PlannerSteerBranch {
-        request_id: request_id.to_owned(),
-        retained_requests: HashSet::new(),
-    });
+    let mut retained_requests = HashSet::new();
+    let mut previous_user = None;
     let mut first_user_turn = true;
     let mut cursor = parent.as_deref();
     let mut ancestors = HashSet::new();
@@ -983,16 +1164,17 @@ fn prepare_user_branch(
         if !ancestors.insert(id) {
             return Err("Pi session contains a cycle".into());
         }
-        let entry = entries
-            .get(id)
-            .ok_or("Pi session contains a missing parent")?;
+        let entry = entries.get(id).ok_or("Pi session contains a missing parent")?;
         if user_text(entry).is_some() {
             first_user_turn = false;
-            let Some(steer) = &mut planner_steer else {
+            if !planner {
                 break;
-            };
-            if let Some(request_id) = planner_request(id) {
-                steer.retained_requests.insert(request_id.to_owned());
+            }
+            if let Some(user) = planner_users.remove(id) {
+                if let Some(request) = &user.request_id {
+                    retained_requests.insert(request.clone());
+                }
+                previous_user.get_or_insert(user);
             }
         }
         cursor = entry.get("parentId").and_then(Value::as_str);
@@ -1025,11 +1207,15 @@ fn prepare_user_branch(
         selected_id: candidate.0.into(),
         selected_timestamp,
         selected_occurrence,
-        planner_steer,
+        planner_user: planner_users.remove(candidate.0),
+        retained_requests,
+        active: candidate.2,
+        previous_user,
         parent,
         first_user_turn,
         first_in_execution,
-        require_active: selector.is_some(),
+        // A text-only node edit also pins an active selection across drain.
+        require_active: selector.is_some() || candidate.2,
     })
 }
 
@@ -1259,8 +1445,8 @@ mod tests {
         let single = json!({"type":"message",
             "message":{"role":"user", "timestamp":20, "content":marked}});
         assert_eq!(
-            legacy_planner_user(&single, &receipts)
-                .map(|(_, text)| text)
+            planner_user(&single["message"], &receipts)
+                .map(|user| user.text)
                 .as_deref(),
             Some("inspect")
         );
@@ -1291,11 +1477,19 @@ mod tests {
             )
         };
         let old = branch("inspect\nextension note", None).unwrap();
+        // The legacy host put an outer ID on both the real steer and
+        // literal examples. The log and tree must identify the same user.
+        let output = [2, 3].map(|i| format!("{}\n", json!({
+            "type":"message_start", "message":rows[i]["message"], "piNRequestId":request,
+        }))).concat();
+        let frames = planner_user_frames(output.as_bytes(), &receipts).unwrap();
+        assert!(Some(&frames[0].user) == old.planner_user.as_ref());
+        assert!(frames[1].user.request_id.is_none());
         assert_eq!(old.selected_timestamp, Some(20));
         assert_eq!(
-            old.planner_steer
+            old.planner_user
                 .as_ref()
-                .map(|steer| steer.request_id.as_str()),
+                .and_then(|user| user.request_id.as_deref()),
             Some(request.as_str())
         );
         old.commit().unwrap().rollback().unwrap();

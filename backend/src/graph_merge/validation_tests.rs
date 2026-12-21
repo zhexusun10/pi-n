@@ -360,6 +360,33 @@ fi
 }
 
 #[test]
+fn inline_merger_stop_records_the_cancelled_reservation_on_replay() {
+    let mut fixture = Fixture::new(true, "printf 'waiting-for-stop\\n'; exec sleep 10");
+    let runtime = &mut fixture.runtime;
+    let root = runtime.root.clone();
+    let owner = process_control::execution_owner(&runtime.state.run_id, "join", "attempt");
+    process_control::with_owner(&owner, || {
+        resolve_with_merger_for_node(
+            &fixture.target, "combine", &fixture.config, &root, 1, "merge:join", MergerConflicts::GIT,
+            |event| {
+                if let EventKind::Output { execution_id, text } = &event {
+                    if text.contains("waiting-for-stop") {
+                        process_control::stop_merger(execution_id)?;
+                        runtime.emit(EventKind::ExecutionStopRequested { execution_ids: vec![execution_id.clone()] })?;
+                    }
+                }
+                runtime.emit(event)
+            },
+        )
+    }).unwrap_err();
+    let replay = runtime.store.load(&runtime.state.run_id).unwrap();
+    assert_eq!(replay.execution_stop_requests, [replay.mergers[0].id.clone()]);
+    assert!(replay.events.iter().any(|event| matches!(&event.kind,
+        EventKind::MergerFailed { error, .. } if error.kind() == FailureKind::UserStopped
+    )));
+}
+
+#[test]
 fn exhausted_validation_retains_conflicts_and_continuation_repairs_after_restart() {
     let mut fixture = Fixture::new(true, ":");
     let error = fixture.resolve().unwrap_err();
@@ -376,6 +403,9 @@ fn exhausted_validation_retains_conflicts_and_continuation_repairs_after_restart
     fixture.runtime = Runtime::open(&root).unwrap().open_run(&run).unwrap();
     let previous = fixture.runtime.state.mergers[0].clone();
     assert_eq!(previous.status, "failed");
+    assert!(fixture.runtime.state.events.iter().any(|event| matches!(&event.kind,
+        EventKind::MergerFailed { error, .. } if error.kind() == FailureKind::WorkspaceConflict
+    )));
     assert!(previous.output_bytes > 0);
     script(
         &fixture.script,
@@ -434,14 +464,16 @@ fn simple_turn(
     body: &str,
     output: impl FnMut(String) -> Result<(), String>,
     validate: impl FnMut() -> Result<(), ResolutionError>,
-) -> (Result<(), String>, usize) {
+) -> (Result<(), ExecutionFailure>, usize) {
     let temp = TempDir::new().unwrap();
     let script_path = temp.path().join("merger.sh");
     script(&script_path, body);
     let config = config(temp.path(), &script_path);
     let session = temp.path().join("session");
     let id = Uuid::new_v4().to_string();
+    let operation = OperationControl::begin().unwrap();
     let result = run_validated_merger(
+        &operation,
         PiRequest {
             role: PiRole::Merger,
             config: &config,
@@ -473,18 +505,75 @@ fn provider_failure_is_not_retried_or_validated() {
         |_| Ok(()),
         || panic!("failed model cannot validate"),
     );
-    assert!(result.is_err());
+    assert!(!result.unwrap_err().user_interrupted());
     assert_eq!(count, 1);
+}
+
+#[cfg(unix)]
+#[test]
+fn stop_after_an_independent_process_kill_is_not_its_cause() {
+    let owner = Uuid::new_v4().to_string();
+    process_control::with_owner(&owner, || {
+        let (result, count) = simple_turn(
+            "kill -9 $$",
+            |text| {
+                if text.contains("pi_n_process_exited") {
+                    crate::engine::terminate_run(&owner);
+                }
+                Ok(())
+            },
+            || panic!("killed process cannot validate"),
+        );
+        assert_eq!(result.unwrap_err().kind(), FailureKind::ProcessInterrupted);
+        assert_eq!(count, 1);
+    });
+}
+
+#[test]
+fn cancellation_cannot_override_a_provider_or_output_failure() {
+    let owner = Uuid::new_v4().to_string();
+    process_control::with_owner(&owner, || {
+        for (frame, expected) in [
+            (r#"{"type":"error","message":"Execution cancelled by user"}"#, FailureKind::Unknown),
+            ("Execution cancelled by user", FailureKind::Persistence),
+        ] {
+            let mut stopped = false;
+            let (result, count) = simple_turn(
+                &format!("printf '%s\\n' '{frame}'; exec sleep 10"),
+                |text| {
+                    if text.contains("Execution cancelled by user") {
+                        crate::engine::terminate_run(&owner);
+                        stopped = true;
+                        if expected == FailureKind::Persistence {
+                            return Err("log unavailable".into());
+                        }
+                    }
+                    Ok(())
+                },
+                || panic!("failed model cannot validate"),
+            );
+            assert!(stopped);
+            let error = result.unwrap_err();
+            assert_eq!(error.kind(), expected, "{error}");
+            assert_eq!(count, 1);
+        }
+    });
 }
 
 #[test]
 fn infrastructure_validation_error_is_not_sent_back_to_model() {
-    let (result, count) = simple_turn(
+    let owner = Uuid::new_v4().to_string();
+    let (result, count) = process_control::with_owner(&owner, || simple_turn(
         ":",
         |_| Ok(()),
-        || Err(ResolutionError::Fatal("repository unavailable".into())),
-    );
-    assert_eq!(result.unwrap_err(), "repository unavailable");
+        || {
+            crate::engine::terminate_run(&owner);
+            Err(ResolutionError::Fatal("repository unavailable".into()))
+        },
+    ));
+    let error = result.unwrap_err();
+    assert_eq!(error.as_str(), "repository unavailable");
+    assert!(!error.user_interrupted());
     assert_eq!(count, 1);
 }
 
@@ -495,9 +584,9 @@ fn output_failure_is_not_retried_or_validated() {
         |_| Err("log unavailable".into()),
         || panic!("unlogged turn cannot validate"),
     );
-    assert!(result
-        .unwrap_err()
-        .contains("Cannot persist merger output: log unavailable"));
+    let error = result.unwrap_err();
+    assert_eq!(error.kind(), FailureKind::Persistence);
+    assert!(error.as_str().contains("Cannot persist merger output: log unavailable"));
     assert_eq!(count, 1);
 }
 
@@ -514,9 +603,9 @@ fn feedback_log_failure_does_not_start_another_turn() {
         },
         || Err(ResolutionError::Repair("still unresolved".into())),
     );
-    assert!(result
-        .unwrap_err()
-        .contains("Cannot persist merger output: log unavailable"));
+    let error = result.unwrap_err();
+    assert_eq!(error.kind(), FailureKind::Persistence);
+    assert!(error.as_str().contains("Cannot persist merger output: log unavailable"));
     assert_eq!(count, 1);
 }
 
@@ -542,7 +631,7 @@ fn file_log_failure_still_persists_event_output_and_stops_the_turn() {
         },
         || panic!("a persistence failure must prevent validation"),
     );
-    assert!(result.unwrap_err().contains("session log unavailable"));
+    assert!(result.unwrap_err().as_str().contains("session log unavailable"));
     assert!(
         event_log.contains("repair turn finished"),
         "the surviving sink must retain model output"
@@ -581,7 +670,7 @@ fn run_wide_cancel_between_turns_blocks_respawn_without_poisoning_explicit_retry
                 },
                 || Err(ResolutionError::Repair("still unresolved".into())),
             );
-            assert!(result.unwrap_err().contains("cancelled by user"));
+            assert_eq!(result.unwrap_err().kind(), FailureKind::UserStopped);
             assert_eq!(count, 1);
             let (retry, count) = simple_turn(":", |_| Ok(()), || Ok(()));
             retry.unwrap();
@@ -602,7 +691,7 @@ fn run_wide_cancel_during_validation_cannot_report_completion() {
                 Ok(())
             },
         );
-        assert!(result.unwrap_err().contains("cancelled by user"));
+        assert_eq!(result.unwrap_err().kind(), FailureKind::UserStopped);
         assert_eq!(count, 1);
     });
 }
@@ -621,6 +710,6 @@ fn cancellation_between_validation_turns_does_not_respawn() {
         )
     });
     crate::process_control::clear_owner_stop(&owner);
-    assert!(result.unwrap_err().contains("paused by user"));
+    assert_eq!(result.unwrap_err().kind(), FailureKind::UserPaused);
     assert_eq!(count, 1);
 }

@@ -1,5 +1,7 @@
 import { useEffect } from "react";
 import { useStableCallback } from "../../hooks/useStableCallback";
+import { executionQueueKind, executionsWithQueueInput } from "../../lib/steerDelivery";
+import { ComposerDrafts } from "../../services/composerDrafts";
 import { deduceRouteType } from "../../services/executionRoute";
 import { runtimeService } from "../../services/runtime";
 import { dispatchTiming } from "../../services/turnTiming";
@@ -8,11 +10,42 @@ import type { Graph, ManualNodeRequest, Snapshot } from "../../types";
 import type { RunOperations } from "../conversation/useRunOperations";
 import type { PlannerSession } from "./usePlannerSession";
 
-export function useGraphActions(state: Snapshot, planner: PlannerSession, operations: RunOperations) {
+type StopScope = Parameters<PlannerSession["handleInterrupt"]>;
+
+export function useGraphActions(state: Snapshot, planner: PlannerSession, operations: RunOperations, drafts: ComposerDrafts) {
   const { config, run, foregroundGeneration, requireRepository, applyForegroundSnapshot, setModal,
     repositoryBlocked, busy, snapshots } = operations;
   const { beginLocalWork, endLocalWork } = snapshots.indicators;
   const { routeType, selected, setSelected, setGoal, setRouteType } = planner;
+  // Capture attempts and draft addresses from the click's render. The Stop
+  // reply can already be terminal, or a new attempt can own the same node.
+  // Topology Pause stops workers, not the Planner or independent Mergers.
+  function recoverStopped(receipt: Snapshot, [target, executionId, kind]: StopScope = []) {
+    const { runId } = state;
+    if (!runId || receipt.runId !== runId || snapshots.isDeleted(runId)) return;
+    const possible = executionsWithQueueInput(receipt.events);
+    const merger = kind === "merger";
+    const attempts = merger ? state.mergers ?? [] : state.executions;
+    for (const { node, id, status } of attempts) {
+      if (status !== "running" || !possible.has(id) || (target && target !== node) || (executionId && executionId !== id)) continue;
+      const key = merger ? ComposerDrafts.viewKey(selected, id) : ComposerDrafts.viewKey(routeType === "serial" ? "" : node);
+      void drafts.recoverStopped(key, { runId, node, executionId: id }, async (signal, requestId) => {
+        const result = await runtimeService.recoverStopped(runId, node, id, signal, requestId);
+        if (signal.aborted || snapshots.isDeleted(runId)) return [];
+        operations.setComposerSnapshot(result.snapshot);
+        // A newer commit can beat this HTTP reply. Don't add the old
+        // execution's draft to its replacement, even on the same Run.
+        const latest = snapshots.latest(runId) ?? result.snapshot;
+        return executionQueueKind(latest, node, id) === (merger ? "merger" : "node") ? result.messages : [];
+      }).catch(error => console.warn("Stopped queue confirmation failed:", error));
+    }
+  }
+
+  const interrupt = async (...scope: StopScope) => {
+    const stopped = await planner.handleInterrupt(...scope);
+    if (stopped) recoverStopped(stopped, scope);
+  };
+
   const control = (action: GraphAction, extra: { node?: string } = {}) => run(async () => {
     const sentAt = performance.now();
     const generation = foregroundGeneration.current;
@@ -33,6 +66,10 @@ export function useGraphActions(state: Snapshot, planner: PlannerSession, operat
       } else {
         if (action === 'approve') dispatchTiming('node', sentAt)(runId);
         snapshot = await runtimeService.control(action, { runId });
+      }
+      if (action === "pause") {
+        if (snapshot.runId !== runId || snapshots.isDeleted(runId)) return false;
+        recoverStopped(snapshot);
       }
       if (!applyForegroundSnapshot(snapshot, generation)) return false;
       setModal(null);
@@ -86,7 +123,7 @@ export function useGraphActions(state: Snapshot, planner: PlannerSession, operat
   }, [routeType, state.planType, state.phase, busy, repositoryBlocked]);
 
   return {
-    save, control: useStableCallback(control), addManualNode: useStableCallback(addManualNode),
+    save, interrupt: useStableCallback(interrupt), control: useStableCallback(control), addManualNode: useStableCallback(addManualNode),
     updateUnstartedNodeTask: useStableCallback(updateUnstartedNodeTask),
   };
 }

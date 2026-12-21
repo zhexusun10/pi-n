@@ -420,6 +420,242 @@ test("branch from a sidebar card or an exact reply and copy only its final text"
   } finally { await context.close(); }
 });
 
+// Exercise the production exporter with real parser and branch projections. The
+// desktop save boundary lets these chronology checks compare every bubble.
+async function exportFixture(t) {
+  const { runtimeService } = await server.ssrLoadModule("/src/services/runtime.ts");
+  const { exportConversation } = await server.ssrLoadModule("/src/services/conversationExport.ts");
+  const { t: label } = await server.ssrLoadModule("/src/i18n/index.ts");
+  const previous = globalThis.__TAURI_INTERNALS__;
+  globalThis.__TAURI_INTERNALS__ = { invoke: async (_, args) => args.content };
+  t.after(() => {
+    if (previous) globalThis.__TAURI_INTERNALS__ = previous;
+    else delete globalThis.__TAURI_INTERNALS__;
+  });
+  let state, planner, execution;
+  function page(log, { offset, limit, endOffset }) {
+    assert.notEqual(log, undefined, "unexpected read of an inactive source");
+    const raw = Buffer.from(log).subarray(0, endOffset);
+    const bytes = raw.subarray(offset, offset + limit);
+    return { startOffset: offset, nextOffset: offset + bytes.length, totalBytes: raw.length, content: bytes.toString() };
+  }
+  t.mock.method(runtimeService, "exportHistory", async () => state);
+  t.mock.method(runtimeService, "getPlanningOutput", async (id, query) => page(planner[id], query));
+  t.mock.method(runtimeService, "getExecutionOutput", async (_, id, query) => page(execution[id], query));
+  return async ({ events, plans = {}, logs = {}, ...run }, format = "markdown") => {
+    state = { ...snapshot("r", "Start"), ...run,
+      events: events.map((event, i) => ({ sequence: i + 1, timestamp: 10, ...event })) };
+    planner = plans;
+    execution = logs;
+    const content = await exportConversation("r", format);
+    if (format === "trace") return JSON.parse(content).conversations[0];
+    return content.split("\n\n## ").slice(1).map(row =>
+      row.trimEnd().replace(label("用户") + "\n\n", "U: ").replace(label("助手") + "\n\n", "A: "));
+  };
+}
+
+const exportRequest = n => "11111111-1111-4111-8111-" + String(n).padStart(12, "0");
+const exportUser = (text, id, planner = false) => ["message_start", "message_end"].map(type =>
+  JSON.stringify({ type, piNRequestId: id, message: { role: "user", content: text, timestamp: 10,
+    piNPlannerSteerId: planner ? id : undefined } }) + "\n").join("");
+const exportReply = text => JSON.stringify({ type: "message_end", message: {
+  role: "assistant", content: [{ type: "text", text }], timestamp: 10 } }) + "\n";
+
+test("Markdown chronology pairs repeated requests with their own replies after Pi rewrites", async t => {
+  const render = await exportFixture(t);
+  const execution = { id: "e", node: "task", startedAt: 10, status: "completed" };
+  const events = [{ type: "started", execution }];
+  let log = exportUser("Start") + exportReply("Reply 0");
+  const expected = ["U: Start", "A: Reply 0"];
+  for (let n = 1; n <= 8; n++) {
+    const request_id = exportRequest(n);
+    events.push({ type: "steered", node: "task", execution_id: "e", request_id, instruction: "Repeat", timestamp: 10 + n },
+      { type: "node_steer_status", execution_id: "e", request_id, status: "consumed", timestamp: 10 + n });
+    log += exportUser(n % 2 ? "Repeat" : "rewritten by Pi", request_id) + exportReply("Reply " + n);
+    expected.push("U: Repeat", "A: Reply " + n);
+    assert.deepEqual(await render({ events, executions: [execution], logs: { e: log } }), expected);
+  }
+});
+
+test("Markdown chronology scopes consumption, pending inputs and reviews to each source at the same millisecond", async t => {
+  const render = await exportFixture(t);
+  const [follow, steer, pending, failed, foreign] = [1, 2, 3, 4, 5].map(exportRequest);
+  const plan = (planningId, goal) => ({ planningId, goal, createdAt: 10, roles: { planner: {} } });
+  const execution = { id: "shared", node: "task", startedAt: 10 };
+  const other = { ...execution, id: "other", node: "other" };
+  const submit = (request_id, instruction) => ({ type: "planner_steer_submitted", planning_id: "shared",
+    request_id, instruction, receipt_in_metadata: true });
+  const send = (request_id, instruction) => ({ type: "steered", node: "task", execution_id: "shared", request_id, instruction });
+  const events = [
+    { type: "created", planning: plan("shared", "Start") },
+    submit(follow, "Plan later"), submit(steer, "Plan now"), submit(failed, "Rejected"),
+    { type: "planner_steer_status", planning_id: "shared", request_id: failed, status: "failed" },
+    { ...submit(foreign, "Wrong attempt"), planning_id: "foreign" },
+    { type: "planner_steer_status", planning_id: "foreign", request_id: follow, status: "withdrawn" },
+    { type: "started", execution },
+    send(follow, "Exec later"), send(pending, "Still queued"), send(steer, "Exec now"),
+    { type: "node_steer_status", execution_id: "shared", request_id: pending, status: "queued" },
+    send(failed, "Recalled"), { type: "steers_withdrawn", execution_id: "shared", message_sequences: [13] },
+    { type: "started", execution: other }, { ...send(foreign, "Other request"), node: "other", execution_id: "other" },
+    { type: "planner_review_started", planning: plan("review", "internal review") },
+    { type: "graph_revised", planning: plan("next", "Start") },
+    { ...send(exportRequest(6), "Inactive execution"), execution_id: "inactive" },
+    submit(exportRequest(7), "Withdrawn"),
+    { type: "planner_steer_status", planning_id: "shared", request_id: exportRequest(7), status: "withdrawn" },
+  ];
+  const plans = {
+    shared: exportUser("private planner context") + exportReply("Plan") + exportUser("Rejected", failed, true) +
+      exportUser("Withdrawn", exportRequest(7), true) +
+      exportUser("rewritten", steer, true) + exportReply("Plan 1") + exportUser("rewritten", follow, true) + exportReply("Plan 2"),
+    review: exportUser("internal review") + exportReply("Reviewed"),
+    next: exportUser("rewritten goal") + exportReply("Revised"),
+  };
+  const logs = {
+    shared: exportUser("internal task") + exportReply("Task") + exportUser("Other request", foreign) +
+      exportUser("Still queued") + exportUser("rewritten", steer) + exportReply("Exec 1") +
+      exportUser("Recalled", failed) + exportUser("rewritten", follow) + exportReply("Exec 2"),
+    other: exportUser("Still queued", pending) + exportReply("Other") + exportUser("rewritten", foreign) + exportReply("Done"),
+  };
+  const inactive = { ...execution, id: "inactive" };
+  assert.deepEqual(await render({ planType: "graph", events, plans, executions: [execution, inactive, other],
+    supersededExecutionIds: [inactive.id], logs }), [
+    "U: Start", "A: Plan", "U: Plan now", "A: Plan 1", "U: Plan later", "A: Plan 2",
+    "A: Task", "U: Still queued", "U: Exec now", "A: Exec 1", "U: Exec later", "A: Exec 2",
+    "A: Other", "U: Other request", "A: Done", "A: Reviewed", "U: Start", "A: Revised",
+  ]);
+});
+
+test("Markdown chronology keeps merged openings, anonymous repeats and Merger continuations out of internal prompts", async t => {
+  const render = await exportFixture(t);
+  const execution = { id: "e", node: "merger", startedAt: 10 };
+  const merger = { ...execution, id: "m" };
+  const events = [
+    { type: "node_messaged", node: "merger", instruction: '<file name="note">hidden</file>Ambient Hook · First\n\n---\n\nhook.json: /ambient-hooks/run/note/hook.json' },
+    { type: "node_messaged", node: "merger", instruction: "Repeat" },
+    { type: "started", execution, message_sequences: [1, 2] },
+    { type: "steered", node: "merger", execution_id: "e", instruction: "Repeat" },
+    { type: "steered", node: "merger", execution_id: "e", instruction: "Repeat" },
+    { type: "merger_started", execution: merger },
+    { type: "steered", node: "merger", execution_id: "m", instruction: "Resolve" },
+    { type: "steered", node: "merger", execution_id: "m", instruction: "Rejected", request_id: exportRequest(1) },
+    { type: "node_steer_status", execution_id: "m", request_id: exportRequest(1), status: "failed" },
+  ];
+  const logs = {
+    e: exportUser("internal combined prompt") + exportReply("Merged") + exportUser("Repeat", exportRequest(1)) +
+      exportUser("Repeat") + exportReply("One") + exportUser("Repeat") + "\n── Final response ──\nTwo\n",
+    m: exportUser("internal merge context") + exportReply("Resolved"),
+  };
+  assert.deepEqual(await render({ events, executions: [execution], mergers: [merger], logs }), [
+    "U: Start", "U: First", "U: Repeat", "A: Merged", "U: Repeat", "A: One", "U: Repeat", "A: Two",
+    "U: Resolve", "A: Resolved",
+  ]);
+});
+
+test("Markdown chronology respects retained execution tags and unresolved Planner prefixes without cutting traces", async t => {
+  const render = await exportFixture(t);
+  const [pending, follow, steer] = [1, 2, 3].map(exportRequest);
+  const anchor = { id: "anchor", node: "task", startedAt: 10, sessionId: "s" };
+  const next = { ...anchor, id: "next", output: "\n── Final response ──\nNew answer\n" };
+  const prefix = exportUser("Start") + exportReply("First") + exportUser("改写", steer) + exportReply("Kept");
+  const logs = { anchor: prefix + exportUser("removed", follow) + exportReply("Old answer"), next: "" };
+  const events = [
+    { type: "started", execution: anchor },
+    ...[pending, follow, steer].map((request_id, i) => ({ type: "steered", node: "task", execution_id: "anchor",
+      request_id, instruction: ["Not consumed", "Overtaken", "Retained"][i] })),
+    { type: "conversation_edited", target: "task", from_execution_id: "anchor", from_event_sequence: 3,
+      from_output_offset: Buffer.byteLength(prefix), instruction: "Replacement" },
+    { type: "started", execution: next, message_sequences: [5] },
+  ];
+  const run = { events, executions: [anchor, next], supersededExecutionIds: ["anchor"], logs };
+  for (const retained_steer_sequences of [undefined, [4]]) {
+    events[4].retained_steer_sequences = retained_steer_sequences;
+    assert.deepEqual(await render(run), ["U: Start", "A: First", "U: Retained", "A: Kept", "U: Replacement", "A: New answer"]);
+  }
+  events[4].retained_steer_sequences = [];
+  assert.deepEqual(await render(run), ["U: Start", "A: First", "A: Kept", "U: Replacement", "A: New answer"]);
+  assert.equal((await render(run, "trace")).logs[0].content, logs.anchor);
+  for (const end_offset of [undefined, 0]) {
+    const plan = { planType: "graph", events: [
+      { type: "created", planning: { planningId: "old", goal: "Start", createdAt: 10 } },
+      { type: "planner_steer_submitted", planning_id: "old", request_id: follow, instruction: "Discarded" },
+      { type: "planner_conversation_edited", instruction: "Edited", planner_cut: { removed_planning_ids: [],
+        removed_input_sequences: [2], prefix: { planning_id: "old", request_id: follow, end_offset } } },
+    ] };
+    assert.deepEqual(await render(plan), ["U: Start", "U: Edited"]);
+    const old = exportUser("Discarded", follow, true) + exportReply("Obsolete");
+    assert.equal((await render({ ...plan, plans: { old } }, "trace")).logs[0].content, old);
+  }
+});
+
+test("a second edit retires the earlier replacement from Markdown, notifications and cached Planner pages but not the trace", async t => {
+  const render = await exportFixture(t);
+  const { plannerBranch } = await server.ssrLoadModule("/src/lib/plannerHistory.ts");
+  const { planningTranscript } = await server.ssrLoadModule("/src/services/planningTranscript.ts");
+  const { selectFinalOutputSources } = await server.ssrLoadModule("/src/services/notificationTranscript.ts");
+  const { invalidateTranscriptCaches } = await server.ssrLoadModule("/src/services/transcriptCache.ts");
+  const image = { type: "image", mimeType: "image/png", data: "QUJD" };
+  const [later, recalled, first] = [1, 2, 3].map(exportRequest);
+  const original = { planningId: "original", goal: "Start", createdAt: 10, status: "success", roles: { planner: {} } };
+  const revision = { ...original, planningId: "revision", goal: "REPLACEMENT" };
+  const opening = exportUser("Start") + exportReply("保留 🚀");
+  const prefix = opening + exportUser("changed", first, true) + exportReply("EARLIER");
+  const plans = { original: prefix + exportUser("changed", later, true) + exportReply("LATER"),
+    revision: exportUser("REPLACEMENT") + exportReply("DISCARDED") };
+  const receipt = (request_id, status, offset) => ({ type: "planner_steer_status", planning_id: "original",
+    request_id, status, user_turn_offset: offset });
+  const edit = (request_id, text, kept, removed_input_sequences, removed_planning_ids) => ({
+    type: "planner_conversation_edited", old_instruction: "changed", instruction: text,
+    planner_cut: { removed_planning_ids, removed_input_sequences,
+      prefix: { planning_id: "original", request_id, end_offset: Buffer.byteLength(kept) } },
+  });
+  const events = [{ type: "created", planning: original },
+    ...[later, recalled, first].map(request_id => ({ type: "planner_steer_submitted", planning_id: "original",
+      instruction: "same", request_id, images: [image], receipt_in_metadata: true })),
+    receipt(recalled, "withdrawn"), receipt(first, "consumed", Buffer.byteLength(opening)),
+    receipt(later, "consumed", Buffer.byteLength(prefix)), edit(later, "REPLACEMENT", prefix, [2, 3], []),
+    { type: "graph_revised", planning: revision }];
+  const run = { planType: "graph", phase: "completed", planning: revision, plans, events };
+  assert.deepEqual(await render(run), ["U: Start", "A: 保留 🚀", "U: same", "A: EARLIER", "U: REPLACEMENT", "A: DISCARDED"]);
+  const reader = () => planningTranscript("recut", Object.keys(plans), { branch: plannerBranch(events) });
+  t.after(() => invalidateTranscriptCaches("recut"));
+  const mounted = reader();
+  for (const [id, text] of [["original", prefix], ["revision", plans.revision]]) {
+    const end = Buffer.byteLength(text);
+    mounted.store(id, { start: 0, end, total: end, text, settled: true });
+  }
+  assert.match(mounted.cachedOutput(), /DISCARDED/);
+  events.push(edit(first, "FINAL", opening, [4, 8], ["revision"]));
+  assert.equal(reader().cachedOutput(), "");
+  assert.deepEqual(await render(run), ["U: Start", "A: 保留 🚀", "U: FINAL"]);
+  const trace = await render(run, "trace");
+  assert.deepEqual(selectFinalOutputSources(trace.snapshot), []);
+  assert.deepEqual(Object.fromEntries(trace.logs.map(({ id, content }) => [id, content])), plans);
+  assert.deepEqual(trace.snapshot.events.filter(e => e.images).map(e => e.images), [[image], [image], [image]]);
+});
+
+test("Markdown chronology never restores a rewritten Planner input clipped by a legacy edit", async t => {
+  const render = await exportFixture(t);
+  const [first, second] = [1, 2].map(exportRequest);
+  const events = [
+    { type: "created", planning: { planningId: "p", goal: "Start" } },
+    ...[first, second].flatMap((request_id, i) => [
+      { type: "planner_steer_submitted", planning_id: "p", request_id, instruction: i ? "Discarded" : "Keep" },
+      { type: "planner_steer_status", planning_id: "p", request_id, status: "consumed" },
+    ]),
+    { type: "planner_conversation_edited", old_instruction: "rephrased", instruction: "Edited", from_message_timestamp: 10 },
+    { type: "graph_revised", planning: { planningId: "next", goal: "Edited" } },
+  ];
+  const marker = id => (id === first ? "changed" : "rephrased") + "\n\n<pi-n-steer-id>" + id + "</pi-n-steer-id>";
+  const plans = {
+    p: exportUser("Start") + exportReply("Initial") + exportUser(marker(first), first) + exportReply("Kept") +
+      exportUser(marker(second), second) + exportReply("Removed"),
+    next: exportUser("Edited") + exportReply("New"),
+  };
+  assert.deepEqual(await render({ planType: "graph", events, plans }), [
+    "U: Start", "A: Initial", "U: Keep", "A: Kept", "U: Edited", "A: New",
+  ]);
+});
+
 test("Planner Markdown exports the selected branch while raw traces retain the full history", { timeout: 30_000 }, async () => {
   const row = (role, text, id) => JSON.stringify({ type: "message_end", message: {
     role, content: [{ type: "text", text }], piNPlannerSteerId: id } }) + "\n";

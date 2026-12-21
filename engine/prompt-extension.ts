@@ -7,7 +7,7 @@ import { registerToolFileEvidence } from './tool-file-evidence.ts';
 import { executionFacts } from './tool-outcome.ts';
 import { launchId, undeliveredJobs } from './job-events.ts';
 import { managedLaunch, managedBashOptions, managedBashCommand } from './launch-binding.mjs';
-import { canAdaptBash, piBashOptions, registerWorkspaceAdapter } from './tool-registry.ts';
+import { canAdaptBash, piBashOptions, registerWorkspaceAdapters } from './tool-registry.ts';
 import {
   createBashToolDefinition, createLocalBashOperations, type BashToolOptions, type ExtensionAPI,
   type ExtensionContext,
@@ -31,19 +31,20 @@ export function createWorkspacePolicy(bashTimeoutBridge?: BashTimeoutBridge) {
   // Pi resolves built-ins and replacements after loading the factories. An
   // earlier extension can start a turn inside session_start. Bind before Pi
   // snapshots that turn's tools, even if our session_start is still waiting.
-  const adapters: ((manager?: object) => void)[] = [];
-  function bindTools(manager?: object) {
-    for (const install of adapters) install(manager);
+  type Registry = ExtensionContext['modelRegistry'];
+  const adapters: ((registry?: Registry) => void)[] = [];
+  function bindTools(registry?: Registry) {
+    for (const install of adapters) install(registry);
   }
   let startup: 'pending' | 'early' | 'bound' = phase ?? 'pending';
   const stopEarlyBind = startup === 'pending' ? pi.on('before_agent_start', (_, ctx) => {
     if (startup !== 'pending') return;
-    bindTools(ctx.sessionManager);
+    bindTools(ctx.modelRegistry);
     startup = 'early';
   }) : undefined;
   pi.on('session_start', (_, ctx) => {
     // A later rebind refreshes the session's shell settings.
-    if (startup !== 'early') bindTools(ctx.sessionManager);
+    if (startup !== 'early') bindTools(ctx.modelRegistry);
     startup = 'bound';
     stopEarlyBind?.();
   });
@@ -82,7 +83,7 @@ export function createWorkspacePolicy(bashTimeoutBridge?: BashTimeoutBridge) {
     });
     pi.on('session_shutdown', () => { inherited = undefined; });
     pi.on('context', (event, ctx) => {
-      const stopped = ctx && stoppedBackgroundJobs(ctx.sessionManager);
+      const stopped = ctx && stoppedBackgroundJobs(ctx.modelRegistry);
       // Match Pi's interrupted-response retry: omit a failed assistant and
       // its associated tool results from this request, not from saved history.
       // Leave ordinary tool-use turns, including missing results, untouched so
@@ -270,7 +271,7 @@ export function createWorkspacePolicy(bashTimeoutBridge?: BashTimeoutBridge) {
         const render = write.renderResult;
         // The native renderer expects no details. The creation flag belongs
         // to the file activity record, including when writes overlap Bash.
-        registerWorkspaceAdapter<typeof write.parameters, { piNCreatedFile: boolean } | undefined>(pi, {
+        registerWorkspaceAdapters<typeof write.parameters, { piNCreatedFile: boolean } | undefined>(pi, {
           ...write,
           renderResult: render && ((result, ...rest) => render({ ...result, details: undefined }, ...rest)),
         });
@@ -310,7 +311,7 @@ export function createWorkspacePolicy(bashTimeoutBridge?: BashTimeoutBridge) {
 
     const registerBashTool = (policy?: BashTimeoutPolicy) => {
       const tool = policy?.(scope, view) ?? createBashToolDefinition(cwd, { ...piBashOptions(pi), ...scope });
-      registerWorkspaceAdapter(pi, {
+      registerWorkspaceAdapters(pi, {
         ...tool,
         async execute(...[id, params, signal, onUpdate, ctx]: Parameters<typeof tool.execute>) {
           try {
@@ -327,8 +328,8 @@ export function createWorkspacePolicy(bashTimeoutBridge?: BashTimeoutBridge) {
         },
       });
     };
-    adapters.push(manager => {
-      if (!canAdaptBash(pi, manager)) return;
+    adapters.push(registry => {
+      if (!canAdaptBash(pi, registry)) return;
       registerBashTool(bashTimeoutBridge?.getPolicy());
       bashTimeoutBridge?.setBashHost(registerBashTool);
     });

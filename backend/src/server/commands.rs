@@ -31,6 +31,12 @@ const SETTINGS: RequestPolicy = RequestPolicy {
     bounded: true,
     ..MUTATE
 };
+// Only a final queue receipt is replayable. Never cache a draining poll in
+// api_transport; a retry with the same request ID must see newly committed output.
+const WITHDRAWAL: RequestPolicy = RequestPolicy {
+    durable_receipt: true,
+    ..MUTATE
+};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Route {
@@ -333,10 +339,12 @@ static COMMANDS: &[Command] = &[
             r.arg("instruction")?,
             r.arg::<Option<bool>>("hasImages")?.unwrap_or(false),
             r.arg("versionIndex")?,
-            crate::session_branch::OutputUserTurn::planner(
+            crate::session_branch::OutputUserTurn::planner_at(
                 r.arg("messageTimestamp")?,
                 r.arg("plannerSteerId")?,
-            ),
+                r.arg("planningId")?,
+                r.arg("userTurnOffset")?,
+            ).map_err(ApiError::invalid)?,
             r.service,
         )?)
     }),
@@ -414,14 +422,8 @@ static COMMANDS: &[Command] = &[
     .operations(&[
         ("catalog", READ),
         ("poll", READ),
-        // Durable withdrawal receipts also restore large drafts after a restart.
-        (
-            "withdraw",
-            RequestPolicy {
-                durable_receipt: true,
-                ..MUTATE
-            },
-        ),
+        ("withdraw", WITHDRAWAL),
+        ("recover_stopped", WITHDRAWAL),
         ("send_queued", MUTATE),
     ]),
     json("provider_auth", Primary, BOUNDED, provider_auth).operations(&[

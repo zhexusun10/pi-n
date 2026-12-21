@@ -5,8 +5,8 @@ import { parseMessageAttachmentsAndText } from "../utils/attachmentUtils";
 import { extractLeadingAttachmentPrefix, prependAttachmentPrefix } from "../utils/attachmentPath";
 import { runtimeService } from "../services/runtime";
 import {
-  applySelectedVersionToEntries, branchEditedMessageEntries, executionIdForMessage,
-  executionIdForVersion, findBranchTargetIndex, nodeConversationExecutions, openingEditTime,
+  branchEditedMessageEntries, executionIdForMessage,
+  executionIdForVersion, nodeConversationExecutions, openingEditTime,
   sessionEntriesAfterNodeEdit,
 } from "../services/conversationBranch";
 import { newExecutionSteer, nodeInstructionText, withoutSteerIdentity } from "../lib/steerDelivery";
@@ -22,7 +22,7 @@ interface PlannerReplacement {
   goal: string;
   options: PlannerInput;
   edited: ChatMessage;
-  prepare: () => void;
+  editSequence: number;
 }
 
 interface ConversationEditsOptions {
@@ -61,12 +61,11 @@ export function useConversationEdits({
 }: ConversationEditsOptions) {
   const [pendingReplacement, setPendingReplacement] = useState<PlannerReplacement | null>(null);
   const startReplacement = useCallback((replacement: PlannerReplacement) => {
-    const { generation, runId, goal, options, edited, prepare } = replacement;
+    const { generation, runId, goal, options, edited } = replacement;
     if (generation !== foregroundGeneration.current) return;
     const launch = startPlanGoal(goal, options, "graph", runId, false, edited);
     if (launch.accepted) {
       setPendingReplacement(null);
-      prepare();
     } else {
       // The edit is already durable. Retry a local preflight rejection without
       // branching again; stream failures still use Planner recovery.
@@ -75,7 +74,9 @@ export function useConversationEdits({
   }, [foregroundGeneration, startPlanGoal]);
   const retryPlannerReplacement = pendingReplacement && !plannerRunning &&
     pendingReplacement.generation === foregroundGeneration.current && pendingReplacement.runId === state.runId &&
-    pendingReplacement.planningId === state.planningId ? () => startReplacement(pendingReplacement) : undefined;
+    pendingReplacement.planningId === state.planningId &&
+    !state.events.some(event => event.sequence > pendingReplacement.editSequence && event.type === "planner_conversation_edited")
+    ? () => startReplacement(pendingReplacement) : undefined;
 
   const handleEditMessageSubmit = useCallback(async (
     targetMsg: ChatMessage,
@@ -109,14 +110,19 @@ export function useConversationEdits({
       return true;
     };
     const replacePlannerTurn = (receipt: Snapshot, goal: string, options: PlannerInput, edited: ChatMessage, prepare: () => void) => {
-      // The branch operation knows which Pi entry was selected, even across
-      // reloads and equal-text versions. Keep that decision for local retries.
-      if (goal.trimStart().startsWith("/")) {
-        const edit = receipt.events.at(-1);
-        const command = edit?.type === "planner_conversation_edited" && edit.instruction === goal.trim() && edit.literal_slash === false;
-        options = { ...options, literalSlash: !command };
+      // A transport recovery can return a projection instead of the original
+      // response. A prior, even identical, edit cannot authorize this launch.
+      const edit = [...receipt.events].reverse().find(event => event.type === "planner_conversation_edited");
+      if (!edit || edit.sequence <= (state.events.at(-1)?.sequence ?? -1) || edit.instruction !== goal.trim()) {
+        setError(t("执行记录与请求不匹配"));
+        return false;
       }
-      startReplacement({ runId: state.runId, generation, planningId: state.planningId, goal, options, edited, prepare });
+      if (goal.trimStart().startsWith("/")) options = { ...options, literalSlash: edit.literal_slash !== false };
+      // Apply a committed cut once. A preflight retry must never reinstall
+      // the entries captured at edit time over newer local work.
+      prepare();
+      startReplacement({ runId: state.runId, generation, planningId: receipt.planningId, goal, options, edited,
+        editSequence: edit.sequence });
       cancelEdit();
       return true;
     };
@@ -152,11 +158,7 @@ export function useConversationEdits({
     const oldBackendText = prependAttachmentPrefix(attachmentPrefix, cleanExisting);
     const backendGoal = prependAttachmentPrefix(attachmentPrefix, cleanText);
 
-    const isPlannerHistoryInitial = routeType === "graph" && !targetMsg.node &&
-      !targetMsg.plannerSteerId && targetMsg.piMessageTimestamp === undefined && targetMsg.id.startsWith("planner-history-") &&
-      nodeInstructionText(targetMsg.text) === state.originalGoal.trim() &&
-      !state.events.some(event => event.type === "conversation_branched" && event.planner_history_bytes !== undefined);
-    const isInitialGoal = targetMsg.id === "msg-initial-goal" || isPlannerHistoryInitial || (!targetMsg.node && (
+    const isInitialGoal = targetMsg.id === "msg-initial-goal" || (!targetMsg.node && (
       (sessionEntries.length > 0 && sessionEntries[0].id === targetMsg.id) ||
       effectiveMessages[0]?.id === targetMsg.id
     ));
@@ -214,10 +216,9 @@ export function useConversationEdits({
             requestId: selectedMessage.steerRequestId,
           });
           if (!acceptReceipt(receipt)) return false;
-          const base = sessionEntries.length > 0 ? sessionEntries : effectiveMessages;
-          setSessionEntries(applySelectedVersionToEntries(
-            base, targetMsg, cleanExisting, selectedMessage, selectedVersionData.subsequentEntries, true
-          ));
+          // The continuation opening is already recorded by its new execution.
+          // Only a live Steer has a new local request to reconcile.
+          if (running) setSessionEntries(prev => [...(prev.length ? prev : effectiveMessages), selectedMessage]);
           return await finishAcceptedEdit(receipt, targetMerger);
         } catch (error) {
           return reportEditError(error);
@@ -277,9 +278,6 @@ export function useConversationEdits({
           targetNode: selectedNodeName,
           targetMsg,
           updatedMsg: selectedMessage,
-          fallbackEntries: applySelectedVersionToEntries(
-            prev, targetMsg, cleanExisting, selectedMessage, selectedVersionData.subsequentEntries, false
-          ),
           previousEventSequence,
           preEditIds,
         }));
@@ -299,56 +297,33 @@ export function useConversationEdits({
         versions: [...versions, { id: `v${timestamp}`, ...replacement }], currentVersionIndex: versions.length };
     };
 
-    if (isInitialGoal && routeType === "graph" && state.runId && state.planningId) {
+    if (routeType === "graph" && state.runId && (state.planningId || targetMsg.plannerSource) && (isInitialGoal || !targetMsg.node)) {
       try {
         if (!await requireEditRepository()) return false;
-        const snap = await runtimeService.editPlanner({
-          runId: state.runId, oldText: oldBackendText, instruction: backendGoal, hasImages: !!nextImages?.length,
-        });
-        if (!acceptReceipt(snap)) return false;
-        const updated = editedOpening(snap);
-        return replacePlannerTurn(snap, backendGoal, { displayText: backendGoal, files: parsedExisting.attachments, images: nextImages }, updated, () => {
-          setSessionEntries([updated]);
-          setGoal(cleanText);
-        });
-      } catch (error) { return reportEditError(error); }
-    }
-    if (!isInitialGoal && routeType === "graph" && state.runId && state.planningId && !targetMsg.node) {
-      const textIdx = findBranchTargetIndex(sessionEntries, targetMsg, cleanExisting);
-      const current = textIdx >= 0 ? sessionEntries[textIdx] : targetMsg;
-      const previous = textIdx >= 0
-        ? sessionEntries.slice(0, textIdx)
-        : (sessionEntries[0] ? [sessionEntries[0]] : []);
-      const previousEntry = previous[previous.length - 1];
-      const versions = [
-        ...(current.versions ?? [{ id: "v1", text: current.text, files: current.files, images: current.images, timestamp: current.timestamp || Date.now() }]),
-        { id: `v${Date.now()}`, text: backendGoal, files: parsedExisting.attachments, images: nextImages, timestamp: Date.now(), subsequentEntries: [] },
-      ];
-      const updatedPlannerMessage: ChatMessage = withoutSteerIdentity({
-        ...current, id: current.id || targetMsg.id, parentId: previousEntry?.id ?? null,
-        text: backendGoal, files: parsedExisting.attachments, images: nextImages, runId: state.runId,
-        piMessageTimestamp: undefined,
-        timestamp: Date.now(), versions, currentVersionIndex: versions.length - 1,
-      });
-      try {
-        if (!await requireEditRepository()) return false;
-        const snap = await runtimeService.editPlanner({
+        const input = {
           runId: state.runId, oldText: oldBackendText, instruction: backendGoal, hasImages: !!nextImages?.length,
           messageTimestamp: targetMsg.piMessageTimestamp, plannerSteerId: targetMsg.plannerSteerId,
-        });
+        };
+        const snap = await runtimeService.editPlanner(targetMsg.plannerSource ? { ...input, ...targetMsg.plannerSource } : input);
         if (!acceptReceipt(snap)) return false;
+        // Only Pi can distinguish an opening from an identical inline user.
+        // The selector belongs to this edit, never the replacement launch.
         const edit = snap.events.slice().reverse().find(event => event.type === "planner_conversation_edited");
-        const opening = targetMsg.piMessageTimestamp !== undefined && edit?.first_turn &&
-          edit.from_message_timestamp === targetMsg.piMessageTimestamp;
-        if (opening) {
-          updatedPlannerMessage.id = "msg-initial-goal";
-          updatedPlannerMessage.parentId = null;
+        const options = { displayText: backendGoal, files: parsedExisting.attachments, images: nextImages };
+        if (edit?.first_turn ?? isInitialGoal) {
+          const updated = withoutSteerIdentity(editedOpening(snap));
+          if (!isInitialGoal) updated.id = "msg-initial-goal";
+          updated.parentId = null;
+          return replacePlannerTurn(snap, backendGoal, options, updated, () => {
+            setSessionEntries([updated]);
+            setGoal(cleanText);
+          });
         }
-        return replacePlannerTurn(snap, backendGoal, { displayText: backendGoal, files: parsedExisting.attachments, images: nextImages }, updatedPlannerMessage, () => {
-          if (opening) setGoal(cleanText);
-          // For a follow-up, durable replay owns the replacement row.
-          setSessionEntries(opening ? [updatedPlannerMessage] : previous);
-        });
+        const { updatedMsg, previousEntries } = branchEditedMessageEntries(
+          sessionEntries, targetMsg, backendGoal, parsedExisting.attachments, withoutSteerIdentity, nextImages,
+        );
+        // Durable replay, not an optimistic copy, owns the replacement row.
+        return replacePlannerTurn(snap, backendGoal, options, updatedMsg, () => setSessionEntries(previousEntries));
       } catch (error) { return reportEditError(error); }
     }
 
@@ -388,7 +363,6 @@ export function useConversationEdits({
         files: currentInitial.files,
         images: currentInitial.images,
         timestamp: currentInitial.timestamp || Date.now(),
-        subsequentEntries: sessionEntries.slice(1),
       };
       const newVersion: ChatMessageVersion = {
         id: `v${Date.now()}`,
@@ -396,7 +370,6 @@ export function useConversationEdits({
         files: parsedExisting.attachments,
         images: nextImages,
         timestamp: Date.now(),
-        subsequentEntries: [],
       };
       const versions = [...(currentInitial.versions || [initialVersion]), newVersion];
 
@@ -447,8 +420,8 @@ export function useConversationEdits({
 
       const baseEntries = sessionEntries.length > 0 ? sessionEntries : effectiveMessages;
       const requestId = running ? createUuid() : undefined;
-      const { rolledBackEntries } = branchEditedMessageEntries(
-        baseEntries, targetMsg, cleanExisting, backendGoal, parsedExisting.attachments,
+      const { updatedMsg } = branchEditedMessageEntries(
+        baseEntries, targetMsg, backendGoal, parsedExisting.attachments,
         msg => running ? newExecutionSteer(msg, targetMerger.id, requestId) : withoutSteerIdentity({
           ...msg, delivery: undefined, executionId: undefined,
         }),
@@ -468,7 +441,7 @@ export function useConversationEdits({
             requestId,
           });
           if (!acceptReceipt(receipt)) return false;
-          setSessionEntries(rolledBackEntries);
+          if (running) setSessionEntries(prev => [...(prev.length ? prev : effectiveMessages), updatedMsg]);
           return await finishAcceptedEdit(receipt, targetMerger);
         } catch (error) {
           return reportEditError(error);
@@ -476,10 +449,9 @@ export function useConversationEdits({
       });
     }
 
-    const { updatedMsg, rolledBackEntries, previousEntries } = branchEditedMessageEntries(
+    const { updatedMsg, previousEntries } = branchEditedMessageEntries(
       sessionEntries,
       targetMsg,
-      cleanExisting,
       backendGoal,
       parsedExisting.attachments,
       msg => withoutSteerIdentity({
@@ -554,7 +526,6 @@ export function useConversationEdits({
           targetNode: targetNodeName,
           targetMsg,
           updatedMsg,
-          fallbackEntries: rolledBackEntries,
           previousEventSequence,
           preEditIds,
           dropTargetNodeEntries,

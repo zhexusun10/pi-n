@@ -1,11 +1,10 @@
 // Translate between Pi's per-call IDs and the display IDs of this loop.
 // The enclosing script and result scopes never leak into a fresh Agent loop.
-import { sessionFor } from './session-owner.ts';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { combineUsage, type ExtensionAPI, type ExtensionContext, type ExtensionToolContext } from './pi-compat.ts';
 import type { ScriptJob } from './codemode-background.ts';
 import { bindDescendant } from './tool-call-identity.ts';
-import { toolExecution, toolLoopScope } from './tool-execution.ts';
+import { loopSnapshot, loopToolId, toolLoopScope } from './tool-execution.ts';
 import { nestedBinding, newAgentExecution, promotedBinding } from './tool-result-policy.ts';
 import { meteredScriptContext } from './codemode-usage.ts';
 import type { UsageAPI } from './tool-usage.ts';
@@ -39,8 +38,7 @@ export function executionToolCallId(manager: ExtensionContext['sessionManager'],
   if (promoted) return promoted.id;
   const root = nestedBinding(manager);
   if (root && nativeId.startsWith(root.raw + '/')) return bindDescendant(root, nativeId);
-  const session = sessionFor(manager);
-  return session && toolExecution(session)?.ids.binding(nativeId).id || nativeId;
+  return loopToolId(manager, nativeId);
 }
 
 // A tool's preflight, executor and result middleware can see different
@@ -70,9 +68,8 @@ export function toolCallState<T>(pi: ExtensionAPI) {
 }
 
 export function scriptContext(ctx: ExtensionToolContext, script: ScriptJob, api?: UsageAPI): ExtensionToolContext & { drain(): Promise<void> } {
-  const owner = toolExecution(sessionFor(ctx.sessionManager));
   const scope: ScriptScope = { manager: ctx.sessionManager, job: script };
-  if (owner && script.binding) script.snapshot = owner.snapshot(script.binding);
+  if (script.binding) script.snapshot = loopSnapshot(ctx.sessionManager, script.binding);
   return meteredScriptContext(ctx, script, api, combineUsage,
     (...args) => scriptCalls.run(scope, () => ctx.executeTool(...args)));
 }

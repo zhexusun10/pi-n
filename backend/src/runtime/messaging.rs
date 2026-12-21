@@ -358,7 +358,6 @@ impl Runtime {
         let task_card = if !self.is_serial()
             && user_turn_offset.is_none()
             && selected_version.is_none()
-            && !self.state.superseded_execution_ids.contains(&selected.id)
         {
             self.state
                 .graph
@@ -389,64 +388,31 @@ impl Runtime {
                 .ok_or("Historical environment input is unavailable")?;
             store.validate_result_metadata(input)?;
         }
-        let superseded = self.state.superseded_execution_ids.contains(&anchor.id);
-        // Resolve the retained prefix from durable events before reading the log,
-        // so an abandoned suffix is never materialized.
-        let mut retained_end = None;
-        let anchor_index = self
-            .state
-            .executions
-            .iter()
-            .position(|execution| execution.id == anchor.id)
-            .expect("validated edit anchor");
-        if superseded && selected_version.is_none() {
-            for event in &self.state.events {
-                if let EventKind::ConversationEdited {
-                    target,
-                    from_execution_id,
-                    from_output_offset,
-                    ..
-                } = &event.kind
-                {
-                    if target != node {
-                        continue;
-                    }
-                    let Some((cut_index, cut)) = self
-                        .state
-                        .executions
-                        .iter()
-                        .enumerate()
-                        .find(|(_, execution)| execution.id == *from_execution_id)
-                    else {
-                        continue;
-                    };
-                    if cut.session_id != anchor.session_id {
-                        continue;
-                    }
-                    if cut_index < anchor_index {
-                        retained_end = None;
-                    }
-                    if cut.id == anchor.id {
-                        retained_end = *from_output_offset;
-                    }
-                }
-            }
-            let current_session = self.state.executions.iter().rev().find(|execution| {
-                execution.node == node
-                    && !self.state.superseded_execution_ids.contains(&execution.id)
-            });
-            if current_session.is_some_and(|execution| execution.session_id != anchor.session_id)
-                || retained_end.is_none()
-                || (current_session.is_none() && self.state.nodes[node].edit_execution_id.is_none())
-            {
-                return Err("Select a user turn retained in the active conversation".into());
-            }
-        }
+        let superseded = self.state.superseded_execution_ids.contains(&selected.id);
+        // A fork inherits the old transcript, not permission to move the
+        // old file's leaf. A pending edit owns the session until dispatch.
+        let current = match self.state.nodes[node].edit_execution_id.as_deref() {
+            Some(id) => self.state.executions.iter().find(|e| e.id == id && e.node == node),
+            None => self.state.latest_attempt(node),
+        };
+        let session_writer = current
+            .filter(|e| e.session_id == anchor.session_id)
+            .ok_or("Select a user turn retained in the active conversation")?;
+        let saved_version = selected_version.is_some() && user_turn_offset.is_none();
+        let retained_end = if superseded && !saved_version {
+            Some(self.state.execution_branch().retained_end(&selected.id)
+                .ok_or("Select a user turn retained in the active conversation")?)
+        } else {
+            None
+        };
         // A retained prefix only ever resolves a user row inside itself; a live
         // edit reads the whole log because it must prove the row is unique.
         let logged = self.store.log_bytes(&self.state.run_id, &delivery.id)?;
-        let output = if logged > 0 {
-            let limit = retained_end.map_or(usize::MAX, |end| end.min(logged));
+        let output = if saved_version {
+            // A saved version selects a session entry, not an abandoned log row.
+            String::new()
+        } else if logged > 0 {
+            let limit = retained_end.unwrap_or(logged).min(logged);
             self.store
                 .execution_log_page(&self.state.run_id, &delivery.id, 0, limit)?
                 .content
@@ -470,57 +436,49 @@ impl Runtime {
             } => seqs.iter().copied().min(),
             _ => None,
         };
-        let user_turn_offset = if user_turn_offset.is_none() && selected_version.is_none() {
-            crate::session_branch::unique_output_user_turn_offset(&output, lookup_text)
-        } else {
-            user_turn_offset
-        };
-        if superseded
-            && selected_version.is_none()
-            && !user_turn_offset
-                .zip(retained_end)
-                .is_some_and(|(offset, end)| offset < end)
-        {
-            return Err("Select a user turn retained in the active conversation".into());
+        let users = crate::session_branch::execution_users(&output)?;
+        drop(output);
+        let deliveries = self.state.deliveries();
+        let mut submissions = BTreeMap::new();
+        let mut legacy = Vec::new();
+        for event in &self.state.events[start..] {
+            let EventKind::Steered { execution_id: owner, request_id, instruction, .. } = &event.kind
+            else { continue };
+            if owner != &delivery.id {
+                continue;
+            }
+            if let Some(id) = request_id {
+                let key = DeliveryTarget::Execution(owner.as_str()).request(id);
+                if !deliveries.status(key).is_some_and(DeliveryStatus::excluded_from_prompt) {
+                    submissions.entry(id.as_str()).or_insert((event.sequence, instruction.as_str()));
+                }
+            } else if user_turn_offset.is_none() && instruction.trim() == old_text.trim() {
+                legacy.push(event.sequence);
+            }
         }
-        let opening_event_sequence = self.state.events[..start]
-            .iter()
-            .rev()
-            .find_map(|event| match &event.kind {
-                EventKind::Invalidated {
-                    target,
-                    human: true,
-                    ..
-                }
-                | EventKind::ConversationEdited { target, .. }
-                    if target == node =>
-                {
-                    Some(event.sequence)
-                }
-                _ => None,
-            })
-            .unwrap_or(self.state.events[start].sequence);
-        // Editing a Steer abandons that turn and later turns, not the other
-        // user instructions already consumed inside the same execution.
-        let withdrawn = self.state.withdrawn_steer_sequences();
-        let steer_sequence = self.state.events[start..]
-            .iter()
-            .filter(|event| !withdrawn.contains(&event.sequence))
-            .find_map(|event| match &event.kind {
-                EventKind::Steered {
-                    execution_id: owner,
-                    instruction,
-                    ..
-                } if owner == &delivery.id && instruction.trim() == old_text.trim() => {
-                    Some(event.sequence)
-                }
-                _ => None,
-            });
-        if task_opening.is_some() && steer_sequence.is_some() {
-            // A text-only request cannot distinguish the task card from a
-            // same-text steer. A transcript cursor still selects the steer.
+        if !legacy.is_empty() {
+            let withdrawn = self.state.withdrawn_steer_sequences();
+            legacy.retain(|seq| !withdrawn.contains(seq));
+        }
+        if task_opening.is_some() && (!legacy.is_empty()
+            || submissions.values().any(|(_, text)| text.trim() == old_text.trim()))
+        {
             return Err("Multiple identical user turns match this Pi conversation".into());
         }
+        let row = if saved_version {
+            None
+        } else {
+            crate::session_branch::ExecutionUser::select(&users, user_turn_offset, lookup_text, |id| {
+                submissions.get(id).is_some_and(|(_, text)| text.trim() == lookup_text.trim())
+            })?
+        };
+        if retained_end.is_some() && row.is_none() {
+            return Err("Select a user turn retained in the active conversation".into());
+        }
+        let user_turn_offset = row.map(|row| row.offset);
+        let tagged = row.is_some_and(|row| row.request_id.is_some());
+        let selector = row.map(|row| row.selector(&users));
+        let lookup_text = row.map_or(lookup_text, |row| row.session_text());
         let first_id = self
             .state
             .executions
@@ -541,20 +499,6 @@ impl Runtime {
         // next attempt starts the first turn in the retained session slot. A
         // completed or running conversation still fails closed if its history
         // disappeared, instead of silently losing the abandoned branch.
-        let selector = user_turn_offset
-            .map(|offset| crate::session_branch::output_user_turn(&output, offset, lookup_text))
-            .transpose()?;
-        let session_writer = self
-            .state
-            .executions
-            .iter()
-            .rev()
-            .find(|execution| {
-                execution.node == node
-                    && execution.session_id == anchor.session_id
-                    && !self.state.superseded_execution_ids.contains(&execution.id)
-            })
-            .unwrap_or(anchor);
         let pending = if !persisted && delivery.status == "failed" && selector.is_none() {
             None
         } else {
@@ -568,44 +512,54 @@ impl Runtime {
                 selector.as_ref(),
             )?)
         };
-        let first_turn = pending
+        if !saved_version && pending.as_ref().is_some_and(|turn| !turn.active) {
+            return Err("Select a user turn retained in the active conversation".into());
+        }
+        let first_turn = !tagged && pending
             .as_ref()
             .map_or(anchor.id == first_id, |branch| branch.first_user_turn);
         // Distinguish the execution's opening prompt from later Steers. Editing
         // an opening prompt must replace its pre-Started human event too; a
         // recovery attempt must not claim an older execution's opening event.
-        let opening_event = self
-            .state
-            .events
-            .iter()
-            .position(|event| event.sequence == opening_event_sequence);
-        let bound_directive = opening_event.is_some_and(|index| {
-            index < start
-                && !self.state.events[index + 1..start].iter().any(|event| {
-                    matches!(&event.kind,
-                EventKind::Started { execution, .. } if execution.node == node)
-                })
-        });
-        let opening_event_sequence = match (bound_directive, claimed_opening_sequence) {
-            (true, Some(claimed)) => opening_event_sequence.min(claimed),
-            (false, Some(claimed)) => claimed,
-            _ => opening_event_sequence,
-        };
-        let bound_opening = bound_directive || claimed_opening_sequence.is_some();
-        let edits_opening = first_turn
-            || (bound_opening && pending.as_ref().is_some_and(|turn| turn.first_in_execution));
+        let directive = self.state.events[..start].iter().rev()
+            .take_while(|event| !matches!(&event.kind, EventKind::Started { execution, .. }
+                if execution.node == node))
+            .find(|event| matches!(&event.kind,
+                EventKind::Invalidated { target, human: true, .. }
+                | EventKind::ConversationEdited { target, .. } if target == node))
+            .map(|event| event.sequence);
+        let opening = directive.into_iter().chain(claimed_opening_sequence).min();
+        let edits_opening = first_turn || (!tagged && opening.is_some()
+            && pending.as_ref().is_none_or(|turn| turn.first_in_execution));
+        // A cursor invalidates the entire attempt's input range. Pi may
+        // deliver later submissions first; only the indexed rows below are
+        // exceptions. Never advance this boundary to a matching request.
+        let started = self.state.events[start].sequence;
         let from_event_sequence = if task_opening.is_some() {
             if !first_turn {
                 return Err("The selected turn is not the node's opening task".into());
             }
-            self.state.events[start].sequence
+            started
         } else if edits_opening {
-            opening_event_sequence
-        } else if user_turn_offset.is_some() {
-            self.state.events[start].sequence
+            opening.unwrap_or(started)
+        } else if user_turn_offset.is_none() && !legacy.is_empty() {
+            // No cursor and no receipt: exactly one anonymous submission
+            // may anchor the general invalidation. It cannot prove retention.
+            if legacy.len() != 1 || !submissions.is_empty() {
+                return Err("Multiple identical user turns match this Pi conversation".into());
+            }
+            legacy[0]
         } else {
-            steer_sequence.unwrap_or(opening_event_sequence)
+            started
         };
+        // A retry's cursor cannot address the original claim's log.
+        let from_output_offset = user_turn_offset.filter(|_| !recovered_opening);
+        let retained_steer_sequences = from_output_offset.map(|end| {
+            users.iter().take_while(|row| row.offset < end)
+                .filter_map(|row| row.request_id.as_deref())
+                .filter_map(|id| submissions.remove(id).map(|(sequence, _)| sequence))
+                .collect()
+        });
         // Validate the exact turn before interrupting anything. Do not wait
         // on backend setup while holding the Run mutex: a retry can validate
         // again after setup finishes and the writer is registered.
@@ -639,12 +593,8 @@ impl Runtime {
             images,
             from_execution_id: execution_id,
             from_event_sequence,
-            // A delivery cursor cannot address the earlier attempt's log.
-            from_output_offset: if recovered_opening {
-                None
-            } else {
-                user_turn_offset
-            },
+            from_output_offset,
+            retained_steer_sequences,
             old_instruction: old_text.into(),
             first_turn,
             selected_version,
@@ -671,7 +621,7 @@ impl Runtime {
         let mut attempts = self.state.executions.iter().filter(|e| {
             e.node == selected.node
                 && e.session_id == selected.session_id
-                && !self.state.superseded_execution_ids.contains(&e.id)
+                && (e.id == selected.id || !self.state.superseded_execution_ids.contains(&e.id))
         });
         let first = attempts.next()?;
         let mut binding = self.node_input_binding(&first.id)?;

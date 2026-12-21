@@ -6,8 +6,8 @@ mod failure;
 mod feedback;
 mod metrics;
 mod planner_history;
-pub use delivery::DeliveryStatus;
-pub(crate) use delivery::{DeliveryKey, DeliveryTarget, SteerWithdrawals};
+pub use delivery::{DeliveryStatus, WithdrawalScope};
+pub(crate) use delivery::{DeliveryEvidence, DeliveryKey, DeliveryTarget, RemovedInput, SteerWithdrawals};
 pub use failure::{ExecutionFailure, FailureKind};
 pub(crate) use planner_history::{PlannerBranch, PlannerEditTarget};
 pub use planner_history::{PlannerCut, PlannerPrefix};
@@ -1158,6 +1158,8 @@ pub enum EventKind {
     QueueWithdrawalRecorded {
         request_id: String,
         node: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        scope: Option<WithdrawalScope>,
         messages: Vec<RecalledMessage>,
     },
     /// A passive message; queued turns accompany the next normal dispatch.
@@ -1257,6 +1259,10 @@ pub enum EventKind {
         /// Exclusive execution-log cursor of the retained transcript prefix.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         from_output_offset: Option<usize>,
+        /// Steered submissions in this execution's retained Pi rows, in log
+        /// order. An empty cut is authoritative; older edits have no index.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        retained_steer_sequences: Option<Vec<i64>>,
         old_instruction: String,
         first_turn: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1332,7 +1338,8 @@ pub enum EventKind {
     },
     MergerFailed {
         execution_id: String,
-        error: String,
+        #[serde(flatten)]
+        error: ExecutionFailure,
         #[serde(default)]
         output_bytes: usize,
         #[serde(default, skip_serializing_if = "Option::is_none")]

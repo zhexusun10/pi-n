@@ -1,8 +1,9 @@
 import { t, localizeError } from "../i18n";
-import type { ChatMessage, TranscriptItem } from "../types";
+import type { ChatMessage, ImageAttachment, TranscriptItem } from "../types";
 import type { TranscriptRestoreAnchor } from "../services/conversationScroll";
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, memo, useMemo } from "react";
 import { flushSync } from "react-dom";
+import { plannerHistoryMessage } from "../services/plannerUserTurns";
 import type { PlanningTranscript } from "../services/planningTranscript";
 import { combineAbortSignals } from "../services/requestTimeout";
 import { isRuntimeEventsConnected, RUNTIME_EVENTS_OUTPUT_WATCHDOG_MS, subscribePlanningOutput, subscribeRuntimeEventsStatus } from "../services/runtimeEvents";
@@ -31,7 +32,7 @@ type Props = {
   showUserTurns?: boolean;
   skipFirstUser?: boolean;
   onUserResize?: (expanded?: boolean, card?: HTMLElement) => void;
-  onEditUser?: EditTranscriptUser;
+  onEditUser?: (message: ChatMessage, replacement: string, selectedVersion?: number, editedImages?: ImageAttachment[]) => ReturnType<EditTranscriptUser>;
   /** Revisions whose output starts a new conversation section (post-task review). */
   dividerSources?: ReadonlySet<string>;
   /** Local prompts belonging to saved revisions, used only if their log omits the user row. */
@@ -77,7 +78,7 @@ export const PlanningActivity = memo(function PlanningActivity(props: Props) {
 function PlanningHistory({ transcript, onReady, onOutputChange, onLoadingChange, showUserTurns = false,
   skipFirstUser = false, onUserResize, onEditUser, dividerSources,
   sourceUserFallbacks, rowHeights, restoreAnchor, onRestoreScroll, onCompactingChange, cardsCollapsed = false, cardsTransition = "idle", staged = false }: Props) {
-  const { runId, planningIds, key, edits, receipts: plannerReceipts, activeLiveId } = transcript;
+  const { runId, planningIds, key, receipts: plannerReceipts, activeLiveId } = transcript;
   const running = !!activeLiveId;
   const [fullRequested, setFullRequested] = useState(false);
   const [cardsUnsupported, setCardsUnsupported] = useState(false);
@@ -139,8 +140,14 @@ function PlanningHistory({ transcript, onReady, onOutputChange, onLoadingChange,
   const notifyOutput = useStableCallback((text: string) =>
     onOutputChange?.(text, !!segments.current.get(planningIds.at(-1)!)?.text));
   const notifyLoading = useStableCallback((loading: boolean) => onLoadingChange?.(loading));
-  const editUser = useStableCallback((...args: Parameters<EditTranscriptUser>) => onEditUser?.(...args));
-  const skipInitialUser = skipFirstUser && plannerOutputStartsAtActiveGoal(output, planningIds[0], edits);
+  const editUser = useStableCallback((_text: string, replacement: string, item: TranscriptItem, images?: ImageAttachment[]) => {
+    const message = plannerHistoryMessage(runId, item, segments.current);
+    // A fallback row or a projected line with no original cursor is not a
+    // selector. Never let a history click degrade to a text-only edit.
+    if (!message.plannerSource) return false;
+    return onEditUser?.(message, replacement, undefined, images);
+  });
+  const skipInitialUser = skipFirstUser && plannerOutputStartsAtActiveGoal(output, planningIds[0]);
   const hasOlder = ready && olderTarget(planningIds, segments.current) !== null;
 
   const publish = useStableCallback((planningId: string, window: TranscriptWindow) => {
@@ -575,8 +582,8 @@ function PlanningHistory({ transcript, onReady, onOutputChange, onLoadingChange,
       if (!item.bodyOmitted) continue;
       const itemKey = hydrationKeyForItem(item);
       if (!itemKey || isItemHydrated(item, hydratedCardsRef.current.get(itemKey)) || hydratingKeysRef.current.has(itemKey)) continue;
-      const planningId = item.source && planningIds.includes(item.source) ? item.source : planningIds.at(-1);
-      if (!planningId) continue;
+      const planningId = item.source;
+      if (!planningId || !segments.current.has(planningId)) continue;
       const group = byPlanning.get(planningId) ?? { items: [], keys: [] };
       group.items.push(item);
       group.keys.push(itemKey);
@@ -631,7 +638,7 @@ function PlanningHistory({ transcript, onReady, onOutputChange, onLoadingChange,
     {ready && !error && !output && <p>{t("没有可用的规划输出。")}</p>}
     {output && <div className="planning-activity-output">
       <TranscriptCatchUp.Provider value={catchingUp}>
-      <VirtualizedTranscript key={runId} parseCacheKey={`${runId}:planning${projectionTag}`} output={output} inline sourceOrder={planningIds} plannerReceipts={plannerReceipts}
+      <VirtualizedTranscript key={runId} parseCacheKey={`${key}:planning${projectionTag}`} output={output} inline sourceOrder={planningIds} plannerReceipts={plannerReceipts}
         onReachTop={hasOlder && !error ? () => {
           // Before reveal, virtual-row measurements can clamp the scroller up.
           // That is not a history request; only the bounded auto-fill owns reads

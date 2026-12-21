@@ -25,7 +25,6 @@ interface ControlOptions extends WorkbenchControls {
   publicationMergerSelected: boolean;
   isNodeMergerSelected: boolean;
   nodeMergerTarget: string;
-  restoreUncommittedSteerDrafts: () => void;
 }
 
 // The backend also checks physical path identity (including aliases) at retry.
@@ -50,7 +49,7 @@ function canRetryBesideWorkers(state: Snapshot): boolean {
 
 export function useWorkbenchControls({ state, activity, routeType, selectedNode, selectedState, selectedMerger,
   publicationMergerSelected, isNodeMergerSelected, nodeMergerTarget, active, isPlanning, locked,
-  publishing, publicationFailed, onControl, onOpenApproval, restoreUncommittedSteerDrafts }: ControlOptions) {
+  publishing, publicationFailed, onControl, onOpenApproval }: ControlOptions) {
   // The runtime lock can delay a pause/resume. Reflect the click immediately.
   const [controlPending, setControlPending] = useState<"pause" | "resume" | null>(null);
   useEffect(() => {
@@ -111,7 +110,6 @@ export function useWorkbenchControls({ state, activity, routeType, selectedNode,
     : graphPhase === "awaiting_approval" ? "approval" : state.approved && !publicationWorking ? "execution" : "none";
   const onToggleExecution = () => {
     const action = canContinue ? "resume" : "pause";
-    if (action === "pause") restoreUncommittedSteerDrafts();
     setControlPending(action);
     onControl(action);
   };

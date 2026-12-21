@@ -37,15 +37,16 @@ export { validateMcpServerConfig } from '../pi/packages/coding-agent/src/core/mc
 export { isMcpServerOverride, mcpNamespace } from '../pi/packages/mcp/src/index.ts';
 export { CONFIG_DIR_NAME } from '../pi/packages/coding-agent/src/config.ts';
 export { resolveToCwd } from '../pi/packages/coding-agent/src/core/tools/path-utils.ts';
-import type { AgentSessionEvent, BeforeAgentStartEvent } from '../pi/packages/coding-agent/src/index.ts';
+import type { BeforeAgentStartEvent } from '../pi/packages/coding-agent/src/index.ts';
 import { type AgentSession, SessionManager as SdkSessionManager, DefaultPackageManager as SdkPackageManager,
   getAgentDir } from '../pi/packages/coding-agent/src/index.ts';
 export { getAgentDir };
 export { type ExtensionFactory, type MainOptions, type InlineExtension, type AgentSessionServices,
   type CreateAgentSessionServicesOptions, type CreateAgentSessionFromServicesOptions,
   createAgentSessionFromServices } from '../pi/packages/coding-agent/src/index.ts';
-export { runToolCall } from '../pi/packages/agent/src/index.ts';
-export { NestedCallRecorder, type NestedToolExecutionEvent } from '../pi/packages/coding-agent/src/core/nested-tool-calls.ts';
+export { runToolCall, type AgentToolCall, type AgentToolCallOutcome } from '../pi/packages/agent/src/index.ts';
+import type { NestedToolCallHost } from '../pi/packages/coding-agent/src/core/nested-tool-calls.ts';
+export { NestedCallRecorder } from '../pi/packages/coding-agent/src/core/nested-tool-calls.ts';
 export { combineUsage } from '../pi/packages/coding-agent/src/core/usage-totals.ts';
 import { restoreLegacyPlannerMessage } from './contracts/planner-steer.ts';
 import { join } from 'node:path';
@@ -75,10 +76,14 @@ export async function prepareHostImports() {
   ]);
 }
 
-// AgentSession exposes subscriptions but not a public way to publish an
-// SDK-dispatched child event. Call its fan-out without replacing it.
-export function publishNestedEvent(session: AgentSession, event: AgentSessionEvent) {
-  session['_emit'](event);
+// AgentSession has no public publisher for SDK-dispatched child calls.
+// Keep Pi's extension-before-subscriber order on the originating runner.
+export function nestedEventPublisher(session: AgentSession): NestedToolCallHost['emit'] {
+  const runner = session.extensionRunner;
+  return async event => {
+    await runner.emit(event);
+    session['_emit'](event);
+  };
 }
 
 // Keep private SDK members behind operations with explicit owners. The host
@@ -88,11 +93,14 @@ export type LoadoutOptions = BeforeAgentStartEvent['systemPromptOptions'];
 export function interceptLoadout(session: AgentSession, project: (options: LoadoutOptions) => void) {
   const prepare = session['_preparePromptAndToolLoadout'];
   if (typeof prepare !== 'function') throw new Error('Unsupported Pi Code Mode loadout boundary');
-  session['_preparePromptAndToolLoadout'] = (options, ...rest) => {
+  const intercept: typeof prepare = (options, ...rest) => {
     project(options);
     return prepare.call(session, options, ...rest);
   };
-  return () => { session['_preparePromptAndToolLoadout'] = prepare; };
+  session['_preparePromptAndToolLoadout'] = intercept;
+  return () => {
+    if (session['_preparePromptAndToolLoadout'] === intercept) session['_preparePromptAndToolLoadout'] = prepare;
+  };
 }
 
 export function bindQueuePolling(agent: AgentSession['agent'], policy: {

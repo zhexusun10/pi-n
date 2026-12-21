@@ -1,6 +1,7 @@
 use crate::{
     engine::{PiModelConfig, PiRequest, PiRole},
-    model::{now, Config, EventKind, Execution, ImageAttachment},
+    model::{now, Config, EventKind, Execution, ExecutionFailure, FailureKind, ImageAttachment},
+    process_control::{self, OperationControl},
     workspace::{self, repository_git as git},
 };
 use std::{
@@ -14,7 +15,7 @@ mod publication;
 mod validation;
 pub use publication::publication_workspace;
 pub(crate) use validation::ResolutionError;
-use validation::{persist_output, run_validated_merger};
+use validation::{output_failure, persist_output, run_validated_merger};
 
 /// Git composition is the only Merger responsibility. Environment differences
 /// are handled by Runtime as reuse-or-unbound and never enter this prompt.
@@ -223,7 +224,7 @@ fn finish_merge_checked_paths(
                     "Merge failed patch check:\n{diagnostic}"
                 )));
             }
-            crate::process_control::check_current_owner_stop()?;
+            process_control::check_current_owner_stop_typed().map_err(ResolutionError::Fatal)?;
             git(repository, &["commit", "--no-edit"])?;
         } else {
             // Once MERGE_HEAD has already been committed (either because the
@@ -250,7 +251,7 @@ fn finish_merge_checked_paths(
                 }
             }
             if amend && !git(repository, &["diff", "--cached", "--name-only"])?.is_empty() {
-                crate::process_control::check_current_owner_stop()?;
+                process_control::check_current_owner_stop_typed().map_err(ResolutionError::Fatal)?;
                 git(repository, &["commit", "--amend", "--no-edit"])?;
             }
             // Without a pinned baseline, keep comparing the committed result
@@ -620,8 +621,8 @@ pub(crate) fn resolve_with_merger_for_node_revision(
     mut emit: impl FnMut(EventKind) -> Result<(), String>,
 ) -> Result<(), String> {
     let id = Uuid::new_v4().to_string();
-    let _operation = crate::process_control::OperationControl::reserve_merger(
-        &crate::process_control::current_owner().unwrap_or_default(), &id,
+    let operation = OperationControl::reserve_merger(
+        &process_control::current_owner().unwrap_or_default(), &id,
     )?;
     let canonical = repository.canonicalize().map_err(|e| e.to_string())?;
     let repository = canonical.as_path();
@@ -683,7 +684,7 @@ pub(crate) fn resolve_with_merger_for_node_revision(
         Err(error) => {
             emit(EventKind::MergerFailed {
                 execution_id: id,
-                error: error.clone(),
+                error: ExecutionFailure::new(FailureKind::Persistence, error.clone()),
                 output_bytes: 0,
                 metrics: None,
             })?;
@@ -719,6 +720,7 @@ pub(crate) fn resolve_with_merger_for_node_revision(
         extra_args.push(thinking.as_str());
     }
     let result = run_validated_merger(
+        &operation,
         PiRequest {
             role: PiRole::Merger,
             config: &merger_config,
@@ -767,20 +769,23 @@ pub(crate) fn resolve_with_merger_for_node_revision(
             Ok(())
         },
     );
-    let result = result.and_then(|()| git(repository, &["rev-parse", "HEAD"]));
+    let result = result.and_then(|()| {
+        let head = git(repository, &["rev-parse", "HEAD"])?;
+        if let Some(text) = workspace::commit_summary_record(repository, &before_head, &head) {
+            persist_output(&mut log, text, |text| {
+                emit(EventKind::Output {
+                    execution_id: id.clone(),
+                    text,
+                })
+            }).map_err(output_failure)?;
+        }
+        Ok(head)
+    });
     match &result {
         Ok(head) => {
             eprintln!(
                 "[Pi^n] [Merger] Finished resolving conflicts for '{node}' (HEAD: {head})"
             );
-            if let Some(text) = workspace::commit_summary_record(repository, &before_head, head) {
-                persist_output(&mut log, text, |text| {
-                    emit(EventKind::Output {
-                        execution_id: id.clone(),
-                        text,
-                    })
-                })?;
-            }
             emit(EventKind::MergerFinished {
                 execution_id: id.clone(),
                 head: head.clone(),
@@ -800,13 +805,13 @@ pub(crate) fn resolve_with_merger_for_node_revision(
     }
     if let Ok(bytes) = serde_json::to_vec_pretty(&serde_json::json!({
         "id": id, "name": "merger", "node": node, "cwd": repository,
-        "status": if result.is_ok() { "completed" } else { "failed" }, "error": result.as_ref().err(),
+        "status": if result.is_ok() { "completed" } else { "failed" }, "error": result.as_ref().err().map(ExecutionFailure::as_str),
     })) {
         if let Err(error) = fs::write(directory.join("result.json"), bytes) {
             eprintln!("[Pi^n] [Merger] Cannot write auxiliary result.json for '{node}': {error}");
         }
     }
-    result.map(|_| ())
+    result.map(|_| ()).map_err(ExecutionFailure::into_message)
 }
 
 /// Continue a settled publication Merger conversation. The new execution keeps
@@ -832,7 +837,11 @@ pub fn continue_merger_for_node(
         .as_ref()
         .map(|e| e.exclusions())
         .unwrap_or_default();
+    let operation = OperationControl::reserve_merger(
+        &process_control::current_owner().unwrap_or_default(), &execution.id,
+    )?;
     continue_merger_for_node_scoped(
+        &operation,
         previous,
         execution,
         instruction.into(),
@@ -843,10 +852,12 @@ pub fn continue_merger_for_node(
         &exclusions,
         emit,
     )
+    .map_err(ExecutionFailure::into_message)
 }
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn continue_merger_for_node_scoped(
+    operation: &OperationControl,
     previous: &Execution,
     execution: &Execution,
     instruction: crate::engine::PiPrompt<'_>,
@@ -856,8 +867,8 @@ pub(crate) fn continue_merger_for_node_scoped(
     run_id: Option<&str>,
     exclusions: &[String],
     mut emit: impl FnMut(EventKind) -> Result<(), String>,
-) -> Result<(), String> {
-    let _operation = crate::process_control::OperationControl::begin()?;
+) -> Result<(), ExecutionFailure> {
+    process_control::check_current_owner_stop_typed()?;
     let canonical = Path::new(&execution.worktree)
         .canonicalize()
         .map_err(|e| e.to_string())?;
@@ -954,6 +965,7 @@ pub(crate) fn continue_merger_for_node_scoped(
         extra_args.push(thinking.as_str());
     }
     let result = run_validated_merger(
+        operation,
         PiRequest {
             role: PiRole::Merger,
             config: &merger_config,
@@ -1029,22 +1041,23 @@ pub(crate) fn continue_merger_for_node_scoped(
         },
     );
     let result = result.and_then(|()| {
-        if git_backed {
-            git(repository, &["rev-parse", "HEAD"])
+        let head = if git_backed {
+            git(repository, &["rev-parse", "HEAD"])?
         } else {
             // No Git snapshot exists for this source-direct continuation.
-            Ok(String::new())
+            String::new()
+        };
+        if let Some(text) = workspace::commit_summary_record(repository, &execution.before, &head) {
+            emit(EventKind::Output {
+                execution_id: id.clone(),
+                text,
+            }).map_err(output_failure)?;
         }
+        Ok(head)
     });
     match &result {
         Ok(head) => {
             eprintln!("[Pi^n] [Merger] Continued publication repair (HEAD: {head})");
-            if let Some(text) = workspace::commit_summary_record(repository, &execution.before, head) {
-                emit(EventKind::Output {
-                    execution_id: id.clone(),
-                    text,
-                })?;
-            }
             emit(EventKind::MergerFinished {
                 execution_id: id,
                 head: head.clone(),

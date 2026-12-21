@@ -2,6 +2,7 @@
 //!
 //! Unix uses a process group. Windows uses a Job Object with kill-on-close so
 //! Node, Pi, shells, and their descendants share one lifecycle boundary.
+use crate::model::{ExecutionFailure, FailureKind};
 use std::{
     cell::RefCell,
     collections::{BTreeMap, BTreeSet},
@@ -307,8 +308,9 @@ fn owner_matches_scope(owner: &str, scope: &str) -> bool {
                 .is_some_and(|rest| rest.starts_with(':')))
 }
 
-fn check_owner_stop(owner: &str) -> Result<(), String> {
-    check_paused(owner, &*stopped_owners().lock().map_err(|e| e.to_string())?)?;
+fn check_owner_stop(owner: &str) -> Result<(), ExecutionFailure> {
+    check_paused(owner, &*stopped_owners().lock().map_err(|e| e.to_string())?)
+        .map_err(|message| ExecutionFailure::new(FailureKind::UserPaused, message))?;
     if operations()
         .lock()
         .map_err(|error| error.to_string())?
@@ -320,7 +322,7 @@ fn check_owner_stop(owner: &str) -> Result<(), String> {
                     .is_some_and(|flag| flag.load(Ordering::SeqCst))
         })
     {
-        return Err("Execution cancelled by user".into());
+        return Err(ExecutionFailure::new(FailureKind::UserStopped, "Execution cancelled by user"));
     }
     Ok(())
 }
@@ -333,6 +335,10 @@ fn check_paused(owner: &str, stopped: &BTreeSet<String>) -> Result<(), String> {
 }
 
 pub(crate) fn check_current_owner_stop() -> Result<(), String> {
+    check_current_owner_stop_typed().map_err(ExecutionFailure::into_message)
+}
+
+pub(crate) fn check_current_owner_stop_typed() -> Result<(), ExecutionFailure> {
     OWNER.with(|owner| check_owner_stop(&owner.borrow()))
 }
 
@@ -369,8 +375,12 @@ impl OperationControl {
             active.push(ActiveOperation { owner: owner.to_owned(), merger_id, flag: Arc::downgrade(&cancelled) });
         }
         let control = Self { cancelled };
-        check_owner_stop(owner)?;
+        check_owner_stop(owner).map_err(ExecutionFailure::into_message)?;
         Ok(control)
+    }
+
+    pub(crate) fn cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::SeqCst)
     }
 }
 impl Drop for OperationControl {
@@ -494,7 +504,7 @@ pub fn configure_command(command: &mut Command) {
 }
 
 pub fn track(child: &Child) -> Result<ProcessTree, String> {
-    track_process(child, None)
+    track_process(child, None).map_err(ExecutionFailure::into_message)
 }
 
 /// The caller holds the session gate, if any, from before spawn through
@@ -503,7 +513,14 @@ pub(crate) fn spawn_tracked(
     command: &mut Command,
     session: Option<&str>,
 ) -> Result<(Child, ProcessTree), String> {
-    check_current_owner_stop()?;
+    spawn_tracked_typed(command, session).map_err(ExecutionFailure::into_message)
+}
+
+pub(crate) fn spawn_tracked_typed(
+    command: &mut Command,
+    session: Option<&str>,
+) -> Result<(Child, ProcessTree), ExecutionFailure> {
+    check_current_owner_stop_typed()?;
     let mut child = command
         .spawn()
         .map_err(|error| format!("Cannot start Execution Instance Engine: {error}"))?;
@@ -514,7 +531,7 @@ pub(crate) fn spawn_tracked(
     Ok((child, tree))
 }
 
-fn track_process(child: &Child, session: Option<&str>) -> Result<ProcessTree, String> {
+fn track_process(child: &Child, session: Option<&str>) -> Result<ProcessTree, ExecutionFailure> {
     #[cfg(windows)]
     let leader = child.as_handle().try_clone_to_owned().map_err(|error| {
         format!("Cannot retain Windows process handle for drain: {error}")
@@ -569,7 +586,7 @@ fn track_process(child: &Child, session: Option<&str>) -> Result<ProcessTree, St
 /// accepted. Cancellation then kills it just like a normally spawned agent.
 pub fn assign_to_current_owner(tree: &ProcessTree) -> Result<(), String> {
     let owner = OWNER.with(|owner| owner.borrow().clone());
-    if let Err(error) = reassign_owner(tree, &owner).and_then(|()| check_owner_stop(&owner)) {
+    if let Err(error) = reassign_owner(tree, &owner).and_then(|()| check_current_owner_stop()) {
         tree.terminate();
         return Err(error);
     }
@@ -836,6 +853,11 @@ fn linux_stat_at(directory: &std::path::Path) -> std::io::Result<Option<(u8, Opt
     unreachable!()
 }
 
+#[cfg(unix)]
+const TERMINATION_SIGNAL: libc::c_int = libc::SIGKILL;
+#[cfg(windows)]
+const TERMINATION_CODE: u32 = 1;
+
 fn request_termination(boundary: &ProcessBoundary) -> std::io::Result<()> {
     boundary.stopping.store(true, Ordering::SeqCst);
     if boundary.terminated.load(Ordering::SeqCst) || boundary.drained.load(Ordering::SeqCst) {
@@ -849,7 +871,7 @@ fn request_termination(boundary: &ProcessBoundary) -> std::io::Result<()> {
             .ok_or_else(|| {
                 std::io::Error::new(std::io::ErrorKind::InvalidInput, "Invalid process group ID")
             })?;
-        if unsafe { libc::kill(-pid, libc::SIGKILL) } != 0 {
+        if unsafe { libc::kill(-pid, TERMINATION_SIGNAL) } != 0 {
             let error = std::io::Error::last_os_error();
             if !no_signalable_members(&error) {
                 return Err(std::io::Error::new(
@@ -862,7 +884,7 @@ fn request_termination(boundary: &ProcessBoundary) -> std::io::Result<()> {
     }
     #[cfg(windows)]
     unsafe {
-        if TerminateJobObject(boundary.job as RawHandle, 1) == 0 {
+        if TerminateJobObject(boundary.job as RawHandle, TERMINATION_CODE) == 0 {
             return Err(std::io::Error::last_os_error());
         }
     }
@@ -985,6 +1007,27 @@ impl ProcessTree {
     /// Remember confirmed emptiness, so cleanup never signals a reused PGID.
     pub fn mark_reaped_if_empty(&self) {
         let _ = self.0.boundary.observe_drain();
+    }
+
+    // A reservation can be cancelled after Pi has failed independently. Only
+    // attribute our own termination to it, before drain or output callbacks.
+    pub(crate) fn interruption_kind(
+        &self,
+        operation: &OperationControl,
+        status: std::process::ExitStatus,
+    ) -> Option<FailureKind> {
+        #[cfg(unix)]
+        let killed = {
+            use std::os::unix::process::ExitStatusExt;
+            status.signal() == Some(TERMINATION_SIGNAL)
+        };
+        #[cfg(windows)]
+        let killed = status.code() == Some(TERMINATION_CODE as i32);
+        if killed && self.0.boundary.stopping.load(Ordering::SeqCst) && operation.cancelled() {
+            Some(FailureKind::UserStopped)
+        } else {
+            status.code().is_none().then_some(FailureKind::ProcessInterrupted)
+        }
     }
 
     pub(crate) fn is_stopping(&self) -> bool {

@@ -3,11 +3,10 @@ import type { usePlannerLifecycle } from "../../hooks/usePlannerLifecycle";
 import { useStableCallback } from "../../hooks/useStableCallback";
 import { t, localizeError } from "../../i18n";
 import { selectedMergerNode } from "../../lib/graphNodeIdentity";
-import { nextSteerPosition } from "../../lib/steerPositions";
-import { plannerSteerOwner, plannerSteerReceipt } from "../../lib/steerDelivery";
+import { plannerSteerOwner, plannerSteerReceipt, recordedMessageLookup } from "../../lib/steerDelivery";
 import { createUuid } from "../../lib/uuid";
-import type { QueuedMessageSelection } from "../../services/composerDrafts";
-import { ApiRequestError } from "../../services/apiClient";
+import type { QueueOwner, QueuedMessageSelection } from "../../services/composerDrafts";
+import { ApiRequestError, CompletedWithoutResultError } from "../../services/apiClient";
 import { runtimeService } from "../../services/runtime";
 import { dispatchTiming } from "../../services/turnTiming";
 import type { ChatMessage, FileAttachment, ImageAttachment, Snapshot } from "../../types";
@@ -24,7 +23,7 @@ export function useMessageActions(state: Snapshot, operations: RunOperations, pl
   const { goal, setGoal, routeType, selected, selectedMergerId, setSelectedMergerId, publishing, publicationFailed,
     isPlanning, backendPlanning, recoveredPlanning, active, plannerRunId, stream, setPlannerStream } = planner;
   const { sessionEntries, setSessionEntries, effectiveMessages, messagesByRunRef, setEditingMessage,
-    setEditPrefillText, setRevertedPlannerSteers, handleCancelEditMessage } = session;
+    setEditPrefillText, revertPlannerSteer, handleCancelEditMessage } = session;
 
   const handleSendMessage = (
     val: string,
@@ -73,9 +72,6 @@ export function useMessageActions(state: Snapshot, operations: RunOperations, pl
         ...(!plannerSteer ? { steerRequestId: id } : {}),
         ...(plannerSteer ? { plannerSteerId: id, plannerSteerStatus: "submitting" as const } : {}),
       };
-      if (delivery === "steered" && executionId) {
-        Object.assign(message, nextSteerPosition(state.events, sessionEntries, executionId, message));
-      }
       setSessionEntries(prev => [...(prev.length ? prev : effectiveMessages), message]);
       setEditingMessage(null);
       setEditPrefillText("");
@@ -94,6 +90,21 @@ export function useMessageActions(state: Snapshot, operations: RunOperations, pl
       if (live.runId === message.runId && live.items.some(item => item.id === message.id)) {
         setPlannerStream(prev => ({ ...prev, items: prev.items.filter(item => item.id !== message.id) }));
       }
+    };
+    // A lost response can race admission. Read back once, never resubmit;
+    // absence from this snapshot is not proof that the writer rejected it.
+    const readBack = async (runId: string) => {
+      try {
+        const snapshot = await runtimeService.snapshotForRun(runId);
+        if (snapshot.runId !== runId) return;
+        operations.applyForegroundSnapshot(snapshot, generation, true);
+        return snapshot;
+      } catch { return; }
+    };
+    const uncertain = (error: unknown) => error instanceof CompletedWithoutResultError ||
+      (error instanceof Error && "outcomeUnknown" in error && error.outcomeUnknown === true);
+    const reportUnknown = (error: unknown) => {
+      if (isCurrent()) setError(t("送达状态未知，请检查对话后再重试：{0}", localizeError(error instanceof Error ? error.message : String(error))));
     };
     const submitNodeMessage = (action: "steer" | "intervene" | "continue_merger", message: ChatMessage, executionId?: string, nodeOverride?: string, onAccepted?: (snapshot: Snapshot) => void) => run(async () => {
       const resolvedNode = nodeOverride ?? targetNodeName;
@@ -133,12 +144,20 @@ export function useMessageActions(state: Snapshot, operations: RunOperations, pl
         }
         // Passive input must not wake a paused Run. For other instructions,
         // resume is best-effort: failure cannot undo the accepted message.
-        const accepted = [...receipt.events].reverse().find(event => event.request_id === message.steerRequestId) ?? receipt.events.at(-1);
-        const queuedOnly = accepted?.type === "node_messaged" && accepted.queued;
-        const snapshot = queuedOnly ? receipt : await resumeAcceptedConversation(receipt, generation);
+        // The Merger continuation commits an anonymous opening, not a live
+        // request. Retire this exact optimistic copy on its own response.
+        if (action === "continue_merger") removeMessage(message);
+        const accepted = recordedMessageLookup(receipt.events)(message);
+        const resume = action === "continue_merger" || (accepted && !(accepted.type === "node_messaged" && accepted.queued));
+        const snapshot = resume ? await resumeAcceptedConversation(receipt, generation) : receipt;
         if (isCurrent()) onAccepted?.(snapshot);
         return true;
       } catch (error) {
+        if (uncertain(error)) {
+          const snapshot = await readBack(state.runId);
+          if (!snapshot || !recordedMessageLookup(snapshot.events)(message)) reportUnknown(error);
+          return true;
+        }
         removeMessage(message);
         throw error;
       } finally {
@@ -198,81 +217,48 @@ export function useMessageActions(state: Snapshot, operations: RunOperations, pl
       // Pending steer is presentation state, not a Pi user turn. Inserting it
       // into the stream here would reorder output and close ongoing thinking.
       const message = recordMessage(displayMsg, undefined, undefined, true);
-      // A steer the send did not hand to the Planner belongs to the composer:
-      // drop the card, keep the failure reason, and remember the request ID so
-      // the durable submission cannot render the same instruction a second
-      // time beside the draft it was returned to.
-      const revertToComposer = (reason: string) => {
-        const requestId = message.plannerSteerId;
-        removeMessage(message);
-        if (requestId) setRevertedPlannerSteers(prev => prev.has(requestId) ? prev : new Set([...prev, requestId]));
-        setError(reason);
-        return false;
-      };
-      // A thrown request proves nothing on its own. Only the durable log knows
-      // whether the Planner holds this instruction; an unreadable log keeps the
-      // card, because preserving an uncertain copy is safer than a second copy
-      // that could be sent again.
-      const recoverPlannerSteer = async (runId: string, requestId?: string) => {
-        if (!requestId) return plannerSteerReceipt([]);
-        try {
-          const snapshot = await runtimeService.snapshotForRun(runId);
-          return plannerSteerReceipt(snapshot.events ?? [], requestId);
-        } catch {
-          return null; // An unreadable log is not proof of either acceptance or rejection.
-        }
-      };
       return run(async () => {
+        let snapshot: Snapshot | undefined;
+        let failure: unknown;
         try {
-          const snapshot = await runtimeService.control(options?.interrupt ? "interrupt_steer_planner" : "steer_planner", {
+          snapshot = await runtimeService.control(options?.interrupt ? "interrupt_steer_planner" : "steer_planner", {
             runId: planningRunId, instruction: text, streamingBehavior: options?.mode, literalSlash: options?.literalSlash,
             images: options?.images, requestId: message.plannerSteerId,
           });
-          const receipt = plannerSteerReceipt(snapshot.events ?? [], message.plannerSteerId);
-          const owner = plannerSteerOwner(receipt);
-          if (owner === "pending") {
-            noteRunMessage(planningRunId, snapshot.config?.repository || state.config?.repository || config.repository);
-          }
-          // Retire only the optimistic card when detached. The receipt still
-          // decides whether the originating composer should clear its draft.
-          if (!isCurrent()) { removeMessage(message); return owner === "pending"; }
-          // A rejected or unrecorded submission never became a Planner turn, so
-          // it is still the user's draft rather than a delivered message.
-          if (owner === "composer") {
-            return revertToComposer(receipt.error
-              ? t("提交失败：{0}", localizeError(receipt.error))
-              : t("Planner 未接收这条消息，请检查后重试。"));
-          }
-          setSessionEntries(prev => prev.map(entry => entry.id === message.id
-            ? { ...entry, plannerSteerStatus: receipt.status, plannerSteerError: receipt.error } : entry));
-          return true;
+          if (snapshot.runId !== planningRunId) throw new Error(t("执行记录与请求不匹配"));
+          operations.applyForegroundSnapshot(snapshot, generation, true);
         } catch (error) {
-          const failure = error instanceof Error ? error.message : String(error);
-          if (error instanceof ApiRequestError && error.code === "PLANNER_INACTIVE") {
+          // An expired attempt isn't permission to launch another one.
+          if (error instanceof ApiRequestError && !uncertain(error)) {
             removeMessage(message);
-            if (!isCurrent()) return false;
-            return startPlanGoal(text, options, "graph", planningRunId, false, undefined, true).accepted;
+            throw error;
           }
-          // The response proves neither delivery nor rejection, so let the
-          // durable log decide who owns the instruction: a request the log
-          // records stays a card (and is never resent), one it never recorded
-          // is still the user's draft.
-          const durable = await recoverPlannerSteer(planningRunId, message.plannerSteerId);
-          const recorded = durable !== null && plannerSteerOwner(durable) === "pending";
-          if (!isCurrent()) { removeMessage(message); return recorded; }
-          if (recorded && durable?.status && durable.status !== "submitted" && durable.status !== "unknown") {
-            setSessionEntries(prev => prev.map(entry => entry.id === message.id
-              ? { ...entry, plannerSteerStatus: durable.status, plannerSteerError: durable.error } : entry));
-            return true;
-          }
-          if (!durable || recorded) {
-            setSessionEntries(prev => prev.map(entry => entry.id === message.id
-              ? { ...entry, plannerSteerStatus: "unknown", plannerSteerError: durable?.error ?? failure } : entry));
-            setError(t("送达状态未知，请检查对话后再重试：{0}", localizeError(durable?.error ?? failure)));
-            return true;
-          }
-          return revertToComposer(t("提交失败：{0}", localizeError(durable.error ?? failure)));
+          failure = error;
+          snapshot = await readBack(planningRunId);
         }
+        const id = message.plannerSteerId;
+        const receipt = plannerSteerReceipt((snapshots.latest(planningRunId) ?? snapshot)?.events ?? [], id);
+        if (!receipt.recorded) {
+          const markUnknown = (entries: ChatMessage[]) => entries.map(entry => entry.id === message.id
+            ? { ...entry, plannerSteerStatus: "unknown" as const } : entry);
+          const cached = messagesByRunRef.current.get(planningRunId);
+          if (cached) messagesByRunRef.current.set(planningRunId, markUnknown(cached));
+          if (snapshots.getView().runId === planningRunId) setSessionEntries(markUnknown);
+          reportUnknown(failure ?? t("执行记录与请求不匹配"));
+          return true;
+        }
+        if (plannerSteerOwner(receipt) === "composer") {
+          removeMessage(message);
+          if (id) revertPlannerSteer(planningRunId, id);
+          if (isCurrent()) setError(receipt.error ? t("提交失败：{0}", localizeError(receipt.error))
+            : t("Planner 未接收这条消息，请检查后重试。"));
+          return false;
+        }
+        noteRunMessage(planningRunId, snapshot?.config?.repository || state.config?.repository || config.repository);
+        // The committed event is the only status. Local rows just bridge the
+        // visible handoff to Pi's stream, never override a later receipt.
+        if (!isCurrent()) removeMessage(message);
+        return true;
       }, { acceptWhenDetached: true });
     }
     // A persisted compile/Planner Run is still the same conversation even when
@@ -297,11 +283,10 @@ export function useMessageActions(state: Snapshot, operations: RunOperations, pl
     active: active || isPlanning || backendPlanning, foregroundGeneration, acceptConversationSnapshot, resumeAcceptedConversation,
   });
 
-  const withdrawMessages = async (node: string | undefined, requestId: string, queued?: QueuedMessageSelection) => {
-    const { runId } = state;
+  const withdrawMessages = async (owner: QueueOwner, requestId: string, queued?: QueuedMessageSelection) => {
+    if (owner.runId !== state.runId) throw new Error(t("执行记录与请求不匹配"));
     const generation = foregroundGeneration.current;
-    const result = await runtimeService.withdrawMessages(runId, node, requestId, queued);
-    if (result.snapshot.runId !== runId) throw new Error(t("执行记录与请求不匹配"));
+    const result = await runtimeService.withdrawMessages(owner, requestId, queued);
     operations.applyForegroundSnapshot(result.snapshot, generation, true);
     return result.messages;
   };

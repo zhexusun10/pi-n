@@ -101,24 +101,33 @@ export function* plannerUserRows(lines: readonly string[], receipts?: LegacyPlan
   const started = new Set<string>();
   let pendingStart = false;
   let segmentStart = 0;
+  let source: string | undefined;
+  let opening = false;
   let bounds: LegacyPlannerSteers | undefined;
   for (const [line, raw] of lines.entries()) {
     if (raw.startsWith('{"type":"pi_n_planning_source"')) {
       pendingStart = false;
       started.clear();
       segmentStart = line;
-      bounds = undefined;
-      if (receipts) {
-        try { bounds = receipts[JSON.parse(raw).planningId]; }
-        catch { /* An incomplete source cannot establish a delivery. */ }
-      }
+      source = undefined;
+      opening = false;
+      try {
+        const marker = JSON.parse(raw);
+        if (typeof marker.planningId === "string") source = marker.planningId;
+        opening = !!source && marker.startOffset === 0;
+      } catch { /* An incomplete source cannot establish a delivery. */ }
+      bounds = source ? receipts?.[source] : undefined;
       continue;
     }
-    if (!raw.includes('"user"')) continue;
+    if (!raw.includes('"user"') && !(opening && raw.includes('"assistant"'))) continue;
     let event;
     try { event = JSON.parse(raw); }
     catch { continue; } // A paged or live line may still be incomplete.
-    if (event?.message?.role !== "user" || !["message_start", "message_end", "message"].includes(event.type)) continue;
+    if (!["message_start", "message_end", "message"].includes(event?.type)) continue;
+    // A resumed attempt may start with a reply. As in planner_user_frames,
+    // a later extension user cannot be that attempt's opening.
+    if (event.message?.role === "assistant") opening = false;
+    if (event.message?.role !== "user") continue;
     const message = restoreLegacyPlannerMessage(event.message, bounds);
     const id = message.id;
     if (event.type === "message_end") {
@@ -129,8 +138,10 @@ export function* plannerUserRows(lines: readonly string[], receipts?: LegacyPlan
     } else if (event.type === "message_start") {
       pendingStart = true;
       if (id) started.add(id);
-    }
+    } else pendingStart = false;
     const timestamp = typeof message.timestamp === "number" ? message.timestamp : undefined;
-    yield { line, segmentStart, timestamp, content: message.content, steerId: plannerMessageSteerId(message) };
+    const steerId = plannerMessageSteerId(message);
+    yield { line, segmentStart, source, opening: opening && !steerId, timestamp, content: message.content, steerId };
+    opening = false;
   }
 }

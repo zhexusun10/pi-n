@@ -7,6 +7,11 @@ import { SettingsManager } from '../pi/packages/coding-agent/src/core/settings-m
 import { DefaultResourceLoader } from '../pi/packages/coding-agent/src/core/resource-loader.ts';
 import { retryDelayMs, isRetryableAssistantError } from '../pi/packages/ai/src/utils/retry.ts';
 import { fauxAssistantMessage } from '../pi/packages/ai/src/index.ts';
+import { createHarness as createSdkHarness } from '../pi/packages/coding-agent/test/suite/harness.ts';
+import { bindHostSession } from '../engine/host-session.ts';
+import { createCodemodeExtension } from '../engine/pi-compat.ts';
+import { rpcQueueExtension } from '../engine/rpc-extensions.ts';
+import { scriptToolOwner } from '../engine/tool-registry.ts';
 import { createHarness } from './fixtures/pi-session.ts';
 
 test('an extension name cannot claim a host retry budget', async t => {
@@ -20,25 +25,77 @@ test('an extension name cannot claim a host retry budget', async t => {
 });
 
 test('one session disposer retires retries and RPC ownership across mode changes', async t => {
-  const { sessionFor } = await import('../engine/session-owner.ts');
   const { boundToolExecution } = await import('../engine/tool-execution.ts');
   const retry = { enabled: false, provider: { maxRetries: 4 } };
-  const host = await createHarness({ host: { retries: true, transport: 'rpc' }, settings: { retry } });
-  t.after(host.cleanup);
-  const { session, sessionManager, settingsManager } = host;
-  const dispose = session.dispose;
+  const sdk = await createSdkHarness({ settings: { retry }, extensionFactories: [createCodemodeExtension()] });
+  t.after(sdk.cleanup);
+  const { session, settingsManager } = sdk;
+  const native = session.reload;
+  bindHostSession(session, { retries: true, transport: 'rpc' });
+  const { dispose, reload } = session;
+  assert.notEqual(reload, native);
+  bindHostSession(session);
+  await session.reload({ beforeSessionStart() { assert.fail('Pi has not started extensions yet'); } });
+  assert.deepEqual(settingsManager.getSettings().retry, retry);
+  const registry = session.extensionRunner.getModelRegistry();
   for (const mode of ['rpc', 'print', 'rpc'] as const) {
     await session.bindExtensions({ mode });
-    assert.equal(sessionFor(sessionManager), session);
+    assert.equal(scriptToolOwner(registry), 'extension');
     assert.equal(session.dispose, dispose);
+    assert.equal(session.reload, reload);
     assert.equal(!!boundToolExecution(session), mode === 'rpc');
     assert.equal(settingsManager.getProviderRetrySettings().maxRetries, 0);
   }
   // Direct SDK disposal has no session_shutdown extension callback.
   session.dispose();
-  assert.equal(sessionFor(sessionManager), undefined);
+  assert.equal(session.reload, native);
+  assert.equal(Object.hasOwn(session, 'reload'), false);
+  await assert.rejects(reload(), /closed session/);
+  assert.equal(scriptToolOwner(registry), undefined);
   assert.equal(boundToolExecution(session), undefined);
   assert.deepEqual(settingsManager.getSettings().retry, retry);
+});
+
+test('reusing a manager does not transfer queue or retry ownership between runners', async t => {
+  const { executionRetryPolicy } = await import('../engine/retry-policy.ts');
+  const settings = { retry: { enabled: false }, steeringMode: 'one-at-a-time', followUpMode: 'one-at-a-time' } as const;
+  const extensionFactories = [executionRetryPolicy, rpcQueueExtension];
+  const host = { retries: true };
+  const old = await createHarness({ host, settings, extensionFactories });
+  t.after(old.cleanup);
+  await old.session.bindExtensions({ mode: 'rpc' });
+  const { sessionManager } = old;
+  const current = await createHarness({ host, settings, sessionManager,
+    extensionFactories: [...extensionFactories, createCodemodeExtension()] });
+  t.after(current.cleanup);
+  await current.session.bindExtensions({ mode: 'rpc' });
+  const sdk = await createSdkHarness({ sessionManager, settings, extensionFactories });
+  t.after(sdk.cleanup);
+  await sdk.session.bindExtensions({ mode: 'rpc' });
+  assert.equal(sdk.session.steeringMode, settings.steeringMode);
+  await sdk.session.bindExtensions({ mode: 'print' });
+  await sdk.session.extensionRunner.emit({ type: 'session_shutdown', reason: 'quit' });
+  assert.equal(sdk.settingsManager.getRetryEnabled(), false);
+  assert.equal(current.session.steeringMode, 'all');
+  assert.equal(current.settingsManager.getRetryEnabled(), true);
+
+  await old.session.bindExtensions({ mode: 'print' });
+  assert.equal(old.session.steeringMode, settings.steeringMode);
+  assert.equal(current.session.steeringMode, 'all');
+  await old.session.extensionRunner.emit({ type: 'session_shutdown', reason: 'quit' });
+  assert.equal(old.settingsManager.getRetryEnabled(), false);
+  const registry = current.session.extensionRunner.getModelRegistry();
+  assert.equal(scriptToolOwner(old.session.extensionRunner.getModelRegistry()), undefined);
+  assert.equal(scriptToolOwner(sdk.session.extensionRunner.getModelRegistry()), undefined);
+  old.session.dispose();
+  assert.equal(current.settingsManager.getRetryEnabled(), true);
+  assert.equal(scriptToolOwner(registry), 'extension');
+  await current.session.bindExtensions({ mode: 'print' });
+  assert.equal(current.session.steeringMode, settings.steeringMode);
+  await current.session.extensionRunner.emit({ type: 'session_shutdown', reason: 'quit' });
+  assert.equal(current.settingsManager.getRetryEnabled(), false);
+  current.session.dispose();
+  assert.equal(scriptToolOwner(registry), undefined);
 });
 
 test('saving unrelated settings during a failing request preserves the host retry budget', async t => {
@@ -78,7 +135,9 @@ test('saving unrelated settings during a failing request preserves the host retr
   assert.deepEqual(settingsManager.getSettings().retry, retry);
 });
 
-test('an unsuccessful initial bind cannot release retries adopted by a concurrent rebind', async t => {
+for (const shutdown of [false, true]) test(shutdown
+  ? 'rollback after shutdown cannot release a later retry installation'
+  : 'an unsuccessful initial bind cannot release retries adopted by a concurrent rebind', async t => {
   const { boundToolExecution } = await import('../engine/tool-execution.ts');
   const { executionRetryPolicy } = await import('../engine/retry-policy.ts');
   const entered = Promise.withResolvers<void>();
@@ -96,6 +155,10 @@ test('an unsuccessful initial bind cannot release retries adopted by a concurren
   const { session, settingsManager } = h;
   const initial = session.bindExtensions({ mode: 'rpc' });
   await entered.promise;
+  if (shutdown) {
+    await session.extensionRunner.emit({ type: 'session_shutdown', reason: 'quit' });
+    assert.equal(settingsManager.getRetryEnabled(), false);
+  }
   await session.bindExtensions({ mode: 'rpc' });
   session.extensionRunner.reportUnhandledMcpServers = () => { throw new Error('first bind failed'); };
   finish.resolve();

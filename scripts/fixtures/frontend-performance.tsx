@@ -104,7 +104,7 @@ function MessageProjectionFixture() {
     { sequence: 1, timestamp: 1, type: "steered", node: "a", execution_id: "execution", instruction: "keep" },
   ] });
   const index = React.useMemo(() => indexExecutionEvents(state.events), [state.events]);
-  const [stable] = useState(() => ({ effectiveMessages: [], rolledBackSteerKeys: new Set<string>() }));
+  const [stable] = useState(() => ({ effectiveMessages: [] }));
   const { nodeTurns, execution } = useSelectedNodeState({ ...stable, state, index, selected: "a", selectedMergerId: "",
     attemptId: "", pendingRequest: false, compactingAttempts: {}, config: defaultConfig, envOverrides: {} });
   audit.message = nodeTurns[0]?.steerMessages?.[0];

@@ -46,12 +46,11 @@ impl Runtime {
                 execution_id,
                 output_bytes: 0,
                 metrics: None,
-                error: if publication_merge {
+                error: ExecutionFailure::new(FailureKind::HostInterrupted, if publication_merge {
                     "Merger interrupted; inspect the merge and retry publication."
                 } else {
                     "Merger interrupted; inspect the node worktree and rerun or resolve it."
-                }
-                .into(),
+                }),
             })?;
         }
         if matches!(self.state.phase.as_str(), "publishing" | "merging") {

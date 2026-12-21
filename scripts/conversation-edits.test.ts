@@ -4,6 +4,10 @@ import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { runtimeService } from "../src/services/runtime.ts";
 import { useConversationEdits } from "../src/hooks/useConversationEdits.ts";
+import { plannerHistoryMessage } from "../src/services/plannerUserTurns.ts";
+import { freshSegmentState } from "../src/services/planningSegments.ts";
+import { parseTranscriptChunkLines } from "../src/services/transcriptParser.ts";
+import { applyHydratedCardPatches, extractHydratedCardPatches } from "../src/services/cardHydration.ts";
 import { defaultConfig, emptySnapshot, type Execution, type ImageAttachment } from "../src/types.ts";
 
 type Options = Parameters<typeof useConversationEdits>[0];
@@ -71,6 +75,56 @@ test("Planner edits and version switches keep the selected turn's slash intent o
       assert.deepEqual(launches, [literal ?? true]);
     }
   }
+});
+
+test("editing an untagged Planner extension row sends its original byte cursor after summary or card hydration", async t => {
+  const graph = { ...state, planType: "graph" as const, planningId: "later" };
+  const user = { role: "user", content: "Original", timestamp: 42 };
+  const line = (row: object) => JSON.stringify(row);
+  const opening = line({ type: "message_start", message: user });
+  const detail = { type: "message_end", message: { role: "assistant",
+    content: [{ type: "thinking", thinking: "中文🚀".repeat(100) }] } };
+  const range = [Buffer.byteLength(opening + "\n"), Buffer.byteLength(opening + "\n" + line(detail) + "\n")];
+  const projected = [opening, line({ ...detail, piNRawRange: range, message: { role: "assistant",
+    content: [{ type: "thinking", thinking: "", piNBodyOmitted: true }] } }),
+    line({ type: "message_start", piNByteOffset: range[1], message: user })];
+  const calls: unknown[] = [];
+  t.mock.method(globalThis, "fetch", async (url: string, init: RequestInit) => {
+    assert.ok(url.endsWith("/edit_planner"));
+    calls.push(JSON.parse(String(init.body)));
+    return Response.json({ result: { ...graph, events: [
+      { type: "planner_conversation_edited", sequence: 3, timestamp: 50, first_turn: false,
+        old_instruction: user.content, instruction: "replacement", planner_cut: {
+          prefix: { planning_id: "earlier", end_offset: range[1] }, removed_input_sequences: [], removed_planning_ids: [],
+        } },
+    ] } });
+  });
+  for (const projection of ["summary", "cards"] as const) {
+    const segment = freshSegmentState({ source: "earlier", startOffset: 0, text: projected.join("\n") });
+    const { currentItems } = parseTranscriptChunkLines(projected, [], new Map(), segment,
+      { showUserTurns: true, skipFirstUser: false });
+    const patches = extractHydratedCardPatches(line({ ...detail, piNRawRange: range }), currentItems, segment.source);
+    const rows = applyHydratedCardPatches(currentItems, patches);
+    assert.equal(rows[1].content, detail.message.content[0].thinking);
+    const end = range[1] + Buffer.byteLength(opening + "\n");
+    const selected = plannerHistoryMessage(graph.runId, rows[2], new Map([[segment.source,
+      { text: segment.text, start: 0, end, total: end, settled: true, projection }]]));
+    const { actions, effects } = fixture({ state: graph, routeType: "graph" });
+    assert.equal(await actions.handleEditMessageSubmit(selected, "replacement"), true);
+    assert.equal(effects.filter(step => step === "plan").length, 1);
+    assert.deepEqual(calls.at(-1), { runId: graph.runId, planningId: "earlier", userTurnOffset: range[1],
+      messageTimestamp: 42, oldText: "Original", instruction: "replacement", hasImages: false, compact: true, detail: "metadata" });
+  }
+});
+
+test("a missing or stale Planner edit receipt cannot roll back the conversation or launch the replacement", async t => {
+  const graph = { ...state, planType: "graph" as const, planningId: "plan", events: [
+    { type: "planner_conversation_edited", sequence: 3, timestamp: 10, first_turn: true, instruction: "Replacement" },
+  ] };
+  t.mock.method(runtimeService, "editPlanner", async () => graph);
+  const { actions, effects } = fixture({ state: graph, routeType: "graph" });
+  assert.equal(await actions.handleEditMessageSubmit(message, "Replacement"), false);
+  assert.ok(!effects.some(step => ["messages", "goal", "plan", "cancel"].includes(step)));
 });
 
 test("an accepted branch updates its turn without waiting for a paused Run to resume", async t => {

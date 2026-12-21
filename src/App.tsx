@@ -115,7 +115,7 @@ export default function App() {
     ? { runId: state.runId, inherited, branch: conversation.branchRun, allowCompile: !hideCompileMode }
     : inherited ? { runId: state.runId, inherited } : null,
     [state.planType, state.runId, inherited, conversation.branchRun, hideCompileMode]);
-  const graph = useGraphActions(state, planner, operations);
+  const graph = useGraphActions(state, planner, operations, session.composerDrafts);
   const { startPlanGoal, handlePlanGoal, continuePlanner } = usePlannerLifecycle({
     state, operations, planner, session, isBootstrapReady, envOverrides,
   });
@@ -412,11 +412,9 @@ export default function App() {
                     onCancelEditMessage={session.handleCancelEditMessage}
                     onEditMessageSubmit={messages.edit}
                     onSwitchMessageVersion={messages.switchVersion}
-                    rolledBackSteerKeys={session.rolledBackSteerKeys}
                     revertedPlannerSteerIds={session.revertedPlannerSteers}
-                    onRollbackSteers={session.handleRollbackSteers}
                     onWithdrawMessages={messages.withdrawMessages}
-                    onInterrupt={planner.handleInterrupt}
+                    onInterrupt={graph.interrupt}
                     isPlanning={isPlanning || backendPlanning || !!recoveredPlanning}
                     stream={planner.stream}
                     recoveredPlanningId={recoveredPlanning?.planningId || (!isPlanning && backendPlanning ? (state.planningId || state.planning?.planningId) : undefined)}

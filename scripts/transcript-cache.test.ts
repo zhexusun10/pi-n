@@ -7,7 +7,7 @@ import { ExecutionTranscript, executionTranscriptCache } from "../src/components
 import { VirtualizedTranscript } from "../src/components/VirtualizedTranscript.tsx";
 import { PlannerTranscript } from "../src/components/PlannerTranscript.tsx";
 import { ConversationBranches } from "../src/components/ConversationBranches.ts";
-import { parseTranscriptChunkLines, type ParseTranscriptChunkState } from "../src/services/transcriptParser.ts";
+import { parsePrependedTranscriptChunk, parseTranscriptChunkLines, type ParseTranscriptChunkState } from "../src/services/transcriptParser.ts";
 import { FOLDED_CARD_HEIGHT } from "../src/services/transcriptLayout.ts";
 import { planningTranscript } from "../src/services/planningTranscript.ts";
 import { plannerBranch } from "../src/lib/plannerHistory.ts";
@@ -302,6 +302,48 @@ test("Planner revisions are independently reused and scoped to their Conversatio
   } finally { planningTranscriptCache.clear(); }
 });
 
+test("an unavailable Planner prefix cannot read, compose or re-cache the abandoned assistant tail", async t => {
+  const read = t.mock.method(runtimeService, "getPlanningOutput", async () => { throw new Error("unexpected log read"); });
+  const { signal } = new AbortController();
+  const source = (...ends: (number | undefined)[]) => planningTranscript("cut-run", ["plan", "removed"], {
+    livePlanningId: "plan", branch: plannerBranch(ends.map(end_offset => ({
+      type: "planner_conversation_edited", old_instruction: "Repeat", planner_cut: {
+        removed_planning_ids: ["removed"], removed_input_sequences: [2],
+        prefix: { planning_id: "plan", request_id: "queued", end_offset },
+      },
+    }))),
+  });
+  const text = assistantEnd("discarded answer");
+  const start = 10_000, end = start + utf8Bytes(text);
+  const original = source(), missing = source(500, undefined), shorter = source(500, 120);
+  assert.equal(new Set([original.key, missing.key, shorter.key, source(0).key]).size, 4);
+  assert.deepEqual(missing.planningIds, ["plan"]);
+  assert.equal(missing.activeLiveId, undefined);
+  assert.equal(missing.fixed("plan"), true);
+  try {
+    for (const projection of [undefined, "summary", "cards"] as const) {
+      const window = { text, start, end, total: end, settled: true, projection };
+      original.store("plan", window);
+      const segments = new Map([["plan", window], ["removed", window]]);
+      for (const transcript of [missing, shorter]) {
+        assert.equal(transcript.cachedOutput(), "");
+        assert.equal(transcript.compose(segments), "");
+        transcript.store("plan", window);
+        transcript.store("removed", window);
+        assert.equal(transcript.cached("plan", projection), null);
+        assert.equal(transcript.cached("removed", projection), null);
+        assert.equal(transcript.initial("plan", true)?.text ?? "", "");
+      }
+      const page = await missing.read("plan", { signal, projection, offset: start });
+      assert.deepEqual([page.content, page.nextOffset, page.totalBytes, page.complete, page.running], ["", 0, 0, true, false]);
+      assert.equal(original.cached("plan", projection)?.text, text, "the original trace is unchanged");
+    }
+    await assert.rejects(missing.hydrate("plan", [[0, 1]], signal));
+    await assert.rejects(missing.read("removed", { signal }));
+    assert.equal(read.mock.callCount(), 0);
+  } finally { invalidateTranscriptCaches("cut-run"); }
+});
+
 test("Planner prefix windows keep raw offsets across projections, paging, card hydration and cache reuse", async () => {
   const source = (end_offset: number) => planningTranscript("run", ["p1"], { livePlanningId: "p1", branch: plannerBranch([
     { type: "planner_conversation_edited", planner_cut: { removed_planning_ids: [], removed_input_sequences: [],
@@ -327,8 +369,12 @@ test("Planner prefix windows keep raw offsets across projections, paging, card h
       const older = await transcript.read("p1", { signal, projection, before: 120 });
       assert.deepEqual([older.totalBytes, older.nextOffset, older.complete], [500, 120, false]);
       transcript.store("p1", { text: page.content, start: 0, end: 500, total: 500, settled: true, projection });
-      assert.equal(source(500).cached("p1", projection)?.text, "小");
-      assert.equal(source(120).cached("p1", projection), null);
+      const mounted = source(500).cached("p1", projection)!;
+      assert.equal(mounted.text, "小");
+      const shorter = source(120);
+      assert.equal(shorter.compose(new Map([["p1", mounted]])), "", "projected bytes cannot prove a raw boundary");
+      shorter.store("p1", mounted);
+      assert.equal(shorter.cached("p1", projection), null);
       assert.equal(planningTranscript("run", ["p1"]).cached("p1", projection), null);
     }
     assert.equal((await source(0).read("p1", { signal, projection: "cards" })).totalBytes, 0);
@@ -669,6 +715,18 @@ test("repeated user rows retain distinct absolute UTF-8 cursors in full and page
       ? [utf8Bytes(prefix), utf8Bytes(prefix + first)] : [offset]);
     assert.ok(rows.every(row => row.images?.length === 1 && row.images[0].data === image.data), 'retained prefix rows keep their image payloads');
   }
+});
+
+test("prepending a Planner user start replaces the isolated end cursor without swallowing the next turn", () => {
+  const user = (type: string, piNByteOffset: number) => JSON.stringify({ type, piNByteOffset,
+    message: { role: "user", content: "same", timestamp: 5 } });
+  const options = { showUserTurns: true, skipFirstUser: false };
+  const tail = freshSegmentState({ source: "revision", startOffset: 900, text: "" });
+  const rows = parseTranscriptChunkLines([user("message_end", 900), user("message", 1200)], [],
+    tail.pendingTools, tail, options).currentItems;
+  assert.deepEqual(rows.map(row => row.userTurnOffset), [900, 1200]);
+  const joined = parsePrependedTranscriptChunk([user("message_start", 600)], 300, rows, tail.pendingTools, tail, options);
+  assert.deepEqual(joined.map(row => [row.source, row.userTurnOffset]), [["revision", 600], ["revision", 1200]]);
 });
 
 test("replayed user bubbles use the recorded send time, never the replay time", () => {

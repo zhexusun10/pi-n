@@ -10,44 +10,29 @@ pub(super) fn merger_query(state: &Snapshot) -> String {
         return objective;
     }
     let withdrawn = state.withdrawn_steer_sequences();
-    let branch = state.planner_branch();
-    let deliveries: std::collections::BTreeMap<_, _> = state
-        .events
-        .iter()
-        .filter_map(|event| event.kind.delivery())
-        .collect();
-    let requests: Vec<String> = state
-        .events
-        .iter()
-        .filter(|event| {
-            !withdrawn.contains(&event.sequence)
-                && !branch.removed_input_sequences.contains(&event.sequence)
-        })
-        .filter(|event| {
-            !event.kind.delivery().is_some_and(|(key, _)| {
-                deliveries
-                    .get(&key)
-                    .is_some_and(|status| status.excluded_from_prompt())
-            })
-        })
-        .filter_map(|event| match &event.kind {
-            EventKind::Steered {
-                execution_id,
-                instruction,
-                ..
-            } if !state.superseded_execution_ids.contains(execution_id)
-                && !instruction.trim().is_empty() =>
-            {
-                Some(instruction.clone())
-            }
+    let deliveries = state.deliveries();
+    let planner = state.planner_branch();
+    let executions = state.execution_branch();
+    let superseded = state.superseded_execution_ids.iter().map(String::as_str).collect();
+    let mut seen = BTreeSet::new();
+    let requests: Vec<&str> = state.events.iter().filter_map(|event| {
+        let instruction = match &event.kind {
+            EventKind::Steered { execution_id, instruction, .. }
+                if executions.steer_active(&superseded, execution_id, event.sequence) => instruction,
+            // The cut names input events, not all future submissions sharing
+            // an old log label (pre-cut opening edits only bound prior inputs).
             EventKind::PlannerSteerSubmitted { instruction, .. }
-                if !instruction.trim().is_empty() =>
-            {
-                Some(instruction.clone())
+                if planner.input_active(event.sequence) => instruction,
+            _ => return None,
+        };
+        if let Some((key, _)) = event.kind.delivery() {
+            if !seen.insert(key) || deliveries.status(key).is_some_and(DeliveryStatus::excluded_from_prompt) {
+                return None;
             }
-            _ => None,
-        })
-        .collect();
+        }
+        (!withdrawn.contains(&event.sequence) && !instruction.trim().is_empty())
+            .then_some(instruction.as_str())
+    }).collect();
     if requests.is_empty() {
         state.original_goal.clone()
     } else {

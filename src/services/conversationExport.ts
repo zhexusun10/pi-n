@@ -1,32 +1,38 @@
-import type { PlanningSummary, Snapshot } from "../types";
+import type { GraphEvent, PlanningSummary, Snapshot } from "../types";
 import { t } from "../i18n";
-import { plannerBranch, plannerReplayEdits, plannerTurnIds, reviewPlanningIds, type PlannerBranch } from "../lib/plannerHistory";
-import { activePlannerOutput } from "../lib/plannerOutput";
+import { utf8Bytes } from "../lib/BoundedLruCache";
+import { plannerBranch, plannerLogEnd, plannerReplayEdits, plannerTurnIds, reviewPlanningIds, type PlannerBranch } from "../lib/plannerHistory";
 import { plannerDeliveries, withdrawnSteerSequences } from "../lib/steerDelivery";
-import { splitPlanningSegments } from "./planningSegments";
+import { freshSegmentState, splitPlanningSegments } from "./planningSegments";
+import { planningTranscript } from "./planningTranscript";
+import type { TranscriptWindow } from "./transcriptWindow";
 import { stripLeadingAttachmentPrefix } from "../utils/attachmentPath";
 import { getTauriInvoke } from "./apiBase";
 import { activeNodeEventFilter, nodeConversationExecutions, type ConversationExecution } from "./conversationBranch";
 import { ambientHookSummary } from "./ambientHookMessage";
+import { indexExecutionEvents } from "./executionIndex";
 import { deduceRouteType } from "./executionRoute";
 import { triggerBrowserDownload } from "./imageActions";
 import { runtimeService } from "./runtime";
-import { legacyPlannerReceipts } from "./plannerText";
+import { legacyPlannerReceipts, type LegacyPlannerSteers } from "./plannerText";
 import { parseTranscriptChunkLines } from "./transcriptParser";
 
 const PAGE = 512 * 1024;
 type Page = { startOffset: number; nextOffset: number; totalBytes: number; content: string };
 
 // Pin the first observed end so exporting a live log cannot chase the writer forever.
-async function readLog(read: (offset: number, limit: number, end?: number) => Promise<Page>, end?: number) {
-  if (end === 0) return "";
+async function readLog(read: (offset: number, limit: number, end?: number) => Promise<Page>, end?: number): Promise<TranscriptWindow> {
+  if (end === 0) return { start: 0, end, total: end, settled: true, text: "" };
   const chunks: string[] = [];
   let offset = 0;
   do {
     const page = await read(offset, Math.min(PAGE, end === undefined ? PAGE : end - offset), end);
-    end = Math.min(end ?? Infinity, page.totalBytes);
+    end ??= page.totalBytes;
     if (page.startOffset !== offset || !Number.isSafeInteger(end) || !Number.isSafeInteger(page.nextOffset) ||
-      page.nextOffset < offset || (page.nextOffset === offset && offset !== end)) throw new Error(t("执行轨迹不完整，请重试。"));
+        !Number.isSafeInteger(page.totalBytes) || page.totalBytes < end || page.nextOffset > page.totalBytes ||
+        page.nextOffset - offset !== utf8Bytes(page.content) || (page.nextOffset === offset && offset !== end)) {
+      throw new Error(t("执行轨迹不完整，请重试。"));
+    }
     // Forward reads have a minimum of four bytes. The last read can cross
     // an edited UTF-8 boundary by up to three bytes.
     if (page.nextOffset > end) {
@@ -35,45 +41,145 @@ async function readLog(read: (offset: number, limit: number, end?: number) => Pr
     } else chunks.push(page.content);
     offset = page.nextOffset;
   } while (offset < end);
-  return chunks.join("");
+  return { start: 0, end, total: end, settled: true, text: chunks.join("") };
 }
 
-function humanTurns(snapshot: Snapshot, transferred: boolean, history: PlannerBranch) {
-  const turns = [{ text: snapshot.originalGoal, time: 0 }];
+type Position = Pick<GraphEvent, "timestamp" | "sequence">;
+type Submission = { submission: GraphEvent; receipt?: GraphEvent };
+type Source = { id: string; start: Position; inputs: Submission[]; endOffset?: number };
+type Planner = Source & { kind: "planner"; goal?: string; replay?: { text: string; clipped: boolean } };
+type Worker = Source & { kind: "execution"; node?: string; fallback?: string; inherited: boolean; retained?: ReadonlySet<number> };
+type Message = { at: Position; user: boolean; text: string };
+
+function compare(a: Position, b: Position) {
+  return a.timestamp - b.timestamp || a.sequence - b.sequence;
+}
+
+function user(messages: Message[], at: Position, body?: string) {
+  const text = stripLeadingAttachmentPrefix(body ?? "");
+  if (text) messages.push({ at, user: true, text: ambientHookSummary(text) });
+}
+
+function plannerInputs(snapshot: Snapshot, history: PlannerBranch, plans: Map<string, Planner>, transferred: boolean, messages: Message[]) {
   const review = reviewPlanningIds(snapshot.events);
-  const withdrawnSequences = withdrawnSteerSequences(snapshot.events);
-  const deliveries = plannerDeliveries(snapshot.events);
-  // Resolve each node's branch once, while keeping cross-node events in durable order.
-  const nodeFilters = new Map<string, ReturnType<typeof activeNodeEventFilter>>();
-  const seenPlanning = new Set<string>();
+  const first = plans.keys().next().value;
+  for (const { id, start, goal, endOffset } of plans.values()) {
+    // Direct owns the header before a transfer. Even an identical first
+    // Planner goal is then a new prompt, not a copy of the header.
+    if (!goal || endOffset === 0 || review.has(id) || (!transferred && first === id && goal === snapshot.originalGoal) ||
+        history.replacements.get(id)?.instruction === goal) continue;
+    user(messages, start, goal);
+  }
+  for (const delivery of plannerDeliveries(snapshot.events).values()) {
+    const { planning_id, sequence } = delivery.submission;
+    if (planning_id && !history.removedInputSequences.has(sequence)) plans.get(planning_id)?.inputs.push(delivery);
+  }
   for (const e of snapshot.events) {
-    const owner = e.planning_id || e.planning?.planningId;
-    if (history.removedInputSequences.has(e.sequence) ||
-      (owner && history.removedPlanningIds.has(owner)) ||
-      (e.type === "steered" && withdrawnSequences.has(e.sequence)) ||
-      (e.type === "planner_steer_submitted" && e.request_id && deliveries.get(e.request_id)?.status === "withdrawn")) continue;
-    if (e.planning?.goal && !review.has(e.planning.planningId) && !seenPlanning.has(e.planning.planningId)) {
-      // A transferred Run's opening was in Direct. Its first Planner goal
-      // is always a separate instruction, even if the text is repeated.
-      // The edit event already supplies the replacement instruction.
-      if ((transferred || seenPlanning.size || e.planning.goal !== snapshot.originalGoal) &&
-        history.replacements.get(e.planning.planningId)?.instruction !== e.planning.goal) {
-        turns.push({ text: e.planning.goal, time: e.timestamp });
-      }
-      seenPlanning.add(e.planning.planningId);
-    }
-    if (e.instruction && (["steered", "node_messaged", "planner_steer_submitted", "merger_continued"].includes(e.type) ||
-      (e.type === "invalidated" && e.human) || (["conversation_edited", "planner_conversation_edited"].includes(e.type) && !e.first_turn))) {
-      const node = e.target ?? e.node;
-      if (node && ["steered", "node_messaged", "invalidated", "conversation_edited"].includes(e.type)) {
-        let keep = nodeFilters.get(node);
-        if (!keep) { keep = activeNodeEventFilter(snapshot, node); nodeFilters.set(node, keep); }
-        if (!keep(e)) continue;
-      }
-      turns.push({ text: e.instruction, time: e.timestamp });
+    if (history.removedInputSequences.has(e.sequence)) continue;
+    if (e.type === "planner_conversation_edited" && !e.first_turn) user(messages, e, e.instruction);
+    if (e.type === "planner_steer_submitted" && e.planning_id && !e.request_id && !e.receipt_in_metadata) {
+      plans.get(e.planning_id)?.inputs.push({ submission: e });
     }
   }
-  return turns.map(turn => ({ ...turn, text: stripLeadingAttachmentPrefix(turn.text).trim() })).filter(turn => turn.text);
+}
+
+function executionInputs(snapshot: Snapshot, workers: Map<string, Worker>, messages: Message[]) {
+  const withdrawn = withdrawnSteerSequences(snapshot.events);
+  const events = withdrawn.size ? snapshot.events.filter(e => !withdrawn.has(e.sequence)) : snapshot.events;
+  const index = indexExecutionEvents(events);
+  const mergers = new Set(snapshot.mergers?.map(exec => exec.id));
+  const filters = new Map<string, ReturnType<typeof activeNodeEventFilter>>();
+  for (const e of events) {
+    if (e.type === "started" || e.type === "merger_started") {
+      const source = e.execution && workers.get(e.execution.id);
+      if (source) source.start = e;
+      continue;
+    }
+    if (!(e.type === "steered" || e.type === "node_messaged" || e.type === "merger_continued" ||
+      (e.type === "invalidated" && e.human) || (e.type === "conversation_edited" && !e.first_turn))) continue;
+    const owner = e.type === "steered" ? e.execution_id : index.executionId(snapshot.nodes, e);
+    const source = owner ? workers.get(owner) : undefined;
+    const node = e.target ?? e.node;
+    if (owner && (!source || source.inherited || (node && source.node !== node))) continue;
+    const merger = owner && mergers.has(owner);
+    // A bounded anchor can retain Steers submitted *after* the edited
+    // Follow-up. Its actual rows, not a submission range, select them below.
+    if (node && !merger && !(e.type === "steered" && source?.endOffset !== undefined)) {
+      let keep = filters.get(node);
+      if (!keep) { keep = activeNodeEventFilter(snapshot, node); filters.set(node, keep); }
+      if (!keep(e)) continue;
+    }
+    const continuation = merger && !e.request_id && index.steers.get(owner)?.[0] === e;
+    if (e.type === "steered" && source && !continuation) {
+      const receipt = index.receiptFor({ id: `event-${e.sequence}`, role: "user", text: e.instruction ?? "",
+        executionId: owner, delivery: "steered", steerRequestId: e.request_id });
+      source.inputs.push({ submission: e, receipt });
+    } else if (e.type !== "steered" || !e.request_id) {
+      // One dispatch can merge several passive prompts into an internal row.
+      user(messages, e, e.instruction);
+      if (source && compare(e, source.start) > 0) source.start = e;
+    }
+  }
+}
+
+/** Events own user text and cross-log positions. Pi owns the order of
+ * displayed turns within each log. Give a prompt and its replies one
+ * nondecreasing position, so an overtaken Follow-up cannot sort back ahead. */
+function appendLog(messages: Message[], source: Planner | Worker, content: string, receipts?: LegacyPlannerSteers) {
+  const tagged = new Map<string, Submission>();
+  // Anonymous records have no stronger evidence than an occurrence in this
+  // source. A tagged request never enters this queue, even on a failed join.
+  const legacy = new Map<string, Submission[]>();
+  for (const input of source.inputs) {
+    if (input.receipt?.status === "failed" || input.receipt?.status === "withdrawn") continue;
+    if (source.kind === "execution" && source.retained && !source.retained.has(input.submission.sequence)) continue;
+    const request = input.submission.request_id;
+    if (request) tagged.set(request, input);
+    else {
+      const text = input.submission.instruction?.trim() ?? "";
+      const queue = legacy.get(text) ?? [];
+      queue.push(input);
+      legacy.set(text, queue);
+    }
+  }
+  const state = freshSegmentState({ source: source.id, text: content, startOffset: 0 });
+  const { currentItems } = parseTranscriptChunkLines(content.split("\n"), state.items, state.pendingTools, state, {
+    showUserTurns: true, skipFirstUser: false,
+    ...(source.kind === "execution" ? { executionId: source.id, userTurnRequestIds: [...tagged.keys()],
+      skipLeadingUserTurn: !source.inherited, userTurnTexts: source.inherited ? undefined : [...legacy.keys()] }
+      : { legacyPlannerSteers: receipts }),
+  });
+  let at = source.start;
+  for (const row of currentItems) {
+    if (row.type !== "text" || row.rawOutput || row.isError) continue;
+    if (row.role === "assistant" && row.content?.trim()) {
+      messages.push({ at, user: false, text: row.content });
+    } else if (row.role === "user") {
+      // Only immutable Direct imports store human follow-ups without events.
+      if (source.kind === "execution" && source.inherited) { user(messages, at, row.content); continue; }
+      if (source.kind === "planner" && row.source !== source.id) continue;
+      const request = source.kind === "execution" ? row.steerRequestId : row.plannerSteerId;
+      if (!request && source.kind === "planner" && row === currentItems[0]) continue;
+      const input = request ? tagged.get(request) : legacy.get(row.content ?? "")?.shift();
+      if (!input) continue;
+      if (request) tagged.delete(request);
+      const point = input.receipt?.status === "consumed" ? input.receipt : input.submission;
+      if (compare(at, point) < 0) at = point;
+      user(messages, at, input.submission.instruction);
+    }
+  }
+  // Unread submissions stay at their event position. A retained prefix
+  // cannot inherit missing rows or an unread queue from the abandoned suffix.
+  if (source.endOffset !== undefined || (source.kind === "planner" && source.replay?.clipped)) return;
+  for (const { submission } of tagged.values()) user(messages, submission, submission.instruction);
+  for (const queue of legacy.values()) {
+    for (const { submission } of queue) user(messages, submission, submission.instruction);
+  }
+}
+
+function readPlanner(plan: Planner) {
+  return readLog((offset, limit) =>
+    runtimeService.getPlanningOutput(plan.id, { kind: "forward", offset, limit }), plan.endOffset);
 }
 
 async function plannerExport(snapshot: Snapshot, trace: boolean) {
@@ -83,102 +189,92 @@ async function plannerExport(snapshot: Snapshot, trace: boolean) {
   const latest = snapshot.planningId || snapshot.planning?.planningId;
   if (latest) ids.add(latest);
   const summaries = new Map<string, PlanningSummary>();
-  for (const { planning } of snapshot.events) {
-    if (!planning) continue;
-    if (!summaries.has(planning.planningId)) summaries.set(planning.planningId, planning);
-    if (trace && planning.roles?.planner) ids.add(planning.planningId);
+  const first = new Map<string, GraphEvent>();
+  for (const e of snapshot.events) {
+    const id = e.planning?.planningId || e.planning_id;
+    if (!id || e.type === "planner_steer_status") continue;
+    if (!first.has(id)) first.set(id, e);
+    if (e.planning && !summaries.get(id)?.goal) summaries.set(id, e.planning);
+    if (trace && e.planning?.roles?.planner) ids.add(id);
   }
-  const starts = new Map<string, number>();
+  const plans = new Map<string, Planner>();
   const serial = deduceRouteType(snapshot) === "serial";
   for (const id of ids) {
     if (history?.removedPlanningIds.has(id)) continue;
-    const planning = summaries.get(id) ?? snapshot.planning;
+    const planning = summaries.get(id) ?? (snapshot.planning?.planningId === id ? snapshot.planning : undefined);
     // The serial router also issues planning IDs, without creating a Planner transcript.
     if (serial && !planning?.roles?.planner) continue;
-    starts.set(id, planning?.createdAt ?? 0);
+    const event = first.get(id);
+    const start = { timestamp: planning?.createdAt ?? event?.timestamp ?? 0, sequence: event?.sequence ?? 0 };
+    plans.set(id, { kind: "planner", id, start, goal: planning?.goal, inputs: [], endOffset: plannerLogEnd(history, id) });
   }
-  const read = (id: string) => readLog((offset, limit) =>
-    runtimeService.getPlanningOutput(id, { kind: "forward", offset, limit }), history?.prefixes.get(id)?.end_offset);
-
-  const edits = plannerReplayEdits(history);
-  if (!history || !edits.length) return { history, receipts, starts, read };
-
-  // Before cuts were recorded, a timestamp or occurrence could only be
-  // resolved from neighbouring logs. Resolve those sources before emitting
-  // any prompts so the selected branch owns both halves of each turn.
-  const parts: string[] = [];
-  for (const planningId of starts.keys()) {
-    parts.push(JSON.stringify({ type: "pi_n_planning_source", planningId, startOffset: 0 }), await read(planningId));
+  // Only pre-cut edits need neighbouring raw logs. Replay through the same
+  // branch projection as the transcript, before authorizing any fallbacks.
+  if (history && plannerReplayEdits(history).length) {
+    const windows = new Map<string, TranscriptWindow>();
+    for (const plan of plans.values()) windows.set(plan.id, await readPlanner(plan));
+    const transcript = planningTranscript(snapshot.runId, [...plans.keys()], { branch: history, receipts });
+    const active = splitPlanningSegments(transcript.compose(windows));
+    const selected = new Map(active?.map(({ source, text }) => [source, text]));
+    for (const [id, plan] of plans) {
+      const text = selected.get(id);
+      if (text !== undefined) {
+        // A rewritten legacy steer can be absent from the selected log but
+        // still present in the event projection. Don't re-emit it as unread.
+        plan.replay = { text, clipped: text.length < windows.get(id)!.text.length };
+        continue;
+      }
+      plans.delete(id);
+      const sequence = history.replacements.get(id)?.sequence;
+      if (sequence !== undefined) history.removedInputSequences.add(sequence);
+    }
   }
-  const active = activePlannerOutput(parts.join("\n"), edits, { planningIds: [...starts.keys()], receipts });
-  const selected = new Map(splitPlanningSegments(active)?.map(({ source, text }) => [source, text]));
-  for (const id of starts.keys()) {
-    if (selected.has(id)) continue;
-    starts.delete(id);
-    history.removedPlanningIds.add(id);
-    const sequence = history.replacements.get(id)?.sequence;
-    if (sequence !== undefined) history.removedInputSequences.add(sequence);
-  }
-  return { history, receipts, starts, read: (id: string) => selected.get(id)! };
+  return { history, receipts, plans };
 }
 
 async function renderConversation(id: string, trace: boolean) {
   const snapshot = await runtimeService.exportHistory(id);
   if (snapshot.runId !== id) throw new Error(t("执行记录与请求不匹配"));
   const branch = snapshot.events.find(event => event.type === "conversation_branched");
-  const inheritedId = branch?.execution_id;
-  const transferred = branch?.planner_history_bytes !== undefined;
-  const planners = await plannerExport(snapshot, trace);
-  const { history, receipts } = planners;
-  const turns = history ? humanTurns(snapshot, transferred, history) : [];
-  const messages = turns.map(({ text, time }) => ({ role: "User", text: ambientHookSummary(text), time }));
-  // The Direct header isn't a receipt for a later Planner reply.
-  const remaining = transferred ? turns.filter(turn => turn.time !== 0) : [...turns];
-  const logs: { kind: string; id: string; content: string }[] = [];
-  const add = (kind: string, source: string, content: string, time: number) => {
-    if (trace) { logs.push({ kind, id: source, content }); return; }
-    // Imported history stores the retained turns inline, not as new input events.
-    // Ordinary worker logs still require a matching human prompt receipt.
-    const inherited = kind === "execution" && source === inheritedId;
-    const { currentItems } = parseTranscriptChunkLines(content.split("\n"), [], new Map(), {
-      source, byteOffset: 0, leadingFragment: false, inTagThinking: false, inFinalResponse: false,
-      finalResponseSuppressed: false, seenFirstUser: false, pendingUserStart: false, assistantStartIndex: 0,
-      userMessageStarts: new Set(), compacting: false,
-    }, { showUserTurns: true, skipFirstUser: false, userTurnTexts: inherited ? undefined : turns.map(turn => turn.text),
-      ...(kind === "execution" ? { userTurnRequestIds: [] } : { legacyPlannerSteers: receipts?.[source] }) });
-    for (const item of currentItems) {
-      if (item.type !== "text" || !item.content?.trim() || item.rawOutput || item.isError) continue;
-      if (item.role === "user") {
-        if (inherited) {
-          const text = stripLeadingAttachmentPrefix(item.content).trim();
-          if (text) messages.push({ role: "User", text: ambientHookSummary(text), time });
-          continue;
-        }
-        const i = remaining.findIndex(turn => turn.text === item.content);
-        if (i !== -1) time = Math.max(time, remaining.splice(i, 1)[0].time);
-      } else if (item.role === "assistant") messages.push({ role: "Assistant", text: item.content, time });
-    }
-  };
-  const readExecution = (executionId: string, endOffset?: number) => readLog((offset, limit, end) =>
-    runtimeService.getExecutionOutput(id, executionId, { kind: "forward", offset, limit, endOffset: end }), endOffset);
-  if (inheritedId && branch?.planner_history_bytes !== undefined) {
-    add("execution", inheritedId, await readExecution(inheritedId, branch.planner_history_bytes), branch.timestamp);
-  }
-  for (const [planningId, time] of planners.starts) {
-    add("planner", planningId, await planners.read(planningId), time);
-  }
+  const { history, receipts, plans } = await plannerExport(snapshot, trace);
   const attempts: ConversationExecution[] = trace ? [...snapshot.executions] :
     [...new Set(snapshot.executions.map(exec => exec.node))].flatMap(node => nodeConversationExecutions(snapshot, node));
-  for (const exec of [...attempts, ...(snapshot.mergers ?? [])] as ConversationExecution[]) {
-    const content = await readExecution(exec.id, exec.historyEndOffset);
-    // A retained edit prefix must never fall back to the uncut attempt's output.
-    add("execution", exec.id, exec.historyEndOffset === undefined ? content || exec.output || "" : content, exec.startedAt);
+  const superseded = new Set(snapshot.supersededExecutionIds);
+  attempts.push(...(snapshot.mergers ?? []).filter(exec => trace || !superseded.has(exec.id)));
+  const workers = new Map<string, Worker>();
+  for (const exec of attempts) workers.set(exec.id, {
+    kind: "execution", id: exec.id, node: exec.node, inherited: exec.id === branch?.execution_id,
+    start: { timestamp: exec.startedAt, sequence: 0 }, inputs: [], endOffset: exec.historyEndOffset,
+    retained: exec.retainedSteerSequences, fallback: exec.output,
+  });
+  const sources: (Planner | Worker)[] = [...plans.values(), ...workers.values()];
+  const transferred = branch?.planner_history_bytes !== undefined;
+  if (transferred && branch.execution_id) sources.unshift({
+    kind: "execution", id: branch.execution_id, inherited: true, start: branch, inputs: [],
+    endOffset: trace ? undefined : branch.planner_history_bytes,
+  });
+
+  const messages: Message[] = [];
+  if (history) {
+    user(messages, { timestamp: 0, sequence: 0 }, snapshot.originalGoal);
+    plannerInputs(snapshot, history, plans, transferred, messages);
+    executionInputs(snapshot, workers, messages);
+  }
+  const logs: { kind: string; id: string; content: string }[] = [];
+  for (const source of sources) {
+    const { text } = source.kind === "planner" ? source.replay ?? await readPlanner(source) :
+      await readLog((offset, limit, endOffset) => runtimeService.getExecutionOutput(id, source.id,
+        { kind: "forward", offset, limit, endOffset }), source.endOffset);
+    // Never fall back from a retained prefix to the abandoned full output.
+    const content = source.kind === "execution" && source.endOffset === undefined ? text || source.fallback || "" : text;
+    if (trace) logs.push({ kind: source.kind, id: source.id, content });
+    else appendLog(messages, source, content, receipts?.[source.id]);
   }
   if (trace) return JSON.stringify({ version: 1, conversations: [{ snapshot, logs }] });
   // Keep the title literal in its heading, but preserve Markdown in message bodies.
   const title = (snapshot.title?.trim() || id).replace(/\s+/g, " ").replace(/[\\`*_\[\]<>#!&~|]/g, "\\$&");
-  return [`# ${title}`, ...messages.sort((a, b) => a.time - b.time)
-    .map(({ role, text }) => `## ${role === "User" ? t("用户") : t("助手")}\n\n${text}`)].join("\n\n");
+  return [`# ${title}`, ...messages.sort((a, b) => compare(a.at, b.at))
+    .map(({ user, text }) => `## ${user ? t("用户") : t("助手")}\n\n${text}`)].join("\n\n");
 }
 
 export type ExportFormat = "markdown" | "trace" | "pi-session";

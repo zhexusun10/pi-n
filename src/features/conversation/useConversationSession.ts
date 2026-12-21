@@ -1,6 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { useConversationTranscriptCache } from "../../hooks/useConversationTranscriptCache";
-import { steerRollbackKey } from "../../lib/steerDelivery";
 import { resetPresentedCardIds } from "../../services/cardAnimations";
 import { ambientHookSummary } from "../../services/ambientHookMessage";
 import { ComposerDrafts, RunComposerDrafts } from "../../services/composerDrafts";
@@ -45,35 +44,14 @@ export function useConversationSession(state: Snapshot, operations: RunOperation
   const messagesByRunRef = useRef(new Map<string, ChatMessage[]>());
   const [editingMessage, setEditingMessage] = useState<ChatMessage | null>(null);
   const [editPrefillText, setEditPrefillText] = useState<string>("");
-  // Steer cards the user rolled back by pausing. Their text returned to the
-  // composer, so the durable `Steered` event must not render the card again.
-  const [rolledBackSteers, setRolledBackSteers] = useState<Record<string, string[]>>({});
-  const handleRollbackSteers = useCallback((keys: string[]) => {
-    if (keys.length === 0) return;
-    const rolledBack = new Set(keys);
-    // Drop the optimistic card; the durable `Steered` event is filtered by the
-    // same key inside the workbench.
-    setSessionEntries(prev => {
-      const next = prev.filter(message => {
-        const key = steerRollbackKey(message);
-        return !key || !rolledBack.has(key);
-      });
-      return next.length === prev.length ? prev : next;
-    });
-    setRolledBackSteers(prev => {
-      const runId = state.runId;
-      const merged = new Set([...(prev[runId] ?? []), ...keys]);
-      return { ...prev, [runId]: [...merged] };
-    });
-  }, [state.runId]);
-  const rolledBackSteerKeys = useMemo(
-    () => new Set(rolledBackSteers[state.runId] ?? []),
-    [rolledBackSteers, state.runId]);
   // Planner steer requests whose send was rejected and whose text went back to
   // the composer. Their durable submission must not rebuild the card as a
-  // second copy of that draft. Request IDs are unique, so this stays
-  // conversation-independent while the page lives.
-  const [revertedPlannerSteers, setRevertedPlannerSteers] = useState<ReadonlySet<string>>(() => new Set());
+  // second copy of that draft. The same ID in another Run is unrelated.
+  const [rejectedByRun, setRejectedByRun] = useState(() => new Map<string, ReadonlySet<string>>());
+  const revertPlannerSteer = (runId: string, id: string) => setRejectedByRun(previous => {
+    const ids = previous.get(runId);
+    return ids?.has(id) ? previous : new Map(previous).set(runId, new Set(ids).add(id));
+  });
 
   const resetSessionMessages = useCallback(() => {
     resetPresentedCardIds();
@@ -205,10 +183,6 @@ export function useConversationSession(state: Snapshot, operations: RunOperation
       messagesByRunRef.current.delete(id);
       runDrafts.remove(id);
     }
-    setRolledBackSteers(previous => {
-      if (!Object.keys(previous).some(id => ids.has(id))) return previous;
-      return Object.fromEntries(Object.entries(previous).filter(([id]) => !ids.has(id)));
-    });
     index.remove(ids, owner);
   };
 
@@ -238,7 +212,7 @@ export function useConversationSession(state: Snapshot, operations: RunOperation
     landingGoal, handleLandingGoalChange, landingComposerDraftsRef, composerDrafts,
     sessionEntries, setSessionEntries, effectiveMessages, messagesByRunRef, workbenchKey: workbenchIdentityRef.current.key,
     editingMessage, setEditingMessage, editPrefillText, setEditPrefillText, handleStartEditMessage, handleCancelEditMessage,
-    handleRollbackSteers, rolledBackSteerKeys, revertedPlannerSteers, setRevertedPlannerSteers,
+    revertedPlannerSteers: rejectedByRun.get(state.runId), revertPlannerSteer,
     detachForeground, showHome, restoreConversationEntries, resetSessionMessages, replaceProvisionalRunId,
     removeProvisionalRunId, forgetRuns, clearWorkspaceDraft,
   };

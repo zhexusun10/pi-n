@@ -494,12 +494,13 @@ export const PromptBox = React.forwardRef<HTMLTextAreaElement, PromptBoxProps>(
         let promptCommand = false;
         try {
           const isDraftCurrent = () => isCurrent() && textRef.current === currentText;
+          const clearSubmitted = submitDrafts.captureSubmission(submitKey);
           const result = await commands.execute(trimmed, { hasAttachment, busy: isExecuting || isWorking, isDraftCurrent });
           promptCommand = result === "prompt";
           if (result === "handled" && slash.name === "ambienthook") {
             // Compile may have switched to a separate Direct before acknowledgement.
             if (isDraftCurrent()) setCommandText("");
-            else if (!isCurrent() && runId) submitDrafts.clearSubmitted(submitKey, currentText, restoredImages);
+            else if (!isCurrent() && runId) clearSubmitted();
           } else if (result === "handled" && isCurrent()) setCommandText("");
         } catch (error) {
           if (isCurrent()) setCommandError(error instanceof Error ? error.message : String(error));
@@ -571,6 +572,10 @@ export const PromptBox = React.forwardRef<HTMLTextAreaElement, PromptBoxProps>(
             submitDrafts.removeAttachment(submitKey, item.attachmentId);
           }
           if (!isCurrent()) return;
+          // A stopped queue can settle during this send. Its newly restored
+          // text/images already belong to the next draft.
+          const latest = submitDrafts.recall(submitKey);
+          if (latest.revision !== recall.revision && (latest.images.length || submitDrafts.get(submitKey))) return;
         } else {
           for (const item of submittedAttachments) {
             submitDrafts.removeAttachment(submitKey, item.attachmentId);
@@ -631,7 +636,7 @@ export const PromptBox = React.forwardRef<HTMLTextAreaElement, PromptBoxProps>(
       setCommandError("");
       try {
         drafts.set(key, currentText);
-        await drafts.withdraw(key, onWithdraw);
+        await onWithdraw();
       } catch (error) {
         if (isCurrent()) setCommandError(error instanceof Error ? error.message : String(error));
       } finally {

@@ -1,6 +1,5 @@
 import type { ChatMessage, GraphNode, Snapshot } from "../../../types";
 import { numberSteers } from "../../../lib/steerPositions";
-import { steerRollbackKey } from "../../../lib/steerDelivery";
 import {
   activeLocalNodeMessages, activeNodeEventFilter, buildConversationTurns, claimRecordedTurns,
   versionIndexForEdit, versionsForEdit, type ConversationExecution, type ConversationTurnShape,
@@ -11,7 +10,6 @@ export interface ProjectionInput {
   state: Snapshot;
   index: ExecutionEventIndex;
   effectiveMessages: readonly ChatMessage[];
-  rolledBackSteerKeys: ReadonlySet<string>;
 }
 
 export type SerialTurn = ConversationTurnShape & { userMessage: ChatMessage };
@@ -44,9 +42,15 @@ function recordedTurns({ state, index }: ProjectionInput, node: string, kind: Ki
   });
   // Exact receipts take precedence over text/ordinal matching. Claim from a
   // private copy so this selector never consumes the caller's optimistic rows.
-  const remaining = locals.filter(message => message.node === node);
-  const matched = claimRecordedTurns(remaining, events);
-  const pending = state.nodes[node]?.pendingMessages;
+  const remaining = locals.map(message => {
+    // Older resends sometimes kept the superseded event's display ID. That
+    // must not give the two rows one React key or editor target.
+    if (!message.steerRequestId || !message.id.startsWith("event-")) return message;
+    const source = index.bySequence.get(Number(message.id.slice(6)));
+    return source?.request_id === message.steerRequestId ? message : { ...message, id: `msg-${message.steerRequestId}` };
+  });
+  const matched = claimRecordedTurns(remaining, events, event => index.executionId(state.nodes, event));
+  const pending = merger ? undefined : state.nodes[node]?.pendingMessages;
   const pendingSequences = new Set(pending?.map(message => message.sequence));
   const recorded = events.map((event): ChatMessage => {
     const local = matched.get(event.sequence);
@@ -57,6 +61,7 @@ function recordedTurns({ state, index }: ProjectionInput, node: string, kind: Ki
       // A fast receipt can land in the same commit as the optimistic send.
       animateAppear: local?.animateAppear,
       text: event.instruction || "", images: event.images, files: local?.files, node, runId: state.runId,
+      ...(merger ? { conversationKind: "merger" } : {}),
       executionId: index.executionId(state.nodes, event), steerRequestId: event.request_id,
       pendingExecution: pending && pendingSequences.has(event.sequence),
       versions: versions ?? (serial ? undefined : local?.versions),
@@ -64,23 +69,30 @@ function recordedTurns({ state, index }: ProjectionInput, node: string, kind: Ki
       delivery: event.type === "node_messaged" || event.type === "steered" ? event.type : undefined,
     };
   });
-  return { recorded, remaining, matched };
+  return { recorded, remaining };
 }
 
-function visibleMessages(messages: ChatMessage[], rolledBack: ReadonlySet<string>) {
-  return numberSteers(messages).filter(message => {
-    const key = steerRollbackKey(message);
-    return !key || !rolledBack.has(key);
+/** A transcript edit can come from a cold row without a conversationKind.
+ * A known execution owns that row, even when a task is named "merger". */
+function localUsers({ state, effectiveMessages }: ProjectionInput, node: string | undefined, kind: Kind) {
+  const merger = kind === "merger";
+  const mergerIds = new Set(state.mergers?.map(execution => execution.id));
+  return effectiveMessages.filter(message => {
+    if (message.role !== "user" || message.plannerSteerId || message.plannerSource ||
+        (message.runId && message.runId !== state.runId)) return false;
+    if (kind !== "serial" && (message.node !== node || message.runId !== state.runId)) return false;
+    if (node && message.node && message.node !== node) return false;
+    if (message.executionId && mergerIds.has(message.executionId)) return merger && message.conversationKind !== "task";
+    return (message.conversationKind === "merger") === merger;
   });
 }
 
 export function projectNodeMessages(input: ProjectionInput, node: string, merger: boolean) {
-  const { state, effectiveMessages, rolledBackSteerKeys } = input;
-  const local = effectiveMessages.filter(message => message.role === "user" && message.node === node &&
-    message.runId === state.runId && (message.conversationKind === "merger") === merger);
-  const { recorded, remaining } = recordedTurns(input, node, merger ? "merger" : "node",
-    merger ? local : activeLocalNodeMessages(local, state, node));
-  return visibleMessages([...recorded, ...remaining], rolledBackSteerKeys);
+  const kind = merger ? "merger" : "node";
+  const local = localUsers(input, node, kind);
+  const { recorded, remaining } = recordedTurns(input, node, kind,
+    merger ? local : activeLocalNodeMessages(local, input.state, node));
+  return numberSteers([...recorded, ...remaining]);
 }
 
 /** A replacement can own even the first attempt. Retries, passive messages
@@ -99,9 +111,9 @@ export function projectTurns<T extends ConversationTurnShape>(
 }
 
 export function projectSerialTurns(input: ProjectionInput, node: GraphNode | undefined, attempts: ConversationExecution[]): SerialTurn[] {
-  const { state, index, effectiveMessages, rolledBackSteerKeys } = input;
+  const { state, index } = input;
   const goal: ChatMessage = { id: "msg-initial-goal", role: "user", text: state.originalGoal, images: index.serialImages };
-  let messages = effectiveMessages.filter(message => message.conversationKind !== "merger");
+  let messages = localUsers(input, node?.id, "serial");
   const initialEdit = node && index.firstTurnEdits.get(node.id);
   const hasGoal = goal.text || goal.images?.length || initialEdit?.images?.length;
   if (!messages.length && hasGoal) messages.push({ ...goal, parentId: null });
@@ -110,18 +122,15 @@ export function projectSerialTurns(input: ProjectionInput, node: GraphNode | und
     id: userMessage.id, userMessage, isInitial: i === 0, executions: [], steerMessages: [],
   }));
   messages = activeLocalNodeMessages(messages, state, node.id, true);
-  if ((initialEdit || (!goal.text && goal.images?.length)) && messages[0] && !messages[0].node && messages[0].text !== node.task) {
-    messages[0] = { ...messages[0], text: node.task };
-  }
-  const { recorded, matched } = recordedTurns(input, node.id, "serial", messages);
-  if (matched.size) {
-    const replaced = new Set(Array.from(matched.values(), message => message.id));
-    messages = messages.filter(message => !replaced.has(message.id));
-  }
-  // After reload the first available local message may be a follow-up.
-  if ((!messages.length || messages[0].node === node.id) && hasGoal) messages.unshift(goal);
+  // A follow-up can be the first cached entry after reload. The opening
+  // itself never participates in matching a queued or in-flight instruction.
+  if (hasGoal && (!messages.length || messages[0].node || messages[0].steerRequestId)) messages.unshift(goal);
   if (!messages.length) return [];
   let [opening, ...rest] = messages;
+  if ((initialEdit || (!goal.text && goal.images?.length)) && opening.text !== node.task) {
+    opening = { ...opening, text: node.task };
+  }
+  const { recorded, remaining } = recordedTurns(input, node.id, "serial", rest);
   if (initialEdit && !opening.versions) {
     const versions = versionsForEdit(state, initialEdit, index);
     // An edit replaces all attachments. Missing images mean the user removed
@@ -132,14 +141,16 @@ export function projectSerialTurns(input: ProjectionInput, node: GraphNode | und
     opening = { ...opening, images: goal.images };
   }
   return projectTurns<SerialTurn>({ id: opening.id, isInitial: true, userMessage: opening, executions: [] },
-    visibleMessages([...recorded, ...rest], rolledBackSteerKeys), attempts,
+    numberSteers([...recorded, ...remaining]), attempts,
     (message, executions) => ({ id: message.id, isInitial: false, executions,
       userMessage: { ...message, executionId: executions[0]?.id ?? message.executionId } }));
 }
 
 export function retainedExecutionSteers(index: ExecutionEventIndex, execution: ConversationExecution) {
   // Retained, byte-bounded prefixes can only use their original durable rows.
-  return numberSteers((index.steers.get(execution.id) ?? []).map(event => ({
+  const inputs = index.steers.get(execution.id) ?? [];
+  const retained = execution.retainedSteerSequences;
+  return numberSteers((retained ? inputs.filter(event => retained.has(event.sequence)) : inputs).map(event => ({
     id: `event-${event.sequence}`, role: "user", text: event.instruction ?? "", node: execution.node, timestamp: event.timestamp,
     executionId: execution.id, images: event.images, delivery: "steered", steerRequestId: event.request_id,
   })));

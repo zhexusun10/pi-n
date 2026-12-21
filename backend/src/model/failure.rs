@@ -91,8 +91,22 @@ impl ExecutionFailure {
         self.failure_kind
             .unwrap_or_else(|| FailureKind::classify(&self.error))
     }
+    // Only a recorded cause can authorize returning queued input. Legacy
+    // diagnostics may be classified for display, never as proof of a user stop.
+    pub(crate) fn user_interrupted(&self) -> bool {
+        matches!(self.failure_kind, Some(FailureKind::UserPaused | FailureKind::UserStopped))
+    }
     pub fn as_str(&self) -> &str {
         &self.error
+    }
+    pub(crate) fn into_message(self) -> String {
+        self.error
+    }
+}
+
+impl std::fmt::Display for ExecutionFailure {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.error)
     }
 }
 

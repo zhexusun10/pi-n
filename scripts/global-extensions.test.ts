@@ -1183,6 +1183,68 @@ test('saved Code Mode controls native availability and /bg across opposite defau
   }
 });
 
+for (const variant of ['standalone /bg', 'plain Auto', 'excluded']) test(`discovery releases only its own Pi actions: ${variant}`, async t => {
+  const { createHarness } = await import('./fixtures/pi-session.ts');
+  const { discoveryExtensions } = await import('../engine/codemode-discovery.ts');
+  const { fauxAssistantMessage, getCurrentTools } = await import('../pi/packages/ai/src/index.ts');
+  const f = fixture();
+  t.after(() => f.close());
+  const excluded = variant === 'excluded';
+  const bridge = createBashTimeoutBridge(variant === 'plain Auto' ? 'node' : 'direct');
+  const discovery = discoveryExtensions(excluded ? 'only' : 'auto', f.own, () => f.global, bridge, false);
+  const h = await createHarness({ initialActiveToolNames: ['read'], excludedToolNames: excluded ? ['codemode'] : undefined,
+    extensionFactories: [discovery.codemode, discovery.mcp] });
+  t.after(h.cleanup);
+  const { session } = h;
+  const { runtime } = session.resourceLoader.getExtensions();
+  const { getActiveTools, setActiveTools, refreshTools } = runtime;
+  const writes = t.mock.method(session, 'setActiveToolsByName');
+  await session.bindExtensions({ mode: 'rpc' });
+  assert.equal(runtime.getActiveTools, getActiveTools, 'no projection between requests');
+  if (variant !== 'standalone /bg') {
+    assert.equal(runtime.setActiveTools, setActiveTools);
+    assert.equal(runtime.refreshTools, refreshTools);
+  }
+  const actions = { ...runtime };
+  const later = {
+    getActiveTools: () => actions.getActiveTools(),
+    setActiveTools: (names: string[]) => actions.setActiveTools(names),
+    refreshTools: () => actions.refreshTools(),
+  };
+  Object.assign(runtime, later);
+  await session.bindExtensions({ mode: 'rpc' });
+  let names: string[] = [];
+  h.setResponses([context => {
+    names = getCurrentTools(context.messages).map(tool => tool.name);
+    return fauxAssistantMessage('done');
+  }]);
+  await session.prompt('probe', { source: 'rpc' });
+  assert.deepEqual(names, ['read']);
+  assert.equal(writes.mock.callCount(), 0, 'do not ask Pi to reactivate an inactive or excluded script');
+  assert.equal(session.extensionRunner.getCommand('bg'), undefined);
+  await session.extensionRunner.emit({ type: 'session_shutdown', reason: 'quit' });
+  assert.equal(runtime.getActiveTools, later.getActiveTools);
+  assert.equal(runtime.setActiveTools, later.setActiveTools);
+  assert.equal(runtime.refreshTools, later.refreshTools);
+});
+
+test('direct SDK disposal releases discovery actions even without session_shutdown', async t => {
+  const { createHarness } = await import('./fixtures/pi-session.ts');
+  const { discoveryExtensions } = await import('../engine/codemode-discovery.ts');
+  const f = fixture();
+  t.after(() => f.close());
+  const discovery = discoveryExtensions('auto', f.own, () => f.global, createBashTimeoutBridge('direct'), false);
+  const h = await createHarness({ extensionFactories: [discovery.codemode] });
+  t.after(h.cleanup);
+  const { runtime } = h.session.resourceLoader.getExtensions();
+  const actions = () => [runtime.setActiveTools, runtime.refreshTools, runtime.getActiveTools];
+  const native = actions();
+  await h.session.bindExtensions({ mode: 'rpc' });
+  assert.notDeepEqual(actions(), native);
+  h.session.dispose();
+  assert.deepEqual(actions(), native);
+});
+
 test('a late codemode replacement keeps its own activation, instructions and command state', async t => {
   const { createHarness } = await import('./fixtures/pi-session.ts');
   const { discoveryExtensions } = await import('../engine/codemode-discovery.ts');
@@ -1751,7 +1813,9 @@ test('MCP follows the first send across Off and OpenAI draft changes without rec
       const lookup = (name: string) => session.getToolDefinition('mcp__' + name + '__lookup');
       await t.waitFor(() => assert.ok(lookup('docs') && lookup('extra')));
       const original = lookup('extra');
+      const writes = t.mock.method(session, 'setActiveToolsByName');
       await select(first);
+      assert.ok(writes.mock.callCount() <= 1, 'a draft switch changes both discovery routes together: ' + variant);
       // Pi compares the registered configs on every registry refresh.
       addServer();
       await t.waitFor(() => assert.ok(refreshed));
@@ -2178,7 +2242,7 @@ test('Auto preserves agent_start switches across a Pi registry rebuild without c
     const live: boolean[] = [];
     const h = await createHarness({
       settings: { codemode: { mode: 'only' } },
-      initialActiveToolNames: enable ? ['bash'] : ['bash', 'codemode'],
+      initialActiveToolNames: enable ? ['bash'] : ['codemode', 'bash'],
       extensionFactories: [pi => {
         pi.on('agent_start', () => {
           pi.setActiveTools(enable ? ['bash', 'codemode'] : ['bash']);
@@ -2194,6 +2258,7 @@ test('Auto preserves agent_start switches across a Pi registry rebuild without c
     const { runtime } = session.resourceLoader.getExtensions();
     const actions = () => [runtime.getActiveTools, runtime.setActiveTools, runtime.refreshTools];
     const original = actions();
+    const writes = t.mock.method(session, 'setActiveToolsByName');
     try {
       await session.bindExtensions({ mode: 'rpc' });
       await session.bindExtensions({ mode: 'rpc' });
@@ -2207,6 +2272,8 @@ test('Auto preserves agent_start switches across a Pi registry rebuild without c
       await session.prompt('switch', { source: 'rpc' });
       assert.deepEqual(requests, enable ? [['bash'], ['codemode']] : [['codemode'], ['bash', 'other']]);
       assert.deepEqual(live, [enable, enable]);
+      assert.equal(writes.mock.callCount(), 1, 'commit the pending switch once, without replaying the current selection');
+      assert.equal(runtime.getActiveTools, original[0], 'restore Pi’s getter as soon as the request consumes the mask');
       assert.equal(h.eventsOfType('tool_execution_end')[0].isError, false);
     } finally {
       await session.extensionRunner.emit({ type: 'session_shutdown', reason: 'quit' });

@@ -335,6 +335,13 @@ export function parseTranscriptChunkLines(
     if (toolCallId) pendingTools.delete(toolCallId);
   };
 
+  const execution = options.executionId !== undefined || options.userTurnRequestIds !== undefined;
+  const userCursor = (offset: unknown) => {
+    const explicit = typeof offset === "number";
+    const userTurnOffset = explicit ? offset : lineOffset;
+    return { ...(!execution && { source: state.source }), userTurnOffset, userTurnOffsetExplicit: explicit };
+  };
+
   const pushSessionMessage = (
     message: any, entryId?: string, explicitOffset?: number, envelopeRawRange?: [number, number],
     isLeadingFragment = false, entryTimestamp?: unknown,
@@ -350,7 +357,8 @@ export function parseTranscriptChunkLines(
       const user = restoreLegacyPlannerMessage(message, options.legacyPlannerSteers);
       const steerId = plannerMessageSteerId(user);
       const rawText = stripPlannerContext(plannerContentText(user.content)).trim();
-      if (entryId && currentItems.some(item => item.id === `session_user_${entryId}`)) return;
+      const id = entryId && (execution ? `session_user_${entryId}` : `session_user_${state.source}_${entryId}`);
+      if (id && currentItems.some(item => item.id === id)) return;
       const images = imageContent(user.content);
       const text = matchRequestedUserTurn(rawText, options.userTurnTexts);
       if (text === null || (!text && !images)) return;
@@ -358,8 +366,8 @@ export function parseTranscriptChunkLines(
       state.seenFirstUser = true;
       if (first && options.skipFirstUser) return;
       currentItems.push({
-        id: steerId ? `msg-${steerId}` : `session_user_${entryId || rowId("user")}`, type: "text", role: "user",
-        content: text, userTurnOffset: explicitOffset ?? lineOffset, images,
+        id: steerId ? `msg-${steerId}` : id || `session_user_${rowId("user")}`, type: "text", role: "user",
+        content: text, ...userCursor(explicitOffset), images,
         ...(steerId ? { plannerSteerId: steerId } : {}),
         piMessageTimestamp: typeof message.timestamp === "number" ? message.timestamp : undefined,
         timestamp: parseTimestampMs(message.timestamp) || parseTimestampMs(entryTimestamp),
@@ -448,6 +456,8 @@ export function parseTranscriptChunkLines(
       if (event.type === "pi_n_planning_source") {
         resetThinkingTags();
         state.source = event.planningId || "planner";
+        state.pendingUserStart = false;
+        state.userMessageStarts.clear();
         state.byteOffset = event.startOffset ?? 0;
         state.leadingFragment = state.byteOffset > 0;
         state.inFinalResponse = false;
@@ -469,7 +479,6 @@ export function parseTranscriptChunkLines(
         const steerId = plannerMessageSteerId(user);
         // Only execution logs use the outer request ID as delivery evidence.
         // A legacy Planner derived that field from arbitrary prompt text.
-        const execution = options.executionId !== undefined || options.userTurnRequestIds !== undefined;
         const piNRequestId = execution && typeof event.piNRequestId === "string" && event.piNRequestId
           ? event.piNRequestId : undefined;
         if (!piNRequestId && options.skipLeadingUserTurn && !state.seenFirstUser && !leadingFragment && currentItems.length === 0) {
@@ -502,12 +511,12 @@ export function parseTranscriptChunkLines(
         const first = !state.seenFirstUser;
         state.seenFirstUser = true;
         if (first && options.skipFirstUser) continue;
-        const effectiveOffset = typeof event.piNByteOffset === "number" ? event.piNByteOffset : lineOffset;
         const images = imageContent(content);
         if (display.trim() || images || matchedById) currentItems.push({
-          id: piNRequestId ? `steer_${piNRequestId}` : steerId ? `msg-${steerId}` : messageId ? `user_${messageId}` : rowId("user"),
-          type: "text", role: "user", content: display, userTurnOffset: effectiveOffset, steerRequestId: piNRequestId,
+          id: piNRequestId ? `steer_${piNRequestId}` : steerId ? `msg-${steerId}` : execution && messageId ? `user_${messageId}` : rowId("user"),
+          type: "text", role: "user", content: display, ...userCursor(event.piNByteOffset), steerRequestId: piNRequestId,
           ...(steerId && !execution ? { plannerSteerId: steerId } : {}),
+          ...(!execution && first && event.type === "message_end" ? { plannerUserEnd: true } : {}),
           piMessageTimestamp: typeof event.message.timestamp === "number" ? event.message.timestamp : undefined,
           images, timestamp: parseTimestampMs(event.message.timestamp) || parseTimestampMs(event.timestamp),
         });
@@ -521,8 +530,8 @@ export function parseTranscriptChunkLines(
       }
 
       if (event.type === "message") {
-        const effectiveOffset = typeof event.piNByteOffset === "number" ? event.piNByteOffset : lineOffset;
-        pushSessionMessage(event.message, event.id, effectiveOffset, parseRawRange(event.piNRawRange), leadingFragment, event.timestamp);
+        if (!execution && event.message?.role === "user") state.pendingUserStart = false;
+        pushSessionMessage(event.message, event.id, event.piNByteOffset, parseRawRange(event.piNRawRange), leadingFragment, event.timestamp);
         continue;
       }
 
@@ -823,6 +832,12 @@ export function parsePrependedTranscriptChunk(
     userMessageStarts: new Set(), compacting: false,
   };
   const parsed = parseTranscriptChunkLines(lines, [], pendingTools, frontState, options, tail);
+  // If the page split a Planner start/end pair, the start owns the raw
+  // cursor. Reconcile only the leading end, never another equal-text turn.
+  if (frontState.pendingUserStart) {
+    const first = tail.findIndex(row => row.role === "user");
+    if (tail[first]?.plannerUserEnd && tail[first].source === frontState.source) tail.splice(first, 1);
+  }
   const continuesReply = tailState.leadingToolIds === undefined;
   const front = closeThinkingItems(pruneToolPlaceholders(parsed.currentItems, frontState.assistantStartIndex,
     tailState.leadingToolIds ?? null, pendingTools));

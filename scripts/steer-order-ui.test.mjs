@@ -85,15 +85,16 @@ for (const mode of ["serial", "graph"]) {
     let withdrawals = 0;
     let fail = false;
     let events = [];
-    const withdrawn = { type: "steers_withdrawn", sequence: 3, timestamp: 3, execution_id: "exec", message_sequences: [2] };
+    const withdrawn = { type: "steers_withdrawn", sequence: 5, timestamp: 5, execution_id: "exec", message_sequences: [3] };
     await context.route("**/api/*", async route => {
       const body = route.request().postDataJSON();
       if (body?.operation === "withdraw") {
         withdrawals++;
         assert.equal(body.runId, "steer-run");
         assert.equal(body.node, "task");
+        assert.equal(body.executionId, "exec");
         if (fail) return route.fulfill({ status: 500, json: { error: "Cannot withdraw" } });
-        return route.fulfill({ json: { result: { messages: withdrawals === 1 ? [{ text: "SAME" }] : [],
+        return route.fulfill({ json: { result: { executionId: "exec", messages: withdrawals === 1 ? [{ text: "SAME" }] : [],
           snapshot: withdrawSnapshot([...events, withdrawn]) } } });
       }
       return route.fulfill({ json: { result: {} } });
@@ -118,7 +119,7 @@ for (const mode of ["serial", "graph"]) {
       const actions = page.locator(".queued-steer-message .chat-bubble-tools").first();
       await expect(actions.getByRole("button", { name: "Recall this message to the composer" })).toHaveAttribute("title", `Recall queued messages (${expectedModifier} + Q)`);
       await expect(actions.getByRole("button", { name: "Interrupt and send this message" })).toHaveAttribute("title", `Interrupt tools and send (${expectedModifier} + S)`);
-      await page.evaluate(() => window.steerAudit.consume("SAME"));
+      await page.evaluate(id => window.steerAudit.consume("SAME", id), events[0].request_id);
       await page.getByText("OUTPUT AFTER STEER", { exact: true }).waitFor();
       await input.fill("EXISTING DRAFT");
       await input.evaluate(element => element.blur());
@@ -168,7 +169,7 @@ for (const mode of ["serial", "graph"]) {
       await expect(input).toHaveValue("");
       assert.deepEqual(await page.evaluate(() => window.steerAudit.submissions.map(item => item.interrupt)), [false, false, true]);
       await expect(bubbles).toHaveCount(2);
-      await page.evaluate(() => window.steerAudit.consume("SAME"));
+      await page.evaluate(() => window.steerAudit.consume("SAME", window.steerAudit.events.at(-1).request_id));
       await expect(page.getByText("OUTPUT AFTER STEER", { exact: true })).toHaveCount(2);
       await expect(bubbles).toHaveCount(2, { timeout: 3000 });
       assert.deepEqual(errors, []);
@@ -220,7 +221,7 @@ for (const mode of ["serial", "graph"]) {
       if (operation !== "send_queued") return route.fulfill({ json: { result: {} } });
       sent.push([queuedMessageId, node, runId]);
       await page.evaluate(id => window.steerAudit.consume("SAME", id), queuedMessageId);
-      return route.fulfill({ json: { result: { snapshot: withdrawSnapshot(events), messages: [] } } });
+      return route.fulfill({ json: { result: { executionId: "exec", snapshot: withdrawSnapshot(events), messages: [] } } });
     });
     try {
       await page.goto(`${origin}/__steer?mode=${mode}`);
@@ -236,7 +237,7 @@ for (const mode of ["serial", "graph"]) {
       await input.fill("draft first"); await input.press("Alt+s"); await expect(input).toHaveValue("");
       assert.deepEqual(sent, []);
       events = await page.evaluate(() => window.steerAudit.events);
-      await page.evaluate(id => window.steerAudit.consume("draft first", id), events[3].request_id);
+      await page.evaluate(id => window.steerAudit.consume("draft first", id), events[6].request_id);
       await expect(queued).toHaveCount(2);
       await input.evaluate(el => el.blur());
       await page.keyboard.press("Alt+s");
@@ -244,7 +245,7 @@ for (const mode of ["serial", "graph"]) {
       await input.press("Alt+s");
       await expect(queued).toHaveCount(0);
       await input.press("Alt+s");
-      assert.deepEqual(sent, events.slice(1, 3).map(e => [e.request_id, "task", "steer-run"]));
+      assert.deepEqual(sent, events.filter(e => e.type === "steered").slice(1, 3).map(e => [e.request_id, "task", "steer-run"]));
       assert.equal(await page.evaluate(() => window.steerAudit.submissions.length), 4, "never re-submit the queued text");
     } finally { await context.close(); }
   });
@@ -257,15 +258,16 @@ for (const mode of ["serial", "graph"]) {
     let events = [];
     await context.route("**/api/composer_command", async route => {
       const body = route.request().postDataJSON();
+      assert.equal(body.executionId, "exec");
       requests.push([body.operation, body.queuedMessageId, body.node]);
       const match = events.find(event => event.request_id === body.queuedMessageId);
       assert.ok(match, "actions must include the selected steer identity");
       if (body.operation === "send_queued") {
         await page.evaluate(id => window.steerAudit.consume("SAME", id), body.queuedMessageId);
       } else {
-        events = [...events, { type: "steers_withdrawn", sequence: 4, timestamp: 4, execution_id: "exec", message_sequences: [match.sequence] }];
+        events = [...events, { type: "steers_withdrawn", sequence: 7, timestamp: 7, execution_id: "exec", message_sequences: [match.sequence] }];
       }
-      return route.fulfill({ json: { result: { snapshot: withdrawSnapshot(events),
+      return route.fulfill({ json: { result: { executionId: "exec", snapshot: withdrawSnapshot(events),
         messages: body.operation === "withdraw" ? [{ text: "SAME" }] : [] } } });
     });
     try {
@@ -303,7 +305,7 @@ for (const mode of ["serial", "graph"]) {
       await bubbles.first().getByRole("button", { name: "Recall this message to the composer" }).click();
       await expect(input).toHaveValue("KEEP MY DRAFT\n\nSAME");
       await expect(bubbles).toHaveCount(1);
-      assert.deepEqual(requests, [["send_queued", events[1].request_id, "task"], ["withdraw", events[0].request_id, "task"]]);
+      assert.deepEqual(requests, [["send_queued", events[2].request_id, "task"], ["withdraw", events[0].request_id, "task"]]);
       assert.equal(await page.evaluate(() => window.steerAudit.submissions.length), 3, "queue actions don't submit the composer draft");
     } finally { await context.close(); }
   });
@@ -319,7 +321,7 @@ for (const mode of ["serial", "graph"]) {
       const body = route.request().postDataJSON();
       if (body?.operation === "withdraw") {
         withdrawals++;
-        return route.fulfill({ json: { result: { messages: [{ text: "inspect queued image", images: [image] }], snapshot: withdrawSnapshot([]) } } });
+        return route.fulfill({ json: { result: { executionId: "exec", messages: [{ text: "inspect queued image", images: [image] }], snapshot: withdrawSnapshot([]) } } });
       }
       return route.fulfill({ json: { result: {} } });
     });
@@ -379,7 +381,7 @@ for (const mode of ["serial", "graph"]) {
       await expect(input).toHaveCount(0);
       await page.getByRole("button", { name: "Toggle view" }).click();
       await expect(input).toBeDisabled();
-      await pending.fulfill({ json: { result: { messages: [{ text: "recalled image", images: [image] }], snapshot: withdrawSnapshot([]) } } });
+      await pending.fulfill({ json: { result: { executionId: "exec", messages: [{ text: "recalled image", images: [image] }], snapshot: withdrawSnapshot([]) } } });
       await expect(input).toHaveValue("existing draft\n\nrecalled image");
       await expect(input).toBeEnabled();
       await expect(page.locator(".prompt-box-preview-img")).toHaveCount(1);
@@ -438,7 +440,7 @@ for (const mode of ["serial", "graph"]) {
       });
       assert.equal(await follows(), true);
       // Commit the final bytes with settlement; delay only their API delivery.
-      await page.evaluate(() => { window.steerAudit.consume("STEER MARKER"); window.steerAudit.settle(); });
+      await page.evaluate(() => { window.steerAudit.consume("STEER MARKER", window.steerAudit.events.at(-1).request_id); window.steerAudit.settle(); });
       await page.waitForTimeout(100);
       assert.equal(await follows(), true, "settlement must not move the pending steer above output");
       releaseTerminal();
@@ -575,7 +577,7 @@ for (const mode of ["serial", "graph"]) {
         await input.press("Enter");
         await page.waitForFunction(count => [...document.querySelectorAll(".chat-bubble-user")].filter(e => e.textContent.includes("SAME STEER")).length === count, i + 1);
       }
-      await page.evaluate(() => window.steerAudit.consume("SAME STEER"));
+      await page.evaluate(() => window.steerAudit.consume("SAME STEER", window.steerAudit.events[0].request_id));
       await page.getByText("OUTPUT AFTER STEER", { exact: true }).first().waitFor();
       const positions = await page.evaluate(() => {
         const output = [...document.querySelectorAll("*")].find(e => e.textContent === "OUTPUT AFTER STEER");
@@ -589,7 +591,7 @@ for (const mode of ["serial", "graph"]) {
   test(`${mode}: a repeated steer in a partial log stays visible at the tail`, { timeout: 30_000 }, async () => {
     const line = event => JSON.stringify(event) + "\n";
     const assistant = text => line({ type: "message_end", message: { role: "assistant", content: [{ type: "text", text }] } });
-    const user = text => line({ type: "message_start", message: { role: "user", content: [{ type: "text", text }] } });
+    const user = (text, piNRequestId) => line({ type: "message_start", piNRequestId, message: { role: "user", content: [{ type: "text", text }] } });
     const prefix = assistant("OLDER HISTORY");
     let data = Buffer.from(prefix + user("REPEAT") + assistant("OUTPUT BEFORE STEER"));
     const context = await browser.newContext({ viewport: { width: 1280, height: 900 }, reducedMotion: "reduce" });
@@ -621,7 +623,8 @@ for (const mode of ["serial", "graph"]) {
         return !!output && rows.length === 2 && !!(output.compareDocumentPosition(rows[1]) & Node.DOCUMENT_POSITION_FOLLOWING);
       });
       assert.equal(await lastFollows(), true);
-      data = Buffer.concat([data, Buffer.from(user("REPEAT") + assistant("OUTPUT AFTER STEER"))]);
+      const id = await page.evaluate(() => window.steerAudit.events.at(-1).request_id);
+      data = Buffer.concat([data, Buffer.from(user("REPEAT", id) + assistant("OUTPUT AFTER STEER"))]);
       await page.getByText("OUTPUT AFTER STEER", { exact: true }).waitFor({ timeout: 15_000 });
       assert.equal(await bubbles.count(), 2);
       assert.equal(await lastFollows(), true);
@@ -667,7 +670,8 @@ for (const mode of ["serial", "graph"]) {
       // Simulate Pi 1.6.0 appending a resize dimension note to the consumed user turn.
       await page.evaluate(() => window.steerAudit.consume(
         "inspect image\n\n" +
-        "[Image: original 3024x1964, displayed at 2000x1299. Multiply coordinates by 1.51 to map to original image.]"
+        "[Image: original 3024x1964, displayed at 2000x1299. Multiply coordinates by 1.51 to map to original image.]",
+        window.steerAudit.events.at(-1).request_id
       ));
       await page.getByText("OUTPUT AFTER STEER", { exact: true }).waitFor();
       const inOrder = () => page.evaluate(() => {
@@ -752,7 +756,7 @@ for (const mode of ["serial", "graph"]) {
         return !!output && !!steer && !!(output.compareDocumentPosition(steer) & Node.DOCUMENT_POSITION_FOLLOWING);
       });
       assert.equal(await follows(), true);
-      await page.evaluate((path) => window.steerAudit.consume(`@${path} inspect this file`), externalPath);
+      await page.evaluate((path) => window.steerAudit.consume(`@${path} inspect this file`, window.steerAudit.events.at(-1).request_id), externalPath);
       await page.getByText("OUTPUT AFTER STEER", { exact: true }).waitFor();
       await page.waitForTimeout(100);
       assert.equal(await steer.count(), 1);

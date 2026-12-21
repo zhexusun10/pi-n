@@ -57,7 +57,6 @@ interface GraphWorkbenchProps extends MessageActions, SteerActions, WorkbenchCon
   plannerStream: PlannerStreamState;
   recoveredPlanningId?: string;
   onContinuePlanner?: () => boolean | void | Promise<boolean | void>;
-  rolledBackSteerKeys?: ReadonlySet<string>;
   revertedPlannerSteerIds?: ReadonlySet<string>;
   onRequestConfirmation: (config: ConfirmModalState) => void;
   followUpQueue?: Array<{ id: string; text: string; node?: string; timestamp: number }>;
@@ -80,7 +79,7 @@ function acceptedGraphTool(item: TranscriptItem) {
 export const GraphWorkbench: React.FC<GraphWorkbenchProps> = React.memo(function GraphWorkbench(props) {
   const {
     state: sourceState, effectiveMessages: sourceMessages, transcriptRunId = sourceState.runId,
-    activity = EMPTY_ACTIVITY, envOverrides = EMPTY_ENV, rolledBackSteerKeys = EMPTY_ID_SET,
+    activity = EMPTY_ACTIVITY, envOverrides = EMPTY_ENV,
     revertedPlannerSteerIds = EMPTY_ID_SET, routeType, selected, setSelected, selectedMergerId, setSelectedMergerId,
     config, locked, pendingRequest, isPlanning, plannerStream, failedPlanning, recoveredPlanningId,
     publishing, publicationFailed, onRequestConfirmation, onOpenEditor, nodes, edges, nodeTypes, edgeTypes, tokens,
@@ -118,7 +117,7 @@ export const GraphWorkbench: React.FC<GraphWorkbenchProps> = React.memo(function
       if (focus && narrowGraphVisible && conversationSwitchRef.current?.getClientRects().length) conversationSwitchRef.current.focus();
     },
   });
-  const projection = { state, index, config, envOverrides, effectiveMessages, rolledBackSteerKeys, pendingRequest };
+  const projection = { state, index, config, envOverrides, effectiveMessages, pendingRequest };
   const { cardIds, allExecutions, nodeMergerTarget, selectedMergerContinuable, ...node } = useSelectedNodeState({
     ...projection, selected, selectedMergerId, attemptId: editor.attemptId, compactingAttempts,
   });
@@ -222,12 +221,13 @@ export const GraphWorkbench: React.FC<GraphWorkbenchProps> = React.memo(function
     cardsCollapsed, layout: { showRightPane, isResizing, reduceMotion },
   });
   const steer = useSteerPresentation({
-    ...messages, state, index, withdrawals, selected, selectedMerger, allExecutions, locked,
+    ...messages, state, index, withdrawals, allExecutions, locked,
+    selected: nodeView ? selected : "", selectedMerger: nodeView ? selectedMerger : undefined,
     composerDrafts, turns: routeType === "serial" ? serial.serialTurns : node.nodeTurns,
-    targetNode: routeType === "serial" ? serial.serialNode?.id : selectedNode?.id,
-    withdrawalNode: selectedNode ? node.conversationNode : serial.serialNode?.id,
-    plannerView: routeType === "graph" && !selectedNode, pendingPlannerSteers: planner.pendingPlannerSteers,
-    onWithdrawMessages: props.onWithdrawMessages, onRollbackSteers: props.onRollbackSteers,
+    targetNode: nodeView ? node.conversationNode : serial.serialNode?.id,
+    plannerView: routeType === "graph" && !selectedNode, livePlanningId: planner.livePlanningId,
+    pendingPlannerSteers: planner.pendingPlannerSteers,
+    onWithdrawMessages: props.onWithdrawMessages,
     loadingExecutionIds: viewport.loadingExecutionIds, followSubmittedMessage: viewport.followSubmittedMessage,
     setEditingTaskNode: editor.task.setEditingTaskNode,
   });
@@ -236,7 +236,6 @@ export const GraphWorkbench: React.FC<GraphWorkbenchProps> = React.memo(function
     publicationMergerSelected: node.publicationMergerSelected, isNodeMergerSelected: node.isNodeMergerSelected,
     nodeMergerTarget, active: props.active, locked, isPlanning, publishing, publicationFailed,
     onControl: props.onControl, onOpenApproval: props.onOpenApproval,
-    restoreUncommittedSteerDrafts: steer.conversation.restoreUncommittedSteerDrafts,
   });
   const fileReview = useFileReviewPane({ state, node: nodeView ? selectedNode.id : undefined, attempts,
     working: nodeView ? node.isSelectedNodeWorking : serial.isMainViewWorking || controls.working,

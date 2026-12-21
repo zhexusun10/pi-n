@@ -39,7 +39,7 @@ function useMergerPrompt(runId: string, mergerId: string | undefined, fallback: 
 
 export function useSelectedNodeState(options: UseSelectedNodeStateParams) {
   const { state, index, config, envOverrides, selected, selectedMergerId, attemptId, effectiveMessages,
-    rolledBackSteerKeys, pendingRequest, compactingAttempts } = options;
+    pendingRequest, compactingAttempts } = options;
   const cardIds = useMemo(() => graphCardIds(state.graph), [state.graph.nodes]);
   const mergerNode = selectedMergerNode(state.graph, state.mergers, selected, selectedMergerId, cardIds);
   const publicationMergerSelected = mergerNode === "merger";
@@ -76,7 +76,7 @@ export function useSelectedNodeState(options: UseSelectedNodeStateParams) {
     [executions, conversationNode, selectedNode?.id]);
   const nodeMessages = useMemo(() => selectedNode ? projectNodeMessages(options, conversationNode, isMerger) : [],
     [selectedNode?.id, conversationNode, isMerger, effectiveMessages, state.runId, index, membership,
-      state.supersededExecutionIds, state.graph.nodes, state.nodes[conversationNode]?.pendingMessages, rolledBackSteerKeys]);
+      state.supersededExecutionIds, state.graph.nodes, state.nodes[conversationNode]?.pendingMessages]);
   const attempts = useMemo(() => {
     if (!selectedNode) return [];
     const list = isMerger ? [...mergerAttempts] : nodeConversationExecutions(state, selectedNode.id);

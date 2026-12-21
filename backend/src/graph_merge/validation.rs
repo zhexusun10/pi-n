@@ -1,6 +1,7 @@
 use crate::{
-    engine::{run_pi, PiRequest},
-    process_control,
+    engine::{run_pi_scoped, PiRequest},
+    model::{ExecutionFailure, FailureKind},
+    process_control::{self, OperationControl},
 };
 use std::fmt;
 
@@ -11,12 +12,12 @@ const MAX_REPAIR_TURNS: usize = 3;
 #[derive(Debug)]
 pub(crate) enum ResolutionError {
     Repair(String),
-    Fatal(String),
+    Fatal(ExecutionFailure),
 }
 
 impl From<String> for ResolutionError {
     fn from(error: String) -> Self {
-        Self::Fatal(error)
+        Self::Fatal(error.into())
     }
 }
 
@@ -29,22 +30,29 @@ impl From<&str> for ResolutionError {
 impl fmt::Display for ResolutionError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Repair(error) | Self::Fatal(error) => formatter.write_str(error),
+            Self::Repair(error) => formatter.write_str(error),
+            Self::Fatal(error) => formatter.write_str(error.as_str()),
         }
     }
 }
 
+pub(super) fn output_failure(error: String) -> ExecutionFailure {
+    ExecutionFailure::new(FailureKind::Persistence, format!("Cannot persist merger output: {error}"))
+}
+
+// Borrow the reservation published with MergerStarted across all repair turns,
+// including the gap between a continuation's admission and its first launch.
 pub(super) fn run_validated_merger(
+    operation: &OperationControl,
     request: PiRequest<'_>,
     mut output: impl FnMut(String) -> Result<(), String>,
     mut validate: impl FnMut() -> Result<(), ResolutionError>,
-) -> Result<(), String> {
-    let _operation = process_control::OperationControl::begin()?;
+) -> Result<(), ExecutionFailure> {
     let mut repair = String::new();
     for turn in 0..=MAX_REPAIR_TURNS {
-        process_control::check_current_owner_stop()?;
+        process_control::check_current_owner_stop_typed()?;
         let mut output_error = None;
-        let result = run_pi(
+        let result = run_pi_scoped(
             PiRequest {
                 role: request.role,
                 config: request.config,
@@ -64,23 +72,24 @@ pub(super) fn run_validated_merger(
                     output_error.get_or_insert(error);
                 }
             },
+            None,
+            Some(operation),
         );
+        // Lost output invalidates recovery even if Stop killed Pi. Never
+        // reclassify a provider or validator failure from a later flag read.
         if let Some(error) = output_error {
-            return Err(format!("Cannot persist merger output: {error}"));
+            return Err(output_failure(error));
         }
         result?;
-        process_control::check_current_owner_stop()?;
+        process_control::check_current_owner_stop_typed()?;
         match validate() {
-            Ok(()) => {
-                process_control::check_current_owner_stop()?;
-                return Ok(());
-            }
+            Ok(()) => return process_control::check_current_owner_stop_typed(),
             Err(ResolutionError::Fatal(error)) => return Err(error),
             Err(ResolutionError::Repair(error)) => {
                 if turn == MAX_REPAIR_TURNS {
-                    return Err(format!(
+                    return Err(ExecutionFailure::new(FailureKind::WorkspaceConflict, format!(
                         "Merger validation still failed after {MAX_REPAIR_TURNS} repair turns: {error}"
-                    ));
+                    )));
                 }
                 repair = format!(
                     "Merge validation failed:\n\n{error}\n\nFix the remaining issue."
@@ -89,7 +98,7 @@ pub(super) fn run_validated_merger(
                     "\nMerger validation failed; requesting repair {}/{MAX_REPAIR_TURNS}: {error}\n",
                     turn + 1
                 ))
-                .map_err(|error| format!("Cannot persist merger output: {error}"))?;
+                .map_err(output_failure)?;
             }
         }
     }

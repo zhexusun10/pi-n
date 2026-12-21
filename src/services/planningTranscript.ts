@@ -1,5 +1,5 @@
 import { t } from "../i18n";
-import { plannerReplayEdits, type PlannerBranch } from "../lib/plannerHistory";
+import { plannerLogEnd, plannerReplayEdits, type PlannerBranch } from "../lib/plannerHistory";
 import { activePlannerOutput } from "../lib/plannerOutput";
 import type { LegacyPlannerReceipts } from "./plannerText";
 import { runtimeService } from "./runtime";
@@ -17,22 +17,42 @@ type PageRequest = {
 /** A selected Planner branch is a list of independent logs. A retained
  * prefix is an immutable log in its own right. Its end is a raw byte cursor
  * even when a summary or card projection has a different encoded length. */
-export function planningTranscript(runId: string, planningIds: string[], { branch, receipts, livePlanningId }: {
+export function planningTranscript(runId: string, ids: readonly string[], { branch, receipts, livePlanningId }: {
   branch?: PlannerBranch;
   receipts?: LegacyPlannerReceipts;
   livePlanningId?: string;
 } = {}) {
-  const endOf = (id: string) => branch?.prefixes.get(id)?.end_offset;
-  const fixed = (id: string) => endOf(id) !== undefined;
-  const activeLiveId = livePlanningId && planningIds.includes(livePlanningId) && !fixed(livePlanningId) ? livePlanningId : undefined;
-  const sourceKey = (id: string) => fixed(id) ? `${id}@${endOf(id)}` : id;
-  const sources = planningIds.map(sourceKey);
+  const logs = new Map<string, { end?: number; unavailable: boolean; key: string }>();
+  for (const id of ids) {
+    if (branch?.removedPlanningIds.has(id)) continue;
+    const end = plannerLogEnd(branch, id);
+    const unavailable = branch?.prefixes.get(id)?.unavailable ?? false;
+    logs.set(id, { end, unavailable, key: end === undefined ? id : `${id}@${unavailable ? "unavailable" : end}` });
+  }
+  const planningIds = [...logs.keys()];
+  const sources = [...logs.values()].map(log => log.key);
   const key = [runId, ...sources].join(":");
-  const cacheKey = (id: string, mode?: TranscriptProjectionMode) => planningTranscriptKey(runId, sourceKey(id), mode);
-  const cached = (id: string, mode?: TranscriptProjectionMode) =>
-    transcriptFromCache(planningTranscriptCache.get(cacheKey(id, mode)));
-  const store = (id: string, window: TranscriptWindow) =>
-    planningTranscriptCache.set(cacheKey(id, normalizeTranscriptProjection(window)), cacheTranscriptWindow(window));
+  const fixed = (id: string) => logs.get(id)?.end !== undefined;
+  const activeLiveId = livePlanningId && logs.has(livePlanningId) && !fixed(livePlanningId) ? livePlanningId : undefined;
+
+  // Mounted windows and delayed page writes must obey the same boundary as
+  // fresh reads. Never splice a projected string at a raw byte position.
+  function accepts(id: string, window: TranscriptWindow | null | undefined) {
+    const log = logs.get(id);
+    if (!window || !log || log.unavailable) return false;
+    return log.end === undefined || (window.end <= log.end && window.total <= log.end && (log.end > 0 || !window.text));
+  }
+  function cached(id: string, mode?: TranscriptProjectionMode) {
+    const log = logs.get(id);
+    if (!log || log.unavailable) return null;
+    const window = transcriptFromCache(planningTranscriptCache.get(planningTranscriptKey(runId, log.key, mode)));
+    return accepts(id, window) ? window : null;
+  }
+  function store(id: string, window: TranscriptWindow) {
+    if (!accepts(id, window)) return;
+    const cacheKey = planningTranscriptKey(runId, logs.get(id)!.key, normalizeTranscriptProjection(window));
+    planningTranscriptCache.set(cacheKey, cacheTranscriptWindow(window));
+  }
 
   function initial(id: string, summary: boolean) {
     const full = cached(id);
@@ -41,19 +61,27 @@ export function planningTranscript(runId: string, planningIds: string[], { branc
   }
 
   async function read(id: string, { signal, offset, before, limit, projection }: PageRequest) {
-    const end = endOf(id);
+    const log = logs.get(id);
+    if (!log) throw new Error(t("执行记录与请求不匹配"));
+    if (log.unavailable) return {
+      planningId: id, role: "planner", startOffset: 0, nextOffset: 0, totalBytes: 0, content: "",
+      complete: true, running: false, projection,
+    };
+    const { end } = log;
     const tail = offset === undefined || end !== undefined;
     const cursor = end === undefined ? before : Math.min(before ?? end, end);
     const page = await runtimeService.getPlanningOutput(id, tail
       ? { kind: "tail", before: cursor, limit, projection } : { kind: "forward", offset, limit, projection }, signal);
     if (end === undefined) return page;
     const totalBytes = Math.min(page.totalBytes, end);
-    if (page.nextOffset !== Math.min(cursor ?? end, totalBytes)) throw new Error(t("执行记录与请求不匹配"));
+    if (page.nextOffset !== Math.min(cursor ?? end, totalBytes) || (!totalBytes && page.content)) throw new Error(t("执行记录与请求不匹配"));
     return { ...page, totalBytes, complete: page.nextOffset === totalBytes, running: false };
   }
 
   async function hydrate(id: string, ranges: [number, number][], signal: AbortSignal) {
-    const end = endOf(id);
+    const log = logs.get(id);
+    if (!log || log.unavailable || !ranges.length) throw new Error(t("执行记录与请求不匹配"));
+    const { end } = log;
     if (end !== undefined && ranges.some(([, stop]) => stop > end)) throw new Error(t("执行记录与请求不匹配"));
     const page = await runtimeService.getPlanningOutput(id, { kind: "hydrate", ranges }, signal);
     if (end !== undefined && page.nextOffset > end) throw new Error(t("执行记录与请求不匹配"));
@@ -61,9 +89,11 @@ export function planningTranscript(runId: string, planningIds: string[], { branc
   }
 
   const edits = branch?.edits ?? [];
-  const unresolved = plannerReplayEdits(branch);
+  const legacy = plannerReplayEdits(branch);
   function compose(segments: ReadonlyMap<string, TranscriptWindow>) {
-    return activePlannerOutput(composePlanningOutput(planningIds, segments), unresolved, { planningIds, receipts });
+    const visible = planningIds.filter(id => accepts(id, segments.get(id)));
+    const output = composePlanningOutput(visible, segments);
+    return legacy.length ? activePlannerOutput(output, legacy, { planningIds, receipts }) : output;
   }
   function cachedOutput() {
     const windows = new Map<string, TranscriptWindow>();

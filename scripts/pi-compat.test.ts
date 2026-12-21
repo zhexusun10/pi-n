@@ -26,8 +26,8 @@ import {
   createEditToolDefinition, assertCurrentPiDirectories, assertCurrentPiSettings, getHostManagers,
   type SessionManager as HostSessionManager, obj,
 } from '../engine/pi-compat.ts';
-import { composerCommandsExtension } from '../engine/rpc-extensions.ts';
-import { clearUnreadQueue } from '../engine/session-queue.ts';
+import { composerCommandsExtension, rpcQueueExtension } from '../engine/rpc-extensions.ts';
+import { someUnreadSteer } from '../engine/queue-access.ts';
 import { createBashTimeoutBridge, loadBundledSimpleTimeout, type TimeoutTool } from '../engine/bash-timeout.ts';
 import { type HostBinding } from '../engine/host-session.ts';
 import { runPiCli } from '../engine/pi-cli-services.ts';
@@ -872,35 +872,58 @@ for (const role of ['merger', 'node', 'planner']) test(`RPC ${role} delivers eac
   assert.equal(readFileSync(path, 'utf8'), bytes);
 });
 
-test('queue recall excludes drained-but-not-yet-rendered turns and preserves queue modes', () => {
+test('tool queue reads only widen a partial Pi batch and restore before matching', t => {
   const agent = new Agent({ streamFn: () => { throw new Error('no model calls'); } });
-  const message = (text: string) => ({ role: 'user' as const, content: [{ type: 'text' as const, text }], timestamp: 0 });
-  const clearDisplay = () => {
-    agent.clearAllQueues();
-    // Pi retains this display entry while prepareNextTurn/compaction awaits,
-    // although the Agent already owns it outside the removable queue.
-    return { steering: ['already drained', 'same', 'same'], followUp: ['later'] };
-  };
-  agent.steer(message('same'));
-  agent.steer(message('same'));
-  agent.followUp(message('later'));
-  assert.deepEqual(clearUnreadQueue(agent, clearDisplay), { steering: ['same', 'same'], followUp: ['later'] });
+  const first = { role: 'user' as const, content: 'same', timestamp: 1 }, second = { ...first };
+  agent.steer(first);
+  agent.steer(second);
+  const writes = t.mock.setter(agent, 'steeringMode');
+  const later = t.mock.setter(agent, 'followUpMode');
+  assert.ok(someUnreadSteer(agent, item => item === first));
+  assert.equal(writes.mock.callCount(), 0);
+  assert.ok(someUnreadSteer(agent, item => {
+    assert.equal(agent.steeringMode, 'one-at-a-time');
+    return item === second;
+  }));
+  assert.deepEqual(agent.peekQueuedMessages(), [first]);
+  agent.steeringMode = 'all';
+  const before = writes.mock.callCount();
+  assert.ok(someUnreadSteer(agent, item => item === second));
+  assert.equal(writes.mock.callCount(), before);
+  assert.equal(later.mock.callCount(), 0);
+});
+
+test('queue recall excludes drained-but-not-yet-rendered turns and preserves queue modes', async t => {
+  const { createHarness } = await import('./fixtures/pi-session.ts');
+  const h = await createHarness({ host: { transport: 'mailbox' } });
+  t.after(h.cleanup);
+  const { session } = h, { agent } = session;
+  await session.steer('already drained');
+  agent.clearSteeringQueue(); // as during prepareNextTurn: the display entry remains
+  assert.deepEqual(session.getSteeringMessages(), ['already drained']);
+  await session.steer('same');
+  await session.steer('same');
+  await session.followUp('later');
+  const cleared = session.clearQueue();
+  assert.deepEqual(cleared.steering, ['same', 'same']);
+  assert.deepEqual(cleared.followUp, ['later']);
   assert.equal(agent.steeringMode, 'one-at-a-time');
   assert.equal(agent.followUpMode, 'one-at-a-time');
   assert.equal(agent.hasQueuedMessages(), false);
-  assert.deepEqual(clearUnreadQueue(agent, clearDisplay), { steering: [], followUp: [] },
-    'the display list alone is never proof of removal');
-  agent.steeringMode = 'all';
-  agent.followUpMode = 'all';
-  agent.followUp(message('follow-up only'));
-  assert.deepEqual(clearUnreadQueue(agent, clearDisplay), { steering: [], followUp: ['follow-up only'] });
+  assert.deepEqual(session.clearQueue(), { steering: [], followUp: [], messages: [] });
+  agent.steeringMode = agent.followUpMode = 'all';
+  await session.followUp('follow-up only');
+  assert.deepEqual(session.clearQueue().followUp, ['follow-up only']);
   assert.equal(agent.steeringMode, 'all');
   assert.equal(agent.followUpMode, 'all');
   const control = { role: 'custom' as const, customType: 'extension-control', content: 'keep guidance', display: false, timestamp: 0 };
+  const next = { ...control, timestamp: 1 };
   agent.steer(control);
-  agent.steer(message('remove user text'));
-  assert.deepEqual(clearUnreadQueue(agent, clearDisplay), { steering: ['remove user text'], followUp: [] });
-  assert.deepEqual(agent.peekQueuedMessages(), [control], 'extension-owned guidance must not be silently removed');
+  await session.steer('remove user text');
+  session.subscribe(event => { if (event.type === 'queue_update') agent.steer(next); });
+  assert.deepEqual(session.clearQueue().steering, ['remove user text']);
+  assert.deepEqual(agent.peekQueuedMessages(), [control, next], 'restore before reentrant queue_update listeners run');
+  assert.equal(agent.peekQueuedMessages()[0], control);
 });
 
 test('composer reload delegates to Pi command context after the current turn is idle', async () => {
@@ -2964,6 +2987,10 @@ test('a literal slash steer deferred during settlement still transfers the next 
     fauxAssistantMessage('done')]);
   const opening = session.prompt('opening', { source: 'rpc' });
   await deferred.promise;
+  const replay: unknown[] = [];
+  session.subscribe(event => {
+    if ((event.type === 'message_start' || event.type === 'message_end') && 'piNRequestId' in event) replay.push(event.piNRequestId);
+  });
   const next = session.prompt('next', { source: 'rpc' });
   await ready.promise;
   resume.resolve();
@@ -2972,7 +2999,10 @@ test('a literal slash steer deferred during settlement still transfers the next 
   await Promise.all([opening, next]);
   assert.match(getMessageText(getToolResult(h, 'codemode')), /Started background/);
   assert.deepEqual(getUserTexts(h), ['opening', 'next', '/goal literal']);
-  assert.equal(h.eventsOfType('message_start').filter(event => 'piNRequestId' in event && event.piNRequestId === id).length, 1);
+  assert.deepEqual(replay, [id, id]);
+  for (const type of ['message_start', 'message_end'] as const) {
+    assert.deepEqual(h.eventsOfType(type).flatMap(event => 'piNRequestId' in event ? [event.piNRequestId] : []), [id]);
+  }
 });
 
 test('a recalled RPC steer cannot detach a running script on a late queue acknowledgement', { timeout: 5000 }, async t => {
@@ -3836,6 +3866,148 @@ test('refreshed catalog exposes reviewed API changes and does not resurrect reti
     'baseten exposes decision models in Pi 1.8.0');
 });
 
+test('mailbox queue matrix keeps same-text receipts, custom turns and images across recall and send', { timeout: 15_000 }, async t => {
+  const { createHarness, getMessageText } = await import('./fixtures/pi-session.ts');
+  const { fauxAssistantMessage } = await import('../pi/packages/ai/src/index.ts');
+  const image = { type: 'image' as const, mimeType: 'image/png',
+    data: readFileSync(new URL('../src-tauri/icons/32x32.png', import.meta.url)).toString('base64') };
+  const sdk = new Agent({ streamFn: () => { throw new Error('independent SDK'); } });
+  const untouched = { role: 'user' as const, content: 'sdk', timestamp: 1 };
+  sdk.steer(untouched);
+  sdk.followUp(untouched);
+
+  // Cross the two native mode choices independently with both send lanes.
+  for (let mask = 0; mask < 8; mask++) {
+    const modes = ['one-at-a-time', 'all'] as const;
+    const steering = modes[mask & 1], followUp = modes[(mask >> 1) & 1];
+    const rows = Array.from({ length: 8 }, (_, i) => ({
+      id: `12345678-1234-4123-8123-123456789a${mask}${i}`,
+      lane: (i + (mask >> 2)) % 2 ? 'steer' as const : 'followUp' as const,
+      text: i % 3 ? 'same' : 'alias',
+      custom: i === 2 || i === 3, image: i === 4 || i === 7,
+    }));
+    const [recalled] = rows, selected = rows[7];
+    const inputs: string[] = [];
+    let preparations = 0;
+    const h = await createHarness({ host: { transport: 'mailbox' }, extensionFactories: [rpcQueueExtension, pi => {
+      pi.on('before_agent_start', () => { preparations++; });
+      pi.on('input', ({ text }) => {
+        if (text === 'opening') return;
+        inputs.push(text);
+        return { action: 'transform', text: 'same' };
+      });
+    }] });
+    t.after(h.cleanup);
+    const { session } = h;
+    await session.bindExtensions({ mode: 'rpc' });
+    session.setSteeringMode(steering);
+    session.setFollowUpMode(followUp);
+    let abort: Promise<void> | undefined;
+    session.subscribe(event => { if (event.type === 'turn_end') abort ??= session.abort(); });
+    h.setResponses([async () => {
+      for (const row of rows) {
+        if (row.custom) await session.sendCustomMessage({ customType: row.id, content: 'same', display: false },
+          { deliverAs: row.lane });
+        else await session.prompt(queueFrame(row.text, row.id, { planner: true }),
+          { ...queueOptions(row.lane), images: row.image ? [image] : undefined });
+      }
+      return fauxAssistantMessage('interrupted');
+    }]);
+    await session.prompt('opening');
+    await abort;
+    const action = (kind: 'withdraw' | 'send', row: typeof selected) =>
+      session.prompt(mailboxFrame({ kind, requestId: row.id }), { source: 'rpc' });
+    await action('withdraw', recalled);
+    await assert.rejects(action('withdraw', recalled), /no longer queued/);
+    // Reenter during preparation. Neither restoring a sibling nor rolling
+    // back the failed send may borrow the selected receipt or reorder it.
+    const prepare = t.mock.method(session.extensionRunner, 'emitBeforeAgentStart', async () => {
+      if (mask & 1) await action('withdraw', rows[6]);
+      throw new Error('prepare failed');
+    });
+    await assert.rejects(action('send', rows[1]), /prepare failed/);
+    prepare.mock.restore();
+    if (!(mask & 1)) {
+      // A recall during abort wins over a send that has not committed yet.
+      await Promise.all([assert.rejects(action('send', rows[6]), /no longer queued/), action('withdraw', rows[6])]);
+    }
+    const observed: unknown[] = [];
+    session.subscribe(event => {
+      if ((event.type === 'message_start' || event.type === 'message_end') && event.message.role === 'user') {
+        observed.push('piNRequestId' in event ? event.piNRequestId : undefined);
+      }
+    });
+    const remaining = rows.filter(row => row !== selected && row !== recalled && row !== rows[6]);
+    const early = remaining.filter(row => row.lane === 'steer'), late = remaining.filter(row => row.lane === 'followUp');
+    const expected = [selected, ...early, ...late];
+    const calls = 1 + (steering === 'all' ? 1 : early.length) + (followUp === 'all' ? 1 : late.length);
+    h.setResponses(Array.from({ length: calls }, () => fauxAssistantMessage('done')));
+    await action('send', selected);
+    assert.equal(h.getPendingResponseCount(), 0);
+    assert.equal(h.eventsOfType('turn_start').length, calls + 1);
+    assert.equal(preparations, 2, 'a recall during abort must not start preparing a stale turn');
+    assert.deepEqual(inputs, rows.filter(row => !row.custom).map(row => row.text));
+    assert.deepEqual(observed, expected.flatMap(row => row.custom ? [] : [row.id, row.id]));
+    for (const type of ['message_start', 'message_end'] as const) {
+      const delivered = h.eventsOfType(type).flatMap(event => {
+        const { message } = event;
+        if (message.role === 'custom') return [message.customType];
+        if (message.role !== 'user' || getMessageText(message) === 'opening') return [];
+        assert.equal(getMessageText(message), 'same');
+        const id = 'piNRequestId' in event ? event.piNRequestId : undefined;
+        assert.equal('piNPlannerSteerId' in message && message.piNPlannerSteerId, id);
+        assert.equal(Array.isArray(message.content) && message.content.some(part => part.type === 'image'),
+          rows.find(row => row.id === id)?.image);
+        return [id];
+      });
+      assert.deepEqual(delivered, expected.map(row => row.id));
+    }
+    assert.equal(session.pendingMessageCount, 0);
+    assert.deepEqual([session.steeringMode, session.followUpMode], [steering, followUp]);
+    await session.reload();
+    assert.deepEqual([session.steeringMode, session.followUpMode], ['all', 'all']);
+    await session.bindExtensions({ mode: 'print' });
+    assert.deepEqual([session.steeringMode, session.followUpMode], [steering, followUp]);
+    assert.deepEqual([sdk.steeringMode, sdk.followUpMode], ['one-at-a-time', 'one-at-a-time']);
+    assert.equal(sdk.peekQueuedMessages()[0], untouched);
+  }
+  sdk.clearSteeringQueue();
+  assert.equal(sdk.peekQueuedMessages()[0], untouched);
+});
+
+test('reentrant queue updates cannot claim another input or hide its pending label', { timeout: 5_000 }, async t => {
+  const { createHarness } = await import('./fixtures/pi-session.ts');
+  const { fauxAssistantMessage } = await import('../pi/packages/ai/src/index.ts');
+  const h = await createHarness({ host: { transport: 'mailbox' } });
+  t.after(h.cleanup);
+  const { session } = h;
+  await session.bindExtensions({ mode: 'rpc' });
+  const id = '12345678-1234-4123-8123-123456789abc';
+  const sibling = { role: 'user' as const, content: 'same', timestamp: 0 };
+  let recalled: ReturnType<AgentSession['clearQueue']> | undefined;
+  const ready = Promise.withResolvers<void>(), finish = Promise.withResolvers<void>();
+  t.after(() => finish.resolve());
+  h.setResponses([async () => { ready.resolve(); await finish.promise; return fauxAssistantMessage('done'); }]);
+  const run = session.prompt('opening');
+  await ready.promise;
+  await session.steer('earlier');
+  const unsubscribe = session.subscribe(event => {
+    if (event.type !== 'queue_update' || !event.steering.includes('same')) return;
+    unsubscribe();
+    // Pi announces the new label before it actually calls Agent.steer.
+    recalled = session.clearQueue();
+    session.agent.steer(sibling);
+  });
+  await session.prompt(queueFrame('same', id, { planner: true }), queueOptions());
+  assert.deepEqual(recalled?.steering, ['earlier']);
+  assert.deepEqual(session.getSteeringMessages(), ['same']);
+  assert.ok(!('piNPlannerSteerId' in sibling));
+  const unread = session.clearQueue();
+  assert.deepEqual('messages' in unread && unread.messages, [undefined, id].map(requestId => ({ requestId, text: 'same', images: [] })));
+  finish.resolve();
+  await run;
+});
+
 test('queued message actions select by identity and dispatch the prepared input through public Agent.prompt', async t => {
   const { createHarness, getUserTexts } = await import('./fixtures/pi-session.ts');
   const { fauxAssistantMessage } = await import('../pi/packages/ai/src/index.ts');
@@ -3912,7 +4084,7 @@ test('Queue waits through tool results for the final reply before delivering the
   } finally { harness.cleanup(); }
 });
 
-test('an RPC abort from turn_end leaves the next Steer and follow-up unread', async t => {
+test('an RPC abort from turn_end leaves the next Steer and follow-up unread', { timeout: 5_000 }, async t => {
   const { createHarness, getUserTexts } = await import('./fixtures/pi-session.ts');
   const { fauxAssistantMessage } = await import('../pi/packages/ai/src/index.ts');
   const h = await createHarness({ host: { transport: 'mailbox' } });

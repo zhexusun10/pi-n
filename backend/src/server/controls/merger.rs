@@ -321,7 +321,7 @@ impl ControlRequest {
                     if runtime.state.run_id == run_id {
                         let _ = runtime.emit(EventKind::MergerFailed {
                             execution_id: id,
-                            error: error.message.clone(),
+                            error: ExecutionFailure::new(FailureKind::Persistence, error.message.clone()),
                             output_bytes: 0,
                             metrics: None,
                         });
@@ -341,10 +341,10 @@ impl ControlRequest {
             thread::Builder::new()
                 .name("pi-n-merger".into())
                 .spawn(move || {
-                    let _reservation = reservation;
                     crate::process_control::with_owner(&merger_owner, || {
                         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                             crate::graph_merge::continue_merger_for_node_scoped(
+                                &reservation,
                                 &worker_previous,
                                 &worker_execution,
                                 crate::engine::PiPrompt { text: &worker_instruction, literal_slash },
@@ -390,7 +390,7 @@ impl ControlRequest {
             let mut runtime = service.runtime.lock()?;
             runtime.emit(EventKind::MergerFailed {
                 execution_id: id,
-                error: format!("Cannot start merger worker: {error}"),
+                error: ExecutionFailure::new(FailureKind::SessionStart, format!("Cannot start merger worker: {error}")),
                 output_bytes: 0,
                 metrics: None,
             })?;

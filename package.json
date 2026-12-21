@@ -8,6 +8,7 @@
     "postinstall": "node scripts/patch-picomatch.mjs",
     "test:list": "node scripts/test.mjs --list",
     "test:inventory": "node scripts/test.mjs --check",
+    "architecture:metrics": "node scripts/architecture-metrics.mjs",
     "test:scripts": "node scripts/test.mjs scripts",
     "pi:verify": "node scripts/pi-baseline.mjs verify",
     "test:pi": "node scripts/test.mjs pi",

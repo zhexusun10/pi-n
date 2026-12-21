@@ -672,6 +672,9 @@ if (input.trim() === "Resolve merge conflicts") {
 
 #[test]
 fn stop_targets_running_merger_without_stopping_unrelated_nodes() {
+    use super::composer::tests::admit;
+    use serde_json::json;
+
     let (temp, service, run, previous, _source) = setup("merger");
     // Replace the fixture script with one that sleeps until terminated.
     let sleep_script = temp.path().join("sleep-merger.mjs");
@@ -701,13 +704,29 @@ fn stop_targets_running_merger_without_stopping_unrelated_nodes() {
             .state
             .mergers
             .last()
-            .is_some_and(|m| m.id == merger_id && m.status == "running")
+            .is_some_and(|m| m.id == merger_id && m.status == "running" && m.output.contains("pi_n_process_started"))
         {
             break;
         }
         assert!(std::time::Instant::now() < started_deadline);
         thread::sleep(std::time::Duration::from_millis(10));
     }
+
+    // The fixture has no live mailbox. Feed its normal admission and output
+    // events; only the sealed log sees an end without a marked start.
+    let unread = {
+        let mut runtime = service.runtime.lock().unwrap();
+        let merger = started.mergers.last().unwrap();
+        let (read, _) = admit(&mut runtime, merger, "read", "queued");
+        let (_, unread) = admit(&mut runtime, merger, "unread", "queued");
+        let turn = json!({"type":"message_end", "piNRequestId":read,
+            "message":{"role":"user","content":"same"}});
+        runtime.emit(EventKind::Output {
+            execution_id: merger_id.clone(),
+            text: format!("{turn}\n"),
+        }).unwrap();
+        unread
+    };
 
     // Stopping the targeted Merger by execution identity must terminate it
     // without touching unrelated nodes or emitting a global StopRequested.
@@ -717,7 +736,7 @@ fn stop_targets_running_merger_without_stopping_unrelated_nodes() {
         Some("merger".into()),
         None,
         Some(run.clone()),
-        Some(merger_id),
+        Some(merger_id.clone()),
         None,
         &service,
     )
@@ -728,12 +747,37 @@ fn stop_targets_running_merger_without_stopping_unrelated_nodes() {
         "stopping merger took too long: {:?}",
         stop_started.elapsed()
     );
-    let runtime = service.runtime.lock().unwrap();
+    let mut runtime = service.runtime.lock().unwrap();
     assert_eq!(runtime.state.mergers.last().unwrap().status, "failed");
+    let replay = runtime.store.load(&run).unwrap();
+    assert_eq!(replay.execution_stop_requests, [merger_id.clone()]);
+    assert!(replay.events.iter().any(|event| matches!(&event.kind,
+        EventKind::MergerFailed { execution_id, error, .. }
+            if execution_id == &merger_id && error.kind() == FailureKind::UserStopped
+    )));
     assert!(
         !runtime.state.stop_requested,
         "stopping a single Merger must not set run-wide stop_requested"
     );
+    runtime.state = replay;
+    drop(runtime);
+
+    let claim = json!({
+        "operation":"recover_stopped", "runId":run, "node":"merger",
+        "executionId":merger_id, "requestId":Uuid::new_v4(),
+    });
+    for _ in 0..2 {
+        let result = dispatch(&service, "composer_command", claim.clone()).unwrap();
+        assert_eq!(result["pending"], false);
+        assert_eq!(result["messages"].as_array().unwrap().len(), 1);
+        assert_eq!(result["messages"][0]["text"], "same");
+        assert_eq!(result["messages"][0]["images"][0]["data"], "unread");
+    }
+    let replay = service.runtime.lock().unwrap().store.load(&run).unwrap();
+    assert_eq!(replay.withdrawn_steer_sequences(), BTreeSet::from([unread]));
+    assert_eq!(replay.events.iter().filter(|event| {
+        matches!(event.kind, EventKind::QueueWithdrawalRecorded { .. })
+    }).count(), 1);
 }
 
 #[test]
@@ -803,10 +847,10 @@ fn stop_node_named_like_merger_never_stops_parallel_target_and_reserved_merger_s
         "stop_merger".into(), Some("merge:build".into()), None, Some(run.clone()),
         Some(pending_merger.id.clone()), None, &service,
     ).unwrap();
-    let worker_check = crate::process_control::with_owner(&owner, || {
-        crate::process_control::check_current_owner_stop()
-    });
-    assert!(worker_check.is_err(), "worker entering after stop_merger must fail immediately");
+    let worker_check = crate::process_control::with_owner(
+        &owner, crate::process_control::check_current_owner_stop_typed,
+    );
+    assert_eq!(worker_check.unwrap_err().kind(), FailureKind::UserStopped);
     assert!(
         !service.runtime.lock().unwrap().state.execution_stop_requests.contains(&build_id),
         "stopping a reserved merge:build continuation must not stop the literal build node"
@@ -814,6 +858,24 @@ fn stop_node_named_like_merger_never_stops_parallel_target_and_reserved_merger_s
     crate::process_control::clear_owner_stop(&crate::process_control::execution_owner(
         &run, "merge:build", &merge_like_id,
     ));
+}
+
+#[test]
+fn merger_stop_without_a_worker_terminal_is_host_interrupted_on_restart() {
+    let (_temp, service, run, previous, _source) = setup("merger");
+    let pending_merger = Execution { id: Uuid::new_v4().to_string(), attempt: 2, ..previous };
+    let root = {
+        let mut runtime = service.runtime.lock().unwrap();
+        runtime.emit(EventKind::MergerStarted { execution: pending_merger.clone() }).unwrap();
+        runtime.emit(EventKind::ExecutionStopRequested { execution_ids: vec![pending_merger.id.clone()] }).unwrap();
+        runtime.root.clone()
+    };
+    drop(service);
+    let recovered = Runtime::open(&root).unwrap().open_run(&run).unwrap();
+    assert!(recovered.state.events.iter().any(|event| matches!(&event.kind,
+        EventKind::MergerFailed { execution_id, error, .. }
+            if execution_id == &pending_merger.id && error.kind() == FailureKind::HostInterrupted
+    )));
 }
 
 #[test]

@@ -57,18 +57,24 @@ test("a late acceptance cannot delete newer text in this window or another windo
   const open = () => new RunComposerDrafts("/data").forRun("run", "/repo");
   const sender = open();
   sender.set("main", "submitted");
-  const images = sender.recall("main").images;
+  const clearSent = sender.captureSubmission("main");
   const other = open();
   other.set("main", "new in another window");
   other.set("node", "another composer");
-  sender.clearSubmitted("main", "submitted", images);
+  clearSent();
   assert.equal(sender.get("main"), undefined);
   assert.equal(open().get("main"), "new in another window");
   assert.equal(open().get("node"), "another composer");
+  const clearOther = other.captureSubmission("main");
   other.set("main", "new in this window");
-  other.clearSubmitted("main", "new in another window", other.recall("main").images);
+  clearOther();
   assert.equal(other.get("main"), "new in this window");
   assert.equal(open().get("main"), "new in this window");
+  const beforeRetype = other.captureSubmission("main");
+  other.delete("main");
+  other.set("main", "new in this window");
+  beforeRetype();
+  assert.equal(open().get("main"), "new in this window", "text equality does not identify a submitted draft");
 }));
 
 test("deleting a Run removes unopened drafts and late updates cannot recreate them", () => withStorage(values => {

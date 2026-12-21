@@ -6,13 +6,22 @@ mod planner_edit;
 mod receipts;
 mod steering;
 
+fn commit_delivery(
+    runtime: &mut Runtime,
+    key: DeliveryKey<'_>,
+    evidence: DeliveryEvidence<'_>,
+) -> Result<(), String> {
+    if let Some(change) = runtime.state.deliveries().transition(key, evidence) {
+        runtime.emit(change)?;
+    }
+    Ok(())
+}
+
 fn record_delivery(
     service: &Arc<Service>,
     owner: &str,
     key: DeliveryKey<'_>,
-    status: DeliveryStatus,
-    error: Option<String>,
-    offset: Option<u64>,
+    evidence: DeliveryEvidence<'_>,
 ) {
     let Ok(mut runtime) = service.runtime.lock() else {
         return;
@@ -20,23 +29,13 @@ fn record_delivery(
     if runtime.state.run_id != owner {
         return;
     }
-    if let Some(mut change) = key.transition(&runtime.state, &[], status, error) {
-        if let EventKind::PlannerSteerStatus {
-            status: DeliveryStatus::Consumed,
-            user_turn_offset,
-            ..
-        } = &mut change
-        {
-            *user_turn_offset = offset;
-        }
-        if let Err(error) = runtime.emit(change) {
-            eprintln!("[Pi^n] Cannot record steer status: {error}");
-        }
+    if let Err(error) = commit_delivery(&mut runtime, key, evidence) {
+        eprintln!("[Pi^n] Cannot record steer status: {error}");
     }
 }
 
 pub(super) fn expire_steer_confirmation(service: &Arc<Service>, run: &str, key: DeliveryKey<'_>) {
-    record_delivery(service, run, key, DeliveryStatus::Unknown, None, None);
+    record_delivery(service, run, key, DeliveryEvidence::MissingReply);
 }
 
 /// Translate Pi's asynchronous RPC response and exact marked user turn into
@@ -49,13 +48,9 @@ pub(super) fn observe_planner_steer_line(
     planning_id: &str,
     line: &str,
 ) {
-    if line.contains("\"assistantMessageEvent\"") {
-        return;
+    for value in crate::engine::mailbox::receipt_frames(line) {
+        observe_planner_steer_value(service, owner, planning_id, &value, None);
     }
-    let Ok(value) = serde_json::from_str::<serde_json::Value>(line) else {
-        return;
-    };
-    observe_planner_steer_value(service, owner, planning_id, &value, None);
 }
 
 pub(super) fn observe_planner_steer_value(
@@ -66,8 +61,8 @@ pub(super) fn observe_planner_steer_value(
     offset: Option<u64>,
 ) {
     let target = DeliveryTarget::Planner(planning_id);
-    if let Some((key, status, error)) = crate::engine::mailbox::receipt(target, value) {
-        record_delivery(service, owner, key, status, error, offset);
+    if let Some((key, evidence)) = crate::engine::mailbox::receipt(target, value, offset) {
+        record_delivery(service, owner, key, evidence);
     }
 }
 
@@ -175,6 +170,11 @@ impl ControlRequest {
                 ));
             }
             crate::process_control::stop_merger(id)?;
+            // Only a successful cancellation of this reservation is user intent.
+            // Do not route through node stop: a literal node can have the same name.
+            runtime.emit(EventKind::ExecutionStopRequested {
+                execution_ids: vec![id.to_owned()],
+            })?;
             return Ok(runtime.state.clone());
         }
         // Graph IDs are literal. Trimming a valid all-space ID would turn a
@@ -357,102 +357,15 @@ pub(super) fn edit_planner(
             "Wait for publication before editing the Planner",
         ));
     }
-    if let Some(id) = selector
-        .as_ref()
-        .and_then(|row| row.planner_request.as_deref())
-    {
-        if !state.events.iter().any(|event| {
-            matches!(&event.kind,
-            EventKind::PlannerSteerSubmitted { request_id, .. } if request_id == id)
-        }) {
-            return Err("The selected Planner request does not belong to this Run".into());
-        }
-    }
     // The replacement planning request sends and validates the actual images.
     if instruction.trim().is_empty() && !has_images {
         return Err("Enter a Planner message".into());
     }
     let repository = PathBuf::from(&state.config.as_ref().ok_or("Missing config")?.repository);
     crate::workspace::validate_binding(&repository)?;
-    let first = state
-        .events
-        .iter()
-        .find_map(Event::planner_id)
-        .or(state.planning_id.as_deref())
-        .ok_or("No persisted Planner conversation")?
-        .to_owned();
-    let attempt = runtime.root.join("planning").join(&first);
-    let workspace = fs::read_to_string(attempt.join("planner-workspace"))
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| repository.clone());
-    let (session_dir, session_id) = planner_session_directory_for_workspace(
-        &runtime.root,
-        &attempt,
-        &repository,
-        &workspace,
-        Some(state),
-    )?;
-    let session_file = match fs::read_dir(&session_dir) {
-        Ok(entries) => entries
-            .filter_map(Result::ok)
-            .find(|entry| {
-                entry
-                    .file_name()
-                    .to_string_lossy()
-                    .ends_with(&format!("_{session_id}.jsonl"))
-            })
-            .map(|entry| entry.path()),
-        // An attempt that never launched Pi has no conversation to branch.
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-        Err(error) => return Err(ApiError::internal(error)),
-    };
-    let branch = match session_file {
-        Some(file) => {
-            let mut header = String::new();
-            BufReader::new(fs::File::open(file).map_err(ApiError::internal)?)
-                .read_line(&mut header)
-                .map_err(ApiError::internal)?;
-            let header: serde_json::Value =
-                serde_json::from_str(&header).map_err(|error| error.to_string())?;
-            let cwd = header["cwd"].as_str().ok_or("Missing Planner cwd")?;
-            Some(crate::session_branch::prepare_planner_user_branch(
-                &session_dir,
-                &session_id,
-                std::path::Path::new(cwd),
-                old_text.trim(),
-                selector,
-                &crate::session_branch::legacy_planner_steers(state),
-            )?)
-        }
-        None => {
-            if selector.is_some() {
-                return Err("The selected Planner user turn has no persisted Pi session".into());
-            }
-            // A persisted conversation under an unexpected filename must
-            // fail loudly rather than be silently replaced by a fresh one.
-            let has_sessions = fs::read_dir(&session_dir).ok().is_some_and(|entries| {
-                entries.filter_map(Result::ok).any(|entry| {
-                    entry.path().extension().is_some_and(|ext| ext == "jsonl")
-                        && entry.path().is_file()
-                })
-            });
-            if has_sessions {
-                return Err("Planner Pi session is missing".into());
-            }
-            None
-        }
-    };
-    let first_turn = branch.as_ref().map_or_else(
-        || old_text.trim() == state.original_goal.trim() || selected_version == Some(0),
-        |branch| branch.first_user_turn,
-    );
-    let planner_cut = planner_edit::resolve_cut(
-        state,
-        &runtime.root,
-        branch.as_ref(),
-        old_text.trim(),
-        first_turn,
-    )?;
+    let (branch, planner_cut) =
+        planner_edit::prepare(&runtime, &repository, old_text.trim(), selector, selected_version)?;
+    let first_turn = branch.as_ref().is_none_or(|branch| branch.first_user_turn);
     let branch = branch
         .map(crate::session_branch::UserBranch::commit)
         .transpose()?;
@@ -464,7 +377,7 @@ pub(super) fn edit_planner(
         selected_version,
         from_message_timestamp: branch.as_ref().and_then(|branch| branch.selected_timestamp),
         from_occurrence: branch.as_ref().map(|branch| branch.selected_occurrence),
-        planner_cut,
+        planner_cut: Some(planner_cut),
     }) {
         return Err(ApiError::internal(match branch {
             Some(branch) => match branch.rollback() {

@@ -765,6 +765,7 @@ fn finish_turn_parks_a_settled_serial_shell() {
             false,
             true,
             current_resource_generation(),
+            None,
         )
     })
     .unwrap();
@@ -1283,6 +1284,7 @@ fn assert_settled_service_handoff(role: PiRole) {
             false,
             true,
             current_resource_generation(),
+            None,
         )
     })
     .unwrap();

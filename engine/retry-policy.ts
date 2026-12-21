@@ -1,39 +1,45 @@
-import { sessionFor } from './session-owner.ts';
-import { sharedStartup, type Bind } from './session-startup.ts';
-import type { AgentSession, InlineExtension } from './pi-compat.ts';
+import { releaseRetries } from './session-owner.ts';
+import { sharedStartup } from './session-startup.ts';
+import type { SettingsManager, InlineExtension } from './pi-compat.ts';
 
 // SettingsManager rebuilds its effective settings on every save, even in
 // the middle of a request. Keep the host budget on this manager's read
 // boundary, never on the SettingsManager prototype or in a settings file.
 const budget = { enabled: true, maxRetries: 5, baseDelayMs: 2000, maxAgentDelayMs: 2000 };
 
-type SessionRetries = { bind: ReturnType<typeof sharedStartup>; release(): void };
-const policies = new WeakMap<AgentSession, SessionRetries>();
-
 export const executionRetryPolicy = {
   name: 'pi-n-retry', hidden: true,
   factory(pi) {
     pi.on('session_shutdown', (event, ctx) => {
-      // A reload replaces the runner, keeping the session and settings.
-      if (event.reason === 'reload') return;
-      const session = sessionFor(ctx.sessionManager);
-      if (session) releaseExecutionRetries(session);
+      if (event.reason !== 'reload') releaseRetries(ctx);
     });
   },
 } satisfies InlineExtension;
 
 // File extensions receive session_start before inline extensions. Bind the
 // CLI policy before Pi notifies either, leaving independent SDK sessions alone.
-export function bindWithExecutionRetries(session: AgentSession, bind: Bind) {
-  return (policies.get(session) ?? install(session)).bind(bind);
+export function createExecutionRetries(settings: SettingsManager) {
+  let current: { claim: ReturnType<typeof sharedStartup>; restore(): void } | undefined;
+  function release() {
+    const previous = current;
+    current = undefined;
+    previous?.restore();
+  }
+  return {
+    bind() {
+      if (!current) {
+        const restore = install(settings);
+        // A rejected bind can finish draining after shutdown and a new bind.
+        const claim = sharedStartup(() => { if (current?.restore === restore) release(); });
+        current = { claim, restore };
+      }
+      return current.claim();
+    },
+    release,
+  };
 }
 
-export function releaseExecutionRetries(session: AgentSession) {
-  policies.get(session)?.release();
-}
-
-function install(session: AgentSession): SessionRetries {
-  const settings = session.settingsManager;
+function install(settings: SettingsManager) {
   const { getProviderRetrySettings, getSettings } = settings;
   const policy = {
     getRetryEnabled: () => budget.enabled,
@@ -49,16 +55,11 @@ function install(session: AgentSession): SessionRetries {
   const keys = Object.keys(policy) as (keyof typeof policy)[];
   const previous = keys.map(key => [key, Object.getOwnPropertyDescriptor(settings, key)] as const);
   Object.assign(settings, policy);
-  function release() {
-    if (policies.get(session) !== binding) return;
-    policies.delete(session);
+  return () => {
     for (const [key, descriptor] of previous) {
       if (settings[key] !== policy[key]) continue;
       if (descriptor) Object.defineProperty(settings, key, descriptor);
       else Reflect.deleteProperty(settings, key);
     }
-  }
-  const binding = { bind: sharedStartup(release), release };
-  policies.set(session, binding);
-  return binding;
+  };
 }

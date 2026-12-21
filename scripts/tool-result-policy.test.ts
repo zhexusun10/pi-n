@@ -6,9 +6,9 @@ import { withBackgroundCodemode } from '../engine/codemode-background.ts';
 import { registerToolFileEvidence } from '../engine/tool-file-evidence.ts';
 import { createBashTimeoutBridge } from '../engine/bash-timeout.ts';
 import {
-  createCodemodeExtension, createEditToolDefinition, createWriteToolDefinition, obj, type ExtensionAPI,
+  combineUsage, createCodemodeExtension, createEditToolDefinition, createWriteToolDefinition, obj,
+  type AgentToolCallOutcome, type ExtensionAPI,
 } from '../engine/pi-compat.ts';
-import type { AgentToolCallOutcome } from '../pi/packages/agent/src/index.ts';
 import { registerFauxProvider } from '../pi/packages/ai/src/compat.ts';
 import { fauxAssistantMessage, fauxText, fauxToolCall, type Message, type ToolCall, type Usage } from '../pi/packages/ai/src/index.ts';
 import { createHarness, createTestUiContext, getMessageText, getToolResult, type Harness } from './fixtures/pi-session.ts';
@@ -265,6 +265,7 @@ for (const rejection of ['review', 'preflight']) test(`a parent forwarding a nes
   const { ends } = await run(h, [fauxToolCall('relay', {}, { id: 'r' })]);
   assert.deepEqual(ends.map(event => [event.toolCallId, event.isError, event.result.isError]),
     [['r/1', true, true], ['r', true, true]]);
+  assert.equal(Object.hasOwn(ends[0], 'durationMs'), rejection === 'review', 'only an executed child has a duration');
   assert.equal(getToolResult(h, 'relay').isError, true);
   assert.deepEqual(getToolResult(h, 'relay').usage, rejection === 'review' ? usage(7) : undefined,
     'only an executed child incurred the charge');
@@ -478,18 +479,23 @@ test('native Bash without a timeout plugin distinguishes deadline errors from pr
     { deadline: 'timed_out', stdout: 'completed', exit: 'failed' });
 });
 
-test('ordinary RPC parents charge children finishing after message commit exactly once', async t => {
+test('ordinary RPC parents charge children finishing after message commit exactly once', { timeout: 5000 }, async t => {
   const started = Promise.withResolvers<void>(), finish = Promise.withResolvers<void>();
   let child!: Promise<AgentToolCallOutcome>;
   const h = await createHarness({ tools: [], initialActiveToolNames: ['relay', 'meter'], extensionFactories: [pi => {
     pi.registerTool({ name: 'meter', label: 'Meter', description: 'Meter', parameters: obj({}),
-      async execute() {
+      async execute(id) {
+        if (id === 'root/1') return { content: [], details: {}, usage: usage(3) };
         started.resolve();
         await finish.promise;
         return { content: [fauxText('child')], details: {}, usage: usage(17) };
       } });
     pi.registerTool({ name: 'relay', label: 'Relay', description: 'Relay', parameters: obj({}),
       async execute(_id, _args, _signal, _update, ctx) {
+        const early = await ctx.executeTool('meter', {});
+        // Mutating the returned charge can't alter the recorder. The parent's
+        // independently reported equal subtotal is not a forwarded charge.
+        early.result.usage!.cost.total = 0;
         child = ctx.executeTool('meter', {});
         await started.promise;
         return { content: [fauxText('parent')], details: {}, usage: usage(3) };
@@ -502,7 +508,8 @@ test('ordinary RPC parents charge children finishing after message commit exactl
   const committed = structuredClone(getToolResult(h, 'relay'));
   finish.resolve();
   await child;
-  assert.deepEqual(committed.usage, usage(3));
+  assert.deepEqual(committed.usage, combineUsage(usage(3), usage(3)));
+  assert.deepEqual(committed.nestedCalls?.calls.map(c => c.status), ['ok', 'unfinished']);
   assert.deepEqual(getToolResult(h, 'relay'), committed);
   assert.deepEqual(h.sessionManager.getBranch().flatMap(e => e.type === 'usage' ? [[e.kind, e.usage]] : []), [['nested', usage(17)]]);
   assert.deepEqual(h.eventsOfType('entry_appended').flatMap(e => e.entry.type === 'usage' ? [e.entry.usage] : []), [usage(17)]);
@@ -951,9 +958,14 @@ test('RPC owns a single set of hooks and restores native non-RPC, failed bind an
   t.after(h.cleanup);
   const { session } = h;
   const { agent, extensionRunner: runner } = session;
-  const hooks = () => [runner.emit, runner.emitMessageEnd, runner.emitToolResult, agent.beforeToolCall,
-    agent.afterToolCall, agent.prepareRequest, session.reload, session.dispose];
+  const { AgentSession } = await import('../pi/packages/coding-agent/src/index.ts');
+  const hooks = () => ({
+    runner: [runner.emit, runner.emitMessageEnd, runner.emitToolResult],
+    agent: [agent.beforeToolCall, agent.afterToolCall, agent.prepareRequest],
+    reload: session.reload, dispose: session.dispose,
+  });
   const originals = hooks();
+  assert.notEqual(originals.reload, AgentSession.prototype.reload, 'the host owns reload even outside RPC');
   const event = { type: 'tool_result' as const, toolName: 'test', toolCallId: 'id', input: {},
     content: [fauxText('native')], details: {}, isError: false };
   const onError = runner.onError;
@@ -985,7 +997,8 @@ test('RPC owns a single set of hooks and restores native non-RPC, failed bind an
   await session.bindExtensions({ mode: 'rpc' });
   session.dispose();
   assert.equal(listeners, 0);
-  assert.deepEqual(hooks(), originals);
+  assert.equal(Object.hasOwn(session, 'reload'), false);
+  assert.deepEqual(hooks(), { ...originals, reload: AgentSession.prototype.reload });
 });
 
 for (const stage of ['input', 'before_agent_start'] as const) test(`failed initial RPC binding cancels startup during ${stage}`, { timeout: 10000 }, async t => {

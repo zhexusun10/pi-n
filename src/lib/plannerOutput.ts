@@ -1,6 +1,7 @@
 // Project the loaded log window without modifying its byte cursors.
 import { plannerUserRows, plannerContentText, stripPlannerContext, type LegacyPlannerReceipts } from "../services/plannerText";
-import { plannerBranch, type PlannerEdit, type PlannerEvent } from "./plannerHistory";
+import { utf8Bytes } from "./BoundedLruCache";
+import { plannerBranch, plannerBranchFromEdits, plannerLogEnd, plannerReplayEdits, type PlannerEdit, type PlannerEvent } from "./plannerHistory";
 export { plannerHistoryIds, plannerTurnIds, reviewPlanningIds, PLANNER_TURN_EVENTS, type PlannerEdit, type PlannerEvent } from "./plannerHistory";
 
 export function plannerConversationEdits(events: readonly PlannerEvent[]) {
@@ -35,14 +36,8 @@ function startsAtConversationBeginning(firstLine: string, firstPlanningId?: stri
 
 /** Only the active opening revision can supply the user row that duplicates
  * the conversation header. A tail of that revision can start at a steer. */
-export function plannerOutputStartsAtActiveGoal(
-  output: string, firstPlanningId: string | undefined, edits: readonly PlannerEdit[],
-): boolean {
-  let activeId = firstPlanningId;
-  for (const edit of edits) {
-    if (edit.firstTurn) activeId = edit.nextPlanningId;
-  }
-  return startsAtConversationBeginning(output.split("\n", 1)[0], activeId);
+export function plannerOutputStartsAtActiveGoal(output: string, firstPlanningId?: string): boolean {
+  return startsAtConversationBeginning(output.split("\n", 1)[0], firstPlanningId);
 }
 
 export function activePlannerOutput(
@@ -54,37 +49,38 @@ export function activePlannerOutput(
   const lines = output.split("\n");
   const removed = new Array<boolean>(lines.length).fill(false);
   const segments = plannerSourceSegments(lines);
-  const legacy = edits.some(edit => !edit.cut);
-  const needsRows = legacy || edits.some(edit => edit.cut?.prefix);
-  const rows = needsRows ? Array.from(plannerUserRows(lines, options.receipts), ({ line, segmentStart, timestamp, content, steerId }) => ({
-    line, segmentStart, timestamp, steerId, text: legacy ? stripPlannerContext(plannerContentText(content)) : "",
-  })) : [];
+  const end = lines.length - Number(lines.at(-1) === "");
+  // Raw JSONL callers can supply a full, unbounded window. Paged readers
+  // already bounded each source *before* projection and pass only legacy edits.
+  if (edits.some(edit => edit.cut)) {
+    const branch = plannerBranchFromEdits(edits);
+    const owner = options.firstPlanningId ?? options.planningIds?.[0];
+    // An anonymous tail cannot prove it is outside an abandoned suffix.
+    if (!segments.length && !owner && (branch.prefixes.size || branch.removedPlanningIds.size)) return "";
+    const sources = segments.length ? segments : [{ line: 0, planningId: owner ?? "" }];
+    for (const [index, segment] of sources.entries()) {
+      const limit = plannerLogEnd(branch, segment.planningId);
+      if (limit === undefined) continue;
+      const stop = sources[index + 1]?.line ?? end;
+      const first = segments.length ? segment.line + 1 : 0;
+      let offset = segment.startOffset ?? 0;
+      let line = first;
+      while (line < stop && offset < limit) {
+        offset += utf8Bytes(lines[line]);
+        if (offset > limit) break;
+        offset++; // JSONL newline
+        line++;
+      }
+      removed.fill(true, line === first ? segment.line : line, stop);
+    }
+    edits = plannerReplayEdits(branch);
+  }
+  const rows = edits.length ? Array.from(plannerUserRows(lines, options.receipts), ({ line, segmentStart, timestamp, content, opening }) => ({
+    line, segmentStart, timestamp, opening, text: stripPlannerContext(plannerContentText(content)),
+  })).filter(row => !removed[row.line]) : [];
   const complete = startsAtConversationBeginning(lines[0], options.firstPlanningId ?? options.planningIds?.[0]);
   const positions = new Map(options.planningIds?.map((id, index) => [id, index]));
-  const end = lines.length - Number(lines.at(-1) === "");
   for (const edit of edits) {
-    if (edit.cut) {
-      const { prefix, removed_planning_ids } = edit.cut;
-      const abandoned = new Set(removed_planning_ids);
-      const sources = segments.length ? segments : [{ line: 0, planningId: options.firstPlanningId ?? "" }];
-      for (const [index, segment] of sources.entries()) {
-        const stop = sources[index + 1]?.line ?? end;
-        if (abandoned.has(segment.planningId)) {
-          removed.fill(true, segment.line, stop);
-          continue;
-        }
-        if (!prefix || (segment.planningId && segment.planningId !== prefix.planning_id)) continue;
-        // A paged suffix can start after the edited message and contain no
-        // user rows. Byte cursors always refer to the unprojected JSONL.
-        if (prefix.end_offset !== undefined && segment.startOffset !== undefined && segment.startOffset >= prefix.end_offset) {
-          removed.fill(true, segment.line, stop);
-          continue;
-        }
-        const row = rows.find(item => item.segmentStart === segment.line && item.steerId === prefix.request_id);
-        if (row) removed.fill(true, row.line, stop);
-      }
-      continue;
-    }
     if (edit.old_instruction === undefined && !edit.firstTurn) continue;
     const replacementPosition = edit.nextPlanningId ? positions.get(edit.nextPlanningId) : undefined;
     // The replacement can be outside the loaded window. Its place in history
@@ -116,9 +112,7 @@ export function activePlannerOutput(
       // If the selected row opens a complete revision, remove its source
       // marker too. Otherwise a fallback prompt or Markdown export can revive
       // the abandoned goal. A partial tail or an inline steer cannot prove it.
-      const opens = !row.steerId && segments.some(segment => segment.line === row.segmentStart && segment.startOffset === 0)
-        && candidates.find(item => item.segmentStart === row.segmentStart) === row;
-      if (!removed[row.line]) removed.fill(true, opens ? row.segmentStart : row.line, resume);
+      if (!removed[row.line]) removed.fill(true, row.opening ? row.segmentStart : row.line, resume);
       continue;
     }
     // A paged window can contain only the later abandoned turns. Cut from the

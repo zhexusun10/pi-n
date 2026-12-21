@@ -1,5 +1,5 @@
 use crate::{
-    model::{Config, Execution},
+    model::{Config, Execution, ExecutionFailure},
     process_control,
 };
 use serde_json::Value;
@@ -1003,10 +1003,21 @@ fn bind_session_environment(command: &mut std::process::Command, environment: &[
 }
 
 fn run_pi_with_timeout(
+    request: PiRequest<'_>,
+    on_output: impl FnMut(String),
+    timeout: Option<Duration>,
+) -> Result<String, String> {
+    run_pi_scoped(request, on_output, timeout, None).map_err(ExecutionFailure::into_message)
+}
+
+// Keep launch checks, provider errors and controlled exits distinct until the
+// caller records its terminal event. The public run_pi API remains text-only.
+pub(crate) fn run_pi_scoped(
     mut request: PiRequest<'_>,
     mut on_output: impl FnMut(String),
     timeout: Option<Duration>,
-) -> Result<String, String> {
+    operation: Option<&process_control::OperationControl>,
+) -> Result<String, ExecutionFailure> {
     let launch_started = Instant::now();
     if matches!(request.role, PiRole::NodeAgent | PiRole::Merger)
         && !request
@@ -1061,7 +1072,7 @@ fn run_pi_with_timeout(
         .as_ref()
         .map(|gate| gate.lock().map_err(|error| error.to_string()))
         .transpose()?;
-    process_control::check_current_owner_stop()?;
+    process_control::check_current_owner_stop_typed()?;
     if let Some(session) = writer_session {
         process_control::check_session_writer_stop(session)?;
     }
@@ -1075,11 +1086,11 @@ fn run_pi_with_timeout(
                 process_control::drain_session_prewarm(session, Duration::from_secs(2))
             {
                 host.retire();
-                return Err(error);
+                return Err(error.into());
             }
         }
         drop(gate); // This host remains registered to the session across both owners.
-        return run_resumed(host, &request, on_output, timeout, launch_started, false);
+        return run_resumed(host, &request, on_output, timeout, launch_started, false).map_err(Into::into);
     }
     // Production always runs the pinned, Pi^n-owned entrypoint. Persisted
     // legacy command fields cannot select a different engine implementation.
@@ -1161,7 +1172,7 @@ fn run_pi_with_timeout(
                 return Err(format!(
                     "Git for Windows shell is missing: {}",
                     shell.display()
-                ));
+                ).into());
             }
             shell
         } else {
@@ -1411,7 +1422,7 @@ fn run_pi_with_timeout(
     if !resuming_existing_session && !host::requires_fresh_binding(&request) {
         if let Some(host) = home::claim(&request, &command)? {
             drop(gate);
-            return run_resumed(host, &request, on_output, timeout, launch_started, true);
+            return run_resumed(host, &request, on_output, timeout, launch_started, true).map_err(Into::into);
         }
     }
     #[cfg(not(feature = "fixture"))]
@@ -1475,7 +1486,7 @@ fn run_pi_with_timeout(
         match process_prewarm::bind(process, request.role, &command) {
             Ok((process, elapsed)) => (Some(process), Some(elapsed)),
             Err(error) => {
-                process_control::check_current_owner_stop()?;
+                process_control::check_current_owner_stop_typed()?;
                 eprintln!("[Pi^n] Prewarm bind failed, falling back to cold launch: {error}");
                 (None, None::<u128>)
             }
@@ -1520,13 +1531,13 @@ fn run_pi_with_timeout(
         if let Some(session) = writer_session {
             process_control::check_session_writer_stop(session)?;
         }
-        let (mut child, tree) = process_control::spawn_tracked(&mut command, writer_session)?;
+        let (mut child, tree) = process_control::spawn_tracked_typed(&mut command, writer_session)?;
         let stdout = BufReader::new(child.stdout.take().ok_or("Pi stdout unavailable")?);
         (child, stdout, None, tree)
     };
     #[cfg(feature = "fixture")]
     let (child, stdout, prewarmed_stderr, process_tree) = {
-        let (mut child, tree) = process_control::spawn_tracked(&mut command, writer_session)?;
+        let (mut child, tree) = process_control::spawn_tracked_typed(&mut command, writer_session)?;
         let stdout = BufReader::new(child.stdout.take().ok_or("Pi stdout unavailable")?);
         (child, stdout, None::<()>, tree)
     };
@@ -1655,9 +1666,9 @@ fn run_pi_with_timeout(
         guard: rpc_guard, initial_id: initial_rpc_id, resuming: resuming_existing_session,
         timeout, started, launch_started, stage: prewarm_stage,
     };
-    let result = host.drive(&request, binding, &mut on_output);
+    let result = host.drive(&request, binding, &mut on_output, operation);
     if let (Some(session_id), Err(error)) = (request.session_id, &result) {
-        if resuming_existing_session && error.contains("failed to resume the existing session") {
+        if resuming_existing_session && error.as_str().contains("failed to resume the existing session") {
             remove_stray_blank_sessions(request.session_dir, session_id, &existing_sessions);
         }
     }
@@ -2303,7 +2314,8 @@ fn finish_turn(
     managed: bool,
     source_role: bool,
     resource_generation: u64,
-) -> Result<String, String> {
+    operation: Option<&process_control::OperationControl>,
+) -> Result<String, ExecutionFailure> {
     let phase = request.role.name();
     let config = request.config;
     let _ = config;
@@ -2402,6 +2414,7 @@ fn finish_turn(
         }
         thread::sleep(Duration::from_millis(10));
     };
+    let interruption = operation.and_then(|op| process_tree.interruption_kind(op, status));
     let mut input_error = outcome.input_error;
     while let Ok(Err(error)) = channels.input_receiver.try_recv() {
         if input_error.is_none() {
@@ -2437,10 +2450,10 @@ fn finish_turn(
         return Err(format!(
             "{phase} timed out after {} seconds",
             timeout.expect("timed out with a deadline").as_secs_f64()
-        ));
+        ).into());
     }
     if let Some(error) = outcome.agent_error {
-        return Err(clean_model_error(&error));
+        return Err(clean_model_error(&error).into());
     }
     if !status.success() && !settled_response {
         let mut stderr_summary = process_failure_tail(&outcome.stderr_lines);
@@ -2452,10 +2465,14 @@ fn finish_turn(
         } else {
             process_failure_tail(&outcome.raw_stdout_lines)
         };
-        return Err(if tail.is_empty() {
+        let message = if tail.is_empty() {
             format!("Pi exited with {status}")
         } else {
             format!("Pi exited with {status}: {tail}")
+        };
+        return Err(match interruption {
+            Some(kind) => ExecutionFailure::new(kind, message),
+            None => message.into(),
         });
     }
     if !status.success() {
@@ -2465,7 +2482,7 @@ fn finish_turn(
     }
     if let Some(error) = input_error {
         if !input_broken_pipe_on_success {
-            return Err(format!("Cannot send task to {phase}: {error}"));
+            return Err(format!("Cannot send task to {phase}: {error}").into());
         }
     }
     if outcome.final_text.trim().is_empty() {
@@ -2585,7 +2602,7 @@ fn run_resumed(
         child: ChildReaper::new(host.child, host.tree.clone()), tree: host.tree,
         channels: host.channels, managed: false, source_role: true,
         resource_generation: host.resource_generation,
-    }.drive(request, binding, &mut on_output)
+    }.drive(request, binding, &mut on_output, None).map_err(ExecutionFailure::into_message)
 }
 
 /// A malformed verdict is a protocol error, not a node failure: the runtime

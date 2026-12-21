@@ -34,15 +34,16 @@ function Fixture() {
     : [{ id: "initial", role: "user", text: "Original task" }]);
   const [events, setEvents] = useState<Snapshot["events"]>(() => {
     const consumed = { type: "steered", sequence: 1, timestamp: 1, node: "task", execution_id: "exec", instruction: "CONSUMED STEER", request_id: consumedId };
-    if (!stopped) return presettled ? [consumed] : [];
+    if (!stopped) return presettled ? [consumed] : paged ? [{ ...consumed, instruction: "REPEAT" }] : [];
     return [
       { type: "started", sequence: 0, timestamp: 0, execution: { id: "exec", node: "task" } },
       consumed,
       { type: "steered", sequence: 2, timestamp: 2, node: "task", execution_id: "exec", instruction: "RESENT STEER", request_id: "eeb6ba12-f49d-489f-b261-f116933a0396" },
       { type: "execution_stop_requested", sequence: 3, timestamp: 3, execution_ids: ["exec"] },
       { type: "failed", sequence: 4, timestamp: 4, node: "task", execution_id: "exec" },
-      { type: "invalidated", sequence: 5, timestamp: 5, target: "task", human: true, instruction: "RESENT STEER", request_id: "172b340c-3f20-4c62-beef-26dae07871ad" },
-      { type: "started", sequence: 6, timestamp: 6, execution: { id: "after-stop", node: "task" }, message_sequences: [5] },
+      { type: "steers_withdrawn", sequence: 5, timestamp: 5, execution_id: "exec", message_sequences: [2] },
+      { type: "invalidated", sequence: 6, timestamp: 6, target: "task", human: true, instruction: "RESENT STEER", request_id: "172b340c-3f20-4c62-beef-26dae07871ad" },
+      { type: "started", sequence: 7, timestamp: 7, execution: { id: "after-stop", node: "task" }, message_sequences: [6] },
     ];
   });
   const [running, setRunning] = useState(!presettled);
@@ -75,8 +76,8 @@ function Fixture() {
     <div style={{ height: 800, display: "flex" }}>{visible && <GraphWorkbench state={state} routeType={graph ? "graph" : "serial"}
     selected={graph ? "task" : ""} setSelected={noop} selectedMergerId="" setSelectedMergerId={noop}
     effectiveMessages={messages} isPlanning={false} plannerStream={{ items: [] }} composerDrafts={drafts.current}
-    onWithdrawMessages={async (node, requestId, queued) => {
-      const result = await runtimeService.withdrawMessages(state.runId, node, requestId, queued);
+    onWithdrawMessages={async (owner, requestId, queued) => {
+      const result = await runtimeService.withdrawMessages(owner, requestId, queued);
       setEvents(result.snapshot.events);
       return result.messages;
     }}
@@ -88,7 +89,9 @@ function Fixture() {
         animateAppear: true,
         images: options?.images, files: options?.files?.map(file => ({ name: file.name, size: file.size, type: file.type })) }]);
       setEvents(previous => [...previous, { type: "steered", sequence: previous.length + 1, timestamp: Date.now(),
-        node: "task", execution_id: "exec", instruction: text, request_id: options?.requestId, images: options?.images }]);
+        node: "task", execution_id: "exec", instruction: text, request_id: options?.requestId, images: options?.images },
+        { type: "node_steer_status", sequence: previous.length + 2, timestamp: Date.now(),
+          execution_id: "exec", request_id: options?.requestId, status: "queued" }]);
       return true;
     }} onRequestConfirmation={noop} onControl={noop} onOpenEditor={noop} onOpenApproval={noop} onOpenFile={noop}
     repoInfo={null} config={config} active={running} locked={false} pendingRequest={false} publishing={false} publicationFailed={false}

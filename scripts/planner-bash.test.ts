@@ -276,6 +276,32 @@ test('turns started by earlier session_start handlers use the graph workspace on
   } finally { h.cleanup(); }
 });
 
+test('sharing a history manager cannot transfer a Bash adapter to another runner', async t => {
+  const { createHarness } = await import('./fixtures/pi-session.ts');
+  const { isWorkspaceTool } = await import('../engine/tool-outcome.ts');
+  const previous = { ...process.env };
+  t.after(() => {
+    for (const key of Object.keys(process.env)) if (!(key in previous)) delete process.env[key];
+    Object.assign(process.env, previous);
+  });
+  Object.assign(process.env, { PI_N_MODE: 'node', PI_N_EXECUTION_KIND: 'source', PI_N_AGENT_KIND: 'node' });
+  const custom = createBashToolDefinition(root);
+  // Factories run before session_start. If the earlier policy ever mistakes
+  // the other runner's adapter for its own, Pi will prefer it over this tool.
+  const first = await createHarness({ extensionFactories: [createWorkspacePolicy(), pi => pi.registerTool(custom)] });
+  t.after(first.cleanup);
+  await first.session.bindExtensions({ mode: 'rpc' });
+  assert.equal(first.session.getToolDefinition('bash')?.execute, custom.execute);
+  const second = await createHarness({ sessionManager: first.sessionManager, extensionFactories: [createWorkspacePolicy()] });
+  t.after(second.cleanup);
+  await second.session.bindExtensions({ mode: 'rpc' });
+  assert.ok(isWorkspaceTool(second.session.getToolDefinition('bash')));
+  first.session.setActiveToolsByName(['read']);
+  await first.session.bindExtensions({ mode: 'rpc' });
+  assert.equal(first.session.getToolDefinition('bash')?.execute, custom.execute);
+  assert.deepEqual(first.session.getCallableToolNames(), ['read']);
+});
+
 test('Pi replacements keep Bash, user_bash and file tools without workspace conflicts', async t => {
   const { createHarness } = await import('./fixtures/pi-session.ts');
   const { DefaultResourceLoader } = await import('../pi/packages/coding-agent/src/index.ts');

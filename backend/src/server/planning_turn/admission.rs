@@ -334,6 +334,7 @@ fn planner_continuation_detects_graph_changes_from_opening_message_edits() {
                 from_execution_id: "attempt".into(),
                 from_event_sequence: 0,
                 from_output_offset: None,
+                retained_steer_sequences: None,
                 old_instruction: "old task".into(),
                 first_turn,
                 selected_version: None,

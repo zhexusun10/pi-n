@@ -5,6 +5,7 @@ import { dirname, join, relative, resolve } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import ts from 'typescript';
+import { bindings, changeBreadth, deliverySites, extensions, references, runtimeGraph } from './architecture-metrics.mjs';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -29,46 +30,13 @@ function rel(filePath) {
   return relative(root, filePath).replaceAll('\\', '/');
 }
 
-// Match source dependencies as TypeScript parses them. A type-only reference
-// still crosses a package boundary, but cannot start a runtime cycle.
-function references(file, text) {
-  const source = ts.createSourceFile(file, text, ts.ScriptTarget.Latest);
-  const result = [];
-  function add(literal, typeOnly = false) {
-    if (!literal || !ts.isStringLiteralLike(literal)) return;
-    const specifier = literal.text;
-    const path = specifier.split(/[?#]/, 1)[0];
-    const target = path.startsWith('.') ? rel(resolve(dirname(file), path))
-      : path.startsWith('@/') ? rel(resolve(root, 'src', path.slice(2)))
-      : path.startsWith('/') ? path.slice(1) : specifier;
-    result.push({ specifier, target, typeOnly });
-  }
-  function visit(node) {
-    if (ts.isImportDeclaration(node) || ts.isExportDeclaration(node)) {
-      // Node strips individual type specifiers but still executes import {}.
-      add(node.moduleSpecifier, (node.importClause ?? node).isTypeOnly);
-    } else if (ts.isImportTypeNode(node)) {
-      add(node.argument.literal, true);
-    } else if (ts.isImportEqualsDeclaration(node) && ts.isExternalModuleReference(node.moduleReference)) {
-      add(node.moduleReference.expression, node.isTypeOnly);
-    } else if (ts.isCallExpression(node) && (node.expression.kind === ts.SyntaxKind.ImportKeyword ||
-        (ts.isIdentifier(node.expression) && node.expression.text === 'require'))) {
-      add(node.arguments[0]);
-    }
-    ts.forEachChild(node, visit);
-  }
-  visit(source);
-  return result;
-}
-
-const extensions = ['.ts', '.mts', '.tsx', '.mjs', '.js', '.cjs', '.cts'];
 const modules = new Map();
 function sourceModules() {
   if (modules.size) return modules;
   const excludeDirs = new Set(['pi-dependencies', 'model-data', 'model-data-local', 'node_modules']);
   for (const dir of ['engine', 'src']) {
     for (const file of walkFiles(join(root, dir), { excludeDirs, extensions })) {
-      modules.set(rel(file), references(file, readFileSync(file, 'utf8')));
+      modules.set(rel(file), references(ts.createSourceFile(file, readFileSync(file, 'utf8'), ts.ScriptTarget.Latest)));
     }
   }
   return modules;
@@ -92,8 +60,6 @@ test('architecture boundaries keep domain code independent of HTTP, React views 
   }
   assert.deepEqual(violations, [], 'See docs/architecture/runtime.md before introducing a reverse dependency');
 });
-
-const bindings = ['engine/pi-compat.ts', 'engine/pi-provider-compat.ts'];
 
 test('upstream Pi SDK/CLI imports stay isolated inside the engine Pi compatibility bindings', () => {
   const violations = [];
@@ -128,24 +94,8 @@ test('upstream Pi SDK/CLI imports stay isolated inside the engine Pi compatibili
   assert.deepEqual(violations, []);
 });
 
-function runtimeGraph() {
-  const files = sourceModules();
-  const edges = new Map();
-  const suffixes = ['', ...extensions, ...extensions.map(ext => '/index' + ext)];
-  for (const [name, imports] of files) {
-    const dependencies = new Set();
-    for (const { target, typeOnly } of imports) {
-      if (typeOnly || !/^(?:engine|src)\//.test(target)) continue;
-      const suffix = suffixes.find(s => files.has(target + s));
-      if (suffix !== undefined) dependencies.add(target + suffix);
-    }
-    edges.set(name, dependencies);
-  }
-  return edges;
-}
-
 test('engine runtime dependencies and browser imports have no cycles and the Pi binding cannot load host policy', () => {
-  const edges = runtimeGraph();
+  const edges = runtimeGraph(sourceModules());
   const seen = new Set();
   function visit(file, path = []) {
     if (seen.has(file)) return;
@@ -156,7 +106,10 @@ test('engine runtime dependencies and browser imports have no cycles and the Pi 
 
   // Visit bindings first. Inspect their entire dependency closure, including
   // the lazy imports of helpers that appear harmless at the first hop.
-  for (const name of bindings) visit(name);
+  for (const name of bindings) {
+    assert.ok(edges.has(name), 'Missing compatibility binding: ' + name);
+    visit(name);
+  }
   for (const file of seen) {
     if (!bindings.includes(file)) assert.match(file,
       /^engine\/(?:contracts\/|(?:agent-dir|path-identity|model-config-overlay|model-visibility)\.mjs$)/,
@@ -167,6 +120,46 @@ test('engine runtime dependencies and browser imports have no cycles and the Pi 
     if (dependencies.has('engine/session-queue.ts')) assert.equal(name, 'engine/host-session.ts');
     if (dependencies.has('engine/host-session.ts')) assert.equal(name, 'engine/pi-cli-services.ts');
   }
+});
+
+test('change breadth unions tracked and new source without counting test or generated files', () => {
+  const tracked = ['engine/a.ts', 'backend/src/b.rs', 'backend/src/b_tests.rs', 'src/api.generated.ts'];
+  const untracked = ['engine/a.ts', 'src/new view.tsx', 'src/view.test.ts', 'engine/model-data-local/x.ts'];
+  assert.deepEqual(changeBreadth(tracked, untracked), { files: 3, engine: 1, frontend: 1, backend: 1 });
+});
+
+test('only the delivery authority constructs steer status events and withdrawal references', () => {
+  const { constructions, withdrawals, outsideAuthority } = deliverySites();
+  assert.deepEqual(outsideAuthority, []);
+  // A sequence-only withdrawal hides input even without a status. Both
+  // signals have to come from the same decision, not from control handlers.
+  for (const sites of [constructions, withdrawals]) {
+    assert.deepEqual(new Set(sites), new Set(['backend/src/model/delivery.rs']));
+  }
+});
+
+test('delivery metrics distinguish constructors from reads and inline tests', () => {
+  const source = `
+    #[cfg(test)]
+    mod tests {
+        events.push(EventKind::NodeSteerStatus { status, error });
+    }
+    match kind {
+        EventKind::NodeSteerStatus { status, .. } => {}
+        EventKind::PlannerSteerStatus { status, error } if ok => {}
+    }
+    if let EventKind::NodeSteerStatus { status, error } = kind {}
+    // runtime.emit(EventKind::NodeSteerStatus { status, error });
+    let event = EventKind::PlannerSteerStatus { status, error };
+    let hidden = Self::SteersWithdrawn { execution_id, message_sequences };
+    runtime.emit(
+        EventKind::NodeSteerStatus { status, error }
+    );
+  `;
+  const file = 'backend/src/consumer.rs';
+  const sites = deliverySites(new Map([[file, source], ['backend/src/consumer_tests.rs', source]]));
+  assert.deepEqual(sites.outsideAuthority, [file, file]);
+  assert.deepEqual(sites.withdrawals, [file]);
 });
 
 test('local model overrides and credential/secret files are git-ignored and never tracked', () => {

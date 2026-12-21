@@ -123,6 +123,7 @@ export function usePlannerSession(state: Snapshot, operations: RunOperations, is
       controller.abort();
       planningAbortControllerRef.current = null;
     }
+    let stopped: Snapshot | undefined;
     try {
       const stoppingPlanner = !targetNode && routeType !== "serial" && (isPlanning || backendPlanning);
       // The Planner conversation owns only its planning turn. Stopping a node
@@ -135,7 +136,8 @@ export function usePlannerSession(state: Snapshot, operations: RunOperations, is
         : await runtimeService.control(stoppingPlanner ? "stop_planner" : "stop", {
             runId, node: targetNode, executionId: targetNode ? executionId : undefined,
           });
-      if (stoppedSnapshot?.runId) {
+      if (stoppedSnapshot?.runId === runId && !snapshots.isDeleted(runId)) {
+        if (targetNode || routeType === "serial") stopped = stoppedSnapshot;
         if (turn && !planningRecovery.current(turn) && stoppedSnapshot.runId === snapshots.getView().runId) {
           // Reconcile against the current writer rather than publishing an old
           // turn's terminal status over its replacement.
@@ -153,11 +155,11 @@ export function usePlannerSession(state: Snapshot, operations: RunOperations, is
         }
       }
     }
-    if (generation !== foregroundGeneration.current || !turn || !planningRecovery.current(turn)) return;
-    if (isPlanning) {
+    if (turn && generation === foregroundGeneration.current && planningRecovery.current(turn) && isPlanning) {
       setIsPlanning(false);
       setPlannerStream(stopPlannerStream);
     }
+    return stopped;
   }, [backendPlanning, isPlanning, routeType, state.runId, plannerRunId, recoveredPlanning?.runId, snapshots, setPlannerStream, planningRecovery,
     foregroundGeneration, planningAbortControllerRef, setError]);
 

@@ -1,4 +1,4 @@
-import type { PlannerCut } from "../types";
+import type { PlannerCut, PlannerPrefix } from "../types";
 
 export type PlannerEvent = {
   type?: string;
@@ -129,15 +129,47 @@ export interface PlannerBranch {
   edits: PlannerEdit[];
   removedPlanningIds: Set<string>;
   removedInputSequences: Set<number>;
-  prefixes: Map<string, NonNullable<PlannerCut["prefix"]>>;
+  /** Effective bounds, not the original cut records in edits. Zero can also
+   * be a certified boundary, so retain whether the prefix is unavailable. */
+  prefixes: Map<string, PlannerPrefix & { end_offset: number; unavailable: boolean }>;
   replacements: Map<string, { instruction: string; sequence?: number }>;
 }
 
-/** Once the reader has selected the surviving logs and bounded their raw byte
- * ranges, only edits without that information still need to inspect rows. */
+/** Only an uncut log (or the original trace) has no upper bound. A cut
+ * without a cursor certifies no bytes, even if its receipt is known. */
+export function plannerLogEnd(branch: PlannerBranch | undefined, id: string): number | undefined {
+  if (branch?.removedPlanningIds.has(id)) return 0;
+  return branch?.prefixes.get(id)?.end_offset;
+}
+
+/** Only Runs predating recorded cuts need row-level reconstruction. */
 export function plannerReplayEdits(branch?: PlannerBranch): PlannerEdit[] {
-  return branch?.edits.filter(({ cut }) => !cut ||
-    (cut.prefix && branch.prefixes.get(cut.prefix.planning_id)?.end_offset === undefined)) ?? [];
+  return branch?.edits.filter(edit => !edit.cut) ?? [];
+}
+
+/** Apply durable deltas in event order. As in the Run, a later edit may
+ * shorten a prefix but can never re-authorize a discarded suffix. */
+export function plannerBranchFromEdits(edits: PlannerEdit[]): PlannerBranch {
+  const branch: PlannerBranch = {
+    edits, removedPlanningIds: new Set(), removedInputSequences: new Set(), prefixes: new Map(), replacements: new Map(),
+  };
+  for (const { cut } of edits) {
+    if (!cut) continue;
+    for (const id of cut.removed_planning_ids) {
+      branch.removedPlanningIds.add(id);
+      branch.prefixes.delete(id);
+    }
+    for (const sequence of cut.removed_input_sequences) branch.removedInputSequences.add(sequence);
+    const prefix = cut.prefix;
+    if (!prefix || branch.removedPlanningIds.has(prefix.planning_id)) continue;
+    const previous = branch.prefixes.get(prefix.planning_id);
+    const end = prefix.end_offset;
+    const unavailable = end === undefined || !Number.isSafeInteger(end) || end < 0;
+    if (!previous || unavailable || end < previous.end_offset) {
+      branch.prefixes.set(prefix.planning_id, { ...prefix, end_offset: unavailable ? 0 : end, unavailable });
+    }
+  }
+  return branch;
 }
 
 function isAttempt(event: PlannerEvent) {
@@ -185,9 +217,7 @@ function legacyEdit(events: readonly PlannerEvent[], index: number, edit: Planne
 /** Fold the event log once per snapshot. Request status never changes which
  * branch a request belongs to. Raw trace and metrics retain every attempt. */
 export function plannerBranch(events: readonly PlannerEvent[]): PlannerBranch {
-  const branch: PlannerBranch = {
-    edits: [], removedPlanningIds: new Set(), removedInputSequences: new Set(), prefixes: new Map(), replacements: new Map(),
-  };
+  const markers: { edit: PlannerEdit; index: number }[] = [];
   let nextPlanningId: string | undefined;
   for (let i = events.length - 1; i >= 0; i--) {
     const e = events[i];
@@ -197,21 +227,24 @@ export function plannerBranch(events: readonly PlannerEvent[]): PlannerBranch {
     if (e.first_turn) edit.firstTurn = true;
     if (e.from_message_timestamp !== undefined) edit.fromMessageTimestamp = e.from_message_timestamp;
     if (e.from_occurrence !== undefined) edit.fromOccurrence = e.from_occurrence;
-    const cut = e.planner_cut;
-    if (cut) {
-      edit.cut = cut;
-      for (const id of cut.removed_planning_ids) branch.removedPlanningIds.add(id);
-      for (const sequence of cut.removed_input_sequences) branch.removedInputSequences.add(sequence);
-      // A second edit can shorten the same prefix. We scan newest first.
-      if (cut.prefix && !branch.prefixes.has(cut.prefix.planning_id)) {
-        branch.prefixes.set(cut.prefix.planning_id, cut.prefix);
-      }
-    } else legacyEdit(events, i, edit, branch);
-    if (nextPlanningId && e.instruction !== undefined && !branch.replacements.has(nextPlanningId)) {
-      branch.replacements.set(nextPlanningId, { instruction: e.instruction, sequence: e.sequence });
-    }
-    branch.edits.push(edit);
+    if (e.planner_cut) edit.cut = e.planner_cut;
+    markers.push({ edit, index: i });
   }
-  branch.edits.reverse();
+  const branch = plannerBranchFromEdits(markers.map(marker => marker.edit).reverse());
+  let resume: string | undefined;
+  for (const { edit, index } of markers) {
+    const id = edit.nextPlanningId;
+    if (id && !branch.removedPlanningIds.has(id)) resume = id;
+    if (!edit.cut) {
+      // A subsequent cut can retire this edit's replacement. Its successor
+      // is still outside the window where the legacy text rule may apply.
+      edit.nextPlanningId = resume;
+      legacyEdit(events, index, edit, branch);
+    }
+    const { instruction, sequence } = events[index];
+    if (!id || instruction === undefined || branch.replacements.has(id) || branch.removedPlanningIds.has(id) ||
+        (sequence !== undefined && branch.removedInputSequences.has(sequence))) continue;
+    branch.replacements.set(id, { instruction, sequence });
+  }
   return branch;
 }

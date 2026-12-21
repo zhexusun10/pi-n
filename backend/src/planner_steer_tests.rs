@@ -154,6 +154,92 @@ fn planner_steer_tracks_rpc_and_consumption_by_identity_across_replay() {
 }
 
 #[test]
+fn closed_input_persists_role_scoped_failures_before_answering_and_replaying_retries() {
+    use crate::engine::mailbox::closed_input;
+    use serde_json::json;
+
+    // Deliberately collide both the owner string and the request across roles.
+    let (_temp, service, _, run, owner) = setup();
+    let request = Uuid::new_v4().to_string();
+    let planner = DeliveryTarget::Planner(owner.as_str()).request(&request);
+    let execution = DeliveryTarget::Execution(owner.as_str()).request(&request);
+    service
+        .runtime
+        .lock()
+        .unwrap()
+        .emit(EventKind::MergerStarted {
+            execution: serde_json::from_value(json!({
+                "id":owner, "node":"merger", "sessionId":owner, "worktree":"", "startedAt":1,
+                "revision":1, "attempt":1, "before":"", "status":"running", "output":""
+            }))
+            .unwrap(),
+        })
+        .unwrap();
+    let send = |action: &str| {
+        control_with_request_id(
+            action.into(),
+            Some("merger".into()),
+            Some("same".into()),
+            Some(run.clone()),
+            Some(owner.clone()),
+            None,
+            Some(request.clone()),
+            &service,
+        )
+    };
+    {
+        let _planner = closed_input(format!("planner:{owner}"), Some(run.clone()));
+        let _worker = closed_input(owner.clone(), None);
+        let snapshot = send("steer_planner").unwrap();
+        assert_eq!(planner.failure(&snapshot), Some("Node RPC input closed"));
+        assert_eq!(execution.status(&snapshot), None);
+        assert_eq!(send("steer").unwrap_err().message, "Node RPC input closed");
+    }
+    {
+        let mut runtime = service.runtime.lock().unwrap();
+        runtime.state = runtime.store.load(&run).unwrap();
+    }
+    // A retry must find the admission before attempting another RPC or abort.
+    let snapshot = send("interrupt_steer_planner").unwrap();
+    assert_eq!(
+        send("interrupt_steer").unwrap_err().message,
+        "Node RPC input closed"
+    );
+    for key in [planner, execution] {
+        let receipts: Vec<_> = snapshot
+            .events
+            .iter()
+            .filter_map(|e| e.kind.delivery())
+            .filter_map(|(id, status)| (id == key).then_some(status))
+            .collect();
+        assert_eq!(
+            receipts,
+            [DeliveryStatus::Submitted, DeliveryStatus::Failed]
+        );
+    }
+    let user = json!({"type":"message_start","piNRequestId":request,
+        "message":{"role":"user","piNPlannerSteerId":request}});
+    observe_planner_steer_value(&service, "other-run", &owner, &user, Some(7));
+    observe_planner_steer_value(&service, &run, "other-plan", &user, Some(8));
+    assert_eq!(
+        service.runtime.lock().unwrap().state.events.len(),
+        snapshot.events.len()
+    );
+    observe_planner_steer_value(&service, &run, &owner, &user, Some(9));
+    let runtime = service.runtime.lock().unwrap();
+    let replay = runtime.store.load(&run).unwrap();
+    assert_eq!(execution.failure(&replay), Some("Node RPC input closed"));
+    assert_eq!(planner.status(&replay), Some(DeliveryStatus::Consumed));
+    assert!(matches!(
+        replay.events.last().unwrap().kind,
+        EventKind::PlannerSteerStatus {
+            user_turn_offset: Some(9),
+            ..
+        }
+    ));
+}
+
+#[test]
 fn planner_steer_submits_during_tool_and_duplicate_http_request_is_idempotent() {
     check_steer_submission("inspect", false);
 }
@@ -286,6 +372,132 @@ sys.stdin.read()
     // Retrying after settlement still returns the original acceptance, not a new prompt.
     service.planning.store(false, Ordering::SeqCst);
     submit();
+}
+
+#[cfg(feature = "fixture")]
+#[test]
+fn delivery_identity_sdk_branch_contract() {
+    use serde_json::{json, Value};
+    use std::{path::Path, process::Command};
+
+    let (temp, service, mut config, run, plan) = setup();
+    let root = service_data_root(&service).unwrap();
+    let attempt = root.join("planning").join(&plan);
+    let project = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+    let script = project.join("scripts/fixtures/delivery-identity.mjs");
+    config.pi_command = "node".into();
+    config.pi_args = vec![
+        project.join("scripts/node-ts.mjs").to_string_lossy().into_owned(),
+        script.to_string_lossy().into_owned(),
+        "emit".into(),
+    ];
+    let request = PiRequest {
+        role: PiRole::Planner,
+        config: &config,
+        cwd: Path::new(&config.repository),
+        task: "goal".into(),
+        session_dir: &root.join("planner-sessions").join(&run),
+        session_id: Some(&run),
+        extension: None,
+        tools: None,
+        extra_args: vec![],
+        environment: vec![
+            ("PI_N_TEST_NODE_RPC", "1".into()),
+            ("PI_N_ACTIVE_RUN_ID", run.clone()),
+            ("PI_OFFLINE", "1".into()),
+        ],
+        system_prompt: None,
+        images: None,
+    };
+    let ids: [String; 5] = std::array::from_fn(|_| Uuid::new_v4().to_string());
+    let [follow, recalled, edit, suffix, steer] = &ids;
+    let (ready, opened) = std::sync::mpsc::channel();
+    thread::scope(|scope| {
+        scope.spawn(|| {
+            let mut log = fs::File::create(attempt.join("planner.jsonl")).unwrap();
+            let mut opening = Some(ready);
+            run_pi(request, |line| {
+                let at = log.stream_position().unwrap();
+                log.write_all(line.as_bytes()).unwrap();
+                let Ok(event) = serde_json::from_str::<Value>(&line) else { return };
+                observe_planner_steer_value(&service, &run, &plan, &event, Some(at));
+                if event["type"] == "message_start" && event["message"]["role"] == "user" {
+                    if let Some(tx) = opening.take() {
+                        tx.send(()).unwrap();
+                    }
+                }
+            })
+            .unwrap();
+        });
+        opened.recv_timeout(Duration::from_secs(30)).unwrap();
+        let send = |id: &str, lane: &str, text: &str| {
+            dispatch(&service, "control", json!({
+                "action":"steer_planner", "runId":run, "requestId":id,
+                "instruction":text, "streamingBehavior":lane,
+            })).unwrap();
+        };
+        send(follow, "followUp", "repeat");
+        send(recalled, "followUp", "recall me");
+        send(edit, "followUp", "repeat");
+        send(suffix, "followUp", "abandon me");
+        let removed = dispatch(&service, "composer_command", json!({
+            "operation":"withdraw", "runId":run, "planningId":plan,
+            "requestId":Uuid::new_v4().to_string(), "queuedMessageId":recalled,
+        })).unwrap();
+        assert_eq!(removed["messages"], json!([{"text":"recall me"}]));
+        // This last admission releases the faux model and overtakes all Follow-ups.
+        send(steer, "steer", "keep steer");
+    });
+
+    // No graph was submitted. Settle the attempt and serve its actual JSONL.
+    service.planning.store(false, Ordering::SeqCst);
+    {
+        let mut runtime = service.runtime.lock().unwrap();
+        let mut planning = runtime.state.planning.clone().unwrap();
+        planning.status = Some("failed".into());
+        planning.goal = Some(runtime.state.original_goal.clone());
+        planning.repository = Some(config.repository.clone());
+        write_planning_summary(&attempt, &planning).unwrap();
+        runtime.emit(EventKind::PlanningFailed { planning }).unwrap();
+    }
+    let log = fs::read_to_string(attempt.join("planner.jsonl")).unwrap();
+    let rows = crate::session_branch::planner_user_frames(log.as_bytes(), &Default::default()).unwrap();
+    assert_eq!(
+        rows.iter().map(|row| row.user.request_id.as_ref()).collect::<Vec<_>>(),
+        [None, Some(steer), Some(follow), Some(edit), Some(suffix)]
+    );
+    let at = rows[3].offset;
+    let edit_at = |id: &str| dispatch(&service, "edit_planner", json!({
+        "runId":run, "planningId":plan, "plannerSteerId":id, "userTurnOffset":at,
+        "oldText":"same", "instruction":"replacement",
+    }));
+    // Equal both before and after the input hook, but only one owns this cursor.
+    assert!(edit_at(follow).is_err());
+    edit_at(edit).unwrap();
+
+    // Read through the same SQLite replay as export, not the command response.
+    let replay = history(run, &service).unwrap();
+    let branch = replay.planner_branch();
+    assert_eq!(branch.end_offset(&plan), Some(at));
+    let retained: Vec<_> = replay.events.iter().filter_map(|event| match &event.kind {
+        EventKind::PlannerSteerSubmitted { request_id, .. }
+            if branch.input_active(event.sequence) => Some(request_id),
+        _ => None,
+    }).collect();
+    assert_eq!(retained, [follow, steer]);
+    let (session, _) = session_export::main_session_file(&root, &replay).unwrap().unwrap();
+    let page = get_planning_output(plan, "planner".into(), 0, false, None, Some(at), &service).unwrap();
+    let payload = json!({"ids":ids, "snapshot":replay, "log":log, "session":session, "page":page});
+    let path = temp.path().join("replay.json");
+    fs::write(&path, payload.to_string()).unwrap();
+    let output = Command::new("node")
+        .current_dir(project)
+        .args(["--import", "tsx"])
+        .arg(script).arg("check").arg(path)
+        .env("PI_OFFLINE", "1")
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
 }
 
 #[test]

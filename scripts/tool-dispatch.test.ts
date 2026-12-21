@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { withBackgroundCodemode } from '../engine/codemode-background.ts';
 import { ToolCallIds } from '../engine/tool-call-identity.ts';
+import { isJobNotice, launchId } from '../engine/job-events.ts';
 import { createBashTimeoutBridge } from '../engine/bash-timeout.ts';
 import { createCodemodeExtension, obj, type ExtensionAPI } from '../engine/pi-compat.ts';
 import { executionToolCallId } from '../engine/tool-context.ts';
@@ -23,19 +24,26 @@ for (const mode of ['session', 'tool'] as const) test(`nested FIFO admits descen
   { timeout: 5000 }, async t => {
     const ran: string[] = [];
     const abort = new AbortController();
+    let parentSignal: AbortSignal | undefined;
+    let retained: (() => Promise<unknown>) | undefined, late: Promise<unknown> | undefined;
     const first = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
     const h = await createHarness({ tools: [], initialActiveToolNames: ['root', 'serial', 'leaf'], extensionFactories: [pi => {
       pi.registerTool({
         name: 'root', label: 'Root', description: 'Root', parameters: obj({}),
-        async execute(_id, _args, _signal, _update, ctx) {
+        async execute(_id, _args, signal, _update, ctx) {
+          parentSignal = signal;
           const one = ctx.executeTool('serial', {});
           await first.promise;
-          const two = ctx.executeTool('serial', {}, { signal: abort.signal });
+          // Pi captures options on entry, not when a queued call is admitted.
+          const options = { signal: abort.signal };
+          const two = ctx.executeTool('serial', {}, options);
+          options.signal = new AbortController().signal;
           const three = ctx.executeTool('serial', {});
           await new Promise(resolve => setImmediate(resolve));
           abort.abort();
           release.resolve();
           const outcomes = await Promise.all([one, two, three]);
+          await late;
           ran.push(...outcomes.map(o => o.isError ? 'error' : 'ok'));
           return { content: [], details: {} };
         },
@@ -43,10 +51,14 @@ for (const mode of ['session', 'tool'] as const) test(`nested FIFO admits descen
       pi.registerTool({
         name: 'serial', label: 'Serial', description: 'Serial', parameters: obj({}),
         executionMode: mode === 'tool' ? 'sequential' : 'parallel',
-        async execute(id, _args, _signal, _update, ctx) {
-          ran.push(id);
+        async execute(id, _args, signal, _update, ctx) {
+          ran.push(signal === parentSignal ? id : 'wrong signal');
           first.resolve();
           await release.promise;
+          // A callback retained by r/1 must queue behind r/3, even though
+          // both of their own descendants can enter while they hold the FIFO.
+          late = retained?.();
+          retained = () => ctx.executeTool('leaf', {});
           return (await ctx.executeTool('leaf', {})).result;
         },
       });
@@ -60,13 +72,45 @@ for (const mode of ['session', 'tool'] as const) test(`nested FIFO admits descen
     h.session.agent.toolExecution = mode === 'session' ? 'sequential' : 'parallel';
     h.setResponses([fauxAssistantMessage(fauxToolCall('root', {}, { id: 'r' }), { stopReason: 'toolUse' }), fauxAssistantMessage('ok')]);
     await h.session.prompt('run', { source: 'rpc' });
-    assert.deepEqual(ran, ['r/1', 'r/1/1', 'r/3', 'r/3/1', 'ok', 'error', 'ok']);
+    assert.ok(parentSignal);
+    assert.deepEqual(ran, ['r/1', 'r/1/1', 'r/3', 'r/3/1', 'r/1/2', 'ok', 'error', 'ok']);
     const rows = getToolResult(h, 'root').nestedCalls!.calls;
     assert.deepEqual(rows.map(call => [call.id, call.status]),
-      [['r/1', 'ok'], ['r/2', 'error'], ['r/3', 'ok'], ['r/1/1', 'ok'], ['r/3/1', 'ok']]);
+      [['r/1', 'ok'], ['r/2', 'error'], ['r/3', 'ok'], ['r/1/1', 'ok'], ['r/1/2', 'ok'], ['r/3/1', 'ok']]);
     const ends = h.eventsOfType('tool_execution_end').filter(e => e.parentToolCallId);
     assert.deepEqual(ends.map(e => e.toolCallId).sort(), rows.map(call => call.id).sort());
   });
+
+test('Pi consumes the child scope at message_start; RPC keeps its ordinal and bills later calls separately', async t => {
+  for (const mode of ['print', 'rpc'] as const) {
+    let late!: () => Promise<unknown>;
+    const h = await createHarness({ tools: [], initialActiveToolNames: ['relay', 'meter'], extensionFactories: [meter, pi => {
+      pi.registerTool({
+        name: 'relay', label: 'Relay', description: 'Retain a caller', parameters: obj({}),
+        async execute(_id, _args, _signal, _update, ctx) {
+          await ctx.executeTool('meter', { tag: 'A' });
+          late = () => ctx.executeTool('meter', { tag: 'B' });
+          return { content: [], details: {} };
+        },
+      });
+      // Same caller, before agent_end or any reuse of its ID. A unique
+      // dispatch key alone can't keep Pi's takeRecord() scope alive.
+      pi.on('message_end', async ({ message }) => {
+        if (message.role === 'toolResult') await late();
+      });
+    }] });
+    t.after(h.cleanup);
+    await h.session.bindExtensions({ mode });
+    h.setResponses([fauxAssistantMessage(fauxToolCall('relay', {}, { id: 'r' }), { stopReason: 'toolUse' }), fauxAssistantMessage('ok')]);
+    await h.session.prompt('run');
+    const receipt = getToolResult(h, 'relay');
+    assert.equal(receipt.usage?.totalTokens, 3);
+    assert.deepEqual(receipt.nestedCalls?.calls.map(c => c.id), ['r/1']);
+    assert.deepEqual(started(h, 'meter').map(c => c.id), ['r/1', mode === 'rpc' ? 'r/2' : 'r/1']);
+    assert.deepEqual(h.sessionManager.getBranch().flatMap(e => e.type === 'usage' ? [e.usage.totalTokens] : []),
+      mode === 'rpc' ? [7] : []);
+  }
+});
 
 function streamed(h: Harness) {
   return h.eventsOfType('message_update').flatMap(({ assistantMessageEvent: d }) =>
@@ -338,6 +382,61 @@ test('a model root cannot take a sibling’s nested recorder slot', async t => {
   const results = h.session.messages.filter(m => m.role === 'toolResult');
   assert.deepEqual(results.map(m => m.usage?.totalTokens), [3, 7]);
   for (const m of results) assert.equal(m.nestedCalls?.calls[0].id, m.toolCallId + '/1');
+});
+
+test('a steer during manager replacement keeps the admitted RPC call, review and charge together', { timeout: 5000 }, async t => {
+  const bridge = createBashTimeoutBridge('direct');
+  const reached = Promise.withResolvers<void>(), resume = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>(), delivered = Promise.withResolvers<string>();
+  const ids: string[] = [];
+  const h = await createHarness({
+    initialActiveToolNames: ['codemode', 'meter'], extensionFactories: [meter, pi => {
+      pi.on('tool_call', async (event, ctx) => {
+        if (event.toolName === 'meter') await release.promise;
+        if (event.toolName !== 'codemode') return;
+        reached.resolve();
+        await resume.promise;
+        ids.push(executionToolCallId(ctx.sessionManager, event.toolCallId));
+      });
+      pi.on('tool_result', (event, ctx) => {
+        if (event.toolName !== 'codemode') return;
+        ids.push(executionToolCallId(ctx.sessionManager, event.toolCallId));
+        return { content: [{ type: 'text', text: 'reviewed' }] };
+      });
+      return createCodemodeExtension()(withBackgroundCodemode(pi, bridge, false));
+    }],
+  });
+  t.after(async () => { resume.resolve(); release.resolve(); await bridge.jobs?.shutdown(); h.cleanup(); });
+  await h.session.bindExtensions({ mode: 'rpc' });
+  h.session.subscribe(event => {
+    if (event.type === 'message_end' && isJobNotice(event.message)) delivered.resolve(getMessageText(event.message));
+  });
+  // A provider ID with a child suffix always needs a separate display alias.
+  const code = 'return await tools.meter({ tag: "B" })';
+  h.setResponses([fauxAssistantMessage(fauxToolCall('codemode', { code }, { id: 'call/1' }), { stopReason: 'toolUse' }),
+    fauxAssistantMessage('waiting'), fauxAssistantMessage('done')]);
+  const turn = h.session.prompt('run', { source: 'rpc' });
+  await reached.promise;
+  const next = await createHarness({ sessionManager: h.sessionManager });
+  t.after(next.cleanup);
+  await next.session.bindExtensions({ mode: 'rpc' });
+  await h.session.steer('move on', undefined, { source: 'rpc' });
+  resume.resolve();
+  await turn;
+  const [root] = started(h, 'codemode');
+  assert.notEqual(root.id, 'call/1');
+  assert.deepEqual(ids, [root.id], 'the receipt skips review');
+  assert.ok(launchId(getToolResult(h, 'codemode')));
+  release.resolve();
+  assert.match(await delivered.promise, /reviewed/);
+  await h.session.waitForIdle();
+  assert.deepEqual(ids, [root.id, root.id]);
+  assert.deepEqual(started(h, 'meter').map(e => e.id), [root.id + '/1']);
+  const charges = (owner: Harness) => owner.eventsOfType('entry_appended')
+    .flatMap(e => e.entry.type === 'usage' ? [e.entry.usage.totalTokens] : []);
+  assert.deepEqual(charges(h), [7]);
+  assert.deepEqual(charges(next), []);
+  assert.equal(next.eventsOfType('tool_execution_start').length, 0);
 });
 
 test('Code Mode progress and final child IDs follow the same alias on a reused provider ID', async t => {

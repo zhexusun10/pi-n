@@ -103,7 +103,7 @@ export function syncScriptJobCommand(pi: ExtensionAPI, bridge: SessionJobBridge,
   if (!jobs) return;
   const current = commands.get(jobs);
   // Leaving Auto's script loadout must not take away a running job's stop handle.
-  if ((enabled && scriptToolOwner(ctx.sessionManager) !== 'extension') || jobs.foreground.list().length) {
+  if ((enabled && scriptToolOwner(ctx.modelRegistry) !== 'extension') || jobs.foreground.list().length) {
     if (current) return;
     const command = backgroundCommand(bridge);
     pi.registerCommand('bg', command);
@@ -125,7 +125,7 @@ export function withBackgroundCodemode(pi: ExtensionAPI, bridge: SessionJobBridg
       // With the Bash plugin disabled, the script owns its own registry.
       if (bridge.allowBackground && !shared) {
         const bindJobs = (ctx: ExtensionContext) => {
-          if (scriptToolOwner(ctx.sessionManager) === 'extension') return;
+          if (scriptToolOwner(ctx.modelRegistry) === 'extension') return;
           if (!pi.getActiveTools().includes('codemode') &&
               !pi.getAllTools().some(tool => tool.name === 'codemode' && tool.exposure !== 'hidden')) return;
           startScriptJobs(pi, bridge, ctx);

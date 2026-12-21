@@ -1,7 +1,7 @@
 import { t } from "../i18n";
 import React, { useEffect, useLayoutEffect, useRef, useState, useMemo, useCallback } from "react";
 import { rowOffsets, rowAt, visibleRows, visibleTranscriptRows, activitySummaryAnchor, matchActivitySummary, stabilizeActivitySummaryIds, type ActivitySummaryAnchor } from "../services/transcriptLayout";
-import { type ChatMessage, type FileAttachment, type ImageAttachment, TranscriptItem } from "../types";
+import type { ChatMessage, TranscriptItem } from "../types";
 import type { LegacyPlannerReceipts } from "../services/plannerText";
 import { plannerUserTurnKey } from "../services/plannerUserTurns";
 import { distanceFromBottom, type TranscriptRestoreAnchor } from "../services/conversationScroll";
@@ -25,7 +25,7 @@ import { TranscriptCatchUp } from "../hooks/useTranscriptCatchUp";
 import { useTranscriptCardExpansion } from "../hooks/useTranscriptCardExpansion";
 import { TRANSCRIPT_VIEWPORT_BUFFER } from "../services/transcriptPaging";
 import { observeElementResize } from "../services/sharedResizeObserver";
-import type { InlineSteerAttachment, LiveSteerMarker } from "../lib/pendingSteers";
+import { inlineSteerRows, type InlineSteerAttachment, type LiveSteerMarker } from "../lib/pendingSteers";
 import {
   applyHydratedCardPatches,
   collectHydrationRanges,
@@ -815,8 +815,9 @@ export const VirtualizedTranscript: React.FC<VirtualizedTranscriptProps> = React
         const fallbacks = sourceUserFallbacks.get(source);
         starts.set(source, index + added);
         if (!segment || segment.startOffset !== 0 || !fallbacks?.length) continue;
-        const recorded = segment.items.filter(item => item.role === "user" && !/^msg-[0-9a-f-]{36}$/i.test(item.id));
+        const recorded = segment.items.filter(item => item.role === "user" && !item.plannerSteerId && !item.steerRequestId);
         const missing = fallbacks.filter(message => {
+          if (message.role !== "user" || message.plannerSteerId || message.steerRequestId) return false;
           const match = recorded.findIndex(item => plannerUserTurnKey(item.content || "") === plannerUserTurnKey(message.text));
           if (match < 0) return true;
           recorded.splice(match, 1);
@@ -911,66 +912,12 @@ export const VirtualizedTranscript: React.FC<VirtualizedTranscriptProps> = React
     }
     sourceStarts.reverse();
   }
-  const steerRowAttachments = useMemo(() => {
-    const rows = new Map<string, { text?: string; images?: ImageAttachment[]; files?: FileAttachment[] }>();
-    const hasLive = Boolean(liveSteers?.length);
-    const hasInline = Boolean(inlineSteerAttachments?.length);
-    if (!hasLive && !hasInline) return rows;
-    const byRequestId = new Map<string, { text?: string; images?: ImageAttachment[]; files?: FileAttachment[] }>();
-    for (const steer of inlineSteerAttachments ?? []) {
-      if (steer.requestId) byRequestId.set(steer.requestId, steer);
-    }
-    for (const steer of liveSteers ?? []) {
-      if (steer.requestId) byRequestId.set(steer.requestId, { ...byRequestId.get(steer.requestId), ...steer });
-    }
-    const matchedRequestIds = new Set<string>();
-    const unmarkedUserItems: TranscriptItem[] = [];
-    for (const item of items) {
-      if (item.role !== "user") continue;
-      if (item.steerRequestId) {
-        matchedRequestIds.add(item.steerRequestId);
-        const meta = byRequestId.get(item.steerRequestId);
-        if (meta) rows.set(item.id, meta);
-      } else {
-        unmarkedUserItems.push(item);
-      }
-    }
-    if (unmarkedUserItems.length > 0) {
-      for (const steer of liveSteers ?? []) {
-        if (steer.requestId && matchedRequestIds.has(steer.requestId)) continue;
-        const matches = unmarkedUserItems.filter(item => item.content === steer.text &&
-          item.userTurnOffset !== undefined && item.userTurnOffset >= steer.afterOffset);
-        const item = matches[steer.occurrence - 1];
-        if (item && !rows.has(item.id)) rows.set(item.id, steer);
-      }
-      for (const steer of inlineSteerAttachments ?? []) {
-        if (!steer.images?.length && !steer.files?.length) continue;
-        if (steer.requestId && matchedRequestIds.has(steer.requestId)) continue;
-        const matches = unmarkedUserItems.filter(item => item.content === steer.text);
-        const item = startOffset === 0
-          ? matches[steer.inlineSteerOrdinal]
-          : (matches.find(candidate => !rows.has(candidate.id) && (steer.images?.length ? !!candidate.images?.length : true))
-              ?? matches.find(candidate => !rows.has(candidate.id)));
-        if (item && !rows.has(item.id)) rows.set(item.id, steer);
-      }
-    }
-    return rows;
-  }, [items, liveSteers, inlineSteerAttachments, startOffset]);
-  // Pause recovery counts text-only turns; an attachment with the same text
-  // must not make a later unread text steer look consumed.
-  const inlineUserTurns = useMemo(() => items
-    .filter(item => {
-      const attachment = steerRowAttachments.get(item.id);
-      return item.role === "user" && !item.images?.length && !item.files?.length &&
-        !attachment?.images?.length && !attachment?.files?.length;
-    })
-    .map(item => (item.steerRequestId && steerRowAttachments.get(item.id)?.text) || item.content || ""), [items, steerRowAttachments]);
-  const inlineUserTurnsKey = inlineUserTurns.join("\u0000");
-  // A window that starts at byte 0 is a complete view of the conversation; a
-  // tail page cannot prove which repeated turns Pi already consumed.
   const inlineUserTurnsComplete = startOffset === 0;
-  const inlineTurnsWithOffsets = useMemo(() => items.filter(item => item.role === "user")
-    .map(item => ({ text: item.content || "", offset: item.userTurnOffset, requestId: item.steerRequestId })), [items]);
+  const { attachments: steerRowAttachments, texts: inlineUserTurns, turns: inlineTurnsWithOffsets } = useMemo(
+    () => inlineSteerRows(items, inlineSteerAttachments, liveSteers, startOffset, executionId),
+    [items, inlineSteerAttachments, liveSteers, startOffset, executionId],
+  );
+  const inlineUserTurnsKey = inlineUserTurns.join("\u0000");
   const inlineOffsetsKey = inlineTurnsWithOffsets.map(turn => `${turn.offset ?? ""}:${turn.requestId ?? ""}:${turn.text}`).join("\u0000");
   const steerOffsetsKey = steerOffsets ? JSON.stringify(steerOffsets) : "";
   useLayoutEffect(() => {
@@ -1261,7 +1208,7 @@ export const VirtualizedTranscript: React.FC<VirtualizedTranscriptProps> = React
     onChildExpandedChange={handleChildExpandedChange}
     editing={editingUser === item.id} draft={editingUser === item.id ? userDraft : ""}
     onDraftChange={setUserDraft} onStartEdit={startEdit} onCancelEdit={cancelEdit} onEditUser={onEditUser}
-    steerAttachments={steerRowAttachments.get(item.id)} />,
+    steerAttachments={steerRowAttachments.get(item)} />,
     [streamingTextId, revealInitialId, cardsTransition, animateNotices, effectiveShowNotices, getChildExpanded, handleExpandedChange, handleChildExpandedChange, onUserResize, editingUser, userDraft, startEdit, cancelEdit, onEditUser, steerRowAttachments]);
 
   const isEmptyTranscript = settled && items.length === 0 && !awaitingOutput;

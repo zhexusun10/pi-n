@@ -1,7 +1,7 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import type { AgentSession, ExtensionContext } from './pi-compat.ts';
-import { sharedStartup, type Bind } from './session-startup.ts';
-import { ToolCallIds } from './tool-call-identity.ts';
+import { sharedStartup } from './session-startup.ts';
+import { ToolCallIds, type CallBinding } from './tool-call-identity.ts';
 import { isJobNotice } from './job-events.ts';
 import { bindNestedExecution } from './nested-execution.ts';
 import { bindToolResults, editToolMessage } from './tool-result-policy.ts';
@@ -11,8 +11,8 @@ type Mode = Parameters<AgentSession['bindExtensions']>[0]['mode'];
 type RunnerBinding = ReturnType<typeof bindRunner>;
 type UserMessage = Extract<Parameters<Agent['steer']>[0], { role: 'user' }>;
 interface SessionHooks {
-  release(session: AgentSession, disposing?: boolean): void;
-  stopStartupJobs(session: AgentSession): Promise<void> | undefined;
+  release(disposing?: boolean): void;
+  stopStartupJobs(): Promise<void> | undefined;
   restoreUser(original: UserMessage, replacement?: UserMessage): UserMessage | undefined;
 }
 
@@ -20,7 +20,13 @@ function bindRunner(session: AgentSession, ids: ToolCallIds, applies: () => bool
   restoreUser: SessionHooks['restoreUser']) {
   const runner = session.extensionRunner;
   const results = bindToolResults(session, applies);
-  const nested = bindNestedExecution(session, ids, results, applies);
+  let nested: ReturnType<typeof bindNestedExecution>;
+  try { nested = bindNestedExecution(session, ids, results, applies); }
+  catch (error) {
+    // A partially rebuilt loader must not leave Agent hooks on the retry.
+    results.dispose();
+    throw error;
+  }
   const { emit, emitMessageEnd } = runner;
   const forward = emit.bind(runner);
   const observe: typeof emit = event => {
@@ -96,8 +102,9 @@ interface Execution {
   accepting: boolean;
   applies(): boolean;
   retain(): () => void;
-  bind(start: Bind): Promise<void>;
+  claim: ReturnType<typeof sharedStartup>;
   rebind(rpc: boolean): void;
+  refresh(): void;
   dispose(): void;
 }
 
@@ -108,6 +115,23 @@ const loops = new AsyncLocalStorage<{ agent: Agent; owner?: Execution; ui?: Exte
 // loop uses the same provider ID without RPC aliases.
 export function toolLoopScope(): object | undefined {
   return loops.getStore();
+}
+
+// Resolve only the loop that admitted this call. Another runner can take
+// over the manager while the old loop is still finishing its own work.
+function loopOwner(manager: ExtensionContext['sessionManager']) {
+  const loop = loops.getStore();
+  if (loop?.owner && loop.owner.session.sessionManager === manager && executions.get(loop.agent) === loop.owner) {
+    return loop.owner;
+  }
+}
+
+export function loopToolId(manager: ExtensionContext['sessionManager'], id: string) {
+  return loopOwner(manager)?.ids.binding(id).id ?? id;
+}
+
+export function loopSnapshot(manager: ExtensionContext['sessionManager'], binding: CallBinding) {
+  return loopOwner(manager)?.snapshot(binding);
 }
 
 // ExtensionContext.ui and .mode are live getters. An observation opened by
@@ -142,22 +166,19 @@ export function toolExecution(session: AgentSession | undefined) {
   return execution?.applies() ? execution : undefined;
 }
 
-export function disposeToolExecution(session: AgentSession) {
-  boundToolExecution(session)?.dispose();
-}
-
 export function bindToolExecution(session: AgentSession, mode: Mode,
-  { release: onRelease, stopStartupJobs, restoreUser }: SessionHooks, start: Bind) {
+  { release: onRelease, stopStartupJobs, restoreUser }: SessionHooks) {
   const { agent } = session;
   const current = executions.get(agent);
   // Pi retains the previous mode on a partial rebind, even after failed startup.
   const rpc = (mode ?? session.extensionRunner.createContext().mode) === 'rpc';
   if (current) {
     if (current.session !== session) throw new Error('An Agent cannot own two live RPC sessions.');
-    current.rebind(rpc);
-    return rpc ? current.bind(start) : start();
+    if (current.accepting !== rpc) current.rebind(rpc);
+    current.refresh();
+    return rpc ? current.claim() : undefined;
   }
-  if (!rpc) return start();
+  if (!rpc) return;
 
   // A bind inside an existing print/JSON turn must not abort its caller.
   const alreadyRunning = session.isStreaming || agent.state.isStreaming;
@@ -181,42 +202,24 @@ export function bindToolExecution(session: AgentSession, mode: Mode,
     };
   }
   let bound = bindRunner(session, ids, applies, close, restoreUser);
-  const { reload } = session;
   function refresh() {
     if (executions.get(agent) !== execution || session.extensionRunner === bound.runner) return;
-    onRelease(session);
+    onRelease();
     bound.dispose();
     bound = bindRunner(session, ids, applies, close, restoreUser);
   }
   function rebind(accepting: boolean) {
     execution.accepting = accepting;
-    if (accepting) refresh();
-    else retireIfIdle();
+    retireIfIdle();
   }
-  const reloadWithTools: typeof reload = async options => {
-    try {
-      await reload.call(session, {
-        ...options,
-        beforeSessionStart() {
-          // The old runner's awaited shutdown precedes the new session_start.
-          refresh();
-          return options?.beforeSessionStart?.();
-        },
-      });
-    } finally {
-      // Reload can fail before or after replacing the runner.
-      refresh();
-    }
-  };
   function close(disposing = false) {
     if (executions.get(agent) !== execution) return;
     executions.delete(agent);
     execution.accepting = false;
-    if (session.reload === reloadWithTools) session.reload = reload;
-    try { onRelease(session, disposing); }
+    try { onRelease(disposing); }
     finally { bound.dispose(); }
   }
-  const bind = sharedStartup(async unclaimed => {
+  const claim = sharedStartup(async unclaimed => {
     if (executions.get(agent) !== execution) return;
     // before_agent_start can own a run before the Agent takes a lease.
     const running = (!alreadyRunning && session.isStreaming) || (leases > 0 && agent.state.isStreaming);
@@ -224,7 +227,7 @@ export function bindToolExecution(session: AgentSession, mode: Mode,
       const cleanup = await Promise.allSettled([
         running ? session.abort() : undefined,
         running ? agent.waitForIdle() : undefined,
-        stopStartupJobs(session),
+        stopStartupJobs(),
       ]);
       for (const task of cleanup) {
         if (task.status === 'rejected') console.warn('Could not stop startup jobs', task.reason);
@@ -235,12 +238,11 @@ export function bindToolExecution(session: AgentSession, mode: Mode,
   });
   const execution: Execution = {
     session, ids, accepting: true, applies, retain, rebind, dispose: () => close(true),
-    bind,
+    claim, refresh,
     get promote() { return bound.promote; },
     get snapshot() { return bound.snapshot; },
     get fileMutationApplied() { return bound.fileMutationApplied; },
   };
   executions.set(agent, execution);
-  session.reload = reloadWithTools;
-  return execution.bind(start);
+  return claim();
 }

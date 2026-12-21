@@ -1,86 +1,76 @@
 import assert from 'node:assert/strict';
-import { join, relative } from 'node:path';
 import test from 'node:test';
-import { fileURLToPath } from 'node:url';
 import ts from 'typescript';
+import { engineProgram, inspectEngine, reportDiagnostics } from './architecture-metrics.mjs';
 
-const root = fileURLToPath(new URL('../', import.meta.url));
-const local = file => relative(root, file.fileName).replaceAll('\\', '/');
-const report = diagnostics => {
-  if (diagnostics.length) assert.fail(ts.formatDiagnostics(diagnostics, {
-    getNewLine: () => '\n', getCurrentDirectory: () => root, getCanonicalFileName: name => name,
-  }));
-};
-
-// Reuse the same compiler program for ordinary type checking and the Pi
-// access check. The engine project inherits Pi's package resolution.
-const config = ts.getParsedCommandLineOfConfigFile(join(root, 'tsconfig.engine.json'), {}, {
-  ...ts.sys, onUnRecoverableConfigFileDiagnostic: error => report([error]),
-});
-report(config.errors);
-const program = ts.createProgram(config.fileNames, config.options);
+// Share compiler resolution, including the pinned Pi sources, across checks.
+const program = engineProgram();
+let inspection;
+const engine = () => inspection ??= inspectEngine(program);
 
 test('the engine type-checks against the pinned Pi sources', () => {
-  report(ts.getPreEmitDiagnostics(program));
+  reportDiagnostics(ts.getPreEmitDiagnostics(program));
 });
 
-// TypeScript accepts session['privateMethod'] even under strict mode. Use
-// the declaring class, including when the receiver or key is an alias.
-// The reasons for these exceptions live in docs/architecture/runtime.md.
-const reviewed = {
-  Agent: ['createLoopConfig'],
-  AgentSession: ['_preparePromptAndToolLoadout', '_emit', '_startRun', '_queueSteer', '_queueFollowUp',
-    '_steeringMessages', '_followUpMessages', '_emitQueueUpdate'],
-  DefaultPackageManager: ['getLegacyGlobalNpmInstallPath'],
-  SessionManager: ['_setSessionFile', '_loadEntries', '_rewriteFile', 'customSessionDir', 'sessionDir', 'sessionFile', 'persist'],
-};
-
 test('private Pi members stay inside the reviewed compatibility operations', () => {
-  const checker = program.getTypeChecker();
-  const violations = [];
-  const unused = new Set(Object.entries(reviewed).flatMap(([owner, keys]) => keys.map(key => `${owner}.${key}`)));
-  for (const file of program.getSourceFiles()) {
-    const path = local(file);
-    if (!path.startsWith('engine/')) continue;
-    function check(node, receiver, key, unchecked = false) {
-      const type = checker.getNonNullableType(checker.getTypeAtLocation(receiver));
-      for (const item of type.isUnion() ? type.types : [type]) {
-        const symbol = item.getProperty(key);
-        for (const decl of symbol?.declarations ?? []) {
-          if (!(ts.getCombinedModifierFlags(decl) & (ts.ModifierFlags.Private | ts.ModifierFlags.Protected))) continue;
-          if (!local(decl.getSourceFile()).startsWith('pi/packages/')) continue;
-          const owner = decl.parent.name?.text;
-          if (!unchecked && path === 'engine/pi-compat.ts' && reviewed[owner]?.includes(key)) {
-            unused.delete(`${owner}.${key}`);
-            continue;
-          }
-          const { line } = file.getLineAndCharacterOfPosition(node.getStart());
-          violations.push(`${path}:${line + 1} ${owner}.${key}` + (unchecked ? ' (unchecked write)' : ''));
-        }
-      }
-    }
-    function visit(node) {
-      if (ts.isElementAccessExpression(node) || ts.isIndexedAccessTypeNode(node)) {
-        const index = checker.getTypeAtLocation(node.argumentExpression ?? node.indexType);
-        for (const key of index.isUnion() ? index.types : [index]) {
-          if (key.isStringLiteral()) check(node, node.expression ?? node.objectType, key.value);
-        }
-      } else if (ts.isPropertyAccessExpression(node)) {
-        check(node, node.expression, node.name.text);
-      } else if (ts.isCallExpression(node)) {
-        // Object.assign silently adds a new field when a pinned field is renamed.
-        const method = checker.getResolvedSignature(node)?.declaration;
-        if (method?.name?.text === 'assign' && method.parent.name?.text === 'ObjectConstructor') {
-          const [target, ...sources] = node.arguments;
-          for (const source of sources) {
-            for (const prop of checker.getTypeAtLocation(source).getProperties()) check(node, target, prop.name, true);
-          }
-        }
-      }
-      ts.forEachChild(node, visit);
-    }
-    visit(file);
-  }
+  const { violations, unused, members } = engine();
   assert.deepEqual(violations, []);
-  assert.deepEqual([...unused], [], 'Remove exceptions for private members the host no longer uses');
+  assert.deepEqual(unused, [], 'Remove exceptions for private members the host no longer uses');
+  assert.ok(members.length <= 17, 'Do not expand the reviewed Pi surface beyond 6c4890da');
+});
+
+test('extension lookups cannot recover a full Pi session from a manager or runner key', () => {
+  assert.deepEqual(engine().sites.managerToSession, [], 'Expose a scoped query or action instead');
+});
+
+test('only the session host may replace Pi session disposal, bind or reload', () => {
+  const { sessionBind, sessionReload, sessionDispose } = engine().sites;
+  for (const sites of [sessionBind, sessionReload, sessionDispose]) {
+    assert.deepEqual(sites.filter(file => file !== 'engine/host-session.ts'), []);
+  }
+  assert.ok(sessionDispose.length <= 1, 'Bind disposal once, not once per service');
+});
+
+test('queue modes and tool selection stay with the queue adapter and registry respectively', () => {
+  const { steeringMode, followUpMode, setActiveTools, selectedTools } = engine().sites;
+  assert.deepEqual([...steeringMode, ...followUpMode].filter(file => file !== 'engine/queue-access.ts'), []);
+  assert.deepEqual([...setActiveTools, ...selectedTools].filter(file => file !== 'engine/tool-registry.ts'), []);
+});
+
+test('engine metrics resolve private keys, session returns and aliased or chained writes', () => {
+  const files = new Map([
+    ['pi/packages/example.d.ts', `
+      declare class AgentSession { protected hidden: string; dispose(): void; reload(): void; bindExtensions(): void }
+      declare function lookup(manager: object): AgentSession | undefined;
+      declare function narrow(manager: object): { hidden: string; dispose(): void };
+      declare function preserve(session: AgentSession): AgentSession;
+      declare const agent: { steeringMode: string; followUpMode: string };
+      declare const api: { setActiveTools(): void };
+    `],
+    ['engine/example.ts', `
+      const key = 'hidden';
+      const owner = lookup({})!;
+      const part = narrow({});
+      owner[key];
+      part[key];
+      preserve(owner)['dispose'] = part.dispose;
+      owner.bindExtensions = part.dispose;
+      const method = 'reload';
+      owner[method] = part.dispose;
+      part.dispose = () => {};
+      agent.steeringMode = agent['followUpMode'] = 'all';
+      const select = api.setActiveTools;
+      select();
+    `],
+  ]);
+  const options = { noLib: true, types: [], strict: true };
+  const host = ts.createCompilerHost(options);
+  host.readFile = path => files.get(path);
+  const { members, violations, sites } = inspectEngine(ts.createProgram([...files.keys()], options, host));
+  assert.deepEqual(members, ['AgentSession.hidden']);
+  assert.equal(violations.length, 1);
+  for (const group of [sites.managerToSession, sites.sessionBind, sites.sessionReload, sites.sessionDispose,
+    sites.steeringMode, sites.followUpMode, sites.setActiveTools]) {
+    assert.deepEqual(group, ['engine/example.ts']);
+  }
 });

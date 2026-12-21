@@ -2,13 +2,13 @@
 // tool loops, retries and subscribers share the lifetime of the same session.
 import { getPromptCacheTtlMs, type AgentSession, type AssistantMessage } from './pi-compat.ts';
 import { reasoningDrop } from './contracts/reasoning-notice.ts';
-import { indexSession } from './session-owner.ts';
+import { createSessionOwner } from './session-owner.ts';
 import { createSessionStartup } from './session-startup.ts';
-import { bindWithExecutionRetries, releaseExecutionRetries } from './retry-policy.ts';
+import { createExecutionRetries } from './retry-policy.ts';
 import { bindSessionQueue, type Transport } from './session-queue.ts';
-import { detachSessionJobs, steerForeground, stopStartupJobs } from './session-jobs.ts';
+import { SessionJobs } from './session-jobs.ts';
 import { outsideToolCall } from './tool-context.ts';
-import { bindToolExecution, disposeToolExecution, runToolExecution, toolExecution } from './tool-execution.ts';
+import { bindToolExecution, boundToolExecution, runToolExecution, toolExecution } from './tool-execution.ts';
 import { hasEditedBody, nestedBinding } from './tool-result-policy.ts';
 
 // A launch owns exactly the sessions made from its service objects. Their
@@ -24,35 +24,85 @@ const scopedSessions = new WeakSet<AgentSession>();
 // created by an extension never enters this factory, even in the same process.
 export function bindHostSession(session: AgentSession, host: HostBinding = {}) {
   if (scopedSessions.has(session)) return;
-  const { bindExtensions, subscribe, dispose } = session;
+  const { bindExtensions, reload, subscribe, dispose } = session;
+  const originalReload = Object.getOwnPropertyDescriptor(session, 'reload');
   const startup = createSessionStartup();
+  const retries = createExecutionRetries(session.settingsManager);
+  const jobs = SessionJobs.forSession(session);
   const queue = bindSessionQueue(session, {
     admission: startup.admission,
     transport: () => host.transport,
     run: work => outsideToolCall(() => runToolExecution(session.agent, work)),
     isRpc: () => !!toolExecution(session),
-    steered: message => steerForeground(session, message),
+    steered: jobs.steered,
   });
   scopedSessions.add(session);
-  const unindex = indexSession(session);
+  const owner = createSessionOwner(session, { setRpcMode: queue.setRpcMode, releaseRetries: retries.release, jobs });
+
+  // Pi starts extensions immediately on bind, but only after replacing the
+  // runner on reload (and not at all if it has never been bound). Join the
+  // same resources at that boundary, not while shutting down the old runner.
+  const hooks = { release: jobs.release, stopStartupJobs: jobs.stopStartupJobs, restoreUser: queue.restore };
+  type Prepare = (mode?: Parameters<typeof bindExtensions>[0]['mode']) => void;
+  async function start(run: (prepare: Prepare) => Promise<void>) {
+    let finishRetries: ReturnType<typeof retries.bind>;
+    let finishTools: ReturnType<typeof bindToolExecution>;
+    const prepare: Prepare = mode => {
+      startup.check();
+      owner.bind();
+      if (host.retries) finishRetries = retries.bind();
+      finishTools = bindToolExecution(session, mode, hooks);
+    };
+    let success = false;
+    try {
+      await startup.attempt(() => run(prepare));
+      success = true;
+    } finally {
+      // Revoke input first. A failed initial RPC owner drains its jobs
+      // before giving up the settings they were launched with.
+      try { if (finishTools) await finishTools(success); }
+      finally { if (finishRetries) await finishRetries(success); }
+    }
+  }
+  session.bindExtensions = bindings => start(prepare => {
+    if (bindings.mode === 'rpc') host.bindCommands?.(session);
+    prepare(bindings.mode);
+    return bindExtensions.call(session, bindings);
+  });
+  const hostReload: typeof reload = options => start(async prepare => {
+    try {
+      await reload.call(session, {
+        ...options,
+        async beforeSessionStart() {
+          prepare();
+          await options?.beforeSessionStart?.();
+          startup.check();
+        },
+      });
+    } finally {
+      // Pi can throw between replacing the runner and calling our observer.
+      // A concurrent bind or disposal may have changed the owner as well.
+      owner.retireReplaced();
+      boundToolExecution(session)?.refresh();
+    }
+  });
+  session.reload = hostReload;
+
   // Direct SDK disposal skips session_shutdown. A single host hook keeps
   // disposal independent of RPC rebinds, failed startup and retry policy.
   session.dispose = () => {
     startup.dispose();
-    try { disposeToolExecution(session); }
-    finally {
-      unindex();
-      try { releaseExecutionRetries(session); }
+    if (session.reload === hostReload) {
+      if (originalReload) Object.defineProperty(session, 'reload', originalReload);
+      else Reflect.deleteProperty(session, 'reload');
+    }
+    try {
+      try { boundToolExecution(session)?.dispose(); }
+      finally { owner.dispose(); }
+    } finally {
+      try { retries.release(); }
       finally { dispose.call(session); }
     }
-  };
-  session.bindExtensions = async bindings => {
-    if (!startup.admission.allowed()) throw new Error('Cannot bind a closed session');
-    if (bindings.mode === 'rpc') host.bindCommands?.(session);
-    const start = () => bindToolExecution(session, bindings.mode, {
-      release: detachSessionJobs, stopStartupJobs, restoreUser: queue.restore,
-    }, () => startup.attempt(() => bindExtensions.call(session, bindings)));
-    return host.retries ? bindWithExecutionRetries(session, start) : start();
   };
 
   // Subscribers can predate the first RPC binding or outlive a mode switch.

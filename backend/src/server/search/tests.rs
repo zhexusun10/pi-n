@@ -781,13 +781,20 @@ fn search_respects_conversation_edited_output_prefix_and_excludes_abandoned_suff
         .unwrap();
     let turn1 = "{\"type\":\"message_end\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"保留的第一轮回复\"}]}}\n";
     let turn2 = "{\"type\":\"message_end\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"被编辑替换掉的旧回复\"}]}}\n";
-    let cutoff = turn1.len();
+    // A legacy edit has a cursor but no sequence index. Only an exact
+    // request tag in the bounded log can recover a prior submission.
+    let user = "{\"type\":\"message_start\",\"message\":{\"role\":\"user\",\"content\":\"changed\"},\"piNRequestId\":\"kept\"}\n";
+    store.append(&mut s1, EventKind::Steered {
+        execution_id: "exec-d-1".into(), node: "task".into(), request_id: Some("kept".into()),
+        instruction: "retained-original".into(), images: None,
+    }).unwrap();
+    let cutoff = user.len() + turn1.len();
     store
         .append(
             &mut s1,
             EventKind::Output {
                 execution_id: "exec-d-1".into(),
-                text: format!("{turn1}{turn2}"),
+                text: format!("{user}{turn1}{turn2}"),
             },
         )
         .unwrap();
@@ -816,6 +823,7 @@ fn search_respects_conversation_edited_output_prefix_and_excludes_abandoned_suff
                 from_execution_id: "exec-d-1".into(),
                 from_event_sequence: old_seq,
                 from_output_offset: Some(cutoff),
+                retained_steer_sequences: None,
                 old_instruction: "被替换的旧追问".into(),
                 first_turn: false,
                 selected_version: None,
@@ -824,7 +832,11 @@ fn search_respects_conversation_edited_output_prefix_and_excludes_abandoned_suff
         )
         .unwrap();
 
-    // Retained prefix before edit IS searchable
+    // Absence is distinct from an authoritative empty list.
+    let legacy = serde_json::to_value(&s1.events.last().unwrap().kind).unwrap();
+    assert!(legacy.get("retained_steer_sequences").is_none());
+    assert_eq!(search_workspace_root(root, &repo_str, "retained-original", RoleFilter::User, 50)
+        .unwrap().matches.len(), 1);
     let kept =
         search_workspace_root(root, &repo_str, "保留的第一轮回复", RoleFilter::All, 50).unwrap();
     assert_eq!(kept.matches.len(), 1);
@@ -845,6 +857,93 @@ fn search_respects_conversation_edited_output_prefix_and_excludes_abandoned_suff
         search_workspace_root(root, &repo_str, "被替换的旧追问", RoleFilter::All, 50).unwrap();
     assert!(abandoned_user.matches.is_empty());
 
+    crate::store::forget_catalog(&db);
+}
+
+#[test]
+fn search_and_publication_keep_only_retained_execution_steers_after_replay() {
+    use crate::server::publication_driver::merger_query;
+    let root = tempfile::tempdir().unwrap();
+    let db = root.path().join("events.sqlite");
+    let store = Store::open(&db).unwrap();
+    let mut state = Snapshot { run_id: "cuts".into(), ..Default::default() };
+    store.append(&mut state, EventKind::Created {
+        goal: "opening".into(),
+        graph: Graph {
+            nodes: vec![Node { isolated_workspace: None, id: "task".into(), task: "opening".into() }],
+            ..Default::default()
+        },
+        config: test_config("/repo"), planning_id: None, planning: None,
+    }).unwrap();
+    let start = |s: &mut Snapshot, id: &str, session: &str, fresh_restart| {
+        let mut execution = test_execution(id, "task", 10, Some(20));
+        execution.session_id = session.into();
+        store.append(s, EventKind::Started { execution, message_sequences: None, fresh_restart }).unwrap();
+        s.events.last().unwrap().sequence
+    };
+    let send = |s: &mut Snapshot, owner: &str, request: &str, text: &str| {
+        store.append(s, EventKind::Steered {
+            execution_id: owner.into(), node: "task".into(), request_id: Some(request.into()),
+            instruction: text.into(), images: None,
+        }).unwrap();
+        s.events.last().unwrap().sequence
+    };
+    let edit = |s: &mut Snapshot, id: &str, start, end, retained| {
+        store.append(s, EventKind::ConversationEdited {
+            literal_slash: false, target: "task".into(), nodes: vec!["task".into()],
+            instruction: format!("edit-{id}"), images: None, from_execution_id: id.into(),
+            from_event_sequence: start, from_output_offset: Some(end),
+            retained_steer_sequences: Some(retained), old_instruction: "same".into(),
+            first_turn: false, selected_version: None, source_direct: false,
+        }).unwrap();
+    };
+    let check = |s: &Snapshot, present: &[&str], absent: &[&str]| {
+        let query = merger_query(s);
+        assert_eq!(query, merger_query(&store.load(&s.run_id).unwrap()));
+        for text in present.iter().chain(absent) {
+            let found = search_workspace_root(root.path(), "/repo", text, RoleFilter::User, 5).unwrap();
+            assert_eq!(!found.matches.is_empty(), present.contains(text), "search: {text}");
+            assert_eq!(query.contains(text), present.contains(text), "{text}: {query}");
+        }
+    };
+
+    let a = start(&mut state, "a", "origin", true);
+    send(&mut state, "a", "queued", "overtaken");
+    let prior = send(&mut state, "a", "priority", "prior-delivery");
+    let later = send(&mut state, "a", "second", "later-delivery");
+    let withdrawn = send(&mut state, "a", "recalled", "recalled-input");
+    store.append(&mut state, EventKind::SteersWithdrawn {
+        execution_id: "a".into(), message_sequences: vec![withdrawn],
+    }).unwrap();
+    let mut retained = vec![prior, later, withdrawn];
+    for (id, status) in [("failed-input", DeliveryStatus::Failed), ("handled-input", DeliveryStatus::Handled)] {
+        retained.push(send(&mut state, "a", id, id));
+        store.append(&mut state, EventKind::NodeSteerStatus {
+            execution_id: "a".into(), request_id: id.into(), error: None, status,
+        }).unwrap();
+    }
+    // No log is needed to project a recorded receipt set.
+    edit(&mut state, "a", a, 500, retained);
+    check(&state, &["prior-delivery", "later-delivery"],
+        &["overtaken", "recalled-input", "failed-input", "handled-input"]);
+
+    let b = start(&mut state, "b", "origin", false);
+    let next = send(&mut state, "b", "priority", "next-delivery");
+    let reply = "{\"type\":\"message_end\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"nested-reply\"}]}}\n";
+    store.append(&mut state, EventKind::Output { execution_id: "b".into(), text: reply.into() }).unwrap();
+    edit(&mut state, "b", b, reply.len(), vec![next]);
+    check(&state, &["prior-delivery", "later-delivery", "next-delivery"], &["overtaken"]);
+    let reply_visible = || !search_workspace_root(root.path(), "/repo", "nested-reply", RoleFilter::All, 5)
+        .unwrap().matches.is_empty();
+    assert!(reply_visible());
+
+    edit(&mut state, "a", a, 250, vec![prior]);
+    assert!(!reply_visible(), "the later prefix and its cached reply were abandoned");
+    start(&mut state, "fork", "different-file", false);
+    check(&state, &["prior-delivery"], &["later-delivery", "next-delivery", "overtaken"]);
+    start(&mut state, "restart", "from-zero", true);
+    check(&state, &[], &["prior-delivery", "later-delivery", "next-delivery"]);
+    forget_search_index(&db);
     crate::store::forget_catalog(&db);
 }
 
@@ -886,6 +985,59 @@ fn legacy_planner_steer_search_indexes_submitted_text_without_the_rpc_receipt() 
     let search = |text| search_workspace_root(root, repo, text, RoleFilter::All, 10).unwrap().matches;
     assert_eq!(search(quoted).len(), 1);
     assert!(search(id).is_empty());
+    forget_search_index(&db);
+    crate::store::forget_catalog(&db);
+}
+
+#[test]
+fn search_and_publication_respect_planner_cut_without_reopening_an_unresolved_prefix() {
+    let root = tempfile::tempdir().unwrap();
+    let db = root.path().join("events.sqlite");
+    let store = Store::open(&db).unwrap();
+    let id = "33333333-3333-3333-3333-333333333333";
+    let mut state = Snapshot { run_id: "planner-cut".into(), ..Default::default() };
+    store.append(&mut state, EventKind::Created {
+        goal: "goal".into(), graph: Graph::default(), config: test_config("/repo"),
+        planning_id: Some(id.into()), planning: None,
+    }).unwrap();
+    let plan = root.path().join("planning").join(id);
+    fs::create_dir_all(&plan).unwrap();
+    fs::write(plan.join("planner.jsonl"),
+        r#"{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"discarded-answer"}]}}"#,
+    ).unwrap();
+    let visible = |text| !search_workspace_root(root.path(), "/repo", text, RoleFilter::All, 5)
+        .unwrap().matches.is_empty();
+    assert!(visible("discarded-answer"));
+    for request in ["removed-request", "retained-request", "handled-request"] {
+        store.append(&mut state, EventKind::PlannerSteerSubmitted {
+            planning_id: id.into(), request_id: request.into(), instruction: request.into(),
+            images: None, receipt_in_metadata: true,
+        }).unwrap();
+    }
+    let removed = state.events[1].sequence;
+    store.append(&mut state, EventKind::PlannerSteerStatus {
+        planning_id: id.into(), request_id: "handled-request".into(), status: DeliveryStatus::Handled,
+        error: None, user_turn_offset: None,
+    }).unwrap();
+    // The old displayed text happens to equal a *different*, retained send.
+    // A missing log boundary says nothing about the indexed input sequences.
+    store.append(&mut state, EventKind::PlannerConversationEdited {
+        literal_slash: false, old_instruction: "retained-request".into(),
+        instruction: "replacement".into(), first_turn: false, selected_version: None,
+        from_message_timestamp: None, from_occurrence: None,
+        planner_cut: Some(PlannerCut {
+            removed_input_sequences: BTreeSet::from([removed]),
+            prefix: Some(PlannerPrefix {
+                planning_id: id.into(), request_id: Some("removed-request".into()), end_offset: None,
+            }),
+            ..Default::default()
+        }),
+    }).unwrap();
+    let query = crate::server::publication_driver::merger_query(&store.load(&state.run_id).unwrap());
+    assert!(visible("retained-request") && query.contains("retained-request"));
+    for text in ["discarded-answer", "removed-request", "handled-request"] {
+        assert!(!visible(text) && !query.contains(text), "{text}");
+    }
     forget_search_index(&db);
     crate::store::forget_catalog(&db);
 }
@@ -1505,6 +1657,15 @@ fn check_planner_edit_search(old_prompt: &str) {
             },
         )
         .unwrap();
+    // A same-text identified submission cannot claim the old edit instead
+    // of its goal. The attempt also owns sends made before the graph commit.
+    let send = |s: &mut Snapshot, id: &str, instruction: &str| {
+        store.append(s, EventKind::PlannerSteerSubmitted {
+            receipt_in_metadata: true, planning_id: pid2_old.clone(), request_id: id.into(),
+            instruction: instruction.into(), images: None,
+        }).unwrap();
+    };
+    send(&mut s1, "early", "discarded-before-summary");
     store
         .append(
             &mut s1,
@@ -1524,6 +1685,9 @@ fn check_planner_edit_search(old_prompt: &str) {
             },
         )
         .unwrap();
+    if !old_prompt.is_empty() {
+        send(&mut s1, "same-text", old_prompt);
+    }
     store
         .append(
             &mut s1,
@@ -1614,6 +1778,8 @@ fn check_planner_edit_search(old_prompt: &str) {
         .unwrap();
 
     // Turn 1 retained, old follow-up dropped, new follow-up retained
+    assert!(search_workspace_root(root, &repo_str, "discarded-before-summary", RoleFilter::User, 50)
+        .unwrap().matches.is_empty());
     assert_eq!(
         search_workspace_root(root, &repo_str, "保留的第一轮规划回复", RoleFilter::All, 50)
             .unwrap()

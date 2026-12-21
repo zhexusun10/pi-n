@@ -9,6 +9,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Pause and Stop return only confirmed unread messages and images to the right draft. A failed stop or a message read while stopping no longer leaves a duplicate ready to send.
+- Repeated messages stay separate from older edits and queued input. Markdown exports keep each message with its reply, even when Pi rewrites the text or takes a Steer before a queued message.
+- Editing a Planner follow-up added by an extension keeps earlier replies. Older edits with an unknown cutoff no longer bring back discarded output.
+- A task named `planner` no longer shows its messages in the Planner conversation.
+- A failed extension reload can’t send delayed input. Sessions sharing history keep their own tool replacements and queue settings.
 - Completion notifications follow the committed Planner, worker or Merger reply even when timestamps disagree. Editing a Planner turn retires its pending notification.
 - A failed extension startup can no longer block a retry, send delayed input or withdraw a later message. Overlapping startup attempts keep the active session’s tools and retry settings.
 - Messages sent while Pi finishes a turn keep their order and original text, even if the session switches transports before delivery.

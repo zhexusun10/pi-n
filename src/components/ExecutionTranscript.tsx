@@ -277,9 +277,11 @@ function ExecutionHistory({
     steerOffsetsAuthoritative?: boolean,
   ) => onInlineUserTurnsChange?.(execution.id, texts, complete, turns, end, start, steerOffsets, steerOffsetsAuthoritative));
   const handleEditUser = useCallback<EditTranscriptUser>(
-    (text, replacement, { userTurnOffset, images }, editedImages) =>
-      onEditUser?.(execution.id, execution.node, text, replacement, userTurnOffset, images, editedImages),
-    [onEditUser, execution.id, execution.node],
+    (text, replacement, { userTurnOffset, userTurnOffsetExplicit, images }, editedImages) => {
+      if (currentProjection && !userTurnOffsetExplicit) return false;
+      return onEditUser?.(execution.id, execution.node, text, replacement, userTurnOffset, images, editedImages);
+    },
+    [onEditUser, execution.id, execution.node, currentProjection],
   );
   const hasOlder = ready && Boolean(window?.start);
   const displayedText = window ? renderTranscriptWindow(window) : "";

@@ -596,7 +596,7 @@ test("a steer whose durable window starts at that turn stays visible after the r
   } finally { onPlanStream = undefined; await context.close(); }
 });
 
-for (const status of ["queued", "failed"]) test(`a ${status} Planner steer acknowledged after navigation updates only its own draft`, async () => {
+for (const status of ["queued", "failed", "unconfirmed"]) test(`a ${status} Planner steer acknowledged after navigation updates only its own draft`, async () => {
   const config = { repository: "/mock/detach", model: "test/model", thinkingLevel: "medium", maxParallel: 2, maxFeedback: 3 };
   const runId = "detached", planningId = "plan";
   const empty = { runId: "", config: null, phase: "draft", originalGoal: "", graph: { nodes: [], edges: [] },
@@ -611,6 +611,7 @@ for (const status of ["queued", "failed"]) test(`a ${status} Planner steer ackno
     if (command === "control") {
       assert.equal(body.action, "steer_planner");
       await gate.promise;
+      if (status === "unconfirmed") return route.fulfill({ json: { result: snapshot } });
       snapshot.events.push(
         { type: "planner_steer_submitted", sequence: 2, timestamp: 2, planning_id: planningId, request_id: body.requestId, instruction: body.instruction },
         { type: "planner_steer_status", sequence: 3, timestamp: 3, planning_id: planningId, request_id: body.requestId, status });
@@ -642,8 +643,13 @@ for (const status of ["queued", "failed"]) test(`a ${status} Planner steer ackno
     const reply = page.waitForResponse(res => res.url().endsWith("/api/control"));
     gate.resolve();
     await (await reply).finished();
-    const expected = status === "queued" ? "" : instruction;
+    const expected = status === "failed" ? instruction : "";
     await expect(input).toHaveValue(expected);
+    if (status === "unconfirmed") {
+      await expect(page.locator(".planner-steer-list .chat-bubble-user", { hasText: instruction })).toHaveCount(1);
+      await expect(page.locator(".planner-steer-list")).toContainText("Delivery unknown");
+      await expect(page.locator(".planner-steer-list .chat-message-queue-btn")).toHaveCount(0);
+    }
     await page.reload();
     await expect(page.locator(".landing-screen textarea")).toHaveValue("Keep this draft");
     await card.click();
@@ -690,8 +696,8 @@ test("Planner shows generated tools immediately and moves a queued steer only wh
         snapshot = { ...snapshot, modelConfig: { ...config, roleModels: { planner: body.settings } } };
         result = snapshot; break;
       case "composer_command":
-        if (body.operation === "send_queued") sentQueued.push([body.runId, body.node, body.queuedMessageId]);
-        result = ["withdraw", "send_queued"].includes(body.operation) ? { snapshot, messages: [] } : { instance: "live", commands: [] }; break;
+        if (body.operation === "send_queued") sentQueued.push([body.runId, body.node, body.queuedMessageId, body.planningId]);
+        result = ["withdraw", "send_queued"].includes(body.operation) ? { snapshot, planningId: "new-plan", messages: [] } : { instance: "live", commands: [] }; break;
       case "get_planning_output": {
         const text = assistant("OLD ANSWER"), from = body.offset ?? 0;
         result = { planningId: body.planningId, role: "planner", content: text.slice(from), startOffset: from,
@@ -735,7 +741,7 @@ test("Planner shows generated tools immediately and moves a queued steer only wh
     await page.getByText("Running...", { exact: true }).waitFor();
     assert.equal(await page.locator('[data-testid="tool-call-card"]').count(), 1);
     await input.press("Alt+s");
-    await expect.poll(() => sentQueued).toEqual([[initial.runId, undefined, requestId]]);
+    await expect.poll(() => sentQueued).toEqual([[initial.runId, undefined, requestId, "new-plan"]]);
     emit({ type: "tool_execution_end", toolCallId: "tool-one", toolName: "bash", result: { content: [{ type: "text", text: "done" }], details: { exitCode: 0 } } });
     await page.getByText("Running...", { exact: true }).waitFor({ state: "detached" });
     const workingTop = () => page.locator(".working-indicator-inner").evaluate(el => el.getBoundingClientRect().top);

@@ -3,7 +3,7 @@ import { test } from 'node:test';
 import { mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { pathToFileURL } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { execFileSync } from 'node:child_process';
 import { createAssistantMessageEventStream, fauxAssistantMessage, fauxProvider, fauxToolCall } from '../pi/packages/ai/src/index.ts';
 import { createAgentSession, DefaultResourceLoader, SessionManager, SettingsManager } from '../pi/packages/coding-agent/src/index.ts';
@@ -187,6 +187,67 @@ test('optional Pi search tools follow the selected workspace without activating 
     assert.match(listing, /work-only/);
     assert.doesNotMatch(listing, /source-only/);
   }
+});
+
+test('Home Planner registration refreshes the Run prompt without replaying active tools', async t => {
+  const { loadPlannerFactory } = await import('../engine/pi-compat.ts');
+  const { getCurrentSystemPrompt, getCurrentTools } = await import('../pi/packages/ai/src/index.ts');
+  let api!: ExtensionAPI;
+  const h = await createHarness({
+    initialActiveToolNames: ['read'], excludedToolNames: ['write', 'edit'],
+    extensionFactories: [pi => { api = pi; }],
+  });
+  t.after(h.cleanup);
+  const { session } = h;
+  await session.bindExtensions({ mode: 'rpc' });
+  assert.equal(session.getToolDefinition('edit_graph'), undefined);
+  // Same ordering as Home admission: mount the real factory after startup,
+  // with the Run's system prompt in place before registering either tool.
+  const writes = t.mock.method(session, 'setActiveToolsByName');
+  session.resourceLoader.getSystemPrompt = () => 'HOME PLANNER POLICY';
+  const planner = await loadPlannerFactory(fileURLToPath(new URL('../backend/resources/planner.ts', import.meta.url)));
+  await planner(api);
+  let prompt = '';
+  let names: string[] = [];
+  h.setResponses([context => {
+    prompt = getCurrentSystemPrompt(context.messages);
+    names = getCurrentTools(context.messages).map(tool => tool.name);
+    return fauxAssistantMessage('done');
+  }]);
+  await session.prompt('plan', { source: 'rpc' });
+  assert.match(prompt, /HOME PLANNER POLICY/);
+  assert.deepEqual(names, ['read', 'read_graph', 'edit_graph']);
+  assert.equal(writes.mock.callCount(), 0);
+});
+
+test('workspace adapters correct a narrowed --tools list once without undoing new registrations', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'pi-n-workspace-allowlist-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const h = await createHarness({
+    allowedToolNames: ['read', 'write', 'edit', 'ls', 'extra'],
+    extensionFactories: [pi => {
+      const replacement = { name: 'write', label: 'Custom', description: 'Custom write', parameters: obj({}),
+        async execute() { return { content: [], details: {} }; } };
+      pi.registerTool(replacement);
+      pi.on('session_start', () => registerWorkspaceTools({
+        ...pi,
+        registerTool(tool) {
+          pi.registerTool(tool);
+          if (tool.name === 'read') pi.registerTool({ ...replacement, name: 'extra' });
+        },
+      }, root, root));
+    }],
+  });
+  t.after(h.cleanup);
+  const { session } = h;
+  session.setActiveToolsByName(['read']);
+  const writes = t.mock.method(session, 'setActiveToolsByName');
+  await session.bindExtensions({ mode: 'rpc' });
+  assert.deepEqual(session.getActiveToolNames(), ['read', 'extra']);
+  assert.equal(session.getToolDefinition('write')?.description, 'Custom write');
+  assert.equal(writes.mock.callCount(), 1);
+  await session.bindExtensions({ mode: 'rpc' });
+  assert.equal(writes.mock.callCount(), 1, 'a rebind without registrations needs no correction');
 });
 
 test('workspace adapters respect Pi defaultTools, modifiers and exclusions across reload', async t => {

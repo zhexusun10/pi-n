@@ -57,6 +57,7 @@ fn events_and_checkpoints_share_bytes_without_changing_replay_or_image_metadata(
                 EventKind::QueueWithdrawalRecorded {
                     request_id: "withdraw".into(),
                     node: None,
+                    scope: None,
                     messages: vec![RecalledMessage {
                         text: "hello".into(),
                         images: Some(vec![image("third")]),

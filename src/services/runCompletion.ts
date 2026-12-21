@@ -1,4 +1,5 @@
 import type { Snapshot } from "../types";
+import { plannerBranch, plannerLogEnd, type PlannerBranch } from "../lib/plannerHistory";
 import { runHasLiveWork } from "../lib/runPhase";
 
 export function isCompletionNotificationPhase(phase: string, snapshot?: Pick<Snapshot, "planType" | "config"> | null): boolean {
@@ -11,7 +12,7 @@ export interface RunCompletionEvidence { key: string; sequence: number; source?:
 
 /** A settled phase alone is not a new result. Use the terminal event identity,
  * not sidebar activity, output bytes, or unrelated edits such as renames. */
-export function runCompletionEvidence(snapshot: Snapshot): RunCompletionEvidence | undefined {
+export function runCompletionEvidence(snapshot: Snapshot, branch?: PlannerBranch): RunCompletionEvidence | undefined {
   if (!isCompletionNotificationPhase(snapshot.phase, snapshot) || runHasLiveWork(snapshot.phase, snapshot)) return;
   const approval = snapshot.phase === "awaiting_approval";
   const superseded = new Set(snapshot.supersededExecutionIds);
@@ -28,7 +29,12 @@ export function runCompletionEvidence(snapshot: Snapshot): RunCompletionEvidence
       case "graph_revised":
       case "planner_review_finished":
         if (event.planning?.status === "success") {
-          return evidence({ kind: "planning", planningId: event.planning.planningId });
+          // Recovery may append a terminal event after an edit. Only a
+          // complete, active attempt can still own a finished reply.
+          const planningId = event.planning_id || event.planning.planningId;
+          branch ??= plannerBranch(snapshot.events);
+          if (plannerLogEnd(branch, planningId) !== undefined) continue;
+          return evidence({ kind: "planning", planningId });
         }
         if (event.planning?.status === "failed") return settlement;
         break;

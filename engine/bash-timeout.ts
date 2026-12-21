@@ -5,7 +5,7 @@ import {
   createBashToolDefinition, extensionLoaderModules, writeRawStdout, type BashToolOptions, type ExtensionAPI,
   type ExtensionContext,
 } from './pi-compat.ts';
-import { canAdaptBash, piBashOptions, registerWorkspaceAdapter, scriptToolOwner } from './tool-registry.ts';
+import { canAdaptBash, piBashOptions, registerWorkspaceAdapters, scriptToolOwner } from './tool-registry.ts';
 import { SessionJobs, backgroundCommand, claimForeground, type SessionJobBridge } from './session-jobs.ts';
 import { inToolPhase } from './tool-result-policy.ts';
 import { sessionScript } from './tool-context.ts';
@@ -171,12 +171,12 @@ export async function loadBundledSimpleTimeout(bridge: BashTimeoutBridge) {
     let codeMode = false;
     // A command may change activation or replace the script tool between
     // prompts. Menus and completions must not consult the last Bash schema.
-    let boundManager: ExtensionContext['sessionManager'] | undefined;
-    const scriptsActive = () => !!boundManager && scriptToolOwner(boundManager) === 'workspace' &&
+    let registry: ExtensionContext['modelRegistry'] | undefined;
+    const scriptsActive = () => !!registry && scriptToolOwner(registry) === 'workspace' &&
       pi.getActiveTools().includes('codemode');
 
     function register(ctx: ExtensionContext, baseOptions: BashToolOptions, active: boolean) {
-      const { cwd, sessionManager } = ctx;
+      const { cwd, modelRegistry } = ctx;
       // The executor only calls start(). Its types require the concrete
       // plugin registry even though the runtime accepts a start capability.
       const options: Parameters<TimeoutFactory>[0] = {
@@ -185,7 +185,7 @@ export async function loadBundledSimpleTimeout(bridge: BashTimeoutBridge) {
       };
       const select = (enabled: boolean) => {
         codeMode = enabled;
-        if (!canAdaptBash(pi, sessionManager)) return;
+        if (!canAdaptBash(pi, modelRegistry)) return;
         // Build the declared and executed tool together. Workspace bindings
         // augment Pi's session options before the plugin builds its executor.
         const policy: BashTimeoutPolicy = (workspace, view) => {
@@ -206,7 +206,7 @@ export async function loadBundledSimpleTimeout(bridge: BashTimeoutBridge) {
           return tool;
         };
         if (bridge.hasBashHost()) bridge.setPolicy(policy);
-        else registerWorkspaceAdapter(pi, policy());
+        else registerWorkspaceAdapters(pi, policy());
       };
       bridge.setCodeMode = enabled => { if (enabled !== codeMode) select(enabled); };
       select(active);
@@ -218,12 +218,12 @@ export async function loadBundledSimpleTimeout(bridge: BashTimeoutBridge) {
         entry.customType === 'pi-timeout:background' && typeof entry.data === 'boolean');
       backgroundEnabled = bridge.allowBackground && (entry?.type === 'custom' ? entry.data === true : controller.getBackgroundDefault());
       if (!entry) pi.appendEntry('pi-timeout:background', backgroundEnabled);
-      boundManager = ctx.sessionManager;
+      registry = ctx.modelRegistry;
       register(ctx, piBashOptions(pi), scriptsActive());
     });
     pi.on('before_agent_start', () => bridge.setCodeMode?.(scriptsActive()));
     pi.on('session_shutdown', async () => {
-      boundManager = undefined;
+      registry = undefined;
       await jobs.shutdown();
       if (bridge.jobs === jobs) bridge.reset();
     });

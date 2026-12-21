@@ -299,6 +299,93 @@ fn editing_a_repeated_steer_uses_its_log_cursor_and_can_reedit_the_retained_pref
 }
 
 #[test]
+fn reordered_execution_edits_keep_only_prior_deliveries_after_replay() {
+    use serde_json::json;
+    let (_temp, _, mut runtime) = setup(true, single());
+    runtime.set_route("serial").unwrap();
+    runtime.approve().unwrap();
+    let job = runtime.jobs().unwrap().remove(0);
+    let e = &job.execution;
+    let start = runtime.state.events.iter().find(|event| matches!(
+        &event.kind, EventKind::Started { execution, .. } if execution.id == e.id
+    )).unwrap().sequence;
+    let mut submissions = BTreeMap::new();
+    // The last two submissions overtake an earlier Follow-up. Bodies and
+    // timestamps, even after Pi's rewrite, cannot distinguish these rows.
+    for id in ["later", "selected", "second", "withdrawn", "first"] {
+        runtime.emit(EventKind::Steered {
+            execution_id: e.id.clone(), node: e.node.clone(), request_id: Some(id.into()),
+            instruction: "same".into(), images: None,
+        }).unwrap();
+        submissions.insert(id, runtime.state.events.last().unwrap().sequence);
+    }
+    runtime.emit(EventKind::SteersWithdrawn {
+        execution_id: e.id.clone(), message_sequences: vec![submissions["withdrawn"]],
+    }).unwrap();
+    let dir = runtime.root.join("sessions").join(&e.id);
+    fs::create_dir_all(&dir).unwrap();
+    let file = dir.join(format!("test_{}.jsonl", e.session_id));
+    let header = json!({"type":"session", "version":3, "piNFormat":1, "piNRunId":runtime.state.run_id,
+        "id":e.session_id, "cwd":e.worktree});
+    let mut history = format!("{header}\n");
+    let mut output = String::from("启动🚀\r\n");
+    let mut parent = None;
+    let mut offsets = BTreeMap::new();
+    for id in ["opening", "first", "withdrawn", "second", "selected", "later"] {
+        let content = match id {
+            "opening" => json!(job.task),
+            "second" => json!([{"type":"image","mimeType":"image/png","data":"AAAA"}]),
+            _ => json!("改写🚀"),
+        };
+        let message = json!({"role":"user","content":content,"timestamp":e.started_at});
+        let entry = json!({"type":"message","id":id,"parentId":parent,"message":message});
+        history += &format!("{entry}\n");
+        parent = Some(id);
+        offsets.insert(id, output.len());
+        for kind in ["message_start", "message_end"] {
+            let mut frame = json!({"type":kind,"message":message});
+            if id != "opening" {
+                frame["piNRequestId"] = json!(id);
+            }
+            if id == "first" && kind == "message_start" {
+                frame["message"]["content"] = json!("before message_end");
+            }
+            output += &format!("{frame}\r\n");
+        }
+    }
+    fs::write(&file, history).unwrap();
+    runtime.emit(EventKind::Output { execution_id: e.id.clone(), text: output }).unwrap();
+    for (id, text, kept) in [
+        ("selected", "改写🚀", vec![submissions["first"], submissions["second"]]),
+        ("second", "", vec![submissions["first"]]),
+        ("first", "before message_end", vec![]),
+    ] {
+        runtime.edit_node_message_at("task", &e.id, text, "replacement", None, None, Some(offsets[id])).unwrap();
+        runtime.state = runtime.store.load(&runtime.state.run_id).unwrap();
+        let edit = serde_json::to_value(&runtime.state.events.last().unwrap().kind).unwrap();
+        assert_eq!(edit["from_event_sequence"], start);
+        assert_eq!(edit["from_output_offset"], offsets[id]);
+        assert_eq!(edit["retained_steer_sequences"], json!(kept));
+    }
+
+    // A fork can display this prefix, but a version selector cannot grant
+    // write access to the former session or stop the new writer.
+    let mut fork = e.clone();
+    fork.id = Uuid::new_v4().to_string();
+    fork.session_id = Uuid::new_v4().to_string();
+    runtime.emit(EventKind::Started {
+        execution: fork.clone(), message_sequences: None, fresh_restart: false,
+    }).unwrap();
+    let before = fs::read(&file).unwrap();
+    for (version, offset) in [(None, Some(offsets["opening"])), (Some(0), None)] {
+        assert!(runtime.edit_node_message_at("task", &e.id, &job.task, "wrong session", None,
+            version, offset).is_err());
+    }
+    assert!(!runtime.state.execution_stop_requests.contains(&fork.id));
+    assert_eq!(fs::read(file).unwrap(), before);
+}
+
+#[test]
 fn a_text_only_edit_scans_only_the_retained_prefix() {
     let (_temp, _source, mut runtime) = setup(true, single());
     runtime.set_route("serial").unwrap();

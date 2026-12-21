@@ -91,8 +91,8 @@ export async function runHomeSession(args: string[]) {
         const systemPrompt = readFileSync(task.systemPrompt, 'utf8');
         session.resourceLoader.getSystemPrompt = () => systemPrompt;
         plannerPath = task.extensions[0];
+        // Registering the graph tools also rebuilds Pi's prompt from the loader.
         await mount();
-        session.setActiveToolsByName(session.getActiveToolNames());
       } else if (process.env.PI_N_AGENT_KIND !== 'serial' || task.extensions?.length || task.systemPrompt) {
         throw new Error('Only a fresh Direct Run may adopt this session');
       }

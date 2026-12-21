@@ -140,7 +140,11 @@ fn api_contract_dispatch_preserves_typed_errors_and_operation_policy() {
     assert!(!cmd.needs_receipt(&json!({"operation":"poll"})));
     assert!(cmd.needs_receipt(&json!({"operation":["poll"]})));
     assert!(cmd.needs_receipt(&json!({"operation":"withdraw"})));
-    assert!(!cmd.needs_receipt(&json!({"operation":"withdraw", "requestId":Uuid::new_v4().to_string()})));
+    for operation in ["withdraw", "recover_stopped"] {
+        let body = json!({"operation":operation, "requestId":Uuid::new_v4().to_string()});
+        assert!(cmd.policy(&body).mutates_snapshot);
+        assert!(!cmd.needs_receipt(&body), "do not cache pending replies for {operation}");
+    }
     assert!(cmd.needs_receipt(&json!({"operation":"send_queued", "requestId":Uuid::new_v4().to_string()})));
     assert!(commands::lookup("unknown").is_err());
 }
@@ -455,6 +459,7 @@ fn http_receipts_prevent_repeated_writes_before_service_creation_and_expose_mach
         .emit(EventKind::QueueWithdrawalRecorded {
             request_id: withdrawal_id.clone(),
             node: None,
+            scope: None,
             messages: vec![RecalledMessage {
                 text: large_message.clone(),
                 images: None,

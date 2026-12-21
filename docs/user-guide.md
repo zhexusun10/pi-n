@@ -241,7 +241,9 @@ With the message input focused, **Option + Q** (macOS) / **Alt + Q** (Windows/Li
 
 Hover over an unread queued message to use **↑** (interrupt and send just that message) or **↓** (recall just that message to the input). Both actions keep your current draft.
 
-After a node reads a steer, you can edit it, even after reload; this branches the conversation without creating a new task goal. Earlier replies and tool records stay visible, and earlier steers remain editable even when repeated. Pause the node to return an unread text steer to the composer. If loaded history cannot prove consumption, the steer stays in place rather than being resent.
+After a node reads a steer, you can edit it, even after reload; this branches the conversation without creating a new task goal. Earlier replies and tool records stay visible, and earlier steers remain editable even when repeated.
+
+After **Stop** in Direct, a node or a Merger, or **Pause** in the topology, wait for the affected agents to finish stopping. Pi^n appends confirmed unread messages and their images to each agent’s own draft, keeping anything you’ve typed. A failed stop doesn’t return messages. If Pi reads a message while stopping or delivery is uncertain, check the conversation before sending it again. Nothing is resent automatically. To recall unread Planner messages, use the live queue controls before stopping the Planner.
 
 Switching conversations does not stop Runs. Direct, Planner, node and Merger composers save unsent text locally in your browser or desktop app, separately for each conversation and data directory. Text survives a reload or restart when local storage is available. Files and images do not survive a reload or restart. Selecting or removing an attachment does not change project files. Sending uses a unique path without overwriting existing files. For a completed node, the attachment is staged for its follow-up without changing the completed snapshot. If the workspace is unavailable or the backend lacks safe upload support, the draft and attachment remain for retry.
 

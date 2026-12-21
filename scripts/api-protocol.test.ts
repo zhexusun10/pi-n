@@ -226,7 +226,7 @@ test('generated policies share read safety, timeouts and history invalidation wi
   assert.deepEqual(requestPolicy('save_config'), { read: false, bounded: true, mutatesSnapshot: true });
   assert.deepEqual(requestPolicy('control'), { read: false, bounded: false, mutatesSnapshot: true });
   assert.deepEqual(requestPolicy('ambient_hook_draft'), { read: false, bounded: true, mutatesSnapshot: false });
-  for (const operation of ['withdraw', 'send_queued']) {
+  for (const operation of ['withdraw', 'recover_stopped', 'send_queued']) {
     assert.equal(requestPolicy('composer_command', { operation }).mutatesSnapshot, true);
   }
   assert.deepEqual(requestPolicy('composer_command', { operation: 'poll' }),
@@ -270,6 +270,47 @@ test('mutations reuse a stable operation identity and expose uncertain outcomes 
     assert.notEqual(headers[1].get('X-Pi-N-Request-Id'), headers[2].get('X-Pi-N-Request-Id'));
     assert.ok(headers[1].get('X-Pi-N-Operation')?.startsWith(instance + ':'));
   } finally { globalThis.fetch = original; resetApiBaseForTest(); }
+});
+
+test('queue HTTP identities and JSON selectors stay bound to the exact owner, operation and message', async t => {
+  resetApiBaseForTest();
+  const instance = '11111111-1111-4111-8111-111111111111';
+  const requestId = '11111111-1111-4111-8111-111111111112';
+  const worker = { runId: 'run', node: 'merger', executionId: 'worker' };
+  const operations: string[] = [];
+  let wrongOwner = false;
+  t.mock.method(globalThis, 'fetch', async (url: string, init: RequestInit) => {
+    if (url.endsWith('/snapshot')) return response(emptySnapshot, { 'x-pi-n-instance': instance });
+    const body = JSON.parse(String(init.body));
+    const { runId, operation, node, executionId, planningId } = body;
+    assert.equal(body.requestId, requestId);
+    assert.equal(body.detail, 'metadata');
+    assert.equal(typeof executionId === 'string', typeof node === 'string');
+    assert.notEqual(typeof executionId, typeof planningId);
+    const token = new Headers(init.headers).get('X-Pi-N-Operation');
+    assert.ok(token?.startsWith(instance + ':'));
+    operations.push(token);
+    const snapshot = { ...emptySnapshot, runId, executions: [{ node, id: executionId }] };
+    return response({ snapshot, messages: [], executionId: wrongOwner ? 'wrong' : executionId, planningId,
+      pending: operation === 'recover_stopped' ? false : undefined });
+  });
+  try {
+    await jsonRequest('snapshot');
+    for (const owner of [worker, { ...worker, runId: 'other' }, { ...worker, node: 'other' },
+      { ...worker, executionId: 'publication' }, { runId: 'run', planningId: 'worker' }, { runId: 'run', planningId: 'new' }]) {
+      await runtimeService.withdrawMessages(owner, requestId);
+    }
+    for (const action of ['send', 'withdraw'] as const) {
+      for (const id of ['one', 'two']) await runtimeService.withdrawMessages(worker, requestId, { id, action });
+    }
+    await runtimeService.recoverStopped(worker.runId, worker.node, worker.executionId, new AbortController().signal, requestId);
+    assert.equal(new Set(operations).size, operations.length);
+    await runtimeService.withdrawMessages(worker, requestId);
+    assert.equal(operations[0], operations.at(-1));
+    wrongOwner = true;
+    await assert.rejects(runtimeService.withdrawMessages(worker, requestId));
+    await assert.rejects(runtimeService.withdrawMessages({ runId: worker.runId, planningId: 'new' }, requestId));
+  } finally { resetApiBaseForTest(); }
 });
 
 test('a rotated desktop backend may retry reads but never replays a mutation or planning stream', async () => {

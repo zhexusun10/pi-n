@@ -1,6 +1,6 @@
 import React from "react";
 import { AnimatePresence, motion, useIsPresent, useReducedMotion, type HTMLMotionProps } from "motion/react";
-import type { ComposerDrafts, RecalledMessage } from "../../../services/composerDrafts";
+import type { ComposerDrafts } from "../../../services/composerDrafts";
 import type { ImageAttachment, PlanMode } from "../../../types";
 
 export const MAX_EXTERNAL_ATTACHMENT_BYTES = 22 * 1024 * 1024;
@@ -99,7 +99,7 @@ export interface PromptBoxProps
   isExecuting?: boolean;
   isWorking?: boolean;
   onInterrupt?: () => void;
-  onWithdraw?: (requestId: string) => Promise<RecalledMessage[]>;
+  onWithdraw?: () => Promise<void>;
   onSendQueued?: () => Promise<void>;
   draftStore?: ComposerDrafts;
   draftKey?: string;

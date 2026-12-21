@@ -66,6 +66,9 @@ jobs:
       - name: Type-check the frontend
         if: runner.os == 'Linux'
         run: npm run check
+      - name: Check the Pi SDK boundary and host session lifetimes
+        if: runner.os == 'Linux'
+        run: npm run test:pi:host
       - name: Verify frontend state, i18n and transcript contracts
         if: runner.os == 'Linux'
         run: npm run test:frontend

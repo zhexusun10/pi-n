@@ -94,15 +94,22 @@ export const suites = {
       'old_dag_checkpoints_require_replay',
       'runtime_pipeline_failure_kind', '--test-threads=2')],
   },
+  'pi:host': {
+    description: 'Type-check the engine against the pinned Pi SDK and exercise host session lifetimes.',
+    steps: [
+      ['node_modules/typescript/bin/tsc', '--project', 'tsconfig.engine.json'],
+      sourceTests('execution-retry.test.ts', 'session-startup.test.ts'),
+    ],
+  },
   pi: {
     description: 'Pinned Pi verification, setup helpers, transport and SDK compatibility.',
     steps: [
       verifyPi,
+      { suite: 'pi:host' },
       nodeTests('adopt-pi.test.mjs', 'pi-baseline.test.mjs', 'agent-dir.test.mjs',
         'model-visibility.test.mjs', 'ensure-deps.test.mjs', 'dev.test.mjs',
         'planning-trajectory.test.mjs', 'pi-process-contract.test.mjs', 'acp.test.mjs'),
-      sourceTests('execution-retry.test.ts', 'pi-compat.test.ts', 'session-startup.test.ts',
-        'tool-dispatch.test.ts', 'tool-lifecycle.test.ts', 'tool-result-policy.test.ts',
+      sourceTests('pi-compat.test.ts', 'tool-dispatch.test.ts', 'tool-lifecycle.test.ts', 'tool-result-policy.test.ts',
         'global-extensions.test.ts', 'extension-commands.test.ts', 'search-credentials.test.ts', 'continuation-context.test.ts'),
       tsxTests('continuity-boundary.test.ts'),
     ],

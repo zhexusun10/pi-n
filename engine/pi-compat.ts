@@ -41,7 +41,8 @@ import type { AgentSessionEvent, BeforeAgentStartEvent } from '../pi/packages/co
 import { type AgentSession, SessionManager as SdkSessionManager, DefaultPackageManager as SdkPackageManager,
   getAgentDir } from '../pi/packages/coding-agent/src/index.ts';
 export { getAgentDir };
-export { type ExtensionFactory, type MainOptions, type InlineExtension, type createAgentSessionServices,
+export { type ExtensionFactory, type MainOptions, type InlineExtension, type AgentSessionServices,
+  type CreateAgentSessionServicesOptions, type CreateAgentSessionFromServicesOptions,
   createAgentSessionFromServices } from '../pi/packages/coding-agent/src/index.ts';
 export { runToolCall } from '../pi/packages/agent/src/index.ts';
 export { NestedCallRecorder, type NestedToolExecutionEvent } from '../pi/packages/coding-agent/src/core/nested-tool-calls.ts';

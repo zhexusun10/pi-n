@@ -139,6 +139,8 @@ Before Home promotion, Pi's session cancellation events guard switch, new, fork,
 
 ### Focused regression checks
 
+After `npm run pi:setup`, `npm run test:pi:host` checks the engine against the pinned Pi source types and exercises concurrent startup, retries and disposal. The Linux source workflow runs it on changes. The Pi upgrade suite reuses the same check. `tsconfig.engine.json` inherits Pi’s own package mappings and source declarations. The browser keeps a separate TypeScript project.
+
 Choose the case that exercises the changed boundary. For example, run `node scripts/node-ts.mjs --test --test-name-pattern='late queue acknowledgement' scripts/pi-compat.test.ts` to reproduce the recall race.
 
 | Boundary | Test file | Case filter |

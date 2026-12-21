@@ -5,7 +5,8 @@ import { resolveAgentDir } from './agent-dir.mjs';
 import {
   assertCurrentPiDirectories, createAgentSessionFromServices as createSession, createCliSettings,
   getAgentDir, persistDraft, linkPiCli, resolvePiCliInput, type AgentSession, type InlineExtension,
-  type MainOptions, type createAgentSessionServices as createServices,
+  type MainOptions, type AgentSessionServices, type CreateAgentSessionServicesOptions,
+  type CreateAgentSessionFromServicesOptions,
 } from './pi-compat.ts';
 import { createPiNModelRuntime } from './pi-provider-compat.ts';
 import { bindHostSession, type HostBinding } from './host-session.ts';
@@ -24,8 +25,8 @@ export function preparePiCli() {
   });
 }
 
-const serviceOwners = new WeakMap<Awaited<ReturnType<typeof createServices>>, HostBinding>();
-export async function createAgentSessionFromServices(options: Parameters<typeof createSession>[0]) {
+const serviceOwners = new WeakMap<AgentSessionServices, HostBinding>();
+export async function createAgentSessionFromServices(options: CreateAgentSessionFromServicesOptions) {
   const host = serviceOwners.get(options.services);
   if (!host) throw new Error('Missing Pi CLI session owner');
   const created = await createSession(options);
@@ -41,7 +42,7 @@ const launches = new WeakMap<InlineExtension, {
   host: HostBinding;
 }>();
 
-export async function createAgentSessionServices(options: Parameters<typeof createServices>[0]) {
+export async function createAgentSessionServices(options: CreateAgentSessionServicesOptions): Promise<AgentSessionServices> {
   const { cwd, agentDir = getAgentDir(), resourceLoaderOptions: loader } = options;
   const owner = loader?.extensionFactories?.find(input => launches.has(input));
   const launch = owner && launches.get(owner);

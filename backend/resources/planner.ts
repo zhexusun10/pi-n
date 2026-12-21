@@ -559,7 +559,8 @@ export default function piNPlanner(pi: ExtensionAPI) {
     ]),
     constrainedSampling: { type: "json_schema", strict: "prefer" },
     description:
-      "Read the planning graph. Omit node_id for edges and node IDs/statuses, or supply it for one node's status and full task."
+      "Read the graph you have planned as JSON. Returns edges and each node's ID and status by default."
+      + " Use node_id to read one node's full task and status instead. Includes isolatedWorkspace when set."
       + " Status is read-only: waiting (for dispatch or dependencies), running (execution in progress),"
       + " awaiting_integration (finished, not yet integrated into the source workspace), completed (integrated), paused (interrupted), or failed.",
     parameters: Type.Object({

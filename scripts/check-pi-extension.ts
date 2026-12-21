@@ -356,7 +356,9 @@ try {
   assert.doesNotMatch(bundledPrompt, /isolatedWorkspace|forces shared|forces private/);
   assert.match(editTool.parameters.properties.nodes.items.properties.isolatedWorkspace.description, /true for an isolated workspace, false to share the source workspace\./);
   assert.match(bundledPrompt, /results of nodes marked completed are integrated into the source workspace/);
-  assert.match(readWire.description, /Omit node_id for edges and node IDs\/statuses, or supply it for one node's status and full task/);
+  assert.match(readWire.description, /Returns edges and each node's ID and status by default/);
+  assert.match(readWire.description, /Use node_id to read one node's full task and status instead/);
+  assert.match(readWire.description, /Includes isolatedWorkspace when set/);
   assert.match(readWire.description, /waiting \(for dispatch or dependencies\)/);
   assert.match(readWire.description, /awaiting_integration \(finished, not yet integrated into the source workspace\)/);
   assert.match(readWire.description, /completed \(integrated\), paused \(interrupted\), or failed\./);

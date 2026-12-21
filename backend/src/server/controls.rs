@@ -2,6 +2,7 @@
 use super::*;
 use crate::api_contract::{ControlAction, ControlRequest};
 mod merger;
+mod planner_edit;
 mod receipts;
 mod steering;
 
@@ -11,6 +12,7 @@ fn record_delivery(
     key: DeliveryKey<'_>,
     status: DeliveryStatus,
     error: Option<String>,
+    offset: Option<u64>,
 ) {
     let Ok(mut runtime) = service.runtime.lock() else {
         return;
@@ -18,7 +20,15 @@ fn record_delivery(
     if runtime.state.run_id != owner {
         return;
     }
-    if let Some(change) = key.transition(&runtime.state, &[], status, error) {
+    if let Some(mut change) = key.transition(&runtime.state, &[], status, error) {
+        if let EventKind::PlannerSteerStatus {
+            status: DeliveryStatus::Consumed,
+            user_turn_offset,
+            ..
+        } = &mut change
+        {
+            *user_turn_offset = offset;
+        }
         if let Err(error) = runtime.emit(change) {
             eprintln!("[Pi^n] Cannot record steer status: {error}");
         }
@@ -26,7 +36,7 @@ fn record_delivery(
 }
 
 pub(super) fn expire_steer_confirmation(service: &Arc<Service>, run: &str, key: DeliveryKey<'_>) {
-    record_delivery(service, run, key, DeliveryStatus::Unknown, None);
+    record_delivery(service, run, key, DeliveryStatus::Unknown, None, None);
 }
 
 /// Translate Pi's asynchronous RPC response and exact marked user turn into
@@ -45,7 +55,7 @@ pub(super) fn observe_planner_steer_line(
     let Ok(value) = serde_json::from_str::<serde_json::Value>(line) else {
         return;
     };
-    observe_planner_steer_value(service, owner, planning_id, &value);
+    observe_planner_steer_value(service, owner, planning_id, &value, None);
 }
 
 pub(super) fn observe_planner_steer_value(
@@ -53,10 +63,11 @@ pub(super) fn observe_planner_steer_value(
     owner: &str,
     planning_id: &str,
     value: &serde_json::Value,
+    offset: Option<u64>,
 ) {
     let target = DeliveryTarget::Planner(planning_id);
     if let Some((key, status, error)) = crate::engine::mailbox::receipt(target, value) {
-        record_delivery(service, owner, key, status, error);
+        record_delivery(service, owner, key, status, error, offset);
     }
 }
 
@@ -320,7 +331,7 @@ pub(super) fn edit_planner(
     instruction: String,
     has_images: bool,
     selected_version: Option<usize>,
-    message_timestamp: Option<u64>,
+    selector: Option<crate::session_branch::OutputUserTurn>,
     service: &Arc<Service>,
 ) -> ApiResult<Snapshot> {
     if service.planning.load(Ordering::SeqCst) {
@@ -346,6 +357,17 @@ pub(super) fn edit_planner(
             "Wait for publication before editing the Planner",
         ));
     }
+    if let Some(id) = selector
+        .as_ref()
+        .and_then(|row| row.planner_request.as_deref())
+    {
+        if !state.events.iter().any(|event| {
+            matches!(&event.kind,
+            EventKind::PlannerSteerSubmitted { request_id, .. } if request_id == id)
+        }) {
+            return Err("The selected Planner request does not belong to this Run".into());
+        }
+    }
     // The replacement planning request sends and validates the actual images.
     if instruction.trim().is_empty() && !has_images {
         return Err("Enter a Planner message".into());
@@ -355,7 +377,7 @@ pub(super) fn edit_planner(
     let first = state
         .events
         .iter()
-        .find_map(|event| event_planner_id(&event.kind))
+        .find_map(Event::planner_id)
         .or(state.planning_id.as_deref())
         .ok_or("No persisted Planner conversation")?
         .to_owned();
@@ -399,12 +421,12 @@ pub(super) fn edit_planner(
                 &session_id,
                 std::path::Path::new(&cwd),
                 old_text.trim(),
-                message_timestamp,
+                selector,
                 &crate::session_branch::legacy_planner_steers(state),
             )?)
         }
         None => {
-            if message_timestamp.is_some() {
+            if selector.is_some() {
                 return Err("The selected Planner user turn has no persisted Pi session".into());
             }
             // A persisted conversation under an unexpected filename must
@@ -425,6 +447,13 @@ pub(super) fn edit_planner(
         || old_text.trim() == state.original_goal.trim() || selected_version == Some(0),
         |branch| branch.first_user_turn,
     );
+    let planner_cut = planner_edit::resolve_cut(
+        state,
+        &runtime.root,
+        branch.as_ref(),
+        old_text.trim(),
+        first_turn,
+    );
     if let Err(error) = runtime.emit(EventKind::PlannerConversationEdited {
         literal_slash: crate::session_branch::literal_slash_for_edit(branch.as_ref(), &instruction, has_images),
         old_instruction: old_text.trim().into(),
@@ -433,6 +462,7 @@ pub(super) fn edit_planner(
         selected_version,
         from_message_timestamp: branch.as_ref().and_then(|branch| branch.selected_timestamp),
         from_occurrence: branch.as_ref().map(|branch| branch.selected_occurrence),
+        planner_cut,
     }) {
         return Err(ApiError::internal(match branch {
             Some(branch) => match branch.rollback() {

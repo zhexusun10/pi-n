@@ -326,6 +326,7 @@ impl ControlRequest {
             runtime.emit_outputs(events)?;
             if let Err(error) = reservation.send() {
                 runtime.emit(EventKind::PlannerSteerStatus {
+                    user_turn_offset: None,
                     planning_id,
                     request_id: id,
                     status: DeliveryStatus::Failed,

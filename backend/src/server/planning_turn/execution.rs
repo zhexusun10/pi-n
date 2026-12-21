@@ -354,6 +354,7 @@ impl Drop for PlannerTools<'_> {
 
 struct PlannerOutput {
     log: fs::File,
+    next_offset: u64,
     error: Option<String>,
     metrics: PlanningRoleMetrics,
 }
@@ -369,6 +370,7 @@ impl PlannerOutput {
         );
         Ok(Self {
             log,
+            next_offset: 0,
             error: None,
             metrics: PlanningRoleMetrics {
                 model: model.into(),
@@ -412,8 +414,10 @@ impl PlannerOutput {
             Ok(()) => {
                 // Commit the user row before recording consumption;
                 // a crash must not hide an accepted message.
+                let offset = self.error.is_none().then_some(self.next_offset);
+                self.next_offset += text.len() as u64;
                 if let Some(event) = &parsed_event {
-                    observe_planner_steer_value(service, owner, planning_id, event);
+                    observe_planner_steer_value(service, owner, planning_id, event, offset);
                 }
                 notify_planning_output(owner, planning_id);
             }

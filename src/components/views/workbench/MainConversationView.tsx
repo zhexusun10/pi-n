@@ -7,7 +7,7 @@ import type {
   RuntimeActivity, SessionContext, Snapshot, TokenUsage, TranscriptItem, WorkspaceDirectory,
 } from "../../../types";
 import type { LegacyPlannerReceipts } from "../../../services/plannerText";
-import type { PlannerEdit } from "../../../lib/plannerOutput";
+import type { PlannerEdit } from "../../../lib/plannerHistory";
 import { openingEditTime } from "../../../services/conversationBranch";
 import type { ViewScrollState } from "../../../services/conversationScroll";
 import type { PlannerStreamState } from "../../../services/plannerStream";
@@ -524,10 +524,10 @@ export const MainConversationView: React.FC<MainConversationViewProps> = ({
                   cardsTransition={useSavedPlanner ? cardsTransition : "idle"}
                   staged={!useSavedPlanner}
                   edits={plannerEdits} plannerReceipts={plannerReceipts}
-                  onEditUser={onEditMessageSubmit ? (text, replacement, _offset, images, piMessageTimestamp, editedImages) =>
+                  onEditUser={onEditMessageSubmit ? (text, replacement, { images, piMessageTimestamp, plannerSteerId }, editedImages) =>
                     onEditMessageSubmit({
-                      id: `planner-history-${piMessageTimestamp ?? text}`, role: "user", parentId: null,
-                      text, images, piMessageTimestamp, runId: state.runId
+                      id: `planner-history-${plannerSteerId ?? piMessageTimestamp ?? text}`, role: "user", parentId: null,
+                      text, images, piMessageTimestamp, plannerSteerId, runId: state.runId
                     }, replacement, undefined, editedImages) : undefined}
                 />
               </div>

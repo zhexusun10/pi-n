@@ -7,6 +7,34 @@ import { defaultConfig, emptySnapshot, type PlanningSummary, type Snapshot } fro
 const source = (id: string) => JSON.stringify({ type: 'pi_n_planning_source', planningId: id });
 const user = (text: string) => JSON.stringify({ type: 'message_start', message: { role: 'user', content: [{ type: 'text', text }] } });
 
+test('a recorded Planner cut follows the selected receipt across identical timestamps and assistant-only pages', () => {
+  const keep = '11111111-1111-4111-8111-111111111111';
+  const edited = '22222222-2222-4222-8222-222222222222';
+  const row = (id: string) => JSON.stringify({ type: 'message_start', message: {
+    role: 'user', content: 'same', timestamp: 10, piNPlannerSteerId: id,
+  } });
+  const marker = (startOffset: number) => JSON.stringify({ type: 'pi_n_planning_source', planningId: 'first', startOffset });
+  const retained = [row(keep), '保留的答复', ''].join('\n');
+  const end = Buffer.byteLength(retained);
+  const events = [
+    { type: 'created', planning_id: 'first' },
+    { type: 'graph_revised', planning_id: 'abandoned' },
+    { type: 'planner_conversation_edited', old_instruction: 'same', from_message_timestamp: 10,
+      planner_cut: { removed_planning_ids: ['abandoned'], removed_input_sequences: [2, 4],
+        prefix: { planning_id: 'first', request_id: edited, end_offset: end } } },
+    { type: 'graph_revised', planning_id: 'replacement' },
+  ];
+  const edits = plannerConversationEdits(events);
+  const next = [source('replacement'), row(keep), 'new answer', ''].join('\n');
+  const suffix = [source('abandoned'), 'abandoned answer', next].join('\n');
+  assert.equal(activePlannerOutput(marker(0) + '\n' + retained + row(edited) + '\nold answer\n' + suffix, edits),
+    marker(0) + '\n' + retained + next);
+  assert.equal(activePlannerOutput(marker(end + 1) + '\nold answer\n' + suffix, edits), next);
+  assert.equal(activePlannerOutput(marker(0) + '\n' + retained, edits), marker(0) + '\n' + retained);
+  assert.deepEqual(plannerHistoryIds({ events, savedPlannerId: 'abandoned', planning: false, live: false,
+    continuation: false, backgroundReview: false, routeType: 'graph' }), ['first', 'replacement']);
+});
+
 test('planning notice hides a user stop but not a planner failure', () => {
   assert.equal(planningErrorForDisplay('Planning was stopped for this Run'), '');
   assert.equal(planningErrorForDisplay('Planner process stopped unexpectedly'), 'Planner process stopped unexpectedly');

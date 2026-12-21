@@ -1,74 +1,33 @@
 import type { ChatMessage, GraphEvent } from "../types";
+import { plannerBranch, type PlannerBranch } from "../lib/plannerHistory";
 import { plannerDeliveries, type PlannerSteerStatus } from "../lib/steerDelivery";
 import { plannerUserRows, type LegacyPlannerReceipts } from "./plannerText";
 
 export interface PlannerSteerRow { id: string; planningId?: string; message: ChatMessage; status: PlannerSteerStatus; error?: string }
 
-const PLANNER_TURN_EVENTS = new Set([
-  "created", "graph_revised", "planner_workspace_selected",
-  "planner_review_started", "planner_turn_aborted", "planning_failed",
-]);
-
-function abandonedPlannerSteerIds(events: readonly GraphEvent[]): Set<string> {
-  const abandoned = new Set<string>();
-  for (let editIndex = 0; editIndex < events.length; editIndex += 1) {
-    const edit = events[editIndex];
-    if (edit.type !== "planner_conversation_edited") continue;
-    if (edit.first_turn) {
-      for (let i = 0; i < editIndex; i += 1) {
-        if (events[i].type === "planner_steer_submitted" && events[i].request_id) {
-          abandoned.add(events[i].request_id!);
-        }
-      }
-      continue;
-    }
-    const target = edit.old_instruction?.trim();
-    if (target === undefined) continue;
-    let startIndex = -1;
-    let matchedPlanningId: string | undefined;
-    for (let i = editIndex - 1; i >= 0; i -= 1) {
-      const item = events[i];
-      if (item.type === "planner_steer_submitted" && item.instruction?.trim() === target) {
-        startIndex = i;
-        break;
-      }
-      if (item.type && PLANNER_TURN_EVENTS.has(item.type) && item.planning?.goal?.trim() === target) {
-        startIndex = i;
-        matchedPlanningId = item.planning_id || item.planning?.planningId;
-        break;
-      }
-    }
-    if (startIndex < 0) continue;
-    for (let i = 0; i < editIndex; i += 1) {
-      const item = events[i];
-      if (item.type !== "planner_steer_submitted" || !item.request_id) continue;
-      if (i >= startIndex || (matchedPlanningId && item.planning_id === matchedPlanningId)) {
-        abandoned.add(item.request_id);
-      }
-    }
-  }
-  return abandoned;
-}
-
 /** Fold durable status evidence by request ID, never by instruction text. */
 export function plannerSteerRows(events: readonly GraphEvent[], messages: readonly ChatMessage[], options: {
+  branch?: PlannerBranch;
   planning: boolean; activePlanningId?: string; visibleIds: ReadonlySet<string>;
   /** Requests whose text this client returned to the composer after the send
    * was rejected. The draft owns that instruction; the durable submission must
    * not render a second copy of it. */
   revertedIds?: ReadonlySet<string>;
 }): PlannerSteerRow[] {
-  const abandoned = abandonedPlannerSteerIds(events);
+  const { removedInputSequences } = options.branch ?? plannerBranch(events);
   const rows = new Map<string, PlannerSteerRow>();
   const local = new Map(messages.filter(message => message.plannerSteerId).map(message => [message.plannerSteerId!, message]));
   for (const [id, { submission, status, receipt }] of plannerDeliveries(events)) {
-    if (abandoned.has(id)) continue;
+    if (removedInputSequences.has(submission.sequence)) {
+      local.delete(id);
+      continue;
+    }
     const message = local.get(id) ?? { id: `msg-${id}`, role: "user" as const, text: submission.instruction || "",
       images: submission.images, timestamp: submission.timestamp, plannerSteerId: id };
     rows.set(id, { id, planningId: submission.planning_id, message, status, error: receipt?.error });
   }
   for (const [id, message] of local) {
-    if (!abandoned.has(id) && !rows.has(id)) {
+    if (!rows.has(id)) {
       rows.set(id, { id, message, status: message.plannerSteerStatus ?? "submitting", error: message.plannerSteerError });
     }
   }

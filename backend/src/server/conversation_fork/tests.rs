@@ -146,7 +146,7 @@ fn compile_transfer_keeps_the_selected_history_without_importing_a_worker() {
         run,
         std::path::Path::new(&config.repository),
         "Opening",
-        Some(5),
+        crate::session_branch::OutputUserTurn::planner(Some(5), None),
         &Default::default(),
     )
     .is_err());

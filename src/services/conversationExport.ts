@@ -1,6 +1,9 @@
 import type { Snapshot } from "../types";
 import { t } from "../i18n";
-import { plannerTurnIds, reviewPlanningIds } from "../lib/plannerOutput";
+import { plannerBranch, plannerTurnIds, reviewPlanningIds, type PlannerBranch } from "../lib/plannerHistory";
+import { activePlannerOutput } from "../lib/plannerOutput";
+import { plannerDeliveries } from "../lib/steerDelivery";
+import { splitPlanningSegments } from "./planningSegments";
 import { stripLeadingAttachmentPrefix } from "../utils/attachmentPath";
 import { getTauriInvoke } from "./apiBase";
 import { activeNodeEventFilter, nodeConversationExecutions, type ConversationExecution } from "./conversationBranch";
@@ -16,6 +19,7 @@ type Page = { startOffset: number; nextOffset: number; totalBytes: number; conte
 
 // Pin the first observed end so exporting a live log cannot chase the writer forever.
 async function readLog(read: (offset: number, limit: number, end?: number) => Promise<Page>, end?: number) {
+  if (end === 0) return "";
   const chunks: string[] = [];
   let offset = 0;
   do {
@@ -23,29 +27,37 @@ async function readLog(read: (offset: number, limit: number, end?: number) => Pr
     end = Math.min(end ?? Infinity, page.totalBytes);
     if (page.startOffset !== offset || !Number.isSafeInteger(end) || !Number.isSafeInteger(page.nextOffset) ||
       page.nextOffset < offset || (page.nextOffset === offset && offset !== end)) throw new Error(t("执行轨迹不完整，请重试。"));
-    chunks.push(page.content);
+    // Forward reads have a minimum of four bytes. The last read can cross
+    // an edited UTF-8 boundary by up to three bytes.
+    if (page.nextOffset > end) {
+      const bytes = new TextEncoder().encode(page.content);
+      chunks.push(new TextDecoder("utf-8", { fatal: true }).decode(bytes.subarray(0, end - offset)));
+    } else chunks.push(page.content);
     offset = page.nextOffset;
   } while (offset < end);
   return chunks.join("");
 }
 
-function humanTurns(snapshot: Snapshot, transferred: boolean) {
+function humanTurns(snapshot: Snapshot, transferred: boolean, history: PlannerBranch) {
   const turns = [{ text: snapshot.originalGoal, time: 0 }];
   const review = reviewPlanningIds(snapshot.events);
   const withdrawnSequences = new Set(snapshot.events.filter(e => e.type === "steers_withdrawn")
     .flatMap(e => e.message_sequences ?? []));
-  const withdrawnPlannerIds = new Set(snapshot.events.filter(e => e.type === "planner_steer_status" && e.status === "withdrawn")
-    .map(e => e.request_id));
+  const deliveries = plannerDeliveries(snapshot.events);
   // Resolve each node's branch once, while keeping cross-node events in durable order.
   const nodeFilters = new Map<string, ReturnType<typeof activeNodeEventFilter>>();
   const seenPlanning = new Set<string>();
   for (const e of snapshot.events) {
-    if ((e.type === "steered" && withdrawnSequences.has(e.sequence)) ||
-      (e.type === "planner_steer_submitted" && e.request_id && withdrawnPlannerIds.has(e.request_id))) continue;
+    if (history.removedInputSequences.has(e.sequence) ||
+      (e.planning && history.removedPlanningIds.has(e.planning.planningId)) ||
+      (e.type === "steered" && withdrawnSequences.has(e.sequence)) ||
+      (e.type === "planner_steer_submitted" && e.request_id && deliveries.get(e.request_id)?.status === "withdrawn")) continue;
     if (e.planning?.goal && !review.has(e.planning.planningId) && !seenPlanning.has(e.planning.planningId)) {
       // A transferred Run's opening was in Direct. Its first Planner goal
       // is always a separate instruction, even if the text is repeated.
-      if (transferred || seenPlanning.size || e.planning.goal !== snapshot.originalGoal) {
+      // The edit event already supplies the replacement instruction.
+      if ((transferred || seenPlanning.size || e.planning.goal !== snapshot.originalGoal) &&
+        history.replacementGoals.get(e.planning.planningId) !== e.planning.goal) {
         turns.push({ text: e.planning.goal, time: e.timestamp });
       }
       seenPlanning.add(e.planning.planningId);
@@ -70,7 +82,8 @@ async function renderConversation(id: string, trace: boolean) {
   const branch = snapshot.events.find(event => event.type === "conversation_branched");
   const inheritedId = branch?.execution_id;
   const transferred = branch?.planner_history_bytes !== undefined;
-  const turns = trace ? [] : humanTurns(snapshot, transferred);
+  const history = trace ? undefined : plannerBranch(snapshot.events);
+  const turns = history ? humanTurns(snapshot, transferred, history) : [];
   const receipts = trace ? undefined : legacyPlannerReceipts(snapshot.events);
   const messages = turns.map(({ text, time }) => ({ role: "User", text: ambientHookSummary(text), time }));
   // The Direct header isn't a receipt for a later Planner reply.
@@ -113,7 +126,13 @@ async function renderConversation(id: string, trace: boolean) {
   if (trace) {
     for (const event of snapshot.events) if (event.planning?.roles?.planner) planners.add(event.planning.planningId);
   }
+  // Old edits need the neighbouring turns to locate their cut. Current
+  // edits can stream each retained file separately up to its saved cursor.
+  const replay = history?.edits.some(edit => !edit.cut || (edit.cut.prefix && edit.cut.prefix.end_offset === undefined));
+  const parts: string[] = [];
+  const starts = new Map<string, number>();
   for (const planningId of planners) {
+    if (history?.removedPlanningIds.has(planningId)) continue;
     const planning = snapshot.events.find(e => e.planning?.planningId === planningId)?.planning ?? snapshot.planning;
     // The serial router also issues planning IDs, without creating a planner transcript.
     if (deduceRouteType(snapshot) === "serial" && !planning?.roles?.planner) continue;
@@ -121,8 +140,16 @@ async function renderConversation(id: string, trace: boolean) {
       const page = await runtimeService.getPlanningOutput(planningId, "planner", offset, undefined, false, undefined, limit);
       if (page.planningId !== planningId || page.role !== "planner") throw new Error(t("执行记录与请求不匹配"));
       return page;
-    });
-    add("planner", planningId, content, planning?.createdAt ?? 0);
+    }, history?.prefixes.get(planningId)?.end_offset);
+    if (!replay) add("planner", planningId, content, planning?.createdAt ?? 0);
+    else {
+      starts.set(planningId, planning?.createdAt ?? 0);
+      parts.push(JSON.stringify({ type: "pi_n_planning_source", planningId, startOffset: 0 }), content);
+    }
+  }
+  if (replay && history) {
+    const active = activePlannerOutput(parts.join("\n"), history.edits, { planningIds: [...starts.keys()], receipts });
+    for (const { source, text } of splitPlanningSegments(active) ?? []) add("planner", source, text, starts.get(source) ?? 0);
   }
   const attempts: ConversationExecution[] = trace ? [...snapshot.executions] :
     [...new Set(snapshot.executions.map(exec => exec.node))].flatMap(node => nodeConversationExecutions(snapshot, node));

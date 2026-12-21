@@ -430,6 +430,7 @@ fn sidebar_title_edits_use_the_canonical_reducer() {
                 selected_version: None,
                 from_message_timestamp: None,
                 from_occurrence: None,
+                planner_cut: None,
             },
         )
         .unwrap();

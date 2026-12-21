@@ -844,10 +844,11 @@ test("an edited Planner follow-up keeps its turn and the failure notice", { time
     runId: "edit-run", planType: "graph",
     error: "OAuth refresh failed for openai: OpenAI OAuth token request failed (403): unsupported_country_region_territory",
     roles: { planner: { sessionId: "planner-session", sessionStart: 1 } } };
+  const requestId = "11111111-1111-4111-8111-111111111111";
   // `edit-plan` is empty on purpose: the failed turn never reached the writer.
   const outputs = {
     "old-plan": assistant("OLD TURN ANSWER"),
-    "follow-plan": line({ type: "message_end", message: { role: "user", timestamp: 200, content: [{ type: "text", text: "FIRST FOLLOW UP" }] } }) + assistant("FOLLOW ANSWER"),
+    "follow-plan": line({ type: "message_end", message: { role: "user", timestamp: 200, piNPlannerSteerId: requestId, content: [{ type: "text", text: "FIRST FOLLOW UP" }] } }) + assistant("FOLLOW ANSWER"),
     "edit-plan": "",
   };
   let edited = null;
@@ -932,6 +933,7 @@ test("an edited Planner follow-up keeps its turn and the failure notice", { time
     await liveFailure.getByText(failure.error, { exact: true }).waitFor();
     await page.waitForTimeout(1200);
     assert.equal(await liveFailure.count(), 1, "the live failure is retained once, not replaced by a banner or duplicated");
+    assert.equal(editTarget?.plannerSteerId, requestId, "the edit preserves identity even when timestamp and text collide");
     assert.equal(editTarget?.messageTimestamp, 200, "the edit selects the durable Pi user turn");
     assert.equal(edited?.goal, "EDITED FOLLOW UP", "the edit starts a replacement Planner turn");
     const view = await page.evaluate(expectedError => {

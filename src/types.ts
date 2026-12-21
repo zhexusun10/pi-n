@@ -140,7 +140,14 @@ export interface ReplyCheckpoint {
   timestamp?: number;
 }
 
-export interface GraphEvent { path?: string; required_bytes?: number; available_bytes?: number | null; opening_timestamp?: number; planner_history_bytes?: number; lineage?: { parent: string; ordinal: number; entry_id: string }[]; sequence: number; timestamp: number; type: string; node?: string; nodes?: string[]; heads?: string[]; consumers?: string[]; from?: string; to?: string; accepted?: boolean; count?: number; limit?: number; error?: string; execution?: Pick<Execution, "id" | "node">; instruction?: string; images?: ImageAttachment[]; target?: string; execution_id?: string; execution_ids?: string[]; requested_node?: string; actual_node?: string; reason?: string; queued?: boolean; message_sequences?: number[]; from_execution_id?: string; from_event_sequence?: number; from_output_offset?: number; old_instruction?: string; literal_slash?: boolean; from_message_timestamp?: number; from_occurrence?: number; first_turn?: boolean; fresh_restart?: boolean; selected_version?: number; human?: boolean; planning_id?: string; request_id?: string; receipt_in_metadata?: boolean; status?: string; planning?: PlanningSummary; plan_type?: string }
+/** A durable edit removes whole attempts, individual inputs, and optionally
+ * the suffix of a single attempt. Offsets refer to the original UTF-8 file. */
+export interface PlannerCut {
+  removed_planning_ids: string[];
+  removed_input_sequences: number[];
+  prefix?: { planning_id: string; request_id: string; end_offset?: number };
+}
+export interface GraphEvent { planner_cut?: PlannerCut; user_turn_offset?: number; path?: string; required_bytes?: number; available_bytes?: number | null; opening_timestamp?: number; planner_history_bytes?: number; lineage?: { parent: string; ordinal: number; entry_id: string }[]; sequence: number; timestamp: number; type: string; node?: string; nodes?: string[]; heads?: string[]; consumers?: string[]; from?: string; to?: string; accepted?: boolean; count?: number; limit?: number; error?: string; execution?: Pick<Execution, "id" | "node">; instruction?: string; images?: ImageAttachment[]; target?: string; execution_id?: string; execution_ids?: string[]; requested_node?: string; actual_node?: string; reason?: string; queued?: boolean; message_sequences?: number[]; from_execution_id?: string; from_event_sequence?: number; from_output_offset?: number; old_instruction?: string; literal_slash?: boolean; from_message_timestamp?: number; from_occurrence?: number; first_turn?: boolean; fresh_restart?: boolean; selected_version?: number; human?: boolean; planning_id?: string; request_id?: string; receipt_in_metadata?: boolean; status?: string; planning?: PlanningSummary; plan_type?: string }
 export interface Publication { repository: string; heads: string[]; status: "publishing" | "merging" | "completed" | "failed"; head: string | null; error: string | null; startedAt: number; completedAt: number | null }
 export interface TokenUsage {
   /** Included in totals, but not in the foreground cache hit rate. */
@@ -454,6 +461,7 @@ export interface TranscriptItem {
   notice?: TranscriptNoticeInfo;
   userTurnOffset?: number;
   piMessageTimestamp?: number;
+  plannerSteerId?: string;
   steerRequestId?: string;
   images?: ImageAttachment[];
   files?: FileAttachment[];

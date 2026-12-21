@@ -184,6 +184,7 @@ impl DeliveryKey<'_> {
         let request_id = self.request_id.to_owned();
         match self.target {
             DeliveryTarget::Planner(id) => EventKind::PlannerSteerStatus {
+                user_turn_offset: None,
                 planning_id: id.into(),
                 request_id,
                 status,

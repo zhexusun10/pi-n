@@ -10,6 +10,7 @@ pub(super) fn merger_query(state: &Snapshot) -> String {
         return objective;
     }
     let withdrawn = state.withdrawn_steer_sequences();
+    let branch = state.planner_branch();
     let deliveries: std::collections::BTreeMap<_, _> = state
         .events
         .iter()
@@ -18,7 +19,10 @@ pub(super) fn merger_query(state: &Snapshot) -> String {
     let requests: Vec<String> = state
         .events
         .iter()
-        .filter(|event| !withdrawn.contains(&event.sequence))
+        .filter(|event| {
+            !withdrawn.contains(&event.sequence)
+                && !branch.removed_input_sequences.contains(&event.sequence)
+        })
         .filter(|event| {
             !event.kind.delivery().is_some_and(|(key, _)| {
                 deliveries
@@ -414,6 +418,7 @@ mod tests {
 
     fn planner_status(id: &str, status: DeliveryStatus) -> EventKind {
         EventKind::PlannerSteerStatus {
+            user_turn_offset: None,
             planning_id: "plan".into(),
             request_id: id.into(),
             status,
@@ -783,6 +788,22 @@ mod tests {
         assert!(
             node_prompt.contains("<workspace_objective>\nPrepare node C\n</workspace_objective>")
         );
+    }
+
+    #[test]
+    fn publication_steer_context_accepts_legacy_opening_edits_without_guessing_by_text() {
+        let edit = serde_json::from_value(serde_json::json!({
+            "type":"planner_conversation_edited", "old_instruction":"goal", "instruction":"new", "first_turn":true
+        })).unwrap();
+        let state = state(vec![
+            planner_steer("old", "obsolete"),
+            steer("a-1", "a", "node turn"),
+            edit,
+            planner_steer("new", "current"),
+        ]);
+        let query = merger_query(&state);
+        assert!(!query.contains("obsolete"));
+        assert!(query.contains("current") && query.contains("node turn"));
     }
 
     #[test]

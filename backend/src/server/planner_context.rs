@@ -368,33 +368,6 @@ pub(super) fn validate_planner_continuation_history(
     Ok(())
 }
 
-/// Planner attempts are durable as soon as their first event is written. A
-/// failed or stopped first turn keeps its Pi conversation without committing
-/// a graph, so history edits must not require `created`/`graph_revised`.
-pub(super) fn event_planner_id(kind: &EventKind) -> Option<&str> {
-    match kind {
-        EventKind::Created {
-            planning_id: Some(id),
-            ..
-        }
-        | EventKind::GraphRevised {
-            planning_id: id, ..
-        } => Some(id),
-        EventKind::Created {
-            planning: Some(planning),
-            ..
-        } => Some(&planning.planning_id),
-        EventKind::PlanningStarted { planning, .. }
-        | EventKind::PlannerWorkspaceSelected { planning }
-        | EventKind::PlannerTurnProgress { planning }
-        | EventKind::PlannerReviewStarted { planning }
-        | EventKind::PlannerReviewFinished { planning, .. }
-        | EventKind::PlannerTurnAborted { planning }
-        | EventKind::PlanningFailed { planning } => Some(&planning.planning_id),
-        _ => None,
-    }
-}
-
 pub(super) fn planner_session_directory_for_workspace(
     root: &std::path::Path,
     _attempt: &std::path::Path,

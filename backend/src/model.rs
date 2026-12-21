@@ -5,9 +5,12 @@ mod delivery;
 mod failure;
 mod feedback;
 mod metrics;
+mod planner_history;
 pub use delivery::DeliveryStatus;
 pub(crate) use delivery::{DeliveryKey, DeliveryTarget};
 pub use failure::{ExecutionFailure, FailureKind};
+pub(crate) use planner_history::{PlannerBranch, PlannerEditTarget};
+pub use planner_history::{PlannerCut, PlannerPrefix};
 mod recovery_hints;
 mod reducer;
 mod turn;
@@ -857,6 +860,9 @@ pub enum EventKind {
         planning_id: String,
         request_id: String,
         status: DeliveryStatus,
+        /// Original byte position of the confirmed message_start in planner.jsonl.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        user_turn_offset: Option<u64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         error: Option<String>,
     },
@@ -1278,6 +1284,10 @@ pub enum EventKind {
         /// turns of the whole session tree; a fallback when no timestamp exists.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         from_occurrence: Option<usize>,
+        /// New edits carry the resolved branch. Older logs have only the
+        /// message timestamp, occurrence and display text.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        planner_cut: Option<PlannerCut>,
     },
     FeedbackQueued {
         feedback: PendingFeedback,

@@ -225,6 +225,7 @@ impl SearchRead<'_> {
         run: Run<'_>,
         root: &Path,
         id: &str,
+        end_offset: Option<u64>,
         check_disk: bool,
     ) -> Result<Arc<[String]>, String> {
         self.cached(
@@ -235,6 +236,7 @@ impl SearchRead<'_> {
                 }
                 let entry = index.planners.get(id)?;
                 if check_disk
+                    || entry.end_offset != end_offset
                     || entry.data_version.is_none()
                     || entry.data_version != index.data_version
                 {
@@ -260,14 +262,16 @@ impl SearchRead<'_> {
                 let Ok(meta) = fs::metadata(&path) else {
                     return Ok(Arc::default());
                 };
-                let len = meta.len();
+                let len = end_offset.unwrap_or(u64::MAX).min(meta.len());
                 let modified = meta.modified().ok();
                 if let Some(hit) = query.read(|index| {
                     if !run.current(index) {
                         return Some(Arc::default());
                     }
                     let entry = index.planners.get(id)?;
-                    (entry.len == len && entry.modified == modified)
+                    (entry.end_offset == end_offset
+                        && entry.len == len
+                        && entry.modified == modified)
                         .then(|| index.planner_hit(id, version))
                 })? {
                     return Ok(hit);
@@ -289,7 +293,7 @@ impl SearchRead<'_> {
                         return Arc::default();
                     }
                     if version == index.data_version {
-                        index.cache_planner(id, len, modified, texts.clone(), weight);
+                        index.cache_planner(id, end_offset, len, modified, texts.clone(), weight);
                     }
                     texts
                 })

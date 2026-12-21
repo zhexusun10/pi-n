@@ -121,11 +121,24 @@ fn planner_steer_tracks_rpc_and_consumption_by_identity_across_replay() {
         "message":{"role":"user", "piNPlannerSteerId":second,
             "content":[{"type":"text", "text":"same instruction\n\n[Image: original 3000x2000, displayed at 1500x1000. Multiply coordinates by 2.00 to map to original image.]"}]}
     });
-    observe_planner_steer_line(&service, &run_id, &planning_id, &actual.to_string());
+    observe_planner_steer_value(&service, &run_id, &planning_id, &actual, Some(145));
     // A late RPC response must not regress a consumed turn back to queued.
     observe_planner_steer_line(&service, &run_id, &planning_id, &response(&second));
     let runtime = service.runtime.lock().unwrap();
     let replay = runtime.store.load(&run_id).unwrap();
+    let cursors: Vec<_> = replay
+        .events
+        .iter()
+        .filter_map(|event| match &event.kind {
+            EventKind::PlannerSteerStatus {
+                request_id,
+                user_turn_offset: Some(offset),
+                ..
+            } => Some((request_id, *offset)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(cursors, [(&second, 145)]);
     assert_eq!(
         DeliveryTarget::Planner(planning_id.as_str())
             .request(&first)

@@ -21,8 +21,16 @@ pub struct PreparedBranch {
     /// Chronological position of the edited turn among every user turn in the
     /// session tree whose text matched, abandoned branches included.
     pub selected_occurrence: usize,
+    pub(crate) planner_steer: Option<PlannerSteerBranch>,
     /// Only the goal extension's actual launch marks the persisted user entry.
     selected_goal: bool,
+}
+
+/// Only user entries on the retained parent chain precede this steer.
+/// Submission and acknowledgement order can both differ from that chain.
+pub(crate) struct PlannerSteerBranch {
+    pub request_id: String,
+    pub retained_requests: HashSet<String>,
 }
 
 /// Editing text must never turn a quoted command into a new invocation. Only
@@ -475,7 +483,10 @@ pub(crate) fn legacy_planner_steers(state: &crate::model::Snapshot) -> LegacyPla
 
 /// Old extensions could append another text block after the marked block.
 /// Match the displayed block boundaries only for a confirmed Planner steer.
-fn legacy_planner_user_text(entry: &Value, receipts: &LegacyPlannerSteers) -> Option<String> {
+fn legacy_planner_user<'a>(
+    entry: &'a Value,
+    receipts: &LegacyPlannerSteers,
+) -> Option<(&'a str, String)> {
     if receipts.is_empty() || entry["type"] != "message" {
         return None;
     }
@@ -492,23 +503,68 @@ fn legacy_planner_user_text(entry: &Value, receipts: &LegacyPlannerSteers) -> Op
             .collect(),
         _ => return None,
     };
-    let mut found = false;
+    let mut found = None;
     for part in &mut parts {
         let text = without_image_dimension_hints(*part);
         *part = text;
-        if found {
+        if found.is_some() {
             continue;
         }
         let Some((body, suffix)) = text.rsplit_once("\n\n<pi-n-steer-id>") else {
             continue;
         };
-        let receipt = suffix.strip_suffix("</pi-n-steer-id>").and_then(|id| receipts.get(id));
-        if receipt.is_some_and(|[start, end]| *start <= at && at <= *end) {
+        let Some(id) = suffix.strip_suffix("</pi-n-steer-id>") else {
+            continue;
+        };
+        if receipts
+            .get(id)
+            .is_some_and(|[start, end]| *start <= at && at <= *end)
+        {
             *part = body;
-            found = true;
+            found = Some(id);
         }
     }
-    found.then(|| crate::engine::feedback_input::strip(&parts.join("\n")))
+    found.map(|id| (id, crate::engine::feedback_input::strip(&parts.join("\n"))))
+}
+
+/// Locate the first raw frame for one already identified queued user. Use
+/// the original byte lengths even for UTF-8 and partially compacted logs.
+pub(crate) fn planner_steer_offset(
+    mut log: impl std::io::BufRead,
+    request_id: &str,
+    timestamp: Option<u64>,
+) -> Option<u64> {
+    let mut offset = 0;
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        let read = log.read_until(b'\n', &mut line).ok()?;
+        if read == 0 {
+            return None;
+        }
+        if let Ok(text) = std::str::from_utf8(&line) {
+            if text.contains(request_id) && text.contains("\"user\"") {
+                if let Ok(frame) = serde_json::from_str::<Value>(text) {
+                    let message = &frame["message"];
+                    let matches = message["piNPlannerSteerId"].as_str() == Some(request_id)
+                        || (message.get("piNPlannerSteerId").is_none()
+                            && frame["piNRequestId"].as_str() == Some(request_id)
+                            && timestamp.is_some()
+                            && message["timestamp"].as_u64() == timestamp);
+                    if matches
+                        && message["role"] == "user"
+                        && matches!(
+                            frame["type"].as_str(),
+                            Some("message_start" | "message_end" | "message")
+                        )
+                    {
+                        return Some(offset);
+                    }
+                }
+            }
+        }
+        offset += read as u64;
+    }
 }
 
 pub(crate) fn branch_before_planner_user(
@@ -516,14 +572,9 @@ pub(crate) fn branch_before_planner_user(
     session_id: &str,
     cwd: &Path,
     old_text: &str,
-    message_timestamp: Option<u64>,
+    selector: Option<OutputUserTurn>,
     receipts: &LegacyPlannerSteers,
 ) -> Result<PreparedBranch, String> {
-    let selector = message_timestamp.map(|timestamp| OutputUserTurn {
-        occurrence: None,
-        timestamp: Some(timestamp),
-        entry_id: None,
-    });
     prepare_user_branch(
         session_dir,
         session_id,
@@ -543,6 +594,18 @@ pub struct OutputUserTurn {
     occurrence: Option<(usize, usize)>,
     timestamp: Option<u64>,
     entry_id: Option<String>,
+    pub(crate) planner_request: Option<String>,
+}
+
+impl OutputUserTurn {
+    pub(crate) fn planner(timestamp: Option<u64>, planner_request: Option<String>) -> Option<Self> {
+        (timestamp.is_some() || planner_request.is_some()).then_some(Self {
+            timestamp,
+            planner_request,
+            entry_id: None,
+            occurrence: None,
+        })
+    }
 }
 
 fn output_user_turns(output: &str, old_text: &str) -> Vec<(usize, Option<u64>, Option<String>)> {
@@ -621,6 +684,7 @@ pub fn output_user_turn(
         .find(|(_, (at, _, _))| *at == offset)
         .map(|(occurrence, (_, timestamp, entry_id))| OutputUserTurn {
             occurrence: Some((occurrence, total_occurrences)),
+            planner_request: None,
             timestamp,
             entry_id,
         })
@@ -636,6 +700,7 @@ pub struct UserBranch {
     selected_id: String,
     selected_timestamp: Option<u64>,
     selected_occurrence: usize,
+    planner_steer: Option<PlannerSteerBranch>,
     parent: Option<String>,
     pub first_user_turn: bool,
     pub first_in_execution: bool,
@@ -761,7 +826,7 @@ fn prepare_user_branch(
     let mut matches = Vec::new();
     for entry in values.iter().skip(1).skip(inherited) {
         let content = planner_receipts
-            .and_then(|receipts| legacy_planner_user_text(entry, receipts))
+            .and_then(|receipts| legacy_planner_user(entry, receipts).map(|(_, text)| text))
             .or_else(|| user_text(entry));
         let matches_text = content.as_deref().is_some_and(|text| {
             let normalized = without_image_dimension_hints(text);
@@ -814,6 +879,13 @@ fn prepare_user_branch(
             .map(str::to_owned);
         matches.push((id, parent, active_ids.contains(id)));
     }
+    let planner_request = |id: &str| {
+        let receipts = planner_receipts?;
+        let entry = *entries.get(id)?;
+        entry["message"]["piNPlannerSteerId"]
+            .as_str()
+            .or_else(|| legacy_planner_user(entry, receipts).map(|(id, _)| id))
+    };
     let candidate = if let Some(selector) = selector {
         let active: Vec<_> = matches.iter().filter(|(_, _, active)| *active).collect();
         // An explicit identity is authoritative. Falling back to time or
@@ -840,7 +912,19 @@ fn prepare_user_branch(
                 })
             })
             .collect();
-        let candidate = if let Some(candidate) = by_id {
+        let candidate = if let Some(request_id) = selector.planner_request.as_deref() {
+            let mut exact = active
+                .iter()
+                .copied()
+                .filter(|row| planner_request(row.0) == Some(request_id));
+            let selected = exact
+                .next()
+                .ok_or("The selected Planner request is no longer in the active branch")?;
+            if exact.next().is_some() {
+                return Err("Multiple Pi user turns claim the selected Planner request".into());
+            }
+            selected
+        } else if let Some(candidate) = by_id {
             candidate
         } else if by_time.len() == 1 {
             by_time[0]
@@ -883,6 +967,10 @@ fn prepare_user_branch(
     let parent = candidate.1.clone();
     // One execution can contain the opening prompt and many consumed steers.
     // Only a turn with no user ancestor may replace the node's original task.
+    let mut planner_steer = planner_request(candidate.0).map(|request_id| PlannerSteerBranch {
+        request_id: request_id.to_owned(),
+        retained_requests: HashSet::new(),
+    });
     let mut first_user_turn = true;
     let mut cursor = parent.as_deref();
     let mut ancestors = HashSet::new();
@@ -895,7 +983,12 @@ fn prepare_user_branch(
             .ok_or("Pi session contains a missing parent")?;
         if user_text(entry).is_some() {
             first_user_turn = false;
-            break;
+            let Some(steer) = &mut planner_steer else {
+                break;
+            };
+            if let Some(request_id) = planner_request(id) {
+                steer.retained_requests.insert(request_id.to_owned());
+            }
         }
         cursor = entry.get("parentId").and_then(Value::as_str);
     }
@@ -927,6 +1020,7 @@ fn prepare_user_branch(
         selected_id: candidate.0.into(),
         selected_timestamp,
         selected_occurrence,
+        planner_steer,
         parent,
         first_user_turn,
         first_in_execution,
@@ -992,6 +1086,7 @@ impl UserBranch {
             first_user_turn: self.first_user_turn,
             selected_timestamp: self.selected_timestamp,
             selected_occurrence: self.selected_occurrence,
+            planner_steer: self.planner_steer,
             selected_goal: entries.get(self.selected_id.as_str())
                 .is_some_and(|entry| entry["message"]["piNGoal"] == true),
         };
@@ -1134,6 +1229,7 @@ mod tests {
             2,
             30,
             EventKind::PlannerSteerStatus {
+                user_turn_offset: None,
                 planning_id: "plan".into(),
                 request_id: request.clone(),
                 status: crate::model::DeliveryStatus::Consumed,
@@ -1151,7 +1247,12 @@ mod tests {
         let marked = format!("inspect\n\n<pi-n-steer-id>{request}</pi-n-steer-id>");
         let single = json!({"type":"message",
             "message":{"role":"user", "timestamp":20, "content":marked}});
-        assert_eq!(legacy_planner_user_text(&single, &receipts).as_deref(), Some("inspect"));
+        assert_eq!(
+            legacy_planner_user(&single, &receipts)
+                .map(|(_, text)| text)
+                .as_deref(),
+            Some("inspect")
+        );
         let rows = [
             json!({"type":"session", "id":id, "cwd":temp.path()}),
             json!({"type":"message", "id":"goal", "parentId":null,
@@ -1168,11 +1269,24 @@ mod tests {
         ];
         let raw = rows.iter().map(|row| format!("{row}\n")).collect::<String>();
         fs::write(&path, &raw).unwrap();
-        let branch = |text, time| branch_before_planner_user(
-            temp.path(), &id, temp.path(), text, time, &receipts,
-        );
+        let branch = |text, time| {
+            branch_before_planner_user(
+                temp.path(),
+                &id,
+                temp.path(),
+                text,
+                OutputUserTurn::planner(time, None),
+                &receipts,
+            )
+        };
         let old = branch("inspect\nextension note", None).unwrap();
         assert_eq!(old.selected_timestamp, Some(20));
+        assert_eq!(
+            old.planner_steer
+                .as_ref()
+                .map(|steer| steer.request_id.as_str()),
+            Some(request.as_str())
+        );
         old.rollback().unwrap();
         assert!(branch("inspect", Some(40)).is_err());
         branch(&marked, Some(40)).unwrap().rollback().unwrap();
@@ -1616,9 +1730,25 @@ mod tests {
             "message":{"role":"user", "content":"go", "timestamp":12}})).unwrap();
         drop(file);
         let before = fs::read_to_string(&path).unwrap();
-        assert!(branch_before_planner_user(dir.path(), &id, dir.path(), "go", Some(5), &Default::default()).is_err());
+        assert!(branch_before_planner_user(
+            dir.path(),
+            &id,
+            dir.path(),
+            "go",
+            OutputUserTurn::planner(Some(5), None),
+            &Default::default()
+        )
+        .is_err());
         assert_eq!(fs::read_to_string(&path).unwrap(), before);
-        let branch = branch_before_planner_user(dir.path(), &id, dir.path(), "go", Some(12), &Default::default()).unwrap();
+        let branch = branch_before_planner_user(
+            dir.path(),
+            &id,
+            dir.path(),
+            "go",
+            OutputUserTurn::planner(Some(12), None),
+            &Default::default(),
+        )
+        .unwrap();
         assert!(!branch.first_user_turn);
         assert_eq!(branch.selected_timestamp, Some(12));
         assert_eq!(branch.selected_occurrence, 2);

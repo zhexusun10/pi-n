@@ -33,7 +33,9 @@ function mergeImageMetadata(
 export const TranscriptEditLocked = createContext(false);
 
 export type EditTranscriptUser = (
-  text: string, replacement: string, userTurnOffset?: number, images?: ImageAttachment[], piMessageTimestamp?: number, editedImages?: ImageAttachment[],
+  text: string, replacement: string,
+  original: Pick<TranscriptItem, "userTurnOffset" | "images" | "piMessageTimestamp" | "plannerSteerId">,
+  editedImages?: ImageAttachment[],
 ) => boolean | void | Promise<unknown>;
 
 export const TranscriptRow = memo(function TranscriptRow({ item, streamingText = false, revealInitial = false, expanded, cardsTransition, animateNotices, showNotices = false, getChildExpanded, onExpandedChange, onChildResize, onChildExpandedChange, editing, draft,
@@ -81,7 +83,10 @@ export const TranscriptRow = memo(function TranscriptRow({ item, streamingText =
     editing={editing} draft={draft} onDraftChange={onDraftChange} disabled={editLocked}
     onEdit={onEditUser ? () => onStartEdit(item.id, displayedText) : undefined}
     onCancel={onCancelEdit} onSend={onEditUser ? (text, editedImages) => {
-      return Promise.resolve(onEditUser(item.content || "", text, item.userTurnOffset, resolvedImages, item.piMessageTimestamp, editedImages)).then(accepted => {
+      return Promise.resolve(onEditUser(item.content || "", text, {
+        userTurnOffset: item.userTurnOffset, images: resolvedImages,
+        piMessageTimestamp: item.piMessageTimestamp, plannerSteerId: item.plannerSteerId,
+      }, editedImages)).then(accepted => {
         if (accepted !== false) onCancelEdit();
         return accepted === false ? false : true;
       });

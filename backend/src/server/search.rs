@@ -40,6 +40,7 @@ struct CachedExecutionTexts {
 }
 
 struct CachedPlannerTexts {
+    end_offset: Option<u64>,
     len: u64,
     modified: Option<SystemTime>,
     data_version: Option<i64>,
@@ -143,8 +144,8 @@ impl SearchIndex {
         for id in stale_runs {
             if let Some(removed) = self.runs.remove(&id) {
                 self.cached_bytes = self.cached_bytes.saturating_sub(removed.bytes);
-                for (planning_id, _) in &removed.data.planning_ids {
-                    if let Some(removed_planner) = self.planners.remove(planning_id) {
+                for target in &removed.data.planners {
+                    if let Some(removed_planner) = self.planners.remove(&target.id) {
                         self.cached_bytes = self.cached_bytes.saturating_sub(removed_planner.bytes);
                     }
                 }
@@ -242,8 +243,13 @@ impl SearchIndex {
     }
 
     fn cache_planner(
-        &mut self, planning_id: &str, len: u64, modified: Option<SystemTime>,
-        texts: Arc<[String]>, bytes: usize,
+        &mut self,
+        planning_id: &str,
+        end_offset: Option<u64>,
+        len: u64,
+        modified: Option<SystemTime>,
+        texts: Arc<[String]>,
+        bytes: usize,
     ) {
         let tick = self.next_tick();
         if bytes > self.cache_budget {
@@ -255,6 +261,7 @@ impl SearchIndex {
         if let Some(prev) = self.planners.insert(
             planning_id.to_string(),
             CachedPlannerTexts {
+                end_offset,
                 len,
                 modified,
                 data_version: self.data_version,
@@ -523,9 +530,9 @@ fn warm_run_logs(
         query.execution_texts(run, exec)?;
     }
     if let Some(root) = planning_root {
-        for (planning_id, _) in &data.planning_ids {
+        for target in &data.planners {
             if query_waiting() { return Ok(()); }
-            query.planner_texts(run, root, planning_id, check_disk)?;
+            query.planner_texts(run, root, &target.id, target.end_offset, check_disk)?;
         }
     }
     Ok(())
@@ -651,9 +658,16 @@ struct ExecSearchTarget {
 }
 
 #[derive(Clone)]
+struct PlannerSearchTarget {
+    id: String,
+    timestamp: Option<u64>,
+    end_offset: Option<u64>,
+}
+
+#[derive(Clone)]
 struct RunSearchData {
     user_messages: Vec<UserMessageRecord>,
-    planning_ids: Vec<(String, Option<u64>)>,
+    planners: Vec<PlannerSearchTarget>,
     executions: Vec<ExecSearchTarget>,
 }
 
@@ -669,11 +683,11 @@ impl RunSearchData {
             .sum::<usize>()
             + self.user_messages.capacity() * std::mem::size_of::<UserMessageRecord>()
             + self
-                .planning_ids
+                .planners
                 .iter()
-                .map(|(id, _)| id.capacity())
+                .map(|target| target.id.capacity())
                 .sum::<usize>()
-            + self.planning_ids.capacity() * std::mem::size_of::<(String, Option<u64>)>()
+            + self.planners.capacity() * std::mem::size_of::<PlannerSearchTarget>()
             + self
                 .executions
                 .iter()
@@ -746,7 +760,8 @@ fn load_run_search_data(
     let mut seen_planning_goals: HashSet<String> = HashSet::new();
     let mut withdrawn_sequences: HashSet<i64> = HashSet::new();
     let mut inactive_planner_requests = HashSet::new();
-    let mut planner_edits: Vec<PlannerEditRecord> = Vec::new();
+    let mut planner_branch = PlannerBranch::default();
+    let mut legacy_planner_edits: Vec<PlannerEditRecord> = Vec::new();
     let mut edits: Vec<EditRecord> = Vec::new();
     let mut fresh_restarts: HashMap<String, i64> = HashMap::new();
     let mut candidates: Vec<RawUserCandidate> = Vec::new();
@@ -883,14 +898,19 @@ fn load_run_search_data(
                 instruction,
                 first_turn,
                 from_message_timestamp,
+                planner_cut,
                 ..
             } => {
-                planner_edits.push(PlannerEditRecord {
-                    sequence,
-                    old_instruction: old_instruction.clone(),
-                    first_turn: *first_turn,
-                    from_message_timestamp: *from_message_timestamp,
-                });
+                if let Some(cut) = planner_cut {
+                    planner_branch.apply(cut);
+                } else {
+                    legacy_planner_edits.push(PlannerEditRecord {
+                        sequence,
+                        old_instruction: old_instruction.clone(),
+                        first_turn: *first_turn,
+                        from_message_timestamp: *from_message_timestamp,
+                    });
+                }
                 if !first_turn {
                     candidates.push(RawUserCandidate {
                         sequence,
@@ -1057,7 +1077,7 @@ fn load_run_search_data(
     // Resolve abandoned Planner sequence ranges `[start, edit_seq)` caused by
     // `PlannerConversationEdited` so replaced Planner branches are excluded.
     let mut abandoned_planner_ranges: Vec<(i64, i64)> = Vec::new();
-    for pedit in &planner_edits {
+    for pedit in &legacy_planner_edits {
         if pedit.first_turn {
             abandoned_planner_ranges.push((i64::MIN, pedit.sequence));
             continue;
@@ -1120,6 +1140,9 @@ fn load_run_search_data(
     for record in &planning_goals {
         if initial_planning_id.as_deref() == Some(record.planning_id.as_str())
             || review_planning_ids.contains(&record.planning_id)
+            || planner_branch
+                .removed_planning_ids
+                .contains(&record.planning_id)
             || is_abandoned_planner_seq(record.sequence)
         {
             continue;
@@ -1149,7 +1172,11 @@ fn load_run_search_data(
             {
                 continue;
             }
-            if is_abandoned_planner_seq(cand.sequence) {
+            if planner_branch
+                .removed_input_sequences
+                .contains(&cand.sequence)
+                || is_abandoned_planner_seq(cand.sequence)
+            {
                 continue;
             }
         }
@@ -1269,16 +1296,33 @@ fn load_run_search_data(
     executions.sort_by(|a, b| b.timestamp.cmp(&a.timestamp));
 
     // Also include snapshot-level planning_id if not already seen.
-    let mut active_planning_ids: Vec<(String, Option<u64>)> = planning_order
-        .into_iter()
-        .filter(|entry| !is_abandoned_planner_seq(entry.sequence))
-        .map(|entry| (entry.planning_id, entry.timestamp))
-        .collect();
     if let Some(id) = state.planning_id.as_deref() {
         if !id.is_empty() && !seen_planning_ids.contains(id) {
-            active_planning_ids.push((id.to_string(), first_prompt_ts));
+            planning_order.push(PlanningOrderEntry {
+                planning_id: id.into(),
+                sequence: i64::MAX,
+                timestamp: first_prompt_ts,
+            });
         }
     }
+    let planners = planning_order
+        .into_iter()
+        .filter(|entry| {
+            !is_abandoned_planner_seq(entry.sequence)
+                && !planner_branch
+                    .removed_planning_ids
+                    .contains(&entry.planning_id)
+        })
+        .map(|entry| PlannerSearchTarget {
+            // A missing log at edit time cannot certify a retained reply.
+            end_offset: planner_branch
+                .prefixes
+                .get(&entry.planning_id)
+                .map(|prefix| prefix.end_offset.unwrap_or(0)),
+            id: entry.planning_id,
+            timestamp: entry.timestamp,
+        })
+        .collect();
 
     // Pre-normalize user messages once when indexing so search keystrokes avoid
     // repeating whitespace normalization on every query.
@@ -1289,7 +1333,7 @@ fn load_run_search_data(
 
     Ok(Some(RunSearchData {
         user_messages,
-        planning_ids: active_planning_ids,
+        planners,
         executions,
     }))
 }
@@ -1349,10 +1393,17 @@ fn first_run_match(
 
     // Search Planner logs (`planner.jsonl` only; never `partition.jsonl`).
     if let Some(planning_root) = planning_root {
-        for (planning_id, ts) in run_data.planning_ids.iter().rev() {
-            let texts = query.planner_texts(pin, planning_root, planning_id, check_planner_disk)?;
+        for target in run_data.planners.iter().rev() {
+            let texts = query.planner_texts(
+                pin,
+                planning_root,
+                &target.id,
+                target.end_offset,
+                check_planner_disk,
+            )?;
             for text in texts.iter().rev() {
-                if let Some(hit) = find("assistant", "planner", None, None, *ts, text) {
+                if let Some(hit) = find("assistant", "planner", None, None, target.timestamp, text)
+                {
                     return Ok(query.read(|index| current(index))?.then_some(hit));
                 }
             }

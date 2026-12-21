@@ -118,9 +118,16 @@ fn warmup_yields_between_logs_in_one_run() {
                 timestamp: None,
             })
             .into(),
-        planning_ids: vec![("plan-a".into(), None), ("plan-b".into(), None)],
+        planners: ["plan-a", "plan-b"]
+            .map(|id| PlannerSearchTarget {
+                id: id.into(),
+                timestamp: None,
+                end_offset: None,
+            })
+            .into(),
     };
-    for (id, _) in &data.planning_ids {
+    for target in &data.planners {
+        let id = &target.id;
         fs::create_dir(root.join(id)).unwrap();
         fs::write(root.join(id).join("planner.jsonl"), "").unwrap();
     }
@@ -842,6 +849,7 @@ fn legacy_planner_steer_search_indexes_submitted_text_without_the_rpc_receipt() 
             request_id: id.into(), instruction: instruction.clone(), images: None,
         },
         EventKind::PlannerSteerStatus {
+            user_turn_offset: None,
             planning_id: planning_id.into(), request_id: id.into(), status: DeliveryStatus::Consumed, error: None,
         },
     ]).unwrap();
@@ -912,6 +920,7 @@ fn search_excludes_withdrawn_planner_steers_abandoned_planner_edits_and_survives
         .append(
             &mut s1,
             EventKind::PlannerSteerStatus {
+                user_turn_offset: None,
                 planning_id: pid_old.clone(),
                 request_id: "p-req-withdrawn".into(),
                 status: DeliveryStatus::Withdrawn,
@@ -930,6 +939,7 @@ fn search_excludes_withdrawn_planner_steers_abandoned_planner_edits_and_survives
                 selected_version: None,
                 from_message_timestamp: None,
                 from_occurrence: None,
+                planner_cut: None,
             },
         )
         .unwrap();
@@ -1245,11 +1255,26 @@ fn search_retries_planner_refresh_after_read_failure() {
     let log = root.join("plan").join("planner.jsonl");
     fs::create_dir(root.join("plan")).unwrap();
     fs::write(&log, reply).unwrap();
-    assert_eq!(reader.planner_texts(run, root, "plan", true).unwrap().as_ref(), ["first"]);
+    assert_eq!(
+        reader
+            .planner_texts(run, root, "plan", None, true)
+            .unwrap()
+            .as_ref(),
+        ["first"]
+    );
     fs::remove_file(&log).unwrap();
-    assert!(reader.planner_texts(run, root, "plan", true).unwrap().is_empty());
+    assert!(reader
+        .planner_texts(run, root, "plan", None, true)
+        .unwrap()
+        .is_empty());
     fs::write(&log, [reply.as_slice(), reply.as_slice()].concat()).unwrap();
-    assert_eq!(reader.planner_texts(run, root, "plan", false).unwrap().as_ref(), ["first", "first"]);
+    assert_eq!(
+        reader
+            .planner_texts(run, root, "plan", None, false)
+            .unwrap()
+            .as_ref(),
+        ["first", "first"]
+    );
 }
 
 #[test]
@@ -1487,6 +1512,7 @@ fn check_planner_edit_search(old_prompt: &str) {
                 selected_version: None,
                 from_message_timestamp: None,
                 from_occurrence: None,
+                planner_cut: None,
             },
         )
         .unwrap();

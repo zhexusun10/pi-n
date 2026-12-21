@@ -419,6 +419,59 @@ test("branch from a sidebar card or an exact reply and copy only its final text"
   } finally { await context.close(); }
 });
 
+test("Planner Markdown exports the selected branch while raw traces retain the full history", { timeout: 30_000 }, async () => {
+  const row = (role, text, id) => JSON.stringify({ type: "message_end", message: {
+    role, content: [{ type: "text", text }], piNPlannerSteerId: id } }) + "\n";
+  const keep = "11111111-1111-4111-8111-111111111111";
+  const edited = "22222222-2222-4222-8222-222222222222";
+  const prefix = row("user", "Original") + row("user", "keep me", keep) + row("assistant", "保留这条答复");
+  const logs = {
+    first: prefix + row("user", "changed by extension", edited) + row("assistant", "abandoned answer"),
+    dropped: row("user", "abandoned turn") + row("assistant", "obsolete answer"),
+    next: row("user", "replacement") + row("assistant", "new answer"),
+  };
+  const attempt = (planningId, goal, createdAt) => ({ planningId, goal, createdAt, roles: { planner: {} } });
+  const events = [
+    { type: "created", planning: attempt("first", "Original", 1) },
+    { type: "planner_steer_submitted", planning_id: "first", request_id: edited, instruction: "abandoned request" },
+    { type: "planner_steer_submitted", planning_id: "first", request_id: keep, instruction: "keep me" },
+    { type: "planner_steer_status", planning_id: "other", request_id: keep, status: "withdrawn" },
+    { type: "graph_revised", planning: attempt("dropped", "abandoned turn", 5) },
+    { type: "planner_conversation_edited", instruction: "replacement", old_instruction: "changed by extension",
+      planner_cut: { removed_planning_ids: ["dropped"], removed_input_sequences: [2],
+        prefix: { planning_id: "first", request_id: edited, end_offset: Buffer.byteLength(prefix) } } },
+    { type: "graph_revised", planning: attempt("next", "replacement", 7) },
+  ].map((e, index) => ({ sequence: index + 1, timestamp: index + 1, ...e }));
+  const { context, page, errors, calls } = await openApp(async (route, command, body) => {
+    let result;
+    if (command === "history" && body.runId === "edited") result = { ...snapshot("edited", "Original"), planType: "graph", events };
+    else if (command === "get_planning_output") {
+      const data = Buffer.from(logs[body.planningId]);
+      const content = data.subarray(body.offset, body.offset + body.limit);
+      result = { planningId: body.planningId, role: "planner", content: content.toString(), startOffset: body.offset,
+        nextOffset: body.offset + content.length, totalBytes: data.length, complete: true, running: false };
+    } else return false;
+    await route.fulfill({ json: { result } }); return true;
+  });
+  try {
+    const download = async format => {
+      const file = page.waitForEvent("download");
+      await page.evaluate(async format => (await import("/src/services/conversationExport.ts")).exportConversation("edited", format), format);
+      const chunks = [];
+      for await (const chunk of await (await file).createReadStream()) chunks.push(chunk);
+      return Buffer.concat(chunks).toString();
+    };
+    const md = await download("markdown");
+    assert.doesNotMatch(md, /abandoned|obsolete|changed by extension/);
+    assert.match(md, /Original.*keep me.*保留这条答复.*replacement.*new answer/s);
+    assert.equal(md.match(/replacement/g).length, 1);
+    assert.ok(!calls.some(c => c.command === "get_planning_output" && c.body.planningId === "dropped"));
+    const trace = JSON.parse(await download("trace")).conversations[0];
+    assert.deepEqual(Object.fromEntries(trace.logs.map(({ id, content }) => [id, content])), logs);
+    assert.deepEqual(errors, []);
+  } finally { await context.close(); }
+});
+
 test("switch to Compile from a Direct reply or the sidebar and continue with the Planner", { timeout: 30_000 }, async () => {
   const answer = (id, timestamp, text) => JSON.stringify({ type: "message", id, message: {
     role: "assistant", timestamp, stopReason: "stop", content: [{ type: "text", text }] } }) + "\n";

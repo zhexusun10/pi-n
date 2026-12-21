@@ -153,7 +153,7 @@ export function useConversationEdits({
     const backendGoal = prependAttachmentPrefix(attachmentPrefix, cleanText);
 
     const isPlannerHistoryInitial = routeType === "graph" && !targetMsg.node &&
-      targetMsg.piMessageTimestamp === undefined && targetMsg.id.startsWith("planner-history-") &&
+      !targetMsg.plannerSteerId && targetMsg.piMessageTimestamp === undefined && targetMsg.id.startsWith("planner-history-") &&
       nodeInstructionText(targetMsg.text) === state.originalGoal.trim() &&
       !state.events.some(event => event.type === "conversation_branched" && event.planner_history_bytes !== undefined);
     const isInitialGoal = targetMsg.id === "msg-initial-goal" || isPlannerHistoryInitial || (!targetMsg.node && (
@@ -334,7 +334,7 @@ export function useConversationEdits({
         if (!await requireEditRepository()) return false;
         const snap = await runtimeService.editPlanner({
           runId: state.runId, oldText: oldBackendText, instruction: backendGoal, hasImages: !!nextImages?.length,
-          messageTimestamp: targetMsg.piMessageTimestamp,
+          messageTimestamp: targetMsg.piMessageTimestamp, plannerSteerId: targetMsg.plannerSteerId,
         });
         if (!acceptReceipt(snap)) return false;
         const edit = snap.events.slice().reverse().find(event => event.type === "planner_conversation_edited");

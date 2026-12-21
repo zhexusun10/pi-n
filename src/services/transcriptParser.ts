@@ -360,7 +360,7 @@ export function parseTranscriptChunkLines(
       currentItems.push({
         id: steerId ? `msg-${steerId}` : `session_user_${entryId || rowId("user")}`, type: "text", role: "user",
         content: text, userTurnOffset: explicitOffset ?? lineOffset, images,
-        // Only Pi's own message timestamp identifies a turn for branching.
+        ...(steerId ? { plannerSteerId: steerId } : {}),
         piMessageTimestamp: typeof message.timestamp === "number" ? message.timestamp : undefined,
         timestamp: parseTimestampMs(message.timestamp) || parseTimestampMs(entryTimestamp),
       });
@@ -507,6 +507,7 @@ export function parseTranscriptChunkLines(
         if (display.trim() || images || matchedById) currentItems.push({
           id: piNRequestId ? `steer_${piNRequestId}` : steerId ? `msg-${steerId}` : messageId ? `user_${messageId}` : rowId("user"),
           type: "text", role: "user", content: display, userTurnOffset: effectiveOffset, steerRequestId: piNRequestId,
+          ...(steerId && !execution ? { plannerSteerId: steerId } : {}),
           piMessageTimestamp: typeof event.message.timestamp === "number" ? event.message.timestamp : undefined,
           images, timestamp: parseTimestampMs(event.message.timestamp) || parseTimestampMs(event.timestamp),
         });

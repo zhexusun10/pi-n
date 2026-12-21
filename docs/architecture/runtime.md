@@ -108,6 +108,16 @@ Queue actions retain the owner and the last event sequence at dispatch. On retur
 
 The browser projects the committed receipts. `src/lib/steerDelivery.ts` joins Planner submissions to their attempt for acknowledgement, reconnect, live cards and legacy replay. Transcript visibility controls the handoff to a rendered row. A new Planner attempt cannot revive an older consumed card.
 
+### Planner history edits
+
+Pi owns the active session tree. The Planner log writer records the original UTF-8 byte position with a confirmed consumption receipt after appending the user frame. When editing a steer, the browser returns its request ID and the recorded Pi timestamp. The session reader validates the selected entry on the active path and identifies its retained ancestors. This also handles a Steer overtaking a Follow-up or an extension rewriting two different messages to the same text.
+
+The Run owns the relationship between that path and its events. `backend/src/model/planner_history.rs` records the removed attempts, input event sequences and optional retained log prefix in `planner_conversation_edited`. An edit can be superseded even if its replacement never started. Search includes the prefix boundary in its cache check. Publication filters inputs through the same branch. `src/lib/plannerHistory.ts` projects that record for transcript paging, pending cards and Markdown export. Full traces, accounting, the session tree and source logs retain all attempts.
+
+Older Runs may lack request metadata, offsets or branch records. Use a verified legacy receipt or a recorded timestamp when available. Only a legacy edit without a branch record can use display text to reconstruct the cut.
+
+### Session policies
+
 The RPC queue policy batches Steer and follow-up separately for Planner, Node and Merger. Only Planner and Node mount the composer commands. A switch out of RPC restores the session’s configured queue modes.
 
 Pi rebuilds effective settings whenever preferences are saved, even during a request. Bind the CLI retry budget to the current settings manager before the first extension sees `session_start`. The budget belongs to the session, not an RPC loop. Keep it through reloads and mode switches, even while an earlier loop drains. Release it on shutdown or disposal, or if all initial binding attempts fail. Pi owns retry classification, timing and provider timeouts. Neither the prototype nor persisted settings carry the host budget.
@@ -134,6 +144,7 @@ Choose the case that exercises the changed boundary. For example, run `node scri
 | Host models and provider settings | `scripts/pi-compat.test.ts` | `CLI model policies`, `package trust extensions` or `Provider/Auth checks settings` |
 | Deferred input identity | `scripts/prepared-host.test.mjs` | `prepared queue identities` |
 | Planner receipts and literal text | `scripts/pi-compat.test.ts`, `scripts/planner-user-turns.test.ts`, Rust backend library | `Planner stores the actual queued`, `confirmed legacy Planner steers` or `planner_steer_tracks_rpc` |
+| Planner history and export | `scripts/planner-branch.test.ts`, `scripts/sidebar-copy-prompt-ui.test.mjs`, Rust backend library | `a recorded Planner cut`, `Planner Markdown exports` or `editing_a_transformed_planner_steer` |
 | Tool ownership at dispatch | `scripts/tool-result-policy.test.ts` | `changing Bash during` or `replacement Bash result` |
 | Inline and detached file observations | `scripts/workspace-tools.test.ts`, `scripts/pi-process-contract.test.mjs` | `Direct tool evidence finishes` or `background Bash keeps` |
 | Pi activation and workspace mapping | `scripts/workspace-tools.test.ts` | `workspace adapters respect Pi` or `workspace edit uses Pi` |

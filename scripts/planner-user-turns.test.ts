@@ -364,6 +364,21 @@ test("a Planner steer send has exactly one owner", () => {
     "a submission the durable record never showed is still the user's draft");
 });
 
+test("a recorded Planner cut hides only the removed submissions including optimistic cards", () => {
+  const events = [
+    { type: "planner_steer_submitted", sequence: 1, timestamp: 1, planning_id: "p1", request_id: "drop", instruction: "before transformation" },
+    { type: "planner_steer_submitted", sequence: 2, timestamp: 2, planning_id: "p1", request_id: "keep", instruction: "same" },
+    { type: "planner_steer_submitted", sequence: 3, timestamp: 3, planning_id: "p1", request_id: "pending", instruction: "queued" },
+    { type: "planner_conversation_edited", sequence: 4, timestamp: 4, old_instruction: "same", instruction: "replacement",
+      planner_cut: { removed_planning_ids: [], removed_input_sequences: [1, 3], prefix: { planning_id: "p1", request_id: "drop" } } },
+    { type: "planner_steer_submitted", sequence: 5, timestamp: 5, planning_id: "p2", request_id: "new", instruction: "same" },
+  ];
+  const local = [{ id: "local", role: "user" as const, text: "queued", plannerSteerId: "pending" }];
+  for (const messages of [local, []]) {
+    assert.deepEqual(plannerSteerRows(events, messages, { planning: false, visibleIds: new Set() }).map(row => row.id), ["keep", "new"]);
+  }
+});
+
 test("plannerSteerRows drops steers from branches abandoned by planner_conversation_edited", () => {
   const s1 = "11111111-1111-4111-8111-111111111111";
   const s2 = "22222222-2222-4222-8222-222222222222";

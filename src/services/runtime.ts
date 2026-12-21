@@ -534,7 +534,7 @@ export const runtimeService = {
       signal,
     ),
   control: createRunControl(body => request<Snapshot>("control", body)),
-  editPlanner: (input: { runId: string; oldText: string; instruction: string; hasImages?: boolean; versionIndex?: number; messageTimestamp?: number }) =>
+  editPlanner: (input: { runId: string; oldText: string; instruction: string; hasImages?: boolean; versionIndex?: number; messageTimestamp?: number; plannerSteerId?: string }) =>
     request<Snapshot>("edit_planner", input),
   editNode: (input: { runId: string; node: string; executionId: string; oldText: string; instruction: string; images?: import("../types").ImageAttachment[]; versionIndex?: number; userTurnOffset?: number }) =>
     request<Snapshot>("edit_node", input),

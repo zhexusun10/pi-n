@@ -7,6 +7,7 @@ import { Loader2 } from "lucide-react";
 import type { Execution, ImageAttachment } from "../types";
 import { runtimeService } from "../services/runtime";
 import { combineAbortSignals } from "../services/requestTimeout";
+import type { EditTranscriptUser } from "./TranscriptRow";
 import { VirtualizedTranscript } from "./VirtualizedTranscript";
 import { WorkspaceImageProvider } from "./WorkspaceImages";
 import { transcriptRetry } from "../services/transcriptRetry";
@@ -275,8 +276,8 @@ function ExecutionHistory({
     steerOffsets?: Readonly<Record<string, number>>,
     steerOffsetsAuthoritative?: boolean,
   ) => onInlineUserTurnsChange?.(execution.id, texts, complete, turns, end, start, steerOffsets, steerOffsetsAuthoritative));
-  const handleEditUser = useCallback(
-    (text: string, replacement: string, userTurnOffset?: number, images?: ImageAttachment[], _piMessageTimestamp?: number, editedImages?: ImageAttachment[]) =>
+  const handleEditUser = useCallback<EditTranscriptUser>(
+    (text, replacement, { userTurnOffset, images }, editedImages) =>
       onEditUser?.(execution.id, execution.node, text, replacement, userTurnOffset, images, editedImages),
     [onEditUser, execution.id, execution.node],
   );

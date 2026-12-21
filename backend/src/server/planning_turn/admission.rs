@@ -347,6 +347,7 @@ fn planner_continuation_detects_graph_changes_from_opening_message_edits() {
                 selected_version: None,
                 from_message_timestamp: None,
                 from_occurrence: None,
+                planner_cut: None,
             },
         ] {
             state.events.push(Event {

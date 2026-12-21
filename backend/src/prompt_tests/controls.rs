@@ -713,6 +713,159 @@ fn failed_node_instruction_control_starts_a_new_running_execution() {
 
 #[cfg(feature = "fixture")]
 #[test]
+fn editing_a_transformed_planner_steer_keeps_only_the_consumed_prefix_after_restart() {
+    use serde_json::json;
+    let temp = tempfile::TempDir::new().unwrap();
+    let root = temp.path().join("runtime");
+    let repository = crate::fixture::repository(temp.path()).unwrap();
+    let plan = Uuid::new_v4().to_string();
+    let mut runtime = Runtime::open(&root).unwrap();
+    runtime.create_with_planning("original".into(), Graph {
+        nodes: vec![Node { isolated_workspace: None, id: "task".into(), task: "work".into() }],
+        edges: vec![],
+    }, serde_json::from_value(json!({
+        "repository": repository, "model": "mock/model", "engine": "fixture", "maxParallel": 1, "maxFeedback": 0,
+    })).unwrap(), Some(plan.clone()), None).unwrap();
+    runtime.set_route("graph").unwrap();
+    let run = runtime.state.run_id.clone();
+    let edited = Uuid::new_v4().to_string();
+    let keep = Uuid::new_v4().to_string();
+    let pending = Uuid::new_v4().to_string();
+    // A later Steer can precede an earlier Follow-up. An input extension
+    // rewrites both instructions to the same text.
+    for (id, text) in [
+        (&pending, "drop pending"),
+        (&edited, "drop queued"),
+        (&keep, "keep delivered"),
+    ] {
+        runtime
+            .emit(EventKind::PlannerSteerSubmitted {
+                receipt_in_metadata: true,
+                planning_id: plan.clone(),
+                request_id: id.clone(),
+                instruction: text.into(),
+                images: None,
+            })
+            .unwrap();
+    }
+    for id in [&keep, &edited] {
+        runtime
+            .emit(EventKind::PlannerSteerStatus {
+                user_turn_offset: (id == &keep).then_some(0),
+                planning_id: plan.clone(),
+                request_id: id.clone(),
+                status: DeliveryStatus::Consumed,
+                error: None,
+            })
+            .unwrap();
+    }
+    let session = root.join("planner-sessions").join(&run);
+    let directory = root.join("planning").join(&plan);
+    fs::create_dir_all(&session).unwrap();
+    fs::create_dir_all(&directory).unwrap();
+    let user = |request: &str, at: u64| json!({"role":"user","content":"same","timestamp":at,"piNPlannerSteerId":request});
+    let rows = [
+        json!({"type":"session","version":3,"piNFormat":1,"piNRunId":run,"id":run,"cwd":repository}),
+        json!({"type":"message","id":"first","parentId":null,"message":{"role":"user","content":"original","timestamp":1}}),
+        json!({"type":"message","id":"kept","parentId":"first","message":user(&keep,3)}),
+        json!({"type":"message","id":"cut","parentId":"kept","message":user(&edited,3)}),
+    ];
+    fs::write(
+        session.join(format!("session_{run}.jsonl")),
+        rows.iter()
+            .map(|entry| format!("{entry}\n"))
+            .collect::<String>(),
+    )
+    .unwrap();
+    let start = |id: &str, at| {
+        format!(
+            "{}\n",
+            json!({"type":"message_start","piNRequestId":id,"message":user(id,at)})
+        )
+    };
+    let reply = |text: &str| {
+        format!(
+            "{}\n",
+            json!({"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":text}]}})
+        )
+    };
+    let prefix = start(&keep, 3) + &reply("保留的答复");
+    let output = prefix.clone() + &start(&edited, 3) + &reply("abandoned reply");
+    fs::write(directory.join("planner.jsonl"), &output).unwrap();
+    let start_service = |runtime| {
+        Arc::new(Service {
+            runtime: Mutex::new(runtime),
+            driving: AtomicBool::new(false),
+            drive_signal: (Mutex::new(0), std::sync::Condvar::new()),
+            planning: AtomicBool::new(false),
+            extension: temp.path().join("unused.ts"),
+        })
+    };
+    let service = start_service(runtime);
+    let hits = |service: &Arc<Service>, query: &str| {
+        search::search_conversations(&json!({"query":query,"repository":repository}), service)
+            .unwrap()
+            .matches
+            .len()
+    };
+    // Warm the uncut index. Editing the branch does not change the log file.
+    assert_eq!(hits(&service, "abandoned reply"), 1);
+    assert_eq!(hits(&service, "drop queued"), 1);
+    let previous_session = fs::read(session.join(format!("session_{run}.jsonl"))).unwrap();
+    for stale in [&pending, &Uuid::new_v4().to_string()] {
+        assert!(dispatch(&service, "edit_planner", json!({
+            "runId":run, "oldText":"same", "instruction":"must fail", "messageTimestamp":3, "plannerSteerId":stale,
+        })).is_err());
+        assert_eq!(
+            fs::read(session.join(format!("session_{run}.jsonl"))).unwrap(),
+            previous_session
+        );
+    }
+    let result = dispatch(&service, "edit_planner", json!({
+        "runId":run, "oldText":"same", "instruction":"replacement", "messageTimestamp":3,"plannerSteerId":edited,
+        "compact":true, "detail":"metadata",
+    })).unwrap();
+    assert_eq!(hits(&service, "abandoned reply"), 0);
+    assert_eq!(hits(&service, "drop queued"), 0);
+    assert_eq!(hits(&service, "drop pending"), 0);
+    assert_eq!(hits(&service, "保留的答复"), 1);
+    assert_eq!(hits(&service, "keep delivered"), 1);
+    drop(service);
+    let restored = Runtime::open(&root).unwrap();
+    let query = publication_driver::merger_query(&restored.state);
+    assert!(query.contains("keep delivered"), "{query}");
+    assert!(!query.contains("drop "), "{query}");
+    let cut = &result["events"].as_array().unwrap().last().unwrap()["planner_cut"];
+    assert_eq!(cut["prefix"]["request_id"], edited);
+    assert_eq!(cut["prefix"]["end_offset"], prefix.len());
+    // The first replacement failed before the next attempt was created.
+    // A subsequent edit of an earlier steer must remove even that unsent turn.
+    let service = start_service(restored);
+    assert_eq!(hits(&service, "replacement"), 1);
+    assert!(dispatch(&service, "edit_planner", json!({
+        "runId":run, "oldText":"same", "instruction":"stale", "messageTimestamp":3,"plannerSteerId":edited,
+    })).is_err());
+    let result = dispatch(&service, "edit_planner", json!({
+        "runId":run, "oldText":"same", "instruction":"second edit", "messageTimestamp":3,"plannerSteerId":keep,
+    })).unwrap();
+    let cut = &result["events"].as_array().unwrap().last().unwrap()["planner_cut"];
+    assert_eq!(cut["prefix"]["end_offset"], 0);
+    assert_eq!(hits(&service, "replacement"), 0);
+    assert_eq!(hits(&service, "保留的答复"), 0);
+    assert_eq!(hits(&service, "keep delivered"), 0);
+    assert_eq!(hits(&service, "second edit"), 1);
+    assert_eq!(
+        publication_driver::merger_query(&service.runtime.lock().unwrap().state),
+        "original"
+    );
+    assert_eq!(
+        fs::read_to_string(directory.join("planner.jsonl")).unwrap(),
+        output
+    );
+}
+
+#[cfg(feature = "fixture")]
+#[test]
 fn edit_planner_api_branches_the_same_run_and_keeps_the_previous_turn() {
     let temp = tempfile::TempDir::new().unwrap();
     let root = temp.path().join("runtime");
@@ -747,6 +900,37 @@ fn edit_planner_api_branches_the_same_run_and_keeps_the_previous_turn() {
         .collect::<String>(),
     )
     .unwrap();
+    let mut plans = Vec::new();
+    let mut inputs = Vec::new();
+    // During a revision a steer can arrive before the graph commit.
+    for at in [2, 3] {
+        let plan = Uuid::new_v4().to_string();
+        runtime
+            .emit(EventKind::PlannerSteerSubmitted {
+                planning_id: plan.clone(),
+                request_id: Uuid::new_v4().to_string(),
+                receipt_in_metadata: true,
+                instruction: format!("pending {at}"),
+                images: None,
+            })
+            .unwrap();
+        inputs.push(runtime.state.events.last().unwrap().sequence);
+        runtime
+            .emit(EventKind::GraphRevised {
+                planning: PlanningSummary {
+                    planning_id: plan.clone(),
+                    created_at: Some(at),
+                    goal: Some("/goal explain".into()),
+                    ..Default::default()
+                },
+                planning_id: plan.clone(),
+                graph: None,
+                invalidated: vec![],
+                source_head: None,
+            })
+            .unwrap();
+        plans.push(plan);
+    }
     let service = Arc::new(Service {
         runtime: Mutex::new(runtime),
         driving: AtomicBool::new(false),
@@ -764,6 +948,17 @@ fn edit_planner_api_branches_the_same_run_and_keeps_the_previous_turn() {
         let edit = result["events"].as_array().unwrap().last().unwrap();
         assert_eq!(edit["from_message_timestamp"], timestamp);
         assert_eq!(edit["literal_slash"], literal);
+        let i = (timestamp - 2) as usize;
+        let cut = &edit["planner_cut"];
+        assert_eq!(cut["removed_planning_ids"], serde_json::json!([plans[i]]));
+        assert!(cut["removed_input_sequences"]
+            .as_array()
+            .unwrap()
+            .contains(&serde_json::json!(inputs[i])));
+        assert!(!cut["removed_input_sequences"]
+            .as_array()
+            .unwrap()
+            .contains(&serde_json::json!(inputs[1 - i])));
     }
     let result = dispatch(&service, "edit_planner", serde_json::json!({
         "runId":run_id, "oldText":"original", "instruction":"replacement", "compact":true, "detail":"metadata",
@@ -776,6 +971,10 @@ fn edit_planner_api_branches_the_same_run_and_keeps_the_previous_turn() {
     assert_eq!(edited_event["type"], "planner_conversation_edited");
     assert_eq!(edited_event["from_message_timestamp"], 1);
     assert_eq!(edited_event["from_occurrence"], 0);
+    assert_eq!(
+        edited_event["planner_cut"]["removed_planning_ids"],
+        serde_json::json!([id])
+    );
     drop(service);
     let restored = Runtime::open(&root).unwrap();
     assert_eq!(restored.state.run_id, run_id);

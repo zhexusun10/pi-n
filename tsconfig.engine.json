@@ -6,6 +6,6 @@
     "allowJs": true,
     "lib": ["ES2024", "DOM", "DOM.Iterable"]
   },
-  "include": ["engine/**/*.ts", "engine/**/*.mts", "pi/packages/*/src/**/*.d.ts"],
+  "include": ["engine/**/*.ts", "engine/**/*.mts", "engine/**/*.mjs", "pi/packages/*/src/**/*.d.ts"],
   "exclude": ["engine/pi-dependencies", "**/node_modules", "**/dist"]
 }

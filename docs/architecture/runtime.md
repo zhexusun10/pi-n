@@ -147,14 +147,17 @@ Before Home promotion, Pi's session cancellation events guard switch, new, fork,
 
 After `npm run pi:setup`, `npm run test:pi:host` checks the engine against the pinned Pi source types and exercises concurrent startup, retries and disposal. The Linux source workflow runs it on changes. The Pi upgrade suite reuses the same check. `tsconfig.engine.json` inherits Pi’s own package mappings and source declarations. The browser keeps a separate TypeScript project.
 
+`scripts/engine-boundaries.test.mjs` uses the same TypeScript program for compiler diagnostics and a second check of private member access. TypeScript permits bracket access to private members. The test resolves the receiver and key to Pi's declaration, then checks the class and field against the operations listed above. Keep these accesses in `engine/pi-compat.ts`. Use typed assignments for the draft manager's persistence fields so an SDK rename fails the build. When Pi exposes an equivalent public operation, remove the corresponding exception and keep the behavior test.
+
 Choose the case that exercises the changed boundary. For example, run `node scripts/node-ts.mjs --test --test-name-pattern='late queue acknowledgement' scripts/pi-compat.test.ts` to reproduce the recall race.
 
 | Boundary | Test file | Case filter |
 | --- | --- | --- |
+| Pi type compatibility and private access | `scripts/engine-boundaries.test.mjs` | `engine type-checks` or `private Pi members` |
 | Compile roles and home promotion | Rust backend library | `compile_tool_args_only_apply_role_restrictions` or `same_live_session_reaches_direct_and_planner_first_requests` |
 | Idle command isolation | `scripts/extension-commands.test.ts` | `standalone commands receive` |
 | Home and independent SDK sessions | `scripts/extension-commands.test.ts`, `scripts/execution-retry.test.ts` | `standalone commands guard only`, `execution reconnects` or `draining an RPC loop` |
-| Concurrent or failed startup | `scripts/session-startup.test.ts`, `scripts/tool-result-policy.test.ts` | `overlapping RPC startups`, `delayed startup auth` or `failed initial RPC binding` |
+| Concurrent or failed startup | `scripts/session-startup.test.ts`, `scripts/tool-result-policy.test.ts` | `overlapping RPC startups`, `RPC preflight`, `Pi settlement replays`, `delayed startup auth` or `failed initial RPC binding` |
 | Session files and managed packages | `scripts/pi-compat.test.ts` | `owns its session files`, `Pi session admission covers`, `SDK branch extraction` or `package resolution uses` |
 | Queue batching and literal command arguments | `scripts/pi-compat.test.ts` | `delivers each queue`, `ordinary RPC lanes` or `literal slash steer deferred` |
 | Draft MCP routing and idle commands | `scripts/global-extensions.test.ts` | `MCP follows the first send`, `drafts retire only automatic MCP search` or `idle commands update` |

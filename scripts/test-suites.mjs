@@ -95,9 +95,9 @@ export const suites = {
       'runtime_pipeline_failure_kind', '--test-threads=2')],
   },
   'pi:host': {
-    description: 'Type-check the engine against the pinned Pi SDK and exercise host session lifetimes.',
+    description: 'Check engine types, private Pi access and host session lifetimes against the pinned SDK.',
     steps: [
-      ['node_modules/typescript/bin/tsc', '--project', 'tsconfig.engine.json'],
+      nodeTests('engine-boundaries.test.mjs'),
       sourceTests('execution-retry.test.ts', 'session-startup.test.ts'),
     ],
   },

@@ -162,8 +162,12 @@ export function persistDraft(manager: SessionManager, directory: string) {
   // Enable Pi's ordinary first-message flush on the *same* manager. No
   // replacement, branch, entry copying, second session_start or early file.
   const stamp = header.timestamp.replace(/[:.]/g, '-');
-  Object.assign(manager, { customSessionDir: directory, sessionDir: directory,
-    sessionFile: join(directory, `${stamp}_${header.id}.jsonl`), persist: true });
+  const file = join(directory, `${stamp}_${header.id}.jsonl`);
+  // Make a renamed persistence field a type error on a Pi upgrade.
+  manager['customSessionDir'] = directory;
+  manager['sessionDir'] = directory;
+  manager['sessionFile'] = file;
+  manager['persist'] = true;
   markNewSession(manager);
 }
 

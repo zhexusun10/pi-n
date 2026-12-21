@@ -130,7 +130,14 @@ export interface PlannerBranch {
   removedPlanningIds: Set<string>;
   removedInputSequences: Set<number>;
   prefixes: Map<string, NonNullable<PlannerCut["prefix"]>>;
-  replacementGoals: Map<string, string>;
+  replacements: Map<string, { instruction: string; sequence?: number }>;
+}
+
+/** Once the reader has selected the surviving logs and bounded their raw byte
+ * ranges, only edits without that information still need to inspect rows. */
+export function plannerReplayEdits(branch?: PlannerBranch): PlannerEdit[] {
+  return branch?.edits.filter(({ cut }) => !cut ||
+    (cut.prefix && branch.prefixes.get(cut.prefix.planning_id)?.end_offset === undefined)) ?? [];
 }
 
 function isAttempt(event: PlannerEvent) {
@@ -179,7 +186,7 @@ function legacyEdit(events: readonly PlannerEvent[], index: number, edit: Planne
  * branch a request belongs to. Raw trace and metrics retain every attempt. */
 export function plannerBranch(events: readonly PlannerEvent[]): PlannerBranch {
   const branch: PlannerBranch = {
-    edits: [], removedPlanningIds: new Set(), removedInputSequences: new Set(), prefixes: new Map(), replacementGoals: new Map(),
+    edits: [], removedPlanningIds: new Set(), removedInputSequences: new Set(), prefixes: new Map(), replacements: new Map(),
   };
   let nextPlanningId: string | undefined;
   for (let i = events.length - 1; i >= 0; i--) {
@@ -200,8 +207,8 @@ export function plannerBranch(events: readonly PlannerEvent[]): PlannerBranch {
         branch.prefixes.set(cut.prefix.planning_id, cut.prefix);
       }
     } else legacyEdit(events, i, edit, branch);
-    if (nextPlanningId && e.instruction !== undefined && !branch.replacementGoals.has(nextPlanningId)) {
-      branch.replacementGoals.set(nextPlanningId, e.instruction);
+    if (nextPlanningId && e.instruction !== undefined && !branch.replacements.has(nextPlanningId)) {
+      branch.replacements.set(nextPlanningId, { instruction: e.instruction, sequence: e.sequence });
     }
     branch.edits.push(edit);
   }

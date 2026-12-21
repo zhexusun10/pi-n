@@ -77,15 +77,6 @@ export function composePlanningOutput(ids: string[], segments: ReadonlyMap<strin
   }).join("\n");
 }
 
-export function cachedPlanningOutput(runId: string, ids: string[]): string {
-  const segments = new Map<string, TranscriptWindow>();
-  for (const id of ids) {
-    const window = transcriptFromCache(planningTranscriptCache.get(planningTranscriptKey(runId, id)));
-    if (window) segments.set(id, window);
-  }
-  return composePlanningOutput(ids, segments);
-}
-
 type CacheKind = "execution" | "planning";
 const readers = new Set<{ kind: CacheKind; key: string; controller: AbortController }>();
 

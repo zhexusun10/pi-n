@@ -123,7 +123,9 @@ Pi owns the active session tree. The Planner log writer records the original UTF
 
 The Run owns the relationship between that path and its events. `backend/src/model/planner_history.rs` records the removed attempts, input event sequences and optional retained log prefix in `planner_conversation_edited`. An edit can be superseded even if its replacement never started. Search includes the prefix boundary in its cache check. Publication filters inputs through the same branch. `src/lib/plannerHistory.ts` projects that record for transcript paging, pending cards and Markdown export. Full traces, accounting, the session tree and source logs retain all attempts.
 
-Older Runs may lack request metadata, offsets or branch records. Use a verified legacy receipt or a recorded timestamp when available. Only a legacy edit without a branch record can use display text to reconstruct the cut.
+`src/services/planningTranscript.ts` treats each retained prefix as a settled file. Its byte end identifies the mounted reader, cached pages and readiness state. Read backward from that end for raw text, summaries and cards. Hydration uses the original byte ranges. Only a named live attempt can continue reading past a cached end while waiting for the writer.
+
+Older Runs may lack request metadata, offsets or branch records. Use a verified legacy receipt or a recorded timestamp when available. Only a legacy edit without a branch record can use display text to reconstruct the cut. Markdown export resolves those log sources before collecting prompts, so removal of a whole attempt removes its goal and replacement event too. An inline edit retains the attempt’s opening.
 
 ### Session policies
 
@@ -157,6 +159,7 @@ Choose the case that exercises the changed boundary. For example, run `node scri
 | Deferred input identity | `scripts/prepared-host.test.mjs` | `prepared queue identities` |
 | Planner receipts and literal text | `scripts/pi-compat.test.ts`, `scripts/planner-user-turns.test.ts`, Rust backend library | `Planner stores the actual queued`, `confirmed legacy Planner steers` or `planner_steer_tracks_rpc` |
 | Planner history and export | `scripts/planner-branch.test.ts`, `scripts/sidebar-copy-prompt-ui.test.mjs`, Rust backend library | `a recorded Planner cut`, `Planner Markdown exports` or `editing_a_transformed_planner_steer` |
+| Planner paging after repeated edits | `scripts/transcript-cache.test.ts`, `scripts/conversation-planner-turns-ui.test.mjs` | `Planner prefix windows` or `Planner scrollback reads` |
 | Tool ownership at dispatch | `scripts/tool-result-policy.test.ts` | `changing Bash during` or `replacement Bash result` |
 | Inline and detached file observations | `scripts/workspace-tools.test.ts`, `scripts/pi-process-contract.test.mjs` | `Direct tool evidence finishes` or `background Bash keeps` |
 | Pi activation and workspace mapping | `scripts/workspace-tools.test.ts` | `workspace adapters respect Pi` or `workspace edit uses Pi` |

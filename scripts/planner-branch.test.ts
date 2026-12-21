@@ -111,6 +111,22 @@ test('Planner branch matches Pi follow-ups with a dynamic status prefix', () => 
   assert.doesNotMatch(activePlannerOutput(log, [{ old_instruction: 'later' }]), /old reply/);
 });
 
+test('legacy Planner replay removes only the selected goal source and keeps the source of an inline steer', () => {
+  const marker = (planningId: string, startOffset = 0) => JSON.stringify({ type: 'pi_n_planning_source', planningId, startOffset });
+  const turn = (timestamp: number, piNPlannerSteerId?: string) =>
+    JSON.stringify({ type: 'message_start', message: { role: 'user', content: 'again', timestamp, piNPlannerSteerId } });
+  const first = [marker('first'), turn(10), 'before'];
+  const next = [marker('replacement'), turn(30), 'after'];
+  const edit = { old_instruction: 'again', fromMessageTimestamp: 20, nextPlanningId: 'replacement' };
+  const replay = (middle: string[]) => activePlannerOutput([...first, ...middle, ...next].join('\n'), [edit]);
+  assert.equal(replay([marker('edited'), turn(20), 'old']), [...first, ...next].join('\n'));
+  assert.equal(replay([turn(20), 'old']), [...first, ...next].join('\n'));
+  for (const [start, steer] of [[500, undefined], [0, '55555555-5555-4555-8555-555555555555']] as const) {
+    const head = [marker('edited', start), 'prior reply'];
+    assert.equal(replay([...head, turn(20, steer), 'old']), [...first, ...head, ...next].join('\n'));
+  }
+});
+
 test('live Planner continuation does not replay the revision it is streaming', () => {
   const events = [
     { type: 'created', planning_id: 'initial', planning: { planningId: 'initial', createdAt: 100 } },

@@ -9,9 +9,10 @@ import { PlannerTranscript } from "../src/components/PlannerTranscript.tsx";
 import { ConversationBranches } from "../src/components/ConversationBranches.ts";
 import { parseTranscriptChunkLines, type ParseTranscriptChunkState } from "../src/services/transcriptParser.ts";
 import { FOLDED_CARD_HEIGHT } from "../src/services/transcriptLayout.ts";
-import { planningTranscriptCache } from "../src/components/PlanningActivity.tsx";
+import { planningTranscript } from "../src/services/planningTranscript.ts";
+import { plannerBranch } from "../src/lib/plannerHistory.ts";
 import { BoundedLruCache, utf8Bytes } from "../src/lib/BoundedLruCache.ts";
-import { cacheTranscriptWindow, cachedPlanningOutput, invalidateTranscriptCaches, planningTranscriptKey, registerTranscriptReader, transcriptFromCache } from "../src/services/transcriptCache.ts";
+import { cacheTranscriptWindow, planningTranscriptCache, invalidateTranscriptCaches, planningTranscriptKey, registerTranscriptReader, transcriptFromCache } from "../src/services/transcriptCache.ts";
 import type { Execution, TranscriptItem } from "../src/types.ts";
 import { splitPlanningSegments, freshSegmentState } from "../src/services/planningSegments.ts";
 import { finishTranscriptParseCacheLease, invalidateTranscriptParseCache, leaseTranscriptParseCache, readTranscriptParse, transcriptParseCache, writeTranscriptParse } from "../src/services/transcriptParseCache.ts";
@@ -295,10 +296,55 @@ test("Planner revisions are independently reused and scoped to their Conversatio
   planningTranscriptCache.clear();
   try {
     planningTranscriptCache.set(planningTranscriptKey("run", "p1"), { text: "first\n", offset: 6, complete: true });
-    assert.match(cachedPlanningOutput("run", ["p1", "p2"]), /first/);
-    assert.equal(cachedPlanningOutput("other", ["p1"]), "");
+    assert.match(planningTranscript("run", ["p1", "p2"]).cachedOutput(), /first/);
+    assert.equal(planningTranscript("other", ["p1"]).cachedOutput(), "");
     assert.equal(planningTranscriptCache.size, 1);
   } finally { planningTranscriptCache.clear(); }
+});
+
+test("Planner prefix windows keep raw offsets across projections, paging, card hydration and cache reuse", async () => {
+  const source = (end_offset: number) => planningTranscript("run", ["p1"], { livePlanningId: "p1", branch: plannerBranch([
+    { type: "planner_conversation_edited", planner_cut: { removed_planning_ids: [], removed_input_sequences: [],
+      prefix: { planning_id: "p1", request_id: "edited", end_offset } } },
+  ]) });
+  const original = runtimeService.getPlanningOutput;
+  const { signal } = new AbortController();
+  const cursors: (number | undefined)[] = [];
+  try {
+    runtimeService.getPlanningOutput = async (planningId, role, offset, _, tail, before, limit, mode) => {
+      assert.equal(tail, true);
+      assert.equal(offset, 0);
+      cursors.push(before);
+      return { planningId, role, startOffset: 0, nextOffset: before!, totalBytes: 800,
+        content: before ? "小" : "", running: true, complete: false, projection: String(mode) };
+    };
+    const transcript = source(500);
+    assert.equal(transcript.activeLiveId, undefined);
+    assert.equal(planningTranscript("run", ["p1"], { livePlanningId: "next" }).activeLiveId, undefined);
+    assert.equal(planningTranscript("run", ["p1", "next"], { livePlanningId: "next" }).activeLiveId, "next");
+    for (const projection of ["summary", "cards"] as const) {
+      const page = await transcript.read("p1", { signal, projection });
+      assert.deepEqual([page.totalBytes, page.nextOffset, page.complete, page.running], [500, 500, true, false]);
+      const older = await transcript.read("p1", { signal, projection, before: 120 });
+      assert.deepEqual([older.totalBytes, older.nextOffset, older.complete], [500, 120, false]);
+      transcript.store("p1", { text: page.content, start: 0, end: 500, total: 500, settled: true, projection });
+      assert.equal(source(500).cached("p1", projection)?.text, "小");
+      assert.equal(source(120).cached("p1", projection), null);
+      assert.equal(planningTranscript("run", ["p1"]).cached("p1", projection), null);
+    }
+    assert.equal((await source(0).read("p1", { signal, projection: "cards" })).totalBytes, 0);
+    assert.equal((await transcript.read("p1", { signal, before: 700 })).nextOffset, 500);
+    assert.deepEqual(cursors, [500, 120, 500, 120, 0, 500]);
+    await assert.rejects(transcript.hydrate("p1", [[455, 505]], signal));
+    runtimeService.getPlanningOutput = async (planningId, role) => ({ planningId, role, startOffset: 500,
+      nextOffset: 800, totalBytes: 800, content: "abandoned", running: false, complete: true, projection: "cards" });
+    await assert.rejects(transcript.read("p1", { signal, projection: "cards" }));
+    invalidateTranscriptCaches("run");
+    assert.equal(transcript.initial("p1", true), null);
+  } finally {
+    runtimeService.getPlanningOutput = original;
+    planningTranscriptCache.clear();
+  }
 });
 
 test("raw Worker stdout cannot hide a saved final assistant message", () => {

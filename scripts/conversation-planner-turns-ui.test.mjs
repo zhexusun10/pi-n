@@ -380,6 +380,51 @@ test("a live Planner turn keeps the node conversation the reader opened", { time
   }
 });
 
+test("Planner scrollback reads the retained end and invalidates it on an earlier edit of the same log", { timeout: 30_000 }, async () => {
+  const user = text => line({ type: "message_end", message: { role: "user", content: [{ type: "text", text }] } });
+  const opening = user("Initial task") + assistant("保留的第一条答复");
+  const retained = opening + user("rewritten input") + assistant("SECOND_REPLY");
+  const data = Buffer.from(retained + assistant("ABANDONED_TAIL"));
+  const ends = [Buffer.byteLength(retained), Buffer.byteLength(opening)];
+  const reads = [];
+  const { context, page, errors } = await newPage(route => {
+    const body = route.request().postDataJSON();
+    if (body.planningId !== "cut-log") return route.fulfill({ json: { result: {} } });
+    reads.push(body);
+    const end = body.before ?? data.length;
+    // Model a long abandoned suffix filling the unbounded tail page.
+    const start = body.tail && end === data.length ? ends[0] : body.offset;
+    return route.fulfill({ json: { result: { planningId: body.planningId, role: "planner",
+      content: data.subarray(start, end).toString(), startOffset: start, nextOffset: end,
+      totalBytes: data.length, complete: end === data.length, running: false, projection: body.projection } } });
+  });
+  try {
+    await page.goto(`${ui.origin}/__workspace-footer?mode=planner`, { waitUntil: "domcontentloaded" });
+    await page.waitForFunction(() => !!window.audit?.setBatchSnapshot);
+    for (let i = 0; i < ends.length; i++) {
+      const requested = page.waitForRequest(req => req.url().endsWith("/get_planning_output") && req.postDataJSON()?.planningId === "cut-log");
+      await page.evaluate(positions => window.audit.setBatchSnapshot({
+        phase: "awaiting_approval", planningId: "cut-log", planning: { planningId: "cut-log", roles: {} },
+        events: [{ type: "created", sequence: 1, timestamp: 1, planning_id: "cut-log" },
+          ...positions.map((end_offset, index) => ({
+            type: "planner_conversation_edited", sequence: 2 + index, timestamp: 2 + index,
+            old_instruction: "unavailable", instruction: "different", planner_cut: {
+              removed_planning_ids: [], removed_input_sequences: [], prefix: { planning_id: "cut-log", request_id: "s" + index, end_offset },
+            },
+          }))],
+      }), ends.slice(0, i + 1));
+      const body = (await requested).postDataJSON();
+      assert.equal(body.before, ends[i]);
+      assert.equal(body.tail, true);
+      await page.getByText("保留的第一条答复", { exact: true }).waitFor();
+      await page.getByText("SECOND_REPLY", { exact: true }).waitFor({ state: i ? "detached" : "visible" });
+      assert.equal(await page.getByText("ABANDONED_TAIL", { exact: true }).count(), 0);
+    }
+    assert.deepEqual(reads.map(body => body.before), ends);
+    assert.deepEqual(errors, []);
+  } finally { await context.close(); }
+});
+
 test("actual App reopening Planner history does not move cached follow-ups past newer replies", { timeout: 45_000 }, async () => {
   const config = { repository: "/mock/planner-order", model: "test/model", thinkingLevel: "medium", maxParallel: 2, maxFeedback: 3, autoApprove: false };
   const empty = { runId: "", config: null, originalGoal: "", graph: { nodes: [], edges: [] }, nodes: {},

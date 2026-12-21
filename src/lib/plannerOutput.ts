@@ -113,7 +113,12 @@ export function activePlannerOutput(
       ?? (occurrence && lacksConflictingTimestamp(occurrence) ? occurrence : undefined)
       ?? textual.find(item => !removed[item.line] && lacksConflictingTimestamp(item));
     if (row) {
-      if (!removed[row.line]) removed.fill(true, row.line, resume);
+      // If the selected row opens a complete revision, remove its source
+      // marker too. Otherwise a fallback prompt or Markdown export can revive
+      // the abandoned goal. A partial tail or an inline steer cannot prove it.
+      const opens = !row.steerId && segments.some(segment => segment.line === row.segmentStart && segment.startOffset === 0)
+        && candidates.find(item => item.segmentStart === row.segmentStart) === row;
+      if (!removed[row.line]) removed.fill(true, opens ? row.segmentStart : row.line, resume);
       continue;
     }
     // A paged window can contain only the later abandoned turns. Cut from the

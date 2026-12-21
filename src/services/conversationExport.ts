@@ -1,6 +1,6 @@
-import type { Snapshot } from "../types";
+import type { PlanningSummary, Snapshot } from "../types";
 import { t } from "../i18n";
-import { plannerBranch, plannerTurnIds, reviewPlanningIds, type PlannerBranch } from "../lib/plannerHistory";
+import { plannerBranch, plannerReplayEdits, plannerTurnIds, reviewPlanningIds, type PlannerBranch } from "../lib/plannerHistory";
 import { activePlannerOutput } from "../lib/plannerOutput";
 import { plannerDeliveries, withdrawnSteerSequences } from "../lib/steerDelivery";
 import { splitPlanningSegments } from "./planningSegments";
@@ -47,8 +47,9 @@ function humanTurns(snapshot: Snapshot, transferred: boolean, history: PlannerBr
   const nodeFilters = new Map<string, ReturnType<typeof activeNodeEventFilter>>();
   const seenPlanning = new Set<string>();
   for (const e of snapshot.events) {
+    const owner = e.planning_id || e.planning?.planningId;
     if (history.removedInputSequences.has(e.sequence) ||
-      (e.planning && history.removedPlanningIds.has(e.planning.planningId)) ||
+      (owner && history.removedPlanningIds.has(owner)) ||
       (e.type === "steered" && withdrawnSequences.has(e.sequence)) ||
       (e.type === "planner_steer_submitted" && e.request_id && deliveries.get(e.request_id)?.status === "withdrawn")) continue;
     if (e.planning?.goal && !review.has(e.planning.planningId) && !seenPlanning.has(e.planning.planningId)) {
@@ -56,7 +57,7 @@ function humanTurns(snapshot: Snapshot, transferred: boolean, history: PlannerBr
       // is always a separate instruction, even if the text is repeated.
       // The edit event already supplies the replacement instruction.
       if ((transferred || seenPlanning.size || e.planning.goal !== snapshot.originalGoal) &&
-        history.replacementGoals.get(e.planning.planningId) !== e.planning.goal) {
+        history.replacements.get(e.planning.planningId)?.instruction !== e.planning.goal) {
         turns.push({ text: e.planning.goal, time: e.timestamp });
       }
       seenPlanning.add(e.planning.planningId);
@@ -75,15 +76,64 @@ function humanTurns(snapshot: Snapshot, transferred: boolean, history: PlannerBr
   return turns.map(turn => ({ ...turn, text: stripLeadingAttachmentPrefix(turn.text).trim() })).filter(turn => turn.text);
 }
 
+async function plannerExport(snapshot: Snapshot, trace: boolean) {
+  const history = trace ? undefined : plannerBranch(snapshot.events);
+  const receipts = trace ? undefined : legacyPlannerReceipts(snapshot.events);
+  const ids = new Set(plannerTurnIds(snapshot.events));
+  const latest = snapshot.planningId || snapshot.planning?.planningId;
+  if (latest) ids.add(latest);
+  const summaries = new Map<string, PlanningSummary>();
+  for (const { planning } of snapshot.events) {
+    if (!planning) continue;
+    if (!summaries.has(planning.planningId)) summaries.set(planning.planningId, planning);
+    if (trace && planning.roles?.planner) ids.add(planning.planningId);
+  }
+  const starts = new Map<string, number>();
+  const serial = deduceRouteType(snapshot) === "serial";
+  for (const id of ids) {
+    if (history?.removedPlanningIds.has(id)) continue;
+    const planning = summaries.get(id) ?? snapshot.planning;
+    // The serial router also issues planning IDs, without creating a Planner transcript.
+    if (serial && !planning?.roles?.planner) continue;
+    starts.set(id, planning?.createdAt ?? 0);
+  }
+  const read = (id: string) => readLog(async (offset, limit) => {
+    const page = await runtimeService.getPlanningOutput(id, "planner", offset, undefined, false, undefined, limit);
+    if (page.planningId !== id || page.role !== "planner") throw new Error(t("执行记录与请求不匹配"));
+    return page;
+  }, history?.prefixes.get(id)?.end_offset);
+
+  const edits = plannerReplayEdits(history);
+  if (!history || !edits.length) return { history, receipts, starts, read };
+
+  // Before cuts were recorded, a timestamp or occurrence could only be
+  // resolved from neighbouring logs. Resolve those sources before emitting
+  // any prompts so the selected branch owns both halves of each turn.
+  const parts: string[] = [];
+  for (const planningId of starts.keys()) {
+    parts.push(JSON.stringify({ type: "pi_n_planning_source", planningId, startOffset: 0 }), await read(planningId));
+  }
+  const active = activePlannerOutput(parts.join("\n"), edits, { planningIds: [...starts.keys()], receipts });
+  const selected = new Map(splitPlanningSegments(active)?.map(({ source, text }) => [source, text]));
+  for (const id of starts.keys()) {
+    if (selected.has(id)) continue;
+    starts.delete(id);
+    history.removedPlanningIds.add(id);
+    const sequence = history.replacements.get(id)?.sequence;
+    if (sequence !== undefined) history.removedInputSequences.add(sequence);
+  }
+  return { history, receipts, starts, read: (id: string) => selected.get(id)! };
+}
+
 async function renderConversation(id: string, trace: boolean) {
   const snapshot = await runtimeService.exportHistory(id);
   if (snapshot.runId !== id) throw new Error(t("执行记录与请求不匹配"));
   const branch = snapshot.events.find(event => event.type === "conversation_branched");
   const inheritedId = branch?.execution_id;
   const transferred = branch?.planner_history_bytes !== undefined;
-  const history = trace ? undefined : plannerBranch(snapshot.events);
+  const planners = await plannerExport(snapshot, trace);
+  const { history, receipts } = planners;
   const turns = history ? humanTurns(snapshot, transferred, history) : [];
-  const receipts = trace ? undefined : legacyPlannerReceipts(snapshot.events);
   const messages = turns.map(({ text, time }) => ({ role: "User", text: ambientHookSummary(text), time }));
   // The Direct header isn't a receipt for a later Planner reply.
   const remaining = transferred ? turns.filter(turn => turn.time !== 0) : [...turns];
@@ -120,35 +170,8 @@ async function renderConversation(id: string, trace: boolean) {
   if (inheritedId && branch?.planner_history_bytes !== undefined) {
     add("execution", inheritedId, await readExecution(inheritedId, branch.planner_history_bytes), branch.timestamp);
   }
-  const planners = new Set(plannerTurnIds(snapshot.events));
-  if (snapshot.planningId || snapshot.planning?.planningId) planners.add((snapshot.planningId || snapshot.planning?.planningId)!);
-  if (trace) {
-    for (const event of snapshot.events) if (event.planning?.roles?.planner) planners.add(event.planning.planningId);
-  }
-  // Old edits need the neighbouring turns to locate their cut. Current
-  // edits can stream each retained file separately up to its saved cursor.
-  const replay = history?.edits.some(edit => !edit.cut || (edit.cut.prefix && edit.cut.prefix.end_offset === undefined));
-  const parts: string[] = [];
-  const starts = new Map<string, number>();
-  for (const planningId of planners) {
-    if (history?.removedPlanningIds.has(planningId)) continue;
-    const planning = snapshot.events.find(e => e.planning?.planningId === planningId)?.planning ?? snapshot.planning;
-    // The serial router also issues planning IDs, without creating a planner transcript.
-    if (deduceRouteType(snapshot) === "serial" && !planning?.roles?.planner) continue;
-    const content = await readLog(async (offset, limit) => {
-      const page = await runtimeService.getPlanningOutput(planningId, "planner", offset, undefined, false, undefined, limit);
-      if (page.planningId !== planningId || page.role !== "planner") throw new Error(t("执行记录与请求不匹配"));
-      return page;
-    }, history?.prefixes.get(planningId)?.end_offset);
-    if (!replay) add("planner", planningId, content, planning?.createdAt ?? 0);
-    else {
-      starts.set(planningId, planning?.createdAt ?? 0);
-      parts.push(JSON.stringify({ type: "pi_n_planning_source", planningId, startOffset: 0 }), content);
-    }
-  }
-  if (replay && history) {
-    const active = activePlannerOutput(parts.join("\n"), history.edits, { planningIds: [...starts.keys()], receipts });
-    for (const { source, text } of splitPlanningSegments(active) ?? []) add("planner", source, text, starts.get(source) ?? 0);
+  for (const [planningId, time] of planners.starts) {
+    add("planner", planningId, await planners.read(planningId), time);
   }
   const attempts: ConversationExecution[] = trace ? [...snapshot.executions] :
     [...new Set(snapshot.executions.map(exec => exec.node))].flatMap(node => nodeConversationExecutions(snapshot, node));

@@ -6,8 +6,7 @@ import type {
   ChatMessage, Config, Execution, ImageAttachment, PlanRouteType, PlanningSummary,
   RuntimeActivity, SessionContext, Snapshot, TokenUsage, TranscriptItem, WorkspaceDirectory,
 } from "../../../types";
-import type { LegacyPlannerReceipts } from "../../../services/plannerText";
-import type { PlannerEdit } from "../../../lib/plannerHistory";
+import type { PlanningTranscript } from "../../../services/planningTranscript";
 import { openingEditTime } from "../../../services/conversationBranch";
 import type { ViewScrollState } from "../../../services/conversationScroll";
 import type { PlannerStreamState } from "../../../services/plannerStream";
@@ -42,7 +41,6 @@ export interface MainConversationViewProps {
   effectiveRouteType: PlanRouteType;
   currentRunKey: string;
   conversationViewKey: string;
-  transcriptRunId: string;
   isPlanning: boolean;
   plannerStream: PlannerStreamState;
   failedPlanning?: PlanningSummary | null;
@@ -105,14 +103,11 @@ export interface MainConversationViewProps {
   ) => void;
   plannerMessages: ChatMessage[];
   plannerFollowUps: readonly ChatMessage[];
-  savedPlannerIds: string[];
-  savedPlannerKey: string;
   savedPlannerViewKey: string;
   useSavedPlanner: boolean;
   savedPlannerShowsUserTurns: boolean;
   skipFirstPersistedTurn: boolean;
   plannerActivityRunning: boolean;
-  livePlanningId?: string;
   reviewPlannerIds: Set<string>;
   plannerSourceFallbacks: Map<string, ChatMessage[]>;
   plannerRowHeightsRef: MutableRefObject<Map<string, number>>;
@@ -123,8 +118,7 @@ export interface MainConversationViewProps {
   setReadySavedPlannerKey: (key: string) => void;
   setReadySavedPlannerViewKey: (key: string) => void;
   setSavedPlannerRecord: React.Dispatch<React.SetStateAction<{ key: string; text: string; hasLatestOutput: boolean }>>;
-  plannerEdits: PlannerEdit[];
-  plannerReceipts?: LegacyPlannerReceipts;
+  plannerTranscript: PlanningTranscript;
   renderLivePlanner: boolean;
   livePlannerItems: TranscriptItem[];
   displayedLivePlannerItems: TranscriptItem[];
@@ -175,7 +169,6 @@ export const MainConversationView: React.FC<MainConversationViewProps> = ({
   effectiveRouteType,
   currentRunKey,
   conversationViewKey,
-  transcriptRunId,
   isPlanning,
   plannerStream,
   failedPlanning,
@@ -229,14 +222,11 @@ export const MainConversationView: React.FC<MainConversationViewProps> = ({
   handleInlineUserTurns,
   plannerMessages,
   plannerFollowUps,
-  savedPlannerIds,
-  savedPlannerKey,
   savedPlannerViewKey,
   useSavedPlanner,
   savedPlannerShowsUserTurns,
   skipFirstPersistedTurn,
   plannerActivityRunning,
-  livePlanningId,
   reviewPlannerIds,
   plannerSourceFallbacks,
   plannerRowHeightsRef,
@@ -247,8 +237,7 @@ export const MainConversationView: React.FC<MainConversationViewProps> = ({
   setReadySavedPlannerKey,
   setReadySavedPlannerViewKey,
   setSavedPlannerRecord,
-  plannerEdits,
-  plannerReceipts,
+  plannerTranscript,
   renderLivePlanner,
   livePlannerItems,
   displayedLivePlannerItems,
@@ -294,8 +283,9 @@ export const MainConversationView: React.FC<MainConversationViewProps> = ({
   const firstEvent = state.events[0];
   const header = plannerMessages[0];
   const hasPlannerHeader = Boolean(header?.text || header?.images?.length || header?.files?.length);
-  const plannerEditTime = React.useMemo(() => plannerEdits.length
-    ? openingEditTime(state.events, "planner_conversation_edited") : undefined, [plannerEdits, state.events]);
+  const { planningIds: savedPlannerIds, key: savedPlannerKey } = plannerTranscript;
+  const plannerEditTime = React.useMemo(() => plannerTranscript.edits.length
+    ? openingEditTime(state.events, "planner_conversation_edited") : undefined, [plannerTranscript, state.events]);
   const openingTime = inherited?.opening_timestamp ?? firstEvent?.planning?.createdAt ??
     (firstEvent && ["planning_started", "created", "routed"].includes(firstEvent.type)
       ? firstEvent.timestamp : plannerTurnHistory[0]?.createdAt);
@@ -499,12 +489,9 @@ export const MainConversationView: React.FC<MainConversationViewProps> = ({
                 style={!useSavedPlanner ? { position: "absolute", left: 0, right: 0, top: 0, height: 0, overflow: "hidden", visibility: "hidden", pointerEvents: "none" } : undefined}
               >
                 <PlanningActivity
-                  runId={transcriptRunId}
-                  planningIds={savedPlannerIds}
+                  transcript={plannerTranscript}
                   showUserTurns={savedPlannerShowsUserTurns}
                   skipFirstUser={hasPlannerHeader && skipFirstPersistedTurn}
-                  running={plannerActivityRunning}
-                  livePlanningId={livePlanningId}
                   dividerSources={reviewPlannerIds}
                   sourceUserFallbacks={plannerSourceFallbacks}
                   rowHeights={plannerRowHeightsRef.current}
@@ -523,7 +510,6 @@ export const MainConversationView: React.FC<MainConversationViewProps> = ({
                   cardsCollapsed={effectiveCardsCollapsed}
                   cardsTransition={useSavedPlanner ? cardsTransition : "idle"}
                   staged={!useSavedPlanner}
-                  edits={plannerEdits} plannerReceipts={plannerReceipts}
                   onEditUser={onEditMessageSubmit ? (text, replacement, { images, piMessageTimestamp, plannerSteerId }, editedImages) =>
                     onEditMessageSubmit({
                       id: `planner-history-${plannerSteerId ?? piMessageTimestamp ?? text}`, role: "user", parentId: null,

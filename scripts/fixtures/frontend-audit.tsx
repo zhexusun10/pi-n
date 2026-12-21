@@ -20,9 +20,10 @@ import { VirtualizedTranscript } from "../../src/components/VirtualizedTranscrip
 import { VirtualizedList } from "../../src/components/VirtualizedList";
 import { TranscriptHistoryStatus } from "../../src/components/TranscriptHistoryStatus";
 import { ExecutionTranscript as CurrentExecutionTranscript, executionTranscriptCache } from "../../src/components/ExecutionTranscript";
-import { PlanningActivity, planningTranscriptCache } from "../../src/components/PlanningActivity";
+import { PlanningActivity } from "../../src/components/PlanningActivity";
 import { useConversationTranscriptCache } from "../../src/hooks/useConversationTranscriptCache";
-import { cachedPlanningOutput, invalidateTranscriptCaches, planningTranscriptKey } from "../../src/services/transcriptCache";
+import { planningTranscript } from "../../src/services/planningTranscript";
+import { planningTranscriptCache, invalidateTranscriptCaches, planningTranscriptKey } from "../../src/services/transcriptCache";
 import { GraphWorkbench as CurrentGraphWorkbench } from "../../src/components/views/GraphWorkbench";
 import { tokens } from "../../src/tokens";
 import { closeThinkingItems, finalizeThinkingItems, updateThinkingItems } from "../../src/services/thinkingTranscript";
@@ -172,7 +173,7 @@ function TranscriptFixture() {
 
 function PlannerTranscriptFixture() {
   return <div className="initial-query-scroll" data-transcript-scroll style={{ height: 300, overflowY: "auto" }}>
-    <PlanningActivity planningIds={["planner-tool-plan"]} showUserTurns running />
+    <PlanningActivity transcript={planningTranscript("", ["planner-tool-plan"], { livePlanningId: "planner-tool-plan" })} showUserTurns />
   </div>;
 }
 
@@ -269,10 +270,11 @@ function HistoryRegressionFixture() {
   audit.selectHistory = setView;
   audit.setRunning = setRunning;
   audit.cachedExecution = () => executionTranscriptCache.get("regression:worker");
+  const transcript = planningTranscript("regression", planningIds, { livePlanningId: running ? planningIds.at(-1) : undefined });
   audit.setPlanningIds = setPlanningIds;
   audit.cachedPlanning = () => {
     const latest = planningTranscriptCache.get(planningTranscriptKey("regression", planningIds.at(-1)!));
-    return latest ? { ...latest, text: cachedPlanningOutput("regression", planningIds) } : undefined;
+    return latest ? { ...latest, text: transcript.cachedOutput() } : undefined;
   };
   audit.planningCacheKeys = () => [...planningTranscriptCache.keys()];
   audit.deleteConversation = () => invalidateTranscriptCaches("regression");
@@ -292,8 +294,7 @@ function HistoryRegressionFixture() {
     <div style={{ height: headingHeight, flexShrink: 0 }}>Conversation heading and task above the transcript</div>
     {view === "node" && <ExecutionTranscript runId="regression" execution={{ id: "worker", node: "worker", status: running ? "running" : "failed",
       output: "", outputBytes: 0, startedAt: 1, completedAt: running ? null : 2 } as any} onInitialOutputReady={ready} />}
-    {view === "planner" && <PlanningActivity runId="regression" planningIds={planningIds} running={running}
-      livePlanningId={running ? planningIds.at(-1) : undefined} showUserTurns onReady={ready} />}
+    {view === "planner" && <PlanningActivity transcript={transcript} showUserTurns onReady={ready} />}
     {footerHeight > 0 && <div style={{ height: footerHeight }}>Graph summary below the transcript</div>}
   </div>;
 }

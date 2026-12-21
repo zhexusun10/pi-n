@@ -3,9 +3,9 @@ import type { ChatMessage, PlanRouteType, PlanningSummary, Snapshot, TranscriptI
 import { deduceRouteType } from "../../../services/executionRoute";
 import type { PlannerStreamState } from "../../../services/plannerStream";
 import { settleInterruptedItems } from "../../../services/transcriptSettle";
-import { activePlannerOutput, plannerOutputStartsAtActiveGoal } from "../../../lib/plannerOutput";
+import { plannerOutputStartsAtActiveGoal } from "../../../lib/plannerOutput";
 import { plannerBranch, plannerHistoryIds, reviewPlanningIds } from "../../../lib/plannerHistory";
-import { cachedPlanningOutput } from "../../../services/transcriptCache";
+import { planningTranscript } from "../../../services/planningTranscript";
 import {
   firstPlannerUserIsSteer,
   plannerHistoryMessageSources,
@@ -97,16 +97,24 @@ export function usePlannerConversationState({
     representedIds: plannerStream.representedPlanningIds,
   }).filter(id => id !== interruptedLivePlanningId), [branch, routeType, isPlanning, backgroundReview, recoveredPlanningId, state.events, savedPlannerId, showLivePlanner, plannerStream.isContinuation, plannerStream.representedPlanningIds, interruptedLivePlanningId]);
   const plannerReceipts = useMemo(() => legacyPlannerReceipts(state.events), [state.events]);
-  const plannerEdits = branch.edits;
+  const plannerActivityRunning = isPlanning || !!recoveredPlanningId;
+  // The persisted running summary is the most recent turn. A foreground
+  // Planner that has not emitted it yet must not borrow a previous turn's ID.
+  const livePlanningId = plannerActivityRunning
+    ? (isPlanning && followingLog) || (state.planning?.status === "running" ? state.planning.planningId : recoveredPlanningId)
+    : undefined;
+  const transcript = useMemo(() => planningTranscript(transcriptRunId, savedPlannerIds, {
+    branch, receipts: plannerReceipts, livePlanningId,
+  }), [transcriptRunId, savedPlannerIds, branch, plannerReceipts, livePlanningId]);
   // A post-task review continues this Planner conversation as a new section:
   // the saved replay separates its durable output from the graph's turns.
   const reviewPlannerIds = useMemo(() => reviewPlanningIds(state.events), [state.events]);
-  const savedPlannerKey = savedPlannerIds.join(":");
+  const savedPlannerKey = transcript.key;
   const [readySavedPlannerKey, setReadySavedPlannerKey] = useState("");
   const [readySavedPlannerViewKey, setReadySavedPlannerViewKey] = useState("");
   const [savedPlannerRecord, setSavedPlannerRecord] = useState({ key: "", text: "", hasLatestOutput: false });
-  const savedPlannerOutput = savedPlannerRecord.key === savedPlannerKey ? savedPlannerRecord.text
-    : cachedPlanningOutput(transcriptRunId, savedPlannerIds);
+  const activeSavedPlannerOutput = useMemo(() => savedPlannerRecord.key === savedPlannerKey ? savedPlannerRecord.text
+    : transcript.cachedOutput(), [savedPlannerRecord, savedPlannerKey, transcript]);
   const plannerMessages = useMemo(() => effectiveMessages.filter((msg) => !msg.node || msg.node === "planner"), [effectiveMessages]);
   // Local messages can outlive this mount, while history initially loads only
   // the newest pages. Keep a known follow-up with its own revision rather than
@@ -133,12 +141,6 @@ export function usePlannerConversationState({
       return message ? { ...item, images: message.images ?? item.images, files: message.files } : item;
     });
   }, [plannerStream.items, plannerMessages]);
-  const plannerActivityRunning = isPlanning || !!recoveredPlanningId;
-  // The persisted running summary is the most recent turn. A foreground
-  // Planner that has not emitted it yet must not borrow a previous turn's ID.
-  const livePlanningId = plannerActivityRunning
-    ? (isPlanning && followingLog) || (state.planning?.status === "running" ? state.planning.planningId : recoveredPlanningId)
-    : undefined;
   // Stale live rows outlive a dropped stream. Once this browser no longer owns
   // a live turn, an unterminated call can only have been interrupted; never
   // leave its spinner running forever while saved history is still loading.
@@ -149,18 +151,14 @@ export function usePlannerConversationState({
   // rendered as the conversation header. A header-only conversation still has
   // one persisted turn, so this must not short-circuit to an empty list or the
   // replay renders the goal a second time.
-  const activeSavedPlannerOutput = useMemo(
-    () => activePlannerOutput(savedPlannerOutput, plannerEdits, { firstPlanningId: savedPlannerIds[0], planningIds: savedPlannerIds, receipts: plannerReceipts }),
-    [savedPlannerOutput, plannerEdits, savedPlannerIds, plannerReceipts],
-  );
   const persistedTurnHistory = useMemo(() => plannerUserTurns(activeSavedPlannerOutput, plannerReceipts), [activeSavedPlannerOutput, plannerReceipts]);
   // Only hide an optimistic turn when the transcript really replays that turn.
   // A partial window that starts at a steer keeps the header out of history, so
   // skipping its first row would drop the user's message instead of a duplicate.
   const firstPersistedUserIsSteer = useMemo(() => firstPlannerUserIsSteer(activeSavedPlannerOutput, plannerReceipts), [activeSavedPlannerOutput, plannerReceipts]);
   const historyStartsAtBeginning = useMemo(
-    () => plannerOutputStartsAtActiveGoal(activeSavedPlannerOutput, savedPlannerIds[0], plannerEdits),
-    [activeSavedPlannerOutput, savedPlannerIds, plannerEdits],
+    () => plannerOutputStartsAtActiveGoal(activeSavedPlannerOutput, savedPlannerIds[0], branch.edits),
+    [activeSavedPlannerOutput, savedPlannerIds, branch],
   );
   // After a transfer the first Planner prompt is always a follow-up, even
   // if its text is identical to the original Direct request.
@@ -239,11 +237,8 @@ export function usePlannerConversationState({
     showLivePlanner,
     plannerTurnHistory,
     showPlannerDetails,
-    savedPlannerIds,
-    plannerEdits,
-    plannerReceipts,
+    plannerTranscript: transcript,
     reviewPlannerIds,
-    savedPlannerKey,
     readySavedPlannerKey,
     setReadySavedPlannerKey,
     readySavedPlannerViewKey,
@@ -254,7 +249,6 @@ export function usePlannerConversationState({
     plannerSourceFallbacks,
     livePlannerItems,
     plannerActivityRunning,
-    livePlanningId,
     displayedLivePlannerItems,
     skipFirstPersistedTurn,
     effectiveRouteType,

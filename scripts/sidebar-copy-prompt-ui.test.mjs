@@ -443,9 +443,16 @@ test("Planner Markdown exports the selected branch while raw traces retain the f
         prefix: { planning_id: "first", request_id: edited, end_offset: Buffer.byteLength(prefix) } } },
     { type: "graph_revised", planning: attempt("next", "replacement", 7) },
   ].map((e, index) => ({ sequence: index + 1, timestamp: index + 1, ...e }));
+  const legacy = [events[0], {
+    type: "planner_conversation_edited", sequence: 4, timestamp: 4, instruction: "abandoned turn", old_instruction: "missing",
+  }, events[4], {
+    ...events[5], old_instruction: "abandoned turn", planner_cut: undefined, from_message_timestamp: 5,
+  }, events[6]];
   const { context, page, errors, calls } = await openApp(async (route, command, body) => {
     let result;
-    if (command === "history" && body.runId === "edited") result = { ...snapshot("edited", "Original"), planType: "graph", events };
+    if (command === "history" && ["edited", "legacy"].includes(body.runId)) {
+      result = { ...snapshot(body.runId, "Original"), planType: "graph", events: body.runId === "edited" ? events : legacy };
+    }
     else if (command === "get_planning_output") {
       const data = Buffer.from(logs[body.planningId]);
       const content = data.subarray(body.offset, body.offset + body.limit);
@@ -455,9 +462,9 @@ test("Planner Markdown exports the selected branch while raw traces retain the f
     await route.fulfill({ json: { result } }); return true;
   });
   try {
-    const download = async format => {
+    const download = async (format, id = "edited") => {
       const file = page.waitForEvent("download");
-      await page.evaluate(async format => (await import("/src/services/conversationExport.ts")).exportConversation("edited", format), format);
+      await page.evaluate(async args => (await import("/src/services/conversationExport.ts")).exportConversation(...args), [id, format]);
       const chunks = [];
       for await (const chunk of await (await file).createReadStream()) chunks.push(chunk);
       return Buffer.concat(chunks).toString();
@@ -469,6 +476,10 @@ test("Planner Markdown exports the selected branch while raw traces retain the f
     assert.ok(!calls.some(c => c.command === "get_planning_output" && c.body.planningId === "dropped"));
     const trace = JSON.parse(await download("trace")).conversations[0];
     assert.deepEqual(Object.fromEntries(trace.logs.map(({ id, content }) => [id, content])), logs);
+    const previous = await download("markdown", "legacy");
+    assert.doesNotMatch(previous, /abandoned turn|obsolete answer/);
+    assert.match(previous, /Original.*保留这条答复.*replacement.*new answer/s);
+    assert.equal(previous.match(/replacement/g).length, 1);
     assert.deepEqual(errors, []);
   } finally { await context.close(); }
 });

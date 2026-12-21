@@ -209,14 +209,15 @@ export const GraphWorkbench: React.FC<GraphWorkbenchProps> = React.memo(function
       storageKey: hasGraphPane ? SPLIT_RATIO_STORAGE_KEY : CHANGES_SPLIT_RATIO_STORAGE_KEY,
       defaultRatio: hasGraphPane ? DEFAULT_SPLIT_RATIO : DEFAULT_CHANGES_SPLIT_RATIO,
     });
+  const { planningIds: savedPlannerIds, key: savedPlannerKey } = planner.plannerTranscript;
   const viewport = useConversationViewport({
     state, conversationViewKey, currentRunKey, selected, hasSelectedNode: !!selectedNode, isUnrunNode, isPlanning,
     failureNoticeKey: planningFailure ? `${failedPlanning?.planningId}:${planningFailure}` : "",
     hidePlannerResultCards: planner.hidePlannerResultCards, plannerStream, effectiveMessages, execution: node.execution,
     foregroundExecution: routeType === "serial" ? serial.serialExecution
-      : selectedNode || planner.savedPlannerIds.length ? attempts.at(-1) : planner.transferLog,
-    routeType, showExecutionRecords, showExecutionOverview, savedPlannerCount: planner.savedPlannerIds.length,
-    savedPlannerKey: planner.savedPlannerKey, useSavedPlanner: planner.useSavedPlanner,
+      : selectedNode || savedPlannerIds.length ? attempts.at(-1) : planner.transferLog,
+    routeType, showExecutionRecords, showExecutionOverview, savedPlannerCount: savedPlannerIds.length,
+    savedPlannerKey, useSavedPlanner: planner.useSavedPlanner,
     readySavedPlannerViewKey, extendsReadyPlannerHistory,
     cardsCollapsed, layout: { showRightPane, isResizing, reduceMotion },
   });
@@ -330,7 +331,7 @@ export const GraphWorkbench: React.FC<GraphWorkbenchProps> = React.memo(function
                 (!!selectedMerger && !node.selectedMergerRunning && !selectedMergerContinuable)} />
           ) : (
             <MainConversationView {...conversation} {...viewport.main} {...serial} {...planner} {...controls.main}
-              repoInfo={props.repoInfo} envOverrides={envOverrides} transcriptRunId={transcriptRunId}
+              repoInfo={props.repoInfo} envOverrides={envOverrides}
               isPlanning={isPlanning} plannerStream={plannerStream} failedPlanning={failedPlanning} isUnrunNode={isUnrunNode}
               isMainViewCompacting={serial.isMainViewWorking && ((showLivePlanner && plannerStream.compacting) || plannerHistoryCompacting)}
               compactingAttempts={compactingAttempts} setPlannerHistoryCompacting={setPlannerHistoryCompacting}

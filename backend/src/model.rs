@@ -7,7 +7,7 @@ mod feedback;
 mod metrics;
 mod planner_history;
 pub use delivery::DeliveryStatus;
-pub(crate) use delivery::{DeliveryKey, DeliveryTarget};
+pub(crate) use delivery::{DeliveryKey, DeliveryTarget, SteerWithdrawals};
 pub use failure::{ExecutionFailure, FailureKind};
 pub(crate) use planner_history::{PlannerBranch, PlannerEditTarget};
 pub use planner_history::{PlannerCut, PlannerPrefix};
@@ -1728,18 +1728,6 @@ impl Snapshot {
             !self.events.iter().any(|event| event.sequence == message.sequence
                 && matches!(&event.kind, EventKind::NodeMessaged { node, queued: true, .. } if node == name))
         }))
-    }
-
-    pub(crate) fn withdrawn_steer_sequences(&self) -> BTreeSet<i64> {
-        self.events
-            .iter()
-            .flat_map(|event| match &event.kind {
-                EventKind::SteersWithdrawn {
-                    message_sequences, ..
-                } => message_sequences.iter().copied(),
-                _ => [].iter().copied(),
-            })
-            .collect()
     }
 
     /// A DAG owns only the inputs of current repairs. Historical batch runs

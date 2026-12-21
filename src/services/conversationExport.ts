@@ -2,7 +2,7 @@ import type { Snapshot } from "../types";
 import { t } from "../i18n";
 import { plannerBranch, plannerTurnIds, reviewPlanningIds, type PlannerBranch } from "../lib/plannerHistory";
 import { activePlannerOutput } from "../lib/plannerOutput";
-import { plannerDeliveries } from "../lib/steerDelivery";
+import { plannerDeliveries, withdrawnSteerSequences } from "../lib/steerDelivery";
 import { splitPlanningSegments } from "./planningSegments";
 import { stripLeadingAttachmentPrefix } from "../utils/attachmentPath";
 import { getTauriInvoke } from "./apiBase";
@@ -41,8 +41,7 @@ async function readLog(read: (offset: number, limit: number, end?: number) => Pr
 function humanTurns(snapshot: Snapshot, transferred: boolean, history: PlannerBranch) {
   const turns = [{ text: snapshot.originalGoal, time: 0 }];
   const review = reviewPlanningIds(snapshot.events);
-  const withdrawnSequences = new Set(snapshot.events.filter(e => e.type === "steers_withdrawn")
-    .flatMap(e => e.message_sequences ?? []));
+  const withdrawnSequences = withdrawnSteerSequences(snapshot.events);
   const deliveries = plannerDeliveries(snapshot.events);
   // Resolve each node's branch once, while keeping cross-node events in durable order.
   const nodeFilters = new Map<string, ReturnType<typeof activeNodeEventFilter>>();

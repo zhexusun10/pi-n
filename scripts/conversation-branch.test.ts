@@ -125,6 +125,18 @@ test('same-text steer receipts preserve request identity and anonymous order', (
   assert.deepEqual(local, []);
 });
 
+test('anonymous image receipts cannot claim a different execution or a later occurrence', () => {
+  const images = [{ type: 'image' as const, mimeType: 'image/png', data: 'abc' }];
+  const image = (id: string, executionId: string, inlineSteerOrdinal: number): ChatMessage => ({
+    id, text: 'inspect', role: 'user', delivery: 'steered', executionId, images, inlineSteerOrdinal,
+  });
+  const local = [image('first', 'worker', 0), image('later', 'worker', 1), image('foreign', 'merger', 0)];
+  const receipt = { type: 'steered', sequence: 1, timestamp: 1, execution_id: 'worker', instruction: 'inspect', images };
+  assert.equal(claimRecordedTurns(local, [receipt]).get(1)?.id, 'first');
+  assert.deepEqual(local.map(message => message.id), ['later', 'foreign']);
+  assert.equal(claimRecordedTurns(local, [receipt]).size, 0);
+});
+
 test('editing a completed turn hides the abandoned node branch but preserves earlier turns', () => {
   const state: Snapshot = {
     ...emptySnapshot,

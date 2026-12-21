@@ -59,6 +59,25 @@ export function plannerSteerOwner(send: { recorded: boolean; status?: string }):
   return send.status === "failed" ? "composer" : "pending";
 }
 
+/** Confirm only earlier execution steers. Legacy projections omitted the
+ * owner on the withdrawal itself but still recorded it on the submission. */
+export function withdrawnSteerSequences(events: readonly GraphEvent[]) {
+  const removed = new Set<number>();
+  if (!events.some(event => event.type === "steers_withdrawn")) return removed;
+  const owners = new Map<number, string>();
+  for (const event of events) {
+    if (event.type === "steered" && event.execution_id) owners.set(event.sequence, event.execution_id);
+    if (event.type !== "steers_withdrawn") continue;
+    for (const sequence of event.message_sequences ?? []) {
+      const owner = owners.get(sequence);
+      if (owner && sequence < event.sequence && (event.execution_id === undefined || event.execution_id === owner)) {
+        removed.add(sequence);
+      }
+    }
+  }
+  return removed;
+}
+
 /** The latest durable receipt wins even when the transcript is not mounted.
  * Never infer consumption from identical text or from a different execution. */
 export function nodeSteerReceipts(events: readonly GraphEvent[]) {

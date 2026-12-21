@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { projectLiveSteerWithdrawals, projectWithdrawnSteers, isPendingSteer, isUncommittedSteer, liveSteerConsumed, numberSteers, steerFallbackPosition, type InlineUserTurnWindow, type LiveSteerMarker } from "../src/lib/pendingSteers.ts";
+import { projectLiveSteerWithdrawals, projectWithdrawnSteers, isPendingSteer, isUncommittedSteer, liveSteerConsumed, steerFallbackPosition, type InlineUserTurnWindow, type LiveSteerMarker } from "../src/lib/pendingSteers.ts";
+import { nextSteerPosition, numberSteers } from "../src/lib/steerPositions.ts";
 import { matchRequestedUserTurn, stripPiImageDimensionHints } from "../src/services/plannerText.ts";
 import { parseTranscriptChunkLines } from "../src/services/transcriptParser.ts";
 import { ComposerDrafts } from "../src/services/composerDrafts.ts";
@@ -24,6 +25,60 @@ test("node receipts correlate by execution and request, including late confirmat
   assert.equal(receipt(steer("b", "same", "exec-1", { steerRequestId: "two" }))?.status, "failed");
   assert.equal(receipt(steer("c", "same", "exec-2", { steerRequestId: "one" })), undefined);
   assert.equal(receipt(steer("legacy", "same", "exec-1")), undefined);
+});
+
+test("withdrawal can only claim an earlier steer from its own execution", () => {
+  const sent = (sequence: number, execution_id: string) => ({
+    type: "steered", sequence, execution_id, timestamp: sequence, request_id: String(sequence), instruction: "same",
+  });
+  const events = [
+    sent(1, "first"), sent(2, "second"),
+    { type: "node_messaged", sequence: 3, timestamp: 3, node: "task", instruction: "ordinary" },
+    { type: "steers_withdrawn", sequence: 4, timestamp: 4, execution_id: "first", message_sequences: [1, 2, 3, 5] },
+    sent(5, "first"),
+  ];
+  const cards = [steer("a", "same", "first", { steerRequestId: "1" }),
+    steer("b", "same", "second", { steerRequestId: "2" }), steer("c", "same", "first", { steerRequestId: "5" })];
+  const live = cards.map(row => ({ key: inlineSteerKey(row)!, executionId: row.executionId!, text: row.text,
+    afterOffset: 0, requestId: row.steerRequestId, occurrence: 1 }));
+  const projected = projectWithdrawnSteers({ ...emptySnapshot, events }, cards);
+  assert.deepEqual(projected.state.events.map(event => event.sequence), [2, 3, 4, 5]);
+  assert.deepEqual(projected.messages.map(message => message.id), ["b", "c"]);
+  assert.deepEqual(projectLiveSteerWithdrawals(live, events, new Set()), live.slice(1));
+});
+
+test("new steers count accepted and local copies once and keep attachments out of pause recovery", () => {
+  const execution = "exec-1";
+  const images = [{ type: "image" as const, mimeType: "image/png", data: "abc" }];
+  const sent = (sequence: number) => ({ type: "steered", sequence, timestamp: sequence, execution_id: execution,
+    request_id: String(sequence), instruction: "same" });
+  const events = [sent(1), { ...sent(2), images }, { ...sent(3), execution_id: "other" }];
+  const messages = [
+    steer("copy", "[@task] same", execution, { steerRequestId: "1" }),
+    steer("pending", "same", execution, { steerRequestId: "4" }),
+    steer("pending image", "same", execution, { steerRequestId: "5", images }),
+  ];
+  assert.deepEqual(nextSteerPosition(events, messages, execution, steer("more", "same", execution)),
+    { inlineSteerOrdinal: 4, steerOrdinal: 2 });
+  const photo = nextSteerPosition(events, messages, execution, steer("photo", "same", execution, { images }));
+  assert.equal(photo.inlineSteerOrdinal, 4);
+  assert.equal(photo.steerOrdinal, undefined);
+});
+
+test("rewritten duplicates are numbered by their recorded submissions after multiple withdrawals", () => {
+  const sent = (sequence: number) => ({ type: "steered", sequence, timestamp: sequence, execution_id: "exec-1",
+    request_id: String(sequence), instruction: "original" });
+  const recall = (sequence: number, message: number) => ({ type: "steers_withdrawn", sequence, timestamp: sequence,
+    execution_id: "exec-1", message_sequences: [message] });
+  const events = [sent(1), sent(2), recall(3, 1), sent(4), recall(5, 2), sent(6)];
+  const local = steer("later", "rewritten", "exec-1", { steerRequestId: "6" });
+  const [row] = projectWithdrawnSteers({ ...emptySnapshot, events }, [local]).messages;
+  assert.equal(row.inlineSteerOrdinal, 1);
+  assert.equal(row.steerOrdinal, 1);
+  const live = (index: number) => ({ key: `exec-1\u0000original\u0000${index}`, executionId: "exec-1", text: "original",
+    afterOffset: 100, occurrence: index + 1 });
+  const markers = projectLiveSteerWithdrawals([live(0), live(1)], events, new Set([1]));
+  assert.deepEqual(markers, [live(0)]);
 });
 
 test("confirmed withdrawals remove only their exact optimistic duplicate and renumber resends", () => {
@@ -257,6 +312,20 @@ test("attachment steers are not rolled back by the text transcript check", () =>
 test("non-steer turns are never treated as uncommitted steers", () => {
   assert.equal(isUncommittedSteer({ id: "msg-1", role: "user", text: "task", delivery: "node_messaged" }, {}), false);
   assert.equal(isUncommittedSteer({ id: "msg-2", role: "user", text: "task" }, {}), false);
+});
+
+test("a different receipt with the same text never consumes a pending steer", () => {
+  const second = steer("next", "same", "exec-1", { steerRequestId: "second" });
+  const loaded = { texts: ["same"], complete: true, turns: [{ text: "same", requestId: "first", offset: 0 }, { text: "other", offset: 5 }] };
+  assert.equal(isPendingSteer(second, { "exec-1": loaded }), true);
+  assert.equal(isUncommittedSteer(second, { "exec-1": loaded }), true);
+  const tail = { "exec-1": { ...loaded, complete: false } };
+  assert.equal(isPendingSteer(second, tail), true);
+  assert.equal(isUncommittedSteer(second, tail), false, "a partial window cannot authorize pause recovery");
+  const marker = { key: inlineSteerKey(second)!, executionId: "exec-1", text: "same", requestId: "second", afterOffset: 0, occurrence: 1 };
+  const untagged = { ...loaded, turns: [{ text: "same", offset: 1 }] };
+  assert.equal(liveSteerConsumed(marker, untagged), true, "legacy rows can still use the live occurrence");
+  assert.equal(liveSteerConsumed(marker, { ...untagged, steerOffsetsAuthoritative: true, steerOffsets: {} }), false);
 });
 
 test("an earlier identical Steer does not commit or roll back a later unread occurrence", () => {

@@ -11,6 +11,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Editing Planner history now keeps the selected branch consistent across replay, pending messages, search, Markdown export and final merge. Repeated or extension-modified messages keep their own identity. Raw traces retain the original history.
 - Recalling queued messages now rechecks delivery before returning drafts. Switching Planner turns no longer brings back a consumed message as a pending card.
+- Recalling a message keeps repeated text and image messages attached to the right execution, including when replaying older conversations without request IDs.
 - Reloading project extensions after changing the Harness default keeps the current session’s Code Mode selection. New commands and skills still appear on reload.
 
 ## [2.8.6] - 2026-12-21

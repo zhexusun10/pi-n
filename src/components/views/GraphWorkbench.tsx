@@ -13,7 +13,7 @@ import type {
 import type { PlannerStreamState } from "../../services/plannerStream";
 import { planningErrorForDisplay } from "../../services/planningRecovery";
 import { ComposerDrafts } from "../../services/composerDrafts";
-import { projectWithdrawnSteers } from "../../lib/pendingSteers";
+import { executionWithdrawals, projectWithdrawnSteers } from "../../lib/pendingSteers";
 import { indexExecutionEvents } from "../../services/executionIndex";
 import { indexOriginalImagePathsFromEvents } from "../../services/originalImagePreview";
 import { useCollapseCards, useExecutionOverview, usePrefersReducedMotion } from "../../services/displayPreferences";
@@ -88,10 +88,11 @@ export const GraphWorkbench: React.FC<GraphWorkbenchProps> = React.memo(function
   const composerDrafts = useMemo(() => props.composerDrafts ?? new ComposerDrafts(), [props.composerDrafts, sourceState.runId]);
   // Output-only snapshots retain the event array. Don't rebuild the filtered
   // log or its index on every byte update after the first withdrawal.
+  const withdrawals = useMemo(() => executionWithdrawals(sourceState.events), [sourceState.events]);
   const { events, messages: effectiveMessages } = useMemo(() => {
-    const projected = projectWithdrawnSteers(sourceState, sourceMessages);
+    const projected = projectWithdrawnSteers(sourceState, sourceMessages, withdrawals);
     return { events: projected.state.events, messages: projected.messages };
-  }, [sourceState.events, sourceMessages]);
+  }, [sourceState.events, sourceMessages, withdrawals]);
   const state = useMemo(() => events === sourceState.events ? sourceState : { ...sourceState, events }, [events, sourceState]);
   const index = useMemo(() => indexExecutionEvents(state.events), [state.events]);
   useMemo(() => { indexOriginalImagePathsFromEvents(state.events, state.runId); }, [state.events, state.runId]);
@@ -220,7 +221,7 @@ export const GraphWorkbench: React.FC<GraphWorkbenchProps> = React.memo(function
     cardsCollapsed, layout: { showRightPane, isResizing, reduceMotion },
   });
   const steer = useSteerPresentation({
-    ...messages, state, index, sourceEvents: sourceState.events, selected, selectedMerger, allExecutions, locked,
+    ...messages, state, index, withdrawals, selected, selectedMerger, allExecutions, locked,
     composerDrafts, turns: routeType === "serial" ? serial.serialTurns : node.nodeTurns,
     targetNode: routeType === "serial" ? serial.serialNode?.id : selectedNode?.id,
     withdrawalNode: selectedNode ? node.conversationNode : serial.serialNode?.id,

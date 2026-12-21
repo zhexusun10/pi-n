@@ -108,6 +108,10 @@ Queue actions retain the owner and the last event sequence at dispatch. On retur
 
 The browser projects the committed receipts. `src/lib/steerDelivery.ts` joins Planner submissions to their attempt for acknowledgement, reconnect, live cards and legacy replay. Transcript visibility controls the handoff to a rendered row. A new Planner attempt cannot revive an older consumed card.
 
+For Direct, Node and Merger, a withdrawal references an earlier submission in the same execution. `SteerWithdrawals` validates those references for both snapshots and streaming search. The browser uses `withdrawnSteerSequences` for display and Markdown export. `steerPositions.ts` counts all inline messages and text-only recovery positions separately. It preserves submission order even when a recall changes the visible positions. Match request IDs before using those positions for older records.
+
+`pendingSteers.ts` distinguishes delivery from visibility. A recorded byte offset proves consumption even when the transcript page omits that row. Only a visible turn can take over a live card. A partial page alone never justifies returning a message to the composer.
+
 ### Planner history edits
 
 Pi owns the active session tree. The Planner log writer records the original UTF-8 byte position with a confirmed consumption receipt after appending the user frame. When editing a steer, the browser returns its request ID and the recorded Pi timestamp. The session reader validates the selected entry on the active path and identifies its retained ancestors. This also handles a Steer overtaking a Follow-up or an extension rewriting two different messages to the same text.

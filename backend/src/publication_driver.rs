@@ -807,6 +807,32 @@ mod tests {
     }
 
     #[test]
+    fn publication_steer_context_scopes_withdrawals_to_preceding_submissions_of_the_owner() {
+        let state = state(vec![
+            steer("a", "node", "withdrawn"),
+            steer("b", "node", "other attempt"),
+            planner_steer("planner", "different role"),
+            EventKind::SteersWithdrawn {
+                execution_id: "a".into(),
+                message_sequences: vec![1, 2, 3, 5],
+            },
+            steer("a", "node", "sent later"),
+        ]);
+        assert_eq!(
+            state
+                .withdrawn_steer_sequences()
+                .into_iter()
+                .collect::<Vec<_>>(),
+            [1]
+        );
+        let query = merger_query(&state);
+        assert!(!query.contains("withdrawn"));
+        for retained in ["other attempt", "different role", "sent later"] {
+            assert!(query.contains(retained), "{query}");
+        }
+    }
+
+    #[test]
     fn publication_steer_context_excludes_withdrawn_failed_and_superseded_requests() {
         let mut state = state(vec![
             steer("a-1", "a", "withdrawn node request"),

@@ -3,7 +3,8 @@ import type { usePlannerLifecycle } from "../../hooks/usePlannerLifecycle";
 import { useStableCallback } from "../../hooks/useStableCallback";
 import { t, localizeError } from "../../i18n";
 import { selectedMergerNode } from "../../lib/graphNodeIdentity";
-import { nodeInstructionText, plannerSteerOwner, plannerSteerReceipt } from "../../lib/steerDelivery";
+import { nextSteerPosition } from "../../lib/steerPositions";
+import { plannerSteerOwner, plannerSteerReceipt } from "../../lib/steerDelivery";
 import { createUuid } from "../../lib/uuid";
 import type { QueuedMessageSelection } from "../../services/composerDrafts";
 import { ApiRequestError } from "../../services/apiClient";
@@ -73,17 +74,7 @@ export function useMessageActions(state: Snapshot, operations: RunOperations, pl
         ...(plannerSteer ? { plannerSteerId: id, plannerSteerStatus: "submitting" as const } : {}),
       };
       if (delivery === "steered" && executionId) {
-        const clean = nodeInstructionText(textToRecord);
-        const inlineAccepted = state.events.filter(event => event.type === "steered" && event.execution_id === executionId &&
-          nodeInstructionText(event.instruction ?? "") === clean).length;
-        message.inlineSteerOrdinal = Math.max(inlineAccepted, ...sessionEntries.filter(entry => entry.delivery === "steered" &&
-          entry.executionId === executionId && nodeInstructionText(entry.text) === clean)
-          .map(entry => (entry.inlineSteerOrdinal ?? -1) + 1));
-        const accepted = state.events.filter(event => event.type === "steered" && event.execution_id === executionId && !event.images?.length &&
-          nodeInstructionText(event.instruction ?? "") === clean).length;
-        message.steerOrdinal = Math.max(accepted, ...sessionEntries.filter(entry => entry.delivery === "steered" && !entry.images?.length && !entry.files?.length &&
-          entry.executionId === executionId && nodeInstructionText(entry.text) === clean)
-          .map(entry => (entry.steerOrdinal ?? -1) + 1));
+        Object.assign(message, nextSteerPosition(state.events, sessionEntries, executionId, message));
       }
       setSessionEntries(prev => [...(prev.length ? prev : effectiveMessages), message]);
       setEditingMessage(null);

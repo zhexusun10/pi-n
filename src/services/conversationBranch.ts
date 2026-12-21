@@ -1,5 +1,6 @@
 import type { ChatMessage, ChatMessageVersion, Execution, FileAttachment, GraphEvent, ImageAttachment, Snapshot } from "../types";
 import { nodeInstructionText, withoutSteerIdentity } from "../lib/steerDelivery";
+import { positionCounter, textKey, type Position } from "../lib/steerPositions";
 import { indexExecutionEvents } from "./executionIndex";
 
 export function openingEditTime(events: readonly GraphEvent[], type: "conversation_edited" | "planner_conversation_edited") {
@@ -537,57 +538,62 @@ export function activeNodeExecutions(state: Snapshot, node: string) {
   return state.executions.filter((execution) => execution.node === node && !superseded.has(execution.id));
 }
 
-/** Repeated steers share an instruction. Give each durable Steered event its
- * chronological occurrence so an older event cannot claim the newer optimistic
- * copy the user just sent for the same execution. */
-function steerEventOrdinals(events: readonly GraphEvent[]): Map<number, number> {
-  const counts = new Map<string, number>();
-  const ordinals = new Map<number, number>();
-  for (const event of events) {
-    // Attachment steers use a separate inline ordinal (see numberSteers), so
-    // ordinal matching only applies to text-only instructions.
-    if (event.type !== "steered" || event.images?.length) continue;
-    const key = `${event.execution_id ?? ""}\u0000${nodeInstructionText(event.instruction ?? "")}`;
-    const ordinal = counts.get(key) ?? 0;
-    ordinals.set(event.sequence, ordinal);
-    counts.set(key, ordinal + 1);
-  }
-  return ordinals;
+/** Exact receipts can survive a text rewrite. Legacy copies still need to
+ * agree on the execution and, when available, the recorded position. */
+function matchesRecordedTurn(message: ChatMessage, event: GraphEvent, position?: Position): boolean {
+  if (event.type === "steered" && message.executionId && event.execution_id !== message.executionId) return false;
+  if (message.steerRequestId && event.request_id) return message.steerRequestId === event.request_id;
+  if (!position || message.delivery !== "steered") return true;
+  if (message.inlineSteerOrdinal !== undefined) return message.inlineSteerOrdinal === position.inlineSteerOrdinal;
+  return message.steerOrdinal === undefined || message.steerOrdinal === position.steerOrdinal;
 }
 
-/** Match an optimistic turn to its durable request receipt. For anonymous
- * Steers, occurrence matching keeps repeated current SDK input distinct. */
-function matchesRecordedTurn(message: ChatMessage, event: GraphEvent, ordinal: number | undefined): boolean {
-  if (message.steerRequestId && event.request_id) {
-    return message.steerRequestId === event.request_id &&
-      (event.type !== "steered" || !message.executionId || message.executionId === event.execution_id);
-  }
-  if (nodeInstructionText(message.text) !== (event.instruction ?? "").trim()) return false;
-  if (ordinal === undefined || message.delivery !== "steered") return true;
-  if (event.execution_id && message.executionId && message.executionId !== event.execution_id) return false;
-  if (message.images?.length || message.files?.length || event.images?.length) return true;
-  return message.steerOrdinal === undefined || message.steerOrdinal === ordinal;
-}
-
-/** Claim exact request receipts first so a later anonymous turn with the same
- * text cannot take a message from its identified receipt. */
+/** Claim exact request receipts first. Only unclaimed rows enter the text
+ * fallback. Preserve the order of leftover optimistic messages. */
 export function claimRecordedTurns(localRemaining: ChatMessage[], events: readonly GraphEvent[]): Map<number, ChatMessage> {
   const matched = new Map<number, ChatMessage>();
-  const ordinals = steerEventOrdinals(events);
+  const claimed = new Set<number>();
   for (const exact of [true, false]) {
-    for (let eventIndex = events.length - 1; eventIndex >= 0 && localRemaining.length > 0; eventIndex--) {
-      const event = events[eventIndex];
-      if (matched.has(event.sequence) || (exact && !event.request_id)) continue;
-      const ordinal = ordinals.get(event.sequence);
-      for (let index = localRemaining.length - 1; index >= 0; index--) {
-        const message = localRemaining[index];
-        if (exact && !message.steerRequestId) continue;
-        if (!matchesRecordedTurn(message, event, ordinal)) continue;
-        matched.set(event.sequence, localRemaining.splice(index, 1)[0]);
-        break;
+    if (claimed.size === localRemaining.length) break;
+    const candidates = new Map<string, number[]>();
+    for (const [index, message] of localRemaining.entries()) {
+      if (claimed.has(index)) continue;
+      const key = exact ? message.steerRequestId : nodeInstructionText(message.text);
+      if (key === undefined) continue;
+      const entries = candidates.get(key) ?? [];
+      entries.push(index);
+      candidates.set(key, entries);
+    }
+    if (!candidates.size) continue;
+    const positions = new Map<number, Position>();
+    if (!exact) {
+      const next = positionCounter();
+      for (const event of events) {
+        if (event.type !== "steered") continue;
+        const key = textKey(event.execution_id ?? "", event.instruction ?? "");
+        positions.set(event.sequence, next(key, !!event.images?.length));
       }
     }
+    for (let i = events.length - 1; i >= 0 && claimed.size < localRemaining.length; i--) {
+      const event = events[i];
+      if (matched.has(event.sequence)) continue;
+      const key = exact ? event.request_id : (event.instruction ?? "").trim();
+      const entries = key === undefined ? undefined : candidates.get(key);
+      if (!entries) continue;
+      const position = positions.get(event.sequence);
+      let index = entries.length - 1;
+      while (index >= 0 && !matchesRecordedTurn(localRemaining[entries[index]], event, position)) index--;
+      if (index < 0) continue;
+      const [row] = entries.splice(index, 1);
+      claimed.add(row);
+      matched.set(event.sequence, localRemaining[row]);
+    }
   }
+  let write = 0;
+  for (let i = 0; i < localRemaining.length; i++) {
+    if (!claimed.has(i)) localRemaining[write++] = localRemaining[i];
+  }
+  localRemaining.length = write;
   return matched;
 }
 

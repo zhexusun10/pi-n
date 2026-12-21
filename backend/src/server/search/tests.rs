@@ -674,6 +674,29 @@ fn search_excludes_withdrawn_steers_and_deleted_runs() {
         .append(
             &mut s1,
             EventKind::SteersWithdrawn {
+                execution_id: "unrelated".into(),
+                message_sequences: vec![steer_seq],
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        search_workspace_root(
+            root,
+            &repo_str,
+            "withdrawn_secret_steer",
+            RoleFilter::All,
+            50
+        )
+        .unwrap()
+        .matches
+        .len(),
+        1,
+        "another execution cannot withdraw this request"
+    );
+    store
+        .append(
+            &mut s1,
+            EventKind::SteersWithdrawn {
                 execution_id: "exec-c-1".into(),
                 message_sequences: vec![steer_seq],
             },

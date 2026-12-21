@@ -12,7 +12,7 @@ import { AnimatedUserTurn } from "../../AnimatedUserTurn";
 import { createUuid } from "../../../lib/uuid";
 import { inlineSteerKey, nodeInstructionText, steerRollbackKey } from "../../../lib/steerDelivery";
 import {
-  projectLiveSteerWithdrawals, isPendingSteer, isUncommittedSteer, liveSteerConsumed,
+  type ExecutionWithdrawals, projectLiveSteerWithdrawals, steerEvidence, isPendingSteer, isUncommittedSteer, liveSteerConsumed,
   type InlineUserTurnWindow, type LiveSteerMarker,
 } from "../../../lib/pendingSteers";
 import { EditableUserBubble } from "../ChatBubbles";
@@ -35,7 +35,7 @@ export interface SteerActions {
 
 interface Options extends MessageActions, SteerActions {
   state: Snapshot;
-  sourceEvents: Snapshot["events"];
+  withdrawals: ExecutionWithdrawals;
   index: ExecutionEventIndex;
   allExecutions: Execution[];
   turns: ConversationTurnShape[];
@@ -81,7 +81,7 @@ function useInlineTurns(view: string) {
   return { windows: report.view === view ? report.windows : EMPTY_WINDOWS, handleInlineUserTurns };
 }
 
-export function useSteerPresentation({ state, sourceEvents, index, allExecutions, turns,
+export function useSteerPresentation({ state, withdrawals, index, allExecutions, turns,
   selected, selectedMerger, targetNode, withdrawalNode, pendingPlannerSteers, plannerView, locked, loadingExecutionIds,
   composerDrafts, followSubmittedMessage, setEditingTaskNode, editingMessage, editPrefillText, onEditPrefillTextChange,
   onEditMessage, onCancelEditMessage, onEditMessageSubmit, onSwitchMessageVersion, onSendMessage,
@@ -95,13 +95,13 @@ export function useSteerPresentation({ state, sourceEvents, index, allExecutions
   const previousWithdrawals = useRef({ runId: state.runId, removed: new Set<number>() });
   useEffect(() => {
     const previous = previousWithdrawals.current;
-    const removed = new Set(sourceEvents.filter(event => event.type === "steers_withdrawn").flatMap(event => event.message_sequences ?? []));
+    const { removed } = withdrawals;
     if (previous.runId !== state.runId) setLiveSteers([]);
     else if ([...removed].some(sequence => !previous.removed.has(sequence))) {
-      setLiveSteers(markers => projectLiveSteerWithdrawals(markers, sourceEvents, previous.removed));
+      setLiveSteers(markers => projectLiveSteerWithdrawals(markers, withdrawals, previous.removed));
     }
     previousWithdrawals.current = { runId: state.runId, removed };
-  }, [state.runId, sourceEvents]);
+  }, [state.runId, withdrawals]);
 
   const handleEditInlineSteer = useStableCallback((executionId: string, node: string, text: string, replacement: string,
     userTurnOffset?: number, images?: ImageAttachment[], editedImages?: ImageAttachment[]) => {
@@ -118,9 +118,10 @@ export function useSteerPresentation({ state, sourceEvents, index, allExecutions
     const execution = steer.executionId && executionById.get(steer.executionId);
     if (!id || !execution || execution.status !== "running") return;
     const window = windows[execution.id];
-    if (window?.turns?.some(turn => turn.requestId === id) || Object.hasOwn(window?.steerOffsets ?? {}, id)) return;
+    const { inline, offset, authoritative } = steerEvidence(steer, window);
+    if (inline || offset !== undefined) return;
     const live = liveSteers.find(item => item.executionId === execution.id && item.requestId === id);
-    if (window?.steerOffsetsAuthoritative || (live ? !liveSteerConsumed(live, window) : isPendingSteer(steer, windows))) {
+    if (authoritative || (live ? !liveSteerConsumed(live, window) : isPendingSteer(steer, windows))) {
       return { id, node: execution.node };
     }
   }

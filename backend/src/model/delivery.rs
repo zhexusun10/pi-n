@@ -3,6 +3,7 @@
 //! timeouts, queue actions and replay, none of which need a Pi frame.
 use super::{EventKind, Snapshot};
 use serde::{Deserialize, Serialize};
+use std::collections::{BTreeSet, HashMap};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -200,7 +201,56 @@ impl DeliveryKey<'_> {
     }
 }
 
+/// Fold in event order so a recall cannot claim a later submission, another
+/// execution, or an unrelated event with the same sequence in a different Run.
+/// The search reader uses this fold without retaining a second event history.
+#[derive(Default)]
+pub(crate) struct SteerWithdrawals {
+    owners: HashMap<i64, String>,
+    removed: BTreeSet<i64>,
+}
+
+impl SteerWithdrawals {
+    pub(crate) fn observe(&mut self, sequence: i64, event: &EventKind) {
+        match event {
+            EventKind::Steered { execution_id, .. } => {
+                self.owners.insert(sequence, execution_id.clone());
+            }
+            EventKind::SteersWithdrawn {
+                execution_id,
+                message_sequences,
+            } => {
+                for id in message_sequences {
+                    if *id < sequence && self.owners.get(id) == Some(execution_id) {
+                        self.removed.insert(*id);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub(crate) fn into_sequences(self) -> BTreeSet<i64> {
+        self.removed
+    }
+}
+
 impl Snapshot {
+    pub(crate) fn withdrawn_steer_sequences(&self) -> BTreeSet<i64> {
+        if !self
+            .events
+            .iter()
+            .any(|event| matches!(event.kind, EventKind::SteersWithdrawn { .. }))
+        {
+            return BTreeSet::new();
+        }
+        let mut withdrawals = SteerWithdrawals::default();
+        for event in &self.events {
+            withdrawals.observe(event.sequence, &event.kind);
+        }
+        withdrawals.into_sequences()
+    }
+
     pub(crate) fn trace_delivery(&self, event: &super::Event) {
         let Some((key, status)) = event.kind.delivery() else {
             return;

@@ -155,6 +155,7 @@ test("conversation multi-select exports Markdown or traces and confirms a batch 
     { sequence: 6, timestamp: 7, type: "node_messaged", node: "task", instruction: "Discarded draft" },
     { sequence: 7, timestamp: 7, type: "node_messaged", node: "sibling", instruction: "Keep sibling" },
     { sequence: 8, timestamp: 7, type: "conversation_edited", target: "task", nodes: ["task"], from_event_sequence: 6, instruction: "Replacement" },
+    { sequence: 9, timestamp: 8, type: "steers_withdrawn", execution_id: "different-exec", message_sequences: [3] },
   ];
   const log = [
     { type: "tool_execution_start", toolCallId: "secret", toolName: "read", args: { path: "sensitive-path" } },

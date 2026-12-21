@@ -758,7 +758,7 @@ fn load_run_search_data(
     let mut review_planning_ids: HashSet<String> = HashSet::new();
     let mut planning_goals: Vec<PlanningGoalRecord> = Vec::new();
     let mut seen_planning_goals: HashSet<String> = HashSet::new();
-    let mut withdrawn_sequences: HashSet<i64> = HashSet::new();
+    let mut withdrawals = SteerWithdrawals::default();
     let mut inactive_planner_requests = HashSet::new();
     let mut planner_branch = PlannerBranch::default();
     let mut legacy_planner_edits: Vec<PlannerEditRecord> = Vec::new();
@@ -794,6 +794,7 @@ fn load_run_search_data(
             return Ok(None);
         };
 
+        withdrawals.observe(sequence, &kind);
         match &kind {
             EventKind::PlanningStarted { goal, planning, .. } => {
                 if first_prompt_ts.is_none() {
@@ -968,11 +969,6 @@ fn load_run_search_data(
                 if *fresh_restart {
                     fresh_restarts.insert(execution.node.clone(), sequence);
                 }
-            }
-            EventKind::SteersWithdrawn {
-                message_sequences, ..
-            } => {
-                withdrawn_sequences.extend(message_sequences.iter().copied());
             }
             EventKind::Steered {
                 execution_id,
@@ -1160,6 +1156,7 @@ fn load_run_search_data(
     }
 
     // Add non-withdrawn, active-branch user steers / follow-ups / edits.
+    let withdrawn_sequences = withdrawals.into_sequences();
     for cand in candidates {
         if withdrawn_sequences.contains(&cand.sequence) {
             continue;

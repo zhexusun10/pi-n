@@ -1,7 +1,7 @@
-import { AsyncLocalStorage } from 'node:async_hooks';
 import { isDeepStrictEqual } from 'node:util';
 import type { AgentSession, AgentToolResult } from './pi-compat.ts';
 import type { CallBinding } from './tool-call-identity.ts';
+import { resultPhase, runToolResult } from './tool-scope.ts';
 import type { JobNotice } from './job-events.ts';
 import { executionFacts, isWorkspaceTool, resolveResult, type ExecutionFacts } from './tool-outcome.ts';
 
@@ -13,27 +13,6 @@ type After = NonNullable<Agent['afterToolCall']>;
 type ResultContext = Parameters<After>[0];
 export type Finalize = (result: Result, signal: AbortSignal, execution: ExecutionFacts) => Promise<ReturnType<typeof resolveResult>>;
 export type Promote = (binding: CallBinding, context: Prepared) => Finalize;
-
-// A result owns at most its immediate runner emission. Nested calls, recursive
-// emissions (even with the same ID) and new agent loops have separate owners.
-type Invocation = { runner: Runner; manager: object; id: string; parent?: string; binding?: CallBinding; failed: boolean };
-type NestedOwner = { manager: object; binding: CallBinding };
-const phase = new AsyncLocalStorage<{ invocation?: Invocation; emitting?: boolean; root?: NestedOwner }>();
-export const nestedExecution = <T>(root: NestedOwner, run: () => T) => phase.run({ root }, run);
-export const newAgentExecution = <T>(run: () => T) => phase.exit(run);
-export const inToolPhase = () => phase.getStore() !== undefined;
-
-// A child can finish after the next reply reused its parent's provider ID.
-// Its executor, result handlers and subscribers belong to the same dispatch.
-export function nestedBinding(manager: object) {
-  const root = phase.getStore()?.root;
-  if (root && root.manager === manager) return root.binding;
-}
-
-export function promotedBinding(manager: object | undefined, id: string) {
-  const current = phase.getStore()?.invocation;
-  if (current && current.manager === manager && current.binding?.raw === id) return current.binding;
-}
 
 // Pi normalizes images, but the recorder, RPC transport and detached jobs
 // read text later. Materialize it while a filter failure is still recoverable.
@@ -155,7 +134,8 @@ export function hasEditedBody(message: ToolMessage) {
 }
 
 export function bindToolResults(session: AgentSession, applies: () => boolean) {
-  const { agent, extensionRunner: runner, sessionManager: manager } = session;
+  const { agent, extensionRunner: runner } = session;
+  const registry = runner.getModelRegistry();
   const after = agent.afterToolCall;
   const emit = runner.emitToolResult;
   const promoted = new WeakSet<Prepared['toolCall']>();
@@ -191,21 +171,21 @@ export function bindToolResults(session: AgentSession, applies: () => boolean) {
   // Pi reports handler exceptions but continues with the previous content.
   // Keep its diagnostics intact and attribute only this invocation's error.
   const unsubscribe = runner.onError(error => {
-    const invocation = phase.getStore()?.invocation;
-    if (error.event === 'tool_result' && invocation?.runner === runner) invocation.failed = true;
+    const invocation = resultPhase(registry)?.invocation;
+    if (error.event === 'tool_result' && invocation) invocation.failed = true;
   });
 
   async function process<T>(call: { name: string; id: string }, source: () => Result['usage'], run: () => Promise<T>,
     options: { emitting?: boolean; parent?: string; binding?: CallBinding } = {}) {
     const { emitting, parent, binding } = options;
-    const invocation: Invocation = { runner, manager, id: call.id, parent, binding, failed: false };
+    const invocation = { id: call.id, parent, binding, failed: false };
     let usage: Result['usage'];
     try {
       // A filter may mutate the usage (including cost) before throwing.
       const original = source();
       if (original && !nestedUsage.has(original)) usage = checkedUsage(JSON.parse(JSON.stringify(original)));
       if (current()) {
-        const result = await phase.run({ root: phase.getStore()?.root, invocation, emitting }, run);
+        const result = await runToolResult(registry, { invocation, emitting }, run);
         if (!invocation.failed && current()) return { result, failed: false };
       }
     } catch {
@@ -218,16 +198,16 @@ export function bindToolResults(session: AgentSession, applies: () => boolean) {
   }
 
   const guarded: typeof emit = async event => {
-    const owner = phase.getStore();
     const run = () => emit.call(runner, event);
     if (!applies()) return run();
-    if (owner?.invocation?.runner === runner && !owner.emitting &&
+    const owner = resultPhase(registry);
+    if (owner && !owner.emitting &&
         owner.invocation.id === event.toolCallId && (event.parentToolCallId === undefined || owner.invocation.parent === event.parentToolCallId)) {
       // The public Agent hook emits a root-shaped event. Carry the parent
       // from this exact SDK dispatch into the extension call, once.
       if (owner.invocation.parent !== undefined) event = { ...event, parentToolCallId: owner.invocation.parent };
       // Already inside the agent or promoted callback. Don't filter twice.
-      try { return await phase.run({ ...owner, emitting: true }, run); }
+      try { return await runToolResult(registry, { ...owner, emitting: true }, run); }
       catch (error) {
         // A host afterToolCall can catch the rejection and return its own patch.
         owner.invocation.failed = true;

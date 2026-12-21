@@ -1,8 +1,8 @@
 use super::*;
 use crate::engine::composer as rpc;
+use crate::keyed_gates::KeyedGates;
 use crate::model::RecalledMessage;
 use serde_json::{json, Value};
-use std::collections::BTreeMap;
 
 pub(super) fn models(body: &Value, service: &Arc<Service>) -> ApiResult<Value> {
     let run: String = argument(body, "runId")?;
@@ -237,20 +237,8 @@ fn queue_action(body: &Value, service: &Arc<Service>, action: QueueAction) -> Ap
     // Serialize queue actions, but never hold the Run mutex while awaiting Pi.
     // A lost recall response must not make a retry clear newly queued messages.
     // Weak entries keep completed/deleted conversations out of the registry.
-    static LOCKS: std::sync::OnceLock<Mutex<BTreeMap<String, std::sync::Weak<Mutex<()>>>>> =
-        std::sync::OnceLock::new();
-    let lock = {
-        let mut locks = LOCKS
-            .get_or_init(Default::default)
-            .lock()?;
-        locks.retain(|_, lock| lock.strong_count() > 0);
-        let lock = locks
-            .get(&run)
-            .and_then(std::sync::Weak::upgrade)
-            .unwrap_or_else(|| Arc::new(Mutex::new(())));
-        locks.insert(run.clone(), Arc::downgrade(&lock));
-        lock
-    };
+    static LOCKS: KeyedGates<String> = KeyedGates::new();
+    let lock = LOCKS.get(run.to_owned()).map_err(ApiError::internal)?;
     let _guard = lock.lock()?;
     {
         let runtime = service.runtime.lock()?;

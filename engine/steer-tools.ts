@@ -1,34 +1,43 @@
-import type { AgentSession } from './pi-compat.ts';
+import type { AgentSession, NestedCallRecorder } from './pi-compat.ts';
 import { someUnreadSteer } from './queue-access.ts';
-import type { CallBinding, ToolCallIds } from './tool-call-identity.ts';
-import { inToolPhase, type Finalize, type Promote } from './tool-result-policy.ts';
+import type { CallBinding } from './tool-call-identity.ts';
+import type { Finalize, Promote } from './tool-result-policy.ts';
 
 type Prepared = Parameters<Promote>[1];
 
 export interface Handoff {
   readonly binding: CallBinding;
   readonly steered: boolean;
+  readonly snapshot?: NestedCallRecorder['snapshot'];
   promote(): Finalize;
+}
+
+export interface SteerExecution {
+  lookup: {
+    binding(id: string): CallBinding;
+    snapshot(binding: CallBinding): NestedCallRecorder['snapshot'];
+    dispatch(): object | undefined;
+  };
+  promote: Promote;
 }
 
 /** One admission per model invocation. Pi's before/after hooks share the
  * original tool call; the tool executor can resolve only its current dispatch
  * slot. Neither input objects nor a provider's reusable ID are lifecycle keys. */
-export function bindSteerTools(session: AgentSession, owner: { ids: ToolCallIds; promote: Promote; applies(): boolean }) {
-  const { agent } = session;
-  const { ids, promote } = owner;
+export function bindSteerTools(agent: AgentSession['agent'], { lookup, promote }: SteerExecution) {
   const before = agent.beforeToolCall;
-  const prepared = new WeakMap<CallBinding, Prepared>();
+  const prepared = new WeakMap<CallBinding, { loop: object; context: Prepared }>();
   let generating = false;
   let targets: WeakMap<object, 'reply' | WeakSet<CallBinding>> | undefined;
 
   const prepare: NonNullable<typeof before> = async (context, signal) => {
-    if (!owner.applies()) return before?.(context, signal);
+    const loop = lookup.dispatch();
+    if (!loop) return before?.(context, signal);
     const { name, id } = context.toolCall;
-    const binding = ids.binding(id);
+    const binding = lookup.binding(id);
     const verdict = await before?.(context, signal);
     if (!verdict?.block && !signal?.aborted && (name === 'bash' || name === 'codemode')) {
-      prepared.set(binding, context);
+      prepared.set(binding, { loop, context });
     }
     return verdict;
   };
@@ -51,7 +60,7 @@ export function bindSteerTools(session: AgentSession, owner: { ids: ToolCallIds;
       // Before dispatch there are no bindings yet. After that, scope each
       // steer to the calls pending when it was accepted, not later siblings.
       targets ??= new WeakMap();
-      const calls = pending.size ? new WeakSet(Array.from(pending, id => ids.binding(id))) : undefined;
+      const calls = pending.size ? new WeakSet(Array.from(pending, id => lookup.binding(id))) : undefined;
       targets.set(message, calls ?? 'reply');
       return calls;
     },
@@ -59,16 +68,18 @@ export function bindSteerTools(session: AgentSession, owner: { ids: ToolCallIds;
       if (agent.beforeToolCall === prepare) agent.beforeToolCall = before;
     },
     claim(name: 'bash' | 'codemode', id: string): Handoff | undefined {
-      if (inToolPhase() || !agent.state.pendingToolCalls.has(id)) return;
-      const binding = ids.binding(id);
-      const context = prepared.get(binding);
-      if (!context || context.toolCall.name !== name) return;
+      if (!agent.state.pendingToolCalls.has(id)) return;
+      const binding = lookup.binding(id);
+      const slot = prepared.get(binding);
+      if (!slot || slot.loop !== lookup.dispatch() || slot.context.toolCall.name !== name) return;
       prepared.delete(binding);
       const steered = !!targets && someUnreadSteer(agent, message => {
         const target = targets?.get(message);
         return target === 'reply' || !!target?.has(binding);
       });
-      return { binding, steered, promote: () => promote(binding, context) };
+      // Only the successful claim receives this call's continuing recorder.
+      const snapshot = name === 'codemode' ? lookup.snapshot(binding) : undefined;
+      return { binding, steered, snapshot, promote: () => promote(binding, slot.context) };
     },
   };
 }

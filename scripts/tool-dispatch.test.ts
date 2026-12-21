@@ -5,7 +5,7 @@ import { ToolCallIds } from '../engine/tool-call-identity.ts';
 import { isJobNotice, launchId } from '../engine/job-events.ts';
 import { createBashTimeoutBridge } from '../engine/bash-timeout.ts';
 import { createCodemodeExtension, obj, type ExtensionAPI } from '../engine/pi-compat.ts';
-import { executionToolCallId } from '../engine/tool-context.ts';
+import { inToolPhase, toolObservation, toolRpcUI } from '../engine/tool-scope.ts';
 import { fauxAssistantMessage, fauxToolCall } from '../pi/packages/ai/src/index.ts';
 import { createHarness, getMessageText, getToolResult, type Harness } from './fixtures/pi-session.ts';
 
@@ -147,7 +147,7 @@ test('a late extension child keeps its original RPC owner after Pi reuses the ro
       },
     });
     pi.on('tool_result', (event, ctx) => {
-      if (event.toolName === 'child') reviews.push(executionToolCallId(ctx.sessionManager, event.toolCallId));
+      if (event.toolName === 'child') reviews.push(toolObservation(ctx, event.toolCallId).id);
     });
   }] });
   t.after(() => { release.resolve(); h.cleanup(); });
@@ -307,8 +307,8 @@ test('plain RPC keeps every partial, extension, subscriber and evidence ID on th
         if (message.role !== 'assistant' || message.stopReason !== 'toolUse') return;
         return { message: { ...message, content: structuredClone(message.content.slice(1)) } };
       });
-      pi.on('tool_call', (e, ctx) => { evidence.push(executionToolCallId(ctx.sessionManager, e.toolCallId)); });
-      pi.on('tool_result', (e, ctx) => { evidence.push(executionToolCallId(ctx.sessionManager, e.toolCallId)); });
+      pi.on('tool_call', (e, ctx) => { evidence.push(toolObservation(ctx, e.toolCallId).id); });
+      pi.on('tool_result', (e, ctx) => { evidence.push(toolObservation(ctx, e.toolCallId).id); });
     }, meter],
   });
   t.after(h.cleanup);
@@ -384,6 +384,41 @@ test('a model root cannot take a sibling’s nested recorder slot', async t => {
   for (const m of results) assert.equal(m.nestedCalls?.calls[0].id, m.toolCallId + '/1');
 });
 
+for (const end of ['reload', 'failed reload', 'disposal', 'failed bind']) test(`retiring an RPC runner revokes delayed tool observers (${end})`, async t => {
+  const release = Promise.withResolvers<void>();
+  let delayed: Promise<{ ui: boolean; phase: boolean }> | undefined;
+  const h = await createHarness({ tools: [], initialActiveToolNames: ['meter'], extensionFactories: [meter, pi => {
+    pi.on('tool_result', (_event, ctx) => {
+      // Adapters can spread a context while it is still valid. Revocation
+      // must not depend on a later read throwing in Pi's live getters.
+      const saved = { ...ctx };
+      assert.ok(toolRpcUI(saved));
+      assert.ok(inToolPhase(saved.modelRegistry));
+      delayed = release.promise.then(() => ({
+        ui: !!toolRpcUI(saved), phase: inToolPhase(saved.modelRegistry),
+      }));
+    });
+    if (end === 'failed bind') pi.on('session_start', () => h.session.prompt('startup', { source: 'rpc' }));
+  }] });
+  t.after(() => { release.resolve(); h.cleanup(); });
+  h.setResponses([fauxAssistantMessage(fauxToolCall('meter', { tag: 'A' }), { stopReason: 'toolUse' }), fauxAssistantMessage('done')]);
+  if (end === 'failed bind') {
+    h.session.extensionRunner.reportUnhandledMcpServers = () => { throw new Error('bind failed'); };
+    await assert.rejects(h.session.bindExtensions({ mode: 'rpc' }), /bind failed/);
+  } else {
+    await h.session.bindExtensions({ mode: 'rpc' });
+    await h.session.prompt('go', { source: 'rpc' });
+    if (end === 'reload') await h.session.reload();
+    else if (end === 'failed reload') {
+      h.session.resourceLoader.reload = async () => { throw new Error('after invalidation'); };
+      await assert.rejects(h.session.reload(), /after invalidation/);
+    } else h.session.dispose();
+  }
+  assert.ok(delayed);
+  release.resolve();
+  assert.deepEqual(await delayed, { ui: false, phase: false });
+});
+
 test('a steer during manager replacement keeps the admitted RPC call, review and charge together', { timeout: 5000 }, async t => {
   const bridge = createBashTimeoutBridge('direct');
   const reached = Promise.withResolvers<void>(), resume = Promise.withResolvers<void>();
@@ -396,18 +431,30 @@ test('a steer during manager replacement keeps the admitted RPC call, review and
         if (event.toolName !== 'codemode') return;
         reached.resolve();
         await resume.promise;
-        ids.push(executionToolCallId(ctx.sessionManager, event.toolCallId));
+        ids.push(toolObservation(ctx, event.toolCallId).id);
       });
       pi.on('tool_result', (event, ctx) => {
         if (event.toolName !== 'codemode') return;
-        ids.push(executionToolCallId(ctx.sessionManager, event.toolCallId));
+        ids.push(toolObservation(ctx, event.toolCallId).id);
         return { content: [{ type: 'text', text: 'reviewed' }] };
       });
       return createCodemodeExtension()(withBackgroundCodemode(pi, bridge, false));
     }],
   });
-  t.after(async () => { resume.resolve(); release.resolve(); await bridge.jobs?.shutdown(); h.cleanup(); });
+  const prepared = Promise.withResolvers<string>(), dispatch = Promise.withResolvers<void>();
+  t.after(async () => { resume.resolve(); dispatch.resolve(); release.resolve(); await bridge.jobs?.shutdown(); h.cleanup(); });
   await h.session.bindExtensions({ mode: 'rpc' });
+  // The adapter receives a runtime object, not just a TypeScript Pick.
+  assert.ok(bridge.jobs?.rpc);
+  assert.equal('session' in bridge.jobs, false);
+  assert.equal('binding' in bridge.jobs, false);
+  const before = h.session.agent.beforeToolCall!;
+  h.session.agent.beforeToolCall = async (context, signal) => {
+    const verdict = await before(context, signal);
+    prepared.resolve(context.toolCall.id);
+    await dispatch.promise;
+    return verdict;
+  };
   h.session.subscribe(event => {
     if (event.type === 'message_end' && isJobNotice(event.message)) delivered.resolve(getMessageText(event.message));
   });
@@ -422,6 +469,17 @@ test('a steer during manager replacement keeps the admitted RPC call, review and
   await next.session.bindExtensions({ mode: 'rpc' });
   await h.session.steer('move on', undefined, { source: 'rpc' });
   resume.resolve();
+  // Between preflight and dispatch even the same definition and raw ID
+  // cannot claim this steer from a foreign runner or a direct SDK call
+  // outside the admitting loop, even on the original runner.
+  const id = await prepared.promise;
+  h.session.agent.beforeToolCall = before;
+  for (const runner of [next.session.extensionRunner, h.session.extensionRunner]) {
+    const ctx = runner.createToolContext(id, undefined);
+    const direct = await h.session.getToolDefinition('codemode')!.execute(id, { code: 'return "foreign"' }, undefined, undefined, ctx);
+    assert.match(getMessageText(direct), /foreign/);
+  }
+  dispatch.resolve();
   await turn;
   const [root] = started(h, 'codemode');
   assert.notEqual(root.id, 'call/1');

@@ -1,11 +1,11 @@
 import {
-  CODEMODE_OPTIONS_PREFIX, contentText, type AgentToolResult, type CodemodeToolDetails, type ExtensionAPI,
+  CODEMODE_OPTIONS_PREFIX, combineUsage, contentText, type AgentToolResult, type CodemodeToolDetails, type ExtensionAPI,
   type ExtensionContext, type ToolDefinition,
 } from './pi-compat.ts';
-import { backgroundCommand, claimForeground, startScriptJobs, type SessionJobBridge } from './session-jobs.ts';
+import { backgroundCommand, startScriptJobs, type SessionJobBridge } from './session-jobs.ts';
 import { removeScriptJobCommand, scriptToolOwner } from './tool-registry.ts';
 import { scriptContext } from './tool-context.ts';
-import type { CallBinding } from './tool-call-identity.ts';
+import type { Handoff } from './steer-tools.ts';
 import { launchDetails } from './job-events.ts';
 import { markWorkspaceTool } from './tool-outcome.ts';
 
@@ -13,10 +13,9 @@ export type ScriptResult = AgentToolResult<CodemodeToolDetails>;
 
 export interface ScriptJob {
   toolCallId: string;
-  binding?: CallBinding;
   background: boolean;
   result?: ScriptResult;
-  snapshot?: import('./nested-execution.ts').CallSnapshot;
+  snapshot?: Handoff['snapshot'];
 }
 
 // Keep the single raw-source parameter required by grammar providers. Remove
@@ -58,7 +57,7 @@ function withScriptExecution(tool: ScriptTool, bridge: SessionJobBridge, pi: Ext
       const input = options ? { ...source, code: options.code } : params;
       const jobs = allowBackground ? bridge.jobs : undefined;
       if (!jobs && options?.background) throw new Error('Background jobs are disabled for this session.');
-      const handoff = jobs && claimForeground(jobs, ctx?.sessionManager, 'codemode', id);
+      const handoff = jobs?.claim(ctx?.modelRegistry, 'codemode', id);
       // Without an owning model call, RPC must stay in Pi's normal result
       // pipeline. Never detach an unfiltered result, even on an explicit launch.
       const standalone = options?.background && !jobs?.rpc && ctx?.mode !== 'rpc';
@@ -67,9 +66,12 @@ function withScriptExecution(tool: ScriptTool, bridge: SessionJobBridge, pi: Ext
 
       // Capture the nested call scope before the first child, not when the
       // steer arrives: the very same sandbox and calls must survive the turn.
-      const script: ScriptJob = { toolCallId: id, binding: handoff?.binding, background: !!owner && !!options?.background };
+      const script: ScriptJob = {
+        toolCallId: id, background: !!owner && !!options?.background,
+        snapshot: handoff?.snapshot,
+      };
       const command = `codemode ${id}`;
-      const context = scriptContext(ctx, script, pi);
+      const context = scriptContext(ctx, script, pi, combineUsage);
       let update = onUpdate;
       const execute = async (jobSignal?: AbortSignal) => {
         const result = await tool.execute(id, input, jobSignal, partial => update?.(partial), context);

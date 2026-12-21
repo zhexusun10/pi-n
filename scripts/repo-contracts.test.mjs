@@ -1,70 +1,42 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
-import { dirname, join, relative, resolve } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
-import ts from 'typescript';
-import { bindings, changeBreadth, deliverySites, extensions, references, runtimeGraph } from './architecture-metrics.mjs';
+import {
+  analyzeModules, bindings, changeBreadth, deliverySites, reachable, sourceFiles, sourceModules,
+} from './architecture-metrics.mjs';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 
-function walkFiles(dir, { excludeDirs = new Set(), extensions = null } = {}) {
-  const results = [];
-  if (!existsSync(dir)) return results;
-  for (const entry of readdirSync(dir, { withFileTypes: true })) {
-    const full = join(dir, entry.name);
-    if (entry.isDirectory()) {
-      if (excludeDirs.has(entry.name)) continue;
-      results.push(...walkFiles(full, { excludeDirs, extensions }));
-    } else if (entry.isFile()) {
-      if (!extensions || extensions.some(ext => entry.name.endsWith(ext))) {
-        results.push(full);
-      }
-    }
-  }
-  return results;
-}
-
-function rel(filePath) {
-  return relative(root, filePath).replaceAll('\\', '/');
-}
-
-const modules = new Map();
-function sourceModules() {
-  if (modules.size) return modules;
-  const excludeDirs = new Set(['pi-dependencies', 'model-data', 'model-data-local', 'node_modules']);
-  for (const dir of ['engine', 'src']) {
-    for (const file of walkFiles(join(root, dir), { excludeDirs, extensions })) {
-      modules.set(rel(file), references(ts.createSourceFile(file, readFileSync(file, 'utf8'), ts.ScriptTarget.Latest)));
-    }
-  }
-  return modules;
-}
+// Scan standalone tests for boundary violations too, even though they are
+// outside the production metrics. Reuse parsed references across guards.
+let modules;
+const allModules = () => modules ??= sourceModules({ includeNonProduction: true });
 
 test('architecture boundaries keep domain code independent of HTTP, React views and shell source paths', () => {
   const violations = [];
-  for (const file of walkFiles(join(root, 'backend/src'), { extensions: ['.rs'] })) {
-    const name = rel(file).slice('backend/src/'.length);
-    if (!/^(?:(?:runtime|store|engine|model)(?:\.rs|\/)|(?:api_contract|attachment_inputs|session_branch|hook_resources)\.rs$)/.test(name)) continue;
-    if (/\b(?:crate|super)::server\b/.test(readFileSync(file, 'utf8'))) violations.push(rel(file));
+  for (const file of sourceFiles('backend/src', ['.rs'])) {
+    const name = file.slice('backend/src/'.length);
+    if (!/^(?:runtime|store|engine|model|api_contract|attachment_inputs|session_branch|hook_resources)(?:\.rs$|\/)/.test(name)) continue;
+    if (/\b(?:crate|super)::server\b/.test(readFileSync(join(root, file), 'utf8'))) violations.push(file);
   }
-  for (const [name, imports] of sourceModules()) {
+  for (const [name, imports] of allModules()) {
     if (!name.startsWith('src/services/')) continue;
     for (const { specifier, target } of imports) {
       if (/^src\/(?:app|components|features|hooks)\//.test(target)) violations.push(name + ' -> ' + specifier);
     }
   }
-  for (const file of walkFiles(join(root, 'src-tauri/src'), { extensions: ['.rs'] })) {
-    if (/\bpath\s*=\s*"[^"]*backend\/src\//.test(readFileSync(file, 'utf8'))) violations.push(rel(file));
+  for (const file of sourceFiles('src-tauri/src', ['.rs'])) {
+    if (/\bpath\s*=\s*"[^"]*backend\/src\//.test(readFileSync(join(root, file), 'utf8'))) violations.push(file);
   }
   assert.deepEqual(violations, [], 'See docs/architecture/runtime.md before introducing a reverse dependency');
 });
 
 test('upstream Pi SDK/CLI imports stay isolated inside the engine Pi compatibility bindings', () => {
   const violations = [];
-  for (const [name, imports] of sourceModules()) {
-    if (bindings.includes(name)) continue;
+  for (const [name, imports] of allModules()) {
     if (name.startsWith('engine/contracts/') && imports.length) {
       violations.push(name + ': shared transcript contracts must be dependency-free');
     }
@@ -75,15 +47,15 @@ test('upstream Pi SDK/CLI imports stay isolated inside the engine Pi compatibili
       if (name.startsWith('engine/') && target.startsWith('src/')) {
         violations.push(name + ': engine must not import the frontend (' + specifier + ')');
       }
-      if (/(?:^|\/)(?:pi|@earendil-works)\//.test(target)) {
+      if (!bindings.includes(name) && /(?:^|\/)(?:pi|@earendil-works)\//.test(target)) {
         violations.push(name + ': forbidden Pi import "' + specifier + '" (use a Pi compatibility binding)');
       }
     }
   }
 
   // Launcher arguments can embed a preload path without an import statement.
-  const backend = walkFiles(join(root, 'backend/src'), { extensions: ['.rs'] }).map(rel);
-  for (const name of [...sourceModules().keys(), ...backend]) {
+  const backend = sourceFiles('backend/src', ['.rs']);
+  for (const name of [...allModules().keys(), ...backend]) {
     if (bindings.includes(name)) continue;
     const text = readFileSync(join(root, name), 'utf8');
     if (/['"`][^'"\n`]*pi\/packages\/[^'"\n`]*\/src\//.test(text) ||
@@ -94,32 +66,129 @@ test('upstream Pi SDK/CLI imports stay isolated inside the engine Pi compatibili
   assert.deepEqual(violations, []);
 });
 
-test('engine runtime dependencies and browser imports have no cycles and the Pi binding cannot load host policy', () => {
-  const edges = runtimeGraph(sourceModules());
-  const seen = new Set();
-  function visit(file, path = []) {
-    if (seen.has(file)) return;
-    assert.ok(!path.includes(file), [...path, file].join(' -> '));
-    for (const dependency of edges.get(file)) visit(dependency, [...path, file]);
-    seen.add(file);
-  }
-
-  // Visit bindings first. Inspect their entire dependency closure, including
-  // the lazy imports of helpers that appear harmless at the first hop.
+function assertRuntimeBoundaries({ edges, cycles }) {
+  assert.deepEqual(cycles, [], 'Cyclic runtime components');
   for (const name of bindings) {
     assert.ok(edges.has(name), 'Missing compatibility binding: ' + name);
-    visit(name);
-  }
-  for (const file of seen) {
-    if (!bindings.includes(file)) assert.match(file,
-      /^engine\/(?:contracts\/|(?:agent-dir|path-identity|model-config-overlay|model-visibility)\.mjs$)/,
-      'Pi binding reaches ' + file);
+    for (const file of reachable(edges, name)) {
+      if (!bindings.includes(file)) assert.match(file,
+        /^engine\/(?:contracts\/|(?:agent-dir|path-identity|model-config-overlay|model-visibility)\.mjs$)/,
+        'Pi binding reaches ' + file);
+    }
   }
   for (const [name, dependencies] of edges) {
-    visit(name);
-    if (dependencies.has('engine/session-queue.ts')) assert.equal(name, 'engine/host-session.ts');
+    if (dependencies.has('engine/session-queue.ts') || dependencies.has('engine/tool-execution.ts')) {
+      assert.equal(name, 'engine/host-session.ts');
+    }
     if (dependencies.has('engine/host-session.ts')) assert.equal(name, 'engine/pi-cli-services.ts');
   }
+}
+
+test('engine runtime dependencies and browser imports have no cycles and the Pi binding cannot load host policy', () => {
+  assertRuntimeBoundaries(analyzeModules(allModules()));
+});
+
+test('tool observers and extension adapters cannot load the host tool pipeline', () => {
+  const { edges } = analyzeModules(allModules());
+  // Follow re-exports and literal lazy imports too. An extra intermediate
+  // module must not turn an observer into an implicit session bootstrap.
+  function closure(name) {
+    const entry = 'engine/' + name + '.ts';
+    assert.ok(edges.has(entry), 'Missing observer: ' + entry);
+    return reachable(edges, entry);
+  }
+
+  const observations = ['engine/tool-scope.ts', 'engine/tool-call-identity.ts'];
+  for (const [name, allowed] of [
+    ['tool-scope', observations],
+    ['tool-file-evidence', observations],
+    ['tool-context', [...observations, 'engine/codemode-usage.ts', 'engine/tool-usage.ts']],
+    ['steer-tools', ['engine/queue-access.ts']],
+  ]) {
+    for (const file of closure(name)) assert.ok(allowed.includes(file), name + ' reaches ' + file);
+  }
+
+  // Adapters may use Pi and the scheduler, but policy and lifetime hooks
+  // come only from the host. Reading quiet stops needs no scheduler either.
+  const hooks = ['host-session', 'session-queue', 'session-startup', 'retry-policy', 'tool-execution',
+    'tool-result-policy', 'nested-execution'];
+  function exclude(name, policies) {
+    const dependencies = closure(name);
+    for (const policy of policies) {
+      assert.ok(!dependencies.has('engine/' + policy + '.ts'), name + ' reaches ' + policy);
+    }
+  }
+  for (const name of ['global-extensions', 'session-jobs', 'bash-timeout', 'codemode-background']) exclude(name, hooks);
+  for (const name of ['prompt-extension', 'tool-registry', 'session-owner', 'rpc-extensions', 'nested-execution']) {
+    exclude(name, [...hooks, 'session-jobs', 'foreground-jobs']);
+  }
+});
+
+test('Pi binding guard follows lazy dependencies through an allowed helper', () => {
+  const snapshot = new Map([
+    ['engine/pi-compat.ts', "import './agent-dir.mjs';"],
+    ['engine/pi-provider-compat.ts', ''],
+    ['engine/agent-dir.mjs', "const load = () => import('./host-policy.ts');"],
+    ['engine/host-policy.ts', ''],
+  ]);
+  assert.throws(() => assertRuntimeBoundaries(analyzeModules(sourceModules({ snapshot }))),
+    /Pi binding reaches engine\/host-policy\.ts/);
+});
+
+test('type-only barrels cross source boundaries but do not close runtime cycles', () => {
+  const snapshot = new Map([
+    ['src/types.ts', `
+      import type { Item } from '@/view';
+      export type * from './view';
+      export type { Item as Alias } from './view';
+      type View = typeof import('./view');
+    `],
+    ['src/view.tsx', `
+      import './types';
+      import { type A } from './inline';
+      export { type B } from './barrel';
+    `],
+    ['src/inline.ts', ''],
+    ['src/barrel.ts', ''],
+    ['src/ambient.d.ts', "export * from './view';"],
+  ]);
+  const files = sourceModules({ snapshot });
+  assert.deepEqual(files.get('src/types.ts').map(ref => ref.typeOnly), [true, true, true, true]);
+  const { edges, cycles } = analyzeModules(files);
+  assert.deepEqual(edges.get('src/types.ts'), new Set());
+  assert.deepEqual(edges.get('src/ambient.d.ts'), new Set());
+  // Under Node stripping, each inline-only declaration still loads its target.
+  assert.deepEqual(edges.get('src/view.tsx'), new Set(['src/types.ts', 'src/inline.ts', 'src/barrel.ts']));
+  assert.deepEqual(cycles, []);
+});
+
+test('runtime graph separates binding consumers from dependencies and counts cyclic components, not paths', () => {
+  const snapshot = new Map([
+    ['engine/pi-compat.ts', "import './leaf'; export type * from './top';"],
+    ['engine/leaf.ts', "import './util';"],
+    ['engine/util.ts', ''],
+    ['engine/a.ts', "export * from './pi-compat.ts'; import('./pi-compat.ts?lazy'); import './b';"],
+    ['engine/b.ts', "require('./a');"],
+    ['engine/top.ts', "import './b'; import type { T } from './pi-compat';"],
+    ['engine/extra.test.ts', "import './pi-compat';"],
+    ['engine/contracts/shared.ts', ''],
+    ['src/view.tsx', "import(`@/panel`); import '/engine/contracts/shared';"],
+    ['src/panel/index.ts', "export * from '../view'; import './index'; import '../wire.generated';"],
+    ['src/wire.generated.ts', ''],
+    ['src/loop.ts', "import './loop';"],
+  ]);
+  const analysis = analyzeModules(sourceModules({ snapshot }));
+  const { runtime, runtimeConsumers, localRuntime } = analysis.metrics;
+  assert.deepEqual(runtime['pi-compat'], { direct: 1, reachable: 2 });
+  assert.deepEqual(runtimeConsumers['pi-compat'], { direct: 1, reachable: 3 });
+  assert.deepEqual(localRuntime, {
+    engine: { edges: 6, cyclicComponents: 1 },
+    browser: { edges: 6, cyclicComponents: 2 },
+  });
+  assert.deepEqual(analysis.cycles.sort(), [
+    ['engine/a.ts', 'engine/b.ts'], ['src/loop.ts'], ['src/panel/index.ts', 'src/view.tsx'],
+  ]);
+  assert.throws(() => assertRuntimeBoundaries(analysis), /Cyclic runtime components/);
 });
 
 test('change breadth unions tracked and new source without counting test or generated files', () => {

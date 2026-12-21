@@ -7,9 +7,7 @@ import { createSessionStartup } from './session-startup.ts';
 import { createExecutionRetries } from './retry-policy.ts';
 import { bindSessionQueue, type Transport } from './session-queue.ts';
 import { SessionJobs } from './session-jobs.ts';
-import { outsideToolCall } from './tool-context.ts';
 import { bindToolExecution, boundToolExecution, runToolExecution, toolExecution } from './tool-execution.ts';
-import { hasEditedBody, nestedBinding } from './tool-result-policy.ts';
 
 // A launch owns exactly the sessions made from its service objects. Their
 // transport can close while previously admitted prompts are still draining.
@@ -28,11 +26,11 @@ export function bindHostSession(session: AgentSession, host: HostBinding = {}) {
   const originalReload = Object.getOwnPropertyDescriptor(session, 'reload');
   const startup = createSessionStartup();
   const retries = createExecutionRetries(session.settingsManager);
-  const jobs = SessionJobs.forSession(session);
+  const jobs = SessionJobs.forSession(session, () => boundToolExecution(session));
   const queue = bindSessionQueue(session, {
     admission: startup.admission,
     transport: () => host.transport,
-    run: work => outsideToolCall(() => runToolExecution(session.agent, work)),
+    run: work => runToolExecution(session, work),
     isRpc: () => !!toolExecution(session),
     steered: jobs.steered,
   });
@@ -108,19 +106,7 @@ export function bindHostSession(session: AgentSession, host: HostBinding = {}) {
   // Subscribers can predate the first RPC binding or outlive a mode switch.
   session.subscribe = listener => {
     const deliver = projectEvents(session, host, queue, listener);
-    return subscribe.call(session, event => {
-      const execution = toolExecution(session);
-      const projected = execution?.ids.project(event, nestedBinding(session.sessionManager)) ?? event;
-      if (projected.type === 'message_end' && projected.message.role === 'toolResult' && hasEditedBody(projected.message)) {
-        const edited = { ...projected, message: { ...projected.message, piNResultBody: true } };
-        return deliver(edited);
-      }
-      if (event.type === 'tool_execution_end' && event.isError && execution?.fileMutationApplied(event.result, event.toolCallId)) {
-        const applied = { ...projected, piNFileMutationApplied: true };
-        return deliver(applied);
-      }
-      deliver(projected);
-    });
+    return subscribe.call(session, event => deliver(toolExecution(session)?.project(event) ?? event));
   };
 }
 

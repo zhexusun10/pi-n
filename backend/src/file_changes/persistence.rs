@@ -2,7 +2,7 @@
 //! the process-wide cache lock. Online workers use the per-Run save gate, not
 //! the projection mutex, for sidecar I/O.
 use super::*;
-use std::sync::{Arc, Weak};
+use crate::keyed_gates::KeyedGates;
 
 #[derive(Default)]
 pub(super) struct CacheSnapshot {
@@ -122,8 +122,7 @@ impl PersistedRunChanges {
     }
 }
 
-type Writes = HashMap<String, Weak<Mutex<()>>>;
-static WRITES: OnceLock<Mutex<Writes>> = OnceLock::new();
+static WRITES: KeyedGates<String> = KeyedGates::new();
 
 pub(crate) fn write_lock(root: &Path, run: &str) -> Result<Arc<Mutex<()>>, String> {
     // Runtime roots already exist. Canonicalize before keying the gate so two
@@ -139,17 +138,7 @@ pub(crate) fn write_lock(root: &Path, run: &str) -> Result<Arc<Mutex<()>>, Strin
         crate::path_identity::path_key(&root),
         run.to_ascii_lowercase()
     );
-    let mut writes = WRITES
-        .get_or_init(Default::default)
-        .lock()
-        .map_err(|e| e.to_string())?;
-    writes.retain(|_, weak| weak.strong_count() > 0);
-    if let Some(lock) = writes.get(&key).and_then(Weak::upgrade) {
-        return Ok(lock);
-    }
-    let lock = Arc::new(Mutex::new(()));
-    writes.insert(key, Arc::downgrade(&lock));
-    Ok(lock)
+    WRITES.get(key)
 }
 
 /// One worker commit may emit several events. Carry only an invalidation

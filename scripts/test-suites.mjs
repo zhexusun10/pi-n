@@ -203,7 +203,9 @@ export const suites = {
   },
   hardening: {
     description: 'Production backend build and HTTP/filesystem hardening acceptance.',
-    steps: [productionBuild, nodeTests('platform-hardening.test.mjs')],
+    // The 60s case timeout ends before worker shutdown. Bound the file too,
+    // without charging a cold Cargo build against the test deadline.
+    steps: [productionBuild, ['--test', '--test-timeout=90000', ...files(['platform-hardening.test.mjs'])]],
   },
   'windows-native': {
     description: 'Production backend build and Windows-only native acceptance.',

@@ -5,7 +5,7 @@
 // shows change breadth versus HEAD. With no options, Git is not needed.
 // Tests share the same walkers. Never check out or execute historical code.
 import { execFileSync } from 'node:child_process';
-import { readFileSync } from 'node:fs';
+import { readdirSync, readFileSync } from 'node:fs';
 import { basename, dirname, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
@@ -14,6 +14,45 @@ import ts from 'typescript';
 const root = fileURLToPath(new URL('../', import.meta.url));
 const rel = file => relative(root, file).replaceAll('\\', '/');
 export const bindings = ['engine/pi-compat.ts', 'engine/pi-provider-compat.ts'];
+const moduleRoots = ['engine', 'src'];
+const localPath = file => moduleRoots.some(dir => file === dir || file.startsWith(dir + '/'));
+const roots = [...moduleRoots, 'backend/src'];
+export const extensions = ['.ts', '.mts', '.tsx', '.mjs', '.js', '.cjs', '.cts'];
+const vendor = /\/(?:pi-dependencies|model-data(?:-local)?|node_modules)\//;
+const nonProduction = /\/dist\/|\/(?:tests?|__tests__)[./]|_tests[./]|\.(?:test|spec)\./;
+
+export function* sourceFiles(dir, suffixes, excludeDirs) {
+  for (const entry of readdirSync(join(root, dir), { withFileTypes: true })) {
+    const file = dir + '/' + entry.name;
+    if (entry.isDirectory() && !excludeDirs?.test(file + '/')) yield* sourceFiles(file, suffixes, excludeDirs);
+    if (entry.isFile() && suffixes.some(ext => file.endsWith(ext))) yield file;
+  }
+}
+
+// Executable generated modules (notably the API contract) are real graph
+// vertices, even though generated artifacts do not contribute to change breadth.
+function localModule(file, includeNonProduction = false) {
+  return localPath(file) && !vendor.test(file) && (includeNonProduction || !nonProduction.test(file)) &&
+    extensions.some(ext => file.endsWith(ext));
+}
+
+export function sourceModules({ snapshot, program, includeNonProduction } = {}) {
+  const modules = new Map();
+  const paths = snapshot?.keys() ?? moduleRoots.flatMap(dir => [...sourceFiles(dir, extensions, vendor)]);
+  for (const name of paths) {
+    if (!localModule(name, includeNonProduction)) continue;
+    const file = join(root, name);
+    const source = program?.getSourceFile(file) ?? ts.createSourceFile(file,
+      snapshot ? snapshot.get(name) : readFileSync(file, 'utf8'), ts.ScriptTarget.Latest);
+    modules.set(name, references(source));
+  }
+  return modules;
+}
+
+function loaderCall(node) {
+  return node.expression.kind === ts.SyntaxKind.ImportKeyword ||
+    (ts.isIdentifier(node.expression) && node.expression.text === 'require');
+}
 
 // Match source dependencies as TypeScript parses them. A type-only reference
 // still crosses a package boundary, but cannot start a runtime cycle.
@@ -25,19 +64,19 @@ export function references(source) {
     const path = specifier.split(/[?#]/, 1)[0];
     const target = path.startsWith('.') ? rel(resolve(dirname(source.fileName), path))
       : path.startsWith('@/') ? rel(resolve(root, 'src', path.slice(2)))
-      : path.startsWith('/') ? path.slice(1) : specifier;
-    result.push({ specifier, target, typeOnly });
+      : path.startsWith('/') ? rel(resolve(root, '.' + path)) : path;
+    result.push({ specifier, target, typeOnly: source.isDeclarationFile || typeOnly });
   }
   function visit(node) {
     if (ts.isImportDeclaration(node) || ts.isExportDeclaration(node)) {
-      // Node strips individual type specifiers but still executes import {}.
+      // Node erases whole import/export type declarations, but stripping
+      // inline type specifiers leaves import {} / export {} from (a load).
       add(node.moduleSpecifier, (node.importClause ?? node).isTypeOnly);
     } else if (ts.isImportTypeNode(node)) {
       add(node.argument.literal, true);
     } else if (ts.isImportEqualsDeclaration(node) && ts.isExternalModuleReference(node.moduleReference)) {
       add(node.moduleReference.expression, node.isTypeOnly);
-    } else if (ts.isCallExpression(node) && (node.expression.kind === ts.SyntaxKind.ImportKeyword ||
-        (ts.isIdentifier(node.expression) && node.expression.text === 'require'))) {
+    } else if (ts.isCallExpression(node) && loaderCall(node)) {
       add(node.arguments[0]);
     }
     ts.forEachChild(node, visit);
@@ -46,15 +85,13 @@ export function references(source) {
   return result;
 }
 
-export const extensions = ['.ts', '.mts', '.tsx', '.mjs', '.js', '.cjs', '.cts'];
-
 export function runtimeGraph(files) {
   const edges = new Map();
   const suffixes = ['', ...extensions, ...extensions.map(ext => '/index' + ext)];
   for (const [name, imports] of files) {
     const dependencies = new Set();
     for (const { target, typeOnly } of imports) {
-      if (typeOnly || !/^(?:engine|src)\//.test(target)) continue;
+      if (typeOnly || !localPath(target)) continue;
       const suffix = suffixes.find(s => files.has(target + s));
       if (suffix !== undefined) dependencies.add(target + suffix);
     }
@@ -63,31 +100,131 @@ export function runtimeGraph(files) {
   return edges;
 }
 
+export function reachable(edges, entry, include = () => true) {
+  const reached = new Set([entry]);
+  for (const file of reached) {
+    for (const next of edges.get(file)) if (include(next)) reached.add(next);
+  }
+  reached.delete(entry);
+  return reached;
+}
+
+function bindingBreadth(edges) {
+  const result = {};
+  for (const binding of bindings) {
+    if (!edges.has(binding)) continue;
+    const otherEngine = file => file !== binding && file.startsWith('engine/');
+    result[basename(binding, '.ts')] = {
+      direct: [...edges.get(binding)].filter(otherEngine).length,
+      reachable: reachable(edges, binding, otherEngine).size,
+    };
+  }
+  return result;
+}
+
+// Kosaraju's two passes use the same reverse index as consumer breadth.
+// Count one component, not every path around it; a self-loop also counts.
+function cyclicComponents(edges, consumers) {
+  const seen = new Set(), order = [], cycles = [];
+  function visit(graph, file, group) {
+    if (seen.has(file)) return;
+    seen.add(file);
+    for (const next of graph.get(file)) visit(graph, next, group);
+    group.push(file);
+  }
+  for (const file of edges.keys()) visit(edges, file, order);
+  seen.clear();
+  for (const file of order.reverse()) {
+    if (seen.has(file)) continue;
+    const group = [];
+    visit(consumers, file, group);
+    if (group.length > 1 || edges.get(file).has(file)) cycles.push(group.sort());
+  }
+  return cycles;
+}
+
+function piImports(files) {
+  const targets = new Set(), runtime = new Set();
+  // Resolve compiler aliases only against the pin, never the working
+  // engine, npm packages or a package.json from a different snapshot.
+  const pinned = {
+    fileExists: file => rel(file).startsWith('pi/packages/') && ts.sys.fileExists(file),
+    readFile: () => undefined,
+  };
+  for (const [name, imports] of files) {
+    for (let { target, typeOnly } of imports) {
+      if (target.startsWith('@earendil-works/')) {
+        const { resolvedModule } = ts.resolveModuleName(target, join(root, name), engineConfig().options, pinned);
+        if (resolvedModule) target = rel(resolvedModule.resolvedFileName);
+      }
+      if (!target.startsWith('pi/packages/')) continue;
+      targets.add(target);
+      if (!typeOnly) runtime.add(target);
+    }
+  }
+  const nonRoot = paths => [...paths].filter(path => !/^pi\/packages\/[^/]+\/src\/index\.ts$/.test(path)).length;
+  return {
+    targets: targets.size, nonRootTargets: nonRoot(targets),
+    runtimeTargets: runtime.size, runtimeNonRootTargets: nonRoot(runtime),
+  };
+}
+
+export function analyzeModules(files) {
+  const edges = runtimeGraph(files);
+  const consumers = new Map();
+  for (const name of edges.keys()) consumers.set(name, new Set());
+  for (const [file, targets] of edges) for (const target of targets) consumers.get(target).add(file);
+  const cycles = cyclicComponents(edges, consumers);
+  function local(prefix) {
+    let count = 0;
+    for (const [file, targets] of edges) if (file.startsWith(prefix)) count += targets.size;
+    const cyclicComponents = cycles.filter(group => group.some(file => file.startsWith(prefix))).length;
+    return { edges: count, cyclicComponents };
+  }
+  return {
+    edges, cycles,
+    metrics: {
+      runtime: bindingBreadth(edges), runtimeConsumers: bindingBreadth(consumers),
+      localRuntime: { engine: local('engine/'), browser: local('src/') },
+      piImports: piImports(files),
+    },
+  };
+}
+
 export function reportDiagnostics(diagnostics) {
   if (diagnostics.length) throw new Error(ts.formatDiagnostics(diagnostics, {
     getNewLine: () => '\n', getCurrentDirectory: () => root, getCanonicalFileName: name => name,
   }));
 }
 
-export function engineProgram(snapshot) {
-  const config = ts.getParsedCommandLineOfConfigFile(join(root, 'tsconfig.engine.json'), {}, {
+let config;
+function engineConfig() {
+  config ??= ts.getParsedCommandLineOfConfigFile(join(root, 'tsconfig.engine.json'), {}, {
     ...ts.sys, onUnRecoverableConfigFileDiagnostic: error => reportDiagnostics([error]),
   });
   reportDiagnostics(config.errors);
-  if (!snapshot) return ts.createProgram(config.fileNames, config.options);
+  return config;
+}
 
-  // Historical engine sources, current compiler settings and same pinned Pi.
-  // Never resolve a newly added engine module into the historical graph.
-  const host = ts.createCompilerHost(config.options);
-  const inEngine = file => rel(file).startsWith('engine/');
-  const files = config.fileNames.filter(file => !inEngine(file));
-  const engine = [...snapshot.keys()].filter(path => path.startsWith('engine/'));
-  files.push(...engine.map(path => join(root, path)));
-  host.directoryExists = dir => ts.sys.directoryExists(dir) ||
-    (inEngine(dir) && engine.some(path => path.startsWith(rel(dir) + '/')));
-  host.fileExists = file => inEngine(file) ? snapshot.has(rel(file)) : ts.sys.fileExists(file);
-  host.readFile = file => inEngine(file) ? snapshot.get(rel(file)) : ts.sys.readFile(file);
-  return ts.createProgram(files, config.options, host);
+export function engineProgram(snapshot) {
+  const { fileNames, options } = engineConfig();
+  if (!snapshot) return ts.createProgram(fileNames, options);
+
+  // Both local roots are virtual. Neither module nor directory resolution
+  // may fall through to newer working files. Pi and compiler settings stay pinned.
+  const host = ts.createCompilerHost(options);
+  const local = file => localPath(rel(file));
+  const files = fileNames.filter(file => !local(file));
+  const directories = new Set();
+  for (const path of snapshot.keys()) {
+    if (!localModule(path)) continue;
+    if (path.startsWith('engine/')) files.push(join(root, path));
+    for (let dir = dirname(path); dir !== '.'; dir = dirname(dir)) directories.add(dir);
+  }
+  host.directoryExists = dir => local(dir) ? directories.has(rel(dir)) : ts.sys.directoryExists(dir);
+  host.fileExists = file => local(file) ? snapshot.has(rel(file)) : ts.sys.fileExists(file);
+  host.readFile = file => local(file) ? snapshot.get(rel(file)) : ts.sys.readFile(file);
+  return ts.createProgram(files, options, host);
 }
 
 // TypeScript accepts session['privateMethod'] even under strict mode. Use
@@ -116,7 +253,7 @@ export function inspectEngine(program) {
     steeringMode: [], followUpMode: [], setActiveTools: [], selectedTools: [],
   };
   const members = new Set();
-  const violations = [];
+  const violations = [], computedImports = [];
   const unused = new Set(Object.entries(reviewed).flatMap(([owner, keys]) => keys.map(key => `${owner}.${key}`)));
   for (const file of program.getSourceFiles()) {
     const path = rel(file.fileName);
@@ -161,6 +298,9 @@ export function inspectEngine(program) {
       } else if (ts.isPropertyAccessExpression(node)) {
         check(node, node.expression, node.name.text);
       } else if (ts.isCallExpression(node)) {
+        if (loaderCall(node) && node.arguments[0] && !ts.isStringLiteralLike(node.arguments[0])) {
+          computedImports.push([path, node.arguments[0].getText(file)]);
+        }
         const method = checker.getResolvedSignature(node)?.declaration;
         const name = method?.name?.text ?? node.expression.name?.text ??
           node.expression.text ?? node.expression.argumentExpression?.text;
@@ -190,24 +330,24 @@ export function inspectEngine(program) {
     }
     visit(file);
   }
-  return { sites, members: [...members].sort(), violations, unused: [...unused] };
+  return { sites, members: [...members].sort(), violations, unused: [...unused], computedImports };
 }
 
 // Same three source roots as the audit. Exclude standalone tests, generated
 // files and vendor/catalog data; inline tests still contribute to file churn.
-const roots = ['engine', 'src', 'backend/src'];
 function production(file) {
   if (!roots.some(dir => file.startsWith(dir + '/'))) return false;
-  if (/\/(?:pi-dependencies|model-data(?:-local)?|node_modules|dist)\//.test(file)) return false;
-  if (/\/tests?[./]|_tests[./]|\.test\.|generated/.test(file)) return false;
+  if (vendor.test(file) || nonProduction.test(file) || file.includes('generated')) return false;
   return extensions.some(ext => file.endsWith(ext)) || /\.(?:rs|css)$/.test(file);
 }
 
+const deliverySource = file => file.startsWith('backend/src/') && file.endsWith('.rs') && production(file);
+
 export function deliverySites(snapshot) {
   const constructions = [], withdrawals = [];
-  const files = snapshot?.keys() ?? ts.sys.readDirectory(join(root, 'backend/src'), ['.rs']).map(rel);
+  const files = snapshot?.keys() ?? sourceFiles('backend/src', ['.rs']);
   for (const file of files) {
-    if (!file.endsWith('.rs') || !production(file)) continue;
+    if (!deliverySource(file)) continue;
     const code = snapshot ? snapshot.get(file) : readFileSync(join(root, file), 'utf8');
     // Rustfmt-shaped test items can precede production code. Exclude patterns
     // (match guards/arms, let bindings and ..) rather than just counting emits.
@@ -230,22 +370,10 @@ function counts(groups) {
 function measure(snapshot) {
   const program = engineProgram(snapshot);
   const { members, violations, sites } = inspectEngine(program);
-  const files = new Map();
-  for (const source of program.getSourceFiles()) {
-    const file = rel(source.fileName);
-    if (file.startsWith('engine/')) files.set(file, references(source));
-  }
-  const graph = runtimeGraph(files);
-  const runtime = {};
-  for (const binding of bindings) {
-    if (!graph.has(binding)) continue;
-    const reached = new Set([binding]);
-    for (const file of reached) for (const next of graph.get(file)) reached.add(next);
-    runtime[basename(binding, '.ts')] = { direct: graph.get(binding).size, reachable: reached.size - 1 };
-  }
+  const { metrics } = analyzeModules(sourceModules({ snapshot, program }));
   return {
     privatePi: { count: members.length, members, violations: violations.length },
-    runtime, engine: counts(sites), delivery: counts(deliverySites(snapshot)),
+    ...metrics, engine: counts(sites), delivery: counts(deliverySites(snapshot)),
   };
 }
 
@@ -261,8 +389,9 @@ const commit = ref => git('rev-parse', '--verify', '--end-of-options', ref + '^{
 // Read only source blobs. Batch by object ID, not revision:path strings, so
 // whitespace in filenames and UTF-8 byte lengths don't affect framing.
 function sourcesAt(rev) {
-  const blobs = git('ls-tree', '-rz', rev, '--', 'engine', 'backend/src').split('\0')
-    .map(row => row.match(/^100\d+ blob (\w+)\t(.+)$/s)).filter(row => row && production(row[2]));
+  const blobs = git('ls-tree', '-rz', rev, '--', ...roots).split('\0')
+    .map(row => row.match(/^100\d+ blob (\w+)\t(.+)$/s))
+    .filter(row => row && (localModule(row[2]) || deliverySource(row[2])));
   const data = runGit(['cat-file', '--batch'], blobs.map(row => row[1] + '\n').join(''));
   let offset = 0;
   const sources = new Map();
@@ -305,10 +434,14 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
       workingTree: measure(),
       caveats: [
         'Static sites, not executions or policy owners. Dynamic keys and indirect writes can escape detection.',
-        'Runtime reach counts local engine modules via literal value imports, including lazy edges, excluding the entry.',
+        'runtime follows binding dependencies; runtimeConsumers follows importers. Both count other engine modules; reachable includes direct.',
+        'Imports, re-exports and literal import()/require() calls only. Resolve @/ under src and ignore query/hash; computed paths are not inferred.',
+        'Local edges are distinct JS/TS module pairs by importer, including generated modules and shared contracts. Cyclic components include self-loops and count in each participating root.',
+        'Whole import/export type declarations and import types are erased. Inline type specifiers can leave a load under Node stripping; this is not a bundled graph.',
+        'piImports counts distinct targets into pi/packages including type references; runtimeTargets excludes type-only targets. Only <package>/src/index.ts is a root. A subpath need not be private.',
         'Manager lookup proxy: calls outside the owner returning a full Pi AgentSession from a non-session input.',
         'Rust status literals are candidates, not a Rust parse. Review unusual patterns, macros and inline tests.',
-        'Git counts distinct source paths (including inline tests); renames count both paths. Feature commits use first-parent diffs.',
+        'Git counts distinct source paths including inline tests, not standalone tests or generated files. Renames count both paths. Feature commits use first-parent diffs.',
         'Historical sources use current compiler settings, pinned Pi and review rules. Run boundary tests separately for type errors.',
         'Logical duplication requires review. Recurrence requires a verified pass then failure of the same invariant; neither is inferred.',
       ],

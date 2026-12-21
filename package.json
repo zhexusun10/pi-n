@@ -1,6 +1,6 @@
 {
   "name": "pi-n",
-  "version": "2.8.6",
+  "version": "2.8.7",
   "license": "MIT",
   "private": true,
   "type": "module",
@@ -73,8 +73,8 @@
   },
   "dependencies": {
     "@agentclientprotocol/sdk": "2.15.0",
-    "@earendil-works/pi-ai": "1.10.0",
-    "@earendil-works/pi-coding-agent": "1.10.0",
+    "@earendil-works/pi-ai": "1.11.0",
+    "@earendil-works/pi-coding-agent": "1.11.0",
     "@tauri-apps/api": "^2.12.5",
     "@tauri-apps/plugin-autostart": "^2.7.0",
     "@tauri-apps/plugin-process": "^2.4.0",
@@ -117,7 +117,10 @@
   },
   "overrides": {
     "cross-spawn": "7.1.2",
-    "minimatch": "11.0.10",
+    "minimatch": "11.0.13",
+    "@earendil-works/pi-coding-agent": {
+      "semver": "7.8.6"
+    },
     "undici": "8.12.4"
   }
 }

@@ -1,10 +1,10 @@
-import { AsyncLocalStorage } from 'node:async_hooks';
-import type { AgentSession, ExtensionContext } from './pi-compat.ts';
+import type { AgentSession, AgentSessionEvent } from './pi-compat.ts';
 import { sharedStartup } from './session-startup.ts';
-import { ToolCallIds, type CallBinding } from './tool-call-identity.ts';
+import { ToolCallIds } from './tool-call-identity.ts';
+import { loopApplies, modelDispatch, nestedBinding, runToolLoop, type ToolChannel } from './tool-scope.ts';
 import { isJobNotice } from './job-events.ts';
 import { bindNestedExecution } from './nested-execution.ts';
-import { bindToolResults, editToolMessage } from './tool-result-policy.ts';
+import { bindToolResults, editToolMessage, hasEditedBody } from './tool-result-policy.ts';
 
 type Agent = AgentSession['agent'];
 type Mode = Parameters<AgentSession['bindExtensions']>[0]['mode'];
@@ -19,6 +19,7 @@ interface SessionHooks {
 function bindRunner(session: AgentSession, ids: ToolCallIds, applies: () => boolean, close: () => void,
   restoreUser: SessionHooks['restoreUser']) {
   const runner = session.extensionRunner;
+  const registry = runner.getModelRegistry();
   const results = bindToolResults(session, applies);
   let nested: ReturnType<typeof bindNestedExecution>;
   try { nested = bindNestedExecution(session, ids, results, applies); }
@@ -79,12 +80,24 @@ function bindRunner(session: AgentSession, ids: ToolCallIds, applies: () => bool
   };
   runner.emit = observe;
   runner.emitMessageEnd = dispatch;
+  const binding = ids.binding.bind(ids);
+  const channel: ToolChannel = { active: { binding, uis: new WeakMap() } };
   return {
-    runner,
+    runner, registry, channel,
     promote: results.promote,
-    snapshot: nested.snapshot,
-    fileMutationApplied: results.fileMutationApplied,
+    lookup: { binding, snapshot: nested.snapshot, dispatch: () => modelDispatch(registry, channel) },
+    project(event: AgentSessionEvent) {
+      const projected = ids.project(event, nestedBinding(registry));
+      if (projected.type === 'message_end' && projected.message.role === 'toolResult' && hasEditedBody(projected.message)) {
+        return { ...projected, message: { ...projected.message, piNResultBody: true } };
+      }
+      if (event.type === 'tool_execution_end' && event.isError && results.fileMutationApplied(event.result, event.toolCallId)) {
+        return { ...projected, piNFileMutationApplied: true };
+      }
+      return projected;
+    },
     dispose() {
+      channel.active = undefined;
       if (runner.emit === observe) runner.emit = emit;
       if (runner.emitMessageEnd === dispatch) runner.emitMessageEnd = emitMessageEnd;
       nested.dispose();
@@ -94,11 +107,11 @@ function bindRunner(session: AgentSession, ids: ToolCallIds, applies: () => bool
 }
 
 interface Execution {
-  readonly session: AgentSession;
-  readonly ids: ToolCallIds;
+  owns(session: AgentSession): boolean;
   readonly promote: RunnerBinding['promote'];
-  readonly snapshot: RunnerBinding['snapshot'];
-  readonly fileMutationApplied: RunnerBinding['fileMutationApplied'];
+  readonly channel: ToolChannel;
+  readonly lookup: RunnerBinding['lookup'];
+  readonly project: RunnerBinding['project'];
   accepting: boolean;
   applies(): boolean;
   retain(): () => void;
@@ -109,48 +122,16 @@ interface Execution {
 }
 
 const executions = new WeakMap<Agent, Execution>();
-const loops = new AsyncLocalStorage<{ agent: Agent; owner?: Execution; ui?: ExtensionContext['ui'] }>();
 
-// A detached callback retains its original loop, even if a later native
-// loop uses the same provider ID without RPC aliases.
-export function toolLoopScope(): object | undefined {
-  return loops.getStore();
-}
-
-// Resolve only the loop that admitted this call. Another runner can take
-// over the manager while the old loop is still finishing its own work.
-function loopOwner(manager: ExtensionContext['sessionManager']) {
-  const loop = loops.getStore();
-  if (loop?.owner && loop.owner.session.sessionManager === manager && executions.get(loop.agent) === loop.owner) {
-    return loop.owner;
-  }
-}
-
-export function loopToolId(manager: ExtensionContext['sessionManager'], id: string) {
-  return loopOwner(manager)?.ids.binding(id).id ?? id;
-}
-
-export function loopSnapshot(manager: ExtensionContext['sessionManager'], binding: CallBinding) {
-  return loopOwner(manager)?.snapshot(binding);
-}
-
-// ExtensionContext.ui and .mode are live getters. An observation opened by
-// one RPC loop must not finish via a replacement UI or a print-mode prompt.
-export function toolRpcUI(ctx: ExtensionContext) {
-  const loop = loops.getStore();
-  const session = loop && (loop.owner ?? executions.get(loop.agent))?.session;
-  if (session && session.sessionManager === ctx.sessionManager) return loop?.ui;
-  return ctx.mode === 'rpc' ? ctx.ui : undefined;
-}
-
-// Mode changes affect admission, not the callbacks already captured by Pi.
-// A detached operation inherits the loop's owner and retains it independently.
-export async function runToolExecution(agent: Agent, run: () => Promise<void>) {
-  const execution = executions.get(agent);
+// Mode changes affect admission, not callbacks already captured by Pi.
+// Detached work holds its own lease on this binding until delivery.
+export async function runToolExecution(session: AgentSession, run: () => Promise<void>) {
+  const execution = boundToolExecution(session);
   const owner = execution?.accepting ? execution : undefined;
-  const ui = owner?.session.extensionRunner.createContext().ui;
+  const runner = session.extensionRunner;
+  const ui = owner && runner.createContext().ui;
   const release = owner?.retain();
-  try { await loops.run({ agent, owner, ui }, run); }
+  try { await runToolLoop(runner.getModelRegistry(), owner?.channel, ui, run); }
   finally { release?.(); }
 }
 
@@ -158,11 +139,11 @@ export async function runToolExecution(agent: Agent, run: () => Promise<void>) {
 // bindExtensions. Runtime callbacks instead use the original loop's policy.
 export function boundToolExecution(session: AgentSession) {
   const execution = executions.get(session.agent);
-  return execution?.session === session ? execution : undefined;
+  return execution?.owns(session) ? execution : undefined;
 }
 
-export function toolExecution(session: AgentSession | undefined) {
-  const execution = session && boundToolExecution(session);
+export function toolExecution(session: AgentSession) {
+  const execution = boundToolExecution(session);
   return execution?.applies() ? execution : undefined;
 }
 
@@ -173,7 +154,7 @@ export function bindToolExecution(session: AgentSession, mode: Mode,
   // Pi retains the previous mode on a partial rebind, even after failed startup.
   const rpc = (mode ?? session.extensionRunner.createContext().mode) === 'rpc';
   if (current) {
-    if (current.session !== session) throw new Error('An Agent cannot own two live RPC sessions.');
+    if (!current.owns(session)) throw new Error('An Agent cannot own two live RPC sessions.');
     if (current.accepting !== rpc) current.rebind(rpc);
     current.refresh();
     return rpc ? current.claim() : undefined;
@@ -185,8 +166,7 @@ export function bindToolExecution(session: AgentSession, mode: Mode,
   const ids = new ToolCallIds(session.sessionManager);
   let leases = 0;
   function applies() {
-    const loop = loops.getStore();
-    return loop?.agent === agent ? loop.owner === execution : execution.accepting;
+    return loopApplies(bound.registry, bound.channel) ?? execution.accepting;
   }
   function retireIfIdle() {
     if (!execution.accepting && !leases) close();
@@ -203,7 +183,15 @@ export function bindToolExecution(session: AgentSession, mode: Mode,
   }
   let bound = bindRunner(session, ids, applies, close, restoreUser);
   function refresh() {
-    if (executions.get(agent) !== execution || session.extensionRunner === bound.runner) return;
+    if (executions.get(agent) !== execution) return;
+    if (session.extensionRunner === bound.runner) {
+      // Pi can reject a busy reload before shutdown, or fail loading resources
+      // after invalidation. Only the latter revokes the old loop channels.
+      // getModelRegistry() itself is unguarded; the public context is live.
+      try { void bound.runner.createContext().modelRegistry; }
+      catch { bound.channel.active = undefined; }
+      return;
+    }
     onRelease();
     bound.dispose();
     bound = bindRunner(session, ids, applies, close, restoreUser);
@@ -237,11 +225,13 @@ export function bindToolExecution(session: AgentSession, mode: Mode,
     }
   });
   const execution: Execution = {
-    session, ids, accepting: true, applies, retain, rebind, dispose: () => close(true),
+    owns: candidate => candidate === session,
+    accepting: true, applies, retain, rebind, dispose: () => close(true),
     claim, refresh,
     get promote() { return bound.promote; },
-    get snapshot() { return bound.snapshot; },
-    get fileMutationApplied() { return bound.fileMutationApplied; },
+    get channel() { return bound.channel; },
+    get lookup() { return bound.lookup; },
+    get project() { return bound.project; },
   };
   executions.set(agent, execution);
   return claim();

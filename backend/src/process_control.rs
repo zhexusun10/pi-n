@@ -2,6 +2,7 @@
 //!
 //! Unix uses a process group. Windows uses a Job Object with kill-on-close so
 //! Node, Pi, shells, and their descendants share one lifecycle boundary.
+use crate::keyed_gates::KeyedGates;
 use crate::model::{ExecutionFailure, FailureKind};
 use std::{
     cell::RefCell,
@@ -121,19 +122,9 @@ fn registry() -> &'static Mutex<Vec<RegisteredProcess>> {
 // Node session IDs are globally allocated UUIDs. Serialize only setup that can
 // mutate that session or make an unregistered writer runnable, not the turn.
 // Edits try this gate rather than waiting for setup while holding the Run mutex.
-static SESSION_ACCESS: OnceLock<Mutex<BTreeMap<String, Weak<Mutex<()>>>>> = OnceLock::new();
+static SESSION_ACCESS: KeyedGates<String> = KeyedGates::new();
 pub(crate) fn session_access(session: &str) -> Result<Arc<Mutex<()>>, String> {
-    let mut gates = SESSION_ACCESS
-        .get_or_init(Default::default)
-        .lock()
-        .map_err(|error| error.to_string())?;
-    gates.retain(|_, gate| gate.strong_count() > 0);
-    if let Some(gate) = gates.get(session).and_then(Weak::upgrade) {
-        return Ok(gate);
-    }
-    let gate = Arc::new(Mutex::new(()));
-    gates.insert(session.into(), Arc::downgrade(&gate));
-    Ok(gate)
+    SESSION_ACCESS.get(session.into())
 }
 
 fn prune_registry(processes: &mut Vec<RegisteredProcess>) {

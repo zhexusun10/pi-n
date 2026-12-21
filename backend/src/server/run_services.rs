@@ -2,6 +2,7 @@
 //! reservations, live owners, hot pins and historical reads share one lease.
 use super::{transcript, ApiError, ApiResult, ErrorCode, Service};
 use crate::{
+    keyed_gates::KeyedGates,
     runtime::{AppContext, Runtime},
     store::Reader,
 };
@@ -19,7 +20,7 @@ struct RunRegistry {
     construction: Arc<RwLock<()>>,
     history: Arc<super::run_queries::HistoryCache>,
     owners: Mutex<HashMap<String, Weak<Service>>>,
-    reservations: Mutex<HashMap<String, Weak<Mutex<()>>>>,
+    reservations: KeyedGates<String>,
     // The primary binding alone owns this queue. Children cannot pin their
     // own registry through a strong cache cycle or outlive the data lease.
     hot: Weak<HotQueue>,
@@ -133,24 +134,8 @@ pub(super) fn history_cache(
 }
 
 impl RunRegistry {
-    fn reservations(&self, ids: &[String]) -> Result<Vec<Arc<Mutex<()>>>, String> {
-        let mut locks = self.reservations.lock().map_err(|e| e.to_string())?;
-        locks.retain(|_, weak| weak.strong_count() > 0);
-        Ok(ids
-            .iter()
-            .map(|id| {
-                let entry = locks.entry(id.clone()).or_default();
-                entry.upgrade().unwrap_or_else(|| {
-                    let lock = Arc::new(Mutex::new(()));
-                    *entry = Arc::downgrade(&lock);
-                    lock
-                })
-            })
-            .collect())
-    }
-
     fn reservation(&self, id: &str) -> Result<Arc<Mutex<()>>, String> {
-        Ok(self.reservations(&[id.to_owned()])?.remove(0))
+        self.reservations.get(id.to_owned())
     }
 
     fn owner(&self, id: &str) -> Result<Option<Arc<Service>>, String> {
@@ -185,9 +170,10 @@ pub(super) fn reserve_runs(
     service: &Arc<Service>,
     ids: &[String],
 ) -> ApiResult<Vec<Arc<Mutex<()>>>> {
-    Ok(lookup_context(service)?
-        .reservations(ids)
-        .map_err(ApiError::internal)?)
+    lookup_context(service)?
+        .reservations
+        .get_many(ids)
+        .map_err(ApiError::internal)
 }
 
 pub(super) fn live_services(root: &Path) -> ApiResult<Vec<Arc<Service>>> {

@@ -5,7 +5,7 @@ import { resolveAgentDir } from '../agent-dir.mjs';
 import { executionResourcePlan } from '../global-extensions.ts';
 import { controlLine } from '../prepared-host.ts';
 import { createBashTimeoutBridge } from '../bash-timeout.ts';
-import { executionToolCallId } from '../tool-context.ts';
+import { toolObservation } from '../tool-scope.ts';
 import { runPiCli } from '../pi-cli-services.ts';
 import { validateMcpServerConfig, type InlineExtension } from '../pi-compat.ts';
 
@@ -49,7 +49,7 @@ export async function runAcpWorker(args: string[]) {
       });
       pi.on('tool_call', async ({ toolName, toolCallId, input }, ctx) => {
         if (toolName === 'read') return;
-        const request = JSON.stringify({ toolCallId: executionToolCallId(ctx.sessionManager, toolCallId), toolName, input });
+        const request = JSON.stringify({ toolCallId: toolObservation(ctx, toolCallId).id, toolName, input });
         const allowed = await ctx.ui.confirm('pi-n:acp:permission', request, { signal: ctx.signal });
         if (!allowed || ctx.signal?.aborted) return { block: true, reason: 'Permission denied by the ACP client.' };
       });

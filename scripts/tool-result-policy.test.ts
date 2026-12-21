@@ -6,7 +6,7 @@ import { withBackgroundCodemode } from '../engine/codemode-background.ts';
 import { registerToolFileEvidence } from '../engine/tool-file-evidence.ts';
 import { createBashTimeoutBridge } from '../engine/bash-timeout.ts';
 import {
-  combineUsage, createCodemodeExtension, createEditToolDefinition, createWriteToolDefinition, obj,
+  combineUsage, createAgentSessionFromServices, createCodemodeExtension, createEditToolDefinition, createWriteToolDefinition, obj,
   type AgentToolCallOutcome, type ExtensionAPI,
 } from '../engine/pi-compat.ts';
 import { registerFauxProvider } from '../pi/packages/ai/src/compat.ts';
@@ -756,6 +756,82 @@ for (const replacement of [false, true]) for (const failure of ['throw', 'error 
   assert.doesNotMatch(JSON.stringify(h.sessionManager.getBranch()), /piNFileMutationApplied|policy-private-filter/);
 });
 
+test('an independent SDK sharing history cannot inherit a detached script’s observations or review', { timeout: 10000 }, async t => {
+  enableSourceEvidence(t);
+  const bridge = createBashTimeoutBridge('direct');
+  const started = Promise.withResolvers<void>(), release = Promise.withResolvers<void>(), delivered = Promise.withResolvers<void>();
+  const seen: string[] = [];
+  const channel = (name: string) => createTestUiContext({ async confirm(_title, request) {
+    const { phase, id, args } = JSON.parse(request);
+    seen.push(`${name}:${phase}:${id}${args?.background ? ':background' : ''}`);
+    return true;
+  } });
+  const h = await createHarness({
+    tools: [], initialActiveToolNames: ['codemode', 'write'],
+    extensionFactories: [registerToolFileEvidence, pi => {
+      withBackgroundCodemode(pi, bridge, false).registerTool({
+        name: 'codemode', label: 'Script', description: 'Write after handoff', parameters: obj({ code: { type: 'string' } }),
+        async execute(_id, _args, _signal, _update, ctx) {
+          started.resolve();
+          await release.promise;
+          await ctx.executeTool('write', {});
+          return { content: [], details: { calls: [] } };
+        },
+      });
+      pi.registerTool({
+        name: 'write', label: 'Write', description: 'Delegate', parameters: obj({}),
+        async execute() {
+          await sdk.prompt('inside child', { source: 'rpc' });
+          return { content: [], details: {}, usage: usage(7) };
+        },
+      });
+      pi.on('tool_result', async event => {
+        if (event.toolName === 'codemode') await sdk.prompt('inside review', { source: 'rpc' });
+      });
+    }],
+  });
+  t.after(async () => { release.resolve(); await bridge.jobs?.shutdown(); h.cleanup(); });
+  await h.session.bindExtensions({ mode: 'rpc', uiContext: channel('host') });
+  h.session.sendCustomMessage = async () => { delivered.resolve(); };
+
+  // Use Pi's SDK factory, not bindHostSession: neither prompt clears the
+  // ambient async context of the tool or filter that submitted it.
+  const fixture = await createHarness({ provider: 'independent', extensionFactories: [registerToolFileEvidence, pi => {
+    pi.registerTool({
+      name: 'write', label: 'Write', description: 'SDK write', parameters: obj({}),
+      async execute() { return { content: [], details: {}, usage: usage(3) }; },
+    });
+  }] });
+  t.after(fixture.cleanup);
+  const { session: sdk } = await createAgentSessionFromServices({
+    services: { cwd: fixture.tempDir, agentDir: fixture.tempDir, settingsManager: fixture.settingsManager, diagnostics: [],
+      modelRuntime: fixture.session.modelRuntime, resourceLoader: fixture.session.resourceLoader },
+    sessionManager: h.sessionManager, model: fixture.getModel(), tools: ['write'],
+  });
+  t.after(() => sdk.dispose());
+  await sdk.bindExtensions({ mode: 'rpc', uiContext: channel('sdk') });
+  const raw = 'call/1'; // Piⁿ reserves child suffixes, so the host must allocate an alias.
+  fixture.setResponses([raw + '/1', raw].flatMap(id => [
+    fauxAssistantMessage(fauxToolCall('write', {}, { id }), { stopReason: 'toolUse' }), fauxAssistantMessage('done'),
+  ]));
+  h.setResponses([fauxAssistantMessage(fauxToolCall('codemode', { code: 'write' }, { id: raw }), { stopReason: 'toolUse' }),
+    fauxAssistantMessage('waiting')]);
+  const turn = h.session.prompt('run', { source: 'rpc' });
+  await started.promise;
+  await h.session.steer('move on', undefined, { source: 'rpc' });
+  await turn;
+  release.resolve();
+  await delivered.promise;
+  const alias = h.eventsOfType('tool_execution_start')[0].toolCallId;
+  assert.notEqual(alias, raw);
+  assert.deepEqual(seen, [
+    `host:begin:${alias}/1:background`, `sdk:begin:${raw}/1`, `sdk:finish:${raw}/1`, `host:finish:${alias}/1`,
+    `sdk:begin:${raw}`, `sdk:finish:${raw}`,
+  ]);
+  assert.deepEqual(sdk.messages.flatMap(m => m.role === 'toolResult' ? [m.usage?.totalTokens] : []), [3, 3]);
+  assert.deepEqual(h.eventsOfType('entry_appended').flatMap(e => e.entry.type === 'usage' ? [e.entry.usage.totalTokens] : []), [7]);
+});
+
 test('file evidence stays on the admitting RPC channel during a mode change', { timeout: 10000 }, async t => {
   enableSourceEvidence(t);
   const entered = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
@@ -786,10 +862,54 @@ test('file evidence stays on the admitting RPC channel during a mode change', { 
   h.setResponses([fauxAssistantMessage(fauxToolCall('relay', {}, { id: 'parent' }), { stopReason: 'toolUse' }), fauxAssistantMessage('done')]);
   const turn = h.session.prompt('go', { source: 'rpc' });
   await entered.promise;
+  await assert.rejects(h.session.reload(), /current response/); // No invalidation: this channel stays open.
   await h.session.bindExtensions({ mode: 'print', uiContext: channel('new') });
   release.resolve();
   await turn;
   assert.deepEqual(observed, ['old:begin:parent/1', 'old:finish:parent/1', 'old:begin:parent/2', 'old:finish:parent/2']);
+});
+
+test('a retained tool caller keeps its RPC channel and billing across UI and ID reuse', async t => {
+  enableSourceEvidence(t);
+  let late: (() => Promise<AgentToolCallOutcome>) | undefined;
+  const observed: string[] = [];
+  const channel = (name: string) => createTestUiContext({ async confirm(_title, request) {
+    const { phase, id } = JSON.parse(request);
+    observed.push(`${name}:${phase}:${id}`);
+    return true;
+  } });
+  const h = await createHarness({ tools: [], initialActiveToolNames: ['relay', 'write'],
+    extensionFactories: [registerToolFileEvidence, pi => {
+      pi.registerTool({
+        name: 'relay', label: 'Relay', description: 'Retain the first caller', parameters: obj({}),
+        async execute(_id, _args, _signal, _update, ctx) {
+          if (!late) late = () => ctx.executeTool('write', {});
+          else { await late(); await ctx.executeTool('write', {}); }
+          return { content: [], details: {} };
+        },
+      });
+      pi.registerTool({
+        name: 'write', label: 'Write', description: 'Meter one write', parameters: obj({}),
+        async execute() { return { content: [], details: {}, usage: usage(3) }; },
+      });
+    }],
+  });
+  t.after(h.cleanup);
+  for (const name of ['original', 'next']) {
+    await h.session.bindExtensions({ mode: 'rpc', uiContext: channel(name) });
+    h.setResponses([fauxAssistantMessage(fauxToolCall('relay', {}, { id: 'same' }), { stopReason: 'toolUse' }), fauxAssistantMessage('done')]);
+    await h.session.prompt(name, { source: 'rpc' });
+  }
+  const [first, second] = h.eventsOfType('tool_execution_start').filter(e => e.toolName === 'relay').map(e => e.toolCallId);
+  assert.notEqual(first, second);
+  assert.deepEqual(observed, [
+    `original:begin:${first}/1`, `original:finish:${first}/1`, `next:begin:${second}/1`, `next:finish:${second}/1`,
+  ]);
+  assert.deepEqual(h.session.messages.flatMap(m => m.role === 'toolResult' ? [m.usage?.totalTokens] : []), [undefined, 3]);
+  assert.deepEqual(h.eventsOfType('entry_appended').flatMap(e => e.entry.type === 'usage' ? [e.entry.usage.totalTokens] : []), [3]);
+  await h.session.bindExtensions({ mode: 'print' });
+  await assert.rejects(late!(), /stale/);
+  assert.equal(h.eventsOfType('tool_execution_start').length, 4);
 });
 
 test('a print turn cannot finish or discard a detached RPC child’s same-ID file observation', { timeout: 10000 }, async t => {

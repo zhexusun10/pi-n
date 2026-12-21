@@ -7,11 +7,11 @@ import {
   type AgentSession, type AgentSessionEvent, type AgentToolCall, type AgentToolCallOutcome, type ExtensionToolContext,
 } from './pi-compat.ts';
 import type { CallBinding, ToolCallIds } from './tool-call-identity.ts';
-import { nestedBinding, nestedExecution, type bindToolResults } from './tool-result-policy.ts';
+import type { bindToolResults } from './tool-result-policy.ts';
+import { bindNestedCall, nestedBinding } from './tool-scope.ts';
 import { appendToolUsage, type UsageAPI } from './tool-usage.ts';
 
 type ResultMessage = Extract<Extract<AgentSessionEvent, { type: 'message_start' }>['message'], { role: 'toolResult' }>;
-export type CallSnapshot = NestedCallRecorder['snapshot'];
 
 type Ledger = { binding: CallBinding; recorder: NestedCallRecorder; committed?: 'codemode' | 'nested' };
 type Parent = { id: string; ledger: Ledger; next: number; permit?: { held: boolean } };
@@ -19,7 +19,7 @@ type Parent = { id: string; ledger: Ledger; next: number; permit?: { held: boole
 // A session has one FIFO for exclusive child tools. Descendants of the
 // current holder inherit the permit instead of waiting on their own parent.
 export function bindNestedExecution(session: AgentSession, ids: ToolCallIds,
-  results: ReturnType<typeof bindToolResults>, applies: () => boolean) {
+  results: Pick<ReturnType<typeof bindToolResults>, 'nested' | 'finish'>, applies: () => boolean) {
   const { extensionRunner: runner, agent } = session;
   const create = runner.createToolContext;
   const emit = nestedEventPublisher(session);
@@ -44,11 +44,9 @@ export function bindNestedExecution(session: AgentSession, ids: ToolCallIds,
 
   function children(ctx: ExtensionToolContext, parent: Parent, parentSignal?: AbortSignal): ExtensionToolContext['executeTool'] {
     const { ledger, id: parentToolCallId } = parent;
-    // Like Pi's executeTool, capture options at invocation, but read the live
-    // guarded context so a stale caller fails before publishing a child event.
-    return async (name, args, { signal, onUpdate } = {}) => nestedExecution({
-      manager: ctx.sessionManager, binding: ledger.binding,
-    }, async () => {
+    // Bind the original dispatch now, but capture options at invocation like Pi.
+    const runChild = bindNestedCall(ctx, ledger.binding, parentToolCallId);
+    return async (name, args, { signal, onUpdate } = {}) => runChild(async () => {
       const id = parentToolCallId + '/' + parent.next++;
       const toolCall: AgentToolCall = { type: 'toolCall', id, name, arguments: (args ?? {}) as AgentToolCall['arguments'] };
       const record = ledger.recorder.start(toolCall);
@@ -104,7 +102,7 @@ export function bindNestedExecution(session: AgentSession, ids: ToolCallIds,
     const ctx = create.call(runner, id, signal);
     if (!applies()) return ctx;
     const active = scope.getStore();
-    const parent = active?.id === id && active.ledger.binding === nestedBinding(session.sessionManager)
+    const parent = active?.id === id && active.ledger.binding === nestedBinding(ctx.modelRegistry)
       ? active : root(ids.binding(id));
     // Keep enumerable fields own for workspace adapters that spread the
     // context, and preserve the non-enumerable live tools getter.
@@ -127,7 +125,7 @@ export function bindNestedExecution(session: AgentSession, ids: ToolCallIds,
         message.usage = recorder.totalUsage;
       }
     },
-    snapshot(binding: CallBinding): CallSnapshot {
+    snapshot(binding: CallBinding): NestedCallRecorder['snapshot'] {
       const { recorder } = root(binding).ledger;
       return () => recorder.snapshot();
     },

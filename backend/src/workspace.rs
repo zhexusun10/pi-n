@@ -1,3 +1,4 @@
+use crate::keyed_gates::KeyedGates;
 use serde::{Deserialize, Serialize};
 #[cfg(any(target_os = "macos", windows))]
 use std::process::Command;
@@ -6,7 +7,7 @@ use std::{
     fs,
     hash::{Hash, Hasher},
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, OnceLock, Weak},
+    sync::{Arc, Mutex, RwLock},
 };
 
 #[path = "workspace_blob.rs"]
@@ -67,56 +68,27 @@ pub use snapshot::{
     snapshot_node_for_run, snapshot_repository,
 };
 
-type HostRepoLocks = OnceLock<Mutex<std::collections::HashMap<PathBuf, Weak<Mutex<()>>>>>;
-static HOST_REF_LOCKS: HostRepoLocks = OnceLock::new();
-static HOST_INDEX_LOCKS: HostRepoLocks = OnceLock::new();
-type ShadowUseLocks =
-    OnceLock<Mutex<std::collections::HashMap<PathBuf, Weak<std::sync::RwLock<()>>>>>;
-static SHADOW_USE_LOCKS: ShadowUseLocks = OnceLock::new();
-
-fn host_lock(locks: &'static HostRepoLocks, repository: &Path) -> Result<Arc<Mutex<()>>, String> {
-    let key = PathBuf::from(crate::path_identity::path_key(repository));
-    let mut locks = locks
-        .get_or_init(Default::default)
-        .lock()
-        .map_err(|e| e.to_string())?;
-    locks.retain(|_, weak| weak.strong_count() > 0);
-    if let Some(lock) = locks.get(&key).and_then(Weak::upgrade) {
-        return Ok(lock);
-    }
-    let lock = Arc::new(Mutex::new(()));
-    locks.insert(key, Arc::downgrade(&lock));
-    Ok(lock)
-}
+static HOST_REF_LOCKS: KeyedGates<PathBuf> = KeyedGates::new();
+static HOST_INDEX_LOCKS: KeyedGates<PathBuf> = KeyedGates::new();
+static SHADOW_USE_LOCKS: KeyedGates<PathBuf, RwLock<()>> = KeyedGates::new();
 
 /// Shared/exclusive lifecycle lock keyed by shadow directory path.
 /// Active shadow operations hold a shared `read()` lock; background orphan GC
 /// uses non-blocking `try_write()` so it never deletes an actively-used shadow
 /// repository and never deadlocks against `host_index_lock` / `host_ref_lock`.
-pub(crate) fn shadow_use_lock(shadow: &Path) -> Result<Arc<std::sync::RwLock<()>>, String> {
-    let key = PathBuf::from(crate::path_identity::path_key(shadow));
-    let mut locks = SHADOW_USE_LOCKS
-        .get_or_init(Default::default)
-        .lock()
-        .map_err(|e| e.to_string())?;
-    locks.retain(|_, weak| weak.strong_count() > 0);
-    if let Some(lock) = locks.get(&key).and_then(Weak::upgrade) {
-        return Ok(lock);
-    }
-    let lock = Arc::new(std::sync::RwLock::new(()));
-    locks.insert(key, Arc::downgrade(&lock));
-    Ok(lock)
+pub(crate) fn shadow_use_lock(shadow: &Path) -> Result<Arc<RwLock<()>>, String> {
+    SHADOW_USE_LOCKS.get(PathBuf::from(crate::path_identity::path_key(shadow)))
 }
 
 pub(crate) fn host_ref_lock(repository: &Path) -> Result<Arc<Mutex<()>>, String> {
-    host_lock(&HOST_REF_LOCKS, repository)
+    HOST_REF_LOCKS.get(PathBuf::from(crate::path_identity::path_key(repository)))
 }
 
 /// Serializes mutations of the source shadow index independently from ref
 /// imports. Node result imports only need the ref lock, so a large source
 /// `git add` no longer blocks node completion.
 pub(crate) fn host_index_lock(repository: &Path) -> Result<Arc<Mutex<()>>, String> {
-    host_lock(&HOST_INDEX_LOCKS, repository)
+    HOST_INDEX_LOCKS.get(PathBuf::from(crate::path_identity::path_key(repository)))
 }
 
 #[derive(Default)]
@@ -128,23 +100,9 @@ struct SlotGitLock {
 struct SlotGitGuard(Arc<SlotGitLock>);
 impl SlotGitGuard {
     fn acquire(path: &Path) -> Result<Self, String> {
-        static LOCKS: OnceLock<Mutex<std::collections::HashMap<PathBuf, Weak<SlotGitLock>>>> =
-            OnceLock::new();
+        static LOCKS: KeyedGates<PathBuf, SlotGitLock> = KeyedGates::new();
         let key = PathBuf::from(crate::path_identity::path_key(path));
-        let lock = {
-            let mut locks = LOCKS
-                .get_or_init(Default::default)
-                .lock()
-                .map_err(|e| e.to_string())?;
-            locks.retain(|_, weak| weak.strong_count() > 0);
-            if let Some(lock) = locks.get(&key).and_then(Weak::upgrade) {
-                lock
-            } else {
-                let lock = Arc::new(SlotGitLock::default());
-                locks.insert(key, Arc::downgrade(&lock));
-                lock
-            }
-        };
+        let lock = LOCKS.get(key)?;
         let thread = std::thread::current().id();
         let mut owner = lock.owner.lock().map_err(|e| e.to_string())?;
         while owner.0.is_some_and(|current| current != thread) {
@@ -842,6 +800,42 @@ impl Drop for MergerGitView {
                 eprintln!("Cannot hide Graph Git metadata: {error}");
             }
         }
+    }
+}
+
+/// Only a confirmed unborn local branch has no source commit. A failed
+/// revision lookup (e.g. a damaged ref) is not permission to publish.
+pub(crate) fn source_commit(path: &Path) -> Result<Option<String>, String> {
+    let error = match git(path, &["rev-parse", "--verify", "HEAD"]) {
+        Ok(head) => return Ok(Some(head)),
+        Err(error) => error,
+    };
+    let branch = git(path, &["symbolic-ref", "-q", "HEAD"])?;
+    if !branch.starts_with("refs/heads/") {
+        return Err(error);
+    }
+    let unborn = match git2::Repository::open(path) {
+        Ok(repo) => repo
+            .head()
+            .is_err_and(|e| e.code() == git2::ErrorCode::UnbornBranch),
+        // Git may understand an object/ref format libgit2 cannot open.
+        // show-ref --exists distinguishes an absent ref (2) from errors.
+        Err(_) => {
+            let (_, code) = run_git_bytes_allowing(
+                path,
+                &["show-ref", "--exists", &branch],
+                None,
+                None,
+                false,
+                &[2],
+            )?;
+            code == Some(2)
+        }
+    };
+    if unborn {
+        Ok(None)
+    } else {
+        Err(error)
     }
 }
 

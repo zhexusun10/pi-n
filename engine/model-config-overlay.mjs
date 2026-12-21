@@ -28,11 +28,16 @@ function temporaryModelsPath(content) {
 }
 
 // Provider fields and model overrides merge recursively. Model definitions are
-// keyed by id, with a complete Pi model replacing a matching Pi^n model.
+// keyed like Pi's provider composer: omitted type means chat, and an image
+// or classifier can share the same provider and id without replacing it.
+function modelKey(model) {
+  if (typeof model?.id === 'string') return JSON.stringify([model.type ?? 'chat', model.id]);
+}
+
 function merge(base, preferred, key = '') {
   if (key === 'models' && Array.isArray(base) && Array.isArray(preferred)) {
-    const ids = new Set(preferred.map(model => model?.id).filter(id => typeof id === 'string'));
-    return [...base.filter(model => !ids.has(model?.id)), ...preferred];
+    const keys = new Set(preferred.map(modelKey).filter(key => key !== undefined));
+    return [...base.filter(model => !keys.has(modelKey(model))), ...preferred];
   }
   if (base && preferred && typeof base === 'object' && typeof preferred === 'object'
       && !Array.isArray(base) && !Array.isArray(preferred)) {

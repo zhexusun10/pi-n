@@ -7,8 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.8.7] - 2026-12-21
+
+### Changed
+
+- Upgraded the bundled Pi runtime and model catalog from 1.10.0 to 1.11.0. The catalog adds Claude Opus 5.6, Claude Sonnet 5.6 and Gemini Helium. If a saved model is no longer listed (for example, GPT-5 on OpenAI or Azure), choose another model in Settings.
+- Pi file tools now treat a leading `@` and Unicode spaces as part of the file name. Use plain paths in tool calls. ACP approvals, write results and replay follow the same spelling.
+
 ### Fixed
 
+- Merging Pi and Pi^n `models.json` files now keeps chat, image and classifier models with the same provider and ID separate.
+- Recalling or sending a queued message keeps the right entry and attachments even when identical messages appear in both Steer and Queue or an extension posts during recall.
+- The Windows CI hardening test now closes its output pipes after backend shutdown so a child process can’t keep the test running after it passes.
+- Compile can write back files in a new Git repository without creating its first commit or changing staged work.
+- Background tools and delayed extension calls keep their own results and usage separate, even when sessions share history or the model reuses a tool ID.
 - If you’re at the bottom when cards finish expanding, incoming cards no longer push the conversation footer out of view.
 - Pause and Stop return only confirmed unread messages and images to the right draft. A failed stop or a message read while stopping no longer leaves a duplicate ready to send.
 - Repeated messages stay separate from older edits and queued input. Markdown exports keep each message with its reply, even when Pi rewrites the text or takes a Steer before a queued message.

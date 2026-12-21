@@ -444,7 +444,9 @@ test('ACP isolates concurrent projects and reports the same resolved path for ap
   assert.equal(f.requests.at(-1).model, longId, 'provider still receives its original id');
   await api.call('session/close', { sessionId: a.sessionId });
   assert.equal((await pending).stopReason, 'cancelled');
-  const file = join(other, 'proof.txt');
+  const file = join(other, '@proof.txt');
+  assert.ok(!existsSync(join(other, 'proof.txt')), 'a leading @ is part of the file name');
+  assert.ok(!existsSync(join(f.project, '@proof.txt')));
   assert.equal(readFileSync(file, 'utf8'), 'Piⁿ ACP ✓\n');
   assert.ok(!existsSync(join(f.project, 'proof.txt')));
   assert.equal(api.approvals[0].sessionId, b.sessionId);

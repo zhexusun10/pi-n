@@ -85,6 +85,15 @@ test('model overlay refreshes Pi models, preserves dedicated entries and backs u
     writeFileSync(source, JSON.stringify(upstream));
     const refreshed = JSON.parse(readFileSync(await prepareModelOverlay(agent, JSON.parse, { source }), 'utf8'));
     assert.equal(refreshed.providers.shared.models.find(m => m.id === 'same').name, 'refreshed');
+    // In Pi 1.11 a provider can use one ID for several model types.
+    const image = { type: 'image', id: 'same', api: 'openrouter-images' };
+    const classifier = { type: 'classifier', id: 'same', api: 'cloudflare-workers-ai-system-one', contextWindow: 8192 };
+    dedicated.providers.shared.models.push(image, classifier);
+    writeFileSync(target, JSON.stringify(dedicated));
+    upstream.providers.shared.models = [{ type: 'chat', id: 'same', name: 'new' }, { ...image, name: 'preferred' }];
+    writeFileSync(source, JSON.stringify(upstream));
+    const typed = JSON.parse(readFileSync(await prepareModelOverlay(agent, JSON.parse, { source }), 'utf8'));
+    assert.deepEqual(typed.providers.shared.models, [{ id: 'dedicated' }, classifier, ...upstream.providers.shared.models]);
     process.env.PI_N_ISOLATED_PI_MODELS = '1';
     assert.equal(await prepareModelOverlay(agent, JSON.parse, { source }), undefined);
     assert.deepEqual(await overlayRuntimeOptions({ modelsPath: null }, agent, JSON.parse), { modelsPath: null });

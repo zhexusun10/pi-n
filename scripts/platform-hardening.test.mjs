@@ -97,11 +97,15 @@ test('production HTTP confines static paths and refuses linked workspace cleanup
     if (backend.pid && backend.exitCode === null && backend.signalCode === null) {
       const exited = once(backend, 'exit');
       if (process.platform === 'win32') {
-        try { execFileSync('taskkill', ['/PID', String(backend.pid), '/T', '/F'], { stdio: 'ignore' }); }
+        try { execFileSync('taskkill', ['/PID', String(backend.pid), '/T', '/F'], { stdio: 'ignore', timeout: 10_000 }); }
         catch { try { backend.kill(); } catch {} }
       } else backend.kill('SIGTERM');
       await exited;
     }
+    // 'exit' only covers the backend. A descendant can still hold the write
+    // ends open, keeping the test worker alive after TAP reports success.
+    backend.stdout.destroy();
+    backend.stderr.destroy();
     await rm(directory, { recursive: true, force: true, maxRetries: 5, retryDelay: 250 });
   }
 });

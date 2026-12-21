@@ -137,6 +137,8 @@ const PRE_APPLY_RETRY_BACKOFFS: [Duration; 2] = [
 
 #[derive(Serialize, Deserialize)]
 struct Prepared {
+    // Empty for a folder or an unborn branch. The latter still has a
+    // source-branch journal entry, byte-exact index evidence and a lease.
     source_head: String,
     input: String,
     result: String,
@@ -268,7 +270,7 @@ fn verify_source(
     if source_branch(repository)? != branch {
         return Err(AttemptError::Fatal("Source branch changed during publication; retry before checkout, or restore the captured branch to finish an interrupted checkout".into()));
     }
-    if git(repository, &["rev-parse", "HEAD"])? != prepared.source_head {
+    if workspace::source_commit(repository)?.unwrap_or_default() != prepared.source_head {
         return Err(AttemptError::Fatal("Source HEAD changed during publication; retry before checkout or inspect the retained recovery state".into()));
     }
     if read_optional(&source_index(repository)?)? != original_index(journal)? {
@@ -352,9 +354,9 @@ fn record_delivery(
             return release_publication_pin(repository, pin);
         }
     }
-    // source is the unchanged user HEAD, not the internal result. A later
-    // snapshot can bridge delivered ancestry even though user HEAD never moved.
-    let source = if standard {
+    // Bridge from the unchanged user commit, or the captured input when
+    // there is no user commit. All four refs below belong to the shadow.
+    let source = if standard && !prepared.source_head.is_empty() {
         &prepared.source_head
     } else {
         &prepared.input
@@ -402,7 +404,7 @@ fn capture_publication_input(
                 None
             };
             let source_head = if standard {
-                git(repository, &["rev-parse", "HEAD"])?
+                workspace::source_commit(repository)?.unwrap_or_default()
             } else {
                 String::new()
             };
@@ -419,7 +421,7 @@ fn capture_publication_input(
                             .into(),
                     );
                 }
-                if git(repository, &["rev-parse", "HEAD"])? != source_head {
+                if workspace::source_commit(repository)?.unwrap_or_default() != source_head {
                     return Err(
                         "Source HEAD changed while capturing publication; retry publication".into(),
                     );
@@ -824,7 +826,7 @@ fn select_attempt(
     let changed_git = if standard {
         source_branch(repository)?
             != fs::read_to_string(current.join("source-branch")).map_err(|e| e.to_string())?
-            || git(repository, &["rev-parse", "HEAD"])? != head
+            || workspace::source_commit(repository)?.unwrap_or_default() != head
             || read_optional(&source_index(repository)?)? != original_index(&current)?
     } else {
         false
@@ -1380,6 +1382,74 @@ mod tests {
         )
         .unwrap()
         .is_empty());
+    }
+
+    #[test]
+    fn unborn_publication_bridges_live_changes_without_creating_a_user_commit() {
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("source");
+        fs::create_dir(&source).unwrap();
+        git(&source, &["init", "-q"]).unwrap();
+        let branch = source_branch(&source).unwrap();
+        let index = source_index(&source).unwrap();
+        let run = uuid::Uuid::new_v4().to_string();
+        fs::write(source.join("input"), "before").unwrap();
+        let mut base = workspace::snapshot_repository(&source).unwrap();
+        for name in ["first", "replacement"] {
+            let slot = temp.path().join(name);
+            workspace::prepare(&source, &slot, &base, &[]).unwrap();
+            fs::write(slot.join(name), "result").unwrap();
+            let head = workspace::snapshot_node_for_run(&slot, &source, name, Some(&run)).unwrap();
+
+            // A later source capture needs a common base even without HEAD.
+            fs::write(source.join("input"), name).unwrap();
+            let before = read_optional(&index).unwrap();
+            let result = publish(&source, &[head], &[], None, |_| panic!("no conflict")).unwrap();
+            assert_eq!(source_branch(&source).unwrap(), branch);
+            assert!(git(&source, &["for-each-ref"]).unwrap().is_empty());
+            assert_eq!(read_optional(&index).unwrap(), before);
+            assert_eq!(fs::read_to_string(source.join("input")).unwrap(), name);
+            assert_eq!(fs::read(source.join(name)).unwrap(), b"result");
+
+            // Exercise both a missing index and distinct staged bytes.
+            if name == "first" {
+                git(&source, &["add", "input"]).unwrap();
+            }
+            base = workspace::snapshot_repository(&source).unwrap();
+            repository_git(&source, &["merge-base", "--is-ancestor", &result, &base]).unwrap();
+        }
+    }
+
+    #[test]
+    fn unborn_publication_rejects_changed_branch_index_or_first_commit() {
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("source");
+        let journal = temp.path().join("journal");
+        fs::create_dir(&source).unwrap();
+        fs::create_dir(&journal).unwrap();
+        git(&source, &["init", "-q", "-b", "initial"]).unwrap();
+        fs::write(source.join("input"), "before").unwrap();
+        let mut budget = Duration::ZERO;
+        let (source_head, input) =
+            capture_publication_input(&source, &journal, true, &[], &mut budget).unwrap();
+        let prepared = Prepared {
+            source_head,
+            result: input.clone(),
+            input,
+        };
+        let failure = || {
+            verify_source(&source, &journal, &prepared, false)
+                .err()
+                .unwrap()
+                .into_message()
+        };
+        git(&source, &["symbolic-ref", "HEAD", "refs/heads/different"]).unwrap();
+        assert!(failure().contains("branch changed"));
+        git(&source, &["symbolic-ref", "HEAD", "refs/heads/initial"]).unwrap();
+        git(&source, &["add", "input"]).unwrap();
+        assert!(failure().contains("index changed"));
+        git(&source, &["commit", "-qm", "first"]).unwrap();
+        assert!(failure().contains("HEAD changed"));
     }
 
     #[test]

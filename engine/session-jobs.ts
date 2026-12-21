@@ -5,12 +5,8 @@ import { writeRawStdout, type AgentSession, type ExtensionAPI, type ExtensionCon
 import { appendToolUsage } from './tool-usage.ts';
 import { ForegroundJobs } from './foreground-jobs.ts';
 import type { BashArguments } from './bash-capture.ts';
-import type { Handoff } from './steer-tools.ts';
-import { bindSteerTools } from './steer-tools.ts';
+import { bindSteerTools, type Handoff, type SteerExecution } from './steer-tools.ts';
 import { jobResult, type Job, type JobEnd, type JobIdentity } from './job-events.ts';
-import { boundToolExecution, toolExecution } from './tool-execution.ts';
-
-export { stoppedBackgroundJobs } from './session-owner.ts';
 
 type SessionJobRegistry = Readonly<Pick<SessionJobs, 'bind' | 'rpc' | 'claim' | 'foreground' | 'launchBash' | 'isCodemode' | 'list' | 'stop' | 'shutdown'>>;
 
@@ -71,12 +67,8 @@ export function backgroundCommand(bridge: SessionJobBridge, bash?: {
   };
 }
 
-// Only a live RPC owner's top-level call can hand its wait to a queued user steer.
-export function claimForeground(jobs: SessionJobRegistry, manager: object | undefined,
-  name: 'bash' | 'codemode', id: string) {
-  return jobs.claim(manager, name, id);
-}
-
+type Registry = ExtensionContext['modelRegistry'];
+type JobExecution = SteerExecution & { readonly accepting: boolean; applies(): boolean; retain(): () => void };
 type Call = { toolCallId: string; view?: (text: string) => string; handoff?: Handoff };
 
 // Pi owns launch receipts and agent notifications. Emit just one final
@@ -86,13 +78,18 @@ export class SessionJobs {
   private readonly validTimeout?: (seconds: number) => boolean;
   private readonly api: ExtensionAPI;
   private settled?: PromiseWithResolvers<void>;
-  private binding?: {
-    session: AgentSession;
+  // The bridge is a real JS object, not just its TypeScript Pick. Keep
+  // delivery authority private and never expose the session as a property.
+  #binding?: {
+    readonly isStreaming: boolean;
+    wake(...args: Parameters<AgentSession['sendCustomMessage']>): Promise<void>;
+    registry: Registry;
+    applies(): boolean;
+    retain(): () => void;
     tools: ReturnType<typeof bindSteerTools>;
     stopped: Map<string, JobIdentity>;
     unsubscribe(): void;
   };
-  private get session() { return this.binding?.session; }
   private readonly pending = new Map<string, Job>();
   private readonly launches = new AsyncLocalStorage<Call>();
   private deliveries = 0;
@@ -104,7 +101,7 @@ export class SessionJobs {
 
   readonly foreground: ForegroundJobs;
   get rpc() {
-    return this.session ? !!toolExecution(this.session) : this.rpcMode;
+    return this.#binding?.applies() ?? this.rpcMode;
   }
 
   constructor(pi: ExtensionAPI, write: (frame: string) => void, validTimeout?: (seconds: number) => boolean) {
@@ -112,9 +109,18 @@ export class SessionJobs {
     this.validTimeout = validTimeout;
     this.api = pi;
     this.foreground = new ForegroundJobs((id, { toolCallId, view, script, fullOutputPath, handoff, progress }, started) => {
-      const binding = handoff?.binding ?? script?.binding ?? toolExecution(this.session)?.ids.binding(toolCallId)
-        ?? { raw: toolCallId, id: toolCallId };
-      this.register(id, { binding, started, view, script, fullOutputPath, progress });
+      // Only a prepared RPC dispatch has an alias. Never look it up again
+      // when a steer (possibly from outside the loop) transfers the wait.
+      const binding = handoff?.binding ?? { raw: toolCallId, id: toolCallId };
+      const job: Job = { binding, started, view, script, fullOutputPath, progress };
+      this.pending.set(id, job);
+      // A native launch cannot acquire an RPC lease on a later rebind.
+      const owner = handoff && this.#binding;
+      if (!owner?.applies()) return;
+      job.rpc = true;
+      this.rpcJobs++;
+      this.releaseExecution ??= owner.retain();
+      this.publish(false, binding.id, script ? 'codemode' : 'bash', id);
     }, (jobId, content, result) => {
       const job = this.pending.get(jobId);
       if (!job) return;
@@ -127,8 +133,8 @@ export class SessionJobs {
         details: { jobId, toolCallId: job.binding.raw, fullOutputPath: result.fullOutputPath },
       };
       const options = { triggerTurn: true, deliverAs: 'steer' as const };
-      const session = frame && this.session;
-      if (!session || session.isStreaming) {
+      const owner = frame && this.#binding;
+      if (!owner || owner.isStreaming) {
         // Streaming results enter Pi's steering queue synchronously.
         try {
           pi.sendMessage<unknown>(delivery, options);
@@ -141,26 +147,29 @@ export class SessionJobs {
       }
       this.deliveries++;
       this.publish();
-      void this.wake(session, delivery, options).then(
-        () => this.delivered(session, false),
-        () => this.delivered(session, true),
-      );
+      const delivered = (failed: boolean) => {
+        if (this.#binding !== owner) return;
+        this.deliveries--;
+        this.publish(failed);
+      };
+      void owner.wake(delivery, options).then(() => delivered(false), () => delivered(true));
     }, (usage, kind) => { if (!this.disposed) appendToolUsage(this.api, usage, kind); });
   }
 
   // A quiet stop belongs to the conversation, not to an RPC binding. The
   // host keeps it across runner changes without indexing jobs by manager.
-  static forSession(session: AgentSession) {
+  static forSession(session: AgentSession, bound: () => JobExecution | undefined) {
     const stopped = new Map<string, JobIdentity>();
     let current: SessionJobs | undefined;
     return {
       get stopped(): ReadonlyMap<string, JobIdentity> { return stopped; },
       bind(jobs: SessionJobs) {
         if (current === jobs) return;
-        const execution = boundToolExecution(session);
+        if (jobs.#binding) throw new Error('Background jobs already belong to a runner.');
+        const execution = bound();
         if (!execution?.accepting) throw new Error('Background jobs need a bound RPC session.');
         current?.detach();
-        const tools = bindSteerTools(session, execution);
+        const tools = bindSteerTools(session.agent, execution);
         // Pi stops streaming before agent_settled handlers finish. Wait for
         // the public event before sending idle results, even simultaneous ones.
         const unsubscribe = session.subscribe(event => {
@@ -173,8 +182,17 @@ export class SessionJobs {
           }
         });
         current = jobs;
-        jobs.binding = {
-          session, tools, stopped,
+        jobs.#binding = {
+          tools, stopped, registry: session.extensionRunner.getModelRegistry(),
+          applies: execution.applies, retain: execution.retain,
+          get isStreaming() { return session.isStreaming; },
+          async wake(...args) {
+            // Compaction isn't streaming. During settlement Pi acknowledges
+            // deferred input before preflight; wait for its public boundary.
+            if (session.isCompacting) await session.waitForIdle();
+            if (!session.isStreaming && jobs.settled) await jobs.settled.promise;
+            if (jobs.#binding === this) await session.sendCustomMessage(...args);
+          },
           unsubscribe() {
             if (current === jobs) current = undefined;
             unsubscribe();
@@ -182,8 +200,8 @@ export class SessionJobs {
         };
       },
       steered(message?: object) {
-        if (!current || !toolExecution(session)) return;
-        const pending = current.binding?.tools.steer(message);
+        if (!current?.rpc) return;
+        const pending = current.#binding?.tools.steer(message);
         if (pending) current.foreground.steer(pending);
       },
       stopStartupJobs: () => current?.stopRpcJobs(),
@@ -195,15 +213,16 @@ export class SessionJobs {
     this.rpcMode = ctx.mode === 'rpc';
     // The previous RPC owner detaches itself once its last loop/job drains.
     // A new print/JSON turn must neither adopt nor cancel the old jobs.
-    if (this.rpcMode && !this.binding) bindRpcJobs(ctx, this);
+    if (this.rpcMode && !this.#binding) bindRpcJobs(ctx, this);
   }
 
-  private owns(manager: object | undefined) {
-    return this.session?.sessionManager === manager && !!toolExecution(this.session);
+  private owns(registry: Registry) {
+    return !!this.#binding && this.#binding.registry === registry && this.#binding.applies();
   }
 
-  claim(manager: object | undefined, name: 'bash' | 'codemode', id: string) {
-    if (this.owns(manager)) return this.binding?.tools.claim(name, id);
+  // Only the admitting runner's top-level executor may claim this slot.
+  claim(registry: Registry, name: 'bash' | 'codemode', id: string) {
+    if (this.owns(registry)) return this.#binding?.tools.claim(name, id);
   }
 
   private async stopRpcJobs() {
@@ -211,16 +230,6 @@ export class SessionJobs {
     // close both registries and cancel unrelated native-mode jobs.
     const stops = [...this.pending].flatMap(([id, job]) => job.rpc ? [this.stop(id)] : []);
     await Promise.all([this.foreground.stopRpcLaunches(), ...stops]);
-  }
-
-  private register(id: string, job: Job) {
-    this.pending.set(id, job);
-    const owner = this.session && toolExecution(this.session);
-    if (!owner) return;
-    job.rpc = true;
-    this.rpcJobs++;
-    this.releaseExecution ??= owner.retain();
-    this.publish(false, job.binding.id, job.script ? 'codemode' : 'bash', id);
   }
 
   isCodemode(id: string) {
@@ -249,27 +258,12 @@ export class SessionJobs {
       console.warn('Could not record background result', error);
     }
     this.write(`${JSON.stringify(wire)}\n`);
-    if (end.kind === 'stopped') this.binding?.stopped.set(id, { toolCallId: binding.raw, toolName: frame.toolName });
+    if (end.kind === 'stopped') this.#binding?.stopped.set(id, { toolCallId: binding.raw, toolName: frame.toolName });
     return frame;
   }
 
-  private async wake(session: AgentSession, ...args: Parameters<AgentSession['sendCustomMessage']>) {
-    // Manual compaction is not streaming. During agent_settled Pi would
-    // acknowledge a deferred message before running its preflight. Wait for
-    // the public boundary so failures stay attached to the correct promise.
-    if (session.isCompacting) await session.waitForIdle();
-    if (!session.isStreaming && this.settled) await this.settled.promise;
-    if (this.session === session) await session.sendCustomMessage(...args);
-  }
-
-  private delivered(session: AgentSession, failed: boolean) {
-    if (this.session !== session) return;
-    this.deliveries--;
-    this.publish(failed);
-  }
-
   private publish(failed = false, toolCallId?: string, toolName?: 'codemode' | 'bash', jobId?: string) {
-    if (!this.session) return;
+    if (!this.#binding) return;
     const state = { type: 'pi_n_bash_jobs', jobId, toolCallId, toolName, pending: this.rpcJobs,
       waking: this.deliveries > 0, failed, storageFailed: this.storageFailed || undefined };
     this.storageFailed = false;
@@ -284,7 +278,7 @@ export class SessionJobs {
   }
 
   private detach(disposing = false) {
-    if (!this.binding) return;
+    if (!this.#binding) return;
     if (disposing) {
       // Direct SDK disposal is synchronous. Abort now and snapshot stops
       // while the extension API is still live. Awaited shutdown instead
@@ -297,15 +291,15 @@ export class SessionJobs {
       this.disposed = true;
       return;
     }
-    this.binding.unsubscribe();
-    this.binding.tools.dispose();
-    this.binding = undefined;
+    this.#binding.unsubscribe();
+    this.#binding.tools.dispose();
+    this.#binding = undefined;
     this.settled?.resolve();
     this.settled = undefined;
   }
 
   async shutdown() {
-    const release = this.session && (this.rpcJobs > 0 || this.deliveries > 0);
+    const release = this.#binding && (this.rpcJobs > 0 || this.deliveries > 0);
     this.detach();
     await this.foreground.shutdown();
     this.launches.disable();
@@ -319,9 +313,9 @@ export class SessionJobs {
 
   // The plugin omits the tool call ID when it calls start. Carry a launch
   // only through this registry's own invocation of the plugin.
-  launchBash<T>(manager: object | undefined, call: Call, execute: () => T): T {
+  launchBash<T>(registry: Registry, call: Call, execute: () => T): T {
     if (this.rpc) {
-      if (!this.owns(manager)) throw new Error('Background Bash requires the owning RPC session.');
+      if (!this.owns(registry)) throw new Error('Background Bash requires the owning RPC session.');
       if (!call.handoff) throw new Error('Background Bash requires a pending model call.');
     }
     return this.launches.run(call, execute);

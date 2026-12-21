@@ -1,36 +1,34 @@
 import assert from 'node:assert/strict';
-import { test } from 'node:test';
+import { test, type TestContext } from 'node:test';
 import { execFileSync } from 'node:child_process';
-import { accessSync, readFileSync, readdirSync, writeFileSync, mkdtempSync, mkdirSync, existsSync, rmSync, symlinkSync } from 'node:fs';
+import { readFileSync, readdirSync, writeFileSync, mkdtempSync, mkdirSync, existsSync, rmSync, symlinkSync } from 'node:fs';
 import { tmpdir, homedir } from 'node:os';
-import { buildSessionContext, loadEntriesFromFile } from '../pi/packages/coding-agent/src/core/session-manager.ts';
-import { AgentSession } from '../pi/packages/coding-agent/src/core/agent-session.ts';
+import { AgentSession, buildSessionContext, createEventBus, createExtensionRuntime, DefaultResourceLoader,
+  ExtensionRunner, ModelRuntime } from '../pi/packages/coding-agent/src/index.ts';
+import { loadEntriesFromFile } from '../pi/packages/coding-agent/src/core/session-manager.ts';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { join, relative, isAbsolute } from 'node:path';
 import { Agent } from '../pi/packages/agent/src/index.ts';
-import { InMemoryCredentialStore } from '../pi/packages/ai/src/auth/credential-store.ts';
+import { InMemoryCredentialStore } from '../pi/packages/ai/src/index.ts';
 import { withBackgroundCodemode } from '../engine/codemode-background.ts';
 import { ForegroundJobs } from '../engine/foreground-jobs.ts';
 import { configureAgentDir } from '../engine/agent-dir.mjs';
-import { createPiNModelRuntime, getProviderDeviceId } from '../engine/pi-provider-compat.ts';
-import { createEventBus } from '../pi/packages/coding-agent/src/core/event-bus.ts';
-import { createExtensionRuntime, loadExtensionFromFactory, loadExtensions } from '../pi/packages/coding-agent/src/core/extensions/loader.ts';
-import { ExtensionRunner } from '../pi/packages/coding-agent/src/core/extensions/runner.ts';
-import { DefaultResourceLoader } from '../pi/packages/coding-agent/src/core/resource-loader.ts';
+import { createPiNModelRuntime, getModelThinkingCapabilities, getProviderDeviceId } from '../engine/pi-provider-compat.ts';
+import { loadExtensionFromFactory, loadExtensions } from '../pi/packages/coding-agent/src/core/extensions/loader.ts';
 import { bundledTrim, bundledContinuity, bundledSimpleTimeout, bundledWebSearch, bundledFast, fastId, executionResources, prepareHostExtensions, simpleTimeoutName, workspacePolicyName } from '../engine/global-extensions.ts';
 import { createWorkspacePolicy } from '../engine/prompt-extension.ts';
 import { buildSystemPromptState } from '../pi/packages/coding-agent/src/core/system-prompt.ts';
 import {
-  ModelRuntime, SettingsManager, resolveToCwd, getModelThinkingCapabilities, createCodemodeExtension,
+  CONFIG_DIR_NAME, combineUsage, parsePiArgs, SettingsManager, createCliSettings, resolveToCwd, createCodemodeExtension,
   createBashToolDefinition, createLocalBashOperations, createReadToolDefinition, createWriteToolDefinition,
-  createEditToolDefinition, assertCurrentPiDirectories, assertCurrentPiSettings, getHostManagers,
+  createEditToolDefinition, assertCurrentPiDirectories, assertCurrentPiSettings, extensionLoaderModules, getHostManagers,
   type SessionManager as HostSessionManager, obj,
 } from '../engine/pi-compat.ts';
 import { composerCommandsExtension, rpcQueueExtension } from '../engine/rpc-extensions.ts';
 import { someUnreadSteer } from '../engine/queue-access.ts';
 import { createBashTimeoutBridge, loadBundledSimpleTimeout, type TimeoutTool } from '../engine/bash-timeout.ts';
 import { type HostBinding } from '../engine/host-session.ts';
-import { runPiCli } from '../engine/pi-cli-services.ts';
+import { preparePiCli, runPiCli } from '../engine/pi-cli-services.ts';
 import { scriptContext } from '../engine/tool-context.ts';
 
 const { SessionManager, DefaultPackageManager } = await getHostManagers();
@@ -193,6 +191,32 @@ test('Pi settings and startup directories reject retired inputs without changing
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 
+test('provider readiness and ACP discovery stay independent of the session SDK', t => {
+  // This test file already loaded the SDK. Observe actual imports in a cold process.
+  const agent = mkdtempSync(join(tmpdir(), 'pi-n-provider-imports-'));
+  t.after(() => rmSync(agent, { recursive: true, force: true }));
+  execFileSync(process.execPath, ['--import', './scripts/ts-resolver-enhanced.ts', '--input-type=module', '-e', `
+    import assert from 'node:assert/strict';
+    import { registerHooks } from 'node:module';
+    const files = new Set();
+    registerHooks({ load(url, context, next) { files.add(url); return next(url, context); } });
+    const loaded = path => files.has(new URL(path, import.meta.url).href);
+    const provider = await import('./engine/pi-provider-compat.ts');
+    assert.ok(loaded('./pi/packages/coding-agent/src/core/model-runtime.ts'));
+    assert.ok(!loaded('./engine/model-config-overlay.mjs'));
+    assert.ok(!loaded('./engine/model-visibility.mjs'));
+    assert.ok(!loaded('./pi/packages/coding-agent/src/core/settings-manager.ts'));
+    const dir = process.env.PI_CODING_AGENT_DIR;
+    await provider.acpDiscovery(dir, false, dir);
+    assert.ok(loaded('./pi/packages/coding-agent/src/core/settings-manager.ts'));
+    assert.ok(!loaded('./pi/packages/coding-agent/src/index.ts'));
+    assert.ok(!loaded('./pi/packages/coding-agent/src/core/agent-session.ts'));
+    assert.ok(!loaded('./pi/packages/coding-agent/src/core/extensions/virtual-modules.ts'));
+  `], { cwd: fileURLToPath(new URL('../', import.meta.url)), timeout: 20_000,
+    env: { HOME: agent, USERPROFILE: agent, SystemRoot: process.env.SystemRoot,
+      PI_CODING_AGENT_DIR: agent, PI_N_ISOLATED_PI_MODELS: '1', PI_OFFLINE: '1' } });
+});
+
 test('Provider/Auth checks settings on device ID load and save without changing native SDK reads', async t => {
   const agent = mkdtempSync(join(tmpdir(), 'pi-n-provider-settings-'));
   const previous = process.env.PI_CODING_AGENT_DIR;
@@ -281,6 +305,15 @@ test('global settings discovery leaves untrusted project settings unread', () =>
     assert.doesNotThrow(() => assertCurrentPiDirectories(root, join(root, 'agent'), false));
     const settings = SettingsManager.create(root, join(root, 'agent'), { projectTrusted: false });
     assert.deepEqual(settings.getProjectSettings(), {});
+    const cwd = process.cwd();
+    try {
+      process.chdir(root);
+      const cli = createCliSettings('.', join(root, 'agent'), { projectTrusted: false });
+      mkdirSync('other');
+      process.chdir('other');
+      assert.throws(() => cli.setProjectTrusted(true), /Unsupported Pi settings/);
+      assert.equal(cli.isProjectTrusted(), false);
+    } finally { process.chdir(cwd); }
     assert.throws(() => assertCurrentPiDirectories(root, join(root, 'agent'), true), /Unsupported Pi settings/);
     assert.equal(readFileSync(path, 'utf8'), bytes);
   } finally { rmSync(root, { recursive: true, force: true }); }
@@ -423,6 +456,9 @@ test('RPC queue handling leaves independent Pi agents and their abort polling un
   const agent = new Agent({ streamFn: () => { throw new Error('no model calls'); } });
   const methods = () => [agent.prompt, agent.steer, agent.followUp, agent['createLoopConfig']];
   const native = methods();
+  const { createHarness: createSdkHarness } = await import('../pi/packages/coding-agent/test/suite/harness.ts');
+  const sdk = await createSdkHarness();
+  t.after(sdk.cleanup);
   const { createHarness } = await import('./fixtures/pi-session.ts');
   const h = await createHarness({ host: { transport: 'mailbox' } });
   t.after(h.cleanup);
@@ -431,6 +467,10 @@ test('RPC queue handling leaves independent Pi agents and their abort polling un
   assert.equal(h.session.agent.hasQueuedMessages(), true);
   assert.deepEqual(methods(), native);
   assert.equal(agent.hasQueuedMessages(), false);
+  await sdk.session.steer('native');
+  await sdk.session.followUp('native');
+  assert.deepEqual(sdk.session.clearQueue(), { steering: ['native'], followUp: ['native'] });
+  assert.deepEqual(h.session.getSteeringMessages(), ['queued']);
 });
 
 // Mirror the Rust mailbox codec. All Pi options have their native types.
@@ -1023,7 +1063,12 @@ test('bundled continuity loads against the pinned Pi public boundary API', async
   assert.ok(extension.flags.has('continuity'));
 });
 
-test('bundled Fast toggles only the request speed in the selected Pi session', async () => {
+test('bundled Fast toggles only the request speed in the selected Pi session', async t => {
+  // This case exercises unbound drafts. A direct test invocation inside Pi^n
+  // must not write a speed selection into the caller's live Run.
+  const directory = process.env.PI_CODING_AGENT_DIR;
+  delete process.env.PI_CODING_AGENT_DIR;
+  t.after(() => { if (directory !== undefined) process.env.PI_CODING_AGENT_DIR = directory; });
   const loaded = await loadExtensions([bundledFast], process.cwd());
   assert.deepEqual(loaded.errors, []);
   const extension = loaded.extensions[0];
@@ -3005,7 +3050,7 @@ test('a literal slash steer deferred during settlement still transfers the next 
   }
 });
 
-test('a recalled RPC steer cannot detach a running script on a late queue acknowledgement', { timeout: 5000 }, async t => {
+for (const repost of [false, true]) test(`a recalled RPC steer cannot detach a running script on a late queue acknowledgement (reposted: ${repost})`, { timeout: 5000 }, async t => {
   const { createHarness, getMessageText, getToolResult } = await import('./fixtures/pi-session.ts');
   const { fauxAssistantMessage, fauxToolCall } = await import('../pi/packages/ai/src/index.ts');
   const bridge = createBashTimeoutBridge('direct');
@@ -3031,11 +3076,16 @@ test('a recalled RPC steer cannot detach a running script on a late queue acknow
   // Pi emits queue_update before enqueuing the message, and reports its
   // disposition after yielding. An SDK host can recall it in between.
   const unsubscribe = session.subscribe(event => {
-    if (event.type === 'queue_update' && event.steering.length) queueMicrotask(() => session.clearQueue());
+    if (event.type === 'queue_update' && event.steering.length) queueMicrotask(() => {
+      const [original] = session.agent.peekQueuedMessages();
+      session.clearQueue();
+      if (repost) session.agent.followUp(original);
+    });
   });
   await session.steer('recalled', undefined, { source: 'rpc' });
   unsubscribe();
-  assert.equal(session.agent.hasQueuedMessages(), false);
+  assert.equal(session.agent.hasQueuedMessages(), repost);
+  if (repost) session.agent.clearFollowUpQueue();
   release.resolve();
   await turn;
   assert.equal(getMessageText(getToolResult(h, 'codemode')), 'inline');
@@ -3523,7 +3573,7 @@ test('Pi Code Mode boundaries expose the scoped recorder and retain model charge
   const charges: number[] = [];
   const result = { content: [], details: { calls: [] } };
   const script = scriptContext(ctx, { toolCallId: 'late', background: false, result },
-    { appendUsage: record => { charges.push(record.usage.totalTokens); } });
+    { appendUsage: record => { charges.push(record.usage.totalTokens); } }, combineUsage);
   assert.notEqual(script.modelRegistry, registry);
   const model = { ...h.getModel(), type: 'classifier' as const, api: 'typesafe-system-one' as const, compat: undefined };
   const call = script.modelRegistry.classify(model, { state: {}, questions: {} }, { signal: AbortSignal.abort() });
@@ -3539,7 +3589,11 @@ test('Pi Code Mode boundaries expose the scoped recorder and retain model charge
   assert.equal(Object.hasOwn(result, 'usage'), false);
 });
 
-test('Pi SDK surface required by Pi^n remains available', () => {
+test('Pi SDK surface required by Pi^n remains available', async () => {
+  const sdk = await import('../pi/packages/coding-agent/src/index.ts');
+  assert.equal(parsePiArgs, sdk.parseArgs);
+  assert.equal(CONFIG_DIR_NAME, sdk.CONFIG_DIR_NAME);
+  assert.equal(SettingsManager, sdk.SettingsManager);
   assert.equal(typeof ModelRuntime.create, 'function');
   assert.equal(typeof SettingsManager.inMemory, 'function');
   const cwd = process.cwd();
@@ -3554,9 +3608,15 @@ test('Pi SDK surface required by Pi^n remains available', () => {
     assert.equal(typeof tool.execute, 'function');
     assert.ok(tool.parameters, `${name} must expose its input schema`);
   }
-  // This private upstream entrypoint is invoked only after the host retry
-  // policy is installed; importing it in a test would start the CLI.
-  accessSync(fileURLToPath(new URL('../pi/packages/coding-agent/src/cli.ts', import.meta.url)));
+  // Link the host entry without running setup or mutating the ordinary SDK.
+  const [{ setupCli }, host] = await preparePiCli();
+  assert.equal(typeof setupCli, 'function');
+  assert.equal(typeof host.main, 'function');
+  assert.equal(typeof host.createServices, 'function');
+  assert.notEqual(host.main, sdk.main);
+  assert.notEqual(host.createServices, sdk.createAgentSessionServices);
+  const [, { VIRTUAL_MODULES }] = await extensionLoaderModules();
+  assert.equal(VIRTUAL_MODULES['@earendil-works/pi-coding-agent'], sdk);
 });
 
 test('model thinking capabilities follow Pi reasoning flags, sparse maps and clamping', async () => {
@@ -3864,6 +3924,13 @@ test('refreshed catalog exposes reviewed API changes and does not resurrect reti
   assert.ok(openrouterApis.has('openrouter-images'), 'openrouter exposes openrouter-images');
   assert.ok(runtime.getAllModels('baseten').some(model => model.type === 'classifier' && model.id === 'decision-models/baseten-bison-latest'),
     'baseten exposes decision models in Pi 1.8.0');
+  for (const id of ['claude-opus-5-6', 'claude-sonnet-5-6']) {
+    const model = runtime.getModel('anthropic', id);
+    assert.equal(model?.api, 'anthropic-messages');
+    assert.deepEqual(getModelThinkingCapabilities(model!).thinkingLevels, ['low', 'medium', 'high', 'xhigh', 'max']);
+  }
+  assert.equal(runtime.getModel('google-ai-ultra', 'gemini-helium')?.api, 'google-interactions');
+  for (const provider of ['openai', 'azure']) assert.equal(runtime.getModel(provider, 'gpt-5'), undefined);
 });
 
 test('mailbox queue matrix keeps same-text receipts, custom turns and images across recall and send', { timeout: 15_000 }, async t => {
@@ -3975,9 +4042,97 @@ test('mailbox queue matrix keeps same-text receipts, custom turns and images acr
   assert.equal(sdk.peekQueuedMessages()[0], untouched);
 });
 
+test('a shared frozen object in both Pi lanes is two occurrences, not a follow-up preview', async t => {
+  const { createHarness } = await import('./fixtures/pi-session.ts');
+  const h = await createHarness({ host: { transport: 'mailbox' } });
+  t.after(h.cleanup);
+  const { session } = h, { agent } = session;
+  const custom = Object.freeze({ role: 'custom' as const, customType: 'shared', content: 'same', display: false, timestamp: 0 });
+  const user = Object.freeze({ role: 'user' as const, content: 'same', timestamp: 0 });
+  const missing = mailboxFrame({ kind: 'withdraw', requestId: '12345678-1234-4123-8123-123456789abc' });
+  for (const [steering, followUp] of [['all', 'one-at-a-time'], ['one-at-a-time', 'all']] as const) {
+    agent.steeringMode = steering;
+    agent.followUpMode = followUp;
+    for (const lane of [[custom], [user], [user, custom, user]]) {
+      for (const item of lane) {
+        agent.steer(item);
+        agent.followUp(item);
+      }
+      await assert.rejects(session.prompt(missing, { source: 'rpc' }), /no longer queued/);
+      const texts = lane.filter(item => item === user).map(() => 'same');
+      const recalled = session.clearQueue();
+      assert.deepEqual([recalled.steering, recalled.followUp], [texts, texts]);
+      assert.deepEqual([agent.steeringMode, agent.followUpMode], [steering, followUp]);
+      if (lane.includes(custom)) {
+        agent.steer(user);
+        assert.equal(agent.peekQueuedMessages()[0], custom);
+        agent.clearSteeringQueue();
+        assert.equal(agent.peekQueuedMessages()[0], custom);
+        agent.clearFollowUpQueue();
+      }
+      assert.equal(agent.hasQueuedMessages(), false);
+    }
+  }
+});
+
+async function holdQueueTurn(t: TestContext, h: import('./fixtures/pi-session.ts').Harness, custom = false) {
+  const { fauxAssistantMessage } = await import('../pi/packages/ai/src/index.ts');
+  const ready = Promise.withResolvers<void>(), finish = Promise.withResolvers<void>();
+  t.after(() => finish.resolve());
+  h.setResponses([async () => { ready.resolve(); await finish.promise; return fauxAssistantMessage('done'); },
+    ...custom ? [fauxAssistantMessage('custom')] : []]);
+  const run = h.session.prompt('opening');
+  await ready.promise;
+  return { run, finish };
+}
+
+test('selective queue edits count only displayed submissions across arbitrary lane sizes', { timeout: 10000 }, async t => {
+  const { createHarness } = await import('./fixtures/pi-session.ts');
+  const h = await createHarness({ host: { transport: 'mailbox' }, extensionFactories: [rpcQueueExtension] });
+  t.after(h.cleanup);
+  const { session } = h, { agent } = session;
+  await session.bindExtensions({ mode: 'rpc' });
+  const image = Object.freeze({ type: 'image' as const, mimeType: 'image/png',
+    data: readFileSync(new URL('../src-tauri/icons/32x32.png', import.meta.url)).toString('base64') });
+  const options = [Object.freeze({ ...queueOptions(), images: [image] }), Object.freeze(queueOptions('followUp'))];
+  const raw = Object.freeze({ role: 'user' as const, content: 'same', timestamp: 0 });
+  const custom = Object.freeze({ role: 'custom' as const, customType: 'control', content: 'keep', display: false, timestamp: 0 });
+  const { run, finish } = await holdQueueTurn(t, h);
+  for (const size of [1, 2, 8, 37]) {
+    const rows = Array.from({ length: size }, (_, i) => ({
+      requestId: '12345678-1234-4123-8123-' + (size * 100 + i).toString().padStart(12, '0'),
+      lane: i % 2, text: i % 3 ? 'same' : 'distinct',
+    }));
+    agent.steer(custom);
+    agent.followUp(custom);
+    for (const row of rows) await session.prompt(queueFrame(row.text, row.requestId), options[row.lane]);
+    // A raw Agent submission has no AgentSession display entry. In particular
+    // it must not shift the label of an equal-text receipt earlier in the lane.
+    agent.steer(raw);
+    agent.followUp(raw);
+    const selected = rows[Math.floor(size / 2)];
+    await session.prompt(mailboxFrame({ kind: 'withdraw', requestId: selected.requestId }), { source: 'rpc' });
+    const remaining = [0, 1].map(lane => rows.filter(row => row !== selected && row.lane === lane));
+    assert.deepEqual([session.getSteeringMessages(), session.getFollowUpMessages()],
+      remaining.map(lane => lane.map(row => row.text)));
+    const cleared = session.clearQueue();
+    assert.deepEqual('messages' in cleared && cleared.messages, remaining.flatMap((lane, i) => [
+      ...lane.map(({ requestId, text }) => ({ requestId, text, images: i ? [] : [image] })),
+      { requestId: undefined, text: 'same', images: [] },
+    ]));
+    assert.equal(session.pendingMessageCount, 0);
+    assert.equal(agent.peekQueuedMessages()[0], custom);
+    agent.clearSteeringQueue();
+    assert.equal(agent.peekQueuedMessages()[0], custom);
+    agent.clearFollowUpQueue();
+    assert.equal(agent.hasQueuedMessages(), false);
+  }
+  finish.resolve();
+  await run;
+});
+
 test('reentrant queue updates cannot claim another input or hide its pending label', { timeout: 5_000 }, async t => {
   const { createHarness } = await import('./fixtures/pi-session.ts');
-  const { fauxAssistantMessage } = await import('../pi/packages/ai/src/index.ts');
   const h = await createHarness({ host: { transport: 'mailbox' } });
   t.after(h.cleanup);
   const { session } = h;
@@ -3985,11 +4140,7 @@ test('reentrant queue updates cannot claim another input or hide its pending lab
   const id = '12345678-1234-4123-8123-123456789abc';
   const sibling = { role: 'user' as const, content: 'same', timestamp: 0 };
   let recalled: ReturnType<AgentSession['clearQueue']> | undefined;
-  const ready = Promise.withResolvers<void>(), finish = Promise.withResolvers<void>();
-  t.after(() => finish.resolve());
-  h.setResponses([async () => { ready.resolve(); await finish.promise; return fauxAssistantMessage('done'); }]);
-  const run = session.prompt('opening');
-  await ready.promise;
+  const { run, finish } = await holdQueueTurn(t, h);
   await session.steer('earlier');
   const unsubscribe = session.subscribe(event => {
     if (event.type !== 'queue_update' || !event.steering.includes('same')) return;
@@ -4006,6 +4157,136 @@ test('reentrant queue updates cannot claim another input or hide its pending lab
   assert.deepEqual('messages' in unread && unread.messages, [undefined, id].map(requestId => ({ requestId, text: 'same', images: [] })));
   finish.resolve();
   await run;
+});
+
+test('a withdrawal inside queue_update skips the provisional label and a second clear sees the committed post', { timeout: 5000 }, async t => {
+  const { createHarness } = await import('./fixtures/pi-session.ts');
+  const h = await createHarness({ host: { transport: 'mailbox' } });
+  t.after(h.cleanup);
+  const { session } = h;
+  const first = '12345678-1234-4123-8123-123456789abc', second = '12345678-1234-4123-8123-123456789abd';
+  const { run, finish } = await holdQueueTurn(t, h, true);
+  await session.sendCustomMessage({ customType: 'keep', content: 'keep', display: false });
+  const [custom] = session.agent.peekQueuedMessages();
+  await session.prompt(queueFrame('earlier', first), queueOptions('followUp'));
+  let withdraw: Promise<void> | undefined;
+  const unsubscribe = session.subscribe(event => {
+    if (event.type !== 'queue_update' || !event.followUp.includes('pending')) return;
+    unsubscribe();
+    withdraw = session.prompt(mailboxFrame({ kind: 'withdraw', requestId: first }), { source: 'rpc' });
+  });
+  await session.followUp('pending');
+  assert.ok(withdraw);
+  await withdraw;
+  assert.deepEqual(session.getFollowUpMessages(), ['pending']);
+  const recalls: unknown[] = [];
+  session.subscribe(event => {
+    if (event.type !== 'queue_update' || !event.followUp.includes('pending again')) return;
+    const result = session.clearQueue();
+    recalls.push('messages' in result && result.messages);
+    assert.equal(session.agent.peekQueuedMessages()[0], custom);
+  });
+  await session.prompt(queueFrame('pending again', second), queueOptions('followUp'));
+  assert.deepEqual(recalls, [[{ requestId: undefined, text: 'pending', images: [] }],
+    [{ requestId: second, text: 'pending again', images: [] }]]);
+  assert.equal(session.pendingMessageCount, 0);
+  finish.resolve();
+  await run;
+});
+
+test('a queue listener can recall the selected object during abort without losing a new post', { timeout: 5000 }, async t => {
+  const { createHarness, getUserTexts } = await import('./fixtures/pi-session.ts');
+  const h = await createHarness({ host: { transport: 'mailbox' } });
+  t.after(h.cleanup);
+  const { session } = h;
+  await session.bindExtensions({ mode: 'rpc' });
+  const { run, finish } = await holdQueueTurn(t, h);
+  const ids = ['12345678-1234-4123-8123-123456789abc', '12345678-1234-4123-8123-123456789abd'];
+  await session.prompt(queueFrame('same', ids[0]), queueOptions());
+  await session.prompt(queueFrame('same', ids[1]), queueOptions('followUp'));
+  const statuses: string[] = [];
+  const action = (kind: 'send' | 'withdraw', requestId: string) => session.prompt(mailboxFrame({ kind, requestId }), {
+    source: 'rpc', preflightResult: disposition => statuses.push(disposition),
+  });
+  let recall: unknown, withdraw: Promise<void> | undefined, later: Promise<unknown> | undefined;
+  const unsubscribe = session.subscribe(event => {
+    if (event.type !== 'queue_update') return;
+    unsubscribe();
+    const result = session.clearQueue();
+    recall = 'messages' in result && result.messages;
+    later = session.followUp('same');
+  });
+  session.agent.signal!.addEventListener('abort', () => {
+    withdraw = action('withdraw', ids[0]);
+    finish.resolve();
+  }, { once: true });
+  await assert.rejects(action('send', ids[1]), /no longer queued/);
+  await Promise.all([run, withdraw, later]);
+  assert.deepEqual(statuses, ['handled']);
+  assert.deepEqual(recall, [{ requestId: ids[1], text: 'same', images: [] }]);
+  assert.deepEqual(getUserTexts(h), ['opening']);
+  assert.deepEqual(session.getFollowUpMessages(), ['same']);
+  const unread = session.clearQueue();
+  assert.deepEqual('messages' in unread && unread.messages, [{ requestId: undefined, text: 'same', images: [] }]);
+});
+
+test('cancelled before_agent_start keeps the selected queue receipt and a later bind can send it', { timeout: 5000 }, async t => {
+  const { createHarness, getUserTexts } = await import('./fixtures/pi-session.ts');
+  const { fauxAssistantMessage } = await import('../pi/packages/ai/src/index.ts');
+  const entered = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
+  const ids = ['12345678-1234-4123-8123-123456789abc', '12345678-1234-4123-8123-123456789abd'];
+  const statuses: string[] = [];
+  const options = Object.freeze({ source: 'rpc' as const, preflightResult: (status: string) => statuses.push(status) });
+  const send = () => session.prompt(mailboxFrame({ kind: 'send', requestId: ids[1] }), options);
+  let cancel = false, rejected: Promise<void> | undefined;
+  const h = await createHarness({ host: { transport: 'mailbox' }, extensionFactories: [pi => {
+    pi.on('session_start', async () => {
+      if (!cancel) return;
+      rejected = assert.rejects(send(), /Cancelled session startup/);
+      await entered.promise;
+    });
+    pi.on('before_agent_start', async () => {
+      if (!cancel) return;
+      entered.resolve();
+      await release.promise;
+    });
+  }] });
+  t.after(() => { release.resolve(); h.cleanup(); });
+  const { session } = h;
+  await session.bindExtensions({ mode: 'rpc' });
+  let abort: Promise<void> | undefined;
+  session.subscribe(event => { if (event.type === 'turn_end') abort ??= session.abort(); });
+  h.setResponses([async () => {
+    await session.prompt(queueFrame('same', ids[0]), queueOptions());
+    await session.prompt(queueFrame('same', ids[1]), queueOptions('followUp'));
+    return fauxAssistantMessage('first');
+  }, fauxAssistantMessage('second')]);
+  await session.prompt('opening');
+  await abort;
+  cancel = true;
+  const fail = t.mock.method(session.extensionRunner, 'reportUnhandledMcpServers', () => { throw new Error('failed bind'); });
+  await assert.rejects(session.bindExtensions({ mode: 'rpc' }), /failed bind/);
+  fail.mock.restore();
+  cancel = false;
+  release.resolve();
+  await rejected;
+  assert.ok(session.isIdle);
+  assert.deepEqual(statuses, []);
+  assert.deepEqual([session.getSteeringMessages(), session.getFollowUpMessages()], [['same'], ['same']]);
+  await session.bindExtensions({ mode: 'rpc' });
+  let recalled: unknown;
+  const unsubscribe = session.subscribe(event => {
+    if (event.type !== 'queue_update') return;
+    unsubscribe();
+    const result = session.clearQueue();
+    recalled = 'messages' in result && result.messages;
+  });
+  await send();
+  assert.deepEqual(recalled, [{ requestId: ids[0], text: 'same', images: [] }]);
+  assert.deepEqual(statuses, ['started']);
+  assert.deepEqual(getUserTexts(h), ['opening', 'same']);
+  assert.deepEqual(h.eventsOfType('message_start').flatMap(e => 'piNRequestId' in e ? [e.piNRequestId] : []), [ids[1]]);
+  assert.equal(session.pendingMessageCount, 0);
 });
 
 test('queued message actions select by identity and dispatch the prepared input through public Agent.prompt', async t => {

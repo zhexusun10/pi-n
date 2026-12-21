@@ -1,6 +1,7 @@
 use crate::{
     compiler::{compile, downstream},
     engine,
+    keyed_gates::KeyedGates,
     model::*,
     runtime_lock::{acquire, RuntimeLock},
     store::Store,
@@ -10,7 +11,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, OnceLock, Weak},
+    sync::{Arc, Mutex},
 };
 use uuid::Uuid;
 
@@ -210,22 +211,10 @@ pub(crate) fn retry_transient_source_change<T>(
 
 // Serialize initial capture with Planner edits and publication across Runs.
 // Take this lock before the Run lock, never while holding it in the driver.
-static SOURCE_LOCKS: OnceLock<Mutex<std::collections::HashMap<PathBuf, Weak<Mutex<()>>>>> =
-    OnceLock::new();
+static SOURCE_LOCKS: KeyedGates<PathBuf> = KeyedGates::new();
 
 pub(crate) fn source_lock(repository: &Path) -> Result<Arc<Mutex<()>>, String> {
-    let key = PathBuf::from(crate::path_identity::path_key(repository));
-    let mut locks = SOURCE_LOCKS
-        .get_or_init(Default::default)
-        .lock()
-        .map_err(|e| e.to_string())?;
-    locks.retain(|_, weak| weak.strong_count() > 0);
-    if let Some(lock) = locks.get(&key).and_then(Weak::upgrade) {
-        return Ok(lock);
-    }
-    let lock = Arc::new(Mutex::new(()));
-    locks.insert(key, Arc::downgrade(&lock));
-    Ok(lock)
+    SOURCE_LOCKS.get(PathBuf::from(crate::path_identity::path_key(repository)))
 }
 
 /// Collect (or reuse) the lazy source snapshot for a plain-directory job or

@@ -334,7 +334,7 @@ fn snapshot_source_scoped(
             .as_ref()
             .map(|inspected| crate::workspace_view::view_identity(&inspected.view))
             .transpose()?;
-        let head = git(path, &["rev-parse", "HEAD"]).ok();
+        let head = super::source_commit(path)?;
         let shadow = {
             let lock = host_ref_lock(path)?;
             let _guard = lock.lock().map_err(|e| e.to_string())?;
@@ -402,8 +402,23 @@ fn snapshot_source_scoped(
             &["rev-parse", "--verify", "refs/pi-n/published/composed"],
         )
         .ok();
+        // Without a user commit there is no merge base between successive
+        // captures. Keep the last input for this unborn branch in the shadow
+        // cache, never by creating a commit or ref in the user's repository.
+        let unborn_ref = if head.is_none() {
+            let branch = git(path, &["symbolic-ref", "-q", "HEAD"])?;
+            let key = git2::Oid::hash_object(git2::ObjectType::Blob, branch.as_bytes())
+                .map_err(|e| e.to_string())?;
+            Some(format!("refs/pi-n/inputs/unborn-{key}"))
+        } else {
+            None
+        };
+        let unborn_input = unborn_ref.as_deref().and_then(|reference| {
+            repository_git(path, &["rev-parse", "--verify", reference]).ok()
+        });
         let bridge = head
             .as_deref()
+            .or(unborn_input.as_deref())
             .zip(published.as_deref())
             .zip(composed.as_deref())
             .and_then(|((head, published), composed)| {
@@ -431,7 +446,8 @@ fn snapshot_source_scoped(
         // fork's dirty baseline an incoming change and restore the reverted file.
         // Walk first-parent history if an older process left shadow HEAD on an
         // unrecorded commit, so source-view ancestry is never silently severed.
-        let previous = head.as_deref().and_then(|head| {
+        let previous = unborn_input.or_else(|| {
+            let head = head.as_deref()?;
             repository_git(path, &["rev-list", "--first-parent", "-n", "32", "HEAD"])
                 .ok()
                 .and_then(|history| {
@@ -519,6 +535,9 @@ fn snapshot_source_scoped(
         }
         if newly_created {
             repository_git(path, &["update-ref", &input_ref, &snapshot])?;
+        }
+        if let Some(reference) = unborn_ref {
+            repository_git(path, &["update-ref", &reference, &snapshot])?;
         }
         repository_git(path, &["update-ref", "HEAD", &snapshot])?;
         repository_git(

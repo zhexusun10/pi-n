@@ -12,7 +12,7 @@ import {
   createBashToolDefinition, createLocalBashOperations, type BashToolOptions, type ExtensionAPI,
   type ExtensionContext,
 } from './pi-compat.ts';
-import { stoppedBackgroundJobs } from './session-jobs.ts';
+import { stoppedBackgroundJobs } from './session-owner.ts';
 import type { BashTimeoutBridge, BashTimeoutPolicy } from './bash-timeout.ts';
 
 const INTERRUPTED_CONTINUATION = '__pi_n_continue_interrupted__';

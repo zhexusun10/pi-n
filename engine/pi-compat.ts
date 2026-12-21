@@ -1,6 +1,14 @@
 // Pi^n's source-level CLI and session binding. Provider-only startup uses the
 // separate, narrow pi-provider-compat.ts binding instead of the SDK barrel.
+import {
+  CONFIG_DIR_NAME, getAgentDir, SettingsManager, SessionManager as SdkSessionManager,
+  DefaultPackageManager as SdkPackageManager, type AgentSession, type BeforeAgentStartEvent,
+  type ExtensionFactory, type SettingsManagerCreateOptions,
+} from '../pi/packages/coding-agent/src/index.ts';
+export { CONFIG_DIR_NAME, getAgentDir, SettingsManager, type AgentSession, type ExtensionFactory };
 export {
+  parseArgs as parsePiArgs,
+  createAgentSessionFromServices,
   createMcpExtension,
   createCodemodeExtension,
   createBashToolDefinition,
@@ -13,38 +21,32 @@ export {
   createWriteToolDefinition,
   createEditToolDefinition,
 } from '../pi/packages/coding-agent/src/index.ts';
-export type { AgentSession, AgentSessionEvent, ExtensionAPI, BashOperations, BashToolOptions, ExtensionContext, ExtensionToolContext, SessionStartEvent, ToolDefinition, AgentToolResult, CodemodeToolDetails } from '../pi/packages/coding-agent/src/index.ts';
+export type {
+  AgentSessionEvent, AgentSessionServices, AgentToolResult, BashToolOptions, CodemodeToolDetails,
+  CreateAgentSessionFromServicesOptions, CreateAgentSessionServicesOptions, ExtensionAPI, ExtensionContext,
+  ExtensionToolContext, InlineExtension, LoadedMcpConfig, MainOptions, McpServerEntry, ToolDefinition,
+} from '../pi/packages/coding-agent/src/index.ts';
 
-export { obj, str } from '../pi/packages/schema/src/index.ts';
+export { obj } from '../pi/packages/schema/src/index.ts';
 export { type AssistantMessage, contentText, getPromptCacheTtlMs } from '../pi/packages/ai/src/index.ts';
-export { writeRawStdout } from '../pi/packages/coding-agent/src/core/output-guard.ts';
-import { FileSettingsStorage, SettingsManager } from '../pi/packages/coding-agent/src/core/settings-manager.ts';
-export { SettingsManager };
+export { runToolCall, type AgentToolCall, type AgentToolCallOutcome } from '../pi/packages/agent/src/index.ts';
+export { isMcpServerOverride, mcpNamespace } from '../pi/packages/mcp/src/index.ts';
 import { assertCurrentPiSettings, guardPiSettingsStorage } from './pi-provider-compat.ts';
-export { ModelRuntime, assertCurrentPiSettings, getModelThinkingCapabilities } from './pi-provider-compat.ts';
+export { assertCurrentPiSettings };
+export { resolveToCwd } from '../pi/packages/coding-agent/src/core/tools/path-utils.ts';
 
 import { registerHooks } from 'node:module';
 import { applyAgentDirArg } from '../pi/packages/coding-agent/src/cli/agent-dir-arg.ts';
-import { parseArgs as parsePiArgs } from '../pi/packages/coding-agent/src/cli/args.ts';
-export { parsePiArgs };
+// The SDK exposes the manager but not its file storage or guarded RPC writer.
+import { FileSettingsStorage } from '../pi/packages/coding-agent/src/core/settings-manager.ts';
+export { writeRawStdout } from '../pi/packages/coding-agent/src/core/output-guard.ts';
 
-// Private path, MCP-config and CLI-setup touchpoints remain centralized here.
+// Use Pi's public codemode/source entry, not the root that also loads the sandbox.
 export { CODEMODE_OPTIONS_PREFIX } from '../pi/packages/codemode/src/source.ts';
 export { loadMcpConfig, OVERRIDE_KEYS as MCP_OVERRIDE_KEYS } from '../pi/packages/coding-agent/src/extensions/mcp/config.ts';
 export { MCP_SERVERS_SECTION, renderServersSection } from '../pi/packages/coding-agent/src/extensions/mcp/index.ts';
-export type { LoadedMcpConfig, McpServerEntry } from '../pi/packages/coding-agent/src/index.ts';
+// pi-mcp's similarly named validator omits Pi's exposure, callback and auth checks.
 export { validateMcpServerConfig } from '../pi/packages/coding-agent/src/core/mcp-servers.ts';
-export { isMcpServerOverride, mcpNamespace } from '../pi/packages/mcp/src/index.ts';
-export { CONFIG_DIR_NAME } from '../pi/packages/coding-agent/src/config.ts';
-export { resolveToCwd } from '../pi/packages/coding-agent/src/core/tools/path-utils.ts';
-import type { BeforeAgentStartEvent } from '../pi/packages/coding-agent/src/index.ts';
-import { type AgentSession, SessionManager as SdkSessionManager, DefaultPackageManager as SdkPackageManager,
-  getAgentDir } from '../pi/packages/coding-agent/src/index.ts';
-export { getAgentDir };
-export { type ExtensionFactory, type MainOptions, type InlineExtension, type AgentSessionServices,
-  type CreateAgentSessionServicesOptions, type CreateAgentSessionFromServicesOptions,
-  createAgentSessionFromServices } from '../pi/packages/coding-agent/src/index.ts';
-export { runToolCall, type AgentToolCall, type AgentToolCallOutcome } from '../pi/packages/agent/src/index.ts';
 import type { NestedToolCallHost } from '../pi/packages/coding-agent/src/core/nested-tool-calls.ts';
 export { NestedCallRecorder } from '../pi/packages/coding-agent/src/core/nested-tool-calls.ts';
 export { combineUsage } from '../pi/packages/coding-agent/src/core/usage-totals.ts';
@@ -57,11 +59,23 @@ import { resolvePath as resolvePiPath } from '../pi/packages/coding-agent/src/ut
 export { normalizePath } from '../pi/packages/coding-agent/src/utils/paths.ts';
 import { resolveAgentDir } from './agent-dir.mjs';
 
-export function extensionLoaderModules() {
-  return Promise.all([
+// Pi's public discovery API runs factories. Bundled adapters need the source
+// loader and its exact virtual modules first, without executing any extension.
+async function importExtensionLoader() {
+  return Object.freeze(await Promise.all([
     import('../pi/packages/coding-agent/src/core/extensions/jiti-loader.ts'),
     import('../pi/packages/coding-agent/src/core/extensions/virtual-modules.ts'),
-  ]);
+  ]));
+}
+
+// Prewarm, search and timeout can request these concurrently. Share only
+// the imports, never a Jiti instance, module overrides or extension state.
+let extensionLoader: ReturnType<typeof importExtensionLoader> | undefined;
+export function extensionLoaderModules() {
+  return extensionLoader ??= importExtensionLoader().catch(error => {
+    extensionLoader = undefined;
+    throw error;
+  });
 }
 
 // Source spares and the read-only Graph cache can pay the SDK import cost early.
@@ -103,35 +117,15 @@ export function interceptLoadout(session: AgentSession, project: (options: Loado
   };
 }
 
-export function bindQueuePolling(agent: AgentSession['agent'], policy: {
+// Public preflight runs *after* Pi chooses a lane (possibly after awaiting
+// auth) and publishes it. Guard all three commit points on this session only.
+export function bindPiQueue(session: AgentSession, hooks: {
+  commit(work: () => Promise<void>): Promise<void>;
+  allowed(): boolean;
+  post(lane: 'steering' | 'followUp', work: () => Promise<void>): Promise<void>;
   skipInitialSteer(): boolean;
   isRpc(): boolean;
   replacing(): boolean;
-}) {
-  // Pi polls again after an interrupted tool settles. Both RPC interrupt
-  // paths (abort then prompt, or send a queue item) leave unread input with
-  // the session. A native loop still uses Pi's own polling behavior.
-  const createLoopConfig = agent['createLoopConfig'];
-  agent['createLoopConfig'] = options => {
-    if (policy.skipInitialSteer()) options = { ...options, skipInitialSteeringPoll: true };
-    const config = createLoopConfig.call(agent, options);
-    const signal = agent.signal;
-    const rpc = policy.isRpc();
-    for (const key of ['getSteeringMessages', 'getFollowUpMessages'] as const) {
-      const poll = config[key];
-      if (poll) config[key] = () => signal?.aborted && (rpc || policy.replacing()) ? Promise.resolve([]) : poll();
-    }
-    return config;
-  };
-}
-
-// Pi can finish checking auth after another turn starts, choosing a queue
-// instead of launching. These are its three commit points, immediately
-// before setting the active run or publishing either display queue. Public
-// Agent callbacks and preflight receipts happen after that publication.
-export function bindInputAdmission(session: AgentSession, admission: {
-  commit(work: () => Promise<void>): Promise<void>;
-  allowed(): boolean;
 }) {
   const start = session['_startRun'];
   const steer = session['_queueSteer'];
@@ -139,27 +133,49 @@ export function bindInputAdmission(session: AgentSession, admission: {
   if (![start, steer, followUp].every(method => typeof method === 'function')) {
     throw new Error('Unsupported Pi session input boundary');
   }
-  // before_agent_start can still be awaiting an extension. Its callback
-  // precedes Agent.prompt and must not announce a cancelled turn as started.
-  session['_startRun'] = (trigger, started) => admission.commit(() =>
-    start.call(session, trigger, started && (() => { if (admission.allowed()) started(); })));
-  session['_queueSteer'] = (...args) => admission.commit(() => steer.call(session, ...args));
-  session['_queueFollowUp'] = (...args) => admission.commit(() => followUp.call(session, ...args));
-}
+  // An attempt may be cancelled while before_agent_start is awaiting.
+  session['_startRun'] = (trigger, started) => hooks.commit(() =>
+    start.call(session, trigger, started && (() => { if (hooks.allowed()) started(); })));
+  session['_queueSteer'] = (...args) => hooks.commit(() => hooks.post('steering', () => steer.call(session, ...args)));
+  session['_queueFollowUp'] = (...args) => hooks.commit(() => hooks.post('followUp', () => followUp.call(session, ...args)));
 
-// AgentSession exposes read-only display queues and only a whole-queue
-// clear. A selected, already transformed item must bypass input hooks.
-export function queueDisplay(session: AgentSession) {
-  const lane = (steering: boolean) => steering ? session['_steeringMessages'] : session['_followUpMessages'];
+  // No public interrupt-without-drain or priority poll. Pi can poll again
+  // after an interrupted tool settles. Native loops retain Pi's behavior.
+  const { agent } = session;
+  const createLoopConfig = agent['createLoopConfig'];
+  agent['createLoopConfig'] = options => {
+    if (hooks.skipInitialSteer()) options = { ...options, skipInitialSteeringPoll: true };
+    const config = createLoopConfig.call(agent, options);
+    const signal = agent.signal;
+    const rpc = hooks.isRpc();
+    for (const key of ['getSteeringMessages', 'getFollowUpMessages'] as const) {
+      const poll = config[key];
+      if (poll) config[key] = () => signal?.aborted && (rpc || hooks.replacing()) ? Promise.resolve([]) : poll();
+    }
+    return config;
+  };
+
+  // The public display views are read-only. A selected opening gets its
+  // own label for Pi to consume (steering first) and publish at message_start.
+  type Label = { lane: 'steering' | 'followUp'; text: string };
   return {
-    remove(steering: boolean, later: number, text: string) {
-      const labels = lane(steering);
-      const index = labels.length - 1 - later;
-      if (labels[index] === text) labels.splice(index, 1);
+    sync(change: 'clear' | Label | (Label & { index: number; opening?: string })) {
+      if (change === 'clear') {
+        session['_steeringMessages'] = [];
+        session['_followUpMessages'] = [];
+      } else {
+        const labels = change.lane === 'steering' ? session['_steeringMessages'] : session['_followUpMessages'];
+        if ('index' in change) {
+          if (labels[change.index] === change.text) labels.splice(change.index, 1);
+          if (change.opening !== undefined) {
+            session['_steeringMessages'].unshift(change.opening);
+            return;
+          }
+        } else labels.push(change.text);
+      }
+      session['_emitQueueUpdate']();
     },
-    restore(steering: boolean, text: string) { lane(steering).push(text); },
-    prioritize(text: string) { lane(true).unshift(text); },
-    publish() { session['_emitQueueUpdate'](); },
+    // Public prompt would expand already transformed input and rerun hooks.
     start(...args: Parameters<AgentSession['_startRun']>) { return session['_startRun'](...args); },
   };
 }
@@ -215,13 +231,17 @@ async function createHostManagers() {
 // provider modules on their ordinary URLs. No hooks remain at execution time.
 async function loadHostCli(bindings: string) {
   await getHostManagers();
-  const entry = hostModule('main.ts');
-  const commands = ['main.ts', 'cli/auth-check.ts', 'package-manager-cli.ts'];
+  const mainPath = 'main.ts';
+  const servicesPath = 'core/agent-session-services.ts';
+  const entry = hostModule(mainPath);
+  const servicesTarget = piModule(servicesPath);
+  const commandTargets = new Set(['core/model-runtime.ts', 'core/settings-manager.ts'].map(piModule));
+  const commands = [mainPath, 'cli/auth-check.ts', 'package-manager-cli.ts'];
   const commandUrls = new Set(commands.map(hostModule));
   const paths = [
     ...commands, 'core/agent-session-runtime.ts', 'core/export-html/index.ts',
     'modes/index.ts', 'modes/interactive/interactive-mode.ts', 'core/session-manager.ts',
-    'core/agent-session-services.ts', 'core/resource-loader.ts', 'core/package-manager.ts',
+    servicesPath, 'core/resource-loader.ts', 'core/package-manager.ts',
   ];
   const scoped = new Map(paths.map(path => [piModule(path), hostModule(path)]));
   const parents = new Set(scoped.values());
@@ -231,12 +251,11 @@ async function loadHostCli(bindings: string) {
       const parent = context.parentURL;
       if (!parent || !parents.has(parent) || !specifier.startsWith('.')) return nextResolve(specifier, context);
       const target = new URL(specifier, parent).href;
-      if (parent === entry && target === piModule('core/agent-session-services.ts')) {
+      if (parent === entry && target === servicesTarget) {
         linked = true;
         return { url: bindings, shortCircuit: true };
       }
-      if (commandUrls.has(parent) &&
-          (target === piModule('core/model-runtime.ts') || target === piModule('core/settings-manager.ts'))) {
+      if (commandUrls.has(parent) && commandTargets.has(target)) {
         return { url: bindings, shortCircuit: true };
       }
       const url = scoped.get(target);
@@ -244,9 +263,11 @@ async function loadHostCli(bindings: string) {
     },
   });
   try {
+    // Type-check the actual linked files. The SDK root has the same signatures
+    // but its main and service factory would use the shared managers.
     const [cli, services]: [typeof import('../pi/packages/coding-agent/src/main.ts'),
       typeof import('../pi/packages/coding-agent/src/core/agent-session-services.ts')] = await Promise.all([
-      import(entry), import(hostModule('core/agent-session-services.ts')),
+      import(entry), import(hostModule(servicesPath)),
     ]);
     if (!linked) throw new Error('Unsupported Pi CLI session services binding');
     return { main: cli.main, createServices: services.createAgentSessionServices };
@@ -269,10 +290,11 @@ export async function loadPlannerFactory(path: string) {
   // materialized in the Run directory outside the installation tree.
   const [{ createJiti }, { VIRTUAL_MODULES }] = await extensionLoaderModules();
   return createJiti(import.meta.url, { moduleCache: false, virtualModules: VIRTUAL_MODULES, tsconfigPaths: true })
-    .import<import('../pi/packages/coding-agent/src/index.ts').ExtensionFactory>(path, { default: true });
+    .import<ExtensionFactory>(path, { default: true });
 }
 
-export const PI_N_SESSION_FORMAT = 1;
+const PI_N_SESSION_FORMAT = 1;
+const projectConfigDir = (cwd: string) => join(resolvePiPath(cwd), CONFIG_DIR_NAME);
 
 function checkSettingsFile(path: string) {
   if (!existsSync(path)) return;
@@ -287,14 +309,15 @@ function checkSettingsFile(path: string) {
 // Put the same guard under every CLI manager's file lock. An approval can
 // happen later, after the pre-trust extensions have supplied their decision.
 export function createCliSettings(cwd: string, agentDir = getAgentDir(),
-  options: Parameters<typeof SettingsManager.create>[2] = {}) {
-  const checkProject = () => checkSettingsFile(join(resolvePiPath(cwd), '.pi', 'settings.json'));
-  if (options.projectTrusted) checkProject();
+  options: SettingsManagerCreateOptions = {}) {
+  // Bind the same absolute path as FileSettingsStorage, even if approval is delayed.
+  const projectFile = join(projectConfigDir(cwd), 'settings.json');
+  if (options.projectTrusted) checkSettingsFile(projectFile);
   const storage = new FileSettingsStorage(cwd, agentDir);
   const settings = SettingsManager.fromStorage(guardPiSettingsStorage(storage, options.projectTrusted === undefined), options);
   const setTrusted = settings.setProjectTrusted.bind(settings);
   settings.setProjectTrusted = trusted => {
-    if (trusted && !settings.isProjectTrusted()) checkProject();
+    if (trusted && !settings.isProjectTrusted()) checkSettingsFile(projectFile);
     setTrusted(trusted);
   };
   return settings;
@@ -303,9 +326,8 @@ export function createCliSettings(cwd: string, agentDir = getAgentDir(),
 // Run before Pi's CLI or resource loading. These inputs would otherwise be
 // renamed, rewritten or removed by upstream startup migrations.
 export function assertCurrentPiDirectories(cwd: string, agentDir: string, projectTrusted = true) {
-  cwd = resolvePiPath(cwd);
   agentDir = resolvePiPath(agentDir);
-  for (const [directory, readSettings] of [[agentDir, true], [join(cwd, '.pi'), projectTrusted]] as const) {
+  for (const [directory, readSettings] of [[agentDir, true], [projectConfigDir(cwd), projectTrusted]] as const) {
     // Startup moves commands regardless of project trust. Settings only become
     // input when the SDK is allowed to load their scope.
     if (existsSync(join(directory, 'commands'))) throw new Error('Unsupported Pi commands directory; use prompts/');
@@ -341,7 +363,7 @@ export function assertCurrentPiDirectories(cwd: string, agentDir: string, projec
   }
 }
 
-export function assertCurrentSessionHeader(header: any) {
+function assertCurrentSessionHeader(header: any) {
   if (header?.type !== 'session' || header.version !== 3 || header.piNFormat !== PI_N_SESSION_FORMAT) {
     throw new Error('Unsupported Pi^n Pi session format');
   }
@@ -413,10 +435,14 @@ export function exportPiSessionBranch(path: string, sessionId: string, runId: st
   return serializeSessionBranch(SdkSessionManager.inMemory(header.cwd, undefined, entries));
 }
 
-export function assertCurrentSessionFile(path: string) {
-  const { header, complete } = readPiHeader(path);
-  if (!complete) throw new Error('Unsupported Pi^n Pi session header');
-  assertCurrentSessionHeader(header);
+function admitSessionPath(path: string) {
+  const resolved = resolvePiPath(path);
+  if (existsSync(resolved)) {
+    const { header, complete } = readPiHeader(resolved);
+    if (!complete) throw new Error('Unsupported Pi^n Pi session header');
+    assertCurrentSessionHeader(header);
+  }
+  return resolved;
 }
 
 function bindSessionFiles(SessionManager: typeof SdkSessionManager) {
@@ -424,18 +450,14 @@ function bindSessionFiles(SessionManager: typeof SdkSessionManager) {
   // the header exceeds Pi's scan limit. Check ownership before that first read.
   const openSession = SessionManager.open;
   SessionManager.open = function (path, ...args) {
-    const resolved = resolvePiPath(path);
-    if (existsSync(resolved)) assertCurrentSessionFile(resolved);
-    return openSession.call(this, resolved, ...args);
+    return openSession.call(this, admitSessionPath(path), ...args);
   };
   // continueRecent and setSessionFile bypass open(). An empty existing file
   // would otherwise be initialized before any entry-level check could run.
   const sessionPrototype = SessionManager.prototype;
   const setSessionFile = sessionPrototype['_setSessionFile'];
   sessionPrototype['_setSessionFile'] = function (path, ...args) {
-    const resolved = resolvePiPath(path);
-    if (existsSync(resolved)) assertCurrentSessionFile(resolved);
-    return setSessionFile.call(this, resolved, ...args);
+    return setSessionFile.call(this, admitSessionPath(path), ...args);
   };
   // Check exactly what Pi is about to migrate, including preloaded entries.
   // A headerless in-memory tree gets a new header from Pi.

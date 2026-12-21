@@ -444,6 +444,7 @@ test('file tools map source aliases, file URLs and case/Unicode variants', () =>
     mkdirSync(workspace);
     const map = workspacePathMapper(workspace, source);
     assert.equal(map(join(source, 'marker')), join(workspace, 'marker'));
+    assert.equal(map('@types/会議\u3000メモ.md'), join(workspace, '@types', '会議\u3000メモ.md'));
     assert.equal(map(pathToFileURL(join(source, 'marker')).href), join(workspace, 'marker'));
     if (process.platform === 'win32' && /^[A-Za-z]:\\/.test(source)) {
       const msys = `/${source[0].toLowerCase()}${source.slice(2).replaceAll('\\', '/')}`;

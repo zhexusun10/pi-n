@@ -1,13 +1,12 @@
 //! Retire a workspace under its Run lock; delete only its unique detached path
 //! outside that lock. Receipts survive both Run deletion and path reuse.
 use super::{Store, Target};
-use crate::path_safety::real_child_path;
+use crate::{keyed_gates::KeyedGates, path_safety::real_child_path};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::HashMap,
     fs,
     path::{Path, PathBuf},
-    sync::{Arc, Condvar, LazyLock, Mutex, OnceLock, Weak},
+    sync::{Arc, Condvar, LazyLock, Mutex},
     time::Duration,
 };
 use uuid::Uuid;
@@ -42,8 +41,7 @@ impl Record {
     }
 }
 
-type Tickets = HashMap<(String, String), Weak<Mutex<()>>>;
-static TICKETS: OnceLock<Mutex<Tickets>> = OnceLock::new();
+static TICKETS: KeyedGates<(String, String)> = KeyedGates::new();
 static WAKE: LazyLock<MaintenanceWake> = LazyLock::new(MaintenanceWake::default);
 
 /// Keep one pending notification even if the worker is still draining receipts.
@@ -84,18 +82,7 @@ fn maintenance_wake_buffers_and_coalesces_notifications_between_passes() {
 }
 
 fn ticket(root: &Path, id: &str) -> Result<Arc<Mutex<()>>, String> {
-    let mut tickets = TICKETS
-        .get_or_init(Default::default)
-        .lock()
-        .map_err(|e| e.to_string())?;
-    tickets.retain(|_, weak| weak.strong_count() > 0);
-    let key = (crate::path_identity::path_key(root), id.to_string());
-    if let Some(guard) = tickets.get(&key).and_then(Weak::upgrade) {
-        return Ok(guard);
-    }
-    let guard = Arc::new(Mutex::new(()));
-    tickets.insert(key, Arc::downgrade(&guard));
-    Ok(guard)
+    TICKETS.get((crate::path_identity::path_key(root), id.to_string()))
 }
 
 /// Wake the shared maintenance worker for detached receipts or deleted Runs.

@@ -1,19 +1,19 @@
 //! One application context per admitted data directory. Run projections share
 //! the lease, settings writer and idle readers, never an active SQLite connection.
 use super::{Config, RuntimeLock, Store};
+use crate::keyed_gates::KeyedGates;
 use std::{
-    collections::HashMap,
     fs,
     io::Write,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, RwLock, Weak},
+    sync::{Arc, Mutex, RwLock},
 };
 
 pub(crate) struct AppContext {
     pub(super) root: PathBuf,
     pub(crate) settings: SettingsStore,
     pub(crate) readers: crate::store::ReaderPool,
-    bindings: Mutex<HashMap<String, Weak<RwLock<()>>>>,
+    bindings: KeyedGates<String, RwLock<()>>,
     retention: Option<(u128, Arc<crate::cleanup::RetentionIndex>)>,
     _lease: Arc<RuntimeLock>,
 }
@@ -40,14 +40,7 @@ impl AppContext {
     /// Never wait for the gate with a Run mutex held.
     pub(crate) fn binding_gate(&self, repository: &str) -> Result<Arc<RwLock<()>>, String> {
         let key = crate::path_identity::path_key(Path::new(repository));
-        let mut bindings = self.bindings.lock().map_err(|e| e.to_string())?;
-        bindings.retain(|_, gate| gate.strong_count() > 0);
-        let slot = bindings.entry(key).or_default();
-        Ok(slot.upgrade().unwrap_or_else(|| {
-            let gate = Arc::new(RwLock::new(()));
-            *slot = Arc::downgrade(&gate);
-            gate
-        }))
+        self.bindings.get(key)
     }
 
     pub(crate) fn writer(&self) -> Result<Store, String> {

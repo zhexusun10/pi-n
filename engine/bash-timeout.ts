@@ -6,9 +6,8 @@ import {
   type ExtensionContext,
 } from './pi-compat.ts';
 import { canAdaptBash, piBashOptions, registerWorkspaceAdapters, scriptToolOwner } from './tool-registry.ts';
-import { SessionJobs, backgroundCommand, claimForeground, type SessionJobBridge } from './session-jobs.ts';
-import { inToolPhase } from './tool-result-policy.ts';
-import { sessionScript } from './tool-context.ts';
+import { SessionJobs, backgroundCommand, type SessionJobBridge } from './session-jobs.ts';
+import { inScript, inToolPhase } from './tool-scope.ts';
 import { createSessionTimeout } from './bash-timeout-session.ts';
 
 type TimeoutModule = typeof import('../node_modules/pi-simple-timeout/lib/bash-timeout.ts');
@@ -133,13 +132,14 @@ export async function loadBundledSimpleTimeout(bridge: BashTimeoutBridge) {
     tool.execute = (...args) => {
       // A background script can outlive an Auto mode switch. Its subsequent
       // Bash calls must still be awaited, including when the user steers.
-      if (sessionScript(args[4]?.sessionManager)) return timedNativeBash(settings).execute(...args);
+      const registry = args[4]?.modelRegistry;
+      if (inScript(registry)) return timedNativeBash(settings).execute(...args);
       if (jobs) {
-        const [toolCallId, params, , , ctx] = args;
-        const handoff = claimForeground(jobs, ctx?.sessionManager, 'bash', toolCallId);
+        const [toolCallId, params] = args;
+        const handoff = jobs.claim(registry, 'bash', toolCallId);
         if ('background' in params && params.background === true) {
-          if (inToolPhase()) throw new Error('Nested Bash calls must run in the foreground.');
-          return jobs.launchBash(ctx?.sessionManager, { toolCallId, view, handoff }, () => execute(...args));
+          if (inToolPhase(registry)) throw new Error('Nested Bash calls must run in the foreground.');
+          return jobs.launchBash(registry, { toolCallId, view, handoff }, () => execute(...args));
         }
         if (handoff) return jobs.foreground.runBash(execute, ...args, view, handoff);
       }
@@ -181,7 +181,7 @@ export async function loadBundledSimpleTimeout(bridge: BashTimeoutBridge) {
       // plugin registry even though the runtime accepts a start capability.
       const options: Parameters<TimeoutFactory>[0] = {
         cwd, baseOptions, getDefaultTimeoutSeconds: timeout.currentSeconds, backgroundEnabled,
-        backgroundJobs: jobs as unknown as Parameters<TimeoutFactory>[0]['backgroundJobs'],
+        backgroundJobs: { start: jobs.start.bind(jobs) } as unknown as Parameters<TimeoutFactory>[0]['backgroundJobs'],
       };
       const select = (enabled: boolean) => {
         codeMode = enabled;

@@ -2,30 +2,32 @@
 // module, not the coding-agent SDK barrel: catalog/readiness need no Agent
 // sessions, CLI, TUI, tools, or extension loading. Keep these upstream paths
 // here so a Pi upgrade can verify both bindings independently.
+import { join } from 'node:path';
 import { clampThinkingLevel, getSupportedThinkingLevels, type AnyModel, type Api, type Model, type ModelThinkingLevel } from '../pi/packages/ai/src/index.ts';
 import { ModelConfig } from '../pi/packages/coding-agent/src/core/model-config.ts';
 import { ModelRuntime } from '../pi/packages/coding-agent/src/core/model-runtime.ts';
 import type { SettingsStorage } from '../pi/packages/coding-agent/src/core/settings-manager.ts';
 import { stripJsonComments } from '../pi/packages/coding-agent/src/utils/json.ts';
 import { resolveAgentDir } from './agent-dir.mjs';
-import { overlayRuntimeOptions } from './model-config-overlay.mjs';
-import { promptCachePolicy } from './model-visibility.mjs';
 
-export { ModelRuntime };
+// ACP replay and workspace tools must agree on Pi's @file and Unicode-space rules.
 export { resolveToCwd } from '../pi/packages/coding-agent/src/core/tools/path-utils.ts';
+
+// Keep file settings off the provider readiness and catalog paths. The SDK
+// root also exports SettingsManager and loadSkills, but starts session code.
+const loadSettings = () => import('../pi/packages/coding-agent/src/core/settings-manager.ts');
 
 // Metadata only. A client's session/new or model-picker probe must not bind an
 // AgentSession, run extension factories, start MCP servers, or refresh models.
 export async function acpDiscovery(cwd: string, trusted: boolean, globalDir: string) {
-  const [{ SettingsManager }, { findInitialModel }, { loadSkills }, { loadPromptTemplates }, { join }, runtime] = await Promise.all([
-    import('../pi/packages/coding-agent/src/core/settings-manager.ts'),
+  const agentDir = resolveAgentDir();
+  const [{ SettingsManager }, { findInitialModel }, { loadSkills }, { loadPromptTemplates }, runtime] = await Promise.all([
+    loadSettings(),
     import('../pi/packages/coding-agent/src/core/model-resolver.ts'),
     import('../pi/packages/coding-agent/src/core/skills.ts'),
     import('../pi/packages/coding-agent/src/core/prompt-templates.ts'),
-    import('node:path'),
     createPiNModelRuntime({ allowModelNetwork: false, signal: AbortSignal.timeout(15000) }),
   ]);
-  const agentDir = resolveAgentDir();
   const settings = SettingsManager.create(cwd, agentDir, { projectTrusted: trusted });
   const modelThinkingLevels = settings.getAllModelThinkingLevels();
   const initial = await findInitialModel({
@@ -33,6 +35,7 @@ export async function acpDiscovery(cwd: string, trusted: boolean, globalDir: str
     defaultProvider: settings.getDefaultProvider(), defaultModelId: settings.getDefaultModel(),
     defaultThinkingLevel: settings.getDefaultThinkingLevel(),
   });
+  // Pi's defaults include project paths. Keep ACP's allowlist explicit.
   const paths = { agentDir, cwd, includeDefaults: false };
   const dirs = [agentDir, ...(trusted ? [join(cwd, '.pi')] : [])];
   const { skills } = loadSkills({ ...paths, skillPaths: [...new Set([...dirs, globalDir])].map(dir => join(dir, 'skills')) });
@@ -61,12 +64,19 @@ function withContextFloor<T extends AnyModel | undefined>(model: T): T {
 }
 
 export async function createPiNModelRuntime(options: Parameters<typeof ModelRuntime.create>[0] = {}) {
-  const runtime = await ModelRuntime.create(await overlayRuntimeOptions(options, resolveAgentDir(), parseModels,
+  // Settings checks and ACP replay don't need the host's model policies.
+  // Bind both to the directory selected before any async work.
+  const agentDir = resolveAgentDir();
+  const [{ overlayRuntimeOptions }, { promptCachePolicy }] = await Promise.all([
+    import('./model-config-overlay.mjs'),
+    import('./model-visibility.mjs'),
+  ]);
+  const runtime = await ModelRuntime.create(await overlayRuntimeOptions(options, agentDir, parseModels,
     async (path: string) => !(await ModelConfig.load(path)).getError()));
 
   // Apply only at request time, after Pi has selected a physical model.
   // Retention, the session key itself and all authentication remain Pi-owned.
-  const cachePolicy = promptCachePolicy();
+  const cachePolicy = promptCachePolicy(agentDir);
   const streamSimple = runtime.streamSimple.bind(runtime);
   runtime.streamSimple = (model, context, options) =>
     streamSimple(cachePolicy(model), context, options);
@@ -126,9 +136,8 @@ export function guardPiSettingsStorage(storage: SettingsStorage, selectingSessio
 }
 
 export async function getProviderDeviceId() {
-  // Catalog requests do not need settings or a session. Only sign-in needs
-  // this module, and its device ID never reads project preferences.
-  const { FileSettingsStorage, SettingsManager } = await import('../pi/packages/coding-agent/src/core/settings-manager.ts');
+  // A sign-in device ID never reads project preferences.
+  const { FileSettingsStorage, SettingsManager } = await loadSettings();
   const storage = new FileSettingsStorage(process.cwd(), resolveAgentDir());
   const settings = SettingsManager.fromStorage(guardPiSettingsStorage(storage), { projectTrusted: false });
   const id = settings.getOrCreateDeviceId();

@@ -1,21 +1,22 @@
-import type { AgentSession, NestedCallRecorder } from './pi-compat.ts';
+import type { AgentSession, NestedToolCalls } from './pi-compat.ts';
 import { someUnreadSteer } from './queue-access.ts';
 import type { CallBinding } from './tool-call-identity.ts';
 import type { Finalize, Promote } from './tool-result-policy.ts';
 
 type Prepared = Parameters<Promote>[1];
+type Snapshot = () => NestedToolCalls | undefined;
 
 export interface Handoff {
   readonly binding: CallBinding;
   readonly steered: boolean;
-  readonly snapshot?: NestedCallRecorder['snapshot'];
+  readonly snapshot?: Snapshot;
   promote(): Finalize;
 }
 
 export interface SteerExecution {
   lookup: {
     binding(id: string): CallBinding;
-    snapshot(binding: CallBinding): NestedCallRecorder['snapshot'];
+    snapshot(binding: CallBinding): Snapshot;
     dispatch(): object | undefined;
   };
   promote: Promote;

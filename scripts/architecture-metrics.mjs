@@ -382,7 +382,7 @@ const reviewed = {
   Agent: ['createLoopConfig'],
   AgentSession: ['_preparePromptAndToolLoadout', '_emit', '_startRun', '_queueSteer', '_queueFollowUp', ...displayQueue],
   DefaultPackageManager: ['getLegacyGlobalNpmInstallPath'],
-  SessionManager: ['_setSessionFile', '_loadEntries', '_rewriteFile', 'customSessionDir', 'sessionDir', 'sessionFile', 'persist'],
+  SessionManager: ['_setSessionFile', '_loadEntries', '_rewriteFile'],
 };
 
 const declaredByPi = decl => rel(decl.getSourceFile().fileName).startsWith('pi/packages/');

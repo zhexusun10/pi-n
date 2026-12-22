@@ -4,7 +4,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { loadExtensions } from "../pi/packages/coding-agent/src/core/extensions/loader.ts";
-import { createCodemodeExtension } from "../pi/packages/coding-agent/src/extensions/codemode/index.ts";
+import { createCodemodeExtension } from "../pi/packages/coding-agent/src/index.ts";
 import { createHarness, getMessageText, getToolResult } from "./fixtures/pi-session.ts";
 import { fauxAssistantMessage, fauxToolCall } from "../pi/packages/ai/src/index.ts";
 

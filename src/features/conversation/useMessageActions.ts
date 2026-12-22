@@ -7,7 +7,7 @@ import { plannerSteerOwner, requestKey } from "../../lib/steerDelivery";
 import { createUuid } from "../../lib/uuid";
 import { executionDestination, type ComposerDestination, type ComposerSubmission, type QueueOwner, type QueuedMessageSelection } from "../../services/composerDrafts";
 import { indexConversationBranch } from "../../services/conversationBranch";
-import { indexExecutionEvents, plannerSteerReceipt } from "../../services/executionIndex";
+import { indexExecutionEvents, mergerContinuationReceipt, plannerSteerReceipt } from "../../services/executionIndex";
 import { ApiRequestError, CompletedWithoutResultError, hasUnknownOutcome, RunNotFoundError } from "../../services/apiErrors";
 import { runtimeService } from "../../services/runtime";
 import { dispatchTiming } from "../../services/turnTiming";
@@ -150,6 +150,7 @@ export function useMessageActions(state: Snapshot, operations: RunOperations, pl
       // A lost response may hide a committed rejection. Only the exact
       // submission and its own failure receipt can return this draft.
       const admission = (snapshot: Snapshot) => {
+        if (kind === "continue") return mergerContinuationReceipt(snapshot, target, message);
         const { lookup, receiptFor } = indexExecutionEvents(snapshot.events);
         const sent = lookup(message);
         if (sent?.type === "steered" && sent.execution_id) {
@@ -169,13 +170,27 @@ export function useMessageActions(state: Snapshot, operations: RunOperations, pl
         if (!isCurrent() || !ownsView(destination)) { updateBridge("remove"); return false; }
         const bindTiming = startsWork && kind === "intervene"
           ? dispatchTiming(routeType === "serial" ? "direct" : "node", sentAt) : undefined;
-        const receipt = kind === "intervene"
-          ? await runtimeService.control("intervene", { ...target, ...fields })
-          : await runtimeService.control(kind === "continue" ? "continue_merger" : interrupt ? "interrupt_steer" : "steer",
-              { ...target, ...fields });
-        if (receipt?.runId !== runId) throw new CompletedWithoutResultError();
-        const accepted = kind === "continue" ? undefined : admission(receipt);
+        let receipt: Snapshot;
+        let readFailure: unknown;
+        try {
+          receipt = kind === "intervene"
+            ? await runtimeService.control("intervene", { ...target, ...fields })
+            : await runtimeService.control(kind === "continue" ? "continue_merger" : interrupt ? "interrupt_steer" : "steer",
+                { ...target, ...fields });
+          if (receipt?.runId !== runId) throw new CompletedWithoutResultError();
+        } catch (error) {
+          if (!needsReadBack(error)) throw error;
+          const snapshot = await readBack() ?? snapshots.latest(runId);
+          if (!snapshot) { reportUnknown(error); return true; }
+          receipt = snapshot;
+          readFailure = error;
+        }
+        const accepted = admission(receipt);
         if (accepted === false) return false;
+        if (readFailure && (!accepted || kind !== "continue")) {
+          if (!accepted) reportUnknown(readFailure);
+          return true;
+        }
         if (bindTiming) {
           const next = [...receipt.executions].reverse().find(item => item.node === node);
           if (next && !state.executions.some(item => item.id === next.id)) bindTiming(receipt.runId, next.id);
@@ -190,24 +205,24 @@ export function useMessageActions(state: Snapshot, operations: RunOperations, pl
         }
         // Passive input must not wake a paused Run. For other instructions,
         // resume is best-effort: failure cannot undo the accepted message.
-        // The Merger continuation commits an anonymous opening, not a live
-        // request. Retire this exact optimistic copy on its own response.
-        if (kind === "continue") updateBridge("remove");
+        if (kind === "continue") {
+          updateBridge("remove");
+          // An exact retry can return a newer Run projection. Never resume
+          // or select a replacement writer on the strength of this opening.
+          const current = snapshots.latest(runId) ?? receipt;
+          const latest = current.mergers?.filter(item => item.node === node).at(-1);
+          if (accepted && accepted.execution_id !== latest?.id) return true;
+        }
         const resume = kind === "continue" || (accepted && !(accepted.type === "node_messaged" && accepted.queued));
         const snapshot = resume ? await resumeAcceptedConversation(receipt, generation) : receipt;
         if (kind === "continue" && isCurrent() && ownsView(destination)) {
           const next = snapshot.mergers?.filter(item => item.node === node).at(-1);
-          if (next && next.id !== target.executionId) setSelectedMergerId(next.id);
+          if (next && next.id !== target.executionId && (!accepted || next.id === accepted.execution_id)) {
+            setSelectedMergerId(next.id);
+          }
         }
         return true;
       } catch (error) {
-        if (needsReadBack(error)) {
-          const snapshot = await readBack() ?? snapshots.latest(runId);
-          const accepted = snapshot && admission(snapshot);
-          if (accepted === false) return false;
-          if (!accepted) reportUnknown(error);
-          return true;
-        }
         updateBridge("remove");
         throw error;
       } finally {

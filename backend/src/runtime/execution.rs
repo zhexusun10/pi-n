@@ -1010,8 +1010,23 @@ impl Runtime {
             lineage: workspace_lineage,
         } = location;
         let session = self.bind_session(&node.id, recovery, Path::new(&worktree), workspace);
+        // A home command has already selected both identities. Take them
+        // together only on the first dispatch of its admitted Direct Run.
+        #[cfg(not(feature = "fixture"))]
+        let home = if request.target == DispatchTarget::Serial && self.state.executions.is_empty() {
+            engine::home::bound_execution(&self.state.run_id)
+        } else {
+            None
+        };
+        #[cfg(feature = "fixture")]
+        let home: Option<String> = None;
+        let session_id = recovery.resume
+            .filter(|_| matches!(session, Session::Existing(_)))
+            .map(|previous| previous.session_id.clone())
+            .or_else(|| home.as_ref().map(|_| self.state.run_id.clone()))
+            .unwrap_or_else(|| Uuid::new_v4().to_string());
         let mut execution = Execution {
-            id: Uuid::new_v4().to_string(),
+            id: home.unwrap_or_else(|| Uuid::new_v4().to_string()),
             node: node.id.clone(),
             revision: self.state.nodes[&node.id].revision,
             attempt: recovery.continued_attempt.unwrap_or_else(|| {
@@ -1024,19 +1039,7 @@ impl Runtime {
                     .unwrap_or(0)
                     + 1
             }),
-            session_id: recovery.resume
-                .filter(|_| matches!(session, Session::Existing(_)))
-                .map(|previous| previous.session_id.clone())
-                .unwrap_or_else(|| {
-                    #[cfg(not(feature = "fixture"))]
-                    if request.target == DispatchTarget::Serial
-                        && self.state.executions.is_empty()
-                        && engine::home::is_bound(&self.state.run_id)
-                    {
-                        return self.state.run_id.clone();
-                    }
-                    Uuid::new_v4().to_string()
-                }),
+            session_id,
             worktree,
             before,
             workspace_lineage,

@@ -535,6 +535,7 @@ test("ProviderAuthAdapter passes device ID to runtime login options", async () =
   const { ProviderAuthAdapter } = await import("../engine/provider-auth-adapter.mjs");
   let capturedOptions: unknown;
   const mockRuntime = {
+    dispose: async () => {},
     getProviders: () => [
       { id: "openai", auth: { oauth: { login: async () => {} } } },
     ],
@@ -582,6 +583,7 @@ test("ProviderAuthAdapter refuses to resolve a secret prompt with non-ASCII text
     },
   };
   const mockRuntime = {
+    dispose: async () => {},
     getProviders: () => [provider],
     login: async (_providerId: string, _method: string, interaction: Parameters<typeof provider.auth.apiKey.login>[0]) => {
       await provider.auth.apiKey.login(interaction);

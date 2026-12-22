@@ -329,6 +329,10 @@ pub(crate) fn remember_event_with_plan_type(
             images: Some(images),
             ..
         }
+        | EventKind::MergerContinued {
+            images: Some(images),
+            ..
+        }
         | EventKind::Steered {
             images: Some(images),
             ..

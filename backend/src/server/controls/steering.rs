@@ -44,23 +44,34 @@ pub(in crate::server) fn live_execution(
         .ok_or_else(changed)
 }
 
+enum Submission<'a> {
+    Live(&'a str),
+    Passive,
+    Continuation(&'a str),
+}
+
 impl Input {
-    fn node_recorded(
+    pub(super) fn node_recorded(
         &self,
         state: &Snapshot,
         node: &str,
         execution: Option<&str>,
     ) -> ApiResult<bool> {
         let mut records = state.events.iter().filter_map(|event| match &event.kind {
+            EventKind::MergerContinued {
+                request_id, previous_execution_id, node, instruction, images, ..
+            } if request_id == &self.request_id => Some((
+                event.sequence, Submission::Continuation(previous_execution_id), node, instruction, images,
+            )),
             EventKind::Steered {
                 request_id: Some(id), execution_id, node, instruction, images,
-            } if id == &self.request_id => Some((event.sequence, Some(execution_id), node, instruction, images)),
+            } if id == &self.request_id => Some((event.sequence, Submission::Live(execution_id), node, instruction, images)),
             EventKind::NodeMessaged {
                 request_id: Some(id), node, instruction, images, queued: true, ..
             }
             | EventKind::Invalidated {
                 request_id: Some(id), target: node, instruction, images, human: true, ..
-            } if id == &self.request_id => Some((event.sequence, None, node, instruction, images)),
+            } if id == &self.request_id => Some((event.sequence, Submission::Passive, node, instruction, images)),
             _ => None,
         });
         let Some((sequence, bound, target, text, images)) = records.next() else {
@@ -69,10 +80,13 @@ impl Input {
         // A passive retry can become a steer. Only Started assigns that
         // submission to an attempt; the latest execution is not evidence.
         let same_owner = match bound {
-            Some(owner) => execution.is_none_or(|id| id == owner)
+            Submission::Continuation(previous) =>
+                self.action == ControlAction::ContinueMerger && execution == Some(previous),
+            _ if self.action == ControlAction::ContinueMerger => false,
+            Submission::Live(owner) => execution.is_none_or(|id| id == owner)
                 && !(self.action == ControlAction::Intervene
-                    && state.mergers.iter().any(|e| e.id == *owner)),
-            None => execution.is_none_or(|id| state.events.iter().any(|event| {
+                    && state.mergers.iter().any(|e| e.id == owner)),
+            Submission::Passive => execution.is_none_or(|id| state.events.iter().any(|event| {
                 event.sequence > sequence && matches!(&event.kind,
                     EventKind::Started { execution, message_sequences: Some(ids), .. }
                     if execution.id == id && execution.node == node && ids.contains(&sequence))
@@ -85,8 +99,8 @@ impl Input {
         {
             return Err(ApiError::conflict("Steer request ID was already used for another message"));
         }
-        if let Some(owner) = bound {
-            let key = DeliveryTarget::Execution(owner.as_str()).request(&self.request_id);
+        if let Submission::Live(owner) = bound {
+            let key = DeliveryTarget::Execution(owner).request(&self.request_id);
             if let Some(error) = key.failure(state) {
                 return Err(ApiError::conflict(error));
             }

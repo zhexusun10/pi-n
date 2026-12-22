@@ -103,8 +103,8 @@ export function usePlannerLifecycle({
     const scope = planningRecovery.begin(targetRepo);
     const current = () => planningRecovery.current(scope);
     if (completionNotificationsEnabled()) void requestBrowserNotificationPermission();
-    const admission = isContinuing ? null : planner.beginRun();
-    const provisionalId = admission?.id;
+    const admission = planner.beginRun(effectiveMode, revisionId);
+    const provisionalId = admission.provisionalId;
     const extensionId = isContinuing ? undefined : options?.extensionDraftId;
     const draft = provisionalId ? claimPlannerDraft(landingComposerDraftsRef.current, targetRepo, effectiveMode,
       landingGoal, options?.preserveLandingDraft, extensionId) : undefined;
@@ -163,18 +163,36 @@ export function usePlannerLifecycle({
       try {
         if (!current()) return;
         planningAbortControllerRef.current = controller;
+        // Bind the submitted row before any terminal outcome, including a
+        // Stop or failure. The view can be reopened while this request runs.
+        let bound = false;
+        const bindFollowUp = (id?: string) => {
+          if (bound || !id || !revisionId || editedMessage || continuePlanningId) return;
+          bound = true;
+          const bind = (entries: ChatMessage[]) => entries.includes(message)
+            ? entries.map(entry => entry === message ? { ...entry, plannerAttemptId: id } : entry) : entries;
+          const cached = messagesByRunRef.current.get(revisionId);
+          if (cached) messagesByRunRef.current.set(revisionId, bind(cached));
+          setSessionEntries(bind);
+        };
         const onEvent = createPlannerEventHandler({
           current, deleted: snapshots.isDeleted,
           canPreview: () => !liveRevision && !(isContinuing && state.approved && liveWorkRef.current),
           preview: snapshots.updateView, setRoute: setRouteType, updateStream: setPlannerStream, queueStream: queuePlannerStream,
           confirm(runId, repository) {
             confirmed = true;
-            admission?.confirm(runId);
+            // Direct can receive only a terminal receipt after a lost stream.
+            // A graph submission still waits for its own live attempt.
+            admission.confirm(runId);
             bindTiming(runId);
             if (provisionalId) options?.images?.forEach(image => indexOriginalImagePath(image, runId));
             options?.onRunStarted?.();
             if (!continuePlanningId && (!isContinuing || !editedMessage)) noteRunMessage(runId, targetRepo, isContinuing);
             if (provisionalId) replaceProvisionalRunId(provisionalId, runId, targetGoal, repository || targetRepo);
+          },
+          attemptAdmitted(runId, id) {
+            admission.confirm(runId, id);
+            bindFollowUp(id);
           },
           started(runId, foreground) {
             if (provisionalId) return;
@@ -189,17 +207,7 @@ export function usePlannerLifecycle({
             });
           },
           complete(snapshot, foreground, id) {
-            // The request owns this one optimistic follow-up. Clocks can
-            // disagree and Pi can rewrite its body before recording it.
-            if (id && revisionId && !editedMessage && !continuePlanningId) {
-              const bind = (entries: ChatMessage[]) => entries.map(entry =>
-                entry === message ? { ...entry, plannerAttemptId: id } : entry);
-              if (foreground) setSessionEntries(bind);
-              else {
-                const cached = messagesByRunRef.current.get(revisionId);
-                if (cached) messagesByRunRef.current.set(revisionId, bind(cached));
-              }
-            }
+            bindFollowUp(id);
             if (!foreground) {
               if (!provisionalId) recordRunToWorkspace(snapshot.runId, snapshot.config?.repository || targetRepo, undefined, effectiveMode);
               snapshots.commit(snapshot, { view: "background" });
@@ -245,7 +253,7 @@ export function usePlannerLifecycle({
         if (!reportedFailure) void planningRecovery.finish(scope, error?.summary, error?.planningId);
         setPlannerStream(previous => appendPlannerError(previous, errorMessage, true));
       } finally {
-        admission?.finish();
+        admission.finish();
         draft?.release();
         endLocalWork(scope);
         if (planningAbortControllerRef.current === controller) planningAbortControllerRef.current = null;

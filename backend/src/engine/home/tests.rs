@@ -7,10 +7,12 @@ fn expired_home_handles_do_not_silently_create_new_sessions() {
     slots().lock().unwrap().insert(
         id.clone(),
         Arc::new(Slot {
+            root: std::env::temp_dir(),
             repository: std::env::current_dir().unwrap(),
             role: PiRole::NodeAgent,
             write_tools: false,
             session: session.clone(),
+            first_execution: Some(Uuid::new_v4().to_string()),
             inner: Mutex::new(Draft {
                 phase: Phase::Home,
                 touched: Instant::now() - DRAFT_IDLE_TTL,
@@ -22,23 +24,26 @@ fn expired_home_handles_do_not_silently_create_new_sessions() {
         }),
     );
     reap();
-    assert!(!is_bound(&session));
+    assert!(bound_execution(&session).is_none());
     let catalog = dispatch(&json!({"operation":"catalog", "home":true, "draftId":id,
         "repository":std::env::current_dir().unwrap()}))
     .unwrap();
     assert_eq!(catalog["draftExpired"], true);
 }
 
-// Exercise the real Pi CLI against a loopback-only provider. The probe never
-// calls appendEntry: copying a transcript cannot reproduce its closure or PID.
+// Exercise the real CLI against a loopback-only provider. Check both the
+// live extension closure and the setup entries that Pi eventually flushes.
 #[test]
 fn same_live_session_reaches_direct_and_planner_first_requests() {
-    for role in [PiRole::NodeAgent, PiRole::Planner] {
+    for (role, retry) in [
+        (PiRole::NodeAgent, true),
+        (PiRole::NodeAgent, false),
+        (PiRole::Planner, false),
+    ] {
         let temp = tempfile::tempdir().unwrap();
         let repository = temp.path().join("project");
         let agent = temp.path().join("agent");
         let global = temp.path().join("global");
-        let session_dir = temp.path().join("session");
         for path in [&repository, &global, &agent.join("extensions")] {
             fs::create_dir_all(path).unwrap();
         }
@@ -62,15 +67,25 @@ fn same_live_session_reaches_direct_and_planner_first_requests() {
           if (process.env.PI_SESSION_ID || process.env.PI_MODEL || process.env.PI_N_ACTIVE_RUN_ID) {
             throw new Error('Parent session leaked into home plugin');
           }
+          let manager, sessionFile, sessionDir;
           let count = 0;
           let starts = 0;
-          pi.on('session_start', () => { starts++; });
+          pi.on('session_start', (_, ctx) => {
+            starts++;
+            manager = ctx.sessionManager;
+            sessionFile = manager.getSessionFile.bind(manager);
+            sessionDir = manager.getSessionDir.bind(manager);
+          });
           const identity = ctx => [process.pid, ctx.sessionManager.getSessionId(), starts, count, ctx.model.id].join(':');
           pi.registerCommand('ask-home', {handler: async (_,ctx) => {
             await ctx.ui.input('Ask');
           }});
           pi.registerCommand('probe-home', {handler: async (args,ctx) => {
+            if (ctx.sessionManager !== manager || sessionFile() || sessionDir()) {
+              throw new Error('Draft leaked a file or lost its session');
+            }
             count++;
+            pi.appendEntry('home-counter', { count });
             ctx.ui.notify(identity(ctx));
             if (args === 'switch') await pi.setModel(ctx.modelRegistry.find('probe','first'));
             if (args === 'trigger') {
@@ -78,7 +93,13 @@ fn same_live_session_reaches_direct_and_planner_first_requests() {
               pi.sendUserMessage('/probe-home');
             }
           }});
-          pi.on('before_provider_request', (event,ctx) => ({ ...event.payload, probe: identity(ctx) }));
+          pi.on('before_provider_request', (event,ctx) => ({
+            ...event.payload, probe: identity(ctx),
+            sameManager: manager === ctx.sessionManager,
+            file: ctx.sessionManager.getSessionFile(),
+            savedFile: sessionFile(), savedDir: sessionDir(),
+            execution: process.env.PI_N_NODE_EXECUTION_ID
+          }));
         }"#).unwrap();
         let planner = role == PiRole::Planner;
         let mode = if planner { "graph" } else { "serial" };
@@ -88,11 +109,14 @@ fn same_live_session_reaches_direct_and_planner_first_requests() {
             .unwrap();
         let id = format!("home:{}", Uuid::new_v4());
         let session = Uuid::new_v4().to_string();
+        let execution = (!planner).then(|| Uuid::new_v4().to_string());
         let slot = Arc::new(Slot {
+            root: temp.path().to_owned(),
             repository: repository.clone(),
             role,
             write_tools: false,
             session: session.clone(),
+            first_execution: execution.clone(),
             inner: Mutex::new(Draft {
                 phase: Phase::Home,
                 touched: Instant::now(),
@@ -119,11 +143,17 @@ fn same_live_session_reaches_direct_and_planner_first_requests() {
             .env("PI_OFFLINE", "1");
         let mut catalog = json!({"operation":"catalog","home":true,"mode":mode,"draftId":id,
             "repository":repository,"model":"probe/first","thinkingLevel":"off","plannerWriteTools":false});
+        let session_dir = slot.directory().unwrap();
+        fs::create_dir_all(&session_dir).unwrap();
+        let unused = std::process::Command::new("must-not-launch");
+        assert!(matches!(launch(&slot, &catalog, unused),
+            Err(error) if error.contains("unused home session directory")));
+        fs::remove_dir(&session_dir).unwrap();
         let host = launch(&slot, &catalog, command).unwrap();
         let pid = host.child.id();
         slot.inner.lock().unwrap().host = Some(host);
         slots().lock().unwrap().insert(id.clone(), slot);
-        assert!(!is_bound(&session));
+        assert!(bound_execution(&session).is_none());
         if !planner {
             assert_eq!(dispatch(&catalog).unwrap()["instance"], id);
             fs::write(
@@ -242,9 +272,9 @@ fn same_live_session_reaches_direct_and_planner_first_requests() {
         drop(reserve(&id, &config, Some(mode)).unwrap()); // rejected admission
         let reservation = reserve(&id, &config, Some(mode)).unwrap();
         assert_eq!(reservation.run_id(), session);
-        assert!(!is_bound(&session));
+        assert!(bound_execution(&session).is_none());
         reservation.commit();
-        assert!(is_bound(&session));
+        assert_eq!(bound_execution(&session), execution);
         assert_eq!(fast_mode(None, Some(&session)).as_deref(), Some("fast"));
         assert!(reserve(&id, &config, Some(mode)).is_err());
         let incoming = thread::spawn(move || {
@@ -269,17 +299,53 @@ fn same_live_session_reaches_direct_and_planner_first_requests() {
             ("PI_N_ACTIVE_RUN_ID", session.clone()),
             ("PI_CODING_AGENT_DIR", agent.to_string_lossy().into()),
         ];
+        let mut current_execution = execution.clone();
         if planner {
             environment.push((
                 "PI_N_GRAPH_PATH",
                 session_dir.join("graph.json").to_string_lossy().into(),
             ));
         } else {
+            // As in production, admission records the owner before the
+            // worker may write under sessions/<first execution>.
+            let id = execution.unwrap();
+            let mut state = crate::model::Snapshot {
+                run_id: session.clone(),
+                ..Default::default()
+            };
+            state.nodes.insert("task".into(), Default::default());
+            let store = crate::store::Store::open(&temp.path().join("events.sqlite")).unwrap();
+            let start = |id: &str, attempt: u32| crate::model::EventKind::Started {
+                execution: serde_json::from_value(json!({
+                    "id":id, "node":"task", "revision":1, "attempt":attempt, "sessionId":session,
+                    "worktree":repository, "before":"", "status":"running", "startedAt":attempt
+                })).unwrap(),
+                message_sequences: None,
+                fresh_restart: attempt == 1,
+            };
+            store.append(&mut state, start(&id, 1)).unwrap();
+            if retry {
+                // Stopped after Started but before the worker could adopt the draft.
+                // RecoverInitial keeps the first directory and uses a new RPC owner.
+                store.append(&mut state, crate::model::EventKind::Failed {
+                    node: "task".into(),
+                    execution_id: Some(id),
+                    error: crate::model::ExecutionFailure::new(
+                        crate::model::FailureKind::UserStopped,
+                        "Stopped before Pi startup",
+                    ),
+                    output_bytes: 0,
+                    metrics: None,
+                }).unwrap();
+                let next = Uuid::new_v4().to_string();
+                store.append(&mut state, start(&next, 2)).unwrap();
+                current_execution = Some(next);
+            }
             environment.push(("PI_N_AGENT_KIND", "serial".into()));
-            environment.push(("PI_N_NODE_EXECUTION_ID", Uuid::new_v4().to_string()));
+            environment.push(("PI_N_NODE_EXECUTION_ID", current_execution.clone().unwrap()));
         }
         let extension = crate::native::installation_root().join("backend/resources/planner.ts");
-        let request = PiRequest {
+        let mut request = PiRequest {
             role,
             config: &config,
             cwd: &repository,
@@ -296,7 +362,26 @@ fn same_live_session_reaches_direct_and_planner_first_requests() {
         let mut started = None;
         let attempt = Uuid::new_v4().to_string();
         assert!(planner_registration(&session).unwrap().is_none());
-        let result = process_control::with_owner(&session, || {
+        let owner = match &current_execution {
+            Some(id) => process_control::execution_owner(&session, "task", id),
+            None => process_control::planning_owner(&session),
+        };
+        let foreign = session_dir.with_file_name(Uuid::new_v4().to_string());
+        let result = process_control::with_owner(&owner, || {
+            // Neither a different worker nor a different session directory
+            // may consume the still live draft, even within the same Run.
+            let rejected = |request: &PiRequest<'_>| {
+                assert!(matches!(claim(request, &std::process::Command::new("must-not-launch")),
+                    Err(error) if error.contains("does not belong to this execution")));
+            };
+            for key in ["PI_N_ACTIVE_RUN_ID", "PI_N_NODE_EXECUTION_ID"] {
+                request.environment.insert(0, (key, Uuid::new_v4().to_string()));
+                rejected(&request);
+                request.environment.remove(0);
+            }
+            request.session_dir = &foreign;
+            rejected(&request);
+            request.session_dir = &session_dir;
             run_pi_inner(
                 request,
                 |line| {
@@ -321,6 +406,16 @@ fn same_live_session_reaches_direct_and_planner_first_requests() {
         let body = incoming.join().unwrap();
         assert_eq!(body["probe"], format!("{pid}:{session}:1:2:second"));
         assert_eq!(body["model"], "second");
+        assert_eq!(body["sameManager"], true);
+        assert_eq!(body["execution"].as_str(), current_execution.as_deref());
+        assert_eq!(body["savedFile"], body["file"]);
+        assert!(crate::path_identity::same_path(
+            Path::new(body["savedDir"].as_str().unwrap()), &session_dir
+        ));
+        assert!(crate::path_identity::same_path(
+            Path::new(body["file"].as_str().unwrap()).parent().unwrap(),
+            &session_dir
+        ));
         assert_eq!(body["service_tier"], "priority");
         let timer = agent
             .join("timeout-sessions")
@@ -359,6 +454,7 @@ fn same_live_session_reaches_direct_and_planner_first_requests() {
         assert_eq!(header["id"], session);
         assert_eq!(header["piNRunId"], session);
         assert!(!saved.contains("/probe-home"));
-        assert!(!is_bound(&session));
+        assert_eq!(saved.matches("home-counter").count(), 2);
+        assert!(bound_execution(&session).is_none());
     }
 }

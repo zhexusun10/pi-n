@@ -3,7 +3,8 @@
 import {
   CONFIG_DIR_NAME, getAgentDir, SettingsManager, SessionManager as SdkSessionManager,
   DefaultPackageManager as SdkPackageManager, type AgentSession, type AgentSessionEvent, type BeforeAgentStartEvent,
-  type ExtensionFactory, type SettingsManagerCreateOptions,
+  type ExtensionFactory, type SettingsManagerCreateOptions, type ToolExecutionStartEvent,
+  type ToolExecutionUpdateEvent, type ToolExecutionEndEvent,
 } from '../pi/packages/coding-agent/src/index.ts';
 export { CONFIG_DIR_NAME, getAgentDir, SettingsManager, type AgentSession, type ExtensionFactory };
 export {
@@ -28,12 +29,11 @@ export type {
 } from '../pi/packages/coding-agent/src/index.ts';
 
 export { obj } from '../pi/packages/schema/src/index.ts';
-export { type AssistantMessage, contentText, getPromptCacheTtlMs } from '../pi/packages/ai/src/index.ts';
+export { type AssistantMessage, type NestedToolCalls, contentText, getPromptCacheTtlMs } from '../pi/packages/ai/src/index.ts';
 export { runToolCall, type AgentToolCall, type AgentToolCallOutcome } from '../pi/packages/agent/src/index.ts';
 export { isMcpServerOverride, mcpNamespace } from '../pi/packages/mcp/src/index.ts';
-import { assertCurrentPiSettings, guardPiSettingsStorage } from './pi-provider-compat.ts';
-export { assertCurrentPiSettings };
-export { resolveToCwd } from '../pi/packages/coding-agent/src/core/tools/path-utils.ts';
+import { assertCurrentPiSettings, guardPiSettingsStorage, normalizePath, resolveToCwd as resolvePiPath } from './pi-provider-compat.ts';
+export { assertCurrentPiSettings, normalizePath, resolvePiPath as resolveToCwd };
 
 import { registerHooks } from 'node:module';
 import { applyAgentDirArg } from '../pi/packages/coding-agent/src/cli/agent-dir-arg.ts';
@@ -47,16 +47,12 @@ export { loadMcpConfig, OVERRIDE_KEYS as MCP_OVERRIDE_KEYS } from '../pi/package
 export { MCP_SERVERS_SECTION, renderServersSection } from '../pi/packages/coding-agent/src/extensions/mcp/index.ts';
 // pi-mcp's similarly named validator omits Pi's exposure, callback and auth checks.
 export { validateMcpServerConfig } from '../pi/packages/coding-agent/src/core/mcp-servers.ts';
-import type { NestedToolCallHost } from '../pi/packages/coding-agent/src/core/nested-tool-calls.ts';
 export { NestedCallRecorder } from '../pi/packages/coding-agent/src/core/nested-tool-calls.ts';
-export { combineUsage } from '../pi/packages/coding-agent/src/core/usage-totals.ts';
 import { restoreLegacyPlannerMessage } from './contracts/planner-steer.ts';
 import { join } from 'node:path';
 import { existsSync, fstatSync, readFileSync, readdirSync, mkdirSync, openSync, readSync, writeFileSync, closeSync } from 'node:fs';
 import { serializeSessionBranch } from '../pi/packages/coding-agent/src/core/session-export.ts';
 import { migrateKeybindingsConfig } from '../pi/packages/coding-agent/src/core/keybindings.ts';
-import { resolvePath as resolvePiPath } from '../pi/packages/coding-agent/src/utils/paths.ts';
-export { normalizePath } from '../pi/packages/coding-agent/src/utils/paths.ts';
 import { resolveAgentDir } from './agent-dir.mjs';
 
 // Pi's public discovery API runs factories. Bundled adapters need the source
@@ -90,11 +86,13 @@ export async function prepareHostImports() {
   ]);
 }
 
+type ChildEvent = (ToolExecutionStartEvent | ToolExecutionUpdateEvent | ToolExecutionEndEvent) & { parentToolCallId: string };
+
 // AgentSession has no public publisher for SDK-dispatched child calls.
 // Keep Pi's extension-before-subscriber order on the originating runner.
-export function nestedEventPublisher(session: AgentSession): NestedToolCallHost['emit'] {
+export function nestedEventPublisher(session: AgentSession) {
   const runner = session.extensionRunner;
-  return async event => {
+  return async (event: ChildEvent) => {
     await runner.emit(event);
     session['_emit'](event);
   };
@@ -235,18 +233,11 @@ export function bindPiQueue(session: AgentSession, hooks: {
   };
 }
 
-export function persistDraft(manager: SessionManager, directory: string) {
-  const header = manager.getHeader()!;
-  if (!directory || header.id !== process.env.PI_N_ACTIVE_RUN_ID) throw new Error('Draft session identity mismatch');
-  // Enable Pi's ordinary first-message flush on the *same* manager. No
-  // replacement, branch, entry copying, second session_start or early file.
-  const stamp = header.timestamp.replace(/[:.]/g, '-');
-  const file = join(directory, `${stamp}_${header.id}.jsonl`);
-  // Make a renamed persistence field a type error on a Pi upgrade.
-  manager['customSessionDir'] = directory;
-  manager['sessionDir'] = directory;
-  manager['sessionFile'] = file;
-  manager['persist'] = true;
+// The SDK already owns the draft's storage and first-message flush.
+// Promotion changes only the application-owned header on this same manager.
+export function claimDraft(manager: SessionManager) {
+  const header = manager.getHeader();
+  if (!header || header.id !== process.env.PI_N_ACTIVE_RUN_ID) throw new Error('Draft session identity mismatch');
   markNewSession(manager);
 }
 
@@ -318,10 +309,9 @@ async function loadHostCli(bindings: string) {
     },
   });
   try {
-    // Type-check the actual linked files. The SDK root has the same signatures
-    // but its main and service factory would use the shared managers.
-    const [cli, services]: [typeof import('../pi/packages/coding-agent/src/main.ts'),
-      typeof import('../pi/packages/coding-agent/src/core/agent-session-services.ts')] = await Promise.all([
+    // Isolated URLs supply the host managers. The SDK owns both signatures.
+    type Sdk = typeof import('../pi/packages/coding-agent/src/index.ts');
+    const [cli, services]: [Pick<Sdk, 'main'>, Pick<Sdk, 'createAgentSessionServices'>] = await Promise.all([
       import(entry), import(hostModule(servicesPath)),
     ]);
     if (!linked) throw new Error('Unsupported Pi CLI session services binding');

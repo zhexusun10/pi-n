@@ -80,19 +80,29 @@ impl Snapshot {
     // resurrect its request nor claim the pending Planner replacement.
     pub(crate) fn prompt_submissions(&self) -> impl Iterator<Item = &Event> {
         let mut deliveries = DeliveryHistory::default();
+        let mut inputs = Vec::new();
         let mut branch = ConversationBranch {
             executions: self.initial_executions(), ..Default::default()
         };
         for event in &self.events {
             if deliveries.read(event) {
                 branch.observe(event);
+                if matches!(event.kind, EventKind::Steered { .. } | EventKind::MergerContinued { .. }
+                    | EventKind::PlannerSteerSubmitted { .. })
+                {
+                    inputs.push(event);
+                }
             }
         }
         let superseded = self.superseded_execution_ids.iter().map(String::as_str).collect();
-        deliveries.submissions().map(|(event, _)| event).filter(move |event| match &event.kind {
-            EventKind::Steered { execution_id, .. } =>
+        // Continuations are opening prompts, independent of live delivery.
+        inputs.into_iter().filter(move |event| match &event.kind {
+            EventKind::MergerContinued { execution_id, .. } =>
                 branch.executions.steer_active(&superseded, execution_id, event.sequence),
-            EventKind::PlannerSteerSubmitted { .. } => branch.planner.input_active(event.sequence),
+            EventKind::Steered { execution_id, .. } => deliveries.includes(event.sequence)
+                && branch.executions.steer_active(&superseded, execution_id, event.sequence),
+            EventKind::PlannerSteerSubmitted { .. } => deliveries.includes(event.sequence)
+                && branch.planner.input_active(event.sequence),
             _ => false,
         })
     }

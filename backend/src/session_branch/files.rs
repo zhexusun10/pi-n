@@ -17,6 +17,11 @@ pub(crate) fn node_directory(root: &Path, owner: &str) -> Result<PathBuf, String
     Ok(root.join("sessions").join(owner))
 }
 
+pub(crate) fn planner_directory(root: &Path, run: &str) -> Result<PathBuf, String> {
+    validate_id(run)?;
+    Ok(root.join("planner-sessions").join(run))
+}
+
 pub(super) fn managed_root(directory: &Path) -> Option<&Path> {
     let bucket = directory.parent()?;
     match bucket.file_name()?.to_str()? {

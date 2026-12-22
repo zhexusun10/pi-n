@@ -1,6 +1,6 @@
 import type { ChatMessage, GraphEvent, Snapshot } from "../types";
 import { isExecutionSteer, recordedInputs, requestKey } from "../lib/steerRecords";
-import type { PlannerQueue } from "./composerDrafts";
+import type { ExecutionQueue, PlannerQueue } from "./composerDrafts";
 import { verifiedEventPrefix } from "./snapshotDelta";
 
 export type PlannerSteerStatus = NonNullable<ChatMessage["plannerSteerStatus"]>;
@@ -154,6 +154,7 @@ function fold(events: readonly GraphEvent[]): ExecutionEventIndex {
           append(byNode, owners.get(id), event);
         }
         break;
+      case "merger_continued":
       case "node_messaged":
       case "invalidated":
         inputs.add(event, id);
@@ -217,6 +218,16 @@ function fold(events: readonly GraphEvent[]): ExecutionEventIndex {
   }
   return { bySequence, byNode, executionId, steers, stopped, firstTurnEdits, versionSource, serialImages,
     planner, queueOwners, receiptFor, lookup, withdrawals, visibleEvents: withdrawals?.visibleEvents ?? events };
+}
+
+/** The addressed execution is the predecessor. Only the recorded opening
+ * can bind this request to the new writer, including after a lost reply. */
+export function mergerContinuationReceipt(snapshot: Snapshot, owner: ExecutionQueue, submission: ChatMessage) {
+  if (snapshot.runId !== owner.runId || !submission.steerRequestId) return;
+  const sent = indexExecutionEvents(snapshot.events).lookup(submission);
+  if (sent?.type === "merger_continued" && sent.node === owner.node &&
+      sent.previous_execution_id === owner.executionId &&
+      snapshot.mergers?.some(item => item.id === sent.execution_id && item.node === owner.node)) return sent;
 }
 
 /** A replay can carry a newer current attempt. Only the submission's

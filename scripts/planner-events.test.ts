@@ -5,13 +5,14 @@ import { claimPlannerDraft } from "../src/features/planner/application/plannerDr
 import { ComposerDrafts } from "../src/services/composerDrafts.ts";
 import { landingDraftKey } from "../src/services/landingDraft.ts";
 import { registerImageBlobUrl, getRegisteredImageBlob } from "../src/services/originalImagePreview.ts";
-import { resolvePlannerQueue } from "../src/services/plannerSteers.ts";
+import { resolvePlannerQueue } from "../src/services/planningRecovery.ts";
 import { initialPlannerStream, type PlannerStreamState } from "../src/services/plannerStream.ts";
 import { emptySnapshot, type PlannerAgentEvent, type PlanningSummary, type Snapshot } from "../src/types.ts";
 
 function request(expectedRunId?: string) {
   const effects: string[] = [];
   const completed: (string | undefined)[] = [];
+  const admissions: [string, string][] = [];
   const failures: [PlanningSummary?, string?][] = [];
   const flags = { current: true, deleted: false, preview: true };
   let stream = initialPlannerStream;
@@ -20,6 +21,7 @@ function request(expectedRunId?: string) {
   const flush = () => { for (const update of queue.splice(0)) stream = update(stream); };
   const send = createPlannerEventHandler({
     current: () => flags.current, deleted: () => flags.deleted, canPreview: () => flags.preview,
+    attemptAdmitted(runId, id) { admissions.push([runId, id]); },
     confirm: id => effects.push(`confirm:${id}`), started: id => effects.push(`start:${id}`),
     complete(snapshot, foreground, id) {
       completed.push(id);
@@ -37,7 +39,7 @@ function request(expectedRunId?: string) {
   const end = (id: string, exitCode = 0) => agent({ type: "tool_execution_end", toolCallId: id,
     toolName: "edit_graph", isError: exitCode !== 0, result: { details: { exitCode }, content: [{ type: "text", text: "done" }] } });
   const text = (delta: string) => agent({ type: "message_update", assistantMessageEvent: { type: "text_delta", delta } });
-  return { send, agent, text, start, end, flush, flags, effects, completed, failures, stream: () => stream, graph: () => state.graph };
+  return { send, agent, text, start, end, flush, flags, effects, admissions, completed, failures, stream: () => stream, graph: () => state.graph };
 }
 
 const snapshot: Snapshot = { ...emptySnapshot, runId: "run", originalGoal: "goal", graph: { nodes: [{ id: "task", task: "server" }], edges: [] } };
@@ -283,6 +285,19 @@ test("Planner recovery cannot change logs or grant a live queue before a matchin
   conflict.send(recovery);
   assert.throws(() => conflict.send({ ...recovery, type: "run_started", planningId: "B" }));
   assert.deepEqual(conflict.effects, []);
+});
+
+test("a detached revision admits exactly one Stop owner even if the stream fails", () => {
+  const run = request("run");
+  run.send({ type: "run_started", runId: "run" });
+  assert.deepEqual(run.admissions, []);
+  run.flags.current = false;
+  run.send({ type: "run_started", runId: "run", planningId: "A" });
+  run.send({ type: "run_started", runId: "run", planningId: "A" });
+  run.send({ type: "error", planningId: "A", error: "stopped" });
+  run.send({ type: "run_started", runId: "run", planningId: "B" });
+  assert.deepEqual(run.admissions, [["run", "A"]]);
+  assert.equal(run.stream(), initialPlannerStream);
 });
 
 test("the optimistic Planner turn belongs to the completed operation, not the refreshed projection", () => {

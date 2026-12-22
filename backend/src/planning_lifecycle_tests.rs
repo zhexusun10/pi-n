@@ -349,10 +349,74 @@ mod turn_lifecycle {
         // A delayed Stop can arrive either side of the driver's Settled event.
         let finished = command(&service, &run, "stop");
         assert!(!finished.paused && !finished.stop_requested);
+        let scoped = control(
+            "stop".into(), None, None, Some(run.clone()),
+            Some(finished.executions.last().unwrap().id.clone()), None, &service,
+        ).unwrap();
+        assert!(!scoped.paused && !scoped.stop_requested);
         assert!(service.runtime.lock().unwrap().jobs().unwrap().is_empty());
         let settled = command(&service, &run, "stop");
         assert_eq!(settled.phase, "completed");
         assert!(!settled.paused && !settled.stop_requested);
+    }
+
+    #[test]
+    fn direct_stop_fences_the_worker_without_losing_run_pause() {
+        let (_temp, service, run) = draft();
+        let (first, current) = {
+            let mut runtime = service.runtime.lock().unwrap();
+            runtime.set_route("serial").unwrap();
+            runtime.approve().unwrap();
+            let first = runtime.jobs().unwrap().remove(0).execution;
+            runtime.finish(&first, Ok((String::new(), "done".into()))).unwrap();
+            assert!(runtime.jobs().unwrap().is_empty());
+            runtime.intervene("task", "next").unwrap();
+            let current = runtime.jobs().unwrap().remove(0).execution;
+            (first.id, current.id)
+        };
+        let stop = |id: &str| control(
+            "stop".into(), None, None, Some(run.clone()), Some(id.into()), None, &service,
+        );
+        assert!(stop(&first).is_err());
+        {
+            let runtime = service.runtime.lock().unwrap();
+            assert!(!runtime.state.paused && !runtime.state.stop_requested);
+            assert!(runtime.state.execution_stop_requests.is_empty());
+        }
+        let stopped = stop(&current).unwrap();
+        assert!(stopped.paused && stopped.stop_requested);
+        assert!(stopped.execution_stop_requests.contains(&current));
+    }
+
+    #[test]
+    fn planner_stop_is_bound_to_the_published_revision() {
+        let (_temp, service, run) = draft();
+        let cfg = service.runtime.lock().unwrap().state.config.clone().unwrap();
+        let stop = |attempt: &str| {
+            let request = serde_json::from_value(serde_json::json!({
+                "action":"stop_planner", "runId":run, "planningId":attempt,
+            })).unwrap();
+            dispatch_control(request, &service)
+        };
+        let mut previous = String::new();
+        for _ in 0..2 {
+            let failure = service.plan_goal_with_admission(
+                "revise".into(), false, cfg.clone(), Some("graph"), None,
+                Some(run.clone()), false, None, None,
+                |owner, attempt| {
+                    assert_eq!(owner, run);
+                    assert_ne!(attempt, previous);
+                    assert!(stop(&previous).is_err());
+                    check_planning_cancelled(owner).unwrap();
+                    stop(attempt).unwrap();
+                    assert!(planner_conversation_stopped(owner).unwrap());
+                    previous = attempt.to_owned();
+                },
+                |_| {}, |_| {},
+            ).unwrap_err();
+            assert_eq!(failure.1.unwrap().planning_id, previous);
+            assert!(stop(&previous).is_err(), "no live owner after release");
+        }
     }
 
     #[test]

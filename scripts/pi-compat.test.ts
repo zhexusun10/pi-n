@@ -3,14 +3,13 @@ import { test, type TestContext } from 'node:test';
 import { execFileSync } from 'node:child_process';
 import { readFileSync, readdirSync, writeFileSync, mkdtempSync, mkdirSync, existsSync, rmSync, symlinkSync } from 'node:fs';
 import { tmpdir, homedir } from 'node:os';
-import { AgentSession, buildSessionContext, createEventBus, createExtensionRuntime, DefaultResourceLoader,
+import { AgentSession, parseSessionEntries, SessionManager as SdkSessionManager, createEventBus, createExtensionRuntime, DefaultResourceLoader,
   ExtensionRunner, ModelRuntime } from '../pi/packages/coding-agent/src/index.ts';
-import { loadEntriesFromFile } from '../pi/packages/coding-agent/src/core/session-manager.ts';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { join, relative, isAbsolute } from 'node:path';
 import { Agent } from '../pi/packages/agent/src/index.ts';
 import { InMemoryCredentialStore } from '../pi/packages/ai/src/index.ts';
-import { withBackgroundCodemode } from '../engine/codemode-background.ts';
+import { withBackgroundCodemode, type ScriptResult } from '../engine/codemode-background.ts';
 import { ForegroundJobs } from '../engine/foreground-jobs.ts';
 import { configureAgentDir } from '../engine/agent-dir.mjs';
 import { createPiNModelRuntime, getModelThinkingCapabilities, getProviderDeviceId } from '../engine/pi-provider-compat.ts';
@@ -19,7 +18,7 @@ import { bundledTrim, bundledContinuity, bundledSimpleTimeout, bundledWebSearch,
 import { createWorkspacePolicy } from '../engine/prompt-extension.ts';
 import { buildSystemPromptState } from '../pi/packages/coding-agent/src/core/system-prompt.ts';
 import {
-  CONFIG_DIR_NAME, combineUsage, parsePiArgs, SettingsManager, createCliSettings, resolveToCwd, createCodemodeExtension,
+  CONFIG_DIR_NAME, NestedCallRecorder, parsePiArgs, SettingsManager, createCliSettings, resolveToCwd, createCodemodeExtension,
   createBashToolDefinition, createLocalBashOperations, createReadToolDefinition, createWriteToolDefinition,
   createEditToolDefinition, assertCurrentPiDirectories, assertCurrentPiSettings, extensionLoaderModules, getHostManagers,
   type SessionManager as HostSessionManager, obj,
@@ -70,8 +69,9 @@ test('Pi session export CLI writes only the resumable active branch without chan
     assert.deepEqual(branch.map(entry => [entry.id, entry.parentId]), [['first', null], ['active', 'first']]);
     const portable = join(root, 'export.jsonl');
     writeFileSync(portable, exported);
-    const entries = loadEntriesFromFile(portable).filter(e => e.type !== 'session');
-    assert.deepEqual(buildSessionContext(entries).messages.map(message => {
+    const reopened = SdkSessionManager.open(portable, root);
+    assert.equal(reopened.getSessionId(), id);
+    assert.deepEqual(reopened.buildSessionContext().messages.map(message => {
       assert.ok('content' in message);
       return message.content;
     }), ['first', 'active']);
@@ -3550,9 +3550,37 @@ test('bundled pi-trim defaults to aggressive and honors branch modes on tree cha
   }
 });
 
+test('cancelled Code Mode model calls keep an independent subtotal until drain', async t => {
+  const { createHarness } = await import('./fixtures/pi-session.ts');
+  const { fauxAssistantMessage } = await import('../pi/packages/ai/src/index.ts');
+  const h = await createHarness();
+  t.after(h.cleanup);
+  await h.session.bindExtensions({ mode: 'rpc' });
+  const ctx = h.session.extensionRunner.createToolContext('cancelled', undefined);
+  ctx.modelRegistry.classify = async ({ api, provider, id }) => ({
+    api, provider, model: id, timestamp: Date.now(), answers: {}, stopReason: 'aborted',
+    // Faux messages share a default cost object. Model two independent responses.
+    usage: { ...structuredClone(fauxAssistantMessage('').usage), input: 7, totalTokens: 7, reasoning: 2 },
+  });
+  const result: ScriptResult = { content: [], details: { calls: [] } };
+  const charges: number[] = [];
+  const script = scriptContext(ctx, { toolCallId: 'cancelled', background: false, result },
+    { appendUsage: record => { charges.push(record.usage.totalTokens); } }, new NestedCallRecorder());
+  const model = { ...h.getModel(), type: 'classifier' as const, api: 'typesafe-system-one' as const, compat: undefined };
+  const issue = () => script.modelRegistry.classify(model, { state: {}, questions: {} }, { signal: AbortSignal.abort() });
+  const first = await issue();
+  first.usage!.totalTokens = 500;
+  first.usage!.cost.total = 100;
+  await issue();
+  await script.drain();
+  assert.equal(result.usage?.totalTokens, 14);
+  assert.equal(result.usage?.reasoning, 4);
+  assert.equal(result.usage?.cost.total, 0);
+  assert.deepEqual(charges, []);
+});
+
 test('Pi Code Mode boundaries expose the scoped recorder and retain model charges past the drain limit', async t => {
   const { createHarness } = await import('./fixtures/pi-session.ts');
-  const { NestedCallRecorder } = await import('../pi/packages/coding-agent/src/core/nested-tool-calls.ts');
   const { fauxAssistantMessage } = await import('../pi/packages/ai/src/index.ts');
   // These upstream details have no public equivalent. Fail a Pi upgrade
   // here rather than discovering a silently missing hook during a live run.
@@ -3566,15 +3594,16 @@ test('Pi Code Mode boundaries expose the scoped recorder and retain model charge
   const ctx = h.session.extensionRunner.createToolContext('late', undefined);
   const registry = ctx.modelRegistry;
   const release = Promise.withResolvers<void>();
-  const usage = { ...fauxAssistantMessage('').usage, input: 19, totalTokens: 19 };
+  const usage = { ...structuredClone(fauxAssistantMessage('').usage), input: 19, totalTokens: 19 };
   registry.classify = async ({ api, provider, id }) => {
     await release.promise;
     return { api, provider, model: id, timestamp: Date.now(), answers: {}, stopReason: 'aborted', usage };
   };
-  const charges: number[] = [];
+  const charges = () => h.sessionManager.getBranch().flatMap(entry => entry.type === 'usage' ? [entry.usage] : []);
   const result = { content: [], details: { calls: [] } };
-  const script = scriptContext(ctx, { toolCallId: 'late', background: false, result },
-    { appendUsage: record => { charges.push(record.usage.totalTokens); } }, combineUsage);
+  const script = scriptContext(ctx, { toolCallId: 'late', background: false, result }, {
+    appendUsage: ({ kind, provider, model, usage }) => { h.sessionManager.appendUsage(kind, provider, model, usage); },
+  }, new NestedCallRecorder());
   assert.notEqual(script.modelRegistry, registry);
   const model = { ...h.getModel(), type: 'classifier' as const, api: 'typesafe-system-one' as const, compat: undefined };
   const call = script.modelRegistry.classify(model, { state: {}, questions: {} }, { signal: AbortSignal.abort() });
@@ -3583,11 +3612,27 @@ test('Pi Code Mode boundaries expose the scoped recorder and retain model charge
   t.mock.timers.tick(2500);
   await drain;
   t.mock.timers.reset();
-  assert.deepEqual(charges, []);
+  assert.deepEqual(charges(), []);
   release.resolve();
-  await call;
-  assert.deepEqual(charges, [19]);
+  const late = await call;
+  const expected = structuredClone(usage);
+  late.usage!.totalTokens = 777;
+  late.usage!.cost.total = 42;
+  assert.deepEqual(charges(), [expected]);
   assert.equal(Object.hasOwn(result, 'usage'), false);
+});
+
+test('host path resolution matches the public Pi write tool', async () => {
+  const cwd = join(tmpdir(), 'pi-n path');
+  const written: string[] = [];
+  const write = createWriteToolDefinition(cwd, { operations: {
+    mkdir: async () => {},
+    writeFile: async path => { written.push(path); },
+  } });
+  for (const path of ['@folder/file', 'a\u00a0b\u3000c', '~/literal', pathToFileURL(join(cwd, 'a b')).href]) {
+    await write.execute('write', { path, content: '' }, undefined, undefined, { cwd } as Parameters<typeof write.execute>[4]);
+    assert.equal(written.pop(), resolveToCwd(path, cwd), path);
+  }
 });
 
 test('Pi SDK surface required by Pi^n remains available', async () => {
@@ -4238,7 +4283,7 @@ async function queueOccurrences(t: TestContext, planner: boolean) {
     const pairs = expected.flatMap(id => ['message_start', 'message_end'].map(type =>
       [type, id, planner ? id : undefined, false]));
     const stored = expected.map((id, i) => ['edited', i + 1, planner ? id : undefined, false]);
-    const [live, disk] = [h.sessionManager.getBranch(), loadEntriesFromFile(h.sessionManager.getSessionFile()!)].map(entries =>
+    const [live, disk] = [h.sessionManager.getBranch(), parseSessionEntries(readFileSync(h.sessionManager.getSessionFile()!, 'utf8'))].map(entries =>
       entries.flatMap(e => e.type === 'message' && e.message.role === 'user'
         ? [[contentText(e.message.content), 'edit' in e.message && e.message.edit, ...stamps(e.message)]] : []));
     assert.deepEqual(before, pairs);
@@ -4541,7 +4586,7 @@ test('Planner queue occurrences stay unique across Agent clears, branch extracti
     assert.equal(users.length, 4);
     assert.ok(users.every(e => !('piNRequestId' in e) && !('piNPlannerSteerId' in e.message)));
   }
-  for (const entries of [sessionManager.getBranch(), loadEntriesFromFile(file)]) {
+  for (const entries of [sessionManager.getBranch(), parseSessionEntries(readFileSync(file, 'utf8'))]) {
     const users = entries.flatMap(e => e.type === 'message' && e.message.role === 'user' ? [e.message] : []);
     assert.deepEqual(users.map(m => 'piNPlannerSteerId' in m ? m.piNPlannerSteerId : undefined),
       [undefined, undefined, undefined, undefined, kept, undefined, undefined, undefined, undefined]);

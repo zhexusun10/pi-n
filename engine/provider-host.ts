@@ -76,7 +76,7 @@ const stop = async () => {
     try { commandHost = await commandHostLoading; } catch {}
   }
   try { await commandHost?.close(); } catch {}
-  try { adapter.close(); } catch {}
+  try { await adapter.close(); } catch {}
   process.exit(0);
 };
 process.stdout.on("error", () => { void stop(); });

@@ -147,6 +147,7 @@ fn event_kind_name(kind: &EventKind) -> &'static str {
         EventKind::PublicationCompleted { .. } => "publication_completed",
         EventKind::PublicationFailed { .. } => "publication_failed",
         EventKind::MergerStarted { .. } => "merger_started",
+        EventKind::MergerContinued { .. } => "merger_continued",
         EventKind::MergerFinished { .. } => "merger_finished",
         EventKind::MergerFailed { .. } => "merger_failed",
         EventKind::Settled => "settled",
@@ -163,6 +164,7 @@ fn event_execution_id(kind: &EventKind) -> Option<&str> {
         | EventKind::ExecutionInputRecorded { execution_id, .. }
         | EventKind::ExecutionResultRecorded { execution_id, .. }
         | EventKind::PlannerWorkspaceSnapshotted { execution_id, .. }
+        | EventKind::MergerContinued { execution_id, .. }
         | EventKind::Steered { execution_id, .. }
         | EventKind::NodeSteerStatus { execution_id, .. }
         | EventKind::SteersWithdrawn { execution_id, .. }
@@ -356,8 +358,9 @@ impl Store {
             ) WITHOUT ROWID;
             CREATE TABLE IF NOT EXISTS events (sequence INTEGER PRIMARY KEY AUTOINCREMENT, run_id TEXT NOT NULL, timestamp INTEGER NOT NULL, payload TEXT NOT NULL, planning_id TEXT, nested_planning_id TEXT, kind TEXT NOT NULL, execution_id TEXT);
             CREATE INDEX IF NOT EXISTS events_run ON events(run_id, sequence);
-            CREATE INDEX IF NOT EXISTS events_hook_inputs ON events(run_id)
-              WHERE kind IN ('created','planning_started','steered','node_messaged','invalidated','conversation_edited')
+            DROP INDEX IF EXISTS events_hook_inputs;
+            CREATE INDEX IF NOT EXISTS events_hook_inputs_v2 ON events(run_id)
+              WHERE kind IN ('created','planning_started','steered','merger_continued','node_messaged','invalidated','conversation_edited')
                 AND instr(payload,'ambient-hooks')>0 AND instr(payload,'hook.json')>0;
             CREATE TABLE IF NOT EXISTS event_outbox (
                 run_id TEXT NOT NULL, topic TEXT NOT NULL, sequence INTEGER NOT NULL,
@@ -697,7 +700,7 @@ impl Store {
                     WHEN 'planning_started' THEN json_extract(e.payload,'$.goal')
                     ELSE json_extract(e.payload,'$.instruction') END END
              FROM events e
-             WHERE kind IN ('created','planning_started','steered','node_messaged','invalidated','conversation_edited')
+             WHERE kind IN ('created','planning_started','steered','merger_continued','node_messaged','invalidated','conversation_edited')
                AND instr(payload,'ambient-hooks')>0 AND instr(payload,'hook.json')>0
                AND NOT EXISTS (SELECT 1 FROM deleted_runs WHERE run_id=e.run_id)",
         ).map_err(|e| e.to_string())?;

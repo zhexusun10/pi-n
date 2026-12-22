@@ -307,6 +307,10 @@ impl<Id: Eq + Hash + Clone + Borrow<str>, E: Copy> DeliveryLog<Id, E> {
         }
     }
 
+    pub(crate) fn includes(&self, sequence: i64) -> bool {
+        self.records.get(&sequence).is_some_and(DeliveryRecord::included)
+    }
+
     // False rejects an impossible delivery event from read projections.
     // Sequence batches can be mixed; consult the accepted records per ID.
     fn observe<'a>(&mut self, sequence: i64, kind: &'a EventKind, event: E) -> bool
@@ -366,10 +370,6 @@ impl DeliveryIndex {
 
     pub(crate) fn execution_requests(&self, id: &str) -> Option<&HashMap<Box<str>, i64>> {
         self.requests.get(&Some(id.into()))
-    }
-
-    pub(crate) fn includes(&self, sequence: i64) -> bool {
-        self.records.get(&sequence).is_some_and(DeliveryRecord::included)
     }
 }
 

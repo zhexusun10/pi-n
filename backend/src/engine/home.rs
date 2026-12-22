@@ -17,12 +17,44 @@ fn slots() -> &'static Mutex<Slots> {
     SLOTS.get_or_init(Default::default)
 }
 struct Slot {
+    root: PathBuf,
     repository: PathBuf,
     role: PiRole,
     write_tools: bool,
     session: String,
+    // A Direct transcript belongs to its first execution. Reserve that ID
+    // with the draft, without starting an execution or creating its directory.
+    first_execution: Option<String>,
     inner: Mutex<Draft>,
 }
+impl Slot {
+    fn directory(&self) -> Result<PathBuf, String> {
+        use crate::session_branch::files;
+        match (self.role, &self.first_execution) {
+            (PiRole::NodeAgent, Some(id)) => files::node_directory(&self.root, id),
+            (PiRole::Planner, None) => files::planner_directory(&self.root, &self.session),
+            _ => Err("Invalid home session owner".into()),
+        }
+    }
+
+    // A retry before the first message keeps the transcript directory but
+    // gets a new worker. Validate the worker against the driver's live owner.
+    fn owns_request(&self, request: &PiRequest<'_>) -> Result<bool, String> {
+        let owner = match (request.role, request.binding("PI_N_NODE_EXECUTION_ID")) {
+            (PiRole::NodeAgent, Some(id)) if request_agent_kind(request) == Some("serial") => {
+                process_control::execution_owner(&self.session, "task", id)
+            }
+            (PiRole::Planner, None) => process_control::planning_owner(&self.session),
+            _ => return Ok(false),
+        };
+        Ok(request.role == self.role
+            && request.binding("PI_N_ACTIVE_RUN_ID") == Some(self.session.as_str())
+            && process_control::current_owner().as_deref() == Some(owner.as_str())
+            && request.session_dir == self.directory()?
+            && crate::path_identity::same_path(&self.repository, request.cwd))
+    }
+}
+
 #[derive(PartialEq)]
 enum Phase {
     Home,
@@ -87,6 +119,12 @@ fn launch(
     mut command: std::process::Command,
 ) -> Result<ParkedSerial, String> {
     let selection = selection(body)?;
+    let directory = slot.directory()?;
+    if crate::session_branch::files::directory_exists(&directory)? {
+        return Err("Expected an unused home session directory".into());
+    }
+    // Skip CLI history lookup. The home host gives the SDK this directory
+    // for its first-message flush and checks it again at Run admission.
     command.args([
         "--pi-n-home",
         "--mode",
@@ -97,7 +135,8 @@ fn launch(
         "--no-prompt-templates",
         "--no-themes",
         "--offline",
-    ]);
+        "--session-dir",
+    ]).arg(crate::native::host_path(&directory));
     if slot.role == PiRole::Planner {
         command
             .env("PI_N_MODE", "planner")
@@ -125,7 +164,7 @@ fn launch(
         child.stderr.take().unwrap(),
         parked.clone(),
         true,
-        Some(cache_usage::Owner::new(crate::workspace::data_root(), &slot.session, &slot.session)),
+        Some(cache_usage::Owner::new(slot.root.clone(), &slot.session, &slot.session)),
     );
     let (sender, input_receiver) = mpsc::channel();
     let (tx, rx) = mpsc::channel::<String>();
@@ -378,10 +417,12 @@ pub(crate) fn dispatch(body: &Value) -> Result<Value, String> {
         reap();
         let id = format!("home:{}", Uuid::new_v4());
         let slot = Arc::new(Slot {
+            root: crate::workspace::data_root(),
             repository: crate::path_identity::actual_path(repository)?,
             role,
             write_tools,
             session: Uuid::new_v4().to_string(),
+            first_execution: (role == PiRole::NodeAgent).then(|| Uuid::new_v4().to_string()),
             inner: Mutex::new(Draft {
                 phase: Phase::Home,
                 touched: Instant::now(),
@@ -519,14 +560,13 @@ pub(crate) fn fast_mode(draft_id: Option<&str>, run: Option<&str>) -> Option<Str
     draft.fast_mode.clone()
 }
 
-pub(crate) fn is_bound(run: &str) -> bool {
-    let slot = slots()
-        .lock()
-        .unwrap()
-        .values()
-        .find(|slot| slot.session == run)
-        .cloned();
-    slot.is_some_and(|slot| slot.inner.lock().unwrap().phase == Phase::Bound)
+pub(crate) fn bound_execution(run: &str) -> Option<String> {
+    let slot = slots().lock().unwrap().values().find(|slot| slot.session == run).cloned()?;
+    let draft = slot.inner.lock().unwrap();
+    if draft.phase != Phase::Bound {
+        return None;
+    }
+    slot.first_execution.clone()
 }
 
 pub(super) fn claim(
@@ -546,12 +586,7 @@ pub(super) fn claim(
         return Ok(None);
     };
     let mut draft = slot.inner.lock().map_err(|e| e.to_string())?;
-    if draft.phase != Phase::Bound
-        || request.role != slot.role
-        || process_control::current_run_id().as_deref() != Some(session)
-        || !crate::path_identity::same_path(&slot.repository, request.cwd)
-        || (slot.role == PiRole::NodeAgent && request_agent_kind(request) != Some("serial"))
-    {
+    if draft.phase != Phase::Bound || !slot.owns_request(request)? {
         return Err("Home session does not belong to this execution".into());
     }
     let mut host = draft.host.take().ok_or(EXPIRED)?;

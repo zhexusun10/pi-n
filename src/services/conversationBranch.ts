@@ -250,7 +250,7 @@ export type ConversationExecution = Execution & {
   retainedSteerSequences?: ReadonlySet<number>;
 };
 
-type Prefix = Readonly<{ order: number; end: number; edit: GraphEvent; before: number; retained?: ReadonlySet<number> }>;
+type Prefix = Readonly<{ order: number; writerPosition?: number; end: number; edit: GraphEvent; before: number; retained?: ReadonlySet<number> }>;
 type NodeBranch = {
   members: string[];
   active: Execution[];
@@ -260,6 +260,7 @@ type NodeBranch = {
   fresh: number;
   claimed: Set<number>;
   sessionStart: number;
+  latestStart?: string;
 };
 
 export interface ConversationBranch {
@@ -358,6 +359,7 @@ function buildBranch(state: Snapshot, index: ExecutionEventIndex): ConversationB
     if (edit.type === "started" && edit.execution) {
       const { id, node } = edit.execution;
       starts.set(id, edit);
+      if (node) nodeBranch(node).latestStart = id;
       if (edit.fresh_restart) {
         retireAfter(node);
         nodeBranch(node).fresh = edit.sequence;
@@ -401,7 +403,19 @@ function buildBranch(state: Snapshot, index: ExecutionEventIndex): ConversationB
         ? new Set(edit.retained_steer_sequences?.filter(seq => seq < before &&
             (!previous?.retained || previous.retained.has(seq)))) : undefined;
       if (ancestors.at(-1) !== id) ancestors.push(id); // a partial history may omit Started
-      prefixes.set(id, { order: position, end, edit, before, retained });
+      // The cut belongs to the original log. A sealed transfer resumes the
+      // last writer at the time of the edit, even across several forks.
+      let writerPosition: number | undefined;
+      if (edit.writer_execution_id === undefined) {
+        writerPosition = position;
+      } else if (edit.session_cut && edit.writer_execution_id === nodeBranch(node).latestStart) {
+        const bound = order.get(edit.writer_execution_id);
+        if (bound?.node === node && bound.position > position) {
+          const candidate = state.executions[bound.position];
+          if (candidate.sessionId !== state.executions[position].sessionId) writerPosition = bound.position;
+        }
+      }
+      prefixes.set(id, { order: position, writerPosition, end, edit, before, retained });
     }
   }
   const abandoned = new Set<number>();
@@ -442,16 +456,19 @@ function buildBranch(state: Snapshot, index: ExecutionEventIndex): ConversationB
     if (superseded.has(id)) {
       const prefix = prefixes.get(id);
       if (!prefix?.end) continue;
-      // Session equality alone cannot establish a writer. Require a later
-      // dispatch on the same uninterrupted branch. Rust verifies the row.
-      const writer = branch.active.at(-1);
+      // Require a later dispatch in the writer's uninterrupted session.
+      // Never promote a pending edit, a reused ID or a new fork by inference.
+      const active = branch.active.at(-1);
+      const { writerPosition } = prefix;
+      const writer = writerPosition === undefined ? undefined : state.executions[writerPosition];
       const source = starts.get(id);
-      const resumed = writer && starts.get(writer.id);
-      const writable = !!writer && !!execution.sessionId?.trim() && writer.sessionId === execution.sessionId &&
-        prefix.order >= branch.sessionStart && prefix.order < order.get(writer.id)!.position &&
-        !("writer_execution_id" in prefix.edit) && state.nodes[node]?.editExecutionId === undefined &&
-        source?.execution?.node === node && resumed?.execution?.node === node &&
-        source.sequence < prefix.edit.sequence && resumed.sequence > prefix.edit.sequence;
+      const bound = writer && starts.get(writer.id);
+      const resumed = active && starts.get(active.id);
+      const writable = !!active && !!writer?.sessionId?.trim() && active.sessionId === writer.sessionId &&
+        writerPosition !== undefined && writerPosition >= branch.sessionStart && writerPosition < order.get(active.id)!.position &&
+        state.nodes[node]?.editExecutionId === undefined && source?.execution?.node === node &&
+        bound?.execution?.node === node && resumed?.execution?.node === node &&
+        source.sequence <= bound.sequence && bound.sequence < prefix.edit.sequence && resumed.sequence > prefix.edit.sequence;
       const inputs = index.steers.get(id) ?? [];
       visible = { ...execution, historyEndOffset: prefix.end, historyReadOnly: !writable,
         retainedSteerSequences: new Set(inputs.filter(event => keep(node, event)).map(event => event.sequence)) };
@@ -616,14 +633,10 @@ export function buildConversationTurns<T extends ConversationTurnShape>(options:
 
   for (const message of messages) {
     if (message.delivery === "steered" && message.executionId) {
-      // Merger continuations (`continue_merger`) create a new execution and
-      // emit a `steered` event pointing to that new execution id. When no
-      // earlier turn owns it yet, this message started that execution and must
-      // sit above its output; later steers on the same execution attach above.
+      // Older Runs recorded the opening of a Merger continuation as
+      // an anonymous steer on the new execution.
       if (
         allowSteerContinuation &&
-        // continue_merger records the anonymous opening. A tagged request
-        // arrived on a live writer, including when that writer is a retry.
         !message.steerRequestId &&
         !assigned.has(message.executionId) &&
         !lastMessageByExecution.has(message.executionId)

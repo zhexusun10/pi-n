@@ -4,7 +4,7 @@ import { mkdtempSync, writeFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
-import { SessionManager } from '../pi/packages/coding-agent/src/core/session-manager.ts';
+import { SessionManager } from '../pi/packages/coding-agent/src/index.ts';
 
 test('Pi reloads a Pi^n edit marker at the parent of the edited user turn', () => {
   const dir = mkdtempSync(join(tmpdir(), 'pi-n-tree-'));

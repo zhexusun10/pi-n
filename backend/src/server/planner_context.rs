@@ -246,8 +246,7 @@ pub(super) fn planner_session_for_workspace(
     workspace: &Path,
     snapshot: &Snapshot,
 ) -> Result<(PathBuf, Option<session_branch::Session>), String> {
-    Uuid::parse_str(&snapshot.run_id).map_err(|_| "Invalid run identity for Planner session")?;
-    let session = root.join("planner-sessions").join(&snapshot.run_id);
+    let session = session_branch::files::planner_directory(root, &snapshot.run_id)?;
     if let Some(file) = session_branch::find_session_file(&session, &snapshot.run_id)? {
         validate_planner_cwd(&file.2, snapshot, repository, workspace)?;
         return Ok((session, Some(file)));

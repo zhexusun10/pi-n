@@ -842,7 +842,8 @@ test("Direct Stop rejection leaves the queue alone; a delayed receipt follows it
   assert.equal(await page.locator(".queued-steer-message", { hasText: "Duplicate" }).count(), 2);
   await interrupt();
   await waitFor(() => controls.length === 2);
-  assert.deepEqual(controls.map(({ body }) => [body.action, body.node]), [["stop", undefined], ["stop", undefined]]);
+  assert.deepEqual(controls.map(({ body }) => [body.action, body.node, body.executionId]),
+    [["stop", undefined, live.id], ["stop", undefined, live.id]]);
   await controls[1].reply(stopped(live));
   await waitFor(() => recoveries.length === 1);
   assert.deepEqual([recoveries[0].body.node, recoveries[0].body.executionId], ["task", live.id]);
@@ -1208,9 +1209,14 @@ for (const kind of ["publication", "node"]) {
               events: [
                 ...current.events,
                 { type: "merger_started", sequence, timestamp: 10, execution: second },
-                { type: "steered", sequence: sequence + 1, timestamp: 11, node: mergerNode, execution_id: second.id, instruction: body.instruction },
+                { sequence: sequence + 1, timestamp: 11, node: mergerNode, execution_id: second.id, instruction: body.instruction,
+                  ...(kind === "publication" ? { type: "steered" } : {
+                    type: "merger_continued", previous_execution_id: first.id, request_id: body.requestId,
+                  }) },
               ],
             };
+            // Exercise both the legacy reply and a lost reply after a durable opening.
+            if (kind === "node") return route.abort("connectionreset");
           } else {
             assert.equal(body.action, "steer");
             assert.equal(body.executionId, `${kind}-merger-2`);
@@ -1280,6 +1286,10 @@ for (const kind of ["publication", "node"]) {
         ["Initial merger output", "Follow-up merger instruction", "Continuation merger output"],
         "continuation merger output renders below the appended follow-up message",
       );
+
+      assert.equal(await page.getByText("Follow-up merger instruction", { exact: true }).count(), 1);
+      assert.equal(await page.locator(".queued-steer-message").count(), 0);
+      assert.equal(await page.getByRole("alert").count(), 0);
 
       // Steering the running continuation merger appends below its existing output.
       await composer.fill("Steer running continuation");

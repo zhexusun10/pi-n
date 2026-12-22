@@ -6,12 +6,12 @@ import { join } from 'node:path';
 import { clampThinkingLevel, getSupportedThinkingLevels, type AnyModel, type Api, type Model, type ModelThinkingLevel } from '../pi/packages/ai/src/index.ts';
 import { ModelConfig } from '../pi/packages/coding-agent/src/core/model-config.ts';
 import { ModelRuntime } from '../pi/packages/coding-agent/src/core/model-runtime.ts';
-import type { SettingsStorage } from '../pi/packages/coding-agent/src/core/settings-manager.ts';
-import { stripJsonComments } from '../pi/packages/coding-agent/src/utils/json.ts';
+import type { SettingsManager } from '../pi/packages/coding-agent/src/index.ts';
 import { resolveAgentDir } from './agent-dir.mjs';
 
-// ACP replay and workspace tools must agree on Pi's @file and Unicode-space rules.
-export { resolveToCwd } from '../pi/packages/coding-agent/src/core/tools/path-utils.ts';
+// Pi 1.11 uses resolvePath directly for write destinations. Share it with
+// ACP and CLI admission without importing the file tools on a catalog probe.
+export { resolvePath as resolveToCwd, normalizePath } from '../pi/packages/coding-agent/src/utils/paths.ts';
 
 // Keep file settings off the provider readiness and catalog paths. The SDK
 // root also exports SettingsManager and loadSkills, but starts session code.
@@ -21,26 +21,30 @@ const loadSettings = () => import('../pi/packages/coding-agent/src/core/settings
 // AgentSession, run extension factories, start MCP servers, or refresh models.
 export async function acpDiscovery(cwd: string, trusted: boolean, globalDir: string) {
   const agentDir = resolveAgentDir();
-  const [{ SettingsManager }, { findInitialModel }, { loadSkills }, { loadPromptTemplates }, runtime] = await Promise.all([
+  const [{ SettingsManager }, { findInitialModel }, { loadSkills }, { loadPromptTemplates }] = await Promise.all([
     loadSettings(),
     import('../pi/packages/coding-agent/src/core/model-resolver.ts'),
     import('../pi/packages/coding-agent/src/core/skills.ts'),
     import('../pi/packages/coding-agent/src/core/prompt-templates.ts'),
-    createPiNModelRuntime({ allowModelNetwork: false, signal: AbortSignal.timeout(15000) }),
   ]);
   const settings = SettingsManager.create(cwd, agentDir, { projectTrusted: trusted });
   const modelThinkingLevels = settings.getAllModelThinkingLevels();
-  const initial = await findInitialModel({
-    modelRuntime: runtime, scopedModels: [], isContinuing: false, modelThinkingLevels,
-    defaultProvider: settings.getDefaultProvider(), defaultModelId: settings.getDefaultModel(),
-    defaultThinkingLevel: settings.getDefaultThinkingLevel(),
-  });
   // Pi's defaults include project paths. Keep ACP's allowlist explicit.
   const paths = { agentDir, cwd, includeDefaults: false };
   const dirs = [agentDir, ...(trusted ? [join(cwd, '.pi')] : [])];
   const { skills } = loadSkills({ ...paths, skillPaths: [...new Set([...dirs, globalDir])].map(dir => join(dir, 'skills')) });
   const { templates } = loadPromptTemplates({ ...paths, promptPaths: dirs.map(dir => join(dir, 'prompts')) });
-  return { models: runtime.getAvailableSnapshot(), initial, modelThinkingLevels, skills, templates };
+  const runtime = await createPiNModelRuntime({ allowModelNetwork: false, signal: AbortSignal.timeout(15000) });
+  try {
+    const initial = await findInitialModel({
+      modelRuntime: runtime, scopedModels: [], isContinuing: false, modelThinkingLevels,
+      defaultProvider: settings.getDefaultProvider(), defaultModelId: settings.getDefaultModel(),
+      defaultThinkingLevel: settings.getDefaultThinkingLevel(),
+    });
+    return { models: runtime.getAvailableSnapshot(), initial, modelThinkingLevels, skills, templates };
+  } finally {
+    await runtime.dispose();
+  }
 }
 
 // This is the protocol vocabulary, not a list of levels every model supports.
@@ -54,7 +58,14 @@ export function getModelThinkingCapabilities(model: Model<Api>) {
   return { thinkingLevels: supported, thinkingLevelFallbacks: fallbacks };
 }
 
-const parseModels = (content: string) => JSON.parse(stripJsonComments(content.replace(/^\uFEFF/, '')));
+// Use the very providers Pi validated. Parsing models.json again would
+// couple the overlay to Pi's comment handling and could read other bytes.
+async function loadProviders(path: string) {
+  const config = await ModelConfig.load(path);
+  if (config.getError()) return;
+  return Object.fromEntries(config.getProviderIds().map(id => [id, config.getProvider(id)]));
+}
+
 const openAIContextFloor = 500_000;
 
 function withContextFloor<T extends AnyModel | undefined>(model: T): T {
@@ -71,8 +82,7 @@ export async function createPiNModelRuntime(options: Parameters<typeof ModelRunt
     import('./model-config-overlay.mjs'),
     import('./model-visibility.mjs'),
   ]);
-  const runtime = await ModelRuntime.create(await overlayRuntimeOptions(options, agentDir, parseModels,
-    async (path: string) => !(await ModelConfig.load(path)).getError()));
+  const runtime = await ModelRuntime.create(await overlayRuntimeOptions(options, agentDir, loadProviders));
 
   // Apply only at request time, after Pi has selected a physical model.
   // Retention, the session key itself and all authentication remain Pi-owned.
@@ -116,6 +126,8 @@ export function assertCurrentPiSettings(settings: Record<string, any>) {
     throw new Error('Unsupported Pi settings format; update settings explicitly before using Pi^n');
   }
 }
+
+type SettingsStorage = Parameters<typeof SettingsManager.fromStorage>[0];
 
 // Pi re-reads and migrates settings on every save, including a device ID write.
 // Check the bytes under its lock for each Pi^n owner, leaving SDK callers alone.

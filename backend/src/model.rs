@@ -1347,6 +1347,17 @@ pub enum EventKind {
     MergerStarted {
         execution: Execution,
     },
+    /// An opening on a new execution, committed alongside MergerStarted.
+    /// The request is replayable but never enters a live Steer queue.
+    MergerContinued {
+        execution_id: String,
+        previous_execution_id: String,
+        node: String,
+        request_id: String,
+        instruction: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        images: Option<Vec<ImageAttachment>>,
+    },
     MergerFinished {
         execution_id: String,
         head: String,

@@ -12,6 +12,7 @@ import workspacePolicy from '../engine/prompt-extension.ts';
 import { loadPiNMcpConfig, projectMcpCatalog } from '../engine/mcp-config.ts';
 import { contentText, createBashToolDefinition, getHostManagers, loadMcpConfig, type ToolDefinition } from '../engine/pi-compat.ts';
 import { createBashTimeoutBridge } from '../engine/bash-timeout.ts';
+import { parseArgs } from '../pi/packages/coding-agent/src/index.ts';
 import { buildSystemPromptState, normalizeBuildSystemPromptOptions, diffSystemPromptSections } from '../pi/packages/coding-agent/src/core/system-prompt.ts';
 
 const root = fileURLToPath(new URL('..', import.meta.url));
@@ -64,7 +65,6 @@ test('Planner and Node discovery use Pi flag parsing for trust, resource switche
 });
 
 test('CLI resource forwarding preserves literal -- values, explicit resources and the real separator', async () => {
-  const { parseArgs } = await import('../pi/packages/coding-agent/src/cli/args.ts');
   const f = fixture();
   try {
     for (const options of [
@@ -89,7 +89,6 @@ test('CLI resource forwarding preserves literal -- values, explicit resources an
 });
 
 test('missing CLI values never consume the resource policy or load a disabled extension', { timeout: 30_000 }, async () => {
-  const { parseArgs } = await import('../pi/packages/coding-agent/src/cli/args.ts');
   const f = fixture();
   try {
     const extension = join(f.own, 'extensions/disabled.ts');

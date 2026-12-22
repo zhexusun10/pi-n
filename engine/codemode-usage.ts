@@ -1,15 +1,18 @@
-// Per-sandbox accounting. Nested tools use Pi's recorder; models.* bypasses it.
+// Calls to models.* bypass the nested tool ledger and need their own subtotal.
 import type { ScriptJob } from './codemode-background.ts';
 import type { ExtensionToolContext } from './pi-compat.ts';
 import { appendToolUsage, type Usage, type UsageAPI } from './tool-usage.ts';
 
 type Registry = ExtensionToolContext['modelRegistry'];
+export interface UsageRecorder {
+  addUsage(usage: Usage): void;
+  readonly totalUsage: Usage | undefined;
+}
 
 export function meteredScriptContext(ctx: ExtensionToolContext, script: ScriptJob, api: UsageAPI | undefined,
-  combine: (first: Usage, second: Usage) => Usage, execute: ExtensionToolContext['executeTool']) {
+  subtotal: UsageRecorder, execute: ExtensionToolContext['executeTool']) {
   const pending = new Set<Promise<unknown>>();
   let drained = false;
-  let modelUsage: Usage | undefined;
   let cancelled = false;
 
   function track<T>(call: Promise<T>) {
@@ -22,13 +25,15 @@ export function meteredScriptContext(ctx: ExtensionToolContext, script: ScriptJo
   // Reconcile the whole model subtotal, never add it to that snapshot.
   function model<T extends { usage?: Usage }>(call: Promise<T>, signal?: AbortSignal) {
     return track(call.then(result => {
-      const usage = result.usage;
-      if (usage) {
+      if (result.usage) {
+        // Both Pi's recorder and appendUsage retain the charge by reference.
+        // A script can still mutate its own copy after this promise settles.
+        const usage = structuredClone(result.usage);
         if (drained) {
           if (api) appendToolUsage(api, usage);
         } else {
           cancelled ||= !!signal?.aborted;
-          modelUsage = modelUsage ? combine(modelUsage, usage) : usage;
+          subtotal.addUsage(usage);
         }
       }
       return result;
@@ -53,6 +58,7 @@ export function meteredScriptContext(ctx: ExtensionToolContext, script: ScriptJo
       finally { clearTimeout(timer); }
     }
     drained = true;
+    const modelUsage = subtotal.totalUsage;
     if (!modelUsage) return;
     if (!script.result) {
       if (api) appendToolUsage(api, modelUsage);

@@ -106,6 +106,7 @@ pub(super) fn encode(kind: &EventKind) -> Result<(String, Blobs), String> {
         EventKind::PlannerSteerSubmitted { images, .. }
         | EventKind::Routed { images, .. }
         | EventKind::NodeInputBound { images, .. }
+        | EventKind::MergerContinued { images, .. }
         | EventKind::Steered { images, .. }
         | EventKind::NodeMessaged { images, .. }
         | EventKind::Invalidated { images, .. }

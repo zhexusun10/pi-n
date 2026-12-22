@@ -16,7 +16,8 @@ import {
 } from "../../../services/plannerUserTurns";
 import type { ExecutionEventIndex } from "../../../services/executionIndex";
 import { livePlannerSteerId } from "../../../services/plannerText";
-import { plannerRowKey, plannerSteerRows, resolvePlannerQueue } from "../../../services/plannerSteers";
+import { resolvePlannerQueue } from "../../../services/planningRecovery";
+import { plannerRowKey, plannerSteerRows } from "../../../services/plannerSteers";
 import { mergePlannerTurns, plannerTurnSummaries } from "../../../services/sessionMetrics";
 
 interface UsePlannerConversationStateParams {

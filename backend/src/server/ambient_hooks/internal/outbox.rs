@@ -30,6 +30,7 @@ fn input(kind: &EventKind) -> bool {
         | EventKind::Created { .. }
         | EventKind::NodeMessaged { .. }
         | EventKind::Invalidated { human: true, .. }
+        | EventKind::MergerContinued { .. }
         | EventKind::Steered { .. }
         | EventKind::PlannerSteerSubmitted { .. }
         // A Compile revision can commit without a new PlanningStarted.

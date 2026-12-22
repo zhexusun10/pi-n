@@ -114,12 +114,13 @@ test("actual App shows a Planner follow-up while its turn is stalled before laun
       before: "", after: null, output: "", outputBytes: 0 }],
     events: [{ type: "created", sequence: 1, planning_id: "old-plan", timestamp: 1 }] };
   let streamed = null;
+  const stops = [];
   stream.onPlanStream = (body, res) => {
     assert.equal(body.revisionRunId, running.runId);
     streamed = res;
     res.writeHead(200, { "Content-Type": "text/event-stream", "Cache-Control": "no-cache", Connection: "keep-alive" });
     res.write(`event: run_started
-data: ${JSON.stringify({ runId: running.runId, planningId: "stalled-append" })}
+data: ${JSON.stringify({ runId: running.runId })}
 
 `);
   };
@@ -131,6 +132,10 @@ data: ${JSON.stringify({ runId: running.runId, planningId: "stalled-append" })}
       case "bootstrap": result = { config, snapshot: empty, runs: [running.runId], conversations: fixtureSummaries([running]), repositoryInfo: { path: config.repository, name: "Stalled append", branch: "main", head: "", clean: true }, dataPath: "/mock" }; break;
       case "get_file_changes": result = fixtureFileChanges(body); break;
       case "load_run": case "snapshot": case "history": result = running; break;
+      case "control":
+        stops.push([body.action, body.runId, body.planningId]);
+        if (stops.length === 1) return route.fulfill({ status: 409, json: { error: "Rejected Planner Stop" } });
+        result = running; break;
       case "snapshot_if_changed": result = { version: "running", snapshot: running }; break;
       case "repository_status": result = { repository: config.repository, valid: true, error: null }; break;
       case "list_plannings": result = []; break;
@@ -177,6 +182,15 @@ data: ${JSON.stringify({ runId: running.runId, planningId: "stalled-append" })}
     assert.ok(streamed, "the stalled Planner turn started");
     assert.equal(await page.locator('.chat-bubble-user', { hasText: "APPEND_DURING_RUN" }).count(), 1);
     await page.locator(".planner-result-cards.is-hidden").waitFor({ state: "attached" });
+    const stop = page.getByRole("button", { name: "Click to interrupt execution", exact: true });
+    await stop.click();
+    // The snapshot still names old-plan. Wait for this request's exact start.
+    streamed.write('event: run_started\ndata: {"runId":"stalled-run","planningId":"stalled-append"}\n\n');
+    await page.getByRole("alert").filter({ hasText: "Rejected Planner Stop" }).waitFor();
+    const response = page.waitForResponse(reply => reply.url().endsWith("/api/control"));
+    await stop.click();
+    await response;
+    assert.deepEqual(stops, Array(2).fill(["stop_planner", running.runId, "stalled-append"]));
     assert.deepEqual(errors, []);
   } finally {
     stream.onPlanStream = undefined; streamed?.destroy(); stream.response = undefined; await context.close();
@@ -912,6 +926,7 @@ test("actual App stop preserves a sent Planner follow-up and the next unsent dra
       case "control":
         controls.push(body);
         if (body.action === "stop_planner") {
+          assert.equal(body.planningId, "stop-turn");
           stopped = true;
           const submitted = saved.events.find(event => event.type === "planner_steer_submitted");
           saved = { ...saved, planning: { ...saved.planning, status: "failed" }, events: [...saved.events,

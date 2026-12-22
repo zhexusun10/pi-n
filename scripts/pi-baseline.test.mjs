@@ -62,11 +62,10 @@ function fixture(t) {
 test('Pi runtime keeps upstream Read and Bash limits without extensions', async t => {
   const dir = mkdtempSync(join(tmpdir(), 'pi-n-tool-output-'));
   installPiRuntimeResolver();
-  const { createReadTool, createBashTool } = await import('../pi/packages/coding-agent/src/core/tools/index.ts');
+  const { createReadTool, createBashTool, DEFAULT_MAX_BYTES } = await import('../pi/packages/coding-agent/src/index.ts');
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const read = createReadTool(dir);
   const path = join(dir, 'sample.txt');
-  const { DEFAULT_MAX_BYTES } = await import('../pi/packages/coding-agent/src/core/tools/truncate.ts');
   const line = 'a'.repeat(DEFAULT_MAX_BYTES - 1);
   const exact = line + 'b';
   writeFileSync(path, exact);
@@ -101,29 +100,41 @@ test('a prepared Pi runtime routes only Bash logs after the session is bound', a
   const dir = mkdtempSync(join(tmpdir(), 'pi-n-bound-logs-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   installPiRuntimeResolver();
+  const { createBashTool, DEFAULT_MAX_BYTES } = await import('../pi/packages/coding-agent/src/index.ts');
   const { writeOutputFile } = await import('../pi/packages/coding-agent/src/utils/output-files.ts');
   const { bindBashOutputDirectory } = await import('../engine/bash-output-path.mjs');
   const originalTemp = tmpdir();
   // The bundled plugin uses synchronous require through Jiti, while Pi uses ESM.
   const pluginPath = file => createRequire(join(realRoot, 'node_modules/pi-simple-timeout/lib', file))('node:path');
   const log = 'pi-bash-0123456789abcdef.log';
-  const outputDirectory = async prefix => {
-    const path = await writeOutputFile(prefix, '.log', 'output');
+  // Exercise the real writer, including Pi's choice of prefix and extension.
+  const bash = createBashTool(dir, { operations: {
+    async exec(_command, _cwd, { onData }) {
+      onData(Buffer.alloc(DEFAULT_MAX_BYTES + 1, 'x'));
+      return { exitCode: 0 };
+    },
+  } });
+  const bashDirectory = async () => {
+    const result = await bash.execute('bash', { command: 'fixture' });
+    const path = result.details.fullOutputPath;
+    assert.ok(path, result.details.fullOutputError);
     t.after(() => rmSync(path, { force: true }));
     return dirname(path);
   };
   t.after(() => bindBashOutputDirectory({ noSession: true }));
   bindBashOutputDirectory({ mode: 'rpc', sessionDir: dir, noSession: true });
-  assert.equal(await outputDirectory('pi-bash'), originalTemp);
+  assert.equal(await bashDirectory(), originalTemp);
   assert.equal(pluginPath('background.ts').join(originalTemp, log), join(originalTemp, log));
   bindBashOutputDirectory({ mode: 'rpc', sessionDir: dir });
-  assert.equal(await outputDirectory('pi-bash'), dir);
+  assert.equal(await bashDirectory(), dir);
   for (const file of ['background.ts', 'bash-output.ts']) {
     assert.equal(pluginPath(file).join(originalTemp, log), join(dir, log));
     assert.equal(pluginPath(file).join(originalTemp, 'other.log'), join(originalTemp, 'other.log'));
   }
   assert.equal(createRequire(import.meta.url)('node:path').join(originalTemp, log), join(originalTemp, log));
-  assert.equal(await outputDirectory('pi-output'), originalTemp);
+  const other = await writeOutputFile('pi-output', '.log', 'output');
+  t.after(() => rmSync(other, { force: true }));
+  assert.equal(dirname(other), originalTemp);
   assert.equal(tmpdir(), originalTemp);
 });
 

@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { resolveAgentDir } from './agent-dir.mjs';
 import {
   assertCurrentPiDirectories, createAgentSessionFromServices as createSession, createCliSettings,
-  getAgentDir, persistDraft, linkPiCli, resolvePiCliInput, type AgentSession, type InlineExtension,
+  getAgentDir, getHostManagers, claimDraft, linkPiCli, resolvePiCliInput, type AgentSession, type InlineExtension,
   type MainOptions, type AgentSessionServices, type CreateAgentSessionServicesOptions,
   type CreateAgentSessionFromServicesOptions,
 } from './pi-compat.ts';
@@ -25,10 +25,23 @@ export function preparePiCli() {
   });
 }
 
-const serviceOwners = new WeakMap<AgentSessionServices, HostBinding>();
+type CliOwner = HostBinding & { draftDirectory?: string };
+const serviceOwners = new WeakMap<AgentSessionServices, CliOwner>();
 export async function createAgentSessionFromServices(options: CreateAgentSessionFromServicesOptions) {
   const host = serviceOwners.get(options.services);
   if (!host) throw new Error('Missing Pi CLI session owner');
+  if (host.draftDirectory) {
+    // --no-session keeps the CLI from looking up or resuming a transcript.
+    // Supply the final manager before Pi creates the first AgentSession.
+    const initial = options.sessionManager;
+    if (initial.isPersisted() || initial.getEntryCount() || options.sessionStartEvent) {
+      throw new Error('Expected a fresh home session');
+    }
+    const { SessionManager } = await getHostManagers();
+    const sessionManager = SessionManager.create(initial.getCwd(), host.draftDirectory, { id: initial.getSessionId() });
+    delete host.draftDirectory;
+    options = { ...options, sessionManager };
+  }
   const created = await createSession(options);
   bindHostSession(created.session, host);
   return created;
@@ -39,7 +52,7 @@ export async function createAgentSessionFromServices(options: CreateAgentSession
 // its own loader, resolves built-in replacements and applies CLI exclusions.
 const launches = new WeakMap<InlineExtension, {
   discover?: CliDiscovery;
-  host: HostBinding;
+  host: CliOwner;
 }>();
 
 export async function createAgentSessionServices(options: CreateAgentSessionServicesOptions): Promise<AgentSessionServices> {
@@ -66,11 +79,11 @@ export async function createAgentSessionServices(options: CreateAgentSessionServ
   const reloadOptions = options.resourceLoaderReloadOptions;
   const resolveTrust = reloadOptions?.resolveProjectTrust;
   const [, { createServices }] = await preparePiCli();
+  const modelRuntime = options.modelRuntime ?? await createPiNModelRuntime({
+    authPath: join(agentDir, 'auth.json'), modelsPath: join(agentDir, 'models.json'), signal: options.modelRuntimeSignal,
+  });
   const services = await createServices({
-    ...options, settingsManager,
-    modelRuntime: options.modelRuntime ?? await createPiNModelRuntime({
-      authPath: join(agentDir, 'auth.json'), modelsPath: join(agentDir, 'models.json'), signal: options.modelRuntimeSignal,
-    }),
+    ...options, settingsManager, modelRuntime,
     resourceLoaderOptions: !additions ? loader : {
       ...loader, noExtensions: true, noSkills: true,
       additionalExtensionPaths: extensions, additionalSkillPaths: skills,
@@ -89,6 +102,11 @@ export async function createAgentSessionServices(options: CreateAgentSessionServ
         return approved;
       },
     },
+  }).catch(async error => {
+    // On success Pi owns session replacement. A failed construction hands
+    // off nothing, and an injected runtime still belongs to its caller.
+    if (!options.modelRuntime) await modelRuntime.dispose();
+    throw error;
   });
   if (additions) {
     // Keep the loader and its full public API. Only the host-created
@@ -105,8 +123,8 @@ export async function createAgentSessionServices(options: CreateAgentSessionServ
 }
 
 export async function runPiCli(args: string[], {
-  discover, mailbox = false, bindCommands, ...options
-}: MainOptions & { discover?: CliDiscovery; mailbox?: boolean; bindCommands?: HostBinding['bindCommands'] } = {}) {
+  discover, mailbox = false, bindCommands, draftDirectory, ...options
+}: MainOptions & Pick<CliOwner, 'bindCommands' | 'draftDirectory'> & { discover?: CliDiscovery; mailbox?: boolean } = {}) {
   const input = resolvePiCliInput(args);
   // The CLI migrates global files and command directories before selecting
   // the session. Check project settings only for the selected, trusted cwd.
@@ -114,7 +132,7 @@ export async function runPiCli(args: string[], {
   const [{ setupCli }, { main }] = await preparePiCli();
   setupCli();
   const policy = { ...executionRetryPolicy };
-  const host: HostBinding = { transport: mailbox ? 'mailbox' : 'rpc', retries: true, bindCommands };
+  const host: CliOwner = { transport: mailbox ? 'mailbox' : 'rpc', retries: true, bindCommands, draftDirectory };
   launches.set(policy, { discover, host });
   try {
     await main(args, { ...options, extensionFactories: [policy, ...(options.extensionFactories ?? [])] });
@@ -129,7 +147,8 @@ export async function runPiCli(args: string[], {
 // command host never receives this capability.
 export async function runPiCommandCli(args: string[], discover: CliDiscovery,
   home?: {
-    promote: (binding: unknown, session: AgentSession) => Promise<string>;
+    directory: string;
+    promote: (binding: unknown, session: AgentSession) => Promise<void>;
     refresh: () => Promise<boolean>;
   }) {
   // The RPC host handles new/switch/fork on AgentSessionRuntime. Let Pi
@@ -157,6 +176,23 @@ export async function runPiCommandCli(args: string[], discover: CliDiscovery,
         else Reflect.deleteProperty(target, key);
       });
     }
+    const manager = session.sessionManager;
+    if (home) {
+      if (!manager.isPersisted() || manager.getSessionDir() !== home.directory) throw new Error('Unexpected draft storage');
+      // Pi holds setup entries in memory until a user or assistant message.
+      // Keep the draft's public view fileless and block that first write.
+      // Extensions can keep bound methods across the first send. Those
+      // references must observe promotion just like fresh lookups do.
+      const append = manager.appendMessage.bind(manager);
+      const file = manager.getSessionFile.bind(manager);
+      const directory = manager.getSessionDir.bind(manager);
+      replace(manager, 'appendMessage', message => {
+        if (!live && (message.role === 'user' || message.role === 'assistant')) return blocked();
+        return append(message);
+      });
+      replace(manager, 'getSessionFile', () => live ? file() : undefined);
+      replace(manager, 'getSessionDir', () => live ? directory() : '');
+    }
     // complete and completeSimple delegate to the corresponding stream.
     for (const key of ['stream', 'streamSimple', 'classify', 'generateImages'] as const) {
       replace(session.modelRuntime, key, blocked);
@@ -170,8 +206,8 @@ export async function runPiCommandCli(args: string[], discover: CliDiscovery,
     replace(session, 'prompt', async function (this: AgentSession, text, promptOptions) {
       const action = home && promptOptions?.source === 'rpc' ? decodeMailboxFrame(text) : undefined;
       if (home && (action?.kind === 'promote' || action?.kind === 'refresh')) {
-        const manager = this.sessionManager;
-        if (!this.isIdle || manager.isPersisted() || this.messages.some(message => message.role === 'user' || message.role === 'assistant')) {
+        if (!this.isIdle || this.sessionManager !== manager ||
+            this.messages.some(message => message.role === 'user' || message.role === 'assistant')) {
           throw new Error('Expected an idle draft');
         }
         if (action.kind === 'refresh') {
@@ -179,10 +215,10 @@ export async function runPiCommandCli(args: string[], discover: CliDiscovery,
           promptOptions?.preflightResult?.('handled');
           return;
         }
-        const directory = await home.promote(action.binding, this);
-        persistDraft(manager, directory);
-        release();
+        await home.promote(action.binding, this);
+        claimDraft(manager);
         live = true;
+        release();
         promptOptions?.preflightResult?.('handled');
         return;
       }
@@ -195,7 +231,7 @@ export async function runPiCommandCli(args: string[], discover: CliDiscovery,
   }
   try {
     await runPiCli(args, {
-      discover, mailbox: !!home, bindCommands: bind, extensionFactories: [guard],
+      discover, mailbox: !!home, draftDirectory: home?.directory, bindCommands: bind, extensionFactories: [guard],
     });
   } finally { release(); }
 }

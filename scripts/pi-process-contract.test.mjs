@@ -1304,7 +1304,8 @@ test('Provider refresh and Pi CLI use the same refreshed local model overlay', {
   const model = id => ({ id, contextWindow: 32000, maxTokens: 4096 });
   const provider = models => ({ baseUrl: 'http://127.0.0.1:1/v1', api: 'openai-completions', apiKey: 'fixture-key', models });
   writeFileSync(join(agent, 'models.json'), JSON.stringify({ providers: { 'overlay-audit': provider([model('dedicated')]) } }));
-  const writeSource = id => writeFileSync(source, `// Pi supports JSONC\n${JSON.stringify({ providers: { 'overlay-audit': provider([model(id)]) } })}`);
+  const writeSource = id => writeFileSync(source,
+    `\uFEFF// Pi supports JSONC\n{"providers": ${JSON.stringify({ 'overlay-audit': provider([model(id)]) })},}`);
   writeSource('first');
   // Managed execution replaces HOME; the explicit host path must still win.
   const env = { ...process.env, HOME: directory, USERPROFILE: directory, PI_CODING_AGENT_DIR: agent, PI_N_UPSTREAM_PI_MODELS: source,
@@ -1343,6 +1344,7 @@ test('Provider refresh and Pi CLI use the same refreshed local model overlay', {
     assert.ok(invalid.warning, 'invalid schema should produce the normal Pi warning');
     assert.ok(invalid.providers.length > 0, 'built-in providers remain available');
     writeFileSync(join(agent, 'models.json'), JSON.stringify({ providers: {} }));
+    assert.deepEqual(ids(await catalog()), ['second'], 'emptying the dedicated layer keeps the upstream catalog');
     writeFileSync(source, JSON.stringify({ providers: { 'overlay-audit': { models: 'invalid' } } }));
     const invalidUpstream = await catalog();
     assert.ok(invalidUpstream.warning, 'an invalid Pi schema must not be masked by dedicated settings');
@@ -1364,12 +1366,15 @@ test('execution sends requests to a model loaded from the Pi overlay', { timeout
   const agent = join(directory, 'agent');
   const source = join(directory, 'upstream.json');
   mkdirSync(agent);
-  writeFileSync(join(agent, 'models.json'), JSON.stringify({ providers: {} }));
-  let requestModel;
+  const overrides = models => ({ fresh: { samplingParams: { models } } });
+  writeFileSync(join(agent, 'models.json'), JSON.stringify({ providers: {
+    'overlay-execution': { modelOverrides: overrides(['old-route']) },
+  } }));
+  let payload;
   const server = createServer(async (request, response) => {
     const chunks = [];
     for await (const chunk of request) chunks.push(chunk);
-    requestModel = JSON.parse(Buffer.concat(chunks).toString()).model;
+    payload = JSON.parse(Buffer.concat(chunks).toString());
     const chunk = (delta, finish_reason) => ({ id: 'overlay', object: 'chat.completion.chunk', created: 1, model: 'fresh',
       choices: [{ index: 0, delta, finish_reason }] });
     response.writeHead(200, { 'content-type': 'text/event-stream' });
@@ -1380,6 +1385,7 @@ test('execution sends requests to a model loaded from the Pi overlay', { timeout
     writeFileSync(source, JSON.stringify({ providers: { 'overlay-execution': {
       baseUrl: `http://127.0.0.1:${server.address().port}/v1`, api: 'openai-completions', apiKey: 'fixture-key',
       models: [{ id: 'fresh', contextWindow: 32000, maxTokens: 4096 }],
+      modelOverrides: overrides(['preferred-route']),
     } } }));
     const child = spawn(process.execPath, [join(root, 'engine/entrypoint.mjs'), '--mode', 'rpc', '--no-session',
       '--no-context-files', '--no-extensions', '--no-skills', '--model', 'overlay-execution/fresh'], {
@@ -1400,7 +1406,8 @@ test('execution sends requests to a model loaded from the Pi overlay', { timeout
     child.stdin.write(`${JSON.stringify({ type: 'prompt', message: 'test overlay' })}\n`);
     await exit;
     lines.close();
-    assert.equal(requestModel, 'fresh');
+    assert.equal(payload.model, 'fresh');
+    assert.deepEqual(payload.models, ['preferred-route'], 'request fields named models are not provider catalogs');
   } finally {
     server.closeAllConnections();
     await new Promise(resolve => server.close(resolve));

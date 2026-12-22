@@ -592,6 +592,7 @@ pub(crate) fn project_event(state: &mut Snapshot, event: &Event) -> bool {
         | EventKind::SharedWorkspaceReviewRequested { .. }
         | EventKind::NodeInputBound { .. }
         | EventKind::SteersWithdrawn { .. }
+        | EventKind::MergerContinued { .. }
         | EventKind::QueueWithdrawalRecorded { .. } => {}
         EventKind::NodeMessaged { node, .. } => {
             // Passive input must not replace feedback/history directives,

@@ -58,6 +58,26 @@ export class ProviderAuthAdapter {
     this.getDeviceId = getDeviceId;
     this.getThinkingCapabilities = getThinkingCapabilities;
     this.jobs = new Map();
+    this.shutdown = new AbortController();
+    this.operations = new Set();
+  }
+
+  // Each request creates its own runtime. Retire it before reporting a
+  // result so catalog refreshes cannot outlive their credential owner.
+  async withRuntime(options, use) {
+    const signal = AbortSignal.any([options.signal, this.shutdown.signal]);
+    signal.throwIfAborted();
+    const operation = this.createRuntime({ ...options, signal }).then(async runtime => {
+      try {
+        signal.throwIfAborted();
+        return await use(runtime);
+      } finally {
+        await runtime.dispose();
+      }
+    });
+    this.operations.add(operation);
+    try { return await operation; }
+    finally { this.operations.delete(operation); }
   }
 
   async catalog(refresh = false) {
@@ -65,7 +85,11 @@ export class ProviderAuthAdapter {
     for (const p of disabled) {
       purgeEnvVarsForProvider(p);
     }
-    const runtime = await this.createRuntime({ allowModelNetwork: refresh, signal: AbortSignal.timeout(25000) });
+    return this.withRuntime({ allowModelNetwork: refresh, signal: AbortSignal.timeout(25000) },
+      runtime => this.readCatalog(runtime, disabled));
+  }
+
+  async readCatalog(runtime, disabled) {
     const available = new Set(
       runtime.getAvailableSnapshot()
         .filter(m => !disabled.has(m.provider))
@@ -137,20 +161,21 @@ export class ProviderAuthAdapter {
     // Return immediately; interactive upstream login continues while HTTP polls.
     job.task = (async () => {
       try {
-        const runtime = await this.createRuntime({ refreshOnCreate: false, signal: job.controller.signal });
-        const selected = runtime.getProviders().find(p => p.id === provider);
-        if (!selected || !(method === "oauth" ? selected.auth.oauth?.login : selected.auth.apiKey?.login)) throw new Error("unsupported");
-        const deviceId = typeof this.getDeviceId === "function" ? await this.getDeviceId() : randomUUID();
-        await runtime.login(provider, method, {
-          signal: job.controller.signal,
-          prompt: prompt => this.prompt(job, prompt),
-          notify: event => {
-            if (job.status !== "pending") return;
-            const safe = this.event(event);
-            if (safe) job.events = [...job.events.slice(-31), safe];
-          },
-        }, {
-          getDeviceId: () => deviceId,
+        await this.withRuntime({ refreshOnCreate: false, signal: job.controller.signal }, async runtime => {
+          const selected = runtime.getProviders().find(p => p.id === provider);
+          if (!selected || !(method === "oauth" ? selected.auth.oauth?.login : selected.auth.apiKey?.login)) throw new Error("unsupported");
+          const deviceId = typeof this.getDeviceId === "function" ? await this.getDeviceId() : randomUUID();
+          await runtime.login(provider, method, {
+            signal: job.controller.signal,
+            prompt: prompt => this.prompt(job, prompt),
+            notify: event => {
+              if (job.status !== "pending") return;
+              const safe = this.event(event);
+              if (safe) job.events = [...job.events.slice(-31), safe];
+            },
+          }, {
+            getDeviceId: () => deviceId,
+          });
         });
         job.status = "complete";
       } catch (error) {
@@ -233,9 +258,10 @@ export class ProviderAuthAdapter {
   async logout(provider) {
     if (typeof provider !== "string") throw new Error("Invalid provider.");
     if ([...this.jobs.values()].some(j => j.provider === provider && j.status === "pending")) throw new Error("Cancel the pending login first.");
-    const runtime = await this.createRuntime({ refreshOnCreate: false, signal: AbortSignal.timeout(25000) });
-    if (!runtime.getProviders().some(p => p.id === provider)) throw new Error("Unknown provider.");
-    await runtime.logout(provider, { signal: AbortSignal.timeout(25000) });
+    await this.withRuntime({ refreshOnCreate: false, signal: AbortSignal.timeout(25000) }, async runtime => {
+      if (!runtime.getProviders().some(p => p.id === provider)) throw new Error("Unknown provider.");
+      await runtime.logout(provider, { signal: AbortSignal.timeout(25000) });
+    });
     const disabled = loadDisabledProviders();
     disabled.add(provider);
     saveDisabledProviders(disabled);
@@ -260,12 +286,12 @@ export class ProviderAuthAdapter {
     }
   }
 
-  close() {
-    for (const job of this.jobs.values()) {
-      job.controller.abort();
-      clearTimeout(job.timer);
-      clearTimeout(job.cleanup);
-    }
+  async close() {
+    this.shutdown.abort();
+    const jobs = [...this.jobs.values()];
+    for (const job of jobs) job.controller.abort();
+    await Promise.allSettled([...this.operations, ...jobs.map(job => job.task)]);
+    for (const job of jobs) clearTimeout(job.cleanup);
     this.jobs.clear();
   }
 }

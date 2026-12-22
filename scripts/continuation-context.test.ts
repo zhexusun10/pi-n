@@ -3,7 +3,7 @@ import { test } from 'node:test';
 import workspacePolicy from '../engine/prompt-extension.ts';
 import { getHostManagers, type SessionManager as HostSessionManager } from '../engine/pi-compat.ts';
 import { transformMessages } from '../pi/packages/ai/src/api/transform-messages.ts';
-import { convertToLlm } from '../pi/packages/coding-agent/src/core/messages.ts';
+import { convertToLlm } from '../pi/packages/coding-agent/src/index.ts';
 
 const { SessionManager } = await getHostManagers();
 const marker = { role: 'custom', customType: 'pi-n-interrupted-continuation', content: [] };

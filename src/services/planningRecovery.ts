@@ -1,4 +1,7 @@
 import type { PlanningSummary, Snapshot } from "../types";
+import { plannerLogEnd, type PlannerBranch } from "../lib/plannerHistory";
+import type { PlannerQueue } from "./composerDrafts";
+import type { PlannerStreamState } from "./plannerStream";
 import { workspaceKey } from "./workspaceConversations";
 import { deduceRouteType } from "./executionRoute";
 
@@ -63,6 +66,33 @@ export function runningPlanningFromSnapshot(
   const route = deduceRouteType(snapshot);
   return { ...summary, ...planning, runId: snapshot.runId,
     planType: route === "undecided" ? planning?.planType ?? summary.planType : route };
+}
+
+/** Resolve the viewed queue, never the most recent historical log. A local
+ * revision must wait for its own admission: the snapshot may still describe
+ * the previous, settled turn. After navigation the running snapshot owns it. */
+export function resolvePlannerQueue(state: Snapshot, { stream, recovered, branch }: {
+  stream?: Pick<PlannerStreamState, "runId" | "planningId" | "recoveringPlanningId">;
+  recovered?: PlanningSummary | null;
+  branch?: PlannerBranch;
+}): PlannerQueue | undefined {
+  const { runId, planning } = state;
+  if (!runId?.trim() || runId.startsWith("pending-") || state.planType === "serial" || planning?.planType === "serial") return;
+  const running = planning?.status === "running" ? planning : undefined;
+  const planningId = stream ? stream.planningId : running?.planningId ?? recovered?.planningId;
+  if (typeof planningId !== "string" || !planningId.trim() || plannerLogEnd(branch, planningId) !== undefined) return;
+  if (stream && (stream.runId !== runId || (stream.recoveringPlanningId && stream.recoveringPlanningId !== planningId))) return;
+  if (planning?.runId && planning.runId !== runId) return;
+  if (recovered && (recovered.status !== "running" || recovered.planningId !== planningId ||
+      (recovered.runId && recovered.runId !== runId) || recovered.planType === "serial")) return;
+
+  // Only a snapshot claiming live work can corroborate (or contradict) an
+  // admission. A terminal summary for this exact attempt rules it out.
+  if (running || recovered || state.phase === "planning" || state.activityFacts?.plannerRunning) {
+    if (state.activityFacts?.plannerRunning === false || (state.planningId && state.planningId !== planningId)) return;
+    if (planning && (!running || planning.planningId !== planningId)) return;
+  } else if (planning?.planningId === planningId && planning.status) return;
+  return { runId, planningId };
 }
 
 export function planningRecoveryDelay(planningId: string | undefined, idleAttempts: number) {

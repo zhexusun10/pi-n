@@ -45,17 +45,7 @@ impl MergerTarget {
         Ok(target.revision)
     }
 
-    fn select(service: &Arc<Service>, request: &ControlRequest) -> ApiResult<Self> {
-        let ControlRequest {
-            node,
-            run_id,
-            execution_id,
-            ..
-        } = request;
-        let execution_id = execution_id
-            .as_deref()
-            .ok_or("Missing merger execution identity")?;
-        let runtime = service.runtime.lock()?;
+    fn select(service: &Service, runtime: &Runtime, previous: &Execution) -> ApiResult<Self> {
         if service.planning.load(Ordering::SeqCst) {
             return Err(ApiError::conflict("Wait for planning to finish"));
         }
@@ -64,17 +54,6 @@ impl MergerTarget {
                 "Wait for the published result to finish before messaging the merger",
             ));
         }
-        if run_id.as_deref() != Some(runtime.state.run_id.as_str()) {
-            return Err(ApiError::conflict("Run changed while messaging the merger"));
-        }
-        let target_node = node.as_deref().unwrap_or("merger");
-        let previous = runtime
-            .state
-            .mergers
-            .iter()
-            .find(|m| m.id == execution_id && (m.node == target_node || target_node == "merger"))
-            .cloned()
-            .ok_or_else(|| ApiError::missing("Merger execution not found in this Run"))?;
         if previous.status == "running" {
             return Err(ApiError::conflict("Steer the running merger instead"));
         }
@@ -93,7 +72,7 @@ impl MergerTarget {
                 "A newer merger attempt already exists for this node",
             ));
         }
-        Self::repair_revision(&runtime.state, &previous)?;
+        Self::repair_revision(&runtime.state, previous)?;
         // The publication writer/materializer owns the source directory
         // while its phase is active; never start a second writer there.
         if previous.node == "merger"
@@ -150,7 +129,7 @@ impl MergerTarget {
         };
         let exclusions = runtime.exclusions()?;
         Ok(Self {
-            previous,
+            previous: previous.clone(),
             config,
             exclusions,
             session_dir,
@@ -200,16 +179,16 @@ impl MergerTarget {
     fn reserve(
         &self,
         service: &Arc<Service>,
-        run_id: &str,
+        input: &Input,
         execution: &mut Execution,
-    ) -> ApiResult<(String, crate::process_control::OperationControl)> {
+    ) -> ApiResult<(String, crate::process_control::OperationControl, Snapshot)> {
         let Self {
             previous,
             source_direct,
             target_worktree,
             ..
         } = self;
-        let mut runtime = service.runtime.lock()?;
+        let mut runtime = input.runtime(service)?;
         if service.planning.load(Ordering::SeqCst) {
             return Err(ApiError::conflict("Wait for planning to finish"));
         }
@@ -217,9 +196,6 @@ impl MergerTarget {
             return Err(ApiError::conflict(
                 "Wait for the published result to finish before messaging the merger",
             ));
-        }
-        if runtime.state.run_id != run_id {
-            return Err(ApiError::conflict("Run changed while messaging the merger"));
         }
         if runtime
             .state
@@ -269,74 +245,54 @@ impl MergerTarget {
         }
         // The node or its directory may have been retried since selection.
         execution.revision = Self::repair_revision(&runtime.state, previous)?;
-        Ok(reserve_merger_continuation(&mut runtime, execution)?)
+        let (owner, reservation) = reserve_merger_continuation(&input.run_id, &execution.id)?;
+        // Persist the opening in the same transaction as the new writer.
+        // A failed append must leave neither a ghost attempt nor a receipt.
+        runtime.emit_outputs(vec![
+            EventKind::MergerStarted { execution: execution.clone() },
+            EventKind::MergerContinued {
+                execution_id: execution.id.clone(),
+                previous_execution_id: previous.id.clone(),
+                node: previous.node.clone(),
+                instruction: input.instruction.clone(),
+                request_id: input.request_id.clone(),
+                images: input.images.clone(),
+            },
+        ])?;
+        Ok((owner, reservation, runtime.state.clone()))
     }
 }
 
 impl ControlRequest {
-    pub(super) fn continue_merger(self, service: &Arc<Service>) -> ApiResult<Snapshot> {
-        let instruction = self
-            .instruction
-            .as_deref()
-            .ok_or("Enter a message for the merger")?;
-        if !crate::model::has_message_content(instruction, self.images.as_deref()) {
-            return Err("Enter a message for the merger".into());
+    pub(super) fn continue_merger(mut self, service: &Arc<Service>) -> ApiResult<Snapshot> {
+        if self.planning_id.is_some() {
+            return Err(ApiError::invalid("Inconsistent merger input owner"));
         }
-        if service.planning.load(Ordering::SeqCst) {
-            return Err(ApiError::conflict("Wait for planning to finish"));
-        }
-        let target = MergerTarget::select(service, &self)?;
-        let mut execution = target.execution()?;
-        let run_id = self.run_id.ok_or("Missing run identity")?;
-        let (merger_owner, reservation) = target.reserve(service, &run_id, &mut execution)?;
-        let id = execution.id.clone();
-        let MergerTarget {
-            previous,
-            config,
-            exclusions,
-            session_dir,
-            ..
-        } = target;
-        let images = self.images;
-        // Reservation precedes delivery, but every failure after reservation
-        // needs a terminal event, including errors before a worker is spawned.
-        let prepared = (|| -> ApiResult<Snapshot> {
-            let mut runtime = service.runtime.lock()?;
-            if runtime.state.run_id != run_id {
-                return Err(ApiError::conflict("Run changed while messaging the merger"));
+        let previous_id = self.execution_id.take().ok_or("Missing merger execution identity")?;
+        let node = self.node.take();
+        let input = Input::normalize(self)?;
+        let gate = input_gate(&input.run_id, false, &input.request_id)?;
+        let _guard = gate.lock()?;
+        let target = {
+            let runtime = input.runtime(service)?;
+            let previous = runtime.state.mergers.iter()
+                .find(|m| m.id == previous_id && node.as_ref().is_none_or(|n| n == &m.node))
+                .ok_or_else(|| ApiError::missing("Merger execution not found in this Run"))?;
+            // A retry remains valid after the new writer has already settled.
+            if input.node_recorded(&runtime.state, &previous.node, Some(&previous_id))? {
+                return Ok(runtime.state.clone());
             }
-            runtime.emit(EventKind::Steered {
-                execution_id: id.clone(),
-                node: previous.node.clone(),
-                instruction: instruction.trim().into(),
-                request_id: None,
-                images: images.clone(),
-            })?;
-            Ok(runtime.state.clone())
-        })();
-        let snapshot = match prepared {
-            Ok(snapshot) => snapshot,
-            Err(error) => {
-                if let Ok(mut runtime) = service.runtime.lock() {
-                    if runtime.state.run_id == run_id {
-                        let _ = runtime.emit(EventKind::MergerFailed {
-                            execution_id: id,
-                            error: ExecutionFailure::new(FailureKind::Persistence, error.message.clone()),
-                            output_bytes: 0,
-                            metrics: None,
-                        });
-                    }
-                }
-                return Err(error);
-            }
+            MergerTarget::select(service, &runtime, previous)?
         };
+        let mut execution = target.execution()?;
+        let (merger_owner, reservation, snapshot) = target.reserve(service, &input, &mut execution)?;
+        let id = execution.id.clone();
+        let MergerTarget { previous, config, exclusions, session_dir, .. } = target;
+        let Input { run_id, instruction: worker_instruction, images: worker_images, literal_slash, .. } = input;
         let worker_service = service.clone();
         let worker_execution = execution;
         let worker_previous = previous;
         let worker_config = config;
-        let worker_instruction = instruction.trim().to_owned();
-        let literal_slash = self.literal_slash.unwrap_or_default();
-        let worker_images = images;
         let spawned =
             thread::Builder::new()
                 .name("pi-n-merger".into())

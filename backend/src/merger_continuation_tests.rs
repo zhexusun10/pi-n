@@ -149,6 +149,47 @@ fn merger_continuation_external_attachment_never_touches_project_files() {
 }
 
 #[test]
+fn merger_continuation_receipt_survives_retry_and_never_becomes_a_steer() {
+    let (_temp, service, run, previous, _source) = setup("merge:task");
+    let id = Uuid::new_v4().to_string();
+    let send = |action: &str, node: &str, execution: &str, text: &str| {
+        control_with_request_id(
+            action.into(), Some(node.into()), Some(text.into()), Some(run.clone()),
+            Some(execution.into()), None, Some(id.clone()), &service,
+        )
+    };
+    let submit = || send("continue_merger", &previous.node, &previous.id, "repair");
+    assert!(send("continue_merger", "merger", &previous.id, "repair").is_err());
+    let started = submit().unwrap();
+    let current = &started.mergers.last().unwrap().id;
+    let check = |state: &Snapshot| {
+        assert_eq!(state.mergers.len(), 2);
+        assert_eq!(&state.mergers.last().unwrap().id, current);
+        let events: Vec<_> = state.prompt_submissions().collect();
+        assert_eq!(events.len(), 1);
+        assert!(matches!(&events[0].kind, EventKind::MergerContinued {
+            execution_id, previous_execution_id, request_id, instruction, ..
+        } if execution_id == current && previous_execution_id == &previous.id
+            && request_id == &id && instruction == "repair"));
+        assert!(events[0].kind.delivery().is_none());
+    };
+    check(&started);
+    check(&submit().unwrap());
+    wait_for_worker(&service);
+    check(&submit().unwrap());
+    assert!(send("continue_merger", &previous.node, &previous.id, "different").is_err());
+    assert!(send("continue_merger", &previous.node, current, "repair").is_err());
+    assert!(send("steer", &previous.node, current, "repair").is_err());
+    check(&service.runtime.lock().unwrap().store.load(&run).unwrap());
+    let result = search::search_conversations(&serde_json::json!({
+        "repository":previous.worktree, "query":"repair", "role":"user",
+    }), &service).unwrap();
+    assert_eq!(result.total_matches, 1);
+    assert_eq!(result.matches[0].source_kind, "merger");
+    assert_eq!(result.matches[0].execution_id.as_ref(), Some(current));
+}
+
+#[test]
 fn merger_continuation_recovery_is_atomic_with_completion_and_replays() {
     let (_temp, service, run, previous, _source) = setup("merge:task");
     let revision = service.runtime.lock().unwrap().state.nodes["task"].revision;
@@ -841,7 +882,9 @@ fn stop_node_named_like_merger_never_stops_parallel_target_and_reserved_merger_s
     };
     let (owner, _reservation) = {
         let mut runtime = service.runtime.lock().unwrap();
-        reserve_merger_continuation(&mut runtime, &pending_merger).unwrap()
+        let control = reserve_merger_continuation(&runtime.state.run_id, &pending_merger.id).unwrap();
+        runtime.emit(EventKind::MergerStarted { execution: pending_merger.clone() }).unwrap();
+        control
     };
     control(
         "stop_merger".into(), Some("merge:build".into()), None, Some(run.clone()),

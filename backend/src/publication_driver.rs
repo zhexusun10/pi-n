@@ -12,7 +12,8 @@ pub(super) fn merger_query(state: &Snapshot) -> String {
     // Keep the original prompt here, not search's cleaned display text.
     let requests: Vec<&str> = state.prompt_submissions().filter_map(|event| {
         let instruction = match &event.kind {
-            EventKind::Steered { instruction, .. }
+            EventKind::MergerContinued { instruction, .. }
+            | EventKind::Steered { instruction, .. }
             | EventKind::PlannerSteerSubmitted { instruction, .. } => instruction,
             _ => return None,
         };

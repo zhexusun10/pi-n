@@ -25,8 +25,11 @@ export async function runHomeSession(args: string[]) {
   const role = process.env.PI_N_MODE;
   const planner = role === 'planner';
   const initial = parsePiArgs(args);
-  if ((!planner && role !== 'node') || !initial.sessionId || initial.mode !== 'rpc' || !initial.noSession
-      || initial.projectTrustOverride !== (role === 'node')) throw new Error('Invalid home session');
+  const directory = initial.sessionDir;
+  if (!directory || !isAbsolute(directory) || (!planner && role !== 'node') || !initial.sessionId ||
+      initial.mode !== 'rpc' || !initial.noSession || initial.projectTrustOverride !== (role === 'node')) {
+    throw new Error('Invalid home session');
+  }
   clearRunBinding();
   if (!planner) process.env.PI_N_AGENT_KIND = 'serial';
   process.env.PI_N_EXECUTION_KIND = 'source';
@@ -66,6 +69,7 @@ export async function runHomeSession(args: string[]) {
       },
     };
   }, {
+    directory,
     async refresh() {
       const next = await resources.refreshPaths();
       if (catalogStamp(next) === stamp) return false;
@@ -77,7 +81,7 @@ export async function runHomeSession(args: string[]) {
       // --offline was only for discovery; the Run inherits the original policy.
       if (offline === undefined) delete process.env.PI_OFFLINE;
       else process.env.PI_OFFLINE = offline;
-      if (task.sessionId !== session.sessionId || !task.sessionDir || !isAbsolute(task.sessionDir)
+      if (task.sessionId !== session.sessionId || task.sessionDir !== directory
           || task.sessionId !== process.env.PI_N_ACTIVE_RUN_ID || task.noSession
           || task.projectTrustOverride !== initial.projectTrustOverride
           || task.model !== `${session.model?.provider}/${session.model?.id}`) {
@@ -97,7 +101,6 @@ export async function runHomeSession(args: string[]) {
         throw new Error('Only a fresh Direct Run may adopt this session');
       }
       bindBashOutputDirectory(task);
-      return task.sessionDir;
     },
   });
 }

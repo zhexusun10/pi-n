@@ -44,6 +44,13 @@ test('configuring the agent directory creates an empty models.json without copyi
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 
+// The process contract exercises Pi's real models.json parser. This suite
+// isolates the overlay's precedence, filesystem and snapshot behavior.
+function loadProviders(path) {
+  try { return JSON.parse(readFileSync(path, 'utf8')).providers; }
+  catch { return undefined; }
+}
+
 test('model overlay refreshes Pi models, preserves dedicated entries and backs up the original', async () => {
   const root = mkdtempSync(join(tmpdir(), 'pi-n-model-overlay-'));
   const saved = process.env.PI_N_ISOLATED_PI_MODELS;
@@ -61,29 +68,46 @@ test('model overlay refreshes Pi models, preserves dedicated entries and backs u
       { id: 'same', name: 'new' }, { id: 'added' }
     ] } } };
     writeFileSync(source, JSON.stringify(upstream));
-    const firstPath = await prepareModelOverlay(agent, JSON.parse, { source });
+    for (const changed of [target, source]) {
+      const original = readFileSync(changed, 'utf8');
+      const selected = await prepareModelOverlay(agent, path => {
+        const providers = loadProviders(path);
+        if (path === changed) writeFileSync(changed, original + ' ');
+        return providers;
+      }, { source });
+      assert.equal(selected, changed, 'a concurrent edit keeps the original file in charge of diagnostics');
+      assert.equal(existsSync(join(agent, 'models.json.pi-n-backup')), false);
+      writeFileSync(changed, original);
+    }
+    const firstPath = await prepareModelOverlay(agent, loadProviders, { source });
     const first = JSON.parse(readFileSync(firstPath, 'utf8'));
-    assert.equal(await prepareModelOverlay(agent, JSON.parse, { source }), firstPath, 'unchanged refresh reuses its private snapshot');
+    assert.equal(await prepareModelOverlay(agent, loadProviders, { source }), firstPath, 'unchanged refresh reuses its private snapshot');
     assert.equal(first.providers.shared.apiKey, 'dedicated-key');
     assert.deepEqual(first.providers.shared.models, [{ id: 'dedicated' }, { id: 'same', name: 'new' }, { id: 'added' }]);
     assert.deepEqual(first.providers.private, dedicated.providers.private);
     assert.deepEqual(JSON.parse(readFileSync(target, 'utf8')), dedicated);
     assert.deepEqual(JSON.parse(readFileSync(join(agent, 'models.json.pi-n-backup'), 'utf8')), dedicated);
-    assert.equal(await prepareModelOverlay(agent, JSON.parse, { source: target }), undefined, 'same file must not overlay itself');
-    assert.equal(await prepareModelOverlay(agent, JSON.parse, { source: join(root, 'missing') }), undefined);
-    assert.equal(await prepareModelOverlay(agent, JSON.parse, { source, validate: async path => path !== target }), target,
+    assert.equal(await prepareModelOverlay(agent, loadProviders, { source: target }), undefined, 'same file must not overlay itself');
+    assert.equal(await prepareModelOverlay(agent, loadProviders, { source: join(root, 'missing') }), undefined);
+    assert.equal(await prepareModelOverlay(agent, path => path === target ? undefined : loadProviders(path), { source }), target,
       'schema failure must select the original bad file for Pi diagnostics');
     const empty = join(root, 'empty-agent');
     mkdirSync(empty);
-    assert.equal(await prepareModelOverlay(empty, JSON.parse, { source }), source, 'source alone is loaded directly');
+    assert.equal(await prepareModelOverlay(empty, loadProviders, { source }), source, 'source alone is loaded directly');
     writeFileSync(join(empty, 'models.json'), '{\n  "providers": {}\n}\n');
-    assert.equal(await prepareModelOverlay(empty, JSON.parse, { source }), source, 'default empty target does not trigger merge or backup');
+    assert.equal(await prepareModelOverlay(empty, loadProviders, { source }), source, 'default empty target does not trigger merge or backup');
+    const edited = await prepareModelOverlay(empty, path => {
+      const providers = loadProviders(path);
+      writeFileSync(path, JSON.stringify(dedicated));
+      return providers;
+    }, { source });
+    assert.equal(edited, join(empty, 'models.json'), 'an edit while loading the empty default must remain visible');
     assert.equal(existsSync(join(empty, 'models.json.pi-n-backup')), false);
-    assert.deepEqual(await overlayRuntimeOptions({ modelsPath: join(root, 'explicit.json') }, agent, JSON.parse),
+    assert.deepEqual(await overlayRuntimeOptions({ modelsPath: join(root, 'explicit.json') }, agent, loadProviders),
       { modelsPath: join(root, 'explicit.json') }, 'explicit model paths must not be replaced');
     upstream.providers.shared.models[0].name = 'refreshed';
     writeFileSync(source, JSON.stringify(upstream));
-    const refreshed = JSON.parse(readFileSync(await prepareModelOverlay(agent, JSON.parse, { source }), 'utf8'));
+    const refreshed = JSON.parse(readFileSync(await prepareModelOverlay(agent, loadProviders, { source }), 'utf8'));
     assert.equal(refreshed.providers.shared.models.find(m => m.id === 'same').name, 'refreshed');
     // In Pi 1.11 a provider can use one ID for several model types.
     const image = { type: 'image', id: 'same', api: 'openrouter-images' };
@@ -92,14 +116,14 @@ test('model overlay refreshes Pi models, preserves dedicated entries and backs u
     writeFileSync(target, JSON.stringify(dedicated));
     upstream.providers.shared.models = [{ type: 'chat', id: 'same', name: 'new' }, { ...image, name: 'preferred' }];
     writeFileSync(source, JSON.stringify(upstream));
-    const typed = JSON.parse(readFileSync(await prepareModelOverlay(agent, JSON.parse, { source }), 'utf8'));
+    const typed = JSON.parse(readFileSync(await prepareModelOverlay(agent, loadProviders, { source }), 'utf8'));
     assert.deepEqual(typed.providers.shared.models, [{ id: 'dedicated' }, classifier, ...upstream.providers.shared.models]);
     process.env.PI_N_ISOLATED_PI_MODELS = '1';
-    assert.equal(await prepareModelOverlay(agent, JSON.parse, { source }), undefined);
-    assert.deepEqual(await overlayRuntimeOptions({ modelsPath: null }, agent, JSON.parse), { modelsPath: null });
+    assert.equal(await prepareModelOverlay(agent, loadProviders, { source }), undefined);
+    assert.deepEqual(await overlayRuntimeOptions({ modelsPath: null }, agent, loadProviders), { modelsPath: null });
     delete process.env.PI_N_ISOLATED_PI_MODELS;
     writeFileSync(source, '{bad');
-    assert.equal(await prepareModelOverlay(agent, JSON.parse, { source }), source, 'Pi receives the malformed file and reports its own warning');
+    assert.equal(await prepareModelOverlay(agent, loadProviders, { source }), source, 'Pi receives the malformed file and reports its own warning');
     assert.deepEqual(JSON.parse(readFileSync(target, 'utf8')), dedicated);
   } finally {
     if (saved === undefined) delete process.env.PI_N_ISOLATED_PI_MODELS;
@@ -169,11 +193,11 @@ test('model overlay handles symlinked default modelsPath and recovers from remov
     process.env.PI_N_UPSTREAM_PI_MODELS = source;
     const { symlinkSync } = await import('node:fs');
     symlinkSync(agent, agentLink, process.platform === 'win32' ? 'junction' : 'dir');
-    const overlaid = await overlayRuntimeOptions({ modelsPath: join(agentLink, 'models.json') }, agent, JSON.parse);
+    const overlaid = await overlayRuntimeOptions({ modelsPath: join(agentLink, 'models.json') }, agent, loadProviders);
     assert.notEqual(overlaid.modelsPath, join(agentLink, 'models.json'), 'symlinked default path still receives overlay');
     const mergedDir = join(overlaid.modelsPath, '..');
     rmSync(mergedDir, { recursive: true, force: true });
-    const recreated = await prepareModelOverlay(agent, JSON.parse, { source });
+    const recreated = await prepareModelOverlay(agent, loadProviders, { source });
     assert.equal(existsSync(recreated), true, 'removed temp overlay directory is recreated cleanly');
   } finally {
     if (saved === undefined) delete process.env.PI_N_ISOLATED_PI_MODELS;
@@ -201,7 +225,7 @@ test('model overlay merges inherited prototype property names safely', async () 
         constructor: { models: [{ id: 'upstream-constructor' }] },
       },
     }));
-    const mergedPath = await prepareModelOverlay(agent, JSON.parse, { source });
+    const mergedPath = await prepareModelOverlay(agent, loadProviders, { source });
     const merged = JSON.parse(readFileSync(mergedPath, 'utf8'));
     assert.deepEqual(merged.providers.toString, { models: [{ id: 'upstream-toString' }] });
     assert.deepEqual(merged.providers.constructor, { models: [{ id: 'upstream-constructor' }] });

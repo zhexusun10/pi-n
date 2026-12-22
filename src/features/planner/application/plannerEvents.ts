@@ -10,6 +10,7 @@ interface PlannerEventTarget {
   deleted(runId: string): boolean;
   canPreview(): boolean;
   confirm(runId: string, repository?: string): void;
+  attemptAdmitted(runId: string, planningId: string): void;
   started(runId: string, foreground: boolean): void;
   setRoute(mode: PlanMode): void;
   updateStream(update: StreamUpdate): void;
@@ -46,6 +47,9 @@ export function createPlannerEventHandler(target: PlannerEventTarget, revisionId
         target.confirm(event.runId);
         target.started(event.runId, target.current());
       }
+      // A Run-only receipt can later acquire a live attempt. Detached
+      // admissions still own their optimistic message and any pending Stop.
+      if (event.planningId) target.attemptAdmitted(event.runId, event.planningId);
       if (event.planningId && target.current()) {
         target.updateStream(prev => ({ ...prev, runId: event.runId, planningId: event.planningId }));
       }

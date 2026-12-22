@@ -1,8 +1,10 @@
-import { t } from "../i18n";
+import { localizeError, t } from "../i18n";
 import { useCallback, useState, type Dispatch, type RefObject, type SetStateAction } from "react";
 import type { Snapshot, PlanRouteType, PlanMode, ChatMessage, ImageAttachment, FileAttachment, ChatMessageVersion } from "../types";
 import { parseMessageAttachmentsAndText } from "../utils/attachmentUtils";
 import { extractLeadingAttachmentPrefix, prependAttachmentPrefix } from "../utils/attachmentPath";
+import { CompletedWithoutResultError, hasUnknownOutcome } from "../services/apiErrors";
+import { indexExecutionEvents, mergerContinuationReceipt } from "../services/executionIndex";
 import { runtimeService } from "../services/runtime";
 import {
   branchEditedMessageEntries, executionIdForMessage,
@@ -105,7 +107,7 @@ export function useConversationEdits({
       if (!isCurrent()) return false;
       if (merger) {
         const next = snapshot.mergers?.filter(item => item.node === merger.node).at(-1);
-        if (next && next.id !== merger.id) setSelectedMergerId(next.id);
+        if (next?.id === merger.id) setSelectedMergerId(next.id);
       }
       return true;
     };
@@ -167,6 +169,60 @@ export function useConversationEdits({
       return false;
     }
 
+    // An edit and a version selection send the same kind of Merger input.
+    // Capture the predecessor before preflight and never retry a lost write.
+    const sendMergerEdit = async (edit: ChatMessage) => {
+      const merger = mergerExecutionById ?? state.mergers?.filter(m => m.node === currentMergerNode).at(-1);
+      if (!merger) {
+        setError(t("无法定位这条消息对应的 Pi 会话。请重新加载对话后重试。"));
+        return false;
+      }
+      const running = merger.status === "running";
+      if (!running && merger.status !== "failed") {
+        setError(t("merger 已结束，只能查看执行记录"));
+        return false;
+      }
+      const owner = { runId: state.runId, node: merger.node, executionId: merger.id };
+      const requestId = createUuid();
+      const submission = running ? newExecutionSteer(edit, merger.id, requestId)
+        : { ...withoutSteerIdentity(edit), steerRequestId: requestId };
+      try {
+        if (!await requireEditRepository()) return false;
+        let receipt: Snapshot;
+        let readFailure: unknown;
+        try {
+          receipt = await runtimeService.control(running ? "steer" : "continue_merger", {
+            ...owner, requestId, instruction: edit.text, images: edit.images,
+            literalSlash: edit.text.startsWith("/") || undefined,
+          });
+          if (receipt?.runId !== owner.runId) throw new CompletedWithoutResultError();
+        } catch (error) {
+          if (!(error instanceof CompletedWithoutResultError) && !hasUnknownOutcome(error)) throw error;
+          readFailure = error;
+          receipt = await runtimeService.snapshotForRun(owner.runId).catch(() => { throw error; });
+          if (receipt.runId !== owner.runId) throw error;
+        }
+        const index = indexExecutionEvents(receipt.events);
+        const sent = running ? index.lookup(submission) : mergerContinuationReceipt(receipt, owner, submission);
+        if (readFailure && !sent) throw readFailure;
+        const status = sent && index.receiptFor(sent);
+        if (status?.status === "failed") {
+          return reportEditError(status.error ? t("提交失败：{0}", localizeError(status.error)) : t("提交失败"));
+        }
+        if (!acceptReceipt(receipt)) return false;
+        const latest = receipt.mergers?.filter(m => m.node === owner.node).at(-1);
+        const acceptedId = running ? owner.executionId : sent?.execution_id;
+        if (acceptedId && latest?.id !== acceptedId) {
+          // A replay can acknowledge an earlier writer. Leave its successor alone.
+          cancelEdit();
+          return true;
+        }
+        // A continuation already has its opening on the new execution.
+        if (running) setSessionEntries(prev => [...(prev.length ? prev : effectiveMessages), submission]);
+        return await finishAcceptedEdit(receipt, !running && latest?.id !== merger.id ? latest : undefined);
+      } catch (error) { return reportEditError(error); }
+    };
+
     // Choosing an existing version activates that Pi tree branch. It must not
     // be represented as another user edit, otherwise 2/2 would become 3/3.
     if (selectedVersion !== undefined) {
@@ -179,51 +235,8 @@ export function useConversationEdits({
       if (!selectedText && !selectedVersionData.images?.length) return false;
 
       if (isMergerMessage) {
-        const mergerTargetNode = targetMsg.node && (targetMsg.node === "merger" || targetMsg.node.startsWith("merge:"))
-          ? targetMsg.node
-          : (mergerExecutionById?.node ?? currentMergerNode ?? "merger");
-        const targetMerger = mergerExecutionById
-          ?? (state.mergers ?? []).filter(m => m.node === mergerTargetNode).at(-1)
-          ?? (state.mergers ?? []).find(m => m.id === selectedMergerId);
-
-        if (!targetMerger) {
-          setError(t("无法定位这条消息对应的 Pi 会话。请重新加载对话后重试。"));
-          return false;
-        }
-        const running = targetMerger.status === "running";
-        if (!running && targetMerger.status !== "failed") {
-          setError(t("merger 已结束，只能查看执行记录"));
-          return false;
-        }
-        let selectedMessage: ChatMessage = withoutSteerIdentity({
-          ...targetMsg,
-          text: selectedText,
-          images: selectedVersionData.images,
-          currentVersionIndex: selectedVersion,
-          delivery: undefined,
-          executionId: undefined,
-        });
-        const requestId = createUuid();
-        if (running) selectedMessage = newExecutionSteer(selectedMessage, targetMerger.id, requestId);
-        try {
-          if (!await requireEditRepository()) return false;
-          const receipt = await runtimeService.control(running ? "steer" : "continue_merger", {
-            runId: state.runId,
-            node: targetMerger.node,
-            executionId: targetMerger.id,
-            instruction: selectedText,
-            literalSlash: selectedText.startsWith("/") || undefined,
-            images: selectedVersionData.images,
-            requestId,
-          });
-          if (!acceptReceipt(receipt)) return false;
-          // The continuation opening is already recorded by its new execution.
-          // Only a live Steer has a new local request to reconcile.
-          if (running) setSessionEntries(prev => [...(prev.length ? prev : effectiveMessages), selectedMessage]);
-          return await finishAcceptedEdit(receipt, targetMerger);
-        } catch (error) {
-          return reportEditError(error);
-        }
+        return sendMergerEdit({ ...targetMsg, text: selectedText, images: selectedVersionData.images,
+          currentVersionIndex: selectedVersion });
       }
 
       const selectedNode = state.graph.nodes.find((item) => item.id === selected);
@@ -402,52 +415,11 @@ export function useConversationEdits({
     }
 
     if (isMergerMessage) {
-      const mergerTargetNode = targetMsg.node && (targetMsg.node === "merger" || targetMsg.node.startsWith("merge:"))
-        ? targetMsg.node
-        : (mergerExecutionById?.node ?? currentMergerNode ?? "merger");
-      const targetMerger = mergerExecutionById
-        ?? (state.mergers ?? []).filter(m => m.node === mergerTargetNode).at(-1)
-        ?? (state.mergers ?? []).find(m => m.id === selectedMergerId);
-
-      if (!targetMerger) {
-        setError(t("无法定位这条消息对应的 Pi 会话。请重新加载对话后重试。"));
-        return false;
-      }
-      const running = targetMerger.status === "running";
-      if (!running && targetMerger.status !== "failed") {
-        setError(t("merger 已结束，只能查看执行记录"));
-        return false;
-      }
-
-      const baseEntries = sessionEntries.length > 0 ? sessionEntries : effectiveMessages;
-      const requestId = createUuid();
       const { updatedMsg } = branchEditedMessageEntries(
-        baseEntries, targetMsg, backendGoal, parsedExisting.attachments,
-        msg => running ? newExecutionSteer(msg, targetMerger.id, requestId) : withoutSteerIdentity({
-          ...msg, delivery: undefined, executionId: undefined,
-        }),
-        nextImages,
+        sessionEntries.length ? sessionEntries : effectiveMessages, targetMsg, backendGoal, parsedExisting.attachments,
+        withoutSteerIdentity, nextImages,
       );
-
-      return run(async () => {
-        try {
-          if (!await requireEditRepository()) return false;
-          const receipt = await runtimeService.control(running ? "steer" : "continue_merger", {
-            runId: state.runId,
-            node: targetMerger.node,
-            executionId: targetMerger.id,
-            instruction: backendGoal,
-            literalSlash: backendGoal.startsWith("/") || undefined,
-            images: nextImages,
-            requestId,
-          });
-          if (!acceptReceipt(receipt)) return false;
-          if (running) setSessionEntries(prev => [...(prev.length ? prev : effectiveMessages), updatedMsg]);
-          return await finishAcceptedEdit(receipt, targetMerger);
-        } catch (error) {
-          return reportEditError(error);
-        }
-      });
+      return run(() => sendMergerEdit(updatedMsg));
     }
 
     const { updatedMsg, previousEntries } = branchEditedMessageEntries(

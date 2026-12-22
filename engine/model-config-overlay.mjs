@@ -34,33 +34,32 @@ function modelKey(model) {
   if (typeof model?.id === 'string') return JSON.stringify([model.type ?? 'chat', model.id]);
 }
 
-function merge(base, preferred, key = '') {
-  if (key === 'models' && Array.isArray(base) && Array.isArray(preferred)) {
-    const keys = new Set(preferred.map(modelKey).filter(key => key !== undefined));
-    return [...base.filter(model => !keys.has(modelKey(model))), ...preferred];
+function mergeProvider(base, preferred) {
+  const result = merge(base, preferred);
+  // Only providers.<id>.models is a catalog. A request field such as
+  // samplingParams.models is an ordered routing preference, replaced as a unit.
+  if (Array.isArray(base?.models) && Array.isArray(preferred?.models)) {
+    const keys = new Set(preferred.models.map(modelKey).filter(key => key !== undefined));
+    result.models = [...base.models.filter(model => !keys.has(modelKey(model))), ...preferred.models];
   }
+  return result;
+}
+
+function merge(base, preferred, mergeChild = merge) {
   if (base && preferred && typeof base === 'object' && typeof preferred === 'object'
       && !Array.isArray(base) && !Array.isArray(preferred)) {
     const result = { ...base };
     for (const [name, value] of Object.entries(preferred)) {
       const baseValue = Object.hasOwn(base, name) ? base[name] : undefined;
-      Object.defineProperty(result, name, { value: merge(baseValue, value, name), enumerable: true, configurable: true, writable: true });
+      Object.defineProperty(result, name, { value: mergeChild(baseValue, value), enumerable: true, configurable: true, writable: true });
     }
     return result;
   }
   return preferred;
 }
 
-function isEmptyModelsConfig(value) {
-  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
-  if (!Object.keys(value).every(key => key === 'providers' || key === '$schema')) return false;
-  const providers = value.providers;
-  return !!providers && typeof providers === 'object' && !Array.isArray(providers)
-    && Object.keys(providers).length === 0;
-}
-
 /** Prepare a private, process-local model overlay. The source files are never modified. */
-export async function prepareModelOverlay(agentDir, parse, options = {}) {
+export async function prepareModelOverlay(agentDir, loadProviders, options = {}) {
   if (process.env.PI_N_ISOLATED_PI_MODELS === '1') return undefined;
   const source = options.source || process.env.PI_N_UPSTREAM_PI_MODELS || join(homedir(), '.pi', 'agent', 'models.json');
   const target = join(agentDir, 'models.json');
@@ -77,22 +76,16 @@ export async function prepareModelOverlay(agentDir, parse, options = {}) {
   try { targetReal = realpathSync(target); } catch { return target; }
   if (samePath(sourceReal, targetReal)) return undefined;
 
-  // On malformed JSON let Pi report its usual warning and continue serving
-  // built-ins. Never let a valid file mask errors in the other file.
-  let local, upstream;
-  try { local = parse(targetContent); } catch { return target; }
-  // A default empty Pi^n models.json has nothing to merge or back up.
-  if (isEmptyModelsConfig(local)) return source;
-  try { upstream = parse(sourceContent); } catch { return source; }
-  // Pi must validate both layers separately: merging first could hide an
-  // invalid field or a missing required property behind the other layer.
-  if (options.validate) {
-    if (!(await options.validate(target))) return target;
-    if (!(await options.validate(source))) return source;
-    // Avoid merging bytes different from those Pi validated during concurrent edits.
-    try { if (readFileSync(target, 'utf8') !== targetContent) return target; } catch { return target; }
-    try { if (readFileSync(source, 'utf8') !== sourceContent) return source; } catch { return source; }
-  }
+  // Pi loads and validates each file independently. On errors give the
+  // runtime the original file so its diagnostics retain the user's path.
+  const local = await loadProviders(target);
+  if (!local) return target;
+  const upstream = Object.keys(local).length ? await loadProviders(source) : undefined;
+  // A user may have filled in even a default empty file while Pi was reading.
+  // Recheck before choosing the sole layer or backing up a merged pair.
+  try { if (readFileSync(target, 'utf8') !== targetContent) return target; } catch { return target; }
+  if (!upstream) return source;
+  try { if (readFileSync(source, 'utf8') !== sourceContent) return source; } catch { return source; }
 
   // Keep a one-time copy of the old Windows snapshot before introducing an
   // overlay. Never replace an existing backup or rewrite user configuration.
@@ -102,13 +95,13 @@ export async function prepareModelOverlay(agentDir, parse, options = {}) {
     chmodSync(backup, 0o600);
   } catch (error) { if (error.code !== 'EEXIST') throw error; }
 
-  return temporaryModelsPath(JSON.stringify(merge(local, upstream)));
+  return temporaryModelsPath(JSON.stringify({ providers: merge(local, upstream, mergeProvider) }));
 }
 
 /** Retarget only Pi's default agent models file, not explicitly supplied files. */
-export async function overlayRuntimeOptions(options, agentDir, parse, validate) {
+export async function overlayRuntimeOptions(options, agentDir, loadProviders) {
   const defaultPath = join(agentDir, 'models.json');
   if (options.modelsPath === null || (options.modelsPath && !samePath(options.modelsPath, defaultPath))) return options;
-  const modelsPath = await prepareModelOverlay(agentDir, parse, { validate });
+  const modelsPath = await prepareModelOverlay(agentDir, loadProviders);
   return modelsPath ? { ...options, modelsPath, modelsStorePath: options.modelsStorePath ?? join(agentDir, 'models-store.json') } : options;
 }

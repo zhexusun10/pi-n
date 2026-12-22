@@ -12,7 +12,7 @@ import { scrubModelShellEnvironment } from '../engine/launch-binding.mjs';
 import workspacePolicy, { createWorkspacePolicy } from '../engine/prompt-extension.ts';
 import { loadExtensions } from '../pi/packages/coding-agent/src/core/extensions/loader.ts';
 import { buildSystemPrompt, normalizeBuildSystemPromptOptions } from '../pi/packages/coding-agent/src/core/system-prompt.ts';
-import { getShellConfig } from '../pi/packages/coding-agent/src/utils/shell.ts';
+import { getShellConfig } from '../pi/packages/coding-agent/src/index.ts';
 
 const root = resolve('.');
 const builtins = (...names: string[]) => names.map(name => ({ name, sourceInfo: { source: 'builtin' } }));

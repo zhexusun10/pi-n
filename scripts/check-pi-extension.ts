@@ -3,18 +3,19 @@ import { execFileSync } from "node:child_process";
 import fs, { mkdtempSync, readFileSync, writeFileSync, rmSync, chmodSync, symlinkSync, mkdirSync, realpathSync, readdirSync } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import { Value } from "typebox/value";
-import { DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, formatSize } from "../pi/packages/coding-agent/src/core/tools/truncate.ts";
 import { tmpdir } from "node:os";
 import { basename, dirname, resolve, join } from "node:path";
 import { loadExtensions } from "../pi/packages/coding-agent/src/core/extensions/loader.ts";
 import { buildSystemPrompt, normalizeBuildSystemPromptOptions } from "../pi/packages/coding-agent/src/core/system-prompt.ts";
-import { createBashToolDefinition } from "../pi/packages/coding-agent/src/core/tools/bash.ts";
+import {
+  createBashToolDefinition, createReadToolDefinition, createWriteToolDefinition, createEditToolDefinition,
+  DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, formatSize, type ExtensionContext,
+} from "../pi/packages/coding-agent/src/index.ts";
 import { convertResponsesTools } from "../pi/packages/ai/src/api/openai-responses-shared.ts";
-import { validateToolArguments } from "../pi/packages/ai/src/utils/validation.ts";
-import { runToolCall } from "../pi/packages/agent/src/agent-loop.ts";
+import { validateToolArguments } from "../pi/packages/ai/src/index.ts";
+import { runToolCall } from "../pi/packages/agent/src/index.ts";
 import { plannerNodeEdits, plannerEdgeEdits } from "../src/lib/plannerGraphEdits.ts";
 import { applyPlannerNodeEditsToState, applyPlannerEdgeEditsToState, applyPlannerGraphEditsToState } from "../src/services/plannerStream.ts";
-import type { ExtensionContext } from "../pi/packages/coding-agent/src/core/extensions/types.ts";
 
 const source = process.cwd();
 const root = realpathSync(mkdtempSync(join(tmpdir(), "pi-n-extension-")));
@@ -1908,9 +1909,6 @@ fn main() {
   const workerPrompt = buildSystemPrompt(workerOptions);
   assert.doesNotMatch(workerPrompt, /Use project-root-relative paths|node task handoffs|generated configuration/,
     "Serial is the ordinary source-project Pi prompt, not a mapped execution");
-  const { createReadToolDefinition } = await import("../pi/packages/coding-agent/src/core/tools/read.ts");
-  const { createWriteToolDefinition } = await import("../pi/packages/coding-agent/src/core/tools/write.ts");
-  const { createEditToolDefinition } = await import("../pi/packages/coding-agent/src/core/tools/edit.ts");
   const builtins = new Map([
     ["read", createReadToolDefinition(repository)],
     ["write", createWriteToolDefinition(repository)],

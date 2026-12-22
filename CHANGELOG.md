@@ -7,14 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.8.7] - 2026-12-22
+
 ### Changed
 
+- Home extension commands and the first message share one Pi session. Pi now chooses the transcript filename and saves the command state with the first message.
 - Upgraded the bundled Pi runtime and model catalog from 1.10.0 to 1.11.0. The catalog adds Claude Opus 5.6, Claude Sonnet 5.6 and Gemini Helium. If a saved model is no longer listed (for example, GPT-5 on OpenAI or Azure), choose another model in Settings.
 - Pi file tools now treat a leading `@` and Unicode spaces as part of the file name. Use plain paths in tool calls. ACP approvals, write results and replay follow the same spelling.
 
 ### Fixed
 
-- Merging Pi and Pi^n `models.json` files now keeps chat, image and classifier models with the same provider and ID separate.
+- A Direct retry can reuse the Home draft after a stop before the first message. Extensions that saved the session path getters at startup see the transcript after the first send.
+- Editing a late Code Mode model response no longer changes the token count or cost recorded for that call.
+- Stopping a Planner revision or a running Direct turn now targets the attempt shown when you clicked Stop. An earlier Stop can no longer interrupt a later turn.
+- Editing an inherited node conversation again keeps the remaining messages editable after the repaired session resumes.
+- A lost Merger follow-up response no longer duplicates the message. Retrying the same request recovers its original execution.
+- Model discovery and sign-in now release their temporary Pi runtimes and wait for pending credential writes before the provider host exits.
+- Merging Pi and Pi^n `models.json` files now keeps chat, image and classifier models with the same provider and ID separate. A routing list in `samplingParams.models` replaces the previous list without carrying over stale routes.
 - Recalling or sending a queued message keeps the right entry and attachments even when identical messages appear in both Steer and Queue or an extension posts during recall.
 - Desktop Retry reconnects live updates even when the restarted backend reuses its port. Late updates from the old connection no longer trigger completion notifications.
 - Recovering an interrupted Planner response keeps your message with its original reply, even if the same conversation already has a newer revision.
@@ -44,7 +53,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Recalling a message keeps repeated text and image messages attached to the right execution, including when replaying older conversations without request IDs.
 - Reloading project extensions after changing the Harness default keeps the current session’s Code Mode selection. New commands and skills still appear on reload.
 - Editing a reviewer follow-up blocked during workspace preparation now keeps earlier replies, even to an identical question, without reopening the review or rerunning dependent tasks.
-- The composer now loads the model picker on demand. You can retry a failed download without losing your draft, and switching Runs closes the picker.
+- The home screen defers loading Planner message cards until you open a conversation. The composer now loads the model picker on demand. You can retry a failed download without losing your draft, and switching Runs closes the picker.
 
 ## [2.8.6] - 2026-12-21
 
@@ -2713,7 +2722,8 @@ Baseline release. The changelog is restarted from the current codebase at v1.1.0
   - **Configurable**: Can be toggled on/off in Settings (`postTaskReview`, enabled by default).
   - **Loop engineering**: When combined with Auto Approve, creates a robust, closed-loop engineering cycle that autonomously plans, executes, verifies, and iterates until the Planner concludes.
 
-[Unreleased]: https://github.com/zhexusun10/pi-n/compare/v2.8.6...HEAD
+[Unreleased]: https://github.com/zhexusun10/pi-n/compare/v2.8.7...HEAD
+[2.8.7]: https://github.com/zhexusun10/pi-n/compare/v2.8.6...v2.8.7
 [2.8.6]: https://github.com/zhexusun10/pi-n/compare/v2.8.5...v2.8.6
 [2.8.5]: https://github.com/zhexusun10/pi-n/compare/v2.8.4...v2.8.5
 [2.8.4]: https://github.com/zhexusun10/pi-n/compare/v2.8.3...v2.8.4

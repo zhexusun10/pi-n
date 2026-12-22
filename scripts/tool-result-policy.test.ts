@@ -6,7 +6,7 @@ import { withBackgroundCodemode } from '../engine/codemode-background.ts';
 import { registerToolFileEvidence } from '../engine/tool-file-evidence.ts';
 import { createBashTimeoutBridge } from '../engine/bash-timeout.ts';
 import {
-  combineUsage, createAgentSessionFromServices, createCodemodeExtension, createEditToolDefinition, createWriteToolDefinition, obj,
+  createAgentSessionFromServices, createCodemodeExtension, createEditToolDefinition, createWriteToolDefinition, obj,
   type AgentToolCallOutcome, type ExtensionAPI,
 } from '../engine/pi-compat.ts';
 import { registerFauxProvider } from '../pi/packages/ai/src/compat.ts';
@@ -508,7 +508,9 @@ test('ordinary RPC parents charge children finishing after message commit exactl
   const committed = structuredClone(getToolResult(h, 'relay'));
   finish.resolve();
   await child;
-  assert.deepEqual(committed.usage, combineUsage(usage(3), usage(3)));
+  const total = usage(6);
+  total.cost.totalFromProvider = false;
+  assert.deepEqual(committed.usage, total);
   assert.deepEqual(committed.nestedCalls?.calls.map(c => c.status), ['ok', 'unfinished']);
   assert.deepEqual(getToolResult(h, 'relay'), committed);
   assert.deepEqual(h.sessionManager.getBranch().flatMap(e => e.type === 'usage' ? [[e.kind, e.usage]] : []), [['nested', usage(17)]]);

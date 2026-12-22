@@ -704,6 +704,7 @@ struct RawUserCandidate {
     execution_id: Option<String>,
     timestamp: Option<u64>,
     is_planner: bool,
+    live_input: bool,
 }
 
 impl RawUserCandidate {
@@ -715,6 +716,7 @@ impl RawUserCandidate {
             execution_id: None,
             timestamp: Some(timestamp),
             is_planner: false,
+            live_input: false,
         }
     }
 }
@@ -761,6 +763,7 @@ fn load_run_search_data(
             return Ok(None);
         }
 
+        let live_input = matches!(event.kind, EventKind::Steered { .. });
         match event.kind {
             EventKind::PlanningStarted { .. } | EventKind::Created { .. } => {
                 first_prompt_ts.get_or_insert(timestamp);
@@ -773,6 +776,7 @@ fn load_run_search_data(
                     execution_id: None,
                     timestamp: Some(timestamp),
                     is_planner: true,
+                    live_input: true,
                 });
             }
             EventKind::ConversationBranched { execution_id, opening_timestamp, planner_history_bytes, .. } => {
@@ -781,7 +785,8 @@ fn load_run_search_data(
                 // A Direct fork can itself be shortened by a later edit.
                 imports.push((execution_id, planner_history_bytes, timestamp, sequence));
             }
-            EventKind::Steered { execution_id, node, instruction, .. } => {
+            EventKind::MergerContinued { execution_id, node, instruction, .. }
+            | EventKind::Steered { execution_id, node, instruction, .. } => {
                 candidates.push(RawUserCandidate {
                     sequence,
                     text: instruction,
@@ -789,6 +794,7 @@ fn load_run_search_data(
                     execution_id: Some(execution_id),
                     timestamp: Some(timestamp),
                     is_planner: false,
+                    live_input,
                 });
             }
             EventKind::NodeMessaged { node, instruction, .. }
@@ -888,7 +894,7 @@ fn load_run_search_data(
         while let Some((_, prompt)) = prompts.next_if(|(seq, _)| *seq <= cand.sequence) {
             user_messages.push(prompt);
         }
-        if (cand.is_planner || cand.execution_id.is_some()) && !deliveries.includes(cand.sequence) {
+        if cand.live_input && !deliveries.includes(cand.sequence) {
             continue;
         }
         let active = if let Some(id) = &cand.execution_id {

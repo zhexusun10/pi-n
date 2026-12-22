@@ -321,7 +321,7 @@ fn rewrite_session_header(
     result
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "macos"))]
 fn rebind_session_cwd(directory: &Path, id: &str, cwd: &Path) -> Result<(), String> {
     rebind_header(session_file(directory, id)?, cwd)
 }

@@ -2210,7 +2210,8 @@ for (const detach of [false, true]) test(detach
     if (command === "plan_goal_stream") {
       await gate.promise;
       await route.fulfill({ contentType: "text/event-stream",
-        body: `event: run_started\ndata: {"runId":"direct-start"}\n\nevent: complete\ndata: ${JSON.stringify({ snapshot: started })}\n\n` });
+        body: (detach ? "" : 'event: run_started\ndata: {"runId":"direct-start"}\n\n') +
+          `event: complete\ndata: ${JSON.stringify({ snapshot: started })}\n\n` });
     } else if (command === "control") {
       actions.push([body.action, body.runId, body.node]);
       await route.fulfill({ json: { result: body.action === "stop" ? paused : { ...started, events: [...paused.events,
@@ -2295,9 +2296,9 @@ test("Compile startup Stop waits for its own Planner instead of choosing another
     if (command === "plan_goal_stream") {
       await gate.promise;
       await route.fulfill({ contentType: "text/event-stream",
-        body: `event: run_started\ndata: {"runId":"compile-start"}\n\nevent: complete\ndata: ${JSON.stringify({ snapshot: admitted })}\n\n` });
+        body: `event: run_started\ndata: {"runId":"compile-start"}\n\nevent: run_started\ndata: {"runId":"compile-start","planningId":"compile-turn"}\n\nevent: complete\ndata: ${JSON.stringify({ snapshot: admitted })}\n\n` });
     } else if (command === "control") {
-      actions.push([body.action, body.runId]);
+      actions.push([body.action, body.runId, body.planningId]);
       await route.fulfill({ json: { result: { ...admitted, phase: "planning_failed" } } });
     } else return false;
     return true;
@@ -2311,7 +2312,7 @@ test("Compile startup Stop waits for its own Planner instead of choosing another
     await page.getByRole("button", { name: "Click to interrupt execution", exact: true }).click();
     gate.resolve();
     await until(() => actions.length > 0);
-    assert.deepEqual(actions, [["stop_planner", admitted.runId]]);
+    assert.deepEqual(actions, [["stop_planner", admitted.runId, "compile-turn"]]);
     assert.deepEqual(errors, []);
   } finally { gate.resolve(); await context.close(); }
 });

@@ -17,7 +17,7 @@ test('private Pi members stay inside the reviewed compatibility operations', () 
   const { violations, unused, members } = engine();
   assert.deepEqual(violations, []);
   assert.deepEqual(unused, [], 'Remove exceptions for private members the host no longer uses');
-  assert.ok(members.length <= 17, 'Do not expand the reviewed Pi surface beyond 6c4890da');
+  assert.ok(members.length <= 13, 'Do not reintroduce direct writes to Pi draft storage');
 });
 
 test('computed engine imports stay limited to the isolated Pi CLI and manager URLs', () => {

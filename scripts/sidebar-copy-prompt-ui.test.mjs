@@ -545,10 +545,13 @@ test("Markdown chronology keeps merged openings, anonymous repeats and Merger co
       exportUser("Repeat") + exportReply("One") + exportUser("Repeat") + "\n── Final response ──\nTwo\n",
     m: exportUser("internal merge context") + exportReply("Resolved"),
   };
-  assert.deepEqual(await render({ events, executions: [execution], mergers: [merger], logs }), [
+  const expected = [
     "U: Start", "U: First", "U: Repeat", "A: Merged", "U: Repeat", "A: One", "U: Repeat", "A: Two",
     "U: Resolve", "A: Resolved",
-  ]);
+  ];
+  assert.deepEqual(await render({ events, executions: [execution], mergers: [merger], logs }), expected);
+  events[6] = { ...events[6], type: "merger_continued", previous_execution_id: "previous", request_id: exportRequest(2) };
+  assert.deepEqual(await render({ events, executions: [execution], mergers: [merger], logs }), expected);
 });
 
 test("Markdown chronology shares scoped task and Merger visibility across a fresh restart and a foreign edit", async t => {

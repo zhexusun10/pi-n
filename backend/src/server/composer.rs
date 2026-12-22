@@ -1220,7 +1220,8 @@ pub(super) mod tests {
         let mut rt = service.runtime.lock().unwrap();
         let (live, _) = admit(&mut rt, &node, "node", "queued");
         let merger = Execution { id: Uuid::new_v4().to_string(), ..node.clone() };
-        let (owner, reservation) = reserve_merger_continuation(&mut rt, &merger).unwrap();
+        let (owner, reservation) = reserve_merger_continuation(&rt.state.run_id, &merger.id).unwrap();
+        rt.emit(EventKind::MergerStarted { execution: merger.clone() }).unwrap();
         let (_, seq) = admit(&mut rt, &merger, "repair", "queued");
         let (_, repeat) = admit(&mut rt, &merger, "repeat", "queued");
         let run = rt.state.run_id.clone();

@@ -1,5 +1,5 @@
 import {
-  CODEMODE_OPTIONS_PREFIX, combineUsage, contentText, type AgentToolResult, type CodemodeToolDetails, type ExtensionAPI,
+  CODEMODE_OPTIONS_PREFIX, NestedCallRecorder, contentText, type AgentToolResult, type CodemodeToolDetails, type ExtensionAPI,
   type ExtensionContext, type ToolDefinition,
 } from './pi-compat.ts';
 import { backgroundCommand, startScriptJobs, type SessionJobBridge } from './session-jobs.ts';
@@ -71,7 +71,7 @@ function withScriptExecution(tool: ScriptTool, bridge: SessionJobBridge, pi: Ext
         snapshot: handoff?.snapshot,
       };
       const command = `codemode ${id}`;
-      const context = scriptContext(ctx, script, pi, combineUsage);
+      const context = scriptContext(ctx, script, pi, new NestedCallRecorder());
       let update = onUpdate;
       const execute = async (jobSignal?: AbortSignal) => {
         const result = await tool.execute(id, input, jobSignal, partial => update?.(partial), context);

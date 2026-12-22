@@ -77,13 +77,62 @@ test('invalid visibility updates and corrupt files fail without erasing saved ch
   assert.deepEqual(readModelVisibility(dir), { hiddenModels: ['a/bom'] });
 }));
 
+test('provider operations retire their own runtimes and shutdown drains cancelled login writes', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'pi-n-runtime-'));
+  const previous = process.env.PI_CODING_AGENT_DIR;
+  process.env.PI_CODING_AGENT_DIR = dir;
+  const writing = Promise.withResolvers();
+  const flushed = Promise.withResolvers();
+  const started = Promise.withResolvers();
+  const disposed = [];
+  let created = 0;
+  const adapter = new ProviderAuthAdapter(async () => {
+    const id = ++created;
+    return {
+      getProviders: () => [{ id: 'fixture', name: 'Local', auth: { oauth: { login() {} } } }],
+      getAvailableSnapshot: () => [], getModels: () => [], getError: () => null,
+      checkAuth: async () => undefined,
+      async login(_provider, _method, { signal }) {
+        started.resolve();
+        await new Promise((_, reject) => signal.addEventListener('abort', () => reject(signal.reason), { once: true }));
+      },
+      async dispose() {
+        disposed.push(id);
+        if (id === 3) { writing.resolve(); await flushed.promise; }
+      },
+    };
+  });
+  try {
+    await adapter.catalog();
+    await assert.rejects(adapter.logout('missing'), /Unknown provider/);
+    assert.deepEqual(disposed, [1, 2]);
+    await adapter.start('fixture', 'oauth');
+    await started.promise;
+    let done = false;
+    const closing = adapter.close().then(() => { done = true; });
+    await writing.promise;
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(done, false);
+    flushed.resolve();
+    await closing;
+    assert.deepEqual(disposed, [1, 2, 3]);
+    await assert.rejects(adapter.catalog(), { name: 'AbortError' });
+    assert.equal(created, 3);
+  } finally {
+    flushed.resolve();
+    await adapter.close();
+    if (previous === undefined) delete process.env.PI_CODING_AGENT_DIR; else process.env.PI_CODING_AGENT_DIR = previous;
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('provider catalog projects hidden models without changing credential availability, across adapter restarts', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'pi-n-scope-adapter-'));
   const previous = process.env.PI_CODING_AGENT_DIR;
   process.env.PI_CODING_AGENT_DIR = dir;
   const models = [{ provider: 'a', id: 'one', name: 'One', contextWindow: 1000 }, { provider: 'a', id: 'two', name: 'Two', contextWindow: 1000 }];
   const create = () => new ProviderAuthAdapter(async () => ({ getModels: () => models, getAvailableSnapshot: () => models,
-    getProviders: () => [], getError: () => null }), { getThinkingCapabilities: () => ({ thinkingLevels: ['off'] }) });
+    getProviders: () => [], getError: () => null, dispose: async () => {} }), { getThinkingCapabilities: () => ({ thinkingLevels: ['off'] }) });
   const first = create();
   try {
     await first.dispatch({ version: 1, operation: 'set_model_visibility', changes: [{ model: 'a/one', hidden: true }] });

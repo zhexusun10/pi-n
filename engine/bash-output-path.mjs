@@ -6,8 +6,8 @@ export * from 'node:path';
 /** @type {string | undefined} */
 let sessionDirectory;
 
-// An RPC process belongs to one session. Prewarmed processes and home drafts
-// learn their persistent directory only when the backend binds the task.
+// A home draft already knows its directory. It may route Bash logs there
+// only when the backend admits the Run, just like a prewarmed host.
 /** @param {Pick<ReturnType<typeof import('./pi-compat.ts').parsePiArgs>, 'mode' | 'sessionDir' | 'noSession'>} args */
 export function bindBashOutputDirectory({ mode, sessionDir, noSession }) {
   sessionDirectory = mode === 'rpc' && !noSession && sessionDir && isAbsolute(sessionDir)

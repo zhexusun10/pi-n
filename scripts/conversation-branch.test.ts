@@ -530,6 +530,30 @@ test('one branch serves many nodes without revisiting the whole log or pinning l
   assert.equal(visits, 0, 'a sparse output patch does not replay history');
 });
 
+test('a sealed inherited cut keeps the original log editable only after dispatch on its bound writer', () => {
+  const middle = { ...work, id: 'middle', sessionId: 'middle' };
+  const writer = { ...work, id: 'writer', sessionId: 'writer' };
+  const resumed = { ...writer, id: 'resumed' };
+  const edit: GraphEvent = { type: 'conversation_edited', sequence: 7, timestamp: 7, target: task.id,
+    nodes: [task.id], from_execution_id: work.id, from_event_sequence: 1, from_output_offset: 180,
+    writer_execution_id: writer.id, session_cut: { entry_index: 3, writer_bytes: 640, writer_seal: Array(20).fill(1) },
+    retained_steer_sequences: [4], instruction: 'new' };
+  const replay = (cut: GraphEvent, next = resumed): Snapshot => JSON.parse(JSON.stringify({
+    ...run, executions: [work, middle, writer, next], supersededExecutionIds: [work.id, middle.id, writer.id],
+    events: [started, sent('later', 0), sent('selected', 1), sent('kept', 2),
+      { ...started, execution: middle, sequence: 5 }, { ...started, execution: writer, sequence: 6 },
+      cut, { ...started, execution: next, sequence: 8 }],
+  }));
+  const [prefix, current] = nodeConversationExecutions(replay(edit), task.id);
+  assert.deepEqual([prefix.id, prefix.historyEndOffset, prefix.historyReadOnly, current.id], [work.id, 180, false, resumed.id]);
+  assert.deepEqual([...prefix.retainedSteerSequences!], [4]);
+  for (const state of [replay({ ...edit, session_cut: undefined }), replay({ ...edit, writer_execution_id: 'unknown' }),
+    replay({ ...edit, writer_execution_id: middle.id }, { ...resumed, sessionId: middle.sessionId }),
+    replay(edit, { ...resumed, sessionId: 'other' })]) {
+    assert.equal(nodeConversationExecutions(state, task.id)[0].historyReadOnly, true);
+  }
+});
+
 test('a fork recut cannot restore retired logs, post-cut receipts or a writer by session equality', () => {
   const fork = { ...work, id: 'fork', sessionId: 'fork' };
   const latest = { ...work, id: 'latest' };

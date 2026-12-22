@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
+import { CompletedWithoutResultError } from "../src/services/apiErrors.ts";
 import { runtimeService } from "../src/services/runtime.ts";
 import { useConversationEdits } from "../src/hooks/useConversationEdits.ts";
 import { plannerHistoryMessage } from "../src/services/plannerUserTurns.ts";
@@ -57,6 +58,65 @@ test("a rejected fresh-Run preflight does not replace the initial turn or clear 
     startPlanGoal: () => ({ accepted: false, completion: Promise.resolve(false) }) });
   assert.equal(await actions.handleEditMessageSubmit(message, "Replacement"), false);
   assert.deepEqual(effects, []);
+});
+
+for (const version of [undefined, 0]) {
+  test(`Merger ${version === undefined ? "edit" : "version switch"} verifies the original request after a lost reply`, async t => {
+    const prior = { id: "prior", node: "merge:task", status: "failed", output: "", startedAt: 1 } as Execution;
+    const next = { ...prior, id: "fresh", status: "running" };
+    const input = { ...message, id: "event-3", node: prior.node, executionId: prior.id, conversationKind: "merger" as const,
+      steerRequestId: "old", versions: [{ id: "v1", text: "Retry", timestamp: 1 }] };
+    const graph = { ...state, planType: "graph" as const, phase: "needs_attention", mergers: [prior] };
+    const requests: string[] = [];
+    let scenario = "";
+    t.mock.method(runtimeService, "control", async (action: string, fields: Record<string, string>) => {
+      assert.equal(action, "continue_merger");
+      assert.equal(fields.executionId, prior.id);
+      assert.equal(fields.instruction, "Retry");
+      assert.ok(fields.requestId && fields.requestId !== input.steerRequestId);
+      requests.push(fields.requestId);
+      throw new CompletedWithoutResultError();
+    });
+    t.mock.method(runtimeService, "snapshotForRun", async () => ({ ...graph,
+      mergers: scenario === "later" ? [prior, next, { ...next, id: "later" }] : [prior, next], events: [
+      { type: "merger_continued", sequence: 4, timestamp: 4, node: prior.node, execution_id: next.id, instruction: "Retry",
+        previous_execution_id: scenario === "owner" ? "other" : prior.id,
+        request_id: scenario === "request" ? input.steerRequestId : requests.at(-1) },
+    ] }));
+    for (scenario of ["current", "later", "owner", "request"]) {
+      const mismatch = scenario === "owner" || scenario === "request";
+      const { actions, errors, effects } = fixture({ state: graph, routeType: "graph", selected: "task",
+        selectedMergerId: prior.id, sessionEntries: [message, input] });
+      const before = requests.length;
+      assert.equal(await actions.handleEditMessageSubmit(input, "Retry", version), !mismatch);
+      assert.equal(requests.length, before + 1, "read-back never replays the write");
+      assert.equal(errors.length, mismatch ? 1 : 0);
+      assert.deepEqual(effects.filter(effect => effect !== "run" && effect !== "repository"),
+        mismatch ? [] : scenario === "later" ? ["snapshot", "cancel"] : ["snapshot", "cancel", "resume", "merger"]);
+    }
+    assert.equal(new Set(requests).size, requests.length);
+  });
+}
+
+test("a lost live Merger edit response reports its scoped rejection and keeps the editor open", async t => {
+  const writer = { id: "running", node: "merger", status: "running", startedAt: 1 } as Execution;
+  const input = { ...message, id: "event-3", node: writer.node, executionId: writer.id, conversationKind: "merger" as const };
+  const graph = { ...state, planType: "graph" as const, phase: "merging", mergers: [writer] };
+  const { actions, errors, effects } = fixture({ state: graph, routeType: "graph", selected: "merger",
+    selectedMergerId: writer.id, sessionEntries: [message, input] });
+  let requestId: string;
+  t.mock.method(runtimeService, "control", async (action: string, fields: Record<string, string>) => {
+    assert.equal(action, "steer");
+    requestId = fields.requestId;
+    throw new CompletedWithoutResultError();
+  });
+  t.mock.method(runtimeService, "snapshotForRun", async () => ({ ...graph, events: [
+    { type: "steered", sequence: 4, timestamp: 4, node: writer.node, execution_id: writer.id, request_id: requestId, instruction: "Retry" },
+    { type: "node_steer_status", sequence: 5, timestamp: 5, execution_id: writer.id, request_id: requestId, status: "failed", error: "rejected by writer" },
+  ] }));
+  assert.equal(await actions.handleEditMessageSubmit(input, "Retry"), false);
+  assert.match(errors[0], /rejected by writer/);
+  assert.deepEqual(effects, ["run", "repository"]);
 });
 
 test("Planner edits and version switches keep the selected turn's slash intent on replacement", async t => {

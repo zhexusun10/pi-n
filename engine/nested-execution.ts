@@ -125,7 +125,7 @@ export function bindNestedExecution(session: AgentSession, ids: ToolCallIds,
         message.usage = recorder.totalUsage;
       }
     },
-    snapshot(binding: CallBinding): NestedCallRecorder['snapshot'] {
+    snapshot(binding: CallBinding) {
       const { recorder } = root(binding).ledger;
       return () => recorder.snapshot();
     },

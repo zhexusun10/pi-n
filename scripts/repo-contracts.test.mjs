@@ -183,14 +183,14 @@ test('upstream Pi SDK/CLI imports stay isolated inside the engine Pi compatibili
 function assertPiLoads(files) {
   // Review actual defining modules, not a budget that trades one private
   // import for another. The provider must not load the coding-agent barrel.
-  const shared = ['core/settings-manager', 'core/tools/path-utils'];
+  const shared = ['core/settings-manager'];
   const codingAgent = {
     'engine/pi-compat.ts': [...shared, 'index', 'cli/agent-dir-arg', 'cli/setup', 'core/keybindings',
       'core/extensions/jiti-loader', 'core/extensions/virtual-modules', 'core/mcp-servers',
-      'core/nested-tool-calls', 'core/output-guard', 'core/session-export', 'core/usage-totals',
-      'extensions/mcp/config', 'extensions/mcp/index', 'utils/paths'],
+      'core/nested-tool-calls', 'core/output-guard', 'core/session-export',
+      'extensions/mcp/config', 'extensions/mcp/index'],
     'engine/pi-provider-compat.ts': [...shared, 'core/model-config', 'core/model-resolver',
-      'core/model-runtime', 'core/prompt-templates', 'core/skills', 'utils/json'],
+      'core/model-runtime', 'core/prompt-templates', 'core/skills', 'utils/paths'],
   };
   for (const { name, target, typeOnly } of piReferences(files)) {
     if (typeOnly) continue;

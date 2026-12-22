@@ -47,6 +47,7 @@ impl Input {
             .filter(|text| has_message_content(text, images.as_deref()))
             .ok_or(match action {
                 ControlAction::Intervene => "Enter an instruction for the node",
+                ControlAction::ContinueMerger => "Enter a message for the merger",
                 ControlAction::InterruptSteer => "Enter a message before interrupting",
                 _ if action.is_planner_input() => "Enter a planning message",
                 _ => "Enter a steering message",
@@ -262,6 +263,7 @@ impl ControlRequest {
             node,
             run_id,
             execution_id,
+            planning_id,
             ..
         } = self;
         let mut runtime = service.runtime.lock()?;
@@ -270,9 +272,25 @@ impl ControlRequest {
             return Err(ApiError::conflict("Run changed before stopping execution"));
         }
         if action == ControlAction::StopPlanner {
+            // The published owner can precede the new durable summary on a
+            // revision. Acquisition and release also take this Runtime lock.
+            if node.is_some() || execution_id.is_some() {
+                return Err(ApiError::invalid("Inconsistent Planner stop owner"));
+            }
+            if let Some(id) = planning_id {
+                if run_id.is_none() || id.trim().is_empty() {
+                    return Err(ApiError::invalid("Missing Planner stop identity"));
+                }
+                if active_planning_id(&runtime)?.as_deref() != Some(id.as_str()) {
+                    return Err(ApiError::conflict("Planner attempt changed before stopping"));
+                }
+            }
             // A conversation Stop leaves workers and the Run's pause state alone.
             cancel_planning(service, &active_id, StopScope::Planner)?;
             return Ok(runtime.state.clone());
+        }
+        if planning_id.is_some() {
+            return Err(ApiError::invalid("Unexpected Planner stop identity"));
         }
         if action == ControlAction::StopMerger {
             let id = execution_id
@@ -301,9 +319,17 @@ impl ControlRequest {
         // node-scoped Stop into a Run-wide Stop.
         let target_node = node.as_deref().filter(|n| !n.is_empty());
         if let Some(id) = execution_id.as_deref() {
-            if !runtime.state.executions.iter().any(|e| {
-                e.id == id && Some(e.node.as_str()) == target_node && e.status == "running"
-            }) {
+            // Direct pauses the Run, but an observed worker still fences a
+            // delayed Stop against a later follow-up in that Run.
+            let direct = action == ControlAction::Stop && node.is_none()
+                && run_id.is_some() && runtime.is_serial();
+            let attempt = target_node.or(direct.then_some("task"))
+                .and_then(|name| runtime.state.latest_attempt(name))
+                .filter(|attempt| attempt.id == id);
+            if direct && attempt.is_some_and(|e| e.status == "completed") {
+                return Ok(runtime.state.clone());
+            }
+            if attempt.is_none_or(|e| e.status != "running") {
                 return Err(ApiError::conflict(
                     "Node execution is no longer running in this Run",
                 ));
@@ -419,15 +445,11 @@ fn check_transition(service: &Service, action: ControlAction) -> ApiResult<()> {
 /// Reserve cancellation before exposing MergerStarted. The guard moves into
 /// the worker, so Stop also covers delivery, thread creation and model launch.
 pub(super) fn reserve_merger_continuation(
-    runtime: &mut Runtime,
-    execution: &Execution,
+    run_id: &str,
+    execution_id: &str,
 ) -> Result<(String, crate::process_control::OperationControl), String> {
-    let owner = format!("{}:merger:{}", runtime.state.run_id, execution.id);
-    let reservation =
-        crate::process_control::OperationControl::reserve_merger(&owner, &execution.id)?;
-    runtime.emit(EventKind::MergerStarted {
-        execution: execution.clone(),
-    })?;
+    let owner = format!("{run_id}:merger:{execution_id}");
+    let reservation = crate::process_control::OperationControl::reserve_merger(&owner, execution_id)?;
     Ok((owner, reservation))
 }
 

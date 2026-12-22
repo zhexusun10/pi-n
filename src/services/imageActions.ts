@@ -1,4 +1,4 @@
-import { getTauriInvoke, isMacosPlatform, isMacosTauriDesktop, isTauriDesktop } from "./apiBase";
+import { getTauriInvoke, isMacosTauriDesktop, isTauriDesktop } from "./desktopPlatform";
 import { getRegisteredImageBlob, readOriginalImage } from "./originalImagePreview";
 import { runtimeService } from "./runtime";
 
@@ -28,8 +28,6 @@ const MIME_TO_EXT: Record<string, string> = {
 const KNOWN_IMAGE_EXTS = new Set([
   "png", "jpg", "jpeg", "gif", "webp", "bmp", "avif", "ico", "svg",
 ]);
-
-export { isMacosPlatform };
 
 export function canSaveImageAs(): boolean {
   return isMacosTauriDesktop();

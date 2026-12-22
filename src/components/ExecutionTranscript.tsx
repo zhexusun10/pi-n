@@ -738,6 +738,6 @@ function ExecutionHistory({
       </ExecutionEnd.Provider>
       </WorkspaceImageProvider>
     </div>}
-    {inherited && endOffset === undefined && <BranchDivider compile={transfer} />}
+    {inherited && (transfer || endOffset === undefined) && <BranchDivider compile={transfer} />}
   </div>;
 }

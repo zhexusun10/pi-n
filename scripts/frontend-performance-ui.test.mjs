@@ -356,12 +356,13 @@ async function withRenderProbe(check) {
     await page.goto(origin, { waitUntil: "networkidle" });
     await page.evaluate(async () => {
       const { runtimeService } = await import("/src/services/runtime.ts");
+      let attempt = 0;
       runtimeService.planGoalStream = (_goal, _config, emit, _mode, signal, _images, runId) => {
         if (!runId) return new Promise((_, reject) => {
           window.settlePending = failed => failed ? reject(new Error("Request rejected"))
             : emit({ type: "run_started", runId: "accepted" });
         });
-        emit({ type: "run_started", runId });
+        emit({ type: "run_started", runId, planningId: `${runId}-${++attempt}` });
         emit({ type: "planner", event: { type: "message_start", message: { role: "assistant", content: [] } } });
         window.delta = delta => emit({ type: "planner", event: { type: "message_update", assistantMessageEvent: { type: "text_delta", delta } } });
         window.delta("Streaming");
@@ -498,10 +499,13 @@ for (const outcome of ["confirmation", "rejection", "steer receipt"]) {
         await start("back");
         await page.evaluate(async () => {
           const { runtimeService } = await import("/src/services/runtime.ts");
-          runtimeService.control = (_action, fields) => new Promise(resolve => {
-            window.settlePending = () => resolve({ runId: fields.runId, events: [
-              { type: "planner_steer_submitted", request_id: fields.requestId },
-              { type: "planner_steer_status", request_id: fields.requestId, status: "queued" },
+          const snapshot = await runtimeService.snapshotForRun("back");
+          runtimeService.control = (action, fields) => new Promise(resolve => {
+            const owner = { planning_id: fields.planningId, request_id: fields.requestId };
+            window.pendingSteer = { action, ...fields };
+            window.settlePending = () => resolve({ ...snapshot, events: [
+              { type: "planner_steer_submitted", ...owner, sequence: 1, timestamp: 1, instruction: fields.instruction, receipt_in_metadata: true },
+              { type: "planner_steer_status", ...owner, sequence: 2, timestamp: 2, status: "queued" },
             ] });
           });
         });
@@ -510,6 +514,11 @@ for (const outcome of ["confirmation", "rejection", "steer receipt"]) {
       await input.fill("Delayed request");
       await input.press("Enter");
       await page.waitForFunction(() => !!window.settlePending);
+      if (outcome === "steer receipt") {
+        const { action, runId, planningId, instruction, requestId } = await page.evaluate(() => window.pendingSteer);
+        assert.deepEqual([action, runId, planningId, instruction], ["steer_planner", "back", "back-1", "Delayed request"]);
+        assert.match(requestId, /^[0-9a-f-]{36}$/);
+      }
       await start("front");
       const before = await counts();
       await page.evaluate(failed => {

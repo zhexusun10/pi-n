@@ -1,31 +1,29 @@
 import type { ChatMessage, FileAttachment, ImageAttachment, Snapshot, GraphEvent, TranscriptItem } from "../types";
-import { isExecutionSteer, nodeInstructionText, recordedMessageLookup, requestKey, sameImages, withdrawnSteerSequences } from "./steerDelivery";
+import { indexExecutionEvents, type ExecutionEventIndex } from "../services/executionIndex";
+import { isExecutionSteer, nodeInstructionText, requestKey, sameImages } from "./steerDelivery";
 import { numberSteers, positionCounter, textKey, type Position } from "./steerPositions";
 
 /** Exact withdrawals are shared by local cards, cold replay and live markers.
  * Only an anonymous legacy marker needs its display position shifted. */
-export function executionWithdrawals(events: readonly GraphEvent[]) {
-  const removed = withdrawnSteerSequences(events);
+export function executionWithdrawals(source: readonly GraphEvent[] | ExecutionEventIndex) {
+  const { withdrawals } = "visibleEvents" in source ? source : indexExecutionEvents(source);
+  const removed = new Set(withdrawals?.removed);
   const recalled = new Map<string, (Position & { sequence: number })[]>();
-  const requests = new Set<string>();
-  if (!removed.size) return { removed, recalled, requests };
+  if (!withdrawals) return { removed, recalled, requests: new Set<string>() };
   const next = positionCounter();
-  for (const event of events) {
-    if (event.type !== "steered" || !event.execution_id) continue;
-    if (event.request_id) {
-      if (removed.has(event.sequence)) requests.add(requestKey(event.execution_id, event.request_id));
-      continue;
+  for (const [execution, rows] of withdrawals.anonymous) {
+    for (const event of rows) {
+      if (event.request_id) continue;
+      const key = textKey(execution, event.instruction ?? "");
+      const position = next(key, !!event.images?.length);
+      if (!removed.has(event.sequence)) continue;
+      const list = recalled.get(key) ?? [];
+      list.push({ sequence: event.sequence, ...position });
+      recalled.set(key, list);
     }
-    const key = textKey(event.execution_id, event.instruction ?? "");
-    const position = next(key, !!event.images?.length);
-    if (!removed.has(event.sequence)) continue;
-    const list = recalled.get(key) ?? [];
-    list.push({ sequence: event.sequence, ...position });
-    recalled.set(key, list);
   }
-  // Keep the filtered event array stable across local draft changes.
-  const visibleEvents = events.filter(event => !removed.has(event.sequence));
-  return { removed, recalled, requests, visibleEvents, lookup: recordedMessageLookup(events) };
+  const { requests, visibleEvents, lookup } = withdrawals;
+  return { removed, recalled, requests, visibleEvents, lookup };
 }
 
 export type ExecutionWithdrawals = ReturnType<typeof executionWithdrawals>;
@@ -33,7 +31,7 @@ export type ExecutionWithdrawals = ReturnType<typeof executionWithdrawals>;
 export function projectWithdrawnSteers(source: Snapshot, messages: readonly ChatMessage[],
   withdrawals = executionWithdrawals(source.events)) {
   const { visibleEvents, removed, lookup, recalled } = withdrawals;
-  if (!visibleEvents) return { state: source, messages };
+  if (!visibleEvents || source.events === visibleEvents) return { state: source, messages };
   const retained = (recalled.size ? numberSteers(messages) : messages).flatMap(message => {
     if (message.role !== "user" || message.plannerSteerId || (message.runId && message.runId !== source.runId)) return [message];
     const recorded = lookup(message);
@@ -114,6 +112,9 @@ export interface InlineSteerAttachment {
 
 type Turn = NonNullable<InlineUserTurnWindow["turns"]>[number];
 
+// Only our own immutable reports can share the queue/visibility lookup.
+const visibleRequests = new WeakMap<readonly Turn[], ReadonlySet<string>>();
+
 function liveOccurrence(marker: LiveSteerMarker, turns: readonly Turn[]) {
   let remaining = marker.occurrence;
   return turns.findIndex(turn => !turn.requestId && turn.text === marker.text && turn.offset !== undefined &&
@@ -125,13 +126,18 @@ function liveOccurrence(marker: LiveSteerMarker, turns: readonly Turn[]) {
 export function inlineSteerRows(items: readonly TranscriptItem[], recorded: readonly InlineSteerAttachment[] = [],
   live: readonly LiveSteerMarker[] = [], start: number, executionId?: string) {
   const users = items.filter(item => item.role === "user" && item.type === "text" && !item.plannerSteerId);
-  const turns = users.map(item => ({ text: item.content ?? "", offset: item.userTurnOffset, requestId: item.steerRequestId }));
+  const turns: Turn[] = [];
+  const visible = new Set<string>();
   const attachments = new Map<TranscriptItem, InlineSteerAttachment>();
   const byRequest = new Map<string, InlineSteerAttachment>();
   const anonymous = new Map<string, TranscriptItem[]>();
   for (const item of users) {
-    if (item.steerRequestId) continue;
     const text = item.content ?? "";
+    turns.push(Object.freeze({ text, offset: item.userTurnOffset, requestId: item.steerRequestId }));
+    if (item.steerRequestId) {
+      visible.add(item.steerRequestId);
+      continue;
+    }
     const list = anonymous.get(text) ?? [];
     list.push(item);
     anonymous.set(text, list);
@@ -165,25 +171,17 @@ export function inlineSteerRows(items: readonly TranscriptItem[], recorded: read
       texts.push(item.content ?? "");
     }
   }
+  visibleRequests.set(Object.freeze(turns), visible);
   return { attachments, texts, turns };
 }
-
-// Windows are immutable reports. Index each once, including when the queue
-// controls query the same turns again after rendering the fallback cards.
-const visibleRequests = new WeakMap<readonly Turn[], Set<string>>();
 
 function steerEvidence(message: ChatMessage | LiveSteerMarker, window?: InlineUserTurnWindow) {
   const id = "key" in message ? message.requestId : message.steerRequestId;
   const turns = window?.turns;
-  let visible = turns && visibleRequests.get(turns);
-  if (id && turns && !visible) {
-    visible = new Set<string>();
-    for (const turn of turns) if (turn.requestId) visible.add(turn.requestId);
-    visibleRequests.set(turns, visible);
-  }
+  const inline = !!id && !!turns && (visibleRequests.get(turns)?.has(id) ?? turns.some(turn => turn.requestId === id));
   const offset = id && window?.steerOffsets && Object.hasOwn(window.steerOffsets, id)
     ? window.steerOffsets[id] : undefined;
-  return { inline: !!id && !!visible?.has(id), offset, authoritative: !!id && !!window?.steerOffsetsAuthoritative };
+  return { inline, offset, authoritative: !!id && !!window?.steerOffsetsAuthoritative };
 }
 
 export function liveSteerConsumed(marker: LiveSteerMarker, window?: InlineUserTurnWindow): boolean {

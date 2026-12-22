@@ -1,6 +1,6 @@
 import { t } from "../i18n";
 import type { ProjectItem, Snapshot } from "../types";
-import { RunNotFoundError } from "./runtime";
+import { RunNotFoundError } from "./apiErrors";
 import type { NavigationRead } from "./runQueries";
 import type { RunSnapshotStore } from "./runSnapshotStore";
 import { snapshotBelongsToWorkspace } from "./workspaceConversations";

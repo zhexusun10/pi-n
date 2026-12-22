@@ -15,7 +15,7 @@ import { ExecutionTimeTookText, formatSessionStartTime } from "../../ExecutionTi
 import { executionTurnDurationMs } from "../../../services/transcriptDurations";
 import { SessionTokenUsage } from "../../SessionTokenUsage";
 import type { CardsTransitionPhase } from "../../ActivitySummaryRow";
-import type { ComposerDrafts } from "../../../services/composerDrafts";
+import type { ComposerDestination, ComposerDrafts } from "../../../services/composerDrafts";
 import type { SteersForExecution } from "../../../features/workbench/selectors/transcriptSteers";
 import { ExecutionRecordHeader } from "./ExecutionRecord";
 import { WorkspaceDetailsPanel } from "./WorkspaceDetailsPanel";
@@ -42,7 +42,7 @@ export interface NodeConversationViewProps {
   publicationMergerSelected: boolean;
   isMerger: boolean;
   selectedMerger: Execution | undefined;
-  selectedMergerRunning: boolean;
+  destination: ComposerDestination | null;
   completedMergerReadOnly: boolean;
   isUnrunNode: boolean;
   attempts: Execution[];
@@ -123,7 +123,7 @@ export interface NodeConversationViewProps {
   composerDrafts: ComposerDrafts;
   composerDraftKey: string;
   handleComposerChange: (event: React.ChangeEvent<HTMLTextAreaElement>) => void;
-  handleSendMessageWithScroll: (val: string, options?: PromptBoxSubmitOptions) => Promise<boolean>;
+  handleSendMessageWithScroll: (val: string, options: PromptBoxSubmitOptions) => Promise<boolean>;
   onInterrupt?: (node?: string, executionId?: string, kind?: "node" | "merger") => void;
   withdrawMessages?: () => Promise<void>;
   sendQueuedMessage?: () => Promise<void>;
@@ -146,7 +146,7 @@ export const NodeConversationView: React.FC<NodeConversationViewProps> = ({
   publicationMergerSelected,
   isMerger,
   selectedMerger,
-  selectedMergerRunning,
+  destination,
   completedMergerReadOnly,
   isUnrunNode,
   attempts,
@@ -460,20 +460,16 @@ export const NodeConversationView: React.FC<NodeConversationViewProps> = ({
         repository={config?.repository}
         runId={state.runId}
         node={conversationNode}
-        nodeSessionId={attempts.at(-1)?.sessionId}
-        isMerger={Boolean(selectedMerger)}
+        nodeSessionId={execution?.sessionId}
+        isMerger={isMerger}
         draftStore={composerDrafts}
         draftKey={composerDraftKey}
+        destination={destination}
         onSubmit={handleSendMessageWithScroll}
         placeholder={completedMergerReadOnly ? t("Merger 已完成") : undefined}
-        isExecuting={isSelectedNodeWorking}
         isWorking={isSelectedNodeWorking}
-        onInterrupt={onInterrupt ? () => {
-          const runningExecutionId = isMerger
-            ? (selectedMergerRunning ? selectedMerger?.id : execution?.id)
-            : attempts.find((item) => item.status === "running")?.id;
-          onInterrupt(conversationNode, runningExecutionId, isMerger ? "merger" : "node");
-        } : undefined}
+        onInterrupt={onInterrupt ? () => onInterrupt(conversationNode,
+          execution?.status === "running" ? execution.id : undefined, isMerger ? "merger" : "node") : undefined}
         onWithdraw={withdrawMessages}
         onSendQueued={sendQueuedMessage}
         onContinue={continueSelectedAgent}

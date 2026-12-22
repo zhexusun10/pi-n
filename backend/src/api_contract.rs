@@ -230,6 +230,9 @@ pub struct OperationStatus {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub pending_run_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub pending_planning_id: Option<String>,
     pub response: Option<OperationResponse>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
@@ -323,6 +326,8 @@ pub struct ControlRequest {
     pub node: Option<String>,
     #[ts(optional)]
     pub execution_id: Option<String>,
+    #[ts(optional)]
+    pub planning_id: Option<String>,
     #[ts(optional)]
     pub instruction: Option<String>,
     #[ts(optional)]

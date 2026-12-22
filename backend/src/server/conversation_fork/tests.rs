@@ -137,7 +137,7 @@ fn compile_transfer_keeps_the_selected_history_without_importing_a_worker() {
         .unwrap();
     assert_eq!(session, run);
     let dir = file.parent().unwrap();
-    validate_planner_continuation_history(dir, run).unwrap();
+    validate_planner_continuation_history(&mut crate::session_branch::session_file(dir, run).unwrap()).unwrap();
     let saved = fs::read_to_string(&file).unwrap();
     assert!(saved.contains("Opening") && saved.contains("AAAA") && saved.contains("same"));
     assert!(!saved.contains("Follow-up") && !saved.contains("abandoned"));
@@ -153,14 +153,7 @@ fn compile_transfer_keeps_the_selected_history_without_importing_a_worker() {
     assert!(import(&child, None, "graph").is_err());
     fs::remove_file(&file).unwrap();
     let repo = std::path::Path::new(&config.repository);
-    assert!(planner_session_directory_for_workspace(
-        &child.root,
-        dir,
-        repo,
-        repo,
-        Some(&child.state)
-    )
-    .is_err());
+    assert!(planner_session_for_workspace(&child.root, repo, repo, &child.state).is_err());
 }
 
 #[test]
@@ -931,6 +924,118 @@ fn api_branch_keeps_followups_searchable_and_attachments_independent() {
     assert_eq!(
         next.resume_execution_id.as_deref(),
         Some(child.state.executions[0].id.as_str())
+    );
+}
+
+#[test]
+fn direct_session_import_and_export_reject_substituted_history_without_writes() {
+    let (temp, runtime, path) = source();
+    let state = &runtime.state;
+    let original = fs::read_to_string(&path).unwrap();
+    let check = || {
+        assert!(session_export::export_source(&runtime.root, state).is_err());
+        assert!(import(&runtime, None, "serial").is_err());
+        assert_eq!(runtime.store.runs().unwrap(), vec![state.run_id.clone()]);
+    };
+    let duplicate = path.with_file_name(format!("other_{}.jsonl", state.executions[0].session_id));
+    fs::copy(&path, &duplicate).unwrap();
+    check();
+    fs::remove_file(duplicate).unwrap();
+    let alias = temp.path().join("other");
+    fs::hard_link(&path, &alias).unwrap();
+    check();
+    fs::remove_file(&alias).unwrap();
+    let owner = path.parent().unwrap();
+    fs::rename(owner, &alias).unwrap();
+    crate::path_safety::directory_link(&alias, owner);
+    check();
+    crate::path_safety::remove_directory_link(owner);
+    fs::rename(&alias, owner).unwrap();
+    assert_eq!(fs::read_to_string(&path).unwrap(), original);
+
+    let (first, body) = original.split_once('\n').unwrap();
+    for (key, value) in [
+        ("piNRunId", json!(Uuid::new_v4())),
+        ("version", json!(2)),
+        ("cwd", json!(temp.path())),
+    ] {
+        let mut header: Value = serde_json::from_str(first).unwrap();
+        header[key] = value;
+        let foreign = format!("{header}\n{body}");
+        fs::write(&path, &foreign).unwrap();
+        check();
+        assert_eq!(fs::read_to_string(&path).unwrap(), foreign);
+    }
+}
+
+#[test]
+fn pending_direct_edit_keeps_its_export_origin_but_retires_stale_checkpoints() {
+    let (_temp, mut runtime, path) = source();
+    let original = runtime.state.executions[0].clone();
+    let raw = fs::read_to_string(&path).unwrap().replace(
+        r#""timestamp":5"#,
+        &format!(r#""timestamp":{}"#, original.started_at),
+    );
+    fs::write(&path, &raw).unwrap();
+    runtime
+        .edit_node_message("task", &original.id, "Opening", "Replace", None)
+        .unwrap();
+    let state = runtime.store.load(&runtime.state.run_id).unwrap();
+    assert!(state.latest_attempt("task").is_none());
+    assert_eq!(state.node_edit_writer("task").unwrap().id, original.id);
+    let before = fs::read(&path).unwrap();
+    let (file, id) = session_export::export_source(&runtime.root, &state)
+        .unwrap()
+        .unwrap();
+    assert_eq!(file, path.canonicalize().unwrap());
+    assert_eq!(id, original.session_id);
+    let checkpoint = Checkpoint {
+        execution_id: Some(original.id.clone()),
+        entry_id: Some("a1".into()),
+        timestamp: Some(10),
+    };
+    assert!(import(&runtime, Some(&checkpoint), "serial").is_err());
+    assert_eq!(fs::read(&path).unwrap(), before);
+
+    // Even a sidebar transfer without a checkpoint must not revive the old
+    // leaf if the writer was swapped or the sealed marker was removed.
+    let parked = path.with_extension("parked");
+    fs::rename(&path, &parked).unwrap();
+    for bytes in [&before[..], raw.as_bytes()] {
+        fs::write(&path, bytes).unwrap();
+        assert!(session_export::export_source(&runtime.root, &state).is_err());
+        assert!(import(&runtime, None, "graph").is_err());
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+    }
+    fs::remove_file(&path).unwrap();
+    fs::rename(&parked, &path).unwrap();
+    fs::write(&path, &raw).unwrap();
+    assert!(import(&runtime, None, "graph").is_err());
+    assert_eq!(runtime.store.runs().unwrap(), vec![state.run_id]);
+}
+
+#[test]
+fn checkpoint_cannot_choose_a_superseded_attempt_even_for_a_live_reply() {
+    let (_temp, mut runtime, path) = source();
+    let original = runtime.state.executions[0].clone();
+    runtime.intervene("task", "Continue").unwrap();
+    let next = runtime.jobs().unwrap().remove(0);
+    assert_eq!(next.execution.session_id, original.session_id);
+    runtime
+        .state
+        .superseded_execution_ids
+        .push(original.id.clone());
+    let checkpoint = Checkpoint {
+        execution_id: Some(original.id),
+        entry_id: Some("a1".into()),
+        timestamp: Some(10),
+    };
+    let before = fs::read(&path).unwrap();
+    assert!(import(&runtime, Some(&checkpoint), "graph").is_err());
+    assert_eq!(fs::read(path).unwrap(), before);
+    assert_eq!(
+        runtime.store.runs().unwrap(),
+        vec![runtime.state.run_id.clone()]
     );
 }
 

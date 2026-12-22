@@ -5,11 +5,14 @@ import { claimPlannerDraft } from "../src/features/planner/application/plannerDr
 import { ComposerDrafts } from "../src/services/composerDrafts.ts";
 import { landingDraftKey } from "../src/services/landingDraft.ts";
 import { registerImageBlobUrl, getRegisteredImageBlob } from "../src/services/originalImagePreview.ts";
+import { resolvePlannerQueue } from "../src/services/plannerSteers.ts";
 import { initialPlannerStream, type PlannerStreamState } from "../src/services/plannerStream.ts";
-import { emptySnapshot, type PlannerAgentEvent, type Snapshot } from "../src/types.ts";
+import { emptySnapshot, type PlannerAgentEvent, type PlanningSummary, type Snapshot } from "../src/types.ts";
 
 function request(expectedRunId?: string) {
   const effects: string[] = [];
+  const completed: (string | undefined)[] = [];
+  const failures: [PlanningSummary?, string?][] = [];
   const flags = { current: true, deleted: false, preview: true };
   let stream = initialPlannerStream;
   let state = emptySnapshot;
@@ -18,8 +21,12 @@ function request(expectedRunId?: string) {
   const send = createPlannerEventHandler({
     current: () => flags.current, deleted: () => flags.deleted, canPreview: () => flags.preview,
     confirm: id => effects.push(`confirm:${id}`), started: id => effects.push(`start:${id}`),
-    complete: (snapshot, foreground) => effects.push(`${foreground ? "view" : "background"}:${snapshot.runId}`),
-    fail: () => effects.push("failed"), setRoute: route => effects.push(route),
+    complete(snapshot, foreground, id) {
+      completed.push(id);
+      effects.push(`${foreground ? "view" : "background"}:${snapshot.runId}`);
+    },
+    fail(summary, id) { failures.push([summary, id]); effects.push("failed"); },
+    setRoute: route => effects.push(route),
     updateStream(update) { flush(); stream = update(stream); },
     queueStream(update) { queue.push(update); },
     preview(update) { state = update(state); },
@@ -30,7 +37,7 @@ function request(expectedRunId?: string) {
   const end = (id: string, exitCode = 0) => agent({ type: "tool_execution_end", toolCallId: id,
     toolName: "edit_graph", isError: exitCode !== 0, result: { details: { exitCode }, content: [{ type: "text", text: "done" }] } });
   const text = (delta: string) => agent({ type: "message_update", assistantMessageEvent: { type: "text_delta", delta } });
-  return { send, agent, text, start, end, flush, flags, effects, stream: () => stream, graph: () => state.graph };
+  return { send, agent, text, start, end, flush, flags, effects, completed, failures, stream: () => stream, graph: () => state.graph };
 }
 
 const snapshot: Snapshot = { ...emptySnapshot, runId: "run", originalGoal: "goal", graph: { nodes: [{ id: "task", task: "server" }], edges: [] } };
@@ -225,6 +232,9 @@ test("a resumed execution blocks both preview sources without dropping Planner t
 test("Planner identity is pinned to the revision or first confirmation, including replayed events", () => {
   const revision = request("run");
   assert.throws(() => revision.send({ type: "run_started", runId: "other" }));
+  revision.text("late");
+  revision.flush();
+  assert.equal(revision.stream(), initialPlannerStream);
   assert.deepEqual(revision.effects, []);
   const run = request();
   run.send({ type: "run_started", runId: "run" });
@@ -232,6 +242,97 @@ test("Planner identity is pinned to the revision or first confirmation, includin
   assert.deepEqual(run.effects, ["confirm:run", "start:run"]);
   assert.throws(() => run.send({ type: "complete", snapshot: { ...snapshot, runId: "other" } }));
   assert.deepEqual(run.effects, ["confirm:run", "start:run"]);
+});
+
+test("Planner rejects a foreign failure or completion before rendering; the terminal fence still holds", () => {
+  const admitted = { runId: "run", planningId: "A" };
+  const summary = { ...admitted, roles: {}, totalPlanningDuration: 1, modelDuration: 1 };
+  for (const terminal of [
+    { type: "error", error: "foreign", planningId: "B" },
+    { type: "error", error: "foreign", planningId: "A", summary: { ...summary, runId: "other" } },
+    { type: "error", error: "foreign", planningId: "A", summary: { ...summary, planningId: "B" } },
+    { type: "complete", snapshot, completedPlanningId: "B" },
+  ] as const) {
+    const run = request();
+    run.send({ type: "run_started", ...admitted });
+    assert.throws(() => run.send(terminal));
+    run.text("late");
+    run.send({ type: "complete", snapshot });
+    run.flush();
+    assert.deepEqual(run.effects, ["confirm:run", "start:run"]);
+    assert.deepEqual(run.stream().items, []);
+  }
+  const accepted = request();
+  accepted.send({ type: "run_started", ...admitted });
+  accepted.send({ type: "error", planningId: "A", summary, error: "failed" });
+  assert.deepEqual(accepted.failures, [[summary, "A"]]);
+});
+
+test("Planner recovery cannot change logs or grant a live queue before a matching start", () => {
+  const run = request("run");
+  const recovery = { type: "planning_recovery", runId: "run", planningId: "A" } as const;
+  run.send(recovery);
+  assert.throws(() => run.send({ ...recovery, planningId: "B" }));
+  assert.equal(run.stream().recoveringPlanningId, "A");
+  assert.equal(run.stream().planningId, undefined);
+  assert.deepEqual(run.effects, []);
+  run.send({ ...recovery, type: "run_started" });
+  assert.equal(run.stream().planningId, "A");
+
+  const conflict = request("run");
+  conflict.send(recovery);
+  assert.throws(() => conflict.send({ ...recovery, type: "run_started", planningId: "B" }));
+  assert.deepEqual(conflict.effects, []);
+});
+
+test("the optimistic Planner turn belongs to the completed operation, not the refreshed projection", () => {
+  const later = { ...snapshot, planningId: "B" };
+  for (const current of [true, false]) {
+    const run = request("run");
+    run.send({ type: "run_started", runId: "run" });
+    run.send({ type: "run_started", runId: "run", planningId: "A" });
+    run.send({ type: "run_started", runId: "run" });
+    run.flags.current = current;
+    run.send({ type: "complete", snapshot: later, completedPlanningId: "A" });
+    assert.deepEqual(run.effects, ["confirm:run", "start:run", current ? "view:run" : "background:run"]);
+    assert.deepEqual(run.completed, ["A"]);
+  }
+  const silent = request("run");
+  silent.send({ type: "complete", snapshot: later });
+  assert.deepEqual(silent.completed, [undefined], "a projection alone cannot bind the input");
+});
+
+test("Planner queue targets require one consistent live owner, not a represented or continued-from log", () => {
+  const run = request("run");
+  const owner = { runId: "run", planningId: "new" };
+  const history = { ...snapshot, planningId: "old", planning: { runId: "run", planningId: "old", status: "failed" } as const } as Snapshot;
+  const active = { ...snapshot, planningId: "new", planning: { ...owner, status: "running" } } as Snapshot;
+  const resolve = (state = history) => resolvePlannerQueue(state, {
+    stream: { ...run.stream(), representedPlanningIds: ["old"] } as PlannerStreamState,
+  });
+  run.send({ type: "run_started", runId: "run" });
+  assert.equal(resolve(), undefined);
+  assert.equal(resolve(active), undefined, "a local launch cannot borrow even a running attempt before admission");
+  run.send({ type: "run_started", ...owner });
+  assert.deepEqual(run.effects, ["confirm:run", "start:run"]);
+  assert.deepEqual(resolve(), owner);
+  assert.deepEqual(resolve(active), owner);
+  assert.deepEqual(resolvePlannerQueue(active, {}), owner, "a reopened Run uses its running summary");
+  assert.equal(resolvePlannerQueue(history, {}), undefined);
+  assert.equal(resolve({ ...active, runId: "other" }), undefined);
+  assert.equal(resolve({ ...active, planningId: "other" }), undefined);
+  assert.equal(resolve({ ...active, planning: { ...active.planning!, runId: "other" } }), undefined);
+  assert.equal(resolve({ ...active, planning: { ...active.planning!, status: "success" } }), undefined);
+  assert.equal(resolve({ ...active, planType: "serial" }), undefined);
+  assert.equal(resolvePlannerQueue(active, { recovered: { ...active.planning!, planningId: "other" } }), undefined);
+  assert.equal(resolvePlannerQueue(active, { stream: { ...owner, recoveringPlanningId: "other" } }), undefined);
+  assert.throws(() => run.send({ type: "planning_recovery", ...owner, planningId: "other" }));
+  assert.throws(() => run.send({ type: "run_started", ...owner, planningId: "other" }));
+  assert.equal(run.stream().planningId, owner.planningId);
+  const detached = request();
+  detached.flags.current = false;
+  detached.send({ type: "run_started", ...owner });
+  assert.equal(detached.stream(), initialPlannerStream);
 });
 
 test("a receipt already deleted before confirmation cannot promote the provisional Run", () => {

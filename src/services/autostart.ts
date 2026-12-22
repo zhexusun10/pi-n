@@ -1,6 +1,4 @@
-import { isTauriDesktop } from "./updater";
-
-export { isTauriDesktop };
+import { isTauriDesktop } from "./desktopPlatform";
 
 export type AutostartStatus =
   | "unsupported"
@@ -96,7 +94,7 @@ export function classifyAutostartError(
  */
 export function createTauriAutostartDriver(): AutostartDriver {
   return {
-    isSupported: () => isTauriDesktop(),
+    isSupported: isTauriDesktop,
     async isEnabled() {
       if (!isTauriDesktop()) return false;
       const { isEnabled } = await import("@tauri-apps/plugin-autostart");

@@ -54,30 +54,79 @@ function loaderCall(node) {
     (ts.isIdentifier(node.expression) && node.expression.text === 'require');
 }
 
+// "import { x as y } ...; export { y as z }" forwards the same capability
+// as "export { x as z } from ...", without adding a second graph edge.
+function forwardedLocals(source) {
+  const names = new Set(), loads = new Set(), aliases = new Map();
+  function expose(value) {
+    if (!value) return;
+    if (ts.isIdentifier(value)) names.add(value.text);
+    else if (ts.isCallExpression(value) && loaderCall(value)) loads.add(value);
+    else if (ts.isAwaitExpression(value) || ts.isParenthesizedExpression(value) ||
+             ts.isAsExpression(value) || ts.isSatisfiesExpression(value) || ts.isNonNullExpression(value) ||
+             ts.isPropertyAccessExpression(value) || ts.isElementAccessExpression(value)) expose(value.expression);
+  }
+  for (const node of source.statements) {
+    if (ts.isExportDeclaration(node) && !node.moduleSpecifier && !node.isTypeOnly) {
+      for (const item of node.exportClause?.elements ?? []) {
+        if (!item.isTypeOnly) names.add((item.propertyName ?? item.name).text);
+      }
+    } else if (ts.isExportAssignment(node)) {
+      expose(node.expression);
+    } else if (ts.isVariableStatement(node)) {
+      const exported = node.modifiers?.some(m => m.kind === ts.SyntaxKind.ExportKeyword);
+      for (const { name, initializer } of node.declarationList.declarations) {
+        if (exported) expose(initializer);
+        else if (ts.isIdentifier(name)) aliases.set(name.text, initializer);
+        else if (ts.isObjectBindingPattern(name)) {
+          for (const item of name.elements) if (ts.isIdentifier(item.name)) aliases.set(item.name.text, initializer);
+        }
+      }
+    }
+  }
+  // Follow simple top-level aliases, not data flow through function bodies.
+  for (const name of names) expose(aliases.get(name));
+  return { names, loads };
+}
+
 // Match source dependencies as TypeScript parses them. A type-only reference
 // still crosses a package boundary, but cannot start a runtime cycle.
 export function references(source) {
   const result = [];
-  function add(literal, typeOnly = false) {
+  const local = forwardedLocals(source);
+  function add(literal, typeOnly = false, { names, reExport = false, forwarded } = {}) {
     if (!literal || !ts.isStringLiteralLike(literal)) return;
     const specifier = literal.text;
     const path = specifier.split(/[?#]/, 1)[0];
     const target = path.startsWith('.') ? rel(resolve(dirname(source.fileName), path))
       : path.startsWith('@/') ? rel(resolve(root, 'src', path.slice(2)))
       : path.startsWith('/') ? rel(resolve(root, '.' + path)) : path;
-    result.push({ specifier, target, typeOnly: source.isDeclarationFile || typeOnly });
+    const ref = { specifier, target, typeOnly: source.isDeclarationFile || typeOnly, names, reExport };
+    if (forwarded?.length) ref.forwarded = forwarded;
+    result.push(ref);
   }
   function visit(node) {
     if (ts.isImportDeclaration(node) || ts.isExportDeclaration(node)) {
       // Node erases whole import/export type declarations, but stripping
       // inline type specifiers leaves import {} / export {} from (a load).
-      add(node.moduleSpecifier, (node.importClause ?? node).isTypeOnly);
+      // Keep the original names for capability checks. A namespace,
+      // default, wildcard or loader call is not a named-only dependency.
+      const list = node.importClause?.namedBindings ?? node.exportClause;
+      const items = list?.elements?.filter(item => !item.isTypeOnly);
+      const original = item => (item.propertyName ?? item.name).text;
+      const names = node.importClause?.name ? undefined : items?.map(original);
+      const forwarded = local.names.has(node.importClause?.name?.text) || local.names.has(list?.name?.text)
+        ? ['*'] : items?.filter(item => local.names.has(item.name.text)).map(original);
+      add(node.moduleSpecifier, (node.importClause ?? node).isTypeOnly, {
+        names, reExport: ts.isExportDeclaration(node), forwarded,
+      });
     } else if (ts.isImportTypeNode(node)) {
       add(node.argument.literal, true);
     } else if (ts.isImportEqualsDeclaration(node) && ts.isExternalModuleReference(node.moduleReference)) {
-      add(node.moduleReference.expression, node.isTypeOnly);
+      const exported = local.names.has(node.name.text) || node.modifiers?.some(m => m.kind === ts.SyntaxKind.ExportKeyword);
+      add(node.moduleReference.expression, node.isTypeOnly, { forwarded: exported ? ['*'] : undefined });
     } else if (ts.isCallExpression(node) && loaderCall(node)) {
-      add(node.arguments[0]);
+      add(node.arguments[0], false, { forwarded: local.loads.has(node) ? ['*'] : undefined });
     }
     ts.forEachChild(node, visit);
   }
@@ -107,6 +156,98 @@ export function reachable(edges, entry, include = () => true) {
   }
   reached.delete(entry);
   return reached;
+}
+
+const service = name => 'src/services/' + name + '.ts';
+const http = ['apiBase', 'apiClient'];
+const streams = ['runtime', 'runtimeEvents', 'planningStream'];
+const transport = [...http, ...streams];
+const passive = ['apiErrors', 'desktopPlatform'];
+
+// Check the last hop, including helpers, barrels and lazy loads. Product
+// services may call runtime. planningStream receives its POST by injection;
+// it does not need access to raw requests or command policies.
+export function browserPortViolations(files, edges = runtimeGraph(files)) {
+  const violations = [];
+  const ports = new Set(['apiClient', 'runtime', 'runtimeEvents', 'providerAuth', 'webTerminal',
+    'acpSettings', 'webSearchSettings', 'piExtensions'].map(service));
+  const raw = new Set([...http, 'apiContract.generated']);
+  const active = new Set([...raw, ...streams, 'sseFrames']);
+  const passivePaths = new Set([...passive, 'keepAwake'].map(service));
+  const serviceName = target => /^src\/services\/([^/]+?)(?:\.[cm]?[jt]sx?)?$/.exec(target)?.[1];
+  for (const [entry, imports] of files) {
+    if (!entry.startsWith('src/')) continue;
+    const isPassive = passivePaths.has(entry);
+    if (isPassive || /^src\/features\/[^/]+\/(?:application|domain|selectors)\//.test(entry)) {
+      // Check references at every reachable hop, including the root. React
+      // subpaths and explicit .js spellings need not be local graph vertices.
+      for (const file of [entry, ...reachable(edges, entry)]) {
+        for (const { target, typeOnly } of files.get(file)) {
+          if (typeOnly) continue;
+          const name = serviceName(target);
+          if (active.has(name)) violations.push(entry + ' reaches ' + service(name) + ' via ' + file);
+          if (isPassive && /^react(?:-dom)?(?:\/|$)/.test(target)) {
+            violations.push(entry + ' reaches ' + target + ' via ' + file);
+          }
+        }
+      }
+    }
+    for (const { target, typeOnly, names, reExport, forwarded } of imports) {
+      if (typeOnly) continue;
+      const name = serviceName(target);
+      // A namespace or lazy load of desktopPlatform carries the IPC getter too.
+      const invoke = names ? names.includes('getTauriInvoke') : name === 'desktopPlatform';
+      const forwardsInvoke = reExport || forwarded?.includes('getTauriInvoke') || forwarded?.includes('*');
+      if ((raw.has(name) && (!ports.has(entry) || reExport || forwarded?.length)) ||
+          (invoke && (!entry.startsWith('src/services/') || forwardsInvoke))) {
+        violations.push(entry + ' takes ' + (names ?? '*') + ' from ' + target);
+      }
+    }
+  }
+  return violations;
+}
+
+function browserPorts(files, edges, consumers) {
+  // Union the sets, not their sizes. A sibling importing another port
+  // remains a real consumer, even if both ports are in the same group.
+  function breadth(graph, names, include = () => true) {
+    const roots = names.map(service).filter(file => graph.has(file));
+    if (!roots.length) return null; // Absent historically, not an unused module.
+    const direct = new Set(), all = new Set();
+    for (const root of roots) {
+      for (const file of graph.get(root)) if (file !== root && include(file)) direct.add(file);
+      for (const file of reachable(graph, root, include)) all.add(file);
+    }
+    return { direct: direct.size, reachable: all.size };
+  }
+  const all = [...transport, ...passive];
+  const incoming = names => breadth(consumers, names, file => file.startsWith('src/'));
+  const groups = {
+    http, streams, transport, passive, all,
+    baseAndPlatform: ['apiBase', 'desktopPlatform'], clientAndErrors: ['apiClient', 'apiErrors'],
+    runtimeAndPlanning: ['runtime', 'planningStream'],
+  };
+  const readers = ['runNavigation', 'transcriptRetry', ...passive];
+  return {
+    consumers: Object.fromEntries(all.map(name => [name, incoming([name])])),
+    unions: Object.fromEntries(Object.entries(groups).map(([key, names]) => [key, incoming(names)])),
+    dependencies: Object.fromEntries(readers.map(name => [name, breadth(edges, [name])])),
+    violations: browserPortViolations(files, edges).length,
+  };
+}
+
+// Diff resolved importer/target pairs, not totals. Replacing one dependency
+// with another is both an addition and a removal even when breadth is flat.
+export function browserEdgeChanges(before, after) {
+  function onlyIn(graph, other) {
+    const pairs = [];
+    for (const [file, targets] of graph) {
+      if (!file.startsWith('src/')) continue;
+      for (const target of targets) if (!other.get(file)?.has(target)) pairs.push([file, target]);
+    }
+    return pairs;
+  }
+  return { added: onlyIn(after, before), removed: onlyIn(before, after) };
 }
 
 function bindingBreadth(edges) {
@@ -143,8 +284,7 @@ function cyclicComponents(edges, consumers) {
   return cycles;
 }
 
-function piImports(files) {
-  const targets = new Set(), runtime = new Set();
+export function* piReferences(files) {
   // Resolve compiler aliases only against the pin, never the working
   // engine, npm packages or a package.json from a different snapshot.
   const pinned = {
@@ -157,10 +297,16 @@ function piImports(files) {
         const { resolvedModule } = ts.resolveModuleName(target, join(root, name), engineConfig().options, pinned);
         if (resolvedModule) target = rel(resolvedModule.resolvedFileName);
       }
-      if (!target.startsWith('pi/packages/')) continue;
-      targets.add(target);
-      if (!typeOnly) runtime.add(target);
+      if (target.startsWith('pi/packages/')) yield { name, target, typeOnly };
     }
+  }
+}
+
+function piImports(files) {
+  const targets = new Set(), runtime = new Set();
+  for (const { target, typeOnly } of piReferences(files)) {
+    targets.add(target);
+    if (!typeOnly) runtime.add(target);
   }
   const nonRoot = paths => [...paths].filter(path => !/^pi\/packages\/[^/]+\/src\/index\.ts$/.test(path)).length;
   return {
@@ -186,6 +332,7 @@ export function analyzeModules(files) {
     metrics: {
       runtime: bindingBreadth(edges), runtimeConsumers: bindingBreadth(consumers),
       localRuntime: { engine: local('engine/'), browser: local('src/') },
+      browserPorts: browserPorts(files, edges, consumers),
       piImports: piImports(files),
     },
   };
@@ -230,10 +377,10 @@ export function engineProgram(snapshot) {
 // TypeScript accepts session['privateMethod'] even under strict mode. Use
 // the declaring class, including when the receiver or key is an alias.
 // The reasons for these exceptions live in docs/architecture/runtime.md.
+const displayQueue = ['_steeringMessages', '_followUpMessages', '_emitQueueUpdate'];
 const reviewed = {
   Agent: ['createLoopConfig'],
-  AgentSession: ['_preparePromptAndToolLoadout', '_emit', '_startRun', '_queueSteer', '_queueFollowUp',
-    '_steeringMessages', '_followUpMessages', '_emitQueueUpdate'],
+  AgentSession: ['_preparePromptAndToolLoadout', '_emit', '_startRun', '_queueSteer', '_queueFollowUp', ...displayQueue],
   DefaultPackageManager: ['getLegacyGlobalNpmInstallPath'],
   SessionManager: ['_setSessionFile', '_loadEntries', '_rewriteFile', 'customSessionDir', 'sessionDir', 'sessionFile', 'persist'],
 };
@@ -246,6 +393,19 @@ function isSession(type) {
   return symbol?.name === 'AgentSession' && symbol.declarations?.some(declaredByPi);
 }
 
+// Taking a bound method gives the caller the same authority as calling it.
+// AgentSession.steer/followUp are submissions; only Agent edits the raw lanes.
+const physicalQueue = new Set([
+  'Agent.steer', 'Agent.followUp', 'Agent.clearSteeringQueue', 'Agent.clearFollowUpQueue',
+  'Agent.clearAllQueues', 'Agent.peekQueuedMessages', 'AgentSession.clearQueue',
+  'AgentSession.getSteeringMessages', 'AgentSession.getFollowUpMessages',
+]);
+
+function inQueueBinding(node) {
+  return ts.findAncestor(node, parent => ts.isFunctionDeclaration(parent) && parent.name?.text === 'bindPiQueue' &&
+    rel(parent.getSourceFile().fileName) === 'engine/pi-compat.ts');
+}
+
 export function inspectEngine(program) {
   const checker = program.getTypeChecker();
   const sites = {
@@ -253,7 +413,7 @@ export function inspectEngine(program) {
     steeringMode: [], followUpMode: [], setActiveTools: [], selectedTools: [],
   };
   const members = new Set();
-  const violations = [], computedImports = [];
+  const violations = [], computedImports = [], queueAccess = [];
   const unused = new Set(Object.entries(reviewed).flatMap(([owner, keys]) => keys.map(key => `${owner}.${key}`)));
   for (const file of program.getSourceFiles()) {
     const path = rel(file.fileName);
@@ -271,18 +431,23 @@ export function inspectEngine(program) {
       for (const item of type.isUnion() ? type.types : [type]) {
         const symbol = item.getProperty(key);
         for (const decl of symbol?.declarations ?? []) {
+          const owner = decl.parent.name?.text;
+          const member = `${owner}.${key}`;
+          const display = owner === 'AgentSession' && displayQueue.includes(key) && !inQueueBinding(node);
+          if ((display || physicalQueue.has(member)) && !ts.isIndexedAccessTypeNode(node) && declaredByPi(decl)) {
+            queueAccess.push([path, member]);
+          }
           if (!(ts.getCombinedModifierFlags(decl) & (ts.ModifierFlags.Private | ts.ModifierFlags.Protected))) continue;
           if (!declaredByPi(decl)) continue;
-          const owner = decl.parent.name?.text;
-          members.add(`${owner}.${key}`);
+          members.add(member);
           if (!unchecked && path === 'engine/pi-compat.ts' && reviewed[owner]?.includes(key)) {
             // Restoring a descriptor is a dependency, not a typed use that
             // justifies an exception on its own.
-            if (!ts.isCallExpression(node)) unused.delete(`${owner}.${key}`);
+            if (!ts.isCallExpression(node)) unused.delete(member);
             continue;
           }
           const { line } = file.getLineAndCharacterOfPosition(node.getStart());
-          violations.push(`${path}:${line + 1} ${owner}.${key}` + (unchecked ? ' (unchecked write)' : ''));
+          violations.push(`${path}:${line + 1} ${member}` + (unchecked ? ' (unchecked write)' : ''));
         }
       }
     }
@@ -297,6 +462,10 @@ export function inspectEngine(program) {
         keyed(node, node.expression ?? node.objectType, node.argumentExpression ?? node.indexType);
       } else if (ts.isPropertyAccessExpression(node)) {
         check(node, node.expression, node.name.text);
+      } else if (ts.isBindingElement(node) && ts.isObjectBindingPattern(node.parent) && !node.dotDotDotToken) {
+        const key = node.propertyName ?? node.name;
+        if (ts.isComputedPropertyName(key)) keyed(node, node.parent, key.expression);
+        else if (key.text) check(node, node.parent, key.text);
       } else if (ts.isCallExpression(node)) {
         if (loaderCall(node) && node.arguments[0] && !ts.isStringLiteralLike(node.arguments[0])) {
           computedImports.push([path, node.arguments[0].getText(file)]);
@@ -304,6 +473,9 @@ export function inspectEngine(program) {
         const method = checker.getResolvedSignature(node)?.declaration;
         const name = method?.name?.text ?? node.expression.name?.text ??
           node.expression.text ?? node.expression.argumentExpression?.text;
+        // Session policy passes bindPiQueue to the adapter. Only the
+        // adapter can invoke it or apply a returned display patch.
+        if (method?.body && inQueueBinding(method)) queueAccess.push([path, name]);
         // Count calls, not the installation/removal of a setter hook.
         if (name === 'setActiveTools' || name === 'setActiveToolsByName' ||
             method?.parent.name?.text === 'SetActiveToolsHandler') {
@@ -330,12 +502,12 @@ export function inspectEngine(program) {
     }
     visit(file);
   }
-  return { sites, members: [...members].sort(), violations, unused: [...unused], computedImports };
+  return { sites, members: [...members].sort(), violations, unused: [...unused], computedImports, queueAccess };
 }
 
 // Same three source roots as the audit. Exclude standalone tests, generated
 // files and vendor/catalog data; inline tests still contribute to file churn.
-function production(file) {
+export function production(file) {
   if (!roots.some(dir => file.startsWith(dir + '/'))) return false;
   if (vendor.test(file) || nonProduction.test(file) || file.includes('generated')) return false;
   return extensions.some(ext => file.endsWith(ext)) || /\.(?:rs|css)$/.test(file);
@@ -370,10 +542,13 @@ function counts(groups) {
 function measure(snapshot) {
   const program = engineProgram(snapshot);
   const { members, violations, sites } = inspectEngine(program);
-  const { metrics } = analyzeModules(sourceModules({ snapshot, program }));
+  const { metrics, edges } = analyzeModules(sourceModules({ snapshot, program }));
   return {
-    privatePi: { count: members.length, members, violations: violations.length },
-    ...metrics, engine: counts(sites), delivery: counts(deliverySites(snapshot)),
+    edges,
+    report: {
+      privatePi: { count: members.length, members, violations: violations.length },
+      ...metrics, engine: counts(sites), delivery: counts(deliverySites(snapshot)),
+    },
   };
 }
 
@@ -388,7 +563,7 @@ const commit = ref => git('rev-parse', '--verify', '--end-of-options', ref + '^{
 
 // Read only source blobs. Batch by object ID, not revision:path strings, so
 // whitespace in filenames and UTF-8 byte lengths don't affect framing.
-function sourcesAt(rev) {
+export function sourcesAt(rev) {
   const blobs = git('ls-tree', '-rz', rev, '--', ...roots).split('\0')
     .map(row => row.match(/^100\d+ blob (\w+)\t(.+)$/s))
     .filter(row => row && (localModule(row[2]) || deliverySource(row[2])));
@@ -429,19 +604,22 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
     const { values } = parseArgs({ options: {
       compare: { type: 'string' }, feature: { type: 'string', multiple: true, default: [] },
     } });
+    const { report: workingTree, edges } = measure();
     const result = {
       schemaVersion: 1,
-      workingTree: measure(),
+      workingTree,
       caveats: [
         'Static sites, not executions or policy owners. Dynamic keys and indirect writes can escape detection.',
         'runtime follows binding dependencies; runtimeConsumers follows importers. Both count other engine modules; reachable includes direct.',
+        'browserPorts counts src consumers or outgoing local dependencies; reachable includes direct. Unions retain sibling consumers. Null means no matching module. Violations use the browser port guard on production modules.',
         'Imports, re-exports and literal import()/require() calls only. Resolve @/ under src and ignore query/hash; computed paths are not inferred.',
         'Local edges are distinct JS/TS module pairs by importer, including generated modules and shared contracts. Cyclic components include self-loops and count in each participating root.',
         'Whole import/export type declarations and import types are erased. Inline type specifiers can leave a load under Node stripping; this is not a bundled graph.',
         'piImports counts distinct targets into pi/packages including type references; runtimeTargets excludes type-only targets. Only <package>/src/index.ts is a root. A subpath need not be private.',
         'Manager lookup proxy: calls outside the owner returning a full Pi AgentSession from a non-session input.',
         'Rust status literals are candidates, not a Rust parse. Review unusual patterns, macros and inline tests.',
-        'Git counts distinct source paths including inline tests, not standalone tests or generated files. Renames count both paths. Feature commits use first-parent diffs.',
+        'Git change breadth counts distinct source paths including inline tests, not standalone tests or generated files. Renames count both paths. Feature commits use first-parent diffs.',
+        'git.browserEdges compares actual local runtime pairs from src, including generated code, with the requested baseline.',
         'Historical sources use current compiler settings, pinned Pi and review rules. Run boundary tests separately for type errors.',
         'Logical duplication requires review. Recurrence requires a verified pass then failure of the same invariant; neither is inferred.',
       ],
@@ -458,7 +636,12 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
       } catch {
         result.git = { unavailable: 'Git, requested history or comparison sources unavailable' };
       }
-      if (snapshot) result.git.baseline = measure(snapshot);
+      if (snapshot) {
+        const baseline = measure(snapshot);
+        result.git.baseline = baseline.report;
+        const { added, removed } = browserEdgeChanges(baseline.edges, edges);
+        result.git.browserEdges = { added: added.length, removed: removed.length };
+      }
     }
     console.log(JSON.stringify(result, null, 2));
   } catch {

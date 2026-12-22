@@ -22,6 +22,8 @@ export interface PlannerStreamState {
   stage: "idle" | "planning" | "completed" | "stopped" | "error";
   items: TranscriptItem[];
   plannerMessageStart: number;
+  /** Admission for this stream only. History and continuations are not queue owners. */
+  planningId?: string;
   representedPlanningIds: string[];
   recoveringPlanningId?: string;
   isContinuation: boolean;

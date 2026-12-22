@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { RunNotFoundError, runtimeService } from "../src/services/runtime.ts";
+import { RunNotFoundError } from "../src/services/apiErrors.ts";
+import { runtimeService } from "../src/services/runtime.ts";
 import { executionTranscriptCache } from "../src/services/transcriptCache.ts";
 import { hasCurrentPlanningRun } from "../src/services/planningRecovery.ts";
 import { emptySnapshot, defaultConfig, type Snapshot } from "../src/types.ts";

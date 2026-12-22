@@ -82,7 +82,7 @@
 我们非常认同 Pi 守住极简内核的克制——**也正是这份克制，催生了 Pi<sup>n</sup>。** 与其在 System Prompt 里反复提醒模型「记得给命令设超时」，我们更愿意给 `bash` 一个 `120s` 的默认值。**能在 Runtime 解决的问题，就不必让模型每一轮都为它花 Token。**
 
 - **五款插件默认启用** — `pi-trim` 精简系统提示词，`pi-simple-timeout` 和 `pi-continuity` 负责命令超时与中断续跑，`pi-better-web-search` 提供联网检索。使用 `/goal` 时，`pi-goal-rail` 会在模型首次声明完成后，驱动它按原始目标逐项复查。
-- **原生桌面端，开箱即用** — macOS / Windows 安装包内置 Rust 后端、锁定版本 Pi `1.11.0`、私有 Node.js `22.19.0` 与按需便携 Git。沿用 Pi 的 OAuth / API Key、`models.json`、MCP、Skills 与外部扩展。Linux 提供免编译浏览器发布包。
+- **原生桌面端，开箱即用** — macOS / Windows 安装包内置 Rust 后端、Pi 和私有 Node.js `22.19.0`，并按需提供便携 Git。当前源码锁定 Pi `1.11.0`，已发布的安装包仍使用各自发布时的 Pi 版本。沿用 Pi 的 OAuth / API Key、`models.json`、MCP、Skills 与外部扩展。Linux 提供免编译浏览器发布包。
 - **[用 T3 Code 远程编程](docs/t3-code.md)** — Piⁿ 支持 **ACP v1 和 v2 预览版**，在运行 T3 Code 服务的电脑上接入 Piⁿ 后，就能从其他设备远程使用 **Direct** 和 **Compile**，无需保持 Piⁿ 工作台打开。
 - **阅读时极度克制，审查时纤毫毕现** — 一键在“完整思维链 + 工具卡片 + 语法高亮内联 Diff”与“单行简约摘要”之间切换，配合停靠式原生终端、可翻阅图表堆叠与执行中随时打断引导。
 - **按需无摩擦扩展至 `n` 个 Pi（`Compile` 模式）** — 当任务能拆分为数据库、API、前端、Worker 与测试等独立工作流时，将其编译为 **确定性（Deterministic）Rust 执行图**——**No more lost in translation**，**No Supervisor in the Execution Loop**，以真实 Git 工作区交接状态。

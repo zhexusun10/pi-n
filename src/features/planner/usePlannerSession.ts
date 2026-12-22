@@ -60,6 +60,7 @@ export function usePlannerSession(state: Snapshot, operations: RunOperations, is
       if (summary.runId && summary.runId !== state.runId) setSelected("");
     },
   });
+  const plannerRunning = isPlanning || backendPlanning || !!recoveredPlanning || state.planning?.status === "running";
   // A polled/restored snapshot can establish the route without an SSE routed
   // event. Do not leave the workbench stuck on the local initial hint.
   const routeType = routeHint === "undecided" ? deduceRouteType(state) : routeHint;
@@ -167,7 +168,7 @@ export function usePlannerSession(state: Snapshot, operations: RunOperations, is
     goal, setGoal, planMode, setPlanMode, routeType, setRouteType, selected, setSelected, selectedMergerId, setSelectedMergerId,
     planningRecovery, recoveredPlanning, failedPlanning, isPlanning, setIsPlanning, liveWorkRef, beginRun,
     stream, plannerRunId, setPlannerStream, queuePlannerStream,
-    active, publishing, publicationFailed, backendPlanning, isAgentWorking, transcriptRunId, detach, handleInterrupt,
+    active, publishing, publicationFailed, backendPlanning, plannerRunning, isAgentWorking, transcriptRunId, detach, handleInterrupt,
   };
 }
 

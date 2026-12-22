@@ -104,6 +104,8 @@ pub struct Job {
     /// recorded Git commit; normal project outputs are inherited through Git.
     pub copy_from_workspace: Option<String>,
     pub history_edit: bool,
+    /// Admission and the worker must both see the committed Pi edit marker.
+    edit_seal: Option<[u8; 20]>,
     pub feedback_source: bool,
     /// Bound user turn whose delivery must be reconciled with Pi's session.
     pub feedback_delivery_id: Option<String>,

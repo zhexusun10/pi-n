@@ -1,11 +1,6 @@
 import React, { useEffect, useId, useState } from "react";
 import { t } from "../i18n";
-import { getTauriInvoke } from "../services/apiBase";
-
-interface KeepAwakeStatus {
-  enabled: boolean;
-  active: boolean;
-}
+import { getKeepAwakeStatus, setKeepAwake, type KeepAwakeStatus } from "../services/keepAwake";
 
 export function KeepAwakeSetting({ disabled }: { disabled: boolean }) {
   const descId = useId();
@@ -17,12 +12,7 @@ export function KeepAwakeSetting({ disabled }: { disabled: boolean }) {
   useEffect(() => {
     if (!reading) return;
     let disposed = false;
-    const invoke = getTauriInvoke();
-    if (!invoke) {
-      setFailed(true);
-      return;
-    }
-    void invoke<KeepAwakeStatus>("keep_awake_status").then(
+    void getKeepAwakeStatus().then(
       (value) => { if (!disposed) setStatus(value); },
       () => { if (!disposed) setFailed(true); },
     );
@@ -33,10 +23,7 @@ export function KeepAwakeSetting({ disabled }: { disabled: boolean }) {
     setPending(enabled);
     setFailed(false);
     try {
-      const invoke = getTauriInvoke();
-      if (!invoke) throw new Error("Desktop IPC unavailable");
-      await invoke("set_keep_awake", { enabled });
-      setStatus({ enabled, active: enabled });
+      setStatus(await setKeepAwake(enabled));
     } catch {
       setFailed(true);
     } finally {

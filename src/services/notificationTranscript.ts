@@ -1,7 +1,7 @@
 import type { Execution, Snapshot, TranscriptItem } from "../types";
 import { parseTranscriptChunkLines, type ParseTranscriptChunkState } from "./transcriptParser";
 import { runCompletionEvidence } from "./runCompletion";
-import { plannerBranch, plannerLogEnd, type PlannerBranch } from "../lib/plannerHistory";
+import { completePlannerAnswer, plannerBranch, type PlannerBranch } from "../lib/plannerHistory";
 
 export type OutputSource =
   | { kind: "execution"; execution: Execution }
@@ -25,7 +25,7 @@ function parseTimestampMs(raw?: string | number | null): number {
 function fallbackPlanningId(snapshot: Snapshot, branch: PlannerBranch) {
   const id = snapshot.planning?.planningId || snapshot.planningId;
   if (!id || (snapshot.planning?.status && snapshot.planning.status !== "success")) return;
-  if (plannerLogEnd(branch, id) === undefined) return id;
+  if (completePlannerAnswer(branch, id)) return id;
 }
 
 /** The event that earned the notification selects the primary answer.

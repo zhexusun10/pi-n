@@ -81,29 +81,29 @@ impl Runtime {
         }
     }
 
-    pub(super) fn node_session_directory(&self, previous: &Execution) -> PathBuf {
-        let origin = self
-            .state
-            .executions
-            .iter()
-            .find(|execution| {
-                execution.node == previous.node && execution.session_id == previous.session_id
-            })
-            .unwrap_or(previous);
-        self.root.join("sessions").join(&origin.id)
+    pub(super) fn node_session_directory(&self, previous: &Execution) -> Result<PathBuf, String> {
+        let origin = self.state.node_session_origin(previous);
+        crate::session_branch::files::node_directory(&self.root, &origin.id)
     }
 
     pub(super) fn node_session_missing(&self, previous: &Execution) -> bool {
-        let suffix = format!("_{}.jsonl", previous.session_id);
-        match fs::read_dir(self.node_session_directory(previous)) {
-            Ok(mut entries) => !entries.any(|entry| {
-                entry.map_or(true, |entry| {
-                    entry.file_name().to_string_lossy().ends_with(&suffix)
-                })
-            }),
-            // Unreadable/ambiguous evidence is not proof that Pi never ran.
-            Err(error) => error.kind() == std::io::ErrorKind::NotFound,
-        }
+        // Errors (including a redirected or ambiguous file) are not proof
+        // of pre-session failure. The strict resume/fork path reports them.
+        matches!(
+            self.node_session_directory(previous)
+                .and_then(|dir| crate::session_branch::find_session_path(&dir, &previous.session_id)),
+            Ok(None)
+        )
+    }
+
+    /// A missing file can only prove failed preflight if *no* attempt in
+    /// this session reached Pi, including superseded delivery attempts.
+    pub(super) fn node_session_has_activity(&self, previous: &Execution) -> bool {
+        self.state.executions.iter().rev().any(|e| {
+            e.node == previous.node
+                && e.session_id == previous.session_id
+                && self.execution_has_session_activity(e)
+        })
     }
 
     /// Queue alongside invalidation, before any repair can dispatch. Never copy
@@ -148,11 +148,7 @@ impl Runtime {
                 // but never skip a missing session with model/tool activity.
                 let unstarted = previous.status == "failed"
                     && self.node_session_missing(previous)
-                    && !self.state.executions.iter().any(|execution| {
-                        execution.node == node
-                            && execution.session_id == previous.session_id
-                            && self.execution_has_session_activity(execution)
-                    });
+                    && !self.node_session_has_activity(previous);
                 let previous = if unstarted {
                     // Never queue a continuation pointing at a startup-killed
                     // execution whose session file was never created: if no

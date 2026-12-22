@@ -18,7 +18,6 @@ impl TurnKind {
 
 pub(super) struct RetainedDraft {
     pub session_dir: PathBuf,
-    pub session_id: String,
     pub graph: Vec<u8>,
 }
 
@@ -243,34 +242,13 @@ fn retained_draft(
     if !workspace.is_dir() {
         return Err("The retained Planner workspace is missing".into());
     }
-    let (session_dir, session_id) = planner_session_directory_for_workspace(
-        root,
-        &root.join("planning").join(previous_id),
-        repository,
-        &workspace,
-        Some(&runtime.state),
-    )?;
-    let has_session = fs::read_dir(&session_dir).ok().is_some_and(|mut entries| {
-        entries.any(|entry| {
-            entry
-                .ok()
-                .is_some_and(|entry| entry.path().extension().is_some_and(|ext| ext == "jsonl"))
-        })
-    });
-    if !has_session {
-        return Err("Cannot continue: the Planner session is missing".into());
-    }
-    validate_planner_continuation_history(&session_dir, &session_id)
+    // Admission must be read-only: even a valid session may have a missing
+    // or invalid draft. Rebind only after the new attempt is admitted.
+    let (session_dir, session) =
+        planner_session_for_workspace(root, repository, &workspace, &runtime.state)?;
+    let mut session = session.ok_or("Cannot continue: the Planner session is missing")?;
+    validate_planner_continuation_history(&mut session)
         .map_err(|error| ApiError::internal(format!("Cannot continue Planner session: {error}")))?;
-    rebind_planner_session(&session_dir, &session_id, &workspace)
-        .map_err(|error| ApiError::internal(format!("Cannot rebind Planner session: {error}")))?;
-    if stored_planner_session_id(&session_dir, repository, &workspace, &session_id)
-        .map_err(|error| ApiError::internal(format!("Cannot continue Planner session: {error}")))?
-        .as_deref()
-        != Some(session_id.as_str())
-    {
-        return Err("Cannot continue: the Planner session is missing".into());
-    }
     let graph =
         fs::read(session_dir.join(format!("graph-{previous_id}.json"))).map_err(|error| {
             ApiError::internal(format!("Cannot read retained Planner draft: {error}"))
@@ -284,11 +262,7 @@ fn retained_draft(
     let graph: Graph = serde_json::from_value(value)
         .map_err(|error| ApiError::internal(format!("Invalid retained Planner draft: {error}")))?;
     let graph = serde_json::to_vec(&graph).map_err(ApiError::internal)?;
-    Ok(RetainedDraft {
-        session_dir,
-        session_id,
-        graph,
-    })
+    Ok(RetainedDraft { session_dir, graph })
 }
 
 #[test]
@@ -331,6 +305,8 @@ fn planner_continuation_detects_graph_changes_from_opening_message_edits() {
                 target: "worker".into(),
                 instruction: "new task".into(),
                 images: None,
+                writer_execution_id: None,
+                session_cut: None,
                 from_execution_id: "attempt".into(),
                 from_event_sequence: 0,
                 from_output_offset: None,

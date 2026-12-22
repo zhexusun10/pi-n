@@ -1,5 +1,7 @@
 //! Planner prompts, session continuation and graph previews.
 use super::*;
+use crate::session_branch;
+use std::path::Path;
 
 pub(super) const PLANNER_PROMPT: &str = include_str!("../../resources/prompts/planner.md");
 pub(super) const PLANNER_REVIEW_RULE: &str =
@@ -155,256 +157,100 @@ pub(super) fn planner_followup_prompt(
     }
 }
 
-/// Planning attempts have separate logs and graph files. Each Run owns one
-/// Planner conversation in planner-sessions/<runId>.
-pub(super) fn stored_planner_session_id(
-    directory: &std::path::Path,
-    repository: &std::path::Path,
-    workspace: &std::path::Path,
-    expected: &str,
-) -> Result<Option<String>, String> {
-    if !directory.is_dir() {
-        return Ok(None);
+fn matches_planner_workspace(workspace: &Path, cwd: &Path) -> Result<bool, String> {
+    if !crate::path_identity::same_path(cwd, workspace) {
+        return Ok(false);
     }
-    let repository = repository
-        .canonicalize()
-        .map_err(|error| error.to_string())?;
-    // A previously selected checkout may have been reclaimed after publication.
-    // Its recorded layout/identity still permits rebinding the same conversation.
-    let erased_workspace = (|| -> Result<Option<String>, String> {
-        let Some(leaf) = workspace.file_name().and_then(|name| name.to_str()) else {
-            return Ok(None);
-        };
-        let Some(owner_dir) = workspace.parent() else {
-            return Ok(None);
-        };
-        let Some(owner) = owner_dir.file_name().and_then(|name| name.to_str()) else {
-            return Ok(None);
-        };
-        let Some(bucket) = owner_dir.parent() else {
-            return Ok(None);
-        };
-        let node = crate::workspace_state::is_managed_worktrees_bucket(bucket)
-            && crate::cleanup::valid_workspace_checkout(leaf)
-            && !crate::cleanup::is_publication_workspace_checkout(leaf)
-            && !leaf.starts_with('.');
-        if Uuid::parse_str(owner).is_err() || !node {
-            return Ok(None);
-        }
-        let Some(parent) = bucket
-            .parent()
-            .and_then(|parent| parent.canonicalize().ok())
-        else {
-            return Ok(None);
-        };
-        let recorded = parent
-            .join(bucket.file_name().ok_or("Missing workspace bucket")?)
-            .join(owner)
-            .join(leaf);
-        if crate::path_safety::real_child_path(&parent, &recorded, false)?.is_some() {
-            return Ok(None);
-        }
-        Ok(Some(session_path_identity(workspace)))
-    })()?;
-    let workspace = workspace.canonicalize().ok();
-    let mut ids = std::collections::BTreeSet::new();
-    let mut file_count = 0usize;
-    for entry in fs::read_dir(directory).map_err(|error| error.to_string())? {
-        let entry = entry.map_err(|error| error.to_string())?;
-        if entry.path().extension().is_none_or(|ext| ext != "jsonl")
-            || !entry
-                .file_type()
-                .map_err(|error| error.to_string())?
-                .is_file()
-        {
-            continue;
-        }
-        file_count += 1;
-        // Pi's first JSONL entry is the session header. A corrupt or foreign
-        // session must not silently start a second conversation.
-        let mut header = String::new();
-        BufReader::new(fs::File::open(entry.path()).map_err(|error| error.to_string())?)
-            .take(8192)
-            .read_line(&mut header)
-            .map_err(|error| error.to_string())?;
-        let value: serde_json::Value = serde_json::from_str(&header)
-            .map_err(|_| "Invalid Planner session header".to_string())?;
-        let id = value
-            .get("id")
-            .and_then(|id| id.as_str())
-            .ok_or("Missing Planner session ID")?;
-        let cwd = value
-            .get("cwd")
-            .and_then(|cwd| cwd.as_str())
-            .ok_or("Missing Planner session repository")?;
-        if value.get("type").and_then(|kind| kind.as_str()) != Some("session")
-            || id != expected
-            || value.get("version").and_then(serde_json::Value::as_u64) != Some(3)
-            || value
-                .get("piNFormat")
-                .and_then(serde_json::Value::as_u64)
-                != Some(1)
-            || value
-                .get("piNRunId")
-                .and_then(serde_json::Value::as_str)
-                != Some(expected)
-            || !entry
-                .file_name()
-                .to_string_lossy()
-                .ends_with(&format!("_{expected}.jsonl"))
-            || !(crate::path_identity::same_path(std::path::Path::new(cwd), &repository)
-                || workspace.as_deref().is_some_and(|workspace| {
-                    crate::path_identity::same_path(std::path::Path::new(cwd), workspace)
-                })
-                || erased_workspace
-                    .as_ref()
-                    .is_some_and(|path| *path == session_path_identity(std::path::Path::new(cwd))))
-        {
-            return Err("Planner session belongs to another repository or is invalid".into());
-        }
-        ids.insert(id.to_string());
+    // Only a recorded node checkout may still match after publication
+    // reclaimed it. A redirected path is not a reclaimed checkout.
+    let Some(bucket) = workspace
+        .parent()
+        .and_then(Path::parent)
+        .filter(|dir| crate::workspace_state::is_managed_worktrees_bucket(dir))
+    else {
+        return Ok(workspace.canonicalize().is_ok());
+    };
+    let root = bucket.parent().ok_or("Missing workspace parent")?;
+    if crate::path_safety::real_child_path(root, workspace, false)?.is_some() {
+        return Ok(true);
     }
-    if file_count == 0 {
-        return Ok(None);
-    }
-    if file_count > 1 || ids.len() > 1 {
-        return Err(
-            "Multiple Planner conversations found for one run; cannot select one safely".into(),
-        );
-    }
-    if ids.contains(expected) {
-        return Ok(Some(expected.to_string()));
-    }
-    Err("Planner session does not match its Run identity".into())
+    let owner = workspace
+        .parent()
+        .and_then(Path::file_name)
+        .and_then(|name| name.to_str());
+    let leaf = workspace
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("");
+    Ok(owner.is_some_and(|id| Uuid::parse_str(id).is_ok())
+        && crate::cleanup::valid_workspace_checkout(leaf)
+        && !crate::cleanup::is_publication_workspace_checkout(leaf)
+        && !leaf.starts_with('.'))
 }
 
-fn session_path_identity(path: &std::path::Path) -> String {
-    crate::path_identity::path_key(path)
-}
-
-/// Keep the same Pi identity/history when the Planner's cwd changes between
-/// turns. Pi matches a custom-session-dir resume by the literal header cwd
-/// (`SessionManager.findById` -> `sessionCwdMatches`), and the resumed child's
-/// `process.cwd()` spelling is platform-dependent: Windows keeps the launched
-/// path as-is (8.3 short names are not expanded), while Unix resolves
-/// symlinks through `getcwd`. Record exactly that spelling.
-pub(super) fn rebind_planner_session(
-    directory: &std::path::Path,
-    id: &str,
-    workspace: &std::path::Path,
+pub(super) fn validate_planner_cwd(
+    header: &serde_json::Value,
+    snapshot: &Snapshot,
+    repository: &Path,
+    original: &Path,
 ) -> Result<(), String> {
-    crate::session_branch::rebind_session_cwd_by_header(directory, id, workspace)
+    let cwd = Path::new(header["cwd"].as_str().ok_or("Missing Planner cwd")?);
+    if crate::path_identity::same_path(cwd, repository) {
+        return Ok(());
+    }
+    // Only a recorded workspace can explain a previous (possibly reclaimed)
+    // checkout. Read the session once, not once per historical candidate.
+    let recorded = snapshot
+        .events
+        .iter()
+        .rev()
+        .filter_map(|event| match &event.kind {
+            EventKind::PlannerWorkspaceSelected { planning } => {
+                planning.worktree.as_deref().map(Path::new)
+            }
+            _ => None,
+        });
+    for workspace in recorded.chain([original]) {
+        if matches_planner_workspace(workspace, cwd)? {
+            return Ok(());
+        }
+    }
+    Err("Planner session belongs to another repository or is invalid".into())
 }
 
-#[cfg(all(test, feature = "fixture"))]
-pub(super) fn planner_session_directory(
-    root: &std::path::Path,
-    attempt: &std::path::Path,
-    repository: &std::path::Path,
-    revision: Option<&Snapshot>,
-) -> Result<(PathBuf, String), String> {
-    planner_session_directory_for_workspace(root, attempt, repository, repository, revision)
-}
-
-/// A session header alone does not prove Pi ever received the original task.
-/// Continuing such a file would start a context-free turn instead of resuming.
+/// A header alone does not prove Pi received the task. Restore the body
+/// cursor: a cwd rebind must copy the same bytes we just checked.
 pub(super) fn validate_planner_continuation_history(
-    directory: &std::path::Path,
-    id: &str,
+    session: &mut session_branch::Session,
 ) -> Result<(), String> {
-    use std::io::{Read, Seek, SeekFrom};
-    let mut matching = 0;
+    use std::io::Seek;
+    let reader = &mut session.1;
+    let start = reader.stream_position().map_err(|e| e.to_string())?;
     let mut has_user = false;
-    for entry in fs::read_dir(directory).map_err(|error| error.to_string())? {
-        let path = entry.map_err(|error| error.to_string())?.path();
-        if path.extension().is_none_or(|ext| ext != "jsonl") || !path.is_file() {
-            continue;
-        }
-        let mut file = fs::File::open(&path).map_err(|error| error.to_string())?;
-        if file.metadata().map_err(|error| error.to_string())?.len() == 0 {
-            continue;
-        }
-        file.seek(SeekFrom::End(-1))
-            .map_err(|error| error.to_string())?;
-        let mut last = [0];
-        file.read_exact(&mut last)
-            .map_err(|error| error.to_string())?;
-        file.seek(SeekFrom::Start(0))
-            .map_err(|error| error.to_string())?;
-        let mut reader = BufReader::new(file);
-        let mut line = String::new();
-        reader
-            .read_line(&mut line)
-            .map_err(|error| error.to_string())?;
-        let header: serde_json::Value =
-            serde_json::from_str(&line).map_err(|error| error.to_string())?;
-        if header["type"] != "session" || header["id"] != id {
-            continue;
-        }
-        matching += 1;
-        if last != *b"\n" {
-            return Err("Planner session has an incomplete last entry".into());
-        }
-        loop {
-            line.clear();
-            if reader
-                .read_line(&mut line)
-                .map_err(|error| error.to_string())?
-                == 0
-            {
-                break;
-            }
-            let entry: serde_json::Value = serde_json::from_str(&line)
-                .map_err(|error| format!("Invalid Planner session entry: {error}"))?;
-            if entry["type"] == "message" && entry["message"]["role"] == "user" {
-                has_user = true;
-                break;
-            }
-        }
+    let mut line = String::new();
+    while let Some(entry) = session_branch::read_session_entry(reader, &mut line)? {
+        has_user |= entry.role() == Some("user");
     }
-    if matching != 1 || !has_user {
+    if !has_user {
         return Err("Planner session is missing its original user turn or is ambiguous".into());
     }
+    reader.seek(std::io::SeekFrom::Start(start)).map_err(|e| e.to_string())?;
     Ok(())
 }
 
-pub(super) fn planner_session_directory_for_workspace(
-    root: &std::path::Path,
-    _attempt: &std::path::Path,
-    repository: &std::path::Path,
-    workspace: &std::path::Path,
-    revision: Option<&Snapshot>,
-) -> Result<(PathBuf, String), String> {
-    let snapshot = revision.ok_or("Missing Run identity for Planner session")?;
-    if Uuid::parse_str(&snapshot.run_id).is_err() {
-        return Err("Invalid run identity for Planner session".into());
-    }
-    // The session header follows the latest cwd, while the conversation stays
-    // in its original directory. Accept only source or recorded turn workspaces.
-    let stored = |session: &std::path::Path, original: &std::path::Path, id: &str| {
-        let candidates = snapshot
-            .events
-            .iter()
-            .rev()
-            .filter_map(|event| match &event.kind {
-                EventKind::PlannerWorkspaceSelected { planning } => {
-                    planning.worktree.as_deref().map(std::path::Path::new)
-                }
-                _ => None,
-            })
-            .chain(std::iter::once(original));
-        let mut error = None;
-        for cwd in candidates {
-            match stored_planner_session_id(session, repository, cwd, id) {
-                Ok(value) => return Ok(value),
-                Err(err) => error = Some(err),
-            }
-        }
-        Err(error.unwrap_or_else(|| "Invalid Planner session".into()))
-    };
+/// Attempts have separate logs and drafts, but each Run owns one Planner
+/// session. Keep the checked handle for validation or rebind within this phase.
+pub(super) fn planner_session_for_workspace(
+    root: &Path,
+    repository: &Path,
+    workspace: &Path,
+    snapshot: &Snapshot,
+) -> Result<(PathBuf, Option<session_branch::Session>), String> {
+    Uuid::parse_str(&snapshot.run_id).map_err(|_| "Invalid run identity for Planner session")?;
     let session = root.join("planner-sessions").join(&snapshot.run_id);
-    if let Some(id) = stored(&session, workspace, &snapshot.run_id)? {
-        return Ok((session, id));
+    if let Some(file) = session_branch::find_session_file(&session, &snapshot.run_id)? {
+        validate_planner_cwd(&file.2, snapshot, repository, workspace)?;
+        return Ok((session, Some(file)));
     }
     // A transfer already owns a session before the first Planner turn.
     // Fixtures may omit sessions for simulated turns, but not for transfers.
@@ -418,7 +264,7 @@ pub(super) fn planner_session_directory_for_workspace(
     if requires_session {
         return Err("Planner conversation is missing; cannot silently start a new session".into());
     }
-    Ok((session, snapshot.run_id.clone()))
+    Ok((session, None))
 }
 
 /// Give each tool call a bounded, portable filename without trusting its ID as

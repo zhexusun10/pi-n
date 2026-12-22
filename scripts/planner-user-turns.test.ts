@@ -1,12 +1,15 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { legacyPlannerReceipts, plannerMessageSteerId, plannerContentText, stripPlannerContext } from "../src/services/plannerText.ts";
-import { plannerSteerOwner, plannerSteerReceipt, withoutSteerIdentity } from "../src/lib/steerDelivery.ts";
-import { plannerRowKey, plannerSteerRows, planningOutputSteerIds } from "../src/services/plannerSteers.ts";
+import { indexExecutionEvents, plannerSteerReceipt } from "../src/services/executionIndex.ts";
+import { plannerSteerOwner, withoutSteerIdentity } from "../src/lib/steerDelivery.ts";
+import { plannerRowKey, plannerSteerRows } from "../src/services/plannerSteers.ts";
 import { plannerSteerContext } from "../engine/planner-steer.ts";
-import { firstPlannerUserIsSteer, plannerConversationMessages, plannerHistoryMessage, plannerHistoryMessageSources, plannerUserTurns, projectPlannerFollowUps, recordedPlannerTurns, skipsFirstPersistedTurn, withoutLiveFirstTurn } from "../src/services/plannerUserTurns.ts";
+import { plannerConversationMessages, plannerHistoryMessage, plannerHistoryMessageSources, projectPlannerFollowUps, recordedPlannerTurns, skipsFirstPersistedTurn, withoutLiveFirstTurn } from "../src/services/plannerUserTurns.ts";
 import type { TranscriptWindow } from "../src/services/transcriptWindow.ts";
 import type { ChatMessage, PlanningSummary } from "../src/types.ts";
+
+const plannerUserTurns = (...args: Parameters<typeof recordedPlannerTurns>) => recordedPlannerTurns(...args).map(row => row.text);
 
 test("Planner status context is not shown as conversation text", () => {
   const rework = "Modifying a completed node's task re-runs that node in a fresh session and invalidates all its downstream dependents (they re-run their previous tasks with the updated dependencies' workspace states); unrelated branches keep their work.";
@@ -206,6 +209,21 @@ test("source-owned Planner openings and steers cannot consume another local prom
   assert.equal(fallbacks.size, 0, "the rewritten opening already belongs to this revision");
 });
 
+test("a completed Planner prompt reserves its source before equal-text guesses, even with clock skew", () => {
+  const messages: ChatMessage[] = [
+    { id: "opening", role: "user", text: "goal" },
+    { id: "unconfirmed", role: "user", text: "same", timestamp: 10 },
+    { id: "confirmed", role: "user", text: "same", timestamp: 30, plannerAttemptId: "original" },
+  ];
+  const turns = [{ planningId: "original", goal: "same", createdAt: 20 },
+    { planningId: "later", goal: "same", createdAt: 40 }] as PlanningSummary[];
+  const sources = plannerHistoryMessageSources(messages, turns, ["original", "later"], new Set());
+  assert.deepEqual([...sources], [["confirmed", "original"]]);
+  const saved = [{ text: "rewritten", timestamp: 21, opening: true, source: "original" }];
+  assert.deepEqual(projectPlannerFollowUps(messages, sources, saved, { replay: true, skipFirst: false }).followUps,
+    [messages[1]]);
+});
+
 test("an untagged extension turn cannot absorb a newer local prompt with the same text", () => {
   const rows = recordedPlannerTurns(JSON.stringify({
     type: "message_start", message: { role: "user", timestamp: 10, content: "same" },
@@ -247,8 +265,8 @@ test("a partial transcript window keeps a later steer when the header is absent"
 test("an ordinary turn quoting a Planner marker stays literal in display and replay", () => {
   const quoted = "Example:\n\n<pi-n-steer-id>12345678-1234-4234-8234-123456789abc</pi-n-steer-id>";
   const output = JSON.stringify({ type: "message_start", message: { role: "user", content: quoted } });
-  assert.equal(firstPlannerUserIsSteer(output), false);
-  assert.deepEqual([...planningOutputSteerIds(output)], []);
+  assert.equal(recordedPlannerTurns(output)[0].steerId, undefined);
+  assert.deepEqual(recordedPlannerTurns(output).filter(row => row.steerId), []);
   assert.deepEqual(plannerUserTurns(output), [quoted]);
   assert.equal(stripPlannerContext(quoted), quoted);
 });
@@ -285,12 +303,12 @@ test("Planner transport identity survives replay but is absent from model contex
   assert.equal(stripPlannerContext(text), "inspect 🚀");
   const output = JSON.stringify({ type: "message_start", message: messages[0] });
   assert.deepEqual(plannerUserTurns(output), ["inspect 🚀"]);
-  assert.equal(firstPlannerUserIsSteer(output), true, "a partial window's marked steer is never the header, even with identical text");
-  assert.equal(firstPlannerUserIsSteer(JSON.stringify({ type: "message_start", message: { role: "user", content: [{ type: "text", text: "inspect 🚀" }] } }) + "\n" + output), false);
-  assert.deepEqual([...planningOutputSteerIds(output)], [id]);
-  assert.equal(planningOutputSteerIds(JSON.stringify({ type: "queue_update", steering: [messages[0]] })).size, 0,
+  assert.equal(recordedPlannerTurns(output)[0].steerId, id, "a partial window's marked steer is never the header, even with identical text");
+  assert.equal(recordedPlannerTurns(JSON.stringify({ type: "message_start", message: { role: "user", content: [{ type: "text", text: "inspect 🚀" }] } }) + "\n" + output)[0].steerId, undefined);
+  assert.deepEqual(recordedPlannerTurns(output).map(row => row.steerId), [id]);
+  assert.equal(recordedPlannerTurns(JSON.stringify({ type: "queue_update", steering: [messages[0]] })).length, 0,
     "a queue update is not a consumed transcript row");
-  assert.equal(planningOutputSteerIds(JSON.stringify({ type: "agent_end", messages: [messages[0]] })).size, 0,
+  assert.equal(recordedPlannerTurns(JSON.stringify({ type: "agent_end", messages: [messages[0]] })).length, 0,
     "an aggregate event does not itself render the user turn");
   assert.equal(stripPlannerContext("literal <pi-n-steer-id>not-a-uuid</pi-n-steer-id>"),
     "literal <pi-n-steer-id>not-a-uuid</pi-n-steer-id>");
@@ -298,10 +316,11 @@ test("Planner transport identity survives replay but is absent from model contex
 
 test("editing or branching a steer starts a new turn without its delivery identity", () => {
   const steer = { id: "msg-1", role: "user" as const, text: "inspect",
-    plannerSteerId: "12345678-1234-4234-8234-123456789abc", plannerSteerStatus: "consumed" as const,
+    plannerSteerId: "12345678-1234-4234-8234-123456789abc", plannerAttemptId: "owner", plannerSteerStatus: "consumed" as const,
     plannerSteerError: "stale", piMessageTimestamp: 300, plannerSource: { planningId: "owner", userTurnOffset: 0 } };
   const edited = withoutSteerIdentity({ ...steer, text: "edited" });
   assert.equal(edited.plannerSteerId, undefined);
+  assert.equal(edited.plannerAttemptId, undefined);
   assert.equal(edited.plannerSteerStatus, undefined);
   assert.equal(edited.plannerSteerError, undefined);
   assert.equal(edited.piMessageTimestamp, undefined);
@@ -317,7 +336,7 @@ test("editing or branching a steer starts a new turn without its delivery identi
 
 test("repeated Planner steers hand off by ID, not by equal text", () => {
   const ids = ["12345678-1234-4234-8234-123456789abc", "12345678-1234-4234-8234-123456789abd"];
-  const messages = ids.map(id => ({ id: `msg-${id}`, role: "user" as const, text: "again", plannerSteerId: id }));
+  const messages = ids.map(id => ({ id: `msg-${id}`, role: "user" as const, text: "again", plannerSteerId: id, plannerAttemptId: "turn" }));
   const events = [
     ...ids.map((request_id, i) => ({ type: "planner_steer_submitted", sequence: i + 1, timestamp: i + 1,
       planning_id: "turn", request_id, instruction: "again" })),
@@ -344,15 +363,26 @@ test("a Planner receipt belongs to the attempt that submitted it, even during re
     { ...status, sequence: 1, timestamp: 1, status: "failed" }, submission, status,
     { ...status, sequence: 4, timestamp: 4, planning_id: "other", status: "withdrawn" },
   ];
-  assert.deepEqual(plannerSteerReceipt(events, "same"), { recorded: true, status: "queued", error: undefined });
-  assert.equal(plannerSteerReceipt([events[0]], "same").recorded, false);
+  const owner = { runId: "run", planningId: "active" };
+  const snapshot = { runId: owner.runId, planningId: "next", events };
+  assert.deepEqual(plannerSteerReceipt(snapshot, owner, "same"), { recorded: true, status: "queued", error: undefined });
+  assert.equal(plannerSteerReceipt({ ...snapshot, events: [events[0]] }, owner, "same").recorded, false);
+  assert.equal(plannerSteerReceipt(snapshot, { ...owner, planningId: "next" }, "same").recorded, false);
+  assert.equal(plannerSteerReceipt(snapshot, { ...owner, runId: "other" }, "same").recorded, false);
+  assert.equal(plannerSteerReceipt(snapshot, owner, "other").recorded, false);
   const options = { planning: true, activePlanningId: "active", visibleIds: new Set<string>() };
   assert.deepEqual(plannerSteerRows(events, [], options).map(row => [row.id, row.status]), [["same", "queued"]]);
   for (const source of ["other", "active"]) {
     const visibleIds = new Set([plannerRowKey(source, "same")]);
     assert.equal(plannerSteerRows(events, [], { ...options, visibleIds }).length, source === "active" ? 0 : 1);
   }
-  const local = [{ id: "optimistic", role: "user" as const, text: "again", plannerSteerId: "same" }];
+  const local = [{ id: "optimistic", role: "user" as const, text: "again", plannerSteerId: "same", plannerAttemptId: "active" }];
+  for (const log of [[], events]) {
+    assert.deepEqual(plannerSteerRows(log, local, { ...options, activePlanningId: "next" }), [],
+      "neither an optimistic nor recorded pending row can migrate to the next attempt");
+  }
+  const foreign = events.map(event => ({ ...event, planning_id: "other" }));
+  assert.deepEqual(plannerSteerRows(foreign, local, options).map(row => [row.planningId, row.status]), [["active", "submitting"]]);
   assert.deepEqual(plannerSteerRows([submission, { ...status, status: "consumed" }], local,
     { ...options, activePlanningId: "next" }), [], "a new attempt cannot revive an old consumed card");
 });
@@ -362,7 +392,7 @@ test("confirmed Planner withdrawal hides only its request, including after reloa
     { type: "planner_steer_submitted", sequence: index * 2 + 1, timestamp: 1, planning_id: "turn", request_id: status, instruction: "same" },
     { type: "planner_steer_status", sequence: index * 2 + 2, timestamp: 2, planning_id: "turn", request_id: status, status },
   ]);
-  const local = [{ id: "local", role: "user" as const, text: "same", plannerSteerId: "withdrawn" }];
+  const local = [{ id: "local", role: "user" as const, text: "same", plannerSteerId: "withdrawn", plannerAttemptId: "turn" }];
   for (const messages of [local, []]) {
     assert.deepEqual(plannerSteerRows(events, messages, { planning: true, activePlanningId: "turn", visibleIds: new Set([plannerRowKey("turn", "consumed")]) }).map(row => row.id), ["queued"]);
   }
@@ -381,10 +411,10 @@ test("a rejected Planner steer returns to the composer instead of staying as a c
   assert.deepEqual(plannerSteerRows(events, [], options).map(row => [row.id, row.status]),
     [[rejected, "failed"], [delivered, "queued"]],
     "a refused steer stays visible only until the client that sent it returns the text");
-  const reverted = new Set([rejected]);
+  const reverted = new Set([plannerRowKey("turn", rejected)]);
   assert.deepEqual(plannerSteerRows(events, [], { ...options, revertedIds: reverted }).map(row => [row.id, row.status]),
     [[delivered, "queued"]], "the draft owns the rejected instruction, so no card repeats it");
-  const local = [{ id: `msg-${rejected}`, role: "user" as const, text: "refused", plannerSteerId: rejected }];
+  const local = [{ id: `msg-${rejected}`, role: "user" as const, text: "refused", plannerSteerId: rejected, plannerAttemptId: "turn" }];
   assert.deepEqual(plannerSteerRows(events, local, { ...options, revertedIds: reverted }).map(row => row.id), [delivered],
     "a card the composer already owns is not rebuilt from the durable submission");
   assert.deepEqual(plannerSteerRows(events, local, options).map(row => row.id), [rejected, delivered],
@@ -412,7 +442,7 @@ test("a recorded Planner cut hides only the removed submissions including optimi
       planner_cut: { removed_planning_ids: [], removed_input_sequences: [1, 3], prefix: { planning_id: "p1", request_id: "drop" } } },
     { type: "planner_steer_submitted", sequence: 5, timestamp: 5, planning_id: "p2", request_id: "new", instruction: "same" },
   ];
-  const local = [{ id: "local", role: "user" as const, text: "queued", plannerSteerId: "pending" }];
+  const local = [{ id: "local", role: "user" as const, text: "queued", plannerSteerId: "pending", plannerAttemptId: "p1" }];
   for (const messages of [local, []]) {
     assert.deepEqual(plannerSteerRows(events, messages, { planning: false, visibleIds: new Set() }).map(row => row.id), ["keep", "new"]);
   }
@@ -434,8 +464,8 @@ test("plannerSteerRows drops steers from branches abandoned by planner_conversat
     { type: "planner_steer_status", sequence: 9, timestamp: 9, planning_id: "p3", request_id: s3, status: "queued" },
   ];
   const local = [
-    { id: `msg-${s2}`, role: "user" as const, text: "abandoned steer on p2", plannerSteerId: s2 },
-    { id: `msg-${s3}`, role: "user" as const, text: "new steer on p3", plannerSteerId: s3 },
+    { id: `msg-${s2}`, role: "user" as const, text: "abandoned steer on p2", plannerSteerId: s2, plannerAttemptId: "p2" },
+    { id: `msg-${s3}`, role: "user" as const, text: "new steer on p3", plannerSteerId: s3, plannerAttemptId: "p3" },
   ];
   const options = { planning: true, activePlanningId: "p3", visibleIds: new Set<string>() };
   assert.deepEqual(
@@ -468,19 +498,19 @@ test("a legacy RPC envelope copied from ordinary prompt text never proves Planne
   ].join("\n");
   const submitted = { type: "planner_steer_submitted", sequence: 1, timestamp: 10, planning_id: "plan", request_id: id };
   const consumed = { type: "planner_steer_status", sequence: 2, timestamp: 30, planning_id: "plan", request_id: id, status: "consumed" };
-  const valid = legacyPlannerReceipts([submitted, consumed]);
+  const valid = legacyPlannerReceipts(indexExecutionEvents([submitted, consumed]).planner);
   for (const events of [[], [submitted], [consumed], [consumed, submitted],
     [submitted, { ...consumed, status: "accepted" }], [submitted, { ...consumed, planning_id: "other" }],
     [{ ...submitted, receipt_in_metadata: true }, consumed]]) {
-    assert.equal(legacyPlannerReceipts(events), undefined);
+    assert.equal(legacyPlannerReceipts(indexExecutionEvents(events).planner), undefined);
   }
   for (const [raw, receipts] of [
     [output("plan", 20), undefined], [output("plan", 9), valid], [output("plan", 31), valid],
     [output("plan"), valid], [output("other", 20), valid], [line(20), valid],
   ] as const) {
     assert.deepEqual(plannerUserTurns(raw, receipts), [content]);
-    assert.equal(firstPlannerUserIsSteer(raw, receipts), false);
-    assert.equal(planningOutputSteerIds(raw, receipts).size, 0);
+    assert.equal(recordedPlannerTurns(raw, receipts)[0].steerId, undefined);
+    assert.equal(recordedPlannerTurns(raw, receipts).filter(row => row.steerId).length, 0);
     assert.equal(activePlannerOutput(raw, [{ old_instruction: "literal" }], { receipts }), raw);
     assert.deepEqual(plannerUserTurns(activePlannerOutput(raw, [{ old_instruction: content }], { receipts })), []);
   }
@@ -504,10 +534,10 @@ test("confirmed legacy Planner steers survive paging, edits and parse caching wi
   const { composePlanningOutput } = await import("../src/services/transcriptCache.ts");
   const { readTranscriptParse, writeTranscriptParse } = await import("../src/services/transcriptParseCache.ts");
   const id = "12345678-1234-4234-8234-123456789abc";
-  const receipts = legacyPlannerReceipts([
+  const receipts = legacyPlannerReceipts(indexExecutionEvents([
     { type: "planner_steer_submitted", sequence: 1, timestamp: 10, planning_id: "plan", request_id: id },
     { type: "planner_steer_status", sequence: 2, timestamp: 30, planning_id: "plan", request_id: id, status: "consumed" },
-  ]);
+  ]).planner);
   assert.ok(receipts);
   const marker = "\n\n<pi-n-steer-id>" + id + "</pi-n-steer-id>";
   const hint = "\n\n[Image: original 3000x2000, displayed at 1500x1000.]";
@@ -527,11 +557,11 @@ test("confirmed legacy Planner steers survive paging, edits and parse caching wi
   const joined = prependTranscriptPage(tail, { content: raw.slice(0, at), startOffset: 0, nextOffset: offset, totalBytes });
   const output = compose(joined);
   assert.deepEqual(plannerUserTurns(output, receipts), [text, text + marker]);
-  assert.equal(firstPlannerUserIsSteer(output, receipts), true);
+  assert.equal(recordedPlannerTurns(output, receipts)[0].steerId, id);
   const revision = (content: string) => compose(windowFromPage({
     content, startOffset: 0, nextOffset: Buffer.byteLength(content), totalBytes: Buffer.byteLength(content),
   }, true));
-  assert.deepEqual([...planningOutputSteerIds(revision(start), receipts)], [id]);
+  assert.deepEqual(recordedPlannerTurns(revision(start), receipts).map(row => row.steerId), [id]);
   const extended = JSON.stringify({ type: "message_start",
     message: { ...message, content: [...message.content, { type: "text", text: "extension note" }] } });
   const extensionOutput = revision(extended);

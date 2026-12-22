@@ -487,8 +487,12 @@ pub(crate) fn project_event(state: &mut Snapshot, event: &Event) -> bool {
                 .into();
                 node.error = None;
                 node.failure_kind = None;
-                node.continuation = continuation;
-                node.source_direct_recovery = standalone;
+                // A preflight block can precede Started. The pending edit,
+                // not an older failed attempt, still owns this dispatch.
+                if node.edit_execution_id.is_none() {
+                    node.continuation = continuation;
+                    node.source_direct_recovery = standalone;
+                }
             }
             // Recovery owns a scheduling pass as soon as it is queued. A
             // private preflight (or restart) can precede Started by minutes.
@@ -1130,12 +1134,54 @@ pub(crate) fn project_event(state: &mut Snapshot, event: &Event) -> bool {
             target,
             instruction,
             images,
+            writer_execution_id,
             from_execution_id,
             from_event_sequence,
             first_turn,
             source_direct,
             ..
         } => {
+            let Some(anchor_index) = state
+                .executions
+                .iter()
+                .position(|execution| execution.id == *from_execution_id && execution.node == *target)
+            else {
+                return false;
+            };
+            let anchor = &state.executions[anchor_index];
+            // Validate an explicit writer before supersession. A legacy
+            // event owns its cut attempt, but even a second edit without a
+            // writer ID cannot switch sessions while a dispatch is pending.
+            let Some(target_node) = state.nodes.get(target) else {
+                return false;
+            };
+            let pending = target_node.edit_execution_id.is_some();
+            let source_direct = if pending {
+                target_node.source_direct_recovery
+            } else {
+                *source_direct
+            };
+            let resume = match writer_execution_id {
+                Some(id) => state.node_edit_writer(target).filter(|writer| {
+                    writer.id == *id && writer.session_id != anchor.session_id
+                }),
+                None if pending => state
+                    .node_edit_writer(target)
+                    .filter(|writer| writer.session_id == anchor.session_id)
+                    .map(|_| anchor),
+                None => Some(anchor),
+            };
+            let mut resume_id = resume.map(|execution| execution.id.clone());
+            let mut edit_head = resume.map(|execution| {
+                if source_direct {
+                    String::new()
+                } else if writer_execution_id.is_some() {
+                    // Inheriting a turn does not rewind a repaired workspace.
+                    execution.after.as_ref().unwrap_or(&execution.before).clone()
+                } else {
+                    anchor.before.clone()
+                }
+            });
             state.stop_requested = false;
             // A task-only edit cuts at Started, leaving the earlier queued
             // constraints intact. A whole-turn edit cuts at the first claim.
@@ -1144,12 +1190,6 @@ pub(crate) fn project_event(state: &mut Snapshot, event: &Event) -> bool {
             } else {
                 Vec::new()
             };
-            let anchor_index = state
-                .executions
-                .iter()
-                .position(|execution| execution.id == *from_execution_id)
-                .expect("validated edit anchor");
-            let anchor = state.executions[anchor_index].clone();
             // A node history branch still belongs to its held private batch.
             // Keep unpublished peers behind the same delivery barrier.
             // Use append order (`executions` index) rather than wall-clock
@@ -1163,7 +1203,7 @@ pub(crate) fn project_event(state: &mut Snapshot, event: &Event) -> bool {
                     state.superseded_execution_ids.push(execution.id.clone());
                 }
             }
-            if !*source_direct {
+            if !source_direct {
                 state.publication = None;
             }
             if *first_turn {
@@ -1180,20 +1220,20 @@ pub(crate) fn project_event(state: &mut Snapshot, event: &Event) -> bool {
                 node.error = None;
                 node.revision += 1;
                 node.invalidate_turn(name, &state.executions, &mut state.feedback_counts);
-                node.source_direct_recovery = *source_direct && name == target;
+                node.source_direct_recovery = source_direct && name == target;
                 node.pending_messages.clear();
                 if name == target {
                     node.pending_messages = std::mem::take(&mut retained);
-                    node.baseline_head = (!*source_direct).then(|| node.head.clone()).flatten();
-                    node.head = Some(if *source_direct {
-                        String::new()
-                    } else {
-                        anchor.before.clone()
-                    });
+                    if !pending {
+                        node.baseline_head = (!source_direct).then(|| node.head.clone()).flatten();
+                    }
+                    node.head = edit_head.take();
                     node.instruction = instruction.clone();
                     node.instruction_images = images.clone();
                     node.human_instruction = true;
-                    node.edit_execution_id = Some(from_execution_id.clone());
+                    // None would authorize the latest surviving attempt. A
+                    // malformed binding must remain pending but unresolvable.
+                    node.edit_execution_id = Some(resume_id.take().unwrap_or_default());
                 } else {
                     node.head = None;
                     node.baseline_head = None;
@@ -1205,7 +1245,7 @@ pub(crate) fn project_event(state: &mut Snapshot, event: &Event) -> bool {
             state.reconcile_feedback_inputs();
             state.phase = if state.paused {
                 "paused"
-            } else if *source_direct && (!state.planner_workspaces() || state.only_standalone_work()) {
+            } else if source_direct && (!state.planner_workspaces() || state.only_standalone_work()) {
                 "followup"
             } else {
                 "running"

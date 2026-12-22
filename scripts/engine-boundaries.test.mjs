@@ -48,6 +48,27 @@ test('queue modes and tool selection stay with the queue adapter and registry re
   assert.deepEqual([...setActiveTools, ...selectedTools].filter(file => file !== 'engine/tool-registry.ts'), []);
 });
 
+test('only the queue adapter can edit raw Pi lanes or synchronize their display', () => {
+  assert.deepEqual(engine().queueAccess.filter(([file]) => file !== 'engine/queue-access.ts'), []);
+});
+
+test('tool observation gives evidence an opaque loop key and display ID, not the live binding', async () => {
+  const { runToolLoop, toolObservation } = await import('../engine/tool-scope.ts');
+  const registry = {}, ctx = { modelRegistry: registry };
+  const binding = { raw: 'native', id: 'display' };
+  const channel = { active: { binding: () => binding, uis: new WeakMap() } };
+  runToolLoop(registry, channel, undefined, () => {
+    const { key, ...evidence } = toolObservation(ctx, binding.raw);
+    assert.deepEqual(evidence, { id: binding.id, promoted: false, background: false });
+    assert.notEqual(key, registry);
+    assert.equal(toolObservation(ctx, binding.raw).key, key);
+    runToolLoop(registry, channel, undefined, () => assert.notEqual(toolObservation(ctx, binding.raw).key, key));
+    assert.equal(toolObservation({ modelRegistry: {} }, binding.raw).id, binding.raw);
+    delete channel.active;
+    assert.equal(toolObservation(ctx, binding.raw).id, binding.raw);
+  });
+});
+
 test('Pi import targets distinguish type-only references, pinned aliases and nested indexes', () => {
   const snapshot = new Map([
     ['engine/pi-compat.ts', `
@@ -88,12 +109,23 @@ test('historical engine and browser resolution cannot borrow new working modules
 test('engine metrics resolve private keys, session returns and aliased or chained writes', () => {
   const files = new Map([
     ['pi/packages/example.d.ts', `
-      declare class AgentSession { protected hidden: string; dispose(): void; reload(): void; bindExtensions(): void }
+      declare class Agent { steer(): void; clearAllQueues(): void }
+      declare class AgentSession {
+        protected hidden: string; dispose(): void; reload(): void; bindExtensions(): void;
+        agent: Agent; clearQueue(): void; steer(): void; private _emitQueueUpdate(): void;
+      }
       declare function lookup(manager: object): AgentSession | undefined;
       declare function narrow(manager: object): { hidden: string; dispose(): void };
       declare function preserve(session: AgentSession): AgentSession;
       declare const agent: { steeringMode: string; followUpMode: string };
       declare const api: { setActiveTools(): void };
+    `],
+    ['engine/pi-compat.ts', `
+      function bindPiQueue(session: AgentSession, hooks: { post(): void }) {
+        hooks.post();
+        return { sync() { session['_emitQueueUpdate'](); } };
+      }
+      function bypass(session: AgentSession) { session['_emitQueueUpdate'](); }
     `],
     ['engine/example.ts', `
       const key = 'hidden';
@@ -106,6 +138,15 @@ test('engine metrics resolve private keys, session returns and aliased or chaine
       const method = 'reload';
       owner[method] = part.dispose;
       part.dispose = () => {};
+      type Enqueue = Agent['steer'];
+      owner.steer();
+      const post = owner.agent.steer;
+      const { clearAllQueues: clear } = owner.agent;
+      const wipe = 'clearQueue';
+      owner[wipe] = () => {};
+      const bind = bindPiQueue;
+      bind(owner, { post() {} }).sync();
+      ({ sync() {}, steer() {} }).steer();
       agent.steeringMode = agent['followUpMode'] = 'all';
       const select = api.setActiveTools;
       select();
@@ -117,9 +158,12 @@ test('engine metrics resolve private keys, session returns and aliased or chaine
   const options = { noLib: true, types: [], strict: true };
   const host = ts.createCompilerHost(options);
   host.readFile = path => files.get(path);
-  const { members, violations, sites, computedImports } = inspectEngine(ts.createProgram([...files.keys()], options, host));
+  const { members, violations, sites, computedImports, queueAccess } = inspectEngine(ts.createProgram([...files.keys()], options, host));
+  assert.deepEqual(queueAccess.map(([, name]) => name).sort(), [
+    'Agent.clearAllQueues', 'Agent.steer', 'AgentSession._emitQueueUpdate', 'AgentSession.clearQueue', 'bindPiQueue', 'sync',
+  ]);
   assert.deepEqual(computedImports, [['engine/example.ts', 'key'], ['engine/example.ts', "'./' + key"]]);
-  assert.deepEqual(members, ['AgentSession.hidden']);
+  assert.deepEqual(members, ['AgentSession._emitQueueUpdate', 'AgentSession.hidden']);
   assert.equal(violations.length, 1);
   for (const group of [sites.managerToSession, sites.sessionBind, sites.sessionReload, sites.sessionDispose,
     sites.steeringMode, sites.followUpMode, sites.setActiveTools]) {

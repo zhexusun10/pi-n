@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { FileCode2, FileDiff, Loader2, X } from "lucide-react";
 import { localizeError, t } from "../../i18n";
-import { isTransientReadError } from "../../services/apiClient";
+import { isTransientReadError } from "../../services/apiErrors";
 import { runtimeService } from "../../services/runtime";
 import type { FileDiffLine } from "../../types";
 import type { FilePreviewRequest } from "../markdownFileLinks";

@@ -9,7 +9,7 @@ import {
   roleModelConfig,
   updateRoleModelConfig,
 } from "../../modelConfig";
-import { isTransientReadError } from "../../services/apiClient";
+import { isTransientReadError } from "../../services/apiErrors";
 import { ComposerModels } from "../../services/composerCommands";
 import { piExtensions, type FastMode } from "../../services/piExtensions";
 import { providerAuth } from "../../services/providerAuth";

@@ -35,7 +35,7 @@ pub(super) fn execute(
         planning_id: turn.running.planning_id.clone(),
         root: None,
     };
-    (callbacks.started)(&lifecycle.owner);
+    (callbacks.started)(&lifecycle.owner, &turn.running.planning_id);
     lifecycle.check_cancelled()?;
     let route = Route {
         plan_type: turn.input.request.mode.into(),
@@ -124,8 +124,9 @@ fn run_planner(
         .as_deref()
         .map(|value| vec!["--thinking", value])
         .unwrap_or_default();
+    let planning_id = turn.running.planning_id.clone();
     let start = std::time::Instant::now();
-    let result = run_pi(
+    let result = crate::engine::run_planner_turn(
         PiRequest {
             role: PiRole::Planner,
             config: &planner_config,
@@ -143,6 +144,7 @@ fn run_planner(
             system_prompt: Some(&planner_system_prompt),
             images: turn.input.request.images.as_deref(),
         },
+        &planning_id,
         |text| {
             if let Some(text) = review_transcript_line(&text, turn.input.request.background_review)
             {

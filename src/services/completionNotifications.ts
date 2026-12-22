@@ -1,5 +1,5 @@
 import type { Snapshot } from "../types";
-import { getTauriInvoke, isTauriDesktop } from "./apiBase";
+import { getTauriInvoke, isTauriDesktop } from "./desktopPlatform";
 import { runtimeService } from "./runtime";
 
 const SEND_DESKTOP_NOTIFICATION_COMMAND = "send_desktop_notification";

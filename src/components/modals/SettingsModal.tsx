@@ -71,7 +71,7 @@ import {
   requestBrowserNotificationPermission,
   type NotificationPermissionState,
 } from "../../services/completionNotifications";
-import { isTauriDesktop } from "../../services/apiBase";
+import { isTauriDesktop } from "../../services/desktopPlatform";
 import { LazyConfirmModal } from "./lazyDialogs";
 import { dialogVeilMotion, largeDialogMotion } from "./dialogMotion";
 import { useDialogFocus } from "../../hooks/useDialogFocus";

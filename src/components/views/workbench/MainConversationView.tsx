@@ -24,7 +24,7 @@ import { PlanningActivity } from "../../PlanningActivity";
 import { PlannerTranscript } from "../../PlannerTranscript";
 import { AnimatedUserTurn } from "../../AnimatedUserTurn";
 import { canContinuePlanner } from "../../../services/planningRecovery";
-import type { ComposerDrafts } from "../../../services/composerDrafts";
+import type { ComposerDestination, ComposerDrafts } from "../../../services/composerDrafts";
 import type { SerialTurn } from "../../../features/workbench/selectors/conversationProjection";
 import type { SteersForExecution } from "../../../features/workbench/selectors/transcriptSteers";
 import { WorkspaceDetailsPanel } from "./WorkspaceDetailsPanel";
@@ -108,6 +108,7 @@ export interface MainConversationViewProps {
   savedPlannerShowsUserTurns: boolean;
   skipFirstPersistedTurn: boolean;
   plannerActivityRunning: boolean;
+  destination: ComposerDestination | null;
   reviewPlannerIds: Set<string>;
   plannerSourceFallbacks: Map<string, ChatMessage[]>;
   plannerRowHeightsRef: MutableRefObject<Map<string, number>>;
@@ -146,7 +147,7 @@ export interface MainConversationViewProps {
   composerDrafts: ComposerDrafts;
   composerDraftKey: string;
   handleComposerChange: (event: React.ChangeEvent<HTMLTextAreaElement>) => void;
-  handleSendMessageWithScroll: (val: string, options?: PromptBoxSubmitOptions) => Promise<boolean>;
+  handleSendMessageWithScroll: (val: string, options: PromptBoxSubmitOptions) => Promise<boolean>;
   onInterrupt?: () => void;
   withdrawMessages?: () => Promise<void>;
   sendQueuedMessage?: () => Promise<void>;
@@ -225,6 +226,7 @@ export const MainConversationView: React.FC<MainConversationViewProps> = ({
   savedPlannerShowsUserTurns,
   skipFirstPersistedTurn,
   plannerActivityRunning,
+  destination,
   reviewPlannerIds,
   plannerSourceFallbacks,
   plannerRowHeightsRef,
@@ -278,7 +280,7 @@ export const MainConversationView: React.FC<MainConversationViewProps> = ({
   const inherited = React.useContext(ConversationBranches)?.inherited;
   const firstEvent = state.events[0];
   const header = plannerMessages[0];
-  const hasPlannerHeader = Boolean(header?.text || header?.images?.length || header?.files?.length);
+  const hasPlannerHeader = !header?.plannerSteerId && Boolean(header?.text || header?.images?.length || header?.files?.length);
   const { planningIds: savedPlannerIds, key: savedPlannerKey } = plannerTranscript;
   const plannerEditTime = React.useMemo(() => plannerTranscript.edits.length
     ? openingEditTime(state.events, "planner_conversation_edited") : undefined, [plannerTranscript, state.events]);
@@ -470,7 +472,7 @@ export const MainConversationView: React.FC<MainConversationViewProps> = ({
             )}
 
             {transferLog && (
-              <ExecutionTranscript runId={state.runId} execution={transferLog}
+              <ExecutionTranscript runId={state.runId} execution={transferLog} endOffset={transferLog.outputBytes}
                 onUserResize={handleExpandableContentChange}
                 onInitialOutputReady={handleExecutionOutputReady}
                 onLoadingChange={handleExecutionLoadingChange}
@@ -656,8 +658,8 @@ export const MainConversationView: React.FC<MainConversationViewProps> = ({
         planMode={effectiveRouteType === "serial" ? "serial" : effectiveRouteType === "graph" ? "graph" : undefined}
         draftStore={composerDrafts}
         draftKey={composerDraftKey}
+        destination={destination}
         onSubmit={handleSendMessageWithScroll}
-        isExecuting={isMainViewWorking}
         isWorking={isMainViewWorking}
         onInterrupt={onInterrupt}
         onWithdraw={withdrawMessages}

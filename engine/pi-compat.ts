@@ -2,7 +2,7 @@
 // separate, narrow pi-provider-compat.ts binding instead of the SDK barrel.
 import {
   CONFIG_DIR_NAME, getAgentDir, SettingsManager, SessionManager as SdkSessionManager,
-  DefaultPackageManager as SdkPackageManager, type AgentSession, type BeforeAgentStartEvent,
+  DefaultPackageManager as SdkPackageManager, type AgentSession, type AgentSessionEvent, type BeforeAgentStartEvent,
   type ExtensionFactory, type SettingsManagerCreateOptions,
 } from '../pi/packages/coding-agent/src/index.ts';
 export { CONFIG_DIR_NAME, getAgentDir, SettingsManager, type AgentSession, type ExtensionFactory };
@@ -117,12 +117,20 @@ export function interceptLoadout(session: AgentSession, project: (options: Loado
   };
 }
 
+type QueueBatch = ReturnType<AgentSession['agent']['peekQueuedMessages']>;
+export type QueueUpdate = Extract<AgentSessionEvent, { type: 'queue_update' }>;
+
 // Public preflight runs *after* Pi chooses a lane (possibly after awaiting
 // auth) and publishes it. Guard all three commit points on this session only.
 export function bindPiQueue(session: AgentSession, hooks: {
   commit(work: () => Promise<void>): Promise<void>;
   allowed(): boolean;
   post(lane: 'steering' | 'followUp', work: () => Promise<void>): Promise<void>;
+  drain(lane: 'steering' | 'followUp', poll: () => Promise<QueueBatch>): Promise<QueueBatch>;
+  receipt(message: Extract<QueueBatch[number], { role: 'user' }>, end: boolean): string | undefined;
+  publish(event: QueueUpdate, emit: (event: QueueUpdate) => void): void;
+  prepared(messages: QueueBatch): QueueBatch;
+  ended(): void;
   skipInitialSteer(): boolean;
   isRpc(): boolean;
   replacing(): boolean;
@@ -139,6 +147,22 @@ export function bindPiQueue(session: AgentSession, hooks: {
   session['_queueSteer'] = (...args) => hooks.commit(() => hooks.post('steering', () => steer.call(session, ...args)));
   session['_queueFollowUp'] = (...args) => hooks.commit(() => hooks.post('followUp', () => followUp.call(session, ...args)));
 
+  // Pi applies extension edits in place, publishes synchronously and then
+  // persists the same user object. Project once, before *any* subscriber.
+  const emit = session['_emit'].bind(session);
+  session['_emit'] = event => {
+    if (event.type === 'queue_update') return hooks.publish(event, emit);
+    if (event.type === 'agent_end') hooks.ended(); // Also retire a batch interrupted by a throwing listener.
+    if ((event.type === 'message_start' || event.type === 'message_end') && event.message.role === 'user') {
+      const piNRequestId = hooks.receipt(event.message, event.type === 'message_end');
+      if (piNRequestId) {
+        const envelope = { ...event, piNRequestId };
+        return emit(envelope);
+      }
+    }
+    return emit(event);
+  };
+
   // No public interrupt-without-drain or priority poll. Pi can poll again
   // after an interrupted tool settles. Native loops retain Pi's behavior.
   const { agent } = session;
@@ -148,9 +172,27 @@ export function bindPiQueue(session: AgentSession, hooks: {
     const config = createLoopConfig.call(agent, options);
     const signal = agent.signal;
     const rpc = hooks.isRpc();
+    // Turn updates can prepend arbitrary Agent messages to the drained
+    // batch. Project only that prefix; the context is existing history.
+    const prepare = config.prepareNextTurn;
+    if (prepare) config.prepareNextTurn = async context => {
+      const next = await prepare(context);
+      if (!next?.messages?.length) return next;
+      const messages = hooks.prepared(next.messages);
+      return messages === next.messages ? next : { ...next, messages };
+    };
+    let skip = options?.skipInitialSteeringPoll;
     for (const key of ['getSteeringMessages', 'getFollowUpMessages'] as const) {
       const poll = config[key];
-      if (poll) config[key] = () => signal?.aborted && (rpc || hooks.replacing()) ? Promise.resolve([]) : poll();
+      const lane = key === 'getSteeringMessages' ? 'steering' : 'followUp';
+      if (poll) config[key] = () => {
+        if (signal?.aborted && (rpc || hooks.replacing())) return Promise.resolve([]);
+        if (lane === 'steering' && skip) {
+          skip = false;
+          return poll(); // Pi's empty first poll does not consume a label.
+        }
+        return hooks.drain(lane, poll);
+      };
     }
     return config;
   };
@@ -159,12 +201,25 @@ export function bindPiQueue(session: AgentSession, hooks: {
   // own label for Pi to consume (steering first) and publish at message_start.
   type Label = { lane: 'steering' | 'followUp'; text: string };
   return {
-    sync(change: 'clear' | Label | (Label & { index: number; opening?: string })) {
+    sync(change: 'clear' | Label | (Label & { index: number; opening?: string }) |
+      { lane: Label['lane']; rejected: readonly string[] } | { lane: Label['lane']; update: QueueUpdate; unread: string[] }) {
       if (change === 'clear') {
         session['_steeringMessages'] = [];
         session['_followUpMessages'] = [];
       } else {
         const labels = change.lane === 'steering' ? session['_steeringMessages'] : session['_followUpMessages'];
+        if ('rejected' in change) {
+          // Undo the failed append only if no clear replaced that view.
+          // Don't call the throwing listener again.
+          if (labels === change.rejected) labels.pop();
+          return;
+        }
+        if ('update' in change) {
+          // Amend Pi's in-flight snapshot rather than emitting another update.
+          labels.splice(0, labels.length, ...change.unread);
+          change.update[change.lane] = change.unread;
+          return;
+        }
         if ('index' in change) {
           if (labels[change.index] === change.text) labels.splice(change.index, 1);
           if (change.opening !== undefined) {

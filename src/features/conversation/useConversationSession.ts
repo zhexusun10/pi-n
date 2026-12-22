@@ -4,7 +4,7 @@ import { resetPresentedCardIds } from "../../services/cardAnimations";
 import { ambientHookSummary } from "../../services/ambientHookMessage";
 import { ComposerDrafts, RunComposerDrafts } from "../../services/composerDrafts";
 import { clearLandingDraft, LandingGoal, landingDraftKey, openLandingDraft } from "../../services/landingDraft";
-import { isTauriDesktop } from "../../services/apiBase";
+import { isTauriDesktop } from "../../services/desktopPlatform";
 import { initialPlannerStream } from "../../services/plannerStream";
 import { runtimeService } from "../../services/runtime";
 import { workspaceKey } from "../../services/workspaceConversations";

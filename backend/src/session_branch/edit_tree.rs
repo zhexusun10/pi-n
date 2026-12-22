@@ -1,0 +1,664 @@
+//! One file-order Pi topology for conversation forks and verified edits.
+//! Only selection projects user text; commit parses just the drained suffix.
+use super::*;
+use serde::de::{self, DeserializeSeed};
+use sha1_checked::{Digest, Sha1};
+use std::{
+    borrow::Cow,
+    collections::BTreeMap,
+    io::{BufRead, BufReader, Read},
+    sync::Arc,
+};
+
+const CHANGED: &str = "Pi session history changed after edit validation";
+
+fn digest(hash: Sha1) -> Result<[u8; 20], String> {
+    let result = hash.try_finalize();
+    if result.has_collision() {
+        return Err("Invalid Pi session history digest".into());
+    }
+    Ok((*result.hash()).into())
+}
+
+#[derive(PartialEq, Eq)]
+pub(super) struct History {
+    count: usize,
+    bytes: u64,
+    digest: [u8; 20],
+}
+
+/// Pin header and raw JSONL body separately: fork_session rewrites the
+/// former and copies the latter verbatim (including abandoned entries).
+pub(super) struct SessionPin {
+    pub file: SessionFile,
+    pub history: History,
+}
+
+#[derive(PartialEq, Eq)]
+pub(super) struct SessionFile {
+    pub path: PathBuf,
+    id: String,
+    cwd: PathBuf,
+    identity: u128,
+    header_hash: [u8; 20],
+    header_len: u64,
+    pub run: Option<String>,
+    pub parent: Option<String>,
+    pub inherited_count: Option<u64>,
+}
+
+/// Conversation exports can borrow IDs from their input. Streaming edits
+/// share each decoded ID between the forward lookup and file-order links.
+#[derive(Default)]
+pub(super) struct Topology<Id> {
+    positions: HashMap<Id, usize>,
+    pub entries: Vec<Entry<Id>>,
+}
+
+pub(super) struct Entry<Id> {
+    pub id: Id,
+    pub parent: Option<usize>,
+    pub active: bool,
+}
+
+impl<Id: std::borrow::Borrow<str> + Clone + Eq + std::hash::Hash> Topology<Id> {
+    pub fn push(&mut self, kind: &str, id: Id, parent: Option<&str>) -> Result<(), String> {
+        if kind.is_empty() || kind == "session" || id.borrow().is_empty() {
+            return Err("Invalid Pi session entry".into());
+        }
+        // Only explicit null starts a path. Resolve before inserting to
+        // exclude self-links, cycles and links outside a copied prefix.
+        let parent = parent
+            .map(|id| self.positions.get(id).copied().ok_or("Pi session contains a missing parent"))
+            .transpose()?;
+        if self.positions.insert(id.clone(), self.entries.len()).is_some() {
+            return Err("Pi session contains duplicate entry identities".into());
+        }
+        self.entries.push(Entry { id, parent, active: false });
+        Ok(())
+    }
+
+    pub fn mark_active(&mut self) {
+        // Appended progress may have switched branches since selection.
+        for entry in &mut self.entries {
+            entry.active = false;
+        }
+        let mut cursor = self.entries.len().checked_sub(1);
+        while let Some(index) = cursor {
+            self.entries[index].active = true;
+            cursor = self.entries[index].parent;
+        }
+    }
+}
+
+#[derive(Default)]
+pub(super) struct WriterIndex {
+    pub topology: Topology<Arc<str>>,
+    pub leaf_timestamp: String,
+}
+
+pub(super) struct User {
+    pub timestamp: Option<u64>,
+    pub goal: bool,
+    pub has_content: bool,
+    pub matched: bool,
+    pub planner: Option<PlannerUser>,
+}
+
+pub(super) struct EditTree {
+    pub pin: SessionPin,
+    pub prefix: Option<History>,
+    pub index: WriterIndex,
+    pub users: BTreeMap<usize, User>,
+    body: Sha1,
+    pub handle: fs::File,
+    pub len: u64,
+}
+
+pub(super) enum ReadFor<'a> {
+    Selection(&'a str, Option<&'a LegacyPlannerSteers>),
+    Fork,
+    Retry(&'a crate::model::NodeSessionCut),
+    Commit(&'a SessionPin, WriterIndex),
+}
+
+#[derive(Default)]
+pub(crate) struct Row<'a> {
+    id: Option<Cow<'a, str>>,
+    parent: Option<Option<Cow<'a, str>>>,
+    kind: Option<Cow<'a, str>>,
+    timestamp: Option<Cow<'a, str>>,
+    message: Option<Message<'a>>,
+}
+
+impl<'a> Row<'a> {
+    fn parse(line: &'a str, messages: bool) -> Result<Self, String> {
+        let mut row = Self::default();
+        let mut json = serde_json::Deserializer::from_str(line);
+        Pick::Row(&mut row, messages)
+            .deserialize(&mut json)
+            .and_then(|_| json.end())
+            .map_err(|_| "Invalid Pi session entry")?;
+        Ok(row)
+    }
+
+    pub fn role(&self) -> Option<&str> {
+        if self.kind.as_deref() != Some("message") {
+            return None;
+        }
+        self.message.as_ref()?.role.as_deref()
+    }
+
+    pub fn user_text(&self) -> Option<String> {
+        if self.role() != Some("user") {
+            return None;
+        }
+        Some(self.message.as_ref()?.parts.as_ref()?.join(""))
+    }
+}
+
+/// Feedback and Planner recovery need complete records, not a DOM of every
+/// tool result and image. Only tree readers require a full parent chain.
+pub(crate) fn read_session_entry<'a>(
+    reader: &mut impl BufRead,
+    line: &'a mut String,
+) -> Result<Option<Row<'a>>, String> {
+    line.clear();
+    if reader.read_line(line).map_err(|e| e.to_string())? == 0 {
+        return Ok(None);
+    }
+    if !line.ends_with('\n') {
+        return Err("Incomplete Pi session entry".into());
+    }
+    let row = Row::parse(line, true)?;
+    if matches!(row.kind.as_deref(), None | Some("" | "session"))
+        || row.id.as_deref().is_none_or(str::is_empty)
+        || (row.kind.as_deref() == Some("message") && row.role().is_none_or(str::is_empty))
+    {
+        return Err("Invalid Pi session entry".into());
+    }
+    Ok(Some(row))
+}
+
+#[derive(Default)]
+struct Message<'a> {
+    role: Option<Cow<'a, str>>,
+    parts: Option<Vec<Cow<'a, str>>>,
+    timestamp: Option<u64>,
+    request: Option<Cow<'a, str>>,
+    invalid_receipt: bool,
+    goal: bool,
+}
+
+impl Message<'_> {
+    fn project(self, text: &str, receipts: Option<&LegacyPlannerSteers>) -> User {
+        let has_content = self.parts.is_some();
+        let mut planner = None;
+        let matched = self.parts.is_some_and(|parts| {
+            if let Some(receipts) = receipts {
+                if self.invalid_receipt {
+                    return false;
+                }
+                let user = planner_parts(
+                    self.timestamp,
+                    self.request.as_deref(),
+                    parts.iter().map(AsRef::as_ref).collect(),
+                    receipts,
+                );
+                let matched = matches_user_text(&user.text, text, true);
+                planner = Some(user);
+                matched
+            } else {
+                let body = crate::engine::feedback_input::strip(&parts.join(""));
+                matches_user_text(&body, text, false)
+            }
+        });
+        User {
+            timestamp: self.timestamp,
+            goal: self.goal,
+            has_content,
+            matched,
+            planner,
+        }
+    }
+}
+
+// Keep Cow directly on a borrowed field. Option<Cow<str>> alone would
+// allocate even for unescaped parent and tool IDs.
+#[derive(serde::Deserialize)]
+pub(super) struct Text<'a>(#[serde(borrow)] Cow<'a, str>);
+
+impl std::ops::Deref for Text<'_> {
+    type Target = str;
+
+    fn deref(&self) -> &str {
+        &self.0
+    }
+}
+
+// serde_json's IgnoredAny skips range, surrogate and nesting checks. Walk
+// discarded values with deserialize_any instead, without building a DOM.
+// A message's content may precede its role; borrow text until both are known.
+enum Pick<'a, 'de> {
+    Row(&'a mut Row<'de>, bool),
+    Message(&'a mut Message<'de>),
+    Content(&'a mut Option<Vec<Cow<'de, str>>>),
+    Block(&'a mut Vec<Cow<'de, str>>),
+    Text(&'a mut Option<Cow<'de, str>>),
+    Time(&'a mut Option<u64>),
+    Goal(&'a mut bool),
+    Skip,
+}
+
+impl<'de> DeserializeSeed<'de> for Pick<'_, 'de> {
+    type Value = ();
+
+    fn deserialize<D: de::Deserializer<'de>>(mut self, d: D) -> Result<(), D::Error> {
+        // Like a JSON object, a later value replaces rather than merges
+        // the earlier one, including when the new value is not a string.
+        match &mut self {
+            Self::Text(value) => **value = None,
+            Self::Time(value) => **value = None,
+            Self::Goal(value) => **value = false,
+            Self::Content(value) => **value = None,
+            _ => {}
+        }
+        d.deserialize_any(self)
+    }
+}
+
+impl<'de> de::Visitor<'de> for Pick<'_, 'de> {
+    type Value = ();
+
+    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("a Pi session entry")
+    }
+
+    fn visit_map<M: de::MapAccess<'de>>(mut self, mut map: M) -> Result<(), M::Error> {
+        let (mut kind, mut text) = (None, None);
+        while let Some(Text(key)) = map.next_key()? {
+            match (&mut self, key.as_ref()) {
+                (Self::Row(row, _), "type") if row.kind.is_none() => {
+                    row.kind = Some(map.next_value::<Text>()?.0);
+                }
+                (Self::Row(row, _), "id") if row.id.is_none() => {
+                    row.id = Some(map.next_value::<Text>()?.0);
+                }
+                (Self::Row(row, _), "parentId") if row.parent.is_none() => {
+                    row.parent = Some(map.next_value::<Option<Text>>()?.map(|id| id.0));
+                }
+                (Self::Row(..), "type" | "id" | "parentId") => {
+                    return Err(de::Error::custom("Ambiguous Pi session entry"));
+                }
+                (Self::Row(row, _), "timestamp") => map.next_value_seed(Pick::Text(&mut row.timestamp))?,
+                (Self::Row(row, true), "message") => {
+                    map.next_value_seed(Pick::Message(row.message.insert(Message::default())))?;
+                }
+                (Self::Message(msg), "role") => {
+                    if msg.role.is_some() {
+                        return Err(de::Error::duplicate_field("role"));
+                    }
+                    map.next_value_seed(Pick::Text(&mut msg.role))?;
+                }
+                (Self::Message(msg), "content") if msg.role.as_deref().is_none_or(|r| r == "user") => {
+                    map.next_value_seed(Pick::Content(&mut msg.parts))?;
+                }
+                (Self::Message(msg), "piNGoal") => map.next_value_seed(Pick::Goal(&mut msg.goal))?,
+                (Self::Message(msg), "timestamp") => {
+                    map.next_value_seed(Pick::Time(&mut msg.timestamp))?;
+                    msg.invalid_receipt |= msg.timestamp.is_none();
+                }
+                (Self::Message(msg), "piNPlannerSteerId") => {
+                    map.next_value_seed(Pick::Text(&mut msg.request))?;
+                    msg.invalid_receipt |= msg.request.is_none();
+                }
+                (Self::Block(_), "type") => map.next_value_seed(Pick::Text(&mut kind))?,
+                (Self::Block(_), "text") => map.next_value_seed(Pick::Text(&mut text))?,
+                _ => map.next_value_seed(Pick::Skip)?,
+            }
+        }
+        if let (Self::Block(parts), Some("text"), Some(text)) = (self, kind.as_deref(), text) {
+            parts.push(text);
+        }
+        Ok(())
+    }
+
+    fn visit_seq<S: de::SeqAccess<'de>>(self, mut seq: S) -> Result<(), S::Error> {
+        if let Self::Content(content) = self {
+            let parts = content.insert(Vec::new());
+            while seq.next_element_seed(Pick::Block(parts))?.is_some() {}
+        } else {
+            while seq.next_element_seed(Pick::Skip)?.is_some() {}
+        }
+        Ok(())
+    }
+
+    fn visit_borrowed_str<E>(self, s: &'de str) -> Result<(), E> {
+        self.string(Cow::Borrowed(s));
+        Ok(())
+    }
+
+    fn visit_str<E>(self, s: &str) -> Result<(), E> {
+        if matches!(self, Self::Text(_) | Self::Content(_)) {
+            self.string(Cow::Owned(s.into()));
+        }
+        Ok(())
+    }
+
+    fn visit_u64<E>(self, n: u64) -> Result<(), E> {
+        if let Self::Time(time) = self {
+            *time = Some(n);
+        }
+        Ok(())
+    }
+
+    fn visit_bool<E>(self, value: bool) -> Result<(), E> {
+        if let Self::Goal(goal) = self {
+            *goal = value;
+        }
+        Ok(())
+    }
+
+    fn visit_unit<E>(self) -> Result<(), E> { Ok(()) }
+    fn visit_i64<E>(self, _: i64) -> Result<(), E> { Ok(()) }
+    fn visit_f64<E>(self, _: f64) -> Result<(), E> { Ok(()) }
+}
+
+impl<'de> Pick<'_, 'de> {
+    fn string(self, s: Cow<'de, str>) {
+        match self {
+            Self::Text(target) => *target = Some(s),
+            Self::Content(parts) => *parts = Some(vec![s]),
+            _ => {}
+        }
+    }
+}
+
+impl SessionFile {
+    // Pin the managed file and exact header/body, not just the UUID in a
+    // writable JSON header. No paths or message contents enter Run events.
+    pub(super) fn seal(&self, body: Sha1) -> Result<[u8; 20], String> {
+        digest(body.chain_update(self.header_hash).chain_update(self.identity.to_le_bytes()))
+    }
+
+    pub(super) fn verify(&self, body: Sha1, expected: &[u8; 20]) -> Result<(), String> {
+        if self.seal(body)? != *expected {
+            return Err(CHANGED.into());
+        }
+        Ok(())
+    }
+
+    fn directory(&self) -> Result<&Path, String> {
+        self.path
+            .parent()
+            .ok_or_else(|| "Missing session directory".into())
+    }
+
+    pub(super) fn open(
+        directory: &Path,
+        id: &str,
+        cwd: &Path,
+        commit: bool,
+    ) -> Result<(Self, BufReader<fs::File>, Value), String> {
+        let (path, file, identity) =
+            files::locate(directory, id, commit)?.ok_or("Missing Pi session file")?;
+        let mut input = BufReader::new(file);
+        let (header, line) = read_session_header(&mut input, directory, id)?;
+        validate_session_cwd(&header, cwd)?;
+        let source = Self {
+            path,
+            identity,
+            id: id.into(),
+            cwd: cwd.into(),
+            header_len: line.len() as u64,
+            header_hash: digest(Sha1::new().chain_update(line.as_bytes()))?,
+            run: header["piNRunId"].as_str().map(str::to_owned),
+            parent: header["parentSession"].as_str().map(str::to_owned),
+            inherited_count: header["piNInheritedEntries"].as_u64(),
+        };
+        Ok((source, input, header))
+    }
+}
+
+impl EditTree {
+    pub fn read(directory: &Path, id: &str, cwd: &Path, purpose: ReadFor<'_>) -> Result<Self, String> {
+        let (file, input, _) =
+            SessionFile::open(directory, id, cwd, matches!(purpose, ReadFor::Commit(..)))?;
+        Self::read_open(file, input, purpose)
+    }
+
+    fn read_open(
+        file: SessionFile,
+        mut input: BufReader<fs::File>,
+        purpose: ReadFor<'_>,
+    ) -> Result<Self, String> {
+        let mut len = file.header_len;
+        let mut hash = Sha1::new();
+        let mut index = WriterIndex::default();
+        let mut selection = None;
+        let mut boundary = None;
+        let mut retry = None;
+        match purpose {
+            ReadFor::Selection(text, receipts) => selection = Some((text, receipts)),
+            ReadFor::Fork => boundary = file.inherited_count,
+            ReadFor::Retry(cut) => retry = Some(cut),
+            ReadFor::Commit(pin, pinned) => {
+                // The writer can progress while draining. Reuse links only
+                // after proving every byte of the indexed prefix on this handle.
+                if file != pin.file || pinned.topology.entries.len() != pin.history.count {
+                    return Err(CHANGED.into());
+                }
+                let mut prefix = (&mut input).take(pin.history.bytes);
+                hash = body_hash(&mut prefix, hash)?;
+                if prefix.limit() != 0 || digest(hash.clone())? != pin.history.digest {
+                    return Err(CHANGED.into());
+                }
+                len += pin.history.bytes;
+                index = pinned;
+            }
+        }
+        let mut prefix = None;
+        let mut users = BTreeMap::new();
+        let mut line = String::new();
+        loop {
+            line.clear();
+            let size = input.read_line(&mut line).map_err(|e| e.to_string())?;
+            if size == 0 {
+                break;
+            }
+            if !line.ends_with('\n') {
+                return Err("Pi session has an incomplete last entry".into());
+            }
+            len += size as u64;
+            hash.update(line.as_bytes());
+            let row = Row::parse(&line, selection.is_some())?;
+            let kind = row.kind.as_deref().ok_or("Missing Pi session entry type")?;
+            let id = row.id.ok_or("Pi session entry has no identity")?;
+            let parent = row.parent.ok_or("Invalid Pi session parent")?;
+            let position = index.topology.entries.len();
+            index.topology.push(kind, Arc::from(id.as_ref()), parent.as_deref())?;
+            if let (Some((text, receipts)), Some(message)) = (selection, row.message) {
+                if kind == "message" && message.role.as_deref() == Some("user") {
+                    users.insert(position, message.project(text, receipts));
+                }
+            }
+            index.leaf_timestamp.clear();
+            index.leaf_timestamp.push_str(
+                row.timestamp.as_deref().unwrap_or("2025-01-01T00:00:00.000Z"),
+            );
+            if let Some(cut) = retry.filter(|cut| cut.writer_bytes == len) {
+                file.verify(hash.clone(), &cut.writer_seal)?;
+                boundary = Some((position + 1) as u64);
+            }
+            if Some((position + 1) as u64) == boundary {
+                prefix = Some(History {
+                    count: position + 1,
+                    bytes: len - file.header_len,
+                    digest: digest(hash.clone())?,
+                });
+            }
+        }
+        if index.topology.entries.is_empty() {
+            return Err("Pi session has no conversation".into());
+        }
+        index.topology.mark_active();
+        let history = History {
+            count: index.topology.entries.len(),
+            bytes: len - file.header_len,
+            digest: digest(hash.clone())?,
+        };
+        Ok(Self {
+            body: hash,
+            pin: SessionPin { file, history },
+            prefix,
+            index,
+            users,
+            handle: input.into_inner(),
+            len,
+        })
+    }
+
+    pub fn seal_after(&self, marker: &str) -> Result<[u8; 20], String> {
+        self.pin.file.seal(self.body.clone().chain_update(marker.as_bytes()))
+    }
+
+    pub fn require_active(&self, id: &str) -> Result<(), String> {
+        let topology = &self.index.topology;
+        if !topology.positions.get(id).is_some_and(|&i| topology.entries[i].active) {
+            return Err("The selected user turn is no longer active".into());
+        }
+        Ok(())
+    }
+}
+
+fn body_hash(mut input: impl BufRead, mut hash: Sha1) -> Result<Sha1, String> {
+    loop {
+        let chunk = input.fill_buf().map_err(|e| e.to_string())?;
+        if chunk.is_empty() {
+            return Ok(hash);
+        }
+        hash.update(chunk);
+        let len = chunk.len();
+        input.consume(len);
+    }
+}
+
+#[cfg(not(feature = "fixture"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct SessionStamp {
+    bytes: u64,
+    seal: [u8; 20],
+}
+
+// A prewarm may append a few startup preferences. Stream the same exact
+// file proof as an edit and return only the bounded suffix for inspection.
+#[cfg(not(feature = "fixture"))]
+pub(crate) fn session_stamp(
+    directory: &Path,
+    id: &str,
+    cwd: &Path,
+    before: Option<SessionStamp>,
+) -> Result<(SessionStamp, Vec<u8>), String> {
+    let (file, mut reader, _) = SessionFile::open(directory, id, cwd, false)?;
+    let bytes = reader.get_ref().metadata().map_err(|e| e.to_string())?.len();
+    let end = before.map_or(bytes, |stamp| stamp.bytes);
+    let mut prefix = (&mut reader).take(end.checked_sub(file.header_len).ok_or(CHANGED)?);
+    let mut body = body_hash(&mut prefix, Sha1::new())?;
+    if prefix.limit() != 0 {
+        return Err(CHANGED.into());
+    }
+    let mut appended = Vec::new();
+    if let Some(before) = before {
+        file.verify(body.clone(), &before.seal)?;
+        const MAX_STARTUP: u64 = 64 * 1024;
+        if bytes.saturating_sub(end) > MAX_STARTUP {
+            return Err(CHANGED.into());
+        }
+        (&mut reader).take(MAX_STARTUP).read_to_end(&mut appended).map_err(|e| e.to_string())?;
+        body.update(&appended);
+    }
+    if end + appended.len() as u64 != bytes || !reader.fill_buf().map_err(|e| e.to_string())?.is_empty() {
+        return Err(CHANGED.into());
+    }
+    Ok((SessionStamp { bytes, seal: file.seal(body)? }, appended))
+}
+
+pub(crate) fn verify_edited_session(
+    directory: &Path,
+    id: &str,
+    cwd: &Path,
+    expected: &[u8; 20],
+) -> Result<Session, String> {
+    use std::io::{Seek, SeekFrom};
+    let (file, mut input, header) = SessionFile::open(directory, id, cwd, false)?;
+    file.verify(body_hash(&mut input, Sha1::new())?, expected)?;
+    // A transfer must read the verified handle, not reopen the filename.
+    input.seek(SeekFrom::Start(file.header_len)).map_err(|e| e.to_string())?;
+    Ok((file.path, input, header))
+}
+
+/// Retrying before delivery permits startup metadata after the marker.
+/// Seal the whole current writer for the worker, not just that prefix.
+pub(crate) fn verify_edit_retry(
+    directory: &Path,
+    writer: &crate::model::Execution,
+    cut: &crate::model::NodeSessionCut,
+    fork: Option<(&Path, &crate::model::Execution)>,
+) -> Result<[u8; 20], String> {
+    let (file, input, _) =
+        SessionFile::open(directory, &writer.session_id, Path::new(&writer.worktree), false)?;
+    let tree = if let Some((dir, next)) = fork {
+        // The transferred writer must be the entire sealed parent, followed
+        // only by the child's own progress. Never open a claimed parent path.
+        let body = body_hash(input, Sha1::new())?;
+        file.verify(body.clone(), &cut.writer_seal)?;
+        let tree = EditTree::read(dir, &next.session_id, Path::new(&next.worktree), ReadFor::Fork)?;
+        let prefix = tree.prefix.as_ref().ok_or(CHANGED)?;
+        if tree.pin.file.parent.as_deref() != crate::native::host_path(&file.path).to_str()
+            || prefix.bytes + file.header_len != cut.writer_bytes
+            || prefix.digest != digest(body)?
+        {
+            return Err(CHANGED.into());
+        }
+        tree
+    } else if input.get_ref().metadata().map_err(|e| e.to_string())?.len() == cut.writer_bytes {
+        // No progress: hash the exact file without rebuilding its index.
+        file.verify(body_hash(input, Sha1::new())?, &cut.writer_seal)?;
+        return Ok(cut.writer_seal);
+    } else {
+        EditTree::read_open(file, input, ReadFor::Retry(cut))?
+    };
+    // Startup metadata is appendable, not authority to switch to the leaf
+    // abandoned by the edit. The last sealed row is the marker itself.
+    let marker = tree.prefix.as_ref().ok_or(CHANGED)?.count - 1;
+    if !tree.index.topology.entries[marker].active {
+        return Err(CHANGED.into());
+    }
+    tree.pin.file.seal(tree.body)
+}
+
+impl SessionPin {
+    /// Sealed ancestors need no second tree index: the same managed file,
+    /// header and complete body prove the same link and active path.
+    pub fn recheck_ancestor(&self) -> Result<(), String> {
+        let (file, input, _) =
+            SessionFile::open(self.file.directory()?, &self.file.id, &self.file.cwd, false)?;
+        if file != self.file || digest(body_hash(input, Sha1::new())?)? != self.history.digest {
+            return Err(CHANGED.into());
+        }
+        Ok(())
+    }
+
+    pub fn recheck_writer(&self, index: WriterIndex) -> Result<EditTree, String> {
+        let tree = EditTree::read(
+            self.file.directory()?,
+            &self.file.id,
+            &self.file.cwd,
+            ReadFor::Commit(self, index),
+        )?;
+        if tree.handle.metadata().map_err(|e| e.to_string())?.len() != tree.len {
+            return Err(CHANGED.into());
+        }
+        Ok(tree)
+    }
+}

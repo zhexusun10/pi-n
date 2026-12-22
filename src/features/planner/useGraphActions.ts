@@ -1,6 +1,7 @@
 import { useEffect } from "react";
 import { useStableCallback } from "../../hooks/useStableCallback";
-import { executionQueueKind, executionsWithQueueInput } from "../../lib/steerDelivery";
+import { executionQueueKind } from "../../lib/steerDelivery";
+import { indexExecutionEvents } from "../../services/executionIndex";
 import { ComposerDrafts } from "../../services/composerDrafts";
 import { deduceRouteType } from "../../services/executionRoute";
 import { runtimeService } from "../../services/runtime";
@@ -23,7 +24,7 @@ export function useGraphActions(state: Snapshot, planner: PlannerSession, operat
   function recoverStopped(receipt: Snapshot, [target, executionId, kind]: StopScope = []) {
     const { runId } = state;
     if (!runId || receipt.runId !== runId || snapshots.isDeleted(runId)) return;
-    const possible = executionsWithQueueInput(receipt.events);
+    const possible = indexExecutionEvents(receipt.events).queueOwners;
     const merger = kind === "merger";
     const attempts = merger ? state.mergers ?? [] : state.executions;
     for (const { node, id, status } of attempts) {

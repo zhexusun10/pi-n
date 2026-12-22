@@ -119,7 +119,7 @@ test("actual App shows a Planner follow-up while its turn is stalled before laun
     streamed = res;
     res.writeHead(200, { "Content-Type": "text/event-stream", "Cache-Control": "no-cache", Connection: "keep-alive" });
     res.write(`event: run_started
-data: ${JSON.stringify({ runId: running.runId })}
+data: ${JSON.stringify({ runId: running.runId, planningId: "stalled-append" })}
 
 `);
   };
@@ -279,6 +279,11 @@ test("actual App re-attaches a running revision plan without locking", { timeout
       case "get_execution_output": result = fixtureExecutionPage(body, [saved]); break;
       case "load_run": case "snapshot": case "history": result = saved; break;
       case "snapshot_if_changed": result = { version: "recovered", snapshot: saved }; break;
+      case "control":
+        saved.events.push({ type: "planner_steer_submitted", sequence: 2, timestamp: 2,
+          planning_id: summary.planningId, request_id: body.requestId, instruction: body.instruction, receipt_in_metadata: true });
+        result = saved;
+        break;
       case "repository_status": result = { repository: config.repository, valid: true, error: null }; break;
       case "list_plannings": case "get_planning": result = command === "get_planning" ? summary : [summary]; break;
       case "list_files": result = { files: [] }; break;
@@ -296,6 +301,17 @@ test("actual App re-attaches a running revision plan without locking", { timeout
     await input.waitFor();
     assert.equal(await input.isDisabled(), false, "recovering a plan must not lock the composer");
     await page.locator(".planner-result-cards.is-hidden").waitFor({ state: "attached" });
+    // No local SSE admission exists. The running summary, not the original
+    // Created event or the latest displayed log, must own a new gesture.
+    await input.fill("Only the recovered revision");
+    const sent = page.waitForRequest(request => request.url().endsWith("/api/control"));
+    await input.press("Enter");
+    const body = (await sent).postDataJSON();
+    assert.equal(body.action, "steer_planner");
+    assert.equal(body.runId, summary.runId);
+    assert.equal(body.planningId, summary.planningId);
+    assert.match(body.requestId, /^[0-9a-f-]{36}$/);
+    await page.waitForFunction(() => document.querySelector(".pane-bottom-chat textarea").value === "");
     assert.deepEqual(errors, []);
   } finally {
     await context.close();
@@ -323,7 +339,7 @@ test("a live Planner turn keeps the node conversation the reader opened", { time
   stream.onPlanStream = (_body, res) => {
     streamed = res;
     res.writeHead(200, { "Content-Type": "text/event-stream", "Cache-Control": "no-cache", Connection: "keep-alive" });
-    res.write(`event: run_started\ndata: ${JSON.stringify({ runId: running.runId })}\n\n`);
+    res.write(`event: run_started\ndata: ${JSON.stringify({ runId: running.runId, planningId: completed.planningId })}\n\n`);
   };
   const { context, page, errors } = await newPage(route => {
     const command = new URL(route.request().url()).pathname.slice(5), body = route.request().postDataJSON();
@@ -525,7 +541,7 @@ test("actual App reopening Planner history does not move cached follow-ups past 
     current = { ...current, planningId: id, planning,
       events: [...current.events, { type: "graph_revised", sequence: turn + 1, timestamp: planning.createdAt, planning_id: id, planning }] };
     res.writeHead(200, { "Content-Type": "text/event-stream", "Cache-Control": "no-cache" });
-    res.end(`event: run_started\ndata: ${JSON.stringify({ runId: current.runId })}\n\nevent: complete\ndata: ${JSON.stringify({ snapshot: current })}\n\n`);
+    res.end(`event: run_started\ndata: ${JSON.stringify({ runId: current.runId, planningId: id })}\n\nevent: complete\ndata: ${JSON.stringify({ snapshot: current })}\n\n`);
   };
   const { context, page, errors } = await newPage(async route => {
     const command = new URL(route.request().url()).pathname.slice(5), body = route.request().postDataJSON();
@@ -898,15 +914,20 @@ test("actual App stop preserves a sent Planner follow-up and the next unsent dra
         if (body.action === "stop_planner") {
           stopped = true;
           const submitted = saved.events.find(event => event.type === "planner_steer_submitted");
-          saved = { ...saved, events: [...saved.events, { type: "planner_steer_status", sequence: 4, timestamp: 4,
-            planning_id: saved.planningId, request_id: submitted.request_id, status: "unknown" }] };
+          saved = { ...saved, planning: { ...saved.planning, status: "failed" }, events: [...saved.events,
+            { type: "planner_steer_status", sequence: 4, timestamp: 4,
+              planning_id: saved.planningId, request_id: submitted.request_id, status: "unknown" }] };
         } else {
           assert.equal(body.action, "steer_planner");
           assert.equal(body.instruction, "STEER_BEFORE_STOP");
-          saved = { ...saved, events: [...saved.events,
-            { type: "planner_steer_submitted", sequence: 2, timestamp: 2, planning_id: saved.planningId,
+          assert.equal(body.runId, saved.runId);
+          assert.equal(body.planningId, "stop-turn");
+          assert.match(body.requestId, /^[0-9a-f-]{36}$/);
+          saved = { ...saved, planningId: body.planningId,
+            planning: { runId: saved.runId, planningId: body.planningId, status: "running", roles: {} }, events: [...saved.events,
+            { type: "planner_steer_submitted", sequence: 2, timestamp: 2, planning_id: body.planningId, receipt_in_metadata: true,
               request_id: body.requestId, instruction: body.instruction },
-            { type: "planner_steer_status", sequence: 3, timestamp: 3, planning_id: saved.planningId,
+            { type: "planner_steer_status", sequence: 3, timestamp: 3, planning_id: body.planningId,
               request_id: body.requestId, status: "queued" }] };
         }
         result = saved;
@@ -982,7 +1003,7 @@ test("an edited Planner follow-up keeps its turn and the failure notice", { time
   stream.onPlanStream = (body, res) => {
     edited = body;
     res.writeHead(200, { "Content-Type": "text/event-stream", "Cache-Control": "no-cache", Connection: "keep-alive" });
-    res.write(`event: run_started\ndata: ${JSON.stringify({ runId: "edit-run" })}\n\n`);
+    res.write(`event: run_started\ndata: ${JSON.stringify({ runId: "edit-run", planningId: failure.planningId })}\n\n`);
     res.write(`event: planner\ndata: ${JSON.stringify({ event: { type: "message_start", message: { role: "assistant", content: [] } } })}\n\n`);
     res.write(`event: planner\ndata: ${JSON.stringify({ event: { type: "message_update", assistantMessageEvent: { type: "thinking_delta", contentIndex: 0, delta: reason } } })}\n\n`);
     setTimeout(() => {

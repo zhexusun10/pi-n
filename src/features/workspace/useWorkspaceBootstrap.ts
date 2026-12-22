@@ -3,18 +3,21 @@ import { useStableCallback } from "../../hooks/useStableCallback";
 import { t } from "../../i18n";
 import { plannerRunning, runHasActiveExecutions } from "../../lib/runPhase";
 import { applyModelConfig } from "../../modelConfig";
-import { DesktopBackendError, getDesktopBackendState, resolveBackendBaseUrl, subscribeDesktopBackendState } from "../../services/apiBase";
+import { DesktopBackendError } from "../../services/apiErrors";
 import { deduceRouteType } from "../../services/executionRoute";
 import { getGitBootstrapStatus, retryGitBootstrap, type GitBootstrapStatus } from "../../services/gitBootstrap";
 import { providerAuth } from "../../services/providerAuth";
 import { runtimeService } from "../../services/runtime";
-import { enableRuntimeEvents } from "../../services/runtimeEvents";
 import { snapshotBelongsToWorkspace, workspaceKey } from "../../services/workspaceConversations";
 import { emptySnapshot, type HostPreflight } from "../../types";
 import type { RunOperations } from "../conversation/useRunOperations";
 import type { PlannerSession } from "../planner/usePlannerSession";
 import type { Settings } from "../settings/useSettings";
 import type { WorkspaceStore } from "./workspaceStore";
+
+function bootstrapError(error: unknown): string {
+  return error instanceof DesktopBackendError ? error.message : String(error);
+}
 
 export function useWorkspaceBootstrap(workspace: WorkspaceStore, settings: Settings, operations: RunOperations,
   planner: PlannerSession, resetSessionMessages: () => void, setIsInitialViewReady: (ready: boolean) => void) {
@@ -26,26 +29,26 @@ export function useWorkspaceBootstrap(workspace: WorkspaceStore, settings: Setti
   const [recheckingHostPreflight, setRecheckingHostPreflight] = useState(false);
   const [gitBootstrap, setGitBootstrap] = useState<GitBootstrapStatus | null>(null);
   const desktopBackend = useSyncExternalStore(
-    subscribeDesktopBackendState,
-    getDesktopBackendState,
-    getDesktopBackendState,
+    runtimeService.subscribeDesktopBackendState,
+    runtimeService.getDesktopBackendState,
+    runtimeService.getDesktopBackendState,
   );
   const [isSidebarReady, setIsSidebarReady] = useState(false);
   const [supportsAmbientHooks, setSupportsAmbientHooks] = useState(false);
 
   // Only a newer bootstrap supersedes global initialization. Navigation
   // supersedes the initial foreground restore, not the data path or index.
-  const attempt = useRef(0);
+  const attempt = useRef<AbortController | null>(null);
   const currentSelection = useStableCallback(() => ({
     repository: settings.config.repository, repoInfo: settings.repoInfo, discover: false,
   }));
-  const load = useStableCallback(async (ticket: number) => {
+  const load = useStableCallback(async (signal: AbortSignal) => {
     setIsInitialViewReady(false);
     const scope = planningRecovery.begin();
     const acceptedAtStart = acceptedSettingsRef.current;
     const since = snapshots.capture();
-    const data = await runtimeService.bootstrap();
-    if (ticket !== attempt.current) return;
+    const data = await runtimeService.bootstrap(signal);
+    if (signal.aborted) return;
     const restoreView = planningRecovery.current(scope);
     setSupportsAmbientHooks(data.supportsAmbientHooks === true);
     if (data.hostPreflight !== undefined) setHostPreflight(data.hostPreflight ?? null);
@@ -58,7 +61,7 @@ export function useWorkspaceBootstrap(workspace: WorkspaceStore, settings: Setti
 
     if (discover) {
       void runtimeService.inspectWorkspace().then(detected => {
-        if (!detected || ticket !== attempt.current || !planningRecovery.current(scope)) return;
+        if (!detected || signal.aborted || !planningRecovery.current(scope)) return;
         // Binding the discovered workspace supersedes operations that began
         // without one, but must not write backend defaults itself.
         runNavigation.leave();
@@ -121,39 +124,44 @@ export function useWorkspaceBootstrap(workspace: WorkspaceStore, settings: Setti
   });
 
   const initialize = useCallback(async () => {
-    const ticket = ++attempt.current;
+    // Retire the old HTTP read and its backoff, not the shared sidecar lookup.
+    attempt.current?.abort();
+    attempt.current = new AbortController();
+    const { signal } = attempt.current;
     setError("");
     // Fetch the Provider catalog while startup bootstrap/foreground restore runs,
     // so the first Settings open can render settled provider state instead of
     // changing the configured-credentials section after the modal appears.
     void providerAuth.catalog().catch(() => {});
     try {
-      await load(ticket);
+      await load(signal);
     } catch (err) {
-      if (ticket === attempt.current) setError(err instanceof DesktopBackendError ? err.message : String(err));
+      if (!signal.aborted) setError(bootstrapError(err));
     } finally {
-      if (ticket === attempt.current) setIsSidebarReady(true);
+      if (!signal.aborted) setIsSidebarReady(true);
     }
   }, [load]);
   useEffect(() => {
     void initialize();
-    return () => { attempt.current++; };
+    return () => attempt.current?.abort();
   }, [initialize]);
 
   const retryDesktopBackend = useCallback(async () => {
     setError("");
+    // Start synchronously so the banner clears and initialize() and catalog()
+    // join this same readiness attempt, outside their HTTP deadlines.
+    const retry = runtimeService.retryDesktopBackend();
     if (!isBootstrapReady) {
-      // Publish "connecting" immediately so the error banner clears while the
-      // shared readiness attempt is in flight for initialize() and catalog().
-      void resolveBackendBaseUrl({ forceRefresh: true }).catch(() => {});
+      void retry.catch(() => {});
       await initialize();
       return;
     }
+    const signal = attempt.current?.signal;
     try {
-      await resolveBackendBaseUrl({ forceRefresh: true });
-      enableRuntimeEvents();
+      // The transport owns reconnection. Readiness alone does not advertise SSE.
+      await retry;
     } catch (err) {
-      setError(err instanceof DesktopBackendError ? err.message : String(err));
+      if (!signal?.aborted) setError(bootstrapError(err));
     }
   }, [initialize, isBootstrapReady]);
 
@@ -163,7 +171,7 @@ export function useWorkspaceBootstrap(workspace: WorkspaceStore, settings: Setti
       const next = await runtimeService.hostPreflight();
       setHostPreflight(next);
     } catch (err) {
-      setError(err instanceof DesktopBackendError ? err.message : String(err));
+      setError(bootstrapError(err));
     } finally {
       setRecheckingHostPreflight(false);
     }

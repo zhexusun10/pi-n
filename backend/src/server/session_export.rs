@@ -1,67 +1,106 @@
 //! A sidebar Run can own many Pi sessions. Export only its main conversation:
 //! the Planner for a graph, or the current task's shared session for a serial Run.
 use super::*;
+use crate::session_branch;
 use std::{path::Path, process::Command, time::Duration};
 
+pub(super) struct MainSession<'a> {
+    pub directory: PathBuf,
+    pub id: &'a str,
+    pub writer: Option<&'a Execution>,
+}
+
+pub(super) fn main_session<'a>(
+    root: &Path,
+    state: &'a Snapshot,
+) -> Result<Option<MainSession<'a>>, String> {
+    Uuid::parse_str(&state.run_id).map_err(|_| "Invalid Run ID")?;
+    // Export launches from the installation, not the caller's working directory.
+    let root = root.canonicalize().map_err(|e| e.to_string())?;
+    if state.plan_type.as_deref() != Some("serial") {
+        return Ok(Some(MainSession {
+            directory: root.join("planner-sessions").join(&state.run_id),
+            id: &state.run_id,
+            writer: None,
+        }));
+    }
+    let Some(task) = state.graph.nodes.first() else {
+        return Ok(None);
+    };
+    // Pending edits retain exactly one writer, even when all its attempts
+    // were superseded. The first attempt still owns the physical file.
+    let writer = if state.nodes.is_empty() {
+        // Log-only projections can omit the entire node-state map.
+        state.latest_attempt(&task.id)
+    } else {
+        state.node_edit_writer(&task.id)
+    };
+    let Some(writer) = writer else {
+        if state
+            .nodes
+            .get(&task.id)
+            .is_some_and(|node| node.edit_execution_id.is_some())
+        {
+            return Err("Invalid Direct session writer".into());
+        }
+        return Ok(None);
+    };
+    let origin = state.node_session_origin(writer);
+    Ok(Some(MainSession {
+        directory: session_branch::files::node_directory(&root, &origin.id)?,
+        id: &writer.session_id,
+        writer: Some(writer),
+    }))
+}
+
+impl MainSession<'_> {
+    pub fn open(&self, state: &Snapshot) -> Result<Option<session_branch::Session>, String> {
+        let find = || session_branch::find_session_file(&self.directory, self.id);
+        let session = if let Some(writer) = self.writer {
+            let session = match session_branch::pending_writer_seal(state, &writer.node)? {
+                Some(seal) => session_branch::verify_edited_session(
+                    &self.directory, self.id, Path::new(&writer.worktree), &seal,
+                )?,
+                None => match find()? {
+                    Some(session) => session,
+                    None => return Ok(None),
+                },
+            };
+            session_branch::validate_node_binding(&session.2, &state.run_id, writer)?;
+            session
+        } else {
+            let Some(session) = find()? else { return Ok(None) };
+            let config = state.config.as_ref().ok_or("Missing Planner configuration")?;
+            let repository = Path::new(&config.repository);
+            validate_planner_cwd(&session.2, state, repository, repository)?;
+            session
+        };
+        Ok(Some(session))
+    }
+}
+
+// Hooks only need the log location; they must not parse or migrate live history.
 pub(super) fn main_session_file(
     root: &Path,
     state: &Snapshot,
 ) -> Result<Option<(PathBuf, String)>, String> {
-    Uuid::parse_str(&state.run_id).map_err(|_| "Invalid Run ID")?;
-    let (bucket, owner, session) = if state.plan_type.as_deref() == Some("serial") {
-        let Some(task) = state.graph.nodes.first() else {
-            return Ok(None);
-        };
-        let Some(current) = state
-            .executions
-            .iter()
-            .rev()
-            .find(|e| e.node == task.id && !state.superseded_execution_ids.contains(&e.id))
-        else {
-            return Ok(None);
-        };
-        // A follow-up using the same session appends in its original execution directory.
-        let origin = state
-            .executions
-            .iter()
-            .find(|e| e.node == task.id && e.session_id == current.session_id)
-            .unwrap();
-        ("sessions", &origin.id, &current.session_id)
-    } else {
-        ("planner-sessions", &state.run_id, &state.run_id)
-    };
-    session_file(root, bucket, owner, session)
-}
-
-pub(super) fn session_file(
-    root: &Path,
-    bucket: &str,
-    owner: &str,
-    session: &str,
-) -> Result<Option<(PathBuf, String)>, String> {
-    Uuid::parse_str(owner).map_err(|_| "Invalid Pi session owner")?;
-    Uuid::parse_str(session).map_err(|_| "Invalid Pi session ID")?;
-    let root = root.canonicalize().map_err(|e| e.to_string())?;
-    let Some(dir) =
-        crate::path_safety::real_child_path(&root, &root.join(bucket).join(owner), false)?
-    else {
+    let Some(session) = main_session(root, state)? else {
         return Ok(None);
     };
-    let suffix = format!("_{session}.jsonl");
-    let mut found = None;
-    for entry in fs::read_dir(dir).map_err(|e| e.to_string())? {
-        let entry = entry.map_err(|e| e.to_string())?;
-        if !entry.file_name().to_string_lossy().ends_with(&suffix) {
-            continue;
-        }
-        if found.is_some() {
-            return Err("Ambiguous main Pi session".into());
-        }
-        if let Some(path) = crate::path_safety::real_child_path(&root, &entry.path(), true)? {
-            found = Some((path, session.to_owned()));
-        }
-    }
-    Ok(found)
+    Ok(
+        session_branch::find_session_path(&session.directory, session.id)?
+            .map(|path| (path, session.id.to_owned())),
+    )
+}
+
+pub(super) fn export_source<'a>(
+    root: &Path,
+    state: &'a Snapshot,
+) -> Result<Option<(PathBuf, &'a str)>, String> {
+    let Some(session) = main_session(root, state)? else {
+        return Ok(None);
+    };
+    Ok(session.open(state)?.map(|(file, _, _)| (file, session.id)))
 }
 
 pub(super) fn export_main_session(
@@ -72,7 +111,7 @@ pub(super) fn export_main_session(
     if state.run_id != run {
         return Err(super::ApiError::conflict("Run identity mismatch"));
     }
-    let Some((file, session)) = main_session_file(&service_data_root(service)?, &state)? else {
+    let Some((file, session)) = export_source(&service_data_root(service)?, &state)? else {
         return Ok(serde_json::Value::Null);
     };
     let installation = crate::native::installation_root();
@@ -101,6 +140,63 @@ pub(super) fn export_main_session(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn planner_session_redirection_and_ambiguity_never_mean_preflight() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let run = Uuid::new_v4().to_string();
+        let state = Snapshot {
+            run_id: run.clone(),
+            config: Some(
+                serde_json::from_value(serde_json::json!({
+                    "repository": root, "model": "test/model"
+                }))
+                .unwrap(),
+            ),
+            ..Default::default()
+        };
+        let dir = root.join("planner-sessions").join(&run);
+        let file = dir.join(format!("test_{run}.jsonl"));
+        let header = serde_json::json!({"type":"session","version":3,"piNFormat":1,
+            "id":run,"piNRunId":run,"cwd":root});
+        let user = serde_json::json!({"type":"message","id":"u","parentId":null,
+            "message":{"role":"user","content":"task"}});
+        let history = format!("{header}\n{user}\n");
+        let lookup = || planner_session_for_workspace(&root, &root, &root, &state);
+        let rejected = || {
+            assert!(lookup().is_err());
+            assert!(export_source(&root, &state).is_err());
+            assert!(session_branch::session_file(&dir, &run)
+                .and_then(|mut file| validate_planner_continuation_history(&mut file)).is_err());
+            assert!(session_branch::session_file(&dir, &run)
+                .and_then(|file| session_branch::rebind_header(file, &root.join("new"))).is_err());
+        };
+        assert!(lookup().unwrap().1.is_none());
+        fs::create_dir_all(&dir).unwrap();
+        let outside = root.join("outside");
+        fs::create_dir(&outside).unwrap();
+        fs::remove_dir(&dir).unwrap();
+        crate::path_safety::directory_link(&outside, &dir);
+        rejected();
+        assert_eq!(fs::read_dir(&outside).unwrap().count(), 0);
+        crate::path_safety::remove_directory_link(&dir);
+        fs::create_dir(&dir).unwrap();
+        fs::write(&file, &history).unwrap();
+        for name in [format!("duplicate_{run}.jsonl"), "unexpected.jsonl".into()] {
+            let duplicate = dir.join(name);
+            fs::copy(&file, &duplicate).unwrap();
+            rejected();
+            fs::remove_file(duplicate).unwrap();
+        }
+        assert_eq!(fs::read_to_string(&file).unwrap(), history);
+        assert_eq!(export_source(&root, &state).unwrap().unwrap().0, file);
+        fs::write(&file, format!("{history}{{")).unwrap();
+        rejected();
+        fs::write(&file, format!("{history}{{}}\n")).unwrap();
+        let mut session = lookup().unwrap().1.unwrap();
+        assert!(validate_planner_continuation_history(&mut session).is_err());
+    }
 
     #[test]
     fn main_session_resolves_only_the_planner_or_current_serial_origin() {

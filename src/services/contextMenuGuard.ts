@@ -1,4 +1,4 @@
-import { isTauriDesktop } from "./apiBase";
+import { isTauriDesktop } from "./desktopPlatform";
 
 function isEditable(target: EventTarget | null): boolean {
   if (typeof Element === "undefined" || !(target instanceof Element)) return false;

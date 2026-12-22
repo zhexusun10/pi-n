@@ -1,7 +1,7 @@
 import React from "react";
 import { AnimatePresence, motion, useIsPresent, useReducedMotion, type HTMLMotionProps } from "motion/react";
-import type { ComposerDrafts } from "../../../services/composerDrafts";
-import type { ImageAttachment, PlanMode } from "../../../types";
+import type { ComposerDestination, ComposerDrafts, ComposerSubmission } from "../../../services/composerDrafts";
+import type { PlanMode } from "../../../types";
 
 export const MAX_EXTERNAL_ATTACHMENT_BYTES = 22 * 1024 * 1024;
 export const MAX_VISION_IMAGE_INPUT_BYTES = 100 * 1024 * 1024;
@@ -62,18 +62,9 @@ export function visionImageMimeType(file: File): string | null {
   return VISION_IMAGE_EXTS[ext] ?? null;
 }
 
-export interface PromptBoxSubmitOptions {
-  sentAt?: number;
-  requestId?: string;
+export interface PromptBoxSubmitOptions extends ComposerSubmission {
   extensionDraftId?: string;
-  files?: File[];
-  images?: ImageAttachment[];
-  rawText?: string;
-  literalSlash?: boolean;
-  displayText?: string;
   selectedTool?: string | null;
-  mode?: "followUp" | "steer";
-  interrupt?: boolean;
 }
 
 export interface SuggestionCandidate {
@@ -91,16 +82,16 @@ export interface PromptBoxProps
   extends Omit<React.TextareaHTMLAttributes<HTMLTextAreaElement>, "onSubmit"> {
   value?: string;
   onChange?: (e: React.ChangeEvent<HTMLTextAreaElement> | any) => void;
-  onSubmit?: (message: string, options?: PromptBoxSubmitOptions) => boolean | void | Promise<boolean>;
+  onSubmit?: (message: string, options: PromptBoxSubmitOptions) => boolean | void | Promise<boolean>;
   placeholder?: string;
   disabled?: boolean;
   isBusy?: boolean;
   compact?: boolean;
-  isExecuting?: boolean;
   isWorking?: boolean;
   onInterrupt?: () => void;
   onWithdraw?: () => Promise<void>;
   onSendQueued?: () => Promise<void>;
+  destination?: ComposerDestination | null;
   draftStore?: ComposerDrafts;
   draftKey?: string;
   onContinue?: () => boolean | void | Promise<boolean | void>;

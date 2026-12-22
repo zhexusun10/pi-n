@@ -18,7 +18,7 @@ import {
   resolveRememberedThinkingLevel,
 } from "../../services/modelThinkingMemory";
 import { providerAuth, type ProviderCatalog } from "../../services/providerAuth";
-import { getDesktopTitlebarInset } from "../../services/apiBase";
+import { getDesktopTitlebarInset } from "../../services/desktopPlatform";
 import type { Config, ModelRole, RoleModelConfig, ThinkingLevel } from "../../types";
 
 export interface ComposerModelMenuProps {

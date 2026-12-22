@@ -1,5 +1,6 @@
 import type { WebSearchSettings } from './webSearchSettings';
-import { ApiRequestError, jsonRequest, type ApiRequestOptions } from './apiClient';
+import { jsonRequest, type ApiRequestOptions } from './apiClient';
+import { ApiRequestError } from './apiErrors';
 import { createUuid } from '../lib/uuid';
 
 export const MCP_AUTO_CODEMODE_ID = 'pi-n:mcp-auto-codemode';

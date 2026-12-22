@@ -203,7 +203,8 @@ export function useConversationEdits({
           delivery: undefined,
           executionId: undefined,
         });
-        if (running) selectedMessage = newExecutionSteer(selectedMessage, targetMerger.id);
+        const requestId = createUuid();
+        if (running) selectedMessage = newExecutionSteer(selectedMessage, targetMerger.id, requestId);
         try {
           if (!await requireEditRepository()) return false;
           const receipt = await runtimeService.control(running ? "steer" : "continue_merger", {
@@ -213,7 +214,7 @@ export function useConversationEdits({
             instruction: selectedText,
             literalSlash: selectedText.startsWith("/") || undefined,
             images: selectedVersionData.images,
-            requestId: selectedMessage.steerRequestId,
+            requestId,
           });
           if (!acceptReceipt(receipt)) return false;
           // The continuation opening is already recorded by its new execution.
@@ -419,7 +420,7 @@ export function useConversationEdits({
       }
 
       const baseEntries = sessionEntries.length > 0 ? sessionEntries : effectiveMessages;
-      const requestId = running ? createUuid() : undefined;
+      const requestId = createUuid();
       const { updatedMsg } = branchEditedMessageEntries(
         baseEntries, targetMsg, backendGoal, parsedExisting.attachments,
         msg => running ? newExecutionSteer(msg, targetMerger.id, requestId) : withoutSteerIdentity({

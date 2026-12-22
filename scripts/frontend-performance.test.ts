@@ -8,7 +8,7 @@ import { shareById, shareJson } from "../src/services/structuralSharing.ts";
 import { StreamingMarkdownCache, repairStreamingMarkdown, sanitizeHtml } from "../src/services/streamingMarkdown.ts";
 import { mapWithConcurrency } from "../src/services/boundedRequests.ts";
 import { transcriptRetry } from "../src/services/transcriptRetry.ts";
-import { ReadTransportError, responseError } from "../src/services/apiClient.ts";
+import { ReadTransportError, responseError } from "../src/services/apiErrors.ts";
 import { RequestTimeoutError } from "../src/services/requestTimeout.ts";
 import { liveOutputDelay, startVisibilityPolling } from "../src/services/visibilityPolling.ts";
 import { RunSnapshotStore } from "../src/services/runSnapshotStore.ts";

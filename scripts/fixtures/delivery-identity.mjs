@@ -42,7 +42,7 @@ async function emit() {
 
 async function check() {
   const { plannerBranch, plannerLogEnd } = await import('../../src/lib/plannerHistory.ts');
-  const { plannerDeliveries } = await import('../../src/lib/steerDelivery.ts');
+  const { indexExecutionEvents } = await import('../../src/services/executionIndex.ts');
   const { parseTranscriptChunkLines } = await import('../../src/services/transcriptParser.ts');
   const { freshSegmentState } = await import('../../src/services/planningSegments.ts');
   const { runtimeService } = await import('../../src/services/runtime.ts');
@@ -71,7 +71,7 @@ async function check() {
   assert.deepEqual(users.map(row => row.plannerSteerId), expected);
   assert.ok(users.every(row => row.content === 'same'));
   assert.deepEqual(events.filter(e => e.type === 'planner_steer_submitted').map(e => e.request_id), ids);
-  const deliveries = plannerDeliveries(events);
+  const deliveries = indexExecutionEvents(events).planner;
   assert.equal(deliveries.get(recalled).status, 'withdrawn');
   const receipts = events.filter(e => e.type === 'planner_steer_status');
   assert.deepEqual(receipts.filter(e => e.status === 'queued').map(e => e.request_id), ids);

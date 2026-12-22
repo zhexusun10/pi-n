@@ -1,7 +1,7 @@
 use crate::{
     api_contract::{ApiError, ApiResult, ErrorCode},
     compiler,
-    engine::{run_pi, PiModelConfig, PiRequest, PiRole},
+    engine::{PiModelConfig, PiRequest, PiRole},
     model::*,
     runtime::{perform_with_merger, source_lock, Runtime},
     snapshot_view::snapshot_metadata,

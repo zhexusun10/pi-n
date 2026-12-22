@@ -155,7 +155,7 @@ export interface PlannerCut {
   removed_input_sequences: number[];
   prefix?: PlannerPrefix;
 }
-export interface GraphEvent { invalidated?: string[]; retained_steer_sequences?: number[]; planner_cut?: PlannerCut; user_turn_offset?: number; path?: string; required_bytes?: number; available_bytes?: number | null; opening_timestamp?: number; planner_history_bytes?: number; lineage?: { parent: string; ordinal: number; entry_id: string }[]; sequence: number; timestamp: number; type: string; node?: string; nodes?: string[]; heads?: string[]; consumers?: string[]; from?: string; to?: string; accepted?: boolean; count?: number; limit?: number; error?: string; execution?: Pick<Execution, "id" | "node">; instruction?: string; images?: ImageAttachment[]; target?: string; execution_id?: string; execution_ids?: string[]; requested_node?: string; actual_node?: string; reason?: string; queued?: boolean; message_sequences?: number[]; from_execution_id?: string; from_event_sequence?: number; from_output_offset?: number; old_instruction?: string; literal_slash?: boolean; from_message_timestamp?: number; from_occurrence?: number; first_turn?: boolean; fresh_restart?: boolean; selected_version?: number; human?: boolean; planning_id?: string; request_id?: string; receipt_in_metadata?: boolean; status?: string; planning?: PlanningSummary; plan_type?: string }
+export interface GraphEvent { invalidated?: string[]; removed_nodes?: string[]; retained_steer_sequences?: number[]; planner_cut?: PlannerCut; user_turn_offset?: number; path?: string; required_bytes?: number; available_bytes?: number | null; opening_timestamp?: number; planner_history_bytes?: number; lineage?: { parent: string; ordinal: number; entry_id: string }[]; sequence: number; timestamp: number; type: string; node?: string; nodes?: string[]; heads?: string[]; consumers?: string[]; from?: string; to?: string; accepted?: boolean; count?: number; limit?: number; error?: string; execution?: Pick<Execution, "id" | "node">; instruction?: string; images?: ImageAttachment[]; target?: string; execution_id?: string; execution_ids?: string[]; requested_node?: string; actual_node?: string; reason?: string; queued?: boolean; message_sequences?: number[]; from_execution_id?: string; from_event_sequence?: number; from_output_offset?: number; old_instruction?: string; literal_slash?: boolean; from_message_timestamp?: number; from_occurrence?: number; first_turn?: boolean; fresh_restart?: boolean; selected_version?: number; human?: boolean; planning_id?: string; request_id?: string; receipt_in_metadata?: boolean; status?: string; planning?: PlanningSummary; plan_type?: string }
 export interface Publication { repository: string; heads: string[]; status: "publishing" | "merging" | "completed" | "failed"; head: string | null; error: string | null; startedAt: number; completedAt: number | null }
 export interface TokenUsage {
   /** Included in totals, but not in the foreground cache hit rate. */
@@ -384,6 +384,8 @@ export interface ChatMessage {
   inlineSteerOrdinal?: number;
   /** Planner steer identity remains stable from optimistic submission to Pi. */
   plannerSteerId?: string;
+  /** Owner of a local Planner input, not an edit cursor or permission to send. */
+  plannerAttemptId?: string;
   plannerSteerStatus?: "submitting" | "submitted" | "queued" | "accepted" | "consumed" | "handled" | "failed" | "unknown" | "withdrawn";
   plannerSteerError?: string;
   versions?: ChatMessageVersion[];
@@ -416,12 +418,12 @@ export type PlannerAgentEvent =
   | { type: "entry_appended"; entry?: { type: string; [key: string]: unknown } };
 
 export type PlanStreamEvent =
-  | { type: "run_started"; runId: string }
+  | { type: "run_started"; runId: string; planningId?: string }
   | { type: "planning_recovery"; runId: string; planningId: string }
   | { type: "route_decision"; planType: PlanMode }
   | { type: "graph_preview"; graph: Graph }
   | { type: "planner"; raw?: string; event?: PlannerAgentEvent }
-  | { type: "complete"; snapshot: Snapshot }
+  | { type: "complete"; snapshot: Snapshot; completedPlanningId?: string }
   | { type: "error"; error?: string; planningId?: string; summary?: PlanningSummary };
 
 export interface CompactionItemInfo {

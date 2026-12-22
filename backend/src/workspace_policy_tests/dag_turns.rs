@@ -1,5 +1,8 @@
 use super::*;
 
+#[path = "delivered_edits.rs"]
+mod delivered_edits;
+
 fn reviewed(private: &[&str]) -> Graph {
     let mut graph = planned(&["owner", "review"], private, &[("owner", "review")]);
     graph.edges.push(Edge {

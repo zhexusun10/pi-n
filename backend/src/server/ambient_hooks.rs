@@ -1141,12 +1141,21 @@ fn deliver(
         }
         (mode, config)
     } else {
-        let (mode, config) = {
+        let (mode, config, planning_id) = {
             let mut rt = target.runtime.lock().map_err(|e| e.to_string())?;
             if rt.state.run_id != run {
                 return Err("Target conversation changed".into());
             }
             let mode = target_mode(repo, &rt.state)?;
+            // Choose between a new revision and input to this exact turn once.
+            // A busy slot without an admitted attempt cannot accept a Hook yet.
+            let planning_id = if matches!(mode, Mode::Compile)
+                && target.planning.load(Ordering::SeqCst)
+            {
+                Some(active_planning_id(&rt)?.ok_or_else(ApiError::planner_inactive)?)
+            } else {
+                None
+            };
             let mut config = rt
                 .state
                 .effective_config()
@@ -1155,10 +1164,10 @@ fn deliver(
                 definition.apply_models(&mut config, mode, catalog)?;
                 rt.update_node_models(&config)?;
             }
-            (mode, config)
+            (mode, config, planning_id)
         };
-        match mode {
-            Mode::Direct => {
+        match (mode, planning_id) {
+            (Mode::Direct, _) => {
                 // The normal intervention endpoint resolves a live task to steer under the Run lock.
                 let receipt = control_with_request_id(
                     "intervene".into(),
@@ -1187,43 +1196,32 @@ fn deliver(
                 }
                 return Ok(());
             }
-            Mode::Compile if target.planning.load(Ordering::SeqCst) => {
+            (Mode::Compile, Some(planning_id)) => {
+                use crate::api_contract::{ControlAction, ControlRequest};
+
                 let request_id = Uuid::new_v4().to_string();
-                match control_with_request_id(
-                    "steer_planner".into(),
-                    None,
-                    Some(prompt.clone()),
-                    Some(run.into()),
-                    None,
-                    None,
-                    Some(request_id.clone()),
+                let receipt = dispatch_control(
+                    ControlRequest {
+                        action: ControlAction::SteerPlanner,
+                        run_id: Some(run.into()),
+                        planning_id: Some(planning_id.clone()),
+                        request_id: Some(request_id.clone()),
+                        instruction: Some(prompt),
+                        images: None,
+                        node: None,
+                        execution_id: None,
+                        literal_slash: None,
+                        streaming_behavior: None,
+                    },
                     &target,
-                ) {
-                    Ok(receipt) => {
-                        for event in receipt.events.iter().rev() {
-                            if let EventKind::PlannerSteerStatus {
-                                request_id: id,
-                                status,
-                                error,
-                                ..
-                            } = &event.kind
-                            {
-                                if *id == request_id && *status == DeliveryStatus::Failed {
-                                    return Err(error
-                                        .clone()
-                                        .unwrap_or_else(|| "Planner steer failed".into()));
-                                }
-                            }
-                        }
-                        return Ok(());
-                    }
-                    // A Planner may have finished since the first check. Start the revision
-                    // only for explicit pre-acceptance failures, as the composer does.
-                    Err(error) if error.code == ErrorCode::PlannerInactive => {}
-                    Err(error) => return Err(error.into()),
+                )?;
+                let key = DeliveryTarget::Planner(planning_id.as_str()).request(&request_id);
+                if let Some(error) = key.failure(&receipt) {
+                    return Err(error.to_owned());
                 }
+                return Ok(());
             }
-            Mode::Compile => {}
+            (Mode::Compile, None) => {}
         }
         (mode, config)
     };

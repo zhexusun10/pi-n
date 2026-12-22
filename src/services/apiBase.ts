@@ -1,118 +1,25 @@
 import { t } from "../i18n";
-import { RequestTimeoutError, withRequestTimeout } from "./requestTimeout";
+import { classifyBackendUrlError, DesktopBackendError } from "./apiErrors";
+import { getTauriInvoke, isTauriDesktop, isWindowsAutostart } from "./desktopPlatform";
+import { withRequestTimeout } from "./requestTimeout";
 
 export type DesktopBackendPhase = "browser" | "connecting" | "ready" | "error";
-export type DesktopBackendErrorKind =
-  | "not_ready"
-  | "readiness_timeout"
-  | "closed"
-  | "invalid_url"
-  | "ipc_unavailable"
-  | "disconnected";
 
+/** Stable readiness snapshots for subscribers. The origin belongs to the transport cache. */
 export interface DesktopBackendState {
   isDesktop: boolean;
   phase: DesktopBackendPhase;
-  baseUrl: string | null;
   error: string | null;
   closed: boolean;
-}
-
-export type TauriInvoke = <T = unknown>(cmd: string, args?: Record<string, unknown>) => Promise<T>;
-
-interface TauriRuntimeGlobal {
-  isTauri?: boolean;
-  __PI_N_WINDOWS_AUTOSTART__?: boolean;
-  __TAURI_INTERNALS__?: {
-    invoke?: TauriInvoke;
-  };
-  __TAURI__?: {
-    core?: {
-      invoke?: TauriInvoke;
-    };
-  };
 }
 
 const BACKEND_URL_COMMAND = "backend_url";
 const BROWSER_STATE: DesktopBackendState = Object.freeze({
   isDesktop: false,
   phase: "browser",
-  baseUrl: null,
   error: null,
   closed: false,
 });
-
-export class DesktopBackendError extends Error {
-  readonly kind: DesktopBackendErrorKind;
-  readonly detail: string;
-
-  constructor(kind: DesktopBackendErrorKind, message: string, detail = "") {
-    super(message);
-    this.name = "DesktopBackendError";
-    this.kind = kind;
-    this.detail = detail;
-  }
-}
-
-function getTauriGlobal(): TauriRuntimeGlobal | undefined {
-  return typeof globalThis === "undefined"
-    ? undefined
-    : (globalThis as unknown as TauriRuntimeGlobal);
-}
-
-/** Shared Tauri v2 IPC accessor; returns null outside the desktop shell. */
-export function getTauriInvoke(): TauriInvoke | null {
-  const host = getTauriGlobal();
-  if (!host) return null;
-  if (typeof host.__TAURI_INTERNALS__?.invoke === "function") {
-    return host.__TAURI_INTERNALS__.invoke.bind(host.__TAURI_INTERNALS__);
-  }
-  if (typeof host.__TAURI__?.core?.invoke === "function") {
-    return host.__TAURI__.core.invoke.bind(host.__TAURI__.core);
-  }
-  return null;
-}
-
-export function isTauriDesktop(): boolean {
-  const host = getTauriGlobal();
-  if (!host) return false;
-  return Boolean(
-    host.isTauri === true ||
-    typeof host.__TAURI_INTERNALS__?.invoke === "function" ||
-    typeof host.__TAURI__?.core?.invoke === "function",
-  );
-}
-
-export function isMacosPlatform(): boolean {
-  if (typeof navigator === "undefined") return false;
-  const nav = navigator as Navigator & { userAgentData?: { platform?: string } };
-  const platform = nav.userAgentData?.platform || navigator.platform || navigator.userAgent || "";
-  return /mac/i.test(platform) && !/iphone|ipad|ipod/i.test(platform);
-}
-
-export function isMacosTauriDesktop(): boolean {
-  return isTauriDesktop() && isMacosPlatform();
-}
-
-export function isWindowsPlatform(): boolean {
-  if (typeof navigator === "undefined") return false;
-  const nav = navigator as Navigator & { userAgentData?: { platform?: string } };
-  const platform = nav.userAgentData?.platform || navigator.platform || navigator.userAgent || "";
-  return /\bwin(?:32|64|dows)\b/i.test(platform);
-}
-
-export function isWindowsTauriDesktop(): boolean {
-  return isTauriDesktop() && isWindowsPlatform();
-}
-
-export function getDesktopTitlebarInset(): number {
-  if (typeof document === "undefined" || typeof getComputedStyle !== "function") return 0;
-  const raw = getComputedStyle(document.documentElement)
-    .getPropertyValue("--desktop-titlebar-inset")
-    .trim();
-  const parsed = Number.parseFloat(raw);
-  return Number.isFinite(parsed) && parsed > 0 ? parsed : 0;
-}
 
 function normalizeApiPath(path: string): string {
   return path.startsWith("/") ? path : `/${path}`;
@@ -180,10 +87,11 @@ function abortReason(signal: AbortSignal): unknown {
 
 function awaitWithSignal<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
   if (!signal) return promise;
-  if (signal.aborted) return Promise.reject(abortReason(signal));
   return new Promise<T>((resolve, reject) => {
     const onAbort = () => reject(abortReason(signal));
-    signal.addEventListener("abort", onAbort, { once: true });
+    // Observe the shared result even if a synchronous subscriber just cancelled.
+    if (signal.aborted) onAbort();
+    else signal.addEventListener("abort", onAbort, { once: true });
     promise.then(
       value => {
         signal.removeEventListener("abort", onAbort);
@@ -197,77 +105,32 @@ function awaitWithSignal<T>(promise: Promise<T>, signal?: AbortSignal): Promise<
   });
 }
 
-function classifyBackendUrlError(error: unknown): DesktopBackendError {
-  if (error instanceof DesktopBackendError) return error;
-  if (error instanceof RequestTimeoutError) return new DesktopBackendError("readiness_timeout", error.message);
-  const rawMessage = error instanceof Error
-    ? error.message
-    : typeof error === "string"
-      ? error
-      : String(error ?? "");
-  const detail = rawMessage.trim();
-  const isClosed =
-    /already shut down|exited unexpectedly|exited before becoming ready|closed stdout/i.test(detail);
-  if (isClosed) {
-    return new DesktopBackendError(
-      "closed",
-      detail
-        ? t("桌面后端已停止运行：{0}", detail)
-        : t("桌面后端已停止运行，请重启应用。"),
-      detail,
-    );
-  }
-  return new DesktopBackendError(
-    "not_ready",
-    detail
-      ? t("桌面后端尚未就绪：{0}", detail)
-      : t("桌面后端尚未就绪，请稍后重试。"),
-    detail,
-  );
+const CONNECTING: DesktopBackendState = Object.freeze({ isDesktop: true, phase: "connecting", error: null, closed: false });
+const READY: DesktopBackendState = Object.freeze({ ...CONNECTING, phase: "ready" });
+
+interface BackendConnection {
+  readonly lifetime: AbortController;
+  state: DesktopBackendState;
+  resolution: null | Promise<void> | string | DesktopBackendError;
 }
 
-let cachedBaseUrl: string | null = null;
+function newConnection(desktop: boolean): BackendConnection {
+  return { lifetime: new AbortController(), state: desktop ? CONNECTING : BROWSER_STATE, resolution: desktop ? null : "" };
+}
+
+let connection = newConnection(false);
 let hasResolvedBackendUrl = false;
-let inFlightResolution: Promise<string> | null = null;
-let resolutionGeneration = 0;
-const responseGenerations = new WeakMap<Response, number>();
-let desktopState: DesktopBackendState = BROWSER_STATE;
+const responseOwners = new WeakMap<Response, AbortSignal>();
 const stateListeners = new Set<() => void>();
 
-function syncDesktopStateEnvironment(): DesktopBackendState {
-  const desktop = isTauriDesktop();
-  if (!desktop) {
-    desktopState = BROWSER_STATE;
-    return desktopState;
-  }
-  if (!desktopState.isDesktop) {
-    desktopState = Object.freeze({
-      isDesktop: true,
-      phase: cachedBaseUrl ? "ready" : "connecting",
-      baseUrl: cachedBaseUrl,
-      error: null,
-      closed: false,
-    });
-  }
-  return desktopState;
-}
-
-function publishDesktopState(next: DesktopBackendState): void {
-  if (
-    desktopState.isDesktop === next.isDesktop &&
-    desktopState.phase === next.phase &&
-    desktopState.baseUrl === next.baseUrl &&
-    desktopState.error === next.error &&
-    desktopState.closed === next.closed
-  ) {
-    return;
-  }
-  desktopState = Object.freeze(next);
-  for (const listener of stateListeners) listener();
-}
-
 export function getDesktopBackendState(): DesktopBackendState {
-  return syncDesktopStateEnvironment();
+  if (!isTauriDesktop()) return BROWSER_STATE;
+  return connection.state.isDesktop ? connection.state : CONNECTING;
+}
+
+function notifyStateChange(previous: DesktopBackendState): void {
+  if (previous === connection.state) return;
+  for (const listener of stateListeners) listener();
 }
 
 export function subscribeDesktopBackendState(listener: () => void): () => void {
@@ -277,11 +140,23 @@ export function subscribeDesktopBackendState(listener: () => void): () => void {
   };
 }
 
+/** Retire consumers synchronously, even when the next sidecar reuses the port. */
 export function invalidateBackendBaseUrl(): void {
-  cachedBaseUrl = null;
-  inFlightResolution = null;
-  resolutionGeneration++;
+  const previous = connection;
+  connection = newConnection(isTauriDesktop());
+  previous.lifetime.abort();
+  notifyStateChange(previous.state);
 }
+
+// The shell can attach after a relative request was dispatched. Its headers
+// and stream cannot identify the now-active desktop backend.
+function currentConnection(forceRefresh = false): BackendConnection {
+  const desktop = isTauriDesktop();
+  if (connection.state.isDesktop !== desktop || (desktop && forceRefresh)) invalidateBackendBaseUrl();
+  return connection;
+}
+
+export function getApiTransportSignal(): AbortSignal { return currentConnection().lifetime.signal; }
 
 async function invokeBackendUrl(): Promise<string> {
   const invoke = getTauriInvoke();
@@ -291,108 +166,86 @@ async function invokeBackendUrl(): Promise<string> {
       t("桌面通信通道不可用，请重启应用。"),
     );
   }
-  let raw: unknown;
+  return normalizeBackendBaseUrl(await invoke<string>(BACKEND_URL_COMMAND));
+}
+
+async function connect(owner: BackendConnection): Promise<void> {
+  // During a background probe keep the previous diagnostic until it settles.
+  const previous = owner.state;
+  let baseUrl: string;
   try {
-    raw = await invoke<string>(BACKEND_URL_COMMAND);
+    // Windows login can spend 90s on the handshake alone, plus native preparation.
+    const coldLogin = !hasResolvedBackendUrl && isWindowsAutostart();
+    baseUrl = await withRequestTimeout(invokeBackendUrl, coldLogin ? 120_000 : 45_000,
+      t("桌面后端尚未就绪，请稍后重试。"), owner.lifetime.signal);
   } catch (error) {
-    throw classifyBackendUrlError(error);
+    if (owner !== connection) return;
+    const classified = classifyBackendUrlError(error);
+    owner.state = Object.freeze({
+      isDesktop: true, phase: "error", error: classified.message, closed: classified.kind === "closed",
+    });
+    notifyStateChange(previous);
+    owner.resolution = classified;
+    return;
   }
-  return normalizeBackendBaseUrl(raw);
+  if (owner !== connection) return;
+  owner.resolution = baseUrl;
+  hasResolvedBackendUrl = true;
+  owner.state = READY;
+  notifyStateChange(previous);
+}
+
+function startReadiness(owner: BackendConnection): Promise<void> {
+  // Reserve before invoke(): IPC can synchronously re-enter this same attempt.
+  let start!: (task: Promise<void>) => void;
+  const pending = new Promise<void>(resolve => { start = resolve; });
+  owner.resolution = pending;
+  start(connect(owner));
+  return pending;
+}
+
+/** Admit work synchronously against one connection. Never carry a URL alone
+ * across an await: a ready listener or another waiter can already have retired it. */
+async function withBackend<T>(
+  use: (baseUrl: string, owner: BackendConnection) => T | Promise<T>,
+  signal?: AbortSignal,
+  forceRefresh = false,
+): Promise<T> {
+  if (signal?.aborted) throw abortReason(signal);
+  // A new call can retry a failure; callers already waiting must see the
+  // replacement's result even if it failed before their continuation ran.
+  let resolution = currentConnection(forceRefresh).resolution;
+  if (resolution instanceof DesktopBackendError) resolution = null;
+  while (typeof resolution !== "string") {
+    await awaitWithSignal(resolution ?? startReadiness(connection), signal);
+    if (signal?.aborted) throw abortReason(signal);
+    resolution = currentConnection().resolution;
+    if (resolution instanceof DesktopBackendError) {
+      // Read and write callers attach different request IDs and outcome flags.
+      // Share the readiness failure, never the mutable per-request exception.
+      throw new DesktopBackendError(resolution.kind, resolution.message, resolution.detail);
+    }
+  }
+  return use(resolution, connection);
 }
 
 export function resolveBackendBaseUrl(options?: {
   forceRefresh?: boolean;
   signal?: AbortSignal;
 }): Promise<string> {
-  const signal = options?.signal;
-  if (signal?.aborted) {
-    return Promise.reject(abortReason(signal));
-  }
-  if (!isTauriDesktop()) {
-    if (desktopState.isDesktop) publishDesktopState(BROWSER_STATE);
-    return Promise.resolve("");
-  }
-  if (!options?.forceRefresh && cachedBaseUrl !== null) {
-    return Promise.resolve(cachedBaseUrl);
-  }
-  if (options?.forceRefresh) {
-    invalidateBackendBaseUrl();
-  }
-  if (!inFlightResolution) {
-    const generation = ++resolutionGeneration;
-    // Keep the visible desktop error state intact across background re-probes
-    // so polling does not flash a duplicate generic floating error banner.
-    if (desktopState.phase !== "error" || options?.forceRefresh) {
-      publishDesktopState({
-        isDesktop: true,
-        phase: "connecting",
-        baseUrl: null,
-        error: null,
-        closed: false,
-      });
-    }
-    // Windows login can spend up to 90s on the sidecar handshake alone, plus
-    // native preparation before it. Give only the initial IPC a longer budget;
-    // keep reconnects bounded as before. All callers share this attempt.
-    const windowsLoginStartup = !hasResolvedBackendUrl && getTauriGlobal()?.__PI_N_WINDOWS_AUTOSTART__ === true;
-    const task = withRequestTimeout(invokeBackendUrl, windowsLoginStartup ? 120_000 : 45_000,
-      t("桌面后端尚未就绪，请稍后重试。")).then(
-      baseUrl => {
-        if (generation !== resolutionGeneration) return resolveBackendBaseUrl();
-        cachedBaseUrl = baseUrl;
-        hasResolvedBackendUrl = true;
-        publishDesktopState({
-          isDesktop: true,
-          phase: "ready",
-          baseUrl,
-          error: null,
-          closed: false,
-        });
-        return baseUrl;
-      },
-      error => {
-        if (generation !== resolutionGeneration) return resolveBackendBaseUrl();
-        const classified = classifyBackendUrlError(error);
-        cachedBaseUrl = null;
-        publishDesktopState({
-          isDesktop: true,
-          phase: "error",
-          baseUrl: null,
-          error: classified.message,
-          closed: classified.kind === "closed",
-        });
-        throw classified;
-      },
-    ).finally(() => {
-      if (inFlightResolution === task) inFlightResolution = null;
-    });
-    // Prevent unhandled rejection if the sole caller aborts before IPC settles.
-    void task.catch(() => {});
-    inFlightResolution = task;
-  }
-  return awaitWithSignal(inFlightResolution, signal);
+  return withBackend(baseUrl => baseUrl, options?.signal, options?.forceRefresh);
 }
 
-/** Return an API URL synchronously when already known (always in browser mode,
- * or in Tauri mode once `backend_url` has resolved). Returns `null` while the
- * Tauri desktop backend URL still needs to be resolved asynchronously. */
 export function getCachedApiUrl(path: string): string | null {
-  if (!isTauriDesktop()) return normalizeApiPath(path);
-  return cachedBaseUrl !== null ? joinApiUrl(cachedBaseUrl, path) : null;
+  const baseUrl = currentConnection().resolution;
+  return typeof baseUrl === "string" ? joinApiUrl(baseUrl, path) : null;
 }
 
-export async function resolveApiUrl(path: string, signal?: AbortSignal): Promise<string> {
-  const syncUrl = getCachedApiUrl(path);
-  if (syncUrl !== null) {
-    if (signal?.aborted) throw abortReason(signal);
-    return syncUrl;
-  }
-  const baseUrl = await resolveBackendBaseUrl({ signal });
-  return joinApiUrl(baseUrl, path);
+export function resolveApiUrl(path: string, signal?: AbortSignal): Promise<string> {
+  return withBackend(baseUrl => joinApiUrl(baseUrl, path), signal);
 }
 
-/** After a desktop transport/stream error, invalidate the cached URL and probe
- * `backend_url` so a closed or crashed sidecar reports its actual diagnostic. */
+/** Probe after a stream failure so a closed or crashed sidecar reports its actual diagnostic. */
 export async function probeDesktopBackendError(
   transportError?: unknown,
   signal?: AbortSignal,
@@ -408,104 +261,49 @@ export async function probeDesktopBackendError(
   }
 }
 
-async function handleFetchFailure(
-  path: string,
-  init: RequestInit | undefined,
-  usedBaseUrl: string | null,
-  usedGeneration: number,
-  error: unknown,
-  retrySafe = false,
-): Promise<Response> {
-  const signal = init?.signal ?? undefined;
-  if (signal?.aborted || !isTauriDesktop()) throw error;
-  // A request from an older sidecar must not tear down a newer connection.
-  if (usedGeneration === resolutionGeneration) invalidateBackendBaseUrl();
-  let freshBaseUrl: string;
-  try {
-    do {
-      freshBaseUrl = await resolveBackendBaseUrl({ signal });
-    } while (isTauriDesktop() && freshBaseUrl !== cachedBaseUrl);
-  } catch (backendError) {
-    if (signal?.aborted) throw error;
-    throw backendError;
-  }
-  if (retrySafe && freshBaseUrl && usedBaseUrl && freshBaseUrl !== usedBaseUrl) {
-    try {
-      return await fetchWithGeneration(joinApiUrl(freshBaseUrl, path), init, resolutionGeneration);
-    } catch (retryError) {
-      if (signal?.aborted) throw retryError;
-      throw new DesktopBackendError(
-        "disconnected",
-        t("无法连接桌面后端服务，请重试或重启应用。"),
-        retryError instanceof Error ? retryError.message : String(retryError),
-      );
-    }
-  }
-  throw new DesktopBackendError(
+function disconnected(error: unknown): DesktopBackendError {
+  return new DesktopBackendError(
     "disconnected",
     t("无法连接桌面后端服务，请重试或重启应用。"),
     error instanceof Error ? error.message : String(error),
   );
 }
 
-async function resolveAndFetchApi(path: string, init?: RequestInit, retrySafe = false): Promise<Response> {
-  const signal = init?.signal ?? undefined;
-  await resolveBackendBaseUrl({ signal });
-  // Recheck the cache after the await: another caller may have invalidated it.
-  return fetchApi(path, init, { retrySafe });
-}
-
-function fetchWithGeneration(url: string, init: RequestInit | undefined, generation: number): Promise<Response> {
-  return fetch(url, init).then(response => {
-    responseGenerations.set(response, generation);
-    return response;
-  });
-}
-
-/** Centralized `/api/...` fetch transport. Retains synchronous relative URLs
- * in browser/Vite mode and waits for the Tauri `backend_url` IPC in desktop mode. */
+/** Keep the browser path synchronous. Only reads may retry, once, on a rotated port. */
 export function fetchApi(path: string, init?: RequestInit, options: { retrySafe?: boolean } = {}): Promise<Response> {
   const signal = init?.signal ?? undefined;
-  const syncUrl = getCachedApiUrl(path);
-  if (syncUrl !== null) {
-    if (signal?.aborted) {
-      return Promise.reject(abortReason(signal));
-    }
-    const usedBaseUrl = cachedBaseUrl;
-    const usedGeneration = resolutionGeneration;
-    let responsePromise: Promise<Response>;
+  const send = async (baseUrl: string, owner: BackendConnection) => {
+    const response = await fetch(joinApiUrl(baseUrl, path), init);
+    responseOwners.set(response, owner.lifetime.signal);
+    return response;
+  };
+  return withBackend(async (baseUrl, owner) => {
     try {
-      responsePromise = fetchWithGeneration(syncUrl, init, usedGeneration);
+      return await send(baseUrl, owner);
     } catch (error) {
-      return handleFetchFailure(path, init, usedBaseUrl, usedGeneration, error, options.retrySafe);
+      if (signal?.aborted || !owner.state.isDesktop) throw error;
+      if (owner === connection) invalidateBackendBaseUrl();
+      return withBackend(async (freshUrl, fresh) => {
+        // Port comparison is retry policy, not a test of connection identity.
+        if (!options.retrySafe || !fresh.state.isDesktop || freshUrl === baseUrl) throw disconnected(error);
+        try {
+          return await send(freshUrl, fresh);
+        } catch (retryError) {
+          if (signal?.aborted) throw retryError;
+          throw disconnected(retryError);
+        }
+      }, signal);
     }
-    if (!isTauriDesktop()) return responsePromise;
-    return responsePromise.catch(error => handleFetchFailure(path, init, usedBaseUrl, usedGeneration, error, options.retrySafe));
-  }
-  return resolveAndFetchApi(path, init, options.retrySafe);
+  }, signal);
 }
-
-export function getApiTransportGeneration(): number { return resolutionGeneration; }
 
 /** A late response may still satisfy its caller, but cannot identify the current backend. */
 export function isCurrentApiResponse(response: Response): boolean {
-  const generation = responseGenerations.get(response);
-  return generation === undefined || generation === resolutionGeneration;
+  const owner = responseOwners.get(response);
+  return !owner || owner === getApiTransportSignal();
 }
 
 export function resetApiBaseForTest(): void {
-  cachedBaseUrl = null;
   hasResolvedBackendUrl = false;
-  inFlightResolution = null;
-  resolutionGeneration++;
-  const next = isTauriDesktop()
-    ? Object.freeze({
-        isDesktop: true,
-        phase: "connecting" as const,
-        baseUrl: null,
-        error: null,
-        closed: false,
-      })
-    : BROWSER_STATE;
-  publishDesktopState(next);
+  invalidateBackendBaseUrl();
 }

@@ -45,24 +45,13 @@ export function recordedPlannerTurns(output: string, receipts?: LegacyPlannerRec
   return turns;
 }
 
-export function plannerUserTurns(output: string, receipts?: LegacyPlannerReceipts): string[] {
-  return recordedPlannerTurns(output, receipts).map(turn => turn.text);
-}
-
-/** A paged window can start at a steer identical to the original goal. Its
- * transport identity proves it is not the header even when the text matches. */
-export function firstPlannerUserIsSteer(output: string, receipts?: LegacyPlannerReceipts): boolean {
-  return !!plannerUserRows(output.split("\n"), receipts).next().value?.steerId;
-}
-
 /** Compare a local prompt with the same prompt in a planning summary or log. */
 export function plannerUserTurnKey(text: string): string {
   return stripLeadingAttachmentPrefix(stripPlannerContext(text).trim());
 }
 
-/** Associate cached local follow-ups only when a durable turn's goal and start
- * time identify them unambiguously. Unmatched messages remain optimistic: in
- * particular, a new duplicate instruction must not be claimed by an old turn. */
+/** Reserve confirmed follow-ups first. Only older unbound prompts need
+ * a unique compatible goal between this send and the next. */
 export function plannerHistoryMessageSources(
   messages: readonly ChatMessage[], turns: readonly PlanningSummary[],
   historyIds: readonly string[], reviewIds: ReadonlySet<string>,
@@ -70,15 +59,23 @@ export function plannerHistoryMessageSources(
   const eligible = new Set(historyIds);
   const sources = new Map<string, string>();
   const claimed = new Set<string>();
-  for (let index = 1; index < messages.length; index++) {
-    const message = messages[index];
-    if (message.role !== "user" || message.plannerSteerId || message.timestamp == null) continue;
-    const next = messages.slice(index + 1).find(item => item.role === "user" && !item.plannerSteerId && item.timestamp != null);
+  const prompts = messages.slice(1).filter(message => message.role === "user" && !message.plannerSteerId);
+  for (const { id, plannerAttemptId: source } of prompts) {
+    if (source && eligible.has(source) && !reviewIds.has(source)) {
+      sources.set(id, source);
+      claimed.add(source);
+    }
+  }
+  const dated = prompts.filter(message => message.timestamp != null);
+  for (const [index, message] of dated.entries()) {
+    if (message.plannerAttemptId) continue;
+    const next = dated[index + 1];
+    const key = plannerUserTurnKey(message.text);
     const candidates = turns.filter(turn => eligible.has(turn.planningId) && !reviewIds.has(turn.planningId) &&
       !claimed.has(turn.planningId) && turn.createdAt != null && turn.createdAt >= message.timestamp! &&
       (next?.timestamp == null || turn.createdAt < next.timestamp) && turn.goal != null &&
       (turn.goal || message.images?.length) &&
-      plannerUserTurnKey(turn.goal) === plannerUserTurnKey(message.text));
+      plannerUserTurnKey(turn.goal) === key);
     if (candidates.length !== 1) continue;
     sources.set(message.id, candidates[0].planningId);
     claimed.add(candidates[0].planningId);
@@ -119,7 +116,7 @@ export function projectPlannerFollowUps(messages: readonly ChatMessage[], source
     if (live?.some(item => item.role === "user" && item.id === message.id)) return false;
     // Anonymous legacy rows cannot acknowledge an identified submission,
     // or one that was sent after Pi had already committed that row.
-    if (message.steerRequestId || message.plannerSource) return true;
+    if (message.steerRequestId || message.plannerSource || message.plannerAttemptId) return true;
     const times = remaining.get(plannerUserTurnKey(message.text));
     if (!times) return true;
     while (times.length) {

@@ -5,7 +5,7 @@ import { graphCardIds, selectedMergerNode } from "../../../lib/graphNodeIdentity
 import { hasPendingNodeInput, isNodeWorking, nodeDependenciesCompleted } from "../../../lib/nodeWorking";
 import { getMergerSystemPrompt } from "../../../services/mergerPrompt";
 import { runtimeService } from "../../../services/runtime";
-import { nodeConversationExecutions, type ConversationTurnShape } from "../../../services/conversationBranch";
+import { indexConversationBranch, type ConversationTurnShape } from "../../../services/conversationBranch";
 import { projectNodeMessages, projectTurns, type ProjectionInput } from "../../../features/workbench/selectors/conversationProjection";
 import { resolveExecutionModelAndThinking, resolveRetryModelAndThinking } from "../../../modelConfig";
 import { useExecutionSession } from "./useExecutionSession";
@@ -46,8 +46,12 @@ export function useSelectedNodeState(options: UseSelectedNodeStateParams) {
   const isNodeMergerSelected = mergerNode?.startsWith("merge:") ?? false;
   const nodeMergerTarget = isNodeMergerSelected ? mergerNode!.slice(6) : "";
   const isMerger = publicationMergerSelected || isNodeMergerSelected;
-  const mergerAttempts = useMemo(() => mergerNode ? (state.mergers ?? []).filter(item => item.node === mergerNode) : [],
-    [mergerNode, state.mergers]);
+  const selectedTask = state.graph.nodes.find(item => item.id === selected);
+  const hasConversation = isMerger || !!selectedTask;
+  const branch = useMemo(() => hasConversation ? indexConversationBranch(state, index) : undefined,
+    [hasConversation, index, state.executions, state.mergers, state.supersededExecutionIds, state.graph.nodes, state.nodes]);
+  const mergerAttempts = useMemo(() => mergerNode && branch
+    ? [...branch.mergers.values()].filter(item => item.node === mergerNode) : [], [mergerNode, branch]);
   const requested = mergerAttempts.find(item => item.id === selectedMergerId);
   const selectedMerger = requested?.status === "running" ? requested :
     mergerAttempts.find(item => item.status === "running") ?? requested ?? mergerAttempts.at(-1);
@@ -61,8 +65,7 @@ export function useSelectedNodeState(options: UseSelectedNodeStateParams) {
     [isNodeMergerSelected, nodeMergerTarget, state.graph.nodes]);
   const task = useMergerPrompt(state.runId, selectedMerger?.id, fallback);
   const selectedNode = isNodeMergerSelected ? { id: selected, task } :
-    state.graph.nodes.find(item => item.id === selected) ??
-    (publicationMergerSelected && selectedMerger ? { id: cardIds.publication, task } : undefined);
+    selectedTask ?? (publicationMergerSelected && selectedMerger ? { id: cardIds.publication, task } : undefined);
   const selectedState = selectedNode && !isMerger ? state.nodes[selectedNode.id] : undefined;
   const conversationNode = mergerNode ?? selectedNode?.id ?? "";
   const selectedNodeLabel = publicationMergerSelected ? t("publication merger") :
@@ -70,25 +73,19 @@ export function useSelectedNodeState(options: UseSelectedNodeStateParams) {
   // Output byte counts and metrics change execution objects without changing
   // which durable messages belong to this conversation. Keep the full attempts
   // live below, but invalidate message matching only when membership changes.
-  const executions = isMerger ? mergerAttempts : state.executions;
-  const membership = useMemo(() => selectedNode ? JSON.stringify(executions
-    .filter(item => item.node === conversationNode).map(item => item.id)) : "",
-    [executions, conversationNode, selectedNode?.id]);
-  const nodeMessages = useMemo(() => selectedNode ? projectNodeMessages(options, conversationNode, isMerger) : [],
+  const scope = branch?.byNode.get(conversationNode);
+  const attempts = useMemo(() => isMerger ? mergerAttempts : scope?.executions.slice() ?? [], [isMerger, mergerAttempts, scope]);
+  const membership = JSON.stringify(isMerger ? mergerAttempts.map(item => item.id) : scope?.members);
+  const nodeMessages = useMemo(() => selectedNode && branch ? projectNodeMessages(options, conversationNode, isMerger, branch) : [],
     [selectedNode?.id, conversationNode, isMerger, effectiveMessages, state.runId, index, membership,
       state.supersededExecutionIds, state.graph.nodes, state.nodes[conversationNode]?.pendingMessages]);
-  const attempts = useMemo(() => {
-    if (!selectedNode) return [];
-    const list = isMerger ? [...mergerAttempts] : nodeConversationExecutions(state, selectedNode.id);
-    return list.sort((a, b) => a.startedAt - b.startedAt);
-  }, [selectedNode?.id, isMerger, mergerAttempts, state.executions, state.supersededExecutionIds, state.events]);
   const execution: Execution | undefined = selectedMerger ?? attempts.find(item => item.id === attemptId) ?? attempts.at(-1);
   const allExecutions = useMemo(() => [...state.executions, ...(state.mergers ?? [])], [state.executions, state.mergers]);
   const { session: executionSession, usage: executionUsage, context: executionContext, showTokens: showExecutionTokenUsage } =
     useExecutionSession(allExecutions, execution, state.runMetrics,
       execution === attempts.at(-1) ? selectedState?.editExecutionId : undefined);
   // Superseded attempts count too: an edited node is not a never-run node.
-  const isUnrunNode = !!selectedNode && !isMerger && !state.executions.some(item => item.node === selectedNode.id);
+  const isUnrunNode = !!selectedNode && !isMerger && !scope?.members.length;
   const snapshotModelInfo = useMemo(() => execution ? resolveExecutionModelAndThinking(
     execution, isMerger, state.config || config, envOverrides, state.nodes[execution.node]?.modelConfig,
   ) : null, [execution, isMerger, state.nodes, state.config, config, envOverrides]);

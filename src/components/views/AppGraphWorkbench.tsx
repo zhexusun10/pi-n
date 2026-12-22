@@ -30,7 +30,7 @@ export const AppGraphWorkbench = memo(function AppGraphWorkbench({
     return initial.runId === props.state.runId && initial.stage === "planning" && !initial.isContinuation;
   });
   const { recentlyAddedEdgeIds, recentlyAddedNodeNames, onCanvasReady } = useGraphEntrance(
-    props.state.graph, props.isPlanning && !props.recoveredPlanningId && props.routeType === "graph", freshTurn,
+    props.state.graph, !!props.streamingPlanner && props.routeType === "graph", freshTurn,
   );
   const { nodes, edges } = useGraphElements(
     props.state, props.selected, recentlyAddedEdgeIds, props.selectedMergerId, activity, recentlyAddedNodeNames,

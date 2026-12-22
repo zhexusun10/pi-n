@@ -134,7 +134,8 @@ export function usePlannerLifecycle({
     } else {
       if (revisionId) beginLocalWork(scope, revisionId);
       if (!editedMessage && !continuePlanningId) setSessionEntries(previous => [...(previous.length ? previous : effectiveMessages), message]);
-      setPlannerStream(previous => ({ ...previous, runId: revisionId || previous.runId, stage: "planning", isContinuation: true, recoveringPlanningId: undefined,
+      setPlannerStream(previous => ({ ...previous, runId: revisionId || previous.runId, stage: "planning", isContinuation: true,
+        planningId: undefined, recoveringPlanningId: undefined,
         plannerMessageStart: continuePlanningId ? 0 : 1, startedAt: Date.now(),
         items: continuePlanningId ? [] : [{ id: message.id, type: "text", role: "user",
           content: options?.displayText ?? targetGoal, images: message.images, timestamp: Date.now(), animateAppear: !editedMessage }],
@@ -187,7 +188,18 @@ export function usePlannerLifecycle({
               return updated;
             });
           },
-          complete(snapshot, foreground) {
+          complete(snapshot, foreground, id) {
+            // The request owns this one optimistic follow-up. Clocks can
+            // disagree and Pi can rewrite its body before recording it.
+            if (id && revisionId && !editedMessage && !continuePlanningId) {
+              const bind = (entries: ChatMessage[]) => entries.map(entry =>
+                entry === message ? { ...entry, plannerAttemptId: id } : entry);
+              if (foreground) setSessionEntries(bind);
+              else {
+                const cached = messagesByRunRef.current.get(revisionId);
+                if (cached) messagesByRunRef.current.set(revisionId, bind(cached));
+              }
+            }
             if (!foreground) {
               if (!provisionalId) recordRunToWorkspace(snapshot.runId, snapshot.config?.repository || targetRepo, undefined, effectiveMode);
               snapshots.commit(snapshot, { view: "background" });
@@ -196,7 +208,6 @@ export function usePlannerLifecycle({
             const applied = applyForegroundSnapshot(snapshot, foregroundGeneration.current);
             setIsPlanning(false);
             if (applied) setRouteType(deduceRouteType(snapshot));
-            const id = snapshot.planningId;
             if (id) setPlannerStream(previous => previous.representedPlanningIds.includes(id)
               ? previous : { ...previous, representedPlanningIds: [...previous.representedPlanningIds, id] });
             void planningRecovery.finish(scope);

@@ -4,7 +4,8 @@ import { createRunNavigation } from "../src/services/runNavigation.ts";
 import { RunSnapshotStore } from "../src/services/runSnapshotStore.ts";
 import { startSnapshotPolling } from "../src/services/snapshotPolling.ts";
 import { dispatchSnapshotChangedForTest } from "../src/services/runtimeEvents.ts";
-import { RunNotFoundError, runtimeService } from "../src/services/runtime.ts";
+import { RunNotFoundError } from "../src/services/apiErrors.ts";
+import { runtimeService } from "../src/services/runtime.ts";
 import { defaultConfig, emptySnapshot, type Snapshot } from "../src/types.ts";
 
 const snapshot = (runId: string, repository = "/here"): Snapshot => ({ ...emptySnapshot, runId, config: { ...defaultConfig, repository } });

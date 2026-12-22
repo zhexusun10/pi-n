@@ -54,7 +54,8 @@ struct Receipt {
 }
 enum ReceiptState {
     NotDispatched,
-    Pending(Option<String>),
+    // A Run can have multiple Planner attempts. Bind both IDs at admission or neither.
+    Pending(Option<(String, String)>),
     Finished {
         completed_at: u64,
         response: Option<(u16, Value)>,
@@ -144,10 +145,14 @@ pub(super) struct ReceiptGuard {
 impl ReceiptGuard {
     // Publish only an admitted identity (never a provisional request field).
     // A connection lost before run_started can then follow the same live log.
-    pub(super) fn planner_started(&self, run_id: &str) {
+    pub(super) fn planner_started(&self, run_id: &str, planning_id: &str) {
         if let Ok(mut receipts) = RECEIPTS.get_or_init(Default::default).lock() {
-            if let Some(Receipt { state: ReceiptState::Pending(id), .. }) = receipts.entries.get_mut(&self.token) {
-                id.get_or_insert_with(|| run_id.to_owned());
+            if let Some(Receipt {
+                state: ReceiptState::Pending(attempt),
+                ..
+            }) = receipts.entries.get_mut(&self.token)
+            {
+                attempt.get_or_insert_with(|| (run_id.to_owned(), planning_id.to_owned()));
             }
         }
     }
@@ -375,7 +380,7 @@ pub(super) fn operation_status(token: &str) -> Value {
 }
 
 fn operation_status_at(receipts: &Receipts, token: &str, now: u64) -> Value {
-    let mut pending_run_id = None;
+    let mut pending_attempt = None;
     let (state, response, outcome) = match receipts
         .entries
         .get(token)
@@ -383,8 +388,8 @@ fn operation_status_at(receipts: &Receipts, token: &str, now: u64) -> Value {
         .map(|receipt| &receipt.state)
     {
         Some(ReceiptState::NotDispatched) => (OperationState::NotDispatched, None, None),
-        Some(ReceiptState::Pending(run)) => {
-            pending_run_id = run.clone();
+        Some(ReceiptState::Pending(attempt)) => {
+            pending_attempt = attempt.clone();
             (OperationState::Pending, None, None)
         }
         Some(ReceiptState::Finished { response, outcome, .. }) => (
@@ -397,9 +402,11 @@ fn operation_status_at(receipts: &Receipts, token: &str, now: u64) -> Value {
         ),
         _ => (OperationState::Unknown, None, None),
     };
+    let (pending_run_id, pending_planning_id) = pending_attempt.unzip();
     serde_json::to_value(OperationStatus {
         operation_id: token.into(),
         pending_run_id,
+        pending_planning_id,
         state,
         response,
         outcome,
@@ -553,14 +560,24 @@ mod tests {
     }
 
     #[test]
-    fn planner_receipt_advertises_only_the_admitted_pending_run() {
+    fn planner_receipt_advertises_only_the_admitted_pending_run_and_attempt() {
         let id = token();
-        let Begin::New(guard) = begin(&id, "plan_goal_stream", &json!({}), 1421, "first") else { panic!() };
-        assert!(operation_status(&id)["pendingRunId"].is_null());
-        guard.planner_started("admitted");
-        assert_eq!(operation_status(&id)["pendingRunId"], "admitted");
+        let body = json!({"revisionRunId":"run", "continuePlanningId":"previous"});
+        let Begin::New(guard) = begin(&id, "plan_goal_stream", &body, 1421, "first") else { panic!() };
+        let reserved = operation_status(&id);
+        assert!(reserved.get("pendingRunId").is_none());
+        assert!(reserved.get("pendingPlanningId").is_none());
+
+        guard.planner_started("run", "admitted");
+        guard.planner_started("run", "later");
+        let pending = operation_status(&id);
+        assert_eq!(pending["pendingRunId"], "run");
+        assert_eq!(pending["pendingPlanningId"], "admitted");
+
         guard.finish(200, &json!({"result":true}));
-        assert!(operation_status(&id)["pendingRunId"].is_null());
+        let completed = operation_status(&id);
+        assert!(completed.get("pendingRunId").is_none());
+        assert!(completed.get("pendingPlanningId").is_none());
     }
 
     #[test]

@@ -7,8 +7,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-## [2.8.7] - 2026-12-21
-
 ### Changed
 
 - Upgraded the bundled Pi runtime and model catalog from 1.10.0 to 1.11.0. The catalog adds Claude Opus 5.6, Claude Sonnet 5.6 and Gemini Helium. If a saved model is no longer listed (for example, GPT-5 on OpenAI or Azure), choose another model in Settings.
@@ -18,8 +16,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Merging Pi and Pi^n `models.json` files now keeps chat, image and classifier models with the same provider and ID separate.
 - Recalling or sending a queued message keeps the right entry and attachments even when identical messages appear in both Steer and Queue or an extension posts during recall.
+- Desktop Retry reconnects live updates even when the restarted backend reuses its port. Late updates from the old connection no longer trigger completion notifications.
+- Recovering an interrupted Planner response keeps your message with its original reply, even if the same conversation already has a newer revision.
+- When an extension reuses a queued message, it no longer marks the original as delivered twice, hides another queued message or rewrites an earlier turn.
 - The Windows CI hardening test now closes its output pipes after backend shutdown so a child process can’t keep the test running after it passes.
+- Delayed messages, interrupts, queue actions and slash-command dialogs stay with the selected Direct, node or Merger attempt. A failed command lookup no longer sends a recognized command as a prompt.
+- A late recall no longer hides delivered input in search or final merge instructions. Reusing a removed node’s name no longer brings back its old conversation.
+- Switching from Direct to Compile keeps history through the selected reply. The first Planner follow-up no longer appears twice when timestamps disagree.
+- A rejected Planner continuation leaves the saved session unchanged. Missing or ambiguous history can no longer silently start a fresh conversation in place of a required resume.
+- Editing an earlier node message after feedback now follows that node’s repaired conversation without undoing the repair or changing another node’s history.
+- After write-back and cleanup, an edited private node starts in a new private workspace with your current files, even after restarting Pi^n.
 - Compile can write back files in a new Git repository without creating its first commit or changing staged work.
+- A delayed Planner message or interrupt can’t reach a later turn in the same conversation. A rejected send keeps your draft, and a late reply won’t clear newer typing.
 - Background tools and delayed extension calls keep their own results and usage separate, even when sessions share history or the model reuses a tool ID.
 - If you’re at the bottom when cards finish expanding, incoming cards no longer push the conversation footer out of view.
 - Pause and Stop return only confirmed unread messages and images to the right draft. A failed stop or a message read while stopping no longer leaves a duplicate ready to send.

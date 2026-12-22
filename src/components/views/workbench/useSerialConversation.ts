@@ -1,7 +1,7 @@
 import { useMemo } from "react";
 import type { PlanRouteType, Config, Execution } from "../../../types";
 import { projectSerialTurns, type ProjectionInput } from "../../../features/workbench/selectors/conversationProjection";
-import { nodeConversationExecutions } from "../../../services/conversationBranch";
+import { indexConversationBranch } from "../../../services/conversationBranch";
 import { shouldDeferOlderExecutions } from "../../../services/transcriptPaging";
 import { resolveExecutionModelAndThinking, resolveRetryModelAndThinking } from "../../../modelConfig";
 import { hasPendingNodeInput, isNodeWorking, nodeDependenciesCompleted } from "../../../lib/nodeWorking";
@@ -24,9 +24,10 @@ export function useSerialConversation(options: SerialConversationOptions) {
   const serialNodeState = serialNode ? state.nodes[serialNode.id] : undefined;
   // Keep durable append order, including edited prefixes. A clock adjustment
   // must not put an older attempt back in charge of the live controls.
-  const serialExecutions = useMemo(() => serialNode
-    ? nodeConversationExecutions(state, serialNode.id) : [],
-    [serialNode?.id, state.executions, state.supersededExecutionIds, state.events]);
+  const branch = useMemo(() => routeType === "serial" ? indexConversationBranch(state, index) : undefined,
+    [routeType, index, state.executions, state.mergers, state.supersededExecutionIds, state.graph.nodes, state.nodes]);
+  const serialExecutions = useMemo(() => serialNode ? branch?.byNode.get(serialNode.id)?.executions.slice() ?? [] : [],
+    [serialNode?.id, branch]);
   const serialExecution = serialExecutions.at(-1);
   const deferOlderSerialExecutions = useMemo(() => shouldDeferOlderExecutions(serialExecutions, cardsCollapsed), [serialExecutions, cardsCollapsed]);
   const { session: serialSession, usage: serialUsage, context: serialContext, showTokens: showSerialTokenUsage } =
@@ -37,16 +38,15 @@ export function useSerialConversation(options: SerialConversationOptions) {
   const serialRetryModelInfo = resolveRetryModelAndThinking(
     serialExecution, serialExecution?.id, serialNodeState, state.config || config, envOverrides,
   );
-  const serialTurns = useMemo(() => routeType === "serial" ? projectSerialTurns(options, serialNode, serialExecutions) : [],
-    [routeType, serialNode, effectiveMessages, serialExecutions, state.originalGoal, state.runId,
-      serialNodeState?.pendingMessages, state.mergers, index]);
+  const serialTurns = useMemo(() => routeType === "serial" ? projectSerialTurns(options, serialNode, serialExecutions, branch) : [],
+    [routeType, serialNode, effectiveMessages, serialExecutions, state.originalGoal, state.runId, branch]);
   const last = serialTurns.at(-1);
   const waiting = last && !last.executions.length && !last.userMessage.executionId ? last.userMessage : undefined;
   const dependenciesReady = !serialNode || nodeDependenciesCompleted(state.graph, state.nodes, serialNode.id);
   // The foreground lock also covers unrelated operations such as deleting a
   // sidebar entry. Only an unacknowledged local send starts a new Direct turn.
   const submitting = pendingRequest && !!waiting?.steerRequestId &&
-    !state.events.some(event => event.request_id === waiting.steerRequestId);
+    !index.byNode.get(serialNode?.id ?? "")?.some(event => event.request_id === waiting.steerRequestId);
   const isSerialWorking = isNodeWorking(serialNodeState?.status, serialExecution, submitting, waiting,
     state.paused, dependenciesReady, hasPendingNodeInput(serialNodeState));
   // Continue can also be waiting for dispatch, with an older attempt visible.

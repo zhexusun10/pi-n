@@ -984,7 +984,8 @@ fn planner_workspace_returns_to_source_after_publication_reclaims_its_previous_c
     };
     let prior = turn(&service, &config).unwrap();
     let sessions = temp.path().join("runtime/planner-sessions").join(&prior.run_id);
-    rebind_planner_session(&sessions, &prior.run_id, Path::new(&root.worktree)).unwrap();
+    let session = crate::session_branch::session_file(&sessions, &prior.run_id).unwrap();
+    crate::session_branch::rebind_header(session, Path::new(&root.worktree)).unwrap();
     record_legacy_selection(&service, &root);
     // Finish and publish before cleanup; the old session header still names
     // the now-reclaimed node directory.

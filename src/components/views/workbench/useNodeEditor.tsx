@@ -5,7 +5,7 @@ import { t } from "../../../i18n";
 import type { ManualNodeRequest, Snapshot } from "../../../types";
 import { type graphCardIds, selectedMergerNode } from "../../../lib/graphNodeIdentity";
 import { useStableCallback } from "../../../hooks/useStableCallback";
-import { getDesktopTitlebarInset } from "../../../services/apiBase";
+import { getDesktopTitlebarInset } from "../../../services/desktopPlatform";
 
 interface Options {
   state: Snapshot;

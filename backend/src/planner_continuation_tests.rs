@@ -624,6 +624,15 @@ console.log(JSON.stringify({type:'message_end',message:{role:'assistant',content
         .join(format!("graph-{}.json", failed.planning_id));
     let bytes = fs::read(&draft).unwrap();
     fs::remove_file(&draft).unwrap();
+    // Pi will need a literal cwd rebind, but a rejected admission must not
+    // rewrite even the header. Keep the body to verify a later real rebind.
+    let session_file = draft.with_file_name(format!("test_{run_id}.jsonl"));
+    let saved = fs::read_to_string(&session_file).unwrap();
+    let (header, body) = saved.split_once('\n').unwrap();
+    let mut header: serde_json::Value = serde_json::from_str(header).unwrap();
+    header["cwd"] = format!("{}/.", header["cwd"].as_str().unwrap()).into();
+    let history = format!("{header}\n{body}").into_bytes();
+    fs::write(&session_file, &history).unwrap();
     let missing = plan_goal_internal_with_options(
         "original goal".into(),
         config.clone(),
@@ -638,6 +647,7 @@ console.log(JSON.stringify({type:'message_end',message:{role:'assistant',content
         |_| {},
     );
     assert!(missing.unwrap_err().0.message.contains("retained Planner draft"));
+    assert_eq!(fs::read_to_string(&session_file).unwrap().as_bytes(), history);
     assert_eq!(
         resumed.runtime.lock().unwrap().state.events.len(),
         before,
@@ -647,11 +657,6 @@ console.log(JSON.stringify({type:'message_end',message:{role:'assistant',content
     assert!(legacy.get("originalGoal").is_none());
     legacy["originalGoal"] = serde_json::json!("stale draft text");
     fs::write(draft, serde_json::to_vec(&legacy).unwrap()).unwrap();
-    let session_file = root
-        .join("planner-sessions")
-        .join(&run_id)
-        .join(format!("test_{}.jsonl", run_id));
-    let history = fs::read(&session_file).unwrap();
     let mut header = history
         .split(|byte| *byte == b'\n')
         .next()

@@ -280,8 +280,8 @@ fn metadata_event(event: &Event, include_planning_goal: bool) -> Value {
             obj.insert("timestamp".into(), json!(ts));
             Value::Object(obj)
         }
-        EventKind::DraftEdited { .. } => json!({
-            "type": "draft_edited",
+        EventKind::DraftEdited { invalidated, .. } => json!({
+            "type": "draft_edited", "invalidated": invalidated.as_deref().unwrap_or_default(),
             "sequence": seq, "timestamp": ts,
         }),
         EventKind::GraphRevised {
@@ -602,23 +602,35 @@ pub(crate) struct SnapshotProjection<'a> {
 }
 
 pub fn snapshot_metadata(state: &Snapshot) -> Result<Value, String> {
-    let mut latest_planning_event_index: std::collections::HashMap<&str, usize> =
-        std::collections::HashMap::new();
-    for (index, event) in state.events.iter().enumerate() {
-        if let Some(id) = event
-            .planning_summary()
-            .map(|summary| summary.planning_id.as_str())
-            .filter(|id| !id.is_empty())
-        {
-            latest_planning_event_index.insert(id, index);
+    // Keep one goal per attempt, without moving it past a legacy edit
+    // that needs it to identify the abandoned suffix.
+    let mut goals = std::collections::HashMap::new();
+    let mut legacy_edit = 0;
+    for event in &state.events {
+        if matches!(event.kind, EventKind::PlannerConversationEdited { planner_cut: None, .. }) {
+            legacy_edit = event.sequence;
+        }
+        if let Some(plan) = event.planning_summary().filter(|p| p.goal.is_some()) {
+            let sequence = goals.entry(plan.planning_id.as_str()).or_insert(event.sequence);
+            if *sequence > legacy_edit {
+                *sequence = event.sequence;
+            }
         }
     }
-    let events = state
-        .events
-        .iter()
-        .enumerate()
-        .filter_map(|(index, event)| match &event.kind {
+    let mut deliveries = crate::model::DeliveryHistory::default();
+    let mut previous_graph: Option<&crate::model::Graph> = None;
+    let events = state.events.iter()
+        .filter_map(|event| match &event.kind {
+            _ if !deliveries.read(event) => None,
             EventKind::Output { .. } => None,
+            EventKind::SteersWithdrawn { execution_id, message_sequences } => {
+                let sequences: Vec<_> = message_sequences.iter().filter(|&&seq|
+                    seq < event.sequence && deliveries.withdrawn(execution_id, seq)).collect();
+                Some(EventMetadata::Projected(json!({
+                    "type": "steers_withdrawn", "execution_id": execution_id,
+                    "message_sequences": sequences, "sequence": event.sequence, "timestamp": event.timestamp,
+                })))
+            }
             EventKind::Finished {
                 execution_id, head, ..
             } => Some(EventMetadata::Finished {
@@ -629,18 +641,24 @@ pub fn snapshot_metadata(state: &Snapshot) -> Result<Value, String> {
                 timestamp: event.timestamp,
             }),
             _ => {
-                // When a later event for the same planning turn already carries
-                // its authoritative summary, drop the duplicated `planning.goal`
-                // from earlier events so large pasted prompts are not serialized.
-                let is_superseded = event
-                    .planning_summary()
-                    .map(|summary| summary.planning_id.as_str())
-                    .and_then(|id| latest_planning_event_index.get(id))
-                    .is_some_and(|&latest| latest > index);
-                Some(EventMetadata::Projected(metadata_event(
-                    event,
-                    !is_superseded,
-                )))
+                let goal = event.planning_summary().is_some_and(|plan|
+                    goals.get(plan.planning_id.as_str()) == Some(&event.sequence));
+                let mut value = metadata_event(event, goal);
+                // Invalidation preserves pending input. Removal retires the
+                // entire conversation, even if the name is re-used later.
+                if let EventKind::Created { graph, .. }
+                | EventKind::GraphRevised { graph: Some(graph), .. }
+                | EventKind::ManualGraphRevised { graph, .. }
+                | EventKind::DraftEdited { graph, .. } = &event.kind {
+                    if let Some(old) = previous_graph.replace(graph) {
+                        let ids: std::collections::HashSet<_> = graph.nodes.iter().map(|n| &n.id).collect();
+                        let removed: Vec<_> = old.nodes.iter().map(|n| &n.id).filter(|id| !ids.contains(id)).collect();
+                        if !removed.is_empty() {
+                            value["removed_nodes"] = json!(removed);
+                        }
+                    }
+                }
+                Some(EventMetadata::Projected(value))
             }
         })
         .collect::<Vec<_>>();

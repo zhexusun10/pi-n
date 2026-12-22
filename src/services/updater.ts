@@ -1,6 +1,6 @@
-export const UPDATER_RELEASES_URL = "https://github.com/zhexusun10/pi-n/releases";
+import { detectDesktopPlatform, isTauriDesktop, type DesktopPlatform } from "./desktopPlatform";
 
-export type UpdaterPlatform = "macos" | "windows" | "linux" | "unknown";
+export const UPDATER_RELEASES_URL = "https://github.com/zhexusun10/pi-n/releases";
 
 export type UpdaterStatus =
   | "unsupported"
@@ -47,7 +47,7 @@ export interface UpdaterProgress {
 
 export interface UpdaterSnapshot {
   supported: boolean;
-  platform: UpdaterPlatform;
+  platform: DesktopPlatform;
   status: UpdaterStatus;
   currentVersion: string | null;
   availableUpdate: UpdaterUpdateInfo | null;
@@ -82,7 +82,7 @@ export interface UpdateHandle {
 
 export interface UpdaterDriver {
   isSupported: () => boolean;
-  getPlatform?: () => UpdaterPlatform;
+  getPlatform?: () => DesktopPlatform;
   getCurrentVersion: () => Promise<string | null>;
   check: (options?: { timeout?: number }) => Promise<UpdateHandle | null>;
   relaunch: () => Promise<void>;
@@ -98,54 +98,6 @@ export interface UpdaterControllerOptions {
 }
 
 const DEFAULT_CHECK_TIMEOUT_MS = 15_000;
-
-/**
- * Feature-detects the Tauri v2 desktop runtime without relying on `withGlobalTauri`.
- * Always returns `false` in standard browser and Node test environments.
- */
-export function isTauriDesktop(target: unknown = globalThis): boolean {
-  if (!target || typeof target !== "object") return false;
-  const runtime = target as {
-    isTauri?: unknown;
-    __TAURI_INTERNALS__?: { invoke?: unknown } | null;
-    __TAURI__?: { core?: { invoke?: unknown } | null } | null;
-  };
-  return (
-    runtime.isTauri === true ||
-    typeof runtime.__TAURI_INTERNALS__?.invoke === "function" ||
-    typeof runtime.__TAURI__?.core?.invoke === "function"
-  );
-}
-
-/**
- * Detects the desktop OS platform from browser/WebView navigator metadata.
- * Used to distinguish macOS in-place swap + `relaunch()` from Windows NSIS
- * installer handoff (where `tauri-plugin-updater` launches the `.exe` with
- * `/P /UPDATE /R` and exits the process directly).
- */
-export function detectDesktopPlatform(target: unknown = globalThis): UpdaterPlatform {
-  if (!target || typeof target !== "object") return "unknown";
-  const candidate = target as {
-    navigator?: {
-      userAgentData?: { platform?: unknown };
-      platform?: unknown;
-      userAgent?: unknown;
-    };
-    userAgentData?: { platform?: unknown };
-    platform?: unknown;
-    userAgent?: unknown;
-  };
-  const nav = candidate.navigator ?? candidate;
-  const raw =
-    (typeof nav.userAgentData?.platform === "string" && nav.userAgentData.platform) ||
-    (typeof nav.platform === "string" && nav.platform) ||
-    (typeof nav.userAgent === "string" && nav.userAgent) ||
-    "";
-  if (/win/i.test(raw)) return "windows";
-  if (/mac/i.test(raw) && !/iphone|ipad|ipod/i.test(raw)) return "macos";
-  if (/linux/i.test(raw) && !/android/i.test(raw)) return "linux";
-  return "unknown";
-}
 
 function defaultObservePageTeardown(onTeardown: () => void): () => void {
   if (typeof globalThis === "undefined") return () => {};
@@ -253,8 +205,8 @@ export function formatUpdaterBytes(bytes: number): string {
 
 export function createTauriUpdaterDriver(): UpdaterDriver {
   return {
-    isSupported: () => isTauriDesktop(),
-    getPlatform: () => detectDesktopPlatform(),
+    isSupported: isTauriDesktop,
+    getPlatform: detectDesktopPlatform,
     async getCurrentVersion() {
       if (!isTauriDesktop()) return null;
       const { getVersion } = await import("@tauri-apps/api/app");

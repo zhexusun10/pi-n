@@ -299,6 +299,96 @@ fn editing_a_failed_start_opening_turn_replaces_the_task_without_branching() {
 }
 
 #[test]
+fn failed_preflight_edit_requires_a_genuinely_unwritten_session() {
+    let (_temp, _source, mut runtime) = setup(true, single());
+    runtime.approve().unwrap();
+    let first = runtime.jobs().unwrap().remove(0);
+    let e = &first.execution;
+    runtime.finish(e, Err("extension failed".into())).unwrap();
+    runtime.jobs().unwrap();
+    let dir = runtime.root.join("sessions").join(&e.id);
+    let file = dir.join(format!("test_{}.jsonl", e.session_id));
+    let header = serde_json::json!({"type":"session","version":3,"piNFormat":1,
+        "piNRunId":runtime.state.run_id,"id":e.session_id,"cwd":e.worktree});
+    let turn = serde_json::json!({"type":"message","id":"first","parentId":null,
+        "message":{"role":"user","timestamp":e.started_at,"content":first.task}});
+    let body = format!("{header}\n{turn}\n");
+    let count = runtime.state.events.len();
+    let reject = |rt: &mut Runtime| {
+        assert!(rt.edit_node_message("task", &e.id, &first.task, "wrong", None).is_err());
+        assert_eq!(rt.state.events.len(), count);
+        assert!(rt.state.execution_stop_requests.is_empty());
+    };
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(&file, body.trim_end()).unwrap();
+    reject(&mut runtime);
+    fs::write(&file, &body).unwrap();
+    let extra = dir.join("foreign.jsonl");
+    fs::copy(&file, &extra).unwrap();
+    reject(&mut runtime);
+    fs::remove_file(extra).unwrap();
+    let retained = runtime.root.join("retained");
+    fs::rename(&dir, &retained).unwrap();
+    crate::path_safety::directory_link(&retained, &dir);
+    reject(&mut runtime);
+    assert_eq!(fs::read_to_string(&file).unwrap(), body);
+    crate::path_safety::remove_directory_link(&dir);
+
+    runtime.edit_node_message("task", &e.id, &first.task, "replacement", None).unwrap();
+    runtime.state = runtime.store.load(&runtime.state.run_id).unwrap();
+    fs::rename(&retained, &dir).unwrap();
+    assert!(runtime.jobs().is_err(), "a new file cannot receive the edited opening");
+    assert_eq!(fs::read_to_string(&file).unwrap(), body);
+    assert_eq!(runtime.state.executions.len(), 1);
+    fs::rename(&dir, &retained).unwrap();
+    let mut jobs = runtime.jobs().unwrap();
+    assert_eq!(jobs.len(), 1, "{:?}", runtime.state.nodes["task"].error);
+    let mut retry = jobs.remove(0);
+    assert!(retry.initial_recovery);
+    assert!(!retry.history_edit);
+    assert_eq!(retry.environment_input, first.environment_input);
+    assert_eq!(retry.task, "replacement");
+    assert_eq!(retry.execution.session_id, e.session_id);
+    assert_eq!(retry.resume_execution_id.as_ref(), Some(&e.id));
+    let root = runtime.root.clone();
+    attach(&mut runtime, &mut retry);
+    let result = perform(
+        &retry,
+        &root,
+        &[],
+        |_| panic!("unverified writer received input"),
+        |head| {
+            runtime.emit(EventKind::Prepared { execution_id: retry.execution.id.clone(), head })?;
+            fs::rename(&retained, &dir).unwrap();
+            Ok(())
+        },
+    );
+    assert!(result.unwrap_err().contains("appeared during initial recovery"));
+    assert_eq!(fs::read_to_string(file).unwrap(), body);
+    assert!(Path::new(&retry.execution.worktree).is_dir());
+}
+
+#[cfg(feature = "fixture")]
+#[test]
+fn failed_followup_cannot_claim_a_deleted_completed_session_as_preflight() {
+    let (_temp, _source, mut runtime) = setup(true, single());
+    runtime.set_route("serial").unwrap();
+    runtime.approve().unwrap();
+    let first = runtime.jobs().unwrap().remove(0);
+    let file = feedback_workspace::history(&runtime, &first, &first.task);
+    runtime.finish(&first.execution, Ok((runtime.state.base.clone(), "done".into()))).unwrap();
+    runtime.intervene("task", "followup").unwrap();
+    let next = runtime.jobs().unwrap().remove(0);
+    assert_eq!(next.execution.session_id, first.execution.session_id);
+    runtime.finish(&next.execution, Err("startup failed".into())).unwrap();
+    runtime.jobs().unwrap();
+    fs::remove_file(file).unwrap();
+    let count = runtime.state.events.len();
+    assert!(runtime.edit_node_message("task", &next.execution.id, "followup", "unsafe", None).is_err());
+    assert_eq!(runtime.state.events.len(), count);
+}
+
+#[test]
 fn editing_a_failed_start_followup_keeps_the_node_task() {
     let (_temp, _source, mut runtime) = setup(true, single());
     runtime.approve().unwrap();
@@ -332,15 +422,29 @@ fn editing_a_failed_start_followup_keeps_the_node_task() {
 
 #[test]
 fn messaging_a_failed_followup_keeps_the_original_session_and_last_result() {
-    let (_temp, _source, mut runtime) = setup(true, single());
+    let (_temp, source, mut runtime) = setup(true, single());
     runtime.approve().unwrap();
-    let first = runtime.jobs().unwrap().remove(0);
-    let head = runtime.state.base.clone();
+    let mut first = runtime.jobs().unwrap().remove(0);
+    // An in-place follow-up needs a live private checkout. Reclamation
+    // intentionally forks the session into the new writer's directory.
+    prepare_edit_job(&mut runtime, &mut first);
+    let path = Path::new(&first.execution.worktree);
+    fs::write(path.join("tracked.txt"), "first result").unwrap();
+    let head = workspace::snapshot_node_for_run(path, &source, "task", Some(&runtime.state.run_id))
+        .unwrap();
+    if let Some(store) = runtime.environments().unwrap() {
+        let input = store.load_record_metadata(&first.execution.id, "before").unwrap();
+        store.seal(path, &input, &head, vec![]).unwrap();
+    }
     runtime
         .finish(&first.execution, Ok((head.clone(), "completed".into())))
         .unwrap();
+    assert_eq!(runtime.state.nodes["task"].status, "completed");
     runtime.intervene("task", "second turn").unwrap();
     let failed = runtime.jobs().unwrap().remove(0);
+    assert_eq!(failed.execution.session_id, first.execution.session_id);
+    assert_eq!(failed.execution.worktree, first.execution.worktree);
+    assert_eq!(failed.resume_execution_id.as_ref(), Some(&first.execution.id));
     runtime
         .finish(&failed.execution, Err("Provider failed".into()))
         .unwrap();

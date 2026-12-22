@@ -1,7 +1,8 @@
 //! One registration per POST command. The handler and service selection live
 //! alongside the exact policy exported to the browser, including sub-operations.
 use super::*;
-use crate::api_contract::RequestPolicy;
+use crate::api_contract::{ControlAction, ControlRequest, RequestPolicy};
+use serde::Deserialize;
 use serde_json::Value;
 use std::collections::BTreeMap;
 
@@ -129,6 +130,14 @@ impl Command {
             NewRun => return new_run(),
             _ => {}
         }
+        // Planner input never participates in the legacy Stop fallback.
+        // Reject malformed owners before opening or selecting any Run.
+        if self.route == Control
+            && body["runId"].as_str().is_none_or(|id| id.trim().is_empty())
+            && ControlAction::deserialize(&body["action"]).is_ok_and(ControlAction::is_planner_input)
+        {
+            return Err(ApiError::invalid("Missing Run identity"));
+        }
         if let Some(id) = body["runId"].as_str() {
             if id.is_empty() && matches!(self.route, RunOrActive | DurableOrActive) {
                 return Ok(primary.clone());
@@ -148,13 +157,7 @@ impl Command {
             Control
                 if matches!(
                     body["action"].as_str(),
-                    Some(
-                        "stop"
-                            | "cancel"
-                            | "stop_planner"
-                            | "steer_planner"
-                            | "interrupt_steer_planner"
-                    )
+                    Some("stop" | "cancel" | "stop_planner")
                 ) =>
             {
                 active_planning_service(primary)
@@ -327,10 +330,12 @@ static COMMANDS: &[Command] = &[
     json("control", Control, MUTATE, |r| {
         let metadata = r.metadata();
         let strip_output = r.compact();
-        let command = serde_json::from_value(r.body)
+        let command: ControlRequest = serde_json::from_value(r.body)
             .map_err(|e| ApiError::invalid(e.to_string()))?;
         let state = dispatch_control(command, r.service)?;
+        // Projection can lose a committed result, never reject the command.
         project_snapshot(state, metadata, strip_output)
+            .map_err(|error| ApiError::new(ErrorCode::OperationOutcomeUnknown, error.message))
     }),
     json("edit_planner", Run, MUTATE, |r| {
         r.snapshot(edit_planner(

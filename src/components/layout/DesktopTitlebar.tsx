@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { t } from "../../i18n";
-import { isMacosTauriDesktop, isWindowsTauriDesktop } from "../../services/apiBase";
+import { isDesktopStartHidden, isMacosTauriDesktop, isWindowsTauriDesktop } from "../../services/desktopPlatform";
 import { themeCanvasColor, useDarkMode, useThemePreference } from "../../services/displayPreferences";
 
 export type DesktopTitlebarPlatform = "macos" | "windows" | null;
@@ -93,7 +93,7 @@ export function useDesktopTitlebar(): DesktopTitlebarState {
 
   useEffect(() => {
     if (platform !== "windows") return;
-    if ((window as { __PI_N_START_HIDDEN__?: boolean }).__PI_N_START_HIDDEN__) return;
+    if (isDesktopStartHidden()) return;
     let active = true;
     let retryTimer: ReturnType<typeof setTimeout> | undefined;
     // Windows starts hidden and borderless. Reveal only after React has

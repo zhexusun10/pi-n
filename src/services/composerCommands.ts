@@ -1,5 +1,6 @@
 import { createContext } from "react";
 import type { Config, ModelRole, PlanMode, RoleModelConfig, Snapshot } from "../types";
+import type { QueueOwner } from "./composerDrafts";
 
 export interface ComposerScope { runId?: string; node?: string; role: ModelRole }
 export interface HookAuthorOptions { preserveLandingDraft: boolean; separateWriter: boolean }
@@ -60,6 +61,16 @@ export const builtinCommands = [
 ];
 export interface PiCommand { name: string; description?: string; source?: string }
 export interface PiCommandCatalog { instance: string; commands: PiCommand[] }
+export type CommandInvocation = { instance: string; commandId: string };
+export type ExtensionAnswer = { value?: string; confirmed?: boolean; cancelled?: boolean };
+export type LiveComposerCommand = QueueOwner & (
+  | { operation: "catalog" }
+  | (CommandInvocation & (
+    | { operation: "execute"; text: string }
+    | { operation: "poll" }
+    | { operation: "respond"; response: ExtensionAnswer & { type: "extension_ui_response"; id: string } }
+  ))
+);
 export interface ExtensionUIRequest {
   type: string; id: string; method?: string; title?: string; message?: string;
   options?: string[]; prefill?: string; placeholder?: string; text?: string;

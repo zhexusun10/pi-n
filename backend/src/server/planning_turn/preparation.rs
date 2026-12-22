@@ -241,34 +241,25 @@ impl Turn {
 
     pub fn session(&self, lifecycle: &Lifecycle) -> ApiResult<PlannerSession> {
         let repository = &self.input.repository;
-        let (directory, id) = if let Some(draft) = &self.input.continuation {
-            (draft.session_dir.clone(), draft.session_id.clone())
-        } else {
+        let id = lifecycle.owner.clone();
+        let (directory, session) = {
             let runtime = lifecycle.service.runtime.lock()?;
-            planner_session_directory_for_workspace(
-                &self.input.root,
-                &self.directory,
-                repository,
-                repository,
-                Some(&runtime.state),
-            )?
+            if runtime.state.run_id != id {
+                return Err(ApiError::conflict("Run changed during Planner preparation"));
+            }
+            planner_session_for_workspace(&self.input.root, repository, repository, &runtime.state)?
         };
-        // Pi accepts a header-only file without a resume warning.
-        // An existing review conversation must retain its original
-        // user turn; manual graphs may have no Planner session yet.
-        let has_session = directory.is_dir()
-            && fs::read_dir(&directory)
-                .map_err(ApiError::internal)?
-                .filter_map(Result::ok)
-                .any(|entry| {
-                    entry.path().extension().is_some_and(|ext| ext == "jsonl")
-                        && entry.file_type().is_ok_and(|kind| kind.is_file())
-                });
-        if self.input.request.background_review && has_session {
-            validate_planner_continuation_history(&directory, &id)
-                .map_err(|error| format!("Cannot review Planner session: {error}"))?;
+        // Admission and launch straddle a published attempt. Do not reuse
+        // an earlier path check, or silently replace a lost continuation.
+        if let Some(mut session) = session {
+            if self.input.request.background_review || self.input.continuation.is_some() {
+                validate_planner_continuation_history(&mut session)
+                    .map_err(|error| format!("Cannot resume Planner session: {error}"))?;
+            }
+            crate::session_branch::rebind_header(session, repository)?;
+        } else if self.input.continuation.is_some() {
+            return Err("Cannot continue: the Planner session is missing".into());
         }
-        rebind_planner_session(&directory, &id, repository)?;
         fs::create_dir_all(&directory).map_err(ApiError::internal)?;
         let graph_path = directory.join(format!("graph-{}.json", self.running.planning_id));
         // A continuation's draft was already copied before publishing the turn.

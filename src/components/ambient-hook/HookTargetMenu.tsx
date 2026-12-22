@@ -3,7 +3,7 @@ import { createPortal } from "react-dom";
 import { useIsPresent } from "motion/react";
 import { Check, ChevronDown, MessagesSquare, MessageSquarePlus, Reply, Sparkles, SquareTerminal, Workflow } from "lucide-react";
 import { t } from "../../i18n";
-import { getDesktopTitlebarInset } from "../../services/apiBase";
+import { getDesktopTitlebarInset } from "../../services/desktopPlatform";
 import { useCompileModeHidden } from "../../services/displayPreferences";
 
 const icons = { auto: Sparkles, current: Reply, existing: MessagesSquare, direct: MessageSquarePlus, compile: Workflow, local: SquareTerminal };

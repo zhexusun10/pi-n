@@ -1,4 +1,4 @@
-import { getTauriInvoke, isMacosTauriDesktop, isTauriDesktop, isWindowsTauriDesktop } from "./apiBase";
+import { getTauriInvoke, isMacosTauriDesktop, isTauriDesktop, isWindowsTauriDesktop } from "./desktopPlatform";
 import { createWebTerminal, killWebTerminal, resizeWebTerminal, subscribeWebTerminalEvents, writeWebTerminal } from "./webTerminal";
 
 export const DESKTOP_TERMINAL_OUTPUT_EVENT = "pi-n://terminal-output";

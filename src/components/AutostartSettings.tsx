@@ -7,7 +7,7 @@ import {
   type AutostartErrorInfo,
 } from "../services/autostart";
 import { useAutostart } from "../hooks/useAutostart";
-import { isMacosTauriDesktop, isWindowsTauriDesktop } from "../services/apiBase";
+import { isMacosTauriDesktop, isWindowsTauriDesktop } from "../services/desktopPlatform";
 import { KeepAwakeSetting } from "./KeepAwakeSetting";
 
 export function localizedAutostartErrorTitle(error: AutostartErrorInfo): string {

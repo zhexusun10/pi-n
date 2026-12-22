@@ -10,10 +10,24 @@ use std::{
 use uuid::Uuid;
 
 pub(crate) mod conversation;
+mod edit_tree;
+pub(crate) mod files;
+mod lineage;
+
+use edit_tree::{EditTree, SessionPin};
+#[cfg(not(feature = "fixture"))]
+pub(crate) use edit_tree::{session_stamp, SessionStamp};
+pub(crate) use edit_tree::{read_session_entry, verify_edit_retry, verify_edited_session};
+pub(crate) use files::find_session_path;
+pub(crate) use lineage::prepare_execution_user_branch;
 
 pub struct PreparedBranch {
+    #[cfg(test)]
     path: PathBuf,
+    file: fs::File,
     old_len: u64,
+    marker: String,
+    pub(crate) session_cut: crate::model::NodeSessionCut,
     pub first_user_turn: bool,
     /// Pi message timestamp of the edited user turn: a durable identity the
     /// replayed transcript row carries too, so equal text cannot alias it.
@@ -42,12 +56,25 @@ pub(crate) fn literal_slash_for_edit(
 }
 
 impl PreparedBranch {
-    pub fn rollback(self) -> Result<(), String> {
-        OpenOptions::new()
-            .write(true)
-            .open(&self.path)
-            .and_then(|file| file.set_len(self.old_len))
-            .map_err(|error| format!("Cannot restore Pi session after failed edit: {error}"))
+    pub fn rollback(mut self) -> Result<(), String> {
+        use std::io::{Read, Seek, SeekFrom};
+        // Roll back on the append handle, never by path. Even a partial write
+        // can be removed, but never truncate progress beyond our own marker.
+        let mut restore = || -> std::io::Result<()> {
+            self.file.seek(SeekFrom::Start(self.old_len))?;
+            let mut tail = Vec::new();
+            (&mut self.file)
+                .take(self.marker.len() as u64 + 1)
+                .read_to_end(&mut tail)?;
+            if !self.marker.as_bytes().starts_with(&tail)
+                || self.file.metadata()?.len() != self.old_len + tail.len() as u64
+            {
+                return Err(std::io::Error::other("Pi session changed during rollback"));
+            }
+            self.file.set_len(self.old_len)?;
+            self.file.sync_data()
+        };
+        restore().map_err(|error| format!("Cannot restore Pi session after failed edit: {error}"))
     }
 }
 
@@ -56,8 +83,24 @@ fn validate_session_header(header: &Value, directory: &Path, id: &str) -> Result
         || header["id"] != id
         || header["version"] != 3
         || header["piNFormat"] != 1
+        || header["cwd"].as_str().is_none_or(|cwd| {
+            let path = Path::new(cwd);
+            !path.is_absolute()
+                || cwd.contains('\0')
+                || path
+                    .components()
+                    .any(|part| part == std::path::Component::ParentDir)
+        })
     {
         return Err("Unsupported Pi^n Pi session format or identity".into());
+    }
+    // A malformed transfer boundary must not make inherited turns editable.
+    if header.get("piNInheritedEntries").is_some_and(|n| !n.is_u64())
+        || header.get("parentSession").is_some_and(|parent| {
+            parent.as_str().is_none_or(str::is_empty) || header.get("piNInheritedEntries").is_none()
+        })
+    {
+        return Err("Invalid Pi session inheritance boundary".into());
     }
     let run = header["piNRunId"]
         .as_str()
@@ -68,7 +111,7 @@ fn validate_session_header(header: &Value, directory: &Path, id: &str) -> Result
         .ok_or("Missing session owner directory")?;
     match parent.file_name().and_then(|name| name.to_str()) {
         Some("planner-sessions")
-            if directory.file_name().and_then(|name| name.to_str()) != Some(run) =>
+            if id != run || directory.file_name().and_then(|name| name.to_str()) != Some(run) =>
         {
             return Err("Planner session belongs to another Run".into());
         }
@@ -88,27 +131,52 @@ fn validate_session_header(header: &Value, directory: &Path, id: &str) -> Result
     Ok(())
 }
 
-fn session_file(
-    source_dir: &Path,
-    source_id: &str,
-) -> Result<(PathBuf, std::io::BufReader<fs::File>, Value), String> {
-    use std::io::{BufRead, BufReader, Read, Seek};
-    Uuid::parse_str(source_id).map_err(|_| "Invalid source session ID")?;
-    let suffix = format!("_{source_id}.jsonl");
-    let files: Vec<_> = fs::read_dir(source_dir)
-        .map_err(|error| format!("Cannot open node session: {error}"))?
-        .filter_map(Result::ok)
-        .filter(|entry| {
-            entry.file_name().to_string_lossy().ends_with(&suffix) && entry.path().is_file()
-        })
-        .collect();
-    if files.len() != 1 {
-        return Err("Persisted node conversation is missing or ambiguous".into());
+pub(crate) type Session = (PathBuf, std::io::BufReader<fs::File>, Value);
+
+/// Pending edits outlive the Runtime. Dispatch, export and cross-Run forks
+/// must agree on the writer that accepted the marker.
+pub(crate) fn pending_writer_seal(
+    state: &crate::model::Snapshot,
+    node: &str,
+) -> Result<Option<[u8; 20]>, String> {
+    use crate::model::EventKind;
+    match state.pending_node_edit(node) {
+        Some(EventKind::ConversationEdited { session_cut: Some(cut), .. }) => Ok(Some(cut.writer_seal)),
+        // Legacy edits predate transfers. An explicit fork can never
+        // represent a failed start with no conversation to verify.
+        Some(EventKind::ConversationEdited { writer_execution_id: Some(_), .. }) => {
+            Err("Missing edited Pi writer evidence".into())
+        }
+        _ => Ok(None),
     }
-    let source = files[0].path();
-    let mut file = fs::File::open(&source).map_err(|error| error.to_string())?;
+}
+
+pub(crate) fn session_file(directory: &Path, id: &str) -> Result<Session, String> {
+    find_session_file(directory, id)?.ok_or_else(|| "Missing Pi session file".into())
+}
+
+/// Keep the reader positioned just after the checked header. A present but
+/// damaged file must never turn into permission to start a new conversation.
+pub(crate) fn find_session_file(directory: &Path, id: &str) -> Result<Option<Session>, String> {
+    let Some((source, file, _)) = files::locate(directory, id, false)? else {
+        return Ok(None);
+    };
+    let mut reader = std::io::BufReader::new(file);
+    let (header, _) = read_session_header(&mut reader, directory, id)?;
+    Ok(Some((source, reader, header)))
+}
+
+// Return the original line too: edit seals cover its exact spelling, not a
+// reserialization. All consumers use the same managed handle and bounds.
+fn read_session_header(
+    reader: &mut std::io::BufReader<fs::File>,
+    directory: &Path,
+    id: &str,
+) -> Result<(Value, String), String> {
+    use std::io::{BufRead, Read, Seek};
+    let file = reader.get_mut();
     if file.metadata().map_err(|error| error.to_string())?.len() == 0 {
-        return Err("Empty node session".into());
+        return Err("Empty Pi session".into());
     }
     file.seek(std::io::SeekFrom::End(-1))
         .map_err(|error| error.to_string())?;
@@ -116,18 +184,20 @@ fn session_file(
     file.read_exact(&mut last)
         .map_err(|error| error.to_string())?;
     if last != *b"\n" {
-        return Err("Node session has an incomplete last entry".into());
+        return Err("Pi session has an incomplete last entry".into());
     }
-    file.seek(std::io::SeekFrom::Start(0))
-        .map_err(|error| error.to_string())?;
-    let mut reader = BufReader::new(file);
+    file.rewind().map_err(|error| error.to_string())?;
     let mut first = String::new();
     reader
+        .take(1024 * 1024)
         .read_line(&mut first)
         .map_err(|error| error.to_string())?;
+    if !first.ends_with('\n') {
+        return Err("Incomplete or oversized Pi session header".into());
+    }
     let header: Value = serde_json::from_str(&first).map_err(|error| error.to_string())?;
-    validate_session_header(&header, source_dir, source_id)?;
-    Ok((source, reader, header))
+    validate_session_header(&header, directory, id)?;
+    Ok((header, first))
 }
 
 /// An edit selects a new leaf in an otherwise populated session. A retry
@@ -168,17 +238,28 @@ pub(crate) fn edit_awaits_input(directory: &Path, session_id: &str) -> bool {
     false
 }
 
-#[cfg(any(test, not(feature = "fixture")))]
-pub(crate) fn validate_session_format(directory: &Path, id: &str) -> Result<(), String> {
-    session_file(directory, id).map(|_| ())
-}
-
-fn open_session(
+pub(crate) fn open_session(
     source_dir: &Path,
     source_id: &str,
     source_cwd: &Path,
-) -> Result<(PathBuf, std::io::BufReader<fs::File>, Value), String> {
+) -> Result<Session, String> {
     let (source, reader, header) = session_file(source_dir, source_id)?;
+    validate_session_cwd(&header, source_cwd)?;
+    Ok((source, reader, header))
+}
+
+pub(crate) fn validate_node_binding(
+    header: &Value,
+    run: &str,
+    execution: &crate::model::Execution,
+) -> Result<(), String> {
+    if header["piNRunId"] != run || header["id"] != execution.session_id {
+        return Err("Pi session belongs to another Run or conversation".into());
+    }
+    validate_session_cwd(header, Path::new(&execution.worktree))
+}
+
+pub(crate) fn validate_session_cwd(header: &Value, source_cwd: &Path) -> Result<(), String> {
     let expected =
         crate::path_identity::actual_path(source_cwd).unwrap_or_else(|_| source_cwd.to_path_buf());
     let matches_cwd = header
@@ -188,7 +269,7 @@ fn open_session(
     if !matches_cwd {
         return Err("Node session history belongs to another workspace or identity".into());
     }
-    Ok((source, reader, header))
+    Ok(())
 }
 
 /// The spelling Pi will report from `process.cwd()`. Windows preserves the
@@ -240,11 +321,14 @@ fn rewrite_session_header(
     result
 }
 
-/// Pi resumes a custom session directory by comparing the literal header cwd
-/// with the child's actual `process.cwd()`. Rewrite only the first JSON line
-/// when the workspace resolves to a different case/Unicode spelling.
-pub(crate) fn rebind_session_cwd(directory: &Path, id: &str, cwd: &Path) -> Result<(), String> {
-    let (path, input, header) = session_file(directory, id)?;
+#[cfg(test)]
+fn rebind_session_cwd(directory: &Path, id: &str, cwd: &Path) -> Result<(), String> {
+    rebind_header(session_file(directory, id)?, cwd)
+}
+
+/// Pi compares the literal header cwd with the child's process.cwd().
+/// Rewrite only the first line, and only after checking the caller's binding.
+pub(crate) fn rebind_header((path, input, header): Session, cwd: &Path) -> Result<(), String> {
     let actual = session_cwd(cwd)?;
     if header["cwd"].as_str() == Some(actual.to_string_lossy().as_ref()) {
         return Ok(());
@@ -277,18 +361,10 @@ pub(crate) fn rebind_session_cwd_by_header(
     id: &str,
     cwd: &Path,
 ) -> Result<(), String> {
-    if !directory.is_dir() {
-        return Ok(());
+    if let Some(session) = find_session_file(directory, id)? {
+        rebind_header(session, cwd)?;
     }
-    let has_session = fs::read_dir(directory)
-        .map_err(|e| e.to_string())?
-        .any(|entry| {
-            entry.is_ok_and(|entry| entry.path().extension().is_some_and(|ext| ext == "jsonl"))
-        });
-    if !has_session {
-        return Ok(());
-    }
-    rebind_session_cwd(directory, id, cwd)
+    Ok(())
 }
 
 /// Move a node's own conversation to a new cwd without rewriting the original
@@ -302,22 +378,47 @@ pub fn fork_session(
     target_id: &str,
     target_cwd: &Path,
 ) -> Result<(), String> {
+    fork_session_checked(source_dir, source_id, source_cwd, target_dir, target_id, target_cwd, None)
+}
+
+pub(crate) fn fork_session_checked(
+    source_dir: &Path,
+    source_id: &str,
+    source_cwd: &Path,
+    target_dir: &Path,
+    target_id: &str,
+    target_cwd: &Path,
+    edit_seal: Option<&[u8; 20]>,
+) -> Result<(), String> {
+    use sha1_checked::{Digest, Sha1};
     Uuid::parse_str(target_id).map_err(|_| "Invalid target session ID")?;
     if target_id == source_id {
         return Err("A forked node session needs a new identity".into());
     }
-    let (source, mut reader, mut header) = open_session(source_dir, source_id, source_cwd)?;
+    // For an edit, verify the bytes actually copied from the opened
+    // writer. A path check followed by another open could fork a substitute.
+    let mut proof = None;
+    let (source, mut reader, mut header) = if let Some(seal) = edit_seal {
+        let (file, reader, header) =
+            edit_tree::SessionFile::open(source_dir, source_id, source_cwd, false)?;
+        let path = file.path.clone();
+        proof = Some((file, Sha1::new(), seal));
+        (path, reader, header)
+    } else {
+        open_session(source_dir, source_id, source_cwd)?
+    };
     header["id"] = json!(target_id);
     header["cwd"] = json!(session_cwd(target_cwd)?);
     header["parentSession"] = json!(crate::native::host_path(&source));
     // Reserve space for the exact inherited count. A missing boundary would
     // also suppress reconciliation of the new session's own future refreshes.
     header["piNInheritedEntries"] = json!(u64::MAX);
-    fs::create_dir_all(target_dir).map_err(|error| error.to_string())?;
-    let target = target_dir.join(format!("pi_n_{target_id}.jsonl"));
-    if target.exists() {
+    if find_session_path(target_dir, target_id)?.is_some() {
         return Err("Cannot overwrite an existing forked node session".into());
     }
+    validate_session_header(&header, target_dir, target_id)?;
+    fs::create_dir_all(target_dir).map_err(|error| error.to_string())?;
+    let target = target_dir.join(format!("pi_n_{target_id}.jsonl"));
     let temporary = target_dir.join(format!("fork-{}.pending", Uuid::new_v4()));
     let result = (|| {
         let mut file = OpenOptions::new()
@@ -334,10 +435,16 @@ pub fn fork_session(
         loop {
             let chunk = reader.fill_buf().map_err(|e| e.to_string())?;
             if chunk.is_empty() { break; }
+            if let Some((_, hash, _)) = &mut proof {
+                hash.update(chunk);
+            }
             inherited += chunk.iter().filter(|&&byte| byte == b'\n').count() as u64;
             file.write_all(chunk).map_err(|e| e.to_string())?;
             let len = chunk.len();
             reader.consume(len);
+        }
+        if let Some((source, hash, expected)) = proof {
+            source.verify(hash, expected)?;
         }
         header["piNInheritedEntries"] = json!(inherited);
         let mut bytes = serde_json::to_vec(&header).map_err(|e| e.to_string())?;
@@ -447,30 +554,21 @@ pub(crate) fn without_image_dimension_hints(mut text: &str) -> &str {
 pub(crate) type LegacyPlannerSteers = HashMap<String, [u64; 2]>;
 
 pub(crate) fn legacy_planner_steers(state: &crate::model::Snapshot) -> LegacyPlannerSteers {
-    use crate::model::EventKind;
-    let mut submitted = HashMap::new();
-    let mut consumed = HashMap::new();
+    use crate::model::{DeliveryHistory, DeliveryStatus, EventKind};
+    let mut history = DeliveryHistory::default();
     for event in &state.events {
-        match &event.kind {
-            EventKind::PlannerSteerSubmitted {
-                planning_id, request_id, receipt_in_metadata: false, ..
-            } => {
-                submitted.insert((planning_id, request_id), event.timestamp);
-            }
-            EventKind::PlannerSteerStatus {
-                planning_id,
-                request_id,
-                status,
-                ..
-            } if *status == crate::model::DeliveryStatus::Consumed => {
-                if let Some(start) = submitted.remove(&(planning_id, request_id)) {
-                    consumed.insert(request_id.clone(), [start, event.timestamp]);
-                }
-            }
-            _ => {}
+        if matches!(event.kind, EventKind::PlannerSteerSubmitted { .. } | EventKind::PlannerSteerStatus { .. }) {
+            history.read(event);
         }
     }
-    consumed
+    history.submissions().filter_map(|(event, receipt)| {
+        let EventKind::PlannerSteerSubmitted { request_id, receipt_in_metadata: false, .. } = &event.kind else {
+            return None;
+        };
+        let receipt = receipt?;
+        matches!(receipt.kind, EventKind::PlannerSteerStatus { status: DeliveryStatus::Consumed, .. })
+            .then(|| (request_id.clone(), [event.timestamp, receipt.timestamp]))
+    }).collect()
 }
 
 /// The same Pi user object is projected from the RPC log and the persisted
@@ -488,13 +586,13 @@ fn planner_user(message: &Value, receipts: &LegacyPlannerSteers) -> Option<Plann
         return None;
     }
     let timestamp = message["timestamp"].as_u64();
-    let mut request = message["piNPlannerSteerId"].as_str();
+    let request = message["piNPlannerSteerId"].as_str();
     if message.get("timestamp").is_some() && timestamp.is_none()
         || message.get("piNPlannerSteerId").is_some() && request.is_none()
     {
         return None;
     }
-    let mut parts: Vec<&str> = match &message["content"] {
+    let parts: Vec<&str> = match &message["content"] {
         Value::String(text) => vec![text],
         Value::Array(blocks) => blocks
             .iter()
@@ -503,6 +601,15 @@ fn planner_user(message: &Value, receipts: &LegacyPlannerSteers) -> Option<Plann
             .collect(),
         _ => return None,
     };
+    Some(planner_parts(timestamp, request, parts, receipts))
+}
+
+fn planner_parts<'a>(
+    timestamp: Option<u64>,
+    mut request: Option<&'a str>,
+    mut parts: Vec<&'a str>,
+    receipts: &LegacyPlannerSteers,
+) -> PlannerUser {
     // Old extensions could append another block after the marked block.
     // Only a confirmed legacy delivery in its time window can strip a suffix.
     let mut legacy = false;
@@ -524,12 +631,12 @@ fn planner_user(message: &Value, receipts: &LegacyPlannerSteers) -> Option<Plann
             legacy = true;
         }
     }
-    Some(PlannerUser {
+    PlannerUser {
         timestamp,
         request_id: request.map(str::to_owned),
         legacy,
         text: crate::engine::feedback_input::strip(&parts.join("\n")),
-    })
+    }
 }
 
 pub(crate) struct PlannerFrame {
@@ -638,6 +745,7 @@ pub(crate) fn prepare_planner_user_branch(
 #[derive(Default)]
 pub struct OutputUserTurn {
     occurrence: Option<(usize, usize)>,
+    pub(crate) node_entry_end: Option<usize>,
     timestamp: Option<u64>,
     entry_id: Option<String>,
     planner_request: Option<String>,
@@ -858,10 +966,12 @@ pub fn output_user_turn(output: &str, offset: usize, old_text: &str) -> Result<O
 /// Read-only validation happens before stopping a writer. Only commit mutates
 /// the session, and it rechecks membership after the writer has stopped.
 pub struct UserBranch {
-    path: PathBuf,
-    validated_len: usize,
-    validated_hash: git2::Oid,
+    writer: SessionPin,
+    writer_index: edit_tree::WriterIndex,
+    ancestors: Vec<SessionPin>,
+    selected_goal: bool,
     pub(crate) selected_id: String,
+    selected_index: usize,
     pub(crate) selected_timestamp: Option<u64>,
     pub(crate) selected_occurrence: usize,
     pub(crate) planner_user: Option<PlannerUser>,
@@ -872,7 +982,6 @@ pub struct UserBranch {
     parent: Option<String>,
     pub first_user_turn: bool,
     pub first_in_execution: bool,
-    require_active: bool,
 }
 
 pub fn prepare_node_user_branch(
@@ -894,21 +1003,6 @@ pub fn prepare_node_user_branch(
         None,
         selector,
     )
-}
-
-fn session_entries(values: &[Value]) -> Result<HashMap<&str, &Value>, String> {
-    let mut entries = HashMap::new();
-    for entry in values.iter().skip(1) {
-        let id = entry
-            .get("id")
-            .and_then(Value::as_str)
-            .filter(|id| !id.is_empty())
-            .ok_or("Pi session entry has no identity")?;
-        if entries.insert(id, entry).is_some() {
-            return Err("Pi session contains duplicate entry identities".into());
-        }
-    }
-    Ok(entries)
 }
 
 fn matches_user_text(text: &str, old_text: &str, planner: bool) -> bool {
@@ -969,118 +1063,58 @@ fn prepare_user_branch(
     selector: Option<&OutputUserTurn>,
 ) -> Result<UserBranch, String> {
     let planner = planner_receipts.is_some();
-    Uuid::parse_str(session_id).map_err(|_| "Invalid Pi session identity")?;
-    let suffix = format!("_{session_id}.jsonl");
-    let files: Vec<_> = fs::read_dir(session_dir)
-        .map_err(|error| error.to_string())?
-        .filter_map(Result::ok)
-        .filter(|entry| {
-            entry.file_name().to_string_lossy().ends_with(&suffix) && entry.path().is_file()
-        })
-        .collect();
-    if files.len() != 1 {
-        return Err("Expected exactly one persisted Pi session for this execution".into());
-    }
-    let path = files[0].path();
-    let contents = fs::read_to_string(&path).map_err(|error| error.to_string())?;
-    if !contents.ends_with('\n') {
-        return Err("Pi session has an incomplete last entry".into());
-    }
-    let values: Vec<Value> = contents
-        .lines()
-        .map(|line| serde_json::from_str(line).map_err(|_| "Invalid Pi session entry".to_string()))
-        .collect::<Result<_, _>>()?;
-    let header = values.first().ok_or("Empty Pi session")?;
-    if header["version"] != 3 || header["piNFormat"] != 1 {
-        return Err("Unsupported Pi^n Pi session format or identity".into());
-    }
-    let managed_session_dir = session_dir
-        .parent()
-        .and_then(|parent| parent.file_name())
-        .and_then(|name| name.to_str())
-        .is_some_and(|name| matches!(name, "planner-sessions" | "sessions" | "mergers"));
-    if header.get("piNRunId").is_some() || managed_session_dir {
-        validate_session_header(header, session_dir, session_id)?;
-    }
-    let actual_cwd = header.get("cwd").and_then(Value::as_str).map(Path::new);
-    let cwd_matches = actual_cwd.is_some_and(|actual| crate::path_identity::same_path(actual, cwd));
-    if header.get("type").and_then(Value::as_str) != Some("session")
-        || header.get("id").and_then(Value::as_str) != Some(session_id)
-        || !cwd_matches
-    {
-        return Err("Pi session belongs to another workspace or execution".into());
-    }
-    let entries = session_entries(&values)?;
-    let leaf = values
-        .last()
-        .and_then(|entry| entry.get("id"))
-        .and_then(Value::as_str)
-        .ok_or("Pi session has no conversation")?;
-    let mut active_ids = HashSet::new();
-    let mut cursor = Some(leaf);
-    while let Some(id) = cursor {
-        if !active_ids.insert(id) {
-            return Err("Pi session contains a cycle".into());
-        }
-        let entry = entries
-            .get(id)
-            .ok_or("Pi session contains a missing parent")?;
-        cursor = entry.get("parentId").and_then(Value::as_str);
-    }
-
+    let mut tree = EditTree::read(
+        session_dir,
+        session_id,
+        cwd,
+        edit_tree::ReadFor::Selection(old_text, planner_receipts),
+    )?;
+    let entries = &tree.index.topology.entries;
+    let users = &mut tree.users;
     // /tree can select a node from an abandoned branch, so search the whole
     // durable tree instead of following only the current leaf's parent chain.
-    // A Direct prefix transferred to Compile is read-only. In particular,
-    // an equal-text Planner edit must never branch before the transfer.
-    let inherited = if planner {
-        header["piNInheritedEntries"].as_u64().unwrap_or(0) as usize
-    } else {
-        0
-    };
-    let mut planner_users = HashMap::new();
+    // An inherited prefix was not delivered in this session. Conversely,
+    // after a cross-session cut the abandoned suffix can *still be active*
+    // in the sealed delivery. Align ordinals only inside the retained range.
+    let inherited = usize::try_from(tree.pin.file.inherited_count.unwrap_or(0))
+        .map_err(|_| "Invalid Pi session inheritance boundary")?;
+    let end = selector.and_then(|s| s.node_entry_end).unwrap_or(entries.len());
+    if inherited > end || end > entries.len() {
+        return Err("Invalid Pi session edit boundary".into());
+    }
     let mut active_requests = HashSet::new();
+    let mut first = None;
     let mut matches = Vec::new();
-    for entry in values.iter().skip(1).skip(inherited) {
-        if entry["type"] != "message" || entry["message"]["role"] != "user" {
-            continue;
-        }
-        let id = entry["id"].as_str().ok_or("Pi session entry has no identity")?;
-        let matches_text = |text: &str| matches_user_text(text, old_text, planner);
-        let matched = if let Some(receipts) = planner_receipts {
-            let user = planner_user(&entry["message"], receipts).ok_or("Invalid Planner user")?;
-            if active_ids.contains(id)
-                && user.request_id.as_ref().is_some_and(|request| !active_requests.insert(request.clone()))
+    for (&index, user) in users.range(inherited..end) {
+        let entry = &entries[index];
+        if planner {
+            let user = user.planner.as_ref().ok_or("Invalid Planner user")?;
+            if entry.active
+                && user.request_id.as_ref().is_some_and(|request| !active_requests.insert(request))
             {
                 return Err("Multiple Pi user turns claim the same Planner request".into());
             }
-            let matched = matches_text(&user.text);
-            planner_users.insert(id, user);
-            matched
-        } else {
-            user_text(entry).as_deref().is_some_and(matches_text)
-        };
-        if !matched {
-            continue;
         }
-        let time = entry
-            .get("message")
-            .and_then(|message| message.get("timestamp"))
-            .and_then(Value::as_u64)
-            .unwrap_or(0);
-        if time < started_at || time > completed_at {
-            continue;
+        if (started_at..=completed_at).contains(&user.timestamp.unwrap_or(0)) {
+            if entry.active && user.has_content {
+                first.get_or_insert(index);
+            }
+            if user.matched {
+                matches.push(index);
+            }
         }
-        let parent = entry.get("parentId").and_then(Value::as_str).map(str::to_owned);
-        matches.push((id, parent, active_ids.contains(id)));
     }
     let candidate = if let Some(selector) = selector {
         let active: Vec<_> = matches
             .iter()
-            .filter(|(id, _, active)| {
-                if !active || !planner {
-                    return *active;
+            .copied()
+            .filter(|&index| {
+                let Some(user) = users[&index].planner.as_ref() else {
+                    return entries[index].active;
+                };
+                if !entries[index].active {
+                    return false;
                 }
-                let user = &planner_users[id];
                 if selector.occurrence.is_some() {
                     user.timestamp == selector.timestamp && user.request_id == selector.planner_request
                 } else {
@@ -1098,16 +1132,14 @@ fn prepare_user_branch(
                 active
                     .iter()
                     .copied()
-                    .find(|row| row.0 == id)
+                    .find(|&index| entries[index].id.as_ref() == id)
                     .ok_or("The selected Pi user turn is no longer in the active branch")
             })
             .transpose()?;
         let by_time: Vec<_> = active
             .iter()
             .copied()
-            .filter(|row| {
-                selector.timestamp.is_some_and(|time| entries[row.0]["message"]["timestamp"] == time)
-            })
+            .filter(|index| selector.timestamp.is_some() && users[index].timestamp == selector.timestamp)
             .collect();
         let candidate = if planner {
             // Only trust position if the identical user counts agree. A
@@ -1117,7 +1149,7 @@ fn prepare_user_branch(
                 None if active.len() == 1 => Some(active[0]),
                 _ => None,
             };
-            if matches!((by_id, ordinal), (Some(id), Some(row)) if id.0 != row.0) {
+            if matches!((by_id, ordinal), (Some(exact), Some(row)) if exact != row) {
                 return Err("Planner cursor and Pi entry identity disagree".into());
             }
             by_id.or(ordinal).ok_or("Cannot align this user with the active Planner path")?
@@ -1130,27 +1162,26 @@ fn prepare_user_branch(
         } else {
             return Err("Cannot unambiguously align this output row with the active Pi user turns".into());
         };
-        let entry = entries.get(candidate.0).ok_or("Missing selected Pi entry")?;
-        if selector.timestamp.is_some_and(|time| entry["message"]["timestamp"].as_u64() != Some(time)) {
+        if selector.timestamp.is_some() && users[&candidate].timestamp != selector.timestamp {
             return Err("The output row does not match the persisted Pi user turn".into());
         }
         candidate
     } else {
         match matches.as_slice() {
             [] => return Err("Cannot locate that user turn in the Pi conversation tree".into()),
-            [single] => single,
+            [single] => *single,
             many => {
-                let active: Vec<_> = many.iter().filter(|(_, _, active)| *active).collect();
-                if active.len() == 1 {
-                    active[0]
-                } else {
-                    return Err("Multiple identical user turns match this Pi conversation".into());
+                let mut active = many.iter().copied().filter(|&index| entries[index].active);
+                match (active.next(), active.next()) {
+                    (Some(index), None) => index,
+                    _ => return Err("Multiple identical user turns match this Pi conversation".into()),
                 }
             }
         }
     };
-    let parent = candidate.1.clone();
-    if planner && !candidate.2 && parent.as_deref().is_some_and(|id| !active_ids.contains(id)) {
+    let selected = &entries[candidate];
+    let parent = selected.parent;
+    if planner && !selected.active && parent.is_some_and(|index| !entries[index].active) {
         return Err("This saved Planner version no longer has an active parent".into());
     }
     // One execution can contain the opening prompt and many consumed steers.
@@ -1158,133 +1189,82 @@ fn prepare_user_branch(
     let mut retained_requests = HashSet::new();
     let mut previous_user = None;
     let mut first_user_turn = true;
-    let mut cursor = parent.as_deref();
-    let mut ancestors = HashSet::new();
-    while let Some(id) = cursor {
-        if !ancestors.insert(id) {
-            return Err("Pi session contains a cycle".into());
-        }
-        let entry = entries.get(id).ok_or("Pi session contains a missing parent")?;
-        if user_text(entry).is_some() {
+    for index in std::iter::successors(parent, |&index| entries[index].parent) {
+        if let Some(user) = users.remove(&index).filter(|user| user.has_content) {
             first_user_turn = false;
             if !planner {
                 break;
             }
-            if let Some(user) = planner_users.remove(id) {
+            if let Some(user) = user.planner.filter(|_| index >= inherited) {
                 if let Some(request) = &user.request_id {
                     retained_requests.insert(request.clone());
                 }
                 previous_user.get_or_insert(user);
             }
         }
-        cursor = entry.get("parentId").and_then(Value::as_str);
     }
-    let first_in_execution = values
-        .iter()
-        .skip(1)
-        .find(|entry| {
-            let time = entry["message"]["timestamp"].as_u64().unwrap_or(0);
-            user_text(entry).is_some()
-                && entry["id"]
-                    .as_str()
-                    .is_some_and(|id| active_ids.contains(id))
-                && time >= started_at
-                && time <= completed_at
-        })
-        .is_some_and(|entry| entry["id"].as_str() == Some(candidate.0));
-    let selected_timestamp = entries
-        .get(candidate.0)
-        .and_then(|entry| entry["message"]["timestamp"].as_u64());
-    let selected_occurrence = matches
-        .iter()
-        .position(|(id, _, _)| *id == candidate.0)
-        .unwrap_or(0);
+    let user = users.remove(&candidate).unwrap();
     Ok(UserBranch {
-        path,
-        validated_len: contents.len(),
-        validated_hash: git2::Oid::hash_object(git2::ObjectType::Blob, contents.as_bytes())
-            .map_err(|error| error.to_string())?,
-        selected_id: candidate.0.into(),
-        selected_timestamp,
-        selected_occurrence,
-        planner_user: planner_users.remove(candidate.0),
+        writer: tree.pin,
+        ancestors: Vec::new(),
+        selected_goal: user.goal,
+        selected_id: selected.id.to_string(),
+        selected_index: candidate,
+        selected_timestamp: user.timestamp,
+        selected_occurrence: matches.iter().position(|&index| index == candidate).unwrap_or(0),
+        planner_user: user.planner,
         retained_requests,
-        active: candidate.2,
+        active: selected.active,
         previous_user,
-        parent,
+        parent: parent.map(|index| entries[index].id.to_string()),
         first_user_turn,
-        first_in_execution,
-        // A text-only node edit also pins an active selection across drain.
-        require_active: selector.is_some() || candidate.2,
+        first_in_execution: first == Some(candidate),
+        writer_index: tree.index,
     })
 }
 
 impl UserBranch {
     pub fn commit(self) -> Result<PreparedBranch, String> {
-        let contents = fs::read_to_string(&self.path).map_err(|error| error.to_string())?;
-        // Stopping a live writer may append legitimate output, but must not
-        // authorize a rewritten session, selected turn or ancestry. Pin only
-        // the validated prefix so ordinary append-only progress remains valid.
-        let prefix = contents
-            .get(..self.validated_len)
-            .ok_or("Pi session history changed after edit validation")?;
-        if git2::Oid::hash_object(git2::ObjectType::Blob, prefix.as_bytes())
-            .map_err(|error| error.to_string())?
-            != self.validated_hash
-        {
-            return Err("Pi session history changed after edit validation".into());
+        // The complete ancestor files and the writer prefix (including
+        // headers) must still be the ones whose fork links we proved.
+        for ancestor in &self.ancestors {
+            ancestor.recheck_ancestor()?;
         }
-        if !contents.ends_with('\n') {
-            return Err("Pi session has an incomplete last entry".into());
-        }
-        let values: Vec<Value> = contents
-            .lines()
-            .map(|line| {
-                serde_json::from_str(line).map_err(|_| "Invalid Pi session entry".to_string())
-            })
-            .collect::<Result<_, _>>()?;
-        let leaf = values
-            .last()
-            .and_then(|entry| entry["id"].as_str())
-            .ok_or("Missing Pi leaf")?;
-        let entries = session_entries(&values)?;
-        let mut cursor = Some(leaf);
-        let mut seen = HashSet::new();
-        let mut found = false;
-        while let Some(id) = cursor {
-            if !seen.insert(id) {
-                return Err("Pi session contains a cycle".into());
-            }
-            found |= id == self.selected_id;
-            cursor = entries.get(id).ok_or("Missing Pi parent")?["parentId"].as_str();
-        }
-        if self.require_active && !found {
-            return Err("The selected user turn is no longer active".into());
+        let tree = self.writer.recheck_writer(self.writer_index)?;
+        if self.active {
+            tree.require_active(&self.selected_id)?;
+        } else if tree.pin.history != self.writer.history {
+            // A saved version has no active ID to recheck. Do not reuse its
+            // parent on a different tip, even after append-only progress.
+            return Err("Pi session changed while selecting a saved version".into());
         }
         let marker = json!({
             "type": "custom", "id": Uuid::new_v4().to_string(), "parentId": self.parent,
-            "timestamp": values.last().and_then(|v| v["timestamp"].as_str()).unwrap_or("2025-01-01T00:00:00.000Z"),
-            "customType": "pi-n-edit", "data": {"fromId": leaf},
+            "timestamp": tree.index.leaf_timestamp,
+            "customType": "pi-n-edit", "data": {"fromId": tree.index.topology.entries.last().unwrap().id.as_ref()},
         });
-        let old_len = contents.len() as u64;
-        let mut file = OpenOptions::new()
-            .append(true)
-            .open(&self.path)
-            .map_err(|error| error.to_string())?;
-        let branch = PreparedBranch {
-            path: self.path,
-            old_len,
+        let line = format!("{marker}\n");
+        let mut branch = PreparedBranch {
+            session_cut: crate::model::NodeSessionCut {
+                entry_index: self.selected_index,
+                writer_bytes: tree.len + line.len() as u64,
+                writer_seal: tree.seal_after(&line)?,
+            },
+            #[cfg(test)]
+            path: self.writer.file.path,
+            file: tree.handle,
+            old_len: tree.len,
+            marker: line,
             first_user_turn: self.first_user_turn,
             selected_timestamp: self.selected_timestamp,
             selected_occurrence: self.selected_occurrence,
-            selected_goal: entries.get(self.selected_id.as_str())
-                .is_some_and(|entry| entry["message"]["piNGoal"] == true),
+            selected_goal: self.selected_goal,
         };
-        if let Err(error) = file
-            .write_all(format!("{marker}\n").as_bytes())
-            .and_then(|()| file.sync_data())
+        if let Err(error) = branch
+            .file
+            .write_all(branch.marker.as_bytes())
+            .and_then(|()| branch.file.sync_data())
         {
-            drop(file);
             return Err(match branch.rollback() {
                 Ok(()) => error.to_string(),
                 Err(rollback) => format!("{error}; {rollback}"),
@@ -1328,7 +1308,7 @@ mod tests {
                 "message":{"role":"user","content":"old","timestamp":1}});
             let original = format!("{header}\n{turn}\n");
             fs::write(&file, &original).unwrap();
-            assert!(validate_session_format(temp.path(), &id).is_err());
+            assert!(session_file(temp.path(), &id).is_err());
             assert!(rebind_session_cwd_by_header(temp.path(), &id, temp.path()).is_err());
             let target = temp.path().join("fork");
             assert!(fork_session(
@@ -1435,6 +1415,12 @@ mod tests {
         ));
         let receipts = legacy_planner_steers(&state);
         assert_eq!(receipts[&request], [10, 30]);
+        let mut recalled = state.clone();
+        recalled.events[1].sequence = 3;
+        recalled.events.insert(1, event(2, 15, serde_json::from_value(json!({
+            "type":"planner_steer_status", "planning_id":"plan", "request_id":request, "status":"withdrawn"
+        })).unwrap()));
+        assert!(legacy_planner_steers(&recalled).is_empty());
         let mut modern = submitted;
         modern["receipt_in_metadata"] = json!(true);
         state.events[0].kind = serde_json::from_value(modern).unwrap();

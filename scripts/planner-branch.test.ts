@@ -2,6 +2,9 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { activePlannerOutput, plannerConversationEdits, plannerHistoryIds, plannerTurnIds, reviewPlanningIds } from '../src/lib/plannerOutput.ts';
 import { plannerBranch, plannerLogEnd, plannerReplayEdits } from '../src/lib/plannerHistory.ts';
+import { runCompletionEvidence } from '../src/services/runCompletion.ts';
+import { selectFinalOutputSources } from '../src/services/notificationTranscript.ts';
+import { plannerSteerRows } from '../src/services/plannerSteers.ts';
 import { createPlanningRecovery, planningErrorForDisplay, recoveredPlanningForDisplay, runningPlanningFromSnapshot } from '../src/services/planningRecovery.ts';
 import { defaultConfig, emptySnapshot, type PlanningSummary, type Snapshot } from '../src/types.ts';
 
@@ -92,6 +95,86 @@ test('a legacy edit cannot prune an equal-text modern replacement after its own 
   ]);
   const log = [source('new'), user('again'), 'retained'].join('\n');
   assert.equal(activePlannerOutput(log, plannerReplayEdits(branch), { planningIds: ['first', 'new'] }), log);
+});
+
+test('the first Planner attempt marker, not a later summary or foreign receipt, binds a replacement', () => {
+  const events = [
+    { type: 'created', planning_id: 'old' },
+    { type: 'planner_conversation_edited', sequence: 2, instruction: '/literal', planner_cut: {
+      removed_planning_ids: [], removed_input_sequences: [] } },
+    { type: 'planner_steer_status', planning_id: 'foreign' },
+    { type: 'planner_steer_submitted', planning_id: 'new', sequence: 4, request_id: 'queued' },
+    { type: 'planner_turn_aborted', planning_id: 'old' },
+    { type: 'graph_revised', planning_id: 'new', planning: { planningId: 'new', goal: 'rewritten' } },
+  ];
+  const branch = plannerBranch(events);
+  assert.deepEqual([...branch.replacements], [['new', { instruction: '/literal', sequence: 2 }]]);
+  const after = plannerBranch([...events, { type: 'planner_conversation_edited', sequence: 7, first_turn: true },
+    { type: 'planner_workspace_selected', planning_id: 'now' }]);
+  assert.deepEqual([...after.removedPlanningIds], ['old', 'new']);
+  assert.deepEqual([...after.removedInputSequences], [2, 4]);
+  assert.equal(after.replacements.has('new'), false);
+  assert.equal(after.removedPlanningIds.has('now'), false);
+});
+
+test('a legacy edit cannot use an equal-text identified submission as its cut', () => {
+  const submission = { type: 'planner_steer_submitted', planning_id: 'a', sequence: 2, timestamp: 10,
+    request_id: 'tag', instruction: 'again' };
+  const edit = { type: 'planner_conversation_edited', sequence: 4, timestamp: 10, old_instruction: 'again', instruction: 'changed' };
+  const events = [{ type: 'created', planning_id: 'a', sequence: 1, timestamp: 10 }, submission,
+    { ...submission, sequence: 3, type: 'planner_steer_status', status: 'failed' }, edit];
+  const branch = plannerBranch(events);
+  assert.equal(branch.removedInputSequences.size, 0);
+  assert.deepEqual(plannerSteerRows(events, [], { branch, planning: false, visibleIds: new Set() }).map(row => row.status), ['failed']);
+  const bridge = { id: 'msg-tag', plannerSteerId: 'tag', plannerAttemptId: 'b', text: 'same', role: 'user' as const };
+  assert.deepEqual(plannerSteerRows(events, [bridge], { branch, planning: true, activePlanningId: 'b', visibleIds: new Set() })
+    .map(row => [row.planningId, row.status]), [['b', 'submitting']], 'a foreign failure cannot duplicate a live bridge');
+  const turn = (planningId: string, createdAt: number) => ({ type: 'graph_revised', planning: { planningId, createdAt, goal: 'again' } });
+  const two = [turn('one', 20), turn('two', 30)];
+  assert.equal(plannerBranch([...two, edit]).removedPlanningIds.size, 0);
+  const selected = plannerBranch([...two, { ...edit, from_message_timestamp: 25 }]);
+  assert.deepEqual([...selected.removedPlanningIds], ['one', 'two']);
+  assert.equal(plannerBranch([...two, { ...edit, from_message_timestamp: 15 }]).removedPlanningIds.size, 0);
+});
+
+test('a preflight-only replacement is an input and a legacy opening retires only previous submissions', () => {
+  const replace = { type: 'planner_conversation_edited', sequence: 1, timestamp: 20, instruction: '/literal',
+    planner_cut: { removed_planning_ids: [], removed_input_sequences: [] } };
+  const select = { type: 'planner_conversation_edited', sequence: 2, timestamp: 30, old_instruction: '/literal', instruction: 'new' };
+  assert.deepEqual([...plannerBranch([replace, select]).removedInputSequences], [1]);
+  assert.equal(plannerBranch([replace, { ...select, from_message_timestamp: 19 }]).removedInputSequences.size, 0);
+  const sent = { type: 'planner_steer_submitted', planning_id: 'legacy', sequence: 1, timestamp: 10, request_id: 'old', instruction: 'same' };
+  const events = [sent, { ...select, first_turn: true }, { ...sent, sequence: 3, timestamp: 35, request_id: 'new' }];
+  const branch = plannerBranch(events);
+  assert.equal(plannerLogEnd(branch, 'legacy'), 0, 'the old output cannot be opened');
+  assert.deepEqual(plannerSteerRows(events, [], { branch, planning: false, visibleIds: new Set() })
+    .map(row => [row.id, row.status]), [['new', 'unknown']]);
+  const modern = [...events, { ...replace, sequence: 4,
+    planner_cut: { removed_planning_ids: ['legacy', 'retired'], removed_input_sequences: [3] } },
+    { ...sent, sequence: 5, request_id: 'late' },
+    { type: 'planner_turn_aborted', planning_id: 'retired', sequence: 6, timestamp: 40 },
+    { type: 'graph_revised', planning_id: 'next', sequence: 7, timestamp: 41 }];
+  assert.deepEqual(plannerSteerRows(modern, [], { planning: false, visibleIds: new Set() }), []);
+  assert.equal(plannerBranch(modern).replacements.get('next')?.sequence, 4);
+});
+
+test('legacy edits fence stale notification fallbacks and ignore late failures on a retired attempt', () => {
+  const summary = (planningId: string): PlanningSummary => ({
+    planningId, status: 'success', roles: {}, totalPlanningDuration: 0, modelDuration: 0,
+  });
+  const stale = summary('old'), live = summary('live');
+  const snapshot: Snapshot = { ...emptySnapshot, planType: 'graph', phase: 'awaiting_approval', planning: stale, events: [
+    { type: 'created', sequence: 1, timestamp: 1, planning: stale },
+    { type: 'planner_conversation_edited', sequence: 2, timestamp: 2, old_instruction: 'rewritten', instruction: 'edited' },
+    { type: 'planner_review_finished', sequence: 3, timestamp: 3, planning: stale },
+  ] };
+  assert.equal(runCompletionEvidence(snapshot), undefined);
+  assert.deepEqual(selectFinalOutputSources(snapshot), []);
+  const next = { ...snapshot, planning: live, events: [...snapshot.events,
+    { type: 'graph_revised', sequence: 4, timestamp: 4, planning: live },
+    { type: 'planning_failed', sequence: 5, timestamp: 5, planning: { ...stale, status: 'failed' } }] };
+  assert.equal(runCompletionEvidence(next)?.key, 'event:4');
+  assert.deepEqual(selectFinalOutputSources(next), [{ kind: 'planning', planningId: 'live' }]);
 });
 
 test('planning notice hides a user stop but not a planner failure', () => {

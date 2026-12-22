@@ -11,6 +11,8 @@ import { parsePrependedTranscriptChunk, parseTranscriptChunkLines, type ParseTra
 import { FOLDED_CARD_HEIGHT } from "../src/services/transcriptLayout.ts";
 import { planningTranscript } from "../src/services/planningTranscript.ts";
 import { plannerBranch } from "../src/lib/plannerHistory.ts";
+import { indexExecutionEvents } from "../src/services/executionIndex.ts";
+import { recordedPlannerTurns } from "../src/services/plannerUserTurns.ts";
 import { BoundedLruCache, utf8Bytes } from "../src/lib/BoundedLruCache.ts";
 import { cacheTranscriptWindow, planningTranscriptCache, invalidateTranscriptCaches, planningTranscriptKey, registerTranscriptReader, transcriptFromCache } from "../src/services/transcriptCache.ts";
 import type { Execution, TranscriptItem } from "../src/types.ts";
@@ -342,6 +344,42 @@ test("an unavailable Planner prefix cannot read, compose or re-cache the abandon
     await assert.rejects(missing.read("removed", { signal }));
     assert.equal(read.mock.callCount(), 0);
   } finally { invalidateTranscriptCaches("cut-run"); }
+});
+
+test("Planner replay, handoff and summary agree on removed receipts without moving the next user cursor", () => {
+  const ids = ["1", "2", "3", "4"].map(n => "11111111-1111-4111-8111-" + n.repeat(12));
+  const frame = (request: string) => ["message_start", "message_end"].map(type => JSON.stringify({
+    type, message: { role: "user", content: "重复", timestamp: 20, piNPlannerSteerId: request },
+  }) + "\n").join("");
+  const hidden = ids.slice(0, 3).map(frame).join("");
+  const text = hidden + frame(ids[3]);
+  const end = utf8Bytes(text);
+  const events = [...ids.flatMap((request_id, i) => [
+    { type: "planner_steer_submitted", planning_id: "p", sequence: 2 * i + 1, timestamp: 10, request_id },
+    { type: "planner_steer_status", planning_id: "p", sequence: 2 * i + 2, timestamp: 30, request_id,
+      status: ["failed", "withdrawn", "consumed", "consumed"][i] },
+  ]), { type: "planner_conversation_edited", sequence: 9, timestamp: 40, planner_cut: {
+    removed_planning_ids: [], removed_input_sequences: [5], prefix: { planning_id: "p", end_offset: end },
+  } }];
+  const branch = plannerBranch(events);
+  const deliveries = indexExecutionEvents(events).planner;
+  const source = planningTranscript("removed-input", ["p"], { branch, deliveries });
+  try {
+    for (const projection of [undefined, "summary", "cards"] as const) {
+      const window = { text, start: 0, end, total: end, settled: true, projection };
+      source.store("p", window);
+      const output = source.compose(new Map([["p", window]]));
+      for (const id of ids.slice(0, 3)) assert.ok(!output.includes(id), "retired frames stay out of the projection");
+      assert.deepEqual(recordedPlannerTurns(output).map(row => row.steerId), [ids[3]]);
+      const [segment] = splitPlanningSegments(output)!;
+      const state = freshSegmentState(segment);
+      const rows = parseTranscriptChunkLines(segment.text.split("\n"), state.items, state.pendingTools, state,
+        { showUserTurns: true, skipFirstUser: false }).currentItems;
+      assert.deepEqual(rows.map(row => [row.plannerSteerId, row.userTurnOffset]), [[ids[3], utf8Bytes(hidden)]]);
+      assert.equal(source.cached("p", projection)?.text, text, "the raw cached window is not the visibility projection");
+      assert.deepEqual([...branch.removedInputSequences], [5]);
+    }
+  } finally { invalidateTranscriptCaches("removed-input"); }
 });
 
 test("Planner prefix windows keep raw offsets across projections, paging, card hydration and cache reuse", async () => {

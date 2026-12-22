@@ -68,6 +68,7 @@ test("composer model scope, slash completion, blocking and extension dialogs", a
       if (request.url().endsWith("/composer_command")) {
         assert.equal(body.runId, "run-a");
         assert.equal(body.node, "a");
+        assert.equal(body.executionId, "exec-a-A");
         if (body.operation === "catalog") result = { instance: "pi-instance", commands: [{ name: "extension", description: "Interactive extension" }, { name: "mcp", description: "MCP servers" }, { name: "tree" }] };
         if (body.operation === "poll") { result = events; events = []; }
         if (body.operation === "execute") {
@@ -218,7 +219,7 @@ test("composer model scope, slash completion, blocking and extension dialogs", a
     const composerBox = await page.locator(".prompt-box-container").boundingBox();
     assert.ok(errorBox.y + errorBox.height <= composerBox.y, "inactive-session errors float above the input");
     const beforeActive = standaloneCatalogs;
-    await page.goto(`${base}?run=1&node=a`);
+    await page.goto(`${base}?run=1&node=a&working`);
     // Node agent dialogs hide `/name` in suggestions and reject it when submitted.
     await composer.fill("/");
     await page.locator(".prompt-box-suggestions-popover").waitFor();
@@ -229,14 +230,14 @@ test("composer model scope, slash completion, blocking and extension dialogs", a
     assert.match(await page.locator('.prompt-command-popover[role="alert"]').innerText(), /节点对话框不支持 \/name/);
     assert.equal(renames.length, 0);
     // Main conversation (including Serial with `conversationModel`) allows `/name`.
-    await page.goto(`${base}?run=1&node=a&conversationModel=1`);
+    await page.goto(`${base}?run=1&node=a&conversationModel=1&working`);
     await submit("/name Custom Card Title");
     await page.locator('.prompt-command-popover[role="status"]').filter({ hasText: "已重命名对话：Custom Card Title" }).waitFor();
     assert.equal(renames.length, 1);
     assert.equal(renames[0].runId, "run-a");
     assert.equal(renames[0].title, "Custom Card Title");
     assert.equal((await output()).title, "Custom Card Title");
-    await page.goto(`${base}?run=1&node=a`);
+    await page.goto(`${base}?run=1&node=a&working`);
     await submit("/model test/two");
     await page.waitForFunction(() => JSON.parse(document.querySelector("output").textContent).calls.length === 1);
     const nodeResult = await output();
@@ -416,7 +417,9 @@ test("/goal has no Pi badge, starts a real turn and stays out of Compile nodes",
       await expect(page.locator(".suggestion-item-badge.command")).toHaveCount(0);
       await goal.click();
       await expect(composer).toHaveValue("/goal ");
-      await composer.fill("/goal verify this");
+      await expect(composer).toBeFocused();
+      await page.keyboard.insertText("verify this");
+      await expect(composer).toHaveValue("/goal verify this");
       await composer.press("Enter");
       await expect(page.locator("output")).toContainText('"prompt":"/goal verify this"');
     }
@@ -528,6 +531,7 @@ test('background Bash commands never fall back to another job registry while wor
     let connected = false;
     const commands = [{ name: 'bg', source: 'extension', description: 'Background jobs' }];
     const executions = [];
+    let standalone = 0;
     let notices = [];
     await page.route('**/api/*', async route => {
       const request = route.request();
@@ -535,6 +539,8 @@ test('background Bash commands never fall back to another job registry while wor
       const active = request.url().endsWith('/composer_command');
       let result = [];
       if (active || request.url().endsWith('/extension_command')) {
+        if (active) assert.equal(body.executionId, 'exec-a-A');
+        else standalone++;
         if (body.operation === 'catalog') result = active && !connected ? null : { instance: active ? 'original' : 'temporary', commands };
         if (body.operation === 'execute') {
           executions.push([body.instance, body.text]);
@@ -569,6 +575,7 @@ test('background Bash commands never fall back to another job registry while wor
     await composer.press('Enter');
     await expect(page.locator('.prompt-command-popover[role="alert"]')).toBeVisible();
     assert.deepEqual(executions, [['original', '/bg']]);
+    assert.equal(standalone, 0, 'a missing live catalog must not even start another worker');
     assert.deepEqual(JSON.parse(await page.locator('output').textContent()).calls, []);
   } finally { await page.close(); }
 });
@@ -581,7 +588,7 @@ test("standalone extension commands work before a conversation and follow the se
       const saved = [];
       const cancelled = [];
       const commands = ["custom-help", "provider-preferences", "api-options", "mcp", "custom-settings"].map(name => ({ name, source: "extension" }));
-      let activeExecutions = 0;
+      let liveRequests = 0;
       await page.route("**/api/*", async route => {
         const url = route.request().url();
         const body = route.request().postDataJSON();
@@ -590,7 +597,7 @@ test("standalone extension commands work before a conversation and follow the se
         if (url.endsWith("/list_skills")) result = { skills: [] };
         if (url.endsWith("/provider_auth")) result = { providers: [], models: [] };
         if (url.endsWith("/composer_command")) {
-          if (body.operation === "execute") activeExecutions++;
+          liveRequests++;
           await route.fulfill({ status: 400, json: { error: "Pi session is not active" } });
           return;
         }
@@ -637,7 +644,7 @@ test("standalone extension commands work before a conversation and follow the se
       await page.getByRole("button", { name: "提交", exact: true }).click();
       await expect(page.locator('.prompt-command-popover[role="status"]')).toContainText("Custom setting saved");
       assert.deepEqual(saved, ["custom-browser-value"]);
-      assert.equal(activeExecutions, 0);
+      assert.equal(liveRequests, 0, "idle composers do not probe the Run for a live process");
       assert.deepEqual(JSON.parse(await page.locator("output").textContent()).calls, [], "configuration creates no model prompt or conversation");
       await submit("/custom-settings");
       await page.getByRole("button", { name: "Inspect", exact: true }).click();
@@ -727,6 +734,7 @@ test('Fast bolt toggles independently to the left of OpenAI/Codex models without
       }
       if (url.endsWith('/extension_command') || url.endsWith('/composer_command')) {
         const home = url.endsWith('/extension_command');
+        if (!home) assert.equal(body.planningId, 'plan-A');
         if (body.operation === 'catalog') result = {
           instance: home ? 'home:draft' : 'live', draftId: home ? 'home:draft' : undefined,
           commands: ['fast', 'ultra'].map(name => ({ name, source: 'extension' })),
@@ -816,7 +824,7 @@ test('Fast bolt toggles independently to the left of OpenAI/Codex models without
     await expect(bolt).toHaveCSS('fill', 'rgb(0, 0, 0)');
     await submit('/fast off');
     await expect(bolt).toHaveCSS('fill', 'none');
-    await page.goto(`${base}?run`);
+    await page.goto(`${base}?run&working`);
     await submit('/model openai-codex/gpt');
     await expect(bolt).toHaveCSS('fill', 'none');
     await page.getByRole('button', { name: 'Switch run' }).click();
@@ -1151,6 +1159,195 @@ test("a delayed model command cannot overwrite newer settings in the same conver
   }
 });
 
+test("a delayed live catalog cannot dispatch a command into a replacement attempt of the same Run", async () => {
+  for (const node of [undefined, "merger"]) {
+    const page = await browser.newPage();
+    try {
+      const calls = [];
+      let held;
+      const events = [];
+      await page.route("**/api/*", route => {
+        const request = route.request();
+        const body = request.postDataJSON();
+        let result = request.url().endsWith("/provider_auth") ? { providers: [],
+          warning: null, models: [{ provider: "test", id: "one", name: "one", api: "mock", contextWindow: 1000,
+            available: true, thinkingLevels: ["low", "high"], thinkingLevelFallbacks: {} }] } : [];
+        if (request.url().endsWith("/extension_command") || request.url().endsWith("/composer_command")) {
+          calls.push(body);
+          if (calls.length === 1) { held = route; return; }
+          if (body.operation === "catalog") result = { instance: "pi-B", commands: [{ name: "inspect" }] };
+          if (body.operation === "execute") events.push({ method: "set_editor_text", text: "draft B" },
+            { method: "notify", message: "finished B" });
+          if (body.operation === "poll") result = events.splice(0);
+        }
+        return route.fulfill({ json: { result } });
+      });
+      const scope = node ? "&node=merger&nodeSessionId=shared" : "";
+      await page.goto(`http://127.0.0.1:${server.httpServer.address().port}/__commands?run&working${scope}`);
+      const input = page.locator("textarea").first();
+      await input.fill("/inspect private");
+      await input.press("Enter");
+      await expect.poll(() => !!held).toBe(true);
+      await page.getByRole("button", { name: "Switch attempt" }).click();
+      await expect(input).toBeEnabled();
+      await expect(input).toHaveValue("/inspect private");
+      assert.equal(calls.length, 1);
+      assert.equal(calls[0].operation, "catalog");
+      assert.equal(calls[0].runId, "run-a");
+      assert.equal(calls[0].node, node);
+      assert.equal(calls[0].executionId, node ? "exec-merger-A" : undefined);
+      assert.equal(calls[0].planningId, node ? undefined : "plan-A");
+
+      // A new, explicit submission may use B, even for a task literally named merger.
+      await input.press("Enter");
+      const notice = page.locator('.prompt-command-popover[role="status"]');
+      await expect(notice).toHaveText("finished B");
+      await expect(input).toHaveValue("draft B");
+      const late = page.waitForResponse(response => response.request() === held.request());
+      await held.fulfill(node ? { json: { result: { instance: "pi-A", commands: [{ name: "inspect" }] } } }
+        : { status: 409, json: { error: "Pi session changed" } });
+      await (await late).finished();
+      await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+      await expect(notice).toHaveText("finished B");
+      await expect(input).toHaveValue("draft B");
+      const executed = calls.filter(body => body.operation === "execute");
+      assert.deepEqual(executed.map(body => body.text), ["/inspect private"]);
+      assert.match(executed[0].commandId, /^[0-9a-f-]{36}$/);
+      assert.ok(calls.some(body => body.operation === "poll"));
+      for (const body of calls.slice(1)) {
+        assert.equal(body.runId, "run-a");
+        assert.equal(body.node, node);
+        assert.equal(body.executionId, node ? "exec-merger-B" : undefined);
+        assert.equal(body.planningId, node ? undefined : "plan-B");
+        if (body.operation !== "catalog") {
+          assert.equal(body.instance, "pi-B");
+          assert.equal(body.commandId, executed[0].commandId);
+        }
+      }
+      if (node) {
+        await page.getByRole("button", { name: "View publication" }).click();
+        await input.fill("/");
+        await expect.poll(() => calls.at(-1).executionId).toBe("publication");
+        assert.equal(calls.at(-1).node, "merger");
+        assert.equal(calls.at(-1).operation, "catalog");
+        // A Merger has no editable node preference, even for a literal homonym.
+        await input.fill("/thinking low");
+        await input.press("Escape");
+        await input.press("Enter");
+        await expect(input).toBeEnabled();
+        assert.equal(await input.inputValue(), "/thinking low");
+      }
+      assert.deepEqual(JSON.parse(await page.locator("output").textContent()).calls, []);
+    } finally { await page.close(); }
+  }
+});
+
+test("unresolved and rejected live catalogs never run standalone or submit a private command as a prompt", async () => {
+  const page = await browser.newPage();
+  try {
+    const requests = [];
+    await page.route("**/api/*", route => {
+      const request = route.request();
+      if (request.url().endsWith("/composer_command") || request.url().endsWith("/extension_command")) {
+        requests.push(request.postDataJSON());
+        return route.fulfill({ status: 409, json: { error: "Pi session changed" } });
+      }
+      return route.fulfill({ json: { result: { providers: [], models: [] } } });
+    });
+    for (const suffix of ["&unresolved", ""]) {
+      await page.goto(`http://127.0.0.1:${server.httpServer.address().port}/__commands?run&working&node=a${suffix}`);
+      const input = page.locator("textarea").first();
+      await input.fill("/inspect private");
+      await input.press("Enter");
+      await expect(input).toBeEnabled();
+      await expect(input).toHaveValue("/inspect private");
+      await expect(page.locator('.prompt-command-popover[role="alert"]')).toContainText("重试");
+      assert.deepEqual(JSON.parse(await page.locator("output").textContent()).calls, []);
+      assert.deepEqual(requests.map(body => [body.operation, body.executionId]), suffix ? [] : [["catalog", "exec-a-A"]]);
+    }
+  } finally { await page.close(); }
+});
+
+test("live dispatch rejects a changed catalog and keeps /timeout and registered /codex on the viewed Planner", async () => {
+  const page = await browser.newPage();
+  try {
+    const commands = ["inspect", "timeout", "codex", "codex-fast"].map(name => ({ name, source: "extension" }));
+    let catalog = { instance: "pi-A", commands };
+    const executed = [];
+    await page.route("**/api/*", route => {
+      const request = route.request();
+      const body = request.postDataJSON();
+      let result = request.url().endsWith("/provider_auth") ? { providers: [], models: [] } : [];
+      assert.ok(!request.url().endsWith("/extension_command"));
+      if (request.url().endsWith("/composer_command")) {
+        assert.equal(body.planningId, "plan-A");
+        if (body.operation === "catalog") result = catalog;
+        if (body.operation === "execute") executed.push([body.instance, body.text]);
+      }
+      return route.fulfill({ json: { result } });
+    });
+    await page.goto(`http://127.0.0.1:${server.httpServer.address().port}/__commands?run&working`);
+    const input = page.locator("textarea").first();
+    await input.fill("/inspect");
+    await expect(page.getByText("/inspect", { exact: true })).toBeVisible();
+    await input.fill("/inspect private");
+    // A second explicit retry after disappearance is still a command, not a prompt.
+    for (const next of [{ instance: "pi-new", commands }, { instance: "pi-new", commands: [] }, { instance: "pi-new", commands: [] }]) {
+      catalog = next;
+      await input.press("Enter");
+      await expect(input).toBeEnabled();
+      await expect(page.locator('.prompt-command-popover[role="alert"]')).toContainText("重试");
+      await expect(input).toHaveValue("/inspect private");
+    }
+    assert.deepEqual(executed, []);
+    catalog = { instance: "pi-new", commands };
+    for (const command of ["/timeout 90s", "/codex fast"]) {
+      await input.fill(command);
+      await input.press("Enter");
+      await expect(input).toHaveValue("");
+    }
+    assert.deepEqual(executed, [["pi-new", "/timeout 90s"], ["pi-new", "/codex fast"]]);
+    assert.deepEqual(JSON.parse(await page.locator("output").textContent()).calls, []);
+  } finally { await page.close(); }
+});
+
+test("a delayed Home command catalog cannot promote the menu worker or clear newer text", async () => {
+  const page = await browser.newPage();
+  try {
+    let catalog;
+    const executed = [];
+    await page.route("**/api/*", route => {
+      const body = route.request().postDataJSON();
+      if (body.operation === "catalog" && route.request().url().endsWith("/extension_command")) { catalog = route; return; }
+      if (body.operation === "execute") executed.push(body);
+      return route.fulfill({ json: { result: { providers: [], models: [], status: "complete", events: [] } } });
+    });
+    await page.goto(`http://127.0.0.1:${server.httpServer.address().port}/__commands?replace`);
+    const input = page.locator("textarea").first();
+    await input.fill("/inspect private");
+    await input.press("Enter");
+    await expect.poll(() => !!catalog).toBe(true);
+    await page.getByRole("button", { name: "Replace draft" }).click();
+    await catalog.fulfill({ json: { result: { instance: "home:old", draftId: "home:old", commands: [{ name: "inspect" }] } } });
+    await expect(input).toBeEnabled();
+    await expect(input).toHaveValue("newer draft");
+    // A menu handle can be reused, but its catalog cannot silently swap drafts.
+    const previous = catalog;
+    await input.fill("/inspect private");
+    await input.press("Enter");
+    await expect.poll(() => catalog !== previous).toBe(true);
+    assert.equal(catalog.request().postDataJSON().draftId, "home:old");
+    await catalog.fulfill({ json: { result: { instance: "foreign", draftId: "foreign", commands: [{ name: "inspect" }] } } });
+    await expect(page.locator('.prompt-command-popover[role="alert"]')).toContainText("重试");
+    await expect(input).toHaveValue("/inspect private");
+    await input.fill("newer draft");
+    await input.press("Enter");
+    await expect(input).toHaveValue("");
+    assert.deepEqual(executed, []);
+    assert.deepEqual(JSON.parse(await page.locator("output").textContent()).calls, [{ prompt: "newer draft" }]);
+  } finally { await page.close(); }
+});
+
 test("returning to a live process cannot let an old command cancel the new command's UI", async () => {
   const page = await browser.newPage();
   try {
@@ -1195,7 +1392,7 @@ test("returning to a live process cannot let an old command cancel the new comma
       }
       await route.fulfill({ json: { result } });
     });
-    await page.goto(`http://127.0.0.1:${server.httpServer.address().port}/__commands?run=1&node=a`);
+    await page.goto(`http://127.0.0.1:${server.httpServer.address().port}/__commands?run=1&node=a&working`);
     const input = page.locator("textarea").first();
     const submit = async text => { await input.fill(text); await input.press("Escape"); await input.press("Enter"); };
     await submit("/slow");
@@ -1227,12 +1424,13 @@ test("returning to a live process cannot let an old command cancel the new comma
 });
 
 test("scope changes and unmount cancel in-flight and subsequent Pi dialogs on the original instance", async () => {
-  for (const change of ["Switch node", "Switch run", "Toggle composer"]) {
+  for (const change of ["Switch node", "Switch run", "Switch attempt", "Toggle composer"]) {
     const page = await browser.newPage();
     try {
       const errors = [];
       page.on("pageerror", error => errors.push(String(error)));
       let pendingExecute;
+      let commandId;
       let heldPoll;
       const responses = [];
       let events = [];
@@ -1243,7 +1441,9 @@ test("scope changes and unmount cancel in-flight and subsequent Pi dialogs on th
         if (route.request().url().endsWith("/provider_auth")) result = { providers: [], models: [], warning: null };
         if (route.request().url().endsWith("/composer_command")) {
           if (body.operation === "catalog") result = { instance: "original-pi", commands: [{ name: "extension", source: "extension" }] };
-          if (body.operation === "execute") { pendingExecute = route; return; }
+          assert.equal(body.executionId, "exec-a-A");
+          if (body.operation === "execute") { commandId = body.commandId; pendingExecute = route; return; }
+          if (body.operation !== "catalog") assert.equal(body.commandId, commandId);
           if (body.operation === "poll") {
             assert.equal(body.runId, "run-a"); assert.equal(body.node, "a"); assert.equal(body.instance, "original-pi");
             if (firstPoll) { firstPoll = false; heldPoll = route; return; }
@@ -1263,13 +1463,16 @@ test("scope changes and unmount cancel in-flight and subsequent Pi dialogs on th
         }
         await route.fulfill({ json: { result } });
       });
-      await page.goto(`http://127.0.0.1:${server.httpServer.address().port}/__commands?run=1&node=a`);
+      await page.goto(`http://127.0.0.1:${server.httpServer.address().port}/__commands?run=1&node=a&working`);
       const composer = page.locator("textarea").first();
       await composer.fill("/extension"); await composer.press("Escape"); await composer.press("Enter");
       await expect.poll(() => !!heldPoll).toBe(true);
       const inFlightPoll = heldPoll;
       await page.getByRole("button", { name: change, exact: true }).click();
-      if (change !== "Toggle composer") await composer.fill("new scope draft");
+      if (change !== "Toggle composer") {
+        await expect(composer).toBeEnabled();
+        await composer.fill("new scope draft");
+      }
       await inFlightPoll.fulfill({ json: { result: [
         { type: "extension_ui_request", id: "late-dialog", method: "input", title: "Old scope input" },
         { type: "extension_ui_request", id: "late-editor", method: "set_editor_text", text: "must not replace new draft" },
@@ -1320,7 +1523,7 @@ test("slash command confirmation notices auto-dismiss and reset on repeat, while
       }
       await route.fulfill({ json: { result } });
     });
-    await page.goto(`http://127.0.0.1:${server.httpServer.address().port}/__commands?run=1&node=a`);
+    await page.goto(`http://127.0.0.1:${server.httpServer.address().port}/__commands?run=1&node=a&working`);
     const composer = page.locator("textarea").first();
     const statusNotice = page.locator('.prompt-command-popover[role="status"]');
     const submit = async text => { await composer.fill(text); await composer.press("Escape"); await composer.press("Enter"); };

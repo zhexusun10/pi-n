@@ -4,13 +4,12 @@ import { useStableCallback } from "../../../hooks/useStableCallback";
 import type { ChatMessage, Execution, ImageAttachment, Snapshot } from "../../../types";
 import type { PromptBoxSubmitOptions } from "../../ui/chatgpt-prompt-input";
 import type { PlannerSteerRow } from "../../../services/plannerSteers";
-import { ComposerDrafts, type QueueOwner, type QueuedMessageAction, type QueuedMessageSelection, type RecalledMessage } from "../../../services/composerDrafts";
+import { ComposerDrafts, liveQueue, type ComposerDestination, type QueueOwner, type QueuedMessageAction, type QueuedMessageSelection, type RecalledMessage } from "../../../services/composerDrafts";
 import type { ConversationTurnShape } from "../../../services/conversationBranch";
 import type { ExecutionEventIndex } from "../../../services/executionIndex";
 import { indexTranscriptSteers, type SteersForExecution } from "../../../features/workbench/selectors/transcriptSteers";
 import { AnimatedUserTurn } from "../../AnimatedUserTurn";
-import { createUuid } from "../../../lib/uuid";
-import { inlineSteerKey, nodeInstructionText } from "../../../lib/steerDelivery";
+import { nodeInstructionText, requestKey } from "../../../lib/steerDelivery";
 import {
   type ExecutionWithdrawals, projectLiveSteerWithdrawals, isPendingSteer, liveSteerConsumed,
   type InlineUserTurnWindow, type LiveSteerMarker,
@@ -36,14 +35,11 @@ interface Options extends MessageActions, SteerActions {
   state: Snapshot;
   withdrawals: ExecutionWithdrawals;
   index: ExecutionEventIndex;
-  allExecutions: Execution[];
   turns: ConversationTurnShape[];
   pendingPlannerSteers: PlannerSteerRow[];
-  plannerView: boolean;
-  livePlanningId?: string;
+  destination: ComposerDestination | null;
   selected: string;
   selectedMerger?: Execution;
-  targetNode?: string;
   locked: boolean;
   composerDrafts: ComposerDrafts;
   loadingExecutionIds: ReadonlySet<string>;
@@ -80,8 +76,8 @@ function useInlineTurns(view: string) {
   return { windows: report.view === view ? report.windows : EMPTY_WINDOWS, handleInlineUserTurns };
 }
 
-export function useSteerPresentation({ state, withdrawals, index, allExecutions, turns,
-  selected, selectedMerger, targetNode, pendingPlannerSteers, plannerView, livePlanningId, locked, loadingExecutionIds,
+export function useSteerPresentation({ state, withdrawals, index, turns,
+  selected, selectedMerger, destination, pendingPlannerSteers, locked, loadingExecutionIds,
   composerDrafts, followSubmittedMessage, setEditingTaskNode, editingMessage, editPrefillText, onEditPrefillTextChange,
   onEditMessage, onCancelEditMessage, onEditMessageSubmit, onSwitchMessageVersion, onSendMessage,
   onWithdrawMessages }: Options) {
@@ -89,15 +85,7 @@ export function useSteerPresentation({ state, withdrawals, index, allExecutions,
   const [liveSteers, setLiveSteers] = useState<LiveSteerMarker[]>([]);
   const composerDraftKey = ComposerDrafts.viewKey(selected, selectedMerger?.id);
   const readOnly = selectedMerger?.status === "completed";
-  // Both shortcuts and row actions capture this view's actual attempt.
-  // A task may share the wire name of a Merger, not its execution ID.
-  const execution = plannerView ? undefined : selectedMerger ?? [...state.executions].reverse()
-    .find(item => item.node === targetNode && item.status === "running");
-  const owner: QueueOwner | undefined = plannerView && livePlanningId
-    ? { runId: state.runId, planningId: livePlanningId }
-    : execution?.status === "running" && !index.stopped.has(execution.id)
-      ? { runId: state.runId, node: execution.node, executionId: execution.id } : undefined;
-  const executionById = useMemo(() => new Map(allExecutions.map(exec => [exec.id, exec])), [allExecutions]);
+  const owner = liveQueue(destination);
   const previousWithdrawals = useRef({ runId: state.runId, removed: new Set<number>() });
   useEffect(() => {
     const previous = previousWithdrawals.current;
@@ -120,21 +108,19 @@ export function useSteerPresentation({ state, withdrawals, index, allExecutions,
   function steerPresentation(steer: ChatMessage) {
     const receipt = index.receiptFor(steer);
     const id = steer.steerRequestId;
-    const execution = steer.executionId ? executionById.get(steer.executionId) : undefined;
-    const stopped = execution && index.stopped.has(execution.id);
-    const running = execution?.status === "running" && !stopped;
+    const running = !!owner?.executionId && owner.executionId === steer.executionId;
     const queued = running && receipt?.status === "queued" && isPendingSteer(steer, windows);
-    const target = queued && owner?.executionId === execution.id ? id : undefined;
+    const target = queued ? id : undefined;
     const uncertain = (!receipt && !!id) || (!running && (receipt?.status === "accepted" || receipt?.status === "queued"));
     return { queued, target, status: uncertain ? "unknown" : receipt?.status, error: receipt?.error };
   }
   // Buttons and keyboard shortcuts must address the same request, never matching text.
   function firstQueuedTarget() {
-    if (plannerView) {
-      return pendingPlannerSteers.find(row => row.status === "queued" && row.planningId === owner?.planningId)?.id;
+    if (owner?.planningId) {
+      return pendingPlannerSteers.find(row => row.status === "queued" && row.planningId === owner.planningId)?.id;
     }
     for (const turn of turns) {
-      if (!turn.executions.some(exec => exec.status === "running")) continue;
+      if (!turn.executions.some(exec => exec.id === owner?.executionId)) continue;
       for (const steer of turn.steerMessages ?? []) {
         const { target } = steerPresentation(steer);
         if (target) return target;
@@ -166,38 +152,38 @@ export function useSteerPresentation({ state, withdrawals, index, allExecutions,
       {label && status !== "accepted" && <div className="planner-steer-state">{label}</div>}
     </AnimatedUserTurn>;
   }
-  const handleSendMessageWithScroll = useCallback(async (val: string, options?: PromptBoxSubmitOptions) => {
-    const requestId = options?.requestId || createUuid();
-    const clearSubmitted = composerDrafts.captureSubmission(composerDraftKey);
+  const handleSendMessageWithScroll = useCallback(async (val: string, options: PromptBoxSubmitOptions) => {
+    const { requestId, destination } = options;
+    if (!requestId || !destination) return false;
     followSubmittedMessage();
     const text = nodeInstructionText(val);
     let marker: LiveSteerMarker | undefined;
-    if (execution?.status === "running" && (text || options?.images?.length)) {
-      const key = inlineSteerKey({ id: "", role: "user", text, delivery: "steered", executionId: execution.id, steerRequestId: requestId })!;
-      const window = windows[execution.id];
-      const afterOffset = window?.end ?? execution.outputBytes ?? 0;
-      const occurrence = 1 + liveSteers.filter(item => item.executionId === execution.id && item.text === text &&
+    if (destination.kind === "steer" && (text || options.images?.length)) {
+      const { executionId } = destination.target;
+      const key = requestKey(executionId, requestId);
+      const window = windows[executionId];
+      const attempts = destination.role === "merger" ? state.mergers : state.executions;
+      const afterOffset = window?.end ?? attempts?.find(item => item.id === executionId)?.outputBytes ?? 0;
+      const occurrence = 1 + liveSteers.filter(item => item.executionId === executionId && item.text === text &&
         item.afterOffset <= afterOffset && !liveSteerConsumed(item, window)).length;
-      marker = { key, requestId, executionId: execution.id, text, afterOffset, occurrence, images: options?.images,
-        files: options?.files?.map(file => ({ name: file.name, size: file.size, type: file.type })) };
+      marker = { key, requestId, executionId, text, afterOffset, occurrence, images: options.images,
+        files: options.files?.map(file => ({ name: file.name, size: file.size, type: file.type })) };
       setLiveSteers(previous => [...previous.filter(item => item.key !== key), marker!]);
     }
     let accepted = false;
     try {
-      accepted = (await onSendMessage(val, { ...options, requestId })) !== false;
-      // A late acknowledgement cannot clear a newer draft or another view.
-      if (accepted) clearSubmitted();
+      accepted = (await onSendMessage(val, options)) !== false;
       return accepted;
     } finally {
       if (!accepted && marker) setLiveSteers(previous => previous.filter(item => item !== marker));
     }
-  }, [onSendMessage, followSubmittedMessage, composerDrafts, composerDraftKey, execution, windows, liveSteers]);
+  }, [onSendMessage, followSubmittedMessage, state.executions, state.mergers, windows, liveSteers]);
   return {
-    onPlannerQueueAction: plannerView && queueAction ? (id: string, action: QueuedMessageAction) => queueAction({ id, action }) : undefined,
+    onPlannerQueueAction: owner?.planningId && queueAction ? (id: string, action: QueuedMessageAction) => queueAction({ id, action }) : undefined,
     conversation: {
       handleInlineUserTurns, handleEditInlineSteer, canEditInlineSteer: !!onEditMessageSubmit && !readOnly,
       steersForExecution, renderSteerBubble,
-      composerDrafts, composerDraftKey, handleSendMessageWithScroll,
+      composerDrafts, composerDraftKey, destination, handleSendMessageWithScroll,
       handleComposerChange(event: ChangeEvent<HTMLTextAreaElement>) {
         const text = event.target.value;
         if (text) composerDrafts.set(composerDraftKey, text);

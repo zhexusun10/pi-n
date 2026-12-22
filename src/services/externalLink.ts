@@ -1,4 +1,4 @@
-import { getTauriInvoke, isTauriDesktop } from "./apiBase";
+import { getTauriInvoke, isTauriDesktop } from "./desktopPlatform";
 
 const OPEN_EXTERNAL_URL_COMMAND = "open_external_url";
 

@@ -73,15 +73,15 @@ async function openFollowUp({ repository, firstRead = "ready", receipt }) {
       planning: { planningId: "new-plan", status: "success", createdAt: 2 } }] };
   const outputs = { "old-plan": assistant("OLD TURN ANSWER"), "new-plan": assistant("NEW ANSWER MARKER") };
   let newPlanReads = 0;
-  let submitted = false;
+  const submissions = [];
   let closed = false;
   let releaseOutput;
   const outputGate = new Promise(resolve => { releaseOutput = resolve; });
   onPlanStream = (_body, res) => {
     res.writeHead(200, { "Content-Type": "text/event-stream", "Cache-Control": "no-cache", Connection: "keep-alive" });
-    res.write(`event: run_started\ndata: ${JSON.stringify({ runId: running.runId })}\n\n`);
+    res.write(`event: run_started\ndata: ${JSON.stringify({ runId: running.runId, planningId: completed.planningId })}\n\n`);
     res.write(`event: planner\ndata: ${JSON.stringify({ event: { type: "message_start", message: { role: "assistant", content: [] } } })}\n\n`);
-    if (receipt === "success") {
+    if (receipt === "success" || receipt === "later") {
       // Simulate EOF with only the beginning of a reply visible.
       res.end(`event: planner\ndata: ${JSON.stringify({ event: { type: "message_update", assistantMessageEvent: { type: "text_delta", delta: "NEW ANSWER" } } })}\n\n`);
       return;
@@ -94,7 +94,7 @@ async function openFollowUp({ repository, firstRead = "ready", receipt }) {
   const { context, page, errors } = await newPage(async route => {
     const command = new URL(route.request().url()).pathname.slice(5), body = route.request().postDataJSON();
     if (command === "plan_goal_stream") {
-      submitted = true;
+      submissions.push(route.request().headers()["x-pi-n-operation"]);
       if (receipt !== "failed") return route.continue();
       // No live frame reached the browser before this revision failed.
       const planning = { planningId: "new-plan", runId: running.runId, repository, planType: "graph",
@@ -106,7 +106,15 @@ async function openFollowUp({ repository, firstRead = "ready", receipt }) {
     let result;
     switch (command) {
       case "operation_status":
-        result = { operationId: body.operationId, state: "completed", ...(receipt === "success"
+        assert.ok(body.operationId);
+        assert.deepEqual(submissions, [body.operationId], "only query the original operation, never resend");
+        if (receipt === "later") {
+          const planning = { planningId: "later-plan", runId: running.runId, status: "success", createdAt: 3 };
+          running = { ...completed, planningId: planning.planningId, planning,
+            events: [...completed.events, { type: "graph_revised", sequence: 3, timestamp: 3, planning }] };
+          outputs[planning.planningId] = assistant("LATER ANSWER");
+        }
+        result = { operationId: body.operationId, state: "completed", ...(receipt === "success" || receipt === "later"
           ? { outcome: { status: 200, runId: running.runId, planningId: completed.planningId, projection: "planner" } }
           : { response: { status: 409, body: { error: running.planning.error, summary: running.planning, planningId: running.planningId } } }) };
         break;
@@ -114,7 +122,7 @@ async function openFollowUp({ repository, firstRead = "ready", receipt }) {
       case "get_file_changes": result = fixtureFileChanges(body); break;
       case "extension_command": result = { instance: "standalone", commands: [] }; break;
       case "load_run": case "snapshot": case "history":
-        if (submitted && receipt === "success" && command === "snapshot") return route.abort();
+        if (submissions.length && receipt === "success" && command === "snapshot") return route.abort();
         result = running; break;
       case "snapshot_if_changed": result = { version: "handoff", snapshot: running }; break;
       case "repository_status": result = { repository: config.repository, valid: true, error: null }; break;
@@ -283,7 +291,7 @@ test("empty failed Planner composer resumes its own turn without adding a user m
   onPlanStream = (request, res) => {
     body = request;
     res.writeHead(200, { "Content-Type": "text/event-stream", Connection: "keep-alive" });
-    res.write(`event: run_started\ndata: ${JSON.stringify({ runId: failed.runId })}\n\n`);
+    res.write(`event: run_started\ndata: ${JSON.stringify({ runId: failed.runId, planningId: complete.planningId })}\n\n`);
     res.write(`event: complete\ndata: ${JSON.stringify({ snapshot: complete })}\n\n`);
     res.end();
   };
@@ -354,7 +362,7 @@ test("follow-up in a planning_failed compile conversation stays in the same Run 
   onPlanStream = (request, res) => {
     body = request;
     res.writeHead(200, { "Content-Type": "text/event-stream", Connection: "keep-alive" });
-    res.write(`event: run_started\ndata: ${JSON.stringify({ runId: failed.runId })}\n\n`);
+    res.write(`event: run_started\ndata: ${JSON.stringify({ runId: failed.runId, planningId: complete.planningId })}\n\n`);
     res.write(`event: complete\ndata: ${JSON.stringify({ snapshot: complete })}\n\n`);
     res.end();
   };
@@ -497,6 +505,18 @@ test("a successful Planner receipt keeps partial output until its log loads desp
   } finally { await session.close(); }
 });
 
+test("a recovered Planner follow-up stays with its own answer when the same Run already has a later revision", async () => {
+  const session = await openFollowUp({ repository: "/mock/handoff-later", receipt: "later" });
+  try {
+    const history = session.page.locator(".planning-activity");
+    await expect(history.getByText("LATER ANSWER", { exact: true })).toBeVisible();
+    await expect(session.page.locator(".chat-bubble-user", { hasText: "ASK DURING RUN" })).toHaveCount(1);
+    const text = await history.innerText();
+    assert.match(text, /OLD TURN ANSWER[\s\S]*ASK DURING RUN[\s\S]*NEW ANSWER MARKER[\s\S]*LATER ANSWER/);
+    assert.deepEqual(session.errors, []);
+  } finally { await session.close(); }
+});
+
 test("a delayed follow-up replay keeps mounted history and the live answer until its own page arrives", { timeout: 45_000 }, async () => {
   const session = await openFollowUp({ repository: "/mock/handoff-delayed", firstRead: "held" });
   try {
@@ -527,18 +547,17 @@ test("a steer whose durable window starts at that turn stays visible after the r
   const config = { repository: "/mock/steer-window", model: "test/model", thinkingLevel: "medium", maxParallel: 2, maxFeedback: 3, autoApprove: true };
   const empty = { runId: "", config: null, originalGoal: "", graph: { nodes: [], edges: [] }, nodes: {},
     plan: null, executions: [], events: [], approved: false, paused: false, phase: "draft", base: "", feedbackCounts: {} };
-  const planned = { ...empty, runId: "steer-window-run", config, planType: "graph", phase: "running", approved: true, planningId: "new-plan",
+  let planned = { ...empty, runId: "steer-window-run", config, planType: "graph", phase: "running", approved: true, planningId: "old-plan",
     originalGoal: "Original goal", graph: { nodes: [{ id: "worker", task: "Task" }], edges: [] },
     nodes: { worker: { status: "completed", revision: 1, instruction: "", error: null } },
-    events: [{ type: "created", sequence: 1, planning_id: "new-plan", timestamp: 1,
-      planning: { planningId: "new-plan", status: "success", roles: {}, createdAt: 1 } }] };
-  // The loaded window begins at the steer: the header turn is not part of it.
-  const outputs = { "new-plan": line({ type: "message_end", message: { role: "user", content: [{ type: "text", text: "STEER DURING REPLY" }] } }) + assistant("NEW ANSWER MARKER") };
+    events: [{ type: "created", sequence: 1, planning_id: "old-plan", timestamp: 1,
+      planning: { planningId: "old-plan", status: "success", roles: {}, createdAt: 1 } }] };
+  const outputs = { "old-plan": assistant("Old answer") };
   let release;
   const steerSeen = new Promise(resolve => { release = resolve; });
   onPlanStream = (_body, res) => {
     res.writeHead(200, { "Content-Type": "text/event-stream", "Cache-Control": "no-cache", Connection: "keep-alive" });
-    res.write(`event: run_started\ndata: ${JSON.stringify({ runId: planned.runId })}\n\n`);
+    res.write(`event: run_started\ndata: ${JSON.stringify({ runId: planned.runId, planningId: "new-plan" })}\n\n`);
     res.write(`event: planner\ndata: ${JSON.stringify({ event: { type: "message_start", message: { role: "assistant", content: [] } } })}\n\n`);
     res.write(`event: planner\ndata: ${JSON.stringify({ event: { type: "message_update", assistantMessageEvent: { type: "text_delta", delta: "NEW ANSWER MARKER" } } })}\n\n`);
     void steerSeen.then(() => {
@@ -571,7 +590,24 @@ test("a steer whose durable window starts at that turn stays visible after the r
       }
       case "get_execution_output": result = { runId: body.runId, executionId: body.executionId, content: "",
         startOffset: body.offset ?? 0, nextOffset: 0, totalBytes: 0, complete: true, status: "completed" }; break;
-      case "control": result = planned; if (body.action === "steer_planner") release(); break;
+      case "control": {
+        assert.equal(body.action, "steer_planner");
+        assert.equal(body.runId, planned.runId);
+        assert.equal(body.planningId, "new-plan");
+        assert.match(body.requestId, /^[0-9a-f-]{36}$/);
+        const planning = { runId: planned.runId, planningId: body.planningId, status: "success", roles: {}, createdAt: 2 };
+        const owner = { planning_id: body.planningId, request_id: body.requestId };
+        planned = { ...planned, planningId: body.planningId, planning, events: [...planned.events,
+          { type: "planner_steer_submitted", sequence: 2, timestamp: 2, ...owner, receipt_in_metadata: true, instruction: body.instruction },
+          { type: "planner_steer_status", sequence: 3, timestamp: 3, ...owner, status: "consumed" },
+          { type: "graph_revised", sequence: 4, timestamp: 4, planning, planning_id: body.planningId }] };
+        // The loaded window begins at the steer: the header turn is not part of it.
+        outputs[body.planningId] = line({ type: "message_end", message: { role: "user", piNPlannerSteerId: body.requestId,
+          content: [{ type: "text", text: body.instruction }] } }) + assistant("NEW ANSWER MARKER");
+        result = planned;
+        release();
+        break;
+      }
       default: result = {};
     }
     return route.fulfill({ json: { result } });
@@ -583,12 +619,12 @@ test("a steer whose durable window starts at that turn stays visible after the r
     await input.fill("FOLLOW-UP");
     await input.press("Enter");
     await page.locator(".chat-bubble-user", { hasText: "FOLLOW-UP" }).waitFor();
-    await page.waitForTimeout(300);
+    await page.locator(".planner-transcript").getByText("NEW ANSWER MARKER", { exact: true }).waitFor();
     await input.fill("STEER DURING REPLY");
     await input.press("Enter");
     // The live stream and the saved replay can overlap for a frame.
-    await page.getByText("NEW ANSWER MARKER", { exact: true }).first().waitFor();
-    await page.waitForTimeout(1200);
+    await page.locator(".planning-activity").getByText("NEW ANSWER MARKER", { exact: true }).waitFor();
+    await page.locator(".planner-transcript").waitFor({ state: "detached" });
     assert.equal(await page.locator(".chat-bubble-user", { hasText: "STEER DURING REPLY" }).count(), 1,
       "the steer must not be suppressed as if its turn were the conversation header");
     assert.equal(await page.locator(".chat-bubble-user", { hasText: "FOLLOW-UP" }).count(), 1);
@@ -596,7 +632,13 @@ test("a steer whose durable window starts at that turn stays visible after the r
   } finally { onPlanStream = undefined; await context.close(); }
 });
 
-for (const status of ["queued", "failed", "unconfirmed"]) test(`a ${status} Planner steer acknowledged after navigation updates only its own draft`, async () => {
+function plannerConflict(route) {
+  const error = "Planner attempt changed";
+  return route.fulfill({ status: 409, json: { error, errorInfo: { code: "CONFLICT", status: 409, message: error,
+    requestId: route.request().headers()["x-pi-n-request-id"], retryable: false } } });
+}
+
+for (const status of ["queued", "failed", "unconfirmed", "conflict", "foreign", "missing", "unknown"]) test(`a ${status} Planner steer acknowledged after navigation updates only its own draft`, async () => {
   const config = { repository: "/mock/detach", model: "test/model", thinkingLevel: "medium", maxParallel: 2, maxFeedback: 3 };
   const runId = "detached", planningId = "plan";
   const empty = { runId: "", config: null, phase: "draft", originalGoal: "", graph: { nodes: [], edges: [] },
@@ -610,11 +652,23 @@ for (const status of ["queued", "failed", "unconfirmed"]) test(`a ${status} Plan
     const command = new URL(route.request().url()).pathname.slice(5), body = route.request().postDataJSON();
     if (command === "control") {
       assert.equal(body.action, "steer_planner");
+      assert.equal(body.runId, runId);
+      assert.equal(body.planningId, planningId);
+      assert.match(body.requestId, /^[0-9a-f-]{36}$/);
       await gate.promise;
       if (status === "unconfirmed") return route.fulfill({ json: { result: snapshot } });
+      if (status === "conflict") return plannerConflict(route);
+      if (status === "missing") return route.fulfill({ status: 404, json: {
+        error: "Run not found", errorInfo: { code: "RUN_NOT_FOUND", status: 404, message: "Run not found" },
+      } });
+      const owner = { planning_id: status === "foreign" ? "other-attempt" : planningId, request_id: body.requestId };
       snapshot.events.push(
-        { type: "planner_steer_submitted", sequence: 2, timestamp: 2, planning_id: planningId, request_id: body.requestId, instruction: body.instruction },
-        { type: "planner_steer_status", sequence: 3, timestamp: 3, planning_id: planningId, request_id: body.requestId, status });
+        { type: "planner_steer_submitted", sequence: 2, timestamp: 2, ...owner, receipt_in_metadata: true, instruction: body.instruction },
+        { type: "planner_steer_status", sequence: 3, timestamp: 3, ...owner, status: status === "foreign" ? "failed" : status });
+      if (status === "foreign") return route.abort("failed");
+      if (status === "unknown") return route.fulfill({ status: 409, json: {
+        error: "No reply", errorInfo: { code: "OPERATION_OUTCOME_UNKNOWN", status: 409, message: "No reply" },
+      } });
     }
     const results = {
       bootstrap: { config, snapshot: empty, runs: [runId], conversations: fixtureSummaries([snapshot]), dataPath: "/mock" },
@@ -640,12 +694,15 @@ for (const status of ["queued", "failed", "unconfirmed"]) test(`a ${status} Plan
     // Return before the response, so a different composer instance owns the same draft.
     await card.click();
     await expect(input).toHaveValue(instruction);
-    const reply = page.waitForResponse(res => res.url().endsWith("/api/control"));
+    if (status === "conflict") await input.fill("Edited after reopening");
+    const readBack = status === "foreign" || status === "unknown";
+    const reply = page.waitForResponse(res => res.url().endsWith(readBack ? "/api/snapshot" : "/api/control"));
     gate.resolve();
     await (await reply).finished();
-    const expected = status === "failed" ? instruction : "";
+    const expected = status === "failed" || status === "missing" ? instruction : status === "conflict" ? "Edited after reopening" : "";
     await expect(input).toHaveValue(expected);
-    if (status === "unconfirmed") {
+    if (status === "conflict" || status === "missing") await expect(page.locator(".planner-steer-list")).toHaveCount(0);
+    if (status === "unconfirmed" || readBack) {
       await expect(page.locator(".planner-steer-list .chat-bubble-user", { hasText: instruction })).toHaveCount(1);
       await expect(page.locator(".planner-steer-list")).toContainText("Delivery unknown");
       await expect(page.locator(".planner-steer-list .chat-message-queue-btn")).toHaveCount(0);
@@ -657,6 +714,185 @@ for (const status of ["queued", "failed", "unconfirmed"]) test(`a ${status} Plan
     if (status === "queued") await expect(page.locator(".chat-bubble-user", { hasText: instruction })).toHaveCount(1);
     assert.deepEqual(errors, []);
   } finally { gate.resolve(); await context.close(); }
+});
+
+test("a first-launch Planner sends only to its SSE admission and blocks missing or contradictory owners", { timeout: 30_000 }, async () => {
+  const config = { repository: "/mock/admission", model: "test/model", thinkingLevel: "medium", maxParallel: 2, maxFeedback: 3 };
+  const empty = { runId: "", config: null, phase: "draft", originalGoal: "", graph: { nodes: [], edges: [] },
+    nodes: {}, plan: null, executions: [], events: [], approved: false, paused: false, base: "", feedbackCounts: {} };
+  const owner = { runId: "admitted", planningId: "first" };
+  const controls = [], starts = [];
+  let stream;
+  onPlanStream = (body, response) => {
+    starts.push(body);
+    stream = response;
+    stream.writeHead(200, { "Content-Type": "text/event-stream" });
+    stream.flushHeaders();
+  };
+  const { context, page, errors } = await newPage(route => {
+    const command = new URL(route.request().url()).pathname.slice(5), body = route.request().postDataJSON();
+    if (command === "plan_goal_stream") return route.continue();
+    if (command === "control") {
+      controls.push(body);
+      // The first running summary we see is already a different revision,
+      // even though the original SSE connection has not ended.
+      const planning = { runId: owner.runId, planningId: "second", status: "running", roles: {}, planType: "graph" };
+      const result = { ...empty, config, planType: "graph", phase: "planning", originalGoal: "Open Compile",
+        runId: owner.runId, planningId: planning.planningId, planning, events: [
+          { type: "planner_steer_submitted", planning_id: owner.planningId, sequence: 1, timestamp: 1,
+            receipt_in_metadata: true, request_id: body.requestId, instruction: body.instruction },
+          { type: "planner_steer_status", planning_id: owner.planningId, sequence: 2, timestamp: 2, request_id: body.requestId, status: "queued" },
+          { type: "planner_workspace_selected", sequence: 3, timestamp: 3, planning }] };
+      return route.fulfill({ json: { result } });
+    }
+    const results = {
+      bootstrap: { config, snapshot: empty, runs: [], conversations: [], dataPath: "/mock" },
+      snapshot_if_changed: { version: "unchanged", snapshot: null }, list_plannings: [],
+      get_file_changes: fixtureFileChanges(body), repository_status: { repository: config.repository, valid: true },
+      provider_auth: { providers: [{ id: "test", name: "Test", configured: true, methods: [] }], models: [], warning: null },
+    };
+    return route.fulfill({ json: { result: results[command] ?? {} } });
+  });
+  try {
+    await page.goto(origin);
+    await page.locator(".landing-screen").getByRole("button", { name: "Compile", exact: true }).click();
+    const landing = page.locator(".landing-screen textarea");
+    await landing.fill("Open Compile");
+    await landing.press("Enter");
+    const input = page.locator(".pane-bottom-chat textarea");
+    await input.fill("Before admission");
+    await input.press("Enter");
+    const blocked = page.getByText("Planner is starting. Wait a moment before sending another message.", { exact: true });
+    await expect(blocked).toBeVisible();
+    await expect(input).toHaveValue("Before admission");
+    assert.deepEqual(controls, []);
+    await expect.poll(() => starts.length).toBe(1);
+    assert.equal(starts[0].mode, "graph");
+    stream.write("event: run_started\ndata: " + JSON.stringify(owner) + "\n\n");
+    await page.locator('[data-run-id="admitted"]').waitFor();
+    await input.press("Control+Enter");
+    await expect.poll(() => controls.length).toBe(1);
+    await expect(input).toBeEnabled();
+    await expect(input).toHaveValue("");
+    assert.deepEqual(controls[0], { ...owner, requestId: controls[0].requestId, action: "interrupt_steer_planner",
+      instruction: "Before admission", streamingBehavior: "steer", compact: true, detail: "metadata" });
+    assert.match(controls[0].requestId, /^[0-9a-f-]{36}$/);
+    await expect(page.locator(".planner-steer-list")).toHaveCount(0);
+    await input.fill("Conflicting observations");
+    await input.press("Alt+s");
+    await expect(blocked).toBeVisible();
+    await expect(input).toHaveValue("Conflicting observations");
+    assert.equal(controls.length, 1);
+    assert.equal(starts.length, 1);
+    assert.deepEqual(errors, []);
+  } finally { onPlanStream = undefined; stream?.destroy(); await context.close(); }
+});
+
+for (const interrupt of [false, true]) test(`Planner ${interrupt ? "interrupt" : "ordinary"} steer keeps its click owner across delayed conversion and transport`, { timeout: 45_000 }, async () => {
+  const config = { repository: "/mock/queue-race", model: "test/model", thinkingLevel: "medium", maxParallel: 2, maxFeedback: 3 };
+  const runId = "queue-race";
+  const empty = { runId: "", config: null, phase: "draft", originalGoal: "", graph: { nodes: [], edges: [] },
+    nodes: {}, plan: null, executions: [], events: [], approved: false, paused: false, base: "", feedbackCounts: {} };
+  const running = (planningId, sequence, events = []) => {
+    const planning = { runId, planningId, status: "running", roles: {}, createdAt: sequence, planType: "graph", repository: config.repository };
+    return { ...empty, runId, config, planType: "graph", originalGoal: "Existing Compile", phase: "planning", planningId, planning,
+      events: [...events, { type: "planner_workspace_selected", sequence, timestamp: sequence, planning }] };
+  };
+  let current = running("A", 1);
+  const controls = [], launches = [], replay = Promise.withResolvers();
+  const { context, page, errors } = await newPage(async route => {
+    const command = new URL(route.request().url()).pathname.slice(5), body = route.request().postDataJSON();
+    if (command === "plan_goal_stream") { launches.push(body); return route.abort(); }
+    if (command === "control") {
+      controls.push(body);
+      if (controls.length === 1) return plannerConflict(route);
+      await replay.promise;
+      // The replay and its mandatory refresh both project C, but B owns the receipt.
+      return route.fulfill({ headers: { "x-pi-n-replayed": "1" }, json: { result: current } });
+    }
+    const output = assistant("VIEWING " + body.planningId), size = Buffer.byteLength(output);
+    const results = {
+      bootstrap: { config, snapshot: empty, runs: [runId], conversations: fixtureSummaries([current]), dataPath: "/mock" },
+      snapshot: current, history: current, snapshot_if_changed: { version: current.planningId, snapshot: current },
+      get_planning_output: { planningId: body.planningId, role: "planner", content: body.offset ? "" : output,
+        startOffset: body.offset ?? 0, nextOffset: size, totalBytes: size, complete: true, running: true },
+      get_file_changes: fixtureFileChanges(body), repository_status: { repository: config.repository, valid: true },
+      list_plannings: [], provider_auth: { providers: [], models: [], warning: null },
+    };
+    await route.fulfill({ json: { result: results[command] ?? {} } });
+  });
+  try {
+    await context.addInitScript(() => localStorage.setItem("pi_n_streaming_behavior_v1", "followUp"));
+    await page.goto(origin);
+    await page.locator('[data-run-id="queue-race"]').click();
+    const input = page.locator(".pane-bottom-chat textarea");
+    const view = id => page.locator(".planning-activity").getByText("VIEWING " + id, { exact: true }).waitFor();
+    await view("A");
+    const original = "  Only this attempt  ";
+    const data = "R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==";
+    await input.fill(original);
+    await page.locator(".pane-bottom-chat input[type=file]").setInputFiles({
+      name: "proof.gif", mimeType: "image/gif", buffer: Buffer.from(data, "base64"),
+    });
+    const preview = page.locator('.prompt-box-preview-img[alt="proof.gif"]');
+    await expect(preview).toHaveCount(1);
+    // Delay the real image conversion, not the submit callback. Record which
+    // UUIDs existed before the first read, independently of HTTP correlation.
+    await page.evaluate(() => {
+      const read = FileReader.prototype.readAsDataURL, uuid = crypto.randomUUID.bind(crypto);
+      const issued = [];
+      crypto.randomUUID = () => { const id = uuid(); issued.push(id); return id; };
+      FileReader.prototype.readAsDataURL = function(file) {
+        if (file.name !== "proof.gif") return read.call(this, file);
+        FileReader.prototype.readAsDataURL = read;
+        crypto.randomUUID = uuid;
+        window.idsAtRead = issued;
+        window.convert = () => read.call(this, file);
+      };
+    });
+    const send = () => interrupt ? input.press("Alt+s") : page.locator(".pane-bottom-chat .prompt-box-send-btn").click();
+    await send();
+    await page.waitForFunction(() => !!window.convert);
+    current = running("B", 2, current.events);
+    await view("B");
+    assert.equal(controls.length, 0);
+    await page.evaluate(() => window.convert());
+    await expect(page.locator(".floating-error-banner")).toContainText("Planner attempt changed");
+    await expect(input).toBeEnabled();
+    await expect(input).toHaveValue(original);
+    await expect(preview).toHaveCount(1);
+    await expect(page.locator(".planner-steer-list")).toHaveCount(0);
+    assert.equal(controls.length, 1);
+    const first = controls[0];
+    assert.match(first.requestId, /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
+    assert.ok((await page.evaluate(() => window.idsAtRead)).includes(first.requestId));
+    assert.deepEqual(first, { action: interrupt ? "interrupt_steer_planner" : "steer_planner", runId, planningId: "A",
+      requestId: first.requestId, instruction: original.trim(), streamingBehavior: interrupt ? "steer" : "followUp",
+      images: [{ type: "image", mimeType: "image/gif", name: "proof.gif", data }], compact: true, detail: "metadata" });
+
+    // A new explicit submission is the only thing allowed to address B.
+    await send();
+    await expect.poll(() => controls.length).toBe(2);
+    await expect(page.locator(".planner-steer-entry.submitting")).toHaveCount(1);
+    const second = controls[1];
+    assert.notEqual(second.requestId, first.requestId);
+    assert.deepEqual(second, { ...first, planningId: "B", requestId: second.requestId });
+    current = running("C", 5, [...current.events,
+      { type: "planner_steer_submitted", sequence: 3, timestamp: 3, planning_id: "B", request_id: second.requestId,
+        receipt_in_metadata: true, instruction: second.instruction, images: second.images },
+      { type: "planner_steer_status", sequence: 4, timestamp: 4, planning_id: "B", request_id: second.requestId, status: "queued" }]);
+    await view("C");
+    await expect(page.locator(".planner-steer-list")).toHaveCount(0);
+    replay.resolve();
+    await expect(input).toBeEnabled();
+    await expect(input).toHaveValue("");
+    await expect(preview).toHaveCount(0);
+    await expect(page.locator(".chat-bubble-user", { hasText: original.trim() })).toHaveCount(0);
+    await expect(page.locator(".floating-error-banner")).toHaveCount(0);
+    assert.equal(controls.length, 2);
+    assert.deepEqual(launches, []);
+    assert.deepEqual(errors, []);
+  } finally { replay.resolve(); await context.close(); }
 });
 
 test("Planner shows generated tools immediately and moves a queued steer only when Pi consumes it", { timeout: 45_000 }, async () => {
@@ -672,7 +908,7 @@ test("Planner shows generated tools immediately and moves a queued steer only wh
   onPlanStream = (_body, res) => {
     stream = res;
     res.writeHead(200, { "Content-Type": "text/event-stream", "Cache-Control": "no-cache", Connection: "keep-alive" });
-    res.write(`event: run_started\ndata: ${JSON.stringify({ runId: initial.runId })}\n\n`);
+    res.write(`event: run_started\ndata: ${JSON.stringify({ runId: initial.runId, planningId: "new-plan" })}\n\n`);
     res.write(`event: route_decision\ndata: ${JSON.stringify({ planType: "graph" })}\n\n`);
     emit({ type: "message_start", message: { role: "assistant", content: [] } });
     emit({ type: "message_update", assistantMessageEvent: { type: "toolcall_start", contentIndex: 0, id: "tool-one", toolName: "bash" } });
@@ -708,9 +944,12 @@ test("Planner shows generated tools immediately and moves a queued steer only wh
         assert.equal(body.action, "steer_planner");
         requestId = body.requestId;
         assert.match(requestId, /^[0-9a-f-]{36}$/);
-        snapshot = { ...initial, planning: { planningId: "new-plan", status: "running", roles: {}, createdAt: 2 },
+        assert.equal(body.runId, initial.runId);
+        assert.equal(body.planningId, "new-plan", "the committed old graph does not own the live revision");
+        snapshot = { ...initial, planningId: "new-plan",
+          planning: { runId: initial.runId, planningId: "new-plan", status: "running", roles: {}, createdAt: 2 },
           events: [...initial.events,
-            { type: "planner_steer_submitted", sequence: 2, timestamp: 2, planning_id: "new-plan", request_id: requestId, instruction: body.instruction },
+            { type: "planner_steer_submitted", sequence: 2, timestamp: 2, planning_id: "new-plan", receipt_in_metadata: true, request_id: requestId, instruction: body.instruction },
             { type: "planner_steer_status", sequence: 3, timestamp: 3, planning_id: "new-plan", request_id: requestId, status: "queued" }] };
         result = snapshot; break;
       }
@@ -839,7 +1078,7 @@ test("first-turn Planner handoff fills behind the live stream so a progress-only
   const totalBytes = olderBytes.length + tailBytes.length;
   onPlanStream = (_body, res) => {
     res.writeHead(200, { "Content-Type": "text/event-stream", Connection: "keep-alive" });
-    res.write(`event: run_started\ndata: ${JSON.stringify({ runId: done.runId })}\n\n`);
+    res.write(`event: run_started\ndata: ${JSON.stringify({ runId: done.runId, planningId: done.planningId })}\n\n`);
     for (const text of rows) {
       res.write(`event: planner\ndata: ${JSON.stringify({ event: { type: "message_start", message: { role: "assistant", content: [] } } })}\n\n`);
       res.write(`event: planner\ndata: ${JSON.stringify({ event: { type: "message_update", assistantMessageEvent: { type: "text_delta", delta: text } } })}\n\n`);

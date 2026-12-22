@@ -3,7 +3,7 @@
 import React from "react";
 import type { CustomLandingBackground, LandingBackground } from "@/services/displayPreferences";
 import { backgroundSandbox, buildCustomCodeBackgroundDocument } from "@/services/customBackground";
-import { isTauriDesktop } from "@/services/apiBase";
+import { isTauriDesktop } from "@/services/desktopPlatform";
 import { GlslShaderCanvas } from "./GlslShaderCanvas";
 import "./floating-paths.css";
 

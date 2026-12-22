@@ -88,6 +88,7 @@ after(async () => {
 
 async function setupContext({
   tauriMode = false,
+  supportsEvents = true,
   platformOverride = null,
   initialBackendResult = null,
   initialHostPreflight = null,
@@ -169,6 +170,7 @@ async function setupContext({
       };
       window.__TEST_TAURI__ = {
         invokedCommands,
+        notifications: [],
         autostart: autostartState,
         keepAwake: { enabled: false, failRead: false, failWrite: false },
         setAutostart(patch) {
@@ -294,6 +296,10 @@ async function setupContext({
             autostartState.enabled = false;
             return Promise.resolve(null);
           }
+          if (cmd === "send_desktop_notification") {
+            window.__TEST_TAURI__.notifications.push(args);
+            return Promise.resolve(true);
+          }
           if (cmd === "take_pending_notification_click") {
             return Promise.resolve(null);
           }
@@ -335,13 +341,14 @@ async function setupContext({
       await route.fulfill({ status: 204, headers: corsHeaders });
       return;
     }
+    if (supportsEvents) corsHeaders["X-Pi-N-Events"] = "1";
     const parsed = new URL(url);
     const command = parsed.pathname.slice(5);
     requests.push({ url, origin: parsed.origin, pathname: parsed.pathname, command });
     if (command === "save_config" && saveConfigError) {
       await route.fulfill({
         status: 500,
-        headers: { ...corsHeaders, "X-Pi-N-Events": "1" },
+        headers: corsHeaders,
         json: { error: saveConfigError },
       });
       return;
@@ -363,7 +370,7 @@ async function setupContext({
     };
     await route.fulfill({
       status: 200,
-      headers: { ...corsHeaders, "X-Pi-N-Events": "1" },
+      headers: corsHeaders,
       json: { result: defaults[command] ?? null },
     });
   });
@@ -743,6 +750,34 @@ test("Windows layout focus does not leave a full-workbench frame after Enter", a
   }
 });
 
+test("desktop Retry replaces the automatic bootstrap backoff before the first successful load", async () => {
+  const { context, page, requests, pageErrors } = await setupContext({
+    tauriMode: true, initialBackendResult: { kind: "error", error: "backend initializing" },
+  });
+  try {
+    await page.clock.install();
+    await page.clock.pauseAt(Date.now() + 1_000);
+    await page.goto(origin, { waitUntil: "domcontentloaded" });
+    const banner = page.getByTestId("desktop-backend-status");
+    await banner.waitFor();
+    assert.equal(requests.length, 0);
+    await page.evaluate(() => window.__TEST_TAURI__.setNextResult({ kind: "pending" }));
+    await banner.getByRole("button", { name: "Retry" }).click();
+    await banner.waitFor({ state: "hidden" });
+    // Advance through the abandoned bootstrap's delay while Retry still owns IPC.
+    await page.clock.fastForward(1_000);
+    assert.equal(requests.length, 0);
+    const first = "http://127.0.0.1:45130";
+    await page.evaluate(url => window.__TEST_TAURI__.resolvePending(url), first);
+    await page.waitForFunction(() => localStorage.getItem("pi_n_data_path") === "/mock/desktop-data");
+    await page.clock.runFor(100);
+    assert.deepEqual(requests.filter(r => r.command === "bootstrap").map(r => r.origin), [first]);
+    assert.equal(await page.evaluate(() => window.__TEST_TAURI__.invokedCommands.filter(cmd => cmd === "backend_url").length), 2);
+    assert.deepEqual(await page.evaluate(() => window.__TEST_EVENT_SOURCES__.map(es => es.url)), [first + "/api/events"]);
+    assert.deepEqual(pageErrors, []);
+  } finally { await context.close(); }
+});
+
 test("Tauri mode surfaces closed backend feedback with Retry recovery and reconnects SSE to a rotated backend URL", async () => {
   const firstOrigin = "http://127.0.0.1:45124";
   const rotatedOrigin = "http://127.0.0.1:45125";
@@ -817,6 +852,89 @@ test("Tauri mode surfaces closed backend feedback with Retry recovery and reconn
   } finally {
     await context.close();
   }
+});
+
+test("desktop Retry alone does not advertise SSE on a polling-only backend", async () => {
+  const { context, page, pageErrors } = await setupContext({
+    tauriMode: true, initialBackendResult: { kind: "ok", value: origin }, supportsEvents: false,
+  });
+  try {
+    await page.goto(origin, { waitUntil: "networkidle" });
+    assert.equal(await page.evaluate(() => window.__TEST_EVENT_SOURCES__.length), 0);
+    await page.route("**/api/snapshot", route => route.abort(), { times: 1 });
+    await page.evaluate(() => window.__TEST_TAURI__.setNextResult({ kind: "error", error: "backend already shut down" }));
+    const card = page.locator(`[data-run-id="${fast.runId}"]`);
+    await card.click();
+    const banner = page.getByTestId("desktop-backend-status");
+    await banner.waitFor();
+    await page.evaluate(value => window.__TEST_TAURI__.setNextResult({ kind: "ok", value }), origin);
+    await banner.getByRole("button", { name: "Retry" }).click();
+    await banner.waitFor({ state: "hidden" });
+    const loaded = page.waitForResponse("**/api/snapshot");
+    await card.click();
+    await loaded;
+    assert.equal(await page.evaluate(() => window.__TEST_EVENT_SOURCES__.length), 0);
+    assert.deepEqual(pageErrors, []);
+  } finally { await context.close(); }
+});
+
+test("desktop Retry after bootstrap retires pending notification output and keeps fresh SSE callbacks", async () => {
+  const { context, page, pageErrors } = await setupContext({
+    tauriMode: true, initialBackendResult: { kind: "ok", value: origin },
+  });
+  const blocked = Promise.withResolvers();
+  const { runId } = fast;
+  let sequence = 1, bootstraps = 0;
+  try {
+    await page.route("**/api/bootstrap", route => {
+      bootstraps++;
+      return route.fulfill({ headers: { "X-Pi-N-Events": "1" }, json: { result: { ...bootstrap, snapshot: empty,
+        conversations: [{ ...bootstrap.conversations[0], phase: "running", hasActiveExecutions: true }] } } });
+    });
+    await page.route("**/api/conversation_revisions", route => route.fulfill({ json: { result: [sequence] } }));
+    await page.route("**/api/snapshot_if_changed", route => {
+      const id = "task-" + sequence;
+      const snapshot = { ...fast, planType: "serial",
+        events: [{ type: "finished", execution_id: id, sequence, timestamp: sequence }],
+        executions: [{ id, node: "task", status: "completed", startedAt: 0, completedAt: sequence, output: "" }] };
+      return route.fulfill({ json: { result: { version: String(sequence), snapshot, activity: [] } } });
+    });
+    await page.route("**/api/get_execution_output", async route => {
+      const { executionId } = route.request().postDataJSON();
+      if (executionId === "task-1") await blocked.promise;
+      const content = JSON.stringify({ type: "message_end", message: { role: "assistant",
+        content: [{ type: "text", text: executionId }] } }) + "\n";
+      await route.fulfill({ json: { result: { runId, executionId, content, startOffset: 0,
+        nextOffset: content.length, totalBytes: content.length, complete: true, status: "completed" } } });
+    });
+    const first = page.waitForRequest("**/api/get_execution_output");
+    await page.goto(origin, { waitUntil: "domcontentloaded" });
+    const held = await first;
+    await page.evaluate(() => {
+      window.__TEST_TAURI__.setNextResult({ kind: "error", error: "backend already shut down" });
+      window.__TEST_EVENT_SOURCES__.at(-1).onerror({});
+    });
+    const retry = page.getByTestId("desktop-backend-status").getByRole("button", { name: "Retry" });
+    await retry.waitFor();
+    await page.evaluate(value => window.__TEST_TAURI__.setNextResult({ kind: "ok", value }), origin);
+    await retry.click();
+    await page.waitForFunction(() => window.__TEST_EVENT_SOURCES__.at(1)?.readyState === 1);
+    blocked.resolve();
+    await (await held.response())?.finished();
+    await page.evaluate(() => new Promise(requestAnimationFrame));
+    assert.deepEqual(await page.evaluate(() => window.__TEST_TAURI__.notifications), []);
+    sequence++;
+    await page.evaluate(runId => {
+      const source = window.__TEST_EVENT_SOURCES__[1];
+      for (const listener of source._listeners.get("snapshot_changed")) {
+        listener({ data: JSON.stringify({ runId, version: "2" }) });
+      }
+    }, runId);
+    await page.waitForFunction(() => window.__TEST_TAURI__.notifications.some(item => item.body === "task-2"));
+    assert.deepEqual(await page.evaluate(() => window.__TEST_TAURI__.notifications.map(item => item.body)), ["task-2"]);
+    assert.equal(bootstraps, 1, "post-bootstrap Retry must not reinitialize the workspace");
+    assert.deepEqual(pageErrors, []);
+  } finally { blocked.resolve(); await context.close(); }
 });
 
 test("first launch displays actionable Git / Xcode Command Line Tools diagnostic when host Git is absent and clears after Re-check", async () => {
@@ -1304,6 +1422,7 @@ for (const [platform, uaPlatform] of [["MacIntel", "macOS"], ["Win32", "Windows"
       await open.click();
       const alert = page.locator('.autostart-settings [role="alert"]');
       await alert.waitFor();
+      assert.match(await alert.innerText(), /Could not read or change the keep-screen-on setting/);
       assert.equal(await toggle.isDisabled(), true);
       await page.evaluate(() => { window.__TEST_TAURI__.keepAwake.failRead = false; });
       await alert.getByRole("button", { name: "Retry" }).click();
@@ -1312,7 +1431,8 @@ for (const [platform, uaPlatform] of [["MacIntel", "macOS"], ["Win32", "Windows"
       assert.equal(await page.evaluate(() => window.__TEST_TAURI__.invokedCommands.filter(cmd => cmd === "set_keep_awake").length), 1);
       await page.evaluate(() => { window.__TEST_TAURI__.keepAwake.failWrite = true; });
       await toggle.click();
-      await page.locator('.autostart-settings [role="alert"]').waitFor();
+      await alert.waitFor();
+      assert.match(await alert.innerText(), /Could not read or change the keep-screen-on setting/);
       assert.equal(await toggle.isChecked(), true);
       await page.evaluate(() => { window.__TEST_TAURI__.keepAwake.failWrite = false; });
       await toggle.uncheck();

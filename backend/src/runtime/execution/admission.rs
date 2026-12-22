@@ -13,7 +13,6 @@ pub(super) struct Request<'a> {
     pub parents: Vec<String>,
     pub pipelined: bool,
     pub feedback_undelivered: bool,
-    pub source_direct: bool,
     pub materialize_source: bool,
 }
 
@@ -35,6 +34,7 @@ pub(super) struct Recovery<'a> {
     pub input_mode: InputPlan,
     pub source: InputSource,
     pub recover_input: bool,
+    pub edit_seal: Option<[u8; 20]>,
 }
 
 impl<'a> Recovery<'a> {
@@ -50,8 +50,18 @@ pub(super) struct Location {
     pub lineage: Vec<String>,
 }
 
+/// File and environment provenance, independent of the Pi conversation.
+/// A released checkout contributes neither its layout nor its before snapshot.
+#[derive(Clone, Copy)]
+pub(super) enum WorkspaceInput<'a> {
+    CurrentSource,
+    Previous(&'a Execution),
+    Terminal(&'a Execution),
+    Dependencies,
+}
+
 pub(super) struct Workspace<'a> {
-    pub shared_terminal: Option<&'a Execution>,
+    pub input: WorkspaceInput<'a>,
     pub feedback: Option<FeedbackWorkspace>,
     pub plan: WorkspacePlan<Execution>,
     pub copy_from: Option<String>,
@@ -109,26 +119,19 @@ impl Runtime {
         };
         let (execution, session, config) =
             self.bind_execution(&request, &recovery, location, &workspace);
-        let workspace_resume = recovery.workspace_resume();
         let input = self.bind_node_input(
             node,
             recovery.input_mode,
             recovery.source,
             recovery.recover_input,
         )?;
-        let store = if request.target == DispatchTarget::SharedSource {
+        let source_direct = matches!(workspace.plan, WorkspacePlan::Source);
+        let store = if source_direct {
             None
         } else {
             self.environments()?
         };
-        let environment = match self.select_environment(
-            &request,
-            &execution,
-            &workspace,
-            recovery.resume,
-            workspace_resume,
-            store,
-        ) {
+        let environment = match self.select_environment(&request, &execution, &workspace, store) {
             Ok(choice) => choice,
             Err(error) => return Ok(Admission::Blocked(error)),
         };
@@ -150,7 +153,7 @@ impl Runtime {
             },
             run_id: self.state.run_id.clone(),
             parent_heads,
-            require_parent_heads: request.target == DispatchTarget::Private
+            require_parent_heads: !source_direct
                 && (!state.feedback_inputs.is_empty() || self.has_private_input(&request.parents)),
             config,
             task: input.task,
@@ -176,7 +179,10 @@ impl Runtime {
                 _ => None,
             },
             copy_from_workspace: workspace.copy_from,
-            history_edit: state.edit_execution_id.is_some(),
+            // A preflight-only replacement still needs its dependency heads.
+            history_edit: state.edit_execution_id.is_some()
+                && !matches!(workspace.input, WorkspaceInput::Dependencies),
+            edit_seal: recovery.edit_seal,
             feedback_source: state.pending_intent() == TurnIntent::Graph
                 && self
                     .state
@@ -185,8 +191,8 @@ impl Runtime {
                     .iter()
                     .any(|edge| edge.feedback && edge.from == node.id),
             feedback_delivery_id,
-            materialize_source: workspace.materialize && !request.source_direct,
-            source_direct: request.source_direct,
+            materialize_source: workspace.materialize,
+            source_direct,
             expected_source_head: workspace.source_head,
             environment_input: environment.selected,
             environment_sources: environment.sources,

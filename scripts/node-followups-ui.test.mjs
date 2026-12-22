@@ -409,7 +409,7 @@ for (const planType of ["graph", "serial"]) {
 
 // Hold each write until the test supplies the server's receipt. In particular
 // a successful Stop, terminal drain and delivery evidence are independent.
-async function stopFixture(t, { direct = false, nodes = ["task"], merger } = {}) {
+async function stopFixture(t, { direct = false, nodes = ["task"], merger, behavior } = {}) {
   const config = { repository: "/a", model: "test/old", thinkingLevel: "medium", maxParallel: 3, maxFeedback: 0, autoApprove: false };
   const attempt = (node, id) => ({ id, node, status: "running", revision: 1, attempt: 1, sessionId: id,
     worktree: "/a", before: "", after: null, startedAt: 1, completedAt: null, output: "" });
@@ -453,6 +453,7 @@ async function stopFixture(t, { direct = false, nodes = ["task"], merger } = {})
   const context = await ui.browser.newContext({ viewport: { width: 1280, height: 900 }, locale: "en-US", reducedMotion: "reduce" });
   t.after(() => context.close());
   await context.addInitScript(() => localStorage.setItem("pi_n_language_v1", "en"));
+  if (behavior) await context.addInitScript(value => localStorage.setItem("pi_n_streaming_behavior_v1", value), behavior);
   await context.route("**/api/*", async route => {
     const command = new URL(route.request().url()).pathname.slice(5), body = route.request().postDataJSON();
     let result;
@@ -486,7 +487,279 @@ async function stopFixture(t, { direct = false, nodes = ["task"], merger } = {})
   const interrupt = () => page.getByRole("button", { name: "Click to interrupt execution", exact: true }).click();
   const draft = value => page.waitForFunction(value => document.querySelector(".pane-bottom-chat textarea")?.value === value, value);
   await page.goto(ui.origin, { waitUntil: "networkidle" });
-  return { current, page, open, interrupt, composer, draft, steer, receipt, stopped, withdraw, controls, recoveries, errors };
+  return { current, page, open, interrupt, composer, draft, event, steer, receipt, stopped, withdraw, controls, recoveries, errors };
+}
+
+const proof = { type: "image", mimeType: "image/gif", name: "proof.gif", data: "R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==" };
+
+async function holdImageRead(page) {
+  await page.locator(".prompt-box-container input[type=file]").setInputFiles({
+    name: proof.name, mimeType: proof.mimeType, buffer: Buffer.from(proof.data, "base64"),
+  });
+  const preview = page.locator('.prompt-box-preview-img[alt="proof.gif"]');
+  await preview.waitFor();
+  // Pause real conversion before onSubmit, not a mock of the send handler.
+  await page.evaluate(() => {
+    const read = FileReader.prototype.readAsDataURL, uuid = crypto.randomUUID.bind(crypto);
+    const ids = [];
+    crypto.randomUUID = () => { const id = uuid(); ids.push(id); return id; };
+    FileReader.prototype.readAsDataURL = function(file) {
+      if (file.name !== "proof.gif") return read.call(this, file);
+      FileReader.prototype.readAsDataURL = read;
+      crypto.randomUUID = uuid;
+      window.idsBeforeConversion = ids;
+      window.convert = () => new Promise(resolve => {
+        this.addEventListener("loadend", () => resolve(), { once: true });
+        read.call(this, file);
+      });
+    };
+  });
+  return preview;
+}
+
+function watchAttempts(page, current) {
+  return page.route("**/api/snapshot_if_changed", route =>
+    route.fulfill({ json: { result: { version: String(current.events.length), snapshot: current } } }));
+}
+
+test("navigation retires conversion before the retained Home composer can launch a turn", { timeout: 30_000 }, async t => {
+  const { current, page, open, composer, controls, errors } = await stopFixture(t, { direct: true });
+  const home = page.locator(".landing-screen textarea");
+  await home.fill("Home draft");
+  const preview = await holdImageRead(page);
+  await home.press("Enter");
+  await page.waitForFunction(() => !!window.convert);
+  // Hold navigation itself: Home is still mounted, but no longer owns Send.
+  let pending;
+  await page.route("**/api/snapshot", route => {
+    if (route.request().postDataJSON().withVersion) pending = route;
+    else return route.fallback();
+  });
+  await open();
+  await waitFor(() => !!pending);
+  await page.evaluate(() => window.convert());
+  await pending.fulfill({ json: { result: current } });
+  await composer.fill("Direct draft");
+  await page.getByRole("button", { name: "New conversation", exact: true }).click();
+  await home.waitFor();
+  assert.equal(await home.inputValue(), "Home draft");
+  assert.equal(await preview.count(), 1);
+  assert.equal(controls.length, 0);
+  assert.deepEqual(errors, []);
+});
+
+for (const direct of [true, false]) for (const interrupt of [false, true]) {
+  test(`${direct ? "Direct" : "Node"} ${interrupt ? "interrupt" : "ordinary"} steer pins its click through conversion and dispatch`, { timeout: 45_000 }, async t => {
+    // The real task and the Merger share a wire name, never an execution.
+    const node = direct ? "task" : "merge:task";
+    const { current, page, open, composer, draft, event, controls, recoveries, errors } =
+      await stopFixture(t, { behavior: "followUp", ...(direct ? { direct } : { nodes: ["task", node], merger: node }) });
+    const a = current.executions.at(-1);
+    await watchAttempts(page, current);
+    await open();
+    if (!direct) await page.locator('[data-node-id="merge:task"]').click();
+    const original = "  /literal message for this attempt  ";
+    await composer.fill(original);
+    const preview = await holdImageRead(page);
+    const send = () => interrupt ? composer.press("Alt+s") : page.locator(".pane-bottom-chat .prompt-box-send-btn").click();
+    await send();
+    await page.waitForFunction(() => !!window.convert);
+    const replace = async (previous, id) => {
+      Object.assign(previous, { status: "completed", completedAt: current.events.length + 1 });
+      event("completed", { execution_id: previous.id, node });
+      const next = { ...previous, id, attempt: previous.attempt + 1, status: "running", startedAt: previous.completedAt + 1, completedAt: null };
+      current.executions.push(next);
+      event("started", { execution: { ...next }, message_sequences: [] });
+      await page.locator(`[data-execution-id="${id}"]`).waitFor({ state: "attached" });
+      return next;
+    };
+    const b = await replace(a, "worker-B");
+    assert.equal(controls.length, 0);
+    await page.evaluate(() => window.convert());
+    await waitFor(() => controls.length === 1);
+    const [first] = controls;
+    assert.match(first.body.requestId, /^[0-9a-f-]{36}$/);
+    assert.ok((await page.evaluate(() => window.idsBeforeConversion)).includes(first.body.requestId));
+    assert.deepEqual(first.body, {
+      action: interrupt ? "interrupt_steer" : "steer", runId: current.runId, node, executionId: a.id,
+      requestId: first.body.requestId, instruction: original.trim(), literalSlash: true,
+      streamingBehavior: interrupt ? "steer" : "followUp", images: [proof], compact: true, detail: "metadata",
+    });
+    await first.route.fulfill({ status: 409, json: { error: "Execution changed" } });
+    await page.getByRole("alert").filter({ hasText: "Execution changed" }).waitFor();
+    await draft(original);
+    assert.equal(await preview.count(), 1);
+    assert.equal(await page.locator(".chat-message-row.user", { hasText: original.trim() }).count(), 0);
+    assert.equal(await page.locator(".chat-message-queue-btn").count(), 0);
+
+    // Only a fresh gesture may target B. An unknown result is not permission to retry on C.
+    await send();
+    await waitFor(() => controls.length === 2);
+    const second = controls[1];
+    assert.notEqual(second.body.requestId, first.body.requestId);
+    assert.deepEqual(second.body, { ...first.body, executionId: b.id, requestId: second.body.requestId });
+    await replace(b, "worker-C");
+    await second.route.fulfill({ status: 409, json: { error: "lost receipt", errorInfo: {
+      code: "OPERATION_OUTCOME_UNKNOWN", status: 409, retryable: false, message: "lost receipt" } } });
+    await page.getByRole("alert").filter({ hasText: "Delivery unknown" }).waitFor();
+    await preview.waitFor({ state: "detached" });
+    await draft("");
+    await composer.press("Alt+s");
+    assert.equal(await page.locator(".chat-message-queue-btn").count(), 0);
+    assert.equal(controls.length, 2);
+    assert.equal(recoveries.length, 0);
+    assert.deepEqual(errors, []);
+  });
+}
+
+test("a named planner task rechecks live slash input and retires its catalog on same-session retry", async t => {
+  const { page, current, open, event, composer, controls, recoveries: calls, errors } =
+    await stopFixture(t, { nodes: ["planner"] });
+  const standalone = [];
+  await page.route("**/api/extension_command", route => {
+    standalone.push(route.request().postDataJSON());
+    return route.fulfill({ json: { result: { instance: "standalone", commands: [] } } });
+  });
+  await watchAttempts(page, current);
+  await open();
+  await page.locator('[data-node-id="planner"]').click();
+  await composer.fill("/");
+  await waitFor(() => calls.length === 1);
+  await calls[0].reply({ instance: "A", commands: [] });
+  const paint = () => page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+  await paint();
+  // A negative menu cache is not authorization to send a private prompt.
+  await composer.fill("/inspect private");
+  await page.locator(".pane-bottom-chat .prompt-box-send-btn").click();
+  await waitFor(() => calls.length > 1 || controls.length > 0);
+  assert.equal(controls.length, 0);
+  const [a] = current.executions;
+  Object.assign(a, { status: "completed", completedAt: 2 });
+  event("completed", { execution_id: a.id, node: a.node });
+  const b = { ...a, id: "B", status: "running", startedAt: 3, completedAt: null, attempt: 2 };
+  current.executions.push(b);
+  event("started", { execution: b, message_sequences: [] });
+  await page.locator('[data-execution-id="B"]').waitFor({ state: "attached" });
+  await calls[1].reply({ instance: "A", commands: [{ name: "inspect", source: "extension" }] });
+  await paint();
+  assert.equal(await composer.inputValue(), "/inspect private");
+  assert.equal(await composer.isEnabled(), true);
+  assert.deepEqual(calls.map(({ body }) => [body.operation, body.runId, body.node, body.executionId, body.planningId]),
+    Array(2).fill(["catalog", current.runId, "planner", a.id, undefined]));
+  assert.deepEqual(standalone, []);
+  assert.equal(controls.length, 0);
+  assert.deepEqual(errors, []);
+});
+
+test("a lost steer response returns only a proven rejection to the exact submitted draft", async t => {
+  const { current, page, open, composer, steer, controls, recoveries, errors } =
+    await stopFixture(t, { nodes: ["planner"] });
+  await open();
+  await page.locator('[data-node-id="planner"]').click();
+  const original = "  preserve\nthis draft  ";
+  await composer.fill(original);
+  const preview = await holdImageRead(page);
+  await composer.press("Enter");
+  await page.waitForFunction(() => !!window.convert);
+  await page.evaluate(() => window.convert());
+  await waitFor(() => controls.length === 1);
+  const [first] = controls;
+  assert.equal(first.body.executionId, "exec-planner");
+  assert.equal(first.body.planningId, undefined);
+  assert.deepEqual(first.body.images, [proof]);
+  steer(current.executions[0], original.trim(), "failed", first.body.requestId, [proof]);
+  await first.route.abort();
+  const busy = page.locator('.pane-bottom-chat .prompt-box-send-btn[aria-busy="true"]');
+  await busy.waitFor({ state: "detached" });
+  assert.equal(await composer.inputValue(), original);
+  assert.equal(await preview.count(), 1);
+  await composer.press("Control+Enter");
+  await waitFor(() => controls.length === 2);
+  const second = controls[1];
+  assert.notEqual(second.body.requestId, first.body.requestId);
+  assert.equal(second.body.action, "interrupt_steer");
+  assert.deepEqual(second.body.images, [proof]);
+  steer(current.executions[0], original.trim(), "queued", second.body.requestId, [proof]);
+  await second.route.abort();
+  await busy.waitFor({ state: "detached" });
+  assert.equal(await composer.inputValue(), "");
+  assert.equal(await preview.count(), 0);
+  assert.equal(controls.length, 2);
+  assert.equal(recoveries.length, 0);
+  assert.deepEqual(errors, []);
+});
+
+for (const merger of [false, true]) {
+  test(`a live ${merger ? "Merger" : "Direct"} click cannot become a continuation when the writer settles`, { timeout: 30_000 }, async t => {
+    const { current, page, open, composer, draft, event, controls, errors } = await stopFixture(t, merger
+      ? { nodes: ["task", "merge:task"], merger: "merge:task" } : { direct: true });
+    const [a] = merger ? current.mergers : current.executions;
+    await watchAttempts(page, current);
+    await open();
+    if (merger) await page.locator('.task-node[data-card-id="merger:task"]').click();
+    await composer.fill("For the live writer");
+    const preview = await holdImageRead(page);
+    await composer.press("Control+Enter");
+    await page.waitForFunction(() => !!window.convert);
+    Object.assign(a, { status: "failed", completedAt: 12 });
+    if (!merger) current.nodes[a.node].status = "failed";
+    event(merger ? "merger_failed" : "failed", { execution_id: a.id, node: a.node, error: "settled" });
+    await page.locator('.pane-bottom-chat textarea[placeholder="Type..."]').waitFor();
+    await page.evaluate(() => window.convert());
+    await waitFor(() => controls.length === 1);
+    const [send] = controls;
+    assert.deepEqual([send.body.action, send.body.node, send.body.executionId], ["interrupt_steer", a.node, a.id]);
+    await send.route.fulfill({ status: 409, json: { error: "Writer settled" } });
+    await draft("For the live writer");
+    assert.equal(await preview.count(), 1);
+    await composer.press("Enter");
+    await waitFor(() => controls.length === 2);
+    const next = controls[1];
+    assert.deepEqual([next.body.action, next.body.node, next.body.executionId],
+      [merger ? "continue_merger" : "intervene", a.node, merger ? a.id : undefined]);
+    assert.equal(next.body.streamingBehavior, undefined);
+    assert.deepEqual(next.body.images, [proof]);
+    await next.route.fulfill({ status: 409, json: { error: "Explicit retry rejected" } });
+    await draft("For the live writer");
+    assert.deepEqual(errors, []);
+  });
+}
+
+for (const planner of [false, true]) {
+  test(`a pending ${planner ? "Planner revision" : "task message"} never upgrades to a newly active steer`, { timeout: 30_000 }, async t => {
+    const { current, page, open, composer, event, controls, errors } = await stopFixture(t, { nodes: ["other", "planner"] });
+    const a = current.executions.at(-1);
+    Object.assign(a, { status: "completed", completedAt: 2 });
+    current.nodes[a.node].status = "completed";
+    event("completed", { execution_id: a.id, node: a.node });
+    await watchAttempts(page, current);
+    await page.route("**/api/get_planning_output", route => route.fulfill({ json: { result: {
+      planningId: "revision", role: "planner", content: "", startOffset: 0, nextOffset: 0, totalBytes: 0, complete: true, running: true,
+    } } }));
+    await open();
+    if (!planner) await page.locator('[data-node-id="planner"]').click();
+    await composer.fill("Idle input");
+    const preview = await holdImageRead(page);
+    await composer.press("Enter");
+    await page.waitForFunction(() => !!window.convert);
+    if (planner) {
+      const planning = { runId: current.runId, planningId: "revision", status: "running", roles: {}, planType: "graph", createdAt: 3 };
+      Object.assign(current, { planningId: planning.planningId, planning });
+      event("planner_workspace_selected", { planning });
+    } else {
+      const next = { ...a, id: "next", status: "running", startedAt: 3, completedAt: null };
+      current.executions.push(next);
+      current.nodes[a.node].status = "running";
+      event("started", { execution: next, message_sequences: [] });
+    }
+    await page.locator('.pane-bottom-chat textarea[placeholder="Steer..."]').waitFor();
+    await page.evaluate(() => window.convert());
+    await page.locator('.pane-bottom-chat .prompt-box-send-btn[aria-busy="true"]').waitFor({ state: "detached" });
+    assert.equal(await composer.inputValue(), "Idle input");
+    assert.equal(await preview.count(), 1);
+    assert.equal(controls.length, 0);
+    assert.deepEqual(errors, []);
+  });
 }
 
 test("pausing a node returns an unread steer to the composer and removes its card", { timeout: 45_000 }, async t => {

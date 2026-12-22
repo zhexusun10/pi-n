@@ -2,7 +2,7 @@ import React, { createContext, useCallback, useContext, useEffect, useLayoutEffe
 import { createPortal } from "react-dom";
 import { ChevronRight } from "lucide-react";
 import { useStableCallback } from "../../hooks/useStableCallback";
-import { getDesktopTitlebarInset } from "../../services/apiBase";
+import { getDesktopTitlebarInset } from "../../services/desktopPlatform";
 
 export interface ContextMenuAnchor {
   x: number;

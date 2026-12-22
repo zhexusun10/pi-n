@@ -2,7 +2,7 @@ import { t } from "../i18n";
 import { useEffect, useRef } from "react";
 import { runtimeService } from "../services/runtime";
 import type { RunSnapshotStore } from "../services/runSnapshotStore";
-import { isTauriDesktop } from "../services/apiBase";
+import { isTauriDesktop } from "../services/desktopPlatform";
 import { runCompletionEvidence } from "../services/runCompletion";
 import { workspaceKey } from "../services/workspaceConversations";
 import { useCompletionNotificationSound } from "../services/displayPreferences";
@@ -47,15 +47,17 @@ export function useRunCompletionNotifications({
         if (!completion || completion === before[runId]?.completion || runId.startsWith("pending-") || store.isDeleted(runId)) continue;
         const controller = new AbortController();
         pending.current.set(runId, { completion, controller });
-        const current = () => !controller.signal.aborted && pending.current.get(runId)?.controller === controller &&
+        // A queued completion must not fetch its tail or notify through a replacement sidecar.
+        const signal = runtimeService.untilBackendChange(controller.signal);
+        const current = () => !signal.aborted && pending.current.get(runId)?.controller === controller &&
           !store.isDeleted(runId) && preferences.current.completionNotifications;
         void (async () => {
           try {
             const cached = store.latest(runId);
-            const fetched = cached ?? await runtimeService.snapshotForRun(runId, controller.signal).catch(() => null);
+            const fetched = cached ?? await runtimeService.snapshotForRun(runId, signal).catch(() => null);
             const snapshot = store.latest(runId) ?? fetched;
             if (!snapshot || !current() || runCompletionEvidence(snapshot)?.key !== completion) return;
-            const finalOutput = await resolveFinalAgentOutput(runId, snapshot, undefined, controller.signal);
+            const finalOutput = await resolveFinalAgentOutput(runId, snapshot, undefined, signal);
             const latest = store.latest(runId) ?? snapshot;
             if (!current() || runCompletionEvidence(latest)?.key !== completion) return;
             const { activeWorkspaceKey, getRunLabel, sound } = preferences.current;
@@ -68,6 +70,7 @@ export function useRunCompletionNotifications({
           } catch (error) {
             if (current()) console.warn("Failed to deliver completion notification:", runId, error);
           } finally {
+            controller.abort(); // Detach the backend listener on hosts without AbortSignal.any.
             if (pending.current.get(runId)?.controller === controller) pending.current.delete(runId);
           }
         })();

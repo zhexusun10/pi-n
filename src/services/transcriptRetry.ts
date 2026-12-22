@@ -1,4 +1,4 @@
-import { isTransientReadError } from "./apiClient";
+import { isTransientReadError } from "./apiErrors";
 
 // One deadline per mounted forward reader. Neither a push storm nor a pending
 // wake during a failed read may bypass backoff. Older pages have their own UI.

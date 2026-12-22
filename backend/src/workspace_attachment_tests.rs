@@ -746,9 +746,9 @@ fn graph_planner_images_persist_under_run_attachments_and_support_session_branch
 
     // Editing a Planner turn whose transport text received backend-injected
     // `@<image_path>` mentions must still match the clean user text.
-    let session_dir = temp.path().join("planner-session");
+    let session_dir = root.join("planner-sessions").join(&run_id);
     fs::create_dir_all(&session_dir).unwrap();
-    let session_id = Uuid::new_v4().to_string();
+    let session_id = run_id;
     let cwd = temp.path().join("repo");
     fs::create_dir_all(&cwd).unwrap();
     let session_file = session_dir.join(format!("pi_n_{session_id}.jsonl"));
@@ -761,6 +761,7 @@ fn graph_planner_images_persist_under_run_attachments_and_support_session_branch
             "type": "session",
             "version": 3,
             "piNFormat": 1,
+            "piNRunId": session_id,
             "id": session_id,
             "cwd": cwd.to_string_lossy(),
         }),

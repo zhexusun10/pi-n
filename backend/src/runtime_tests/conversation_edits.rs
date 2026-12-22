@@ -385,6 +385,294 @@ fn reordered_execution_edits_keep_only_prior_deliveries_after_replay() {
     assert_eq!(fs::read(file).unwrap(), before);
 }
 
+// A transfer copies the full JSONL, not the execution log or its receipt
+// index. No Pi entry ID is available in these ordinary RPC frames.
+#[cfg(feature = "fixture")]
+#[test]
+fn inherited_edits_cut_the_delivery_log_and_only_move_the_current_writer() {
+    use crate::process_control::session_access;
+    use serde_json::{json, Value};
+    use std::io::Write;
+
+    let mut plan = single();
+    plan.nodes[0].isolated_workspace = Some(false);
+    let (_temp, source, mut rt) = setup(true, plan);
+    rt.approve().unwrap();
+    let first = rt.jobs().unwrap().remove(0);
+    let original = &first.execution;
+    let start = rt.state.events.last().unwrap().sequence;
+    let origin = feedback_workspace::history(&rt, &first, &first.task);
+    let append = |path: &Path, row: Value| {
+        writeln!(
+            fs::OpenOptions::new().append(true).open(path).unwrap(),
+            "{row}"
+        )
+        .unwrap();
+    };
+    let mut submissions = BTreeMap::new();
+    for id in ["later", "selected", "kept"] {
+        rt.emit(EventKind::Steered {
+            execution_id: original.id.clone(),
+            node: "task".into(),
+            request_id: Some(id.into()),
+            instruction: "again".into(),
+            images: None,
+        })
+        .unwrap();
+        submissions.insert(id, rt.state.events.last().unwrap().sequence);
+    }
+    let message = json!({"role":"user","content":"again","timestamp":original.started_at});
+    let mut log = format!(
+        "启动🚀\r\n{}\n",
+        json!({"type":"message_end",
+        "message":{"role":"user","content":first.task,"timestamp":original.started_at}})
+    );
+    let mut offsets = BTreeMap::new();
+    let mut parent = "user";
+    for id in ["kept", "selected", "later"] {
+        offsets.insert(id, log.len());
+        log += &format!(
+            "{}\r\n",
+            json!({"type":"message_end","piNRequestId":id,"message":message})
+        );
+        append(
+            &origin,
+            json!({"type":"message","id":id,"parentId":parent,"message":message}),
+        );
+        parent = id;
+    }
+    rt.emit(EventKind::Output {
+        execution_id: original.id.clone(),
+        text: log.clone(),
+    })
+    .unwrap();
+    rt.finish(original, Ok((String::new(), "done".into())))
+        .unwrap();
+
+    // Two own-history transfers, both appending another indistinguishable
+    // user. The selected entry must be resolved in the first file only.
+    let mut previous = original.clone();
+    let mut sealed = Vec::new();
+    let mut file = origin;
+    for id in ["middle", "writer"] {
+        sealed.push((file.clone(), fs::read(&file).unwrap()));
+        let mut next = original.clone();
+        next.id = Uuid::new_v4().to_string();
+        next.session_id = Uuid::new_v4().to_string();
+        rt.emit(EventKind::Started {
+            execution: next.clone(),
+            message_sequences: None,
+            fresh_restart: false,
+        })
+        .unwrap();
+        let dir = rt.node_session_directory(&next).unwrap();
+        crate::session_branch::fork_session(
+            &rt.node_session_directory(&previous).unwrap(),
+            &previous.session_id,
+            &source,
+            &dir,
+            &next.session_id,
+            &source,
+        )
+        .unwrap();
+        file = dir.join(format!("pi_n_{}.jsonl", next.session_id));
+        append(
+            &file,
+            json!({"type":"message","id":id,"parentId":parent,"message":message}),
+        );
+        if id == "middle" {
+            rt.finish(&next, Ok((String::new(), "done".into())))
+                .unwrap();
+        }
+        previous = next;
+        parent = id;
+    }
+    let writer = previous;
+    let assert_sealed = || {
+        for (path, bytes) in &sealed {
+            assert_eq!(&fs::read(path).unwrap(), bytes);
+        }
+    };
+    let edit = |rt: &mut Runtime, id: &str| {
+        rt.edit_node_message_at(
+            "task",
+            &original.id,
+            "again",
+            id,
+            None,
+            None,
+            Some(offsets[id]),
+        )
+    };
+    let before = fs::read_to_string(&file).unwrap();
+    // The middle session still contains the selected ID. A forged boundary
+    // or a later branch that bypasses it is not evidence of inheritance.
+    let (header, body) = before.split_once('\n').unwrap();
+    let mut header: Value = serde_json::from_str(header).unwrap();
+    header["piNInheritedEntries"] = json!(1);
+    for foreign in [
+        format!("{header}\n{body}"),
+        before.replace(r#""parentId":"middle""#, r#""parentId":"kept""#),
+    ] {
+        assert_ne!(foreign, before);
+        fs::write(&file, &foreign).unwrap();
+        assert!(edit(&mut rt, "selected").is_err());
+        assert!(rt.state.execution_stop_requests.is_empty());
+        assert_eq!(fs::read_to_string(&file).unwrap(), foreign);
+        assert_sealed();
+    }
+    fs::write(&file, &before).unwrap();
+    let source_access = session_access(&original.session_id).unwrap();
+    let _source_gate = source_access.lock().unwrap();
+    let writer_access = session_access(&writer.session_id).unwrap();
+    let gate = writer_access.lock().unwrap();
+    assert!(edit(&mut rt, "selected").unwrap_err().contains("starting"));
+    assert!(rt.state.execution_stop_requests.is_empty());
+    assert_eq!(fs::read_to_string(&file).unwrap(), before);
+    drop(gate);
+
+    edit(&mut rt, "selected").unwrap();
+    assert!(rt.state.execution_stop_requests.contains(&writer.id));
+    assert_eq!(rt.state.execution_stop_requests.len(), 1);
+    rt.finish(&writer, Err("stopped".into())).unwrap();
+    rt.state = rt.store.load(&rt.state.run_id).unwrap();
+    let check_cut = |rt: &Runtime, id: &str, writer_id: &str, kept: &[i64]| {
+        assert!(matches!(rt.state.pending_node_edit("task"),
+            Some(EventKind::ConversationEdited {from_execution_id, writer_execution_id:Some(w),
+                from_event_sequence, from_output_offset:Some(end),retained_steer_sequences:Some(ids),first_turn:false,..})
+                if from_execution_id == &original.id && w == writer_id && *from_event_sequence == start
+                    && *end == offsets[id] && ids == kept));
+        let branch = rt.state.execution_branch();
+        assert_eq!(branch.retained_end(&original.id), Some(offsets[id]));
+        assert_eq!(branch.retained_end(writer_id), None);
+        assert_sealed();
+    };
+    check_cut(&rt, "selected", &writer.id, &[submissions["kept"]]);
+    let branched = fs::read_to_string(&file).unwrap();
+    let marker: Value = serde_json::from_str(branched.strip_prefix(&before).unwrap()).unwrap();
+    assert_eq!(marker["data"]["fromId"], "writer");
+    assert_eq!(marker["parentId"], "kept");
+    let replacement = rt.jobs().unwrap().remove(0);
+    assert_eq!(replacement.task, "selected");
+    assert_eq!(replacement.resume_execution_id.as_ref(), Some(&writer.id));
+    assert_eq!(replacement.execution.session_id, writer.session_id);
+    let active = &replacement.execution;
+    append(
+        &file,
+        json!({"type":"message","id":"replacement","parentId":marker["id"],
+        "message":{"role":"user","content":"selected","timestamp":active.started_at}}),
+    );
+    let updated = fs::read_to_string(&file).unwrap();
+    for (text, version, cursor) in [
+        ("again", None, Some(offsets["selected"])),
+        ("again", Some(0), None),
+        (first.task.as_str(), Some(0), None),
+    ] {
+        assert!(
+            rt.edit_node_message_at(
+                "task",
+                &original.id,
+                text,
+                "discarded",
+                None,
+                version,
+                cursor
+            )
+            .is_err(),
+            "accepted {text:?} version={version:?} cursor={cursor:?}"
+        );
+        assert!(!rt.state.execution_stop_requests.contains(&active.id));
+        assert_eq!(fs::read_to_string(&file).unwrap(), updated);
+    }
+
+    // The second cut shortens the same byte/receipt prefix. Persistence
+    // failure must keep the first marker and all subsequent writer progress.
+    let db = rusqlite::Connection::open(rt.root.join("events.sqlite")).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER reject_edit BEFORE INSERT ON events WHEN NEW.kind='conversation_edited'
+        BEGIN SELECT RAISE(ABORT, 'rejected edit'); END;",
+    )
+    .unwrap();
+    assert!(edit(&mut rt, "kept").unwrap_err().contains("rejected edit"));
+    assert_eq!(fs::read_to_string(&file).unwrap(), updated);
+    assert_sealed();
+    rt.state = rt.store.load(&rt.state.run_id).unwrap();
+    assert_eq!(
+        rt.state.execution_branch().retained_end(&original.id),
+        Some(offsets["selected"])
+    );
+    db.execute_batch("DROP TRIGGER reject_edit").unwrap();
+    edit(&mut rt, "kept").unwrap();
+    rt.finish(active, Err("stopped".into())).unwrap();
+    rt.state = rt.store.load(&rt.state.run_id).unwrap();
+    check_cut(&rt, "kept", &active.id, &[]);
+    let current = fs::read_to_string(&file).unwrap();
+    let marker: Value = serde_json::from_str(current.strip_prefix(&updated).unwrap()).unwrap();
+    assert_eq!(marker["data"]["fromId"], "replacement");
+    assert_eq!(marker["parentId"], "user");
+    let next = rt.jobs().unwrap().remove(0);
+    assert_eq!(next.resume_execution_id.as_ref(), Some(&writer.id));
+    assert_eq!(next.task, "kept");
+    assert!(rt
+        .store
+        .execution_log_page(&rt.state.run_id, &original.id, 0, usize::MAX)
+        .unwrap()
+        .content
+        .starts_with(&log));
+}
+
+#[cfg(feature = "fixture")]
+#[test]
+fn previous_node_version_is_owned_by_its_edit_not_the_next_fresh_start() {
+    use serde_json::{json, Value};
+    let (_temp, _, mut rt) = setup(true, single());
+    rt.set_route("serial").unwrap();
+    rt.approve().unwrap();
+    let job = rt.jobs().unwrap().remove(0);
+    let first = &job.execution;
+    let file = feedback_workspace::history(&rt, &job, &job.task);
+    rt.finish(first, Ok((String::new(), "first".into())))
+        .unwrap();
+    rt.edit_node_message("task", &first.id, &job.task, "second", None)
+        .unwrap();
+    let second = rt.jobs().unwrap().remove(0);
+    let history = fs::read_to_string(&file).unwrap();
+    let marker: Value = serde_json::from_str(history.lines().last().unwrap()).unwrap();
+    let turn = json!({"type":"message","id":"second","parentId":marker["id"],
+        "message":{"role":"user","content":second.task,"timestamp":second.execution.started_at}});
+    fs::write(&file, format!("{history}{turn}\n")).unwrap();
+    rt.finish(&second.execution, Ok((String::new(), "done".into())))
+        .unwrap();
+    let restore = |rt: &mut Runtime| {
+        rt.edit_node_message_with_version("task", &first.id, &job.task, &job.task, None, Some(0))
+    };
+    restore(&mut rt).unwrap();
+    rt.state = rt.store.load(&rt.state.run_id).unwrap();
+    let restored = rt.jobs().unwrap().remove(0);
+    assert_eq!(restored.task, job.task);
+    assert_eq!(restored.execution.session_id, first.session_id);
+    rt.finish(&restored.execution, Ok((String::new(), "restored".into())))
+        .unwrap();
+
+    // A subsequent revision starts an independent chain, even if its
+    // opening has the same timestamp and body as this saved version.
+    let mut fresh = job.clone();
+    fresh.execution.id = Uuid::new_v4().to_string();
+    fresh.execution.session_id = Uuid::new_v4().to_string();
+    rt.emit(EventKind::Started {
+        execution: fresh.execution.clone(),
+        message_sequences: None,
+        fresh_restart: true,
+    })
+    .unwrap();
+    let current = feedback_workspace::history(&rt, &fresh, &job.task);
+    let bytes = || [&file, &current].map(|p| fs::read(p).unwrap());
+    let before = bytes();
+    assert!(restore(&mut rt).is_err());
+    assert!(rt.state.execution_stop_requests.is_empty());
+    assert_eq!(bytes(), before);
+}
+
 #[test]
 fn a_text_only_edit_scans_only_the_retained_prefix() {
     let (_temp, _source, mut runtime) = setup(true, single());
@@ -484,6 +772,16 @@ fn editing_a_consumed_steer_keeps_the_opening_task_and_branches_at_the_steer() {
                     .unwrap();
             }
             let steer_sequence = runtime.state.events.last().unwrap().sequence;
+            // An equal anonymous input returned to the composer is not a
+            // second possible anchor. A foreign recall cannot erase the first.
+            runtime.emit(runtime.state.events.last().unwrap().kind.clone()).unwrap();
+            let recalled = runtime.state.events.last().unwrap().sequence;
+            for (owner, sequence) in [("wrong", steer_sequence), (first.execution.id.as_str(), recalled)] {
+                runtime.emit(EventKind::SteersWithdrawn {
+                    execution_id: owner.to_owned(),
+                    message_sequences: vec![sequence],
+                }).unwrap();
+            }
             let session_dir = runtime.root.join("sessions").join(&first.execution.id);
             fs::create_dir_all(&session_dir).unwrap();
             let file = session_dir.join(format!("test_{}.jsonl", first.execution.session_id));

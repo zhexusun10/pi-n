@@ -1,7 +1,7 @@
 import { localizeError, t } from "../../i18n";
 import React, { useEffect, useLayoutEffect, useRef, useState, useMemo } from "react";
 import { ArrowDown, ArrowUp, Check, ChevronDown, ChevronUp, Clock, Copy, Pencil, X } from "lucide-react";
-import { isMacosPlatform } from "../../services/apiBase";
+import { isMacosPlatform } from "../../services/desktopPlatform";
 import type { QueuedMessageAction } from "../../services/composerDrafts";
 import type { ChatMessageVersion, ImageAttachment, FileAttachment } from "../../types";
 import { MarkdownRenderer } from "../MarkdownRenderer";

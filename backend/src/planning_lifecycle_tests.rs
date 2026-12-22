@@ -356,6 +356,49 @@ mod turn_lifecycle {
     }
 
     #[test]
+    fn revision_and_continuation_announce_their_own_admitted_attempts() {
+        let (temp, service, run) = draft();
+        let script = temp.path().join("revision.mjs");
+        fs::write(&script, r#"
+import fs from 'node:fs';
+import path from 'node:path';
+for await (const chunk of process.stdin) {}
+if (process.env.PI_N_CONTINUE_INTERRUPTED !== 'true') {
+  const arg = name => process.argv[process.argv.indexOf(name) + 1];
+  const id = arg('--session-id');
+  const session = path.join(arg('--session-dir'), `test_${id}.jsonl`);
+  const header = {type:'session',version:3,piNFormat:1,piNRunId:process.env.PI_N_ACTIVE_RUN_ID,id,cwd:process.cwd()};
+  const turn = {type:'message',id:'revision',parentId:null,message:{role:'user',content:'revise'}};
+  fs.writeFileSync(session, JSON.stringify(header)+'\n'+JSON.stringify(turn)+'\n');
+  process.exit(1);
+}
+console.log(JSON.stringify({type:'message_end',message:{role:'assistant',content:[{type:'text',text:'Done'}],stopReason:'stop'}}));
+"#).unwrap();
+        let mut cfg = service.runtime.lock().unwrap().state.config.clone().unwrap();
+        cfg.pi_command = "node".into();
+        cfg.pi_args = vec![script.to_string_lossy().into()];
+        cfg.auto_approve = false;
+
+        let mut announced = Vec::new();
+        let mut revise = |previous: Option<&str>| {
+            service.plan_goal_with_admission(
+                "revise".into(), false, cfg.clone(), Some("graph"), None,
+                Some(run.clone()), false, previous, None,
+                |owner, attempt| {
+                    assert_eq!(owner, run);
+                    announced.push(attempt.to_owned());
+                },
+                |_| {}, |_| {},
+            )
+        };
+        let failed = revise(None).unwrap_err().1.unwrap();
+        let resumed = revise(Some(&failed.planning_id)).unwrap();
+        let committed = resumed.planning_id.unwrap();
+        assert_ne!(committed, failed.planning_id);
+        assert_eq!(announced, [failed.planning_id, committed]);
+    }
+
+    #[test]
     fn stopped_initial_planner_retry_wakes_the_driver_after_auto_approval() {
         let temp = tempfile::tempdir().unwrap();
         let repository = crate::fixture::repository(temp.path()).unwrap();

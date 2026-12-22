@@ -4,34 +4,19 @@ use std::path::Path;
 
 /// Choose context by the purpose of this delivery, independently of its cwd.
 /// Intermediate handoffs prepare downstream work; final publication keeps the
-/// user's goal and accepted requests.
+/// user's goal and prompt-eligible steers, including pending input.
 pub(super) fn merger_query(state: &Snapshot) -> String {
     if let Some(objective) = handoff_merger_query(state) {
         return objective;
     }
-    let withdrawn = state.withdrawn_steer_sequences();
-    let deliveries = state.deliveries();
-    let planner = state.planner_branch();
-    let executions = state.execution_branch();
-    let superseded = state.superseded_execution_ids.iter().map(String::as_str).collect();
-    let mut seen = BTreeSet::new();
-    let requests: Vec<&str> = state.events.iter().filter_map(|event| {
+    // Keep the original prompt here, not search's cleaned display text.
+    let requests: Vec<&str> = state.prompt_submissions().filter_map(|event| {
         let instruction = match &event.kind {
-            EventKind::Steered { execution_id, instruction, .. }
-                if executions.steer_active(&superseded, execution_id, event.sequence) => instruction,
-            // The cut names input events, not all future submissions sharing
-            // an old log label (pre-cut opening edits only bound prior inputs).
-            EventKind::PlannerSteerSubmitted { instruction, .. }
-                if planner.input_active(event.sequence) => instruction,
+            EventKind::Steered { instruction, .. }
+            | EventKind::PlannerSteerSubmitted { instruction, .. } => instruction,
             _ => return None,
         };
-        if let Some((key, _)) = event.kind.delivery() {
-            if !seen.insert(key) || deliveries.status(key).is_some_and(DeliveryStatus::excluded_from_prompt) {
-                return None;
-            }
-        }
-        (!withdrawn.contains(&event.sequence) && !instruction.trim().is_empty())
-            .then_some(instruction.as_str())
+        (!instruction.trim().is_empty()).then_some(instruction.as_str())
     }).collect();
     if requests.is_empty() {
         state.original_goal.clone()

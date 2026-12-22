@@ -12,26 +12,39 @@ struct Deadline {
     at: Instant,
 }
 
-/// Called under the same Run lock, after the durable submission. Only a
-/// successful enqueue starts a deadline. Planner returns the recorded rejection
+/// Commit before enqueue, under the same Run lock as the slot reservation.
+/// Rollback drops the slot without sending. Planner returns a recorded rejection
 /// in its Snapshot; a node also reports it to the caller (including retries).
-pub(super) fn send(
+pub(super) fn submit(
     service: &Arc<Service>,
     runtime: &mut Runtime,
-    reservation: crate::engine::mailbox::Reservation,
-    target: DeliveryTarget,
-    request: String,
-) -> ApiResult<()> {
-    if let Err(error) = reservation.send() {
+    events: Vec<EventKind>,
+    reservation: Result<Reservation, String>,
+) -> ApiResult<Snapshot> {
+    // The submission itself addresses both the failure receipt and deadline.
+    let Some((key, DeliveryStatus::Submitted)) = events.last().and_then(EventKind::delivery) else {
+        return Err(ApiError::internal("Missing live input submission"));
+    };
+    let target = match key.target {
+        DeliveryTarget::Planner(id) => DeliveryTarget::Planner(id.into()),
+        DeliveryTarget::Execution(id) => DeliveryTarget::Execution(id.into()),
+    };
+    let request = key.request_id.to_owned();
+    runtime.emit_outputs(events)?;
+    // Refused aborts are terminal for this ID too. Replaying one cannot
+    // interrupt again or bypass the refusal with an ordinary send.
+    if let Err(error) = reservation.and_then(Reservation::send) {
         let key = target.borrowed().request(&request);
-        commit_delivery(runtime, key, DeliveryEvidence::Failed(Some(&error)))?;
+        // A lost failure receipt cannot undo the committed submission.
+        commit_delivery(runtime, key, DeliveryEvidence::Failed(Some(&error)))
+            .map_err(|e| ApiError::new(ErrorCode::OperationOutcomeUnknown, e))?;
         if matches!(target, DeliveryTarget::Execution(_)) {
-            return Err(error.into());
+            return Err(ApiError::conflict(error));
         }
     } else {
         watch(service, &runtime.state.run_id, target, request);
     }
-    Ok(())
+    Ok(runtime.state.clone())
 }
 
 fn watch(service: &Arc<Service>, run: &str, target: DeliveryTarget, request: String) {

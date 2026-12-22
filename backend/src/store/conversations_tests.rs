@@ -406,6 +406,8 @@ fn sidebar_title_edits_use_the_canonical_reducer() {
                     target: "worker".into(),
                     instruction: "Edited".into(),
                     images: None,
+                    writer_execution_id: None,
+                    session_cut: None,
                     from_execution_id: "anchor".into(),
                     from_event_sequence: 1,
                     from_output_offset: Some(17),

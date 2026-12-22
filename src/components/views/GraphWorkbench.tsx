@@ -12,7 +12,7 @@ import type {
 } from "../../types";
 import type { PlannerStreamState } from "../../services/plannerStream";
 import { planningErrorForDisplay } from "../../services/planningRecovery";
-import { ComposerDrafts } from "../../services/composerDrafts";
+import { ComposerDrafts, executionDestination, plannerDestination } from "../../services/composerDrafts";
 import { executionWithdrawals, projectWithdrawnSteers } from "../../lib/pendingSteers";
 import { indexExecutionEvents } from "../../services/executionIndex";
 import { indexOriginalImagePathsFromEvents } from "../../services/originalImagePreview";
@@ -55,7 +55,8 @@ interface GraphWorkbenchProps extends MessageActions, SteerActions, WorkbenchCon
   effectiveMessages: ChatMessage[];
   onInterrupt?: (targetNode?: string, executionId?: string, kind?: "node" | "merger") => void;
   plannerStream: PlannerStreamState;
-  recoveredPlanningId?: string;
+  streamingPlanner?: boolean;
+  recoveredPlanning?: PlanningSummary | null;
   onContinuePlanner?: () => boolean | void | Promise<boolean | void>;
   revertedPlannerSteerIds?: ReadonlySet<string>;
   onRequestConfirmation: (config: ConfirmModalState) => void;
@@ -81,19 +82,19 @@ export const GraphWorkbench: React.FC<GraphWorkbenchProps> = React.memo(function
     state: sourceState, effectiveMessages: sourceMessages, transcriptRunId = sourceState.runId,
     activity = EMPTY_ACTIVITY, envOverrides = EMPTY_ENV,
     revertedPlannerSteerIds = EMPTY_ID_SET, routeType, selected, setSelected, selectedMergerId, setSelectedMergerId,
-    config, locked, pendingRequest, isPlanning, plannerStream, failedPlanning, recoveredPlanningId,
+    config, locked, pendingRequest, isPlanning, plannerStream, failedPlanning, recoveredPlanning,
     publishing, publicationFailed, onRequestConfirmation, onOpenEditor, nodes, edges, nodeTypes, edgeTypes, tokens,
   } = props;
   const composerDrafts = useMemo(() => props.composerDrafts ?? new ComposerDrafts(), [props.composerDrafts, sourceState.runId]);
   // Output-only snapshots retain the event array. Don't rebuild the filtered
   // log or its index on every byte update after the first withdrawal.
-  const withdrawals = useMemo(() => executionWithdrawals(sourceState.events), [sourceState.events]);
+  const index = useMemo(() => indexExecutionEvents(sourceState.events), [sourceState.events]);
+  const withdrawals = useMemo(() => executionWithdrawals(index), [index]);
   const { events, messages: effectiveMessages } = useMemo(() => {
     const projected = projectWithdrawnSteers(sourceState, sourceMessages, withdrawals);
     return { events: projected.state.events, messages: projected.messages };
-  }, [sourceState.events, sourceMessages, withdrawals]);
+  }, [sourceState.events, sourceState.runId, sourceMessages, withdrawals]);
   const state = useMemo(() => events === sourceState.events ? sourceState : { ...sourceState, events }, [events, sourceState]);
-  const index = useMemo(() => indexExecutionEvents(state.events), [state.events]);
   useMemo(() => { indexOriginalImagePathsFromEvents(state.events, state.runId); }, [state.events, state.runId]);
   const messages: MessageActions = {
     editingMessage: props.editingMessage, onEditMessage: props.onEditMessage, onCancelEditMessage: props.onCancelEditMessage,
@@ -139,8 +140,8 @@ export const GraphWorkbench: React.FC<GraphWorkbenchProps> = React.memo(function
   const creatingNode = editor.creatingNode && routeType === "graph";
   const conversationViewKey = creatingNode ? JSON.stringify([currentRunKey, "create-node"])
     : JSON.stringify([currentRunKey, "conversation", paneKey, nodeView ? "node" : "main"]);
-  const { showLivePlanner, readySavedPlannerViewKey, extendsReadyPlannerHistory, ...planner } = usePlannerConversationState({
-    state, routeType, isPlanning, plannerStream, recoveredPlanningId, failedPlanning, transcriptRunId,
+  const { showLivePlanner, readySavedPlannerViewKey, extendsReadyPlannerHistory, plannerQueue, ...planner } = usePlannerConversationState({
+    state, deliveries: index.planner, routeType, isPlanning, plannerStream, streamingPlanner: props.streamingPlanner, recoveredPlanning, failedPlanning, transcriptRunId,
     provisionalRunIdRef, effectiveMessages, revertedPlannerSteerIds,
   });
   const planningFailure = !isPlanning && failedPlanning
@@ -220,13 +221,16 @@ export const GraphWorkbench: React.FC<GraphWorkbenchProps> = React.memo(function
     readySavedPlannerViewKey, extendsReadyPlannerHistory,
     cardsCollapsed, layout: { showRightPane, isResizing, reduceMotion },
   });
+  const destination = nodeView
+    ? executionDestination(state, index.stopped, node.isMerger ? "merger" : "task", node.conversationNode, node.execution)
+    : routeType === "serial"
+      ? executionDestination(state, index.stopped, "task", serial.serialNode?.id, serial.serialExecution)
+      : plannerDestination(state.runId, plannerQueue);
   const steer = useSteerPresentation({
-    ...messages, state, index, withdrawals, allExecutions, locked,
+    ...messages, state, index, withdrawals, locked,
     selected: nodeView ? selected : "", selectedMerger: nodeView ? selectedMerger : undefined,
     composerDrafts, turns: routeType === "serial" ? serial.serialTurns : node.nodeTurns,
-    targetNode: nodeView ? node.conversationNode : serial.serialNode?.id,
-    plannerView: routeType === "graph" && !selectedNode, livePlanningId: planner.livePlanningId,
-    pendingPlannerSteers: planner.pendingPlannerSteers,
+    destination, pendingPlannerSteers: planner.pendingPlannerSteers,
     onWithdrawMessages: props.onWithdrawMessages,
     loadingExecutionIds: viewport.loadingExecutionIds, followSubmittedMessage: viewport.followSubmittedMessage,
     setEditingTaskNode: editor.task.setEditingTaskNode,

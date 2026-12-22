@@ -5,75 +5,70 @@ use super::*;
 mod ui;
 pub(crate) use ui::CommandUi;
 
-fn lookup(id: &str, instance: Option<&str>) -> Result<NodeRpc, String> {
-    let rpc = NODE_RPC
-        .get_or_init(Default::default)
-        .lock()
-        .map_err(|e| e.to_string())?
-        .get(id)
-        .cloned()
-        .ok_or("Pi session is not active; start or continue this conversation first")?;
-    if instance.is_some_and(|instance| instance != rpc.instance) {
-        return Err("Pi session changed; reopen the command menu".into());
-    }
-    Ok(rpc)
+const INACTIVE: &str = "Pi session is not active; start or continue this conversation first";
+
+// A resumed host shares both UI and stdin with its predecessor. Never wait
+// for the UI under the registry lock; fence the actual read/write after it.
+fn with_ui<T>(
+    target: RpcTarget<'_>,
+    work: impl FnOnce(&mut CommandUi, &mpsc::Sender<String>) -> Result<T, String>,
+) -> Result<T, String> {
+    let shared = {
+        let registry = rpc_registry()?;
+        target.lookup(&registry)?.ok_or(INACTIVE)?.ui.clone()
+    };
+    let mut ui = shared.lock().map_err(|e| e.to_string())?;
+    let registry = rpc_registry()?;
+    let rpc = target.lookup(&registry)?.ok_or(INACTIVE)?;
+    work(&mut ui, &rpc.sender)
 }
 
-/// Atomically look up an active RPC session and register a pending request
-/// while holding `NODE_RPC`, matching `run_turn`'s `NODE_RPC -> rpc.pending`
-/// exit-lock order so no request can slip in after `run_turn` unregisters.
-fn lookup_and_reserve(
-    id: &str,
-    instance: Option<&str>,
-    request_id: String,
-    reply: super::PendingRpcReply,
-) -> Result<NodeRpc, String> {
-    let map = NODE_RPC
-        .get_or_init(Default::default)
-        .lock()
-        .map_err(|e| e.to_string())?;
-    let rpc = map
-        .get(id)
-        .cloned()
-        .ok_or("Pi session is not active; start or continue this conversation first")?;
-    if instance.is_some_and(|instance| instance != rpc.instance) {
-        return Err("Pi session changed; reopen the command menu".into());
-    }
-    rpc.pending
-        .lock()
-        .map_err(|e| e.to_string())?
-        .insert(request_id, reply);
-    Ok(rpc)
-}
-
-pub fn planner_id(run: &str) -> Result<String, String> {
-    planner_for_run(run)
-}
-
+#[cfg(test)]
 pub fn session(id: &str) -> Result<String, String> {
-    Ok(lookup(id, None)?.instance)
+    rpc_registry()?.get(id)
+        .filter(|rpc| rpc.is_execution(id) || rpc.is_scoped_planner(id))
+        .map(|rpc| rpc.instance.clone())
+        .ok_or_else(|| INACTIVE.into())
 }
 
 pub struct PendingRequest {
-    rpc: NodeRpc,
-    id: String,
+    _lease: RpcLease,
     response: mpsc::Receiver<Result<Value, String>>,
     timeout: u64,
 }
 
 impl PendingRequest {
+    fn start(
+        target: RpcTarget<'_>,
+        mut command: Value,
+        command_id: Option<&str>,
+    ) -> Result<Self, String> {
+        let id = uuid::Uuid::new_v4().to_string();
+        let (tx, response) = mpsc::channel();
+        let lease = target.reserve(&id, Some(tx))?.ok_or(INACTIVE)?;
+        let timeout = request_timeout(&command);
+        command["id"] = Value::String(id.clone());
+        let command = command.to_string();
+        // UI ownership is independent of the waiter. Never nest UI and pending locks.
+        if let Some(command_id) = command_id {
+            with_ui(target, |ui, sender| ui.begin(command_id, &id, sender))?;
+        }
+        if let Err(error) = lease.enqueue(command) {
+            if command_id.is_some() {
+                let _ = with_ui(target, |ui, _| {
+                    ui.completed(&id);
+                    Ok(())
+                });
+            }
+            return Err(error);
+        }
+        Ok(Self { _lease: lease, response, timeout })
+    }
+
     pub fn wait(self) -> Result<Value, String> {
         self.response
             .recv_timeout(Duration::from_secs(self.timeout))
             .map_err(|_| "Pi command timed out; verify its result before retrying".to_string())?
-    }
-}
-
-impl Drop for PendingRequest {
-    fn drop(&mut self) {
-        if let Ok(mut pending) = self.rpc.pending.lock() {
-            pending.remove(&self.id);
-        }
     }
 }
 
@@ -93,109 +88,60 @@ fn request_timeout(command: &Value) -> u64 {
 pub fn start_request(
     id: &str,
     instance: &str,
-    mut command: Value,
+    command: Value,
 ) -> Result<PendingRequest, String> {
-    let request_id = uuid::Uuid::new_v4().to_string();
-    command["id"] = Value::String(request_id.clone());
-    let timeout = request_timeout(&command);
-    let (tx, response) = mpsc::channel();
-    let rpc = lookup_and_reserve(
-        id,
-        Some(instance),
-        request_id.clone(),
-        super::PendingRpcReply::channel(tx),
-    )?;
-    let pending = PendingRequest {
-        rpc,
-        id: request_id,
-        response,
-        timeout,
-    };
-    pending
-        .rpc
-        .sender
-        .send(command.to_string())
-        .map_err(|_| "Pi RPC input closed".to_string())?;
-    Ok(pending)
-}
-
-pub fn request(id: &str, instance: &str, command: Value) -> Result<Value, String> {
-    start_request(id, instance, command)?.wait()
+    PendingRequest::start(RpcTarget::Session { id, instance }, command, None)
 }
 
 /// One UI-capable invocation owns a process until its real RPC acknowledgement.
 /// Timeouts remove HTTP waiters, but cannot authorize a concurrent invocation.
 /// The reader independently retires ownership when Pi eventually responds.
+pub(crate) fn start_owned(
+    id: &str,
+    instance: &str,
+    command_id: &str,
+    command: Value,
+) -> Result<PendingRequest, String> {
+    PendingRequest::start(RpcTarget::Session { id, instance }, command, Some(command_id))
+}
+
+#[cfg(test)]
+pub fn request(id: &str, instance: &str, command: Value) -> Result<Value, String> {
+    start_request(id, instance, command)?.wait()
+}
+
+#[cfg(test)]
 pub fn execute_owned(
     id: &str,
     instance: &str,
     command_id: &str,
-    mut command: Value,
+    command: Value,
 ) -> Result<Value, String> {
-    let request_id = uuid::Uuid::new_v4().to_string();
-    command["id"] = Value::String(request_id.clone());
-    let (tx, response) = mpsc::channel();
-    // Reserve the pending slot under `NODE_RPC` BEFORE acquiring `rpc.ui` so
-    // `run_turn` cannot unregister the session in between and no lock nesting
-    // occurs between `NODE_RPC` and `rpc.ui`.
-    let rpc = lookup_and_reserve(
-        id,
-        Some(instance),
-        request_id.clone(),
-        super::PendingRpcReply::channel(tx),
-    )?;
-    let pending = PendingRequest {
-        rpc: rpc.clone(),
-        id: request_id.clone(),
-        response,
-        timeout: request_timeout(&command),
-    };
-    let mut ui = rpc.ui.lock().map_err(|error| error.to_string())?;
-    ui.begin(command_id, &request_id, &rpc.sender)?;
-    let send_res = rpc
-        .sender
-        .send(command.to_string())
-        .map_err(|_| "Pi RPC input closed".to_string());
-    if send_res.is_err() {
-        ui.completed(&request_id);
-    }
-    drop(ui);
-    send_res?;
-    pending.wait()
+    start_owned(id, instance, command_id, command)?.wait()
 }
 
-// A synthetic waiter pins the same process across abort -> durable send. It
-// never reaches Pi and is removed on every success/error path.
+#[cfg(test)]
 pub fn interrupt_then<T>(id: &str, work: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
-    let lease_id = uuid::Uuid::new_v4().to_string();
-    let (tx, response) = mpsc::channel();
-    let rpc = lookup_and_reserve(
-        id,
-        None,
-        lease_id.clone(),
-        super::PendingRpcReply::channel(tx),
-    )?;
-    let instance = rpc.instance.clone();
-    let _lease = PendingRequest {
-        rpc,
-        id: lease_id,
-        response,
-        timeout: 300,
-    };
-    request(id, &instance, serde_json::json!({"type":"abort"}))?;
+    execution_registration(id)?.ok_or(INACTIVE)?.interrupt_then(work)
+}
+
+// The unsent lease survives the abort acknowledgement through the durable
+// send. Both reservations check the same snapshot, never just the Run key.
+pub(super) fn interrupt_bound<T>(
+    target: RpcTarget<'_>,
+    work: impl FnOnce() -> Result<T, String>,
+) -> Result<T, String> {
+    let _lease = target.reserve(&uuid::Uuid::new_v4().to_string(), None)?.ok_or(INACTIVE)?;
+    PendingRequest::start(target, serde_json::json!({"type":"abort"}), None)?.wait()?;
     work()
 }
 
 pub fn poll(id: &str, instance: &str, command_id: &str) -> Result<Vec<Value>, String> {
-    let rpc = lookup(id, Some(instance))?;
-    let mut ui = rpc.ui.lock().map_err(|e| e.to_string())?;
-    Ok(ui.poll(command_id))
+    with_ui(RpcTarget::Session { id, instance }, |ui, _| Ok(ui.poll(command_id)))
 }
 
 pub fn respond(id: &str, instance: &str, command_id: &str, response: Value) -> Result<(), String> {
-    let rpc = lookup(id, Some(instance))?;
-    let mut ui = rpc.ui.lock().map_err(|error| error.to_string())?;
-    ui.respond(command_id, response, &rpc.sender)
+    with_ui(RpcTarget::Session { id, instance }, |ui, sender| ui.respond(command_id, response, sender))
 }
 
 pub fn blocked(name: &str) -> bool {
@@ -241,7 +187,11 @@ pub fn command_request(text: &str, commands: &Value) -> Result<Value, String> {
         "copy" => Ok(serde_json::json!({"type":"get_last_assistant_text"})),
         _ if commands["commands"]
             .as_array()
-            .is_some_and(|items| items.iter().any(|item| item["name"] == name)) =>
+            .is_some_and(|items| items.iter().any(|item| {
+                // Legacy catalogs omit source. Templates and skills are prompts,
+                // never a substitute for an extension lost during a reload.
+                item["name"] == name && item.get("source").is_none_or(|source| source == "extension")
+            })) =>
         {
             // Pi splits extension names on a literal space, not arbitrary
             // whitespace. Preserve multiline arguments after that separator.
@@ -259,58 +209,111 @@ pub fn command_request(text: &str, commands: &Value) -> Result<Value, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use super::super::tests::register_test_rpc;
+
     #[test]
     fn composer_waiters_fail_when_process_unregisters() {
         let id = uuid::Uuid::new_v4().to_string();
-        let (sender, _receiver) = mpsc::channel();
-        let (reply, response) = mpsc::channel();
-        let pending = Arc::new(Mutex::new(HashMap::from([(
-            "request".into(),
-            super::super::PendingRpcReply::channel(reply),
-        )])));
-        NODE_RPC
-            .get_or_init(Default::default)
-            .lock()
-            .unwrap()
-            .insert(
-                id.clone(),
-                NodeRpc {
-                    sender,
-                    pending,
-                    instance: "instance".into(),
-                    ui: Arc::new(Mutex::new(CommandUi::default())),
-                    run_id: None,
-                    revision_run_id: None,
-                },
-            );
-        drop(NodeRpcGuard(id.clone()));
-        assert!(response
-            .recv_timeout(Duration::from_secs(1))
-            .unwrap()
-            .is_err());
+        let pending = PendingRpcReplies::default();
+        let (guard, receiver) = register_test_rpc(PiRole::NodeAgent, &id, None, &pending);
+        let instance = session(&id).unwrap();
+        let waiter = start_request(&id, &instance, serde_json::json!({"type":"get_state"})).unwrap();
+        let frame: Value = serde_json::from_str(&receiver.try_recv().unwrap()).unwrap();
+        drop(guard);
+        assert_eq!(receiver.try_recv(), Err(mpsc::TryRecvError::Disconnected));
         assert!(session(&id).is_err());
+
+        let (_guard, receiver) = register_test_rpc(PiRole::NodeAgent, &id, None, &pending);
+        let bound = execution_registration(&id).unwrap().unwrap();
+        let slot = mailbox::InputSlot::execution(&bound, frame["id"].as_str().unwrap()).unwrap().unwrap();
+        assert!(waiter.response.recv_timeout(Duration::from_secs(1)).unwrap()
+            .unwrap_err().contains("process ended"));
+        drop(waiter);
+        slot.queued("replacement", false, None, Default::default()).send().unwrap();
+        assert!(receiver.try_recv().is_ok());
+    }
+
+    #[test]
+    fn composer_cancelled_waiter_does_not_release_ui_ownership() {
+        let id = uuid::Uuid::new_v4().to_string();
+        let pending = PendingRpcReplies::default();
+        let (_guard, receiver) = register_test_rpc(PiRole::NodeAgent, &id, None, &pending);
+        let instance = session(&id).unwrap();
+        let start = || start_owned(
+            &id, &instance, &uuid::Uuid::new_v4().to_string(),
+            serde_json::json!({"type":"prompt", "message":"/probe"}),
+        );
+        let waiter = start().unwrap();
+        let frame: Value = serde_json::from_str(&receiver.try_recv().unwrap()).unwrap();
+        drop(waiter);
+        assert!(pending.lock().unwrap().is_empty());
+        assert!(start().err().unwrap().contains("still running"));
+        assert!(pending.lock().unwrap().is_empty());
+        assert!(receiver.try_recv().is_err());
+        with_ui(RpcTarget::Session { id: &id, instance: &instance }, |ui, _| {
+            ui.completed(frame["id"].as_str().unwrap());
+            Ok(())
+        }).unwrap();
+        assert!(start().is_ok());
+    }
+
+    #[test]
+    fn composer_handoff_cannot_drain_answer_or_cancel_the_next_dialog() {
+        use serde_json::json;
+        // A resumed Pi session reuses the exact stdin, UI and pending map.
+        let (sender, pipe) = mpsc::channel();
+        let pending = PendingRpcReplies::default();
+        let ui = Arc::new(Mutex::new(CommandUi::default()));
+        let config = serde_json::from_value(json!({"repository":".", "model":"fake/model"})).unwrap();
+        let open = |id: &str| {
+            let request = PiRequest {
+                role: PiRole::NodeAgent, config: &config, cwd: Path::new("."), task: "start".into(),
+                session_dir: Path::new("sessions"), session_id: Some("shared"),
+                extension: None, tools: None, extra_args: vec![], system_prompt: None, images: None,
+                environment: vec![("PI_N_NODE_EXECUTION_ID", id.into())],
+            };
+            let guard = host::start(&request, None, sender.clone(), pending.clone(), ui.clone(), "open").unwrap();
+            assert_eq!(serde_json::from_str::<Value>(&pipe.try_recv().unwrap()).unwrap()["id"], "open");
+            guard
+        };
+        let id = uuid::Uuid::new_v4().to_string();
+        let a = open(&id);
+        let instance = session(&id).unwrap();
+        let command = uuid::Uuid::new_v4().to_string();
+        let mut dialogs = ui.lock().unwrap();
+        let cancel = json!({"type":"extension_ui_response","id":"same","cancelled":true});
+        thread::scope(|s| {
+            let drain = s.spawn(|| poll(&id, &instance, &command));
+            let reply = s.spawn(|| respond(&id, &instance, &command, cancel.clone()));
+            let deadline = Instant::now() + Duration::from_secs(3);
+            // Both requests passed lookup but neither has entered the UI.
+            while Arc::strong_count(&ui) < 4 {
+                assert!(Instant::now() < deadline);
+                thread::yield_now();
+            }
+            drop(a);
+            *dialogs = CommandUi::default();
+            let next = uuid::Uuid::new_v4().to_string();
+            let _b = open(&next);
+            let current = session(&next).unwrap();
+            dialogs.begin(&command, "new", &sender).unwrap();
+            let request = json!({"type":"extension_ui_request","method":"input","id":"same"});
+            dialogs.push(request.clone(), &sender);
+            drop(dialogs);
+            let stale = (drain.join().unwrap(), reply.join().unwrap());
+            assert_eq!(pipe.try_recv(), Err(mpsc::TryRecvError::Empty));
+            assert!(stale.0.is_err() && stale.1.is_err());
+            assert_eq!(poll(&next, &current, &command).unwrap(), [request]);
+            respond(&next, &current, &command, cancel.clone()).unwrap();
+            assert_eq!(serde_json::from_str::<Value>(&pipe.try_recv().unwrap()).unwrap(), cancel);
+        });
     }
 
     #[test]
     fn interrupt_failure_never_sends_or_leaks_the_handoff_lease() {
         let id = uuid::Uuid::new_v4().to_string();
-        let (sender, receiver) = mpsc::channel::<String>();
-        let pending = Arc::new(Mutex::new(HashMap::new()));
-        NODE_RPC
-            .get_or_init(Default::default)
-            .lock()
-            .unwrap()
-            .insert(
-                id.clone(),
-                NodeRpc {
-                    sender,
-                    pending: pending.clone(),
-                    instance: "test".into(),
-                    ui: Arc::new(Mutex::new(CommandUi::default())),
-                    run_id: None,
-                    revision_run_id: None,
-                },
-            );
+        let pending = PendingRpcReplies::default();
+        let (_guard, receiver) = register_test_rpc(PiRole::NodeAgent, &id, None, &pending);
         let reader = thread::spawn({
             let pending = pending.clone();
             move || {
@@ -336,7 +339,6 @@ mod tests {
         assert!(!sent);
         assert!(pending.lock().unwrap().is_empty());
         reader.join().unwrap();
-        drop(NodeRpcGuard(id));
     }
 
     #[cfg(feature = "fixture")]
@@ -537,6 +539,11 @@ sys.stdin.read()
             assert!(command_request(&format!("/{name}"), &commands).is_err());
         }
         assert!(command_request("/name custom", &commands).is_err());
+        // A reload can replace a command with a same-named prompt template.
+        for source in ["prompt", "skill"] {
+            let changed = serde_json::json!({"commands":[{"name":"extension","source":source}]});
+            assert!(command_request("/extension private", &changed).is_err(), "{source}");
+        }
         assert_eq!(
             command_request("/extension a b", &commands).unwrap()["message"],
             "/extension a b"

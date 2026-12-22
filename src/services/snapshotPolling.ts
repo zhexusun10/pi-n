@@ -1,7 +1,7 @@
 import { runHasLiveWork } from "../lib/runPhase";
-import { ApiRequestError } from "./apiClient";
+import { ApiRequestError, RunNotFoundError } from "./apiErrors";
 import type { RunSnapshotStore } from "./runSnapshotStore";
-import { RunNotFoundError, runtimeService } from "./runtime";
+import { runtimeService } from "./runtime";
 import {
   isRuntimeEventsConnected, RUNTIME_EVENTS_WATCHDOG_MS, subscribeRuntimeEventsStatus,
   subscribeSettledOutputs, subscribeSnapshotChanges,
@@ -61,18 +61,22 @@ export function startSnapshotPolling(store: RunSnapshotStore) {
 
   async function read(ticket: Ticket, controller: AbortController) {
     const { id } = ticket;
+    const signal = runtimeService.untilBackendChange(controller.signal);
     try {
-      const result = await runtimeService.snapshotIfChanged(ticket.version, controller.signal, id || undefined, ticket.base?.snapshot);
-      if (controller.signal.aborted || !store.current(ticket)) return;
+      const result = await runtimeService.snapshotIfChanged(ticket.version, signal, id || undefined, ticket.base?.snapshot);
+      signal.throwIfAborted();
       store.finishPoll(ticket, result, targets.heldRunId);
     } catch (error) {
-      if (controller.signal.aborted || !store.current(ticket)) return;
-      if (error instanceof RunNotFoundError) store.suspend(id);
+      if (!store.current(ticket)) return;
+      // A retired backend cannot announce completion or suspend this Run.
+      // Retain its pending wake with normal backoff, even on repeated drops.
+      if (!signal.aborted && error instanceof RunNotFoundError) store.suspend(id);
       else {
         store.failPoll(ticket);
-        console.warn("Snapshot poll error:", id, error);
+        if (!signal.aborted) console.warn("Snapshot poll error:", id, error);
       }
     } finally {
+      controller.abort();
       if (inFlight.get(id)?.ticket === ticket) {
         inFlight.delete(id);
         if (document.hidden) cooldown.set(id, performance.now() + hiddenInterval);

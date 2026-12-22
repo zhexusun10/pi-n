@@ -2,6 +2,7 @@ import React, { useState } from "react";
 import { createRoot } from "react-dom/client";
 import { PromptBox } from "../../src/components/ui/chatgpt-prompt-input";
 import { ComposerModels, type ComposerScope } from "../../src/services/composerCommands";
+import type { ComposerDestination } from "../../src/services/composerDrafts";
 import { piExtensions } from "../../src/services/piExtensions";
 import { runtimeService } from "../../src/services/runtime";
 import { defaultConfig, emptySnapshot, type RoleModelConfig, type Snapshot } from "../../src/types";
@@ -19,6 +20,14 @@ function Fixture() {
   const [config, setConfig] = useState({ ...defaultConfig, repository: "/project", model: "test/one" });
   const [snapshot, setSnapshot] = useState<Snapshot>({ ...emptySnapshot, runId: params.has("run") ? "run-a" : "",
     nodes: { a: { status: "running", revision: 1, head: null, instruction: "", error: null }, b: { status: "waiting", revision: 1, head: null, instruction: "", error: null } } });
+  const working = params.has("working");
+  const [attempt, setAttempt] = useState("A");
+  const [publication, setPublication] = useState(false);
+  const { runId } = snapshot;
+  const destination: ComposerDestination | null | undefined = !working ? undefined : params.has("unresolved") ? null
+    : node ? { kind: "steer", role: publication ? "merger" : "task",
+      target: { runId, node, executionId: publication ? "publication" : `exec-${node}-${attempt}` } }
+    : { kind: "planner", target: { runId, planningId: `plan-${attempt}` } };
   const [calls, setCalls] = useState<unknown[]>([]);
   const [value, setValue] = useState("");
   const save = async (scope: ComposerScope, settings: RoleModelConfig) => {
@@ -37,6 +46,9 @@ function Fixture() {
     <div style={{ margin: "16px auto 0", maxWidth: 700 }}>
       <button onClick={() => setMode(mode === "graph" ? "serial" : "graph")}>Switch mode</button>
       <button onClick={() => setNode(node === "a" ? "b" : "a")}>Switch node</button>
+      {working && <button onClick={() => setAttempt("B")}>Switch attempt</button>}
+      {node === "merger" && <button onClick={() => setPublication(true)}>View publication</button>}
+      {params.has("replace") && <button onClick={() => setValue("newer draft")}>Replace draft</button>}
       <button onClick={() => setSnapshot(previous => ({ ...previous, runId: previous.runId === "run-a" ? "run-b" : "run-a" }))}>Switch run</button>
       <button onClick={() => setConfig(previous => ({ ...previous, repository: previous.repository === "/project" ? "/other-project" : "/project" }))}>Switch project</button>
       <button onClick={() => { void piExtensions.setEnabled('fixture-extension', false); }}>Disable fixture extension</button>
@@ -46,7 +58,7 @@ function Fixture() {
     <div style={{ margin: "320px auto 0", maxWidth: 700 }}>
       {showComposer && <PromptBox repository={config.repository} runId={snapshot.runId || undefined} node={node}
         nodeSessionId={params.get("nodeSessionId") ?? undefined}
-        conversationModel={conversationModel} planMode={mode} isWorking={params.has('working')}
+        conversationModel={conversationModel} planMode={mode} isWorking={working} isMerger={publication} destination={destination}
         value={value} onChange={event => setValue(event.target.value)}
         onSubmit={(text, options) => { setCalls(calls => [...calls, { prompt: text, extensionDraftId: options?.extensionDraftId, ...(params.has('intent') ? { literalSlash: options?.literalSlash } : {}) }]); return true; }} />}
       <output>{JSON.stringify({ calls, config, nodes: snapshot.nodes, title: snapshot.title })}</output>

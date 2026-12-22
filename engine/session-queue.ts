@@ -1,9 +1,9 @@
-// One admission order and one receipt table per session. No access to jobs,
+// One admission order per session. No access to the lanes, jobs,
 // tool runners or retries. The session owner supplies their lifecycle callbacks.
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { bindPiQueue, contentText, type AgentSession } from './pi-compat.ts';
 import { decodeMailboxFrame, type MailboxAction, type MailboxInput } from './rpc-prompt.ts';
-import { bindQueueAccess, type UserMessage } from './queue-access.ts';
+import { bindQueueAccess, type QueueIdentity, type UserMessage } from './queue-access.ts';
 import { bundledGoalRail, goalTask } from './goal.ts';
 import type { InputAdmission } from './session-startup.ts';
 
@@ -19,15 +19,24 @@ interface QueuePolicy {
   steered(message?: object): void;
 }
 
-type QueueIdentity = { requestId: string; planner: boolean };
 type QueueInput = {
   agent: Agent;
   identity?: QueueIdentity;
-  message?: UserMessage;
+  // Only Pi's unread lane should keep a steer alive until acknowledgement.
+  message?: WeakRef<UserMessage>;
   opening?: boolean;
   priority?: (user: UserMessage) => void;
 };
 const queueInput = new AsyncLocalStorage<QueueInput | undefined>();
+
+// Either Pi posts a new label or it prepares an opening. Once handed off,
+// even a callback retaining this input scope cannot issue another receipt.
+function claimIdentity(input: QueueInput) {
+  const { identity } = input;
+  delete input.identity;
+  return identity;
+}
+
 type Goal = { session: AgentSession; original: string; task: string; started: () => void; run?: Promise<void> };
 const goals = new AsyncLocalStorage<Goal>();
 
@@ -71,8 +80,6 @@ function orderRpcInputs(admission: InputAdmission) {
 }
 
 export function bindSessionQueue(session: AgentSession, policy: QueuePolicy) {
-  const identities = new WeakMap<object, QueueIdentity>();
-  const requestId = (message: object) => identities.get(message)?.requestId;
   // During agent_settled Pi re-enters the public method with the options
   // it received. Give each submission a private copy, even if the caller
   // reuses an options object or supplies none.
@@ -83,44 +90,19 @@ export function bindSessionQueue(session: AgentSession, policy: QueuePolicy) {
     return copy;
   }
 
-  // Pi applies message_end replacements in place before persistence. Keep
-  // extension edits to the body and restore only the receipt owned by the
-  // original queued object. The transport ID never belongs in a Pi message.
-  function restore(original: UserMessage, replacement?: UserMessage) {
-    const identity = identities.get(original);
-    if (!policy.transport() && !identity) return replacement;
-    const expected = identity?.planner ? identity.requestId : undefined;
-    const message = replacement ?? original;
-    if (!('piNRequestId' in message) && ('piNPlannerSteerId' in message
-      ? message.piNPlannerSteerId === expected && expected !== undefined : expected === undefined)) return replacement;
-    // A handler may mutate the original or return a frozen replacement.
-    const target = replacement ? { ...replacement } : original;
-    Reflect.deleteProperty(target, 'piNRequestId');
-    if (expected) Object.assign(target, { piNPlannerSteerId: expected });
-    else Reflect.deleteProperty(target, 'piNPlannerSteerId');
-    return replacement ? target : undefined;
-  }
-
   const { agent } = session;
-  const { prompt, continue: resume } = agent;
   const { admission } = policy;
-  function identify(input: QueueInput, message: UserMessage) {
-    input.message = message;
-    const identity = input.identity;
-    if (!identity) return;
-    identities.set(message, identity);
-    if (identity.planner) Object.assign(message, { piNPlannerSteerId: identity.requestId });
-  }
-
   const queue = bindQueueAccess(session, { bindPiQueue, contentText }, {
-    admission, requestId, enabled: () => !!policy.transport(), isRpc: policy.isRpc,
+    admission, enabled: () => !!policy.transport(), isRpc: policy.isRpc,
     posted(message) {
       const input = queueInput.getStore();
-      if (input?.agent === agent) identify(input, message);
+      if (input?.agent !== agent) return;
+      input.message = new WeakRef(message);
+      return claimIdentity(input);
     },
     skipInitialSteer() {
       const scope = queueInput.getStore();
-      if (scope?.agent !== agent || !scope.priority || !scope.message) return false;
+      if (scope?.agent !== agent || !scope.priority || scope.opening) return false;
       delete scope.priority;
       return true;
     },
@@ -131,9 +113,11 @@ export function bindSessionQueue(session: AgentSession, policy: QueuePolicy) {
   function run(work: () => Promise<void>) {
     return admission.commit(() => policy.run(work));
   }
-  const promptAgent = prompt.bind(agent);
+  const promptAgent = agent.prompt.bind(agent);
   agent.prompt = (input: string | AgentMessage | AgentMessage[], images?: Parameters<Agent['prompt']>[1]) => run(() => {
     if (typeof input === 'string') return promptAgent(input, images);
+    if (agent.state.isStreaming) return promptAgent(input); // Pi rejects before touching the active batch.
+    input = queue.promptInput(input);
     const user = Array.isArray(input) ? input.find(message => message.role === 'user')
       : input.role === 'user' ? input : undefined;
     // Preserve the original /goal command for history. Only the task goes
@@ -151,12 +135,12 @@ export function bindSessionQueue(session: AgentSession, policy: QueuePolicy) {
     // from an input hook or a failed preparation cannot claim it.
     if (scope?.agent === agent && scope.opening && user) {
       scope.opening = false;
-      identify(scope, user);
-      scope.priority?.(user);
+      if (scope.priority) scope.priority(user);
+      else queue.open(user, claimIdentity(scope));
     }
     return promptAgent(input);
   });
-  agent.continue = () => run(() => resume.call(agent));
+  agent.continue = () => run(queue.resume);
 
   const { prompt: submit, steer, followUp: later, sendCustomMessage } = session;
   session.followUp = (...args) => admission.submit(
@@ -164,7 +148,7 @@ export function bindSessionQueue(session: AgentSession, policy: QueuePolicy) {
   session.steer = (text, images, options) => admission.submit(async () => {
     const input: QueueInput = { agent };
     const disposition = await queueInput.run(input, () => steer.call(session, text, images, options));
-    if (options?.source === 'rpc' && disposition === 'queued') policy.steered(input.message);
+    if (options?.source === 'rpc' && disposition === 'queued') policy.steered(input.message?.deref());
     return disposition;
   }, () => 'handled' as const);
   session.sendCustomMessage = (message, options) => {
@@ -205,7 +189,7 @@ export function bindSessionQueue(session: AgentSession, policy: QueuePolicy) {
       const steer = prepared.source === 'rpc' && prepared.streamingBehavior === 'steer';
       const report = prepared.preflightResult;
       prepared.preflightResult = disposition => {
-        if (steer && disposition === 'queued') policy.steered(input.message);
+        if (steer && disposition === 'queued') policy.steered(input.message?.deref());
         report?.(disposition);
         input.opening = disposition === 'started';
       };
@@ -258,8 +242,7 @@ export function bindSessionQueue(session: AgentSession, policy: QueuePolicy) {
       return;
     }
     const input: QueueInput = { agent };
-    await queueInput.run(input, () => queue.send(action.requestId, (original, commit) => {
-      input.identity = identities.get(original);
+    await queueInput.run(input, () => queue.send(action.requestId, commit => {
       input.opening = true;
       input.priority = user => {
         commit(user);
@@ -268,5 +251,5 @@ export function bindSessionQueue(session: AgentSession, policy: QueuePolicy) {
     }));
   }
 
-  return { restore, requestId, setRpcMode: queue.setRpcMode };
+  return { setRpcMode: queue.setRpcMode };
 }

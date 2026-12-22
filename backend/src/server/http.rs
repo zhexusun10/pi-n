@@ -540,14 +540,13 @@ pub(super) fn handle_http_request_with_options(
                 let tx_route = tx.clone();
                 let tx_plan = tx.clone();
                 let tx_preview = tx.clone();
-                let result = plan_goal_internal_with_preview(
+                let result = service_clone.plan_goal_with_admission(
                     goal,
                     literal_slash,
                     config,
                     plan_mode.as_deref(),
                     images,
                     revision_run_id,
-                    &service_clone,
                     false,
                     continue_planning_id.as_deref(),
                     Some(Arc::new(move |graph: &Graph| {
@@ -558,9 +557,9 @@ pub(super) fn handle_http_request_with_options(
                             false,
                         );
                     })),
-                    |run_id| {
+                    |run_id, planning_id| {
                         if let Some(receipt) = &stream_receipt {
-                            receipt.planner_started(run_id);
+                            receipt.planner_started(run_id, planning_id);
                         }
                         #[cfg(not(feature = "fixture"))]
                         if let Some(reservation) = home.take() {
@@ -569,7 +568,7 @@ pub(super) fn handle_http_request_with_options(
                         send_sse_event(
                             &tx,
                             "run_started",
-                            &serde_json::json!({"runId": run_id}),
+                            &serde_json::json!({"runId": run_id, "planningId": planning_id}),
                             false,
                         )
                     },

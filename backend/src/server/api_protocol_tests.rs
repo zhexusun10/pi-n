@@ -126,9 +126,7 @@ fn api_contract_dispatch_preserves_typed_errors_and_operation_policy() {
         ("snapshot", json!({"detail":"metadata", "runId":"missing"}), ErrorCode::RunNotFound),
         ("terminal_read", json!({"sessionId":"missing"}), ErrorCode::NotFound),
         ("launch_result", json!({"args":[]}), ErrorCode::Conflict),
-        ("control", json!({"action":"steer_planner", "runId":"", "instruction":"continue"}), ErrorCode::PlannerInactive),
-        ("control", json!({"action":"steer_planner", "runId":"", "instruction":"continue", "requestId":42}), ErrorCode::InvalidRequest),
-        ("control", json!({"action":"steer_planner", "runId":"", "instruction":"continue", "images":[false]}), ErrorCode::InvalidRequest),
+        ("control", json!({"action":"steer_planner", "runId":"", "instruction":"continue"}), ErrorCode::InvalidRequest),
         ("edit_planner", json!({"runId":"", "oldText":"a", "instruction":"b", "versionIndex":-1}), ErrorCode::InvalidRequest),
         ("list_plannings", json!({"repository":["/repo"]}), ErrorCode::InvalidRequest),
         ("composer_rename", json!({"runId":"changed", "title":"test"}), ErrorCode::Conflict),
@@ -147,6 +145,77 @@ fn api_contract_dispatch_preserves_typed_errors_and_operation_policy() {
     }
     assert!(cmd.needs_receipt(&json!({"operation":"send_queued", "requestId":Uuid::new_v4().to_string()})));
     assert!(commands::lookup("unknown").is_err());
+}
+
+#[test]
+fn planner_controls_require_explicit_owner_and_canonical_request_id() {
+    let temp = tempfile::tempdir().unwrap();
+    let service = service(temp.path());
+    let run = Uuid::new_v4().to_string();
+    let plan = Uuid::new_v4().to_string();
+    {
+        let mut runtime = service.runtime.lock().unwrap();
+        runtime.state.run_id = run.clone();
+        runtime.state.planning_id = Some(plan.clone());
+        runtime.state.planning = Some(PlanningSummary {
+            planning_id: plan.clone(),
+            run_id: Some(run.clone()),
+            status: Some("completed".into()),
+            ..Default::default()
+        });
+    }
+    for action in ["steer_planner", "interrupt_steer_planner"] {
+        let valid = json!({
+            "action":action, "runId":run, "planningId":plan, "instruction":"inspect",
+            "requestId":"12345678-1234-4123-8123-123456789abc",
+        });
+        let error = |body| {
+            api_service(&service, "control", &body)
+                .and_then(|target| dispatch(&target, "control", body))
+                .unwrap_err().code
+        };
+        assert_eq!(error(valid.clone()), ErrorCode::PlannerInactive);
+        let mut malformed = valid.clone();
+        malformed["images"] = json!([false]);
+        assert_eq!(error(malformed), ErrorCode::InvalidRequest);
+        for field in ["executionId", "node"] {
+            let mut body = valid.clone();
+            body[field] = json!("other");
+            assert_eq!(error(body), ErrorCode::InvalidRequest, "{action} {field}");
+        }
+        for field in ["runId", "planningId", "requestId"] {
+            let mut body = valid.clone();
+            body.as_object_mut().unwrap().remove(field);
+            assert_eq!(error(body.clone()), ErrorCode::InvalidRequest, "{action} {field}");
+            for invalid in [json!(null), json!(42), json!(""), json!("  ")] {
+                body[field] = invalid;
+                assert_eq!(error(body.clone()), ErrorCode::InvalidRequest, "{action} {field}");
+            }
+        }
+        for id in ["bad", "12345678123441238123123456789abc", "12345678-1234-4123-8123-123456789ABC"] {
+            let mut body = valid.clone();
+            body["requestId"] = json!(id);
+            assert_eq!(error(body), ErrorCode::InvalidRequest, "{action} {id}");
+        }
+    }
+    assert!(service.runtime.lock().unwrap().state.events.is_empty());
+}
+
+#[cfg(feature = "fixture")]
+#[test]
+fn only_legacy_stop_may_use_the_sole_active_planner_without_a_run_id() {
+    let (_temp, service, _, run, plan) = planner_steer_tests::setup();
+    let control = |body| {
+        let target = api_service(&service, "control", &body)?;
+        dispatch(&target, "control", body)
+    };
+    for action in ["steer_planner", "interrupt_steer_planner"] {
+        let error = control(json!({
+            "action":action, "planningId":plan, "requestId":Uuid::new_v4(), "instruction":"inspect",
+        })).unwrap_err();
+        assert_eq!(error.code, ErrorCode::InvalidRequest);
+    }
+    assert_eq!(control(json!({"action":"stop_planner"})).unwrap()["runId"], run);
 }
 
 #[test]

@@ -609,3 +609,337 @@ sys.stdin.read()
         .collect::<Vec<_>>();
     assert_eq!(messages, ["stale browser message", "same", "same"]);
 }
+
+mod live_input {
+    use super::*;
+    use crate::engine::mailbox::closed_input;
+    use serde_json::{json, Value};
+    use std::{sync::mpsc, time::Duration};
+
+    const TIMEOUT: Duration = Duration::from_secs(15);
+
+    // A literal node named "merger" and the publication Merger are independent writers.
+    fn writers() -> (tempfile::TempDir, Arc<Service>, Value, Execution) {
+        let temp = tempfile::tempdir().unwrap();
+        let mut rt = Runtime::open(temp.path()).unwrap();
+        rt.state.run_id = Uuid::new_v4().to_string();
+        let task: Execution = serde_json::from_value(json!({
+            "id":Uuid::new_v4(), "node":"merger", "sessionId":"session", "revision":1, "attempt":1,
+            "worktree":temp.path(), "before":"", "status":"running", "startedAt":1,
+        })).unwrap();
+        let merger = Execution { id: Uuid::new_v4().to_string(), ..task.clone() };
+        rt.emit_outputs(vec![
+            EventKind::Created {
+                goal: "test".into(),
+                graph: serde_json::from_value(json!({
+                    "nodes":[{"id":task.node,"task":"test"}], "edges":[]
+                })).unwrap(),
+                config: serde_json::from_value(json!({"repository":temp.path(),"model":"test"})).unwrap(),
+                planning_id: None,
+                planning: None,
+            },
+            EventKind::Approved { base: String::new() },
+            EventKind::Started {
+                execution: task.clone(), message_sequences: None, fresh_restart: false,
+            },
+            EventKind::MergerStarted { execution: merger },
+        ]).unwrap();
+        let request = json!({
+            "action":"interrupt_steer", "runId":rt.state.run_id, "node":task.node, "executionId":task.id,
+            "requestId":Uuid::new_v4(), "instruction":"  /literal  ", "literalSlash":true,
+            "streamingBehavior":"followUp", "images":[],
+        });
+        let service = Arc::new(Service {
+            runtime: Mutex::new(rt),
+            driving: AtomicBool::new(false),
+            drive_signal: (Mutex::new(0), Condvar::new()),
+            planning: AtomicBool::new(false),
+            extension: temp.path().join("unused"),
+        });
+        (temp, service, request, task)
+    }
+
+    fn replace(service: &Service, task: Execution) -> String {
+        let id = Uuid::new_v4().to_string();
+        let mut rt = service.runtime.lock().unwrap();
+        rt.emit_outputs(vec![
+            EventKind::Finished {
+                execution_id: task.id.clone(), head: String::new(),
+                output: String::new(), output_bytes: 0, metrics: None,
+            },
+            EventKind::Started {
+                execution: Execution { id: id.clone(), attempt: task.attempt + 1, ..task },
+                message_sequences: None, fresh_restart: false,
+            },
+        ]).unwrap();
+        rt.state = rt.store.load(&rt.state.run_id).unwrap();
+        id
+    }
+
+    #[test]
+    fn simultaneous_interrupt_steer_and_intervene_share_an_admission_not_an_abort() {
+        let (temp, service, mut request, task) = writers();
+        let stale = request.clone();
+        let b = replace(&service, task);
+        request["executionId"] = json!(b);
+        let root = temp.path().to_owned();
+        let script = root.join("race.py");
+        let trace = root.join("trace");
+        fs::write(&script, r#"import json, os, pathlib, sys, threading
+threading.Timer(15, lambda: os._exit(99)).start()
+def emit(**args): print(json.dumps(args), flush=True)
+json.loads(sys.stdin.readline())
+emit(type='tool_execution_start', toolCallId='ready')
+rejecting = True
+for line in sys.stdin:
+    with pathlib.Path(__file__).with_name('trace').open('a') as log: log.write(line)
+    cmd = json.loads(line)
+    if cmd['type'] == 'abort' and rejecting:
+        emit(type='response', id=cmd['id'], command='abort', success=False, error='abort refused')
+        continue
+    rejecting = False
+    if cmd['type'] == 'abort': emit(type='tool_execution_start', toolCallId='aborting')
+    emit(type='response', id=cmd['id'], command=cmd['type'], success=True)
+    if cmd['type'] == 'prompt' and json.loads(cmd['message'].removeprefix('\0pi-n-v1:'))['text'] == 'finish':
+        emit(type='message_end', message=dict(role='assistant',content=[dict(type='text',text='done')]))
+        emit(type='agent_settled')
+        sys.stdin.read()
+        os._exit(0)
+"#).unwrap();
+        let config = serde_json::from_value(json!({
+            "repository":root, "model":"mock/model", "piArgs":["-u",script],
+            "piCommand":if cfg!(windows) { "python" } else { "python3" },
+        })).unwrap();
+        let (signal, reached) = mpsc::channel();
+        let (resume, wait) = mpsc::channel();
+        let worker = thread::spawn(move || {
+            crate::engine::run_pi(crate::engine::PiRequest {
+                role: PiRole::NodeAgent, config: &config, cwd: &root, task: "original".into(),
+                session_dir: &root.join("session"), extension: None, tools: None, session_id: None,
+                extra_args: vec![], system_prompt: None, images: None,
+                environment: vec![("PI_N_TEST_NODE_RPC","1".into()), ("PI_N_NODE_EXECUTION_ID",b)],
+            }, |line| {
+                if line.contains("tool_execution_start") {
+                    signal.send(()).unwrap();
+                    if line.contains("aborting") {
+                        wait.recv_timeout(TIMEOUT).unwrap();
+                    }
+                }
+            })
+        });
+        reached.recv_timeout(TIMEOUT).unwrap();
+        service.planning.store(true, Ordering::SeqCst);
+        for action in ["steer", "intervene", "interrupt_steer"] {
+            for (field, wrong) in [
+                ("executionId", stale["executionId"].clone()),
+                ("node", json!("different")),
+                ("runId", json!(Uuid::new_v4())),
+            ] {
+                let mut old = request.clone();
+                old["action"] = json!(action);
+                old[field] = wrong;
+                let error = dispatch(&service, "control", old).unwrap_err();
+                assert_eq!(error.code.status(), 409, "{action}: {field}");
+            }
+        }
+        assert!(!trace.exists(), "stale A must not reach B");
+        let post = |body| dispatch(&service, "control", body).unwrap();
+        let independent = |text: &str| {
+            let mut body = request.clone();
+            body["action"] = json!("steer");
+            body["instruction"] = json!(text);
+            body["requestId"] = json!(Uuid::new_v4());
+            post(body)
+        };
+        // A real abort refusal is also terminal for that input. A retry
+        // cannot issue a second abort or bypass it with an ordinary steer.
+        let mut refused = request.clone();
+        refused["requestId"] = json!(Uuid::new_v4());
+        for action in ["interrupt_steer", "interrupt_steer", "steer"] {
+            refused["action"] = json!(action);
+            let error = dispatch(&service, "control", refused.clone()).unwrap_err();
+            assert_eq!(error.message, "abort refused");
+        }
+        let mut ordinary = request.clone();
+        ordinary["action"] = json!("steer");
+        ordinary["requestId"] = json!(Uuid::new_v4());
+        for action in ["steer", "steer", "interrupt_steer"] {
+            ordinary["action"] = json!(action);
+            post(ordinary.clone());
+        }
+        thread::scope(|s| {
+            let first = s.spawn(|| post(request.clone()));
+            reached.recv_timeout(TIMEOUT).unwrap();
+            // Hold Pi's abort reply until every contender has the same gate.
+            let gate = input_gate(
+                request["runId"].as_str().unwrap(), false, request["requestId"].as_str().unwrap(),
+            ).unwrap();
+            assert!(gate.try_lock().is_err());
+            let mut mismatch = request.clone();
+            mismatch["instruction"] = json!("cannot win");
+            let conflict = s.spawn(|| dispatch(&service, "control", mismatch));
+            let retries = ["interrupt_steer", "steer", "intervene"].map(|action| {
+                let mut body = request.clone();
+                body["action"] = json!(action);
+                if action == "intervene" {
+                    body.as_object_mut().unwrap().remove("executionId");
+                }
+                s.spawn(move || post(body))
+            });
+            let deadline = std::time::Instant::now() + TIMEOUT;
+            // Observer, interrupt, conflicting retry and all equivalent retries.
+            while Arc::strong_count(&gate) < 3 + retries.len() {
+                assert!(std::time::Instant::now() < deadline, "retry bypassed the gate");
+                thread::sleep(Duration::from_millis(1));
+            }
+            independent("unrelated");
+            resume.send(()).unwrap();
+            first.join().unwrap();
+            assert_eq!(conflict.join().unwrap().unwrap_err().code, ErrorCode::Conflict);
+            for retry in retries {
+                retry.join().unwrap();
+            }
+        });
+        // A different request may bind B, but it cannot submit after B
+        // settles while its abort reply is in flight.
+        let mut late = request.clone();
+        late["requestId"] = json!(Uuid::new_v4());
+        thread::scope(|s| {
+            let pending = s.spawn(|| dispatch(&service, "control", late.clone()));
+            reached.recv_timeout(TIMEOUT).unwrap();
+            independent("finish");
+            let writer = service.runtime.lock().unwrap().state.executions.last().unwrap().clone();
+            let next = replace(&service, writer);
+            let _next = closed_input(next, None);
+            resume.send(()).unwrap();
+            assert_eq!(pending.join().unwrap().unwrap_err().code, ErrorCode::Conflict);
+        });
+        assert_eq!(worker.join().unwrap().unwrap(), "done");
+        let commands: Vec<Value> = fs::read_to_string(trace).unwrap().lines()
+            .map(|line| serde_json::from_str(line).unwrap()).collect();
+        assert_eq!(commands[0]["type"], "abort");
+        assert_eq!(commands[1]["type"], "prompt");
+        assert_eq!(commands[1]["id"], ordinary["requestId"]);
+        let commands = &commands[2..];
+        let types: Vec<_> = commands.iter().map(|c| c["type"].as_str().unwrap()).collect();
+        assert_eq!(types, ["abort", "prompt", "prompt", "abort", "prompt"]);
+        assert_eq!(commands[4]["streamingBehavior"], "followUp");
+        assert_eq!(commands[1]["streamingBehavior"], "followUp");
+        assert_eq!(commands[2]["id"], request["requestId"]);
+        assert_eq!(commands[2]["streamingBehavior"], "steer");
+        assert!(commands[2].get("images").is_none());
+        let frame = commands[2]["message"].as_str().unwrap().strip_prefix("\0pi-n-v1:").unwrap();
+        assert_eq!(serde_json::from_str::<Value>(frame).unwrap(), json!({
+            "kind":"queue", "requestId":request["requestId"], "text":"/literal",
+            "literal":true, "planner":false,
+        }));
+        let rt = service.runtime.lock().unwrap();
+        let replay = rt.store.load(&rt.state.run_id).unwrap();
+        let steers: Vec<_> = replay.events.iter().filter_map(|e| match &e.kind {
+            EventKind::Steered { execution_id, request_id: Some(id), .. } => {
+                assert_eq!(request["executionId"], *execution_id);
+                Some(id)
+            }
+            _ => None,
+        }).collect();
+        assert_eq!(json!(steers), json!([refused["requestId"], ordinary["requestId"],
+            commands[1]["id"], request["requestId"], commands[4]["id"]]));
+        let writer = DeliveryTarget::Execution(request["executionId"].as_str().unwrap());
+        assert_eq!(writer.request(refused["requestId"].as_str().unwrap()).failure(&replay), Some("abort refused"));
+    }
+
+    #[test]
+    fn execution_fences_survive_replacement_replay_and_a_same_named_merger() {
+        let (_temp, service, a, task) = writers();
+        let merger = {
+            let mut rt = service.runtime.lock().unwrap();
+            rt.emit(EventKind::Steered {
+                node: task.node.clone(), execution_id: task.id.clone(),
+                instruction: "/literal".into(), images: None,
+                request_id: Some(a["requestId"].as_str().unwrap().into()),
+            }).unwrap();
+            rt.state.mergers[0].id.clone()
+        };
+        let b = replace(&service, task);
+        let _worker = closed_input(b.clone(), None);
+        let _merger = closed_input(merger.clone(), None);
+        let post = |body| dispatch(&service, "control", body);
+        let count = service.runtime.lock().unwrap().state.events.len();
+        for action in ["intervene", "steer", "interrupt_steer"] {
+            let mut retry = a.clone();
+            retry["action"] = json!(action);
+            post(retry.clone()).unwrap();
+            for (key, different) in [
+                ("executionId", json!(b)), ("executionId", json!(merger)),
+                ("instruction", json!("other")), ("node", json!("other")),
+                ("images", json!([{"mimeType":"image/png","data":"eA=="}])),
+            ] {
+                let mut changed = retry.clone();
+                changed[key] = different;
+                assert_eq!(post(changed).unwrap_err().code, ErrorCode::Conflict, "{action}: {key}");
+            }
+            retry["requestId"] = json!(Uuid::new_v4());
+            assert_eq!(post(retry.clone()).unwrap_err().code, ErrorCode::Conflict, "{action}: stale A");
+            retry["executionId"] = json!(b);
+            retry["planningId"] = json!(Uuid::new_v4());
+            assert_eq!(post(retry).unwrap_err().code, ErrorCode::InvalidRequest);
+        }
+        let mut target = a.clone();
+        target["action"] = json!("intervene");
+        target["requestId"] = json!(Uuid::new_v4());
+        target["executionId"] = json!(merger);
+        assert_eq!(post(target.clone()).unwrap_err().code, ErrorCode::Conflict);
+        target["executionId"] = json!(b);
+        {
+            let mut rt = service.runtime.lock().unwrap();
+            rt.state.superseded_execution_ids.push(b.clone());
+        }
+        assert_eq!(post(target.clone()).unwrap_err().code, ErrorCode::Conflict);
+        {
+            let mut rt = service.runtime.lock().unwrap();
+            rt.state.superseded_execution_ids.clear();
+            rt.state.mergers[0].id = b;
+        }
+        assert_eq!(post(target).unwrap_err().code, ErrorCode::Conflict);
+        {
+            let mut rt = service.runtime.lock().unwrap();
+            rt.state = rt.store.load(&rt.state.run_id).unwrap();
+            rt.state.executions.last_mut().unwrap().status = "completed".into();
+            rt.state.nodes.get_mut("merger").unwrap().status = "waiting".into();
+        }
+        // Even with no live task, a bound intervention cannot become passive.
+        let mut expired = a;
+        expired["action"] = json!("intervene");
+        expired["requestId"] = json!(Uuid::new_v4());
+        assert_eq!(post(expired).unwrap_err().code, ErrorCode::Conflict);
+        let rt = service.runtime.lock().unwrap();
+        assert!(rt.state.nodes["merger"].pending_messages.is_empty());
+        assert_eq!(rt.state.events.len(), count);
+        assert_eq!(rt.store.load(&rt.state.run_id).unwrap().events.len(), count);
+    }
+
+    #[test]
+    fn failure_to_record_rejection_after_steer_commit_is_outcome_unknown() {
+        let (temp, service, mut request, task) = writers();
+        request["action"] = json!("steer");
+        let db = rusqlite::Connection::open(temp.path().join("events.sqlite")).unwrap();
+        db.execute_batch("CREATE TRIGGER reject_status BEFORE INSERT ON events WHEN NEW.kind = 'node_steer_status'
+            BEGIN SELECT RAISE(ABORT, 'lost failure receipt'); END;").unwrap();
+        {
+            let _worker = closed_input(task.id.clone(), None);
+            let error = dispatch(&service, "control", request.clone()).unwrap_err();
+            assert_eq!(error.code, ErrorCode::OperationOutcomeUnknown);
+            assert!(error.message.contains("lost failure receipt"));
+        }
+        let count = {
+            let mut rt = service.runtime.lock().unwrap();
+            rt.state = rt.store.load(&rt.state.run_id).unwrap();
+            let key = DeliveryTarget::Execution(task.id.as_str()).request(request["requestId"].as_str().unwrap());
+            assert_eq!(key.status(&rt.state), Some(DeliveryStatus::Submitted));
+            rt.state.events.len()
+        };
+        request["action"] = json!("interrupt_steer");
+        dispatch(&service, "control", request).unwrap();
+        assert_eq!(service.runtime.lock().unwrap().state.events.len(), count);
+    }
+}

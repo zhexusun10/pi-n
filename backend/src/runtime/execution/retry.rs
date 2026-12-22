@@ -5,6 +5,7 @@ use super::*;
 #[derive(Default)]
 pub(super) struct RetryEvidence<'a> {
     pub fallback_anchor: Option<&'a Execution>,
+    pub edit_retry: Option<(&'a Execution, NodeSessionCut)>,
     pub unstarted_bound_input: bool,
     pub failed_before_session: bool,
     pub initial_recovery: bool,
@@ -20,6 +21,9 @@ impl Runtime {
     ) -> RetryEvidence<'a> {
         let node = &self.state.nodes[&request.node.id];
         let mut evidence = RetryEvidence::default();
+        let edit = (retry_turn && node.feedback_continuation.is_none())
+            .then(|| self.retry_edit_writer(previous))
+            .flatten();
         if !self.node_session_missing(previous) {
             // Prepared seals the workspace, not delivery. An edited opening
             // already has a session file, but its new branch can still be empty.
@@ -27,10 +31,9 @@ impl Runtime {
                 self.state.events.iter().rev().any(|e| matches!(&e.kind,
                     EventKind::ConversationEdited { target, .. } if target == &previous.node))
                     && !self.execution_has_session_activity(previous)
-                    && crate::session_branch::edit_awaits_input(
-                        &self.node_session_directory(previous),
-                        &previous.session_id,
-                    )
+                    && self.node_session_directory(previous).is_ok_and(|directory| {
+                        crate::session_branch::edit_awaits_input(&directory, &previous.session_id)
+                    })
             };
             evidence.unstarted_bound_input = retry_turn
                 && node.feedback_continuation.is_none()
@@ -41,16 +44,23 @@ impl Runtime {
                     EventKind::NodeInputBound { execution_id, .. } if execution_id == &previous.id))
                 && ((previous.pid.is_none() && self.state.execution_is_preparation_only(previous))
                     || edit_awaiting_delivery());
+            // A missing or replaced marker cannot turn an undelivered
+            // replacement into a Continue against an unrelated session.
+            evidence.edit_retry = edit.filter(|_| !self.execution_has_session_activity(previous));
             return evidence;
         }
 
-        // A deleted session file alone is not proof of a failed launch. Check
-        // every attempt in this session once, including superseded attempts.
         let same_session =
             |e: &Execution| e.node == previous.node && e.session_id == previous.session_id;
-        if self.state.executions.iter().rev().any(|e| {
-            same_session(e) && (e.status == "completed" || self.execution_has_session_activity(e))
-        }) {
+        if self.node_session_has_activity(previous) {
+            evidence.edit_retry = edit;
+            return evidence;
+        }
+        // A failure before fork creation must retry the edited writer,
+        // never the last non-superseded attempt or a blank session.
+        if let Some((writer, cut)) = edit {
+            evidence.edit_retry = Some((writer, cut));
+            evidence.fallback_anchor = Some(writer);
             return evidence;
         }
         if retry_turn || request.feedback_undelivered {
@@ -125,6 +135,35 @@ impl Runtime {
         evidence
     }
 
+    /// Only an uninterrupted chain of failed launches can retry a cut.
+    /// A later turn or a from-zero dispatch owns a different conversation.
+    fn retry_edit_writer(&self, previous: &Execution) -> Option<(&Execution, NodeSessionCut)> {
+        let node = &previous.node;
+        let mut attempts = self.state.executions.iter().rev().filter(|e| &e.node == node);
+        for event in self.state.events.iter().rev() {
+            match &event.kind {
+                EventKind::Started { execution, fresh_restart, .. } if &execution.node == node => {
+                    let attempt = attempts.next()?;
+                    if *fresh_restart || attempt.id != execution.id
+                        || !matches!(attempt.status.as_str(), "failed" | "resolved")
+                        || attempt.revision != previous.revision
+                    {
+                        return None;
+                    }
+                }
+                EventKind::Invalidated { nodes, .. } if nodes.contains(node) => return None,
+                EventKind::ConversationEdited {
+                    target, writer_execution_id, from_execution_id, session_cut, ..
+                } if target == node => {
+                    let id = writer_execution_id.as_ref().unwrap_or(from_execution_id);
+                    return Some((attempts.find(|e| &e.id == id)?, (*session_cut)?));
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+
     /// A failed fork can retry from its original own-history anchor, not
     /// another writer's conversation or the transient failed fork itself.
     fn retry_anchor(&self, request: &Request<'_>, node: &NodeState) -> Option<&Execution> {
@@ -165,12 +204,8 @@ impl Runtime {
         let Some(previous) = recovery.fallback_anchor.or(recovery.resume) else {
             return Session::New;
         };
-        let origin = self
-            .state
-            .executions
-            .iter()
-            .find(|e| e.node == node && e.session_id == previous.session_id)
-            .unwrap_or(previous);
+        debug_assert_eq!(previous.node, node);
+        let origin = self.state.node_session_origin(previous);
         let fork = recovery.fallback_anchor.is_some()
             || (recovery.input_mode != InputPlan::RecoverInitial
                 && (recovery.feedback_rebase

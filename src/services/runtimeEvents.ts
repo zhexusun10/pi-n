@@ -1,4 +1,5 @@
-import { getApiTransportGeneration, getCachedApiUrl, invalidateBackendBaseUrl, isTauriDesktop, resolveApiUrl } from "./apiBase";
+import { getApiTransportSignal, getCachedApiUrl, invalidateBackendBaseUrl, resolveApiUrl } from "./apiBase";
+import { isTauriDesktop } from "./desktopPlatform";
 
 export interface SnapshotChangedEvent {
   runId: string;
@@ -29,14 +30,13 @@ export interface RuntimeEventsStatus {
 let enabled = false;
 let connected = false;
 let hadConnectionOrError = false;
-let connecting = false;
-let connectionGeneration = 0;
-let source: EventSource | null = null;
+let listening: AbortSignal | null = null;
+let subscription = new AbortController();
 let retryTimer: ReturnType<typeof setTimeout> | null = null;
 let boundDocument: Pick<Document, "hidden" | "addEventListener" | "removeEventListener"> | null = null;
 
 const planningListeners = new Set<(event: { runId: string; planningId: string }) => void>();
-const hookRunListeners = new Set<() => void>();
+const hookRunListeners = new Set<(event: void) => void>();
 const hookActivityListeners = new Set<(id: string) => void>();
 const snapshotListeners = new Set<(event: SnapshotChangedEvent) => void>();
 const outputListeners = new Map<string, Set<(event: OutputAvailableEvent) => void>>();
@@ -49,7 +49,7 @@ function isDocumentHidden(): boolean {
 
 function handleVisibilityChange(): void {
   if (isDocumentHidden()) {
-    if (enabled && (source || connecting || retryTimer !== null)) {
+    if (enabled && (listening || retryTimer !== null)) {
       // Mark prior activity so reconnecting on visibility reports `reconnected: true`
       // and active pollers reconcile any backend changes that occurred while hidden.
       hadConnectionOrError = true;
@@ -57,9 +57,7 @@ function handleVisibilityChange(): void {
     }
     return;
   }
-  if (enabled && hasSubscribers()) {
-    ensureConnection();
-  }
+  void ensureConnection();
 }
 
 function ensureVisibilityListener(): void {
@@ -82,100 +80,97 @@ function hasSubscribers(): boolean {
   return hookActivityListeners.size > 0 || hookRunListeners.size > 0 || snapshotListeners.size > 0 || outputListeners.size > 0 || planningListeners.size > 0 || settledOutputListeners.size > 0;
 }
 
-function notifyStatus(status: RuntimeEventsStatus): void {
+function dispatch<T>(
+  signal: AbortSignal,
+  listeners: Set<(event: T) => void> | undefined,
+  event: T,
+  transport = listening,
+): void {
+  if (!listeners?.size || signal.aborted) return;
   queueMicrotask(() => {
-    for (const listener of statusListeners) listener(status);
+    for (const listener of listeners) {
+      // Another callback may retire the stream, or the shell may attach
+      // before any HTTP request observes the change of backend.
+      if (signal.aborted || (transport && transport !== getApiTransportSignal())) return;
+      listener(event);
+    }
   });
-}
-
-function clearRetry(): void {
-  if (retryTimer !== null) {
-    clearTimeout(retryTimer);
-    retryTimer = null;
-  }
 }
 
 function scheduleRetry(): void {
   if (retryTimer !== null || !enabled || !hasSubscribers() || isDocumentHidden()) return;
   retryTimer = setTimeout(() => {
     retryTimer = null;
-    ensureConnection();
+    void ensureConnection();
   }, RUNTIME_EVENTS_RETRY_MS);
 }
 
 function closeConnection(): void {
-  connectionGeneration++;
-  connecting = false;
+  subscription.abort();
+  subscription = new AbortController();
+  listening = null;
   connected = false;
-  clearRetry();
-  if (source) {
-    source.close();
-    source = null;
-  }
+  if (retryTimer !== null) clearTimeout(retryTimer);
+  retryTimer = null;
   if (!hasSubscribers()) {
     detachVisibilityListener();
   }
 }
 
-function openEventSource(url: string): void {
+function disconnected(): void {
+  hadConnectionOrError = true;
+  connected = false;
+  // Pollers suspend while connected; a failed push channel must resume them.
+  dispatch(subscription.signal, statusListeners, { connected: false, reconnected: false });
+}
+
+function restartConnection(): void {
+  closeConnection();
+  disconnected();
+  scheduleRetry();
+}
+
+function openEventSource(url: string, signal: AbortSignal): void {
   try {
     const es = new EventSource(url);
-    const transportGeneration = getApiTransportGeneration();
-    source = es;
-    const dispatch = (notify: () => void) => {
-      queueMicrotask(() => {
-        if (source === es) notify();
-      });
-    };
+    if (signal.aborted) {
+      es.close();
+      return;
+    }
+    signal.addEventListener("abort", () => es.close(), { once: true });
     es.onopen = () => {
-      if (source !== es) return;
+      if (signal.aborted) return;
       const reconnected = hadConnectionOrError;
       hadConnectionOrError = true;
       connected = true;
-      clearRetry();
-      notifyStatus({ connected: true, reconnected });
+      dispatch(signal, statusListeners, { connected: true, reconnected });
     };
     es.onerror = () => {
-      if (source !== es) return;
-      hadConnectionOrError = true;
-      connected = false;
-      // Pollers suspend while connected; a failed push channel must resume them.
-      notifyStatus({ connected: false, reconnected: false });
-      if (isTauriDesktop()) {
-        // In Tauri desktop mode, the dynamic sidecar may have exited or rotated
-        // ports. Close this EventSource, invalidate the cached URL, and re-check
-        // `backend_url` on retry rather than polling a dead port forever.
-        source = null;
-        es.close();
-        if (transportGeneration === getApiTransportGeneration()) invalidateBackendBaseUrl();
-        scheduleRetry();
-      } else if (es.readyState === EventSource.CLOSED) {
-        source = null;
-        scheduleRetry();
-      }
+      if (signal.aborted) return;
+      if (isTauriDesktop()) invalidateBackendBaseUrl();
+      else if (es.readyState === EventSource.CLOSED) restartConnection();
+      else disconnected(); // The browser is already reconnecting this EventSource.
     };
-    es.addEventListener("hook_runs_changed", () => dispatch(notifyHookRunChanges));
+    es.addEventListener("hook_runs_changed", () => dispatch(signal, hookRunListeners, undefined));
     es.addEventListener("hook_activity", (event: MessageEvent) => {
       if (!hookActivityListeners.size) return;
       try {
         const id = JSON.parse(event.data)?.hookId;
-        if (typeof id === "string") dispatch(() => notifyHookActivity(id));
+        if (typeof id === "string") dispatch(signal, hookActivityListeners, id);
       } catch {}
     });
     es.addEventListener("snapshot_changed", (event: MessageEvent) => {
       try {
         const data = JSON.parse(String(event.data)) as SnapshotChangedEvent;
         if (typeof data?.runId !== "string" || !data.runId || typeof data.version !== "string") return;
-        dispatch(() => {
-          for (const listener of snapshotListeners) listener(data);
-        });
+        dispatch(signal, snapshotListeners, data);
       } catch {}
     });
     es.addEventListener("planning_output_available", (event: MessageEvent) => {
       try {
         const data = JSON.parse(String(event.data));
         if (typeof data?.runId !== "string" || !data.runId || typeof data?.planningId !== "string" || !data.planningId) return;
-        dispatch(() => { for (const listener of planningListeners) listener(data); });
+        dispatch(signal, planningListeners, data);
       } catch {}
     });
     es.addEventListener("output_available", (event: MessageEvent) => {
@@ -186,98 +181,56 @@ function openEventSource(url: string): void {
           typeof data?.executionId !== "string" || !data.executionId ||
           typeof data.totalBytes !== "number" || !Number.isFinite(data.totalBytes) || data.totalBytes < 0
         ) return;
-        const key = `${data.runId}:${data.executionId}`;
-        const hasSpecific = outputListeners.has(key);
-        const hasSettled = Boolean(data.settled) && settledOutputListeners.size > 0;
-        if (!hasSpecific && !hasSettled) return;
-        dispatch(() => {
-          if (hasSpecific) {
-            const listeners = outputListeners.get(key);
-            if (listeners) {
-              for (const listener of listeners) listener(data);
-            }
-          }
-          if (hasSettled) {
-            for (const listener of settledOutputListeners) listener(data);
-          }
-        });
+        dispatch(signal, outputListeners.get(`${data.runId}:${data.executionId}`), data);
+        if (data.settled) dispatch(signal, settledOutputListeners, data);
       } catch {}
     });
   } catch {
-    if (isTauriDesktop()) {
-      source = null;
-      hadConnectionOrError = true;
-      connected = false;
-      invalidateBackendBaseUrl();
-      notifyStatus({ connected: false, reconnected: false });
-      scheduleRetry();
-    } else {
-      closeConnection();
-    }
+    if (signal.aborted) return;
+    if (isTauriDesktop()) invalidateBackendBaseUrl();
+    else closeConnection();
   }
 }
 
-function ensureConnection(): void {
-  if (!enabled || !hasSubscribers() || typeof EventSource === "undefined") {
-    return;
-  }
+async function ensureConnection(): Promise<void> {
+  if (!enabled || !hasSubscribers() || typeof EventSource === "undefined") return;
   ensureVisibilityListener();
-  if (source || connecting) {
-    return;
-  }
+  // Detecting a newly attached shell can synchronously add or remove listeners.
+  const { signal } = subscription;
+  const transport = getApiTransportSignal();
+  if (signal.aborted || listening || retryTimer !== null) return;
   if (isDocumentHidden()) {
     hadConnectionOrError = true;
     return;
   }
-  const syncUrl = getCachedApiUrl("/api/events");
-  if (syncUrl !== null) {
-    openEventSource(syncUrl);
-    return;
+  // Visibility and the last unsubscribe can end our wait without cancelling
+  // anyone else's IPC. Conversely, retiring the backend ends even a healthy SSE.
+  listening = transport;
+  transport.addEventListener("abort", restartConnection, { once: true, signal });
+  try {
+    const url = getCachedApiUrl("/api/events") ?? await resolveApiUrl("/api/events", signal);
+    if (signal.aborted) return;
+    if (isDocumentHidden()) return handleVisibilityChange();
+    if (typeof EventSource === "undefined") return closeConnection();
+    openEventSource(url, signal);
+  } catch {
+    if (!signal.aborted) restartConnection();
   }
-  connecting = true;
-  const generation = ++connectionGeneration;
-  void resolveApiUrl("/api/events").then(
-    url => {
-      if (generation !== connectionGeneration) return;
-      connecting = false;
-      if (!enabled || source || !hasSubscribers() || typeof EventSource === "undefined") return;
-      if (isDocumentHidden()) {
-        hadConnectionOrError = true;
-        return;
-      }
-      openEventSource(url);
-    },
-    () => {
-      if (generation !== connectionGeneration) return;
-      connecting = false;
-      hadConnectionOrError = true;
-      connected = false;
-      notifyStatus({ connected: false, reconnected: false });
-      scheduleRetry();
-    },
-  );
 }
 
 /** Enable the live SSE notification stream once the Rust backend advertises support. */
 export function enableRuntimeEvents(): void {
-  if (enabled) {
-    ensureConnection();
-    return;
-  }
   enabled = true;
-  ensureConnection();
+  void ensureConnection();
 }
 
 export function isRuntimeEventsConnected(): boolean {
-  return enabled && connected;
+  return enabled && connected && (!listening || listening === getApiTransportSignal());
 }
 
 /** Observe connect *and* disconnect so suspended pollers can resume on either. */
 export function subscribeRuntimeEventsStatus(listener: (status: RuntimeEventsStatus) => void): () => void {
-  statusListeners.add(listener);
-  return () => {
-    statusListeners.delete(listener);
-  };
+  return subscribe(statusListeners, listener);
 }
 
 export function notifyHookRunChanges() {
@@ -288,40 +241,33 @@ export function notifyHookActivity(id: string) {
   for (const listener of hookActivityListeners) listener(id);
 }
 
-export function subscribeHookActivity(listener: (id: string) => void): () => void {
-  hookActivityListeners.add(listener);
-  ensureConnection();
+// Only data subscribers own the stream. Observing status alone must not keep it alive.
+function subscribe<T>(listeners: Set<(event: T) => void>, listener: (event: T) => void, onEmpty?: () => void): () => void {
+  // Clean up the registration, not a possibly remounted callback.
+  const receive = (event: T) => listener(event);
+  listeners.add(receive);
+  if (listeners !== statusListeners) void ensureConnection();
   return () => {
-    hookActivityListeners.delete(listener);
+    if (!listeners.delete(receive) || listeners === statusListeners) return;
+    if (!listeners.size) onEmpty?.();
     if (!hasSubscribers()) closeConnection();
   };
+}
+
+export function subscribeHookActivity(listener: (id: string) => void): () => void {
+  return subscribe(hookActivityListeners, listener);
 }
 
 export function subscribeHookRunChanges(listener: () => void): () => void {
-  hookRunListeners.add(listener);
-  ensureConnection();
-  return () => {
-    hookRunListeners.delete(listener);
-    if (!hasSubscribers()) closeConnection();
-  };
+  return subscribe(hookRunListeners, listener);
 }
 
 export function subscribeSnapshotChanges(listener: (event: SnapshotChangedEvent) => void): () => void {
-  snapshotListeners.add(listener);
-  ensureConnection();
-  return () => {
-    snapshotListeners.delete(listener);
-    if (!hasSubscribers()) closeConnection();
-  };
+  return subscribe(snapshotListeners, listener);
 }
 
 export function subscribePlanningOutput(listener: (event: { runId: string; planningId: string }) => void): () => void {
-  planningListeners.add(listener);
-  ensureConnection();
-  return () => {
-    planningListeners.delete(listener);
-    if (!hasSubscribers()) closeConnection();
-  };
+  return subscribe(planningListeners, listener);
 }
 
 export function subscribeExecutionOutput(
@@ -335,34 +281,19 @@ export function subscribeExecutionOutput(
     bucket = new Set();
     outputListeners.set(key, bucket);
   }
-  bucket.add(listener);
-  ensureConnection();
-  return () => {
-    const current = outputListeners.get(key);
-    if (current) {
-      current.delete(listener);
-      if (current.size === 0) outputListeners.delete(key);
-    }
-    if (!hasSubscribers()) closeConnection();
-  };
+  return subscribe(bucket, listener, () => outputListeners.delete(key));
 }
 
 export function subscribeSettledOutputs(listener: (event: OutputAvailableEvent) => void): () => void {
-  settledOutputListeners.add(listener);
-  ensureConnection();
-  return () => {
-    settledOutputListeners.delete(listener);
-    if (!hasSubscribers()) closeConnection();
-  };
+  return subscribe(settledOutputListeners, listener);
 }
 
 /** Immediately wake snapshot watchers when a transcript reader discovers a settled execution. */
 export function notifyExecutionSettled(runId: string, executionId: string, totalBytes = 0): void {
   if (!runId || settledOutputListeners.size === 0) return;
   const event: OutputAvailableEvent = { runId, executionId, totalBytes, settled: true };
-  queueMicrotask(() => {
-    for (const listener of settledOutputListeners) listener(event);
-  });
+  // A reader can discover settlement even when there is no SSE subscription.
+  dispatch(subscription.signal, settledOutputListeners, event, getApiTransportSignal());
 }
 
 export function setRuntimeEventsConnectedForTest(isConnected: boolean, reconnected = false): void {

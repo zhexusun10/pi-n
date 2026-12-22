@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { inlineSteerRows, projectLiveSteerWithdrawals, projectWithdrawnSteers, isPendingSteer, liveSteerConsumed, steerFallbackPosition, type InlineUserTurnWindow, type LiveSteerMarker } from "../src/lib/pendingSteers.ts";
+import { executionWithdrawals, inlineSteerRows, projectLiveSteerWithdrawals, projectWithdrawnSteers, isPendingSteer, liveSteerConsumed, steerFallbackPosition, type InlineUserTurnWindow, type LiveSteerMarker } from "../src/lib/pendingSteers.ts";
 import { nextSteerPosition, numberSteers } from "../src/lib/steerPositions.ts";
 import { matchRequestedUserTurn, stripPiImageDimensionHints } from "../src/services/plannerText.ts";
 import { parseTranscriptChunkLines } from "../src/services/transcriptParser.ts";
@@ -8,17 +8,169 @@ import { ComposerDrafts, RunComposerDrafts } from "../src/services/composerDraft
 import { runtimeService } from "../src/services/runtime.ts";
 import { RequestTimeoutError } from "../src/services/requestTimeout.ts";
 import { ambientHookSummary } from "../src/services/ambientHookMessage.ts";
-import { executionsWithQueueInput, inlineSteerKey, newExecutionSteer, nodeInstructionText, nodeSteerReceipts } from "../src/lib/steerDelivery.ts";
-import { emptySnapshot, type ChatMessage, type TranscriptItem } from "../src/types.ts";
+import { inlineSteerKey, newExecutionSteer, nodeInstructionText } from "../src/lib/steerDelivery.ts";
+import { indexExecutionEvents, plannerSteerReceipt } from "../src/services/executionIndex.ts";
+import { applySnapshotDelta, shareProjection, validateSnapshot } from "../src/services/snapshotDelta.ts";
+import { emptySnapshot, type ChatMessage, type GraphEvent, type TranscriptItem } from "../src/types.ts";
 
 const steer = (id: string, text: string, executionId: string, extra: Partial<ChatMessage> = {}): ChatMessage => ({
   id, parentId: null, role: "user", text, node: "task", executionId, delivery: "steered", ...extra,
 });
 const window = (texts: string[], complete = true): Record<string, InlineUserTurnWindow> => ({ "exec-1": { texts, complete } });
 
+test("verified deliveries, claims and withdrawal projections share one event pass across output updates", () => {
+  let visits = 0;
+  const send = (sequence: number) => ({ type: "steered", sequence, timestamp: 1, node: "task",
+    request_id: String(sequence), execution_id: "worker", instruction: "same" });
+  const submitted = Array.from({ length: 256 }, (_, i) => send(i + 3));
+  const events = new Proxy<GraphEvent[]>([
+    { type: "planner_steer_submitted", sequence: 1, timestamp: 1, planning_id: "p", request_id: "4" },
+    { type: "planner_steer_status", sequence: 2, timestamp: 1, planning_id: "p", request_id: "4", status: "queued" },
+    ...submitted,
+    { ...send(259), type: "node_steer_status", request_id: "4", status: "consumed" },
+    { ...send(260), type: "steers_withdrawn", message_sequences: [1, 2, 3, 3, 259, 260, 261] },
+  ], { get(target, key, receiver) {
+    if (typeof key === "string" && /^\d+$/.test(key)) visits++;
+    return Reflect.get(target, key, receiver);
+  } });
+  const owner = { runId: "run", planningId: "p" };
+  const source = validateSnapshot({ ...emptySnapshot, ...owner, events,
+    executions: [{ id: "worker", node: "task", status: "running", outputBytes: 0 }] });
+  const cards = submitted.map(row => steer("event-3", "rewritten", "worker", { steerRequestId: row.request_id }));
+  const read = (snapshot: typeof source) => {
+    const index = indexExecutionEvents(snapshot.events);
+    const projected = projectWithdrawnSteers(snapshot, cards, executionWithdrawals(snapshot.events));
+    assert.equal(projected.state.events, index.visibleEvents);
+    assert.deepEqual(projected.messages, cards.slice(1));
+    const visible = indexExecutionEvents(projected.state.events);
+    assert.equal(visible.bySequence, index.bySequence);
+    assert.equal(visible.steers, index.steers);
+    assert.equal(visible.planner, index.planner);
+    assert.equal(executionWithdrawals(visible.visibleEvents).removed.size, 0);
+    assert.deepEqual([...executionWithdrawals(snapshot.events).removed], [3]);
+    assert.deepEqual([...index.queueOwners], ["worker"]);
+    for (const [i, message] of cards.entries()) {
+      const expected = i ? submitted[i] : undefined;
+      assert.equal(indexExecutionEvents(snapshot.events).lookup(message), expected);
+      assert.equal(indexExecutionEvents(visible.visibleEvents).lookup(message, e => index.executionId(snapshot.nodes, e)), expected);
+      assert.equal(indexExecutionEvents(snapshot.events).receiptFor(message), visible.receiptFor(message));
+      assert.equal(plannerSteerReceipt(snapshot, owner, "4").status, "queued");
+    }
+    return index;
+  };
+  visits = 0;
+  const before = read(source);
+  assert.equal(visits, events.length);
+  const base = { baseVersion: "a", version: "b", set: {}, removed: [], afterSequence: 260 };
+  const output = applySnapshotDelta(source, "a", "b", { ...base, events: [],
+    executionUpdates: [{ merger: false, index: 0, id: "worker", outputBytes: 50, pid: null }] });
+  assert.notEqual(output.executions[0], source.executions[0]);
+  visits = 0;
+  assert.equal(read(output), before);
+  assert.equal(visits, 0, "byte updates and repeated lookups must not rescan history");
+
+  let appendedVisits = 0;
+  const next = applySnapshotDelta(source, "a", "b", { ...base, events: [
+    { ...send(261), get type() { appendedVisits++; return "node_steer_status"; }, request_id: "5", status: "queued" },
+  ] });
+  appendedVisits = 0;
+  const after = read(next);
+  assert.equal(after.receiptFor(cards[2])?.status, "queued");
+  assert.equal(before.receiptFor(cards[2]), undefined);
+  assert.equal(read(next), after);
+  assert.equal(appendedVisits, 1, "an append gets one new fold, not one per helper or request");
+});
+
+test("node groups, bound claims and visible lookups agree on raw and already projected events", () => {
+  const events: GraphEvent[] = [
+    { type: "node_messaged", sequence: 1, timestamp: 1, node: "task", request_id: "passive" },
+    { type: "conversation_edited", sequence: 2, timestamp: 1, target: "task", nodes: ["task", "child", "child"] },
+    { type: "started", sequence: 3, timestamp: 1, execution: { node: "task", id: "a" }, message_sequences: [1, 2] },
+    { type: "merger_started", sequence: 4, timestamp: 1, execution: { node: "task", id: "b" } },
+    { type: "steered", sequence: 5, timestamp: 1, node: "task", execution_id: "a", request_id: "same" },
+    { type: "steered", sequence: 6, timestamp: 1, node: "task", execution_id: "b", request_id: "same" },
+    { type: "node_steer_status", sequence: 7, timestamp: 1, execution_id: "a", request_id: "same", status: "queued" },
+    { type: "node_steer_status", sequence: 8, timestamp: 1, execution_id: "b", request_id: "same", status: "accepted" },
+    { type: "steers_withdrawn", sequence: 9, timestamp: 1, execution_id: "a", message_sequences: [1, 2, 5, 6, 7, 10] },
+    { type: "steered", sequence: 10, timestamp: 1, node: "task", execution_id: "a", request_id: "future" },
+    { type: "graph_revised", sequence: 11, timestamp: 1, invalidated: ["child"] },
+    { type: "execution_stop_requested", sequence: 12, timestamp: 1, execution_ids: ["a", "b"] },
+  ];
+  const source = validateSnapshot({ ...emptySnapshot, events });
+  const a = steer("event-6", "same", "a", { steerRequestId: "same" });
+  const b = { ...a, executionId: "b" };
+  const index = indexExecutionEvents(events);
+  const withdrawals = executionWithdrawals(index);
+  const once = projectWithdrawnSteers(source, [a, b], withdrawals);
+  assert.deepEqual(once.messages, [b]);
+  assert.equal(projectWithdrawnSteers(once.state, once.messages).state, once.state);
+  assert.equal(projectWithdrawnSteers(once.state, once.messages, withdrawals).messages, once.messages);
+  const node = { status: "waiting" as const, instruction: "", head: null, error: null, revision: 1 };
+  const pending = { task: { ...node, pendingMessages: [1, 2].map(sequence => ({ sequence, instruction: "" })) } };
+  for (const current of [index, indexExecutionEvents(index.visibleEvents), indexExecutionEvents(index.visibleEvents.slice())]) {
+    assert.deepEqual(current.byNode.get("task")?.map(e => e.sequence), [1, 2, 3, 4, 6, 7, 8, 9, 10, 12]);
+    assert.deepEqual(current.byNode.get("child")?.map(e => e.sequence), [2, 11]);
+    assert.deepEqual(current.steers.get("a"), [events[9]]);
+    assert.equal(current.bySequence.has(5), false);
+    assert.equal(current.lookup(a), undefined);
+    assert.equal(current.lookup(b), events[5]);
+    assert.equal(current.receiptFor(a), undefined);
+    assert.equal(current.receiptFor(b), events[7]);
+    assert.equal(current.receiptFor(events[5]), events[7]);
+    assert.equal(current.receiptFor(events[4]), undefined);
+    assert.equal(current.receiptFor(events[7]), undefined, "a receipt is not its own submission");
+    for (const event of events.slice(0, 2)) {
+      assert.equal(current.executionId(pending, event), undefined);
+      assert.equal(current.executionId({}, event), "a");
+    }
+    const claimed = { ...a, delivery: "node_messaged" as const, steerRequestId: "passive" };
+    assert.equal(current.lookup(claimed, event => current.executionId({}, event)), events[0]);
+    assert.equal(current.lookup(claimed, event => current.executionId(pending, event)), undefined);
+  }
+});
+
+test("a structurally shared full response owns its own verified Planner attempt and receipt", () => {
+  const response = (planning_id: string) => validateSnapshot({ ...emptySnapshot, runId: "r", events: [
+    { type: "created", sequence: 1, timestamp: 1 },
+    { type: "planner_steer_submitted", sequence: 2, timestamp: 1, request_id: "same", planning_id },
+    { type: "planner_steer_status", sequence: 3, timestamp: 1, request_id: "same", planning_id: "old", status: "queued" },
+  ] });
+  const old = response("old");
+  assert.equal(indexExecutionEvents(old.events).planner.get("same")?.status, "queued");
+  const next = shareProjection(old, response("new"));
+  assert.equal(next.events[0], old.events[0]);
+  assert.equal(next.events[2], old.events[2]);
+  const index = indexExecutionEvents(next.events);
+  assert.equal(indexExecutionEvents(next.events), index);
+  assert.equal(index.planner.get("same")?.status, "submitted");
+  assert.equal(plannerSteerReceipt(next, { runId: "r", planningId: "old" }, "same").recorded, false);
+  assert.equal(indexExecutionEvents(old.events).planner.get("same")?.status, "queued");
+});
+
+test("mutable and shallow-frozen fixtures never inherit a same-length delivery index", () => {
+  const events = [
+    { type: "steered", sequence: 1, timestamp: 1, execution_id: "a", request_id: "same" },
+    { type: "steers_withdrawn", sequence: 2, timestamp: 1, execution_id: "b", message_sequences: [1] },
+  ];
+  assert.equal(indexExecutionEvents(events).visibleEvents, events);
+  events[1] = { ...events[1], execution_id: "a" };
+  assert.deepEqual([...executionWithdrawals(events).removed], [1]);
+  Object.freeze(events);
+  events[1].execution_id = "b";
+  assert.equal(indexExecutionEvents(events).visibleEvents, events);
+  assert.deepEqual([...indexExecutionEvents(events).queueOwners], ["a"]);
+
+  const message = steer("card", "same", "a", { steerRequestId: "same" });
+  const turns = [{ text: "same", requestId: "wrong" }];
+  const windows = { a: { texts: [], complete: true, turns } };
+  assert.equal(isPendingSteer(message, windows), true);
+  turns[0].requestId = "same";
+  assert.equal(isPendingSteer(message, windows), false);
+});
+
 test("node receipts correlate by execution and request, including late confirmations", () => {
   const base = { type: "node_steer_status", timestamp: 1, execution_id: "exec-1", request_id: "one" };
-  const receipt = nodeSteerReceipts([
+  const { receiptFor: receipt } = indexExecutionEvents([
     { ...base, sequence: -2, status: "consumed", request_id: "orphan" },
     { ...base, type: "steered", sequence: -1 },
     { ...base, type: "steered", sequence: 0, request_id: "two" },
@@ -35,6 +187,21 @@ test("node receipts correlate by execution and request, including late confirmat
   assert.equal(receipt(steer("d", "same", "exec-1", { steerRequestId: "orphan" })), undefined);
 });
 
+test("a delimiter in a request cannot forge another execution's receipt or withdrawal", () => {
+  const a = { execution_id: "x", request_id: "y\u0000id:z" };
+  const b = { execution_id: "x\u0000id:y", request_id: "z" };
+  const events = [
+    { ...a, type: "steered", sequence: 1, timestamp: 1 },
+    { ...b, type: "steered", sequence: 2, timestamp: 1 },
+    { ...b, type: "node_steer_status", sequence: 3, timestamp: 1, status: "queued" },
+    { type: "steers_withdrawn", execution_id: a.execution_id, sequence: 4, timestamp: 1, message_sequences: [1, 2] },
+  ];
+  const message = steer("visible", "same", b.execution_id, { steerRequestId: b.request_id });
+  assert.equal(indexExecutionEvents(events).receiptFor(message)?.status, "queued");
+  assert.deepEqual([...indexExecutionEvents(events).queueOwners], [b.execution_id]);
+  assert.equal(executionWithdrawals(events).requests.has(inlineSteerKey(message)!), false);
+});
+
 test("stop confirmation scopes only executions with potential queue input, not ordinary or historical text", () => {
   const submission = (execution_id: string, sequence: number) => ({
     type: "steered", sequence, timestamp: sequence, execution_id, request_id: "same", instruction: "same",
@@ -42,13 +209,13 @@ test("stop confirmation scopes only executions with potential queue input, not o
   const statuses = ["queued", "unknown", "accepted", "consumed", "failed", "handled", "withdrawn"];
   const events = statuses.flatMap((status, i) => [submission(status, 2 * i + 1),
     { ...submission(status, 2 * i + 2), type: "node_steer_status", status }]);
-  assert.deepEqual([...executionsWithQueueInput([...events, submission("in-flight", 15),
+  assert.deepEqual([...indexExecutionEvents([...events, submission("in-flight", 15),
     { ...submission("legacy", 16), request_id: undefined },
     { ...submission("passive", 17), type: "node_messaged" },
     { ...submission("planner", 18), type: "planner_steer_submitted" },
     submission("recalled", 19),
     { type: "steers_withdrawn", sequence: 20, timestamp: 20, execution_id: "recalled", message_sequences: [19] },
-  ])], ["queued", "unknown", "in-flight"]);
+  ]).queueOwners], ["queued", "unknown", "in-flight"]);
 });
 
 test("withdrawal can only claim an earlier steer from its own execution", () => {
@@ -587,7 +754,7 @@ test("Pi image resize dimension hints are stripped so resized image steers match
 
 test("skipLeadingUserTurn skips an opening prompt matching a later steer and collapses expanded /skill steers", () => {
   const expandedSkill = `<skill name="review" location="/repo/skills/review/SKILL.md">\nReferences are relative to /repo/skills/review.\n\nCheck everything.\n</skill>\n\nauth.ts`;
-  assert.equal(matchRequestedUserTurn(expandedSkill, ["/skill:review auth.ts"]), "/skill:review auth.ts");
+  assert.equal(matchRequestedUserTurn(expandedSkill, new Set(["/skill:review auth.ts"])), "/skill:review auth.ts");
 
   const lines = [
     JSON.stringify({ type: "message_start", message: { role: "user", content: [{ type: "text", text: "继续" }] } }),
@@ -637,6 +804,8 @@ test("piNRequestId and authoritative steerOffsets place steers deterministically
   // 1. Parser matches an extension-rewritten user turn solely by piNRequestId.
   const lines = [
     JSON.stringify({ type: "message_end", message: { role: "assistant", content: [{ type: "text", text: "before" }] } }),
+    JSON.stringify({ type: "message_start", piNRequestId: reqUnread,
+      message: { role: "user", content: "original user text", piNPlannerSteerId: reqUnread } }),
     JSON.stringify({
       piNRequestId: reqInWindow,
       type: "message_start",

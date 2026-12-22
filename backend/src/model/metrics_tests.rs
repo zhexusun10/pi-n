@@ -613,6 +613,109 @@ fn record_context_usage_returns_false_when_values_are_unchanged() {
 }
 
 #[test]
+fn node_edit_replay_separates_the_cut_from_the_pending_writer() {
+    let attempt = |id, session| session_execution(id, session, 0, 0, (0, 0));
+    let mut peer = attempt("peer", "repair");
+    peer.node = "other".into();
+    let mut writer = attempt("writer", "repair");
+    writer.before = "prepared".into();
+    writer.after = Some("fixed".into());
+    let mut state = Snapshot {
+        executions: vec![
+            attempt("prefix", "old"),
+            attempt("cut", "old"),
+            peer,
+            attempt("fork", "repair"),
+            writer,
+        ],
+        ..Snapshot::default()
+    };
+    state.nodes.insert(
+        "node".into(),
+        NodeState {
+            head: Some("fixed".into()),
+            ..NodeState::default()
+        },
+    );
+    let new = attempt("not-started", "new");
+    assert_eq!(state.node_session_origin(&new).id, new.id);
+    let edit = |sequence, end| serde_json::json!({
+        "type":"conversation_edited", "sequence":sequence, "timestamp":1,
+        "nodes":["node"], "target":"node", "instruction":"edited", "old_instruction":"old",
+        "from_execution_id":"cut", "from_event_sequence":1, "from_output_offset":end,
+        "writer_execution_id":"writer", "first_turn":false
+    });
+    for (sequence, end) in [(10, 42), (11, 17)] {
+        let mut event = edit(sequence, end);
+        // A second edit cannot reclassify a still-pending graph dispatch.
+        event["source_direct"] = (sequence == 11).into();
+        apply(&mut state, &serde_json::from_value(event).unwrap());
+        state = serde_json::from_slice(&serde_json::to_vec(&state).unwrap()).unwrap();
+        assert!(!state.nodes["node"].source_direct_recovery);
+        let writer = state.node_edit_writer("node").unwrap();
+        assert_eq!(writer.id, "writer");
+        assert_eq!(state.node_session_origin(writer).id, "fork");
+        assert_eq!(state.nodes["node"].head.as_deref(), Some("fixed"));
+        assert_eq!(state.latest_attempt("node").unwrap().id, "prefix");
+        assert_eq!(state.superseded_execution_ids, ["cut", "fork", "writer"]);
+        assert_eq!(state.execution_branch().retained_end("cut"), Some(end));
+        assert_eq!(state.execution_branch().retained_end("writer"), None);
+    }
+
+    let mut stale = state.clone();
+    stale.nodes.get_mut("node").unwrap().edit_execution_id = Some("cut".into());
+    assert!(stale.node_edit_writer("node").is_none());
+
+    for invalid in [Some("unknown"), Some("peer"), Some("fork"), None] {
+        let mut broken = state.clone();
+        let mut event = edit(12, 8);
+        event["writer_execution_id"] = serde_json::json!(invalid);
+        apply(&mut broken, &serde_json::from_value(event).unwrap());
+        assert!(broken.node_edit_writer("node").is_none(), "{invalid:?}");
+        assert_eq!(broken.execution_branch().retained_end("cut"), Some(8));
+    }
+    apply(
+        &mut state,
+        &Event {
+            sequence: 12,
+            timestamp: 1,
+            kind: EventKind::Started {
+                execution: attempt("next", "repair"),
+                message_sequences: None,
+                fresh_restart: false,
+            },
+        },
+    );
+    assert!(state.nodes["node"].edit_execution_id.is_none());
+    assert_eq!(state.node_edit_writer("node").unwrap().id, "next");
+}
+
+#[test]
+fn node_edit_replay_defaults_legacy_events_to_the_cut_attempt() {
+    let mut state = Snapshot {
+        executions: ["first", "second", "third"]
+            .map(|id| session_execution(id, "same", 0, 0, (0, 0)))
+            .into(),
+        ..Snapshot::default()
+    };
+    state.nodes.insert("node".into(), NodeState::default());
+    let edit: Event = serde_json::from_value(serde_json::json!({
+        "type":"conversation_edited", "sequence":4, "timestamp":1,
+        "nodes":["node"], "target":"node", "instruction":"edited", "old_instruction":"old",
+        "from_execution_id":"second", "from_event_sequence":2, "first_turn":false
+    }))
+    .unwrap();
+    assert!(serde_json::to_value(&edit)
+        .unwrap()
+        .get("writer_execution_id")
+        .is_none());
+    apply(&mut state, &edit);
+    let writer = state.node_edit_writer("node").unwrap();
+    assert_eq!(writer.id, "second");
+    assert_eq!(state.node_session_origin(writer).id, "first");
+}
+
+#[test]
 fn graph_revised_omits_unchanged_graph_and_preserves_state_on_replay() {
     let event = EventKind::GraphRevised {
         graph: None,

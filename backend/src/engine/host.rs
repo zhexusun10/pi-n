@@ -72,31 +72,65 @@ impl AgentHost {
     }
 }
 
-/// Never publish an input handle before its opening prompt is in the FIFO.
-/// Build large image payloads outside the global registry lock.
+/// Bind every launch strategy to this turn, never to a previous assignment
+/// of the host. A Run or execution key can outlive any one RPC instance.
 pub(super) fn start(
     request: &PiRequest<'_>,
-    identity: String,
-    rpc: NodeRpc,
+    planning_id: Option<&str>,
+    sender: mpsc::Sender<String>,
+    pending: PendingRpcReplies,
+    ui: Arc<Mutex<composer::CommandUi>>,
     initial_id: &str,
 ) -> Result<NodeRpcGuard, String> {
+    let (identity, run_id, revision_run_id) = if request.role == PiRole::Planner {
+        let run = request.binding("PI_N_ACTIVE_RUN_ID");
+        let revision = request.binding("PI_N_PLANNER_RUN_ID");
+        // Unscoped protocol probes may have only a session directory. They
+        // must not become addressable by Run or acquire a planning attempt.
+        let identity = match run {
+            Some(run) => planner_rpc_id(run),
+            None => planner_rpc_id(&request.session_dir.to_string_lossy()),
+        };
+        (identity, run.map(str::to_owned), revision.map(str::to_owned))
+    } else {
+        let execution = request
+            .binding("PI_N_NODE_EXECUTION_ID")
+            .map(str::to_owned)
+            .or_else(|| {
+                request.session_dir.file_name().map(|name| name.to_string_lossy().into_owned())
+            })
+            .ok_or("Missing execution identity")?;
+        if execution.starts_with("planner:") || planning_id.is_some() {
+            return Err("Invalid execution identity".into());
+        }
+        (execution, None, None)
+    };
+    let rpc = NodeRpc {
+        sender,
+        pending,
+        instance: uuid::Uuid::new_v4().to_string(),
+        ui,
+        run_id,
+        planning_id: planning_id.map(str::to_owned),
+        revision_run_id,
+    };
+
+    // Build large image payloads before locking. Never publish the handle
+    // before its opening prompt is in the FIFO.
     let message = mailbox::rpc_prompt(request.task);
     let mut prompt = serde_json::json!({"id":initial_id,"type":"prompt","message":message});
     if let Some(images) = request.images.filter(|items| !items.is_empty()) {
         prompt["images"] = crate::model::ImageAttachment::rpc_payload(images);
     }
     let command = prompt.to_string();
-    let mut registry = NODE_RPC
-        .get_or_init(Default::default)
-        .lock()
-        .map_err(|e| e.to_string())?;
+    let mut registry = rpc_registry()?;
     if registry.contains_key(&identity) {
         return Err("Pi session already has an active RPC owner".into());
     }
     rpc.sender
         .send(command)
         .map_err(|_| "Pi RPC input closed before initial prompt")?;
-    registry.insert(identity.clone(), rpc);
+    registry.insert(identity.clone(), Arc::new(rpc));
     Ok(NodeRpcGuard(identity))
 }
 
@@ -329,38 +363,38 @@ impl TurnState {
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    fn runtime_pipeline_initial_prompt_precedes_mailbox_and_rollback_releases_lease() {
-        let config: Config =
-            serde_json::from_value(serde_json::json!({"repository":".", "model":"fake/model"}))
-                .unwrap();
-        let request = PiRequest {
+
+    fn request<'a>(config: &'a Config, execution: &str) -> PiRequest<'a> {
+        PiRequest {
             role: PiRole::NodeAgent,
-            config: &config,
+            config,
             cwd: Path::new("."),
             task: PiPrompt { text: "/initial", literal_slash: true },
             session_dir: Path::new("."),
             session_id: None,
             tools: None,
-            environment: vec![],
+            environment: vec![("PI_N_NODE_EXECUTION_ID", execution.into())],
             extra_args: vec![],
             extension: None,
             system_prompt: None,
             images: None,
-        };
+        }
+    }
+
+    #[test]
+    fn runtime_pipeline_initial_prompt_precedes_mailbox_and_rollback_releases_lease() {
+        let config: Config =
+            serde_json::from_value(serde_json::json!({"repository":".", "model":"fake/model"}))
+                .unwrap();
+        let id = uuid::Uuid::new_v4().to_string();
+        let request = request(&config, &id);
         let (sender, receiver) = mpsc::channel();
         let pending = PendingRpcReplies::default();
-        let rpc = NodeRpc {
-            sender,
-            pending: pending.clone(),
-            instance: "owner".into(),
-            ui: Default::default(),
-            revision_run_id: None,
-            run_id: None,
-        };
-        let id = uuid::Uuid::new_v4().to_string();
-        let guard = start(&request, id.clone(), rpc.clone(), "opening").unwrap();
-        assert!(start(&request, id.clone(), rpc, "duplicate").is_err());
+        let open = |initial| start(
+            &request, None, sender.clone(), pending.clone(), Default::default(), initial,
+        );
+        let guard = open("opening").unwrap();
+        assert!(open("duplicate").is_err());
         use crate::api_contract::StreamingBehavior;
         let lease = mailbox::Reservation::node(&id, "unsent", false, None, "one", StreamingBehavior::Steer)
             .unwrap();
@@ -395,6 +429,38 @@ mod tests {
             .unwrap();
         drop(guard);
         assert!(stale.send().is_err());
+        assert!(receiver.try_recv().is_err());
+    }
+
+    #[test]
+    fn execution_registration_rejects_planner_namespace_and_unscoped_probes() {
+        let config: Config =
+            serde_json::from_value(serde_json::json!({"repository":".", "model":"fake/model"}))
+                .unwrap();
+        let run = uuid::Uuid::new_v4().to_string();
+        let id = planner_rpc_id(&run);
+        let mut request = request(&config, &id);
+        request.role = PiRole::Merger;
+        request.session_dir = Path::new(&run);
+        let (sender, receiver) = mpsc::channel();
+        let open = |req: &PiRequest<'_>| start(
+            req, None, sender.clone(), Default::default(), Default::default(), "opening",
+        );
+        assert!(open(&request).is_err());
+        assert!(receiver.try_recv().is_err());
+
+        request.role = PiRole::Planner;
+        request.environment.clear();
+        let _guard = open(&request).unwrap();
+        receiver.try_recv().unwrap();
+        assert!(planner_registration(&run).unwrap().is_none());
+        assert!(execution_registration(&id).unwrap().is_none());
+        let instance = rpc_registry().unwrap()[&id].instance.clone();
+        assert!(composer::start_request(
+            &id, &instance, serde_json::json!({"type":"get_state"}),
+        ).is_err());
+        let forged = ExecutionRegistration { id, instance };
+        assert!(mailbox::InputSlot::execution(&forged, "message").unwrap().is_none());
         assert!(receiver.try_recv().is_err());
     }
 }

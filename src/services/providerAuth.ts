@@ -1,7 +1,8 @@
 import { t } from "../i18n";
 import type { ThinkingLevel } from "../types";
-import { isTauriDesktop, resolveBackendBaseUrl } from "./apiBase";
+import { resolveBackendBaseUrl } from "./apiBase";
 import { jsonRequest } from "./apiClient";
+import { isTauriDesktop } from "./desktopPlatform";
 import { withRequestTimeout } from "./requestTimeout";
 
 /**
@@ -44,12 +45,12 @@ async function call<T>(operation: string, fields: Record<string, unknown> = {}):
   const timedRead = operation === "catalog" || operation === "poll" || operation === "model_visibility";
   // Let desktop reads wait for sidecar readiness before starting their HTTP
   // deadline, and give cold catalog reads room for the bridge's 40s deadline.
-  const desktopCatalog = operation === "catalog" && isTauriDesktop();
-  if (timedRead && isTauriDesktop()) await resolveBackendBaseUrl();
   // Do not give interactive OAuth or credential writes a metadata deadline.
   if (timedRead) {
+    const desktop = isTauriDesktop();
+    if (desktop) await resolveBackendBaseUrl();
     return withRequestTimeout(signal => callBody<T>(operation, fields, signal),
-      desktopCatalog ? 50_000 : 15_000, t("后端响应超时，请稍后重试。"));
+      desktop && operation === "catalog" ? 50_000 : 15_000, t("后端响应超时，请稍后重试。"));
   }
   return callBody<T>(operation, fields);
 }

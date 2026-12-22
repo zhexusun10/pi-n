@@ -34,7 +34,8 @@ fn new_graph_runs_require_composite_evidence_and_retain_managed_workspaces() {
     let mut config = runtime.state.config.clone().unwrap();
     config.max_parallel = 0;
     let mut graph = single();
-    for name in ["parallel-a", "parallel-b"] {
+    // Unannotated batches of up to three run in source, without a managed environment.
+    for name in ["parallel-a", "parallel-b", "parallel-c"] {
         graph.nodes.push(Node {
             isolated_workspace: None,
             id: name.into(),
@@ -55,6 +56,8 @@ fn new_graph_runs_require_composite_evidence_and_retain_managed_workspaces() {
         Some("automatic-lazy")
     );
     assert!(runtime.state.environment_baseline.is_some());
+    assert_eq!(jobs.len(), 4);
+    assert!(jobs.iter().all(|job| !job.source_direct && job.environment_input.is_some()));
     let mut job = jobs.remove(0);
     attach(&mut runtime, &mut job);
     for other in jobs {

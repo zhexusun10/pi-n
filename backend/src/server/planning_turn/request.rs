@@ -13,7 +13,7 @@ pub(super) struct TurnRequest {
 }
 
 pub(super) struct Callbacks<'a> {
-    pub started: &'a mut dyn FnMut(&str),
+    pub started: &'a mut dyn FnMut(&str, &str),
     pub route: &'a mut dyn FnMut(&Route),
     pub line: &'a mut dyn FnMut(&str),
     pub preview: Option<GraphPreviewCallback>,
@@ -116,45 +116,83 @@ pub(in crate::server) fn plan_goal_internal_with_preview(
     continue_planning_id: Option<&str>,
     on_graph_preview: Option<GraphPreviewCallback>,
     mut on_started: impl FnMut(&str),
-    mut on_route: impl FnMut(&Route),
-    mut on_planner_line: impl FnMut(&str),
+    on_route: impl FnMut(&Route),
+    on_planner_line: impl FnMut(&str),
 ) -> PlanningResult {
-    // A continuation resumes the validated retained turn, not a new prompt.
-    if continue_planning_id.is_none() && !crate::model::has_message_content(&goal, images.as_deref()) {
-        return Err(("Enter a goal".into(), None));
-    }
-    let resolved_mode =
-        resolve_plan_mode(mode).map_err(|error| (ApiError::invalid(error), None))?;
-    let mut config = config;
-    config.max_feedback = config.max_feedback.min(MAX_FEEDBACK);
-    config.max_parallel = config.max_parallel.min(MAX_GRAPH_NODE_WORKERS);
-    #[cfg(feature = "fixture")]
-    if config.engine != "pi" {
-        return Err((
-            "Automatic planning requires the Execution Instance Engine".into(),
-            None,
-        ));
-    }
-    let request = TurnRequest {
-        literal_slash: literal_slash && goal.starts_with('/'),
+    service.plan_goal_with_admission(
         goal,
+        literal_slash,
         config,
-        mode: resolved_mode,
+        mode,
         images,
         revision_run_id,
         background_review,
-        continue_planning_id: continue_planning_id.map(str::to_owned),
-    };
-    run(
-        service,
-        request,
-        Callbacks {
-            started: &mut on_started,
-            route: &mut on_route,
-            line: &mut on_planner_line,
-            preview: on_graph_preview,
-        },
+        continue_planning_id,
+        on_graph_preview,
+        |run_id, _| on_started(run_id),
+        on_route,
+        on_planner_line,
     )
+}
+
+impl Service {
+    /// Report the admitted (Run, attempt) before routing or Pi output. During a
+    /// revision the Run snapshot can still describe the preceding attempt.
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::server) fn plan_goal_with_admission(
+        self: &Arc<Self>,
+        goal: String,
+        literal_slash: bool,
+        config: Config,
+        mode: Option<&str>,
+        images: Option<Vec<ImageAttachment>>,
+        revision_run_id: Option<String>,
+        background_review: bool,
+        continue_planning_id: Option<&str>,
+        on_graph_preview: Option<GraphPreviewCallback>,
+        mut on_started: impl FnMut(&str, &str),
+        mut on_route: impl FnMut(&Route),
+        mut on_planner_line: impl FnMut(&str),
+    ) -> PlanningResult {
+        // A continuation resumes the validated retained turn, not a new prompt.
+        if continue_planning_id.is_none()
+            && !crate::model::has_message_content(&goal, images.as_deref())
+        {
+            return Err(("Enter a goal".into(), None));
+        }
+        let resolved_mode =
+            resolve_plan_mode(mode).map_err(|error| (ApiError::invalid(error), None))?;
+        let mut config = config;
+        config.max_feedback = config.max_feedback.min(MAX_FEEDBACK);
+        config.max_parallel = config.max_parallel.min(MAX_GRAPH_NODE_WORKERS);
+        #[cfg(feature = "fixture")]
+        if config.engine != "pi" {
+            return Err((
+                "Automatic planning requires the Execution Instance Engine".into(),
+                None,
+            ));
+        }
+        let request = TurnRequest {
+            literal_slash: literal_slash && goal.starts_with('/'),
+            goal,
+            config,
+            mode: resolved_mode,
+            images,
+            revision_run_id,
+            background_review,
+            continue_planning_id: continue_planning_id.map(str::to_owned),
+        };
+        run(
+            self,
+            request,
+            Callbacks {
+                started: &mut on_started,
+                route: &mut on_route,
+                line: &mut on_planner_line,
+                preview: on_graph_preview,
+            },
+        )
+    }
 }
 
 pub(in crate::server) fn plan_goal(

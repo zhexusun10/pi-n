@@ -40,7 +40,7 @@ export function bindHostSession(session: AgentSession, host: HostBinding = {}) {
   // Pi starts extensions immediately on bind, but only after replacing the
   // runner on reload (and not at all if it has never been bound). Join the
   // same resources at that boundary, not while shutting down the old runner.
-  const hooks = { release: jobs.release, stopStartupJobs: jobs.stopStartupJobs, restoreUser: queue.restore };
+  const hooks = { release: jobs.release, stopStartupJobs: jobs.stopStartupJobs };
   type Prepare = (mode?: Parameters<typeof bindExtensions>[0]['mode']) => void;
   async function start(run: (prepare: Prepare) => Promise<void>) {
     let finishRetries: ReturnType<typeof retries.bind>;
@@ -105,7 +105,7 @@ export function bindHostSession(session: AgentSession, host: HostBinding = {}) {
 
   // Subscribers can predate the first RPC binding or outlive a mode switch.
   session.subscribe = listener => {
-    const deliver = projectEvents(session, host, queue, listener);
+    const deliver = projectEvents(session, host, listener);
     return subscribe.call(session, event => deliver(toolExecution(session)?.project(event) ?? event));
   };
 }
@@ -124,18 +124,9 @@ function hasNewReasoningDrop(session: AgentSession, message: AssistantMessage) {
 }
 
 type Listener = Parameters<AgentSession['subscribe']>[0];
-function projectEvents(session: AgentSession, host: HostBinding, queue: ReturnType<typeof bindSessionQueue>, listener: Listener): Listener {
+function projectEvents(session: AgentSession, host: HostBinding, listener: Listener): Listener {
   let streamingAssistant = false;
   return event => {
-    // Uninstalling the adapter stops new admissions. An already accepted
-    // turn still carries its identity for every subscriber until delivery.
-    if ((event.type === 'message_start' || event.type === 'message_end') && event.message?.role === 'user') {
-      const requestId = queue.requestId(event.message);
-      if (requestId) {
-        const receipt = { ...event, piNRequestId: requestId };
-        return listener(receipt);
-      }
-    }
     if (!host.transport) {
       streamingAssistant = false;
       return listener(event);

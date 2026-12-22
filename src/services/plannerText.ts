@@ -1,5 +1,5 @@
-import type { GraphEvent } from "../types";
-import { plannerDeliveries } from "../lib/steerDelivery";
+import type { TranscriptItem } from "../types";
+import type { ExecutionEventIndex } from "./executionIndex";
 import { isQueueRequestId, restoreLegacyPlannerMessage, stripPiImageDimensionHints, type LegacyPlannerSteers } from "../../engine/contracts/planner-steer";
 
 export { restoreLegacyPlannerMessage, stripPiImageDimensionHints, type LegacyPlannerSteers };
@@ -8,14 +8,14 @@ const piSkillExpansion = /^<skill name="([^"]+)" location="[^"]+">[\s\S]*?\r?\n<
 
 /** Match a normalized transcript user turn against requested inline steer texts,
  * collapsing Pi's `<skill ...>` expansion back to `/skill:<name>` when needed. */
-export function matchRequestedUserTurn(display: string, requested?: readonly string[]): string | null {
+export function matchRequestedUserTurn(display: string, requested?: ReadonlySet<string>): string | null {
   if (!requested) return display;
-  if (requested.includes(display)) return display;
+  if (requested.has(display)) return display;
   const skill = display.match(piSkillExpansion);
   if (!skill) return null;
   const args = skill[2]?.trim();
   const command = args ? `/skill:${skill[1]} ${args}` : `/skill:${skill[1]}`;
-  return requested.includes(command) ? command : null;
+  return requested.has(command) ? command : null;
 }
 
 export type LegacyPlannerReceipts = Readonly<Record<string, LegacyPlannerSteers>>;
@@ -23,10 +23,9 @@ export type LegacyPlannerReceipts = Readonly<Record<string, LegacyPlannerSteers>
 /** The old adapter copied marker text into piNRequestId for ordinary RPC
  * prompts too. Only the owning attempt's durable submission and consumption
  * confirm a legacy delivery. Keep the same bounds as session recovery. */
-export function legacyPlannerReceipts(events: readonly GraphEvent[]): LegacyPlannerReceipts | undefined {
-  if (!events.some(event => event.type === "planner_steer_submitted" && !event.receipt_in_metadata)) return;
+export function legacyPlannerReceipts(deliveries: ExecutionEventIndex["planner"]): LegacyPlannerReceipts | undefined {
   const receipts: Record<string, Record<string, [number, number]>> = Object.create(null);
-  for (const [id, { submission, receipt, status }] of plannerDeliveries(events)) {
+  for (const [id, { submission, receipt, status }] of deliveries) {
     const source = submission.planning_id;
     if (submission.receipt_in_metadata || status !== "consumed" || !source || !isQueueRequestId(id)
       || !receipt || !Number.isSafeInteger(submission.timestamp) || !Number.isSafeInteger(receipt.timestamp)) continue;
@@ -40,6 +39,13 @@ export function legacyPlannerReceipts(events: readonly GraphEvent[]): LegacyPlan
 export function plannerMessageSteerId(message: unknown): string | undefined {
   if (!message || typeof message !== "object" || !("piNPlannerSteerId" in message)) return;
   const id = message.piNPlannerSteerId;
+  return isQueueRequestId(id) ? id : undefined;
+}
+
+/** Only the live stream still carries the receipt in a display key. */
+export function livePlannerSteerId(item: TranscriptItem) {
+  if (item.role !== "user") return;
+  const id = item.plannerSteerId ?? (item.id.startsWith("msg-") ? item.id.slice(4) : undefined);
   return isQueueRequestId(id) ? id : undefined;
 }
 
@@ -95,28 +101,31 @@ export function stripPlannerContext(text: string): string {
   return lines.slice(index).join("\n");
 }
 
-/** Read complete Planner user rows after paging has joined raw JSONL bytes.
- * A start/end pair counts once and each revision restarts the pairing. */
-export function* plannerUserRows(lines: readonly string[], receipts?: LegacyPlannerReceipts) {
-  const started = new Set<string>();
-  let pendingStart = false;
+const sourceMarker = '{"type":"pi_n_planning_source"';
+
+/** Only an explicit zero byte start identifies an opening. A marker without
+ * an offset is still an attempt boundary in older saved transcripts. */
+export function plannerSourceMarker(raw: string) {
+  if (!raw.startsWith(sourceMarker)) return;
+  try {
+    const marker = JSON.parse(raw);
+    if (marker.type === "pi_n_planning_source" && typeof marker.planningId === "string" && marker.planningId) {
+      return { planningId: marker.planningId as string, startOffset: marker.startOffset as number | undefined };
+    }
+  } catch { /* A partial marker cannot establish ownership. */ }
+}
+
+/** Pairing and branch projection must recognize the same RPC and session
+ * frames. Only a complete source can supply an opening. */
+export function* plannerUserFrames(lines: readonly string[], receipts?: LegacyPlannerReceipts, source?: string) {
   let segmentStart = 0;
-  let source: string | undefined;
-  let opening = false;
-  let bounds: LegacyPlannerSteers | undefined;
+  let opening = !!source;
   for (const [line, raw] of lines.entries()) {
-    if (raw.startsWith('{"type":"pi_n_planning_source"')) {
-      pendingStart = false;
-      started.clear();
+    if (raw.startsWith(sourceMarker)) {
       segmentStart = line;
-      source = undefined;
-      opening = false;
-      try {
-        const marker = JSON.parse(raw);
-        if (typeof marker.planningId === "string") source = marker.planningId;
-        opening = !!source && marker.startOffset === 0;
-      } catch { /* An incomplete source cannot establish a delivery. */ }
-      bounds = source ? receipts?.[source] : undefined;
+      const marker = plannerSourceMarker(raw);
+      source = marker?.planningId;
+      opening = marker?.startOffset === 0;
       continue;
     }
     if (!raw.includes('"user"') && !(opening && raw.includes('"assistant"'))) continue;
@@ -124,24 +133,34 @@ export function* plannerUserRows(lines: readonly string[], receipts?: LegacyPlan
     try { event = JSON.parse(raw); }
     catch { continue; } // A paged or live line may still be incomplete.
     if (!["message_start", "message_end", "message"].includes(event?.type)) continue;
-    // A resumed attempt may start with a reply. As in planner_user_frames,
-    // a later extension user cannot be that attempt's opening.
     if (event.message?.role === "assistant") opening = false;
     if (event.message?.role !== "user") continue;
-    const message = restoreLegacyPlannerMessage(event.message, bounds);
-    const id = message.id;
-    if (event.type === "message_end") {
-      if (pendingStart || (id && started.has(id))) {
-        pendingStart = false;
-        continue;
-      }
-    } else if (event.type === "message_start") {
-      pendingStart = true;
-      if (id) started.add(id);
-    } else pendingStart = false;
+    const message = restoreLegacyPlannerMessage(event.message, source ? receipts?.[source] : undefined);
     const timestamp = typeof message.timestamp === "number" ? message.timestamp : undefined;
     const steerId = plannerMessageSteerId(message);
-    yield { line, segmentStart, source, opening: opening && !steerId, timestamp, content: message.content, steerId };
+    yield { line, segmentStart, source, opening: opening && !steerId, timestamp, content: message.content, steerId,
+      type: event.type, id: message.id };
     opening = false;
+  }
+}
+
+/** An isolated end on a tail page still owns a turn. */
+export function* plannerUserRows(lines: readonly string[], receipts?: LegacyPlannerReceipts, source?: string) {
+  const started = new Set<string>();
+  let pendingStart = false;
+  let segment = -1;
+  for (const row of plannerUserFrames(lines, receipts, source)) {
+    if (segment !== row.segmentStart) {
+      segment = row.segmentStart;
+      pendingStart = false;
+      started.clear();
+    }
+    if (row.type === "message_end" && (pendingStart || (row.id && started.has(row.id)))) {
+      pendingStart = false;
+      continue;
+    }
+    pendingStart = row.type === "message_start";
+    if (pendingStart && row.id) started.add(row.id);
+    yield row;
   }
 }

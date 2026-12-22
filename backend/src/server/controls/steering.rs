@@ -1,333 +1,187 @@
-//! Live and queued message delivery. Check durable receipts before re-dispatch.
+//! Passive intervention and live task/Merger input.
 use super::*;
+use crate::engine::ExecutionRegistration;
 
-fn planner_steer_recorded(
-    state: &Snapshot,
-    id: Option<&str>,
-    text: &str,
-    images: &Option<Vec<ImageAttachment>>,
-) -> ApiResult<bool> {
-    let Some(id) = id else { return Ok(false) };
-    let Some((saved, attachments)) =
-        state
-            .events
-            .iter()
-            .rev()
-            .find_map(|event| match &event.kind {
-                EventKind::PlannerSteerSubmitted {
-                    request_id,
-                    instruction,
-                    images,
-                    ..
-                } if request_id == id => Some((instruction, images)),
-                _ => None,
-            })
-    else {
-        return Ok(false);
-    };
-    if saved != text.trim()
-        || attachments.as_ref().filter(|items| !items.is_empty())
-            != images.as_ref().filter(|items| !items.is_empty())
-    {
-        return Err(ApiError::conflict(
-            "Planner steer request ID was already used for another message",
-        ));
-    }
-    Ok(true)
+fn changed() -> ApiError {
+    ApiError::conflict("Node execution is no longer running; send a new instruction instead")
 }
 
-fn node_steer_recorded(
+/// Under the Run lock, bind the current writer in its own attempt history.
+/// A task named "merger" (or "merge:...") is unrelated to the Merger.
+pub(in crate::server) fn live_execution(
     state: &Snapshot,
-    request_id: Option<&str>,
-    node: Option<&str>,
-    execution_id: Option<&str>,
-    instruction: Option<&str>,
-    images: &Option<Vec<crate::model::ImageAttachment>>,
-) -> ApiResult<bool> {
-    let Some(id) = request_id else {
-        return Ok(false);
-    };
-    let Some((submission, bound, target, text, attachments)) = state.events.iter().find_map(|event| match &event.kind {
-        EventKind::Steered {
-            request_id: Some(request_id),
-            execution_id,
-            node,
-            instruction,
-            images,
-        } if request_id == id => Some((event.sequence, Some(execution_id), node, instruction, images)),
-        EventKind::NodeMessaged {
-            request_id: Some(request_id),
-            node,
-            instruction,
-            images,
-            queued: true,
-            ..
-        }
-        | EventKind::Invalidated {
-            request_id: Some(request_id),
-            target: node,
-            instruction,
-            images,
-            human: true,
-            ..
-        } if request_id == id => Some((event.sequence, None, node, instruction, images)),
-        _ => None,
-    }) else {
-        return Ok(false);
-    };
-    // A retry can change from passive input to Steer after dispatch. Only
-    // Started binds that input to an execution, never the node's latest ID.
-    let same_owner = match (execution_id, bound) {
-        (Some(id), Some(owner)) => id == owner,
-        (Some(id), None) => state.events.iter().any(|event| matches!(&event.kind,
-            EventKind::Started { execution, message_sequences: Some(ids), .. }
-                if execution.id == id && execution.node == *target && ids.contains(&submission))),
-        (None, Some(owner)) => !state.mergers.iter().any(|e| e.id == *owner),
-        (None, None) => true,
-    };
-    let normalized_images = images.as_ref().filter(|items| !items.is_empty());
-    if !same_owner || node != Some(target.as_str())
-        || instruction.map(str::trim) != Some(text.as_str())
-        || attachments.as_ref().filter(|items| !items.is_empty()) != normalized_images
+    node: &str,
+    id: &str,
+) -> ApiResult<ExecutionRegistration> {
+    let mut owners = state.executions.iter()
+        .map(|e| (e, false))
+        .chain(state.mergers.iter().map(|e| (e, true)))
+        .filter(|(e, _)| e.id == id);
+    let (writer, merger) = owners.next().ok_or_else(changed)?;
+    let history = if merger { &state.mergers } else { &state.executions };
+    let mut attempts = history.iter().rev().filter(|e| e.node == node);
+    if owners.next().is_some()
+        || writer.status != "running"
+        || state.execution_stop_requests.contains(&writer.id)
+        || attempts.next().is_none_or(|e| e.id != id)
+        || attempts.any(|e| e.status == "running" && !state.superseded_execution_ids.contains(&e.id))
     {
-        return Err(ApiError::conflict(
-            "Steer request ID was already used for another message",
-        ));
+        return Err(changed());
     }
-    if let Some(execution) = bound {
-        let key = DeliveryTarget::Execution(execution.as_str()).request(id);
-        if let Some(error) = key.failure(state) {
-            return Err(ApiError::conflict(error));
+    let stale = if merger {
+        state.superseded_execution_ids.contains(&writer.id)
+            || node.strip_prefix("merge:").is_some_and(|target| {
+                state.nodes.get(target).is_none_or(|n| n.revision != writer.revision.max(1))
+            })
+    } else {
+        state.nodes.get(node).is_none_or(|n| n.status != "running") || state.stale_node_attempt(writer)
+    };
+    if stale {
+        return Err(changed());
+    }
+    crate::engine::execution_registration(id)
+        .map_err(ApiError::internal)?
+        .ok_or_else(changed)
+}
+
+impl Input {
+    fn node_recorded(
+        &self,
+        state: &Snapshot,
+        node: &str,
+        execution: Option<&str>,
+    ) -> ApiResult<bool> {
+        let mut records = state.events.iter().filter_map(|event| match &event.kind {
+            EventKind::Steered {
+                request_id: Some(id), execution_id, node, instruction, images,
+            } if id == &self.request_id => Some((event.sequence, Some(execution_id), node, instruction, images)),
+            EventKind::NodeMessaged {
+                request_id: Some(id), node, instruction, images, queued: true, ..
+            }
+            | EventKind::Invalidated {
+                request_id: Some(id), target: node, instruction, images, human: true, ..
+            } if id == &self.request_id => Some((event.sequence, None, node, instruction, images)),
+            _ => None,
+        });
+        let Some((sequence, bound, target, text, images)) = records.next() else {
+            return Ok(false);
+        };
+        // A passive retry can become a steer. Only Started assigns that
+        // submission to an attempt; the latest execution is not evidence.
+        let same_owner = match bound {
+            Some(owner) => execution.is_none_or(|id| id == owner)
+                && !(self.action == ControlAction::Intervene
+                    && state.mergers.iter().any(|e| e.id == *owner)),
+            None => execution.is_none_or(|id| state.events.iter().any(|event| {
+                event.sequence > sequence && matches!(&event.kind,
+                    EventKind::Started { execution, message_sequences: Some(ids), .. }
+                    if execution.id == id && execution.node == node && ids.contains(&sequence))
+            })),
+        };
+        if records.next().is_some()
+            || !same_owner
+            || node != target
+            || !self.matches(text, images.as_deref())
+        {
+            return Err(ApiError::conflict("Steer request ID was already used for another message"));
         }
+        if let Some(owner) = bound {
+            let key = DeliveryTarget::Execution(owner.as_str()).request(&self.request_id);
+            if let Some(error) = key.failure(state) {
+                return Err(ApiError::conflict(error));
+            }
+        }
+        Ok(true)
     }
-    Ok(true)
+
+    pub(super) fn send_node(
+        self,
+        service: &Arc<Service>,
+        node: String,
+        execution: Option<String>,
+    ) -> ApiResult<Snapshot> {
+        let mut runtime = self.runtime(service)?;
+        let state = &runtime.state;
+        if self.node_recorded(state, &node, execution.as_deref())? {
+            return Ok(state.clone());
+        }
+
+        // An unbound intervention can meet a task that started since the
+        // browser poll. Never rewrite an explicit fence or select a Merger.
+        let id = if self.action == ControlAction::Intervene {
+            let running = state.executions.iter().rfind(|e| e.node == node && e.status == "running");
+            match (execution.as_deref(), running) {
+                (None, None) if state.nodes.get(&node).is_none_or(|n| n.status != "running") => {
+                    return self.passive(service, runtime, &node);
+                }
+                (None, Some(task)) => &task.id,
+                (Some(id), Some(task)) if id == task.id => id,
+                _ => return Err(changed()),
+            }
+        } else {
+            execution.as_deref().ok_or("Missing execution identity")?
+        };
+        let bound = live_execution(state, &node, id)?;
+        let claim = || InputSlot::execution(&bound, &self.request_id)
+            .map_err(ApiError::conflict)?.ok_or_else(changed);
+        let slot = if self.interrupt() {
+            // Transfer the handoff lease to the business slot before the
+            // reader can release an idle Pi. Never wait for abort under Run.
+            drop(runtime);
+            let result = bound.interrupt_then(|| Ok(claim()));
+            runtime = self.runtime(service)?;
+            if self.node_recorded(&runtime.state, &node, Some(&bound.id))? {
+                return Ok(runtime.state.clone());
+            }
+            if live_execution(&runtime.state, &node, &bound.id)? != bound {
+                return Err(changed());
+            }
+            result
+        } else {
+            Ok(claim())
+        };
+        let reservation = match slot {
+            Ok(slot) => Ok(self.queued(slot?, &self.instruction)),
+            Err(error) => Err(error),
+        };
+        let event = EventKind::Steered {
+            execution_id: bound.id,
+            node,
+            instruction: self.instruction,
+            request_id: Some(self.request_id),
+            images: self.images,
+        };
+        receipts::submit(service, &mut runtime, vec![event], reservation)
+    }
+
+    fn passive(
+        self,
+        service: &Arc<Service>,
+        mut runtime: MutexGuard<'_, Runtime>,
+        node: &str,
+    ) -> ApiResult<Snapshot> {
+        if runtime.queue_waiting_node_message(
+            node, &self.instruction, self.images.clone(),
+            Some(self.request_id.clone()), self.literal_slash,
+        )? {
+            // No drive/unpause: this belongs to the next normal dispatch,
+            // including while a Planner revision holds the Run.
+            return Ok(runtime.state.clone());
+        }
+        if service.planning.load(Ordering::SeqCst) {
+            return Err(ApiError::conflict("Wait for planning to finish"));
+        }
+        runtime.intervene_with_request_id(
+            node, &self.instruction, self.images, Some(self.request_id), self.literal_slash,
+        )?;
+        let snapshot = runtime.state.clone();
+        drop(runtime);
+        drive(service.clone());
+        Ok(snapshot)
+    }
 }
 
 impl ControlRequest {
-    pub(super) fn interrupt(mut self, service: &Arc<Service>, planner: bool) -> ApiResult<Snapshot> {
-        // An explicit interrupt always takes priority over the composer's queue preference.
-        self.streaming_behavior = None;
-        let Self {
-            node,
-            instruction,
-            run_id,
-            execution_id,
-            request_id,
-            ..
-        } = &self;
-        let instruction = instruction
-            .as_deref()
-            .filter(|text| crate::model::has_message_content(text, self.images.as_deref()))
-            .ok_or("Enter a message before interrupting")?;
-        let run = run_id.as_deref().ok_or("Missing Run identity")?;
-
-        if request_id.as_deref().is_some_and(|id| {
-            Uuid::parse_str(id)
-                .map(|uuid| uuid.to_string() != id)
-                .unwrap_or(true)
-        }) {
-            return Err("Invalid steer request ID".into());
-        }
-        let target = {
-            let runtime = service.runtime.lock()?;
-            if runtime.state.run_id != run {
-                return Err(ApiError::conflict(
-                    "Run changed; reload this conversation before controlling it",
-                ));
-            }
-            // Resolve the same durable receipts as a normal send *before* abort.
-            // A waiting node may have claimed this request since the first attempt.
-            let recorded = if planner {
-                planner_steer_recorded(
-                    &runtime.state,
-                    request_id.as_deref(),
-                    instruction,
-                    &self.images,
-                )?
-            } else {
-                let execution_id = execution_id.as_deref().ok_or("Missing execution identity")?;
-                node_steer_recorded(
-                    &runtime.state,
-                    request_id.as_deref(),
-                    node.as_deref(),
-                    Some(execution_id),
-                    Some(instruction),
-                    &self.images,
-                )?
-            };
-            if recorded {
-                return Ok(runtime.state.clone());
-            }
-            if planner {
-                crate::engine::planner_registration(run)
-                    .map_err(ApiError::internal)?
-                    .ok_or_else(ApiError::planner_inactive)?
-                    .id
-            } else {
-                runtime
-                    .state
-                    .executions
-                    .iter()
-                    .chain(&runtime.state.mergers)
-                    .find(|execution| {
-                        Some(&execution.id) == execution_id.as_ref()
-                            && Some(&execution.node) == node.as_ref()
-                            && execution.status == "running"
-                    })
-                    .map(|execution| execution.id.clone())
-                    .ok_or("Node execution is no longer running")?
-            }
-        };
-        crate::engine::composer::interrupt_then(&target, || {
-            Ok(if planner {
-                self.steer_planner(service)
-            } else {
-                self.steer_node(service)
-            })
-        })?
-    }
-
-    pub(super) fn steer_planner(self, service: &Arc<Service>) -> ApiResult<Snapshot> {
-        let Self {
-            run_id,
-            instruction,
-            images,
-            request_id,
-            ..
-        } = self;
-        let planner_run = run_id.as_deref().ok_or("Missing Run identity")?;
-        let instruction = instruction.ok_or("Enter a planning message")?;
-        if !crate::model::has_message_content(&instruction, images.as_deref()) {
-            return Err("Enter a planning message".into());
-        }
-        // An omitted list and an explicitly empty one are the same request;
-        // normalizing keeps a retry with the same identity idempotent.
-        let images = images.filter(|items| !items.is_empty());
-        // Retries with the same identity never enqueue a second command, even
-        // if the turn has already ended or the first HTTP response was lost.
-        if let Some(id) = request_id.as_deref() {
-            if Uuid::parse_str(id)
-                .map(|uuid| uuid.to_string() != id)
-                .unwrap_or(true)
-            {
-                return Err("Invalid Planner steer request ID".into());
-            }
-        }
-        {
-            let runtime = service.runtime.lock()?;
-            if runtime.state.run_id != planner_run {
-                return Err(ApiError::conflict("Run changed while steering Planner"));
-            }
-            if planner_steer_recorded(&runtime.state, request_id.as_deref(), &instruction, &images)?
-            {
-                return Ok(runtime.state.clone());
-            }
-        }
-        if !service.planning.load(Ordering::SeqCst) {
-            return Err(ApiError::planner_inactive());
-        }
-        // A reconnected browser can steer while the replacement Planner is
-        // still starting. Wait only for that short registration window; the
-        // message is not a new planning request and must not be rejected just
-        // because the Pi RPC entry is not visible yet.
-        let wait_until = std::time::Instant::now() + std::time::Duration::from_secs(8);
-        let active_run_id = loop {
-            match crate::engine::planner_registration(planner_run).map_err(ApiError::internal)? {
-                Some(planner) => break planner.revision_run_id,
-                None if service.planning.load(Ordering::SeqCst)
-                    && std::time::Instant::now() < wait_until =>
-                {
-                    thread::sleep(std::time::Duration::from_millis(100));
-                    continue;
-                }
-                None => return Err(ApiError::planner_inactive()),
-            }
-        };
-        let mut runtime = service.runtime.lock()?;
-        if runtime.state.run_id != planner_run
-            || active_run_id
-                .as_ref()
-                .is_some_and(|id| id != &runtime.state.run_id)
-        {
-            return Err(ApiError::conflict("Run changed while steering Planner"));
-        }
-        // Another HTTP retry may have passed the first check while waiting for
-        // Planner registration. Recheck under the same lock used to enqueue.
-        if planner_steer_recorded(&runtime.state, request_id.as_deref(), &instruction, &images)? {
-            return Ok(runtime.state.clone());
-        }
-        let include_rework_note =
-            planner_rework_note_pending(&runtime.state, active_run_id.as_deref());
-        let trimmed_instruction = instruction.trim();
-        let command = trimmed_instruction.starts_with('/') && !self.literal_slash.unwrap_or_default();
-        let planner_instruction = if !command
-            && images.as_deref().is_some_and(|imgs| !imgs.is_empty())
-        {
-            if Uuid::parse_str(planner_run).is_ok() {
-                runtime.store.remember_cleanup_targets(
-                    planner_run,
-                    &std::collections::BTreeSet::from([crate::cleanup::Target::data(
-                        crate::attachment_inputs::BUCKET,
-                        planner_run,
-                    )]),
-                )?;
-            }
-            let stored_images = crate::attachment_inputs::store_run_images(
-                &runtime.root,
-                planner_run,
-                images.as_deref().unwrap_or_default(),
-            )?;
-            crate::attachment_inputs::prepend_mentions(&stored_images, trimmed_instruction)
-        } else {
-            trimmed_instruction.to_string()
-        };
-        let inject_rework_note = include_rework_note && !command;
-        let message = if inject_rework_note {
-            planner_followup_prompt_text(&planner_instruction, &runtime.state, true)
-        } else {
-            planner_instruction
-        };
-        {
-            let id = request_id.unwrap_or_else(|| Uuid::new_v4().to_string());
-            let planning_id = runtime
-                .state
-                .planning
-                .as_ref()
-                .filter(|planning| planning.status.as_deref() == Some("running"))
-                .map(|planning| planning.planning_id.clone())
-                .ok_or_else(ApiError::planner_inactive)?;
-            let reservation = crate::engine::mailbox::Reservation::planner(
-                planner_run,
-                &message,
-                self.literal_slash.unwrap_or_default(),
-                images.as_deref(),
-                &id,
-                self.streaming_behavior.unwrap_or_default(),
-            )?
-            .ok_or_else(ApiError::planner_inactive)?;
-            let mut events = Vec::new();
-            if inject_rework_note {
-                events.push(EventKind::PlannerReworkNoteInjected);
-            }
-            events.push(EventKind::PlannerSteerSubmitted {
-                receipt_in_metadata: true,
-                planning_id: planning_id.clone(),
-                request_id: id.clone(),
-                instruction: instruction.trim().to_string(),
-                images,
-            });
-            runtime.emit_outputs(events)?;
-            receipts::send(
-                service,
-                &mut runtime,
-                reservation,
-                DeliveryTarget::Planner(planning_id),
-                id,
-            )?;
-        }
-        Ok(runtime.state.clone())
-    }
-
     pub(super) fn message_node(self, service: &Arc<Service>) -> ApiResult<Snapshot> {
         let Self {
             run_id,
@@ -344,153 +198,6 @@ impl ControlRequest {
             node.as_deref().unwrap_or_default(),
             instruction.as_deref().unwrap_or_default(),
             images,
-        )?;
-        Ok(runtime.state.clone())
-    }
-
-    // Decide queue-vs-live delivery under the same Run mutex as dispatch.
-    // A stale browser may still send `intervene` after its queued turn started;
-    // transparently steer that writer instead of rejecting or overwriting it.
-    pub(super) fn intervene(mut self, service: &Arc<Service>) -> ApiResult<Snapshot> {
-        let mut runtime = service.runtime.lock()?;
-        // Preserve the existing selected-Run API when no identity was supplied,
-        // but recheck an explicit identity atomically with queue acceptance.
-        if self
-            .run_id
-            .as_deref()
-            .is_some_and(|id| id != runtime.state.run_id)
-        {
-            return Err(ApiError::conflict("Run changed while messaging node"));
-        }
-        if self.request_id.as_deref().is_some_and(|id| {
-            Uuid::parse_str(id)
-                .map(|uuid| uuid.to_string() != id)
-                .unwrap_or(true)
-        }) {
-            return Err("Invalid steer request ID".into());
-        }
-        // Replay passive acceptance or a live Steer before consulting the
-        // node's new state: a lost response cannot dispatch the same turn twice.
-        if node_steer_recorded(
-            &runtime.state,
-            self.request_id.as_deref(),
-            self.node.as_deref(),
-            self.execution_id.as_deref(),
-            self.instruction.as_deref(),
-            &self.images,
-        )? {
-            return Ok(runtime.state.clone());
-        }
-        let node = self.node.as_deref().unwrap_or_default();
-        let instruction = self.instruction.as_deref().unwrap_or_default();
-        if let Some(running) = runtime
-            .state
-            .executions
-            .iter()
-            .rev()
-            .find(|execution| execution.node == node && execution.status == "running")
-        {
-            self.execution_id = Some(running.id.clone());
-            drop(runtime);
-            return self.steer_node(service);
-        }
-        if runtime.queue_waiting_node_message(
-            node,
-            instruction,
-            self.images.clone(),
-            self.request_id.clone(),
-            self.literal_slash.unwrap_or_default(),
-        )? {
-            // No drive/unpause: this input belongs to the next normal
-            // dispatch, including while a Planner revision holds the Run.
-            return Ok(runtime.state.clone());
-        }
-        if service.planning.load(Ordering::SeqCst) {
-            return Err(ApiError::conflict("Wait for planning to finish"));
-        }
-        runtime.intervene_with_request_id(node, instruction, self.images, self.request_id, self.literal_slash.unwrap_or_default())?;
-        let snapshot = runtime.state.clone();
-        drop(runtime);
-        drive(service.clone());
-        Ok(snapshot)
-    }
-
-    pub(super) fn steer_node(self, service: &Arc<Service>) -> ApiResult<Snapshot> {
-        let Self {
-            run_id,
-            node,
-            instruction,
-            images,
-            request_id,
-            execution_id,
-            ..
-        } = self;
-        let node = node.ok_or("Select a node to steer")?;
-        let instruction = instruction.ok_or("Enter a steering message")?;
-        if !crate::model::has_message_content(&instruction, images.as_deref()) {
-            return Err("Enter a steering message".into());
-        }
-        let execution_id = execution_id.ok_or("Missing execution identity")?;
-        let request_id = request_id.unwrap_or_else(|| Uuid::new_v4().to_string());
-        if Uuid::parse_str(&request_id)
-            .map(|id| id.to_string() != request_id)
-            .unwrap_or(true)
-        {
-            return Err("Invalid steer request ID".into());
-        }
-        let images = images.filter(|items| !items.is_empty());
-        let mut runtime = service.runtime.lock()?;
-        if run_id.as_deref() != Some(runtime.state.run_id.as_str()) {
-            return Err(ApiError::conflict("Run changed while steering"));
-        }
-        if node_steer_recorded(
-            &runtime.state,
-            Some(&request_id),
-            Some(&node),
-            Some(&execution_id),
-            Some(&instruction),
-            &images,
-        )? {
-            return Ok(runtime.state.clone());
-        }
-        {
-            // Merger executions are steerable while their native process is
-            // alive, exactly like node executions.
-            let running = runtime
-                .state
-                .executions
-                .iter()
-                .chain(&runtime.state.mergers)
-                .find(|e| e.id == execution_id && e.node == node && e.status == "running");
-            if run_id.as_deref() != Some(runtime.state.run_id.as_str()) || running.is_none() {
-                return Err(ApiError::conflict(
-                    "Node execution is no longer running; send a new instruction instead",
-                ));
-            }
-        }
-        // Pin the exact live instance, persist acceptance, then enqueue while
-        // still serialized with withdrawal. A failed transaction drops the lease.
-        let reservation = crate::engine::mailbox::Reservation::node(
-            &execution_id,
-            instruction.trim(),
-            self.literal_slash.unwrap_or_default(),
-            images.as_deref(),
-            &request_id,
-            self.streaming_behavior.unwrap_or_default(),
-        )?;
-        runtime.emit(EventKind::Steered {
-            execution_id: execution_id.clone(),
-            node,
-            instruction: instruction.trim().into(),
-            request_id: Some(request_id.clone()),
-            images,
-        })?;
-        receipts::send(
-            service,
-            &mut runtime,
-            reservation,
-            DeliveryTarget::Execution(execution_id),
-            request_id,
         )?;
         Ok(runtime.state.clone())
     }

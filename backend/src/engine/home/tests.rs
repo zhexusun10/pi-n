@@ -294,20 +294,28 @@ fn same_live_session_reaches_direct_and_planner_first_requests() {
             images: None,
         };
         let mut started = None;
+        let attempt = Uuid::new_v4().to_string();
+        assert!(planner_registration(&session).unwrap().is_none());
         let result = process_control::with_owner(&session, || {
-            run_pi_with_timeout(
+            run_pi_inner(
                 request,
                 |line| {
                     if line.contains("pi_n_process_started") {
+                        let registration = planner_registration(&session).unwrap();
+                        assert_eq!(registration.and_then(|r| r.planning_id), planner.then(|| attempt.clone()));
                         started = Some(serde_json::from_str::<Value>(&line).unwrap());
                     }
                 },
                 Some(Duration::from_secs(20)),
+                None,
+                planner.then_some(attempt.as_str()),
             )
         });
+        assert!(planner_registration(&session).unwrap().is_none());
         stop_lingering_for_run(&session);
         assert_eq!(result.unwrap(), "ok");
         let started = started.unwrap();
+        assert_eq!(started["prewarmStage"], "home");
         assert_eq!(started["pid"], pid);
         assert_eq!(started["sessionId"], session);
         let body = incoming.join().unwrap();
@@ -331,6 +339,7 @@ fn same_live_session_reaches_direct_and_planner_first_requests() {
         assert!(timeout.contains("session"), "{bash}");
         assert!(!timeout.contains("120s"), "{bash}");
         if planner {
+            assert!(!body.to_string().contains(&attempt));
             assert!(!body["messages"].to_string().contains("not a turn"));
             assert!(body["messages"].to_string().contains("HOME PLANNER POLICY"));
             assert!(body["tools"]
@@ -344,7 +353,8 @@ fn same_live_session_reaches_direct_and_planner_first_requests() {
                 .iter()
                 .any(|tool| matches!(tool["function"]["name"].as_str(), Some("write" | "edit"))));
         }
-        let saved = fs::read_to_string(node_session_file(&session_dir, &session).unwrap()).unwrap();
+        let (file, _, _) = crate::session_branch::open_session(&session_dir, &session, &repository).unwrap();
+        let saved = fs::read_to_string(file).unwrap();
         let header: Value = serde_json::from_str(saved.lines().next().unwrap()).unwrap();
         assert_eq!(header["id"], session);
         assert_eq!(header["piNRunId"], session);

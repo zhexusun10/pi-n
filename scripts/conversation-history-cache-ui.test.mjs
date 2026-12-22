@@ -301,15 +301,17 @@ test("returning to a live Planner reuses terminal revisions but freshly parses i
     await page.getByText("REPLY_planner-latest", { exact: true }).waitFor();
     const before = await page.evaluate(() => ({ ...window.revisionParses }));
     await page.evaluate(() => window.audit.selectHistory("exit"));
-    await page.evaluate(async () => {
+    const owner = await page.evaluate(async () => {
       window.__parseCache = (await import("/src/services/transcriptParseCache.ts")).transcriptParseCache;
+      const { planningTranscript } = await import("/src/services/planningTranscript.ts");
+      return planningTranscript("regression", ["planner-previous", "planner-latest"]).key + ":planning";
     });
-    // The initial Node may also finish loading before navigation. Check the
-    // Planner revisions by identity, independently of unrelated cached rows.
-    await page.waitForFunction(() => window.__parseCache
-      .get(JSON.stringify(["regression:planning", "planner-previous"]))?.state.source === "planner-previous");
-    assert.equal(await page.evaluate(() => window.__parseCache
-      .has(JSON.stringify(["regression:planning", "planner-latest"]))), false, "the live revision is not shared");
+    // The initial Node may also finish loading before navigation. Check both
+    // revisions under the same mounted transcript key, not a Run-only alias.
+    await page.waitForFunction(owner => window.__parseCache
+      .get(JSON.stringify([owner, "planner-previous"]))?.state.source === "planner-previous", owner);
+    assert.equal(await page.evaluate(owner => window.__parseCache
+      .has(JSON.stringify([owner, "planner-latest"])), owner), false, "the live revision is not shared");
     await page.evaluate(() => window.audit.selectHistory("planner"));
     await page.getByText("REPLY_planner-latest", { exact: true }).waitFor();
     const after = await page.evaluate(() => window.revisionParses);

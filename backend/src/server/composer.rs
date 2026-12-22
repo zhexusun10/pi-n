@@ -108,73 +108,146 @@ pub(super) fn rename(body: &Value, service: &Arc<Service>) -> ApiResult<Value> {
     }
 }
 
-// Resolve the target from the Run, never from a client-provided execution ID.
-fn target(body: &Value, service: &Arc<Service>) -> ApiResult<String> {
-    let run: String = argument(body, "runId")?;
-    let node: Option<String> = argument(body, "node")?;
-    let runtime = service.runtime.lock()?;
-    if runtime.state.run_id != run {
-        return Err(ApiError::conflict("Run changed while sending a Pi command"));
+#[derive(Clone, Copy)]
+enum CommandOwner<'a> {
+    Execution { node: &'a str, id: &'a str },
+    Planner(&'a str),
+    // Only a pre-scope receipt can answer this request. Never a live address.
+    LegacyBatch(Option<&'a str>),
+}
+
+struct CommandScope<'a> {
+    run: &'a str,
+    owner: CommandOwner<'a>,
+    instance: Option<&'a str>,
+}
+
+struct LiveAddress<'a> {
+    owner: DeliveryTarget<&'a str>,
+    rpc_id: String,
+    instance: String,
+}
+
+impl<'a> CommandScope<'a> {
+    fn parse(body: &'a Value) -> ApiResult<Self> {
+        let field = |name: &str| match body.get(name) {
+            None => Ok(None),
+            Some(Value::String(s)) if !s.trim().is_empty() => Ok(Some(s.as_str())),
+            Some(_) => Err(ApiError::invalid(format!("Invalid {name}"))),
+        };
+        let run = field("runId")?.ok_or("Missing Run identity")?;
+        let instance = field("instance")?;
+        let execution = field("executionId")?;
+        let planning = field("planningId")?;
+        let legacy = execution.is_none() && planning.is_none() && instance.is_none()
+            && body["operation"] == "withdraw" && body["queuedMessageId"].is_null();
+        // Old whole-queue Planner requests explicitly sent node: null.
+        let node = if legacy && body["node"].is_null() { None } else { field("node")? };
+        let owner = match (node, execution, planning) {
+            (Some(node), Some(id), None) => CommandOwner::Execution { node, id },
+            (None, None, Some(id)) => CommandOwner::Planner(id),
+            (node, None, None) if legacy => CommandOwner::LegacyBatch(node),
+            _ => return Err("Missing or inconsistent composer owner".into()),
+        };
+        Ok(Self { run, owner, instance })
     }
-    if let Some(node) = node {
-        runtime
-            .state
-            .executions
-            .iter()
-            .chain(&runtime.state.mergers)
-            .rev()
-            .find(|execution| execution.node == node && execution.status == "running")
-            .map(|execution| execution.id.clone())
-            .ok_or_else(|| "Pi session is not active; start or continue this node first".into())
-    } else {
-        rpc::planner_id(&run).map_err(ApiError::conflict)
+
+    // Caller holds the Run lock through admission, never through an RPC wait.
+    fn live(&self, service: &Service, runtime: &Runtime) -> ApiResult<LiveAddress<'a>> {
+        if runtime.state.run_id != self.run {
+            return Err(ApiError::conflict("Run changed while sending a Pi command"));
+        }
+        let (owner, rpc_id, instance) = match self.owner {
+            CommandOwner::Execution { node, id } => {
+                let rpc = super::controls::live_execution(&runtime.state, node, id)?;
+                (DeliveryTarget::Execution(id), rpc.id, rpc.instance)
+            }
+            CommandOwner::Planner(id) => {
+                let rpc = live_planner(service, runtime, id)?.ok_or_else(ApiError::planner_inactive)?;
+                (DeliveryTarget::Planner(id), rpc.id, rpc.instance)
+            }
+            CommandOwner::LegacyBatch(_) => return Err("Missing queue owner".into()),
+        };
+        if self.instance.is_some_and(|expected| expected != instance) {
+            return Err(ApiError::conflict("Pi session changed; reopen the command menu"));
+        }
+        Ok(LiveAddress { owner, rpc_id, instance })
     }
 }
 
 pub(super) fn command(body: &Value, service: &Arc<Service>) -> ApiResult<Value> {
-    let operation: String = argument(body, "operation")?;
-    match operation.as_str() {
-        "withdraw" => return queue_action(body, service, QueueAction::Withdraw),
-        "send_queued" => return queue_action(body, service, QueueAction::Send),
-        "recover_stopped" => return queue_action(body, service, QueueAction::RecoverStopped),
-        _ => {}
-    }
-    let target = target(body, service)?;
-    if operation == "catalog" {
-        let instance = rpc::session(&target)?;
-        let mut catalog = rpc::request(&target, &instance, json!({"type":"get_commands"}))?;
-        if let Some(commands) = catalog["commands"].as_array_mut() {
-            commands.retain(|command| {
-                command["name"]
-                    .as_str()
-                    .is_some_and(|name| !rpc::blocked(name))
-            });
+    let scope = CommandScope::parse(body)?;
+    let operation = body["operation"].as_str().ok_or("Missing composer operation")?;
+    let command_id = || -> ApiResult<&str> {
+        scope.instance.ok_or("Missing Pi session instance")?;
+        let id = body["commandId"].as_str().ok_or("Missing composer command identity")?;
+        Uuid::parse_str(id).map_err(|_| "Invalid composer command identity")?;
+        Ok(id)
+    };
+    let execute = match operation {
+        "withdraw" => return queue_action(body, service, scope, QueueAction::Withdraw),
+        "send_queued" => return queue_action(body, service, scope, QueueAction::Send),
+        "recover_stopped" => return queue_action(body, service, scope, QueueAction::RecoverStopped),
+        "poll" | "respond" => {
+            let id = command_id()?;
+            let runtime = service.runtime.lock()?;
+            let live = scope.live(service, &runtime)?;
+            if operation == "poll" {
+                let events = rpc::poll(&live.rpc_id, &live.instance, id).map_err(ApiError::conflict)?;
+                return Ok(json!(events));
+            }
+            let response = &body["response"];
+            if response["type"] != "extension_ui_response" || !response["id"].is_string() {
+                return Err("Invalid extension UI response".into());
+            }
+            rpc::respond(&live.rpc_id, &live.instance, id, response.clone()).map_err(ApiError::conflict)?;
+            return Ok(Value::Null);
         }
-        return Ok(json!({"instance":instance, "commands":catalog["commands"]}));
+        "catalog" => None,
+        "execute" => Some((command_id()?, body["text"].as_str().ok_or("Missing slash command")?)),
+        _ => return Err("Unknown composer operation".into()),
+    };
+    let runtime = service.runtime.lock()?;
+    let live = scope.live(service, &runtime)?;
+    let pending = rpc::start_request(&live.rpc_id, &live.instance, json!({"type":"get_commands"}))
+        .map_err(ApiError::conflict)?;
+    drop(runtime);
+    let mut catalog = pending.wait().map_err(ApiError::conflict)?;
+    let command = match execute {
+        Some((id, text)) => Some((id, rpc::command_request(text, &catalog)?)),
+        None => None,
+    };
+    // The attempt can stop or be replaced during get_commands. Recheck the
+    // same instance before publishing its catalog or enqueuing the command.
+    let runtime = service.runtime.lock()?;
+    let pinned = CommandScope { instance: Some(&live.instance), ..scope };
+    let live = pinned.live(service, &runtime)?;
+    if let Some((id, command)) = command {
+        let pending = rpc::start_owned(&live.rpc_id, &live.instance, id, command)
+            .map_err(ApiError::conflict)?;
+        drop(runtime);
+        return pending.wait().map_err(ApiError::invalid);
     }
-    let instance: String = argument(body, "instance")?;
-    let command_id: String = argument(body, "commandId")?;
-    match operation.as_str() {
-        "poll" => Ok(json!(rpc::poll(&target, &instance, &command_id)?)),
-        "respond" => {
-            rpc::respond(&target, &instance, &command_id, argument(body, "response")?)?;
-            Ok(Value::Null)
-        }
-        "execute" => {
-            let text: String = argument(body, "text")?;
-            let catalog = rpc::request(&target, &instance, json!({"type":"get_commands"}))?;
-            let command = rpc::command_request(&text, &catalog)?;
-            rpc::execute_owned(&target, &instance, &command_id, command).map_err(ApiError::invalid)
-        }
-        _ => Err("Unknown composer operation".into()),
-    }
+    drop(runtime);
+    // A command's origin on disk and other Pi metadata are not part of the menu.
+    let commands = catalog.get_mut("commands").and_then(Value::as_array_mut)
+        .ok_or_else(|| ApiError::internal("Invalid Pi command catalog"))?;
+    commands.retain_mut(|command| {
+        let Some(fields) = command.as_object_mut() else { return false };
+        fields.retain(|key, value| {
+            matches!(key.as_str(), "name" | "description" | "source") && value.is_string()
+        });
+        fields.get("name").and_then(Value::as_str).is_some_and(|name| !rpc::blocked(name))
+    });
+    Ok(json!({"instance":live.instance, "commands":commands}))
 }
 
 fn withdrawal_reply(
     body: &Value,
     state: &Snapshot,
     messages: &[RecalledMessage],
-    stopped: Option<&str>,
+    owner: CommandOwner<'_>,
+    action: QueueAction,
 ) -> ApiResult<Value> {
     let snapshot = if body["detail"] == "metadata" {
         crate::snapshot_view::snapshot_metadata(state)?
@@ -185,12 +258,12 @@ fn withdrawal_reply(
     reply["snapshot"] = snapshot;
     // Only return the owner validated at dispatch or by the durable receipt.
     // The current snapshot may already describe a later Planner attempt.
-    for field in ["planningId", "executionId"] {
-        if !body[field].is_null() {
-            reply[field] = body[field].clone();
-        }
+    match owner {
+        CommandOwner::Execution { id, .. } => reply["executionId"] = id.into(),
+        CommandOwner::Planner(id) => reply["planningId"] = id.into(),
+        CommandOwner::LegacyBatch(_) => {}
     }
-    if stopped.is_some() {
+    if action == QueueAction::RecoverStopped {
         reply["pending"] = false.into();
     }
     Ok(reply)
@@ -203,24 +276,25 @@ enum QueueAction {
     RecoverStopped,
 }
 
-fn queue_action(body: &Value, service: &Arc<Service>, action: QueueAction) -> ApiResult<Value> {
-    let run: String = argument(body, "runId")?;
-    let node: Option<String> = argument(body, "node")?;
-    let selected: Option<String> = argument(body, "queuedMessageId")?;
-    let execution: Option<String> = argument(body, "executionId")?;
-    let planning: Option<String> = argument(body, "planningId")?;
-    let requested_owner = match (&node, execution, planning) {
-        (Some(name), id, None) if !name.is_empty() => id,
-        (None, None, id) => id,
-        _ => return Err("Inconsistent queue owner".into()),
+fn queue_action(
+    body: &Value,
+    service: &Arc<Service>,
+    request: CommandScope<'_>,
+    action: QueueAction,
+) -> ApiResult<Value> {
+    let run = request.run;
+    let (node, requested_owner) = match request.owner {
+        CommandOwner::Execution { node, id } => (Some(node), Some(id)),
+        CommandOwner::Planner(id) => (None, Some(id)),
+        CommandOwner::LegacyBatch(node) => (node, None),
     };
+    let selected: Option<String> = argument(body, "queuedMessageId")?;
     let send_now = action == QueueAction::Send;
     let stopped = if action == QueueAction::RecoverStopped {
-        if selected.is_some() || node.as_deref().is_none_or(str::is_empty) {
+        if selected.is_some() || node.is_none() {
             return Err("Recovery requires a node and the whole stopped execution".into());
         }
-        let id = requested_owner.as_deref().filter(|id| !id.is_empty());
-        Some(id.ok_or("Missing execution identity")?)
+        Some(requested_owner.ok_or("Missing execution identity")?)
     } else {
         None
     };
@@ -240,7 +314,7 @@ fn queue_action(body: &Value, service: &Arc<Service>, action: QueueAction) -> Ap
     static LOCKS: KeyedGates<String> = KeyedGates::new();
     let lock = LOCKS.get(run.to_owned()).map_err(ApiError::internal)?;
     let _guard = lock.lock()?;
-    {
+    let (owner, through_sequence, pending) = {
         let runtime = service.runtime.lock()?;
         if runtime.state.run_id != run {
             return Err(ApiError::conflict("Run changed while withdrawing messages"));
@@ -264,62 +338,33 @@ fn queue_action(body: &Value, service: &Arc<Service>, action: QueueAction) -> Ap
                 Some(WithdrawalScope::Withdraw { owner_id, queued_message_id }) => {
                     action == QueueAction::Withdraw
                         && selected == *queued_message_id
-                        && requested_owner.as_ref() == Some(owner_id)
+                        && requested_owner == Some(owner_id.as_str())
                 }
                 // Pre-scope receipts cannot prove a selected message or attempt.
-                None => action == QueueAction::Withdraw && selected.is_none() && requested_owner.is_none(),
+                None => matches!(request.owner, CommandOwner::LegacyBatch(_)),
             };
-            if owner != &node || !same_action {
+            if owner.as_deref() != node || !same_action {
                 return Err(ApiError::conflict(
                     "Withdrawal request ID belongs to another conversation or action",
                 ));
             }
             // Do not replay a stopped draft into an edited or newer attempt.
             // The original receipt is sufficient for the payload, not ownership.
-            if let (Some(id), Some(name)) = (stopped, node.as_deref()) {
+            if let (Some(id), Some(name)) = (stopped, node) {
                 runtime.state.stop_boundary(name, id).map_err(ApiError::conflict)?
                     .ok_or_else(|| ApiError::conflict("Stopped execution has not settled"))?;
             }
-            return withdrawal_reply(body, &runtime.state, messages, stopped);
+            return withdrawal_reply(body, &runtime.state, messages, request.owner, action);
         }
-    }
-    if let Some(execution) = stopped {
-        return recover_stopped(
-            body, service, &run, node.ok_or("Missing node")?, execution, request_id,
-        );
-    }
-    // Replay the receipt before resolving a process: the old attempt may have
-    // settled or the backend restarted since it completed the original recall.
-    let requested_owner = requested_owner.filter(|id| !id.is_empty()).ok_or("Missing queue owner")?;
-    let (owner, through_sequence, pending) = {
-        let runtime = service.runtime.lock()?;
-        if runtime.state.run_id != run {
-            return Err(ApiError::conflict("Run changed while withdrawing messages"));
+        if stopped.is_some() {
+            drop(runtime);
+            return recover_stopped(body, service, request, request_id);
         }
-        // Resolve and pin the RPC under the same lock as the admission
-        // boundary. A literal task named "merger" can run beside a Merger.
-        let (owner, target) = if let Some(name) = node.as_deref() {
-            let state = &runtime.state;
-            let mut attempts = state.executions.iter().chain(&state.mergers)
-                .filter(|e| e.id == requested_owner);
-            let Some(e) = attempts.next().filter(|e| e.node == name && e.status == "running")
-            else {
-                return Err(ApiError::conflict("The queued message owner has changed"));
-            };
-            if attempts.next().is_some() || state.superseded_execution_ids.contains(&e.id) {
-                return Err(ApiError::conflict("Invalid queue execution"));
-            }
-            (DeliveryTarget::Execution(requested_owner), e.id.clone())
-        } else {
-            let planning = runtime.state.planning.as_ref()
-                .filter(|p| p.status.as_deref() == Some("running") && p.planning_id == requested_owner)
-                .ok_or_else(ApiError::planner_inactive)?;
-            (DeliveryTarget::Planner(planning.planning_id.clone()), rpc::planner_id(&run)?)
-        };
-        let instance = rpc::session(&target)?;
+        // Only live actions reach Pi. A receipt can outlive the attempt and
+        // a sealed stop belongs to a process that has already exited.
+        let LiveAddress { owner, rpc_id, instance } = request.live(service, &runtime)?;
         let command = if let Some(id) = selected.as_deref() {
             if !owner
-                .borrowed()
                 .request(id)
                 .status(&runtime.state)
                 .is_some_and(DeliveryStatus::pending)
@@ -330,7 +375,7 @@ fn queue_action(body: &Value, service: &Arc<Service>, action: QueueAction) -> Ap
         } else {
             json!({"type":"clear_queue"})
         };
-        let pending = rpc::start_request(&target, &instance, command)?;
+        let pending = rpc::start_request(&rpc_id, &instance, command).map_err(ApiError::conflict)?;
         // The log is append-only. Retain its boundary without copying the
         // conversation, attachments or tool output across the RPC wait.
         (
@@ -348,7 +393,7 @@ fn queue_action(body: &Value, service: &Arc<Service>, action: QueueAction) -> Ap
         if result["disposition"] != "started" {
             return Err("Pi did not start the queued message".into());
         }
-        return withdrawal_reply(body, &runtime.state, &[], None);
+        return withdrawal_reply(body, &runtime.state, &[], request.owner, action);
     }
     let cleared = if let Some(id) = &selected {
         if result["disposition"] != "handled" {
@@ -360,17 +405,17 @@ fn queue_action(body: &Value, service: &Arc<Service>, action: QueueAction) -> Ap
         cleared_messages(result)?
     };
     let scope = WithdrawalScope::Withdraw {
-        owner_id: owner.borrowed().id().to_owned(),
+        owner_id: owner.id().to_owned(),
         queued_message_id: selected,
     };
     let messages = record_withdrawal(
         &mut runtime,
-        owner.borrowed(),
+        owner,
         through_sequence,
         cleared,
-        Some((request_id, node, scope)),
+        Some((request_id, node.map(str::to_owned), scope)),
     )?;
-    withdrawal_reply(body, &runtime.state, &messages, None)
+    withdrawal_reply(body, &runtime.state, &messages, request.owner, action)
 }
 
 // The Run's queue-action guard serializes this claim with live recalls, but
@@ -378,16 +423,18 @@ fn queue_action(body: &Value, service: &Arc<Service>, action: QueueAction) -> Ap
 fn recover_stopped(
     body: &Value,
     service: &Arc<Service>,
-    run: &str,
-    node: String,
-    id: &str,
+    request: CommandScope<'_>,
     request_id: String,
 ) -> ApiResult<Value> {
+    let run = request.run;
+    let CommandOwner::Execution { node, id } = request.owner else {
+        return Err("Missing stopped execution".into());
+    };
     let mut runtime = service.runtime.lock()?;
     if runtime.state.run_id != run {
         return Err(ApiError::conflict("Run changed during stop recovery"));
     }
-    let Some(boundary) = runtime.state.stop_boundary(&node, id).map_err(ApiError::conflict)? else {
+    let Some(boundary) = runtime.state.stop_boundary(node, id).map_err(ApiError::conflict)? else {
         return Ok(json!({"pending":true}));
     };
     let mut queued = runtime.state.queued_at_stop(boundary);
@@ -404,14 +451,14 @@ fn recover_stopped(
             .ok_or_else(|| ApiError::conflict("Stopped execution output is incomplete"))?;
         queued.retain(|request| !consumed.contains_key(request));
         runtime = service.runtime.lock()?;
-        if runtime.state.run_id != run || runtime.state.stop_boundary(&node, id) != Ok(Some(boundary)) {
+        if runtime.state.run_id != run || runtime.state.stop_boundary(node, id) != Ok(Some(boundary)) {
             return Err(ApiError::conflict("Execution changed during stop recovery"));
         }
     }
     // Unlike a live clear, this sealed queue cannot grow. A competing
     // request or a fully consumed queue has no new draft to acknowledge.
     if queued.is_empty() {
-        return withdrawal_reply(body, &runtime.state, &[], Some(id));
+        return withdrawal_reply(body, &runtime.state, &[], request.owner, QueueAction::RecoverStopped);
     }
     let scope = WithdrawalScope::RecoverStopped { execution_id: id.to_owned() };
     let messages = record_withdrawal(
@@ -419,9 +466,9 @@ fn recover_stopped(
         DeliveryTarget::Execution(id),
         boundary.stopped,
         queued.into_iter().map(RemovedInput::Request).collect(),
-        Some((request_id, Some(node), scope)),
+        Some((request_id, Some(node.to_owned()), scope)),
     )?;
-    withdrawal_reply(body, &runtime.state, &messages, Some(id))
+    withdrawal_reply(body, &runtime.state, &messages, request.owner, QueueAction::RecoverStopped)
 }
 
 fn canonical_queue_id(id: &str) -> bool {
@@ -479,6 +526,9 @@ fn record_withdrawal(
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
+
+    #[cfg(feature = "fixture")]
+    mod live;
 
     #[test]
     fn withdrawal_records_only_cleared_occurrences_and_survives_replay() {
@@ -544,7 +594,7 @@ pub(super) mod tests {
             "an empty queue never recalls a consumed turn"
         );
         let replay = runtime.store.load(&runtime.state.run_id).unwrap();
-        let receipts = replay.deliveries();
+        let mut receipts = replay.deliveries();
         let target = DeliveryTarget::Execution("worker");
         assert_eq!(
             receipts.status(target.request(&ids[1])),
@@ -1026,7 +1076,7 @@ pub(super) mod tests {
         assert_eq!(result["snapshot"], snapshot_metadata(&rt.state).unwrap());
         rt.state = rt.store.load(&run).unwrap();
         assert_eq!(rt.state.withdrawn_steer_sequences(), BTreeSet::from([first_seq, last_seq]));
-        let deliveries = rt.state.deliveries();
+        let mut deliveries = rt.state.deliveries();
         use DeliveryStatus::*;
         for (id, status) in [
             (&first, Withdrawn),

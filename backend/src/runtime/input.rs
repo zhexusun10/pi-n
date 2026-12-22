@@ -28,20 +28,6 @@ pub(super) struct BoundInput {
 }
 
 impl Runtime {
-    fn edited_opening_turn(&self, state: &NodeState) -> bool {
-        let Some(id) = &state.edit_execution_id else {
-            return false;
-        };
-        let Some(anchor) = self.state.executions.iter().find(|e| e.id == *id) else {
-            return false;
-        };
-        self.state
-            .executions
-            .iter()
-            .find(|e| e.node == anchor.node && e.session_id == anchor.session_id)
-            .is_some_and(|first| first.id == anchor.id)
-    }
-
     pub(super) fn bind_node_input(
         &self,
         node: &Node,
@@ -118,7 +104,12 @@ impl Runtime {
                 let followup = with_instruction();
                 if followup.is_empty() {
                     node.task.clone()
-                } else if self.edited_opening_turn(state) {
+                } else if matches!(
+                    self.state.pending_node_edit(&node.id),
+                    Some(EventKind::ConversationEdited { first_turn: true, .. })
+                ) {
+                    // The writer may be a fork. Its origin cannot tell us
+                    // whether the replacement already includes the task.
                     followup
                 } else {
                     format!("{}\n{followup}", node.task)

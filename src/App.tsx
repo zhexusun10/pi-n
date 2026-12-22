@@ -415,9 +415,10 @@ export default function App() {
                     revertedPlannerSteerIds={session.revertedPlannerSteers}
                     onWithdrawMessages={messages.withdrawMessages}
                     onInterrupt={graph.interrupt}
-                    isPlanning={isPlanning || backendPlanning || !!recoveredPlanning}
+                    isPlanning={planner.plannerRunning}
+                    streamingPlanner={isPlanning}
                     stream={planner.stream}
-                    recoveredPlanningId={recoveredPlanning?.planningId || (!isPlanning && backendPlanning ? (state.planningId || state.planning?.planningId) : undefined)}
+                    recoveredPlanning={recoveredPlanning}
                     onSendMessage={messages.send}
                     onContinuePlanner={continuePlanner}
                     onRequestConfirmation={setConfirmModal}

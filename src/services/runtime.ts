@@ -2,15 +2,24 @@ import { locale, t } from "../i18n";
 import { createUuid } from "../lib/uuid";
 import { executionQueueKind } from "../lib/steerDelivery";
 import type { QueueOwner, QueuedMessageSelection, RecalledMessage } from "./composerDrafts";
+import type { LiveComposerCommand } from "./composerCommands";
 import { isManagedAttachmentPath } from "../utils/attachmentPath";
-import { DesktopBackendError, fetchApi, getTauriInvoke, isCurrentApiResponse, isTauriDesktop, probeDesktopBackendError, resolveBackendBaseUrl } from "./apiBase";
+import {
+  fetchApi, getApiTransportSignal, getDesktopBackendState, resolveBackendBaseUrl, subscribeDesktopBackendState,
+} from "./apiBase";
+import { requestPolicy, jsonRequest, postPlanningStream, requestHeaders, retryLookupRead, waitForRetry } from "./apiClient";
+import {
+  ApiRequestError, DesktopBackendError, hasUnknownOutcome,
+  isTransientReadError, responseError, RunNotFoundError,
+} from "./apiErrors";
+import { getTauriInvoke, isTauriDesktop } from "./desktopPlatform";
 import { invalidateTranscriptCaches } from "./transcriptCache";
-import { ApiRequestError, CompletedWithoutResultError, isTransientReadError, requestPolicy, jsonRequest, observeApiResponse, requestHeaders, responseError, recoverOperationResponse, retryLookupRead } from "./apiClient";
-import type { ApiCommand, OperationOutcome, OperationStatus, ConversationSearchResponse, StorageUsage } from "./apiContract.generated";
+import type { ApiCommand, OperationStatus, ConversationSearchResponse, StorageUsage } from "./apiContract.generated";
 import { validateSnapshot } from "./snapshotDelta";
 import { createRunQueries } from "./runQueries";
 import { createTranscriptQueries } from "./transcriptQueries";
 import { createRunControl } from "./runControls";
+import { createPlanningStream } from "./planningStream";
 import { combineAbortSignals, RequestTimeoutError, withRequestTimeout } from "./requestTimeout";
 import type { Bootstrap, Config, GitBranchStatus, FileChangeSummary, Graph, HostPreflight, ManualNodeRequest, OpenWorkspaceFileRequest, Plan, PlanMode, PlanningSummary, ReplyCheckpoint, WorkspaceDirectory, SkillItem, Snapshot } from "../types";
 
@@ -24,29 +33,16 @@ const metadataTimeoutMs = 15_000;
 type StoppedQueue = { pending: true } |
   { pending: false; executionId: string; messages: RecalledMessage[]; snapshot: Snapshot };
 
-/** Only an explicit backend response proves that a Run no longer exists. */
-export class RunNotFoundError extends Error {
-  readonly runId: string;
-
-  constructor(runId: string) {
-    super("Run not found");
-    this.name = "RunNotFoundError";
-    this.runId = runId;
-  }
-}
-
-function normalizeSnapshot(snapshot: Snapshot): Snapshot { return validateSnapshot(snapshot); }
-
 function normalizeSnapshotResult<T>(result: T): T {
   if (!result || typeof result !== "object") return result;
   if ("snapshot" in result) {
     const envelope = result as T & { snapshot: Snapshot | null };
     if (!envelope.snapshot) return result;
-    const snapshot = normalizeSnapshot(envelope.snapshot);
+    const snapshot = validateSnapshot(envelope.snapshot);
     return snapshot === envelope.snapshot ? result : { ...result, snapshot };
   }
   if ("runId" in result && "graph" in result && "nodes" in result) {
-    return normalizeSnapshot(result as T & Snapshot) as T;
+    return validateSnapshot(result) as T;
   }
   return result;
 }
@@ -120,6 +116,8 @@ function readImage(command: 'get_workspace_image' | 'get_attachment_image', body
   }, deadline), metadataTimeoutMs, t('后端响应超时，请稍后重试。'), signal);
 }
 
+const runs = createRunQueries(request);
+
 export const runtimeService = {
   ambientHookDraft: (repository: string, sourceRunId?: string) =>
     request<import("./ambientHook").HookDestination>("ambient_hook_draft", {
@@ -139,30 +137,33 @@ export const runtimeService = {
     request<import("./ambientHook").ProjectHook[]>("ambient_hook_list", { repository }, signal),
   ambientHookArtifacts: (repository: string, hookIds: string[], signal: AbortSignal) =>
     request<import("./ambientHook").HookArtifacts[]>("ambient_hook_artifacts", { repository, hookIds }, signal),
-  bootstrap: async () => {
-    let retries = 3;
-    while (retries > 0) {
+  getDesktopBackendState,
+  subscribeDesktopBackendState,
+  /** Background work scoped to this backend must stop even on same-port replacement. */
+  untilBackendChange: (signal: AbortSignal) => combineAbortSignals(signal, getApiTransportSignal()),
+  async retryDesktopBackend(): Promise<void> {
+    await resolveBackendBaseUrl({ forceRefresh: true });
+  },
+  bootstrap: async (signal?: AbortSignal) => {
+    for (let attempt = 1; ; attempt++) {
       try {
         // Sidecar readiness has its own budget; it must not consume the HTTP deadline.
-        if (isTauriDesktop()) await resolveBackendBaseUrl();
-        const result = await request<Bootstrap>("bootstrap");
+        if (isTauriDesktop()) await resolveBackendBaseUrl({ signal });
+        const result = await request<Bootstrap>("bootstrap", {}, signal);
         if (!Array.isArray(result.conversations)) throw new Error("Conversation index is unavailable");
         return result;
       } catch (err) {
         // Three stalled bootstrap attempts must not multiply the wait budget.
-        if (err instanceof RequestTimeoutError) throw err;
+        if (signal?.aborted || attempt === 3 || err instanceof RequestTimeoutError) throw err;
         if (
           err instanceof DesktopBackendError &&
           (err.kind === "readiness_timeout" || err.kind === "closed" || err.kind === "ipc_unavailable" || err.kind === "invalid_url")
         ) {
           throw err;
         }
-        retries--;
-        if (retries === 0) throw err;
-        await new Promise((resolve) => setTimeout(resolve, 600));
+        await waitForRetry(600, signal);
       }
     }
-    return request<Bootstrap>("bootstrap");
   },
   storageUsage: (signal?: AbortSignal) => request<StorageUsage>("storage_usage", {}, signal, 60_000),
   hostPreflight: (signal?: AbortSignal) => request<HostPreflight>("host_preflight", {}, signal),
@@ -171,13 +172,14 @@ export const runtimeService = {
       "repository_status", { repository, ...(includeBranch && { includeBranch }) }, signal),
   syncWorkspaceBranch: (repository: string, branch: string, upstream: string, operation: "fetch" | "pull", signal: AbortSignal) =>
     request<GitBranchStatus | null>("sync_workspace_branch", { repository, branch, upstream, operation }, signal),
-  ...createRunQueries(request),
+  ...runs,
   ...createTranscriptQueries(request),
   operationStatus: (operationId: string, signal?: AbortSignal) => request<OperationStatus>("operation_status", { operationId }, signal),
   conversationPreview: (runId: string, signal?: AbortSignal) =>
     request<{ firstPrompt: string; updatedAt: number } | null>("history", { runId, view: "sidebar" }, signal),
-  // Exports need durable event payloads, not the lightweight polling projection.
-  exportHistory: (runId: string) => jsonRequest<Snapshot>("history", { runId }, { validate: validateSnapshot }),
+  // Only trace bypasses the server's receipt projection and keeps raw events.
+  exportHistory: (runId: string, format: "markdown" | "trace") => jsonRequest<Snapshot>("history",
+    format === "trace" ? { runId } : { runId, detail: "metadata" }, { validate: validateSnapshot }),
   exportPiSession: (runId: string) => jsonRequest<{ runId: string; content: string } | null>("history", { runId, view: "pi-session" }, { timeoutMs: 60_000 }),
   history: (runId: string) => {
     const pending = historyRequests.get(runId);
@@ -226,8 +228,7 @@ export const runtimeService = {
       } catch (error) {
         // A lost POST response carries the original fetch error as its cause.
         // Only this operation can replay the durable receipt by requestId.
-        const lost = error instanceof Error && "outcomeUnknown" in error && error.outcomeUnknown === true &&
-          error.cause instanceof TypeError;
+        const lost = hasUnknownOutcome(error) && error.cause instanceof TypeError;
         if (signal.aborted || (!lost && !isTransientReadError(error))) throw error;
         continue;
       }
@@ -246,215 +247,13 @@ export const runtimeService = {
   extensionCommand: <T = unknown>(fields: Record<string, unknown>) => withRequestTimeout(
     signal => request<T>("extension_command", fields, signal, null), fields.operation === 'catalog' ? 35_000 : metadataTimeoutMs,
     t("Pi 指令请求超时，请确认执行结果后再重试。")),
-  composerCommand: <T = unknown>(fields: Record<string, unknown>) => withRequestTimeout(
+  composerCommand: <T = unknown>(fields: LiveComposerCommand) => withRequestTimeout(
     signal => request<T>("composer_command", fields, signal, null), fields.operation === "execute" ? 310_000 : metadataTimeoutMs,
     t("Pi 指令请求超时，请确认执行结果后再重试。")),
   saveConfig: (config: Config, runId?: string, hideCompileMode?: boolean) =>
     request<Bootstrap>("save_config", { config, hideCompileMode, ...(runId ? { runId } : {}) }),
   planGoal: (goal: string, config: Config, mode?: string) => request<Snapshot>("plan_goal", { goal, config, mode }),
-  async planGoalStream(
-    goal: string,
-    config: Config,
-    onEvent: (event: import("../types").PlanStreamEvent) => void,
-    mode?: import("../types").PlanMode,
-    signal?: AbortSignal,
-    images?: import("../types").ImageAttachment[],
-    revisionRunId?: string,
-    continuePlanningId?: string,
-    extensionDraftId?: string,
-    literalSlash?: boolean
-  ): Promise<Snapshot> {
-    historyRequests.clear();
-    const streamBody = { goal, config, mode, images, revisionRunId, continuePlanningId, extensionDraftId, literalSlash };
-    const { headers, requestId, operationId } = requestHeaders("plan_goal_stream", streamBody);
-    let startedRunId: string | undefined;
-    // A silent SSE response may still have a running writer. Keep ownership
-    // of this submission and show its durable log until its receipt settles.
-    let followingLog = false;
-    const receiptRun = (id: unknown) => {
-      if (typeof id !== "string" || !id || (revisionRunId && id !== revisionRunId) || (startedRunId && id !== startedRunId)) {
-        throw new Error("Invalid planning receipt Run");
-      }
-      return id;
-    };
-    const confirmAdmission = (runId: string) => {
-      if (startedRunId || signal?.aborted) return;
-      startedRunId = runId;
-      onEvent({ type: "run_started", runId });
-    };
-    const followLog = (runId: string, planningId: unknown) => {
-      if (followingLog || signal?.aborted || typeof planningId !== "string" || !planningId) return;
-      followingLog = true;
-      onEvent({ type: "planning_recovery", runId, planningId });
-    };
-    const followPending = async (admittedRunId?: string) => {
-      if (signal?.aborted) return;
-      if (admittedRunId) confirmAdmission(receiptRun(admittedRunId));
-      if (mode === "serial" || !startedRunId || followingLog || signal?.aborted) return;
-      const snapshot = await runtimeService.snapshotForRun(startedRunId, signal).catch(() => null);
-      const planning = snapshot?.planning;
-      if (signal?.aborted || planning?.status !== "running" || !planning.planningId ||
-          (planning.runId && planning.runId !== startedRunId) ||
-          (snapshot?.planningId && snapshot.planningId !== planning.planningId)) return;
-      followLog(startedRunId, planning.planningId);
-    };
-    const completeFromReceipt = async (receipt: Response | OperationOutcome): Promise<Snapshot> => {
-      let runId: string;
-      let planningId: string | null | undefined;
-      if (receipt instanceof Response) {
-        const body = await receipt.json();
-        if (signal?.aborted) throw signal.reason;
-        if (!receipt.ok) {
-          // A turn may already have failed by the first lookup. Only an
-          // admitted failure has a saved planning identity, unlike a rejection.
-          const admitted = body?.summary?.runId ?? body?.runId;
-          if (admitted && body?.planningId) {
-            const id = receiptRun(admitted);
-            confirmAdmission(id);
-            // A failed first lookup can skip the pending phase altogether.
-            // Let the saved log supply output the interrupted stream missed.
-            if (mode === "graph") followLog(id, body.planningId);
-          }
-          onEvent({ type: "error", error: body?.error, planningId: body?.planningId, summary: body?.summary });
-          throw responseError(body, receipt.status, requestId, operationId);
-        }
-        const snapshot = normalizeSnapshot(body?.result?.snapshot);
-        runId = receiptRun(snapshot.runId);
-        planningId = snapshot.planningId ?? snapshot.planning?.planningId;
-      } else {
-        runId = receiptRun(receipt.projection === "planner" ? receipt.runId : null);
-        planningId = receipt.planningId;
-      }
-      const fresh = await runtimeService.snapshotForRun(runId, signal).catch(error => {
-        // A failed read cannot undo a confirmed write. Keep the conversation
-        // available to the normal poller, but never resurrect a deleted Run.
-        if (signal?.aborted || error instanceof RunNotFoundError) throw error;
-        confirmAdmission(runId);
-        if (mode === "graph") followLog(runId, planningId);
-        throw Object.assign(new CompletedWithoutResultError(error), { requestId, operationId, outcomeUnknown: false });
-      });
-      if (signal?.aborted) throw signal.reason;
-      historyRequests.clear();
-      onEvent({ type: "complete", snapshot: fresh });
-      return fresh;
-    };
-    const recoverInterruptedStream = async (error: unknown, stream?: Response): Promise<Snapshot> => {
-      const recovered = !signal?.aborted && operationId
-        ? await recoverOperationResponse(operationId, signal, followPending) : null;
-      if (signal?.aborted) throw signal.reason ?? error;
-      if (recovered) return completeFromReceipt(recovered);
-      if (stream && isTauriDesktop() && isCurrentApiResponse(stream)) error = await probeDesktopBackendError(error, signal) ?? error;
-      if (error instanceof Error && Object.isExtensible(error)) Object.assign(error, { requestId, operationId, outcomeUnknown: true });
-      throw error;
-    };
-    // The operation may already have been accepted before the SSE headers
-    // reach us. Bound that wait too, but never replay the submission.
-    const idleMessage = t("规划连接长时间未收到心跳，请刷新检查规划记录。");
-    const idleMs = 45_000;
-    let response: Response;
-    try {
-      response = await withRequestTimeout(deadline => fetchApi("/api/plan_goal_stream", {
-        // Keep caller cancellation connected to the response body even after
-        // the header deadline is cleared (including JSON receipt responses).
-        method: "POST", headers, body: JSON.stringify(streamBody), signal: combineAbortSignals(deadline, signal),
-      }), idleMs, idleMessage, signal);
-    } catch (error) {
-      return recoverInterruptedStream(error);
-    }
-
-    observeApiResponse(response);
-    if (!response.ok) {
-      const body = await response.json().catch(() => null);
-      throw responseError(body, response.status, requestId, operationId);
-    }
-    if (response.headers.get("content-type")?.includes("application/json")) {
-      return completeFromReceipt(response);
-    }
-
-    const reader = response.body?.getReader();
-    if (!reader) {
-      throw new Error(t("浏览器不支持流式响应读取"));
-    }
-
-    const decoder = new TextDecoder();
-    let partialLine = "";
-    let skipLF = false;
-    let pendingEventType = "message";
-    let dataLines: string[] = [];
-    try {
-      while (true) {
-        let chunk: ReadableStreamReadResult<Uint8Array>;
-        try {
-          // The server sends a comment every 15s even while a model or tool
-          // is silent. Any bytes, including a partial UTF-8 character, reset
-          // this deadline. The finally block cancels the old reader on timeout.
-          chunk = await withRequestTimeout(() => reader.read(), idleMs, idleMessage, signal);
-        } catch (readError) {
-          return recoverInterruptedStream(readError, response);
-        }
-        const { done: completed, value } = chunk;
-        if (completed) break;
-        let text = decoder.decode(value, { stream: true });
-        if (!text) continue;
-        // SSE permits LF, CRLF and bare CR. A CR at the end of one packet
-        // already ended its line; consume the following LF only once.
-        if (skipLF && text.startsWith("\n")) text = text.slice(1);
-        skipLF = text.endsWith("\r");
-        const lines = (partialLine + text).split(/\r\n|\r|\n/);
-        partialLine = lines.pop() ?? "";
-
-        for (const line of lines) {
-          if (line) {
-            const colon = line.indexOf(":");
-            const field = colon < 0 ? line : line.slice(0, colon);
-            let value = colon < 0 ? "" : line.slice(colon + 1);
-            if (value.startsWith(" ")) value = value.slice(1);
-            if (field === "event") pendingEventType = value || "message";
-            else if (field === "data") dataLines.push(value);
-            continue;
-          }
-          const eventType = pendingEventType;
-          const dataStr = dataLines.join("\n");
-          pendingEventType = "message";
-          dataLines = [];
-          if (!dataStr) continue;
-          let dataObj;
-          try { dataObj = JSON.parse(dataStr); }
-          catch (error) {
-            if (eventType === "error") throw error;
-            continue;
-          }
-          if (eventType === "complete") {
-            historyRequests.clear();
-            const snapshot = normalizeSnapshot(dataObj.snapshot || dataObj);
-            onEvent({ type: "complete", snapshot });
-            // `complete` is the business boundary. A proxy/keep-alive stream
-            // may remain open indefinitely after this terminal event.
-            return snapshot;
-          } else if (eventType === "run_started") {
-            onEvent({ type: "run_started", runId: dataObj.runId });
-            startedRunId = dataObj.runId;
-          } else if (eventType === "route_decision") {
-            onEvent({ type: "route_decision", planType: dataObj.planType });
-          } else if (eventType === "graph_preview") {
-            onEvent({ type: "graph_preview", graph: dataObj.graph });
-          } else if (eventType === "planner") {
-            onEvent({ type: "planner", raw: dataObj.raw, event: dataObj.event });
-          } else if (eventType === "error") {
-            historyRequests.clear();
-            onEvent({ type: "error", error: dataObj.error, planningId: dataObj.planningId, summary: dataObj.summary });
-            throw Object.assign(responseError(dataObj, undefined, requestId, operationId), {
-              planningId: dataObj.planningId, summary: dataObj.summary,
-            });
-          }
-        }
-      }
-      return recoverInterruptedStream(new Error(t("规划连接已结束，但未收到完成结果。请刷新检查规划记录后重试。")), response);
-    } finally {
-      void reader.cancel().catch(() => { });
-      reader.releaseLock();
-    }
-  },
+  planGoalStream: createPlanningStream(postPlanningStream, () => historyRequests.clear(), runs.snapshotForRun),
   getFileChanges: async (
     runId: string,
     execution?: string | string[],
@@ -552,7 +351,7 @@ export const runtimeService = {
     request<Snapshot>("edit_node", input),
   inspectWorkspace: (path?: string | null) => request<WorkspaceDirectory | null>("detect_repository", { path: path || null }),
   async pickRepository(): Promise<WorkspaceDirectory | null> {
-    const invoke = isTauriDesktop() ? getTauriInvoke() : null;
+    const invoke = getTauriInvoke();
     if (invoke) {
       let picked: string | null | undefined;
       let nativePickerAvailable = true;

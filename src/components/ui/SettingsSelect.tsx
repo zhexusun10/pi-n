@@ -2,7 +2,7 @@ import { useId, useLayoutEffect, useRef, useState, type KeyboardEvent } from "re
 import { createPortal } from "react-dom";
 import { useIsPresent } from "motion/react";
 import { Check, ChevronDown } from "lucide-react";
-import { getDesktopTitlebarInset } from "../../services/apiBase";
+import { getDesktopTitlebarInset } from "../../services/desktopPlatform";
 
 interface Option<T extends string> {
   value: T;

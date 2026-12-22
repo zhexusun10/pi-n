@@ -820,6 +820,8 @@ fn search_respects_conversation_edited_output_prefix_and_excludes_abandoned_suff
                 target: "task".into(),
                 instruction: "编辑后的新追问".into(),
                 images: None,
+                writer_execution_id: None,
+                session_cut: None,
                 from_execution_id: "exec-d-1".into(),
                 from_event_sequence: old_seq,
                 from_output_offset: Some(cutoff),
@@ -863,6 +865,8 @@ fn search_respects_conversation_edited_output_prefix_and_excludes_abandoned_suff
 #[test]
 fn search_and_publication_keep_only_retained_execution_steers_after_replay() {
     use crate::server::publication_driver::merger_query;
+    use crate::snapshot_view::snapshot_metadata;
+    use serde_json::json;
     let root = tempfile::tempdir().unwrap();
     let db = root.path().join("events.sqlite");
     let store = Store::open(&db).unwrap();
@@ -891,7 +895,8 @@ fn search_and_publication_keep_only_retained_execution_steers_after_replay() {
     let edit = |s: &mut Snapshot, id: &str, start, end, retained| {
         store.append(s, EventKind::ConversationEdited {
             literal_slash: false, target: "task".into(), nodes: vec!["task".into()],
-            instruction: format!("edit-{id}"), images: None, from_execution_id: id.into(),
+            instruction: format!("edit-{id}"), images: None,
+            writer_execution_id: None, session_cut: None, from_execution_id: id.into(),
             from_event_sequence: start, from_output_offset: Some(end),
             retained_steer_sequences: Some(retained), old_instruction: "same".into(),
             first_turn: false, selected_version: None, source_direct: false,
@@ -909,12 +914,22 @@ fn search_and_publication_keep_only_retained_execution_steers_after_replay() {
 
     let a = start(&mut state, "a", "origin", true);
     send(&mut state, "a", "queued", "overtaken");
+    send(&mut state, "a", "follow", "prior-delivery");
     let prior = send(&mut state, "a", "priority", "prior-delivery");
     let later = send(&mut state, "a", "second", "later-delivery");
     let withdrawn = send(&mut state, "a", "recalled", "recalled-input");
+    let receipt = |owner: &str, id: &str, status| EventKind::NodeSteerStatus {
+        execution_id: owner.into(), request_id: id.into(), error: None, status,
+    };
+    store.append(&mut state, receipt("a", "priority", DeliveryStatus::Consumed)).unwrap();
+    store.append(&mut state, receipt("a", "priority", DeliveryStatus::Failed)).unwrap();
     store.append(&mut state, EventKind::SteersWithdrawn {
-        execution_id: "a".into(), message_sequences: vec![withdrawn],
+        execution_id: "other".into(), message_sequences: vec![prior, later],
     }).unwrap();
+    store.append(&mut state, EventKind::SteersWithdrawn {
+        execution_id: "a".into(), message_sequences: vec![a, -1, prior, withdrawn, withdrawn, 500],
+    }).unwrap();
+    send(&mut state, "a", "priority", "duplicate");
     let mut retained = vec![prior, later, withdrawn];
     for (id, status) in [("failed-input", DeliveryStatus::Failed), ("handled-input", DeliveryStatus::Handled)] {
         retained.push(send(&mut state, "a", id, id));
@@ -937,12 +952,425 @@ fn search_and_publication_keep_only_retained_execution_steers_after_replay() {
         .unwrap().matches.is_empty();
     assert!(reply_visible());
 
-    edit(&mut state, "a", a, 250, vec![prior]);
+    // A Steer overtook the earlier equal-text Follow-up. The edit reader
+    // selects by raw user cursor, not by submission order or string length.
+    let turn = |id| format!("{}\n", json!({
+        "type":"message_start", "piNRequestId":id, "message":{"role":"user","content":"same"}
+    }));
+    let prefix = turn("priority") + &reply.replace("nested-reply", "保留 🦆");
+    let log = prefix.clone() + &turn("follow") + &reply.replace("nested-reply", "discarded");
+    store.append(&mut state, EventKind::Output { execution_id: "a".into(), text: log }).unwrap();
+    let page = |id| store.execution_log_page("cuts", id, 0, 4096).unwrap().content;
+    let users = crate::session_branch::execution_users(&page("a")).unwrap();
+    assert_eq!(users[1].request_id.as_deref(), Some("follow"));
+    assert_eq!(users[1].offset, prefix.len());
+    edit(&mut state, "a", a, users[1].offset, vec![prior]);
     assert!(!reply_visible(), "the later prefix and its cached reply were abandoned");
     start(&mut state, "fork", "different-file", false);
-    check(&state, &["prior-delivery"], &["later-delivery", "next-delivery", "overtaken"]);
+    send(&mut state, "fork", "priority", "live");
+    send(&mut state, "fork", "returned", "status-only");
+    store.append(&mut state, receipt("fork", "returned", DeliveryStatus::Withdrawn)).unwrap();
+    check(&state, &["prior-delivery", "live"], &["later-delivery", "next-delivery", "overtaken", "status-only", "discarded"]);
+    let db_read = Connection::open(&db).unwrap();
+    // A clock correction cannot move a replacement ahead of its source.
+    db_read.execute("UPDATE events SET timestamp=100-sequence", []).unwrap();
+    let replay = store.load("cuts").unwrap();
+    assert_eq!(replay.execution_branch().retained_end("a"), Some(prefix.len()));
+    let requests: Vec<_> = replay.prompt_submissions().map(|event| {
+        let key = event.kind.delivery().unwrap().0;
+        (key.target.id(), key.request_id)
+    }).collect();
+    assert_eq!(requests, [("a", "priority"), ("fork", "priority")]);
+    assert_eq!(merger_query(&replay), "opening\n\n<user further request>\nprior-delivery\n\nlive\n</user further request>");
+    let data = load_run_search_data(&db_read, "cuts").unwrap().unwrap();
+    assert_eq!(data.user_messages.iter().map(|m| m.text.as_str()).collect::<Vec<_>>(),
+        ["opening", "prior-delivery", "edit-a", "live"]);
+    assert_eq!(data.executions.iter().map(|e| (e.execution_id.as_str(), e.end_offset)).collect::<Vec<_>>(),
+        [("fork", None), ("a", Some(prefix.len()))]);
+
+    let graph = state.graph.clone();
+    store.append(&mut state, EventKind::DraftEdited {
+        graph: Graph::default(), config: test_config("/repo"), invalidated: None,
+    }).unwrap();
+    store.append(&mut state, EventKind::ManualGraphRevised { graph, invalidated: vec![], source_head: None }).unwrap();
+    let new = start(&mut state, "new", "other", false);
+    let input = send(&mut state, "new", "priority", "new-input");
+    check(&state, &["new-input"], &["prior-delivery", "live", "edit-a"]);
+    let fixture = root.path().join("execution-history.json");
+    fs::write(&fixture, json!({
+        "snapshot": snapshot_metadata(&replay).unwrap(), "trace": replay,
+        "retired": snapshot_metadata(&store.load("cuts").unwrap()).unwrap(),
+        "logs": {"a":page("a"), "b":page("b"), "fork":page("fork"), "new":page("new")}
+    }).to_string()).unwrap();
+    let output = std::process::Command::new("node")
+        .current_dir(Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap())
+        .args(["--import", "tsx", "scripts/fixtures/execution-history.mjs"])
+        .arg(fixture).env("PI_OFFLINE", "1").output().unwrap();
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    edit(&mut state, "new", new, 50, vec![input]);
+    check(&state, &["new-input"], &[]);
     start(&mut state, "restart", "from-zero", true);
-    check(&state, &[], &["prior-delivery", "later-delivery", "next-delivery"]);
+    check(&state, &[], &["prior-delivery", "later-delivery", "next-delivery", "new-input"]);
+    forget_search_index(&db);
+    crate::store::forget_catalog(&db);
+}
+
+#[test]
+fn replayed_worker_cuts_cannot_grow_either_cursor_or_grant_new_receipts() {
+    let mut state = Snapshot::default();
+    let execution = test_execution("exec", "task", 80, None);
+    state.executions.push(execution.clone());
+    state.events.push(Event {
+        sequence: 1, timestamp: 80,
+        kind: EventKind::Started { execution, message_sequences: None, fresh_restart: false },
+    });
+    for (sequence, request_id) in [(2, "first"), (3, "second")] {
+        state.events.push(Event {
+            sequence, timestamp: 80,
+            kind: EventKind::Steered {
+                execution_id: "exec".into(), node: "task".into(), request_id: Some(request_id.into()),
+                instruction: request_id.into(), images: None,
+            },
+        });
+    }
+    let cut = |s: &mut Snapshot, end, entry: Option<usize>, ids| {
+        s.events.push(Event {
+            sequence: s.events.len() as i64 + 1, timestamp: 70,
+            kind: EventKind::ConversationEdited {
+                literal_slash: false, target: "task".into(), nodes: vec!["task".into()],
+                instruction: "next".into(), images: None, writer_execution_id: None,
+                session_cut: entry.map(|entry_index| NodeSessionCut {
+                    entry_index, writer_bytes: 100, writer_seal: [0; 20],
+                }),
+                from_execution_id: "exec".into(), from_event_sequence: 1, from_output_offset: end,
+                retained_steer_sequences: ids, old_instruction: "same".into(),
+                first_turn: false, selected_version: None, source_direct: false,
+            },
+        });
+    };
+    let superseded = HashSet::from(["exec"]);
+    cut(&mut state, Some(120), Some(5), Some(vec![2, 10]));
+    for (end, entry) in [(90, Some(8)), (90, None), (110, Some(7))] {
+        cut(&mut state, Some(end), entry, Some(vec![2, 3]));
+        let branch = state.execution_branch();
+        assert_eq!(branch.retained_end("exec"), Some(90));
+        assert_eq!(branch.retained_entry_end("exec"), Some(5));
+        assert!(branch.steer_active(&superseded, "exec", 2));
+        assert!(!branch.steer_active(&superseded, "exec", 3));
+        assert!(!branch.steer_active(&superseded, "exec", 10));
+    }
+    cut(&mut state, Some(50), Some(2), Some(vec![]));
+    let mut branch = state.execution_branch();
+    assert_eq!(branch.retained_entry_end("exec"), Some(2));
+    branch.resolve_legacy(|_, _| panic!("an empty index is authoritative"));
+    assert!(!branch.steer_active(&superseded, "exec", 2));
+
+    cut(&mut state, None, None, None);
+    cut(&mut state, Some(10), Some(1), Some(vec![2]));
+    let mut branch = state.execution_branch();
+    assert_eq!(branch.retained_end("exec"), None);
+    branch.resolve_legacy(|_, _| panic!("an unknown prefix never grants a log read"));
+    assert!(!branch.steer_active(&superseded, "exec", 2));
+}
+
+#[test]
+fn delivery_search_and_publication_follow_the_first_valid_receipts_after_reload() {
+    use crate::server::publication_driver::merger_query;
+    use DeliveryStatus::*;
+    let root = tempfile::tempdir().unwrap();
+    let db = root.path().join("events.sqlite");
+    let mut store = Store::open(&db).unwrap();
+    let mut state = Snapshot { run_id: "receipts".into(), ..Default::default() };
+    let steer = |owner: &str, id: Option<&str>, text: &str| EventKind::Steered {
+        execution_id: owner.into(), node: "task".into(), request_id: id.map(str::to_owned),
+        instruction: text.into(), images: None,
+    };
+    let status = |owner: &str, id: &str, status| EventKind::NodeSteerStatus {
+        execution_id: owner.into(), request_id: id.into(), status, error: None,
+    };
+    let planner = |status| EventKind::PlannerSteerStatus {
+        planning_id: "a".into(), request_id: "same".into(), status, error: None, user_turn_offset: None,
+    };
+    let visible = |text| !search_workspace_root(root.path(), "/repo", text, RoleFilter::User, 5)
+        .unwrap().matches.is_empty();
+    let raw = "<file name=\"a\">private-body</file>late-turn";
+    store.append_batch(&mut state, vec![
+        EventKind::Created {
+            goal: "opening".into(), graph: Graph::default(), config: test_config("/repo"),
+            planning_id: None, planning: None,
+        },
+        status("a", "same", Consumed), // orphan
+        steer("a", Some("same"), raw),
+        status("a", "same", Failed),
+        status("a", "same", Queued), // cannot undo a rejection
+        steer("a", Some("same"), "duplicate-turn"),
+        steer("b", Some("same"), "other-owner"),
+        status("b", "same", Accepted),
+        status("b", "same", Handled),
+        planner(Withdrawn), // same owner label and request, different role, no admission yet
+        EventKind::PlannerSteerSubmitted {
+            planning_id: "a".into(), request_id: "same".into(), instruction: "planner-turn".into(),
+            images: None, receipt_in_metadata: true,
+        },
+        planner(Unknown), planner(Queued), planner(Failed),
+        steer("b", Some("recalled"), "recalled-turn"),
+        status("b", "recalled", Withdrawn),
+        status("b", "recalled", Consumed),
+        steer("b", None, "legacy-turn"),
+        steer("b", None, "legacy-turn"),
+    ]).unwrap();
+    let late = state.events[2].sequence;
+    let legacy = state.events.last().unwrap().sequence;
+    assert!(!visible("late-turn"));
+    assert!(!merger_query(&state).contains("late-turn"));
+    store.append_batch(&mut state, vec![
+        status("a", "same", Consumed),
+        status("a", "same", Failed),
+        EventKind::SteersWithdrawn { execution_id: "a".into(), message_sequences: vec![late, legacy] },
+        EventKind::SteersWithdrawn { execution_id: "b".into(), message_sequences: vec![legacy] },
+    ]).unwrap();
+    let replay = store.load(&state.run_id).unwrap();
+    let expected = format!(
+        "opening\n\n<user further request>\n{raw}\n\nother-owner\n\nplanner-turn\n\nlegacy-turn\n</user further request>"
+    );
+    assert_eq!(merger_query(&replay), expected);
+    assert_eq!(merger_query(&state), expected);
+    for word in ["other-owner", "planner-turn", "legacy-turn", "late-turn"] {
+        assert!(visible(word), "{word}");
+    }
+    for word in ["private-body", "duplicate-turn", "recalled-turn"] {
+        assert!(!visible(word), "{word}");
+    }
+
+    // Filtering the branch before admission would resurrect the same request.
+    let original = state.events.iter()
+        .find(|e| matches!(e.kind, EventKind::PlannerSteerSubmitted { .. })).unwrap();
+    let duplicate = original.kind.clone();
+    let cut = PlannerCut {
+        removed_input_sequences: BTreeSet::from([original.sequence]),
+        ..Default::default()
+    };
+    store.append_batch(&mut state, vec![
+        EventKind::PlannerConversationEdited {
+            literal_slash: false, old_instruction: "planner-turn".into(), instruction: "replacement".into(),
+            first_turn: false, selected_version: None, from_message_timestamp: None, from_occurrence: None,
+            planner_cut: Some(cut),
+        },
+        duplicate,
+        EventKind::PlannerSteerSubmitted {
+            planning_id: "foreign".into(), request_id: "same".into(), instruction: "planner-turn".into(),
+            images: None, receipt_in_metadata: true,
+        },
+    ]).unwrap();
+    let replay = store.load(&state.run_id).unwrap();
+    assert!(!replay.planner_branch().logs().any(|(id, _, _)| id == "foreign"));
+    assert_eq!(DeliveryTarget::Planner("foreign").request("same").status(&replay), None);
+    assert!(!visible("planner-turn"));
+    assert!(!merger_query(&store.load(&state.run_id).unwrap()).contains("planner-turn"));
+    forget_search_index(&db);
+    crate::store::forget_catalog(&db);
+}
+
+#[test]
+fn search_orders_retries_by_start_event_and_keeps_the_fresh_workers_queued_claim() {
+    let root = tempfile::tempdir().unwrap();
+    let db = root.path().join("events.sqlite");
+    let mut store = Store::open(&db).unwrap();
+    let mut state = Snapshot { run_id: "retry".into(), ..Default::default() };
+    let graph = Graph {
+        nodes: vec![Node { isolated_workspace: None, id: "task".into(), task: "opening".into() }],
+        ..Default::default()
+    };
+    let message = |instruction: &str| EventKind::NodeMessaged {
+        node: "task".into(), instruction: instruction.into(), queued: true, literal_slash: false,
+        images: None, request_id: None,
+    };
+    store.append(&mut state, EventKind::Created {
+        goal: "opening".into(), graph: graph.clone(), config: test_config("/repo"),
+        planning_id: None, planning: None,
+    }).unwrap();
+    store.append(&mut state, message("old-claim")).unwrap();
+    let old = state.events.last().unwrap().sequence;
+    for (id, time, messages) in [("first", 500, vec![old]), ("retry", 10, vec![])] {
+        store.append_batch(&mut state, vec![
+            EventKind::Started {
+                execution: test_execution(id, "task", time, None),
+                message_sequences: Some(messages), fresh_restart: false,
+            },
+            EventKind::Output {
+                execution_id: id.into(),
+                text: r#"{"type":"message","message":{"role":"assistant","content":[{"type":"text","text":"both-replies"}]}}"#.into(),
+            },
+        ]).unwrap();
+    }
+    let search = |text| search_workspace_root(root.path(), "/repo", text, RoleFilter::All, 5).unwrap().matches;
+    assert_eq!(search("both-replies")[0].execution_id.as_deref(), Some("retry"));
+    assert_eq!(search("old-claim").len(), 1);
+
+    store.append(&mut state, message("new-claim")).unwrap();
+    let new = state.events.last().unwrap().sequence;
+    store.append(&mut state, EventKind::ManualGraphRevised {
+        graph, invalidated: vec!["task".into()], source_head: None,
+    }).unwrap();
+    assert!(search("old-claim").is_empty());
+    assert_eq!(search("new-claim").len(), 1, "pending through invalidation");
+    store.append(&mut state, EventKind::Started {
+        execution: test_execution("fresh", "task", 1, None),
+        message_sequences: Some(vec![new]), fresh_restart: true,
+    }).unwrap();
+    assert!(search("both-replies").is_empty() && search("old-claim").is_empty());
+    assert_eq!(search("new-claim").len(), 1);
+    forget_search_index(&db);
+    crate::store::forget_catalog(&db);
+}
+
+#[test]
+fn search_worker_graph_reset_and_pre_cursor_edit_do_not_reopen_cached_history() {
+    use crate::server::publication_driver::merger_query;
+    let root = tempfile::tempdir().unwrap();
+    let db = root.path().join("events.sqlite");
+    let mut store = Store::open(&db).unwrap();
+    let graph = Graph {
+        nodes: vec![Node { isolated_workspace: None, id: "task".into(), task: "opening".into() }],
+        ..Default::default()
+    };
+    let mut state = Snapshot { run_id: "reset".into(), ..Default::default() };
+    let reply = "{\"type\":\"message\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"old-answer\"}]}}\n";
+    let start = |id: &str| EventKind::Started {
+        execution: test_execution(id, "task", 1, None), message_sequences: None, fresh_restart: false,
+    };
+    let steer = |id: &str, text: &str| EventKind::Steered {
+        execution_id: id.into(), node: "task".into(), request_id: Some("same-id".into()),
+        instruction: text.into(), images: None,
+    };
+    store.append_batch(&mut state, vec![
+        EventKind::Created { goal: "opening".into(), graph: graph.clone(), config: test_config("/repo"),
+            planning_id: None, planning: None },
+        start("old"), steer("old", "old-request"),
+        EventKind::Output { execution_id: "old".into(), text: reply.into() },
+    ]).unwrap();
+    let seq = state.events[2].sequence;
+    let edit = |id: &str, seq, end: Option<usize>, instruction: &str| EventKind::ConversationEdited {
+        literal_slash: false, target: "task".into(), nodes: vec!["task".into()],
+        instruction: instruction.into(), images: None, writer_execution_id: None, session_cut: None,
+        from_execution_id: id.into(), from_event_sequence: seq, from_output_offset: end,
+        retained_steer_sequences: end.map(|_| vec![seq]), old_instruction: "same".into(),
+        first_turn: false, selected_version: None, source_direct: false,
+    };
+    store.append(&mut state, edit("old", seq, Some(reply.len()), "old-edit")).unwrap();
+    let visible = |text| !search_workspace_root(root.path(), "/repo", text, RoleFilter::All, 5)
+        .unwrap().matches.is_empty();
+    assert!(visible("old-answer") && visible("old-request") && visible("old-edit"));
+    store.append_batch(&mut state, vec![
+        // A historical draft reset carried no explicit invalidation vector.
+        EventKind::DraftEdited { graph: Graph::default(), config: test_config("/repo"), invalidated: None },
+        EventKind::ManualGraphRevised { graph, invalidated: vec![], source_head: None },
+        start("new"), steer("new", "new-request"),
+        EventKind::Output { execution_id: "new".into(), text: reply.replace("old", "new") },
+    ]).unwrap();
+    assert!(visible("new-answer") && visible("new-request"));
+    assert!(!visible("old-answer") && !visible("old-request") && !visible("old-edit"));
+    let replay = store.load(&state.run_id).unwrap();
+    assert_eq!(replay.execution_branch().retained_end("old"), None);
+    assert!(!merger_query(&replay).contains("old-request") && merger_query(&replay).contains("new-request"));
+
+    let new = state.events.last().unwrap().sequence;
+    store.append(&mut state, edit("new", new, None, "current-edit")).unwrap();
+    for _ in 0..2 {
+        assert!(visible("current-edit") && !visible("new-answer") && !visible("new-request"));
+        forget_search_index(&db);
+        crate::store::forget_catalog(&db);
+    }
+    assert_eq!(merger_query(&store.load(&state.run_id).unwrap()), "opening");
+    assert_eq!(store.execution_log_page(&state.run_id, "old", 0, reply.len()).unwrap().content, reply);
+}
+
+#[test]
+fn search_mixed_planner_edits_keep_the_same_branch_warm_cold_and_after_publication_replay() {
+    let root = tempfile::tempdir().unwrap();
+    let db = root.path().join("events.sqlite");
+    let mut store = Store::open(&db).unwrap();
+    let mut state = Snapshot { run_id: "mixed".into(), ..Default::default() };
+    let plan = "66666666-6666-6666-6666-666666666666";
+    let next = "77777777-7777-7777-7777-777777777777";
+    let send = |owner: &str, text: &str| EventKind::PlannerSteerSubmitted {
+        planning_id: owner.into(), request_id: text.into(), instruction: text.into(),
+        images: None, receipt_in_metadata: true,
+    };
+    let summary = |owner: &str, goal: &str| EventKind::PlannerTurnAborted {
+        planning: PlanningSummary { planning_id: owner.into(), goal: Some(goal.into()), ..Default::default() },
+    };
+    let edit = |old: &str, next: &str, planner_cut| EventKind::PlannerConversationEdited {
+        literal_slash: false, old_instruction: old.into(), instruction: next.into(),
+        first_turn: false, selected_version: None, from_occurrence: None, from_message_timestamp: None,
+        planner_cut,
+    };
+    let reply = |text: &str| format!("{}\n", serde_json::json!({
+        "type":"message_end", "message":{"role":"assistant","content":[{"type":"text","text":text}]}
+    }));
+    let prefix = reply("retained-reply");
+    let raw = prefix.clone() + &reply("abandoned-reply");
+    let log = root.path().join("planning").join(plan).join("planner.jsonl");
+    fs::create_dir_all(log.parent().unwrap()).unwrap();
+    fs::write(&log, &raw).unwrap();
+    store.append_batch(&mut state, vec![
+        EventKind::Created { goal: "opening".into(), graph: Graph::default(), config: test_config("/repo"),
+            planning_id: None, planning: None },
+        send(plan, "removed-early"), send(plan, "kept-send"),
+        summary(plan, "<file name=\"input\">private</file> followup"),
+    ]).unwrap();
+    let visible = |text| !search_workspace_root(root.path(), "/repo", text, RoleFilter::All, 5)
+        .unwrap().matches.is_empty();
+    warm_workspace_index(root.path(), "/repo").unwrap();
+    assert!(visible("abandoned-reply") && visible("removed-early"));
+
+    // The first observed input orders the attempt; removing it is not
+    // removing the goal. Even an empty modern delta never matches by text.
+    let removed = state.events[1].sequence;
+    store.append_batch(&mut state, vec![
+        edit("followup", "modern-version", Some(PlannerCut {
+            removed_input_sequences: BTreeSet::from([removed]),
+            prefix: Some(PlannerPrefix {
+                planning_id: plan.into(), request_id: None, end_offset: Some(prefix.len() as u64),
+            }), ..Default::default()
+        })),
+        send(next, "discarded-next"), summary(next, "stale-summary"),
+        edit("modern-version", "pending-version", Some(PlannerCut::default())),
+    ]).unwrap();
+    assert!(visible("modern-version") && visible("pending-version") && visible("followup"));
+    assert!(visible("retained-reply") && !visible("abandoned-reply"));
+    assert!(!visible("removed-early") && !visible("stale-summary"));
+    let marker = state.events[4].sequence;
+    store.append(&mut state, edit("modern-version", "latest-version", None)).unwrap();
+    for cold in [false, true] {
+        if cold {
+            forget_search_index(&db);
+            crate::store::forget_catalog(&db);
+        }
+        for text in ["modern-version", "pending-version", "discarded-next", "removed-early", "abandoned-reply"] {
+            assert!(!visible(text), "cold={cold}: {text}");
+        }
+        assert!(visible("latest-version") && visible("kept-send") && visible("retained-reply"));
+    }
+    let replay = store.load(&state.run_id).unwrap();
+    let branch = replay.planner_branch();
+    assert!(!branch.planning_active(next) && !branch.input_active(marker));
+    assert_eq!(branch.end_offset(plan), Some(prefix.len() as u64));
+    let query = crate::server::publication_driver::merger_query(&replay);
+    assert!(query.contains("kept-send") && !query.contains("discarded-next") && !query.contains("removed-early"));
+
+    store.append(&mut state, edit("followup", "final-version", None)).unwrap();
+    assert!(visible("final-version") && !visible("latest-version"));
+    assert!(!visible("kept-send") && !visible("retained-reply"));
+    assert!(!state.planner_branch().planning_active(plan));
+    // Compact history must still identify the legacy cut before a late
+    // duplicate summary, without transmitting the goal twice.
+    store.append(&mut state, summary(plan, "<file name=\"input\">private</file> followup")).unwrap();
+    let metadata = crate::snapshot_view::snapshot_metadata(&state).unwrap();
+    let events = metadata["events"].as_array().unwrap();
+    assert!(events[3]["planning"]["goal"].as_str().unwrap().ends_with("followup"));
+    assert!(events.last().unwrap()["planning"].get("goal").is_none());
+    assert_eq!(fs::read_to_string(&log).unwrap(), raw);
     forget_search_index(&db);
     crate::store::forget_catalog(&db);
 }
@@ -1778,6 +2206,11 @@ fn check_planner_edit_search(old_prompt: &str) {
         .unwrap();
 
     // Turn 1 retained, old follow-up dropped, new follow-up retained
+    let replay = store.load(&s1.run_id).unwrap();
+    let branch = replay.planner_branch();
+    assert!(!branch.planning_active(&pid2_old));
+    assert!(!branch.input_active(s1.events[1].sequence));
+    assert!(!crate::server::publication_driver::merger_query(&replay).contains("discarded-before-summary"));
     assert!(search_workspace_root(root, &repo_str, "discarded-before-summary", RoleFilter::User, 50)
         .unwrap().matches.is_empty());
     assert_eq!(

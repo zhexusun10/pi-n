@@ -204,11 +204,14 @@ fn planner_endpoint_delivers_thinking_while_the_model_is_still_running() {
     let release = temp.path().join("release");
     let script = temp.path().join("planner.sh");
     fs::write(&script, format!(r#"
+read -r opening || exit 1
 printf '%s\n' '{{"type":"message_start","message":{{"role":"assistant","content":[]}}}}'
 printf '%s\n' '{{"type":"message_update","assistantMessageEvent":{{"type":"thinking_delta","contentIndex":0,"delta":"LIVE_PROBE"}}}}'
 while [ ! -f {release:?} ]; do sleep 0.02; done
 printf '%s' '{{"nodes":[{{"id":"work","task":"Do work"}}],"edges":[]}}' > "$PI_N_GRAPH_PATH"
 printf '%s\n' '{{"type":"message_end","message":{{"role":"assistant","content":[{{"type":"text","text":"completed"}}],"stopReason":"stop"}}}}'
+printf '%s\n' '{{"type":"agent_settled"}}'
+cat >/dev/null
 "#, release = release.to_string_lossy())).unwrap();
     let service = Arc::new(Service {
         runtime: Mutex::new(Runtime::open_lazy(&root).unwrap()),
@@ -220,6 +223,7 @@ printf '%s\n' '{{"type":"message_end","message":{{"role":"assistant","content":[
     let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
     let address = server.server_addr().to_ip().unwrap();
     let web_root = temp.path().to_path_buf();
+    let primary = Arc::clone(&service);
     let worker = thread::spawn(move || {
         let request = server.recv().unwrap();
         handle_http_request(request, &service, &web_root, address.port());
@@ -227,7 +231,7 @@ printf '%s\n' '{{"type":"message_end","message":{{"role":"assistant","content":[
     let body = serde_json::json!({
         "goal": "Goal", "mode": "graph", "config": {
             "repository": repository, "model": "mock/model", "maxParallel": 1,
-            "engine": "pi", "piCommand": "/bin/sh", "piArgs": [script],
+            "engine": "pi", "piCommand": "/bin/sh", "piArgs": [script, "--pi-n-test-rpc"],
         }
     })
     .to_string();
@@ -235,7 +239,12 @@ printf '%s\n' '{{"type":"message_end","message":{{"role":"assistant","content":[
     socket
         .set_read_timeout(Some(Duration::from_secs(10)))
         .unwrap();
-    write!(socket, "POST /api/plan_goal_stream HTTP/1.1\r\nHost: {address}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+    let time = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis();
+    let token = format!("{}:{time}:{}", api_transport::instance(), Uuid::new_v4());
+    write!(socket, "POST /api/plan_goal_stream HTTP/1.1\r\nHost: {address}\r\nContent-Type: application/json\r\nX-Pi-N-Operation: {token}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
     let mut reader = BufReader::new(socket);
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let mut headers = String::new();
@@ -258,7 +267,22 @@ printf '%s\n' '{{"type":"message_end","message":{{"role":"assistant","content":[
             );
             output.push_str(&frame);
         }
-        assert!(output.contains("event: run_started\n"));
+        let mut lines = output.lines();
+        assert_eq!(lines.next(), Some("event: run_started"));
+        let started: serde_json::Value =
+            serde_json::from_str(lines.next().unwrap().strip_prefix("data: ").unwrap()).unwrap();
+        let planning_id = started["planningId"].as_str().unwrap();
+        let saved = get_planning(planning_id.into(), &primary).unwrap();
+        assert_eq!(saved.status.as_deref(), Some("running"));
+        assert_eq!(started["runId"], saved.run_id.unwrap());
+
+        let pending = api_transport::operation_status(&token);
+        assert_eq!(pending["state"], "pending");
+        assert_eq!(pending["pendingRunId"], started["runId"]);
+        assert_eq!(pending["pendingPlanningId"], planning_id);
+        let rpc = crate::engine::planner_registration(started["runId"].as_str().unwrap())
+            .unwrap().unwrap();
+        assert_eq!(rpc.planning_id.as_deref(), Some(planning_id));
         assert!(output.contains("event: planner\n"));
         assert!(
             !release.exists(),

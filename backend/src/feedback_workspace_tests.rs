@@ -67,7 +67,14 @@ fn graph(names: &[&str]) -> Graph {
 }
 
 fn configured(names: &[&str], limit: usize) -> (TempDir, PathBuf, Runtime) {
-    let (temp, source, mut runtime) = setup(true, graph(names));
+    configured_graph(graph(names), limit)
+}
+
+fn configured_graph(plan: Graph, limit: usize) -> (TempDir, PathBuf, Runtime) {
+    let (temp, source, mut runtime) = setup(true, plan.clone());
+    if plan.nodes.iter().any(|n| n.isolated_workspace == Some(true)) {
+        runtime.emit(EventKind::EnvironmentPolicyRequested).unwrap();
+    }
     fs::write(source.join(".gitignore"), ".cache/\n").unwrap();
     fs::create_dir(source.join(".cache")).unwrap();
     fs::write(source.join(".cache/source"), "source cache").unwrap();
@@ -115,7 +122,7 @@ printf '%s\n' '{"type":"message_end","message":{"role":"assistant","content":[{"
     config.max_parallel = 4;
     config.max_feedback = limit;
     runtime
-        .edit_draft_graph(graph(names), runtime.state.config.clone().unwrap())
+        .edit_draft_graph(plan, runtime.state.config.clone().unwrap())
         .unwrap();
     runtime.approve().unwrap();
     (temp, source, Runtime(runtime))
@@ -141,25 +148,24 @@ fn execute(runtime: &mut crate::runtime::Runtime, job: &Job) {
     if let Err(error) = &result {
         panic!("{} failed: {error}", job.execution.node);
     }
-    let session_dir = runtime.root.join("sessions").join(&job.execution.id);
-    let suffix = format!("_{}.jsonl", job.execution.session_id);
-    let has_history = fs::read_dir(&session_dir).is_ok_and(|entries| {
-        entries
-            .filter_map(Result::ok)
-            .any(|entry| entry.file_name().to_string_lossy().ends_with(&suffix))
-    });
-    if !has_history {
+    if runtime.node_session_missing(&job.execution) {
+        assert!(!job.history_edit, "an edit cannot synthesize a missing Pi writer");
         history(runtime, job, &job.task);
     }
     runtime.finish(&job.execution, result).unwrap();
 }
 
-pub(super) fn history(runtime: &crate::runtime::Runtime, job: &Job, text: &str) {
-    let directory = runtime.root.join("sessions").join(&job.execution.id);
-    fs::create_dir_all(&directory).unwrap();
-    fs::write(directory.join(format!("test_{}.jsonl", job.execution.session_id)), format!("{}\n{}\n",
+fn history_file(runtime: &crate::runtime::Runtime, e: &Execution) -> PathBuf {
+    runtime.node_session_directory(e).unwrap().join(format!("test_{}.jsonl", e.session_id))
+}
+
+pub(super) fn history(runtime: &crate::runtime::Runtime, job: &Job, text: &str) -> PathBuf {
+    let file = history_file(runtime, &job.execution);
+    fs::create_dir_all(file.parent().unwrap()).unwrap();
+    fs::write(&file, format!("{}\n{}\n",
         serde_json::json!({"type":"session", "version":3, "piNFormat":1, "piNRunId":runtime.state.run_id, "id":job.execution.session_id, "cwd":job.execution.worktree}),
         serde_json::json!({"type":"message", "id":"user", "parentId":null, "message":{"role":"user", "content":text, "timestamp":job.execution.started_at}}))).unwrap();
+    file
 }
 
 #[cfg(feature = "fixture")]
@@ -979,6 +985,300 @@ fn historical_edit_does_not_restore_project_files_from_the_original_execution() 
     );
     assert_eq!(runtime.state.nodes["owner"].status, "completed");
     assert_eq!(runtime.state.nodes["review"].status, "dirty");
+}
+
+#[test]
+fn feedback_owner_edit_reopens_only_the_repair_writer() {
+    for workspace in [None, Some(false)] {
+        edit_after_feedback(workspace, "owner");
+    }
+}
+
+#[test]
+fn feedback_reviewer_edit_reopens_only_the_recheck_writer() {
+    for workspace in [None, Some(false), Some(true)] {
+        edit_after_feedback(workspace, "review");
+    }
+}
+
+fn edit_after_feedback(workspace: Option<bool>, target: &str) {
+    let mut plan = graph(&["owner", "review"]);
+    for node in &mut plan.nodes {
+        node.isolated_workspace = workspace;
+    }
+    let (temp, source, mut rt) = configured_graph(plan, 1);
+    let owner = rt.jobs().unwrap().remove(0);
+    assert_eq!(owner.source_direct, workspace == Some(false));
+    execute(&mut rt, &owner);
+    let review = rt.jobs().unwrap().remove(0);
+    execute(&mut rt, &review);
+    let originals = [&owner, &review].map(|job| {
+        let path = history_file(&rt, &job.execution);
+        let bytes = fs::read(&path).unwrap();
+        (path, bytes)
+    });
+    let repair = rt.jobs().unwrap().remove(0);
+    assert_eq!(repair.task, "Feedback:\nRead reports/audit.json.");
+    execute(&mut rt, &repair);
+    let (selected, writer) = if target == "owner" {
+        (&owner.execution, repair)
+    } else {
+        let recheck = rt.jobs().unwrap().remove(0);
+        assert!(recheck.task.contains("fixture: feedback returned"));
+        execute(&mut rt, &recheck);
+        assert!(rt.jobs().unwrap().is_empty());
+        assert_eq!(rt.state.phase, "completed");
+        if workspace == Some(true) {
+            rt.cleanup_worktrees().unwrap();
+            rt.reclaim_shadow(&source).unwrap();
+            assert!(!Path::new(&recheck.execution.worktree).exists());
+        }
+        (&review.execution, recheck)
+    };
+    // A shared owner never moved. Every recheck and the legacy repair
+    // transfer history, even if the reviewer returns to the very same cwd.
+    let transferred = target == "review" || workspace.is_none();
+    let file = if transferred {
+        assert_eq!(writer.session_fork.as_ref().unwrap().id, selected.id);
+        rt.node_session_directory(&writer.execution).unwrap()
+            .join(format!("pi_n_{}.jsonl", writer.execution.session_id))
+    } else {
+        assert_eq!(writer.resume_execution_id.as_ref(), Some(&selected.id));
+        history_file(&rt, selected)
+    };
+    let writer = &writer.execution;
+    let originals: Vec<_> = originals.into_iter().filter(|(path, _)| path != &file).collect();
+    assert_eq!(originals.len(), if transferred { 2 } else { 1 });
+    let history = fs::read_to_string(&file).unwrap();
+    let replacement = format!("rewrite {target}");
+    rt.edit_node_message(target, &selected.id, target, &replacement, None)
+        .unwrap();
+    let edited = fs::read_to_string(&file).unwrap();
+    let marker: serde_json::Value =
+        serde_json::from_str(edited.strip_prefix(&history).unwrap()).unwrap();
+    assert_eq!(marker["customType"], "pi-n-edit");
+    assert!(marker["parentId"].is_null());
+    for (path, bytes) in &originals {
+        assert_eq!(&fs::read(path).unwrap(), bytes);
+    }
+
+    let root = rt.root.clone();
+    drop(rt);
+    fs::write(source.join("tracked.txt"), "concurrent").unwrap();
+    fs::write(source.join("new.txt"), "later").unwrap();
+    fs::remove_file(source.join("deleted.txt")).unwrap();
+    let mut rt = Runtime::open(&root).unwrap();
+    assert!(matches!(rt.state.pending_node_edit(target),
+        Some(EventKind::ConversationEdited { from_execution_id, writer_execution_id, first_turn: true, .. })
+            if from_execution_id == &selected.id && writer_execution_id.as_ref() == transferred.then_some(&writer.id)));
+    assert_eq!(rt.state.node_edit_writer(target).unwrap().session_id, writer.session_id);
+    assert!(rt.state.paused);
+    rt.pause(false).unwrap();
+    let edit = rt.jobs().unwrap().remove(0);
+    assert_eq!(edit.task, replacement);
+    assert!(edit.history_edit && !edit.initial_recovery);
+    assert_eq!(edit.execution.node, target);
+    if workspace == Some(true) {
+        assert!(!edit.source_direct && !edit.inherit_workspace);
+        assert!(edit.config.environment.is_some());
+        assert_eq!(edit.environment_input, rt.state.environment_baseline);
+        assert_ne!(edit.execution.worktree, writer.worktree);
+        assert_eq!(edit.session_fork.as_ref().unwrap().id, writer.id);
+        assert_ne!(edit.execution.session_id, writer.session_id);
+        assert!(edit.resume_execution_id.is_none());
+    } else {
+        assert!(edit.source_direct);
+        assert_eq!(Path::new(&edit.execution.worktree), source);
+        assert_eq!(edit.execution.session_id, writer.session_id);
+        let origin = rt.state.node_session_origin(writer);
+        assert_eq!(edit.resume_execution_id.as_ref(), Some(&origin.id));
+        assert!(edit.session_fork.is_none());
+    }
+    let script = temp.path().join("agent.sh");
+    let edit = if workspace == Some(true) {
+        retry_private_edit(&mut rt, &edit, &file, &script)
+    } else {
+        edit
+    };
+    fs::write(script, r#"set -eu
+test ! -e deleted.txt
+printf '%s|%s|%s|%s|%s' "$(cat)" "$(cat owner.txt)" "$(cat reports/audit.json)" "$(cat tracked.txt)" "$(cat new.txt)" > observed.txt
+printf '%s\n' '{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"Completed"}]}}'
+"#).unwrap();
+    execute(&mut rt, &edit);
+    assert_eq!(rt.state.nodes[target].status, "completed");
+    if workspace == Some(true) {
+        assert!(!source.join("observed.txt").exists());
+        let fork = rt.node_session_directory(&edit.execution).unwrap()
+            .join(format!("pi_n_{}.jsonl", edit.execution.session_id));
+        let fork = fs::read_to_string(fork).unwrap();
+        let (header, body) = fork.split_once('\n').unwrap();
+        let header: serde_json::Value = serde_json::from_str(header).unwrap();
+        assert_eq!(header["parentSession"], serde_json::json!(crate::native::host_path(&file)));
+        assert_eq!(body, edited.split_once('\n').unwrap().1);
+        assert!(rt.jobs().unwrap().is_empty());
+    }
+    assert_eq!(
+        fs::read_to_string(source.join("observed.txt")).unwrap(),
+        format!("{replacement}|fixed|evidence|concurrent|later")
+    );
+    assert_eq!(
+        fs::read_to_string(source.join("owner.txt")).unwrap().trim(),
+        "fixed"
+    );
+    assert_eq!(
+        fs::read_to_string(source.join("tracked.txt")).unwrap(),
+        "concurrent"
+    );
+    assert!(!source.join("deleted.txt").exists());
+    assert_eq!(fs::read_to_string(file).unwrap(), edited);
+    for (path, bytes) in originals {
+        assert_eq!(fs::read(path).unwrap(), bytes);
+    }
+}
+
+fn retry_private_edit(rt: &mut Runtime, edit: &Job, file: &Path, script: &Path) -> Job {
+    let root = rt.root.clone();
+    let target = &edit.execution.node;
+    let writer = edit.session_fork.as_ref().unwrap();
+    let edited = fs::read(file).unwrap();
+    // Interrupted private preparation owns the files, not a new blank
+    // conversation. Its retry still has to fork the *edited recheck*.
+    let parked = file.with_extension("parked");
+    fs::write(script, "cat > observed.txt\n").unwrap();
+    let failed = perform(
+        edit,
+        &root,
+        &[],
+        |_| {},
+        |head| {
+            rt.emit(EventKind::Prepared {
+                execution_id: edit.execution.id.clone(),
+                head,
+            })?;
+            fs::rename(file, &parked).unwrap();
+            fs::write(file, &edited).unwrap();
+            Ok(())
+        },
+    );
+    assert!(failed.as_ref().unwrap_err().contains("history changed"));
+    assert!(rt.node_session_missing(&edit.execution));
+    assert!(!Path::new(&edit.execution.worktree)
+        .join("observed.txt")
+        .exists());
+    fs::remove_file(file).unwrap();
+    fs::rename(&parked, file).unwrap();
+    rt.finish(&edit.execution, failed).unwrap();
+    assert!(rt.jobs().unwrap().is_empty());
+    rt.resume_node(target).unwrap();
+    let retry = rt.jobs().unwrap().remove(0);
+    assert_eq!(retry.session_fork.as_ref().unwrap().id, writer.id);
+    assert_eq!(retry.execution.worktree, edit.execution.worktree);
+    assert_eq!(retry.task, edit.task);
+    assert!(!retry.initial_recovery && !retry.source_direct);
+
+    // If Pi then fails after the transfer but before consuming any input,
+    // the next retry must use that verified child, not fork the parent again.
+    fs::write(script, "exit 23\n").unwrap();
+    let result = perform(
+        &retry,
+        &root,
+        &[],
+        |_| {},
+        |head| {
+            rt.emit(EventKind::Prepared {
+                execution_id: retry.execution.id.clone(),
+                head,
+            })
+        },
+    );
+    assert!(result.is_err());
+    assert!(!rt.node_session_missing(&retry.execution));
+    rt.finish(&retry.execution, result).unwrap();
+    assert!(rt.jobs().unwrap().is_empty());
+    rt.resume_node(target).unwrap();
+    let resume = rt.jobs().unwrap().remove(0);
+    assert_eq!(
+        resume.resume_execution_id.as_ref(),
+        Some(&retry.execution.id)
+    );
+    assert_eq!(resume.execution.session_id, retry.execution.session_id);
+    assert_eq!(resume.execution.worktree, retry.execution.worktree);
+    assert_eq!(resume.task, edit.task);
+    resume
+}
+
+#[test]
+fn replaced_edit_writer_cannot_receive_the_replacement_during_setup_or_retry() {
+    let mut plan = graph(&["owner"]);
+    plan.nodes[0].isolated_workspace = Some(false);
+    let (temp, source, mut rt) = configured_graph(plan, 0);
+    let first = rt.jobs().unwrap().remove(0);
+    execute(&mut rt, &first);
+    let e = &first.execution;
+    let file = history_file(&rt, e);
+    let secret = "do not send to a replacement";
+    rt.edit_node_message("owner", &e.id, &first.task, secret, None)
+        .unwrap();
+    fs::write(temp.path().join("agent.sh"), "cat > received.txt\n").unwrap();
+    let edited = fs::read_to_string(&file).unwrap();
+
+    // A same-name, same-header copy is not the writer that accepted the
+    // marker. Neither the old prompt nor the replacement may be sent.
+    let parked = file.with_extension("parked");
+    fs::rename(&file, &parked).unwrap();
+    fs::write(&file, &edited).unwrap();
+    let error = rt.jobs().err().expect("replacement admitted");
+    assert!(!error.contains(secret));
+    assert_eq!(rt.state.executions.len(), 1);
+    fs::remove_file(&file).unwrap();
+    fs::rename(&parked, &file).unwrap();
+    let edit = rt.jobs().unwrap().remove(0);
+    let root = rt.root.clone();
+    // Now rewrite the same file after admission, preserving the marker.
+    let altered = edited.replace(r#""content":"owner""#, r#""content":"foreign history""#);
+    assert_ne!(altered, edited);
+    let mut output = String::new();
+    let result = perform(
+        &edit,
+        &root,
+        &[],
+        |text| output.push_str(&text),
+        |head| {
+            rt.emit(EventKind::Prepared {
+                execution_id: edit.execution.id.clone(),
+                head,
+            })?;
+            fs::write(&file, &altered).unwrap();
+            Ok(())
+        },
+    );
+    let error = result.as_ref().unwrap_err();
+    for private in [secret, "foreign history"] {
+        assert!(!error.contains(private) && !output.contains(private));
+    }
+    assert!(!source.join("received.txt").exists());
+    assert_eq!(fs::read_to_string(&file).unwrap(), altered);
+    rt.finish(&edit.execution, result).unwrap();
+    assert!(rt.jobs().unwrap().is_empty());
+    rt.resume_node("owner").unwrap();
+    assert!(
+        rt.jobs().is_err(),
+        "a retry cannot bypass the edited writer check"
+    );
+    // Correct marker and prefix, but this startup row bypasses the marker.
+    // A retry must not send the replacement down the retired path.
+    let diverted = format!("{edited}{}\n", serde_json::json!({
+        "type":"session_info","id":"diverted","parentId":"user"
+    }));
+    fs::write(&file, &diverted).unwrap();
+    assert!(rt.jobs().is_err());
+    assert_eq!(fs::read_to_string(&file).unwrap(), diverted);
+    assert!(!source.join("received.txt").exists());
+    fs::write(&file, &edited).unwrap();
+    let retry = rt.jobs().unwrap().remove(0);
+    assert_eq!(retry.resume_execution_id.as_ref(), Some(&e.id));
+    assert_eq!(retry.task, secret);
 }
 
 #[test]

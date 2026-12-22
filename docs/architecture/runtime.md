@@ -20,6 +20,14 @@ React view -> feature action -> typed request -> command registry -> live Run ow
 
 `model`, `runtime`, `store` and `engine` must not import the HTTP server. Shared prompt markers and resource resolution live below the adapter. In the browser, services do not import views, feature controllers or React hooks; the workbench loader is owned by its hook. `src/app/` assembles subscriptions, while business decisions such as grouping and graph activity can be tested without rendering.
 
+### Browser transport
+
+Use `desktopPlatform.ts` for platform facts. It reads the live shell at use time. Only services take the receiver-bound IPC function; give views typed operations such as `keepAwake.ts`. Import error identities and outcome predicates from `apiErrors.ts`, not from request code. Neither platform detection nor error handling needs React, a backend URL, the generated command table or an event subscription.
+
+`apiBase.ts` owns one connection. Its lifetime signal identifies the generation, **not** the port. Join the shared `backend_url` lookup before starting bootstrap and catalog HTTP deadlines. A caller can cancel its wait without cancelling IPC for others. Windows login allows 120 seconds for cold readiness, reconnects 45. Retry replaces the connection synchronously. Resolve again at dispatch after a superseded wait. Only a safe read can retry once on a rotated port; do not repeat a write.
+
+`apiClient.ts` takes the operation epoch and event capability only from current, uncancelled responses. Readiness is not an advertisement. `runtimeEvents.ts` owns the shared GET EventSource while visible and subscribed. Retirement closes it even on port reuse, discards queued callbacks and wakes fallback polling. A retired poll cannot report completion or a missing Run. Cancel pending notification reads too. Hiding the document or losing the last data subscriber ends only the subscription, not the backend. Browser requests stay relative.
+
 ## Pi tool execution
 
 Piⁿ owns execution identity, scheduling, persistence and display. Pi owns tool capabilities, extension semantics and script execution. Apply a policy at the boundary that owns it.
@@ -52,14 +60,14 @@ The dependency direction follows session construction.
 
 1. `engine/pi-cli-services.ts` maps Pi's service objects to a launch. Its transport and optional draft guard belong to that launch.
 2. `engine/host-session.ts` binds the created session once. It owns subscription projection and the instance hooks for `bindExtensions`, `reload` and `dispose`. Rebinding can start or drain a tool pipeline without replacing the queue, retry policy or disposer.
-3. `engine/session-queue.ts` orders admissions and maps accepted Pi objects to receipts. The host supplies callbacks for starting a loop and notifying the job owner. `engine/queue-access.ts` alone changes queue modes or inspects both lanes; tool admission gets an unread-Steer predicate, not queue editing rights.
+3. `engine/session-queue.ts` orders admissions and hands off an identity once, to a prepared opening or to Pi's actual queued post. The host supplies callbacks for starting a loop and notifying the job owner. `engine/queue-access.ts` alone changes modes, inspects the lanes and associates deliveries with receipts. Tool admission gets an unread-Steer predicate, not queue editing rights.
 4. A history manager can be shared by unrelated sessions. `engine/session-owner.ts` indexes narrow actions and queries by **runner**, using the public model registry that Pi creates per runner. It never hands out a session. Bind before startup, retire the old key even if reload fails between runner replacement and startup, and unbind on direct SDK disposal. A draining tool call keeps its admitted loop, not a lookup through the latest manager.
 
 Each bind **and reload** runs inside a distinct `engine/session-startup.ts` attempt. Reload joins the retry and tool owners in Pi's `beforeSessionStart`, not during old-runner shutdown. Rejection of the whole attempt revokes only its uncommitted input, including delayed extension callbacks. A handler exception Pi catches is not a rejected startup. Disposal revokes all further input. Overlapping attempts share resources; the last failure rolls them back only if none succeeded. The retry budget follows the session and the tool pipeline follows RPC mode.
 
 `orderRpcInputs` in `engine/session-queue.ts` reserves the order of opening and queued prompts before awaiting input hooks. It rechecks the submitting attempt at the head of the queue, including before a withdrawal. A failed startup releases its slot even if a hook never returns. A failed opening rejects dependent steers. The next independent opening still runs in order. A receipt releases the slot immediately so model execution can continue concurrently.
 
-Pi can change an opening prompt into a queued turn after checking auth. `bindInputAdmission` checks permission just before Pi commits to a run or publishes a queue update. The host checks again after asynchronous preparation. Public `preflightResult` arrives too late to prevent publication. The adapter leaves class prototypes and independent SDK sessions intact.
+Pi can change an opening prompt into a queued turn after checking auth. `bindPiQueue` checks permission just before Pi commits to a run or publishes a queue update. The host checks again after asynchronous preparation. Public `preflightResult` arrives too late to prevent publication. The adapter leaves class prototypes and independent SDK sessions intact.
 
 The Pi bindings never import the host or its policies. `scripts/repo-contracts.test.mjs` follows their transitive dependencies and checks the two places allowed to construct a host session and a queue. The engine and browser graphs include side effects, path aliases and literal dynamic imports. Type-only references still obey the package boundaries. The browser may import only the dependency-free modules under `engine/contracts/`.
 
@@ -86,11 +94,15 @@ Direct file observations close in `tool_result` for inline calls. Real receipts 
 
 ### Pi compatibility boundary
 
+The `pi` gitlink and `engine/pi-lock.json` pin upstream Pi `1.11.0` (`968e9384`). The extension loader must expose the original `@earendil-works/pi-coding-agent` SDK module, not the isolated host CLI.
+
 Rust and the extension command worker launcher start Piⁿ entrypoints. Each entrypoint verifies the installation and installs the shared source resolver before importing Pi. Model catalog requests load neither session code nor the settings manager. Device ID creation and ACP discovery load settings on demand.
 
 Use Pi's public session actions and extension events first. Keep direct Pi imports in `engine/pi-compat.ts` and `engine/pi-provider-compat.ts`. Browser code may share only dependency-free records and projections from `engine/contracts/`. The remaining private calls in `engine/pi-compat.ts` each cover a specific gap.
 
 Use the already loaded coding-agent root for argument parsing, config and the settings manager. Keep narrow provider and ACP imports: loading that root for a catalog would also start session code. Model overrides and cache policy load when creating the host model runtime. Prewarm may share the loader modules, never a loader instance or extension state. Pi’s public discovery runs factories; it cannot replace module-only loading. Keep the defining modules for locked file storage and guarded stdout. Use Pi’s tool resolver for workspace writes and ACP locations: a leading `@` and Unicode spaces are literal. The MCP package validator omits the coding agent’s exposure, callback and auth checks.
+
+For the default `models.json` overlay, `engine/model-config-overlay.mjs` merges provider fields and overrides recursively. A local Pi model replaces the entire Piⁿ definition only when provider, `type` and `id` match. An omitted `type` means `chat`; `image` and `classifier` entries with the same ID remain distinct.
 
 Pi's CLI `main()` accepts extension factories and constructs services internally. During import, `loadHostCli` links a host entry to `engine/pi-cli-services.ts`. The resolver applies only to the listed host URLs and is removed before running the CLI. Private ESM URLs give Piⁿ separate session and package manager constructors. This keeps file admission and managed package lookup off the classes used by extensions. When updating Pi, check the paths from CLI startup, auth, package commands, HTML export, session replacement and interactive mode to those constructors. The regression test loads the SDK first and makes its factories read-only.
 
@@ -101,25 +113,47 @@ The launch passes its transport, retry policy and optional draft guard to the ne
 | Operation | Pinned private access in `pi-compat.ts` | Retire when public Pi provides |
 | --- | --- | --- |
 | Request selection | `AgentSession._preparePromptAndToolLoadout` sees the final selection before Pi builds declarations. | A projection hook after all extension edits, including continuations, with a consistent per-request declaration and executor snapshot. |
-| Interrupt and send | `Agent.createLoopConfig` guards the cancelled loop's last poll. `AgentSession._startRun` starts already transformed input. | Abort without draining and priority delivery of one prepared object without replaying input hooks. |
+| Queue delivery | `Agent.createLoopConfig` guards the cancelled loop's last poll and distinguishes drains from prepended turn updates. `AgentSession._startRun` starts already transformed input. | Occurrence-aware drains, abort without draining and priority delivery without replaying input hooks. |
 | Startup cancellation | `AgentSession._queueSteer`, `_queueFollowUp` and `_startRun` guard the three commit points. | Cancellable admission after auth and lane choice, before either queue publication or opening a run. |
 | Recall | `AgentSession._steeringMessages`, `_followUpMessages` and `_emitQueueUpdate` synchronize display labels with unread objects. | Identity-based removal with native display updates, preserving custom messages, images, lane and sibling order. |
-| Nested events | `AgentSession._emit` delivers child events to subscribers after extension handlers. | Native child dispatch as above, or public ordered fan-out to both audiences. |
+| Event publication | `AgentSession._emit` delivers child events and projects user receipts once after extension edits, before fan-out and persistence. | Native child dispatch and a public post-edit, pre-publication hook for the committed message. |
 | Home promotion | `SessionManager.customSessionDir`, `sessionDir`, `sessionFile`, `persist` enable Pi's first-message flush in place. | Public in-memory to persistent promotion on the same session, with no extra startup or premature file. |
 | Session ownership | `SessionManager._setSessionFile`, `_loadEntries`, `_rewriteFile` guard switches, migration and branch headers. | Run validation before any repair or migration, including explicit opens and large headers, plus metadata on branch creation before flush. |
 | Package lookup | Disable `DefaultPackageManager.getLegacyGlobalNpmInstallPath` on the host constructor only. | Managed-only package resolution without probing or loading global npm fallbacks. |
 
-Pi's public `peekQueuedMessages()` previews the next batch, not both unread lanes. `clearQueue()` clears the whole queue. The queue adapter widens modes synchronously when necessary, restores them before calling predicates and preserves the original objects on selective edits. A read-only two-lane snapshot would retire temporary mode writes independently of selective removal. The RPC batching policy is separate. Drop the CLI import resolver when the CLI can inject host-scoped service and manager factories; do not patch the shared SDK.
+Pi's public `peekQueuedMessages()` previews one prioritized batch; `clearQueue()` removes both lanes. `queue-access.ts` pairs unread objects with Pi’s display labels. A raw Agent repost adds an occurrence, not a second label or receipt. To distinguish identical batches, the adapter temporarily narrows follow-up mode; for a singleton it briefly adds another reference through synchronous `Agent.steer`. Restore objects and modes before notification. A public two-lane snapshot would remove those probes. Selective recall and prepared priority send still need Pi support. Drop the CLI resolver when the CLI can inject host-scoped services and manager factories; never patch the shared SDK.
+
+For a priority send, select the displayed message by request ID. Leave it in Pi during abort and preparation, including its images. At `Agent.prompt`, recheck the same object before transferring its receipt to the opening turn. A recall can still win until then. Preserve identical messages in either lane and any new posts from queue listeners.
 
 RPC subscribes before extension binding. Both subscribers and the extension runner use the same per-session queue. Only the Rust mailbox uses Piⁿ control frames. The backend carries text and the literal-slash flag separately until the engine selects the RPC transport. `backend/src/engine/mailbox.rs` encodes queue receipts, literal input and controls in the RPC message string and escapes any user input beginning with the reserved prefix. `engine/rpc-prompt.ts` decodes each frame once before Pi processes the user text. Ordinary RPC and ACP clients do not enable the decoder. Pi's optional `streamingBehavior` keeps its native `steer` and `followUp` values.
 
 During `agent_settled` Pi can defer a prompt or custom message and call the public method again with the same options object. Each handoff uses a private copy of the options as a weak key for the submitting attempt and decoded input. Pi owns the replay order. Replay restores the original permission and skips transport decoding even if the transport has since changed. A literal slash prompt reaches Pi as extension text to bypass command expansion. Its preflight callback still identifies the original RPC Steer after a replay.
 
-The queued object supplies the same RPC `piNRequestId` to all subscribers. Only the Planner receipt, `piNPlannerSteerId`, goes into the session file. Restore it after extension edits and acknowledge consumption when the IDs agree on `message_start`. Omit that metadata from provider context. Older Planner sessions copied a suffix from the prompt into the outer RPC request ID, including for literal examples. Require a legacy submission and consumption in the same Run spanning the message timestamp. Apply this rule to history, Markdown export, edits and model context. Keep the source file and offsets intact.
+Pi alone owns unread order. Index its fresh posts weakly by lane. Move the labels at the synchronous drain, not on the later promise callback or acknowledgement. From an assistant, `Agent.continue` drains the preview before building the loop config. Keep the original for queued-image normalization. Detach reused mutable users and their content blocks before another native edit can rewrite history. Unmarked mutable input can require a linear identity check against the active Pi messages after reopening. Hosts share only a weak mark to detach, never an identity. Raw Agent lane clears revoke unread authority but, as in Pi, do not clear the session display.
+
+The session tracks the already-drained deliveries only through `message_end` or loop exit. Pi removes the first equal text, steering first. A raw user or a late steer can therefore take another label. Repair the in-flight display update from the unstarted deliveries and the native unread lanes, never infer receipts from labels. After extension edits, all subscribers see the same RPC `piNRequestId` on the event. Only the Planner receipt, `piNPlannerSteerId`, goes into the session file. Acknowledge consumption when the IDs agree on `message_start`. Omit that metadata from provider context. Older Planner sessions copied a suffix from the prompt into the outer RPC request ID, including for literal examples. Require a legacy submission and consumption in the same Run spanning the message timestamp. Apply this rule to history, Markdown export, edits and model context. Keep the source file and offsets intact.
 
 ### Delivery evidence
 
 Within a Run, `DeliveryKey` is (role, execution or Planner attempt, request ID). Only a durable submission creates a slot. `backend/src/engine/mailbox.rs` decodes Pi evidence; `backend/src/model/delivery.rs` alone decides transitions. `DeliveryRecord::advance` constructs both status variants. Execution output and its evidence commit together. Planner frames, timeouts and both closed-pipe paths feed the same rules through controls. A timeout records uncertainty once; a marked user start can supersede a transport failure. Consumption and confirmed withdrawal are mutually exclusive.
+
+Replay the first admission and accepted evidence in event order through `DeliveryLog`. A Planner request ID is reserved across revisions; execution receipts are scoped per execution. A legacy withdrawal can reference only an earlier submission on that execution. Search streams reduced rows through the same fold as publication and browser metadata; raw trace keeps rejected evidence. Prompt inclusion is separate from card visibility: pending input can still be relevant, but failed, handled and withdrawn submissions do not supply instructions.
+
+### Live input and retries
+
+`plan_goal_stream` announces the admitted `runId` and `planningId` in `run_started` before routing or output. A revision or continuation gets a new attempt, not the ID it resumes. While the original operation is pending, only its paired IDs can recover a lost admission. A Run-only start from an older sidecar is not enough to address a Planner. Never infer the attempt from a later Run read. A reopened view instead uses its own consistent running summary. Direct has no Planner queue.
+
+`runtime.ts` supplies the streaming POST and checked Run read to `planningStream.ts`. The producer owns interrupted I/O and receipt reads; `sseFrames.ts` owns framing and reader cleanup. Callback failure or cancellation closes the reader without resubmitting. The protocol and application use `admitPlanner` for the same one-way transition from Run to attempt. Validate all original SSE, JSON or compact receipt identities before showing a result. A fresh read may show a later revision: check its own consistency separately, and bind the local prompt to the **completed operation**, not the refreshed attempt. A confirmed write with an unreadable projection stays confirmed. The application owns deletion, navigation and the late-event fence.
+
+`resolvePlannerQueue` supplies the viewed owner. The composer captures it, the request UUID and the draft before command or attachment preparation. Both `steer_planner` (Steer or Queue) and `interrupt_steer_planner` require `runId`, `planningId` and a canonical `requestId`. Never fall back to the sole live Planner or turn a rejected send into a revision. A definite rejection keeps the draft. A late acknowledgement can clear only the submitted copy. Match receipts by Run, attempt and request, not the latest summary. Keep an uncertain send separate from editable input and never resend it automatically.
+
+Direct, task and Merger sends capture the viewed Run, node and execution before asynchronous preparation. Only an **unbound** intervention may meet a newly running task. `server/controls.rs` serializes both input families by Run, role family and request UUID across abort. Check prior admission, owner, trimmed text and images before liveness. Changing action cannot repeat an interrupt or bypass a recorded refusal.
+
+Bind the exact RPC registration under the Run lock. Wait for registration or abort outside that lock; transfer the abort lease to the input slot and recheck the writer before preparing images or committing. Persist before enqueue. A refused abort on the current writer records a rejection, not a new prompt. A lost result after commit is not a rejection. An abort and a SQLite commit are not crash-atomic.
+
+Live command catalogs use the same attempt check. Execution, polling, answers and cancellation also pin the RPC instance and command ID, even on a reused worker. A failed live catalog cannot select a standalone worker or send a recognized command as model text. Only idle discovery uses the separate extension-command path.
+
+### Queue actions and Stop
 
 `backend/src/server/composer.rs` serializes queue actions per Run, without holding the Run lock across an RPC. Live recall pins the instance, owner and admission sequence before dispatch. A cancelled mailbox action rejects the RPC: the normal prompt cancellation disposition (`handled`) would falsely confirm a single-item withdrawal. Recheck removals against the current delivery records; use the submission's original text and images for identified messages. Only genuinely anonymous Pi input uses the returned body. Commit status, execution sequence references and `QueueWithdrawalRecorded` together. A retry must match the action, owner and selection.
 
@@ -131,9 +165,20 @@ Within a Run, `DeliveryKey` is (role, execution or Planner attempt, request ID).
 
 `ComposerDrafts` coalesces by originating Run and attempt, reuses the action ID on bounded retries and appends a confirmed result once without replacing newer typing. Deleting the Run cancels recovery. No poll on reopening history and no automatic resend. The durable receipt protects retries, not delivery to a browser that has already closed.
 
-`src/lib/steerDelivery.ts` projects committed evidence for cards, inline rows and export. Both the browser and Rust's `SteerWithdrawals` check earlier sequence and execution ownership. `Started` claims passive inputs; a task name such as `planner` or `merger` is not a role. An identified request never falls back to text. Only anonymous legacy rows use compatible occurrences in `steerPositions.ts`. `pendingSteers.ts` distinguishes placement from delivery: an indexed offset outside the page disables queue actions, but only a visible row replaces a fallback card.
+`src/services/executionIndex.ts` groups projected events once per verified immutable history, including accepted receipts, withdrawals and passive `Started` claims. A task named `planner` or `merger` is not a role. An identified request never falls back to text. Only anonymous legacy rows use compatible occurrences in `steerPositions.ts`. An offset outside the page can disable queue actions, but only a visible row replaces a fallback card.
 
-For execution edits, Rust records the exclusive log end and the exact retained Steer sequences together. An empty set is authoritative. A later cut may narrow, never enlarge it. `conversationExport.ts` joins active submissions to user rows **within each log** by owner and ID, using original instructions even after input transforms. Pi consumption order keeps replies with their turns when Steer overtakes Queue. Event positions order independent logs and unread inputs; they are not a global causal clock.
+`conversationBranch.ts` combines that index with the current graph, pending inputs and execution order. Invalidation can preserve pending input; removal retires the old conversation even on name reuse. Only sparse output patches of the exact base reuse cuts and claims while replacing live rows. Arrays still cost linear work; appending events rebuilds the event index.
+
+### Managed sessions and node history edits
+
+`session_branch/files.rs` resolves the checked owner directory and a unique private JSONL. An ambiguous, redirected or malformed session is not evidence of a failed first launch. Hooks need just a path; readers check format, Run and expected workspace on the opened file. Planner continuation checks history and draft without rewriting the header; after admission, recheck the binding before rebinding Pi’s literal cwd. Blank-file cleanup is not resume authorization.
+
+- **Cut.** `runtime/messaging/edit.rs` resolves the selected user in the original delivery log and Pi tree, not by searching the latest session for equal text. `ConversationEdited.from_execution_id` owns the cut. Keep the original input claim when a retry delivered it; never apply the retry's byte cursor to the earlier log. For a retained prefix, the exclusive Pi entry index in `session_cut` bounds later selections even if the abandoned suffix is still active in the original file.
+- **Writer.** `Snapshot::node_edit_writer` selects the authorized attempt. Only a session transfer needs `writer_execution_id`; older events resume the cut attempt. The reducer keeps that binding pending until dispatch or invalidation. `node_session_origin` finds the directory, not the attempt to resume. `session_branch/lineage.rs` follows earlier same-node attempts in the Run, never opens a path from `parentSession`, and verifies the full ordered inherited body and active selection at each hop. An inactive saved version needs its own prior edit; it cannot cross a fresh start.
+- **Commit.** Try the writer's session gate, stop and drain that writer, then recheck the chain. `edit_tree.rs` hashes the indexed prefix again, parses appended rows and requires the selection to remain active. Only the writer’s topology survives the drain; every sealed ancestor still requires a full byte check. Append the edit marker to the writer only. If the event write fails, roll back just that marker on the same file handle. The cut seals the writer’s file identity, header and body through the marker. Verify it again at admission and handoff, including the bytes copied into a fork. A failed launch before delivery must retry that writer or its verified child. A failed start with no Pi file may replace its own bound input, never an inherited edit. Older events have no file seal.
+- **Placement.** Neither the cut nor the session directory chooses the next working directory. Dispatch selects the physical workspace and environment as described under [dependency dispatch](#dependency-dispatch-and-publication).
+
+Rust records the exclusive log end and exact retained Steer sequences together. An empty set is authoritative. Later cuts cannot widen either cursor or recover discarded receipts. A pre-index prefix needs the original log to prove tagged rows; snapshot-only publication cannot reconstruct them. Direct-to-Compile history stops at the recorded import byte count. Markdown joins original instructions by owner and ID in Pi delivery order within each log. Run sequence orders independent logs and unread inputs; it is not a global causal clock.
 
 ### Planner history edits
 
@@ -141,7 +186,7 @@ Pi owns the active session tree. A saved user selection carries `planningId` and
 
 `server/controls/planner_edit.rs` validates Run ownership, log, entry and receipt before committing. A persisted consumption cursor can attest to a missing log. Only an unambiguous legacy opening without a cursor can use a compatible goal as fallback. Reject ambiguous or contradictory selections; never create a new unlocated inline cut. Recheck the session file and path at commit. The replacement is a new input, not another copy of the selector.
 
-`backend/src/model/planner_history.rs` folds removed attempts, input sequences and optional retained prefixes. The active Pi ancestors, not submission order, determine retained requests. Search keys include the prefix bound; publication filters inputs through the same branch. `src/lib/plannerHistory.ts` folds the wire deltas for replay, pending cards, Markdown and notifications. Source logs, full traces and accounting keep all attempts.
+`model/planner_history.rs` folds both execution and Planner cuts for search and publication. A Planner replacement binds to the first sight of its attempt, even before the summary. In the browser, `plannerHistory.ts` projects the wire deltas for replay, cards, Markdown and notifications. The completed operation, not a later Run read or matching text, connects a local follow-up to its log. That association grants no live queue access. Raw traces and accounting retain all attempts.
 
 For an active attempt, **uncut** permits the full log; **bounded** permits only bytes before the smallest recorded end, including zero; **unavailable** (old prefix without a usable cursor) permits no bytes. `planningTranscript.ts` gives unavailable sources a distinct cache key and refuses stale pages, hydration and writes. Known prefixes are settled, read backward from their end even for summaries and cards. Neither kind of cut can supply a completed notification. Only edits predating cut records use best-effort row reconstruction.
 
@@ -159,29 +204,55 @@ Before Home promotion, Pi's session cancellation events guard switch, new, fork,
 
 ### Ownership and change breadth
 
-From the project root with Pi `23b38e60` and the same TypeScript setup:
+The tables below record cycles 2–4 with Pi `1.10.0` (`23b38e60`) and TypeScript 5.9.3, before the Pi upgrade. The comparison ran from the project root:
 
 ```sh
-node scripts/architecture-metrics.mjs --compare 6c4890da \
-  --feature 88c9f112,4453306a,6c4890da --feature afae43e6,a7e93157 --feature 62891fa8,338b486a
+node scripts/architecture-metrics.mjs --compare d429b326
 ```
 
-| Static measure (sites / files unless noted) | `6c4890da` | Reviewed tree |
+Compare `git.baseline` with `workingTree` under the same compiler, pin and review rules. The script skips the baseline if the Pi revisions differ. For Pi `1.11.0`, use `--compare dfd4270f` instead. **Combined** includes earlier uncommitted work on `d429b326`. The two **before** columns are recorded local measurements, not Git revisions. `6c4890da` is an older historical comparison (`--compare 6c4890da`).
+
+| Static measure (sites / files unless noted) | `6c4890da` | `d429b326` | Before cycle 3 | Before cycle 4 | Combined |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Rust status constructors; outside delivery | 4 / 2; 2 / 1 | 2 / 1; 0 / 0 | 2 / 1; 0 / 0 | 2 / 1; 0 / 0 | 2 / 1; 0 / 0 |
+| Execution withdrawal reference constructors | 1 / 1 | 1 / 1 | 1 / 1 | 1 / 1 | 1 / 1 |
+| Full session lookups from a non-session argument | 11 / 5 | 0 / 0 | 0 / 0 | 0 / 0 | 0 / 0 |
+| Steer; follow-up mode writes | 6 / 3; 4 / 2 | 1 / 1; 1 / 1 | 1 / 1; 1 / 1 | 1 / 1; 3 / 1 | 1 / 1; 3 / 1 |
+| Active-tool calls; request selection assignments | 8 / 3; 2 / 2 | 3 / 1; 1 / 1 | 3 / 1; 1 / 1 | 3 / 1; 1 / 1 | 3 / 1; 1 / 1 |
+| Session bind; reload; disposal writes | 1 / 1; 2 / 1; 1 / 1 | 1 / 1; 2 / 1; 1 / 1 | 1 / 1; 2 / 1; 1 / 1 | 1 / 1; 2 / 1; 1 / 1 | 1 / 1; 2 / 1; 1 / 1 |
+| Reviewed private Pi members (distinct) | 17 | 17 | 17 | 17 | 17 |
+| Pi targets / non-root, including types | 34 / 29 | 34 / 29 | 32 / 27 | 32 / 27 | 32 / 27 |
+| Runtime Pi targets / non-root | 32 / 27 | 32 / 27 | 30 / 25 | 30 / 25 | 30 / 25 |
+| `pi-compat` consumers (direct / reachable) | 25 / 34 | 26 / 36 | 25 / 34 | 25 / 34 | 25 / 34 |
+| `pi-provider-compat` consumers (direct / reachable) | 5 / 37 | 5 / 39 | 5 / 37 | 5 / 37 | 5 / 37 |
+| `pi-compat`; `pi-provider-compat` dependencies (direct / reachable) | 3 / 6; 3 / 4 | 3 / 6; 3 / 4 | 3 / 6; 3 / 4 | 3 / 6; 3 / 4 | 3 / 6; 3 / 4 |
+| Local runtime edges (engine / browser) | 201 / 1161 | 203 / 1169 | 197 / 1168 | 197 / 1179 | 197 / 1200 |
+| Cyclic components (engine / browser) | 0 / 0 | 0 / 0 | 0 / 0 | 0 / 0 | 0 / 0 |
+
+- `piImports` counts distinct literal targets under `pi/packages/` across importers. Only a package's `src/index.ts` is a root. A public subpath can be non-root. Reusing the SDK root for the CLI parser and config removes two targets, not two private members. The isolated CLI and service factory still have literal import types and computed runtime loads.
+- `runtime` follows outgoing edges from each binding; `runtimeConsumers` follows importers in reverse. Count other engine modules once, including direct neighbors in reach. Both bindings lost `tool-context` and `tool-file-evidence` as transitive consumers. Neither binding's outbound reach shrank.
+- `localRuntime` counts directed JS/TS module pairs by importer, including generated runtime code and shared contracts. Count a strongly connected component once per participating root, including self-loops. Follow literal imports, re-exports, lazy imports and `require`; erase whole type declarations and import types. Inline type specifiers may leave a load under Node stripping. Computed links need separate guards.
+- Compared with `d429b326`, the shared tool scope adds an engine module (72 → 73). Reach falls for `tool-file-evidence` (17 → 2) and `tool-context` (16 → 4), but rises for `tool-execution` (14 → 15), `tool-result-policy` (1 → 3) and `entrypoint.mjs` (65 → 66). These are potential loads, not bundle size or startup time.
+- The Pi import reductions predate cycle 3. Cycle 3 moved physical queue and display edits out of policy, adding two follow-up mode write sites, 37 engine lines and 11 browser edges. Cycle 4 kept the same 17 private members but widened the work at the polling and publication hooks. Queue access references and binding calls counted by the guard rose from 22 to 27, still in one adapter.
+- Cycle 4 added 54 browser pairs and removed 33; engine pairs did not change. Total pairs rose from 1,376 to 1,397. Engine source grew by 136 lines; browser source shrank by 78 lines but grew in bytes. No overall size or edge-count reduction.
+
+`browserPorts` measures distinct browser importers (direct / reachable, including direct). Union the sets; a sibling importing a port counts too. The new port rule flags 29 old raw loads and none in the combined tree.
+
+| Runtime importers | Before cycle 4 | Combined |
 | --- | ---: | ---: |
-| Rust status constructors; outside delivery | 4 / 2; 2 / 1 | 2 / 1; 0 / 0 |
-| Execution withdrawal reference constructors | 1 / 1 | 1 / 1 |
-| Full session lookups from a non-session argument | 11 / 5 | 0 / 0 |
-| Steer; follow-up mode writes | 6 / 3; 4 / 2 | 1 / 1; 1 / 1 |
-| Active-tool calls; request selection assignments | 8 / 3; 2 / 2 | 3 / 1; 1 / 1 |
-| Session bind; reload; disposal writes | 1 / 1; 2 / 1; 1 / 1 | 1 / 1; 2 / 1; 1 / 1 |
-| Reviewed private Pi members (distinct) | 17 | 17 |
-| `pi-compat`; `pi-provider-compat` dependencies (direct / reachable) | 3 / 6; 3 / 4 | 3 / 6; 3 / 4 |
+| `apiBase`; `apiClient` | 29 / 127; 11 / 108 | 5 / 108; 6 / 106 |
+| HTTP union | 37 / 127 | 8 / 108 |
+| `runtime`; `runtimeEvents`; `planningStream` | 43 / 87; 8 / 109; absent | 42 / 86; 7 / 107; 1 / 87 |
+| HTTP and stream union | 71 / 127 | 51 / 108 |
+| Including `desktopPlatform` and `apiErrors` | 71 / 127 | 75 / 135 |
 
-Count decisions separately. Two role-specific literals now implement **one** status writer. The former two direct failure writes were bypasses, not two more state machines. The three live tool calls are adapter correction, forwarding after release and applying the selection. Reload moved from the RPC pipeline to the host; installation and restoration still count separately. Static counts are not executions, authorization proofs or leak tests. The compiler walker can miss indirect writes; imports need literal paths, and the Rust scan recognizes source patterns, not arbitrary macros. Historical measurements use today's rules and compiler, not a historical build.
+In the other direction, `desktopPlatform` has 0 / 0 local dependencies and `apiErrors` 2 / 4. Reach from `runNavigation` fell from 25 to 6 and from `transcriptRetry` from 9 to 5. Reach from `runtime` grew from 23 to 28. These counts describe possible loads, not how often a request runs.
 
-The three commit groups above touched 31 (Planner edits), 23 (delivery) and 7 (startup) distinct source paths respectively. The reviewed working diff touched 88 across three roots: 20 engine, 25 backend and 43 browser, **including concurrent UI work**. Counts include new non-ignored source and inline Rust tests, exclude standalone tests and generated files, and count both sides of a rename. This combined change is not a comparable single feature or evidence that future changes cost less. Repeat `--feature` per logical change, not per commit.
+Count decisions separately. Two role-specific literals implement **one** status writer. The three live tool calls are adapter correction, forwarding after release and applying the selection. Installation and restoration count separately. The compiler walker can miss indirect writes; the Rust scan recognizes source patterns, not arbitrary macros.
 
-Remaining duplication: Rust and TypeScript both project branch bounds and withdrawal ownership; old edits without cuts still need separate streaming-search and browser reconstruction. Nested RPC dispatch overlaps Pi as described above. Check these with the same input sequences on both sides, not a duplicate-line target.
+The combined tree touched **155** source paths from `d429b326` (17 engine, 55 backend, 83 browser), up from 115 (17, 55, 43) before cycle 4 and 77 (15, 42, 20) before cycle 3. Local hashes show **51** touched in cycle 4 (5, 0, 46) and 75 in cycle 3 (3, 34, 38); these sets overlap. Include non-ignored new sources and inline Rust tests, exclude standalone tests and generated files, and count both sides of a rename. The earlier review’s 88 paths included concurrent UI work. Neither breadth nor line counts measure a single feature. Historical groups touched 31 (Planner edits), 23 (delivery) and 7 (startup) paths; reproduce with `--feature 88c9f112,4453306a,6c4890da --feature afae43e6,a7e93157 --feature 62891fa8,338b486a`.
+
+Remaining duplication: Rust and TypeScript still project branch bounds and withdrawal ownership; old edits without cuts need different recovery from SQLite and paged logs. Nested dispatch still overlaps Pi. Active browser services still reach the shared HTTP client, and the POST stream and GET notifications have different recovery rules. Check shared input sequences, not just import counts.
 
 For each confirmed failure, record **invariant + minimal ordered inputs | last passing revision | first failing revision | fix revision | focused test** in the issue or fix PR. Count a recurrence only after reproducing a failure of the same invariant following a verified pass. Unknown history stays unknown; permutations, reports and commit titles are not recurrence counts.
 
@@ -195,10 +266,16 @@ Choose the case that exercises the changed boundary. For example, run `node scri
 
 | Boundary | Test file | Case filter |
 | --- | --- | --- |
+| Pi type compatibility and private access | `scripts/engine-boundaries.test.mjs` | `engine type-checks` or `private Pi members` |
 | Tool scope, retained callers and independent SDK sessions | `scripts/tool-dispatch.test.ts`, `scripts/tool-result-policy.test.ts` | `retiring an RPC runner`, `steer during manager replacement`, `retained tool caller` or `independent SDK sharing history` |
 | Import closure and measurement | `scripts/repo-contracts.test.mjs`, `scripts/engine-boundaries.test.mjs` | `tool observers and extension adapters`, `runtime graph separates`, `computed engine imports` or `Pi import targets` |
+| Historical node selection and writer | Rust backend library with `fixture` | `historical_edit_does_not_restore_project_files_from_the_original_execution`, `reordered_execution_edits_keep_only_prior_deliveries_after_replay`, `inherited_edits_cut_the_delivery_log` or `session_branch::lineage::tests::` |
+| Repair, recheck and private checkout after cleanup | Rust backend library with `fixture` | `feedback_owner_edit_reopens`, `feedback_reviewer_edit_reopens`, `replaced_edit_writer_cannot` or `dag_turns::delivered_edits::` |
 | Write-back without a first Git commit | Rust backend library | `unborn_publication_` |
-| Pi type compatibility and private access | `scripts/engine-boundaries.test.mjs` | `engine type-checks` or `private Pi members` |
+| Live task/Merger ownership, refusal and draft recovery | Rust backend library with `fixture`, `scripts/node-followups-ui.test.mjs` | `live_input`, `composer::tests::live::`, `steer pins` or `a lost steer response` |
+| Delivery, search, publication, browser and Markdown on one Run | Rust backend library with `fixture` driving `scripts/fixtures/execution-history.mjs` | `search_and_publication_keep_only_retained_execution_steers_after_replay` |
+| Same-Run Planner replacement and replay | Rust backend library with `fixture` | `delayed_planner_commands_`, `planner_registration_fences_` or `planner_retries_replay_only_` |
+| Planner admission, draft and receipt ownership | `scripts/api-protocol.test.ts`, `scripts/planner-handoff-ui.test.mjs` | `never infers admission`, `keeps its click owner across delayed` or `Planner steer acknowledged after navigation` |
 | Stop, late consumption and retries | `scripts/node-followups-ui.test.mjs`, Rust backend library with `fixture` | `Direct Stop rejection`, `pausing a node` or `recover_stopped_` |
 | Merger cancellation, sealed output and receipt replay | Rust backend library with `fixture` | `stop_targets_running_merger`, `inline_merger_stop_records` or `sealed_execution_steer_offsets` |
 | Repeated Planner inputs from Pi RPC and saved session through edit, SQLite replay, browser rows and Markdown | Rust backend library with `fixture` driving `scripts/fixtures/delivery-identity.mjs` | `delivery_identity_sdk_branch_contract` |
@@ -225,7 +302,10 @@ Choose the case that exercises the changed boundary. For example, run `node scri
 | Startup workspace and shell selection | `scripts/planner-bash.test.ts` | `turns started by earlier` or `managed Bash preserves Pi` |
 | Extension replacement and MCP | `scripts/global-extensions.test.ts` | `discovery refreshes the native part`, `MCP discovery survives`, `MCP discovery stays independent` or `Auto respects` |
 | CLI resources | `scripts/global-extensions.test.ts` | `missing CLI values`, `CLI resource forwarding` or `CLI restores project` |
-| Queue isolation and recall | `scripts/pi-compat.test.ts` | `independent Pi agents`, `RPC abort between tools` or `late queue acknowledgement` |
+| Queue isolation and recall | `scripts/pi-compat.test.ts` | `independent Pi agents`, `RPC abort between tools`, `late queue acknowledgement`, `queue occurrences` or `raw queue` |
+| Passive browser ports | `scripts/repo-contracts.test.mjs` | `browser HTTP and IPC`, `passive browser ports` or `browser port breadth` |
+| Desktop generation and SSE | `scripts/desktop-api-transport.test.ts`, `scripts/desktop-transport-ui.test.mjs` | `desktop readiness`, `Tauri SSE`, `subscriber joining` or `desktop Retry` |
+| Planner terminal identity | `scripts/api-protocol.test.ts`, `scripts/planner-events.test.ts`, `scripts/planner-handoff-ui.test.mjs` | `contradictory`, `Planner JSON`, `optimistic Planner` or `same Run already has a later revision` |
 | Descendants and reload | `scripts/tool-dispatch.test.ts`, `scripts/tool-result-policy.test.ts` | `late extension child` or `RPC without jobs filters` |
 
 `scripts/tool-lifecycle.test.ts` checks all signal orders respecting settlement before publication. Run `cargo test --manifest-path backend/Cargo.toml --no-default-features --features fixture --lib tool_outcome_sdk_rpc_branch_and_cards_agree` for the cross-layer contract. A Pi SDK session with real Bash and a local faux provider is interrupted with a completed notification still queued, then reopened from disk. Its output feeds the RPC and saved-session readers, a fork, Planner, compact cards and hydration. The fixture specifies expected verdicts and charges independently of those readers.
@@ -254,7 +334,7 @@ Settled history readers share an LRU of at most six projections per directory, w
 ## Concurrency and deletion
 
 - One data-directory lease and application context are shared by child runtimes. The registry indexes weak service owners; only the primary pins a small hot queue. The process directory holds weak references, never a strong path back to an owner.
-- `KeyedGates` shares only the weak lookup code. Callers choose keys and lock order, and wait or try only after lookup releases the table lock.
+- `KeyedGates` shares only the weak lookup code. Each of 12 domains owns a separate table: `RunRegistry` owns Run reservations, `AppContext` owns project bindings and the other ten use independent statics. Callers choose keys and lock order, and wait or try only after lookup releases the table lock.
 - Never hold the directory or owner-map lock across SQLite, Git, waiting for another Run or network I/O. Snapshot the handles first. Cold construction reserves the target ID and **tries** the shared construction gate. A live identity switch must **try** the new ID reservation, not wait while holding its current Runtime lock.
 - Full history clear takes the exclusive construction gate. Project removal takes a shared gate and tries sorted identity reservations for affected Runs. Replay cold histories one at a time. Under an identity reservation, only ownerless histories with recognizable interrupted writers may pass the activity check. Use their existing ownership evidence directly. Never start a Service or append recovery events just to delete history: a rejected or rolled-back removal must leave the original events intact. Try-lock live projections, validate ownership and activity, then commit cleanup manifests, tombstones and deletion in one transaction. Release locks before process teardown and filesystem cleanup. Never partially delete on a failed check.
 - Transcript writers batch bounded work. A flush barrier precedes completion. On persistence failure stop admissions and drain pending acknowledgements. Publish observable state and wakeups only after durable commit. Outbox evidence is durable; SSE is not.
@@ -273,6 +353,8 @@ Settled history readers share an LRU of at most six projections per directory, w
 For new Planner graphs, `runtime/scheduler.rs` computes ready nodes and free slots. `runtime/execution/dag.rs` checks their inputs and ranks eligible work. Topology layers are not barriers. `ExecutionBatchStarted` records an admission pass, not a group that must finish together. Unannotated historical and imported graphs retain the legacy scheduler in `workspace_policy.rs`.
 
 - `model/turn.rs` classifies the queued turn and freezes its intent when `Started` claims messages. The legacy message field `source_direct` records standalone intent. The worker's `Job.source_direct` describes the actual checkout. `dag_private_workspace` keeps an undelivered result private even if an edit normalizes an omitted workspace choice to `false`. Changing the actual placement invalidates the old head; spelling out a default does not.
+- `DispatchTarget` authorizes source or private work. `WorkspaceInput` selects current source, previous execution, terminal result or dependencies. `WorkspacePlan::resolve` checks physical placement and supplies the job's source flag. A delivered standalone edit uses current files: shared runs in the bound project; explicit private composes a fresh snapshot in a new slot with the Run environment baseline and forks only that node's history. A retired path or orphaned metadata cannot grant a handoff. A failed private retry still needs its own retained work.
+- For a private in-graph history input, pair a transferred writer’s sealed result head with its environment result. If unfinished, use the prepared input head and environment instead. A same-session cut retains its earlier input. Do not load private layout history for a source job.
 - The scheduler omits incoming dependencies for standalone turns. A retry still releases dependency blocks on newly added consumers. It leaves completed children and their own failed attempts alone. `needs_writeback` checks a result against completed receipts. `results_covered_by` also accounts for a proposed receipt when preparing final delivery.
 - Shared nodes read source directly. Private nodes compose sealed parent heads with a pinned source snapshot. A shared parent finishing after capture requires a new snapshot before its private consumer can run. Capture waits for source writers, not unrelated private jobs.
 - The driver runs private preflight off the dispatch thread. It tracks each outstanding request until its completion and can admit a separate branch against sealed inputs. Capture and explicit source imports exclude source writers. With a source-independent environment, commit the snapshot before running the baseline probe so shared nodes can start. Recheck the Run, edit and pause history, repository identity, input heads, disk budget and slot ownership before admission. Discard stale results and provisional environment versions.
@@ -352,7 +434,7 @@ Runtime SSE subscribers share one immutable byte buffer per broadcast, with sepa
 
 On the first SSE open **and** reconnect, reconcile idle sidebar watermarks with one `conversation_revisions` request. Startup discovery uses `list_plannings` with `activeOnly: true` to consult the published turn registry rather than enumerate history. The selected Run's snapshot still has to confirm ownership and activity.
 
-A missing Planner response header has the same 45-second idle budget as a silent stream. Recover only by reading `operation_status` for the original operation ID. A pending receipt may identify an admitted `pendingRunId`. When the response body exceeds the receipt cache budget, a completed receipt carries a compact `outcome` instead. Re-read the identified snapshot or settings projection, never re-submit a write to reconstruct lost return data. These receipts are process-local, not durable evidence across backend restarts.
+A missing Planner response header has the same 45-second idle budget as a silent stream. Recover only by reading `operation_status` for the original operation ID. Before admission a pending receipt carries neither ID. After admission it carries `pendingRunId` and `pendingPlanningId` together. When the response body exceeds the receipt cache budget, a completed receipt carries a compact `outcome` instead. Re-read the identified snapshot or settings projection, never re-submit a write to reconstruct lost return data. These receipts are process-local, not durable evidence across backend restarts.
 
 ## Retention and concurrent Run baseline
 

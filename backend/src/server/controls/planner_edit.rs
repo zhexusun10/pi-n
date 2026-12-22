@@ -100,19 +100,10 @@ fn session(runtime: &Runtime, repository: &Path) -> ApiResult<Option<(PathBuf, S
         .map_err(ApiError::internal)?
         .map(PathBuf::from)
         .unwrap_or_else(|| repository.to_owned());
-    // Resolve the same real, Run-owned file as export. Validate the saved
-    // workspace and reject unexpected session filenames even on preflight.
-    let file = session_export::main_session_file(root, state)?;
-    let (directory, id) =
-        planner_session_directory_for_workspace(root, &attempt, repository, &workspace, Some(state))?;
-    let Some((file, _)) = file else { return Ok(None) };
-    let mut header = String::new();
-    BufReader::new(fs::File::open(file).map_err(ApiError::internal)?)
-        .read_line(&mut header)
-        .map_err(ApiError::internal)?;
-    let header: serde_json::Value = serde_json::from_str(&header).map_err(ApiError::internal)?;
+    let (directory, session) = planner_session_for_workspace(root, repository, &workspace, state)?;
+    let Some((_, _, header)) = session else { return Ok(None) };
     let cwd = header["cwd"].as_str().ok_or("Missing Planner cwd")?;
-    Ok(Some((directory, id, PathBuf::from(cwd))))
+    Ok(Some((directory, state.run_id.clone(), PathBuf::from(cwd))))
 }
 
 /// Request identity is scoped to its submission, not to the last matching

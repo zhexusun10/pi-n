@@ -3,7 +3,9 @@
 //! timeouts, queue actions and replay, none of which need a Pi frame.
 use super::{Event, EventKind, Execution, RecalledMessage, Snapshot};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeSet, HashMap};
+use std::borrow::Borrow;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::hash::Hash;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -107,11 +109,22 @@ pub(crate) enum DeliveryTarget<T = String> {
     Execution(T),
 }
 
-impl DeliveryTarget<String> {
+impl<T> DeliveryTarget<T> {
+    // Planner retries reserve the ID across revisions. The receipt still
+    // has to name the admitting attempt. Workers have independent queues.
+    fn queue(self) -> Option<T> {
+        match self {
+            Self::Execution(id) => Some(id),
+            Self::Planner(_) => None,
+        }
+    }
+}
+
+impl<T: Borrow<str>> DeliveryTarget<T> {
     pub(crate) fn borrowed(&self) -> DeliveryTarget<&str> {
         match self {
-            Self::Planner(id) => DeliveryTarget::Planner(id),
-            Self::Execution(id) => DeliveryTarget::Execution(id),
+            Self::Planner(id) => DeliveryTarget::Planner(id.borrow()),
+            Self::Execution(id) => DeliveryTarget::Execution(id.borrow()),
         }
     }
 }
@@ -184,21 +197,30 @@ impl EventKind {
     }
 }
 
-struct DeliveryRecord<'a> {
-    key: DeliveryKey<'a>,
-    submission: &'a Event,
+struct DeliveryRecord<Id, E> {
+    target: DeliveryTarget<Id>,
+    submission: E,
     status: DeliveryStatus,
+    receipt: Option<E>,
 }
 
-impl DeliveryRecord<'_> {
-    fn apply(&mut self, status: DeliveryStatus) -> bool {
+impl<Id, E> DeliveryRecord<Id, E> {
+    fn apply(&mut self, status: DeliveryStatus, receipt: Option<E>) -> bool {
         if !self.status.accepts(status) {
             return false;
         }
         self.status = status;
+        self.receipt = receipt;
         true
     }
 
+    // A pending (including legacy, unacknowledged) steer is still user input.
+    fn included(&self) -> bool {
+        !self.status.excluded_from_prompt()
+    }
+}
+
+impl DeliveryRecord<&str, &Event> {
     fn transition(&mut self, evidence: DeliveryEvidence<'_>) -> Option<EventKind> {
         use DeliveryEvidence::*;
         let (status, error, offset) = match evidence {
@@ -218,12 +240,13 @@ impl DeliveryRecord<'_> {
         error: Option<&str>,
         user_turn_offset: Option<u64>,
     ) -> Option<EventKind> {
-        if !self.apply(status) {
+        let (key, _) = self.submission.kind.delivery()?;
+        if !self.apply(status, None) {
             return None;
         }
-        let request_id = self.key.request_id.to_owned();
+        let request_id = key.request_id.to_owned();
         let error = error.map(str::to_owned);
-        Some(match self.key.target {
+        Some(match key.target {
             DeliveryTarget::Planner(id) => EventKind::PlannerSteerStatus {
                 planning_id: id.into(),
                 request_id,
@@ -253,28 +276,155 @@ pub(crate) struct StopBoundary<'a> {
     pub(crate) bytes: usize,
 }
 
-/// One transaction's view, in submission order. Only borrow the event log
-/// under the Run lock; never copy drafts or attachments across an RPC wait.
-#[derive(Default)]
+/// Entries are keyed by the original submission, never a receipt or message
+/// body. Search owns only IDs and sequence numbers; a Run borrows the events.
+pub(crate) struct DeliveryLog<Id, E> {
+    requests: HashMap<Option<Id>, HashMap<Id, i64>>,
+    records: BTreeMap<i64, DeliveryRecord<Id, E>>,
+}
+
+impl<Id, E> Default for DeliveryLog<Id, E> {
+    fn default() -> Self {
+        Self { requests: HashMap::new(), records: BTreeMap::new() }
+    }
+}
+
+pub(crate) type DeliveryIndex = DeliveryLog<Box<str>, i64>;
+pub(crate) type History<'a> = DeliveryLog<&'a str, &'a Event>;
+
+impl<Id: Eq + Hash + Clone + Borrow<str>, E: Copy> DeliveryLog<Id, E> {
+    fn withdraw_sequences(
+        &mut self,
+        owner: &str,
+        sequences: impl Iterator<Item = i64>,
+        receipt: Option<E>,
+    ) {
+        for sequence in sequences {
+            let Some(record) = self.records.get_mut(&sequence) else { continue };
+            if matches!(&record.target, DeliveryTarget::Execution(id) if id.borrow() == owner) {
+                record.apply(DeliveryStatus::Withdrawn, receipt);
+            }
+        }
+    }
+
+    // False rejects an impossible delivery event from read projections.
+    // Sequence batches can be mixed; consult the accepted records per ID.
+    fn observe<'a>(&mut self, sequence: i64, kind: &'a EventKind, event: E) -> bool
+    where
+        Id: From<&'a str>,
+    {
+        let (target, request) = match kind {
+            EventKind::SteersWithdrawn { execution_id, message_sequences } => {
+                // Older writers emitted only these references. Apply them at
+                // receipt time; a later recall cannot preempt consumption.
+                let earlier = message_sequences.iter().copied().filter(|&seq| seq < sequence);
+                self.withdraw_sequences(execution_id, earlier, Some(event));
+                return true;
+            }
+            EventKind::Steered { execution_id, request_id: None, .. } => {
+                (DeliveryTarget::Execution(execution_id.as_str().into()), None)
+            }
+            _ => {
+                let Some((key, status)) = kind.delivery() else { return true };
+                if !matches!(kind, EventKind::Steered { .. } | EventKind::PlannerSteerSubmitted { .. }) {
+                    return self.requests.get(&key.target.queue().map(Id::from))
+                        .and_then(|ids| ids.get(key.request_id))
+                        .filter(|&&seq| seq < sequence)
+                        .and_then(|seq| self.records.get_mut(seq))
+                        .is_some_and(|record| record.target.borrowed() == key.target && record.apply(status, Some(event)));
+                }
+                let target = match key.target {
+                    DeliveryTarget::Planner(id) => DeliveryTarget::Planner(id.into()),
+                    DeliveryTarget::Execution(id) => DeliveryTarget::Execution(id.into()),
+                };
+                (target, Some(key.request_id))
+            }
+        };
+        // Reserve both identities before admitting a submission. A duplicate
+        // cannot acquire a fresh sequence even if a cut hides the original.
+        let std::collections::btree_map::Entry::Vacant(record) = self.records.entry(sequence) else {
+            return false;
+        };
+        if let Some(id) = request {
+            let ids = self.requests.entry(target.clone().queue()).or_default();
+            let std::collections::hash_map::Entry::Vacant(slot) = ids.entry(id.into()) else {
+                return false;
+            };
+            slot.insert(sequence);
+        }
+        record.insert(DeliveryRecord {
+            target, submission: event, status: DeliveryStatus::Submitted, receipt: None,
+        });
+        true
+    }
+}
+
+impl DeliveryIndex {
+    pub(crate) fn push(&mut self, sequence: i64, kind: &EventKind) -> bool {
+        self.observe(sequence, kind, sequence)
+    }
+
+    pub(crate) fn execution_requests(&self, id: &str) -> Option<&HashMap<Box<str>, i64>> {
+        self.requests.get(&Some(id.into()))
+    }
+
+    pub(crate) fn includes(&self, sequence: i64) -> bool {
+        self.records.get(&sequence).is_some_and(DeliveryRecord::included)
+    }
+}
+
+impl<'a> History<'a> {
+    pub(crate) fn read(&mut self, event: &'a Event) -> bool {
+        self.observe(event.sequence, &event.kind, event)
+    }
+
+    pub(crate) fn read_target(&mut self, events: &'a [Event], target: DeliveryTarget<&str>) {
+        for event in events {
+            if target.owns(&event.kind) {
+                self.read(event);
+            }
+        }
+    }
+
+    pub(crate) fn submissions(self) -> impl Iterator<Item = (&'a Event, Option<&'a Event>)> {
+        self.records.into_values().filter(DeliveryRecord::included)
+            .map(|record| (record.submission, record.receipt))
+    }
+
+    pub(crate) fn withdrawn(&self, owner: &str, sequence: i64) -> bool {
+        self.records.get(&sequence).is_some_and(|record|
+            record.target == DeliveryTarget::Execution(owner) && record.status == DeliveryStatus::Withdrawn)
+    }
+
+    fn lookup(&mut self, key: DeliveryKey<'_>) -> Option<&mut DeliveryRecord<&'a str, &'a Event>> {
+        let sequence = self.requests.get(&key.target.queue())?.get(key.request_id)?;
+        self.records.get_mut(sequence).filter(|record| record.target == key.target)
+    }
+}
+
+/// A transaction may see several receipts, but usually for just one attempt.
+/// Load each admitted owner once. Nothing survives the Run lock or a commit.
 pub(crate) struct Deliveries<'a> {
-    index: HashMap<DeliveryKey<'a>, usize>,
-    records: Vec<DeliveryRecord<'a>>,
+    events: &'a [Event],
+    history: History<'a>,
 }
 
 impl Snapshot {
-    /// Final status by owner and request. Build once per batch, and only
-    /// for actual receipts, never model deltas. A receipt without a preceding
-    /// durable submission has no slot, including during replay.
     pub(crate) fn deliveries(&self) -> Deliveries<'_> {
-        let withdrawn = self.withdrawn_steer_sequences();
-        let mut deliveries = Deliveries::default();
+        Deliveries { events: &self.events, history: History::default() }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn withdrawn_steer_sequences(&self) -> BTreeSet<i64> {
+        let mut history = History::default();
         for event in &self.events {
-            let Some((key, status)) = event.kind.delivery() else {
-                continue;
-            };
-            deliveries.observe(event, key, status, &withdrawn);
+            history.read(event);
         }
-        deliveries
+        history.records.into_iter()
+            .filter(|(_, record)| matches!(record.target, DeliveryTarget::Execution(_))
+                && record.status == DeliveryStatus::Withdrawn)
+            .map(|(sequence, _)| sequence)
+            .collect()
     }
 
     /// Only the current attempt with an explicit stop can be draining
@@ -370,19 +520,17 @@ impl Snapshot {
     pub(crate) fn queued_at_stop(&self, boundary: StopBoundary<'_>) -> Vec<String> {
         let StopBoundary { node, execution_id, started, stopped, terminal, .. } = boundary;
         let target = DeliveryTarget::Execution(execution_id);
-        let withdrawn = self.withdrawn_steer_sequences();
-        let mut deliveries = Deliveries::default();
+        let mut history = History::default();
         let mut ambiguous = BTreeSet::new();
         for event in &self.events {
-            let Some((key, status)) = event.kind.delivery() else {
-                continue;
-            };
-            if key.target != target {
+            if !target.owns(&event.kind) {
                 continue;
             }
+            let accepted = history.read(event);
+            let Some((key, _)) = event.kind.delivery() else { continue };
             // Ordinary replay ignores impossible transitions. Here even an
             // ignored contradiction must disqualify the affected identity.
-            if !deliveries.observe(event, key, status, &withdrawn)
+            if !accepted
                 || event.sequence <= started
                 || event.sequence >= terminal
                 || matches!(event.kind, EventKind::NodeSteerStatus { error: Some(_), .. })
@@ -390,35 +538,56 @@ impl Snapshot {
                 ambiguous.insert(key.request_id);
             }
         }
-        deliveries.records.into_iter()
-            .filter(|record| {
-                let id = record.key.request_id;
-                record.status == DeliveryStatus::Queued
-                    && record.submission.sequence < stopped
-                    && matches!(&record.submission.kind, EventKind::Steered { node: owner, .. } if owner == node)
-                    && !id.is_empty()
-                    && !ambiguous.contains(id)
-            })
-            .map(|record| record.key.request_id.to_owned())
-            .collect()
+        history.records.into_values().filter_map(|record| {
+            let (key, _) = record.submission.kind.delivery()?;
+            let id = key.request_id;
+            (record.status == DeliveryStatus::Queued
+                && record.submission.sequence < stopped
+                && matches!(&record.submission.kind, EventKind::Steered { node: owner, .. } if owner == node)
+                && !id.is_empty()
+                && !ambiguous.contains(id))
+                .then(|| id.to_owned())
+        }).collect()
+    }
+}
+
+impl DeliveryTarget<&str> {
+    fn owns(self, kind: &EventKind) -> bool {
+        match kind {
+            EventKind::Steered { execution_id, .. } | EventKind::SteersWithdrawn { execution_id, .. } => {
+                self == DeliveryTarget::Execution(execution_id.as_str())
+            }
+            _ => kind.delivery().is_some_and(|(key, _)| key.target.queue() == self.queue()),
+        }
     }
 }
 
 impl DeliveryKey<'_> {
+    // Single-request checks need at most one slot, but still replay the
+    // owner's sequence receipts in order through the same fold.
+    fn record<'a>(self, events: &'a [Event]) -> Option<DeliveryRecord<&'a str, &'a Event>> {
+        let mut history = History::default();
+        for event in events {
+            if event.kind.delivery().is_some_and(|(key, _)| {
+                key.request_id == self.request_id && key.target.queue() == self.target.queue()
+            }) || matches!(&event.kind, EventKind::SteersWithdrawn { .. } if self.target.owns(&event.kind))
+            {
+                history.read(event);
+            }
+        }
+        history.records.into_values().next().filter(|record| record.target == self.target)
+    }
+
     pub(crate) fn status(self, state: &Snapshot) -> Option<DeliveryStatus> {
-        state.deliveries().status(self)
+        Some(self.record(&state.events)?.status)
     }
 
     pub(crate) fn failure(self, state: &Snapshot) -> Option<&str> {
-        if self.status(state)? != DeliveryStatus::Failed {
+        let record = self.record(&state.events)?;
+        if record.status != DeliveryStatus::Failed {
             return None;
         }
-        let event = state
-            .events
-            .iter()
-            .rev()
-            .find(|e| e.kind.delivery() == Some((self, DeliveryStatus::Failed)))?;
-        match &event.kind {
+        match &record.receipt?.kind {
             EventKind::NodeSteerStatus { error, .. }
             | EventKind::PlannerSteerStatus { error, .. } => {
                 Some(error.as_deref().unwrap_or("Pi rejected this message"))
@@ -429,48 +598,30 @@ impl DeliveryKey<'_> {
 }
 
 impl<'a> Deliveries<'a> {
-    fn observe(
-        &mut self,
-        event: &'a Event,
-        key: DeliveryKey<'a>,
-        status: DeliveryStatus,
-        withdrawn: &BTreeSet<i64>,
-    ) -> bool {
-        if status != DeliveryStatus::Submitted {
-            return self.lookup(key).is_some_and(|record| record.apply(status));
+    fn for_target(&mut self, target: DeliveryTarget<&str>) -> &mut History<'a> {
+        if !self.history.requests.contains_key(&target.queue()) {
+            self.history.read_target(self.events, target);
         }
-        // A repeated admission cannot reopen the request or give a second timeout a slot.
-        let std::collections::hash_map::Entry::Vacant(slot) = self.index.entry(key) else {
-            return false;
-        };
-        slot.insert(self.records.len());
-        self.records.push(DeliveryRecord {
-            key,
-            submission: event,
-            // Sequence-only withdrawals predate per-request statuses.
-            status: if withdrawn.contains(&event.sequence) {
-                DeliveryStatus::Withdrawn
-            } else {
-                status
-            },
-        });
-        true
+        &mut self.history
     }
 
-    pub(crate) fn status(&self, key: DeliveryKey<'_>) -> Option<DeliveryStatus> {
-        Some(self.records[*self.index.get(&key)?].status)
-    }
-
-    fn lookup(&mut self, key: DeliveryKey<'_>) -> Option<&mut DeliveryRecord<'a>> {
-        self.records.get_mut(*self.index.get(&key)?)
+    #[cfg(test)]
+    pub(crate) fn status(&mut self, key: DeliveryKey<'_>) -> Option<DeliveryStatus> {
+        Some(self.for_target(key.target).lookup(key)?.status)
     }
 
     /// Decisions already prepared by the caller precede evidence extracted
     /// at commit. Only durable admissions can have sent an RPC.
     pub(crate) fn with_receipts(mut self, batch: &[EventKind]) -> Self {
-        for (key, status) in batch.iter().filter_map(EventKind::delivery) {
-            if let Some(record) = self.lookup(key) {
-                record.apply(status);
+        for kind in batch {
+            if let EventKind::SteersWithdrawn { execution_id, message_sequences } = kind {
+                // All durable submissions precede this uncommitted batch.
+                self.for_target(DeliveryTarget::Execution(execution_id))
+                    .withdraw_sequences(execution_id, message_sequences.iter().copied(), None);
+            } else if let Some((key, status)) = kind.delivery() {
+                if let Some(record) = self.for_target(key.target).lookup(key) {
+                    record.apply(status, None);
+                }
             }
         }
         self
@@ -483,15 +634,12 @@ impl<'a> Deliveries<'a> {
         key: DeliveryKey<'_>,
         evidence: DeliveryEvidence<'_>,
     ) -> Option<EventKind> {
-        self.lookup(key)?.transition(evidence)
+        self.for_target(key.target).lookup(key)?.transition(evidence)
     }
 
     pub(crate) fn finish(&mut self, target: DeliveryTarget<&str>, batch: &mut Vec<EventKind>) {
-        for record in self
-            .records
-            .iter_mut()
-            .rev()
-            .filter(|r| r.key.target == target)
+        for record in self.for_target(target).records.values_mut().rev()
+            .filter(|r| r.target == target)
         {
             batch.extend(record.transition(DeliveryEvidence::MissingReply));
         }
@@ -508,6 +656,7 @@ impl<'a> Deliveries<'a> {
         let mut events = Vec::new();
         let mut messages = Vec::new();
         let mut sequences = BTreeSet::new();
+        let history = self.for_target(target);
         for input in cleared {
             let (id, fallback) = match input {
                 RemovedInput::Request(id) => (Some(id), None),
@@ -522,7 +671,7 @@ impl<'a> Deliveries<'a> {
             };
             // Only genuinely anonymous Pi input may use the returned body.
             // An unknown ID might belong to a different attempt.
-            let Some(record) = self.lookup(target.request(&id)) else {
+            let Some(record) = history.lookup(target.request(&id)) else {
                 continue;
             };
             let sent = record.submission;
@@ -566,56 +715,7 @@ impl<'a> Deliveries<'a> {
     }
 }
 
-/// Fold in event order so a recall cannot claim a later submission, another
-/// execution, or an unrelated event with the same sequence in a different Run.
-/// The search reader uses this fold without retaining a second event history.
-#[derive(Default)]
-pub(crate) struct SteerWithdrawals {
-    owners: HashMap<i64, String>,
-    removed: BTreeSet<i64>,
-}
-
-impl SteerWithdrawals {
-    pub(crate) fn observe(&mut self, sequence: i64, event: &EventKind) {
-        match event {
-            EventKind::Steered { execution_id, .. } => {
-                self.owners.insert(sequence, execution_id.clone());
-            }
-            EventKind::SteersWithdrawn {
-                execution_id,
-                message_sequences,
-            } => {
-                for id in message_sequences {
-                    if *id < sequence && self.owners.get(id) == Some(execution_id) {
-                        self.removed.insert(*id);
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-
-    pub(crate) fn into_sequences(self) -> BTreeSet<i64> {
-        self.removed
-    }
-}
-
 impl Snapshot {
-    pub(crate) fn withdrawn_steer_sequences(&self) -> BTreeSet<i64> {
-        if !self
-            .events
-            .iter()
-            .any(|event| matches!(event.kind, EventKind::SteersWithdrawn { .. }))
-        {
-            return BTreeSet::new();
-        }
-        let mut withdrawals = SteerWithdrawals::default();
-        for event in &self.events {
-            withdrawals.observe(event.sequence, &event.kind);
-        }
-        withdrawals.into_sequences()
-    }
-
     pub(crate) fn trace_delivery(&self, event: &super::Event) {
         let Some((key, status)) = event.kind.delivery() else {
             return;
@@ -627,13 +727,10 @@ impl Snapshot {
             DeliveryTarget::Planner(_) => "planner",
             DeliveryTarget::Execution(_) => "execution",
         };
-        let sent = self
-            .events
-            .iter()
-            .rev()
-            .find(|prior| prior.kind.delivery() == Some((key, DeliveryStatus::Submitted)));
-        if let Some(sent) = sent {
-            let elapsed = super::now().saturating_sub(sent.timestamp);
+        let end = self.events.partition_point(|e| e.sequence <= event.sequence);
+        let Some(record) = key.record(&self.events[..end]) else { return };
+        if record.receipt.is_some_and(|e| e.sequence == event.sequence) {
+            let elapsed = super::now().saturating_sub(record.submission.timestamp);
             let metric = match status {
                 DeliveryStatus::Consumed => "steer_consumption_ms",
                 DeliveryStatus::Accepted
@@ -711,7 +808,9 @@ mod tests {
                 admit(&mut state, target);
                 admit(&mut state, other);
                 let mut staged = state.deliveries();
+                let mut raw = state.clone();
                 let mut expected = Submitted;
+                let mut receipt = None;
                 let mut changes = vec![];
                 for _ in 0..4 {
                     let (observation, evidence) = observations[code % observations.len()];
@@ -725,6 +824,22 @@ mod tests {
                         (Submitted | Unknown, reply) => reply,
                         _ => expected,
                     };
+                    // Replay even the observations the writer must reject.
+                    append(&mut raw, match (target, observation) {
+                        (DeliveryTarget::Planner(id), status) => EventKind::PlannerSteerStatus {
+                            planning_id: id.into(), request_id: "same".into(), status,
+                            user_turn_offset: None, error: None,
+                        },
+                        (DeliveryTarget::Execution(id), Withdrawn) => EventKind::SteersWithdrawn {
+                            execution_id: id.into(), message_sequences: vec![1],
+                        },
+                        (DeliveryTarget::Execution(id), status) => EventKind::NodeSteerStatus {
+                            execution_id: id.into(), request_id: "same".into(), status, error: None,
+                        },
+                    });
+                    if before != expected {
+                        receipt = Some(raw.events.last().unwrap().sequence);
+                    }
                     let start = changes.len();
                     if let Some(evidence) = evidence {
                         changes.extend(staged.transition(key, evidence));
@@ -764,8 +879,87 @@ mod tests {
                 }
                 assert_eq!(key.status(&state), Some(expected));
                 assert_eq!(other.request("same").status(&state), Some(Submitted));
+
+                let mut streamed = DeliveryIndex::default();
+                for event in &raw.events {
+                    streamed.push(event.sequence, &event.kind);
+                }
+                let record = key.record(&raw.events).unwrap();
+                assert_eq!(record.status, expected);
+                assert_eq!(record.receipt.map(|e| e.sequence), receipt);
+                assert_eq!(streamed.records[&1].receipt, receipt);
+                assert_eq!(streamed.records[&1].status, expected);
+                assert!(streamed.includes(2));
+                let visible: Vec<_> = raw.prompt_submissions().map(|e| e.sequence).collect();
+                assert_eq!(visible, if streamed.includes(1) { vec![1, 2] } else { vec![2] });
             }
         }
+    }
+
+    #[test]
+    fn delivery_failure_uses_only_the_accepted_receipt() {
+        use DeliveryStatus::*;
+        let owner = DeliveryTarget::Planner("owner");
+        let key = owner.request("same");
+        let receipt = |status, error: Option<&str>| EventKind::PlannerSteerStatus {
+            planning_id: "owner".into(),
+            request_id: "same".into(),
+            status,
+            user_turn_offset: None,
+            error: error.map(str::to_owned),
+        };
+        for error in [Some("first"), None] {
+            let mut state = Snapshot::default();
+            append(&mut state, receipt(Failed, Some("orphan")));
+            admit(&mut state, owner);
+            append(&mut state, receipt(Unknown, None));
+            append(&mut state, receipt(Failed, error));
+            admit(&mut state, owner);
+            append(&mut state, receipt(Failed, Some("repeat")));
+            assert_eq!(key.failure(&state), error.or(Some("Pi rejected this message")));
+            append(&mut state, receipt(Consumed, None));
+            append(&mut state, receipt(Failed, Some("too late")));
+            assert_eq!(key.status(&state), Some(Consumed));
+            assert_eq!(key.failure(&state), None);
+        }
+    }
+
+    #[test]
+    fn delivery_sequence_receipts_cannot_preempt_actual_consumption_or_claim_a_duplicate() {
+        use DeliveryStatus::*;
+        let owner = DeliveryTarget::Execution("owner");
+        let other = DeliveryTarget::Execution("other");
+        let mut state = Snapshot::default();
+        admit(&mut state, owner);
+        admit(&mut state, other);
+        admit(&mut state, other);
+        append(&mut state, EventKind::NodeSteerStatus {
+            execution_id: "owner".into(), request_id: "same".into(), status: Consumed, error: None,
+        });
+        for (id, sequences) in [("owner", vec![1, 2, 3]), ("other", vec![3, 7])] {
+            append(&mut state, EventKind::SteersWithdrawn {
+                execution_id: id.into(), message_sequences: sequences,
+            });
+        }
+        append(&mut state, EventKind::Steered {
+            execution_id: "other".into(), node: "task".into(), request_id: None,
+            instruction: "original".into(), images: None,
+        });
+        assert_eq!(owner.request("same").status(&state), Some(Consumed));
+        assert_eq!(other.request("same").status(&state), Some(Submitted));
+        assert!(state.withdrawn_steer_sequences().is_empty());
+        let recall = EventKind::SteersWithdrawn {
+            execution_id: "other".into(), message_sequences: vec![2, 7, 7],
+        };
+        let mut staged = state.deliveries().with_receipts(std::slice::from_ref(&recall));
+        assert!(staged.transition(other.request("same"), DeliveryEvidence::Queued).is_none());
+        assert_eq!(staged.status(owner.request("same")), Some(Consumed));
+        append(&mut state, recall);
+        append(&mut state, EventKind::NodeSteerStatus {
+            execution_id: "other".into(), request_id: "same".into(), status: Consumed, error: None,
+        });
+        assert_eq!(other.request("same").status(&state), Some(Withdrawn));
+        assert_eq!(state.withdrawn_steer_sequences(), BTreeSet::from([2, 7]));
     }
 
     #[test]
@@ -836,7 +1030,7 @@ mod tests {
         assert_eq!(queue(&state), ["same"]);
         assert!(state.queued_at_stop(StopBoundary { node: "other", ..stop }).is_empty());
         assert!(state.queued_at_stop(StopBoundary { terminal: 3, ..stop }).is_empty());
-        for contradiction in [Failed, Handled, Accepted, Consumed, Withdrawn, Unknown] {
+        for contradiction in [Queued, Failed, Handled, Accepted, Consumed, Withdrawn, Unknown] {
             let mut log = state.clone();
             append(&mut log, status(contradiction));
             assert!(queue(&log).is_empty(), "{contradiction:?}");

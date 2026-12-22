@@ -7,7 +7,7 @@ export type ConversationSummary = { runId: string, repository: string, title: st
 export type Snapshot = { runId: string, originalGoal: string, activityFacts?: RunActivityFacts, title?: string, isolatedWorkspaces?: boolean | null, privateBatch?: Array<string>, batchHandoff?: { recoveryExecutionIds: string[]; consumers?: string[] } | null, planningId?: string, planning?: PlanningSummary | null, graph: Graph, config: Config | null, modelConfig?: ConversationModelConfig | null, plan: Plan | null, nodes: Record<string, NodeState>, executions: Array<Execution>, mergers?: Array<Execution>, supersededExecutionIds?: Array<string>, publication?: Publication | null, events: GraphEvent[], approved: boolean, paused: boolean, canResume?: boolean, phase: string, base: string, feedbackCounts: Record<string, number>, resultExecution?: { status: string } | null, runMetrics?: RunMetrics | null, planType?: 'serial' | 'graph', fileChangesOmitted?: boolean, fileChanges?: FileChangeSummary, stopRequested?: boolean, };
 export type ControlAction = "approve" | "reject" | "pause" | "resume" | "resume_node" | "resume_after_intervention" | "resolve" | "retry_publication" | "stop" | "stop_planner" | "stop_merger" | "cancel" | "steer" | "steer_planner" | "interrupt_steer" | "interrupt_steer_planner" | "message_node" | "intervene" | "continue_merger";
 export type StreamingBehavior = "steer" | "followUp";
-export type ControlRequest = { action: ControlAction, streamingBehavior?: StreamingBehavior, literalSlash?: boolean, runId?: string, node?: string, executionId?: string, instruction?: string, requestId?: string, images?: ImageAttachment[], };
+export type ControlRequest = { action: ControlAction, streamingBehavior?: StreamingBehavior, literalSlash?: boolean, runId?: string, node?: string, executionId?: string, planningId?: string, instruction?: string, requestId?: string, images?: ImageAttachment[], };
 export type JsonValue = number | string | boolean | Array<JsonValue> | { [key in string]?: JsonValue } | null;
 export type ErrorCode = "RUN_NOT_FOUND" | "RUN_LOOKUP_BUSY" | "PLANNER_INACTIVE" | "NOT_FOUND" | "CONFLICT" | "INVALID_REQUEST" | "INTERNAL_ERROR" | "UNKNOWN_COMMAND" | "OPERATION_IN_PROGRESS" | "OPERATION_OUTCOME_UNKNOWN" | "IDEMPOTENCY_CONFLICT" | "CAPACITY_EXCEEDED";
 export type ApiErrorInfo = { code: ErrorCode, status?: number, message: string, retryable: boolean, requestId: string, };
@@ -25,7 +25,7 @@ export type OperationResponse = { status: number, body: JsonValue, };
 export type OperationState = "not_dispatched" | "pending" | "completed" | "unknown";
 export type OperationProjection = "snapshot" | "planner" | "bootstrap";
 export type OperationOutcome = { status: number, runId: string | null, planningId: string | null, projection: OperationProjection | null, errorInfo: ApiErrorInfo | null, };
-export type OperationStatus = { operationId: string, state: OperationState, pendingRunId?: string, response: OperationResponse | null, outcome?: OperationOutcome, };
+export type OperationStatus = { operationId: string, state: OperationState, pendingRunId?: string, pendingPlanningId?: string, response: OperationResponse | null, outcome?: OperationOutcome, };
 export type PlannerOutputFrame = { raw?: string, event?: JsonValue, };
 export type RequestPolicy = { read: boolean, bounded: boolean, mutatesSnapshot: boolean, };
 

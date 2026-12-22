@@ -59,22 +59,26 @@ fn import(
     }
     config.environment = None;
     let mut goal = state.original_goal.clone();
-    let source = if let Some(id) = checkpoint.and_then(|point| point.execution_id.as_deref()) {
-        let attempts = &state.executions;
-        let selected = attempts
-            .iter()
-            .find(|e| e.id == id)
-            .ok_or("Unknown conversation checkpoint")?;
-        let origin = attempts
-            .iter()
-            .find(|e| e.session_id == selected.session_id && e.node == selected.node)
-            .ok_or("Missing Pi session origin")?;
-        session_export::session_file(root, "sessions", &origin.id, &origin.session_id)?
-    } else {
-        session_export::main_session_file(root, state)?
-    };
-    let (source, session) = source.ok_or("There is no completed reply to branch from yet")?;
-    let access = crate::process_control::session_access(&session)?;
+    let binding = session_export::main_session(root, state)?
+        .ok_or("There is no completed reply to branch from yet")?;
+    let writer = binding
+        .writer
+        .filter(|e| state.nodes.contains_key(&e.node))
+        .ok_or("Missing Direct conversation")?;
+    if let Some(id) = checkpoint.and_then(|point| point.execution_id.as_deref()) {
+        // A checkpoint can narrow the active conversation, never select a
+        // different file. parse_prefix still requires an active reply there.
+        if state.superseded_execution_ids.iter().any(|old| old == id)
+            || !state
+                .executions
+                .iter()
+                .any(|e| e.id == id && e.node == writer.node && e.session_id == writer.session_id)
+        {
+            return Err("This reply is no longer on the active conversation branch".into());
+        }
+    }
+    let session = binding.id;
+    let access = crate::process_control::session_access(session)?;
     let _session = access
         .try_lock()
         .map_err(|_| "Pi session is busy; try again after setup finishes")?;
@@ -94,16 +98,12 @@ fn import(
             _ => {}
         }
     }
-    let raw = fs::read_to_string(&source).map_err(|e| e.to_string())?;
+    let (source, mut reader, _) = binding.open(state)?.ok_or("Missing Pi session file")?;
+    reader.rewind().map_err(|e| e.to_string())?;
+    let mut raw = String::new();
+    reader.read_to_string(&mut raw).map_err(|e| e.to_string())?;
     drop(_session);
-    let mut prefix = parse_prefix(
-        &raw,
-        &source,
-        &session,
-        &state.run_id,
-        checkpoint,
-        ancestors,
-    )?;
+    let mut prefix = parse_prefix(&raw, &source, session, &state.run_id, checkpoint, ancestors)?;
     let mut fork = Snapshot {
         run_id: Uuid::new_v4().to_string(),
         ..Snapshot::default()
@@ -117,10 +117,11 @@ fn import(
         ("sessions", &id)
     };
     let sessions = root.join(bucket);
+    let directory = sessions.join(owner);
+    if crate::session_branch::files::directory_exists(&directory)? {
+        return Err("Refusing to overwrite a forked conversation".into());
+    }
     fs::create_dir_all(&sessions).map_err(|e| e.to_string())?;
-    let directory = crate::path_safety::real_child_path(root, &sessions, false)?
-        .ok_or("Missing sessions directory")?
-        .join(owner);
     fs::create_dir(&directory).map_err(|e| e.to_string())?;
     let fork_id = fork.run_id.clone();
     let result = (|| {

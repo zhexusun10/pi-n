@@ -22,7 +22,7 @@ export function registerConversationHistory(file) {
           stream.onPlan(JSON.parse(body));
           stream.response = res;
           res.writeHead(200, { "Content-Type": "text/event-stream", "Cache-Control": "no-cache", Connection: "keep-alive" });
-          res.write(`event: run_started\ndata: ${JSON.stringify({ runId: "stop-run" })}\n\n`);
+          res.write(`event: run_started\ndata: ${JSON.stringify({ runId: "stop-run", planningId: "stop-turn" })}\n\n`);
           for (const event of [
             { type: "message_start", message: { role: "assistant", content: [] } },
             { type: "tool_execution_start", toolCallId: "live-stop-tool", toolName: "read", args: { path: "keep.txt" } },

@@ -551,6 +551,52 @@ test("Markdown chronology keeps merged openings, anonymous repeats and Merger co
   ]);
 });
 
+test("Markdown chronology shares scoped task and Merger visibility across a fresh restart and a foreign edit", async t => {
+  const render = await exportFixture(t);
+  const old = { node: "merger", id: "old", startedAt: 10 };
+  const task = { ...old, id: "task" }, merge = { ...old, id: "publish" };
+  const other = { node: "planner", id: "literal", startedAt: 10 };
+  const events = [
+    { type: "started", execution: old },
+    { type: "node_messaged", node: "merger", instruction: "stale" },
+    { type: "node_messaged", node: "merger", instruction: "queued" },
+    { type: "started", execution: task, fresh_restart: true, message_sequences: [3] },
+    { type: "steered", node: "merger", execution_id: "task", request_id: "keep", instruction: "same" },
+    { type: "started", execution: other },
+    { type: "steered", node: "planner", execution_id: "task", request_id: "foreign", instruction: "leak" },
+    { type: "conversation_edited", target: "merger", nodes: ["merger"], from_execution_id: "literal",
+      from_event_sequence: 3, instruction: "foreign cut" },
+    { type: "merger_started", execution: merge },
+    { type: "steered", node: "merger", execution_id: "publish", instruction: "continued" },
+    { type: "node_messaged", node: "removed", instruction: "not in graph" },
+    { type: "node_messaged", node: "planner", instruction: "/literal" },
+  ];
+  const state = { planType: "graph", events, graph: { nodes: [{ id: "merger" }, { id: "planner" }], edges: [] },
+    executions: [old, task, other], mergers: [merge], supersededExecutionIds: ["old"], logs: {
+      old: exportReply("stale"), task: exportUser("internal") + exportUser("changed", "keep") + exportReply("visible"),
+      literal: "", publish: exportUser("internal") + exportReply("merged"),
+    } };
+  assert.deepEqual(await render(state), ["U: Start", "U: queued", "U: same", "A: visible", "U: continued", "A: merged", "U: /literal"]);
+  assert.deepEqual((await render(state, "trace")).logs.map(row => row.id), ["old", "task", "literal", "publish"]);
+});
+
+test("Markdown chronology binds a replacement at its first submission and skips the rewritten goal", async t => {
+  const render = await exportFixture(t);
+  const id = exportRequest(1);
+  const events = [
+    { type: "created", planning: { planningId: "one", goal: "Start" } },
+    { type: "planner_conversation_edited", instruction: "/literal", literal_slash: true,
+      planner_cut: { removed_planning_ids: [], removed_input_sequences: [] } },
+    { type: "planner_steer_submitted", planning_id: "two", request_id: id, instruction: "same" },
+    { type: "planner_turn_aborted", planning: { planningId: "one" } },
+    { type: "graph_revised", planning: { planningId: "two", goal: "internal rewrite" } },
+  ];
+  const plans = { one: exportReply("One"), two: exportUser("internal rewrite") + exportReply("Two") +
+    exportUser("rewritten", id, true) + exportReply("Three") };
+  assert.deepEqual(await render({ planType: "graph", events, plans }),
+    ["U: Start", "A: One", "U: /literal", "A: Two", "U: same", "A: Three"]);
+});
+
 test("Markdown chronology respects retained execution tags and unresolved Planner prefixes without cutting traces", async t => {
   const render = await exportFixture(t);
   const [pending, follow, steer] = [1, 2, 3].map(exportRequest);
@@ -633,6 +679,17 @@ test("a second edit retires the earlier replacement from Markdown, notifications
   assert.deepEqual(trace.snapshot.events.filter(e => e.images).map(e => e.images), [[image], [image], [image]]);
 });
 
+test("Markdown chronology never treats a tool before an opening as a receipt for an anonymous Planner input", async t => {
+  const render = await exportFixture(t);
+  const events = [
+    { type: "created", planning: { planningId: "plan", goal: "Start" } },
+    { type: "planner_steer_submitted", planning_id: "plan", instruction: "same" },
+  ];
+  const tool = JSON.stringify({ type: "tool_execution_start", toolCallId: "a", toolName: "read", args: {} }) + "\n";
+  const plans = { plan: tool + exportUser("same") + exportReply("First") + exportUser("same") + exportReply("Second") };
+  assert.deepEqual(await render({ planType: "graph", events, plans }), ["U: Start", "A: First", "U: same", "A: Second"]);
+});
+
 test("Markdown chronology never restores a rewritten Planner input clipped by a legacy edit", async t => {
   const render = await exportFixture(t);
   const [first, second] = [1, 2].map(exportRequest);
@@ -654,6 +711,26 @@ test("Markdown chronology never restores a rewritten Planner input clipped by a 
   assert.deepEqual(await render({ planType: "graph", events, plans }), [
     "U: Start", "A: Initial", "U: Keep", "A: Kept", "U: Edited", "A: New",
   ]);
+});
+
+test("legacy Markdown recovery removes the transformed replacement only from its selected view", async t => {
+  const render = await exportFixture(t);
+  const plans = { original: exportUser("Start") + exportReply("Before"),
+    middle: exportUser("transformed") + exportReply("Obsolete"),
+    next: exportUser("latest") + exportReply("After") };
+  const events = [
+    { type: "created", planning: { planningId: "original", goal: "Start" } },
+    { type: "planner_conversation_edited", instruction: "previous", planner_cut: { removed_planning_ids: [], removed_input_sequences: [] } },
+    { type: "graph_revised", planning: { planningId: "middle", goal: "previous" } },
+    { type: "planner_conversation_edited", old_instruction: "transformed", from_message_timestamp: 10, instruction: "latest" },
+    { type: "graph_revised", planning: { planningId: "next", goal: "latest" } },
+  ];
+  const run = { planType: "graph", events, plans };
+  assert.deepEqual(await render(run), ["U: Start", "A: Before", "U: latest", "A: After"]);
+  const trace = await render(run, "trace");
+  assert.deepEqual(trace.logs.map(row => row.content), Object.values(plans));
+  assert.deepEqual(trace.snapshot.events[1].planner_cut.removed_input_sequences, []);
+  assert.deepEqual(await render({ ...run, events: events.slice(0, 3) }), ["U: Start", "A: Before", "U: previous", "A: Obsolete"]);
 });
 
 test("Planner Markdown exports the selected branch while raw traces retain the full history", { timeout: 30_000 }, async () => {
@@ -723,17 +800,17 @@ test("Planner Markdown exports the selected branch while raw traces retain the f
 test("switch to Compile from a Direct reply or the sidebar and continue with the Planner", { timeout: 30_000 }, async () => {
   const answer = (id, timestamp, text) => JSON.stringify({ type: "message", id, message: {
     role: "assistant", timestamp, stopReason: "stop", content: [{ type: "text", text }] } }) + "\n";
-  const first = answer("first", 10, "First answer: `docs/guide.md`");
+  const first = answer("first", 10, "First answer: `docs/guide.md` 🦆");
   const log = first + JSON.stringify({ type: "message", id: "u2", message: { role: "user", content: "Follow up" } }) + "\n" +
     answer("last", 20, "Second answer");
   const direct = { ...snapshot("a", "Opening"), approved: true,
     originalGoal: "Opening", graph: { nodes: [{ id: "task", task: "Opening" }], edges: [] },
     nodes: { task: { status: "completed", revision: 1 } },
-    executions: [{ id: "source", node: "task", startedAt: 1, completedAt: 21, status: "completed", outputBytes: log.length }],
+    executions: [{ id: "source", node: "task", startedAt: 1, completedAt: 21, status: "completed", outputBytes: Buffer.byteLength(log) }],
     events: [{ type: "conversation_branched", execution_id: "source", sequence: 1, timestamp: 23 }] };
   const compile = (runId, output) => ({ ...snapshot(runId, "Opening"), planType: "graph",
     events: [{ type: "created", sequence: 1, timestamp: 30 }, { type: "routed", plan_type: "graph", sequence: 2, timestamp: 31 },
-      { type: "conversation_branched", execution_id: runId, planner_history_bytes: output.length, sequence: 3, timestamp: 32 }] });
+      { type: "conversation_branched", execution_id: runId, planner_history_bytes: Buffer.byteLength(output), sequence: 3, timestamp: 32 }] });
   const snapshots = { a: direct, earlier: compile("earlier", first), latest: compile("latest", log) };
   const { context, page, calls, errors } = await openApp(async (route, command, body) => {
     let result;
@@ -741,9 +818,11 @@ test("switch to Compile from a Direct reply or the sidebar and continue with the
     else if (command === "get_workspace_file_preview") result = { path: body.path, content: "Project guide" };
     else if (["snapshot", "history"].includes(command) && snapshots[body.runId]) result = snapshots[body.runId];
     else if (command === "get_execution_output") {
-      const content = body.runId === "earlier" ? first : log;
-      result = { runId: body.runId, executionId: body.executionId, content, startOffset: 0,
-        nextOffset: content.length, totalBytes: content.length, complete: true, running: false, status: "completed" };
+      // Never pre-clip for the caller. Even a longer log may supply only the
+      // Direct prefix recorded when this Compile conversation was created.
+      const kept = Buffer.from(log).subarray(0, body.endOffset);
+      result = { runId: body.runId, executionId: body.executionId, content: kept.toString(), startOffset: 0,
+        nextOffset: kept.length, totalBytes: kept.length, complete: true, running: false, status: "completed" };
     } else if (command === "get_planning_output") {
       const content = [
         { type: "message_end", message: { role: "user", content: "Opening", timestamp: 41 } },
@@ -791,7 +870,9 @@ test("switch to Compile from a Direct reply or the sidebar and continue with the
     await expect(action.first()).toBeFocused();
     await expect.poll(() => hint(action.first())).toBe(JSON.stringify("转到 Compile"));
     await action.first().click();
-    await expect(stream).toContainText(/Opening.*First answer.*从这里开始使用 Compile/s);
+    await expect(stream).toContainText(/Opening.*First answer.*🦆.*从这里开始使用 Compile/s);
+    assert.equal(calls.find(c => c.command === "get_execution_output" && c.body.runId === "earlier").body.endOffset,
+      Buffer.byteLength(first));
     await expect(stream).not.toContainText("Second answer");
     await expect(action).toHaveCount(0);
     await stream.locator(".markdown-file-link").click();

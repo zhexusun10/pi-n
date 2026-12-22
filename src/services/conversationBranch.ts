@@ -1,7 +1,8 @@
 import type { ChatMessage, ChatMessageVersion, Execution, FileAttachment, GraphEvent, ImageAttachment, Snapshot } from "../types";
-import { nodeInstructionText, recordedMessageLookup, sameImages, withoutSteerIdentity } from "../lib/steerDelivery";
+import { nodeInstructionText, sameImages, withoutSteerIdentity } from "../lib/steerDelivery";
 import { positionCounter, textKey, type Position } from "../lib/steerPositions";
-import { indexExecutionEvents } from "./executionIndex";
+import { indexExecutionEvents, type ExecutionEventIndex } from "./executionIndex";
+import { outputRows, verifiedEventPrefix } from "./snapshotDelta";
 
 export function openingEditTime(events: readonly GraphEvent[], type: "conversation_edited" | "planner_conversation_edited") {
   for (let i = events.length - 1; i >= 0; i--) {
@@ -10,25 +11,11 @@ export function openingEditTime(events: readonly GraphEvent[], type: "conversati
   }
 }
 
-function editBoundary(edit: GraphEvent, node: string | undefined, events: readonly GraphEvent[]): number {
-  if (!node || edit.target === node) return edit.from_event_sequence ?? edit.sequence;
-  // An upstream edit invalidates descendant turns after its anchor. Event
-  // sequences distinguish turns recorded in the same millisecond.
-  return events.find(event => event.type === "started" &&
-    event.execution?.id === edit.from_execution_id)?.sequence ?? edit.sequence;
-}
-
-function isEventAbandonedByEdit(event: GraphEvent, from: number, to: number, node?: string): boolean {
-  return event.sequence >= from && event.sequence < to &&
-    (!node || event.node === node || event.target === node);
-}
-
 /** Current copies use the receipt or edit sequence. Older edits retired the
  * request but kept the source display ID. Follow that explicit link only for
  * these copies; never cut an unacknowledged request by its display ID/text. */
-function localHistory(events: GraphEvent[]) {
-  const index = indexExecutionEvents(events);
-  const lookup = recordedMessageLookup(events, event => index.executionId({}, event));
+function localHistory(events: readonly GraphEvent[], index: ExecutionEventIndex) {
+  const executionOf = (event: GraphEvent) => index.executionId({}, event);
   const edits = new Map<string, GraphEvent>();
   for (const edit of events) {
     if (edit.type !== "conversation_edited" || edit.from_event_sequence === undefined) continue;
@@ -44,81 +31,8 @@ function localHistory(events: GraphEvent[]) {
       if (edit && (!message.node || message.node === edit.target) && sameImages(message.images, edit.images) &&
           nodeInstructionText(message.text) === nodeInstructionText(edit.instruction ?? "")) return edit;
     }
-    return lookup(message);
+    return index.lookup(message, executionOf);
   };
-}
-
-export function localMessagesAfterEdit(
-  messages: ChatMessage[],
-  edit: GraphEvent,
-  events: GraphEvent[],
-  keepOpening = false,
-  node = edit.target,
-  lookup = localHistory(events),
-): ChatMessage[] {
-  const from = editBoundary(edit, node, events);
-  const first = edit.first_turn && edit.target === node;
-  const boundary = edit.target === node && edit.from_event_sequence !== undefined
-    ? messages.findIndex(message => lookup(message)?.sequence === from) : -1;
-  const retained = messages.filter((message, index) => {
-    if (keepOpening && index === 0 && !message.node) return true;
-    const event = lookup(message);
-    if (event) return !isEventAbandonedByEdit(event, from, edit.sequence, node);
-    // No receipt means new input. Only untracked legacy copies can be
-    // pruned by the position of the selected entry in the local suffix.
-    return !!message.steerRequestId || (!first && (boundary < 0 || index < boundary));
-  });
-  return retained.length === messages.length ? messages : retained;
-}
-
-export function localMessagesAfterEdits(
-  messages: ChatMessage[],
-  events: GraphEvent[],
-  node: string,
-  preserveOpeningSlot = false,
-  fromSequence = Number.NEGATIVE_INFINITY,
-): ChatMessage[] {
-  let retained = messages;
-  let lookup: ReturnType<typeof localHistory> | undefined;
-  for (const event of events) {
-    if (retained.length === 0) break;
-    if (event.sequence < fromSequence || event.type !== "conversation_edited") continue;
-    if (event.target !== node && !event.nodes?.includes(node)) continue;
-    lookup ??= localHistory(events);
-    retained = localMessagesAfterEdit(retained, event, events, preserveOpeningSlot && event.first_turn, node, lookup);
-  }
-  return retained;
-}
-
-function nodeFreshRestartBoundary(state: Snapshot, node: string): {
-  freshBoundary: number;
-  retainedMessages: Set<number>;
-} {
-  const superseded = new Set(state.supersededExecutionIds ?? []);
-  const lineage = nodeConversationLineage(state, node);
-  const starts = state.events.filter((event) => event.type === "started" && event.execution?.node === node
-    && (!superseded.has(event.execution.id) || lineage.has(event.execution.id)));
-  const freshBoundary = starts.reduce((oldest, event) => Math.min(oldest, event.sequence), Number.POSITIVE_INFINITY);
-  // A first dispatch claims input accepted before Started. Keep those turns
-  // (and still-pending input), but never revive claims from an abandoned branch.
-  const retainedMessages = new Set([
-    ...starts.flatMap(event => event.message_sequences ?? []),
-    ...(state.nodes[node]?.pendingMessages ?? []).map(message => message.sequence),
-  ]);
-  return { freshBoundary, retainedMessages };
-}
-
-function isEventDroppedByFreshRestart(
-  event: GraphEvent,
-  node: string,
-  freshBoundary: number,
-  retainedMessages: ReadonlySet<number>,
-): boolean {
-  if (!Number.isFinite(freshBoundary) || event.sequence >= freshBoundary) return false;
-  const belongs = event.node === node || event.target === node;
-  if (!belongs || retainedMessages.has(event.sequence)) return false;
-  if (event.type === "conversation_edited") return true;
-  return event.type === "invalidated" || event.type === "node_messaged" || event.type === "steered";
 }
 
 export function activeLocalNodeMessages(
@@ -126,19 +40,28 @@ export function activeLocalNodeMessages(
   state: Snapshot,
   node: string,
   preserveOpeningSlot = false,
+  branch = indexConversationBranch(state),
 ): ChatMessage[] {
-  if (messages.length === 0) return messages;
-  const { freshBoundary, retainedMessages } = nodeFreshRestartBoundary(state, node);
-  if (!Number.isFinite(freshBoundary)) return localMessagesAfterEdits(messages, state.events, node, preserveOpeningSlot);
-  // Earlier edits identify stale local entries below, but their cuts do not
-  // apply to replacements in a different conversation after the restart.
-  const afterEdits = localMessagesAfterEdits(messages, state.events, node, preserveOpeningSlot, freshBoundary);
-  const dropped = (event: GraphEvent) => isEventDroppedByFreshRestart(event, node, freshBoundary, retainedMessages);
-  if (!state.events.some(dropped)) return afterEdits;
-  const lookup = localHistory(state.events);
-  return afterEdits.filter(message => {
+  if (!messages.length) return messages;
+  const scope = branch.byNode.get(node);
+  if (!scope) return messages;
+  // Known copies follow the same visibility decision as replay. Only
+  // anonymous legacy copies need a positional boundary in the local list.
+  const edits = [...scope.cuts.keys()];
+  const lookup = localHistory(edits, branch.index);
+  const boundaries = new Set<number>();
+  let dropLegacy = false;
+  for (const edit of edits) {
+    if (edit.target !== node || (scope.fresh !== Infinity && edit.sequence < scope.fresh)) continue;
+    if (edit.first_turn) dropLegacy = true;
+    if (edit.from_event_sequence !== undefined) boundaries.add(edit.from_event_sequence);
+  }
+  return messages.filter((message, i) => {
+    if (preserveOpeningSlot && i === 0 && !message.node) return true;
     const event = lookup(message);
-    return !event || !dropped(event);
+    if (!event) return !!message.steerRequestId || !dropLegacy;
+    if (boundaries.has(event.sequence)) dropLegacy = true;
+    return branch.keep(node, event);
   });
 }
 
@@ -171,8 +94,8 @@ export function sessionEntriesAfterNodeEdit(options: {
 
   const affectedNodes = new Set(latestEdit.nodes?.length ? latestEdit.nodes : [targetNode]);
   const targetIndex = findBranchTargetIndex(entries, targetMsg);
-  const lookup = localHistory(snapshot.events);
-  const active = new Map(Array.from(affectedNodes, node => [node, activeNodeEventFilter(snapshot, node)]));
+  const branch = indexConversationBranch(snapshot);
+  const lookup = localHistory(branch.index.visibleEvents, branch.index);
   const next: ChatMessage[] = [];
   for (let index = 0; index < entries.length; index += 1) {
     const entry = entries[index];
@@ -189,8 +112,7 @@ export function sessionEntriesAfterNodeEdit(options: {
       }
       continue;
     }
-    const keep = active.get(entry.node);
-    if (!keep || entry.conversationKind === "merger" || entry.role !== "user" || entry.plannerSteerId) {
+    if (!affectedNodes.has(entry.node) || entry.conversationKind === "merger" || entry.role !== "user" || entry.plannerSteerId) {
       next.push(entry);
       continue;
     }
@@ -201,7 +123,7 @@ export function sessionEntriesAfterNodeEdit(options: {
       continue;
     }
     if (dropTargetNodeEntries || latestEdit.first_turn || index === targetIndex || event === latestEdit) continue;
-    if (event ? keep(event) : targetIndex >= 0 && (entry.node !== targetNode || index < targetIndex)) next.push(entry);
+    if (event ? branch.keep(entry.node, event) : targetIndex >= 0 && (entry.node !== targetNode || index < targetIndex)) next.push(entry);
   }
 
   if (updatedMsg && !dropTargetNodeEntries && !latestEdit.first_turn) {
@@ -211,7 +133,7 @@ export function sessionEntriesAfterNodeEdit(options: {
       id: `event-${latestEdit.sequence}`,
       node: targetNode,
       runId: snapshot.runId || updatedMsg.runId,
-      executionId: executionIdForMessage(snapshot, latestEdit),
+      executionId: branch.index.executionId(snapshot.nodes, latestEdit),
     });
   }
   return next;
@@ -267,21 +189,6 @@ export function branchEditedMessageEntries(
   };
 }
 
-/** Only the chosen branch contributes turns to the active conversation. The
- * original durable events and executions remain available for history. */
-export function activeNodeEventFilter(state: Snapshot, node: string): (event: GraphEvent) => boolean {
-  const edits = state.events
-    .filter(event => event.type === "conversation_edited" && (event.target === node || event.nodes?.includes(node)))
-    .map(edit => ({ from: editBoundary(edit, node, state.events), to: edit.sequence }));
-  const { freshBoundary, retainedMessages } = nodeFreshRestartBoundary(state, node);
-  return event => !edits.some(({ from, to }) => isEventAbandonedByEdit(event, from, to, node)) &&
-    !isEventDroppedByFreshRestart(event, node, freshBoundary, retainedMessages);
-}
-
-export function activeNodeConversationEvents(state: Snapshot, node: string): GraphEvent[] {
-  return state.events.filter(activeNodeEventFilter(state, node));
-}
-
 export function executionIdForMessage(state: Snapshot, event: GraphEvent): string | undefined {
   return event.execution_id || indexExecutionEvents(state.events).executionId(state.nodes, event);
 }
@@ -291,7 +198,7 @@ export function executionIdForVersion(state: Snapshot, node: string, text: strin
   const clean = nodeInstructionText(text);
   const index = indexExecutionEvents(state.events);
   const matches = new Set<string>();
-  for (const event of state.events) {
+  for (const event of index.byNode.get(node) ?? []) {
     if (event.target !== node || (event.type !== "conversation_edited" && event.type !== "invalidated")) continue;
     if (event.instruction?.trim() === clean) {
       const id = index.executionId(state.nodes, event);
@@ -301,10 +208,6 @@ export function executionIdForVersion(state: Snapshot, node: string, text: strin
     if (matches.size > 1) return;
   }
   return matches.values().next().value;
-}
-
-export function executionIdForEdit(state: Snapshot, edit: GraphEvent): string | undefined {
-  return executionIdForMessage(state, edit);
 }
 
 export function versionIndexForEdit(state: Snapshot, edit: GraphEvent, versions = versionsForEdit(state, edit)): number {
@@ -347,58 +250,263 @@ export type ConversationExecution = Execution & {
   retainedSteerSequences?: ReadonlySet<number>;
 };
 
-/** The byte end and the input index are one Rust cut. Order is execution
- * order, not wall time or session ID: a workspace fork changes sessions.
- * Keep zero-byte anchors for legacy lineage, never as readable logs. */
-function nodePrefixes(state: Snapshot, node: string) {
-  const order = new Map(state.executions.map((execution, index) => [execution.id, index]));
-  const prefixes = new Map<string, { end: number; retained?: ReadonlySet<number> }>();
-  for (const event of state.events) {
-    if ((event.type === "started" && event.execution?.node === node && event.fresh_restart) ||
-        event.invalidated?.includes(node)) {
-      prefixes.clear();
-      continue;
-    }
-    if (event.type !== "conversation_edited" || !event.from_execution_id ||
-        (event.target !== node && !event.nodes?.includes(node))) continue;
-    const id = event.from_execution_id;
-    const index = order.get(id);
-    if (index === undefined || state.executions[index].node !== event.target) continue;
-    for (const prior of prefixes.keys()) if (order.get(prior)! > index) prefixes.delete(prior);
-    if (event.target !== node) continue;
-    const cursor = event.from_output_offset;
-    const end = !event.first_turn && cursor && Number.isSafeInteger(cursor) && cursor > 0 ? cursor : 0;
-    const previous = prefixes.get(id);
-    if (previous && previous.end < end) continue;
-    const retained = event.retained_steer_sequences || previous?.retained
-      ? new Set(event.retained_steer_sequences?.filter(seq => seq < event.sequence &&
-          (!previous?.retained || previous.retained.has(seq)))) : undefined;
-    prefixes.set(id, { end, retained });
-  }
-  return prefixes;
+type Prefix = Readonly<{ order: number; end: number; edit: GraphEvent; before: number; retained?: ReadonlySet<number> }>;
+type NodeBranch = {
+  members: string[];
+  active: Execution[];
+  executions: ConversationExecution[];
+  ancestors: string[];
+  cuts: Map<GraphEvent, number>;
+  fresh: number;
+  claimed: Set<number>;
+  sessionStart: number;
+};
+
+export interface ConversationBranch {
+  readonly index: ExecutionEventIndex;
+  readonly order: ReadonlyMap<string, { readonly position: number; readonly node: string }>;
+  readonly executions: readonly ConversationExecution[];
+  readonly mergers: ReadonlyMap<string, Execution>;
+  readonly prefixes: ReadonlyMap<string, Prefix>;
+  readonly byNode: ReadonlyMap<string, {
+    readonly members: readonly string[];
+    readonly active: readonly Execution[];
+    readonly executions: readonly ConversationExecution[];
+    readonly cuts: ReadonlyMap<GraphEvent, number>;
+    readonly fresh: number;
+  }>;
+  keep(node: string, event: GraphEvent): boolean;
+  input(event: GraphEvent, serial: boolean, scope?: string): "node" | "merger" | undefined;
 }
 
-export function nodeConversationLineage(state: Snapshot, node: string): Set<string> {
-  return new Set([...activeNodeExecutions(state, node).map(execution => execution.id), ...nodePrefixes(state, node).keys()]);
+// Only a verified byte patch of the exact base can reuse all cuts and
+// claims. Update live rows without invalidating unrelated node selectors.
+const views = new WeakMap<ExecutionEventIndex, { state: Snapshot; branch: ConversationBranch }>();
+
+function withOutput(state: Snapshot, { state: base, branch }: { state: Snapshot; branch: ConversationBranch }) {
+  if (base.nodes !== state.nodes || base.graph.nodes !== state.graph.nodes ||
+      base.supersededExecutionIds !== state.supersededExecutionIds || base.runId !== state.runId) return;
+  const workers = outputRows(base.executions, state.executions);
+  const updates = outputRows(base.mergers, state.mergers);
+  if (!workers || !updates) return;
+  if (!workers.length && !updates.length) return verifiedEventPrefix(state.events) ? branch : undefined;
+  const mergers = updates.length ? new Map(branch.mergers) : undefined;
+  for (const row of updates) if (mergers?.has(row.id)) mergers.set(row.id, row);
+  const next = { ...branch, mergers: mergers ?? branch.mergers };
+  if (!workers.length) return next;
+
+  const changed = new Map(workers.map(row => [row.id, row]));
+  const replace = (item: ConversationExecution) => {
+    const row = changed.get(item.id);
+    return !row ? item : item.historyEndOffset === undefined ? row : { ...item, ...row };
+  };
+  const byNode = new Map(branch.byNode);
+  for (const node of new Set(workers.map(row => row.node))) {
+    const scope = byNode.get(node)!;
+    byNode.set(node, { ...scope, active: scope.active.map(replace), executions: scope.executions.map(replace) });
+  }
+  return { ...next, byNode, executions: branch.executions.map(replace) };
+}
+
+export function indexConversationBranch(state: Snapshot, index = indexExecutionEvents(state.events)): ConversationBranch {
+  const previous = views.get(index);
+  const branch = (previous && withOutput(state, previous)) ?? buildBranch(state, index);
+  views.set(index, { state, branch });
+  return branch;
+}
+
+function buildBranch(state: Snapshot, index: ExecutionEventIndex): ConversationBranch {
+  const superseded = new Set(state.supersededExecutionIds);
+  const order = new Map<string, { position: number; node: string }>();
+  const mergers = new Map(state.mergers?.filter(item => !superseded.has(item.id)).map(item => [item.id, item]));
+  const graph = new Set(state.graph.nodes.map(item => item.id));
+  const branches = new Map<string, NodeBranch>();
+  function nodeBranch(node: string) {
+    let branch = branches.get(node);
+    if (!branch) {
+      branch = { members: [], active: [], executions: [], ancestors: [], cuts: new Map(), fresh: Infinity,
+        claimed: new Set(state.nodes[node]?.pendingMessages?.map(message => message.sequence)), sessionStart: -1 };
+      branches.set(node, branch);
+    }
+    return branch;
+  }
+  for (const [position, execution] of state.executions.entries()) {
+    order.set(execution.id, { position, node: execution.node });
+    const branch = nodeBranch(execution.node);
+    branch.members.push(execution.id);
+    if (branch.sessionStart < 0 || state.executions[branch.sessionStart].sessionId !== execution.sessionId) {
+      branch.sessionStart = position;
+    }
+    if (!superseded.has(execution.id)) branch.active.push(execution);
+  }
+
+  const starts = new Map<string, GraphEvent>();
+  const prefixes = new Map<string, Prefix>();
+  const retired = new Set<string>();
+  const removedAt = new Map<string, number>();
+  // Keep zero-byte anchors in the lineage, not as readable logs. Each
+  // abandoned attempt is popped once, even across repeated workspace forks.
+  function retireAfter(node: string, position = -1) {
+    const stack = branches.get(node)?.ancestors;
+    while (stack?.length && order.get(stack.at(-1)!)!.position > position) {
+      const id = stack.pop()!;
+      prefixes.delete(id);
+      retired.add(id);
+    }
+  }
+  for (const edit of index.visibleEvents) {
+    if (edit.type === "started" && edit.execution) {
+      const { id, node } = edit.execution;
+      starts.set(id, edit);
+      if (edit.fresh_restart) {
+        retireAfter(node);
+        nodeBranch(node).fresh = edit.sequence;
+      }
+      if (node && order.has(id)) nodeBranch(node).ancestors.push(id);
+    }
+    if (edit.type === "manual_graph_revised" || edit.type === "graph_revised" || edit.type === "draft_edited") {
+      for (const node of edit.invalidated ?? []) {
+        retireAfter(node);
+        nodeBranch(node).fresh = edit.sequence;
+      }
+      for (const node of edit.removed_nodes ?? []) {
+        retireAfter(node);
+        removedAt.set(node, edit.sequence);
+        nodeBranch(node).cuts.clear();
+      }
+    }
+    if (edit.type !== "conversation_edited" || !edit.target) continue;
+    const id = edit.from_execution_id;
+    const anchor = id ? order.get(id) : undefined;
+    const position = anchor?.position;
+    if (id && (mergers.has(id) || retired.has(id))) continue;
+    if (anchor && anchor.node !== edit.target) continue;
+    if (edit.nodes?.length && !edit.nodes.includes(edit.target)) continue;
+    const upstream = id ? starts.get(id) : undefined;
+    if (upstream?.execution?.node && upstream.execution.node !== edit.target) continue;
+    if (id && position === undefined && !upstream && state.executions.length) continue;
+    for (const node of new Set([edit.target, ...(edit.nodes ?? [])])) {
+      const { cuts, ancestors } = nodeBranch(node);
+      const from = node === edit.target ? edit.from_event_sequence : upstream?.sequence;
+      cuts.set(edit, from ?? edit.sequence);
+      if (!id || position === undefined) continue;
+      retireAfter(node, position);
+      if (node !== edit.target) continue;
+      const cursor = edit.from_output_offset;
+      const end = !edit.first_turn && cursor && Number.isSafeInteger(cursor) && cursor > 0 ? cursor : 0;
+      const previous = prefixes.get(id);
+      if (previous && previous.end < end) continue;
+      const before = previous?.before ?? edit.sequence;
+      const retained = edit.retained_steer_sequences || previous?.retained
+        ? new Set(edit.retained_steer_sequences?.filter(seq => seq < before &&
+            (!previous?.retained || previous.retained.has(seq)))) : undefined;
+      if (ancestors.at(-1) !== id) ancestors.push(id); // a partial history may omit Started
+      prefixes.set(id, { order: position, end, edit, before, retained });
+    }
+  }
+  const abandoned = new Set<number>();
+  for (const [node, branch] of branches) {
+    // Pre-invalidation DraftEdited could remove the task without marking
+    // those executions superseded. Ordinary edits use the Run's live set.
+    const removal = removedAt.get(node);
+    if (removal !== undefined) branch.active = branch.active.filter(({ id }) => {
+      if ((starts.get(id)?.sequence ?? Infinity) >= removal) return true;
+      superseded.add(id);
+      return false;
+    });
+    if (!branch.cuts.size) continue;
+    // In reverse order only the earliest cut so far matters. Never test
+    // every input against every edit on a long, repeatedly edited node.
+    const rows = index.byNode.get(node) ?? [];
+    let from = Infinity;
+    for (let i = rows.length - 1; i >= 0; i--) {
+      const event = rows[i];
+      if (event.sequence >= from && (event.target ?? event.node) === node) abandoned.add(event.sequence);
+      from = Math.min(from, branch.cuts.get(event) ?? Infinity);
+    }
+  }
+  // Only pending input and explicit claims on this lineage cross the
+  // first dispatch. An edit's next-Started fallback is not such a claim.
+  for (const start of starts.values()) {
+    const { id, node } = start.execution!;
+    if (!node || retired.has(id) || (superseded.has(id) && !prefixes.has(id))) continue;
+    const branch = nodeBranch(node);
+    branch.fresh = Math.min(branch.fresh, start.sequence);
+    for (const sequence of start.message_sequences ?? []) branch.claimed.add(sequence);
+  }
+  const executions: ConversationExecution[] = [];
+  for (const execution of state.executions) {
+    const { id, node } = execution;
+    const branch = branches.get(node)!;
+    let visible: ConversationExecution = execution;
+    if (superseded.has(id)) {
+      const prefix = prefixes.get(id);
+      if (!prefix?.end) continue;
+      // Session equality alone cannot establish a writer. Require a later
+      // dispatch on the same uninterrupted branch. Rust verifies the row.
+      const writer = branch.active.at(-1);
+      const source = starts.get(id);
+      const resumed = writer && starts.get(writer.id);
+      const writable = !!writer && !!execution.sessionId?.trim() && writer.sessionId === execution.sessionId &&
+        prefix.order >= branch.sessionStart && prefix.order < order.get(writer.id)!.position &&
+        !("writer_execution_id" in prefix.edit) && state.nodes[node]?.editExecutionId === undefined &&
+        source?.execution?.node === node && resumed?.execution?.node === node &&
+        source.sequence < prefix.edit.sequence && resumed.sequence > prefix.edit.sequence;
+      const inputs = index.steers.get(id) ?? [];
+      visible = { ...execution, historyEndOffset: prefix.end, historyReadOnly: !writable,
+        retainedSteerSequences: new Set(inputs.filter(event => keep(node, event)).map(event => event.sequence)) };
+    }
+    branch.executions.push(visible);
+    executions.push(visible);
+  }
+
+  function keep(node: string, event: GraphEvent) {
+    const branch = branches.get(node);
+    if (!branch) return true;
+    const target = event.target ?? event.node;
+    if (target && target !== node) return false;
+    if (event.sequence < (removedAt.get(node) ?? -Infinity)) return false;
+    // A later Steer may overtake the edited Follow-up. Before Rust recorded
+    // the receipt set, only the bounded log can prove delivery.
+    if (event.type === "steered" && event.execution_id && superseded.has(event.execution_id)) {
+      const prefix = prefixes.get(event.execution_id);
+      if (!prefix || (!prefix.end && (prefix.edit.first_turn || prefix.edit.from_output_offset !== undefined ||
+          prefix.retained || event.request_id))) return false;
+      if (prefix.end) return event.sequence < prefix.before && (!prefix.retained || prefix.retained.has(event.sequence));
+    }
+    if (event.sequence < branch.fresh && branch.fresh !== Infinity && !branch.claimed.has(event.sequence) &&
+        ["conversation_edited", "invalidated", "node_messaged", "steered"].includes(event.type)) return false;
+    return !abandoned.has(event.sequence);
+  }
+  function input(event: GraphEvent, serial: boolean, scope?: string) {
+    const { type } = event;
+    if (type !== "steered" && type !== "node_messaged" && type !== "invalidated" &&
+        type !== "conversation_edited" && type !== "merger_continued") return;
+    const id = index.executionId(state.nodes, event);
+    const merger = id ? mergers.get(id) : undefined;
+    const task = id ? order.get(id) : undefined;
+    const owner = merger ?? task;
+    const node = event.target ?? event.node ?? owner?.node;
+    if (!node || (scope && scope !== node) || (id && (owner?.node !== node || (merger && task)))) return;
+    if (merger) return type === "steered" || type === "merger_continued" ? "merger" : undefined;
+    if (id && superseded.has(id) && !prefixes.has(id)) return;
+    if (type === "steered") {
+      if (!id && (!serial || event.request_id)) return;
+    } else if (type === "node_messaged" || (type === "invalidated" && event.human)) {
+      if (!serial && !graph.has(node)) return;
+      if (serial && type === "invalidated" && !event.instruction && !event.images?.length) return;
+    } else if (type === "conversation_edited" && !event.first_turn) {
+      if (!branches.get(node)?.cuts.has(event)) return;
+      if (!event.instruction && !event.images?.length) return;
+      if (!serial && (!event.nodes?.includes(node) || !order.has(event.from_execution_id ?? ""))) return;
+    } else return;
+    return keep(node, event) ? "node" : undefined;
+  }
+  return { index, order, executions, keep, input, prefixes, mergers, byNode: branches };
 }
 
 export function nodeConversationExecutions(state: Snapshot, node: string): ConversationExecution[] {
-  const superseded = new Set(state.supersededExecutionIds);
-  const currentSession = activeNodeExecutions(state, node).at(-1)?.sessionId;
-  const prefixes = nodePrefixes(state, node);
-  return state.executions.flatMap((execution): ConversationExecution[] => {
-    if (execution.node !== node) return [];
-    if (!superseded.has(execution.id)) return [execution];
-    const prefix = prefixes.get(execution.id);
-    if (!prefix?.end) return [];
-    return [{ ...execution, historyEndOffset: prefix.end, retainedSteerSequences: prefix.retained,
-      historyReadOnly: currentSession !== undefined && execution.sessionId !== currentSession }];
-  });
-}
-
-export function activeNodeExecutions(state: Snapshot, node: string) {
-  const superseded = new Set(state.supersededExecutionIds ?? []);
-  return state.executions.filter((execution) => execution.node === node && !superseded.has(execution.id));
+  return indexConversationBranch(state).byNode.get(node)?.executions.slice() ?? [];
 }
 
 /** Legacy rows have no request or event reference. An anonymous occurrence
@@ -438,10 +546,10 @@ function claimLegacyTurns(locals: ChatMessage[], events: readonly GraphEvent[], 
 /** Request and sequence lookups are independent of text and submission order.
  * Only genuinely anonymous copies enter legacy matching. */
 export function claimRecordedTurns(localRemaining: ChatMessage[], events: readonly GraphEvent[],
-  executionOf = (event: GraphEvent) => event.execution_id): Map<number, ChatMessage> {
+  executionOf = (event: GraphEvent) => event.execution_id, index = indexExecutionEvents(events)): Map<number, ChatMessage> {
   const matched = new Map<number, ChatMessage>();
   if (!localRemaining.length) return matched;
-  const lookup = recordedMessageLookup(events, executionOf);
+  const eligible = new Set(events);
   const legacy: ChatMessage[] = [];
   const claimed = new Set<ChatMessage>();
   for (const message of localRemaining) {
@@ -450,8 +558,8 @@ export function claimRecordedTurns(localRemaining: ChatMessage[], events: readon
       legacy.push(message);
       continue;
     }
-    const event = lookup(message);
-    if (!event) continue;
+    const event = index.lookup(message, executionOf);
+    if (!event || !eligible.has(event)) continue;
     // A rehydrated sequence and its optimistic copy can overlap. Consume
     // both, but only transplant metadata from the exact request.
     claimed.add(message);

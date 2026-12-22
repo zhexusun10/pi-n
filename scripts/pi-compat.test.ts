@@ -454,7 +454,8 @@ test('reasoning drops use Pi’s active branch at successful message_end without
 
 test('RPC queue handling leaves independent Pi agents and their abort polling untouched', async t => {
   const agent = new Agent({ streamFn: () => { throw new Error('no model calls'); } });
-  const methods = () => [agent.prompt, agent.steer, agent.followUp, agent['createLoopConfig']];
+  const methods = () => [agent.prompt, agent.continue, agent.steer, agent.followUp,
+    agent.clearSteeringQueue, agent.clearFollowUpQueue, agent['createLoopConfig']];
   const native = methods();
   const { createHarness: createSdkHarness } = await import('../pi/packages/coding-agent/test/suite/harness.ts');
   const sdk = await createSdkHarness();
@@ -4073,6 +4074,13 @@ test('a shared frozen object in both Pi lanes is two occurrences, not a follow-u
       assert.equal(agent.hasQueuedMessages(), false);
     }
   }
+  const { fauxAssistantMessage } = await import('../pi/packages/ai/src/index.ts');
+  await session.bindExtensions({ mode: 'rpc' });
+  h.setResponses([fauxAssistantMessage('first'), fauxAssistantMessage('last')]);
+  agent.steer(user);
+  agent.followUp(user);
+  await session.prompt('opening', { source: 'rpc' });
+  assert.equal(session.messages.filter(message => message === user).length, 2, 'ordinary SDK references are not copied');
 });
 
 async function holdQueueTurn(t: TestContext, h: import('./fixtures/pi-session.ts').Harness, custom = false) {
@@ -4129,6 +4137,417 @@ test('selective queue edits count only displayed submissions across arbitrary la
   }
   finish.resolve();
   await run;
+});
+
+test('reposting a displayed object through Agent does not create a second label or receipt', async t => {
+  const { createHarness } = await import('./fixtures/pi-session.ts');
+  const h = await createHarness({ host: { transport: 'mailbox' }, extensionFactories: [rpcQueueExtension] });
+  t.after(h.cleanup);
+  const { session } = h, { agent } = session;
+  await session.bindExtensions({ mode: 'rpc' });
+  const { run, finish } = await holdQueueTurn(t, h);
+  const first = '12345678-1234-4123-8123-123456789abc', second = '12345678-1234-4123-8123-123456789abd';
+  for (const lane of ['steer', 'followUp'] as const) {
+    await session.prompt(queueFrame('original', first), queueOptions(lane));
+    const [original] = agent.peekQueuedMessages();
+    await session.prompt(queueFrame('other', second), queueOptions(lane));
+    agent[lane](original);
+    await session.prompt(mailboxFrame({ kind: 'withdraw', requestId: second }), { source: 'rpc' });
+    assert.deepEqual([session.getSteeringMessages(), session.getFollowUpMessages()],
+      lane === 'steer' ? [['original'], []] : [[], ['original']]);
+    const remaining = agent.peekQueuedMessages();
+    assert.equal(remaining.length, 2);
+    assert.ok(remaining.every(item => item === original));
+    const cleared = session.clearQueue();
+    assert.deepEqual('messages' in cleared && cleared.messages,
+      [first, undefined].map(requestId => ({ requestId, text: 'original', images: [] })));
+  }
+  finish.resolve();
+  await run;
+});
+
+// Check the actual turn, not just clearQueue's inventory. Pi rewrites user
+// objects in place; keep a live event snapshot as well as both history views.
+async function queueOccurrences(t: TestContext, planner: boolean) {
+  const { createHarness } = await import('./fixtures/pi-session.ts');
+  const { fauxAssistantMessage, contentText } = await import('../pi/packages/ai/src/index.ts');
+  const root = mkdtempSync(join(tmpdir(), 'pi-n-occurrences-'));
+  const previous = process.env.PI_N_MODE;
+  process.env.PI_N_MODE = planner ? 'planner' : 'node';
+  t.after(() => {
+    if (previous === undefined) delete process.env.PI_N_MODE; else process.env.PI_N_MODE = previous;
+    rmSync(root, { recursive: true, force: true });
+  });
+  const fake = { piNRequestId: 'forged', piNPlannerSteerId: 'forged' };
+  const stamps = (message: object) => [
+    'piNPlannerSteerId' in message ? message.piNPlannerSteerId : undefined, 'piNRequestId' in message,
+  ];
+  const starts: unknown[] = [];
+  let atEnd: (() => Promise<void>) | undefined;
+  let edits = 0;
+  const h = await createHarness({ sessionManager: SessionManager.create(root, root), host: { transport: 'mailbox' },
+    extensionFactories: [rpcQueueExtension, createWorkspacePolicy(), pi => {
+      pi.on('input', ({ text }) => text === 'opening' ? undefined : { action: 'transform', text: 'same' });
+      pi.on('message_start', ({ message }) => {
+        if (message.role !== 'user') return;
+        starts.push(stamps(message));
+        Object.assign(message, fake);
+      });
+      pi.on('message_end', ({ message }) => {
+        if (message.role !== 'user') return;
+        const content = Array.isArray(message.content) ? message.content.map(part =>
+          part.type === 'text' ? { ...part, text: 'edited' } : part) : 'edited';
+        return { message: Object.freeze({ ...message, content, ...fake, edit: ++edits }) };
+      });
+      pi.on('agent_end', async () => {
+        const once = atEnd;
+        atEnd = undefined;
+        await once?.();
+      });
+    }] });
+  const { session } = h, { agent } = session;
+  function listen() {
+    const pairs: unknown[] = [];
+    session.subscribe(event => {
+      if ((event.type === 'message_start' || event.type === 'message_end') && event.message.role === 'user') {
+        pairs.push([event.type, 'piNRequestId' in event ? event.piNRequestId : undefined, ...stamps(event.message)]);
+      }
+    });
+    return pairs;
+  }
+  const before = listen();
+  await session.bindExtensions({ mode: 'rpc' });
+  const after = listen();
+  const ready = Promise.withResolvers<void>(), finish = Promise.withResolvers<void>();
+  t.after(() => { finish.resolve(); h.cleanup(); });
+  const requests: unknown[] = [];
+  h.setResponses(Array.from({ length: 5 }, () => async ({ messages }) => {
+    requests.push(messages.flatMap(m => m.role === 'user'
+      ? [[m.content, 'edit' in m && m.edit, ...stamps(m)]] : []));
+    if (requests.length === 1) { ready.resolve(); await finish.promise; }
+    return fauxAssistantMessage('done');
+  }));
+  const run = session.prompt('opening', { source: 'rpc' });
+  await ready.promise;
+  const post = (id: string, lane: 'steer' | 'followUp', images?: Parameters<AgentSession['steer']>[1]) =>
+    session.prompt(queueFrame('different ' + id, id, { planner }), { ...queueOptions(lane), images });
+  const action = (kind: 'withdraw' | 'send', requestId: string) =>
+    session.prompt(mailboxFrame({ kind, requestId }), { source: 'rpc' });
+  function verify(delivered: (string | undefined)[], sizes: number[]) {
+    const expected = [undefined, ...delivered];
+    const pairs = expected.flatMap(id => ['message_start', 'message_end'].map(type =>
+      [type, id, planner ? id : undefined, false]));
+    const stored = expected.map((id, i) => ['edited', i + 1, planner ? id : undefined, false]);
+    const [live, disk] = [h.sessionManager.getBranch(), loadEntriesFromFile(h.sessionManager.getSessionFile()!)].map(entries =>
+      entries.flatMap(e => e.type === 'message' && e.message.role === 'user'
+        ? [[contentText(e.message.content), 'edit' in e.message && e.message.edit, ...stamps(e.message)]] : []));
+    assert.deepEqual(before, pairs);
+    assert.deepEqual(after, pairs);
+    assert.deepEqual(starts, expected.map(id => [planner ? id : undefined, false]));
+    assert.deepEqual(live, stored);
+    assert.deepEqual(disk, stored);
+    const users = session.messages.filter(m => m.role === 'user');
+    assert.deepEqual(requests, sizes.map(size => users.slice(0, size).map((m, i) => [m.content, i + 1, undefined, false])));
+    assert.equal(agent.hasQueuedMessages(), false);
+    assert.equal(session.pendingMessageCount, 0);
+    return users;
+  }
+  return { session, agent, post, action, finish: () => { finish.resolve(); return run; }, verify,
+    onEnd(callback: () => Promise<void>) { atEnd = callback; } };
+}
+
+for (const planner of [false, true]) {
+  const first = '12345678-1234-4123-8123-123456789abc', second = '12345678-1234-4123-8123-123456789abd';
+  test(`RPC queue occurrences deliver only the original in each lane (planner: ${planner})`, { timeout: 10000 }, async t => {
+    const { session, agent, post, finish, verify } = await queueOccurrences(t, planner);
+    const image = { type: 'image' as const, mimeType: 'image/PNG',
+      data: readFileSync(new URL('../src-tauri/icons/32x32.png', import.meta.url)).toString('base64') };
+    await post(first, 'followUp', [image]);
+    const [later] = agent.peekQueuedMessages();
+    agent.followUp(later);
+    agent.steer(later); // Raw reuse runs *before* the rightful occurrence.
+    await post(second, 'steer');
+    const [, early] = agent.peekQueuedMessages();
+    agent.steer(early);
+    assert.deepEqual(agent.peekQueuedMessages().map(item => item === later ? 1 : item === early ? 2 : 0), [1, 2, 2]);
+    const labels: string[][] = [], updates: string[][] = [], steering: string[][] = [];
+    let reposted = false;
+    session.subscribe(event => {
+      if (event.type === 'message_start' && event.message.role === 'user') steering.push([...session.getSteeringMessages()]);
+      if (!reposted && event.type === 'message_start' && event.message === early) {
+        reposted = true;
+        agent.followUp(early);
+      }
+      if (event.type === 'turn_start') labels.push([...session.getFollowUpMessages()]);
+      if (event.type === 'queue_update' && agent.hasQueuedMessages()) updates.push([...event.followUp]);
+    });
+    await finish();
+    const users = verify([undefined, second, undefined, first, undefined, undefined], [1, 4, 7]);
+    assert.equal(users[2], early);
+    assert.equal(users[4], later);
+    assert.deepEqual(users.map(m => Array.isArray(m.content) && m.content.find(p => p.type === 'image')?.mimeType),
+      [undefined, 'image/PNG', undefined, undefined, 'image/png', 'image/PNG', undefined]);
+    assert.deepEqual(steering, [['same'], [], [], [], [], []], 'the preceding raw alias has no label to consume');
+    assert.deepEqual(labels, [['same'], ['same']]);
+    assert.ok(updates.length > 0 && updates.every(lane => lane.length === 1 && lane[0] === 'same'));
+  });
+
+  test(`RPC queue occurrences revoke withdrawn, cleared and sent objects (planner: ${planner})`, { timeout: 10000 }, async t => {
+    const { session, agent, post, action, finish, verify } = await queueOccurrences(t, planner);
+    await post(first, 'steer');
+    const [withdrawn] = agent.peekQueuedMessages();
+    await action('withdraw', first);
+    await post(second, 'steer');
+    const [cleared] = agent.peekQueuedMessages();
+    assert.deepEqual(session.clearQueue().steering, ['same']);
+    const selected = '12345678-1234-4123-8123-123456789abe';
+    await post(selected, 'followUp');
+    const [sent] = agent.peekQueuedMessages();
+    agent.steer(withdrawn);
+    agent.steer(cleared);
+    agent.followUp(sent);
+    agent.signal!.addEventListener('abort', () => { void finish(); }, { once: true });
+    await action('send', selected);
+    await finish();
+    verify([selected, undefined, undefined, undefined], [1, 2, 4, 5]);
+    await assert.rejects(action('send', selected), /no longer queued/);
+  });
+
+  test(`RPC queue occurrences reject late acknowledgements of same-lane reuses (planner: ${planner})`, { timeout: 10000 }, async t => {
+    const { session, agent, post, action, finish, verify } = await queueOccurrences(t, planner);
+    const stop = session.subscribe(event => {
+      if (event.type !== 'queue_update') return;
+      stop();
+      // Between Pi's synchronous enqueue and its async preflight receipt.
+      queueMicrotask(() => {
+        const [item] = agent.peekQueuedMessages();
+        agent.clearSteeringQueue();
+        agent.steer(item);
+      });
+    });
+    await post(first, 'steer');
+    assert.equal(someUnreadSteer(agent, () => true), false);
+    await assert.rejects(action('withdraw', first), /no longer queued/);
+    await post(second, 'steer');
+    const [, original] = agent.peekQueuedMessages();
+    agent.steer(original);
+    session.setSteeringMode('one-at-a-time');
+    const unread: boolean[] = [];
+    session.subscribe(event => {
+      if (event.type === 'turn_start') unread.push(someUnreadSteer(agent, item => item === original));
+    });
+    await finish();
+    verify([undefined, second, undefined], [1, 2, 3, 4]);
+    assert.deepEqual(unread, [true, false, false], 'the raw tail cannot revive the drained label');
+  });
+
+  test(`RPC queue occurrences isolate prepended Agent turn updates (planner: ${planner})`, { timeout: 10000 }, async t => {
+    const { agent, post, finish, verify } = await queueOccurrences(t, planner);
+    await post(first, 'steer');
+    const [original] = agent.peekQueuedMessages();
+    agent.steer(original);
+    await post(second, 'followUp');
+    // Agent emits a prepared prefix before the already drained batch. Reuse
+    // the very same object there, then again after the original was consumed.
+    const prepare = agent.prepareNextTurnWithContext!;
+    agent.prepareNextTurnWithContext = async (...args) => {
+      const next = await prepare(...args);
+      const messages = [...(next?.messages ?? []), original];
+      Object.freeze(messages);
+      return { ...next, messages };
+    };
+    await finish();
+    const users = verify([undefined, first, undefined, undefined, second], [1, 4, 6]);
+    assert.equal(users[2], original);
+  });
+
+  test(`RPC queue occurrences ignore a raw repost on failed label publication (planner: ${planner})`, { timeout: 10000 }, async t => {
+    const { session, agent, post, finish, verify } = await queueOccurrences(t, planner);
+    await post(first, 'steer');
+    const [original] = agent.peekQueuedMessages();
+    const stop = session.subscribe(event => {
+      if (event.type !== 'queue_update') return;
+      stop();
+      agent.steer(original);
+      throw new Error('listener failed before enqueue');
+    });
+    await assert.rejects(post(second, 'steer'), /listener failed before enqueue/);
+    const labels = [...session.getSteeringMessages()];
+    await finish();
+    verify([first, undefined], [1, 3]);
+    assert.deepEqual(labels, ['same']);
+  });
+
+  test(`RPC queue occurrences survive native continuation and stale Agent prompts (planner: ${planner})`, { timeout: 10000 }, async t => {
+    // agent_end submissions go through Agent.continue's own initial drain,
+    // outside either of the normal polling callbacks.
+    let original!: Parameters<Agent['steer']>[0];
+    const { agent, post, finish, verify, onEnd } = await queueOccurrences(t, planner);
+    onEnd(async () => {
+      await post(first, 'followUp');
+      [original] = agent.peekQueuedMessages();
+      agent.followUp(original);
+    });
+    await finish();
+    agent.steer(original);
+    await agent.continue();
+    const inputs = [original, original];
+    Object.freeze(inputs);
+    await agent.prompt(inputs);
+    await agent.prompt(original);
+    verify([first, undefined, undefined, undefined, undefined, undefined], [1, 3, 4, 6, 7]);
+  });
+}
+
+test('raw queue posts cannot consume equal SDK labels before the labelled message starts', { timeout: 10000 }, async t => {
+  const { session, agent, finish, verify } = await queueOccurrences(t, false);
+  await session.followUp('later');
+  const [later] = agent.peekQueuedMessages();
+  agent.steer({ role: 'user', content: 'same', timestamp: 1 });
+  const seen: string[][] = [];
+  let turns = 0;
+  const prepare = agent.prepareNextTurnWithContext!;
+  agent.prepareNextTurnWithContext = async (...args) => {
+    if (++turns === 2) await session.steer('new'); // after the follow-up drained
+    return prepare(...args);
+  };
+  session.subscribe(event => {
+    if (event.type === 'message_start' && event.message.role === 'user') {
+      seen.push([...session.getSteeringMessages(), '|', ...session.getFollowUpMessages()]);
+    }
+  });
+  await finish();
+  assert.equal(session.messages.filter(message => message === later).length, 1);
+  assert.deepEqual(seen, [['|', 'same'], ['same', '|'], ['|']]);
+  verify([undefined, undefined, undefined], [1, 2, 3, 4]);
+});
+
+test('raw queue reuses of a detached occurrence cannot rewrite that earlier branch entry', { timeout: 10000 }, async t => {
+  const { session, agent, post, finish, verify } = await queueOccurrences(t, true);
+  const id = '12345678-1234-4123-8123-123456789abc';
+  await post(id, 'followUp');
+  const [original] = agent.peekQueuedMessages();
+  agent.steer(original);
+  const stop = session.subscribe(event => {
+    if (event.type !== 'message_end' || event.message.role !== 'user') return;
+    stop();
+    agent.steer(event.message);
+  });
+  await finish();
+  verify([undefined, undefined, id], [1, 2, 3, 4]);
+});
+
+test('raw queue reuse of an unmarked SDK prompt cannot edit the saved opening', { timeout: 10000 }, async t => {
+  const { agent, finish, verify } = await queueOccurrences(t, false);
+  await finish();
+  await agent.prompt('plain SDK input'); // Pi constructs this user inside Agent.prompt.
+  const original = agent.state.messages.findLast(message => message.role === 'user')!;
+  agent.followUp(original);
+  await agent.continue();
+  const users = verify([undefined, undefined], [1, 2, 3]);
+  assert.equal(users[1], original);
+  assert.notEqual(users[2], original);
+});
+
+test('a raw post to another host cannot import a pending Planner queue receipt', { timeout: 10000 }, async t => {
+  const { createHarness } = await import('./fixtures/pi-session.ts');
+  const { fauxAssistantMessage, contentText } = await import('../pi/packages/ai/src/index.ts');
+  const { agent, post, finish, verify } = await queueOccurrences(t, true);
+  const id = '12345678-1234-4123-8123-123456789abc';
+  await post(id, 'followUp');
+  const [original] = agent.peekQueuedMessages();
+  const sibling = await createHarness({ host: { transport: 'rpc' } });
+  t.after(sibling.cleanup);
+  await sibling.session.bindExtensions({ mode: 'rpc' });
+  const requests: unknown[] = [];
+  sibling.setResponses(['first', 'second'].map(reply => ({ messages }) => {
+    requests.push(messages.flatMap(m => m.role === 'user' ? [[contentText(m.content), 'piNPlannerSteerId' in m]] : []));
+    return fauxAssistantMessage(reply);
+  }));
+  await sibling.session.agent.prompt(original);
+  await finish();
+  verify([id], [1, 2]);
+  await sibling.session.agent.prompt('later');
+  assert.deepEqual(requests, [[['same', false]], [['same', false], ['later', false]]]);
+  for (const type of ['message_start', 'message_end'] as const) {
+    const [raw] = sibling.eventsOfType(type).filter(event => event.message.role === 'user');
+    assert.ok(!('piNRequestId' in raw));
+    assert.ok(!('piNPlannerSteerId' in raw.message));
+  }
+  for (const entry of sibling.sessionManager.getBranch()) {
+    if (entry.type === 'message') assert.ok(!('piNPlannerSteerId' in entry.message));
+  }
+});
+
+test('Planner queue occurrences stay unique across Agent clears, branch extraction and public continue', { timeout: 10000 }, async t => {
+  const { createHarness } = await import('./fixtures/pi-session.ts');
+  const { fauxAssistantMessage } = await import('../pi/packages/ai/src/index.ts');
+  const { session, agent, post, action, finish, verify } = await queueOccurrences(t, true);
+  const [first, second, kept] = [1, 2, 3].map(n => `12345678-1234-4123-8123-123456789ab${n}`);
+  await post(first, 'followUp');
+  const [later] = agent.peekQueuedMessages();
+  agent.clearFollowUpQueue();
+  agent.followUp(later);
+  await assert.rejects(action('withdraw', first), /no longer queued/);
+  await post(second, 'steer');
+  const [early] = agent.peekQueuedMessages();
+  agent.clearAllQueues();
+  assert.deepEqual(session.clearQueue(), { steering: [], followUp: [], messages: [] });
+  await post(kept, 'followUp');
+  const [original] = agent.peekQueuedMessages();
+  agent.steer(early);
+  agent.steer(later);
+  agent.steer(original);
+  agent.followUp(original);
+  await assert.rejects(action('send', second), /no longer queued/);
+  session.setFollowUpMode('one-at-a-time');
+  await finish();
+  verify([undefined, undefined, undefined, kept, undefined], [1, 4, 5, 6]);
+
+  // Cut off the last raw occurrence, reopen the actual file and reuse the
+  // restored object directly. A new host has no in-memory delivery marks.
+  const source = session.sessionManager.getSessionFile()!;
+  const bytes = readFileSync(source);
+  const replies = session.sessionManager.getBranch().filter(e => e.type === 'message' && e.message.role === 'assistant');
+  const file = session.sessionManager.createBranchedSession(replies.at(-2)!.id)!;
+  const sessionManager = SessionManager.open(file);
+  const resumed = await createHarness({ sessionManager, host: { transport: 'mailbox' },
+    extensionFactories: [rpcQueueExtension, createWorkspacePolicy(), pi => {
+      pi.on('message_end', ({ message }) => {
+        if (message.role === 'user') return { message: { ...message, repost: true } };
+      });
+    }] });
+  t.after(resumed.cleanup);
+  const next = resumed.session.agent;
+  next.state.messages = sessionManager.buildSessionContext().messages;
+  const restored = next.state.messages.findLast(m => m.role === 'user')!;
+  assert.equal('piNPlannerSteerId' in restored && restored.piNPlannerSteerId, kept);
+  await resumed.session.bindExtensions({ mode: 'rpc' });
+  next.followUp(restored);
+  next.followUp(restored);
+  next.followUp(next.state.messages.find(m => m.role === 'user')!); // untagged opening, also shared with the branch
+  next.steer(restored);
+  await resumed.session.bindExtensions({ mode: 'print' });
+  assert.deepEqual([next.steeringMode, next.followUpMode], ['one-at-a-time', 'one-at-a-time']);
+  const requests: number[] = [];
+  resumed.setResponses([1, 2, 3, 4].map(() => ({ messages }) => {
+    requests.push(messages.filter(m => m.role === 'user' && !('piNPlannerSteerId' in m) && !('piNRequestId' in m)).length);
+    return fauxAssistantMessage('resumed');
+  }));
+  await next.continue();
+  assert.deepEqual(requests, [6, 7, 8, 9]);
+  for (const type of ['message_start', 'message_end'] as const) {
+    const users = resumed.eventsOfType(type).filter(e => e.message.role === 'user');
+    assert.equal(users.length, 4);
+    assert.ok(users.every(e => !('piNRequestId' in e) && !('piNPlannerSteerId' in e.message)));
+  }
+  for (const entries of [sessionManager.getBranch(), loadEntriesFromFile(file)]) {
+    const users = entries.flatMap(e => e.type === 'message' && e.message.role === 'user' ? [e.message] : []);
+    assert.deepEqual(users.map(m => 'piNPlannerSteerId' in m ? m.piNPlannerSteerId : undefined),
+      [undefined, undefined, undefined, undefined, kept, undefined, undefined, undefined, undefined]);
+    assert.deepEqual(users.map(m => 'repost' in m), [false, false, false, false, false, true, true, true, true]);
+  }
+  assert.deepEqual(readFileSync(source), bytes);
 });
 
 test('reentrant queue updates cannot claim another input or hide its pending label', { timeout: 5_000 }, async t => {
@@ -4470,7 +4889,7 @@ test('the mailbox tags rewritten user events without replacing Pi class methods'
   const { fauxAssistantMessage } = await import('../pi/packages/ai/src/index.ts');
   const methods = () => {
     const { prompt, subscribe, steer, followUp, clearQueue } = AgentSession.prototype;
-    return { prompt, subscribe, steer, followUp, clearQueue,
+    return { prompt, subscribe, steer, followUp, clearQueue, emit: AgentSession.prototype['_emit'],
       start: AgentSession.prototype['_startRun'], queueSteer: AgentSession.prototype['_queueSteer'],
       queueFollowUp: AgentSession.prototype['_queueFollowUp'] };
   };

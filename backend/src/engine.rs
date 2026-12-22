@@ -20,10 +20,9 @@ use std::{
 #[cfg(feature = "fixture")]
 use std::process::Command;
 #[cfg(not(feature = "fixture"))]
-use std::{
-    hash::{Hash, Hasher},
-    process::Child,
-};
+use std::process::Child;
+#[cfg(not(feature = "fixture"))]
+use crate::session_branch::{session_stamp, SessionStamp};
 
 pub mod composer;
 #[cfg(not(feature = "fixture"))]
@@ -101,7 +100,7 @@ impl Worker for WarmNode {
 }
 
 #[cfg(not(feature = "fixture"))]
-static WARM_NODE: OnceLock<Pool<(NodeKey, u64), WarmNode>> = OnceLock::new();
+static WARM_NODE: OnceLock<Pool<(NodeKey, SessionStamp), WarmNode>> = OnceLock::new();
 #[cfg(not(feature = "fixture"))]
 static PREWARM_SHUTTING_DOWN: AtomicBool = AtomicBool::new(false);
 #[cfg(not(feature = "fixture"))]
@@ -233,36 +232,12 @@ pub fn invalidate_prepared_processes() {
 }
 
 #[cfg(not(feature = "fixture"))]
-fn node_session_file(session_dir: &Path, session_id: &str) -> Result<PathBuf, String> {
-    let suffix = format!("_{session_id}.jsonl");
-    let files: Vec<_> = fs::read_dir(session_dir)
-        .map_err(|e| e.to_string())?
-        .filter_map(Result::ok)
-        .filter(|entry| entry.file_name().to_string_lossy().ends_with(&suffix))
-        .collect();
-    if files.len() != 1 {
-        return Err("Node session file is missing or ambiguous".into());
-    }
-    Ok(files[0].path())
-}
-
-#[cfg(not(feature = "fixture"))]
-fn session_hash(bytes: &[u8]) -> u64 {
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    bytes.hash(&mut hasher);
-    hasher.finish()
-}
-
-#[cfg(not(feature = "fixture"))]
 fn startup_session_hash(
-    before: &[u8],
-    after: &[u8],
-    model: &str,
-    thinking: &str,
-) -> Result<u64, String> {
-    let appended = after
-        .strip_prefix(before)
-        .ok_or("Node session changed during prewarm")?;
+    key: &NodeKey,
+    before: SessionStamp,
+) -> Result<SessionStamp, String> {
+    let (after, appended) = session_stamp(&key.1, &key.2, &key.0, Some(before))?;
+    let (model, thinking) = (key.3.as_str(), key.4.as_str());
     let changes: Vec<Value> = appended
         .split(|byte| *byte == b'\n')
         .filter(|line| !line.is_empty())
@@ -301,7 +276,7 @@ fn startup_session_hash(
     {
         return Err("Node session had unexpected changes during prewarm".into());
     }
-    Ok(session_hash(after))
+    Ok(after)
 }
 
 #[cfg(not(feature = "fixture"))]
@@ -310,7 +285,7 @@ fn node_key(
     cwd: &Path,
     session_dir: &Path,
     session_id: &str,
-) -> Result<(NodeKey, u64), String> {
+) -> Result<(NodeKey, SessionStamp), String> {
     if config.environment.is_some() {
         return Err("Managed views require a fresh, exact environment binding".into());
     }
@@ -320,20 +295,18 @@ fn node_key(
     if !crate::path_identity::same_path(&cwd, &repo) {
         return Err("Only source-checkout nodes can be prewarmed".into());
     }
-    let session_dir = session_dir.canonicalize().map_err(|e| e.to_string())?;
-    let bytes =
-        fs::read(node_session_file(&session_dir, session_id)?).map_err(|e| e.to_string())?;
+    let (stamp, _) = session_stamp(session_dir, session_id, &cwd, None)?;
     let model = PiModelConfig::resolve(PiRole::NodeAgent, config);
     Ok((
         (
             cwd,
-            session_dir,
+            session_dir.to_owned(),
             session_id.into(),
             model.model,
             model.thinking.unwrap_or_default(),
             config.repository.clone(),
         ),
-        session_hash(&bytes),
+        stamp,
     ))
 }
 
@@ -365,14 +338,13 @@ pub fn warm_node(config: Config, cwd: PathBuf, session_dir: PathBuf, session_id:
 fn prepare_warm_node(
     config: &Config,
     key: NodeKey,
-    initial_hash: u64,
+    initial_hash: SessionStamp,
     ticket: &Ticket,
-) -> Result<((NodeKey, u64), WarmNode), String> {
+) -> Result<((NodeKey, SessionStamp), WarmNode), String> {
     if PREWARM_SHUTTING_DOWN.load(Ordering::SeqCst) || ticket.cancelled() {
         return Err("Backend prewarm stopped".into());
     }
     crate::workspace::validate_binding(Path::new(&config.repository))?;
-    let session_file = node_session_file(&key.1, &key.2)?;
     let mut command = crate::native::command(PiRole::NodeAgent, &key.0, &key.0)?;
     command.args([
         "--mode",
@@ -416,8 +388,7 @@ fn prepare_warm_node(
     let access = process_control::session_access(session)?;
     let gate = access.lock().map_err(|error| error.to_string())?;
     process_control::check_session_prewarm_start(session)?;
-    let before = fs::read(&session_file).map_err(|e| e.to_string())?;
-    if ticket.cancelled() || session_hash(&before) != initial_hash {
+    if ticket.cancelled() || session_stamp(&key.1, &key.2, &key.0, None)?.0 != initial_hash {
         return Err("Node session changed before prewarm".into());
     }
     let process = ReadyProcess::start_with_spawn(
@@ -434,8 +405,7 @@ fn prepare_warm_node(
             spawned
         },
     )?;
-    let after = fs::read(&session_file).map_err(|error| error.to_string())?;
-    let hash = startup_session_hash(&before, &after, &key.3, &key.4)?;
+    let hash = startup_session_hash(&key, initial_hash)?;
     if PREWARM_SHUTTING_DOWN.load(Ordering::SeqCst) || ticket.cancelled() {
         return Err("Backend prewarm stopped".into());
     }
@@ -479,157 +449,275 @@ fn claim_warm_node(
     })
 }
 
-pub(crate) struct PendingRpcReply {
+struct PendingRpcReply {
     tx: Option<mpsc::Sender<Result<Value, String>>>,
     expires_at: Option<Instant>,
 }
 
-impl PendingRpcReply {
-    pub(crate) fn channel(tx: mpsc::Sender<Result<Value, String>>) -> Self {
-        Self {
-            tx: Some(tx),
-            expires_at: None,
+type RpcReplies = HashMap<Arc<str>, PendingRpcReply>;
+type PendingRpcReplies = Arc<Mutex<RpcReplies>>;
+
+/// A reservation pins idle handoff, not the pipe. Forced shutdown must
+/// revoke unsent slots and close stdin even if a caller never returns.
+struct RpcLease {
+    rpc: std::sync::Weak<NodeRpc>,
+    id: Arc<str>,
+}
+
+impl RpcLease {
+    // A resumed host can reuse both its pending map and a request ID. Text
+    // equality routes replies; only the original key owns enqueue and rollback.
+    fn reply<'a>(&self, pending: &'a mut RpcReplies) -> Option<&'a mut PendingRpcReply> {
+        let (id, _) = pending.get_key_value(&self.id)?;
+        if !Arc::ptr_eq(id, &self.id) {
+            return None;
+        }
+        pending.get_mut(&self.id)
+    }
+
+    fn rpc(&self) -> Result<Arc<NodeRpc>, String> {
+        self.rpc.upgrade().ok_or_else(|| "Pi process ended before delivery".into())
+    }
+
+    fn enqueue(&self, command: String) -> Result<(), String> {
+        let rpc = self.rpc()?;
+        let mut pending = rpc.pending.lock().map_err(|e| e.to_string())?;
+        let reply = self.reply(&mut pending).ok_or("Pi process ended before delivery")?;
+        rpc.sender.send(command).map_err(|_| {
+            if reply.tx.is_some() { "Pi RPC input closed" } else { "Node RPC input closed" }
+        })?;
+        if reply.tx.is_none() {
+            // Only a committed, enqueued prompt starts the asynchronous deadline.
+            reply.expires_at = Some(Instant::now() + mailbox::ACK_WINDOW);
+        }
+        Ok(())
+    }
+}
+
+impl Drop for RpcLease {
+    fn drop(&mut self) {
+        let Some(rpc) = self.rpc.upgrade() else { return };
+        let Ok(mut pending) = rpc.pending.lock() else { return };
+        if self.reply(&mut pending).is_some_and(|reply| reply.expires_at.is_none()) {
+            pending.remove(&self.id);
         }
     }
 }
 
-type PendingRpcReplies = Arc<Mutex<HashMap<String, PendingRpcReply>>>;
-
-#[derive(Clone)]
 struct NodeRpc {
     sender: mpsc::Sender<String>,
     pending: PendingRpcReplies,
     instance: String,
     ui: Arc<Mutex<composer::CommandUi>>,
+    planning_id: Option<String>,
     revision_run_id: Option<String>,
     run_id: Option<String>,
 }
-static NODE_RPC: OnceLock<Mutex<HashMap<String, NodeRpc>>> = OnceLock::new();
+type RpcRegistry = HashMap<String, Arc<NodeRpc>>;
+static NODE_RPC: OnceLock<Mutex<RpcRegistry>> = OnceLock::new();
 
+fn rpc_registry() -> Result<std::sync::MutexGuard<'static, RpcRegistry>, String> {
+    NODE_RPC.get_or_init(Default::default).lock().map_err(|e| e.to_string())
+}
+
+impl NodeRpc {
+    fn is_execution(&self, id: &str) -> bool {
+        !id.starts_with("planner:")
+            && self.run_id.is_none()
+            && self.planning_id.is_none()
+            && self.revision_run_id.is_none()
+    }
+
+    fn is_scoped_planner(&self, id: &str) -> bool {
+        self.planning_id.as_deref().is_some_and(|plan| !plan.trim().is_empty())
+            && self.run_id.as_deref().is_some_and(|run| id.strip_prefix("planner:") == Some(run))
+    }
+}
+
+// Registrations are snapshots, not leases. The same durable ID can be
+// admitted again before the caller controls the process or commits input.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ExecutionRegistration {
+    pub(crate) id: String,
+    pub(crate) instance: String,
+}
+
+impl ExecutionRegistration {
+    pub(crate) fn interrupt_then<T>(
+        &self,
+        work: impl FnOnce() -> Result<T, String>,
+    ) -> Result<T, String> {
+        composer::interrupt_bound(RpcTarget::Execution(self), work)
+    }
+}
+
+pub(crate) fn execution_registration(id: &str) -> Result<Option<ExecutionRegistration>, String> {
+    Ok(rpc_registry()?
+        .get(id)
+        .filter(|rpc| rpc.is_execution(id))
+        .map(|rpc| ExecutionRegistration { id: id.into(), instance: rpc.instance.clone() }))
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct PlannerRegistration {
-    pub id: String,
-    pub revision_run_id: Option<String>,
+    pub(crate) id: String,
+    pub(crate) instance: String,
+    pub(crate) planning_id: Option<String>,
+    pub(crate) revision_run_id: Option<String>,
+}
+
+impl PlannerRegistration {
+    pub(crate) fn interrupt_then<T>(
+        &self,
+        work: impl FnOnce() -> Result<T, String>,
+    ) -> Result<T, String> {
+        composer::interrupt_bound(RpcTarget::Planner(self), work)
+    }
+}
+
+fn planner_rpc_id(run: &str) -> String {
+    format!("planner:{run}")
 }
 
 /// An absent registration is a normal race with Planner shutdown, not an RPC failure.
-pub(crate) fn planner_registration(run_id: &str) -> Result<Option<PlannerRegistration>, String> {
-    let rpc = NODE_RPC
-        .get_or_init(Default::default)
-        .lock()
-        .map_err(|e| e.to_string())?;
-    Ok(rpc.iter()
-        .find(|(id, planner)| {
-            id.starts_with("planner:") && planner.run_id.as_deref() == Some(run_id)
-        })
-        .map(|(id, planner)| PlannerRegistration { id: id.clone(), revision_run_id: planner.revision_run_id.clone() }))
+pub(crate) fn planner_registration(run: &str) -> Result<Option<PlannerRegistration>, String> {
+    let id = planner_rpc_id(run);
+    Ok(rpc_registry()?
+        .get(&id)
+        .filter(|rpc| rpc.run_id.as_deref() == Some(run))
+        .map(|rpc| PlannerRegistration {
+            id,
+            instance: rpc.instance.clone(),
+            planning_id: rpc.planning_id.clone(),
+            revision_run_id: rpc.revision_run_id.clone(),
+        }))
 }
 
-pub fn planner_revision_run_id_for_run(run_id: &str) -> Result<Option<String>, String> {
-    planner_registration(run_id)?.map(|planner| planner.revision_run_id)
-        .ok_or("Planner is no longer accepting messages".into())
+#[derive(Clone, Copy)]
+enum RpcTarget<'a> {
+    Execution(&'a ExecutionRegistration),
+    Planner(&'a PlannerRegistration),
+    Session { id: &'a str, instance: &'a str },
 }
 
-pub fn steer_planner_for_run(
+impl RpcTarget<'_> {
+    fn lookup(self, registry: &RpcRegistry) -> Result<Option<&Arc<NodeRpc>>, String> {
+        let (id, instance) = match self {
+            Self::Execution(bound) => (bound.id.as_str(), bound.instance.as_str()),
+            Self::Planner(bound) => (bound.id.as_str(), bound.instance.as_str()),
+            Self::Session { id, instance } => (id, instance),
+        };
+        let Some(rpc) = registry.get(id) else {
+            return Ok(None);
+        };
+        if rpc.instance != instance {
+            return match self {
+                Self::Session { .. } => Err("Pi session changed; reopen the command menu".into()),
+                _ => Ok(None),
+            };
+        }
+        let matches = match self {
+            Self::Execution(_) => rpc.is_execution(id),
+            Self::Planner(bound) => rpc.is_scoped_planner(id)
+                && bound.planning_id == rpc.planning_id
+                && bound.revision_run_id == rpc.revision_run_id,
+            Self::Session { .. } => rpc.is_execution(id) || rpc.is_scoped_planner(id),
+        };
+        Ok(matches.then_some(rpc))
+    }
+
+    /// Match and reserve under the same registry -> pending locks as idle release.
+    fn reserve(
+        self,
+        id: &str,
+        tx: Option<mpsc::Sender<Result<Value, String>>>,
+    ) -> Result<Option<RpcLease>, String> {
+        let registry = rpc_registry()?;
+        let Some(rpc) = self.lookup(&registry)? else {
+            return Ok(None);
+        };
+        let mut pending = rpc.pending.lock().map_err(|e| e.to_string())?;
+        let id: Arc<str> = id.into();
+        let std::collections::hash_map::Entry::Vacant(entry) = pending.entry(id.clone()) else {
+            return Err("Duplicate pending Pi command".into());
+        };
+        entry.insert(PendingRpcReply { tx, expires_at: None });
+        Ok(Some(RpcLease { rpc: Arc::downgrade(rpc), id }))
+    }
+}
+
+#[cfg(all(test, feature = "fixture"))]
+fn planner_revision_run_id_for_run(run_id: &str) -> Result<Option<String>, String> {
+    planner_registration(run_id)?
+        .map(|planner| planner.revision_run_id)
+        .ok_or_else(|| "Planner is no longer accepting messages".into())
+}
+
+// Protocol probes send plain input, not the durable queue envelope.
+#[cfg(all(test, feature = "fixture"))]
+fn steer_planner_for_run(
     run_id: &str,
+    planning_id: &str,
     instruction: &str,
     images: Option<Vec<crate::model::ImageAttachment>>,
 ) -> Result<(), String> {
-    steer(&planner_for_run(run_id)?, instruction, images)
+    let planner = planner_registration(run_id)?
+        .filter(|rpc| rpc.planning_id.as_deref() == Some(planning_id))
+        .ok_or("Planner is no longer accepting messages")?;
+    send_steer(RpcTarget::Planner(&planner), instruction, images, true)
 }
 
-pub fn steer_planner_for_run_nowait(
-    run_id: &str,
-    instruction: &str,
-    images: Option<Vec<crate::model::ImageAttachment>>,
-) -> Result<(), String> {
-    steer_nowait(&planner_for_run(run_id)?, instruction, images)
-}
-
-fn planner_for_run(run_id: &str) -> Result<String, String> {
-    planner_registration(run_id)?.map(|planner| planner.id)
-        .ok_or("Planner is no longer accepting messages".into())
-}
-
-/// Acknowledged by Pi's RPC protocol, not merely by a successful pipe write.
-/// Tests and protocol probes use this strict form.
+// Plain, instance-free protocol probes are not a live input API.
+#[cfg(all(test, feature = "fixture"))]
 pub fn steer(
     execution_id: &str,
     instruction: &str,
     images: Option<Vec<crate::model::ImageAttachment>>,
 ) -> Result<(), String> {
-    send_steer(execution_id, instruction, images, true, None)
+    let bound = execution_registration(execution_id)?
+        .ok_or("Node execution is no longer accepting messages")?;
+    send_steer(RpcTarget::Execution(&bound), instruction, images, true)
 }
 
-/// Delivery to a live RPC input, without waiting for the model process to
-/// acknowledge. HTTP control must stay responsive while a long tool turn is
-/// still running; Pi consumes the queued steer at its next safe boundary.
+#[cfg(all(test, feature = "fixture"))]
 pub fn steer_nowait(
     execution_id: &str,
     instruction: &str,
     images: Option<Vec<crate::model::ImageAttachment>>,
 ) -> Result<(), String> {
-    send_steer(execution_id, instruction, images, false, None)
+    let bound = execution_registration(execution_id)?
+        .ok_or("Node execution is no longer accepting messages")?;
+    send_steer(RpcTarget::Execution(&bound), instruction, images, false)
 }
 
-/// Node and Merger receipts travel separately from the user message.
+#[cfg(test)]
 pub fn steer_node_with_id(
     execution_id: &str,
     instruction: &str,
     images: Option<Vec<crate::model::ImageAttachment>>,
     request_id: &str,
 ) -> Result<(), String> {
-    send_steer(
-        execution_id,
-        instruction,
-        images,
-        false,
-        Some((request_id, mailbox::Delivery::Node(Default::default()))),
-    )
+    mailbox::Reservation::node(
+        execution_id, instruction, false, images.as_deref(), request_id, Default::default(),
+    )?.send()
 }
 
-/// The Planner's durable request ID also identifies Pi's asynchronous response.
-pub fn steer_planner_for_run_with_id(
-    run_id: &str,
-    instruction: &str,
-    images: Option<Vec<crate::model::ImageAttachment>>,
-    request_id: &str,
-) -> Result<(), String> {
-    send_steer(
-        &planner_for_run(run_id)?,
-        instruction,
-        images,
-        false,
-        Some((request_id, mailbox::Delivery::Planner(Default::default()))),
-    )
-}
-
+#[cfg(all(test, feature = "fixture"))]
 fn send_steer(
-    execution_id: &str,
+    target: RpcTarget<'_>,
     instruction: &str,
     images: Option<Vec<crate::model::ImageAttachment>>,
     acknowledge: bool,
-    receipt: Option<(&str, mailbox::Delivery)>,
 ) -> Result<(), String> {
-    let (id, delivery) = match receipt {
-        Some((id, delivery)) => (id.to_owned(), delivery),
-        None => (uuid::Uuid::new_v4().to_string(), mailbox::Delivery::Plain),
-    };
-    let reserve = |reply| {
-        mailbox::Reservation::reserve(
-            execution_id,
-            instruction,
-            false,
-            images.as_deref(),
-            &id,
-            delivery,
-            reply,
-        )
-    };
+    let id = uuid::Uuid::new_v4().to_string();
+    let (tx, rx) = mpsc::channel();
+    let slot = mailbox::InputSlot::claim(target, &id, acknowledge.then_some(tx))?
+        .ok_or("Node execution is no longer accepting messages")?;
+    let prompt = slot.prompt(instruction, false, images.as_deref(), None);
     if acknowledge {
-        let (tx, rx) = mpsc::channel();
-        reserve(Some(tx))?.wait(rx)
+        prompt.wait(rx)
     } else {
-        reserve(None)?.send()
+        prompt.send()
     }
 }
 
@@ -644,17 +732,18 @@ impl Drop for NodeRpcGuard {
         if self.0.is_empty() {
             return;
         }
-        if let Ok(mut map) = NODE_RPC.get_or_init(Default::default).lock() {
-            if let Some(rpc) = map.remove(&self.0) {
-                if let Ok(mut pending) = rpc.pending.lock() {
-                    for (_, reply) in pending.drain() {
-                        if let Some(tx) = reply.tx {
-                            let _ = tx.send(Err(
-                                "Pi process ended before acknowledging the request".into(),
-                            ));
-                        }
-                    }
-                }
+        let replies = {
+            let mut registry = NODE_RPC
+                .get_or_init(Default::default)
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let Some(rpc) = registry.remove(&self.0) else { return };
+            let mut pending = rpc.pending.lock().unwrap_or_else(|e| e.into_inner());
+            std::mem::take(&mut *pending)
+        };
+        for reply in replies.into_values() {
+            if let Some(tx) = reply.tx {
+                let _ = tx.send(Err("Pi process ended before acknowledging the request".into()));
             }
         }
     }
@@ -882,6 +971,16 @@ pub struct PiRequest<'request> {
     pub images: Option<&'request [crate::model::ImageAttachment]>,
 }
 
+impl PiRequest<'_> {
+    fn binding(&self, name: &str) -> Option<&str> {
+        self.environment
+            .iter()
+            .find(|(key, _)| *key == name)
+            .map(|(_, value)| value.as_str())
+            .filter(|value| !value.is_empty())
+    }
+}
+
 pub fn clean_model_error(error: &str) -> String {
     let trimmed = error.trim();
     if let Some((code, rest)) = trimmed.split_once(':') {
@@ -917,32 +1016,26 @@ pub fn clean_model_error(error: &str) -> String {
     trimmed.to_string()
 }
 
-fn matching_session_files(
+// Blank cleanup needs all matching headers, never a selected winner. Inspect
+// the rest on that same private handle without loading a message or image.
+fn matching_session_files<'a>(
     session_dir: &Path,
-    session_id: &str,
-) -> std::collections::BTreeSet<PathBuf> {
-    let Ok(entries) = fs::read_dir(session_dir) else {
-        return Default::default();
-    };
-    entries
-        .filter_map(Result::ok)
-        .filter_map(|entry| {
-            let path = entry.path();
-            if path.extension().is_none_or(|ext| ext != "jsonl") || !path.is_file() {
+    session_id: &'a str,
+) -> impl Iterator<Item = (PathBuf, BufReader<fs::File>)> + 'a {
+    crate::session_branch::files::candidates(session_dir)
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(move |path| {
+            let file = crate::session_branch::files::find_private_file(&path).ok()??;
+            let mut reader = BufReader::new(file);
+            let mut header = String::new();
+            (&mut reader).take(65536).read_line(&mut header).ok()?;
+            if !header.ends_with('\n') {
                 return None;
             }
-            let file = fs::File::open(&path).ok()?;
-            let mut header = String::new();
-            BufReader::new(file)
-                .take(65536)
-                .read_line(&mut header)
-                .ok()?;
             let value: Value = serde_json::from_str(&header).ok()?;
-            (value.get("type").and_then(Value::as_str) == Some("session")
-                && value.get("id").and_then(Value::as_str) == Some(session_id))
-            .then_some(path)
+            (value["type"] == "session" && value["id"] == session_id).then_some((path, reader))
         })
-        .collect()
 }
 
 fn remove_stray_blank_sessions(
@@ -950,22 +1043,10 @@ fn remove_stray_blank_sessions(
     session_id: &str,
     existing: &std::collections::BTreeSet<PathBuf>,
 ) {
-    for path in matching_session_files(session_dir, session_id) {
-        if existing.contains(&path) {
-            continue;
-        }
-        let Ok(file) = fs::File::open(&path) else {
-            continue;
-        };
-        let mut lines = BufReader::new(file).lines();
-        let Some(Ok(first)) = lines.next() else {
-            continue;
-        };
-        let is_header = serde_json::from_str::<Value>(&first).is_ok_and(|value| {
-            value.get("type").and_then(Value::as_str) == Some("session")
-                && value.get("id").and_then(Value::as_str) == Some(session_id)
-        });
-        if is_header && lines.all(|line| line.is_ok_and(|text| text.trim().is_empty())) {
+    for (path, reader) in matching_session_files(session_dir, session_id) {
+        if !existing.contains(&path)
+            && reader.bytes().all(|byte| byte.is_ok_and(|b| b.is_ascii_whitespace()))
+        {
             let _ = fs::remove_file(path);
         }
     }
@@ -974,6 +1055,22 @@ fn remove_stray_blank_sessions(
 pub fn run_pi(request: PiRequest<'_>, on_output: impl FnMut(String)) -> Result<String, String> {
     // All roles run until completion or explicit cancellation.
     run_pi_with_timeout(request, on_output, None)
+}
+
+/// Attempt identity stays in Rust; it is not part of Pi's session or prompt.
+pub(crate) fn run_planner_turn(
+    request: PiRequest<'_>,
+    planning_id: &str,
+    on_output: impl FnMut(String),
+) -> Result<String, String> {
+    if request.role != PiRole::Planner
+        || planning_id.trim().is_empty()
+        || request.binding("PI_N_ACTIVE_RUN_ID").is_none()
+    {
+        return Err("Expected an admitted Planner turn with a Run and planning ID".into());
+    }
+    run_pi_inner(request, on_output, None, None, Some(planning_id))
+        .map_err(ExecutionFailure::into_message)
 }
 
 // The backend can itself be started by a Pi tool or an idle command worker.
@@ -1013,11 +1110,30 @@ fn run_pi_with_timeout(
 // Keep launch checks, provider errors and controlled exits distinct until the
 // caller records its terminal event. The public run_pi API remains text-only.
 pub(crate) fn run_pi_scoped(
+    request: PiRequest<'_>,
+    on_output: impl FnMut(String),
+    timeout: Option<Duration>,
+    operation: Option<&process_control::OperationControl>,
+) -> Result<String, ExecutionFailure> {
+    run_pi_inner(request, on_output, timeout, operation, None)
+}
+
+fn run_pi_inner(
     mut request: PiRequest<'_>,
     mut on_output: impl FnMut(String),
     timeout: Option<Duration>,
     operation: Option<&process_control::OperationControl>,
+    planning_id: Option<&str>,
 ) -> Result<String, ExecutionFailure> {
+    // Only unscoped protocol probes may run a Planner without admission.
+    // Fail before claiming a Home host, launching a process or writing a prompt.
+    if request.role == PiRole::Planner
+        && planning_id.is_none_or(|id| id.trim().is_empty())
+        && (request.binding("PI_N_ACTIVE_RUN_ID").is_some()
+            || request.binding("PI_N_PLANNER_RUN_ID").is_some())
+    {
+        return Err("Run-scoped Planner requires an admitted planning ID".into());
+    }
     let launch_started = Instant::now();
     if matches!(request.role, PiRole::NodeAgent | PiRole::Merger)
         && !request
@@ -1049,19 +1165,6 @@ pub(crate) fn run_pi_scoped(
     let config = request.config;
     #[cfg(not(feature = "fixture"))]
     crate::workspace::validate_binding(Path::new(&config.repository))?;
-    fs::create_dir_all(request.session_dir).map_err(|error| error.to_string())?;
-    let existing_sessions = request
-        .session_id
-        .map(|id| matching_session_files(request.session_dir, id))
-        .unwrap_or_default();
-    let resuming_existing_session = !existing_sessions.is_empty();
-    #[cfg(not(feature = "fixture"))]
-    if resuming_existing_session {
-        crate::session_branch::validate_session_format(
-            request.session_dir,
-            request.session_id.ok_or("Missing Pi session identity")?,
-        )?;
-    }
     let writer_session = if request.role == PiRole::NodeAgent {
         request.session_id
     } else {
@@ -1076,6 +1179,34 @@ pub(crate) fn run_pi_scoped(
     if let Some(session) = writer_session {
         process_control::check_session_writer_stop(session)?;
     }
+    // Resolve under the writer gate, before creating any directory. The
+    // best-effort blank cleanup scan cannot authorize a cold start.
+    #[cfg(not(feature = "fixture"))]
+    let existing_sessions = match request.session_id {
+        Some(id) => {
+            let mut existing = std::collections::BTreeSet::new();
+            if let Some((path, _, header)) =
+                crate::session_branch::find_session_file(request.session_dir, id)?
+            {
+                if request.binding("PI_N_ACTIVE_RUN_ID").is_some_and(|run| header["piNRunId"] != run) {
+                    return Err("Pi session belongs to another Run".into());
+                }
+                crate::session_branch::validate_session_cwd(&header, request.cwd)?;
+                existing.insert(path);
+            }
+            existing
+        }
+        None => Default::default(),
+    };
+    #[cfg(feature = "fixture")]
+    let existing_sessions: std::collections::BTreeSet<_> = request
+        .session_id
+        .into_iter()
+        .flat_map(|id| matching_session_files(request.session_dir, id))
+        .map(|(path, _)| path)
+        .collect();
+    let resuming_existing_session = !existing_sessions.is_empty();
+    fs::create_dir_all(request.session_dir).map_err(|error| error.to_string())?;
     // Source-native conversations stay resident: reuse a parked shell for this
     // session before any cold launch. Graph node agents are never parked, so
     // this is a miss for them.
@@ -1090,7 +1221,8 @@ pub(crate) fn run_pi_scoped(
             }
         }
         drop(gate); // This host remains registered to the session across both owners.
-        return run_resumed(host, &request, on_output, timeout, launch_started, false).map_err(Into::into);
+        return run_resumed(host, &request, planning_id, on_output, timeout, launch_started, false)
+            .map_err(Into::into);
     }
     // Production always runs the pinned, Pi^n-owned entrypoint. Persisted
     // legacy command fields cannot select a different engine implementation.
@@ -1198,6 +1330,9 @@ pub(crate) fn run_pi_scoped(
             .environment
             .iter()
             .any(|(key, value)| *key == "PI_N_TEST_NODE_RPC" && value == "1");
+    // End-to-end tests enter through HTTP, not a hand-built PiRequest.
+    #[cfg(all(test, feature = "fixture"))]
+    let rpc_agent = rpc_agent || config.pi_args.iter().any(|arg| arg == "--pi-n-test-rpc");
     command.args([
         "--mode",
         if rpc_agent { "rpc" } else { "json" },
@@ -1422,7 +1557,8 @@ pub(crate) fn run_pi_scoped(
     if !resuming_existing_session && !host::requires_fresh_binding(&request) {
         if let Some(host) = home::claim(&request, &command)? {
             drop(gate);
-            return run_resumed(host, &request, on_output, timeout, launch_started, true).map_err(Into::into);
+            return run_resumed(host, &request, planning_id, on_output, timeout, launch_started, true)
+                .map_err(Into::into);
         }
     }
     #[cfg(not(feature = "fixture"))]
@@ -1565,55 +1701,11 @@ pub(crate) fn run_pi_scoped(
     let rpc_ui = Arc::new(Mutex::new(composer::CommandUi::default()));
     let initial_rpc_id = uuid::Uuid::new_v4().to_string();
     if rpc_agent {
-        let run_id = if request.role == PiRole::Planner {
-            request
-                .environment
-                .iter()
-                .find(|(key, _)| *key == "PI_N_ACTIVE_RUN_ID")
-                .map(|(_, id)| id.clone())
-                .filter(|id| !id.is_empty())
-        } else {
-            None
-        };
-        let id = if request.role == PiRole::Planner {
-            // Manual Graph revisions keep their session at planner-sessions/<runId>;
-            // its parent name is shared by every Run. Use the Run ID, or the
-            // full session path when called without one (e.g. fixture tests).
-            let identity = run_id
-                .clone()
-                .unwrap_or_else(|| request.session_dir.to_string_lossy().into_owned());
-            format!("planner:{identity}")
-        } else {
-            request
-                .environment
-                .iter()
-                .find(|(key, _)| *key == "PI_N_NODE_EXECUTION_ID")
-                .map(|(_, value)| value.clone())
-                .or_else(|| {
-                    request
-                        .session_dir
-                        .file_name()
-                        .map(|name| name.to_string_lossy().into_owned())
-                })
-                .ok_or("Missing execution identity")?
-        };
         let (tx, rx) = mpsc::channel::<String>();
-        let pending = Arc::new(Mutex::new(HashMap::new()));
-        let revision_run_id = if request.role == PiRole::Planner {
-            request
-                .environment
-                .iter()
-                .find(|(key, _)| *key == "PI_N_PLANNER_RUN_ID")
-                .map(|(_, id)| id.clone())
-                .filter(|id| !id.is_empty())
-        } else {
-            None
-        };
-        rpc_guard = Some(host::start(&request, id, NodeRpc {
-            sender: tx.clone(), pending: pending.clone(),
-            instance: uuid::Uuid::new_v4().to_string(), ui: rpc_ui.clone(),
-            revision_run_id, run_id,
-        }, &initial_rpc_id)?);
+        let pending = PendingRpcReplies::default();
+        rpc_guard = Some(host::start(
+            &request, planning_id, tx.clone(), pending.clone(), rpc_ui.clone(), &initial_rpc_id,
+        )?);
         rpc_pending = Some(pending);
         rpc_sender = Some(tx);
         thread::spawn(move || {
@@ -2499,31 +2591,16 @@ fn finish_turn(
 }
 
 #[cfg(not(feature = "fixture"))]
-fn node_rpc_id(request: &PiRequest<'_>) -> Result<String, String> {
-    request
-        .environment
-        .iter()
-        .find(|(key, _)| *key == "PI_N_NODE_EXECUTION_ID")
-        .map(|(_, value)| value.clone())
-        .or_else(|| {
-            request
-                .session_dir
-                .file_name()
-                .map(|name| name.to_string_lossy().into_owned())
-        })
-        .ok_or_else(|| "Missing execution identity".to_string())
-}
-
-#[cfg(not(feature = "fixture"))]
 fn begin_resumed_turn(
     host: &mut ParkedSerial,
     request: &PiRequest<'_>,
+    planning_id: Option<&str>,
 ) -> Result<(NodeRpcGuard, String), String> {
-    let planner_run = (request.role == PiRole::Planner).then(|| host.run_id.clone());
-    let id = match &planner_run {
-        Some(run) => format!("planner:{run}"),
-        None => node_rpc_id(request)?,
-    };
+    if request.role == PiRole::Planner
+        && request.binding("PI_N_ACTIVE_RUN_ID") != Some(host.run_id.as_str())
+    {
+        return Err("Resumed Planner does not belong to this Run".into());
+    }
     *host.channels.rpc_ui.lock().map_err(|e| e.to_string())? = composer::CommandUi::default();
     let pending = host
         .channels
@@ -2536,10 +2613,9 @@ fn begin_resumed_turn(
         .clone()
         .ok_or("Resumed session has no RPC input")?;
     let initial_rpc_id = uuid::Uuid::new_v4().to_string();
-    let rpc_guard = host::start(request, id, NodeRpc {
-        sender, pending, instance: uuid::Uuid::new_v4().to_string(),
-        ui: host.channels.rpc_ui.clone(), revision_run_id: None, run_id: planner_run,
-    }, &initial_rpc_id)?;
+    let rpc_guard = host::start(
+        request, planning_id, sender, pending, host.channels.rpc_ui.clone(), &initial_rpc_id,
+    )?;
     Ok((rpc_guard, initial_rpc_id))
 }
 
@@ -2548,6 +2624,7 @@ fn begin_resumed_turn(
 fn run_resumed(
     mut host: ParkedSerial,
     request: &PiRequest<'_>,
+    planning_id: Option<&str>,
     mut on_output: impl FnMut(String),
     timeout: Option<Duration>,
     launch_started: Instant,
@@ -2576,7 +2653,7 @@ fn run_resumed(
     while host.channels.receiver.try_recv().is_ok() {}
     while host.channels.input_receiver.try_recv().is_ok() {}
     host.channels.parked.store(false, Ordering::Release);
-    let (rpc_guard, initial_rpc_id) = match begin_resumed_turn(&mut host, request) {
+    let (rpc_guard, initial_rpc_id) = match begin_resumed_turn(&mut host, request, planning_id) {
         Ok(pair) => pair,
         Err(error) => {
             host.retire();
@@ -2686,9 +2763,10 @@ pub fn execute(
     } else {
         task
     };
-    let session_dir = root
-        .join("sessions")
-        .join(resume_execution_id.unwrap_or(&execution.id));
+    let session_dir = crate::session_branch::files::node_directory(
+        root,
+        resume_execution_id.unwrap_or(&execution.id),
+    )?;
     // Only a proven pre-session failure may start over in the retained slot.
     // Missing sessions from actual interrupted turns must still fail validation.
     if resume_execution_id.is_some() && !initial_recovery && !cfg!(feature = "fixture") {

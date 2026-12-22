@@ -5,9 +5,9 @@ import { renderToStaticMarkup } from "react-dom/server";
 import {
   AutostartController,
   classifyAutostartError,
-  isTauriDesktop,
   type AutostartDriver,
 } from "../src/services/autostart.ts";
+import { isTauriDesktop } from "../src/services/desktopPlatform.ts";
 import { AutostartSettings } from "../src/components/AutostartSettings.tsx";
 
 function createDeferred<T = void>() {

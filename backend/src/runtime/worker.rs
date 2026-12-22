@@ -518,27 +518,41 @@ fn perform_with_merger_inner(
     };
     on_prepared(before.clone())?;
     if let Some(source) = session.fork() {
-        let source_dir = root.join("sessions").join(&source.id);
-        // Synthetic fixture agents have no Pi JSONL. Real executions always
-        // fail closed when the target's persisted history cannot be migrated.
-        let suffix = format!("_{}.jsonl", source.session_id);
-        let persisted = fs::read_dir(&source_dir).ok().is_some_and(|entries| {
-            entries
-                .filter_map(Result::ok)
-                .any(|entry| entry.file_name().to_string_lossy().ends_with(&suffix))
-        });
-        if !cfg!(feature = "fixture") || persisted {
+        let source_dir = crate::session_branch::files::node_directory(root, &source.id)?;
+        // Synthetic agents can omit Pi history, never substitute damaged evidence.
+        let synthetic = cfg!(feature = "fixture") && !job.history_edit && job.edit_seal.is_none()
+            && crate::session_branch::find_session_path(&source_dir, &source.session_id)?.is_none();
+        if !synthetic {
             let access = crate::process_control::session_access(&job.execution.session_id)?;
             let _gate = access.lock().map_err(|error| error.to_string())?;
             crate::process_control::check_current_owner_stop()?;
-            crate::session_branch::fork_session(
+            crate::session_branch::fork_session_checked(
                 &source_dir,
                 &source.session_id,
                 Path::new(&source.worktree),
-                &root.join("sessions").join(&job.execution.id),
+                &crate::session_branch::files::node_directory(root, &job.execution.id)?,
                 &job.execution.session_id,
                 path,
+                job.edit_seal.as_ref(),
             )?;
+        }
+    } else if let Some(seal) = &job.edit_seal {
+        // Preparation may be long. Recheck the admitted writer before
+        // handing the replacement to Pi, including for synthetic agents.
+        let owner = session.origin().ok_or("Missing edited Pi session")?;
+        crate::session_branch::verify_edited_session(
+            &crate::session_branch::files::node_directory(root, owner)?,
+            &job.execution.session_id,
+            path,
+            seal,
+        )?;
+    } else if input == InputPlan::RecoverInitial {
+        // Preparation can race the appearance of history in a previously
+        // empty slot. Never deliver a fresh opening to that conversation.
+        let owner = session.origin().unwrap_or(&job.execution.id);
+        let dir = crate::session_branch::files::node_directory(root, owner)?;
+        if crate::session_branch::find_session_path(&dir, &job.execution.session_id)?.is_some() {
+            return Err("Pi session appeared during initial recovery".into());
         }
     }
     // Capture the exact pre-input session boundary after forking and before

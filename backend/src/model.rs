@@ -7,9 +7,9 @@ mod feedback;
 mod metrics;
 mod planner_history;
 pub use delivery::{DeliveryStatus, WithdrawalScope};
-pub(crate) use delivery::{DeliveryEvidence, DeliveryKey, DeliveryTarget, RemovedInput, SteerWithdrawals};
+pub(crate) use delivery::{DeliveryEvidence, DeliveryIndex, DeliveryKey, DeliveryTarget, History as DeliveryHistory, RemovedInput};
 pub use failure::{ExecutionFailure, FailureKind};
-pub(crate) use planner_history::{PlannerBranch, PlannerEditTarget};
+pub(crate) use planner_history::{ConversationBranch, LogExtent, PlannerBranch, PlannerEditTarget};
 pub use planner_history::{PlannerCut, PlannerPrefix};
 mod recovery_hints;
 mod reducer;
@@ -620,6 +620,9 @@ pub struct NodeState {
     pub pending_messages: Vec<PendingNodeMessage>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub instruction_images: Option<Vec<ImageAttachment>>,
+    /// Execution whose Pi session owns a pending edit until Started or
+    /// invalidation. The transcript cut lives only on ConversationEdited.
+    /// A rejected binding stays pending with an empty, unresolvable ID.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub edit_execution_id: Option<String>,
     #[serde(default)]
@@ -829,6 +832,15 @@ pub struct BranchPoint {
     pub parent: String,
     pub ordinal: usize,
     pub entry_id: String,
+}
+
+/// The delivery's exclusive Pi entry boundary accompanies its log cursor.
+/// Only the writer includes the marker, so its file has a separate seal.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+pub struct NodeSessionCut {
+    pub entry_index: usize,
+    pub writer_bytes: u64,
+    pub writer_seal: [u8; 20],
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -1254,6 +1266,13 @@ pub enum EventKind {
         instruction: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         images: Option<Vec<ImageAttachment>>,
+        /// Only a fork needs a separate writer. Older and same-session
+        /// edits resume the execution named by the cut.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        writer_execution_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session_cut: Option<NodeSessionCut>,
+        /// Historical log and input claim to cut, even for an inherited turn.
         from_execution_id: String,
         from_event_sequence: i64,
         /// Exclusive execution-log cursor of the retained transcript prefix.
@@ -1618,6 +1637,48 @@ impl Snapshot {
         self.executions.iter().rev().find(|execution| {
             execution.node == node && !self.superseded_execution_ids.contains(&execution.id)
         })
+    }
+
+    /// Pi keeps a session in its first attempt's directory, even after
+    /// supersession. A new, not-yet-recorded session owns its own directory.
+    pub(crate) fn node_session_origin<'a>(&'a self, execution: &'a Execution) -> &'a Execution {
+        self.executions
+            .iter()
+            .find(|e| e.node == execution.node && e.session_id == execution.session_id)
+            .unwrap_or(execution)
+    }
+
+    /// Read the latest edit for this node, not the latest edit matching
+    /// a particular execution: a newer binding must never be skipped.
+    pub(crate) fn pending_node_edit(&self, node: &str) -> Option<&EventKind> {
+        self.nodes.get(node)?.edit_execution_id.as_ref()?;
+        self.events.iter().rev().find_map(|event| match &event.kind {
+            edit @ EventKind::ConversationEdited { target, .. } if target == node => Some(edit),
+            _ => None,
+        })
+    }
+
+    /// A pending edit supersedes runnable attempts but retains permission to
+    /// write exactly one session. A broken binding cannot authorize a fallback.
+    pub(crate) fn node_edit_writer(&self, node: &str) -> Option<&Execution> {
+        let id = match self.nodes.get(node)?.edit_execution_id.as_deref() {
+            None => return self.latest_attempt(node),
+            Some("") => return None,
+            Some(id) => id,
+        };
+        // Read-only projections can omit events. In a full Run the newest
+        // receipt must agree with the projected binding, including on restart.
+        if let Some(EventKind::ConversationEdited {
+            writer_execution_id,
+            from_execution_id,
+            ..
+        }) = self.pending_node_edit(node)
+        {
+            if writer_execution_id.as_ref().unwrap_or(from_execution_id) != id {
+                return None;
+            }
+        }
+        self.executions.iter().find(|e| e.id == id && e.node == node)
     }
 
     pub(crate) fn stale_node_attempt(&self, execution: &Execution) -> bool {

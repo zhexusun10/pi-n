@@ -2,7 +2,8 @@
 //! Pin the session's append boundary before launch, then reconcile delivery from
 //! Pi's durable user entry. This also covers a crash before output was flushed.
 use super::*;
-use std::io::{BufRead, BufReader, Seek, SeekFrom, Write};
+use crate::session_branch::{self, files};
+use std::io::{Seek, Write};
 
 #[derive(serde::Serialize, serde::Deserialize)]
 struct InputBoundary {
@@ -13,51 +14,34 @@ struct InputBoundary {
     delivery_marker: String,
 }
 
-fn session_path(
-    root: &Path,
-    execution_id: &str,
-    session_id: &str,
-) -> Result<Option<PathBuf>, String> {
-    Uuid::parse_str(execution_id).map_err(|_| "Invalid feedback session execution ID")?;
-    Uuid::parse_str(session_id).map_err(|_| "Invalid feedback session ID")?;
-    let entries = match fs::read_dir(root.join("sessions").join(execution_id)) {
-        Ok(entries) => entries,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(format!("Cannot read feedback session: {error}")),
+fn receipt(root: &Path, id: &str) -> Result<(PathBuf, Option<fs::File>), String> {
+    let directory = files::node_directory(root, id)?;
+    let path = directory.join("feedback-input.json");
+    let existing = if files::directory_exists(&directory)? {
+        files::find_private_file(&path)?
+    } else {
+        None
     };
-    let suffix = format!("_{session_id}.jsonl");
-    let mut found = None;
-    for entry in entries {
-        let entry = entry.map_err(|error| error.to_string())?;
-        if entry.file_name().to_string_lossy().ends_with(&suffix) {
-            if found.is_some() || !entry.path().is_file() {
-                return Err("Feedback session is missing or ambiguous".into());
-            }
-            found = Some(entry.path());
-        }
-    }
-    Ok(found)
-}
-
-fn receipt_path(root: &Path, id: &str) -> Result<PathBuf, String> {
-    Uuid::parse_str(id).map_err(|_| "Invalid feedback delivery ID")?;
-    Ok(root.join("sessions").join(id).join("feedback-input.json"))
+    Ok((path, existing))
 }
 
 pub(in crate::runtime) fn record_feedback_input(root: &Path, job: &Job) -> Result<(), String> {
     let Some(id) = &job.feedback_delivery_id else {
         return Ok(());
     };
-    let path = receipt_path(root, id)?;
-    if path.exists() {
+    if id != &job.execution.id {
+        return Err("Feedback delivery belongs to another execution".into());
+    }
+    let access = crate::process_control::session_access(&job.execution.session_id)?;
+    let _gate = access.lock().map_err(|error| error.to_string())?;
+    crate::process_control::check_current_owner_stop()?;
+    let (path, existing) = receipt(root, id)?;
+    if existing.is_some() {
         return Err(
             "Feedback input boundary already exists; refusing to overwrite delivery evidence"
                 .into(),
         );
     }
-    let access = crate::process_control::session_access(&job.execution.session_id)?;
-    let _gate = access.lock().map_err(|error| error.to_string())?;
-    crate::process_control::check_current_owner_stop()?;
     #[cfg(not(feature = "fixture"))]
     crate::process_control::drain_session_prewarm(
         &job.execution.session_id,
@@ -68,35 +52,19 @@ pub(in crate::runtime) fn record_feedback_input(root: &Path, job: &Job) -> Resul
         .resume_execution_id
         .as_deref()
         .unwrap_or(&job.execution.id);
-    let session = session_path(root, origin, &job.execution.session_id)?;
-    if session.is_some() {
-        // execute() performs the same cwd normalization. Do it before pinning
-        // bytes so a spelling-only header rewrite cannot move our boundary.
-        let directory = root.join("sessions").join(origin);
-        crate::session_branch::validate_and_rebind_session_cwd(
-            &directory,
-            &job.execution.session_id,
-            Path::new(&job.execution.worktree),
-            || Ok(()), // Already drained before pinning the receipt.
-        )?;
-    }
-    let cursor = session
-        .as_ref()
-        .map(|path| fs::metadata(path).map(|info| info.len()))
-        .transpose()
-        .map_err(|error| error.to_string())?
-        .unwrap_or(0);
-    if cursor > 0 {
-        let mut file =
-            fs::File::open(session.as_ref().unwrap()).map_err(|error| error.to_string())?;
-        file.seek(SeekFrom::End(-1))
-            .map_err(|error| error.to_string())?;
-        let mut last = [0];
-        std::io::Read::read_exact(&mut file, &mut last).map_err(|error| error.to_string())?;
-        if last != *b"\n" {
-            return Err("Feedback session has an incomplete last entry".into());
+    let directory = files::node_directory(root, origin)?;
+    let cursor = match session_branch::find_session_file(&directory, &job.execution.session_id)? {
+        Some(session) => {
+            // Already drained. Normalize before pinning the boundary so a
+            // spelling-only rewrite at launch cannot move it.
+            let cwd = Path::new(&job.execution.worktree);
+            session_branch::validate_node_binding(&session.2, &job.run_id, &job.execution)?;
+            let file = session.0.clone();
+            session_branch::rebind_header(session, cwd)?;
+            fs::metadata(file).map_err(|e| e.to_string())?.len()
         }
-    }
+        None => 0,
+    };
     let boundary = InputBoundary {
         execution_id: job.execution.id.clone(),
         session_execution_id: origin.into(),
@@ -138,142 +106,85 @@ pub(super) fn feedback_input_delivered(
         .iter()
         .find(|execution| execution.id == id)
         .ok_or("Missing feedback delivery execution")?;
-    let bytes = match fs::read(receipt_path(&runtime.root, id)?) {
-        Ok(bytes) => bytes,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            // No boundary means no launch, unless evidence has been lost after
-            // activity. Never turn that uncertainty into a duplicate user turn.
-            if runtime
-                .state
-                .executions
-                .iter()
-                .skip_while(|execution| execution.id != id)
-                .any(|execution| {
-                    execution.node == started.node
-                        && execution.session_id == started.session_id
-                        && (execution.status == "completed"
-                            || execution.pid.is_some()
-                            || execution.output_bytes > 0)
-                })
-            {
-                return Err(
-                    "Feedback delivery evidence is missing after execution activity".into(),
-                );
-            }
-            // A saved user entry can outlive unflushed Output. If preparation
-            // completed and a session exists, a missing boundary is ambiguous,
-            // not proof that the model never received this turn.
-            if runtime.state.events.iter().any(|event| {
-                matches!(&event.kind,
-                EventKind::Prepared { execution_id, .. } if execution_id == id)
-            }) {
-                let origin = runtime
-                    .state
-                    .executions
-                    .iter()
-                    .find(|execution| {
-                        execution.node == started.node && execution.session_id == started.session_id
-                    })
-                    .ok_or("Missing feedback session origin")?;
-                if session_path(&runtime.root, &origin.id, &started.session_id)?.is_some() {
-                    return Err("Feedback delivery evidence is missing for a prepared session; refusing to guess consumption".into());
-                }
-            }
-            return Ok(false);
-        }
-        Err(error) => return Err(format!("Cannot read feedback delivery evidence: {error}")),
+    // The receipt attests to a byte boundary. It cannot authorize a
+    // substitute in another attempt's directory, even with the same UUID.
+    let origin = runtime.state.node_session_origin(started);
+    let directory = files::node_directory(&runtime.root, &origin.id)?;
+    let session = session_branch::find_session_file(&directory, &started.session_id)?;
+    if let Some((_, _, header)) = &session {
+        session_branch::validate_node_binding(header, &runtime.state.run_id, started)?;
+    }
+    let activity = || {
+        runtime
+            .state
+            .executions
+            .iter()
+            .skip_while(|e| e.id != id)
+            .any(|e| {
+                e.node == started.node
+                    && e.session_id == started.session_id
+                    && (e.status == "completed" || e.pid.is_some() || e.output_bytes > 0)
+            })
     };
-    let boundary: InputBoundary = serde_json::from_slice(&bytes)
+    let (_, receipt) = receipt(&runtime.root, id)?;
+    let Some(receipt) = receipt else {
+        // No boundary means no launch, unless evidence has been lost after
+        // activity. Never turn that uncertainty into a duplicate user turn.
+        if activity() {
+            return Err("Feedback delivery evidence is missing after execution activity".into());
+        }
+        // A saved user entry can outlive unflushed Output. Only a resumed
+        // attempt can legitimately have a file before its own preparation.
+        let prepared = origin.id == id || runtime.state.events.iter().any(|event| {
+            matches!(&event.kind, EventKind::Prepared { execution_id, .. } if execution_id == id)
+        });
+        if session.is_some() && prepared {
+            return Err("Feedback delivery evidence is missing for a prepared session; refusing to guess consumption".into());
+        }
+        return Ok(false);
+    };
+    let boundary: InputBoundary = serde_json::from_reader(receipt)
         .map_err(|error| format!("Invalid feedback delivery evidence: {error}"))?;
     if boundary.execution_id != id
         || boundary.session_id != started.session_id
+        || boundary.session_execution_id != origin.id
         || boundary.delivery_marker != id
     {
         return Err("Feedback delivery evidence belongs to another execution".into());
     }
-    let origin = runtime
-        .state
-        .executions
-        .iter()
-        .find(|execution| execution.id == boundary.session_execution_id)
-        .ok_or("Missing feedback session origin")?;
-    if origin.node != started.node || origin.session_id != started.session_id {
-        return Err("Feedback delivery evidence belongs to another conversation".into());
-    }
-    let Some(path) = session_path(
-        &runtime.root,
-        &boundary.session_execution_id,
-        &boundary.session_id,
-    )?
-    else {
-        if boundary.cursor == 0 && started.pid.is_none() && started.output_bytes == 0 {
+    let Some((_, mut reader, _)) = session else {
+        if boundary.cursor == 0 && !activity() {
             return Ok(false);
         }
         return Err(
             "Feedback session is missing; refusing to guess whether its turn was delivered".into(),
         );
     };
-    let file = fs::File::open(path).map_err(|error| error.to_string())?;
-    if file.metadata().map_err(|error| error.to_string())?.len() < boundary.cursor {
-        return Err("Feedback session was truncated before its delivery boundary".into());
-    }
-    let mut reader = BufReader::new(file);
     let mut line = String::new();
-    reader
-        .read_line(&mut line)
-        .map_err(|error| error.to_string())?;
-    let header: serde_json::Value =
-        serde_json::from_str(&line).map_err(|error| error.to_string())?;
-    if header["type"] != "session"
-        || header["id"] != boundary.session_id
-        || header["version"] != 3
-        || header["piNFormat"] != 1
-        || header["piNRunId"] != runtime.state.run_id
-    {
-        return Err("Feedback session belongs to another identity".into());
+    if boundary.cursor != 0 {
+        // The cursor must still end on a complete record. Old equal inputs
+        // are not receipts, and corrupt history is not a negative receipt.
+        let mut offset = reader.stream_position().map_err(|e| e.to_string())?;
+        while offset < boundary.cursor {
+            session_branch::read_session_entry(&mut reader, &mut line)?
+                .ok_or("Feedback session was truncated before its delivery boundary")?;
+            offset += line.len() as u64;
+        }
+        if offset != boundary.cursor {
+            return Err("Invalid feedback delivery boundary".into());
+        }
     }
-    reader
-        .seek(SeekFrom::Start(boundary.cursor))
-        .map_err(|error| error.to_string())?;
-    loop {
-        line.clear();
-        if reader
-            .read_line(&mut line)
-            .map_err(|error| error.to_string())?
-            == 0
-        {
-            return Ok(false);
-        }
-        if !line.ends_with('\n') {
-            return Err("Incomplete feedback delivery entry".into());
-        }
-        let entry: serde_json::Value = serde_json::from_str(&line)
-            .map_err(|error| format!("Incomplete feedback delivery entry: {error}"))?;
-        if entry["type"] != "message" {
-            continue;
-        }
-        if matches!(
-            entry["message"]["role"].as_str(),
-            Some("assistant" | "toolResult")
-        ) {
+    while let Some(entry) = session_branch::read_session_entry(&mut reader, &mut line)? {
+        if matches!(entry.role(), Some("assistant" | "toolResult")) {
             return Err(
                 "Feedback turn has activity without a recorded user input; refusing to resend"
                     .into(),
             );
         }
-        if entry["message"]["role"] != "user" {
+        if entry.role() != Some("user") {
             continue;
         }
-        let content = &entry["message"]["content"];
-        let text = content.as_str().map(str::to_owned).or_else(|| {
-            content.as_array().map(|parts| {
-                parts
-                    .iter()
-                    .filter(|part| part["type"] == "text")
-                    .filter_map(|part| part["text"].as_str())
-                    .collect::<String>()
-            })
-        });
+        let text = entry.user_text();
         // Pi may normalize attachments and text; the envelope identifies the turn.
         let delivered = text.as_deref().is_some_and(|text| {
             engine::feedback_input::identifies(text, &boundary.delivery_marker)
@@ -282,5 +193,111 @@ pub(super) fn feedback_input_delivered(
             return Ok(true);
         }
         return Err("Feedback input differs from the recorded turn; refusing to resend an ambiguous message".into());
+    }
+    Ok(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn feedback_recovery_rejects_duplicate_redirected_or_unowned_evidence() {
+        let temp = tempfile::tempdir().unwrap();
+        let repo = temp.path().join("repo");
+        fs::create_dir(&repo).unwrap();
+        let mut runtime = Runtime::open(&temp.path().join("data")).unwrap();
+        runtime
+            .create_with_goal(
+                "Review".into(),
+                Graph {
+                    nodes: vec![Node {
+                        id: "task".into(),
+                        task: "Review".into(),
+                        isolated_workspace: None,
+                    }],
+                    edges: vec![],
+                },
+                serde_json::from_value(json!({"repository":repo,"model":"test/model"})).unwrap(),
+            )
+            .unwrap();
+        runtime.set_route("serial").unwrap();
+        runtime.approve().unwrap();
+        let first = runtime.jobs().unwrap().remove(0).execution;
+        let dir = runtime.node_session_directory(&first).unwrap();
+        let file = dir.join(format!("pi_n_{}.jsonl", first.session_id));
+        fs::create_dir_all(&dir).unwrap();
+        let header = json!({"type":"session","version":3,"piNFormat":1,
+            "piNRunId":runtime.state.run_id,"id":first.session_id,"cwd":first.worktree});
+        let user = json!({"type":"message","id":"u","parentId":null,
+            "message":{"role":"user","content":"Review"}});
+        let history = format!("{header}\n{user}\n");
+        fs::write(&file, &history).unwrap();
+        runtime
+            .finish(&first, Ok((String::new(), "done".into())))
+            .unwrap();
+        runtime.intervene("task", "Again").unwrap();
+        let mut job = runtime.jobs().unwrap().remove(0);
+        assert_eq!(job.resume_execution_id.as_ref(), Some(&first.id));
+        let id = &job.execution.id;
+        job.feedback_delivery_id = Some(id.clone());
+        let input = FeedbackContinuation {
+            anchor_execution_id: first.id,
+            target: "owner".into(),
+            sender: true,
+            instruction: Some(job.task.clone()),
+            images: None,
+            delivery_id: Some(id.clone()),
+            dispatched: true,
+        };
+        let evidence = runtime
+            .root
+            .join("sessions")
+            .join(id)
+            .join("feedback-input.json");
+        let delivered = || feedback_input_delivered(&runtime, &input);
+        let reject = || {
+            assert!(!runtime.node_session_missing(&job.execution));
+            assert!(record_feedback_input(&runtime.root, &job).is_err());
+            assert!(delivered().is_err());
+            assert!(!evidence.exists());
+        };
+        let duplicate = dir.join(format!("other_{}.jsonl", job.execution.session_id));
+        fs::copy(&file, &duplicate).unwrap();
+        reject();
+        fs::remove_file(&duplicate).unwrap();
+        let outside = temp.path().join("outside");
+        fs::rename(&dir, &outside).unwrap();
+        crate::path_safety::directory_link(&outside, &dir);
+        reject();
+        crate::path_safety::remove_directory_link(&dir);
+        fs::rename(&outside, &dir).unwrap();
+        fs::hard_link(&file, &outside).unwrap();
+        reject();
+        fs::remove_file(&outside).unwrap();
+        assert_eq!(fs::read_to_string(&file).unwrap(), history);
+        fs::write(&file, format!("{history}{{")).unwrap();
+        reject();
+        fs::write(&file, &history).unwrap();
+        record_feedback_input(&runtime.root, &job).unwrap();
+        assert!(!delivered().unwrap());
+        fs::copy(&file, &duplicate).unwrap();
+        assert!(delivered().is_err());
+        fs::remove_file(duplicate).unwrap();
+        fs::hard_link(&evidence, &outside).unwrap();
+        assert!(delivered().is_err());
+        fs::remove_file(outside).unwrap();
+        fs::write(&file, format!("{history}{{}}\n")).unwrap();
+        assert!(delivered().is_err());
+        fs::write(&file, &history).unwrap();
+
+        // Even a second real execution of this session is not its file owner.
+        let mut boundary: InputBoundary =
+            serde_json::from_slice(&fs::read(&evidence).unwrap()).unwrap();
+        boundary.session_execution_id = id.clone();
+        fs::copy(&file, evidence.with_file_name(file.file_name().unwrap())).unwrap();
+        fs::write(&evidence, serde_json::to_vec(&boundary).unwrap()).unwrap();
+        assert!(delivered().is_err());
     }
 }

@@ -880,6 +880,9 @@ test("startup restores a running Graph follow-up from its own snapshot without r
     await page.getByRole("region", { name: "Planning activity" }).getByText("Recovered Graph follow-up", { exact: true }).waitFor();
     assert.ok(calls.some(call => call.command === "snapshot" && call.body.runId === current.runId),
       "a linked planning hint must be validated before adopting the Run");
+    assert.equal(await page.locator(".route-decision-pill.undecided").count(), 0);
+    // GraphCanvas is a separate lazy surface; the transcript can mount first.
+    await page.locator(".graph-canvas .task-node").first().waitFor({ state: "attached" });
     assert.equal(await page.locator(".graph-canvas .task-node").count(), 80);
     assert.equal(await page.locator(".route-decision-pill.undecided").count(), 0);
     assert.equal(await page.locator(".pane-bottom-chat textarea").isEnabled(), true);

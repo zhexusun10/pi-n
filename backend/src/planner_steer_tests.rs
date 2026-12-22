@@ -1,6 +1,9 @@
 use super::*;
 use std::time::{Duration, Instant};
 
+#[path = "planner_steer_tests/delayed.rs"]
+pub(super) mod delayed;
+
 /// Windows installs Python as `python`; `python3` is usually the Store stub.
 fn python_command() -> &'static str {
     if cfg!(windows) {
@@ -10,7 +13,7 @@ fn python_command() -> &'static str {
     }
 }
 
-fn setup() -> (tempfile::TempDir, Arc<Service>, Config, String, String) {
+pub(super) fn setup() -> (tempfile::TempDir, Arc<Service>, Config, String, String) {
     let temp = tempfile::tempdir().unwrap();
     let repo = temp.path().join("repo");
     fs::create_dir_all(&repo).unwrap();
@@ -176,19 +179,19 @@ fn closed_input_persists_role_scoped_failures_before_answering_and_replaying_ret
         })
         .unwrap();
     let send = |action: &str| {
-        control_with_request_id(
-            action.into(),
-            Some("merger".into()),
-            Some("same".into()),
-            Some(run.clone()),
-            Some(owner.clone()),
-            None,
-            Some(request.clone()),
-            &service,
-        )
+        let mut body = json!({
+            "action":action, "runId":run, "requestId":request, "instruction":"same",
+        });
+        if action.ends_with("_planner") {
+            body["planningId"] = json!(owner);
+        } else {
+            body["node"] = json!("merger");
+            body["executionId"] = json!(owner);
+        }
+        dispatch_control(serde_json::from_value(body).unwrap(), &service)
     };
     {
-        let _planner = closed_input(format!("planner:{owner}"), Some(run.clone()));
+        let _planner = closed_input(owner.clone(), Some(run.clone()));
         let _worker = closed_input(owner.clone(), None);
         let snapshot = send("steer_planner").unwrap();
         assert_eq!(planner.failure(&snapshot), Some("Node RPC input closed"));
@@ -241,15 +244,21 @@ fn closed_input_persists_role_scoped_failures_before_answering_and_replaying_ret
 
 #[test]
 fn planner_steer_submits_during_tool_and_duplicate_http_request_is_idempotent() {
-    check_steer_submission("inspect", false);
+    check_steer_submission("steer_planner", "inspect", false);
 }
 
 #[test]
 fn planner_literal_slash_keeps_queue_identity_without_changing_the_receipt() {
-    check_steer_submission("/goal what does this mean?", true);
+    check_steer_submission("steer_planner", "/goal what does this mean?", true);
 }
 
-fn check_steer_submission(text: &str, literal: bool) {
+#[test]
+fn planner_interrupt_retries_abort_once_and_override_follow_up() {
+    check_steer_submission("interrupt_steer_planner", "inspect", false);
+}
+
+fn check_steer_submission(action: &str, text: &str, literal: bool) {
+    let interrupt = action == "interrupt_steer_planner";
     let (temp, service, mut config, run_id, planning_id) = setup();
     let script = temp.path().join("pi.py");
     let received = temp.path().join("received.json");
@@ -257,8 +266,13 @@ fn check_steer_submission(text: &str, literal: bool) {
     fs::write(&script, format!(r#"import json, pathlib, sys, time
 first = json.loads(sys.stdin.readline())
 print(json.dumps({{'type':'tool_execution_start','toolCallId':'tool','toolName':'bash'}}), flush=True)
+aborts = 0
 command = json.loads(sys.stdin.readline())
-pathlib.Path({received:?}).write_text(json.dumps(command))
+while command['type'] == 'abort':
+    aborts += 1
+    print(json.dumps({{'type':'response','command':'abort','id':command['id'],'success':True}}), flush=True)
+    command = json.loads(sys.stdin.readline())
+pathlib.Path({received:?}).write_text(json.dumps([aborts, command]))
 print(json.dumps({{'type':'response','command':'prompt','id':command['id'],'success':True,'data':{{'disposition':'queued'}}}}), flush=True)
 while not pathlib.Path({release:?}).exists(): time.sleep(0.01)
 print(json.dumps({{'type':'tool_execution_end','toolCallId':'tool','toolName':'bash'}}), flush=True)
@@ -280,7 +294,7 @@ sys.stdin.read()
         let root = temp.path().join("repo");
         let session = temp.path().join("session");
         thread::spawn(move || {
-            crate::engine::run_pi(
+            crate::engine::run_planner_turn(
                 crate::engine::PiRequest {
                     role: crate::engine::PiRole::Planner,
                     config: &config,
@@ -298,6 +312,7 @@ sys.stdin.read()
                     system_prompt: None,
                     images: None,
                 },
+                &plan,
                 |line| {
                     if line.contains("tool_execution_start") {
                         let _ = ready_tx.send(());
@@ -311,16 +326,21 @@ sys.stdin.read()
     let id = Uuid::new_v4().to_string();
     let submit = || {
         let request = serde_json::from_value(serde_json::json!({
-            "action": "steer_planner", "runId": run_id, "requestId": id,
+            "action": action, "runId": run_id, "planningId": planning_id, "requestId": id,
             "instruction": text, "literalSlash": literal,
-            "streamingBehavior": if literal { "followUp" } else { "steer" },
+            "streamingBehavior": if literal || interrupt { "followUp" } else { "steer" },
         })).unwrap();
         dispatch_control(request, &service).unwrap()
     };
     let start = Instant::now();
+    let barrier = std::sync::Barrier::new(2);
     thread::scope(|scope| {
-        let first = scope.spawn(submit);
-        let second = scope.spawn(submit);
+        let retry = || {
+            barrier.wait();
+            submit()
+        };
+        let first = scope.spawn(retry);
+        let second = scope.spawn(retry);
         first.join().unwrap();
         second.join().unwrap();
     });
@@ -344,7 +364,9 @@ sys.stdin.read()
     );
     assert_eq!(before_release, Some(DeliveryStatus::Queued));
     assert_eq!(result.unwrap(), "done");
-    let command: serde_json::Value = serde_json::from_slice(&fs::read(received).unwrap()).unwrap();
+    let (aborts, command): (usize, serde_json::Value) =
+        serde_json::from_slice(&fs::read(received).unwrap()).unwrap();
+    assert_eq!(aborts, usize::from(interrupt));
     assert_eq!(command["id"], id);
     assert_eq!(command["streamingBehavior"], if literal { "followUp" } else { "steer" });
     let data = command["message"].as_str().unwrap().strip_prefix("\0pi-n-v1:").unwrap();
@@ -416,7 +438,7 @@ fn delivery_identity_sdk_branch_contract() {
         scope.spawn(|| {
             let mut log = fs::File::create(attempt.join("planner.jsonl")).unwrap();
             let mut opening = Some(ready);
-            run_pi(request, |line| {
+            crate::engine::run_planner_turn(request, &plan, |line| {
                 let at = log.stream_position().unwrap();
                 log.write_all(line.as_bytes()).unwrap();
                 let Ok(event) = serde_json::from_str::<Value>(&line) else { return };
@@ -432,7 +454,7 @@ fn delivery_identity_sdk_branch_contract() {
         opened.recv_timeout(Duration::from_secs(30)).unwrap();
         let send = |id: &str, lane: &str, text: &str| {
             dispatch(&service, "control", json!({
-                "action":"steer_planner", "runId":run, "requestId":id,
+                "action":"steer_planner", "runId":run, "planningId":plan, "requestId":id,
                 "instruction":text, "streamingBehavior":lane,
             })).unwrap();
         };
@@ -565,17 +587,11 @@ fn retrying_without_images_is_idempotent_for_an_empty_image_list() {
         })
         .unwrap();
     for action in ["steer_planner", "interrupt_steer_planner"] {
-        let retried = control_with_request_id(
-            action.into(),
-            None,
-            Some("inspect".into()),
-            Some(run_id.clone()),
-            None,
-            Some(Vec::new()),
-            Some(id.clone()),
-            &service,
-        )
-        .unwrap();
+        let request = serde_json::from_value(serde_json::json!({
+            "action":action, "runId":run_id, "planningId":planning_id, "requestId":id,
+            "instruction":"inspect", "images":[],
+        })).unwrap();
+        let retried = dispatch_control(request, &service).unwrap();
         assert_eq!(
             retried
                 .events
@@ -586,6 +602,88 @@ fn retrying_without_images_is_idempotent_for_an_empty_image_list() {
             1
         );
     }
+}
+
+#[test]
+fn planner_retries_replay_only_the_original_attempt_and_payload_after_replacement() {
+    use serde_json::json;
+
+    let (_temp, service, _, run, first) = setup();
+    let request_id = Uuid::new_v4().to_string();
+    let next = Uuid::new_v4().to_string();
+    let count = {
+        let mut rt = service.runtime.lock().unwrap();
+        rt.emit(EventKind::PlannerSteerSubmitted {
+            receipt_in_metadata: true,
+            planning_id: first.clone(),
+            request_id: request_id.clone(),
+            instruction: "inspect".into(),
+            images: Some(vec![]),
+        }).unwrap();
+        rt.emit(EventKind::PlannerSteerStatus {
+            planning_id: first.clone(),
+            request_id: request_id.clone(),
+            status: DeliveryStatus::Queued,
+            user_turn_offset: None,
+            error: None,
+        }).unwrap();
+        let mut summary = rt.state.planning.clone().unwrap();
+        summary.status = Some("failed".into());
+        rt.emit(EventKind::PlanningFailed { planning: summary.clone() }).unwrap();
+        summary.planning_id = next.clone();
+        summary.status = Some("running".into());
+        rt.emit(EventKind::PlannerWorkspaceSelected { planning: summary }).unwrap();
+        rt.state = rt.store.load(&run).unwrap();
+        rt.state.events.len()
+    };
+    for action in ["steer_planner", "interrupt_steer_planner"] {
+        let original = json!({
+            "runId":run, "action":action, "requestId":request_id,
+            "planningId":first, "instruction":"  inspect\n",
+        });
+        let receipt = dispatch_control(serde_json::from_value(original.clone()).unwrap(), &service).unwrap();
+        assert_eq!(receipt.planning_id.as_deref(), Some(next.as_str()));
+        let key = DeliveryTarget::Planner(first.as_str()).request(&request_id);
+        assert_eq!(key.status(&receipt), Some(DeliveryStatus::Queued));
+        for (field, conflict) in [
+            ("planningId", json!(next)),
+            ("instruction", json!("another message")),
+            ("images", json!([{"mimeType":"image/png","data":"eA=="}])),
+            ("requestId", json!(Uuid::new_v4())),
+        ] {
+            let mut body = original.clone();
+            body[field] = conflict;
+            let error = dispatch(&service, "control", body).unwrap_err();
+            assert_eq!(error.code, ErrorCode::Conflict, "{action} {field}");
+            assert_eq!(error.code.status(), 409);
+        }
+    }
+    let rt = service.runtime.lock().unwrap();
+    assert_eq!(rt.state.events.len(), count);
+    assert_eq!(rt.store.load(&run).unwrap().events.len(), count);
+}
+
+#[test]
+fn planner_controls_reject_another_registered_attempt_before_storing_images_or_sending() {
+    use serde_json::json;
+
+    let (_temp, service, _, run, plan) = setup();
+    let _other = crate::engine::mailbox::closed_input(Uuid::new_v4().to_string(), Some(run.clone()));
+    let count = service.runtime.lock().unwrap().state.events.len();
+    for action in ["steer_planner", "interrupt_steer_planner"] {
+        let error = dispatch(&service, "control", json!({
+            "action":action, "runId":run, "planningId":plan, "requestId":Uuid::new_v4(),
+            "instruction":"inspect", "images":[{"mimeType":"image/png","data":"eA=="}],
+        })).unwrap_err();
+        assert_eq!(error.code, ErrorCode::Conflict, "{action}");
+    }
+    let error = dispatch(&service, "composer_command", json!({
+        "runId":run, "planningId":plan, "operation":"withdraw", "requestId":Uuid::new_v4(),
+    })).unwrap_err();
+    assert_eq!(error.code, ErrorCode::Conflict);
+    let rt = service.runtime.lock().unwrap();
+    assert_eq!(rt.state.events.len(), count);
+    assert!(!rt.root.join(crate::attachment_inputs::BUCKET).join(&run).exists());
 }
 
 #[test]

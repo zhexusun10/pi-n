@@ -5,16 +5,14 @@ import { renderToStaticMarkup } from "react-dom/server";
 import {
   AppUpdaterController,
   classifyUpdaterError,
-  detectDesktopPlatform,
   formatUpdaterBytes,
-  isTauriDesktop,
   isWindowsInstallerHandoffTeardownError,
   type UpdateHandle,
   type UpdaterDownloadEvent,
   type UpdaterDriver,
-  type UpdaterPlatform,
   type UpdaterSnapshot,
 } from "../src/services/updater.ts";
+import { detectDesktopPlatform, isTauriDesktop, type DesktopPlatform } from "../src/services/desktopPlatform.ts";
 import { UpdateSettings } from "../src/components/UpdateSettings.tsx";
 import { UpdateBanner } from "../src/components/UpdateBanner.tsx";
 
@@ -84,7 +82,7 @@ function makeMockDriver(overrides: Partial<UpdaterDriver> = {}): UpdaterDriver &
     relaunchCalls: 0,
     versionCalls: 0,
     isSupported: () => true,
-    getPlatform: (): UpdaterPlatform => overrides.getPlatform ? overrides.getPlatform() : "macos",
+    getPlatform: (): DesktopPlatform => overrides.getPlatform ? overrides.getPlatform() : "macos",
     async getCurrentVersion() {
       driver.versionCalls += 1;
       return overrides.getCurrentVersion ? overrides.getCurrentVersion() : "1.9.9";
@@ -603,6 +601,8 @@ test("Windows NSIS install hands off to installer without calling relaunch() and
   assert.equal(detectDesktopPlatform({ navigator: { platform: "MacIntel" } }), "macos");
   assert.equal(detectDesktopPlatform({ navigator: { userAgent: "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X)" } }), "unknown");
   assert.equal(detectDesktopPlatform({ navigator: { platform: "Linux x86_64" } }), "linux");
+  assert.equal(detectDesktopPlatform({ navigator: { platform: "Darwin" } }), "unknown");
+  assert.equal(detectDesktopPlatform({ navigator: { userAgent: "Linux; Android" } }), "unknown");
   assert.equal(detectDesktopPlatform({}), "unknown");
 
   assert.equal(isWindowsInstallerHandoffTeardownError(new Error("IPC channel closed")), true);

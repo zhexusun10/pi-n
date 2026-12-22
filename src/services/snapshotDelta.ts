@@ -1,4 +1,4 @@
-import type { Snapshot } from '../types';
+import type { GraphEvent, Snapshot } from '../types';
 import type { SnapshotDelta } from './apiContract.generated';
 import { shareJson } from './structuralSharing';
 
@@ -9,20 +9,38 @@ const statuses = new Set(['waiting', 'running', 'completed', 'failed', 'blocked'
 // Store projections are immutable. A structurally shared but previously unseen
 // event array is validated once before it can become a trusted prefix.
 interface Prefix { sequence: number; length: number; id: symbol; parent?: symbol }
-const verified = new WeakMap<Snapshot['events'], Prefix>();
+const verified = new WeakMap<readonly GraphEvent[], Prefix>();
+
+// Only immutable store histories have a lifetime token. A caller's arbitrary
+// array (even one with the same length and last sequence) is not a cache key.
+export function verifiedEventPrefix(events: readonly GraphEvent[]): symbol | undefined {
+  const prefix = verified.get(events);
+  return prefix?.length === events.length ? prefix.id : undefined;
+}
+
 // Sharing a verified event array proves nothing about replacement graph/node
 // objects. Each immutable subtree must earn its own validation cache hit.
 const verifiedGraphs = new WeakSet<object>();
 const verifiedNodes = new WeakSet<object>();
 // Record ancestry without retaining old snapshots or their arrays.
 const rowIds = new WeakMap<object, symbol>();
-const rowParents = new WeakMap<object, symbol>();
+const rowParents = new WeakMap<object, { id: symbol; positions: number[] }>();
+
+// A sparse update cannot change branch membership. Do not infer this
+// from equal lengths, timestamps, or even a shared immutable event log.
+export function outputRows(before: Snapshot["executions"] | undefined, rows: Snapshot["executions"] | undefined) {
+  if (before === rows) return [];
+  if (!before || !rows) return;
+  const source = rowParents.get(rows);
+  if (source && source.id === rowIds.get(before)) return source.positions.map(i => rows[i]);
+}
 
 // An applied append already shares every member of its exact base. Preserve
 // the verified array through both store and view publication without retaining
 // old arrays. A different base or a full response still uses normal sharing.
 export function shareProjection(previous: Snapshot, next: Snapshot): Snapshot {
-  const parent = verified.get(next.events)?.parent;
+  const prefix = verified.get(next.events);
+  const parent = prefix?.parent;
   let comparable = previous;
   if (parent && previous.events !== next.events && parent === verified.get(previous.events)?.id) {
     comparable = { ...comparable, events: next.events };
@@ -31,9 +49,15 @@ export function shareProjection(previous: Snapshot, next: Snapshot): Snapshot {
     const rows = next[key], before = previous[key];
     if (!rows || !before || rows === before) continue;
     const source = rowParents.get(rows);
-    if (source && source === rowIds.get(before)) comparable = { ...comparable, [key]: rows };
+    if (source && source.id === rowIds.get(before)) comparable = { ...comparable, [key]: rows };
   }
-  return shareJson(comparable, next);
+  const shared = shareJson(comparable, next);
+  // A full response can splice equal immutable rows into a new array.
+  if (prefix && shared.events !== next.events && shared.events !== previous.events &&
+      (!previous.events.length || verified.has(previous.events))) {
+    verified.set(shared.events, { sequence: prefix.sequence, length: prefix.length, id: Symbol() });
+  }
+  return shared;
 }
 
 function checkEvents(events: unknown[], sequence: number) {
@@ -112,11 +136,12 @@ export function applySnapshotDelta(base: Snapshot, baseVersion: string, version:
         const rows = source.slice();
         const id = rowIds.get(source) ?? Symbol();
         rowIds.set(source, id);
-        rowParents.set(rows, id);
+        rowParents.set(rows, { id, positions: [] });
         next[key] = rows;
       }
       const rows = next[key] as Snapshot['executions'];
       if (rows[patch.index] !== row) throw new Error('Duplicate execution update');
+      rowParents.get(rows)!.positions.push(patch.index);
       rows[patch.index] = { ...row, outputBytes: patch.outputBytes, pid: patch.pid,
         ...(patch.metrics !== undefined ? { metrics: shareJson(row.metrics, patch.metrics) } : {}) };
     }

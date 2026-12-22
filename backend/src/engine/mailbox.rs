@@ -158,19 +158,19 @@ pub(super) fn rpc_prompt(input: PiPrompt<'_>) -> std::borrow::Cow<'_, str> {
     }
 }
 
-pub(super) enum Delivery {
-    Plain,
-    Node(StreamingBehavior),
-    Planner(StreamingBehavior),
-}
-
 pub(crate) struct Reservation {
-    rpc: NodeRpc,
-    id: String,
+    lease: RpcLease,
     command: String,
-    sent: bool,
 }
 
+/// Pin the exact registration before preparing a prompt. In particular,
+/// resolving Planner attachments writes files and must not race idle release.
+pub(crate) struct InputSlot {
+    lease: RpcLease,
+    planner: bool,
+}
+
+#[cfg(test)]
 impl Reservation {
     pub(crate) fn node(
         execution: &str,
@@ -180,134 +180,104 @@ impl Reservation {
         id: &str,
         behavior: StreamingBehavior,
     ) -> Result<Self, String> {
-        Self::reserve(execution, instruction, literal, images, id, Delivery::Node(behavior), None)
+        let inactive = "Node execution is no longer accepting messages";
+        let bound = execution_registration(execution)?.ok_or(inactive)?;
+        let slot = InputSlot::execution(&bound, id)?.ok_or(inactive)?;
+        Ok(slot.queued(instruction, literal, images, behavior))
+    }
+}
+
+impl InputSlot {
+    pub(crate) fn planner(bound: &PlannerRegistration, id: &str) -> Result<Option<Self>, String> {
+        Self::claim(RpcTarget::Planner(bound), id, None)
     }
 
-    pub(crate) fn planner(
-        run: &str,
-        instruction: &str,
-        literal: bool,
-        images: Option<&[crate::model::ImageAttachment]>,
-        id: &str,
-        behavior: StreamingBehavior,
+    pub(crate) fn execution(
+        bound: &ExecutionRegistration,
+        request_id: &str,
     ) -> Result<Option<Self>, String> {
-        planner_registration(run)?
-            .map(|planner| {
-                Self::reserve(
-                    &planner.id, instruction, literal, images, id, Delivery::Planner(behavior), None,
-                )
-            })
-            .transpose()
+        Self::claim(RpcTarget::Execution(bound), request_id, None)
     }
 
-    pub(super) fn reserve(
-        execution: &str,
+    pub(super) fn claim(
+        target: RpcTarget<'_>,
+        id: &str,
+        reply: Option<mpsc::Sender<Result<Value, String>>>,
+    ) -> Result<Option<Self>, String> {
+        Ok(target.reserve(id, reply)?.map(|lease| Self {
+            lease, planner: matches!(target, RpcTarget::Planner(_)),
+        }))
+    }
+
+    pub(crate) fn queued(
+        self,
         instruction: &str,
         literal: bool,
         images: Option<&[crate::model::ImageAttachment]>,
-        id: &str,
-        delivery: Delivery,
-        reply: Option<mpsc::Sender<Result<Value, String>>>,
-    ) -> Result<Self, String> {
-        let (lane, message) = match delivery {
-            Delivery::Plain => (StreamingBehavior::Steer, rpc_prompt(PiPrompt { text: instruction, literal_slash: literal })),
-            Delivery::Node(lane) | Delivery::Planner(lane) => {
-                let frame = RpcFrame::Queue {
-                    text: instruction,
-                    literal,
-                    request_id: id,
-                    planner: matches!(delivery, Delivery::Planner(_)),
-                };
-                (lane, frame.encode().into())
-            }
+        behavior: StreamingBehavior,
+    ) -> Reservation {
+        self.prompt(instruction, literal, images, Some(behavior))
+    }
+
+    pub(super) fn prompt(
+        self,
+        instruction: &str,
+        literal: bool,
+        images: Option<&[crate::model::ImageAttachment]>,
+        behavior: Option<StreamingBehavior>,
+    ) -> Reservation {
+        let id = self.lease.id.as_ref();
+        let message = match behavior {
+            None => rpc_prompt(PiPrompt { text: instruction, literal_slash: literal }),
+            Some(_) => RpcFrame::Queue {
+                text: instruction,
+                literal,
+                request_id: id,
+                planner: self.planner,
+            }.encode().into(),
         };
         let mut command = serde_json::json!({
-            "id": id, "type": "prompt", "message": message, "streamingBehavior": lane,
+            "id": id, "type": "prompt", "message": message,
+            "streamingBehavior": behavior.unwrap_or(StreamingBehavior::Steer),
         });
         if let Some(images) = images.filter(|items| !items.is_empty()) {
             command["images"] = crate::model::ImageAttachment::rpc_payload(images);
         }
-        let command = command.to_string();
-        let registry = NODE_RPC
-            .get_or_init(Default::default)
-            .lock()
-            .map_err(|e| e.to_string())?;
-        let rpc = registry
-            .get(execution)
-            .cloned()
-            .ok_or("Node execution is no longer accepting messages")?;
-        let mut pending = rpc.pending.lock().map_err(|e| e.to_string())?;
-        if pending.contains_key(id) {
-            return Err("Duplicate pending Pi command".into());
-        }
-        pending.insert(
-            id.into(),
-            PendingRpcReply {
-                tx: reply,
-                expires_at: None,
-            },
-        );
-        drop(pending);
-        Ok(Self {
-            rpc,
-            id: id.into(),
-            command,
-            sent: false,
-        })
-    }
-
-    pub(crate) fn send(mut self) -> Result<(), String> {
-        self.enqueue()
-    }
-
-    pub(super) fn wait(mut self, rx: mpsc::Receiver<Result<Value, String>>) -> Result<(), String> {
-        self.enqueue()?;
-        rx.recv_timeout(ACK_WINDOW)
-            .map_err(|_| "Node did not acknowledge the steer request")??;
-        Ok(())
-    }
-
-    fn enqueue(&mut self) -> Result<(), String> {
-        let mut pending = self.rpc.pending.lock().map_err(|e| e.to_string())?;
-        let reply = pending
-            .get_mut(&self.id)
-            .ok_or("Pi process ended before delivery")?;
-        self.rpc
-            .sender
-            .send(std::mem::take(&mut self.command))
-            .map_err(|_| "Node RPC input closed")?;
-        if reply.tx.is_none() {
-            // Start the timeout only after the durable commit and actual enqueue.
-            reply.expires_at = Some(Instant::now() + ACK_WINDOW);
-            self.sent = true;
-        }
-        Ok(())
+        Reservation { lease: self.lease, command: command.to_string() }
     }
 }
 
-impl Drop for Reservation {
-    fn drop(&mut self) {
-        if !self.sent {
-            if let Ok(mut pending) = self.rpc.pending.lock() {
-                pending.remove(&self.id);
-            }
-        }
+impl Reservation {
+    pub(crate) fn send(self) -> Result<(), String> {
+        self.lease.enqueue(self.command)
+    }
+
+    #[cfg(all(test, feature = "fixture"))]
+    pub(super) fn wait(self, rx: mpsc::Receiver<Result<Value, String>>) -> Result<(), String> {
+        self.lease.enqueue(self.command)?;
+        rx.recv_timeout(ACK_WINDOW)
+            .map_err(|_| "Node did not acknowledge the steer request")??;
+        Ok(())
     }
 }
 
 /// Exercise a process closing its pipe after reservation, without racing a child.
 #[cfg(all(test, feature = "fixture"))]
-pub(crate) fn closed_input(id: String, run_id: Option<String>) -> impl Drop {
+pub(crate) fn closed_input(owner: String, planner_run: Option<String>) -> impl Drop {
+    let (id, planning_id) = match &planner_run {
+        Some(run) => (planner_rpc_id(run), Some(owner)),
+        None => (owner, None),
+    };
     let rpc = NodeRpc {
         sender: mpsc::channel().0,
         pending: Default::default(),
         instance: uuid::Uuid::new_v4().to_string(),
         ui: Default::default(),
+        planning_id,
         revision_run_id: None,
-        run_id,
+        run_id: planner_run,
     };
-    let mut registry = NODE_RPC.get_or_init(Default::default).lock().unwrap();
-    assert!(registry.insert(id.clone(), rpc).is_none());
+    assert!(rpc_registry().unwrap().insert(id.clone(), Arc::new(rpc)).is_none());
     NodeRpcGuard(id)
 }
 

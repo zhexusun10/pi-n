@@ -1,10 +1,131 @@
 //! Node and Planner controls, steer delivery and conversation edits.
 use super::*;
-use crate::api_contract::{ControlAction, ControlRequest};
+use crate::api_contract::{ControlAction, ControlRequest, StreamingBehavior};
+use crate::engine::mailbox::{InputSlot, Reservation};
+use crate::keyed_gates::KeyedGates;
+use std::sync::MutexGuard;
 mod merger;
 mod planner_edit;
+mod planner_input;
 mod receipts;
 mod steering;
+
+pub(super) use planner_input::live_planner;
+pub(in crate::server) use steering::live_execution;
+
+impl ControlAction {
+    pub(super) fn is_planner_input(self) -> bool {
+        matches!(self, Self::SteerPlanner | Self::InterruptSteerPlanner)
+    }
+}
+
+/// Normalize once, before a receipt lookup or an interrupt. The wire lane
+/// and literal-slash behavior are not a second identity for a retry.
+struct Input {
+    action: ControlAction,
+    run_id: String,
+    request_id: String,
+    instruction: String,
+    images: Option<Vec<ImageAttachment>>,
+    literal_slash: bool,
+    behavior: StreamingBehavior,
+}
+
+impl Input {
+    fn normalize(request: ControlRequest) -> ApiResult<Self> {
+        let action = request.action;
+        let run_id = request.run_id.filter(|id| !id.trim().is_empty()).ok_or("Missing Run identity")?;
+        let request_id = match request.request_id {
+            None if !action.is_planner_input() => Uuid::new_v4().to_string(),
+            Some(id) if Uuid::parse_str(&id).is_ok_and(|uuid| uuid.to_string() == id) => id,
+            _ => return Err("Invalid steer request ID".into()),
+        };
+        let images = request.images.filter(|items| !items.is_empty());
+        let instruction = request.instruction.as_deref()
+            .or_else(|| (action == ControlAction::Intervene).then_some(""))
+            .map(str::trim)
+            .filter(|text| has_message_content(text, images.as_deref()))
+            .ok_or(match action {
+                ControlAction::Intervene => "Enter an instruction for the node",
+                ControlAction::InterruptSteer => "Enter a message before interrupting",
+                _ if action.is_planner_input() => "Enter a planning message",
+                _ => "Enter a steering message",
+            })?;
+        Ok(Self {
+            action,
+            run_id,
+            request_id,
+            instruction: instruction.into(),
+            images,
+            literal_slash: request.literal_slash.unwrap_or_default(),
+            behavior: request.streaming_behavior.unwrap_or_default(),
+        })
+    }
+
+    fn interrupt(&self) -> bool {
+        matches!(self.action, ControlAction::InterruptSteer | ControlAction::InterruptSteerPlanner)
+    }
+
+    fn queued(&self, slot: InputSlot, message: &str) -> Reservation {
+        let lane = if self.interrupt() { StreamingBehavior::Steer } else { self.behavior };
+        slot.queued(message, self.literal_slash, self.images.as_deref(), lane)
+    }
+
+    fn runtime<'a>(&self, service: &'a Service) -> ApiResult<MutexGuard<'a, Runtime>> {
+        let runtime = service.runtime.lock()?;
+        if runtime.state.run_id != self.run_id {
+            return Err(ApiError::conflict("Run changed while sending input"));
+        }
+        Ok(runtime)
+    }
+
+    fn matches(&self, text: &str, images: Option<&[ImageAttachment]>) -> bool {
+        text == self.instruction
+            && images.unwrap_or_default() == self.images.as_deref().unwrap_or_default()
+    }
+}
+
+// An abort has no receipt until Pi replies. Serialize retries across that gap
+// by Run and role family, not attempt, node, delivery lane or action.
+pub(super) fn input_gate(run: &str, planner: bool, request: &str) -> ApiResult<Arc<Mutex<()>>> {
+    static GATES: KeyedGates<(String, bool, String)> = KeyedGates::new();
+    GATES.get((run.into(), planner, request.into())).map_err(ApiError::internal)
+}
+
+impl ControlRequest {
+    fn send_input(mut self, service: &Arc<Service>) -> ApiResult<Snapshot> {
+        let planner = self.action.is_planner_input();
+        let execution = self.execution_id.take();
+        let owner = if planner {
+            if self.node.is_some() || execution.is_some() {
+                return Err(ApiError::invalid("Inconsistent Planner input owner"));
+            }
+            self.planning_id.take().filter(|id| !id.trim().is_empty())
+                .ok_or("Missing Planner attempt identity")?
+        } else {
+            if self.planning_id.is_some() {
+                return Err(ApiError::invalid("Inconsistent node input owner"));
+            }
+            // Only unbound intervention supports the legacy selected-Run API.
+            if self.action == ControlAction::Intervene && execution.is_none() {
+                if self.run_id.is_none() {
+                    self.run_id = Some(service.runtime.lock()?.state.run_id.clone());
+                }
+            } else if execution.as_deref().is_none_or(|id| id.trim().is_empty()) {
+                return Err("Missing execution identity".into());
+            }
+            self.node.take().filter(|node| !node.is_empty()).ok_or("Select a node to steer")?
+        };
+        let input = Input::normalize(self)?;
+        let gate = input_gate(&input.run_id, planner, &input.request_id)?;
+        let _guard = gate.lock()?;
+        if planner {
+            input.send_planner(service, owner)
+        } else {
+            input.send_node(service, owner, execution)
+        }
+    }
+}
 
 fn commit_delivery(
     runtime: &mut Runtime,
@@ -89,6 +210,8 @@ pub(super) fn control(
     .map_err(Into::into)
 }
 
+// Node controls and legacy unscoped actions only. Planner input must supply
+// the selected attempt explicitly through dispatch_control.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn control_with_request_id(
     action: String,
@@ -103,7 +226,8 @@ pub(super) fn control_with_request_id(
     let action = serde_json::from_value(serde_json::Value::String(action))
         .map_err(|_| ApiError::invalid("Unknown action"))?;
     dispatch_control(ControlRequest {
-        action, node, instruction, run_id, execution_id, images, request_id, streaming_behavior: None, literal_slash: None,
+        action, node, instruction, run_id, execution_id, images, request_id,
+        planning_id: None, streaming_behavior: None, literal_slash: None,
     }, service)
 }
 
@@ -112,22 +236,18 @@ pub(super) fn dispatch_control(
     service: &Arc<Service>,
 ) -> ApiResult<Snapshot> {
     use ControlAction::*;
-    // Never apply controls (especially stop) to a different conversation.
-    if let Some(expected) = &request.run_id {
-        let runtime = service.runtime.lock()?;
-        if runtime.state.run_id != *expected {
-            return Err(ApiError::conflict(
-                "Run changed; reload this conversation before controlling it",
-            ));
-        }
-    }
     match request.action {
-        InterruptSteer => request.interrupt(service, false),
-        InterruptSteerPlanner => request.interrupt(service, true),
-        SteerPlanner => request.steer_planner(service),
+        SteerPlanner | InterruptSteerPlanner | Steer | InterruptSteer | Intervene => {
+            request.send_input(service)
+        }
+        // Other controls (especially Stop) may be unscoped, but never apply
+        // an explicitly scoped request to a different conversation.
+        _ if matches!(&request.run_id, Some(id) if *id != service.runtime.lock()?.state.run_id) => {
+            Err(ApiError::conflict(
+                "Run changed; reload this conversation before controlling it",
+            ))
+        }
         MessageNode => request.message_node(service),
-        Intervene => request.intervene(service),
-        Steer => request.steer_node(service),
         ContinueMerger => request.continue_merger(service),
         StopPlanner | StopMerger | Stop | Cancel => request.stop(service),
         Approve | Reject | Resume | ResumeNode | ResumeAfterIntervention | Resolve
@@ -591,26 +711,29 @@ mod tests {
             }],
             edges: vec![],
         };
+        let planning_a = Uuid::new_v4().to_string();
         let run_a = {
             let mut runtime = service.runtime.lock().unwrap();
-            runtime.create(graph("Run A"), config.clone()).unwrap();
+            let summary = PlanningSummary {
+                planning_id: planning_a.clone(),
+                status: Some("completed".into()),
+                ..Default::default()
+            };
+            runtime.create_with_planning(
+                "Run A".into(), graph("Run A"), config.clone(), Some(planning_a.clone()), Some(summary),
+            ).unwrap();
             let run_a = runtime.state.run_id.clone();
             runtime.create(graph("Run B"), config).unwrap();
             run_a
         };
 
         let start = std::time::Instant::now();
-        let err = control(
-            "steer_planner".into(),
-            None,
-            Some("follow up".into()),
-            Some(run_a),
-            None,
-            None,
-            &service,
-        )
-        .unwrap_err();
-        assert!(err.contains("Run changed"), "{err}");
+        let err = dispatch(&service, "control", serde_json::json!({
+            "action": "steer_planner", "runId": run_a, "planningId": planning_a,
+            "requestId": Uuid::new_v4(), "instruction": "follow up",
+        })).unwrap_err();
+        assert_eq!(err.code, ErrorCode::Conflict);
+        assert!(err.message.contains("Run changed"), "{err}");
         assert!(
             start.elapsed() < std::time::Duration::from_secs(2),
             "stale steer_planner must fail immediately instead of polling for 8s: {:?}",

@@ -1,9 +1,10 @@
 import "./search-modal.css";
-import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { motion, useIsPresent, useReducedMotion } from "motion/react";
 import { Loader2, MessageSquare, Search, X } from "lucide-react";
 import { t, localizeError } from "../../i18n";
+import { usesAppleShortcuts } from "../../services/desktopPlatform";
 import { runtimeService } from "../../services/runtime";
 import type { ConversationSearchMatch } from "../../services/apiContract.generated";
 import { useDialogFocus } from "../../hooks/useDialogFocus";
@@ -20,11 +21,6 @@ export interface SearchModalProps {
 }
 
 const SEARCH_DEBOUNCE_MS = 80;
-
-function isMacPlatform(): boolean {
-  if (typeof navigator === "undefined") return false;
-  return /Mac|iPhone|iPad|iPod/i.test(navigator.platform || navigator.userAgent);
-}
 
 export function SearchModal({
   repository,
@@ -66,7 +62,7 @@ export function SearchModal({
   const currentResult = result?.repository === repository && result.query === trimmedQuery ? result : null;
   const matches = currentResult?.matches ?? [];
   const error = currentResult?.error;
-  const shortcutLabel = useMemo(() => (isMacPlatform() ? "⌘G" : "Ctrl+G"), []);
+  const shortcutLabel = usesAppleShortcuts() ? "⌘G" : "Ctrl+G";
 
   // Pre-warm the backend workspace search index as soon as the dialog opens so
   // subsequent keystrokes hit the in-memory index in ~1ms.

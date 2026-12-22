@@ -9,15 +9,12 @@ import { bindToolResults, editToolMessage, hasEditedBody } from './tool-result-p
 type Agent = AgentSession['agent'];
 type Mode = Parameters<AgentSession['bindExtensions']>[0]['mode'];
 type RunnerBinding = ReturnType<typeof bindRunner>;
-type UserMessage = Extract<Parameters<Agent['steer']>[0], { role: 'user' }>;
 interface SessionHooks {
   release(disposing?: boolean): void;
   stopStartupJobs(): Promise<void> | undefined;
-  restoreUser(original: UserMessage, replacement?: UserMessage): UserMessage | undefined;
 }
 
-function bindRunner(session: AgentSession, ids: ToolCallIds, applies: () => boolean, close: () => void,
-  restoreUser: SessionHooks['restoreUser']) {
+function bindRunner(session: AgentSession, ids: ToolCallIds, applies: () => boolean, close: () => void) {
   const runner = session.extensionRunner;
   const registry = runner.getModelRegistry();
   const results = bindToolResults(session, applies);
@@ -35,10 +32,6 @@ function bindRunner(session: AgentSession, ids: ToolCallIds, applies: () => bool
     if (event.type === 'session_shutdown' && event.reason !== 'reload') return forward(event).finally(close);
     if (!applies()) return forward(event);
     if (event.type === 'message_start') {
-      if (event.message.role === 'user') {
-        const { message } = event;
-        return forward(event).finally(() => { restoreUser(message); });
-      }
       if (event.message.role === 'toolResult') nested.commit(event.message);
       if ((event.message.role === 'toolResult' || isJobNotice(event.message)) && runner.hasHandlers(event.type)) {
         return forward({ ...event, message: structuredClone(event.message) });
@@ -57,10 +50,6 @@ function bindRunner(session: AgentSession, ids: ToolCallIds, applies: () => bool
   const dispatch: typeof emitMessageEnd = async event => {
     const { message } = event;
     if (!applies()) return emitMessageEnd.call(runner, event);
-    if (message.role === 'user') {
-      const replacement = await emitMessageEnd.call(runner, event);
-      return restoreUser(message, replacement?.role === 'user' ? replacement : undefined);
-    }
     if ((message.role === 'toolResult' || isJobNotice(message)) && runner.hasHandlers('message_end')) {
       const custom = message.role === 'toolResult' && results.replaced(message.toolName);
       return editToolMessage(message, emitMessageEnd.bind(runner), custom);
@@ -148,7 +137,7 @@ export function toolExecution(session: AgentSession) {
 }
 
 export function bindToolExecution(session: AgentSession, mode: Mode,
-  { release: onRelease, stopStartupJobs, restoreUser }: SessionHooks) {
+  { release: onRelease, stopStartupJobs }: SessionHooks) {
   const { agent } = session;
   const current = executions.get(agent);
   // Pi retains the previous mode on a partial rebind, even after failed startup.
@@ -181,7 +170,7 @@ export function bindToolExecution(session: AgentSession, mode: Mode,
       retireIfIdle();
     };
   }
-  let bound = bindRunner(session, ids, applies, close, restoreUser);
+  let bound = bindRunner(session, ids, applies, close);
   function refresh() {
     if (executions.get(agent) !== execution) return;
     if (session.extensionRunner === bound.runner) {
@@ -194,7 +183,7 @@ export function bindToolExecution(session: AgentSession, mode: Mode,
     }
     onRelease();
     bound.dispose();
-    bound = bindRunner(session, ids, applies, close, restoreUser);
+    bound = bindRunner(session, ids, applies, close);
   }
   function rebind(accepting: boolean) {
     execution.accepting = accepting;

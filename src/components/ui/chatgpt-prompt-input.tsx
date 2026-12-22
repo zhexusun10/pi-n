@@ -10,9 +10,9 @@ import {
   Minimize2,
   Play,
 } from "lucide-react";
-import { isMacosPlatform, isWindowsPlatform, isWindowsTauriDesktop } from "../../services/apiBase";
+import { isMacosPlatform, isWindowsPlatform, isWindowsTauriDesktop } from "../../services/desktopPlatform";
 import { runtimeService } from "../../services/runtime";
-import { ComposerDrafts } from "../../services/composerDrafts";
+import { ComposerDrafts, liveQueue } from "../../services/composerDrafts";
 import { useStreamingBehavior } from "../../services/displayPreferences";
 import { useComposerCommands } from "../../hooks/useComposerCommands";
 import { parseSlashCommand } from "../../services/composerCommands";
@@ -66,11 +66,11 @@ export const PromptBox = React.forwardRef<HTMLTextAreaElement, PromptBoxProps>(
       disabled = false,
       isBusy: busyProp = false,
       compact = false,
-      isExecuting = false,
       isWorking = false,
       onInterrupt,
       onWithdraw,
       onSendQueued,
+      destination,
       draftStore,
       draftKey,
       onContinue,
@@ -107,7 +107,8 @@ export const PromptBox = React.forwardRef<HTMLTextAreaElement, PromptBoxProps>(
     const isBusy = busyProp || recall.pending;
     const reduceMotion = useReducedMotion();
     const streamingBehavior = useStreamingBehavior();
-    const liveMode = isExecuting || isWorking ? streamingBehavior : undefined;
+    const liveOwner = liveQueue(destination);
+    const liveMode = isWorking ? streamingBehavior : undefined;
     const placeholder = customPlaceholder ?? (!liveMode ? t("Type...")
       : liveMode === "followUp" ? t("Queue...") : t("Steer..."));
     const isPresent = useIsPresent();
@@ -199,7 +200,9 @@ export const PromptBox = React.forwardRef<HTMLTextAreaElement, PromptBoxProps>(
       };
     }, []);
 
-    useEffect(() => {
+    // Invalidate preparation at view hand-off, before a pending read can
+    // resume. A new attempt in the same composer does not change this scope.
+    useLayoutEffect(() => {
       submittingRef.current = false;
       setPreviewIndex(null);
       setIsWithdrawing(false);
@@ -219,7 +222,7 @@ export const PromptBox = React.forwardRef<HTMLTextAreaElement, PromptBoxProps>(
           sendGraceTimerRef.current = null;
         }
       };
-    }, [repository, runId, node]);
+    }, [repository, runId, node, key, drafts, planMode, busyProp]);
 
     // A recall may finish after its original composer unmounts. The Run-owned
     // draft (including images) updates whichever instance now owns this view.
@@ -282,7 +285,7 @@ export const PromptBox = React.forwardRef<HTMLTextAreaElement, PromptBoxProps>(
     useLayoutEffect(() => {
       if (!draftText.startsWith("/")) setTypedSlashKey(null);
     }, [draftText]);
-    const commands = useComposerCommands({ text: commandText, repository, runId, node, nodeSessionId, planMode,
+    const commands = useComposerCommands({ text: commandText, repository, runId, node, nodeSessionId, isMerger, planMode, liveOwner,
       conversationModel, extensionDraftIds: drafts.extensionDraftIds, draftKey: extensionKey, setText: setCommandText,
     });
 
@@ -479,29 +482,37 @@ export const PromptBox = React.forwardRef<HTMLTextAreaElement, PromptBoxProps>(
       if (fromPointer) scheduleSendGrace(SEND_GRACE_FALLBACK_MS);
       else endSendGrace();
       setAttachmentError("");
+      setCommandError("");
 
       const generation = attachmentGenerationRef.current;
       const isCurrent = () => mountedRef.current && generation === attachmentGenerationRef.current;
       const submittedAttachments = [...draftAttachments];
       const submitDrafts = drafts;
       const submitKey = key;
+      // Capture the rendered attempt and draft before any command, upload or
+      // image conversion can yield to another turn in the very same Run.
+      const submission: PromptBoxSubmitOptions = {
+        sentAt, requestId: createUuid(), destination: destination ?? undefined,
+        extensionDraftId: !runId && !node ? submitDrafts.extensionDraftIds.get(extensionKey) : undefined,
+        interrupt: interrupt && !!liveOwner,
+        mode: liveOwner ? (interrupt ? "steer" : streamingBehavior) : undefined,
+      };
+      const clearSubmitted = submitDrafts.captureSubmission(submitKey);
       const parsed = parseSlashCommand(currentText);
       const goalTask = parsed?.name === "goal" && !!parsed.args;
       const slash = typedSlash || goalTask ? parsed : null;
       if (slash && !slash.name.startsWith("skill:")) {
-        setCommandError("");
         commands.clearNotice();
         let promptCommand = false;
         try {
           const isDraftCurrent = () => isCurrent() && textRef.current === currentText;
-          const clearSubmitted = submitDrafts.captureSubmission(submitKey);
-          const result = await commands.execute(trimmed, { hasAttachment, busy: isExecuting || isWorking, isDraftCurrent });
+          const result = await commands.execute(trimmed, { hasAttachment, busy: isWorking, isDraftCurrent });
           promptCommand = result === "prompt";
-          if (result === "handled" && slash.name === "ambienthook") {
-            // Compile may have switched to a separate Direct before acknowledgement.
+          if (result === "handled") {
             if (isDraftCurrent()) setCommandText("");
-            else if (!isCurrent() && runId) clearSubmitted();
-          } else if (result === "handled" && isCurrent()) setCommandText("");
+            // Compile may have switched to a separate Direct before acknowledgement.
+            else if (slash.name === "ambienthook" && !isCurrent() && runId) clearSubmitted();
+          }
         } catch (error) {
           if (isCurrent()) setCommandError(error instanceof Error ? error.message : String(error));
         } finally {
@@ -509,12 +520,19 @@ export const PromptBox = React.forwardRef<HTMLTextAreaElement, PromptBoxProps>(
         }
         if (!promptCommand || !isCurrent()) return;
       }
+      if (destination === null) {
+        setCommandError(node ? t("执行记录与请求不匹配") : t("Planner 正在启动，请稍候再追加消息。"));
+        submittingRef.current = false;
+        setIsSubmitting(false);
+        endSendGrace();
+        return;
+      }
       let combinedPrompt = trimmed;
       let structuredImages: ImageAttachment[] = [];
       let externalFiles: File[] = [];
       let fileMentions: string[] = [];
 
-      if (submittedAttachments.length > 0) {
+      if (liveOwner !== null && submittedAttachments.length > 0) {
         setIsPreparing(true);
         try {
           const prepared = await prepareSubmission({ attachments: submittedAttachments, restoredImages,
@@ -549,38 +567,28 @@ export const PromptBox = React.forwardRef<HTMLTextAreaElement, PromptBoxProps>(
       try {
         if (!isCurrent()) return;
         if (onSubmit) {
-          const requestId = createUuid();
           setIsAwaitingAcceptance(true);
           if (wasExpandedBeforeSubmit) changeExpanded(false);
-          const extensionDraftId = !runId && !node ? submitDrafts.extensionDraftIds.get(extensionKey) : undefined;
           const accepted = await onSubmit(combinedPrompt, {
-            sentAt,
-            requestId, extensionDraftId,
+            ...submission,
             files: externalFiles,
             images: combinedImages,
-            interrupt: interrupt && (isExecuting || isWorking),
             rawText: trimmed,
             literalSlash: !slash && combinedPrompt.startsWith("/") ? true : undefined,
             displayText,
-            mode: interrupt && liveMode ? "steer" : liveMode,
           });
           if (accepted === false) {
             if (wasExpandedBeforeSubmit && isCurrent()) changeExpanded(true);
             return;
           }
-          for (const item of submittedAttachments) {
-            submitDrafts.removeAttachment(submitKey, item.attachmentId);
-          }
-          if (!isCurrent()) return;
-          // A stopped queue can settle during this send. Its newly restored
-          // text/images already belong to the next draft.
-          const latest = submitDrafts.recall(submitKey);
-          if (latest.revision !== recall.revision && (latest.images.length || submitDrafts.get(submitKey))) return;
-        } else {
-          for (const item of submittedAttachments) {
-            submitDrafts.removeAttachment(submitKey, item.attachmentId);
-          }
         }
+        for (const item of submittedAttachments) {
+          submitDrafts.removeAttachment(submitKey, item.attachmentId);
+        }
+        // Run drafts outlive this composer. Only acceptance can retire
+        // the submitted copy; a recall or newer edit owns the next one.
+        if (runId && onSubmit && !clearSubmitted()) return;
+        if (!isCurrent()) return;
 
         animateSendArrowRef.current = true;
         setTypedSlashKey(null);
@@ -651,7 +659,7 @@ export const PromptBox = React.forwardRef<HTMLTextAreaElement, PromptBoxProps>(
 
     // On macOS and Windows, send after focus moves to the transcript or body
     // only for a live draft or a queued message in this conversation.
-    const canInterruptFromWindow = (hasText || hasAttachment ? (isWorking || isExecuting) && !!onSubmit : !!onSendQueued) &&
+    const canInterruptFromWindow = (hasText || hasAttachment ? !!liveOwner && !!onSubmit : !!onSendQueued) &&
       (isMacosPlatform() || isWindowsPlatform());
     const altDownTarget = useRef<EventTarget | null>(null);
     useEffect(() => {

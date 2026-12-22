@@ -2,7 +2,9 @@
 //! (compactions reference them), but never reuse the session or its Run owner.
 use super::*;
 use crate::model::{BranchPoint, ImageAttachment};
+use edit_tree::Text;
 use serde::Deserialize;
+use std::borrow::Cow;
 
 mod background;
 mod call_ids;
@@ -19,14 +21,15 @@ pub(crate) struct Checkpoint {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Entry<'a> {
-    id: &'a str,
-    // An explicit null starts a path. A missing field must not silently discard its ancestors.
-    #[serde(deserialize_with = "Option::deserialize")]
-    parent_id: Option<&'a str>,
-    #[serde(rename = "type")]
-    kind: &'a str,
     #[serde(borrow)]
-    custom_type: Option<std::borrow::Cow<'a, str>>,
+    id: Cow<'a, str>,
+    // An explicit null starts a path. A missing field must not silently discard its ancestors.
+    #[serde(borrow, deserialize_with = "Option::deserialize")]
+    parent_id: Option<Text<'a>>,
+    #[serde(rename = "type", borrow)]
+    kind: Cow<'a, str>,
+    #[serde(borrow)]
+    custom_type: Option<Text<'a>>,
     #[serde(borrow)]
     message: Option<Message<'a>>,
 }
@@ -34,11 +37,13 @@ struct Entry<'a> {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Message<'a> {
-    role: &'a str,
     #[serde(borrow)]
-    tool_call_id: Option<std::borrow::Cow<'a, str>>,
+    role: Cow<'a, str>,
+    #[serde(borrow)]
+    tool_call_id: Option<Text<'a>>,
     timestamp: Option<u64>,
-    stop_reason: Option<&'a str>,
+    #[serde(borrow)]
+    stop_reason: Option<Text<'a>>,
 }
 
 pub(crate) struct Prefix<'a> {
@@ -72,7 +77,7 @@ pub(crate) fn parse_prefix<'a>(
     }
     let mut lines = raw.lines();
     let header: Value = serde_json::from_str(lines.next().ok_or("Missing Pi session header")?)
-        .map_err(|e| e.to_string())?;
+        .map_err(|_| "Invalid Pi session header")?;
     validate_session_header(
         &header,
         path.parent().ok_or("Missing session directory")?,
@@ -81,29 +86,19 @@ pub(crate) fn parse_prefix<'a>(
     if header["piNRunId"] != run {
         return Err("Pi session belongs to another Run".into());
     }
-    let mut entries = HashMap::new();
-    let mut leaf = None;
+    let mut tree = edit_tree::Topology::default();
+    let mut entries = Vec::new();
     for line in lines {
-        let entry: Entry = serde_json::from_str(line).map_err(|e| e.to_string())?;
-        let id = entry.id;
-        if id.is_empty()
-            || entry.kind == "session"
-            || entry
-                .parent_id
-                .is_some_and(|parent| !entries.contains_key(parent))
-            || entries.insert(id, (entry, line)).is_some()
-        {
-            return Err("Invalid Pi session tree".into());
-        }
-        leaf = Some(id);
+        let entry: Entry = serde_json::from_str(line).map_err(|_| "Invalid Pi session entry")?;
+        tree.push(&entry.kind, entry.id.clone(), entry.parent_id.as_deref())?;
+        entries.push((entry, line));
     }
-    let mut active = Vec::new();
-    while let Some(id) = leaf {
-        let (entry, line) = entries.remove(id).ok_or("Missing Pi session parent")?;
-        leaf = entry.parent_id;
-        active.push((entry, line));
-    }
-    active.reverse();
+    tree.mark_active();
+    let mut active: Vec<_> = entries
+        .into_iter()
+        .zip(tree.entries)
+        .filter_map(|(entry, link)| link.active.then_some(entry))
+        .collect();
     // RPC message_end carries Pi's message timestamp; session replay also has
     // the exact entry ID. Never fall back to equal text or a newer reply.
     let mut replies = active.iter().enumerate().rev().filter(|(_, (entry, _))| {
@@ -112,7 +107,10 @@ pub(crate) fn parse_prefix<'a>(
         };
         entry.kind == "message"
             && message.role == "assistant"
-            && !matches!(message.stop_reason, Some("toolUse" | "aborted" | "error"))
+            && !matches!(
+                message.stop_reason.as_deref(),
+                Some("toolUse" | "aborted" | "error")
+            )
             && checkpoint.is_none_or(|point| {
                 (point.entry_id.is_some() || point.timestamp.is_some())
                     && point.entry_id.as_deref().is_none_or(|id| entry.id == id)
@@ -145,7 +143,7 @@ pub(crate) fn parse_prefix<'a>(
     lineage.push(BranchPoint {
         parent: parent.into(),
         ordinal: 0,
-        entry_id: selected.id.into(),
+        entry_id: selected.id.to_string(),
     });
     // Preserve trailing compaction/model state on a sidebar fork, never the
     // next prompt. A clicked checkpoint ends exactly at that reply.
@@ -291,7 +289,7 @@ impl Prefix<'_> {
             // The outer conversation bubble owns the opening text and images.
             if !is_opening
                 && matches!(
-                    entry.kind,
+                    entry.kind.as_ref(),
                     "message" | "compaction" | "usage" | "branch_summary"
                 )
             {

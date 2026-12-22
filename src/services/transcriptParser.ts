@@ -336,6 +336,12 @@ export function parseTranscriptChunkLines(
   };
 
   const execution = options.executionId !== undefined || options.userTurnRequestIds !== undefined;
+  // A full export can contain thousands of tagged users in a single log.
+  // Do not build either lookup on assistant-only streaming chunks.
+  let ids: Set<string> | undefined;
+  let texts: Set<string> | undefined;
+  const requestedText = (text: string) => matchRequestedUserTurn(text,
+    options.userTurnTexts && (texts ??= new Set(options.userTurnTexts)));
   const userCursor = (offset: unknown) => {
     const explicit = typeof offset === "number";
     const userTurnOffset = explicit ? offset : lineOffset;
@@ -360,7 +366,7 @@ export function parseTranscriptChunkLines(
       const id = entryId && (execution ? `session_user_${entryId}` : `session_user_${state.source}_${entryId}`);
       if (id && currentItems.some(item => item.id === id)) return;
       const images = imageContent(user.content);
-      const text = matchRequestedUserTurn(rawText, options.userTurnTexts);
+      const text = requestedText(rawText);
       if (text === null || (!text && !images)) return;
       const first = !state.seenFirstUser;
       state.seenFirstUser = true;
@@ -474,6 +480,9 @@ export function parseTranscriptChunkLines(
       if ((event.type === "message_start" || event.type === "message_end") && event.message?.role === "user") {
         settleTurn();
         if (!options.showUserTurns) continue;
+        // As in execution_request_id, a Planner user is not evidence for
+        // an execution, even if its transport ID names a real request.
+        if (execution && Object.hasOwn(event.message, "piNPlannerSteerId")) continue;
         const messageId = event.message.id;
         const user = restoreLegacyPlannerMessage(event.message, options.legacyPlannerSteers);
         const steerId = plannerMessageSteerId(user);
@@ -499,10 +508,9 @@ export function parseTranscriptChunkLines(
             continue;
           }
         }
-        const matchedById = !!piNRequestId && (!options.userTurnRequestIds || options.userTurnRequestIds.includes(piNRequestId));
-        const display = matchedById
-          ? rawDisplay
-          : (piNRequestId && options.userTurnRequestIds ? null : matchRequestedUserTurn(rawDisplay, options.userTurnTexts));
+        const matchedById = !!piNRequestId && (!options.userTurnRequestIds ||
+          (ids ??= new Set(options.userTurnRequestIds)).has(piNRequestId));
+        const display = piNRequestId ? (matchedById ? rawDisplay : null) : requestedText(rawDisplay);
         if (display === null) continue;
         if (event.type === "message_start") {
           state.pendingUserStart = true;

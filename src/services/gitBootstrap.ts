@@ -1,4 +1,4 @@
-import { getTauriInvoke } from "./apiBase";
+import { getTauriInvoke } from "./desktopPlatform";
 
 export type GitBootstrapPhase = "not_needed" | "downloading" | "ready" | "failed";
 

@@ -418,12 +418,11 @@ fn manually_created_graph_uses_one_planner_session_even_before_first_revision_su
         )
         .unwrap();
     runtime.set_route("graph").unwrap();
-    let attempt = root.join("planning").join(Uuid::new_v4().to_string());
     let expected = root.join("planner-sessions").join(&runtime.state.run_id);
-    assert_eq!(
-        planner_session_directory(&root, &attempt, &repo, Some(&runtime.state)).unwrap(),
-        (expected.clone(), runtime.state.run_id.clone())
-    );
+    let session = || planner_session_for_workspace(&root, &repo, &repo, &runtime.state).unwrap();
+    let (directory, existing) = session();
+    assert_eq!(directory, expected);
+    assert!(existing.is_none());
     fs::create_dir_all(&expected).unwrap();
     fs::write(
         expected.join(format!("pi_n_{}.jsonl",runtime.state.run_id)),
@@ -435,10 +434,9 @@ fn manually_created_graph_uses_one_planner_session_even_before_first_revision_su
         ),
     )
     .unwrap();
-    assert_eq!(
-        planner_session_directory(&root, &attempt, &repo, Some(&runtime.state)).unwrap(),
-        (expected, runtime.state.run_id.clone())
-    );
+    let (directory, existing) = session();
+    assert_eq!(directory, expected);
+    assert_eq!(existing.unwrap().2["id"], runtime.state.run_id);
 }
 
 #[test]
@@ -680,21 +678,13 @@ fn retired_planner_sessions_cannot_replace_or_rewrite_a_current_run_conversation
         run_id: Uuid::new_v4().to_string(),
         ..Default::default()
     };
-    let (directory, id) = planner_session_directory_for_workspace(
-        &root,
-        &attempt,
-        &repository,
-        &repository,
-        Some(&snapshot),
-    )
-    .unwrap();
-    assert_eq!(
-        directory,
-        root.join("planner-sessions").join(&snapshot.run_id)
-    );
-    assert_eq!(id, snapshot.run_id);
-    assert!(stored_planner_session_id(&old_sessions, &repository, &repository, &old_id).is_err());
-    assert!(rebind_planner_session(&old_sessions, &old_id, &repository).is_err());
+    let (directory, session) =
+        planner_session_for_workspace(&root, &repository, &repository, &snapshot).unwrap();
+    assert_eq!(directory, root.join("planner-sessions").join(&snapshot.run_id));
+    assert!(session.is_none());
+    assert!(crate::session_branch::find_session_file(&old_sessions, &old_id).is_err());
+    assert!(crate::session_branch::session_file(&old_sessions, &old_id)
+        .and_then(|file| crate::session_branch::rebind_header(file, &repository)).is_err());
     assert_eq!(fs::read_to_string(&file).unwrap(), original);
 }
 

@@ -5,7 +5,8 @@ import { dirname, join, resolve } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import {
-  analyzeModules, bindings, changeBreadth, deliverySites, reachable, sourceFiles, sourceModules,
+  analyzeModules, bindings, browserEdgeChanges, browserPortViolations, changeBreadth, deliverySites,
+  piReferences, production, reachable, sourceFiles, sourceModules,
 } from './architecture-metrics.mjs';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
@@ -19,8 +20,14 @@ test('architecture boundaries keep domain code independent of HTTP, React views 
   const violations = [];
   for (const file of sourceFiles('backend/src', ['.rs'])) {
     const name = file.slice('backend/src/'.length);
-    if (!/^(?:runtime|store|engine|model|api_contract|attachment_inputs|session_branch|hook_resources)(?:\.rs$|\/)/.test(name)) continue;
-    if (/\b(?:crate|super)::server\b/.test(readFileSync(join(root, file), 'utf8'))) violations.push(file);
+    // New role modules are domains by default. Only the server and
+    // composition roots wire HTTP; standalone fixtures can run test servers.
+    if (/^(?:(?:lib|main|server)\.rs$|(?:bin|server)\/)/.test(name)) continue;
+    const domain = production(file);
+    if (!domain && !/^(?:runtime|store|engine|model|api_contract|attachment_inputs|session_branch|hook_resources)\//.test(name)) continue;
+    const source = readFileSync(join(root, file), 'utf8');
+    if (/\b(?:crate|super)\s*::\s*server\b|\buse\s+(?:crate|super)::\{[^;]*\bserver\b/.test(source) ||
+        (domain && /\btiny_http\s*::|\buse\s+tiny_http\b/.test(source))) violations.push(file);
   }
   for (const [name, imports] of allModules()) {
     if (!name.startsWith('src/services/')) continue;
@@ -32,6 +39,113 @@ test('architecture boundaries keep domain code independent of HTTP, React views 
     if (/\bpath\s*=\s*"[^"]*backend\/src\//.test(readFileSync(join(root, file), 'utf8'))) violations.push(file);
   }
   assert.deepEqual(violations, [], 'See docs/architecture/runtime.md before introducing a reverse dependency');
+});
+
+function assertBrowserBoundaries(files) {
+  assert.deepEqual(browserPortViolations(files), []);
+}
+
+test('browser application and views cannot load transport through helpers', () => {
+  assertBrowserBoundaries(allModules());
+  const snapshot = new Map([
+    ['src/features/planner/application/handler.ts', "export * from '@/lib/helper';"],
+    ['src/lib/helper.ts', "const load = () => import('/src/services/runtime');"],
+    ['src/services/runtime.ts', ''],
+    ['src/services/apiClient.ts', ''],
+  ]);
+  const check = () => assertBrowserBoundaries(sourceModules({ snapshot }));
+  assert.throws(check, /handler\.ts reaches src\/services\/runtime\.ts/);
+  snapshot.set('src/lib/helper.ts', "export type * from '@/services/runtime';");
+  check();
+  snapshot.delete('src/features/planner/application/handler.ts');
+  const selector = 'src/features/workbench/selectors/select.ts';
+  snapshot.set(selector, "import '@/lib/helper';");
+  snapshot.set('src/lib/helper.ts', "export * from '@/services/runtimeEvents.js';");
+  assert.throws(check, /select\.ts reaches src\/services\/runtimeEvents/);
+  snapshot.delete(selector);
+  snapshot.set('src/components/View.tsx', "import '@/lib/helper';");
+  snapshot.set('src/lib/helper.ts', "export { jsonRequest as send } from '@/services/apiClient';");
+  assert.throws(check, /helper\.ts takes jsonRequest/);
+  snapshot.set('src/lib/helper.ts', "const raw = () => import('@/services/apiClient');");
+  assert.throws(check, /helper\.ts takes \*/);
+  snapshot.set('src/services/apiErrors.ts', '');
+  snapshot.set('src/lib/helper.ts', `
+    import { ApiRequestError } from '@/services/apiErrors';
+    import type { ApiRequestOptions } from '@/services/apiClient';
+  `);
+  check();
+  snapshot.set('src/services/runtime.ts', "export * from './apiClient';");
+  assert.throws(check, /runtime\.ts takes \*/);
+});
+
+test('browser HTTP and IPC capabilities are not view facts or service barrel exports', () => {
+  const view = 'src/components/View.tsx';
+  const barrel = 'src/services/index.ts';
+  const check = (name, source) => assertBrowserBoundaries(sourceModules({ snapshot: new Map([
+    ['src/services/desktopPlatform.ts', ''],
+    ['src/services/apiBase.ts', ''],
+    ['src/services/apiContract.generated.ts', ''],
+    ['src/services/apiClient.ts', "import './apiBase';"],
+    ['src/services/runtime.ts', "import { jsonRequest } from './apiClient';"],
+    [name, source],
+  ]) }));
+
+  check(view, `
+    import { isTauriDesktop as desktop, getDesktopTitlebarInset } from '@/services/desktopPlatform';
+    import type { ApiCommand } from '@/services/apiContract.generated';
+    export type * from '@/services/apiBase';
+  `);
+  check(barrel, "export { isTauriDesktop } from './desktopPlatform';");
+  check('src/services/keepAwake.ts', `
+    import { getTauriInvoke as invoke, isTauriDesktop as desktop } from './desktopPlatform';
+    export { desktop };
+  `);
+  check('src/services/product.ts', "import { runtimeService } from './runtime';");
+  check('src/services/planningStream.ts', "import type { postPlanningStream } from './apiClient';");
+
+  for (const [entry, source] of [
+    [view, "import { isTauriDesktop as desktop } from '@/services/apiBase';"],
+    [view, "import { ApiRequestError, type ApiRequestOptions } from '@/services/apiClient';"],
+    ['src/features/workspace/useWorkspaceBootstrap.ts', "import { resolveBackendBaseUrl } from '../../services/apiBase';"],
+    ['src/lib/helper.ts', "import * as policies from '/src/services/apiContract.generated.ts?lazy';"],
+    [barrel, "export { COMMAND_POLICIES as policies } from './apiContract.generated';"],
+    [barrel, "const api = require('./apiBase');"],
+    ['src/services/planningStream.ts', "import { postPlanningStream } from './apiClient';"],
+    ['src/services/runtime.ts', "import { jsonRequest as raw } from './apiClient'; export { raw as send };"],
+    ['src/services/runtime.ts', "export const client = await import('./apiClient');"],
+    [view, "import { getTauriInvoke as invoke } from '@/services/desktopPlatform';"],
+    [view, "import * as host from '@/services/desktopPlatform';"],
+    [view, "const host = import('/src/services/desktopPlatform');"],
+    [barrel, "export * from './desktopPlatform';"],
+    [barrel, "import * as host from './desktopPlatform'; export const invoke = host.getTauriInvoke;"],
+    [barrel, "export { getTauriInvoke as invoke } from './desktopPlatform';"],
+    [barrel, "const {getTauriInvoke: raw} = await import('./desktopPlatform'); export {raw as call};"],
+    [barrel, "import { getTauriInvoke as raw } from './desktopPlatform'; const get = raw; export { get as invoke };"],
+  ]) {
+    assert.throws(() => check(entry, source), /takes /, source);
+  }
+});
+
+test('passive browser ports cannot load transport or React through a helper', () => {
+  for (const name of ['apiErrors', 'desktopPlatform', 'keepAwake']) {
+    const entry = 'src/services/' + name + '.ts';
+    assert.ok(allModules().has(entry), 'Missing passive port: ' + entry);
+    const snapshot = new Map([
+      [entry, "export * from '@/lib/helper';"],
+      ['src/lib/helper.ts', "import type { Component } from 'react'; export type * from '@/services/runtime';"],
+    ]);
+    const check = () => assertBrowserBoundaries(sourceModules({ snapshot }));
+    check();
+    for (const port of ['apiBase', 'apiClient', 'apiContract.generated', 'runtime', 'runtimeEvents', 'planningStream', 'sseFrames']) {
+      snapshot.set('src/services/' + port + '.ts', '');
+      snapshot.set('src/lib/helper.ts', "import('@/services/" + port + "');");
+      assert.throws(check, /reaches src\/services\//, port);
+    }
+    for (const external of ['react', 'react-dom/client', 'react/jsx-runtime']) {
+      snapshot.set('src/lib/helper.ts', "export * from '" + external + "';");
+      assert.throws(check, /reaches react/, external);
+    }
+  }
 });
 
 test('upstream Pi SDK/CLI imports stay isolated inside the engine Pi compatibility bindings', () => {
@@ -64,6 +178,36 @@ test('upstream Pi SDK/CLI imports stay isolated inside the engine Pi compatibili
     }
   }
   assert.deepEqual(violations, []);
+});
+
+function assertPiLoads(files) {
+  // Review actual defining modules, not a budget that trades one private
+  // import for another. The provider must not load the coding-agent barrel.
+  const shared = ['core/settings-manager', 'core/tools/path-utils'];
+  const codingAgent = {
+    'engine/pi-compat.ts': [...shared, 'index', 'cli/agent-dir-arg', 'cli/setup', 'core/keybindings',
+      'core/extensions/jiti-loader', 'core/extensions/virtual-modules', 'core/mcp-servers',
+      'core/nested-tool-calls', 'core/output-guard', 'core/session-export', 'core/usage-totals',
+      'extensions/mcp/config', 'extensions/mcp/index', 'utils/paths'],
+    'engine/pi-provider-compat.ts': [...shared, 'core/model-config', 'core/model-resolver',
+      'core/model-runtime', 'core/prompt-templates', 'core/skills', 'utils/json'],
+  };
+  for (const { name, target, typeOnly } of piReferences(files)) {
+    if (typeOnly) continue;
+    // Public package roots, AI API entry points and codemode/source.
+    if (/^pi\/packages\/(?:(?!coding-agent\/)[^/]+\/src\/index|ai\/src\/api\/[^/]+|codemode\/src\/source)\.ts$/.test(target)) continue;
+    assert.ok(codingAgent[name]?.some(path => target === 'pi/packages/coding-agent/src/' + path + '.ts'),
+      'Unreviewed Pi load: ' + name + ' -> ' + target);
+  }
+}
+
+test('Pi runtime imports stay on public entry points or reviewed binding-specific modules', () => {
+  assertPiLoads(allModules());
+  const files = source => sourceModules({ snapshot: new Map([['engine/pi-provider-compat.ts', source]]) });
+  assertPiLoads(files("export type * from '@earendil-works/pi-coding-agent';"));
+  assert.throws(() => assertPiLoads(files("import('@earendil-works/pi-coding-agent');")), /Unreviewed Pi load/);
+  assert.throws(() => assertPiLoads(files("export * from '../pi/packages/coding-agent/src/core/agent-session.ts';")),
+    /Unreviewed Pi load/);
 });
 
 function assertRuntimeBoundaries({ edges, cycles }) {
@@ -106,6 +250,18 @@ test('tool observers and extension adapters cannot load the host tool pipeline',
     ['steer-tools', ['engine/queue-access.ts']],
   ]) {
     for (const file of closure(name)) assert.ok(allowed.includes(file), name + ' reaches ' + file);
+  }
+
+  // The permitted modules also export mutators. Observers need only
+  // a predicate or evidence, never queue editors or loop control.
+  for (const [name, allowed] of [
+    ['steer-tools', ['someUnreadSteer']],
+    ['tool-file-evidence', ['toolObservation', 'toolRpcUI']],
+  ]) {
+    for (const { target, typeOnly, names } of allModules().get('engine/' + name + '.ts')) {
+      if (typeOnly || !target.startsWith('engine/')) continue;
+      assert.ok(names?.every(key => allowed.includes(key)), name + ' takes ' + (names ?? '*') + ' from ' + target);
+    }
   }
 
   // Adapters may use Pi and the scheduler, but policy and lifetime hooks
@@ -189,6 +345,41 @@ test('runtime graph separates binding consumers from dependencies and counts cyc
     ['engine/a.ts', 'engine/b.ts'], ['src/loop.ts'], ['src/panel/index.ts', 'src/view.tsx'],
   ]);
   assert.throws(() => assertRuntimeBoundaries(analysis), /Cyclic runtime components/);
+});
+
+test('browser port breadth counts distinct consumers across sibling ports and follows local dependencies', () => {
+  const snapshot = new Map([
+    ['src/services/desktopPlatform.ts', ''],
+    ['src/services/apiBase.ts', "import { isTauriDesktop } from './desktopPlatform';"],
+    ['src/services/apiClient.ts', "import './apiBase';"],
+    ['src/services/runtime.ts', "import './apiBase'; import './apiClient';"],
+    ['src/view.tsx', `
+      import '@/services/runtime';
+      import('/src/services/runtime?lazy');
+      import { isTauriDesktop } from '@/services/desktopPlatform';
+    `],
+    ['src/outer.ts', "export * from './view';"],
+    ['src/services/apiErrors.ts', "import '/engine/contracts/shared';"],
+    ['engine/contracts/shared.ts', ''],
+    ['src/services/runNavigation.ts', "import './apiErrors'; import type { runtimeService } from './runtime';"],
+    ['src/view.test.ts', "import '@/services/apiBase';"],
+  ]);
+  const before = analyzeModules(sourceModules({ snapshot }));
+  const { browserPorts } = before.metrics;
+  assert.deepEqual(browserPorts.consumers.apiBase, { direct: 2, reachable: 4 });
+  assert.deepEqual(browserPorts.consumers.runtime, { direct: 1, reachable: 2 });
+  assert.equal(browserPorts.consumers.planningStream, null);
+  assert.deepEqual(browserPorts.unions.transport, { direct: 3, reachable: 4 });
+  assert.deepEqual(browserPorts.unions.all, { direct: 5, reachable: 6 });
+  assert.deepEqual(browserPorts.dependencies.runNavigation, { direct: 1, reachable: 2 });
+  assert.equal(browserPorts.violations, 0);
+  snapshot.set('src/view.tsx', "import './services/apiBase'; import { isTauriDesktop } from './services/desktopPlatform';");
+  const after = analyzeModules(sourceModules({ snapshot }));
+  assert.equal(after.metrics.browserPorts.violations, 1);
+  assert.deepEqual(browserEdgeChanges(before.edges, after.edges), {
+    added: [['src/view.tsx', 'src/services/apiBase.ts']],
+    removed: [['src/view.tsx', 'src/services/runtime.ts']],
+  });
 });
 
 test('change breadth unions tracked and new source without counting test or generated files', () => {

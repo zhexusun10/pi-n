@@ -1,5 +1,5 @@
 import type { PlanMode, PlanStreamEvent, PlanningSummary, Snapshot } from "../../../types";
-import { t } from "../../../i18n";
+import { admitPlanner, type PlannerAdmission } from "../../../lib/plannerAdmission";
 import { appendPlannerError, type PlannerStreamState } from "../../../services/plannerStream";
 import { isPlannerStop } from "../../../services/planningRecovery";
 import { createPlannerTurn } from "../domain/plannerTurn";
@@ -15,7 +15,7 @@ interface PlannerEventTarget {
   updateStream(update: StreamUpdate): void;
   queueStream(update: StreamUpdate): void;
   preview(update: (previous: Snapshot) => Snapshot): void;
-  complete(snapshot: Snapshot, foreground: boolean): void;
+  complete(snapshot: Snapshot, foreground: boolean, completedPlanningId?: string): void;
   fail(summary?: PlanningSummary, planningId?: string): void;
 }
 
@@ -23,36 +23,37 @@ interface PlannerEventTarget {
  * only the current owner can change the visible conversation or its preview. */
 export function createPlannerEventHandler(target: PlannerEventTarget, revisionId?: string) {
   const turn = createPlannerTurn();
-  let owner = revisionId;
-  let confirmed = false;
+  let owner: PlannerAdmission = { runId: revisionId };
   let closed = false;
   return (event: PlanStreamEvent) => {
     if (closed) return;
-    closed = event.type === "complete" || event.type === "error";
-    // Pin the identity before any callback can retag the provisional view.
-    // A recovered receipt can skip run_started, but cannot change its Run.
-    if (event.type === "run_started" || event.type === "complete") {
-      const id = event.type === "run_started" ? event.runId : event.snapshot?.runId;
-      if (typeof id !== "string" || !id || (owner && owner !== id)) {
-        closed = true;
-        throw new Error(t("执行记录与请求不匹配"));
-      }
-      owner = id;
+    const previous = owner;
+    if (event.type === "run_started" || event.type === "complete" || event.type === "error") {
+      // Fence late output even if a start or terminal identity is rejected.
+      closed = true;
+      // The displayed snapshot may be a read *after* the completed operation.
+      owner = admitPlanner(owner, event.type, event.type === "complete"
+        ? { runId: event.snapshot?.runId, planningId: event.completedPlanningId } : event);
+      closed = event.type !== "run_started";
     }
-    if (owner && target.deleted(owner)) {
+    if (owner.runId && target.deleted(owner.runId)) {
       closed = true;
       return;
     }
     if (event.type === "run_started") {
-      if (confirmed) return;
-      confirmed = true;
-      target.confirm(event.runId);
-      target.started(event.runId, target.current());
+      if (previous.started === owner.started) return;
+      if (!previous.started) {
+        target.confirm(event.runId);
+        target.started(event.runId, target.current());
+      }
+      if (event.planningId && target.current()) {
+        target.updateStream(prev => ({ ...prev, runId: event.runId, planningId: event.planningId }));
+      }
       return;
     }
     if (event.type === "complete") {
-      if (!confirmed) target.confirm(event.snapshot.runId, event.snapshot.config?.repository);
-      target.complete(event.snapshot, target.current());
+      if (!owner.started) target.confirm(event.snapshot.runId, event.snapshot.config?.repository);
+      target.complete(event.snapshot, target.current(), owner.planningId);
       return;
     }
     if (!target.current()) return;
@@ -64,7 +65,7 @@ export function createPlannerEventHandler(target: PlannerEventTarget, revisionId
         break;
       }
       case "planning_recovery":
-        if (event.runId !== owner || !event.planningId) throw new Error(t("执行记录与请求不匹配"));
+        owner = admitPlanner(owner, event.type, event);
         target.updateStream(prev => ({ ...prev, recoveringPlanningId: event.planningId }));
         break;
       case "route_decision":

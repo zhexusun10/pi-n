@@ -1,5 +1,5 @@
 import type { Snapshot } from "../types";
-import { plannerBranch, plannerLogEnd, type PlannerBranch } from "../lib/plannerHistory";
+import { completePlannerAnswer, plannerBranch, type PlannerBranch } from "../lib/plannerHistory";
 import { runHasLiveWork } from "../lib/runPhase";
 
 export function isCompletionNotificationPhase(phase: string, snapshot?: Pick<Snapshot, "planType" | "config"> | null): boolean {
@@ -28,18 +28,17 @@ export function runCompletionEvidence(snapshot: Snapshot, branch?: PlannerBranch
       case "created":
       case "graph_revised":
       case "planner_review_finished":
-        if (event.planning?.status === "success") {
-          // Recovery may append a terminal event after an edit. Only a
-          // complete, active attempt can still own a finished reply.
-          const planningId = event.planning_id || event.planning.planningId;
-          branch ??= plannerBranch(snapshot.events);
-          if (plannerLogEnd(branch, planningId) !== undefined) continue;
-          return evidence({ kind: "planning", planningId });
-        }
-        if (event.planning?.status === "failed") return settlement;
-        break;
       case "planning_failed":
-      case "planner_turn_aborted":
+      case "planner_turn_aborted": {
+        const planningId = event.planning_id || event.planning?.planningId;
+        // A recovered terminal event can arrive after a cut. Neither success
+        // nor failure from a retired attempt can supersede the new answer.
+        if (planningId && !completePlannerAnswer(branch ??= plannerBranch(snapshot.events), planningId)) continue;
+        if (event.type === "planning_failed" || event.type === "planner_turn_aborted" ||
+            event.planning?.status === "failed") return settlement;
+        if (planningId && event.planning?.status === "success") return evidence({ kind: "planning", planningId });
+        break;
+      }
       case "planner_conversation_edited":
         return settlement;
       case "finished":
@@ -66,7 +65,11 @@ export function runCompletionEvidence(snapshot: Snapshot, branch?: PlannerBranch
   // A lightweight projection may describe an execution without its terminal
   // event. Its durable identity/status still provides a stable watermark.
   const sequence = snapshot.events.at(-1)?.sequence ?? 0;
-  if (approval) return snapshot.planning?.status === "success" ? { key: `plan:${snapshot.planning.planningId}`, sequence } : undefined;
+  if (approval) {
+    const id = snapshot.planning?.planningId;
+    return id && snapshot.planning?.status === "success" && completePlannerAnswer(branch ?? plannerBranch(snapshot.events), id)
+      ? { key: `plan:${id}`, sequence } : undefined;
+  }
   const terminal = [...snapshot.executions, ...(snapshot.mergers ?? [])]
     .filter(execution => execution.completedAt != null && !superseded.has(execution.id))
     .reduce<typeof snapshot.executions[number] | undefined>((latest, item) =>

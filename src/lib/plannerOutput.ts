@@ -1,37 +1,17 @@
 // Project the loaded log window without modifying its byte cursors.
-import { plannerUserRows, plannerContentText, stripPlannerContext, type LegacyPlannerReceipts } from "../services/plannerText";
+import { plannerSourceMarker, plannerUserRows, plannerContentText, stripPlannerContext, type LegacyPlannerReceipts } from "../services/plannerText";
 import { utf8Bytes } from "./BoundedLruCache";
-import { plannerBranch, plannerBranchFromEdits, plannerLogEnd, plannerReplayEdits, type PlannerEdit, type PlannerEvent } from "./plannerHistory";
+import { plannerBranch, plannerBranchFromEdits, plannerLogEnd, type PlannerEdit, type PlannerEvent } from "./plannerHistory";
 export { plannerHistoryIds, plannerTurnIds, reviewPlanningIds, PLANNER_TURN_EVENTS, type PlannerEdit, type PlannerEvent } from "./plannerHistory";
 
 export function plannerConversationEdits(events: readonly PlannerEvent[]) {
   return plannerBranch(events).edits;
 }
 
-interface PlannerSourceSegment { line: number; planningId: string; startOffset?: number }
-
-function plannerSourceSegments(lines: readonly string[]): PlannerSourceSegment[] {
-  const segments: PlannerSourceSegment[] = [];
-  lines.forEach((line, index) => {
-    if (!line.startsWith('{"type":"pi_n_planning_source"')) return;
-    try {
-      const marker = JSON.parse(line);
-      if (marker.type === "pi_n_planning_source" && typeof marker.planningId === "string") {
-        segments.push({ line: index, planningId: marker.planningId, startOffset: marker.startOffset });
-      }
-    } catch { /* Ignore malformed marker line. */ }
-  });
-  return segments;
-}
-
-/** Occurrence counts cover the whole log, so they only apply when the output
- * demonstrably starts at the conversation's first revision. */
-function startsAtConversationBeginning(firstLine: string, firstPlanningId?: string): boolean {
-  if (!firstPlanningId) return false;
-  try {
-    const marker = JSON.parse(firstLine);
-    return marker.type === "pi_n_planning_source" && marker.planningId === firstPlanningId && marker.startOffset === 0;
-  } catch { return false; }
+/** Occurrences cover the whole log, never a loaded tail. */
+function startsAtConversationBeginning(line: string, firstPlanningId?: string) {
+  const marker = plannerSourceMarker(line);
+  return !!marker && marker.planningId === firstPlanningId && marker.startOffset === 0;
 }
 
 /** Only the active opening revision can supply the user row that duplicates
@@ -42,13 +22,17 @@ export function plannerOutputStartsAtActiveGoal(output: string, firstPlanningId?
 
 export function activePlannerOutput(
   output: string,
-  edits: PlannerEdit[],
+  edits: readonly PlannerEdit[],
   options: { firstPlanningId?: string; planningIds?: readonly string[]; receipts?: LegacyPlannerReceipts } = {},
 ): string {
   if (!edits.some(edit => edit.cut || edit.old_instruction !== undefined || edit.firstTurn)) return output;
   const lines = output.split("\n");
   const removed = new Array<boolean>(lines.length).fill(false);
-  const segments = plannerSourceSegments(lines);
+  const segments: { line: number; planningId: string; startOffset?: number }[] = [];
+  for (const [line, raw] of lines.entries()) {
+    const marker = plannerSourceMarker(raw);
+    if (marker) segments.push({ line, ...marker });
+  }
   const end = lines.length - Number(lines.at(-1) === "");
   // Raw JSONL callers can supply a full, unbounded window. Paged readers
   // already bounded each source *before* projection and pass only legacy edits.
@@ -57,7 +41,7 @@ export function activePlannerOutput(
     const owner = options.firstPlanningId ?? options.planningIds?.[0];
     // An anonymous tail cannot prove it is outside an abandoned suffix.
     if (!segments.length && !owner && (branch.prefixes.size || branch.removedPlanningIds.size)) return "";
-    const sources = segments.length ? segments : [{ line: 0, planningId: owner ?? "" }];
+    const sources = segments.length ? segments : [{ line: 0, planningId: owner ?? "", startOffset: 0 }];
     for (const [index, segment] of sources.entries()) {
       const limit = plannerLogEnd(branch, segment.planningId);
       if (limit === undefined) continue;
@@ -73,7 +57,7 @@ export function activePlannerOutput(
       }
       removed.fill(true, line === first ? segment.line : line, stop);
     }
-    edits = plannerReplayEdits(branch);
+    edits = edits.filter(edit => !edit.cut);
   }
   const rows = edits.length ? Array.from(plannerUserRows(lines, options.receipts), ({ line, segmentStart, timestamp, content, opening }) => ({
     line, segmentStart, timestamp, opening, text: stripPlannerContext(plannerContentText(content)),
@@ -91,8 +75,10 @@ export function activePlannerOutput(
         (position !== undefined && replacementPosition !== undefined && position >= replacementPosition);
     })?.line ?? end;
     if (resume === 0) continue;
-    if (edit.firstTurn) {
-      removed.fill(true, 0, resume);
+    if (edit.firstTurn || edit.abandonedPlanningIds) {
+      const ids = new Set(edit.abandonedPlanningIds);
+      const first = edit.firstTurn ? 0 : segments.find(segment => ids.has(segment.planningId))?.line;
+      if (first !== undefined) removed.fill(true, first, resume);
       continue;
     }
     const old = edit.old_instruction ?? "";
@@ -103,7 +89,7 @@ export function activePlannerOutput(
     // text alone for older log rows that do not carry the recorded identity.
     const occurrence = edit.fromOccurrence !== undefined && complete ? textual[edit.fromOccurrence] : undefined;
     const timed = timestamp === undefined ? [] : candidates.filter(item => item.timestamp === timestamp);
-    const timedMatch = timed.length === 1 ? timed[0] : textual.find(item => timed.includes(item));
+    const timedMatch = timed.length === 1 ? timed[0] : timestamp === undefined ? undefined : textual.find(item => item.timestamp === timestamp);
     const lacksConflictingTimestamp = (item: typeof rows[number]) => timestamp === undefined || item.timestamp === undefined;
     const row = timedMatch
       ?? (occurrence && lacksConflictingTimestamp(occurrence) ? occurrence : undefined)
@@ -127,13 +113,6 @@ export function activePlannerOutput(
         );
         cutStart = hasEarlierRowInSegment ? laterRow.line : laterRow.segmentStart;
       }
-    }
-    if (edit.abandonedPlanningIds?.length) {
-      const abandonedSet = new Set(edit.abandonedPlanningIds);
-      const abandonedSegment = segments.find(segment =>
-        segment.line < resume && !removed[segment.line] && abandonedSet.has(segment.planningId),
-      );
-      if (abandonedSegment) cutStart = Math.min(cutStart, abandonedSegment.line);
     }
     removed.fill(true, cutStart, resume);
   }

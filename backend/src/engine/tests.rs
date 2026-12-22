@@ -184,11 +184,11 @@ print(json.dumps({'type':'message_end','message':{'role':'assistant','content':[
         role_models: Default::default(),
     };
     let execution = Execution {
-        id: "feedback-prompt".into(),
+        id: uuid::Uuid::new_v4().to_string(),
         node: "review".into(),
         revision: 1,
         attempt: 1,
-        session_id: "feedback-prompt".into(),
+        session_id: uuid::Uuid::new_v4().to_string(),
         worktree: temp.path().to_string_lossy().into(),
         before: String::new(),
         workspace_lineage: vec![],
@@ -230,20 +230,66 @@ print(json.dumps({'type':'message_end','message':{'role':'assistant','content':[
 
 #[cfg(not(feature = "fixture"))]
 #[test]
+fn prewarm_never_follows_a_redirect_or_substitutes_another_workspace() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let id = uuid::Uuid::new_v4().to_string();
+    let dir = root.join("planner-sessions").join(&id);
+    let redirect = root.join("sessions").join(&id);
+    fs::create_dir_all(&dir).unwrap();
+    fs::create_dir_all(redirect.parent().unwrap()).unwrap();
+    let path = dir.join(format!("pi_n_{id}.jsonl"));
+    let config = serde_json::from_value(serde_json::json!({
+        "repository":root, "model":"test/model"
+    })).unwrap();
+    let write = |cwd: &Path| fs::write(&path, format!("{}\n", serde_json::json!({
+        "type":"session","version":3,"piNFormat":1,"piNRunId":id,"id":id,"cwd":cwd
+    }))).unwrap();
+    write(&root);
+    crate::path_safety::directory_link(&dir, &redirect);
+    assert!(node_key(&config, &root, &redirect, &id).is_err());
+    crate::path_safety::remove_directory_link(&redirect);
+    write(&root.join("wrong"));
+    assert!(node_key(&config, &root, &dir, &id).is_err());
+}
+
+#[cfg(not(feature = "fixture"))]
+fn warm_session() -> (tempfile::TempDir, PathBuf, NodeKey, SessionStamp) {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let id = uuid::Uuid::new_v4().to_string();
+    let path = root.join(format!("pi_n_{id}.jsonl"));
+    fs::write(&path, format!("{}\n{{}}\n", serde_json::json!({
+        "type":"session","version":3,"piNFormat":1,"piNRunId":id,"id":id,"cwd":root
+    }))).unwrap();
+    let (before, _) = session_stamp(&root, &id, &root, None).unwrap();
+    let key = (root.clone(), root, id, "p/m".into(), "high".into(), String::new());
+    (temp, path, key, before)
+}
+
+#[cfg(not(feature = "fixture"))]
+#[test]
 fn prewarm_session_hash_allows_one_background_preference() {
-    let before = "{}\n";
+    let (_temp, path, key, stamp) = warm_session();
+    let before = fs::read_to_string(&path).unwrap();
     let policy = r#"{"type":"custom","customType":"pi-timeout:background","data":false}"#;
     let check = |suffix: &str| {
-        let after = format!("{before}{suffix}\n");
-        startup_session_hash(before.as_bytes(), after.as_bytes(), "p/m", "high")
+        fs::write(&path, format!("{before}{suffix}\n")).unwrap();
+        startup_session_hash(&key, stamp)
     };
-    let expected = session_hash(format!("{before}{policy}\n").as_bytes());
+    fs::write(&path, format!("{before}{policy}\n")).unwrap();
+    let (expected, _) = session_stamp(&key.1, &key.2, &key.0, None).unwrap();
     assert_eq!(check(policy), Ok(expected));
     assert!(check(&policy.replace("false", "true")).is_ok());
     assert!(check(&policy.replace("false", "null")).is_err());
     assert!(check(&policy.replace("pi-timeout:background", "other")).is_err());
     assert!(check(&format!("{policy}\n{policy}")).is_err());
     assert!(check(&format!("{{\"type\":\"message\"}}\n{policy}")).is_err());
+    fs::write(&path, before.replace("{}", "[]")).unwrap();
+    assert!(startup_session_hash(&key, stamp).is_err());
+    fs::rename(&path, path.with_extension("old")).unwrap();
+    fs::write(&path, &before).unwrap();
+    assert!(startup_session_hash(&key, stamp).is_err());
 }
 
 #[cfg(not(feature = "fixture"))]
@@ -251,7 +297,7 @@ fn prewarm_session_hash_allows_one_background_preference() {
 fn prewarm_session_hash_accepts_provider_ids_with_slashes() {
     let provider = "http://127.0.0.1:8080/v1";
     let model = format!("{provider}/local");
-    let before = b"{}\n";
+    let (_temp, path, mut key, stamp) = warm_session();
     let appended = format!(
         "{}\n{}\n",
         serde_json::json!({
@@ -261,10 +307,11 @@ fn prewarm_session_hash_accepts_provider_ids_with_slashes() {
             "type": "thinking_level_change", "thinkingLevel": "high"
         })
     );
-    let mut after = before.to_vec();
-    after.extend_from_slice(appended.as_bytes());
-    assert!(startup_session_hash(before, &after, &model, "high").is_ok());
-    assert!(startup_session_hash(before, &after, &format!("{provider}/other"), "high").is_err());
+    fs::OpenOptions::new().append(true).open(path).unwrap().write_all(appended.as_bytes()).unwrap();
+    key.3 = model;
+    assert!(startup_session_hash(&key, stamp).is_ok());
+    key.3 = format!("{provider}/other");
+    assert!(startup_session_hash(&key, stamp).is_err());
 }
 
 #[cfg(not(feature = "fixture"))]
@@ -1875,17 +1922,19 @@ sys.stdin.read()
     let id = format!("planner:{run}");
     let launch = |scenario: &str| {
         let mut output = String::new();
-        let result = run_pi_with_timeout(PiRequest {
-            role: match scenario {
-                "node" => PiRole::NodeAgent,
-                "merger" => PiRole::Merger,
-                _ => PiRole::Planner,
-            },
+        let role = match scenario {
+            "node" => PiRole::NodeAgent,
+            "merger" => PiRole::Merger,
+            _ => PiRole::Planner,
+        };
+        let result = run_pi_inner(PiRequest {
+            role,
             config: &config, cwd: temp.path(), task: scenario.into(),
             session_dir: &temp.path().join(&run), extension: None, tools: None,
             session_id: None, extra_args: vec![], system_prompt: None, images: None,
             environment: vec![("PI_N_TEST_NODE_RPC", "1".into()), ("PI_N_ACTIVE_RUN_ID", run.clone())],
-        }, |line| output.push_str(&line), Some(Duration::from_secs(8)));
+        }, |line| output.push_str(&line), Some(Duration::from_secs(8)), None,
+            (role == PiRole::Planner).then_some(scenario)).map_err(ExecutionFailure::into_message);
         assert!(!output.contains("pi_n_bash_jobs"));
         assert!(crate::activity::run_activity(&run).is_empty());
         result
@@ -1961,7 +2010,7 @@ sys.stdin.read()
     let worker = thread::spawn({
         let root = temp.path().to_path_buf();
         move || {
-            run_pi(
+            run_planner_turn(
                 PiRequest {
                     role: PiRole::Planner,
                     config: &config,
@@ -1980,6 +2029,7 @@ sys.stdin.read()
                     system_prompt: None,
                     images: None,
                 },
+                "follow-up-probe",
                 |line| {
                     if line.contains("tool_execution_start") {
                         let _ = ready_tx.send(());
@@ -1995,7 +2045,7 @@ sys.stdin.read()
             .as_deref(),
         Some("run-test")
     );
-    steer_planner_for_run("run-test", "additional requirement", None).unwrap();
+    steer_planner_for_run("run-test", "follow-up-probe", "additional requirement", None).unwrap();
     assert_eq!(worker.join().unwrap().unwrap(), "revised");
     assert!(planner_revision_run_id_for_run("run-test").is_err());
 }
@@ -2053,7 +2103,7 @@ sys.stdin.read()
             };
             let ready = ready_tx.clone();
             workers.push(thread::spawn(move || {
-                run_pi(
+                run_planner_turn(
                     PiRequest {
                         role: PiRole::Planner,
                         config: &config,
@@ -2072,6 +2122,7 @@ sys.stdin.read()
                         system_prompt: None,
                         images: None,
                     },
+                    &format!("attempt-{run_id}"),
                     |line| {
                         if line.contains("tool_execution_start") {
                             let _ = ready.send(());
@@ -2089,8 +2140,9 @@ sys.stdin.read()
                 Some(run_id)
             );
         }
-        steer_planner_for_run("run-b", "run-b", None).unwrap();
-        steer_planner_for_run("run-a", "run-a", None).unwrap();
+        assert!(steer_planner_for_run("run-b", "attempt-run-a", "run-a", None).is_err());
+        steer_planner_for_run("run-b", "attempt-run-b", "run-b", None).unwrap();
+        steer_planner_for_run("run-a", "attempt-run-a", "run-a", None).unwrap();
         for (worker, expected) in workers.into_iter().zip(["run-a", "run-b"]) {
             assert_eq!(worker.join().unwrap().unwrap(), expected);
         }
@@ -2679,6 +2731,31 @@ fn clean_model_error_formats_json_and_plain_messages() {
     );
 }
 
+#[test]
+fn failed_resume_cleans_only_new_complete_blank_sessions() {
+    let temp = tempfile::tempdir().unwrap();
+    let id = uuid::Uuid::new_v4().to_string();
+    let dir = temp.path().join("planner-sessions").join(&id);
+    fs::create_dir_all(&dir).unwrap();
+    let header = serde_json::json!({
+        "type":"session","id":id,"cwd":temp.path(),"piNRunId":id,"version":3,"piNFormat":1
+    });
+    let file = |name| dir.join(format!("{name}_{id}.jsonl"));
+    fs::write(file("original"), format!("{header}\n")).unwrap();
+    fs::write(file("blank"), format!("{header}\r\n \n")).unwrap();
+    fs::write(file("torn"), header.to_string()).unwrap();
+    let history = format!("{header}\n{}\n", serde_json::json!({
+        "type":"message","id":"u","parentId":null,
+        "message":{"role":"user","content":[{"type":"image","data":"A".repeat(128 * 1024)}]}
+    }));
+    fs::write(file("progress"), &history).unwrap();
+    remove_stray_blank_sessions(&dir, &id, &[file("original")].into());
+    assert!(file("original").exists());
+    assert!(!file("blank").exists());
+    assert!(file("torn").exists());
+    assert_eq!(fs::read_to_string(file("progress")).unwrap(), history);
+}
+
 #[cfg(feature = "fixture")]
 #[test]
 fn resuming_existing_session_rejects_silent_blank_session_fallback() {
@@ -2778,31 +2855,266 @@ print(json.dumps({'type':'message_end','message':{'role':'assistant','content':[
 }
 
 #[test]
+fn generic_launch_rejects_run_scoped_planners_before_opening_the_session() {
+    let temp = tempfile::tempdir().unwrap();
+    let config = serde_json::from_value(serde_json::json!({"repository": temp.path(), "model": "fake/model"})).unwrap();
+    let session = temp.path().join("unopened");
+    for key in ["PI_N_ACTIVE_RUN_ID", "PI_N_PLANNER_RUN_ID"] {
+        let result = run_pi(PiRequest {
+            role: PiRole::Planner,
+            config: &config,
+            cwd: temp.path(),
+            task: "test".into(),
+            session_dir: &session,
+            extension: None,
+            tools: None,
+            session_id: None,
+            extra_args: vec![],
+            environment: vec![(key, "scope".into())],
+            system_prompt: None,
+            images: None,
+        }, |_| panic!("launched without an attempt"));
+        assert!(result.unwrap_err().contains("planning ID"));
+        assert!(!session.exists());
+    }
+}
+
+pub(super) fn register_test_rpc(
+    role: PiRole,
+    id: &str,
+    planning_id: Option<&str>,
+    pending: &PendingRpcReplies,
+) -> (NodeRpcGuard, mpsc::Receiver<String>) {
+    let config = serde_json::from_value(serde_json::json!({"repository": ".", "model": "fake/model"})).unwrap();
+    let request = PiRequest {
+        role,
+        config: &config,
+        cwd: Path::new("."),
+        task: "open".into(),
+        session_dir: Path::new("sessions"),
+        extension: None,
+        tools: None,
+        session_id: Some(id),
+        extra_args: vec![],
+        environment: if role == PiRole::Planner {
+            vec![("PI_N_ACTIVE_RUN_ID", id.into()), ("PI_N_PLANNER_RUN_ID", id.into())]
+        } else {
+            vec![("PI_N_NODE_EXECUTION_ID", id.into())]
+        },
+        system_prompt: None,
+        images: None,
+    };
+    let (sender, receiver) = mpsc::channel();
+    let guard = host::start(
+        &request, planning_id, sender, pending.clone(), Default::default(), "initial",
+    ).unwrap();
+    let opening: Value = serde_json::from_str(&receiver.try_recv().unwrap()).unwrap();
+    assert_eq!(opening, serde_json::json!({"id":"initial","type":"prompt","message":"open"}));
+    (guard, receiver)
+}
+
+fn acknowledge_aborts(
+    pending: PendingRpcReplies,
+    receiver: mpsc::Receiver<String>,
+) -> thread::JoinHandle<usize> {
+    thread::spawn(move || {
+        let mut aborts = 0;
+        for line in receiver {
+            let frame: Value = serde_json::from_str(&line).unwrap();
+            let reply = pending.lock().unwrap().remove(frame["id"].as_str().unwrap()).unwrap();
+            reply.tx.unwrap().send(Ok(Value::Null)).unwrap();
+            assert_eq!(frame["type"], "abort");
+            aborts += 1;
+        }
+        aborts
+    })
+}
+
+#[test]
+fn execution_registration_fences_send_and_drop_even_on_a_reused_pending_map() {
+    use mailbox::InputSlot;
+    for role in [PiRole::NodeAgent, PiRole::Merger] {
+        let id = uuid::Uuid::new_v4().to_string();
+        let pending = PendingRpcReplies::default();
+        let open = || register_test_rpc(role, &id, None, &pending);
+        let (guard, old_pipe) = open();
+        let first = execution_registration(&id).unwrap().unwrap();
+        let claim = |bound, key| InputSlot::execution(bound, key).unwrap().unwrap();
+        let stale = claim(&first, "send").queued("old", false, None, Default::default());
+        let cancelled = claim(&first, "cancel");
+        let unsent = claim(&first, "unsent");
+        // An overlapping UI lookup can retain the old RPC past unregister.
+        let ui = rpc_registry().unwrap()[&id].clone();
+        drop(guard);
+        assert!(execution_registration(&id).unwrap().is_none());
+
+        let (_guard, receiver) = open();
+        let current = execution_registration(&id).unwrap().unwrap();
+        assert_eq!(first.id, current.id);
+        assert_ne!(first.instance, current.instance);
+        let live = claim(&current, "send");
+        let cancel = claim(&current, "cancel");
+        assert!(InputSlot::execution(&first, "send").unwrap().is_none());
+        assert!(stale.send().is_err());
+        drop(cancelled);
+        drop(ui);
+        assert_eq!(old_pipe.try_recv(), Err(mpsc::TryRecvError::Disconnected));
+        drop(unsent); // an unsent slot cannot delay pipe shutdown
+        assert!(InputSlot::execution(&current, "cancel").is_err());
+        assert_eq!(pending.lock().unwrap().len(), 2);
+        drop(cancel);
+        assert_eq!(pending.lock().unwrap().len(), 1);
+        assert!(receiver.try_recv().is_err());
+        live.queued("new", false, None, Default::default()).send().unwrap();
+        let frame: Value = serde_json::from_str(&receiver.try_recv().unwrap()).unwrap();
+        let data = frame["message"].as_str().unwrap().strip_prefix("\0pi-n-v1:").unwrap();
+        assert_eq!(serde_json::from_str::<Value>(data).unwrap(), serde_json::json!({
+            "kind":"queue", "requestId":"send", "text":"new", "planner":false, "literal":false
+        }));
+        assert!(pending.lock().unwrap()["send"].expires_at.is_some());
+        assert!(receiver.try_recv().is_err());
+    }
+}
+
+#[test]
+fn execution_registration_fences_abort_and_replacement_in_the_handoff_gap() {
+    for role in [PiRole::NodeAgent, PiRole::Merger] {
+        let id = uuid::Uuid::new_v4().to_string();
+        let pending = PendingRpcReplies::default();
+        let open = || {
+            let (guard, receiver) = register_test_rpc(role, &id, None, &pending);
+            let bound = execution_registration(&id).unwrap().unwrap();
+            (guard, bound, acknowledge_aborts(pending.clone(), receiver))
+        };
+        let (guard, first, reader) = open();
+        let (replacement, current, next_reader) = first.interrupt_then(|| {
+            assert_eq!(pending.lock().unwrap().len(), 1, "abort released only its own waiter");
+            assert_eq!(execution_registration(&id)?.as_ref(), Some(&first));
+            drop(guard); // Forced shutdown, not an idle handoff.
+            let next = open();
+            assert!(mailbox::InputSlot::execution(&first, "message")?.is_none());
+            Ok(next)
+        }).unwrap();
+        assert_eq!(reader.join().unwrap(), 1);
+        assert_ne!(first.instance, current.instance);
+        let forbidden = || -> Result<(), String> { panic!("stale interrupt ran work") };
+        assert!(first.interrupt_then(forbidden).is_err());
+        assert!(pending.lock().unwrap().is_empty());
+        drop(replacement);
+        assert_eq!(next_reader.join().unwrap(), 0);
+    }
+}
+
+#[test]
+fn execution_registration_shutdown_wakes_abort_without_running_work() {
+    let id = uuid::Uuid::new_v4().to_string();
+    let pending = PendingRpcReplies::default();
+    let (guard, receiver) = register_test_rpc(PiRole::Merger, &id, None, &pending);
+    let bound = execution_registration(&id).unwrap().unwrap();
+    let worker = thread::spawn(move || {
+        bound.interrupt_then(|| -> Result<(), String> { panic!("abort never acknowledged") })
+    });
+    let frame = receiver.recv_timeout(Duration::from_secs(2)).unwrap();
+    assert_eq!(serde_json::from_str::<Value>(&frame).unwrap()["type"], "abort");
+    assert_eq!(pending.lock().unwrap().len(), 2);
+    drop(guard);
+    assert!(worker.join().unwrap().unwrap_err().contains("process ended"));
+    assert!(pending.lock().unwrap().is_empty());
+    assert_eq!(receiver.try_recv(), Err(mpsc::TryRecvError::Disconnected));
+}
+
+fn register_test_planner(
+    run: &str,
+    planning_id: Option<&str>,
+) -> (NodeRpcGuard, PlannerRegistration, PendingRpcReplies, mpsc::Receiver<String>) {
+    let pending = PendingRpcReplies::default();
+    let (guard, receiver) = register_test_rpc(PiRole::Planner, run, planning_id, &pending);
+    let bound = planner_registration(run).unwrap().unwrap();
+    assert_eq!(bound.planning_id.as_deref(), planning_id);
+    assert_eq!(bound.revision_run_id.as_deref(), Some(run));
+    (guard, bound, pending, receiver)
+}
+
+#[test]
+fn planner_registration_fences_mailbox_across_run_key_reuse() {
+    let run = uuid::Uuid::new_v4().to_string();
+    let reserve = |bound: &PlannerRegistration| {
+        mailbox::InputSlot::planner(bound, "message")
+            .map(|slot| slot.map(|s| s.queued("hello", false, None, Default::default())))
+    };
+    for next in [Some("second"), Some("first"), None] {
+        let (guard, first, _, _) = register_test_planner(&run, Some("first"));
+        let held = reserve(&first).unwrap().unwrap();
+        drop(guard);
+        assert!(reserve(&first).unwrap().is_none());
+
+        let (_guard, current, pending, receiver) = register_test_planner(&run, next);
+        assert_eq!(first.id, current.id);
+        assert_ne!(first.instance, current.instance);
+        assert!(held.send().is_err());
+        assert!(reserve(&first).unwrap().is_none());
+        let wrong = PlannerRegistration { planning_id: Some("wrong".into()), ..current.clone() };
+        assert!(reserve(&wrong).unwrap().is_none());
+        assert!(pending.lock().unwrap().is_empty());
+        assert!(receiver.try_recv().is_err());
+        let reservation = reserve(&current).unwrap();
+        if next.is_none() {
+            assert!(reservation.is_none(), "unscoped registrations cannot be targeted");
+            continue;
+        }
+        // Neither a stale lookup nor a duplicate may overwrite a live slot.
+        assert!(reserve(&first).unwrap().is_none());
+        assert!(reserve(&current).is_err());
+        reservation.unwrap().send().unwrap();
+        let message: Value = serde_json::from_str(&receiver.try_recv().unwrap()).unwrap();
+        assert_eq!(message["id"], "message");
+        assert!(receiver.try_recv().is_err());
+    }
+}
+
+#[test]
+fn planner_registration_fences_abort_and_leases_current_instance_through_work() {
+    let run = uuid::Uuid::new_v4().to_string();
+    let (guard, first, _, _) = register_test_planner(&run, Some("first"));
+    drop(guard);
+    for next in [Some("second"), Some("first"), None] {
+        let (guard, current, pending, receiver) = register_test_planner(&run, next);
+        let reader = acknowledge_aborts(pending.clone(), receiver);
+        let wrong = PlannerRegistration { planning_id: Some("wrong".into()), ..current.clone() };
+        let forbidden = || -> Result<(), String> { panic!("stale interrupt ran work") };
+        assert!(first.interrupt_then(forbidden).is_err());
+        assert!(wrong.interrupt_then(forbidden).is_err());
+        assert!(composer::interrupt_then(&current.id, forbidden).is_err());
+        assert!(execution_registration(&current.id).unwrap().is_none());
+        let forged = ExecutionRegistration { id: current.id.clone(), instance: current.instance.clone() };
+        assert!(forged.interrupt_then(forbidden).is_err());
+        assert!(mailbox::InputSlot::execution(&forged, "message").unwrap().is_none());
+        assert!(pending.lock().unwrap().is_empty());
+
+        if next.is_some() {
+            current.interrupt_then(|| {
+                assert_eq!(pending.lock().unwrap().len(), 1, "only the handoff lease remains");
+                assert_eq!(planner_registration(&run)?.unwrap().instance, current.instance);
+                Ok(())
+            }).unwrap();
+        } else {
+            assert!(current.interrupt_then(forbidden).is_err());
+            assert!(composer::start_request(
+                &current.id, &current.instance, serde_json::json!({"type":"get_commands"}),
+            ).is_err());
+        }
+        assert!(pending.lock().unwrap().is_empty());
+        drop(guard);
+        assert_eq!(reader.join().unwrap(), usize::from(next.is_some()));
+    }
+}
+
+#[test]
 fn disarmed_node_rpc_guard_does_not_remove_reused_key() {
     let id = format!("test-disarm-{}", uuid::Uuid::new_v4());
-    let (tx, _rx) = mpsc::channel();
-    let entry = NodeRpc {
-        sender: tx,
-        pending: Arc::new(Mutex::new(HashMap::new())),
-        instance: "inst-1".into(),
-        ui: Arc::new(Mutex::new(composer::CommandUi::default())),
-        revision_run_id: None,
-        run_id: None,
-    };
-    NODE_RPC
-        .get_or_init(Default::default)
-        .lock()
-        .unwrap()
-        .insert(id.clone(), entry);
-    let guard = NodeRpcGuard(id.clone());
+    let (guard, _receiver) = register_test_rpc(PiRole::NodeAgent, &id, None, &Default::default());
     guard.disarm();
-    assert!(NODE_RPC
-        .get()
-        .unwrap()
-        .lock()
-        .unwrap()
-        .remove(&id)
-        .is_some());
+    assert!(rpc_registry().unwrap().remove(&id).is_some());
 }
 
 #[test]

@@ -717,6 +717,40 @@ test("task and helper conversations are resolved by identity rather than ID pref
   assert.equal(selectedMergerNode(state.graph, state.mergers, "", "publish-merger", cards), undefined);
 });
 
+test("a reassigned helper card ID cannot select two Merger conversations", () => {
+  const state = mergerState();
+  state.graph.nodes.push({ id: "join#", task: "other join" }, { id: "merger:join", task: "literal" });
+  state.mergers!.push({ ...state.mergers![0], id: "second-helper", node: "merge:join#" });
+  const oldCard = graphCardIds(state.graph).mergers.get("join")!;
+  state.graph.nodes.pop();
+  const cards = graphCardIds(state.graph);
+  assert.equal(cards.mergers.get("join#"), oldCard);
+  const selected = projectGraph(state, oldCard, "merger-1").nodes.filter(node => node.data.selected);
+  assert.deepEqual(selected.map(node => node.id), [cards.mergers.get("join")]);
+});
+
+test("a recreated node does not inherit a retired Merger, attempt clock or workspace", () => {
+  const state = mergerState();
+  const old = state.mergers![0];
+  state.graph.nodes.push({ id: "input", task: "new input" });
+  state.graph.edges.push({ from: "input", to: "join", feedback: false });
+  state.executions = [{ ...old, id: "old-task", node: "join" }];
+  state.supersededExecutionIds = ["old-task"];
+  state.executionHistory = { retiredIds: [old.id], editSequences: [], removedInputSequences: [], prefixes: [] };
+  const projected = projectGraph(state, "");
+  assert.deepEqual(projected.edges.map(edge => [edge.source, edge.target]), [["input", "join"]]);
+  const task = projected.nodes.find(node => node.id === "join")!;
+  assert.equal(task.data.attempts, 0);
+  assert.equal(task.data.execution, undefined);
+  assert.equal(task.data.worktree, "");
+
+  state.mergers!.push({ ...old, id: "new-merger" });
+  const helper = projectGraph(state, "").nodes.find(node => node.data.kind === "merger")!;
+  assert.equal(helper.data.execution?.id, "new-merger");
+  assert.equal(helper.data.attempts, 1);
+  assert.equal(helper.data.priorDurationSeconds, 0);
+});
+
 test("a node-composition merger is a selectable card in the topology", () => {
   const state = mergerState();
   const idle = projectGraph(state, "");

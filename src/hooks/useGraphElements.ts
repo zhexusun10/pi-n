@@ -5,6 +5,7 @@ import { priorExecutionDurationSeconds } from "../services/sessionMetrics";
 import type { Edge } from "@xyflow/react";
 import { type FeedbackExhaustion, type Graph, type Plan, type RuntimeActivity, type Snapshot } from "../types";
 import { graphCardIds, graphEdgeId } from "../lib/graphNodeIdentity";
+import { inactiveConversationExecutions } from "../lib/runPhase";
 import { layoutGraphColumns, NODE_WIDTH, PADDING_X, routeGraphEdges, type GraphPosition } from "../lib/graphLayout";
 import { tokens } from "../tokens";
 import type { WorkNode } from "../components/graph/TaskNode";
@@ -26,13 +27,15 @@ function add<T>(map: Map<string, T[]>, key: string, value: T) {
   if (items) items.push(value); else map.set(key, [value]);
 }
 
-function indexAttempts(executions: Snapshot["executions"]) {
+function indexAttempts(executions: Snapshot["executions"], inactive?: ReadonlySet<string>) {
   const attempts = new Map<string, Snapshot["executions"]>();
-  for (const execution of executions) add(attempts, execution.node, execution);
+  for (const execution of executions) {
+    if (!inactive?.has(execution.id)) add(attempts, execution.node, execution);
+  }
   return attempts;
 }
 
-export function indexGraphInputs(graph: Graph, executions: Snapshot["executions"]) {
+export function indexGraphInputs(graph: Graph, executions: Snapshot["executions"], inactive?: ReadonlySet<string>) {
   const incoming = new Map<string, Graph["edges"]>();
   const outgoing = new Map<string, Graph["edges"]>();
   const hints = new Map<string, Graph["edges"]>();
@@ -42,21 +45,19 @@ export function indexGraphInputs(graph: Graph, executions: Snapshot["executions"
     add(hints, edge.to, edge);
     if (edge.feedback && edge.from !== edge.to) add(hints, edge.from, edge);
   }
-  return { incoming, outgoing, hints, attempts: indexAttempts(executions) };
+  return { incoming, outgoing, hints, attempts: indexAttempts(executions, inactive) };
 }
 
 /** Show skipped verdicts only for the current completed execution and route. */
-export function indexFeedbackExhaustion(state: Pick<Snapshot, "graph" | "nodes" | "executions" | "events" | "supersededExecutionIds">) {
-  const latest = new Map<string, Snapshot["executions"][number]>();
-  const superseded = new Set(state.supersededExecutionIds ?? []);
-  for (const execution of state.executions) {
-    if (!superseded.has(execution.id)) latest.set(execution.node, execution);
-  }
+export function indexFeedbackExhaustion(
+  state: Pick<Snapshot, "graph" | "nodes" | "executions" | "events" | "supersededExecutionIds" | "executionHistory">,
+  attempts = indexAttempts(state.executions, inactiveConversationExecutions(state)),
+) {
   const routes = new Set(state.graph.edges.filter(edge => edge.feedback).map(graphEdgeId));
   const exhausted = new Map<string, FeedbackExhaustion>();
   for (const event of state.events) {
     if (event.type !== "feedback_exhausted" || !event.from || !event.to || event.count === undefined || event.limit === undefined) continue;
-    const execution = latest.get(event.from);
+    const execution = attempts.get(event.from)?.at(-1);
     if (state.nodes[event.from]?.status === "completed" && execution?.status === "completed" && execution.id === event.execution_id &&
         routes.has(graphEdgeId({ from: event.from, to: event.to, feedback: true }))) {
       exhausted.set(event.from, { from: event.from, to: event.to, count: event.count, limit: event.limit });
@@ -178,21 +179,24 @@ export function useGraphElements(
   recentlyAddedNodeNames: Set<string> = new Set(),
 ) {
   const cardIds = useMemo(() => graphCardIds(state.graph), [state.graph.nodes]);
+  // Current cards follow the conversation branch. Historical publication
+  // receipts below still resolve producers from the original executions.
+  const inactive = useMemo(() => inactiveConversationExecutions(state), [state.supersededExecutionIds, state.executionHistory]);
+  const mergerAttempts = useMemo(() => indexAttempts(state.mergers ?? [], inactive), [state.mergers, inactive]);
   // Saved routes remain executable when the default for future edits changes.
   // Render the authoritative graph, never hide those routes behind Settings.
   const mergeTargets = useMemo(() => {
     const targets = new Map<string, NonNullable<Snapshot["mergers"]>[number]>();
     const names = new Set(state.graph.nodes.map((node) => node.id));
-    for (const merger of state.mergers ?? []) {
-      const target = merger.node.startsWith("merge:") ? merger.node.slice(6) : "";
-      if (target && names.has(target)) targets.set(target, merger);
+    for (const [name, attempts] of mergerAttempts) {
+      const target = name.startsWith("merge:") ? name.slice(6) : "";
+      if (target && names.has(target)) targets.set(target, attempts.at(-1)!);
     }
     return targets;
-  }, [state.mergers, state.graph.nodes]);
+  }, [mergerAttempts, state.graph.nodes]);
 
   // Bind the card to the publication that launched this execution, not the
   // Run's current publication (which is cleared when the next group starts).
-  const mergerAttempts = useMemo(() => indexAttempts(state.mergers ?? []), [state.mergers]);
   const publicationAttempts = mergerAttempts.get("merger");
   const publicationMerger = publicationAttempts?.at(-1);
   const publicationContext = useMemo(() => {
@@ -322,17 +326,8 @@ export function useGraphElements(
     return routing;
   }, [projectedDependencies, graphLayout, publicationPosition, publicationTargets]);
 
-  const indexes = useMemo(() => indexGraphInputs(state.graph, state.executions), [state.graph, state.executions]);
-  const feedbackExhaustion = useMemo(() => indexFeedbackExhaustion(state), [state.graph, state.nodes, state.executions, state.events, state.supersededExecutionIds]);
-  const runningMergerTargets = useMemo(() => {
-    const targets = new Set<string>();
-    for (const merger of state.mergers ?? []) {
-      if (merger.status === "running" && merger.node.startsWith("merge:")) {
-        targets.add(merger.node.slice(6));
-      }
-    }
-    return targets;
-  }, [state.mergers]);
+  const indexes = useMemo(() => indexGraphInputs(state.graph, state.executions, inactive), [state.graph, state.executions, inactive]);
+  const feedbackExhaustion = useMemo(() => indexFeedbackExhaustion(state, indexes.attempts), [state.graph, state.nodes, state.events, indexes]);
 
   const nodes = useMemo<WorkNode[]>(() => {
     const taskNodes: WorkNode[] = state.graph.nodes.map((node) => {
@@ -343,7 +338,7 @@ export function useGraphElements(
       const route = (edge: Graph["edges"][number]) => edgeRouting.get(graphEdgeId(edge));
       const mergerPlacement = graphLayout.mergerPlacements.get(node.id);
       const rawStatus = state.nodes[node.id]?.status ?? "waiting";
-      const status = rawStatus === "running" && runningMergerTargets.has(node.id) ? "waiting" : rawStatus;
+      const status = rawStatus === "running" && mergeTargets.get(node.id)?.status === "running" ? "waiting" : rawStatus;
       return {
         id: node.id,
         type: "work",
@@ -379,6 +374,11 @@ export function useGraphElements(
         },
       };
     });
+    // Graph edits can reallocate a helper's old card ID to another helper.
+    // A selected execution identifies exactly one surviving conversation.
+    const mergerSelected = (card: string, attempts: Snapshot["executions"]) => !!selected && (selectedMergerId
+      ? attempts.some(attempt => attempt.id === selectedMergerId)
+      : selected === card);
     // A merger is an execution, not a planner node. Show one card per fan-in
     // target only after a real conflict has launched the resolver.
     const mergerNodes = Array.from(mergeTargets, ([target, merger]): WorkNode => {
@@ -391,7 +391,7 @@ export function useGraphElements(
           id: "merger", task: t("合并上游分支冲突"), kind: "merger",
           status: merger.status === "completed" ? "completed" : merger.status === "running" ? "running" : "failed",
           attempts: attempts.length, hint: t("合并至 {0}", target), reviewer: false,
-          selected: selected === cardIds.mergers.get(target) || merger.id === selectedMergerId,
+          selected: mergerSelected(cardIds.mergers.get(target)!, attempts),
           ...cardTiming(attempts),
           worktree: merger.worktree, hasTop: true, hasBottom: true,
           hasLeftTarget: false, hasLeftSource: false,
@@ -408,13 +408,13 @@ export function useGraphElements(
         task: t("合并以及修复已完成的节点的写回冲突，一次合并可能调用多次merger合并多个工作区"), kind: "merger",
         status: publicationMerger.status === "completed" ? "completed" : publicationMerger.status === "running" ? "running" : "failed",
         attempts: publicationAttempts.length, hint: t("合并至源目录"), reviewer: false,
-        selected: publicationMerger.id === selectedMergerId,
+        selected: mergerSelected(cardIds.publication, publicationAttempts),
         ...cardTiming(publicationAttempts),
         worktree: publicationMerger.worktree, hasTop: true, hasBottom: publicationHasDownstream,
         hasLeftTarget: false, hasLeftSource: false, hasRightTarget: false, hasRightSource: false,
       },
     }];
-  }, [state.graph, state.nodes, indexes, feedbackExhaustion, mergerAttempts, runningMergerTargets, selected, selectedMergerId, graphLayout, edgeRouting, mergeTargets, publicationMerger, publicationAttempts, publicationPosition, publicationTargets, publicationHasDownstream, recentlyAddedNodeNames, cardIds]);
+  }, [state.graph, state.nodes, indexes, feedbackExhaustion, mergerAttempts, selected, selectedMergerId, graphLayout, edgeRouting, mergeTargets, publicationMerger, publicationAttempts, publicationPosition, publicationTargets, publicationHasDownstream, recentlyAddedNodeNames, cardIds]);
 
   const edges = useMemo<Edge[]>(() => {
     const graphEdges = projectedDependencies.map(({ id, edge, source, target, throughPublication, originalIds }) => {

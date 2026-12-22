@@ -191,7 +191,7 @@ impl OutputCursor {
         {
             set.insert(
                 "runMetrics".into(),
-                serde_json::to_value(&state.run_metrics).map_err(|e| e.to_string())?,
+                serde_json::to_value(super::browser_run_metrics(state)).map_err(|e| e.to_string())?,
             );
         }
         self.dirty = Default::default();

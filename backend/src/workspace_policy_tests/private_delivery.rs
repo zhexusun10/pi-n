@@ -446,7 +446,7 @@ fn resolved_private_inputs_wait_for_task_success_before_batch_delivery_across_re
                 workspace::snapshot_node_for_run(path, &source, "a", Some(&runtime.state.run_id))
                     .unwrap();
                 runtime
-                    .finish(&job.execution, Err("Workspace composition blocked".into()))
+                    .finish(&job.execution, Err(ExecutionFailure::new(FailureKind::WorkspaceConflict, "Workspace composition blocked")))
                     .unwrap();
                 resolved_id = job.execution.id.clone();
             } else {
@@ -552,7 +552,7 @@ fn resolved_rejects_missing_or_rewritten_preparation_evidence() {
                 .unwrap();
             }
             runtime
-                .finish(&job.execution, Err("Workspace composition blocked".into()))
+                .finish(&job.execution, Err(ExecutionFailure::new(FailureKind::WorkspaceConflict, "Workspace composition blocked")))
                 .unwrap();
             if job.execution.node == "a" {
                 target = Some(job.execution);
@@ -688,7 +688,7 @@ fn private_pipeline_keeps_unpublished_input_required_on_preparation_retry() {
         |_| Err("unexpected fallback to source".into()),
     )
     .unwrap_err();
-    assert!(error.contains("Cannot compose Graph workspace"), "{error}");
+    assert!(error.as_str().contains("Cannot compose Graph workspace"), "{error}");
     runtime.finish(&child.execution, Err(error)).unwrap();
     runtime.resume_node("child").unwrap();
     let mut retry = runtime.jobs().unwrap().remove(0);
@@ -1130,7 +1130,7 @@ fn resolved_private_workspace_respects_managed_environment_exclusions() {
     runtime
         .finish(
             &target.execution,
-            Err("Workspace composition blocked: test conflict".into()),
+            Err(ExecutionFailure::new(FailureKind::WorkspaceConflict, "Workspace composition blocked: test conflict")),
         )
         .unwrap();
     assert_eq!(runtime.state.nodes["a"].status, "blocked");

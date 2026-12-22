@@ -2,6 +2,7 @@ use crate::{
     engine::{PiModelConfig, PiRequest, PiRole},
     model::{now, Config, EventKind, Execution, ExecutionFailure, FailureKind, ImageAttachment},
     process_control::{self, OperationControl},
+    source_error::SourceError,
     workspace::{self, repository_git as git},
 };
 use std::{
@@ -357,7 +358,7 @@ pub(crate) fn merge_graph_scoped_at(
     exclusions: &[String],
     path: &Path,
     resolve: impl FnMut(&Path) -> Result<(), String>,
-) -> Result<String, String> {
+) -> Result<String, SourceError> {
     publication::publish_with_options(
         repository,
         heads,
@@ -1855,14 +1856,14 @@ mod tests {
             Err("simulated failed merger with pending MERGE_HEAD".into())
         })
         .unwrap_err();
-        assert!(err.contains("simulated failed merger"), "{err}");
+        assert!(err.to_string().contains("simulated failed merger"), "{err}");
         assert!(super::pending(&pub_slot).is_some());
         assert!(super::unmerged_paths(&pub_slot).unwrap().is_empty());
 
         let retry_err =
             super::merge_graph_scoped_at(&source, &heads, &[], &pub_slot, |_| Ok(())).unwrap_err();
         assert!(
-            retry_err.contains("new-module.txt:1: leftover conflict marker"),
+            retry_err.to_string().contains("new-module.txt:1: leftover conflict marker"),
             "retry_publication must reject markers in newly added files: {retry_err}"
         );
 
@@ -1874,7 +1875,7 @@ mod tests {
         let retry_self_commit_err =
             super::merge_graph_scoped_at(&source, &heads, &[], &pub_slot, |_| Ok(())).unwrap_err();
         assert!(
-            retry_self_commit_err.contains("new-module.txt:1: leftover conflict marker"),
+            retry_self_commit_err.to_string().contains("new-module.txt:1: leftover conflict marker"),
             "retry_publication must reject self-committed conflict markers: {retry_self_commit_err}"
         );
 

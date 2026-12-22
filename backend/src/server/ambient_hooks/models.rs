@@ -116,7 +116,7 @@ impl Definition {
                 }
             }
         }
-        config.validate_model_settings()
+        crate::runtime::validate_run_settings(config)
     }
 }
 

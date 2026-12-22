@@ -93,7 +93,7 @@ try {
 
   const okRes = await editTool.execute("call-1", { nodes: [{ id: "ok", task: "Do work", isolatedWorkspace: false }] } as any, undefined, undefined, {} as any);
   assert.equal((okRes as any).isError, undefined);
-  assert.match(okRes.content[0].text, /Successfully created node/);
+  assert.match(getMessageText(okRes), /Successfully created node/);
   assert.equal(calls[0].body.nodes[0].isolatedWorkspace, false);
   assert.deepEqual((okRes.details as any).notes, ["Auto-removed 1 redundant direct dependency:"]);
   assert.deepEqual(okRes.structuredContent, {
@@ -118,21 +118,21 @@ try {
   const uncertain = await editTool.execute("lost", { nodes: [{ id: "lost-ack", task: "Saved" }] } as any, undefined, undefined, {} as any);
   assert.equal((uncertain as any).isError, true);
   assert.equal(uncertain.structuredContent, undefined);
-  assert.match(uncertain.content[0].text, /outcome unknown.*read_graph/i);
-  assert.doesNotMatch(uncertain.content[0].text, /graph is unchanged/i);
+  assert.match(getMessageText(uncertain), /outcome unknown.*read_graph/i);
+  assert.doesNotMatch(getMessageText(uncertain), /graph is unchanged/i);
 
   const readRes = await readTool.execute("call-read", {}, undefined, undefined, {} as any);
-  assert.deepEqual(JSON.parse(readRes.content[0].text), {
+  assert.deepEqual(JSON.parse(getMessageText(readRes)), {
     nodes: [{ id: "ok", status: "awaiting_integration", isolatedWorkspace: false }, { id: "lost-ack", status: "waiting" }], edges: [],
   });
   const delivered = await readTool.execute("read-delivered", { node_id: "ok" }, undefined, undefined, {} as any);
-  assert.deepEqual(JSON.parse(delivered.content[0].text), { status: "completed", task: "Do work", isolatedWorkspace: false });
+  assert.deepEqual(JSON.parse(getMessageText(delivered)), { status: "completed", task: "Do work", isolatedWorkspace: false });
   const detail = await readTool.execute("read-detail", { node_id: "lost-ack" }, undefined, undefined, {} as any);
-  assert.deepEqual(JSON.parse(detail.content[0].text), { status: "waiting", task: "Saved" });
+  assert.deepEqual(JSON.parse(getMessageText(detail)), { status: "waiting", task: "Saved" });
   await assert.rejects(readTool.execute("read-missing", { node_id: "missing" }, undefined, undefined, {} as any), /does not exist/);
   returnEmptyGraph = true;
   const emptyRead = await readTool.execute("empty-read", {}, undefined, undefined, {} as any);
-  assert.equal(emptyRead.content[0].text, "The graph is currently empty.");
+  assert.equal(getMessageText(emptyRead), "The graph is currently empty.");
   assert.deepEqual(emptyRead.details, {});
   assert.deepEqual(calls.filter(call => call.url.endsWith("/read_graph")).map(call => call.body), [
     {}, { node_id: "ok" }, { node_id: "lost-ack" }, { node_id: "missing" }, {},
@@ -166,7 +166,7 @@ try {
     const result = getToolResult(harness, "codemode");
     assert.equal(result.isError, false, getMessageText(result));
     assert.deepEqual(JSON.parse(getMessageText(result).split("Output:").at(-1)!), {
-      note: "Auto-removed 1 redundant direct dependency:", nodes: JSON.parse(readRes.content[0].text).nodes,
+      note: "Auto-removed 1 redundant direct dependency:", nodes: JSON.parse(getMessageText(readRes)).nodes,
       task: "Do work", shared: true, rejected: true,
     });
   } finally { harness.cleanup(); }

@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { useConfigPersistence } from "../../hooks/useConfigPersistence";
+import { useConfigPersistence, type UseConfigPersistenceOptions } from "../../hooks/useConfigPersistence";
 import { useStableCallback } from "../../hooks/useStableCallback";
 import { applyModelConfig } from "../../modelConfig";
 import { setCompileModeHidden } from "../../services/displayPreferences";
@@ -7,7 +7,6 @@ import { readStorageJson, readStorageString, STORAGE_KEYS, writeStorageJson, wri
 import { normalizeWorkspacePath, snapshotBelongsToWorkspace } from "../../services/workspaceConversations";
 import { defaultConfig, normalizeMaxFeedback, normalizeMaxParallel, type Bootstrap, type Config, type ConversationModelConfig, type Snapshot, type WorkspaceDirectory } from "../../types";
 import type { WorkspaceStore } from "../workspace/workspaceStore";
-import type { RunOperations } from "../conversation/useRunOperations";
 
 function normalized(config: Config): Config {
   const next = {
@@ -104,12 +103,13 @@ export function useSettings(workspace: WorkspaceStore, stateRunId: string) {
 
 export type Settings = ReturnType<typeof useSettings>;
 
-export function useSettingsActions(settings: Settings, operations: RunOperations, detachForeground: (repository: string) => void) {
+type SettingsInputs = Pick<UseConfigPersistenceOptions, "setModal" | "setError" | "setComposerSnapshot" |
+  "foregroundGeneration" | "detachForeground" | "navigationPending">;
+
+export function useSettingsActions(settings: Settings, inputs: SettingsInputs) {
   const [settingsFocus, setSettingsFocus] = useState<"updates" | null>(null);
-  const { setModal, setError, setComposerSnapshot, foregroundGeneration, loadingRunId } = operations;
   const { handleOpenSettings, handleCloseSettings, handleSaveConfig, saveComposerModels } = useConfigPersistence({
-    ...settings, setModal, setError, setComposerSnapshot, foregroundGeneration, detachForeground,
-    navigationPending: loadingRunId !== null,
+    ...settings, ...inputs,
   });
   const openSettings = useStableCallback(() => {
     setSettingsFocus(null);

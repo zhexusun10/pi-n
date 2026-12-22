@@ -299,7 +299,7 @@ fn reserve_owners(
     Ok(owners)
 }
 
-fn copy_and_sync_regular(staged: &Path, temporary: &Path) -> Result<(), String> {
+fn copy_and_sync_regular(staged: &Path, temporary: &Path) -> Result<(), SourceError> {
     let staged_perms = fs::metadata(staged)
         .map_err(|e| e.to_string())?
         .permissions();
@@ -470,7 +470,7 @@ fn verify_target_candidates(
     repository: &Path,
     relative: &str,
     candidates: &[Option<&Entry>],
-) -> Result<(), String> {
+) -> Result<(), SourceError> {
     let parent = repository
         .join(relative)
         .parent()
@@ -482,9 +482,9 @@ fn verify_target_candidates(
     if matches_entries(repository, relative, candidates)? {
         Ok(())
     } else {
-        Err(format!(
+        Err(SourceError::Changed(format!(
             "Source files changed before installing '{relative}'; preserved unrecorded edits"
-        ))
+        )))
     }
 }
 
@@ -494,7 +494,7 @@ fn verify_target(
     relative: &str,
     old: Option<&Entry>,
     new: Option<&Entry>,
-) -> Result<(), String> {
+) -> Result<(), SourceError> {
     verify_target_candidates(repository, relative, &[old, new])
 }
 
@@ -598,8 +598,8 @@ pub(super) fn install_file(
     staged: &Path,
     relative: &str,
     mode: &str,
-    before_rename: &mut impl FnMut(&Path) -> Result<(), String>,
-) -> Result<(), String> {
+    before_rename: &mut impl FnMut(&Path) -> Result<(), SourceError>,
+) -> Result<(), SourceError> {
     let journal_key =
         crate::path_identity::actual_path(journal).unwrap_or_else(|_| journal.to_path_buf());
     install_file_with_tracked(
@@ -629,8 +629,8 @@ fn install_file_with_tracked(
     tracked: Option<&std::cell::OnceCell<BTreeSet<String>>>,
     pre_reserved: bool,
     dirty_parents: Option<&mut BTreeSet<PathBuf>>,
-    before_rename: &mut impl FnMut(&Path) -> Result<(), String>,
-) -> Result<(), String> {
+    before_rename: &mut impl FnMut(&Path) -> Result<(), SourceError>,
+) -> Result<(), SourceError> {
     let parent = ensure_parent(repository, journal, Path::new(relative))?;
     let target = repository.join(relative);
     let temp_name = temporary_name_for_key(journal_key, relative);
@@ -645,12 +645,12 @@ fn install_file_with_tracked(
             None => {
                 match fs::symlink_metadata(&temporary) {
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(e) => return Err(e.to_string()),
+                    Err(e) => return Err(e.to_string().into()),
                     Ok(_) => {
-                        return Err(format!(
+                        return Err(SourceError::Failed(format!(
                             "Unowned publication temporary already exists: {}",
                             temporary.display()
-                        ))
+                        )))
                     }
                 }
                 save_once(&record, relative.as_bytes())?;
@@ -667,7 +667,7 @@ fn install_file_with_tracked(
     let replacing_marker = journal.join("replacing.json");
     #[cfg_attr(not(any(target_os = "macos", windows)), allow(unused_mut))]
     let mut preserve_temporary_for_recovery = false;
-    let install_result = (|| -> Result<(), String> {
+    let install_result = (|| -> Result<(), SourceError> {
         if mode == "120000" {
             // Git's 120000 blob only stores normalized link target text; preserve
             // `project_absolute` and Windows `Kind::Junction` from `view.json`
@@ -682,7 +682,7 @@ fn install_file_with_tracked(
         } else if matches!(mode, "100644" | "100755") {
             copy_and_sync_regular(staged, &temporary)?;
         } else {
-            return Err(format!("Unsupported publication entry mode: {mode}"));
+            return Err(format!("Unsupported publication entry mode: {mode}").into());
         }
         before_rename(&temporary)?;
         if parent != repository {
@@ -709,7 +709,7 @@ fn install_file_with_tracked(
                 save_atomic_replace(&replacing_marker, &bytes)?;
                 if let Err(error) = crate::workspace_symlinks::remove(&target) {
                     let _ = fs::remove_file(&replacing_marker);
-                    return Err(error);
+                    return Err(error.into());
                 }
                 preserve_temporary_for_recovery = true;
             }
@@ -730,7 +730,7 @@ fn install_file_with_tracked(
                 save_atomic_replace(&replacing_marker, &bytes)?;
                 if let Err(error) = crate::workspace_symlinks::remove(&target) {
                     let _ = fs::remove_file(&replacing_marker);
-                    return Err(error);
+                    return Err(error.into());
                 }
                 preserve_temporary_for_recovery = true;
             } else {
@@ -755,7 +755,7 @@ fn install_file_with_tracked(
         dirty.insert(parent);
         Ok(())
     } else {
-        sync_directory(&parent)
+        sync_directory(&parent).map_err(Into::into)
     }
 }
 
@@ -987,7 +987,7 @@ pub(super) fn install(
     journal: &Path,
     input: &str,
     result: &str,
-) -> Result<(), String> {
+) -> Result<(), SourceError> {
     install_with(repository, journal, input, result, &mut |_| {
         crate::process_control::check_current_owner_stop()
     })
@@ -999,7 +999,7 @@ fn install_with(
     input: &str,
     result: &str,
     before_rename: &mut impl FnMut(&Path) -> Result<(), String>,
-) -> Result<(), String> {
+) -> Result<(), SourceError> {
     let _operation = crate::process_control::OperationControl::begin()?;
     let changed = diff_paths(repository, input, result)?;
     let old = entries(repository, input, &changed)?;
@@ -1069,7 +1069,7 @@ fn install_with(
             }
             Ok(_) => {} // Already replaced by a directory in an earlier partial attempt.
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e.to_string()),
+            Err(e) => return Err(e.to_string().into()),
         }
         let mut empty = parent;
         while empty != repository
@@ -1318,6 +1318,7 @@ mod tests {
         fs::write(source.join("file.txt"), "user edit").unwrap();
         assert!(install(&source, &journal, &input, &result)
             .unwrap_err()
+            .to_string()
             .contains("Source files changed"));
         assert_eq!(
             fs::read_to_string(source.join("file.txt")).unwrap(),
@@ -1344,7 +1345,7 @@ mod tests {
             Ok(())
         });
         assert!(
-            outcome.is_err(),
+            matches!(outcome, Err(SourceError::Changed(_))),
             "publication must detect edits made during the copy"
         );
         assert_eq!(
@@ -1393,7 +1394,7 @@ mod tests {
         let temporary = temporary_path(&source, &journal, "file.txt");
         fs::write(&temporary, "unrecorded work").unwrap();
         let error = install(&source, &journal, &input, &result).unwrap_err();
-        assert!(error.contains("Unowned publication temporary"), "{error}");
+        assert!(matches!(&error, SourceError::Failed(message) if message.contains("Unowned publication temporary")), "{error}");
         cleanup_temporaries(&source, &journal, &input, &result).unwrap();
         assert_eq!(fs::read_to_string(&temporary).unwrap(), "unrecorded work");
         assert_eq!(
@@ -1663,7 +1664,7 @@ mod tests {
                 crate::process_control::check_current_owner_stop()
             })
         });
-        assert!(cancelled.unwrap_err().contains("cancelled by user"));
+        assert!(matches!(cancelled, Err(SourceError::Failed(message)) if message.contains("cancelled by user")));
         assert_eq!(fs::read_to_string(&target).unwrap(), "original");
         install(&source, &journal, &input, &result).unwrap();
         assert_eq!(fs::read_to_string(&target).unwrap(), "published");

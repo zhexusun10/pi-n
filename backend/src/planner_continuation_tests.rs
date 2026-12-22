@@ -81,7 +81,7 @@ console.log(JSON.stringify({type:'message_end',message:{role:'assistant',content
                 |_| Err("unexpected merger".into()),
             )
             .unwrap_err();
-            assert_eq!(error, "prepared only");
+            assert_eq!(error.as_str(), "prepared only");
             let head = crate::workspace::git(
                 std::path::Path::new(&job.execution.worktree),
                 &["rev-parse", "HEAD"],
@@ -284,7 +284,7 @@ console.log(JSON.stringify({type:'message_end',message:{role:'assistant',content
                     |_| Err("unexpected merger".into()),
                 )
                 .unwrap_err();
-                assert_eq!(error, "prepared only");
+                assert_eq!(error.as_str(), "prepared only");
             }
             assert_eq!(runtime.shared_source_workspace(), mode == "source");
             if mode != "source" {

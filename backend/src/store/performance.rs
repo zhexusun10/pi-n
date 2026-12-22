@@ -43,7 +43,7 @@ fn live_deltas_match_replay_for_resumed_parallel_and_warmed_sessions() {
     ] {
         let offset = state.executions.iter().chain(&state.mergers).find(|e| e.id == id).unwrap().output_bytes;
         logs::apply_output(&store, &mut state, id, text, offset + text.len(), &mut |_| {});
-        assert!(state.metric_context_order.is_some(), "unexpected full fold on {id}");
+        assert!(state.metric_context_index.is_some(), "unexpected full fold on {id}");
         assert_eq!(state.run_metrics.as_ref(), Some(&state.compute_run_metrics()));
     }
     let totals = state.run_metrics.unwrap();
@@ -194,7 +194,7 @@ fn streaming_baseline() {
             // Identical parsed records and prior state. The control forces
             // the original full fold after every output rather than patching.
             let mut control = state.clone();
-            control.metric_context_order = None;
+            control.metric_context_index = None;
             let start = Instant::now();
             for _ in 0..32 {
                 let end = control.executions.last().unwrap().output_bytes + MESSAGE.len();
@@ -208,7 +208,7 @@ fn streaming_baseline() {
                 logs::apply_output(&store, &mut state, &id, MESSAGE, end, &mut |_| {});
             }
             let live_us = start.elapsed().as_micros();
-            assert!(state.metric_context_order.is_some());
+            assert!(state.metric_context_index.is_some());
             assert_eq!(state.run_metrics, control.run_metrics);
             let start = Instant::now();
             store.append_batch(&mut state, (0..128).map(|_| EventKind::Paused { paused: false }).collect()).unwrap();

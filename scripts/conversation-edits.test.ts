@@ -1,27 +1,54 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { createElement } from "react";
+import { createElement, useState } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
+import { useSelectedNodeState } from "../src/components/views/workbench/useSelectedNodeState.ts";
+import { indexExecutionEvents } from "../src/services/executionIndex.ts";
+import { applySnapshotDelta, validateSnapshot } from "../src/services/snapshotDelta.ts";
 import { CompletedWithoutResultError } from "../src/services/apiErrors.ts";
-import { runtimeService } from "../src/services/runtime.ts";
+import { conversationApi } from "../src/services/backend/conversation.ts";
 import { useConversationEdits } from "../src/hooks/useConversationEdits.ts";
 import { plannerHistoryMessage } from "../src/services/plannerUserTurns.ts";
 import { freshSegmentState } from "../src/services/planningSegments.ts";
 import { parseTranscriptChunkLines } from "../src/services/transcriptParser.ts";
 import { applyHydratedCardPatches, extractHydratedCardPatches } from "../src/services/cardHydration.ts";
-import { defaultConfig, emptySnapshot, type Execution, type ImageAttachment } from "../src/types.ts";
+import { executionFixture } from "./fixtures/execution.ts";
+import { defaultConfig, emptySnapshot, type ImageAttachment } from "../src/types.ts";
 
 type Options = Parameters<typeof useConversationEdits>[0];
 const message = { id: "msg-initial-goal", parentId: null, role: "user" as const, text: "Original" };
 const state = { ...emptySnapshot, runId: "run", approved: true, phase: "completed",
   originalGoal: message.text, graph: { nodes: [{ id: "task", task: message.text }], edges: [] } };
 
+test("a history-only delta removes stale messages from the mounted node conversation", () => {
+  const history = { retiredIds: [], prefixes: [], editSequences: [], removedInputSequences: [] };
+  const before = validateSnapshot({ ...state, planType: "graph", executionHistory: history, events: [
+    { type: "node_messaged", node: "task", sequence: 1, timestamp: 1, instruction: "retired" },
+  ] });
+  const after = applySnapshotDelta(before, "a", "b", {
+    baseVersion: "a", version: "b", afterSequence: 1, events: [], removed: [],
+    set: { executionHistory: { ...history, removedInputSequences: [1] } },
+  });
+  const options = { selected: "task", selectedMergerId: "", attemptId: "", pendingRequest: false,
+    config: defaultConfig, envOverrides: {}, compactingAttempts: {}, effectiveMessages: [] };
+  const turns: string[][] = [];
+  function Harness() {
+    const [snapshot, setSnapshot] = useState(before);
+    const { nodeTurns } = useSelectedNodeState({ ...options, state: snapshot, index: indexExecutionEvents(snapshot) });
+    turns.push(nodeTurns.flatMap(turn => turn.userMessage?.text ?? []));
+    if (snapshot === before) setSnapshot(after);
+    return null;
+  }
+  renderToStaticMarkup(createElement(Harness));
+  assert.deepEqual(turns, [["retired"], []]);
+});
+
 function fixture(overrides: Partial<Options>) {
   let actions!: ReturnType<typeof useConversationEdits>;
   const errors: string[] = [], effects: string[] = [];
   function Harness() {
     actions = useConversationEdits({
-      state, routeType: "serial", selected: "", selectedMergerId: "", sessionEntries: [message], effectiveMessages: [message],
+      conversation: conversationApi, state, routeType: "serial", selected: "", selectedMergerId: "", sessionEntries: [message], effectiveMessages: [message],
       isBootstrapReady: true, repository: "/project", repositoryBlocked: false, plannerRunning: false, active: false,
       foregroundGeneration: { current: 0 },
       setSelectedMergerId: () => { effects.push("merger"); },
@@ -44,7 +71,7 @@ for (const reason of ["invalid repository", "running initial turn", "unavailable
   test(`a rejected edit reports failure and retains its draft for ${reason}`, async () => {
     const overrides: Partial<Options> = reason === "invalid repository" ? { repositoryBlocked: true, repositoryError: "Offline" }
       : { state: { ...state, executions: reason === "running initial turn" ?
-        [{ id: "active", node: "task", status: "running", output: "", startedAt: 1 } as Execution] : [] } };
+        [executionFixture({ id: "active", status: "running", completedAt: null })] : [] } };
     const { actions, errors, effects } = fixture(overrides);
     const accepted = await actions.handleEditMessageSubmit(message, "Replacement");
     assert.equal(accepted, false, "transcript editors close unless submission explicitly returns false");
@@ -62,14 +89,14 @@ test("a rejected fresh-Run preflight does not replace the initial turn or clear 
 
 for (const version of [undefined, 0]) {
   test(`Merger ${version === undefined ? "edit" : "version switch"} verifies the original request after a lost reply`, async t => {
-    const prior = { id: "prior", node: "merge:task", status: "failed", output: "", startedAt: 1 } as Execution;
+    const prior = executionFixture({ id: "prior", node: "merge:task", status: "failed" });
     const next = { ...prior, id: "fresh", status: "running" };
     const input = { ...message, id: "event-3", node: prior.node, executionId: prior.id, conversationKind: "merger" as const,
       steerRequestId: "old", versions: [{ id: "v1", text: "Retry", timestamp: 1 }] };
     const graph = { ...state, planType: "graph" as const, phase: "needs_attention", mergers: [prior] };
     const requests: string[] = [];
     let scenario = "";
-    t.mock.method(runtimeService, "control", async (action: string, fields: Record<string, string>) => {
+    t.mock.method(conversationApi, "control", async (action: string, fields: Record<string, string>) => {
       assert.equal(action, "continue_merger");
       assert.equal(fields.executionId, prior.id);
       assert.equal(fields.instruction, "Retry");
@@ -77,7 +104,7 @@ for (const version of [undefined, 0]) {
       requests.push(fields.requestId);
       throw new CompletedWithoutResultError();
     });
-    t.mock.method(runtimeService, "snapshotForRun", async () => ({ ...graph,
+    t.mock.method(conversationApi, "snapshotForRun", async () => ({ ...graph,
       mergers: scenario === "later" ? [prior, next, { ...next, id: "later" }] : [prior, next], events: [
       { type: "merger_continued", sequence: 4, timestamp: 4, node: prior.node, execution_id: next.id, instruction: "Retry",
         previous_execution_id: scenario === "owner" ? "other" : prior.id,
@@ -99,18 +126,18 @@ for (const version of [undefined, 0]) {
 }
 
 test("a lost live Merger edit response reports its scoped rejection and keeps the editor open", async t => {
-  const writer = { id: "running", node: "merger", status: "running", startedAt: 1 } as Execution;
+  const writer = executionFixture({ id: "running", node: "merger", status: "running", completedAt: null });
   const input = { ...message, id: "event-3", node: writer.node, executionId: writer.id, conversationKind: "merger" as const };
   const graph = { ...state, planType: "graph" as const, phase: "merging", mergers: [writer] };
   const { actions, errors, effects } = fixture({ state: graph, routeType: "graph", selected: "merger",
     selectedMergerId: writer.id, sessionEntries: [message, input] });
   let requestId: string;
-  t.mock.method(runtimeService, "control", async (action: string, fields: Record<string, string>) => {
+  t.mock.method(conversationApi, "control", async (action: string, fields: Record<string, string>) => {
     assert.equal(action, "steer");
     requestId = fields.requestId;
     throw new CompletedWithoutResultError();
   });
-  t.mock.method(runtimeService, "snapshotForRun", async () => ({ ...graph, events: [
+  t.mock.method(conversationApi, "snapshotForRun", async () => ({ ...graph, events: [
     { type: "steered", sequence: 4, timestamp: 4, node: writer.node, execution_id: writer.id, request_id: requestId, instruction: "Retry" },
     { type: "node_steer_status", sequence: 5, timestamp: 5, execution_id: writer.id, request_id: requestId, status: "failed", error: "rejected by writer" },
   ] }));
@@ -124,7 +151,7 @@ test("Planner edits and version switches keep the selected turn's slash intent o
   const original = { ...message, text, versions: [{ id: 'v1', text, timestamp: 1 }] };
   const graph = { ...state, planType: 'graph' as const, planningId: 'plan', originalGoal: text, graph: state.graph };
   let literal: boolean | undefined;
-  t.mock.method(runtimeService, 'editPlanner', async ({ instruction }: { instruction: string }) => ({ ...graph,
+  t.mock.method(conversationApi, 'editPlanner', async ({ instruction }: { instruction: string }) => ({ ...graph,
     events: [{ type: 'planner_conversation_edited', instruction, literal_slash: literal, sequence: 3, timestamp: 10, first_turn: true }] }));
   for (const version of [undefined, 0]) {
     for (literal of [true, false, undefined]) {
@@ -181,16 +208,16 @@ test("a missing or stale Planner edit receipt cannot roll back the conversation 
   const graph = { ...state, planType: "graph" as const, planningId: "plan", events: [
     { type: "planner_conversation_edited", sequence: 3, timestamp: 10, first_turn: true, instruction: "Replacement" },
   ] };
-  t.mock.method(runtimeService, "editPlanner", async () => graph);
+  t.mock.method(conversationApi, "editPlanner", async () => graph);
   const { actions, effects } = fixture({ state: graph, routeType: "graph" });
   assert.equal(await actions.handleEditMessageSubmit(message, "Replacement"), false);
   assert.ok(!effects.some(step => ["messages", "goal", "plan", "cancel"].includes(step)));
 });
 
 test("an accepted branch updates its turn without waiting for a paused Run to resume", async t => {
-  const receipt = { ...state, paused: true, executions: [{ id: "first", node: "task", status: "completed" } as Execution] };
+  const receipt = { ...state, paused: true, executions: [executionFixture({ id: "first" })] };
   const resuming = Promise.withResolvers<void>(), gate = Promise.withResolvers<void>();
-  t.mock.method(runtimeService, 'editNode', async () => receipt);
+  t.mock.method(conversationApi, 'editNode', async () => receipt);
   const { actions, effects } = fixture({ state: receipt, resumeAcceptedConversation: async () => {
     resuming.resolve(); await gate.promise; return receipt;
   } });
@@ -219,9 +246,9 @@ for (const fails of [false, true]) {
 
 test("retrying the opening Direct message uses the accepted edit time and preserves the original version time", async t => {
   const original = { ...message, timestamp: 1000 };
-  const receipt = { ...state, executions: [{ id: "first", node: "task", status: "completed" } as Execution],
+  const receipt = { ...state, executions: [executionFixture({ id: "first" })],
     events: [{ sequence: 2, timestamp: 2000, type: "conversation_edited", target: "task", first_turn: true }] };
-  t.mock.method(runtimeService, "editNode", async () => receipt);
+  t.mock.method(conversationApi, "editNode", async () => receipt);
   let entries = [original] as Options["sessionEntries"];
   const { actions } = fixture({ state: { ...receipt, events: [] }, sessionEntries: entries,
     setSessionEntries: next => { entries = typeof next === "function" ? next(entries) : next; } });
@@ -231,10 +258,10 @@ test("retrying the opening Direct message uses the accepted edit time and preser
 });
 
 test("an unchanged message retries from its original turn even when later turns have the same text", async t => {
-  const executions = ["first", "later"].map(id => ({ id, node: "task", status: "completed" } as Execution));
+  const executions = ["first", "later"].map((id, index) => executionFixture({ id, attempt: index + 1, startedAt: index + 1, completedAt: index + 2 }));
   const receipt = { ...state, executions };
   const turn = { ...message, id: "steer", node: "task", executionId: "first", userTurnOffset: 128 };
-  const edit = t.mock.method(runtimeService, "editNode", async () => receipt);
+  const edit = t.mock.method(conversationApi, "editNode", async () => receipt);
   const { actions, effects } = fixture({ state: receipt, sessionEntries: [message, turn, { ...turn, id: "next", executionId: "later" }] });
   assert.equal(await actions.handleEditMessageSubmit(turn, turn.text, undefined, []), true);
   assert.equal(edit.mock.callCount(), 1);
@@ -249,10 +276,10 @@ test("switching an opening back to its image-only version replaces the cached ed
   const images: ImageAttachment[] = [{ type: "image", mimeType: "image/png", data: "AAAA" }];
   const original = { id: "v1", text: "", executionId: "first", images, timestamp: 1 };
   const edited = { ...message, versions: [original, { id: "v2", text: message.text, timestamp: 2 }], currentVersionIndex: 1 };
-  const prior = { ...state, executions: [{ id: "first", node: "task", status: "completed" } as Execution] };
+  const prior = { ...state, executions: [executionFixture({ id: "first" })] };
   const receipt = { ...prior, events: [{ sequence: 3, timestamp: 3, type: "conversation_edited", target: "task",
     first_turn: true, instruction: "", images, selected_version: 0 }] };
-  t.mock.method(runtimeService, "editNode", async () => receipt);
+  t.mock.method(conversationApi, "editNode", async () => receipt);
   let entries: Options["sessionEntries"] = [edited];
   const { actions } = fixture({ state: prior, sessionEntries: entries,
     setSessionEntries: next => { entries = typeof next === "function" ? next(entries) : next; } });
@@ -263,9 +290,9 @@ test("switching an opening back to its image-only version replaces the cached ed
 });
 
 test("an image-only edit sends empty text but removing the last image rejects an empty edit", async t => {
-  const receipt = { ...state, executions: [{ id: "first", node: "task", status: "completed" } as Execution] };
+  const receipt = { ...state, executions: [executionFixture({ id: "first" })] };
   const images: ImageAttachment[] = [{ type: "image", mimeType: "image/png", data: "AAAA" }];
-  const edit = t.mock.method(runtimeService, "editNode", async () => receipt);
+  const edit = t.mock.method(conversationApi, "editNode", async (_input: Parameters<typeof conversationApi.editNode>[0]) => receipt);
   const { actions } = fixture({ state: receipt });
   assert.equal(await actions.handleEditMessageSubmit({ ...message, images }, " ", undefined, []), false);
   assert.equal(await actions.handleEditMessageSubmit(message, " ", undefined, images), true);

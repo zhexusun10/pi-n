@@ -837,7 +837,7 @@ fn unbound_home_fork_missing_parent_bytes_are_not_repaired_from_the_live_parent(
             false,
         )
         .unwrap_err();
-    assert!(error.contains("Missing workspace file blob"), "{error}");
+    assert!(error.to_string().contains("Missing workspace file blob"), "{error}");
     assert!(!blob_path.exists());
     assert_eq!(fs::read(&manifest_path).unwrap(), manifest);
     assert_eq!(
@@ -870,7 +870,7 @@ fn unbound_home_fork_missing_parent_bytes_are_not_repaired_from_the_live_parent(
             false,
         )
         .unwrap_err();
-    assert!(error.contains("Missing workspace file blob"), "{error}");
+    assert!(error.to_string().contains("Missing workspace file blob"), "{error}");
     assert!(!blob_path.exists());
     assert_eq!(
         fs::read_to_string(home.join("business-state")).unwrap(),

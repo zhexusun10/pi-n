@@ -3,6 +3,7 @@
 mod atomic_files;
 
 use super::compose_graph_scoped;
+use crate::{source_capture, source_error::SourceError};
 use crate::workspace::{self, git, repository_git};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -98,22 +99,32 @@ impl PublishOptions {
     }
 }
 
+// Capture and installation errors are terminal for this publication attempt.
+// Only an explicit pre-apply conflict can authorize a new journal generation.
+#[derive(Debug)]
 enum AttemptError {
     RetryablePreApply(String),
-    Fatal(String),
+    Fatal(SourceError),
 }
 
 impl AttemptError {
-    fn into_message(self) -> String {
+    fn into_source_error(self) -> SourceError {
         match self {
-            Self::RetryablePreApply(message) | Self::Fatal(message) => message,
+            Self::RetryablePreApply(message) => SourceError::Changed(message),
+            Self::Fatal(error) => error,
         }
+    }
+}
+
+impl From<SourceError> for AttemptError {
+    fn from(error: SourceError) -> Self {
+        Self::Fatal(error)
     }
 }
 
 impl From<String> for AttemptError {
     fn from(message: String) -> Self {
-        Self::Fatal(message)
+        Self::Fatal(message.into())
     }
 }
 
@@ -268,17 +279,17 @@ fn verify_source(
 ) -> Result<(), AttemptError> {
     let branch = fs::read_to_string(journal.join("source-branch")).map_err(|e| e.to_string())?;
     if source_branch(repository)? != branch {
-        return Err(AttemptError::Fatal("Source branch changed during publication; retry before checkout, or restore the captured branch to finish an interrupted checkout".into()));
+        return Err(SourceError::Changed("Source branch changed during publication; retry before checkout, or restore the captured branch to finish an interrupted checkout".into()).into());
     }
     if workspace::source_commit(repository)?.unwrap_or_default() != prepared.source_head {
-        return Err(AttemptError::Fatal("Source HEAD changed during publication; retry before checkout or inspect the retained recovery state".into()));
+        return Err(SourceError::Changed("Source HEAD changed during publication; retry before checkout or inspect the retained recovery state".into()).into());
     }
     if read_optional(&source_index(repository)?)? != original_index(journal)? {
         let message = "Source index changed during publication; refusing to overwrite or silently absorb staged work".to_string();
         return Err(if allow_index_retry {
             AttemptError::RetryablePreApply(message)
         } else {
-            AttemptError::Fatal(message)
+            SourceError::Changed(message).into()
         });
     }
     if git(repository, &["rev-parse", "--verify", "MERGE_HEAD"]).is_ok() {
@@ -380,75 +391,50 @@ fn record_delivery(
     release_publication_pin(repository, pin)
 }
 
-fn is_transient_publication_capture_error(error: &str) -> bool {
-    crate::runtime::is_transient_source_change_error(error)
-        || error.contains("while capturing publication")
-}
-
 fn capture_publication_input(
     repository: &Path,
     journal: &Path,
     standard: bool,
     exclusions: &[String],
     wait_budget: &mut Duration,
-) -> Result<(String, String), String> {
+) -> Result<(String, String), SourceError> {
     let input_path = journal.join("input.json");
-    let mut attempt = 0usize;
-    let (branch, source_head, index, input) = loop {
-        crate::process_control::check_current_owner_stop()?;
-        crate::engine::wait_for_source_writers_with_budget(repository, wait_budget)?;
-        let captured = (|| -> Result<(Option<String>, String, Option<Vec<u8>>, String), String> {
-            let branch = if standard {
-                Some(source_branch(repository)?)
-            } else {
-                None
-            };
-            let source_head = if standard {
-                workspace::source_commit(repository)?.unwrap_or_default()
-            } else {
-                String::new()
-            };
-            let index = if standard {
-                read_optional(&source_index(repository)?)?
-            } else {
-                None
-            };
-            let input = workspace::snapshot_repository_scoped(repository, exclusions)?;
-            if let Some(branch) = &branch {
-                if source_branch(repository)? != *branch {
-                    return Err(
-                        "Source branch changed while capturing publication; retry publication"
-                            .into(),
-                    );
-                }
-                if workspace::source_commit(repository)?.unwrap_or_default() != source_head {
-                    return Err(
-                        "Source HEAD changed while capturing publication; retry publication".into(),
-                    );
-                }
-                if read_optional(&source_index(repository)?)? != index {
-                    return Err(
-                        "Source index changed while capturing publication; retry publication"
-                            .into(),
-                    );
-                }
+    let (branch, source_head, index, input) = source_capture::capture(repository, wait_budget, || {
+        let branch = if standard {
+            Some(source_branch(repository)?)
+        } else {
+            None
+        };
+        let source_head = if standard {
+            workspace::source_commit(repository)?.unwrap_or_default()
+        } else {
+            String::new()
+        };
+        let index = if standard {
+            read_optional(&source_index(repository)?)?
+        } else {
+            None
+        };
+        let input = workspace::snapshot_repository_scoped(repository, exclusions)?;
+        if let Some(branch) = &branch {
+            if source_branch(repository)? != *branch {
+                return Err(SourceError::Changed(
+                    "Source branch changed while capturing publication; retry publication".into(),
+                ));
             }
-            Ok((branch, source_head, index, input))
-        })();
-        match captured {
-            Ok(values) => break values,
-            Err(error)
-                if is_transient_publication_capture_error(&error)
-                    && attempt < crate::runtime::SOURCE_SNAPSHOT_RETRY_BACKOFFS.len() =>
-            {
-                crate::runtime::sleep_interruptible(
-                    crate::runtime::SOURCE_SNAPSHOT_RETRY_BACKOFFS[attempt],
-                )?;
-                attempt += 1;
+            if workspace::source_commit(repository)?.unwrap_or_default() != source_head {
+                return Err(SourceError::Changed(
+                    "Source HEAD changed while capturing publication; retry publication".into(),
+                ));
             }
-            Err(error) => return Err(error),
+            if read_optional(&source_index(repository)?)? != index {
+                return Err(SourceError::Changed(
+                    "Source index changed while capturing publication; retry publication".into(),
+                ));
+            }
         }
-    };
+        Ok((branch, source_head, index, input))
+    })?;
     if let Some(branch) = branch {
         if let Some(bytes) = index {
             save_once(&journal.join("original-index"), &bytes)?;
@@ -479,6 +465,7 @@ pub(super) fn publish(
         PublishOptions::default(),
         resolve,
     )
+    .map_err(SourceError::into_message)
 }
 
 pub(super) fn publish_with_options(
@@ -488,10 +475,10 @@ pub(super) fn publish_with_options(
     target: Option<&Path>,
     options: PublishOptions,
     mut resolve: impl FnMut(&Path) -> Result<(), String>,
-) -> Result<String, String> {
+) -> Result<String, SourceError> {
     let mut attempt = 0usize;
     let mut progress = PublicationProgress::new();
-    let mut wait_budget = crate::engine::INITIAL_SOURCE_WRITE_WAIT;
+    let mut wait_budget = source_capture::INITIAL_SOURCE_WRITE_WAIT;
     loop {
         crate::process_control::check_current_owner_stop()?;
         match publish_once(
@@ -509,11 +496,11 @@ pub(super) fn publish_with_options(
                 if options.retry_pre_apply_source_changes
                     && attempt < PRE_APPLY_RETRY_BACKOFFS.len() =>
             {
-                crate::runtime::sleep_interruptible(PRE_APPLY_RETRY_BACKOFFS[attempt])?;
+                crate::process_control::sleep_interruptible(PRE_APPLY_RETRY_BACKOFFS[attempt])?;
                 attempt += 1;
                 progress.pass += 1;
             }
-            Err(error) => return Err(error.into_message()),
+            Err(error) => return Err(error.into_source_error()),
         }
     }
 }
@@ -785,7 +772,7 @@ fn select_attempt(
     root: &Path,
     standard: bool,
     exclusions: &[String],
-) -> Result<PathBuf, String> {
+) -> Result<PathBuf, SourceError> {
     fs::create_dir_all(root).map_err(|e| e.to_string())?;
     let latest = fs::read_dir(root)
         .map_err(|e| e.to_string())?
@@ -799,7 +786,7 @@ fn select_attempt(
         latest
             .checked_add(1)
             .map(|id| root.join(format!("{id:08}")))
-            .ok_or_else(|| "Too many publication attempts".to_string())
+            .ok_or_else(|| SourceError::from("Too many publication attempts"))
     };
     if !current.join("input.json").exists() {
         return if current.join("original-index").exists()
@@ -1025,13 +1012,16 @@ fn with_source_lease<T>(
                 if error.kind() == std::io::ErrorKind::AlreadyExists
                     && attempt < SOURCE_LEASE_RETRY_BACKOFFS.len() =>
             {
-                crate::runtime::sleep_interruptible(SOURCE_LEASE_RETRY_BACKOFFS[attempt])?;
+                crate::process_control::sleep_interruptible(SOURCE_LEASE_RETRY_BACKOFFS[attempt])?;
                 attempt += 1;
             }
             Err(error) => {
-                return Err(AttemptError::Fatal(format!(
-                    "Cannot acquire source Git index lease: {error}"
-                )));
+                let message = format!("Cannot acquire source Git index lease: {error}");
+                return Err(if error.kind() == std::io::ErrorKind::AlreadyExists {
+                    SourceError::LeaseBusy(message).into()
+                } else {
+                    message.into()
+                });
             }
         }
     };
@@ -1079,7 +1069,7 @@ fn deliver(
         verify_source_phase.complete();
         return Ok(prepared.result.clone());
     }
-    crate::engine::wait_for_source_writers_with_budget(repository, wait_budget)?;
+    source_capture::wait_for_source_writers_with_budget(repository, wait_budget)?;
     let applying = journal.join("applying").exists();
     if standard {
         verify_source(repository, journal, prepared, !applying)?;
@@ -1112,9 +1102,9 @@ fn deliver(
                         false
                     };
                     if !disjoint_ok {
-                        return Err(AttemptError::Fatal(format_source_files_changed_error(
+                        return Err(SourceError::Changed(format_source_files_changed_error(
                             &mismatched,
-                        )));
+                        )).into());
                     }
                 }
             } else if options.reconcile_disjoint_source_changes {
@@ -1168,9 +1158,9 @@ fn deliver(
                     false
                 };
                 if !post_disjoint_ok {
-                    return Err(AttemptError::Fatal(
+                    return Err(SourceError::Changed(
                         "Source files changed while applying publication; retained checkout requires explicit recovery".into(),
-                    ));
+                    ).into());
                 }
             }
         }
@@ -1438,10 +1428,12 @@ mod tests {
             input,
         };
         let failure = || {
-            verify_source(&source, &journal, &prepared, false)
-                .err()
-                .unwrap()
-                .into_message()
+            let AttemptError::Fatal(SourceError::Changed(message)) =
+                verify_source(&source, &journal, &prepared, false).unwrap_err()
+            else {
+                panic!("verification after installation must never retry");
+            };
+            message
         };
         git(&source, &["symbolic-ref", "HEAD", "refs/heads/different"]).unwrap();
         assert!(failure().contains("branch changed"));
@@ -1918,10 +1910,24 @@ mod tests {
                 },
             )
             .unwrap_err();
-            assert!(branch_err.contains("Source branch changed"), "{branch_err}");
+            assert!(matches!(&branch_err, SourceError::Changed(message) if message.contains("Source branch changed")), "{branch_err}");
             assert_eq!(git(&source3, &["rev-parse", "HEAD"]).unwrap(), head3);
         }
         assert_eq!(git(&source, &["rev-parse", "HEAD"]).unwrap(), original_head);
+    }
+
+    #[test]
+    fn exhausted_index_lease_never_restarts_publication_or_removes_a_foreign_lock() {
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path();
+        git(source, &["init", "-q"]).unwrap();
+        let lock = source_index(source).unwrap().with_extension("lock");
+        fs::write(&lock, "foreign writer").unwrap();
+        let error = with_source_lease::<()>(source, &source.join("journal"), true, || {
+            panic!("a foreign writer still owns the lease")
+        }).unwrap_err();
+        assert!(matches!(error, AttemptError::Fatal(SourceError::LeaseBusy(_))));
+        assert_eq!(fs::read_to_string(lock).unwrap(), "foreign writer");
     }
 
     #[test]

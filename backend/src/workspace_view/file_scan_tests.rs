@@ -127,7 +127,7 @@ fn queue_selects_first_walk_error_and_commits_no_partial_files() {
         match file.name.as_str() {
             "0000" => {
                 barrier.wait();
-                Err("first walk error".into())
+                Err(SourceError::Changed("first walk error".into()))
             }
             "0003" => {
                 barrier.wait();
@@ -137,7 +137,7 @@ fn queue_selects_first_walk_error_and_commits_no_partial_files() {
         }
     })
     .unwrap_err();
-    assert_eq!(error, "first walk error");
+    assert_eq!(error, SourceError::Changed("first walk error".into()));
     assert_eq!(active.load(Ordering::SeqCst), 0);
     assert_eq!(serde_json::to_vec(&entries).unwrap(), before);
 }
@@ -161,7 +161,7 @@ fn queue_joins_all_panicking_workers_before_returning_failure() {
         Ok(marker())
     })
     .unwrap_err();
-    assert_eq!(error, "Project scan worker failed");
+    assert_eq!(error, SourceError::Failed("Project scan worker failed".into()));
     assert_eq!(active.load(Ordering::SeqCst), 0);
     assert_eq!(serde_json::to_vec(&entries).unwrap(), before);
 }

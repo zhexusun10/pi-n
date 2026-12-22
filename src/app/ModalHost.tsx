@@ -1,9 +1,11 @@
-import { memo, useEffect, useMemo, useSyncExternalStore, type ComponentProps } from "react";
+import { memo, useEffect, useMemo, useSyncExternalStore, type ComponentProps, type Dispatch, type SetStateAction } from "react";
 import { lazyDialog } from "../components/ui/lazySurface";
 import { LazyConfirmModal } from "../components/modals/lazyDialogs";
 import { AnimatePresence } from "motion/react";
 import type { ConversationIndex } from "../features/conversation/conversationIndex";
-import type { RunOperations } from "../features/conversation/useRunOperations";
+import type { RunSnapshotStore } from "../services/runSnapshotStore";
+import type { ConfirmModalState } from "../components/modals/ConfirmModal";
+import type { Config } from "../types";
 import { graphWorkState } from "../lib/runPhase";
 import { workspaceKey } from "../services/workspaceConversations";
 
@@ -21,8 +23,19 @@ function ConversationSearch({ index, ...props }: ComponentProps<typeof SearchMod
   return <SearchModal {...props} archivedRunIds={archivedRunIds} runLabels={runLabels} />;
 }
 
-type Props = Pick<RunOperations, "modal" | "setModal" | "confirmModal" | "setConfirmModal" | "index" |
-  "config" | "busy" | "repositoryBlocked" | "setError" | "snapshots"> & {
+export type WorkbenchModal = "settings" | "editor" | "approval" | "search" | "hooks" | null;
+
+type Props = {
+  modal: WorkbenchModal;
+  setModal: Dispatch<SetStateAction<WorkbenchModal>>;
+  confirmModal: ConfirmModalState | null;
+  setConfirmModal: (confirmation: ConfirmModalState | null) => void;
+  index: ConversationIndex;
+  snapshots: RunSnapshotStore;
+  config: Config;
+  busy: boolean;
+  repositoryBlocked: boolean;
+  setError: (message: string) => void;
   currentRunId: string;
   dataPath: string;
   envOverrides: Record<string, string>;

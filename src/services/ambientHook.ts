@@ -18,6 +18,13 @@ export interface HookDestination {
   modelCatalogPath?: string;
 }
 
+export interface HookRun {
+  runId: string;
+  name: string;
+  /** Milliseconds since the epoch. Absent for writers and older sidecars. */
+  lastWakeAt?: number;
+}
+
 export interface HookActivity {
   at: number | null;
   status: "accepted" | "unknown" | "ignored" | "completed" | "submitted" | "failed";

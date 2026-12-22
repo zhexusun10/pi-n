@@ -107,14 +107,14 @@ test("live Planner writes use the same creation status as replay", () => {
 test("highlightDiffLines handles Windows backslash paths and trailing backslash escapes", () => {
   const winNoExt = highlightDiffLines(
     "dir.ts\\Makefile",
-    [{ kind: "added", content: "const x = 1;" }],
+    [{ kind: "added", text: "const x = 1;" }],
     ["const x = 1;"],
   );
   assert.deepEqual(winNoExt, [[]]);
 
   const winTs = highlightDiffLines(
     "src\\dir\\file.ts",
-    [{ kind: "added", content: 'const s = "abc\\' }],
+    [{ kind: "added", text: 'const s = "abc\\' }],
     ['const s = "abc\\'],
   );
   assert.equal(winTs.length, 1);

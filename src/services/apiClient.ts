@@ -1,12 +1,11 @@
 import { t } from '../i18n';
 import { createUuid } from '../lib/uuid';
-import { fetchApi, getApiTransportSignal, isCurrentApiResponse, probeDesktopBackendError } from './apiBase';
+import { fetchApi, getApiTransportSignal, isCurrentApiResponse } from './apiBase';
 import { COMMAND_POLICIES, type ApiCommand, type OperationOutcome, type OperationStatus, type RequestPolicy } from './apiContract.generated';
 import { ApiRequestError, CompletedWithoutResultError, DesktopBackendError, isTransientReadError, ReadTransportError, responseError } from './apiErrors';
 import { isTauriDesktop } from './desktopPlatform';
 import { enableRuntimeEvents } from './runtimeEvents';
 import { withRequestTimeout } from './requestTimeout';
-import { sseFrames } from './sseFrames';
 
 // The empty key is the command default. Only literal string operations can
 // override it, matching serde_json::Value::as_str (never coerce arrays).
@@ -39,7 +38,7 @@ export interface ApiRequestOptions<T> {
   recoverProjection?: (outcome: OperationOutcome, signal?: AbortSignal) => Promise<T>;
 }
 
-function observeApiResponse(response: Response, signal?: AbortSignal): void {
+export function observeApiResponse(response: Response, signal?: AbortSignal): void {
   signal?.throwIfAborted();
   if (!isCurrentApiResponse(response)) return;
   const instance = response.headers.get('x-pi-n-instance');
@@ -154,61 +153,10 @@ export async function jsonRequest<T>(command: ApiCommand, body: Record<string, u
   }
 }
 
-type PendingAdmission = (runId?: string, planningId?: string) => void;
-
-/** One streaming write. Only a lost transport can switch to receipt reads;
- * a consumer returning or throwing closes the iterator, never retries the POST. */
-export function postPlanningStream(body: Record<string, unknown>, signal: AbortSignal | undefined, pending: PendingAdmission) {
-  const { headers, requestId, operationId } = requestHeaders('plan_goal_stream', body);
-  const idleMs = 45_000;
-  const idleMessage = t('规划连接长时间未收到心跳，请刷新检查规划记录。');
-
-  const reply = async (response: Response) => ({
-    status: response.status, ok: response.ok, replayed: response.headers.get('x-pi-n-replayed') === '1',
-    body: await response.json().catch(() => null),
-  });
-
-  async function* receive() {
-    let response: Response | undefined, error: unknown;
-    try {
-      // Keep JSON replays under the header deadline, including their body.
-      // For SSE the reader takes over cancellation and the per-packet deadline.
-      const opened = await withRequestTimeout(async deadline => {
-        const result = await fetchApi('/api/plan_goal_stream', {
-          method: 'POST', headers, body: JSON.stringify(body), signal: deadline,
-        });
-        observeApiResponse(result, deadline);
-        return !result.ok || result.headers.get('content-type')?.includes('application/json') ? reply(result) : result;
-      }, idleMs, idleMessage, signal);
-      if (!(opened instanceof Response)) {
-        yield opened;
-        return;
-      }
-      response = opened;
-      if (!response.body) throw new Error(t('浏览器不支持流式响应读取'));
-      yield* sseFrames(response.body, idleMs, idleMessage, signal);
-      error = new Error(t('规划连接已结束，但未收到完成结果。请刷新检查规划记录后重试。'));
-    } catch (cause) { error = cause; }
-
-    signal?.throwIfAborted();
-    const receipt = operationId && await recoverOperationResponse(operationId, signal, pending);
-    signal?.throwIfAborted();
-    if (receipt) {
-      yield receipt instanceof Response ? await reply(receipt) : { outcome: receipt };
-      return;
-    }
-    if (response && isTauriDesktop() && isCurrentApiResponse(response)) {
-      try { error = await probeDesktopBackendError(error, signal) ?? error; }
-      finally { signal?.throwIfAborted(); }
-    }
-    if (error instanceof Error && Object.isExtensible(error)) Object.assign(error, { requestId, operationId, outcomeUnknown: true });
-    throw error;
-  }
-  return { requestId, operationId, events: receive() };
-}
+export type PendingAdmission = (runId?: string, planningId?: string) => void;
 
 /** A missing/expired receipt proves nothing about whether a write committed. */
-async function recoverOperationResponse(
+export async function recoverOperationResponse(
   operationId: string, signal?: AbortSignal, whilePending?: PendingAdmission,
 ): Promise<Response | OperationOutcome | null> {
   let failures = 0;

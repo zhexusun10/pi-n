@@ -638,7 +638,7 @@ impl Runtime {
     /// Synchronize this conversation's model selection to unstarted and failed
     /// nodes. Never dispatch jobs, rewrite history, or touch another Run's settings.
     pub fn update_node_models(&mut self, config: &Config) -> Result<(), String> {
-        config.validate_model_settings()?;
+        crate::runtime::validate_run_settings(config)?;
         let Some(original) = self.state.config.as_ref() else {
             return Ok(());
         };
@@ -676,13 +676,7 @@ impl Runtime {
                 .collect();
             // A node's own composition failure is projected as blocked, unlike
             // descendants blocked only by an upstream failure.
-            let preparation_failures: BTreeSet<_> = self
-                .state
-                .nodes
-                .keys()
-                .filter(|name| self.state.node_has_own_blocked_failure(name))
-                .cloned()
-                .collect();
+            let preparation_failures = self.state.own_blocked_failures();
             self.state
                 .nodes
                 .iter()
@@ -701,7 +695,7 @@ impl Runtime {
                             })
                             .is_some_and(|execution| execution.status == "failed");
                     (!node.model_override
-                        && (unstarted || failed || preparation_failures.contains(name))
+                        && (unstarted || failed || preparation_failures.contains(name.as_str()))
                         && node.model_config.as_ref().unwrap_or(&previous_node) != &node_settings)
                         .then(|| name.clone())
                 })
@@ -729,6 +723,7 @@ impl Runtime {
             return Ok(());
         }
         let original_node = original.node_agent_settings();
+        let preparation_failures = std::cell::OnceCell::new();
         let nodes: Vec<_> = self
             .state
             .nodes
@@ -748,7 +743,10 @@ impl Runtime {
                                 && !self.state.superseded_execution_ids.contains(&execution.id)
                         })
                         .is_some_and(|execution| execution.status == "failed");
-                ((failed || self.state.node_has_own_blocked_failure(name))
+                let blocked = node.status == "blocked" && preparation_failures
+                    .get_or_init(|| self.state.own_blocked_failures())
+                    .contains(name.as_str());
+                ((failed || blocked)
                     && node.model_config.as_ref().unwrap_or(&original_node) != &node_settings)
                     .then(|| name.clone())
             })

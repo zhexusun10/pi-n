@@ -1,9 +1,10 @@
-use crate::model::{Edge, Graph, Node, Plan};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
 mod dependencies;
+mod ir;
 mod revision;
+pub use ir::{Edge, Graph, Node, Plan};
 pub(crate) use dependencies::DependencyIndex;
 pub use revision::PlannerRevisionContext;
 pub(crate) use revision::RevisionDelta;
@@ -1155,12 +1156,12 @@ mod node_id_tests {
     fn case_only_node_names_are_rejected_for_portable_refs() {
         let graph = Graph {
             nodes: vec![
-                crate::model::Node {
+                Node {
                     isolated_workspace: None,
                     id: "Worker".into(),
                     task: "one".into(),
                 },
-                crate::model::Node {
+                Node {
                     isolated_workspace: None,
                     id: "worker".into(),
                     task: "two".into(),

@@ -325,6 +325,20 @@ fn check_paused(owner: &str, stopped: &BTreeSet<String>) -> Result<(), String> {
     }
 }
 
+pub(crate) fn sleep_interruptible(duration: Duration) -> Result<(), String> {
+    let deadline = Instant::now() + duration;
+    loop {
+        check_current_owner_stop()?;
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            return Ok(());
+        };
+        if remaining.is_zero() {
+            return Ok(());
+        }
+        std::thread::sleep(remaining.min(Duration::from_millis(50)));
+    }
+}
+
 pub(crate) fn check_current_owner_stop() -> Result<(), String> {
     check_current_owner_stop_typed().map_err(ExecutionFailure::into_message)
 }
@@ -894,6 +908,25 @@ const POST_TERMINATE_DRAIN: std::time::Duration = std::time::Duration::from_secs
 /// the historical natural-drain window preserved for native commands.
 pub(crate) const OBSERVE_DRAIN: std::time::Duration = std::time::Duration::from_millis(500);
 
+// Read native termination evidence, never a formatted status or stderr.
+fn interrupted_exit(status: std::process::ExitStatus, scoped: bool) -> bool {
+    if matches!(status.code(), Some(130 | 143)) {
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt;
+        status.signal().is_some_and(|signal| {
+            scoped || matches!(signal, libc::SIGINT | libc::SIGTERM)
+        })
+    }
+    #[cfg(windows)]
+    {
+        let _ = scoped;
+        status.code() == Some(0xc000013a_u32 as i32)
+    }
+}
+
 impl ProcessTree {
     /// Observe-only drain check with the default handoff budget.
     ///
@@ -1004,7 +1037,7 @@ impl ProcessTree {
     // attribute our own termination to it, before drain or output callbacks.
     pub(crate) fn interruption_kind(
         &self,
-        operation: &OperationControl,
+        operation: Option<&OperationControl>,
         status: std::process::ExitStatus,
     ) -> Option<FailureKind> {
         #[cfg(unix)]
@@ -1014,10 +1047,12 @@ impl ProcessTree {
         };
         #[cfg(windows)]
         let killed = status.code() == Some(TERMINATION_CODE as i32);
-        if killed && self.0.boundary.stopping.load(Ordering::SeqCst) && operation.cancelled() {
+        if killed && self.0.boundary.stopping.load(Ordering::SeqCst)
+            && operation.is_some_and(OperationControl::cancelled)
+        {
             Some(FailureKind::UserStopped)
         } else {
-            status.code().is_none().then_some(FailureKind::ProcessInterrupted)
+            interrupted_exit(status, operation.is_some()).then_some(FailureKind::ProcessInterrupted)
         }
     }
 
@@ -1525,6 +1560,28 @@ int main(void) { pthread_t thread; if (pthread_create(&thread, 0, writer, 0)) re
         assert!(!no_signalable_members(&std::io::Error::from_raw_os_error(
             libc::EACCES
         )));
+    }
+
+    #[test]
+    fn interruption_uses_native_exit_evidence() {
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::ExitStatusExt;
+            let raw = std::process::ExitStatus::from_raw;
+            assert!(interrupted_exit(raw(130 << 8), false));
+            assert!(interrupted_exit(raw(libc::SIGTERM), false));
+            assert!(interrupted_exit(raw(libc::SIGINT), false));
+            assert!(interrupted_exit(raw(libc::SIGKILL), true));
+            assert!(!interrupted_exit(raw(1 << 8), true));
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::ExitStatusExt;
+            let raw = std::process::ExitStatus::from_raw;
+            assert!(interrupted_exit(raw(0xc000013a), false));
+            assert!(interrupted_exit(raw(143), false));
+            assert!(!interrupted_exit(raw(1), true));
+        }
     }
 
     #[test]

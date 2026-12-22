@@ -373,7 +373,35 @@ impl DeliveryIndex {
     }
 }
 
+/// Browser read model, not additional delivery events. Both receipt forms
+/// have already passed the same owner and transition checks at this point.
+#[derive(Serialize, ts_rs::TS)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct DeliveryFacts {
+    #[ts(type = "number[]")]
+    withdrawn_sequences: Vec<i64>,
+    queue_owners: BTreeSet<String>,
+}
+
 impl<'a> History<'a> {
+    pub(crate) fn facts(&self) -> DeliveryFacts {
+        let mut withdrawn_sequences = Vec::new();
+        let mut queue_owners = BTreeSet::new();
+        for (&sequence, row) in &self.records {
+            let DeliveryTarget::Execution(id) = row.target else { continue };
+            if row.status == DeliveryStatus::Withdrawn {
+                withdrawn_sequences.push(sequence);
+            } else if matches!(row.status, DeliveryStatus::Submitted | DeliveryStatus::Queued | DeliveryStatus::Unknown)
+                && matches!(row.submission.kind, EventKind::Steered { request_id: Some(_), .. })
+            {
+                // An accepted prompt is not a pending queue entry. Anonymous
+                // legacy rows cannot be addressed by the recovery protocol.
+                queue_owners.insert(id.to_owned());
+            }
+        }
+        DeliveryFacts { withdrawn_sequences, queue_owners }
+    }
+
     pub(crate) fn read(&mut self, event: &'a Event) -> bool {
         self.observe(event.sequence, &event.kind, event)
     }
@@ -948,6 +976,10 @@ mod tests {
         assert_eq!(owner.request("same").status(&state), Some(Consumed));
         assert_eq!(other.request("same").status(&state), Some(Submitted));
         assert!(state.withdrawn_steer_sequences().is_empty());
+        let view = crate::snapshot_view::snapshot_metadata(&state).unwrap();
+        assert_eq!(view["deliveryFacts"], serde_json::json!({
+            "withdrawnSequences": [], "queueOwners": ["other"],
+        }));
         let recall = EventKind::SteersWithdrawn {
             execution_id: "other".into(), message_sequences: vec![2, 7, 7],
         };
@@ -960,6 +992,10 @@ mod tests {
         });
         assert_eq!(other.request("same").status(&state), Some(Withdrawn));
         assert_eq!(state.withdrawn_steer_sequences(), BTreeSet::from([2, 7]));
+        let view = crate::snapshot_view::snapshot_metadata(&state).unwrap();
+        assert_eq!(view["deliveryFacts"], serde_json::json!({
+            "withdrawnSequences": [2, 7], "queueOwners": [],
+        }));
     }
 
     #[test]

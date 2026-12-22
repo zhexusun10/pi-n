@@ -23,8 +23,7 @@ function Fixture() {
   const [open, setOpen] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [longDetail, setLongDetail] = useState(false);
-  audit.setBusy = setBusy;
-  audit.setLongDetail = setLongDetail;
+  Object.assign(audit, { setBusy, setLongDetail });
   const close = () => setOpen(null);
   return <main style={{ padding: 24 }}>
     {["confirm", "editor", "approval", "settings"].map(kind =>

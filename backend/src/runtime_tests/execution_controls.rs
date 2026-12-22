@@ -35,33 +35,24 @@ fn interrupted_nodes_and_blocked_descendants_resume_from_the_topology_control() 
     };
     let (_temp, _source, mut runtime) = setup(true, graph);
     runtime.approve().unwrap();
-    let jobs = runtime.jobs().unwrap();
+    let mut jobs = runtime.jobs().unwrap();
     assert_eq!(jobs.len(), 2);
-    let interrupted = jobs
-        .iter()
-        .find(|job| job.execution.node == "first")
-        .unwrap()
-        .execution
-        .clone();
-    let completed = jobs
-        .iter()
-        .find(|job| job.execution.node == "second")
-        .unwrap()
-        .execution
-        .clone();
-
+    let mut first = jobs.remove(jobs.iter().position(|job| job.execution.node == "first").unwrap());
+    let mut second = jobs.remove(0);
+    prepare_edit_job(&mut runtime, &mut first);
+    prepare_edit_job(&mut runtime, &mut second);
+    record_pi_turn(&mut runtime, &first, "partial");
+    let interrupted = first.execution;
     runtime
         .finish(
             &interrupted,
-            Err("Pi exited with exit code: 0xc000013a".into()),
+            Err(ExecutionFailure::new(
+                FailureKind::ProcessInterrupted,
+                "Pi exited with exit code: 0xc000013a",
+            )),
         )
         .unwrap();
-    runtime
-        .finish(
-            &completed,
-            Ok((runtime.state.base.clone(), "completed".into())),
-        )
-        .unwrap();
+    finish_retained_turn(&mut runtime, &second);
     runtime.jobs().unwrap(); // The failed root blocks its dependent and settles the Run.
     assert_eq!(runtime.state.phase, "needs_attention");
     assert_eq!(runtime.state.nodes["first"].status, "failed");

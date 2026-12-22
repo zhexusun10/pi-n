@@ -2892,7 +2892,7 @@ dependencies = [
 
 [[package]]
 name = "pi-n-desktop"
-version = "2.8.7"
+version = "2.8.8"
 dependencies = [
  "cc",
  "libc",

@@ -4,7 +4,7 @@ import type { Config, Execution } from "../../../types";
 import { graphCardIds, selectedMergerNode } from "../../../lib/graphNodeIdentity";
 import { hasPendingNodeInput, isNodeWorking, nodeDependenciesCompleted } from "../../../lib/nodeWorking";
 import { getMergerSystemPrompt } from "../../../services/mergerPrompt";
-import { runtimeService } from "../../../services/runtime";
+import { transcriptApi } from "../../../services/backend/transcripts";
 import { indexConversationBranch, type ConversationTurnShape } from "../../../services/conversationBranch";
 import { projectNodeMessages, projectTurns, type ProjectionInput } from "../../../features/workbench/selectors/conversationProjection";
 import { resolveExecutionModelAndThinking, resolveRetryModelAndThinking } from "../../../modelConfig";
@@ -29,7 +29,7 @@ function useMergerPrompt(runId: string, mergerId: string | undefined, fallback: 
   useEffect(() => {
     if (!mergerId || !runId || prompt) return;
     let cancelled = false;
-    runtimeService.getMergerPrompt(runId, mergerId).then(value => {
+    transcriptApi.getMergerPrompt(runId, mergerId).then(value => {
       if (!cancelled && value) setPrompts(prev => ({ ...prev, [key]: value }));
     }).catch(() => {});
     return () => { cancelled = true; };
@@ -49,7 +49,7 @@ export function useSelectedNodeState(options: UseSelectedNodeStateParams) {
   const selectedTask = state.graph.nodes.find(item => item.id === selected);
   const hasConversation = isMerger || !!selectedTask;
   const branch = useMemo(() => hasConversation ? indexConversationBranch(state, index) : undefined,
-    [hasConversation, index, state.executions, state.mergers, state.supersededExecutionIds, state.graph.nodes, state.nodes]);
+    [hasConversation, index, state.executions, state.mergers, state.supersededExecutionIds, state.executionHistory, state.graph.nodes, state.nodes]);
   const mergerAttempts = useMemo(() => mergerNode && branch
     ? [...branch.mergers.values()].filter(item => item.node === mergerNode) : [], [mergerNode, branch]);
   const requested = mergerAttempts.find(item => item.id === selectedMergerId);
@@ -64,8 +64,9 @@ export function useSelectedNodeState(options: UseSelectedNodeStateParams) {
     ? getMergerSystemPrompt(state.graph.nodes.find(item => item.id === nodeMergerTarget)?.task || "") : "",
     [isNodeMergerSelected, nodeMergerTarget, state.graph.nodes]);
   const task = useMergerPrompt(state.runId, selectedMerger?.id, fallback);
-  const selectedNode = isNodeMergerSelected ? { id: selected, task } :
-    selectedTask ?? (publicationMergerSelected && selectedMerger ? { id: cardIds.publication, task } : undefined);
+  const selectedNode = isMerger
+    ? selectedMerger && { id: publicationMergerSelected ? cardIds.publication : selected, task }
+    : selectedTask;
   const selectedState = selectedNode && !isMerger ? state.nodes[selectedNode.id] : undefined;
   const conversationNode = mergerNode ?? selectedNode?.id ?? "";
   const selectedNodeLabel = publicationMergerSelected ? t("publication merger") :
@@ -78,7 +79,7 @@ export function useSelectedNodeState(options: UseSelectedNodeStateParams) {
   const membership = JSON.stringify(isMerger ? mergerAttempts.map(item => item.id) : scope?.members);
   const nodeMessages = useMemo(() => selectedNode && branch ? projectNodeMessages(options, conversationNode, isMerger, branch) : [],
     [selectedNode?.id, conversationNode, isMerger, effectiveMessages, state.runId, index, membership,
-      state.supersededExecutionIds, state.graph.nodes, state.nodes[conversationNode]?.pendingMessages]);
+      state.supersededExecutionIds, state.executionHistory, state.graph.nodes, state.nodes[conversationNode]?.pendingMessages]);
   const execution: Execution | undefined = selectedMerger ?? attempts.find(item => item.id === attemptId) ?? attempts.at(-1);
   const allExecutions = useMemo(() => [...state.executions, ...(state.mergers ?? [])], [state.executions, state.mergers]);
   const { session: executionSession, usage: executionUsage, context: executionContext, showTokens: showExecutionTokenUsage } =

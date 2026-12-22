@@ -1416,7 +1416,8 @@ impl Files {
                     let source = self.blob_path(blob)?;
                     let source = real_child_path(&self.directory, &source, true)?
                         .ok_or("Missing workspace file blob")?;
-                    crate::native_copy::copy(&source, &path)?;
+                    crate::native_copy::copy(&source, &path)
+                        .map_err(crate::source_error::SourceError::into_message)?;
                     if hash(&path)? != *blob {
                         return Err(format!("Damaged workspace file blob: {blob}"));
                     }

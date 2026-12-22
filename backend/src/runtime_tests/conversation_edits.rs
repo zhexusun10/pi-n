@@ -545,6 +545,15 @@ fn inherited_edits_cut_the_delivery_log_and_only_move_the_current_writer() {
         let branch = rt.state.execution_branch();
         assert_eq!(branch.retained_end(&original.id), Some(offsets[id]));
         assert_eq!(branch.retained_end(writer_id), None);
+        let view = crate::snapshot_view::snapshot_metadata(&rt.state).unwrap();
+        let history = &view["executionHistory"];
+        let window = &history["prefixes"][0];
+        assert_eq!(window["executionId"], original.id);
+        assert_eq!(window["endOffset"], offsets[id]);
+        assert_eq!(window["editable"], false, "pending edits never grant a new writer");
+        for seq in submissions.values() {
+            assert_eq!(history["removedInputSequences"].as_array().unwrap().contains(&json!(seq)), !kept.contains(seq));
+        }
         assert_sealed();
     };
     check_cut(&rt, "selected", &writer.id, &[submissions["kept"]]);
@@ -556,6 +565,8 @@ fn inherited_edits_cut_the_delivery_log_and_only_move_the_current_writer() {
     assert_eq!(replacement.task, "selected");
     assert_eq!(replacement.resume_execution_id.as_ref(), Some(&writer.id));
     assert_eq!(replacement.execution.session_id, writer.session_id);
+    let view = crate::snapshot_view::snapshot_metadata(&rt.state).unwrap();
+    assert_eq!(view["executionHistory"]["prefixes"][0]["editable"], true);
     let active = &replacement.execution;
     append(
         &file,

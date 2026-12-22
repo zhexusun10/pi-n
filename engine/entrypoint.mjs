@@ -35,7 +35,7 @@ try {
   // initializing models, filtering providers or discovering extensions too.
   // Host control messages and result-program arguments are not Pi CLI flags.
   if (!acp && !process.argv[2]?.startsWith("--pi-n-") && process.argv.includes("--agent-dir", 2)) {
-    const { resolvePiCliInput } = await import("./pi-compat.ts");
+    const { resolvePiCliInput } = await import("./pi-cli-compat.ts");
     const { args, agentDir } = resolvePiCliInput(process.argv.slice(2));
     if (agentDir) {
       process.env.PI_CODING_AGENT_DIR = agentDir;
@@ -53,7 +53,13 @@ try {
 if (verified) {
   // T3 appends terminal auth arguments after the configured command flags.
   const loginIndex = process.argv[3] === "--trust-project" ? 4 : 3;
-  if (acp && process.argv[loginIndex] !== "login") {
+  if (process.argv[2] === "--pi-n-export-session") {
+    // A read-only export must not bootstrap the execution CLI or session hooks.
+    if (process.argv.length !== 6) throw new Error("Invalid Pi session export arguments");
+    const { exportPiSessionBranch } = await import("./pi-history-compat.ts");
+    const jsonl = exportPiSessionBranch(process.argv[3], process.argv[4], process.argv[5]);
+    await new Promise((resolve, reject) => process.stdout.write(jsonl, error => error ? reject(error) : resolve()));
+  } else if (acp && process.argv[loginIndex] !== "login") {
     await import("./acp/agent.mjs");
   } else {
     if (acp) process.argv.splice(2, loginIndex - 2, "auth");

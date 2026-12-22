@@ -61,11 +61,14 @@ function localUsers({ state, effectiveMessages }: ProjectionInput, branch: Conve
         (message.runId && message.runId !== state.runId)) return false;
     if (kind !== "serial" && (message.node !== node || message.runId !== state.runId)) return false;
     if (node && message.node && message.node !== node) return false;
-    if (message.executionId) {
-      const owner = branch.mergers.get(message.executionId);
-      const task = branch.order.get(message.executionId);
-      if (owner) return !task && merger && owner.node === node && message.conversationKind !== "task";
-      if (task && (merger || (node && task.node !== node))) return false;
+    // A continuation starts without an execution ID. Once its receipt
+    // arrives it belongs to that writer, not to a later same-named conflict.
+    const executionId = message.executionId ?? (merger ? branch.index.lookup(message)?.execution_id : undefined);
+    if (executionId) {
+      const owner = branch.mergers.get(executionId);
+      const task = branch.order.get(executionId);
+      if (merger) return !!owner && !task && owner.node === node && message.conversationKind !== "task";
+      if (owner || (task && node && task.node !== node)) return false;
     }
     return (message.conversationKind === "merger") === merger;
   });

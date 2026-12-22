@@ -234,6 +234,21 @@ fn ownership_accepts_native_path_forms_and_trusted_workspace_root_aliases() {
 }
 
 #[test]
+fn ownership_tries_the_next_root_only_for_non_membership() {
+    let temp = tempfile::tempdir().unwrap();
+    let project = temp.path().join("project");
+    let state = temp.path().join("state");
+    fs::create_dir(&state).unwrap();
+    fs::create_dir(&project).unwrap();
+    let prefix = state.join("env");
+    assert_eq!(owned_any(&roots(&project, Some(&state)), &prefix).unwrap(), ("state".into(), "env".into()));
+
+    let missing = temp.path().join("must belong to this workspace");
+    let failure = owned(&missing, &prefix).unwrap_err();
+    assert_eq!(owned_any(&roots(&missing, Some(&state)), &prefix), Err(failure));
+}
+
+#[test]
 fn ownership_normalization_does_not_hide_traversal_child_links_or_excluded_scopes() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().join("workspace");

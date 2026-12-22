@@ -25,7 +25,7 @@ export function useSerialConversation(options: SerialConversationOptions) {
   // Keep durable append order, including edited prefixes. A clock adjustment
   // must not put an older attempt back in charge of the live controls.
   const branch = useMemo(() => routeType === "serial" ? indexConversationBranch(state, index) : undefined,
-    [routeType, index, state.executions, state.mergers, state.supersededExecutionIds, state.graph.nodes, state.nodes]);
+    [routeType, index, state.executions, state.mergers, state.supersededExecutionIds, state.executionHistory, state.graph.nodes, state.nodes]);
   const serialExecutions = useMemo(() => serialNode ? branch?.byNode.get(serialNode.id)?.executions.slice() ?? [] : [],
     [serialNode?.id, branch]);
   const serialExecution = serialExecutions.at(-1);

@@ -1,7 +1,11 @@
 import { t } from "../i18n";
 import { emptySnapshot, type ChatMessage, type FileAttachment, type ImageAttachment, type PlanMode, type PlanningSummary, type Snapshot } from "../types";
 import type { ConversationSession } from "../features/conversation/useConversationSession";
-import type { RunOperations } from "../features/conversation/useRunOperations";
+import type { RunContext } from "../features/conversation/application/runPublication";
+import type { RunReceipts } from "../features/conversation/useRunReceipts";
+import type { PlannerQueries } from "../services/runQueries";
+import type { RepositoryAccess } from "./useRepositoryStatus";
+import type { RunForeground } from "./useRunForeground";
 import type { PlannerSession } from "../features/planner/usePlannerSession";
 import { plannerPreflight } from "../features/planner/application/plannerPreflight";
 import { claimPlannerDraft } from "../features/planner/application/plannerDraft";
@@ -10,8 +14,8 @@ import { appendPlannerError, initialPlannerStream, stopPlannerStream } from "../
 import { closeThinkingItems } from "../services/thinkingTranscript";
 import { useStableCallback } from "./useStableCallback";
 import { deduceRouteType } from "../services/executionRoute";
-import { providerAuth } from "../services/providerAuth";
-import { runtimeService } from "../services/runtime";
+import type { ProviderCatalog } from "../services/providerAuth";
+import type { PlanGoalStream } from "../services/planningStream";
 import { dispatchTiming } from "../services/turnTiming";
 import { indexOriginalImagePath } from "../services/originalImagePreview";
 import { requestBrowserNotificationPermission } from "../services/completionNotifications";
@@ -34,11 +38,17 @@ type PlannerStartOptions = {
   images?: ImageAttachment[];
 };
 
-export interface PlannerLifecycleOptions {
+export interface PlannerLifecycleOptions extends RunContext {
   state: Snapshot;
-  operations: RunOperations;
+  foreground: Pick<RunForeground, "run" | "setError" | "foregroundGeneration" | "runNavigation">;
+  repositoryStatus: RepositoryAccess["repositoryStatus"];
+  applyForegroundSnapshot: RunReceipts["applyForegroundSnapshot"];
+  snapshotForRun: PlannerQueries["snapshotForRun"];
+  setModal: (modal: "settings") => void;
   session: ConversationSession;
   planner: PlannerSession;
+  planning: { planGoalStream: PlanGoalStream };
+  getCatalog: () => ProviderCatalog | null | undefined;
   isBootstrapReady: boolean;
   envOverrides: Record<string, string>;
 }
@@ -46,12 +56,10 @@ export interface PlannerLifecycleOptions {
 // This hook owns request lifetime and foreground effects. A detached turn can
 // still confirm its identity and publish a durable snapshot, never a preview.
 export function usePlannerLifecycle({
-  state, operations, session, planner, isBootstrapReady, envOverrides,
+  state, foreground, session, planner, planning, getCatalog, isBootstrapReady, envOverrides,
+  config, repositoryStatus, snapshots, setModal, index, applyForegroundSnapshot, snapshotForRun,
 }: PlannerLifecycleOptions) {
-  const {
-    config, repositoryStatus, snapshots, planningAbortControllerRef, foregroundGeneration, setError,
-    setModal, index, applyForegroundSnapshot, run, runNavigation,
-  } = operations;
+  const { foregroundGeneration, setError, run, runNavigation } = foreground;
   const {
     routeType, planMode, goal, isPlanning, active, failedPlanning, planningRecovery,
     liveWorkRef, setPlannerStream, queuePlannerStream, setIsPlanning, setGoal, setRouteType, setSelected,
@@ -92,7 +100,7 @@ export function usePlannerLifecycle({
     const liveRevision = isContinuing && state.approved && (active || state.phase === "running");
     const effectiveMode = mode || (isContinuing ? "graph" : planMode);
     const targetRepo = config.repository;
-    const problem = plannerPreflight(config, effectiveMode, envOverrides, repositoryStatus, providerAuth.getCachedCatalog());
+    const problem = plannerPreflight(config, effectiveMode, envOverrides, repositoryStatus, getCatalog());
     if (problem) {
       if (problem.settings) setModal("settings");
       return reject(problem.error);
@@ -101,7 +109,7 @@ export function usePlannerLifecycle({
     if (!revisionRunId || forceFresh) resetPresentedCardIds();
     runNavigation.cancel();
     const scope = planningRecovery.begin(targetRepo);
-    const current = () => planningRecovery.current(scope);
+    const current = () => planningGeneration === foregroundGeneration.current && planningRecovery.current(scope);
     if (completionNotificationsEnabled()) void requestBrowserNotificationPermission();
     const admission = planner.beginRun(effectiveMode, revisionId);
     const provisionalId = admission.provisionalId;
@@ -149,20 +157,19 @@ export function usePlannerLifecycle({
       if (!revisionId || revisionId.startsWith("pending-")) return;
       try {
         const since = snapshots.capture();
-        const durable = await runtimeService.snapshotForRun(revisionId);
-        if (current() && planningGeneration === foregroundGeneration.current) {
+        const durable = await snapshotForRun(revisionId);
+        if (current()) {
           snapshots.selectRead(durable, since, candidate => snapshotBelongsToWorkspace(candidate, targetRepo));
         }
       } catch { /* Keep the original planning error visible. */ }
     };
     const completion = run(async () => {
-      const controller = new AbortController();
       let confirmed = false;
       let reportedFailure = false;
       let failureSummary: PlanningSummary | undefined;
       try {
         if (!current()) return;
-        planningAbortControllerRef.current = controller;
+        const signal = admission.attach();
         // Bind the submitted row before any terminal outcome, including a
         // Stop or failure. The view can be reopened while this request runs.
         let bound = false;
@@ -213,7 +220,7 @@ export function usePlannerLifecycle({
               snapshots.commit(snapshot, { view: "background" });
               return;
             }
-            const applied = applyForegroundSnapshot(snapshot, foregroundGeneration.current);
+            const applied = applyForegroundSnapshot(snapshot, planningGeneration);
             setIsPlanning(false);
             if (applied) setRouteType(deduceRouteType(snapshot));
             if (id) setPlannerStream(previous => previous.representedPlanningIds.includes(id)
@@ -226,7 +233,7 @@ export function usePlannerLifecycle({
           },
         }, revisionId);
         const bindTiming = dispatchTiming(effectiveMode === 'serial' ? 'direct' : 'planner', sentAt);
-        const snapshot = await runtimeService.planGoalStream(targetGoal, config, onEvent, effectiveMode, controller.signal,
+        const snapshot = await planning.planGoalStream(targetGoal, config, onEvent, effectiveMode, signal,
           options?.images, revisionId, continuePlanningId, extensionId, options?.literalSlash);
         if (!current() || snapshots.isDeleted(snapshot.runId)) return;
         rememberMode(snapshot.runId, effectiveMode);
@@ -256,7 +263,6 @@ export function usePlannerLifecycle({
         admission.finish();
         draft?.release();
         endLocalWork(scope);
-        if (planningAbortControllerRef.current === controller) planningAbortControllerRef.current = null;
         if (provisionalId && !confirmed) {
           removeProvisionalRunId(provisionalId, failureSummary);
           if (current()) setGoal(targetGoal);

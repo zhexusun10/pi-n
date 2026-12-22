@@ -1,13 +1,16 @@
 import React, { useState } from "react";
 import { createRoot } from "react-dom/client";
 import { GraphWorkbench } from "../../src/components/views/GraphWorkbench";
+import { executionFixture } from "./execution";
+import { workbenchDefaults } from "./workbench";
 import { defaultConfig, emptySnapshot, publicationMergerCardId, type ChatMessage, type Execution, type Snapshot, type PlanningSummary, type RuntimeActivity, type SessionContext, type TokenUsage } from "../../src/types";
 import { tokens } from "../../src/tokens";
 import "../../src/styles.css";
 import "../../src/styles-workbench.css";
 import "../../src/styles-planning.css";
 
-const audit = ((window as any).audit = {});
+const audit: Record<string, unknown> = {};
+Object.assign(window, { audit });
 const config = { ...defaultConfig, repository: "/mock", model: "test/model" };
 const params = new URLSearchParams(location.search);
 const mode = params.get("mode");
@@ -16,12 +19,11 @@ const merger = mode === "merger" || mode === "node-merger";
 const graph = mode === "graph" || planner || merger;
 const followUp = params.get("turn") === "follow-up";
 const provisional = params.get("turn") === "provisional";
-const execution = (id: string, status: string, outputBytes: number): Execution => ({
+const execution = (id: string, status: string, outputBytes: number): Execution => executionFixture({
   id, node: "task", status, output: "", outputBytes, revision: 0, attempt: id === "previous" ? 1 : followUp ? 2 : 1,
   startedAt: 1, completedAt: status === "running" ? null : 2,
   sessionId: "session", worktree: "/mock", before: "", after: "",
 });
-const noop = () => {};
 // Stand-in for the engine's model catalog: the backend resolves a session's
 // window from the model that ran, so the fixture does the same for one model.
 const modelWindows: Record<string, number> = { "test/model": 100_000 };
@@ -109,7 +111,7 @@ function WorkspaceFooterFixture() {
       : runMetrics === null ? null : { ...runMetrics, sessionUsage, sessionContext },
     planType: graph ? "graph" : "serial",
     originalGoal: "Initial task", graph: { nodes: hasNode ? [{ id: "task", task: "Initial task" }] : [], edges: [] },
-    nodes: hasNode ? { task: { status, revision: 0, instruction: "", error: null } } : {},
+    nodes: hasNode ? { task: { status, revision: 0, head: null, instruction: "", error: null } } : {},
     executions: merger ? [] : executions,
     mergers: [...mergers, ...publicationMergers],
     publication,
@@ -150,11 +152,11 @@ function WorkspaceFooterFixture() {
     setRunMetrics(metrics);
   };
   return <div style={{ height: 800, display: "flex" }}>
-    <GraphWorkbench state={state} activity={activity} routeType={graph ? "graph" : "serial"}
+    <GraphWorkbench {...workbenchDefaults} state={state} activity={activity} routeType={graph ? "graph" : "serial"}
       selected={mode === "merger" ? publicationMergerCardId : mode === "node-merger" ? "merger:task" : graph && !planner ? "task" : ""}
-      setSelected={noop} selectedMergerId={mergerId} setSelectedMergerId={setMergerId}
-      effectiveMessages={messages} isPlanning={planning} plannerStream={{ items: [] }} onSendMessage={noop} onRequestConfirmation={noop}
-      onControl={noop} onOpenEditor={noop} onOpenApproval={noop} onOpenFile={noop} repoInfo={null} config={config}
+      selectedMergerId={mergerId} setSelectedMergerId={setMergerId}
+      effectiveMessages={messages} isPlanning={planning}
+      config={config}
       active={status !== "completed"} locked={false} pendingRequest={pending} publishing={false} publicationFailed={false}
       nodes={[]} edges={[]} nodeTypes={{}} edgeTypes={{}} tokens={tokens} />
   </div>;

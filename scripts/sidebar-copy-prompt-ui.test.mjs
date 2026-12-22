@@ -423,7 +423,8 @@ test("branch from a sidebar card or an exact reply and copy only its final text"
 // Exercise the production exporter with real parser and branch projections. The
 // desktop save boundary lets these chronology checks compare every bubble.
 async function exportFixture(t) {
-  const { runtimeService } = await server.ssrLoadModule("/src/services/runtime.ts");
+  const { historyApi } = await server.ssrLoadModule("/src/services/backend/history.ts");
+  const { transcriptApi } = await server.ssrLoadModule("/src/services/backend/transcripts.ts");
   const { exportConversation } = await server.ssrLoadModule("/src/services/conversationExport.ts");
   const { t: label } = await server.ssrLoadModule("/src/i18n/index.ts");
   const previous = globalThis.__TAURI_INTERNALS__;
@@ -439,9 +440,9 @@ async function exportFixture(t) {
     const bytes = raw.subarray(offset, offset + limit);
     return { startOffset: offset, nextOffset: offset + bytes.length, totalBytes: raw.length, content: bytes.toString() };
   }
-  t.mock.method(runtimeService, "exportHistory", async () => state);
-  t.mock.method(runtimeService, "getPlanningOutput", async (id, query) => page(planner[id], query));
-  t.mock.method(runtimeService, "getExecutionOutput", async (_, id, query) => page(execution[id], query));
+  t.mock.method(historyApi, "exportHistory", async () => state);
+  t.mock.method(transcriptApi, "getPlanningOutput", async (id, query) => page(planner[id], query));
+  t.mock.method(transcriptApi, "getExecutionOutput", async (_, id, query) => page(execution[id], query));
   return async ({ events, plans = {}, logs = {}, ...run }, format = "markdown") => {
     state = { ...snapshot("r", "Start"), ...run,
       events: events.map((event, i) => ({ sequence: i + 1, timestamp: 10, ...event })) };
@@ -3742,7 +3743,9 @@ test("ambienthook runs appear below pinned conversations exactly once", async ()
       return true;
     }
     if (command === "ambient_hook_runs") {
-      await route.fulfill({ json: { result: [{ runId: "a", name: "Build" }, { runId: "new-hook", name: "Review" }] } });
+      await route.fulfill({ json: { result: { hasHooks: true, runs: [
+        { runId: "a", name: "Build", lastWakeAt: Date.now() }, { runId: "new-hook", name: "Ambient Hook" },
+      ] } } });
       return true;
     }
     return false;
@@ -3752,9 +3755,79 @@ test("ambienthook runs appear below pinned conversations exactly once", async ()
     await page.locator('.run-item[data-run-id="a"]').click({ button: "right" });
     await page.getByRole("menuitem", { name: "Pin conversation", exact: true }).click();
     await page.getByRole("heading", { name: "Pinned", exact: true }).waitFor();
+    const status = page.locator('[data-run-id="a"] .run-hook-status');
+    await expect(status).toHaveCSS("transition-duration", "0s");
+    const pin = await status.locator(".run-pin-dot").boundingBox();
+    const clock = await status.locator("svg").boundingBox();
+    assert.ok(clock.x + clock.width < pin.x, "the clock leaves room for the pin even with reduced motion");
     assert.deepEqual((await page.locator(".run-group-heading").allTextContents()).slice(0, 2), ["Pinned", "Ambient Hook"]);
     assert.deepEqual(await page.locator(".runs-list .run-item").evaluateAll(items => items.map(item => item.dataset.runId)), ["a", "new-hook", "b"]);
   } finally { await context.close(); }
+});
+
+test("ambienthook wakes join Today and the clock slides aside for the running pulse", async () => {
+  const start = Promise.withResolvers();
+  const finish = Promise.withResolvers();
+  const lastWakeAt = Date.now();
+  const { page, context, errors } = await openApp(async (route, command, body) => {
+    let result;
+    if (command === "bootstrap") result = hookBootstrap;
+    else if (command === "ambient_hook_runs") result = { hasHooks: true, runs: [
+      { runId: "a", name: "Ambient Hook", lastWakeAt },
+      { runId: "b", name: "Ambient Hook" },
+      { runId: "fresh", name: "Long review title ".repeat(8), lastWakeAt },
+    ] };
+    else if (command === "snapshot_if_changed" && body.runId === "fresh") {
+      await start.promise;
+      if (body.version) await finish.promise;
+      const phase = body.version ? "completed" : "running";
+      result = { version: phase, snapshot: { ...snapshot("fresh", "Long review title ".repeat(8)), phase } };
+    } else return false;
+    await route.fulfill({ json: { result } });
+    return true;
+  }, "en", "no-preference");
+  try {
+    const card = page.locator('[data-run-id="fresh"]');
+    const clock = card.getByRole("img", { name: "Triggered by Ambient Hook" });
+    await expect(clock).toBeVisible();
+    await expect(page.locator('[data-run-id="a"] .run-hook-status')).toHaveCount(1);
+    await expect(page.locator('[data-run-id="b"] .run-hook-status')).toHaveCount(0);
+    assert.deepEqual(await page.locator(".runs-list .run-group-heading, .runs-list .run-item")
+      .evaluateAll(items => items.map(item => item.dataset.runId ?? item.textContent)), ["Ambient Hook", "b", "Today", "fresh", "a"]);
+    const center = locator => locator.evaluate(el => {
+      const rect = el.getBoundingClientRect();
+      return rect.left + rect.width / 2;
+    });
+    const idle = await center(clock);
+    assert.ok(Math.abs(idle - await center(page.locator(".runs-label .sidebar-add-btn"))) < 1);
+    await clock.evaluate(el => {
+      window.clockFrames = [];
+      function sample() {
+        const rect = el.getBoundingClientRect();
+        window.clockFrames.push(rect.left + rect.width / 2);
+        window.clockFrame = requestAnimationFrame(sample);
+      }
+      sample();
+    });
+    start.resolve();
+    const pulse = card.locator(".running-pulse");
+    await expect(pulse).toBeVisible();
+    await expect.poll(() => center(clock)).toBeCloseTo(idle - 18, 1);
+    assert.ok(Math.abs(await center(pulse) - idle) < 0.5);
+    const frames = await page.evaluate(() => {
+      cancelAnimationFrame(window.clockFrame);
+      return window.clockFrames;
+    });
+    assert.ok(frames.some(x => x > idle - 17 && x < idle - 1), `clock jumped: ${frames}`);
+    finish.resolve();
+    await expect(pulse).toHaveCount(0);
+    await expect.poll(() => center(clock)).toBeCloseTo(idle, 1);
+    assert.deepEqual(errors, []);
+  } finally {
+    start.resolve();
+    finish.resolve();
+    await context.close();
+  }
 });
 
 function hookDraft(currentMode, root = "/data") {

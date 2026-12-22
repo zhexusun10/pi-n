@@ -9,8 +9,9 @@ import type { RunSnapshotStore } from "../services/runSnapshotStore";
 import { workspaceKey } from "../services/workspaceConversations";
 
 type Props = Omit<ComponentProps<typeof Sidebar>,
-  "projects" | "runs" | "archivedRunIds" | "hookRuns" | "hasProjectHooks" | "pinnedRuns" | "runSections" | "workspaceSections" | "collapsedGroups" | "runLabels" | "runModes" |
-  "runUpdatedAt" | "runCardKeys" | "initialRunIds" | "runIndicators"> & {
+  "projects" | "runs" | "archivedRunIds" | "hookAuthors" | "hookTargets" | "hasProjectHooks" | "pinnedRuns" |
+  "runSections" | "workspaceSections" | "collapsedGroups" | "runLabels" | "runModes" | "runUpdatedAt" |
+  "runCardKeys" | "initialRunIds" | "runIndicators"> & {
   workspace: WorkspaceStore;
   index: ConversationIndex;
   snapshots: RunSnapshotStore;

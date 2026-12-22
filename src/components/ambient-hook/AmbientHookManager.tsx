@@ -5,7 +5,7 @@ import { useDialogFocus } from "../../hooks/useDialogFocus";
 import { t } from "../../i18n";
 import type { ProjectHook } from "../../services/ambientHook";
 import { ComposerModels } from "../../services/composerCommands";
-import { runtimeService } from "../../services/runtime";
+import { ambientApi } from "../../services/backend/ambient";
 import { notifyHookActivity, notifyHookRunChanges } from "../../services/runtimeEvents";
 import { LazyConfirmModal } from "../modals/lazyDialogs";
 import { LazyAmbientHookDialog } from "./LazyAmbientHookDialog";
@@ -95,7 +95,7 @@ export default function AmbientHookManager({ repository, onClose }: { repository
   const list = useRef<HTMLDivElement>(null);
   const restoreOpenerRef = useRef(true);
   const dialog = useDialogFocus<HTMLElement>({ open: true, onClose, initialFocus: "h2", restoreOpenerRef });
-  const load = useCallback((signal: AbortSignal) => runtimeService.ambientHookList(repository, signal), [repository]);
+  const load = useCallback((signal: AbortSignal) => ambientApi.ambientHookList(repository, signal), [repository]);
   const { groups: registered, visible, failed, retry, refreshing, confirmedPause, refresh } = useHookGroups(load);
   // An older in-flight read must not bring a confirmed deletion back.
   const groups = registered.filter(hook => writes.get(hook.id) !== "deleted");
@@ -112,7 +112,7 @@ export default function AmbientHookManager({ repository, onClose }: { repository
     const { id, status } = hook;
     setWrites(prev => new Map(prev).set(id, "pausing"));
     try {
-      const result = await runtimeService.setAmbientHookPaused(repository, id, status !== "paused");
+      const result = await ambientApi.setAmbientHookPaused(repository, id, status !== "paused");
       refresh(id, result.paused);
       setWrites(prev => { const next = new Map(prev); next.delete(id); return next; });
     } catch {
@@ -122,7 +122,7 @@ export default function AmbientHookManager({ repository, onClose }: { repository
   const removeHook = async (id: string) => {
     setWrites(prev => new Map(prev).set(id, "deleting"));
     try {
-      const result = await runtimeService.deleteAmbientHook(repository, id);
+      const result = await ambientApi.deleteAmbientHook(repository, id);
       if (!result.deleted) {
         setWrites(prev => new Map(prev).set(id, result.busy ? "deleteBusy" : "deleteFailed"));
         return;

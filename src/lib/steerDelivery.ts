@@ -1,6 +1,7 @@
 import type { ChatMessage, Snapshot } from "../types";
 import { isExecutionSteer, requestKey } from "./steerRecords";
 import { createUuid } from "./uuid";
+import { inactiveConversationExecutions } from "./runPhase";
 
 export { isExecutionSteer, requestKey };
 
@@ -28,7 +29,7 @@ export function plannerSteerOwner(send: { recorded: boolean; status?: string }):
 /** Select the current attempt in each role independently. A literal node
  * called "merger" can have the same wire name as a publication Merger. */
 export function executionQueueKind(snapshot: Snapshot, node: string, id: string) {
-  if (snapshot.supersededExecutionIds?.includes(id)) return;
+  if (inactiveConversationExecutions(snapshot).has(id)) return;
   const owns = (items: Snapshot["executions"] = []) => {
     for (let i = items.length - 1; i >= 0; i--) if (items[i].node === node) return items[i].id === id;
     return false;

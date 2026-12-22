@@ -6,12 +6,20 @@ import { deduceRouteType } from "../../services/executionRoute";
 import { useCompileModeHidden } from "../../services/displayPreferences";
 import { initialPlannerStream, stopPlannerStream } from "../../services/plannerStream";
 import { createPlanningRecovery, resolvePlannerQueue } from "../../services/planningRecovery";
-import { runtimeService } from "../../services/runtime";
 import type { PlanMode, PlanRouteType, PlanningSummary, Snapshot } from "../../types";
-import type { RunOperations } from "../conversation/useRunOperations";
+import type { RunForeground } from "../../hooks/useRunForeground";
+import type { RunContext } from "../conversation/application/runPublication";
+import type { ConversationPort } from "../../services/conversationCommands";
+import type { PlannerQueries } from "../../services/runQueries";
 
-export function usePlannerSession(state: Snapshot, operations: RunOperations, isInitialViewReady: boolean) {
-  const { config, snapshots, busy, setError, foregroundGeneration, planningAbortControllerRef, index } = operations;
+type PlannerInputs = RunContext & Pick<RunForeground, "busy" | "setError" | "foregroundGeneration"> & {
+  conversation: Pick<ConversationPort, "control">;
+  plannerQueries: PlannerQueries;
+};
+
+export function usePlannerSession(state: Snapshot, inputs: PlannerInputs, isInitialViewReady: boolean) {
+  const { config, snapshots, conversation, plannerQueries, busy, setError, foregroundGeneration, index } = inputs;
+  const attached = useRef<AbortController | null>(null);
   const [goal, setGoal] = useState("");
   const [selected, setSelected] = useState<string>("");
   const [selectedMergerId, setSelectedMergerId] = useState<string>("");
@@ -21,7 +29,7 @@ export function usePlannerSession(state: Snapshot, operations: RunOperations, is
   }, [selected]);
   const [isPlanning, setIsPlanning] = useState(false);
   const [failedPlanning, setFailedPlanning] = useState<PlanningSummary | null>(null);
-  const [planningRecovery] = useState(() => createPlanningRecovery(runtimeService, summary => {
+  const [planningRecovery] = useState(() => createPlanningRecovery(plannerQueries, summary => {
     setFailedPlanning(summary);
     // A newer failed attempt is the workspace's current outcome. Loading an
     // older graph must not hide it behind an automatically selected old node.
@@ -43,7 +51,7 @@ export function usePlannerSession(state: Snapshot, operations: RunOperations, is
 
   const [routeHint, setRouteType] = useState<PlanRouteType>("undecided");
   const { recoveredPlanning, detachPlanningRecovery } = useStartupPlannerRecovery({
-    state, snapshots, recovery: planningRecovery, repository: config.repository, ready: isInitialViewReady, busy, isPlanning,
+    state, snapshots, plannerQueries, recovery: planningRecovery, repository: config.repository, ready: isInitialViewReady, busy, isPlanning,
     onSelect(snapshot, switched) {
       if (switched) setSelected("");
       setGoal(snapshot.originalGoal);
@@ -73,6 +81,7 @@ export function usePlannerSession(state: Snapshot, operations: RunOperations, is
 
   const detach = (repository: string) => {
     const scope = planningRecovery.begin(repository);
+    attached.current = null;
     // A detached SSE request continues on the backend, but cannot replace the
     // newly selected view or leave its old busy/planning flags behind.
     setIsPlanning(false);
@@ -95,14 +104,20 @@ export function usePlannerSession(state: Snapshot, operations: RunOperations, is
     const start: Start = { ready, stopping: false, mode };
     starts.set(key, start);
     let admittedId: string | undefined;
+    const controller = new AbortController();
     return {
       provisionalId: revisionId ? undefined : key,
+      attach() {
+        attached.current = controller;
+        return controller.signal;
+      },
       confirm(runId: string, planningId?: string) {
         if (!admittedId && !revisionId) starts.set(runId, start);
         admittedId = runId;
         if (mode === "serial" || planningId) resolve({ runId, planningId });
       },
       finish() {
+        if (attached.current === controller) attached.current = null;
         resolve();
         if (starts.get(key) === start) starts.delete(key);
         if (admittedId && starts.get(admittedId) === start) starts.delete(admittedId);
@@ -113,7 +128,7 @@ export function usePlannerSession(state: Snapshot, operations: RunOperations, is
   const handleInterrupt = useCallback(async (targetNode?: string, executionId?: string, kind?: "node" | "merger") => {
     const generation = foregroundGeneration.current;
     const turn = !targetNode ? planningRecovery.capture() : null;
-    const controller = planningAbortControllerRef.current;
+    const controller = attached.current;
     let runId = state.runId || plannerRunId || recoveredPlanning?.runId;
     if (!runId) return;
     // A reopened Run takes its identity from its running summary. An old
@@ -137,21 +152,21 @@ export function usePlannerSession(state: Snapshot, operations: RunOperations, is
       let stoppedSnapshot: Snapshot;
       if (kind === "merger") {
         if (!targetNode || !executionId) return;
-        stoppedSnapshot = await runtimeService.control("stop_merger", { runId, node: targetNode, executionId });
+        stoppedSnapshot = await conversation.control("stop_merger", { runId, node: targetNode, executionId });
       } else if (stoppingPlanner) {
         if (!planningId) {
           snapshots.push(runId);
           return;
         }
-        stoppedSnapshot = await runtimeService.control("stop_planner", { runId, planningId });
+        stoppedSnapshot = await conversation.control("stop_planner", { runId, planningId });
       } else {
-        stoppedSnapshot = await runtimeService.control("stop", { runId, node: targetNode,
+        stoppedSnapshot = await conversation.control("stop", { runId, node: targetNode,
           executionId: targetNode ? executionId : state.executions.find(e => e.status === "running")?.id });
       }
       // Keep the stream attached if the service rejects a stale Stop.
-      if (turn && controller && planningAbortControllerRef.current === controller && planningRecovery.current(turn)) {
+      if (turn && controller && attached.current === controller && planningRecovery.current(turn)) {
+        attached.current = null;
         controller.abort();
-        planningAbortControllerRef.current = null;
       }
       if (stoppedSnapshot?.runId === runId && !snapshots.isDeleted(runId)) {
         if (targetNode || direct) stopped = stoppedSnapshot;
@@ -160,7 +175,7 @@ export function usePlannerSession(state: Snapshot, operations: RunOperations, is
           // turn's terminal status over its replacement.
           snapshots.push(stoppedSnapshot.runId);
         } else {
-          snapshots.commit(stoppedSnapshot, { holdDraft: !!planningAbortControllerRef.current });
+          snapshots.commit(stoppedSnapshot, { holdDraft: !!attached.current });
         }
       }
     } catch (e) {
@@ -176,13 +191,13 @@ export function usePlannerSession(state: Snapshot, operations: RunOperations, is
       setPlannerStream(stopPlannerStream);
     }
     return stopped;
-  }, [isPlanning, routeType, state, plannerRunId, recoveredPlanning, snapshots, setPlannerStream, planningRecovery,
-    foregroundGeneration, planningAbortControllerRef, setError]);
+  }, [conversation, isPlanning, routeType, state, plannerRunId, recoveredPlanning, snapshots, setPlannerStream, planningRecovery,
+    foregroundGeneration, setError]);
 
   return {
     goal, setGoal, planMode, setPlanMode, routeType, setRouteType, selected, setSelected, selectedMergerId, setSelectedMergerId,
     planningRecovery, recoveredPlanning, failedPlanning, isPlanning, setIsPlanning, liveWorkRef, beginRun,
-    stream, plannerRunId, setPlannerStream, queuePlannerStream,
+    stream, plannerRunId, setPlannerStream, queuePlannerStream, hasAttachedRequest: () => attached.current !== null,
     active, publishing, publicationFailed, backendPlanning, plannerRunning, isAgentWorking, transcriptRunId, detach, handleInterrupt,
   };
 }

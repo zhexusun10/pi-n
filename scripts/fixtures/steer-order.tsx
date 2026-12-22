@@ -1,8 +1,10 @@
 import React, { useRef, useState } from "react";
-import { runtimeService } from "../../src/services/runtime";
+import { conversationApi } from "../../src/services/backend/conversation";
 import { ComposerDrafts } from "../../src/services/composerDrafts";
 import { createRoot } from "react-dom/client";
 import { GraphWorkbench } from "../../src/components/views/GraphWorkbench";
+import { executionFixture } from "./execution";
+import { workbenchDefaults } from "./workbench";
 import { defaultConfig, emptySnapshot, type ChatMessage, type Snapshot } from "../../src/types";
 import { tokens } from "../../src/tokens";
 import "../../src/styles.css";
@@ -49,17 +51,18 @@ function Fixture() {
   const [running, setRunning] = useState(!presettled);
   const submissions = useRef<unknown[]>([]);
   const drafts = useRef(new ComposerDrafts());
-  const audit = ((window as any).steerAudit = { submissions: submissions.current, events });
-  audit.consume = (text: string, requestId?: string) => setOutput(previous => previous + user(text, requestId) + assistant("OUTPUT AFTER STEER"));
-  audit.receive = (requestId: string, status: "accepted" | "consumed") => setEvents(previous => [...previous,
-    { type: "node_steer_status", sequence: previous.length + 1, timestamp: Date.now(), execution_id: "exec", request_id: requestId, status }]);
-  audit.appendUser = (text: string, requestId: string) => setOutput(previous => previous + user(text, requestId));
-  audit.settle = () => setRunning(false);
-  const state = { ...emptySnapshot, runId: "steer-run", config, phase: running ? "running" : "completed", approved: true,
+  const audit = { submissions: submissions.current, events,
+    consume: (text: string, requestId?: string) => setOutput(previous => previous + user(text, requestId) + assistant("OUTPUT AFTER STEER")),
+    receive: (requestId: string, status: "accepted" | "consumed") => setEvents(previous => [...previous,
+      { type: "node_steer_status", sequence: previous.length + 1, timestamp: Date.now(), execution_id: "exec", request_id: requestId, status }]),
+    appendUser: (text: string, requestId: string) => setOutput(previous => previous + user(text, requestId)),
+    settle: () => setRunning(false),
+  };
+  const state: Snapshot = { ...emptySnapshot, runId: "steer-run", config, phase: running ? "running" : "completed", approved: true,
     planType: graph ? "graph" : "serial", events, originalGoal: "Original task", graph: { nodes: [{ id: "task", task: "Original task" }], edges: [] },
-    nodes: { task: { status: running ? "running" : "completed", revision: 0, instruction: "", error: null } },
-    executions: [{ id: "exec", node: "task", status: running ? "running" : "completed", revision: 0, attempt: 1,
-      output: "", outputBytes: paged ? 100 : new TextEncoder().encode(output).length, startedAt: 1, completedAt: running ? null : 2, sessionId: "session", worktree: "/mock", before: "", after: "" }] } as Snapshot;
+    nodes: { task: { status: running ? "running" : "completed", revision: 0, head: null, instruction: "", error: null } },
+    executions: [executionFixture({ id: "exec", node: "task", status: running ? "running" : "completed", revision: 0, attempt: 1,
+      output: "", outputBytes: paged ? 100 : new TextEncoder().encode(output).length, startedAt: 1, completedAt: running ? null : 2, sessionId: "session", worktree: "/mock", before: "", after: "" })] };
   const retryOutput = user("RESENT STEER") + assistant("REPLY TO RESENT STEER");
   if (stopped) {
     const first = state.executions[0];
@@ -68,16 +71,16 @@ function Fixture() {
       { ...first, id: "after-stop", attempt: 2, outputBytes: new TextEncoder().encode(retryOutput).length, startedAt: 6, completedAt: 7 },
     ];
   }
-  audit.snapshot = () => ({ ...state, executions: state.executions.map(execution => ({
+  const snapshot = () => ({ ...state, executions: state.executions.map(execution => ({
     ...execution, output: execution.id === "after-stop" ? retryOutput : output,
   })) });
-  const noop = () => {};
+  Object.assign(window, { steerAudit: { ...audit, snapshot } });
   return <><button style={{ position: "fixed", top: 0, left: 0, zIndex: 100 }} onClick={() => setVisible(value => !value)}>Toggle view</button>
-    <div style={{ height: 800, display: "flex" }}>{visible && <GraphWorkbench state={state} routeType={graph ? "graph" : "serial"}
-    selected={graph ? "task" : ""} setSelected={noop} selectedMergerId="" setSelectedMergerId={noop}
-    effectiveMessages={messages} isPlanning={false} plannerStream={{ items: [] }} composerDrafts={drafts.current}
+    <div style={{ height: 800, display: "flex" }}>{visible && <GraphWorkbench {...workbenchDefaults} state={state} routeType={graph ? "graph" : "serial"}
+    selected={graph ? "task" : ""}
+    effectiveMessages={messages} isPlanning={false} composerDrafts={drafts.current}
     onWithdrawMessages={async (owner, requestId, queued) => {
-      const result = await runtimeService.withdrawMessages(owner, requestId, queued);
+      const result = await conversationApi.withdrawMessages(owner, requestId, queued);
       setEvents(result.snapshot.events);
       return result.messages;
     }}
@@ -93,8 +96,8 @@ function Fixture() {
         { type: "node_steer_status", sequence: previous.length + 2, timestamp: Date.now(),
           execution_id: "exec", request_id: options?.requestId, status: "queued" }]);
       return true;
-    }} onRequestConfirmation={noop} onControl={noop} onOpenEditor={noop} onOpenApproval={noop} onOpenFile={noop}
-    repoInfo={null} config={config} active={running} locked={false} pendingRequest={false} publishing={false} publicationFailed={false}
+    }}
+    config={config} active={running} locked={false} pendingRequest={false} publishing={false} publicationFailed={false}
     nodes={[]} edges={[]} nodeTypes={{}} edgeTypes={{}} tokens={tokens} />}</div></>;
 }
 createRoot(document.getElementById("root")!).render(<Fixture />);

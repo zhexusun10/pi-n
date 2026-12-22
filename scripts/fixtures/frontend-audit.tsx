@@ -10,7 +10,7 @@ import { LandingView } from "../../src/components/views/LandingView";
 import { useSnapshotState } from "../../src/hooks/useSnapshotState";
 import { useSnapshotPolling } from "../../src/hooks/useSnapshotPolling";
 import { useAutoTranscriptHistory } from "../../src/hooks/useAutoTranscriptHistory";
-import { runtimeService } from "../../src/services/runtime";
+import { settingsApi } from "../../src/services/backend/settings";
 import { ThinkingCard } from "../../src/components/ThinkingCard";
 import { MarkdownRenderer } from "../../src/components/MarkdownRenderer";
 import { WorkspaceImageProvider } from "../../src/components/WorkspaceImages";
@@ -25,6 +25,8 @@ import { useConversationTranscriptCache } from "../../src/hooks/useConversationT
 import { planningTranscript } from "../../src/services/planningTranscript";
 import { planningTranscriptCache, invalidateTranscriptCaches, planningTranscriptKey } from "../../src/services/transcriptCache";
 import { GraphWorkbench as CurrentGraphWorkbench } from "../../src/components/views/GraphWorkbench";
+import { executionFixture } from "./execution";
+import { workbenchDefaults } from "./workbench";
 import { tokens } from "../../src/tokens";
 import { closeThinkingItems, finalizeThinkingItems, updateThinkingItems } from "../../src/services/thinkingTranscript";
 import type { Execution, TranscriptItem } from "../../src/types";
@@ -33,26 +35,29 @@ import "../../src/styles.css";
 import "../../src/styles-workbench.css";
 import "../../src/styles-planning.css";
 
-const audit = ((window as any).audit = {});
+// Playwright installs and reads fixture-specific callbacks on this object.
+const audit: Record<string, unknown> & {
+  calls: number; cancels: number; pastes: number; submissions: number; interrupts: number;
+  saves: string[]; unchangedSends: string[]; observed: string[];
+} = { calls: 0, cancels: 0, pastes: 0, submissions: 0, interrupts: 0, saves: [], unchangedSends: [], observed: [] };
+Object.assign(window, { audit });
 // Fixture text is the backing log store. Publish current byte metadata and let
 // the browser read scoped pages through the mocked API.
 const fixtureLogRuns = new Map<string, Map<string, Execution>>();
-function fixtureExecution(runId: string, execution: Execution): Execution {
-  const record = execution.outputBytes === undefined
-    ? { ...execution, outputBytes: new TextEncoder().encode(execution.output).length } : execution;
+function registerExecution(runId: string, execution: Execution): Execution {
   let records = fixtureLogRuns.get(runId);
   if (!records) fixtureLogRuns.set(runId, records = new Map());
-  records.set(record.id, record);
-  return record;
+  records.set(execution.id, execution);
+  return execution;
 }
 audit.fixtureSnapshots = () => [...fixtureLogRuns].map(([runId, records]) => ({ runId, executions: [...records.values()] }));
-function ExecutionTranscript(props: React.ComponentProps<typeof CurrentExecutionTranscript>) {
-  return <CurrentExecutionTranscript {...props} execution={fixtureExecution(props.runId ?? "", props.execution)} />;
+function ExecutionTranscript(props: Omit<React.ComponentProps<typeof CurrentExecutionTranscript>, "execution"> & { execution: Execution }) {
+  return <CurrentExecutionTranscript {...props} execution={registerExecution(props.runId ?? "", props.execution)} />;
 }
 function GraphWorkbench(props: React.ComponentProps<typeof CurrentGraphWorkbench>) {
   const state = { ...props.state,
-    executions: props.state.executions.map(execution => fixtureExecution(props.state.runId, execution)),
-    mergers: props.state.mergers?.map(execution => fixtureExecution(props.state.runId, execution)) };
+    executions: props.state.executions.map(execution => registerExecution(props.state.runId, execution)),
+    mergers: props.state.mergers?.map(execution => registerExecution(props.state.runId, execution)) };
   return <CurrentGraphWorkbench {...props} state={state} />;
 }
 const config = { ...defaultConfig, repository: "/a", model: "test/old" };
@@ -66,7 +71,7 @@ function SettingsFixture() {
     {open && <SettingsModal config={committed} isOpen onClose={() => setOpen(false)} dataPath="/mock"
       onSaveConfig={async next => {
         try {
-          await runtimeService.saveConfig(next);
+          await settingsApi.saveConfig(next);
           setCommitted(next);
           setOpen(false);
           return true;
@@ -89,11 +94,10 @@ function BubbleFixture({ withImage = false }: { withImage?: boolean }) {
   audit.setDisabled = setDisabled;
   const images = withImage ? [{ type: "image" as const, mimeType: "image/png",
     data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=" }] : undefined;
-  audit.calls = audit.calls ?? 0;
   return <div className="chat-message-row user" style={{ maxWidth: 540 }}>
     <EditableUserBubble text={sent ?? "Initial message"} images={images} timestamp={1} editing={sent === undefined} disabled={disabled}
       draft={draft} onDraftChange={setDraft} onEdit={() => setSent(undefined)}
-      onCancel={() => { audit.cancels = (audit.cancels ?? 0) + 1; }}
+      onCancel={() => { audit.cancels++; }}
       onSend={async value => {
         audit.calls += 1;
         const accepted = await new Promise<boolean>(resolve => { audit.resolve = resolve; });
@@ -107,7 +111,6 @@ function NodeTaskFixture() {
   const [editing, setEditing] = useState(false);
   const [draft, setDraft] = useState("");
   audit.setTask = setTask;
-  audit.saves = audit.saves ?? [];
   return <div style={{ maxWidth: 720 }}>
     <NodeTaskCard taskText={task} editing={editing} draft={draft}
       onDraftChange={setDraft}
@@ -125,10 +128,10 @@ function PromptFixture({ compact = false, uncontrolled = false }: { compact?: bo
   audit.value = value;
   return <PromptBox compact={compact} repository={repository} value={uncontrolled ? undefined : value}
     onChange={uncontrolled ? undefined : event => setValue(event.target.value)}
-    onCancel={() => { audit.cancels = (audit.cancels ?? 0) + 1; }}
-    onPaste={() => { audit.pastes = (audit.pastes ?? 0) + 1; }}
+    onCancel={() => { audit.cancels++; }}
+    onPaste={() => { audit.pastes++; }}
     onSubmit={async (message, options) => {
-      audit.submissions = (audit.submissions ?? 0) + 1;
+      audit.submissions++;
       audit.lastMessage = message;
       audit.lastOptions = options;
       if (audit.deferSubmit) return new Promise<boolean>((resolve, reject) => { audit.resolve = resolve; audit.reject = reject; });
@@ -149,16 +152,14 @@ function ModePromptFixture({ compact = false }: { compact?: boolean }) {
 
 function UnchangedBubbleFixture() {
   const [draft, setDraft] = useState("Initial message");
-  audit.unchangedSends ??= [];
   return <EditableUserBubble text="Initial message" editing draft={draft} onDraftChange={setDraft}
     onCancel={() => {}} onSend={value => { audit.unchangedSends.push(value); return true; }} />;
 }
 function InterruptPromptFixture() {
   const [value, setValue] = useState("");
-  audit.interrupts = 0;
   return <PromptBox isWorking value={value} onChange={event => setValue(event.target.value)}
     onInterrupt={() => { audit.interrupts += 1; }} onSubmit={() => {
-      audit.submissions = (audit.submissions ?? 0) + 1;
+      audit.submissions++;
       if (audit.deferSubmit) return new Promise<boolean>(resolve => { audit.resolve = resolve; });
       return true;
     }} />;
@@ -166,8 +167,8 @@ function InterruptPromptFixture() {
 function TranscriptFixture() {
   const outputBytes = Number(new URLSearchParams(location.search).get("bytes"));
   return <div className="initial-query-scroll" data-transcript-scroll style={{ height: 300, overflowY: "auto" }}>
-    <ExecutionTranscript runId="tail-run" execution={{ id: "tail-exec", node: "worker", status: "completed",
-      output: "", outputBytes, startedAt: 1, completedAt: 2 } as any} />
+    <ExecutionTranscript runId="tail-run" execution={executionFixture({ id: "tail-exec", node: "worker", status: "completed",
+      output: "", outputBytes, startedAt: 1, completedAt: 2 })} />
   </div>;
 }
 
@@ -242,19 +243,19 @@ function PromotedHistoryFixture() {
   const [defer, setDefer] = useState(true);
   audit.setDeferredHistory = setDefer;
   return <div className="initial-query-scroll" data-shared-scroll style={{ height: 380, width: 850, overflowY: "auto" }}>
-    <ExecutionTranscript runId="promotion" defer={defer} foregroundReady={false} execution={{
+    <ExecutionTranscript runId="promotion" defer={defer} foregroundReady={false} execution={executionFixture({
       id: "retained", node: "worker", status: "completed", output: "", outputBytes: 100,
       revision: 1, attempt: 1, startedAt: 1, completedAt: 2, sessionId: "promotion", worktree: "/mock", before: "", after: "",
-    }} />
+    })} />
   </div>;
 }
 
 function HistoryBudgetFixture() {
   return <div className="initial-query-scroll" data-shared-scroll style={{ height: 380, width: 850, overflowY: "auto" }}>
-    {[0, 1, 2].map(index => <ExecutionTranscript key={index} runId="budget" execution={{
+    {[0, 1, 2].map(index => <ExecutionTranscript key={index} runId="budget" execution={executionFixture({
       id: `budget-${index}`, node: "worker", status: "completed", output: "", outputBytes: 20 * 1024 * 1024,
       revision: 1, attempt: index + 1, startedAt: 1, completedAt: 2, sessionId: "budget", worktree: "/mock", before: "", after: "",
-    }} />)}
+    })} />)}
   </div>;
 }
 
@@ -292,8 +293,8 @@ function HistoryRegressionFixture() {
   }, [view]);
   return <div className="initial-query-scroll" data-shared-scroll ref={scroll} style={{ height: 380, width: 850, flex: "none", overflowY: "auto" }}>
     <div style={{ height: headingHeight, flexShrink: 0 }}>Conversation heading and task above the transcript</div>
-    {view === "node" && <ExecutionTranscript runId="regression" execution={{ id: "worker", node: "worker", status: running ? "running" : "failed",
-      output: "", outputBytes: 0, startedAt: 1, completedAt: running ? null : 2 } as any} onInitialOutputReady={ready} />}
+    {view === "node" && <ExecutionTranscript runId="regression" execution={executionFixture({ id: "worker", node: "worker", status: running ? "running" : "failed",
+      output: "", outputBytes: 0, startedAt: 1, completedAt: running ? null : 2 })} onInitialOutputReady={ready} />}
     {view === "planner" && <PlanningActivity transcript={transcript} showUserTurns onReady={ready} />}
     {footerHeight > 0 && <div style={{ height: footerHeight }}>Graph summary below the transcript</div>}
   </div>;
@@ -330,27 +331,32 @@ function LatestScrollFixture() {
   audit.appendLatest = () => { setAppended(true); setOutput(previous => previous + assistant("APPEND_WHILE_SMOOTH_SCROLLING")); };
   audit.appendToolEvents = (events: unknown[]) => { setAppended(true); setOutput(previous => previous + events.map(event => JSON.stringify(event) + "\n").join("")); };
   audit.unmountConversation = () => setMounted(false);
-  const state = { ...emptySnapshot, runId: "latest-run", config, phase: streaming ? "running" : "paused", paused: !streaming, approved: true, planType: nodeView ? "graph" : "serial",
+  const state: Snapshot = { ...emptySnapshot, runId: "latest-run", config, phase: streaming ? "running" : "paused", paused: !streaming, approved: true, planType: nodeView ? "graph" : "serial",
     originalGoal: "Latest-scroll regression", graph: { nodes: [{ id: "task", task: "Inspect the long conversation" }], edges: [] },
-    nodes: { task: { status: streaming ? "running" : "completed", revision: 0, instruction: "", error: null } },
-    executions: [{ id: "latest-execution", node: "task", status: streaming ? "running" : "completed", revision: 0, attempt: 1, output,
+    nodes: { task: { status: streaming ? "running" : "completed", revision: 0, head: null, instruction: "", error: null } },
+    executions: [executionFixture({ id: "latest-execution", node: "task", status: streaming ? "running" : "completed", revision: 0, attempt: 1, output,
       outputBytes: pagedLive ? 10_000_000 : new TextEncoder().encode(output).length,
-      startedAt: 1, completedAt: streaming ? null : 2, sessionId: "latest-session", worktree: "/mock", before: "", after: "" }] } as Snapshot;
+      startedAt: 1, completedAt: streaming ? null : 2, sessionId: "latest-session", worktree: "/mock", before: "", after: "" })] };
   audit.latestSnapshot = state;
-  const noop = () => {};
   return mounted ? <div style={{ height: 800, display: "flex" }}>
-    <GraphWorkbench state={state} routeType={nodeView ? "graph" : "serial"} selected={nodeView ? "task" : ""} setSelected={noop} selectedMergerId="" setSelectedMergerId={noop}
-      effectiveMessages={[]} isPlanning={false} plannerStream={{ items: [] }} onSendMessage={noop} onRequestConfirmation={noop}
-      onControl={noop} onOpenEditor={noop} onOpenApproval={noop} onOpenFile={noop} repoInfo={null} config={config}
+    <GraphWorkbench {...workbenchDefaults} state={state} routeType={nodeView ? "graph" : "serial"} selected={nodeView ? "task" : ""}
+      effectiveMessages={[]} isPlanning={false}
+      config={config}
       active={streaming} locked={false} pendingRequest={false} publishing={false} publicationFailed={false}
       nodes={[]} edges={[]} nodeTypes={{}} edgeTypes={{}} tokens={tokens} />
   </div> : <p>Conversation closed</p>;
 }
 
+function plannerMetrics(sessionId: string, durationSeconds: number) {
+  return { totalPlanningDuration: durationSeconds, modelDuration: durationSeconds,
+    roles: { planner: { model: config.model, sessionId, sessionStart: "1", durationSeconds,
+      assistantMessages: 0, tools: 0, toolErrors: 0,
+      usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, reasoning: 0, totalTokens: 0 } } } };
+}
+
 function PlannerRouteFixture() {
-  const noop = () => {};
   const [route, setRoute] = React.useState<"undecided" | "graph">("undecided");
-  audit.setRoute = value => setRoute(value);
+  audit.setRoute = setRoute;
   const [messages] = React.useState([{ id: "msg-goal", role: "user" as const, text: "ROUTE_FLIP_GOAL" }]);
   const longThinking = new URLSearchParams(location.search).get("longThinking") === "1";
   const [items, setItems] = React.useState<TranscriptItem[]>(() => longThinking ? [
@@ -366,17 +372,16 @@ function PlannerRouteFixture() {
   audit.setPlannerRows = setItems;
   const [recoveringPlanningId, setRecoveringPlanningId] = React.useState<string>();
   audit.recoverPlanner = setRecoveringPlanningId;
-  const state = { ...emptySnapshot, runId: "planner-route", config, phase: "planning", paused: false, approved: true,
+  const state: Snapshot = { ...emptySnapshot, runId: "planner-route", config, phase: "planning", paused: false, approved: true,
     planning: { planningId: "route-plan", status: "running", createdAt: 1, repository: "/mock", runId: "planner-route",
-      roles: { planner: { sessionId: "route-session", sessionStart: 1 } } },
+      ...plannerMetrics("route-session", 0) },
     originalGoal: "ROUTE_FLIP_GOAL", graph: { nodes: [], edges: [] },
     events: [{ type: "created", sequence: 1, planning_id: "route-plan", timestamp: 1,
-      planning: { planningId: "route-plan", status: "running", createdAt: 1 } }] } as Snapshot;
+      planning: { planningId: "route-plan", status: "running", createdAt: 1, roles: {}, totalPlanningDuration: 0, modelDuration: 0 } }] };
   return <div style={{ height: 800, display: "flex" }}>
-    <GraphWorkbench state={state} routeType={route} selected="" setSelected={noop} selectedMergerId="" setSelectedMergerId={noop}
-      effectiveMessages={messages} isPlanning plannerStream={{ runId: "planner-route", stage: "planning", items, recoveringPlanningId }}
-      onSendMessage={noop} onRequestConfirmation={noop} onControl={noop} onOpenEditor={noop}
-      onOpenApproval={noop} onOpenFile={noop} repoInfo={null} config={config} active locked={false} pendingRequest={false}
+    <GraphWorkbench {...workbenchDefaults} state={state} routeType={route}
+      effectiveMessages={messages} isPlanning plannerStream={{ ...workbenchDefaults.plannerStream, runId: "planner-route", stage: "planning", items, recoveringPlanningId }}
+      config={config} active locked={false} pendingRequest={false}
       publishing={false} publicationFailed={false} nodes={[]} edges={[]} nodeTypes={{}} edgeTypes={{}} tokens={tokens} />
   </div>;
 }
@@ -388,29 +393,27 @@ function PlannerReviewFixture() {
   audit.startReview = () => setPhase("review");
   audit.finishReview = () => setPhase("done");
   const initial = { planningId: "plan-initial", status: "completed", createdAt: 1, repository: "/mock/review",
-    runId: "review-run", roles: { planner: { sessionId: "review-session", sessionStart: 1, durationSeconds: 1 } } };
+    runId: "review-run", ...plannerMetrics("review-session", 1) };
   const review = { planningId: "plan-review", status: phase === "review" ? "running" : "completed", createdAt: 2,
-    repository: "/mock/review", runId: "review-run", roles: { planner: { sessionId: "review-session", sessionStart: 1, durationSeconds: 1 } } };
-  const events = [{ type: "created", planning_id: "plan-initial", planning: initial }];
-  if (phase !== "initial") events.push({ type: "planner_review_started", planning: review });
-  if (phase === "done") events.push({ type: "planner_review_finished", planning: review, approval_required: false });
-  const state = { ...emptySnapshot, runId: "review-run", config: { ...config, repository: "/mock/review" }, planType: "graph",
+    repository: "/mock/review", runId: "review-run", ...plannerMetrics("review-session", 1) };
+  const events: Snapshot["events"] = [{ type: "created", sequence: 1, timestamp: 1, planning_id: initial.planningId, planning: initial }];
+  if (phase !== "initial") events.push({ type: "planner_review_started", sequence: 2, timestamp: 2, planning: review });
+  if (phase === "done") events.push({ type: "planner_review_finished", sequence: 3, timestamp: 3, planning: review });
+  const state: Snapshot = { ...emptySnapshot, runId: "review-run", config: { ...config, repository: "/mock/review" }, planType: "graph",
     phase: phase === "review" ? "planning" : "completed", approved: true,
     planningId: phase === "initial" ? "plan-initial" : "plan-review",
     planning: phase === "initial" ? initial : review,
     originalGoal: "Review this run", graph: { nodes: [{ id: "worker", task: "Do the work" }], edges: [] },
-    nodes: { worker: { status: "completed", revision: 0, instruction: "", error: null } },
-    events } as Snapshot;
-  const noop = () => {};
+    nodes: { worker: { status: "completed", revision: 0, head: null, instruction: "", error: null } },
+    events };
   return <div style={{ height: "calc(100vh - 64px)", display: "flex" }}>
-    <GraphWorkbench state={state} routeType="graph" selected="" setSelected={noop} selectedMergerId="" setSelectedMergerId={noop}
+    <GraphWorkbench {...workbenchDefaults} state={state} routeType="graph"
       effectiveMessages={[]} isPlanning={phase === "review"}
-      plannerStream={{ runId: "review-run", stage: phase === "review" && !background ? "planning" : "completed",
+      plannerStream={{ ...workbenchDefaults.plannerStream, runId: "review-run", stage: phase === "review" && !background ? "planning" : "completed",
         items: reviewMode === "foreground" && phase !== "initial" ? [{ id: "review-live", type: "text", role: "assistant",
           content: "LIVE_REVIEW_OUTPUT", status: "success" }] : [] }}
-      onSendMessage={noop} onRequestConfirmation={noop}
-      onControl={noop} onAddManualNode={async () => true} onOpenEditor={noop} onOpenApproval={noop} onOpenFile={noop}
-      repoInfo={null} config={{ ...config, repository: "/mock/review" }} active={false} locked={false} pendingRequest={false}
+      onAddManualNode={async () => true}
+      config={{ ...config, repository: "/mock/review" }} active={false} locked={false} pendingRequest={false}
       publishing={false} publicationFailed={false} nodes={[]} edges={[]} nodeTypes={{}} edgeTypes={{}} tokens={tokens} />
   </div>;
 }
@@ -420,20 +423,19 @@ function PlannerHistoryOrderFixture() {
     planningId: `order-${name}`, status: "success", createdAt: (index + 1) * 100 + 10,
     goal: index ? `FOLLOW_${index}` : "ORDER_GOAL", roles: {}, totalPlanningDuration: 0, modelDuration: 0,
   }));
-  const state = { ...emptySnapshot, runId: "order-run", config, planType: "graph", phase: "completed", approved: true,
+  const state: Snapshot = { ...emptySnapshot, runId: "order-run", config, planType: "graph", phase: "completed", approved: true,
     planningId: turns.at(-1)!.planningId, planning: turns.at(-1),
     originalGoal: "ORDER_GOAL", graph: { nodes: [], edges: [] },
     events: turns.map((planning, index) => ({ type: index ? "graph_revised" : "created",
-      sequence: index + 1, timestamp: planning.createdAt, planning_id: planning.planningId, planning })) } as Snapshot;
+      sequence: index + 1, timestamp: planning.createdAt, planning_id: planning.planningId, planning })) };
   const messages = ["ORDER_GOAL", "FOLLOW_1", "FOLLOW_2", "FOLLOW_3", "RECORDED_FOLLOW_UP", "UNSAVED_FOLLOW_UP"].map((text, index) => ({
     id: `order-message-${index}`, role: "user" as const, text, timestamp: (index + 1) * 100, runId: state.runId,
   }));
-  const noop = () => {};
   return <React.StrictMode><div style={{ height: "calc(100vh - 64px)", display: "flex" }}>
-    <GraphWorkbench state={state} routeType="graph" selected="" setSelected={noop} selectedMergerId="" setSelectedMergerId={noop}
-      effectiveMessages={messages} isPlanning={false} plannerStream={{ items: [] }} onSendMessage={noop} onRequestConfirmation={noop}
-      onControl={noop} onAddManualNode={async () => true} onOpenEditor={noop} onOpenApproval={noop} onOpenFile={noop}
-      repoInfo={null} config={config} active={false} locked={false} pendingRequest={false} publishing={false} publicationFailed={false}
+    <GraphWorkbench {...workbenchDefaults} state={state} routeType="graph"
+      effectiveMessages={messages} isPlanning={false}
+      onAddManualNode={async () => true}
+      config={config} active={false} locked={false} pendingRequest={false} publishing={false} publicationFailed={false}
       nodes={[]} edges={[]} nodeTypes={{}} edgeTypes={{}} tokens={tokens} />
   </div></React.StrictMode>;
 }
@@ -445,21 +447,20 @@ function NodeEntryFixture() {
   audit.enterNode = () => setSelected("worker");
   audit.setOutputBytes = (value: number) => setBytes(value);
   audit.cachedNodeEntry = () => executionTranscriptCache.get("node-entry:worker-exec");
-  const execution: Execution = { id: "worker-exec", node: "worker", status: "running",
+  const execution = executionFixture({ id: "worker-exec", node: "worker", status: "running",
     output: "", outputBytes: bytes, revision: 0, attempt: 1, startedAt: 1, completedAt: null,
-    sessionId: "worker-session", worktree: "/mock", before: "", after: null };
-  const state = { ...emptySnapshot, runId: "node-entry", config, planType: serial ? "serial" : "graph", phase: "running",
+    sessionId: "worker-session", worktree: "/mock", before: "", after: null });
+  const state: Snapshot = { ...emptySnapshot, runId: "node-entry", config, planType: serial ? "serial" : "graph", phase: "running",
     approved: true, paused: false, planningId: "node-entry-plan",
     originalGoal: "Node entry goal", graph: { nodes: [{ id: "worker", task: "Worker task" }], edges: [] },
-    nodes: { worker: { status: "running", revision: 0, instruction: "", error: null } },
+    nodes: { worker: { status: "running", revision: 0, head: null, instruction: "", error: null } },
     executions: [execution],
-    events: [{ type: "created", sequence: 1, timestamp: 1, planning_id: "node-entry-plan" }] } as Snapshot;
-  const noop = () => {};
+    events: [{ type: "created", sequence: 1, timestamp: 1, planning_id: "node-entry-plan" }] };
   return <div style={{ height: "calc(100vh - 64px)", display: "flex" }}>
-    {(!serial || selected) && <GraphWorkbench state={state} routeType={serial ? "serial" : "graph"} selected={serial ? "" : selected} setSelected={setSelected} selectedMergerId="" setSelectedMergerId={noop}
-      effectiveMessages={[]} isPlanning={false} plannerStream={{ items: [] }} onSendMessage={noop} onRequestConfirmation={noop}
-      onControl={noop} onAddManualNode={async () => true} onOpenEditor={noop} onOpenApproval={noop} onOpenFile={noop}
-      repoInfo={null} config={config} active locked={false} pendingRequest={false} publishing={false} publicationFailed={false}
+    {(!serial || selected) && <GraphWorkbench {...workbenchDefaults} state={state} routeType={serial ? "serial" : "graph"} selected={serial ? "" : selected} setSelected={setSelected}
+      effectiveMessages={[]} isPlanning={false}
+      onAddManualNode={async () => true}
+      config={config} active locked={false} pendingRequest={false} publishing={false} publicationFailed={false}
       nodes={[]} edges={[]} nodeTypes={{}} edgeTypes={{}} tokens={tokens} />}
   </div>;
 }
@@ -469,16 +470,15 @@ function PlannerScrollRestoreFixture() {
   const [width, setWidth] = useState("100%");
   audit.selectPlannerScrollView = setSelected;
   audit.setPlannerScrollWidth = setWidth;
-  const state = { ...emptySnapshot, runId: "scroll-run", config, planType: "graph", phase: "completed", approved: true,
+  const state: Snapshot = { ...emptySnapshot, runId: "scroll-run", config, planType: "graph", phase: "completed", approved: true,
     planningId: "scroll-plan", originalGoal: "Planner scroll goal", graph: { nodes: [{ id: "worker", task: "Worker" }], edges: [] },
-    nodes: { worker: { status: "completed", revision: 0, instruction: "", error: null } },
-    events: [{ type: "created", sequence: 1, timestamp: 1, planning_id: "scroll-plan" }] } as Snapshot;
-  const noop = () => {};
+    nodes: { worker: { status: "completed", revision: 0, head: null, instruction: "", error: null } },
+    events: [{ type: "created", sequence: 1, timestamp: 1, planning_id: "scroll-plan" }] };
   return <div style={{ height: "calc(100vh - 64px)", width, display: "flex" }}>
-    <GraphWorkbench state={state} routeType="graph" selected={selected} setSelected={setSelected} selectedMergerId="" setSelectedMergerId={noop}
-      effectiveMessages={[]} isPlanning={false} plannerStream={{ items: [] }} onSendMessage={noop} onRequestConfirmation={noop}
-      onControl={noop} onAddManualNode={async () => true} onOpenEditor={noop} onOpenApproval={noop} onOpenFile={noop}
-      repoInfo={null} config={config} active={false} locked={false} pendingRequest={false} publishing={false} publicationFailed={false}
+    <GraphWorkbench {...workbenchDefaults} state={state} routeType="graph" selected={selected} setSelected={setSelected}
+      effectiveMessages={[]} isPlanning={false}
+      onAddManualNode={async () => true}
+      config={config} active={false} locked={false} pendingRequest={false} publishing={false} publicationFailed={false}
       nodes={[]} edges={[]} nodeTypes={{}} edgeTypes={{}} tokens={tokens} />
   </div>;
 }
@@ -491,16 +491,15 @@ function UnrunNodeFixture() {
   audit.startNode = () => setStarted(true);
   audit.growTask = () => setLines(previous => previous + 20);
   const output = JSON.stringify({ type: "message_end", message: { role: "assistant", content: [{ type: "text", text: "FIRST_EXECUTION_OUTPUT" }] } }) + "\n";
-  const state = { ...emptySnapshot, runId: "unrun-node", config, phase: "paused", paused: true, approved: true, planType: "graph",
+  const state: Snapshot = { ...emptySnapshot, runId: "unrun-node", config, phase: "paused", paused: true, approved: true, planType: "graph",
     originalGoal: "Unrun node regression", graph: { nodes: [{ id: "worker", task: Array.from({ length: lines }, (_, index) => `Task paragraph ${index}\n\n`).join("") }], edges: [] },
-    nodes: { worker: { status: started ? "completed" : "waiting", revision: 0, instruction: "", error: null } },
-    executions: started ? [{ id: "first-execution", node: "worker", status: "completed", revision: 0, attempt: 1, output,
-      startedAt: 1, completedAt: 2, sessionId: "first-session", worktree: "/mock", before: "", after: "" }] : [] } as Snapshot;
-  const noop = () => {};
+    nodes: { worker: { status: started ? "completed" : "waiting", revision: 0, head: null, instruction: "", error: null } },
+    executions: started ? [executionFixture({ id: "first-execution", node: "worker", status: "completed", revision: 0, attempt: 1, output,
+      startedAt: 1, completedAt: 2, sessionId: "first-session", worktree: "/mock", before: "", after: "" })] : [] };
   return <div style={{ height: "calc(100vh - 64px)", display: "flex" }}>
-    <GraphWorkbench state={state} routeType="graph" selected={selected} setSelected={setSelected} selectedMergerId="" setSelectedMergerId={noop}
-      effectiveMessages={[]} isPlanning={false} plannerStream={{ items: [] }} onSendMessage={noop} onRequestConfirmation={noop}
-      onControl={noop} onOpenEditor={noop} onOpenApproval={noop} onOpenFile={noop} repoInfo={null} config={config}
+    <GraphWorkbench {...workbenchDefaults} state={state} routeType="graph" selected={selected} setSelected={setSelected}
+      effectiveMessages={[]} isPlanning={false}
+      config={config}
       active={false} locked={false} pendingRequest={false} publishing={false} publicationFailed={false}
       nodes={[]} edges={[]} nodeTypes={{}} edgeTypes={{}} tokens={tokens} />
   </div>;
@@ -510,7 +509,7 @@ function PollingFixture() {
   const [snapshot, setSnapshot, store] = useSnapshotState({ ...emptySnapshot, config, runId: "view", phase: "running", originalGoal: "Initial", graph: emptyGraph });
   const [ids, setIds] = useState(["broken", "background", "view"]);
   const observe = useCallback((next: Snapshot) => {
-    (audit.observed ??= []).push(next.runId);
+    audit.observed.push(next.runId);
   }, []);
   React.useEffect(() => store.onCommit(observe), [store, observe]);
   useSnapshotPolling(store, ids, snapshot.runId, snapshot.phase);
@@ -620,12 +619,12 @@ function TimeTookFixture() {
   const [clock, setClock] = useState({ running: false, startedAt: 0, id: "first" });
   audit.start = (startedAt: number, id = "first") => setClock({ running: true, startedAt, id });
   audit.finish = () => setClock(previous => ({ ...previous, running: false }));
-  const execution: Execution | undefined = clock.startedAt ? {
+  const execution = clock.startedAt ? executionFixture({
     id: clock.id, node: "worker", revision: 0, attempt: 1,
     sessionId: "session", worktree: "/a", before: "", after: "", output: "",
     status: clock.running ? "running" : "completed", startedAt: clock.startedAt,
     completedAt: clock.running ? null : clock.startedAt + 3500,
-  } : undefined;
+  }) : undefined;
   return <>
     <output data-execution-time><ExecutionTimeTookText execution={execution} /></output>
     <output data-planner-time><PlannerTimeTookText isPlanning={clock.running}

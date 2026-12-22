@@ -1,9 +1,9 @@
 // One admission order per session. No access to the lanes, jobs,
 // tool runners or retries. The session owner supplies their lifecycle callbacks.
 import { AsyncLocalStorage } from 'node:async_hooks';
-import { bindPiQueue, contentText, type AgentSession } from './pi-compat.ts';
+import type { AgentSession } from './pi-compat.ts';
 import { decodeMailboxFrame, type MailboxAction, type MailboxInput } from './rpc-prompt.ts';
-import { bindQueueAccess, type QueueIdentity, type UserMessage } from './queue-access.ts';
+import { bindQueueAccess, type PiQueue, type QueueIdentity, type UserMessage } from './queue-access.ts';
 import { bundledGoalRail, goalTask } from './goal.ts';
 import type { InputAdmission } from './session-startup.ts';
 
@@ -79,7 +79,7 @@ function orderRpcInputs(admission: InputAdmission) {
   };
 }
 
-export function bindSessionQueue(session: AgentSession, policy: QueuePolicy) {
+export function bindSessionQueue(session: AgentSession, pi: PiQueue, policy: QueuePolicy) {
   // During agent_settled Pi re-enters the public method with the options
   // it received. Give each submission a private copy, even if the caller
   // reuses an options object or supplies none.
@@ -92,7 +92,7 @@ export function bindSessionQueue(session: AgentSession, policy: QueuePolicy) {
 
   const { agent } = session;
   const { admission } = policy;
-  const queue = bindQueueAccess(session, { bindPiQueue, contentText }, {
+  const queue = bindQueueAccess(session, pi, {
     admission, enabled: () => !!policy.transport(), isRpc: policy.isRpc,
     posted(message) {
       const input = queueInput.getStore();

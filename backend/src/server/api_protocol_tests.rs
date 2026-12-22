@@ -401,12 +401,17 @@ fn browser_poll_late_output_recomputes_run_and_node_recovery_hints() {
         runtime.state.phase = "needs_attention".into();
         runtime.state.graph.nodes.push(Node { isolated_workspace: None, id: "task".into(), task: "test".into() });
         runtime.state.nodes.insert("task".into(), NodeState {
-            status: "blocked".into(),
-            error: Some("Workspace composition blocked: Merger failed: conflict".into()),
+            status: "failed".into(),
             ..Default::default()
         });
         runtime.state.executions.push(poll_execution("exec", "task", "failed"));
-        runtime.state.mergers.push(poll_execution("merge", "merge:task", "failed"));
+        runtime.state.mergers.push(poll_execution("merge", "merge:task", "running"));
+        runtime.emit(EventKind::MergerFailed {
+            execution_id: "merge".into(),
+            error: "conflict".into(),
+            output_bytes: 0,
+            metrics: None,
+        }).unwrap();
     }
     let poll = |version: &serde_json::Value| dispatch(&service, "snapshot_if_changed",
         json!({"detail":"metadata", "delta":true, "version":version})).unwrap();
@@ -880,8 +885,17 @@ fn ambient_hook_sidebar_includes_writers_without_granting_delivery_access() {
     assert_eq!(list(other.path()), json!([]));
     let db = rusqlite::Connection::open(data.path().join("ambient-hooks.sqlite")).unwrap();
     assert_eq!(db.query_row("SELECT count(*) FROM hook_runs", [], |r| r.get::<_,i64>(0)).unwrap(),0);
-    db.execute("INSERT INTO hook_runs VALUES (?1,'new-direct','CI')",
+    db.execute("INSERT INTO hook_runs(project,run_id,name) VALUES (?1,'new-direct','CI')",
         [crate::path_identity::path_key(repo)]).unwrap();
+    let sidebar = || ambient_hooks::runs(
+        &json!({"repository":repo,"includeAvailability":true}), &service,
+    ).unwrap()["runs"].clone();
+    // Binding alone doesn't move the author. Once woken it has one dated card.
+    assert_eq!(sidebar(), json!([{"runId":"earlier-direct","name":"Ambient Hook"},
+                                 {"runId":"new-direct","name":"Ambient Hook"}]));
+    db.execute("UPDATE hook_runs SET last_wake_at=12345 WHERE run_id='new-direct'", []).unwrap();
+    assert_eq!(sidebar(), json!([{"runId":"earlier-direct","name":"Ambient Hook"},
+                                 {"runId":"new-direct","name":"CI","lastWakeAt":12345}]));
     store.delete_run("earlier-direct").unwrap();
     assert_eq!(list(repo),json!([{"runId":"new-direct","name":"CI"}]));
     fs::write(path, "{}").unwrap();
@@ -1304,6 +1318,8 @@ process.exitCode = event.payload.exitCode || 0;"#,
         |repo| post("/api/ambient_hook_runs", "", &json!({"repository":repo})).1["result"].clone();
     assert_eq!(runs(repo), json!([{"runId":id,"name":"CI"}]));
     assert_eq!(runs(other.path()), json!([]));
+    let sidebar = post("/api/ambient_hook_runs", "", &json!({"repository":repo,"includeAvailability":true})).1;
+    assert!(sidebar["result"]["runs"][0]["lastWakeAt"].as_u64().unwrap() > 0);
 
     // Script-only deliveries use the same receipts, but do not allocate/continue a Run.
     let script_manifest = destination(repo);

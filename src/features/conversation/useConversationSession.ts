@@ -6,17 +6,24 @@ import { ComposerDrafts, RunComposerDrafts } from "../../services/composerDrafts
 import { clearLandingDraft, LandingGoal, landingDraftKey, openLandingDraft } from "../../services/landingDraft";
 import { isTauriDesktop } from "../../services/desktopPlatform";
 import { initialPlannerStream } from "../../services/plannerStream";
-import { runtimeService } from "../../services/runtime";
+import { conversationApi } from "../../services/backend/conversation";
 import { workspaceKey } from "../../services/workspaceConversations";
 import { emptySnapshot, type ChatMessage, type PlanningSummary, type Snapshot } from "../../types";
 import { parseMessageAttachmentsAndText } from "../../utils/attachmentUtils";
 import type { PlannerSession } from "../planner/usePlannerSession";
-import type { RunOperations } from "./useRunOperations";
+import type { RunForeground } from "../../hooks/useRunForeground";
+import type { RunContext } from "./application/runPublication";
+
+interface SessionInputs extends RunContext {
+  foreground: Pick<RunForeground, "runNavigation" | "retire" | "setError">;
+  closeDialogs: () => void;
+}
 
 /** Owns transient turns, editor state and drafts across navigation. */
-export function useConversationSession(state: Snapshot, operations: RunOperations, planner: PlannerSession,
+export function useConversationSession(state: Snapshot, inputs: SessionInputs, planner: PlannerSession,
   dataPath: string) {
-  const { index, config, snapshots, runNavigation, setError } = operations;
+  const { index, config, snapshots, foreground, closeDialogs } = inputs;
+  const { runNavigation, setError } = foreground;
   const { goal, setGoal, setSelected, recoveredPlanning, plannerRunId, stream, setPlannerStream, setRouteType, setPlanMode } = planner;
   const setState = snapshots.updateView;
   const workbenchIdentityRef = useRef({ runId: "", key: "initial" });
@@ -151,7 +158,8 @@ export function useConversationSession(state: Snapshot, operations: RunOperation
   const detachForeground = (repository: string) => {
     const runId = plannerRunId || state.runId;
     if (runId && !snapshots.isDeleted(runId) && sessionEntries.length) messagesByRunRef.current.set(runId, sessionEntries);
-    operations.leave();
+    foreground.retire();
+    closeDialogs();
     return planner.detach(repository);
   };
 
@@ -196,7 +204,7 @@ export function useConversationSession(state: Snapshot, operations: RunOperation
       const draftKey = ComposerDrafts.extensionKey(key, mode);
       const instance = drafts.extensionDraftIds.get(draftKey);
       drafts.extensionDraftIds.delete(draftKey);
-      if (instance) void runtimeService.extensionCommand({ operation: "release", repository, instance }).catch(() => {});
+      if (instance) void conversationApi.extensionCommand({ operation: "release", repository, instance }).catch(() => {});
     }
   };
 

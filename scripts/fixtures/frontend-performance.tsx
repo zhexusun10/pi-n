@@ -1,4 +1,5 @@
 import React, { Profiler, useCallback, useEffect, useState } from "react";
+import { executionFixture } from "./execution";
 import { createRoot } from "react-dom/client";
 import { VirtualizedTranscript } from "../../src/components/VirtualizedTranscript";
 import { UnwindowedTranscript } from "./unwindowed-transcript";
@@ -10,7 +11,7 @@ import { useGraphElements } from "../../src/hooks/useGraphElements";
 import { useStableCallback } from "../../src/hooks/useStableCallback";
 import { useSnapshotPolling } from "../../src/hooks/useSnapshotPolling";
 import { RunSnapshotStore } from "../../src/services/runSnapshotStore";
-import { runtimeService } from "../../src/services/runtime";
+import { runQueries } from "../../src/services/backend/runs";
 import { defaultConfig, emptySnapshot, type ChatMessage, type Execution, type Snapshot, type TranscriptItem } from "../../src/types";
 import { useSelectedNodeState } from "../../src/components/views/workbench/useSelectedNodeState";
 import { indexExecutionEvents } from "../../src/services/executionIndex";
@@ -18,7 +19,13 @@ import "../../src/styles.css";
 import "../../src/styles-planning.css";
 import "../../src/styles-workbench.css";
 
-const audit = ((window as any).performanceAudit = { commits: 0, edits: [], resized: [], renders: [] });
+const audit: Record<string, unknown> & {
+  commits: number;
+  edits: { text: string; replacement: string }[];
+  resized: (boolean | undefined)[];
+  renders: { phase: string; duration: number }[];
+} = { commits: 0, edits: [], resized: [], renders: [] };
+Object.assign(window, { performanceAudit: audit });
 const count = 800;
 const tools: TranscriptItem[] = Array.from({ length: count }, (_, index) => ({
   id: `tool-${index}`, type: "tool_call", toolName: "bash", toolCallId: `tool-${index}`,
@@ -77,25 +84,27 @@ function FrameFixture() {
 const initial: Snapshot = { ...emptySnapshot, runId: "projection", phase: "running",
   originalGoal: "projection", graph: { nodes: [{ id: "a", task: "a" }, { id: "b", task: "b" }], edges: [{ from: "a", to: "b", feedback: false }] },
   nodes: { a: { status: "running", revision: 0, head: null, instruction: "", error: null } },
-  executions: [{ id: "execution", node: "a", status: "running", output: "", outputBytes: 0, worktree: "/mock" } as Execution] };
+  executions: [executionFixture({ id: "execution", node: "a", status: "running", completedAt: null, worktree: "/mock" })] };
 function ProjectionFixture() {
   const [snapshot, setSnapshot] = useSnapshotState(initial);
   const [selected, setSelected] = useState("");
   const [newEdges] = useState(new Set<string>());
   const projection = useGraphElements(snapshot, selected, newEdges);
+  const last = React.useRef<{ snapshot: Snapshot; projection: typeof projection }>(null);
   audit.updateBytes = () => setSnapshot(previous => {
     const next = structuredClone(previous); next.executions[0].outputBytes!++; return next;
   });
   audit.select = setSelected;
   useEffect(() => {
-    if (audit.previousProjection) audit.sharing = {
-      graph: audit.previousSnapshot.graph === snapshot.graph,
-      nodes: audit.previousProjection.nodes === projection.nodes,
-      edges: audit.previousProjection.edges === projection.edges,
-      first: audit.previousProjection.nodes[0] === projection.nodes[0],
-      second: audit.previousProjection.nodes[1] === projection.nodes[1],
+    const previous = last.current;
+    if (previous) audit.sharing = {
+      graph: previous.snapshot.graph === snapshot.graph,
+      nodes: previous.projection.nodes === projection.nodes,
+      edges: previous.projection.edges === projection.edges,
+      first: previous.projection.nodes[0] === projection.nodes[0],
+      second: previous.projection.nodes[1] === projection.nodes[1],
     };
-    audit.previousProjection = projection; audit.previousSnapshot = snapshot;
+    last.current = { projection, snapshot };
   });
   return <output data-projection>{snapshot.executions[0].outputBytes}:{selected}</output>;
 }
@@ -103,32 +112,35 @@ function MessageProjectionFixture() {
   const [state, setState] = useSnapshotState({ ...initial, events: [
     { sequence: 1, timestamp: 1, type: "steered", node: "a", execution_id: "execution", instruction: "keep" },
   ] });
-  const index = React.useMemo(() => indexExecutionEvents(state.events), [state.events]);
+  const index = React.useMemo(() => indexExecutionEvents(state), [state.events, state.deliveryFacts]);
   const [stable] = useState(() => ({ effectiveMessages: [] }));
   const { nodeTurns, execution } = useSelectedNodeState({ ...stable, state, index, selected: "a", selectedMergerId: "",
     attemptId: "", pendingRequest: false, compactingAttempts: {}, config: defaultConfig, envOverrides: {} });
   audit.message = nodeTurns[0]?.steerMessages?.[0];
+  audit.updateDelivery = (withdrawnSequences: number[]) => setState(previous => ({
+    ...previous, deliveryFacts: { withdrawnSequences, queueOwners: [] },
+  }));
   audit.updateAttempt = (patch: Partial<Execution>) => setState(previous => ({
     ...previous, executions: [{ ...previous.executions[0], ...patch }],
   }));
   return <output data-node-message>{execution?.id}:{execution?.outputBytes}</output>;
 }
 function LogFixture() {
-  return <ExecutionTranscript runId="log-run" execution={{ id: "log-exec", status: "running", output: "", outputBytes: 100 } as Execution} />;
+  return <ExecutionTranscript runId="log-run" execution={executionFixture({ id: "log-exec", status: "running", completedAt: null, outputBytes: 100 })} />;
 }
 function PollingRetryFixture() {
   const [store] = useState(() => new RunSnapshotStore({ ...emptySnapshot, runId: "retry", phase: "running" }));
   const [ids] = useState(["retry", "healthy"]);
   useEffect(() => {
-    const original = runtimeService.snapshotIfChanged;
+    const original = runQueries.snapshotIfChanged;
     const calls: Record<string, number> = {};
     Object.assign(audit, { calls, wake: () => { store.push("retry"); store.push("healthy"); } });
-    runtimeService.snapshotIfChanged = async (_version, _signal, id) => {
+    runQueries.snapshotIfChanged = async (_version, _signal, id) => {
       calls[id!] = (calls[id!] ?? 0) + 1;
       if (id === "retry") throw new Error("temporary failure");
-      return { version: "healthy", snapshot: { ...emptySnapshot, runId: id!, phase: "running" } };
+      return { version: "healthy", activity: [], snapshot: { ...emptySnapshot, runId: id!, phase: "running" } };
     };
-    return () => { runtimeService.snapshotIfChanged = original; };
+    return () => { runQueries.snapshotIfChanged = original; };
   }, [store]);
   useSnapshotPolling(store, ids, "retry", "running");
   return <output>Polling retry</output>;

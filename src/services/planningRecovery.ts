@@ -1,5 +1,6 @@
 import type { PlanningSummary, Snapshot } from "../types";
 import { plannerLogEnd, type PlannerBranch } from "../lib/plannerHistory";
+import type { PlannerQueries } from "./runQueries";
 import type { PlannerQueue } from "./composerDrafts";
 import type { PlannerStreamState } from "./plannerStream";
 import { workspaceKey } from "./workspaceConversations";
@@ -128,14 +129,11 @@ export function recoveredPlanningForDisplay(
 }
 
 type Scope = { repository?: string; generation: number };
-type Service = {
-  listPlannings(repository?: string): Promise<PlanningSummary[]>;
-  getPlanning(id: string): Promise<PlanningSummary>;
-};
+type PlanningRecoverySource = Pick<PlannerQueries, "listPlannings" | "getPlanning">;
 
 // One owner for restoration and live terminal results. Invalidate synchronously,
 // before a picker, repository lookup, or new planning request can yield.
-export function createPlanningRecovery(service: Service, publish: (summary: PlanningSummary | null) => void) {
+export function createPlanningRecovery(service: PlanningRecoverySource, publish: (summary: PlanningSummary | null) => void) {
   let generation = 0;
   let request = 0;
   const current = (scope: Scope) => scope.generation === generation;

@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import fs, { mkdtempSync, readFileSync, writeFileSync, rmSync, chmodSync, symlinkSync, mkdirSync, realpathSync, readdirSync } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
+import { Type, type Static } from "typebox";
 import { Value } from "typebox/value";
 import { tmpdir } from "node:os";
 import { basename, dirname, resolve, join } from "node:path";
@@ -9,11 +10,11 @@ import { loadExtensions } from "../pi/packages/coding-agent/src/core/extensions/
 import { buildSystemPrompt, normalizeBuildSystemPromptOptions } from "../pi/packages/coding-agent/src/core/system-prompt.ts";
 import {
   createBashToolDefinition, createReadToolDefinition, createWriteToolDefinition, createEditToolDefinition,
-  DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, formatSize, type ExtensionContext,
+  DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, formatSize, type ExtensionToolContext, type ToolDefinition,
 } from "../pi/packages/coding-agent/src/index.ts";
 import { convertResponsesTools } from "../pi/packages/ai/src/api/openai-responses-shared.ts";
-import { validateToolArguments } from "../pi/packages/ai/src/index.ts";
-import { runToolCall } from "../pi/packages/agent/src/index.ts";
+import { validateToolArguments, type JsonObject, type TextContent } from "../pi/packages/ai/src/index.ts";
+import { runToolCall, type AgentToolResult } from "../pi/packages/agent/src/index.ts";
 import { plannerNodeEdits, plannerEdgeEdits } from "../src/lib/plannerGraphEdits.ts";
 import { applyPlannerNodeEditsToState, applyPlannerEdgeEditsToState, applyPlannerGraphEditsToState } from "../src/services/plannerStream.ts";
 
@@ -69,13 +70,40 @@ function itemTool(tools: Map<string, any>, kind: string): any {
   };
 }
 
-function assertOutputFile(response: any, kind: "edit_graph-result" | "graph-snapshot") {
+// Standalone tools have no parent session or nested dispatcher.
+function toolContext(sessionId: string): ExtensionToolContext {
+  return {
+    cwd: repository, tools: [], executeTool: async () => assert.fail("Unexpected nested tool"),
+    sessionManager: { getSessionId: () => sessionId, getSessionFile: () => undefined },
+  } as unknown as ExtensionToolContext;
+}
+
+function assertTextResult(result: AgentToolResult<unknown>): asserts result is AgentToolResult<unknown> & { content: [TextContent, ...unknown[]] } {
+  assert.equal(result.content[0]?.type, "text");
+  assert.equal(typeof result.content[0].text, "string");
+}
+
+function objectFields(value: unknown) {
+  assert.ok(value && typeof value === "object" && !Array.isArray(value), "Expected an object");
+  return value as Record<string, unknown>;
+}
+
+const reportSchema = Type.Object({
+  fullOutputPath: Type.String(),
+  truncation: Type.Object({
+    truncated: Type.Literal(true), truncatedBy: Type.String(), content: Type.String(),
+    firstLineExceedsLimit: Type.Boolean(), outputLines: Type.Number(), totalLines: Type.Number(),
+  }),
+});
+
+function assertOutputFile(response: AgentToolResult<unknown>, kind: "edit_graph-result" | "graph-snapshot"):
+    asserts response is AgentToolResult<Static<typeof reportSchema>> {
+  assert.ok(Value.Check(reportSchema, response.details));
   const path = response.details.fullOutputPath;
-  assert.equal(typeof path, "string");
   const extension = kind === "graph-snapshot" ? "json" : "txt";
   assert.match(basename(path), new RegExp(`^planner-${kind}-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\\.${extension}$`));
   assert.equal(dirname(resolve(path)), dirname(resolve(process.env.PI_N_GRAPH_PATH!)), "Output stays in the bound Planner directory");
-  const text = response.content.map((part: any) => part.text ?? "").join("\n");
+  const text = response.content.filter(part => part.type === "text").map(part => part.text).join("\n");
   const truncation = response.details.truncation;
   const fullText = readFileSync(path, "utf8");
   let notice: string;
@@ -140,6 +168,7 @@ try {
     }
     return loaded;
   }
+  const context = toolContext("planner-test");
   // Opt-in is independent of the retry budget. Recreate the extension in both
   // directions, as cold and prepared Planner launches do for each turn.
   for (const enabled of [undefined, "true", "false", "true", undefined]) {
@@ -168,7 +197,7 @@ try {
       { id: "a", task: "Build" }, { id: "b", task: "Review" },
     ], edges: [] }));
     const args = edgeTool.prepareArguments!({ from: "a", to: "b" }) as any;
-    const result = await edgeTool.execute("off", args, undefined, undefined, {} as ExtensionContext);
+    const result = await edgeTool.execute("off", args, undefined, undefined, context);
     assert.equal(graphResult(result).applied, true);
     assert.doesNotMatch(result.content[0].text, /feedback/i);
     assert.equal(JSON.parse(readFileSync(process.env.PI_N_GRAPH_PATH!, "utf8")).edges[0].feedback, false);
@@ -179,13 +208,14 @@ try {
     for (const withRoute of [false, true]) {
       legacy.edges = [{ from: "a", to: "b", feedback: false }, ...(withRoute ? [{ from: "b", to: "a", feedback: true }] : [])];
       writeFileSync(process.env.PI_N_GRAPH_PATH!, JSON.stringify(legacy));
-      const edited = await nodeTool.execute("off-node", edit, undefined, undefined, {} as ExtensionContext);
+      const edited = await nodeTool.execute("off-node", edit, undefined, undefined, context);
       assert.equal(graphResult(edited).applied, true);
       assert.doesNotMatch(edited.content[0].text, /feedback/i, "Legacy routes and marker warnings stay out of disabled tool projections");
       assert.deepEqual(JSON.parse(readFileSync(process.env.PI_N_GRAPH_PATH!, "utf8")).edges, legacy.edges, "Projection never rewrites committed legacy routes");
     }
-    const beforeRejected = readFileSync(process.env.PI_N_GRAPH_PATH!, "utf8");
-    const inspected = await tools.get("read_graph")!.definition.execute("off-read", {}, undefined, undefined, {} as ExtensionContext);
+    const beforeRejected: string = readFileSync(process.env.PI_N_GRAPH_PATH!, "utf8");
+    const inspected = await tools.get("read_graph")!.definition.execute("off-read", {}, undefined, undefined, context);
+    assertTextResult(inspected);
     assert.doesNotMatch(inspected.content[0].text, /"feedback"/,
       "Read must not expose the feedback field or retained feedback routes when Feedback is disabled");
     const inspectedGraph = JSON.parse(inspected.content[0].text);
@@ -198,21 +228,21 @@ try {
       "Edges returned by read_graph when Feedback is disabled must conform to edit_graph's disabled edge schema",
     );
     assert.equal(readFileSync(process.env.PI_N_GRAPH_PATH!, "utf8"), beforeRejected);
-    const rejected = await edgeTool.execute("off-remove-path", edgeTool.prepareArguments!({ from: "a", to: "b", delete: true }) as any, undefined, undefined, {} as ExtensionContext);
+    const rejected = await edgeTool.execute("off-remove-path", edgeTool.prepareArguments!({ from: "a", to: "b", delete: true }) as any, undefined, undefined, context);
     const rejectedBody = graphResult(rejected);
     assert.equal(rejectedBody.applied, false);
     assert.equal(rejected.isError, true);
-    assert.deepEqual(rejected.details.diagnosticCodes, ["E207"]);
+    assert.deepEqual(objectFields(rejected.details).diagnosticCodes, ["E207"]);
     assert.match(rejectedBody.diagnostics[0], /Preserve the required path.*Graph IR editor/);
     assert.doesNotMatch(rejected.content[0].text, /feedback|<ACCEPT>/i, "Rejected edits must not reintroduce the disabled protocol");
     assert.equal(readFileSync(process.env.PI_N_GRAPH_PATH!, "utf8"), beforeRejected);
     // An ordinary replacement path is still actionable without editing a hidden route.
-    await nodeTool.execute("off-add-node", nodeTool.prepareArguments!({ id: "middle", task: "Intermediate work" }) as any, undefined, undefined, {} as ExtensionContext);
-    const addedPath = await edgeTool.execute("off-rewire", edgeTool.prepareArguments!({ from: "a", to: "middle" }) as any, undefined, undefined, {} as ExtensionContext);
+    await nodeTool.execute("off-add-node", nodeTool.prepareArguments!({ id: "middle", task: "Intermediate work" }) as any, undefined, undefined, context);
+    const addedPath = await edgeTool.execute("off-rewire", edgeTool.prepareArguments!({ from: "a", to: "middle" }) as any, undefined, undefined, context);
     assert.equal(graphResult(addedPath).applied, true);
     // Completing the indirect path automatically removes the now-redundant
     // direct edge while preserving the retained hidden feedback route.
-    const redundant = await edgeTool.execute("off-redundant", edgeTool.prepareArguments!({ from: "middle", to: "b" }) as any, undefined, undefined, {} as ExtensionContext);
+    const redundant = await edgeTool.execute("off-redundant", edgeTool.prepareArguments!({ from: "middle", to: "b" }) as any, undefined, undefined, context);
     assert.equal(graphResult(redundant).applied, true);
     assert.equal(redundant.isError, undefined);
     assert.deepEqual(graphResult(redundant).notes, [
@@ -222,8 +252,8 @@ try {
     assert.doesNotMatch(redundant.content[0].text, /feedback/i);
     assert.ok(JSON.parse(readFileSync(process.env.PI_N_GRAPH_PATH!, "utf8")).edges.some((edge: any) => edge.feedback && edge.from === "b" && edge.to === "a"));
     assert.ok(!JSON.parse(readFileSync(process.env.PI_N_GRAPH_PATH!, "utf8")).edges.some((edge: any) => !edge.feedback && edge.from === "a" && edge.to === "b"));
-    const valid = readFileSync(process.env.PI_N_GRAPH_PATH!, "utf8");
-    const unnecessary = await edgeTool.execute("off-unnecessary", { from: "a", to: "b" }, undefined, undefined, {} as ExtensionContext);
+    const valid: string = readFileSync(process.env.PI_N_GRAPH_PATH!, "utf8");
+    const unnecessary = await edgeTool.execute("off-unnecessary", { from: "a", to: "b" }, undefined, undefined, context);
     assert.equal(unnecessary.isError, undefined);
     assert.equal(graphResult(unnecessary).applied, true);
     assert.match(graphResult(unnecessary).text, /automatically removed/i);
@@ -235,12 +265,12 @@ try {
     assert.equal(readFileSync(process.env.PI_N_GRAPH_PATH!, "utf8"), valid);
     // Retained hidden feedback routes cannot be silently deleted or overwritten
     // by ordinary edge edits when Feedback is disabled.
-    const deleteHidden = await edgeTool.execute("off-delete-hidden", edgeTool.prepareArguments!({ from: "b", to: "a", delete: true }) as any, undefined, undefined, {} as ExtensionContext);
+    const deleteHidden = await edgeTool.execute("off-delete-hidden", edgeTool.prepareArguments!({ from: "b", to: "a", delete: true }) as any, undefined, undefined, context);
     assert.equal(deleteHidden.isError, true);
     assert.deepEqual(deleteHidden.details.diagnosticCodes, ["not-found"]);
     assert.doesNotMatch(deleteHidden.content[0].text, /feedback/i);
     assert.equal(readFileSync(process.env.PI_N_GRAPH_PATH!, "utf8"), valid);
-    const overwriteHidden = await edgeTool.execute("off-overwrite-hidden", edgeTool.prepareArguments!({ from: "b", to: "a" }) as any, undefined, undefined, {} as ExtensionContext);
+    const overwriteHidden = await edgeTool.execute("off-overwrite-hidden", edgeTool.prepareArguments!({ from: "b", to: "a" }) as any, undefined, undefined, context);
     assert.equal(overwriteHidden.isError, true);
     assert.deepEqual(overwriteHidden.details.diagnosticCodes, ["retained-constraint"]);
     assert.doesNotMatch(overwriteHidden.content[0].text, /feedback/i);
@@ -248,12 +278,12 @@ try {
     const invalid = JSON.parse(valid);
     invalid.edges.push({ from: "b", to: "middle", feedback: true });
     writeFileSync(process.env.PI_N_GRAPH_PATH!, JSON.stringify(invalid));
-    const multiple = await nodeTool.execute("off-multiple", edit, undefined, undefined, {} as ExtensionContext);
+    const multiple = await nodeTool.execute("off-multiple", edit, undefined, undefined, context);
     assert.equal(graphResult(multiple).applied, false);
     assert.ok(multiple.details.diagnosticCodes.includes("E208"));
     assert.doesNotMatch(multiple.content[0].text, /feedback/i);
     writeFileSync(process.env.PI_N_GRAPH_PATH!, valid);
-    const deleted = await nodeTool.execute("off-delete", nodeTool.prepareArguments!({ id: "a", delete: true }) as any, undefined, undefined, {} as ExtensionContext);
+    const deleted = await nodeTool.execute("off-delete", nodeTool.prepareArguments!({ id: "a", delete: true }) as any, undefined, undefined, context);
     assert.doesNotMatch(deleted.content[0].text, /feedback/i);
   }
   process.env.PI_N_FEEDBACK_ENABLED = "true";
@@ -274,6 +304,18 @@ try {
   // Keep edge direction and feedback continuation explicit; the bundled prompt
   // owns dependency-workspace merging, and diagnostics own repair recipes.
   const editTool = extension.tools.get("edit_graph")!.definition;
+  const parameters = editTool.parameters;
+  assert.ok(Type.IsObject(parameters));
+  const editItem = (key: string) => {
+    const array = parameters.properties[key];
+    assert.ok(Type.IsArray(array) && Type.IsObject(array.items));
+    return array.items;
+  };
+  const nodeDescription = (key: string) => {
+    const description = objectFields(editItem("nodes").properties[key]).description;
+    assert.ok(typeof description === "string");
+    return description;
+  };
   const edgeDescription = editTool.description;
   assert.match(edgeDescription, /Only one edge per ordered pair/);
   assert.match(edgeDescription, /For dependencies, `to` waits for `from` to finish/);
@@ -289,7 +331,7 @@ try {
   assert.match(edgeDescription, /List each node ID and ordered pair once/);
   assert.match(edgeDescription, /Edges may reference nodes created in the same batch/);
   assert.doesNotMatch(edgeDescription, /missing node or edge|published node|cycles are rejected|redundant direct dependencies|batch is committed/i);
-  assert.match(editTool.parameters.properties.nodes.items.properties.task.description, /Complete non-empty task.*required unless deleting/);
+  assert.match(nodeDescription("task"), /Complete non-empty task.*required unless deleting/);
   assert.equal(editTool.executionMode, "sequential");
   assert.equal(extension.handlers.has("tool_result"), false, "Rejections use the result's own isError, not a result hook");
   // Graph tools describe their contract without prescribing an editing workflow.
@@ -313,18 +355,18 @@ try {
   assert.doesNotMatch(buildSystemPrompt({ ...graphPromptOptions, customPrompt: "User-owned Planner instructions" }), /Supply the complete task|Create nodes before/,
     "Pi does not inject tool guidelines into user-owned custom prompts");
   assert.doesNotMatch(edgeDescription, /->|maxFeedback|retry budget|reviewer|ignored|non-Git|drain|fork/i);
-  const context = { cwd: repository, sessionManager: { getSessionId: () => "planner-test", getSessionFile: () => undefined } } as unknown as ExtensionContext;
   async function call(name: string, parameters: Record<string, unknown>, callId = "test") {
     if (name === "node" || name === "edge") {
       parameters = graphInput(name, parameters);
       name = "edit_graph";
     }
     const tool = (extension.tools.get(name) ?? loaded.extensions[1].tools.get(name))!.definition;
-    const prepared = tool.prepareArguments ? tool.prepareArguments(parameters) as Record<string, unknown> : parameters;
-    const args = validateToolArguments(tool, { type: "toolCall", id: callId, name, arguments: prepared });
+    const prepared = tool.prepareArguments ? tool.prepareArguments(parameters) : parameters;
+    const args = validateToolArguments(tool, { type: "toolCall", id: callId, name, arguments: prepared as JsonObject });
     const before = name === "edit_graph"
       ? JSON.parse(readFileSync(process.env.PI_N_GRAPH_PATH!, "utf8")) : undefined;
     const response = await tool.execute(callId, args, undefined, undefined, context);
+    assertTextResult(response);
     if (name === "read_graph" || name === "edit_graph") {
       if (response.isError) assert.equal(response.structuredContent, undefined, "Failed edits must reject in Code Mode");
       else assert.ok(Value.Check(tool.outputSchema!, response.structuredContent), name + " must satisfy its output schema");
@@ -352,10 +394,10 @@ try {
   assert.doesNotMatch(readWire.description, /truncat|full snapshot|full output/i,
     "Overflow guidance belongs to truncated results, not the standing tool description");
   assert.doesNotMatch(bundledPrompt, /read_graph|in_source/, "Graph inspection belongs to the tool description, not the system prompt");
-  assert.match(bundledPrompt, /Dependency edges pass file changes from completed upstream nodes/);
+  assert.ok(bundledPrompt.includes("Dependency edges make completed upstream nodes' workspace results available to downstream nodes, not their IDs, tasks, or conversations."));
   assert.match(bundledPrompt, /Prefer shared workspaces.*ongoing changes\. Use isolated workspaces.*independent execution is desirable\./);
   assert.doesNotMatch(bundledPrompt, /isolatedWorkspace|forces shared|forces private/);
-  assert.match(editTool.parameters.properties.nodes.items.properties.isolatedWorkspace.description, /true for an isolated workspace, false to share the source workspace\./);
+  assert.match(nodeDescription("isolatedWorkspace"), /true for an isolated workspace, false to share the source workspace\./);
   assert.match(bundledPrompt, /results of nodes marked completed are integrated into the source workspace/);
   assert.match(readWire.description, /Returns edges and each node's ID and status by default/);
   assert.match(readWire.description, /Use node_id to read one node's full task and status instead/);
@@ -414,10 +456,12 @@ try {
     process.chdir(root);
     try {
       const sameBinding = await readTool.execute("moved", {}, undefined, undefined, { ...context, cwd: root });
+      assertTextResult(sameBinding);
       assert.deepEqual(JSON.parse(sameBinding.content[0].text), graphReadView(candidate));
       const next = await loadExtensions([join(source, "backend/resources/planner.ts")], root);
       assert.deepEqual(next.errors, []);
       const rebound = await next.extensions[0].tools.get("read_graph")!.definition.execute("resumed", {}, undefined, undefined, context);
+      assertTextResult(rebound);
       assert.equal(rebound.content[0].text, "The graph is currently empty.");
     } finally {
       process.env.PI_N_GRAPH_PATH = savedPath;
@@ -456,6 +500,7 @@ try {
     const bytes = JSON.stringify(candidate);
     writeFileSync(process.env.PI_N_GRAPH_PATH!, bytes);
     const response = await call("read_graph", nodeId === undefined ? {} : { node_id: nodeId });
+    assertOutputFile(response, "graph-snapshot");
     assert.equal(response.details.truncation.truncatedBy, truncatedBy);
     assert.ok(response.details.truncation.outputLines <= DEFAULT_MAX_LINES);
     assert.ok(Buffer.byteLength(response.content[0].text) < DEFAULT_MAX_BYTES + 1024);
@@ -468,7 +513,6 @@ try {
     assert.deepEqual(fullSnapshot, nodeId === undefined
       ? graphReadView(candidate)
       : { status: "waiting", task: nodes[0].task });
-    assertOutputFile(response, "graph-snapshot");
     assert.equal(readFileSync(process.env.PI_N_GRAPH_PATH!, "utf8"), bytes);
     const fileRead = await call("read", { path: outputPath, offset: 1, limit: 4 });
     assert.match(fileRead.content[0].text, nodeId === undefined ? /"id"/ : /"status"/);
@@ -533,6 +577,7 @@ try {
     warningRevision();
     const longWarning = await node({ id: "focus", task: "PRIVATE_SHARED_TASK" });
     assert.equal(graphResult(longWarning).applied, true);
+    assertOutputFile(longWarning, "edit_graph-result");
     assert.equal(longWarning.details.truncation.truncatedBy, "lines");
     assert.match(longWarning.content[0].text, /Current draft will invalidate and rerun 1 finished node/);
     assert.ok(longWarning.content[0].text.indexOf("Current draft") < longWarning.content[0].text.indexOf("identical task text"));
@@ -543,8 +588,8 @@ try {
     warningRevision();
     const independent = await edge({ from: "n0", to: "n1" });
     const independentEdit = graphResult(independent);
-    assert.deepEqual(independent.structuredContent.warnings, independentEdit.warnings);
-    assert.equal(independent.structuredContent.rerun_count, 1);
+    assert.deepEqual(objectFields(independent.structuredContent).warnings, independentEdit.warnings);
+    assert.equal(objectFields(independent.structuredContent).rerun_count, 1);
     assert.equal(independentEdit.warnings.length, 1);
     assert.match(independentEdit.warnings[0], /Current draft will invalidate and rerun 1 finished node/);
     assert.doesNotMatch(independentEdit.text, /identical task text/);
@@ -576,7 +621,7 @@ try {
   assert.equal(graphResult(oversizedError).applied, false);
   assertOutputFile(oversizedError, "edit_graph-result");
   assert.notEqual(oversizedError.details.fullOutputPath, oversizedEdge.details.fullOutputPath, "Each call keeps its own output, including failures");
-  assert.deepEqual(oversizedError.details.diagnosticCodes, ["E204"]);
+  assert.deepEqual(objectFields(oversizedError.details).diagnosticCodes, ["E204"]);
   assert.match(oversizedError.content[0].text, /^Edit rejected\. The graph is unchanged\. Earlier successful edits remain\./);
   assert.match(oversizedError.content[0].text, /Unknown endpoint/);
   assert.ok(readFileSync(oversizedError.details.fullOutputPath, "utf8").includes(longId));
@@ -593,12 +638,12 @@ try {
     oversizedContext();
     const risky = await node({ id: longId, task: "Changed completed work" });
     assert.equal(graphResult(risky).applied, true);
+    assertOutputFile(risky, "edit_graph-result");
     assert.equal(risky.details.truncation.firstLineExceedsLimit, true);
-    assert.equal(risky.structuredContent.rerun_count, 2);
+    assert.equal(objectFields(risky.structuredContent).rerun_count, 2);
     assert.ok(JSON.stringify(risky.structuredContent).length < 2048, "Large IDs and warnings stay in the file");
     assert.match(risky.content[0].text, /^The edit succeeded\.\nWarning: Current draft will invalidate and rerun 2 finished nodes since /);
     assert.ok(risky.content[0].text.includes("Nodes with changed tasks use the new tasks; other affected nodes use their original tasks and the latest workspace after dependencies complete."), "Overflow retains the new-task versus original-task distinction");
-    assertOutputFile(risky, "edit_graph-result");
     const riskReport = readFileSync(risky.details.fullOutputPath, "utf8");
     assert.ok(riskReport.includes(longId));
     assert.match(riskReport, /Current draft will invalidate and rerun 2 finished nodes since:/);
@@ -612,6 +657,7 @@ try {
     oversizedContext();
     const restored = await node({ id: longId, task: "Long identity" });
     assert.equal(graphResult(restored).applied, true);
+    assertOutputFile(restored, "edit_graph-result");
     assert.equal(restored.details.truncation.firstLineExceedsLimit, true);
     assert.doesNotMatch(restored.content[0].text, /invalidate and rerun/, "Restoring the draft must not retain a stale risk header");
   } finally {
@@ -771,7 +817,7 @@ try {
     const tool = extension.tools.get(name)!.definition;
     let response: any;
     try {
-      const args = validateToolArguments(tool, { type: "toolCall", id, name, arguments: tool.prepareArguments!(raw) });
+      const args = validateToolArguments(tool, { type: "toolCall", id, name, arguments: tool.prepareArguments!(raw) as JsonObject });
       response = await tool.execute(id, args, undefined, undefined, context);
     } catch (error) {
       response = { content: [{ type: "text", text: String(error) }], details: {}, isError: true };
@@ -836,19 +882,19 @@ try {
   assert.equal(editWire.strict, true);
   assert.equal(editWire.description, editTool.description);
   assert.doesNotMatch(editTool.description, /Returns applied|topology|warnings|\bplan\b|executionBatches|dependencyLayers/);
-  assert.deepEqual(Object.keys(editTool.parameters.properties), ["nodes", "edges"]);
-  assert.deepEqual(editTool.parameters.required ?? [], []);
-  assert.equal(editTool.parameters.additionalProperties, false);
+  assert.deepEqual(Object.keys(parameters.properties), ["nodes", "edges"]);
+  assert.deepEqual(parameters.required ?? [], []);
+  assert.equal(objectFields(parameters).additionalProperties, false);
   assert.deepEqual(editWire.parameters.required, ["nodes", "edges"]);
   assert.equal(editWire.parameters.additionalProperties, false);
   for (const key of ["nodes", "edges"]) {
-    const item = editTool.parameters.properties[key].items;
+    const item = editItem(key);
     const wireArray = editWire.parameters.properties[key].anyOf.find((variant: any) => variant.type === "array");
     assert.ok(editWire.parameters.properties[key].anyOf.some((variant: any) => variant.type === "null"));
     const fields = key === "nodes" ? ["id", "task", "isolatedWorkspace", "delete"] : ["from", "to", "feedback", "delete"];
     assert.deepEqual(Object.keys(item.properties), fields);
     assert.deepEqual(item.required, key === "nodes" ? ["id"] : ["from", "to"]);
-    assert.equal(item.additionalProperties, false);
+    assert.equal(objectFields(item).additionalProperties, false);
     assert.deepEqual(wireArray.items.required, fields);
     assert.equal(wireArray.items.additionalProperties, false);
     for (const field of key === "nodes" ? ["task", "isolatedWorkspace", "delete"] : ["feedback", "delete"]) {
@@ -861,7 +907,7 @@ try {
     const tool = name === "node" || name === "edge" ? itemTool(extension.tools, name) : editTool;
     assert.equal(typeof tool.prepareArguments, "function", "edit_graph must normalize arguments");
     const prepared = tool.prepareArguments!(raw);
-    const args = validateToolArguments(tool, { type: "toolCall", id: "test-prepared", name, arguments: prepared as Record<string, unknown> });
+    const args = validateToolArguments(tool, { type: "toolCall", id: "test-prepared", name, arguments: prepared as JsonObject });
     return await tool.execute("test-prepared", args, undefined, undefined, context);
   }
   function captureError(fn: () => unknown): string {
@@ -1037,7 +1083,7 @@ try {
   const rejected = await edge({ from: "review", to: "build", feedback: false });
   assert.deepEqual(Object.keys(rejected), ["content", "details", "isError"]);
   assert.equal(rejected.isError, true);
-  assert.deepEqual(rejected.details.diagnosticCodes, ["E101"]);
+  assert.deepEqual(objectFields(rejected.details).diagnosticCodes, ["E101"]);
   assert.doesNotMatch(rejected.content[0].text, /E101/);
   const cycle = graphResult(rejected);
   assert.equal(cycle.applied, false);
@@ -1070,7 +1116,7 @@ try {
   const portableGraph = readFileSync(process.env.PI_N_GRAPH_PATH, "utf8");
   for (const task of [`Work at ${repository}.`, `Read ${repository}/sample.txt`]) {
     await node({ id: "build", task });
-    const savedTask = JSON.parse(readFileSync(process.env.PI_N_GRAPH_PATH, "utf8")).nodes.find((n: { id: string }) => n.id === "build").task;
+    const savedTask: string = JSON.parse(readFileSync(process.env.PI_N_GRAPH_PATH, "utf8")).nodes.find((n: { id: string }) => n.id === "build").task;
     assert.equal(savedTask, task, "Task content is not rewritten");
   }
   await node({ id: "build", task: "In your assigned worktree, update sample.txt and verify it." });
@@ -1091,7 +1137,7 @@ try {
   // target text is missing; it is reported before the compiler runs.
   const missingDelete = await edge({ from: "review", to: "build", delete: true });
   assert.equal(graphResult(missingDelete).applied, false);
-  assert.deepEqual(missingDelete.details.diagnosticCodes, ["not-found"]);
+  assert.deepEqual(objectFields(missingDelete.details).diagnosticCodes, ["not-found"]);
   assert.match(graphResult(missingDelete).text, /^Edge "review" → "build" does not exist; nothing to delete\.\nThe graph is unchanged\./);
   const missingNode = await node({ id: "ghost", delete: true });
   assert.equal(missingNode.isError, true);
@@ -1125,8 +1171,8 @@ try {
   const publishedExtension = publishedLoaded.extensions[0];
   const publishedCall = async (name: string, parameters: Record<string, unknown>) => {
     const tool = itemTool(publishedExtension.tools, name);
-    const prepared = tool.prepareArguments ? tool.prepareArguments(parameters) as Record<string, unknown> : parameters;
-    const args = validateToolArguments(tool, { type: "toolCall", id: "test-published", name, arguments: prepared });
+    const prepared = tool.prepareArguments ? tool.prepareArguments(parameters) : parameters;
+    const args = validateToolArguments(tool, { type: "toolCall", id: "test-published", name, arguments: prepared as JsonObject });
     return await tool.execute("test-published", args, undefined, undefined, context);
   };
   const publishedBefore = readFileSync(process.env.PI_N_GRAPH_PATH, "utf8");
@@ -1272,6 +1318,7 @@ fn main() {
     const [outcome, afterAbort] = await Promise.all([cancelled, abortStartedCompiler()]);
     assert.deepEqual(afterAbort, graphReadView(JSON.parse(batchSaved)));
     assert.equal(outcome.isError, true, "Pi must observe cancellation, not a committed success");
+    assertTextResult(outcome.result);
     assert.match(outcome.result.content[0].text, /Operation aborted/);
     assert.equal(readFileSync(process.env.PI_N_GRAPH_PATH!, "utf8"), batchSaved);
   } finally {
@@ -1294,7 +1341,7 @@ fn main() {
       process.env.PI_N_TEST_COMPILE_FAULT = fault;
       const response = await call("edit_graph", { nodes: [{ id: "bad-compiler", task: "Must not be saved" }] });
       assert.equal(response.isError, true, fault);
-      assert.deepEqual(response.details.diagnosticCodes, [code], fault);
+      assert.deepEqual(objectFields(response.details).diagnosticCodes, [code], fault);
       assert.equal(readFileSync(process.env.PI_N_GRAPH_PATH!, "utf8"), batchSaved, fault);
     }
   } finally {
@@ -1317,7 +1364,7 @@ fn main() {
     const redundantResult = graphResult(redundant);
     assert.equal(redundantResult.applied, true);
     assert.equal(redundant.isError, undefined);
-    assert.equal(redundant.details.diagnosticCodes, undefined);
+    assert.equal(objectFields(redundant.details).diagnosticCodes, undefined);
     assert.match(redundantResult.text, /Edit succeeded; redundant direct dependency was automatically removed\./);
     assert.deepEqual(redundantResult.notes, [
       "Auto-removed 1 redundant direct dependency (already provided by indirect path):",
@@ -1417,19 +1464,21 @@ fn main() {
     ["node", { id: "invalid" }, "E203"],
   ] as const) {
     if (code === "E208") await edge({ from: "verification", to: "parser", feedback: true });
-    const beforeCall = readFileSync(process.env.PI_N_GRAPH_PATH, "utf8");
+    const beforeCall: string = readFileSync(process.env.PI_N_GRAPH_PATH, "utf8");
     const response = await call(toolName, edits);
     const rejectedBatch = graphResult(response);
     assert.equal(rejectedBatch.applied, false);
     assert.equal(typeof rejectedBatch.diagnostics[0], "string");
-    assert.equal(response.details.diagnosticCodes[0], code);
+    const codes = objectFields(response.details).diagnosticCodes;
+    assert.ok(Array.isArray(codes));
+    assert.equal(codes[0], code);
     if (code === "E208") {
       assert.match(rejectedBatch.diagnostics[0], /Consider restructuring feedback ownership rather than merely dropping routes/);
       assert.match(rejectedBatch.diagnostics[0], /possible approaches include separate feedback sources/);
       assert.match(rejectedBatch.diagnostics[0], /a shared owner responsible for reworking the combined result/);
       assert.match(rejectedBatch.diagnostics[0], /node tasks remain consistent with the resulting feedback routes/);
     }
-    assert.deepEqual(Object.keys(response.details), ["diagnostics", "diagnosticCodes"]);
+    assert.deepEqual(Object.keys(objectFields(response.details)), ["diagnostics", "diagnosticCodes"]);
     assert.equal(readFileSync(process.env.PI_N_GRAPH_PATH, "utf8"), beforeCall);
     assert.equal(response.isError, true);
     if (code === "E208") await edge({ from: "verification", to: "parser", delete: true });
@@ -1441,7 +1490,7 @@ fn main() {
     { edges: [{ from: "contract", to: "parser", delete: true }, { from: "contract", to: "parser" }] },
   ]) {
     const duplicate = await call("edit_graph", raw);
-    assert.deepEqual(duplicate.details.diagnosticCodes, ["duplicate-target"]);
+    assert.deepEqual(objectFields(duplicate.details).diagnosticCodes, ["duplicate-target"]);
     assert.equal(readFileSync(process.env.PI_N_GRAPH_PATH, "utf8"), batchSaved);
     assert.equal(readFileSync(compilerCalls, "utf8"), beforeDuplicates);
   }
@@ -1461,7 +1510,7 @@ fn main() {
     edges: [{ from: "atomic-new", to: "absent" }],
   });
   assert.equal(failedMixed.isError, true);
-  assert.deepEqual(failedMixed.details.diagnosticCodes, ["E204"]);
+  assert.deepEqual(objectFields(failedMixed.details).diagnosticCodes, ["E204"]);
   assert.equal(readFileSync(process.env.PI_N_GRAPH_PATH, "utf8"), batchSaved, "No node update leaks from a rejected edge");
   assert.equal(readFileSync(compilerCalls, "utf8"), `${beforeMixedCompiles}compile\n`);
   const mixed = await call("edit_graph", {
@@ -1751,7 +1800,7 @@ fn main() {
   process.env.PI_N_COMPILER_PATH = join(root, "missing-compiler");
   const unavailable = await call("node", { nodes: [{ id: "fix", task: "Changed" }] });
   assert.equal(graphResult(unavailable).applied, false);
-  assert.deepEqual(unavailable.details.diagnosticCodes, ["compiler-unavailable"]);
+  assert.deepEqual(objectFields(unavailable.details).diagnosticCodes, ["compiler-unavailable"]);
   assert.match(unavailable.content[0].text, /missing-compiler ENOENT/);
   assert.equal(readFileSync(process.env.PI_N_GRAPH_PATH, "utf8"), beforeUnavailable);
   process.env.PI_N_COMPILER_PATH = compilerPath;
@@ -1782,7 +1831,7 @@ fn main() {
     revisionContext: { graph: committed, completedNodes: ["unrelated"], approved: true },
   }));
   const pinned = await node({ id: "unrelated", delete: true });
-  assert.deepEqual(pinned.details.diagnosticCodes, ["E210"]);
+  assert.deepEqual(objectFields(pinned.details).diagnosticCodes, ["E210"]);
   assert.deepEqual(JSON.parse(readFileSync(process.env.PI_N_GRAPH_PATH, "utf8")), committed);
   revisionContext();
   const removeFeedback = graphResult(await edge({ from: "review", to: "build", feedback: true, delete: true }));
@@ -1909,7 +1958,7 @@ fn main() {
   const workerPrompt = buildSystemPrompt(workerOptions);
   assert.doesNotMatch(workerPrompt, /Use project-root-relative paths|node task handoffs|generated configuration/,
     "Serial is the ordinary source-project Pi prompt, not a mapped execution");
-  const builtins = new Map([
+  const builtins = new Map<string, Pick<ToolDefinition, "execute">>([
     ["read", createReadToolDefinition(repository)],
     ["write", createWriteToolDefinition(repository)],
     ["edit", createEditToolDefinition(repository)],
@@ -1917,7 +1966,7 @@ fn main() {
   async function workerCall(name: string, input: Record<string, unknown>, onUpdate?: (update: any) => void) {
     for (const hook of workerExtension.handlers.get("tool_call") ?? []) await hook({ toolName: name, input });
     const definition = workerExtension.tools.get(name)?.definition ?? builtins.get(name)!;
-    let response = await definition.execute("worker-test", input, undefined, onUpdate, { cwd: repository, sessionManager: { getSessionId: () => "mapped-worker", getSessionFile: () => undefined } } as unknown as ExtensionContext);
+    let response = await definition.execute("worker-test", input, undefined, onUpdate, toolContext("mapped-worker"));
     for (const hook of workerExtension.handlers.get("tool_result") ?? []) {
       const replacement = await hook({ toolName: name, toolCallId: "worker-test", input, content: response.content, details: response.details, isError: false });
       if (replacement) response = { ...response, ...replacement };
@@ -1958,13 +2007,13 @@ fn main() {
       const result = await bash.execute(`${mode}-${command}`, input, undefined, undefined, context);
       assert.match(JSON.stringify(result), /continued/);
       assert.equal(input.command, command, "Caller parameters remain unchanged");
-      assert.equal(result.details?.exitCode, 0);
+      assert.equal(objectFields(result.details).exitCode, 0);
     }
     for (const [command, exitCode] of [["exit 17", 17], ["set -e; false; printf unreachable", 1]] as const) {
       const result = await bash.execute(`${mode}-failure-${exitCode}`, { command }, undefined, undefined, context);
       assert.equal(result.isError, true);
-      assert.equal(result.details?.exitCode, exitCode);
-      assert.equal((result.structuredContent as { exit_code: number }).exit_code, exitCode);
+      assert.equal(objectFields(result.details).exitCode, exitCode);
+      assert.equal(objectFields(result.structuredContent).exit_code, exitCode);
       assert.match(JSON.stringify(result.content), new RegExp(`exited with code ${exitCode}`));
       assert.doesNotMatch(JSON.stringify(result.content), /unreachable/);
     }
@@ -1975,7 +2024,7 @@ fn main() {
     const results = await Promise.all(["first", "second"].map(value => bash.execute(`${mode}-${value}`, { command: `printf ${value}` }, undefined, undefined, context)));
     for (const [index, value] of ["first", "second"].entries()) {
       assert.match(JSON.stringify(results[index].content), new RegExp(value));
-      assert.equal(results[index].details?.command, `printf ${value}`);
+      assert.equal(objectFields(results[index].details).command, `printf ${value}`);
     }
   }
   // This proves native macOS execution in this tool-adapter smoke only.

@@ -1579,9 +1579,9 @@ fn human_resolved_workspace_is_imported_before_fresh_execution() {
             Err("prepared only".into())
         },
     );
-    assert_eq!(result.unwrap_err(), "prepared only");
+    assert_eq!(result.unwrap_err().as_str(), "prepared only");
     runtime
-        .finish(&job.execution, Err("Workspace composition blocked".into()))
+        .finish(&job.execution, Err(ExecutionFailure::new(FailureKind::WorkspaceConflict, "Workspace composition blocked")))
         .unwrap();
     let workspace_path = Path::new(&job.execution.worktree);
     fs::write(workspace_path.join("resolved.txt"), "human resolution\n").unwrap();
@@ -1593,7 +1593,7 @@ fn human_resolved_workspace_is_imported_before_fresh_execution() {
     runtime
         .emit(EventKind::Blocked {
             node: "worker".into(),
-            error: "Workspace composition blocked".into(),
+            error: ExecutionFailure::new(FailureKind::WorkspaceConflict, "Workspace composition blocked"),
         })
         .unwrap();
     runtime.pause(true).unwrap();

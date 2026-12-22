@@ -262,7 +262,7 @@ fn resolve<'a>(
     text: &str,
 ) -> ApiResult<PlannerEditTarget<'a>> {
     fn clean(text: &str) -> &str {
-        crate::attachment_inputs::strip_leading_managed_mentions(text.trim())
+        crate::attachment_mentions::strip_leading_managed_mentions(text.trim())
     }
     let state = &runtime.state;
     let user = branch.planner_user.as_ref().ok_or("Missing Pi user")?;

@@ -79,7 +79,7 @@ fn start(
             }
         };
         if role == PiRole::Planner {
-            crate::engine::run_planner_turn(request, &id, observe)
+            crate::engine::run_planner_turn(request, &id, observe).map_err(|error| error.into_message())
         } else {
             crate::engine::run_pi(request, observe)
         }.unwrap()

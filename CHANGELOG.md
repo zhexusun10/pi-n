@@ -7,6 +7,37 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.8.8] - 2026-12-23
+
+### Changed
+
+- Conversations started or resumed by Ambient Hooks now appear under **Today** with a gray clock that slides aside for the running indicator. Conversations used only to write Hooks stay under **Ambient Hook**.
+- Isolated Pi session hooks, transcript access, package discovery and provider startup. ACP transcript access and session export no longer load the full Pi SDK. Queue recalls now publish snapshots from Pi’s public display views.
+- Run replay now keeps recorded context windows separate from local model catalog estimates. Older sessions still show estimates in the workbench. Reading saved environment records no longer depends on the host execution adapter.
+- Conversation navigation, foreground actions and Planner streams now have separate lifetimes. An accepted message can update its original conversation without switching the current view.
+- The workbench now uses separate backend adapters for conversations, planning, files and other features. Graph compilation owns its data types, and initial snapshots and publication share one cancellable source-capture policy.
+- CI now type-checks TypeScript tests and browser fixtures against the current frontend and pinned Pi APIs. Run `npm run check:tests` after Pi setup to check them locally.
+- The Planner prompt now describes dependencies in terms of upstream workspace results, covering both shared and isolated workspaces.
+- Conversation history, Markdown export and stop recovery now use the backend’s decisions about which replies and queued messages remain after an edit or recall. Raw traces still include the original history.
+
+### Fixed
+
+- Source snapshots and publication no longer mistake text in a path or Git diagnostic for a concurrent edit. Node recovery now follows recorded failure causes and attempt IDs instead of matching displayed messages.
+- First-launch workspace detection no longer leaves Send disabled when a folder picker opened during startup is cancelled.
+- Shared background rendering now ships with the other display controls, keeping the production entry script under 500 kB without adding a startup request.
+- Desktop Retry no longer reuses pending history requests or cached file and skill lists from the previous backend, even on the same port. Cancelling a Planner request also retires history reads started during that request.
+- Changing a Compile node’s inputs or recreating it under the same name no longer routes new work through an old Merger card. Late repair requests cannot reopen that conflict.
+- A new Merger no longer inherits local messages from a retired conflict. Late Stop responses cannot restore queued input from a retired or edited attempt into the current draft.
+- When a graph edit reassigns a Merger card ID, the selected conversation keeps its own prompt and highlight. Removing the selected task returns to Planner.
+- On macOS, interrupting browser tests no longer reports a failure when the last worker is still exiting.
+- Incomplete history updates and conflicting log limits no longer reopen discarded replies.
+- Re-editing a Planner replacement no longer restores discarded replies from older sessions. Edits without a log cursor keep earlier anonymous messages without reopening the old output.
+- A task recreated under the same name no longer shows local input from a removed task that never started. Queued input follows the surviving execution or pending queue, even when the backend updates history without adding events.
+- Collapsed card summaries no longer flash as tool counts and icons change. The arrow moves smoothly during rapid updates and stays put when only the digits change.
+- Code Mode intentionally replaces Pi’s “Before first use,” with “To discover tools,” in the `api()` hint. Pi’s wording can substantially change the agent’s trajectory, leading it to spend multiple turns searching for tools whose full declarations are already in the prompt.
+- Code Mode tool lookups no longer bring back the `PI_*` environment hint removed by pi-trim.
+- Code Mode again shows `background`, `max_output_tokens` and `timeout_ms` in a single `// @options:` example. Pi accepts only one options line at the start of a script.
+
 ## [2.8.7] - 2026-12-22
 
 ### Changed

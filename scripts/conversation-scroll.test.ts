@@ -209,7 +209,7 @@ test("Latest animates the full distance and chases a growing bottom instead of p
     assert.equal(element.scrollTop, 100, "clicking must not pre-jump near the bottom");
     const samples: number[] = [];
     for (let now = 0; now <= 3000 && frames.pending.size; now += 16) {
-      if (now === 320) element.scrollHeight += 5000;
+      if (now === 320) Object.assign(element, { scrollHeight: element.scrollHeight + 5000 });
       frames.step(now); samples.push(element.scrollTop);
     }
     assert.ok(samples[1] < 1000, "the first visible movement is only a small fraction of a long conversation");

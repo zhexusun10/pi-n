@@ -3,14 +3,17 @@ import type { usePlannerLifecycle } from "../../hooks/usePlannerLifecycle";
 import { useStableCallback } from "../../hooks/useStableCallback";
 import { t } from "../../i18n";
 import type { HookAuthorOptions } from "../../services/composerCommands";
-import { runtimeService } from "../../services/runtime";
+import { ambientApi } from "../../services/backend/ambient";
 import { notifyHookRunChanges, subscribeHookRunChanges, subscribeRuntimeEventsStatus } from "../../services/runtimeEvents";
 import type { PlanRouteType, Snapshot } from "../../types";
 import type { ConversationIndex } from "../conversation/conversationIndex";
-import type { RunOperations } from "../conversation/useRunOperations";
 
 export function useAmbientHookRuns(repository: string, index: ConversationIndex, ready: boolean) {
-  const [hooks, setHooks] = useState<{ hookRuns?: ReadonlySet<string>; hasProjectHooks?: boolean }>({});
+  const [hooks, setHooks] = useState<{
+    hookAuthors?: ReadonlySet<string>;
+    hookTargets?: ReadonlySet<string>;
+    hasProjectHooks?: boolean;
+  }>({});
   useEffect(() => {
     setHooks({});
     if (!repository || !ready) return;
@@ -18,9 +21,9 @@ export function useAmbientHookRuns(repository: string, index: ConversationIndex,
     const refresh = async () => {
       const ticket = ++generation;
       try {
-        const { runs, hasHooks } = await runtimeService.ambientHookRuns(repository);
+        const { runs, hasHooks } = await ambientApi.ambientHookRuns(repository);
         if (ticket !== generation) return;
-        setHooks({ hookRuns: index.recordHookRuns(repository, runs), hasProjectHooks: hasHooks });
+        setHooks({ ...index.recordHookRuns(repository, runs), hasProjectHooks: hasHooks });
       } catch { /* Reconcile on reconnect or when the workspace regains focus. */ }
     };
     void refresh();
@@ -32,7 +35,7 @@ export function useAmbientHookRuns(repository: string, index: ConversationIndex,
   return hooks;
 }
 
-export function useAmbientHookAuthor(state: Snapshot, setError: RunOperations["setError"], routeType: PlanRouteType,
+export function useAmbientHookAuthor(state: Snapshot, setError: (message: string) => void, routeType: PlanRouteType,
   startPlanGoal: ReturnType<typeof usePlannerLifecycle>["startPlanGoal"], send: (prompt: string) => boolean | Promise<boolean>) {
   return useStableCallback((prompt: string, sourceRunId: string | undefined, { separateWriter, preserveLandingDraft }: HookAuthorOptions) => {
     if (sourceRunId && sourceRunId !== state.runId) return false;

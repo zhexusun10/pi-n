@@ -5,7 +5,7 @@ import { nextSteerPosition, numberSteers } from "../src/lib/steerPositions.ts";
 import { matchRequestedUserTurn, stripPiImageDimensionHints } from "../src/services/plannerText.ts";
 import { parseTranscriptChunkLines } from "../src/services/transcriptParser.ts";
 import { ComposerDrafts, RunComposerDrafts } from "../src/services/composerDrafts.ts";
-import { runtimeService } from "../src/services/runtime.ts";
+import { conversationApi } from "../src/services/backend/conversation.ts";
 import { RequestTimeoutError } from "../src/services/requestTimeout.ts";
 import { ambientHookSummary } from "../src/services/ambientHookMessage.ts";
 import { inlineSteerKey, newExecutionSteer, nodeInstructionText } from "../src/lib/steerDelivery.ts";
@@ -17,6 +17,26 @@ const steer = (id: string, text: string, executionId: string, extra: Partial<Cha
   id, parentId: null, role: "user", text, node: "task", executionId, delivery: "steered", ...extra,
 });
 const window = (texts: string[], complete = true): Record<string, InlineUserTurnWindow> => ({ "exec-1": { texts, complete } });
+
+test("an empty server decision beats withdrawal inference and a new decision invalidates only its own index", () => {
+  const base = validateSnapshot({ ...emptySnapshot, deliveryFacts: { withdrawnSequences: [], queueOwners: [] }, events: [
+    { sequence: 1, timestamp: 0, type: "steered", execution_id: "a", request_id: "same" },
+    { sequence: 2, timestamp: 0, type: "steered", execution_id: "b", request_id: "same" },
+    { sequence: 3, timestamp: 0, type: "steers_withdrawn", execution_id: "a", message_sequences: [1] },
+  ] });
+  const current = indexExecutionEvents(base);
+  assert.equal(current.withdrawals, undefined);
+  assert.equal(current.queueOwners.size, 0);
+  const next = applySnapshotDelta(base, "a", "b", { baseVersion: "a", version: "b", afterSequence: 3,
+    set: { deliveryFacts: { withdrawnSequences: [2], queueOwners: ["a"] } }, events: [], removed: [] });
+  assert.equal(next.events, base.events);
+  const index = indexExecutionEvents(next);
+  assert.deepEqual([...index.queueOwners], ["a"]);
+  assert.deepEqual(index.visibleEvents.map(e => e.sequence), [1, 3]);
+  assert.equal(indexExecutionEvents(next), index);
+  assert.equal(indexExecutionEvents(base).withdrawals, undefined);
+  assert.deepEqual(indexExecutionEvents(base.events).visibleEvents.map(e => e.sequence), [2, 3]);
+});
 
 test("verified deliveries, claims and withdrawal projections share one event pass across output updates", () => {
   let visits = 0;
@@ -476,13 +496,20 @@ test("stopped recovery rejects foreign and invalid receipts without retrying", a
     Response.json({ result: { ...receipt, snapshot: { ...snapshot, executions: [{ id: "exec", node: "other" }] } } }),
     Response.json({ result: { ...receipt, snapshot: { ...snapshot, mergers: snapshot.executions } } }),
     Response.json({ result: { ...receipt, snapshot: { ...snapshot, supersededExecutionIds: ["exec"] } } }),
+    Response.json({ result: { ...receipt, snapshot: { ...snapshot, executionHistory: {
+      retiredIds: ["exec"], editSequences: [], removedInputSequences: [], prefixes: [],
+    } } } }),
+    Response.json({ result: { ...receipt, snapshot: { ...snapshot, executionHistory: {
+      retiredIds: [], editSequences: [2], removedInputSequences: [],
+      prefixes: [{ executionId: "exec", editSequence: 2, endOffset: 15, editable: false }],
+    } } } }),
     Response.json({ result: { ...receipt, snapshot: { ...snapshot, executions: [...snapshot.executions, { id: "new", node: "task" }] } } }),
     Response.json({ result: { ...receipt, pending: undefined } }),
   ];
   let calls = 0;
   context.mock.method(globalThis, "fetch", async () => replies[calls++]);
   for (let i = 0; i < replies.length; i++) {
-    await assert.rejects(runtimeService.recoverStopped("run", "task", "exec", new AbortController().signal));
+    await assert.rejects(conversationApi.recoverStopped("run", "task", "exec", new AbortController().signal));
     assert.equal(calls, i + 1);
   }
 });
@@ -496,7 +523,7 @@ test("stopped recovery backs off on pending or transient failures, is cancellabl
   });
   const flush = () => new Promise<void>(resolve => setImmediate(resolve));
   const controller = new AbortController();
-  const cancelled = assert.rejects(runtimeService.recoverStopped("run", "task", "exec", controller.signal), { name: "AbortError" });
+  const cancelled = assert.rejects(conversationApi.recoverStopped("run", "task", "exec", controller.signal), { name: "AbortError" });
   await flush();
   assert.equal(ids.length, 1);
   context.mock.timers.tick(100);
@@ -505,7 +532,7 @@ test("stopped recovery backs off on pending or transient failures, is cancellabl
   assert.equal(ids[0], ids[1]);
   controller.abort();
   await cancelled;
-  const timeout = assert.rejects(runtimeService.recoverStopped("run", "task", "exec", new AbortController().signal), RequestTimeoutError);
+  const timeout = assert.rejects(conversationApi.recoverStopped("run", "task", "exec", new AbortController().signal), RequestTimeoutError);
   for (let i = 0; i < 15; i++) {
     await flush();
     context.mock.timers.tick(2_000);
@@ -523,14 +550,21 @@ test("stopped recovery shares manual recall projection and appends each duplicat
   const messages = [{ text: "same", images: [image] }, { text: "same", images: [image] },
     { text: "Ambient Hook · Watch CI\n\n---\n\nhook.json: /data/ambient-hooks/owner/id/hook.json" }];
   const receipt = Promise.withResolvers<typeof messages>();
-  const pending = drafts.recoverStopped(key, "exec", () => receipt.promise);
+  const pending = drafts.recoverStopped(key, executionOwner, () => receipt.promise);
   assert.equal(drafts.recall(key).pending, false, "background confirmation must not lock a new draft");
   drafts.set(key, "new draft  ");
   drafts.setImages(key, [{ ...image, data: "new" }]);
   const file = { file: new File(["file"], "draft.txt"), attachmentId: "local", imagePreview: null };
   drafts.addAttachments(key, [file]);
-  const replay = () => drafts.recoverStopped(key, "exec", async () => { throw new Error("duplicate recovery"); });
+  const replay = () => drafts.recoverStopped(key, { ...executionOwner }, async () => { throw new Error("duplicate recovery"); });
   await replay();
+  // A stop in another attempt, node or Run must not be swallowed by this pending read.
+  for (const owner of [{ ...executionOwner, executionId: "other" }, { ...executionOwner, node: "other" },
+    { ...executionOwner, runId: "other" }]) {
+    const other = JSON.stringify(owner);
+    await drafts.recoverStopped(other, owner, async () => [{ text: "other queue" }]);
+    assert.equal(drafts.get(other), "other queue");
+  }
   receipt.resolve(messages);
   await pending;
   await replay();

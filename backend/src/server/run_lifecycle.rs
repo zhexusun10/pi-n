@@ -12,7 +12,7 @@ impl Service {
         &self,
         commit: impl FnOnce(&mut Runtime) -> Result<T, String>,
     ) -> Result<T, String> {
-        let waiting = crate::runtime::trace_enabled().then(std::time::Instant::now);
+        let waiting = crate::trace_enabled().then(std::time::Instant::now);
         let mut runtime = self.runtime.lock().map_err(|e| e.to_string())?;
         let acquired = waiting.map(|_| std::time::Instant::now());
         let (result, save) = runtime.defer_sidecar(commit);

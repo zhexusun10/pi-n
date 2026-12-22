@@ -1,7 +1,8 @@
 import { runHasLiveWork } from "../lib/runPhase";
 import { ApiRequestError, RunNotFoundError } from "./apiErrors";
 import type { RunSnapshotStore } from "./runSnapshotStore";
-import { runtimeService } from "./runtime";
+import { connectionApi } from "./backend/connection";
+import { runQueries } from "./backend/runs";
 import {
   isRuntimeEventsConnected, RUNTIME_EVENTS_WATCHDOG_MS, subscribeRuntimeEventsStatus,
   subscribeSettledOutputs, subscribeSnapshotChanges,
@@ -61,9 +62,9 @@ export function startSnapshotPolling(store: RunSnapshotStore) {
 
   async function read(ticket: Ticket, controller: AbortController) {
     const { id } = ticket;
-    const signal = runtimeService.untilBackendChange(controller.signal);
+    const signal = connectionApi.untilBackendChange(controller.signal);
     try {
-      const result = await runtimeService.snapshotIfChanged(ticket.version, signal, id || undefined, ticket.base?.snapshot);
+      const result = await runQueries.snapshotIfChanged(ticket.version, signal, id || undefined, ticket.base?.snapshot);
       signal.throwIfAborted();
       store.finishPoll(ticket, result, targets.heldRunId);
     } catch (error) {
@@ -208,7 +209,7 @@ export function startSnapshotPolling(store: RunSnapshotStore) {
     if (!idle.length) return;
     checking = true;
     try {
-      const revisions = await runtimeService.conversationRevisions(idle, lifetime.signal);
+      const revisions = await runQueries.conversationRevisions(idle, lifetime.signal);
       if (lifetime.signal.aborted) return;
       idle.forEach((id, i) => {
         if (available(id) && (revisions[i] === null || revisions[i] > store.knownSequence(id))) store.push(id);

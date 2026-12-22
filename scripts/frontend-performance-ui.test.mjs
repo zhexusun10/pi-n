@@ -220,6 +220,11 @@ test("output-only updates keep node messages stable but a replacement execution 
     await page.getByText("execution:1", { exact: true }).waitFor();
     assert.equal(await page.evaluate(() => window.performanceAudit.message?.text), "keep");
     assert.equal(await page.evaluate(() => window.performanceAudit.message === window.performanceAudit.firstMessage), true);
+    // An authoritative withdrawal can change without appending any events.
+    await page.evaluate(() => window.performanceAudit.updateDelivery([1]));
+    await page.waitForFunction(() => window.performanceAudit.message === undefined);
+    await page.evaluate(() => window.performanceAudit.updateDelivery([]));
+    await page.waitForFunction(() => window.performanceAudit.message?.text === "keep");
     await page.evaluate(() => window.performanceAudit.updateAttempt({ id: "replacement" }));
     await page.getByText("replacement:1", { exact: true }).waitFor();
     assert.equal(await page.evaluate(() => window.performanceAudit.message), undefined);
@@ -355,9 +360,9 @@ async function withRenderProbe(check) {
   try {
     await page.goto(origin, { waitUntil: "networkidle" });
     await page.evaluate(async () => {
-      const { runtimeService } = await import("/src/services/runtime.ts");
+      const { plannerApi } = await import("/src/services/backend/planner.ts");
       let attempt = 0;
-      runtimeService.planGoalStream = (_goal, _config, emit, _mode, signal, _images, runId) => {
+      plannerApi.planGoalStream = (_goal, _config, emit, _mode, signal, _images, runId) => {
         if (!runId) return new Promise((_, reject) => {
           window.settlePending = failed => failed ? reject(new Error("Request rejected"))
             : emit({ type: "run_started", runId: "accepted" });
@@ -366,7 +371,11 @@ async function withRenderProbe(check) {
         emit({ type: "planner", event: { type: "message_start", message: { role: "assistant", content: [] } } });
         window.delta = delta => emit({ type: "planner", event: { type: "message_update", assistantMessageEvent: { type: "text_delta", delta } } });
         window.delta("Streaming");
-        return new Promise((_, reject) => signal.addEventListener("abort", () => reject(signal.reason), { once: true }));
+        return new Promise((_, reject) => {
+          window.plannerSignal = signal;
+          window.endStoppedStream = () => reject(new Error("Planning was stopped for this Run"));
+          signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+        });
       };
     });
     const start = async id => {
@@ -424,8 +433,8 @@ for (const delayed of [false, true]) test(`the first live graph preview still en
       await route.continue();
     });
     await page.evaluate(async () => {
-      const { runtimeService } = await import("/src/services/runtime.ts");
-      runtimeService.planGoalStream = (goal, _config, emit) => {
+      const { plannerApi } = await import("/src/services/backend/planner.ts");
+      plannerApi.planGoalStream = (goal, _config, emit) => {
         emit({ type: "run_started", runId: "new-graph" });
         emit({ type: "graph_preview", graph: { nodes: [{ id: "early", task: "early" }], edges: [] } });
         return new Promise(() => {});
@@ -472,12 +481,22 @@ test("a delayed Stop response cannot retire a newer Planner turn in the same Run
   withRenderProbe(async ({ page, start }) => {
     await start("front");
     await page.evaluate(async () => {
-      const { runtimeService } = await import("/src/services/runtime.ts");
-      const previous = await runtimeService.snapshotForRun("front");
-      runtimeService.control = () => new Promise(resolve => { window.finishStop = () => resolve(previous); });
+      const { conversationApi } = await import("/src/services/backend/conversation.ts");
+      const previous = await conversationApi.snapshotForRun("front");
+      conversationApi.control = (action, fields) => new Promise(resolve => {
+        window.pendingStop = { action, ...fields };
+        window.finishStop = () => resolve(previous);
+      });
     });
     const stop = page.getByRole("button", { name: "Click to interrupt execution", exact: true });
     await stop.click();
+    await page.waitForFunction(() => !!window.pendingStop);
+    assert.deepEqual(await page.evaluate(() => window.pendingStop),
+      { action: "stop_planner", runId: "front", planningId: "front-1" });
+    // Stop can be rejected. The old stream stays attached until the backend
+    // reports its terminal event, which may arrive before the control reply.
+    assert.equal(await page.evaluate(() => window.plannerSignal.aborted), false);
+    await page.evaluate(() => window.endStoppedStream());
     await stop.waitFor({ state: "detached" });
     const input = page.locator(".pane-bottom-chat textarea");
     await input.fill("New turn in the same Run");
@@ -489,6 +508,7 @@ test("a delayed Stop response cannot retire a newer Planner turn in the same Run
       window.finishStop();
       return new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
     });
+    assert.equal(await page.evaluate(() => window.plannerSignal.aborted), false);
     assert.equal(await stop.count(), 1, "Stop belongs to the new turn now");
   }));
 
@@ -498,9 +518,9 @@ for (const outcome of ["confirmation", "rejection", "steer receipt"]) {
       if (outcome === "steer receipt") {
         await start("back");
         await page.evaluate(async () => {
-          const { runtimeService } = await import("/src/services/runtime.ts");
-          const snapshot = await runtimeService.snapshotForRun("back");
-          runtimeService.control = (action, fields) => new Promise(resolve => {
+          const { conversationApi } = await import("/src/services/backend/conversation.ts");
+          const snapshot = await conversationApi.snapshotForRun("back");
+          conversationApi.control = (action, fields) => new Promise(resolve => {
             const owner = { planning_id: fields.planningId, request_id: fields.requestId };
             window.pendingSteer = { action, ...fields };
             window.settlePending = () => resolve({ ...snapshot, events: [

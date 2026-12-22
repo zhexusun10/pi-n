@@ -1,6 +1,6 @@
 import { getTauriInvoke, isMacosTauriDesktop, isTauriDesktop } from "./desktopPlatform";
 import { getRegisteredImageBlob, readOriginalImage } from "./originalImagePreview";
-import { runtimeService } from "./runtime";
+import { imageApi } from "./backend/images";
 
 export interface ImageActionTarget {
   src: string;
@@ -107,7 +107,7 @@ async function resolveImageBlob(target: ImageActionTarget): Promise<Blob> {
   const registered = getRegisteredImageBlob(src);
   if (registered) return registered;
   if (target.originalPath || target.sessionOriginalKey) {
-    const original = await readOriginalImage(target, runtimeService.getAttachmentImage);
+    const original = await readOriginalImage(target, imageApi.getAttachmentImage);
     if (original) return original;
   }
   const decodedData = decodeDataUrlToBlob(src);

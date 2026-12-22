@@ -66,6 +66,9 @@ jobs:
       - name: Type-check the frontend
         if: runner.os == 'Linux'
         run: npm run check
+      - name: Type-check TypeScript tests and browser fixtures against the current APIs
+        if: runner.os == 'Linux'
+        run: npm run check:tests
       - name: Check the Pi SDK boundary and host session lifetimes
         if: runner.os == 'Linux'
         run: npm run test:pi:host
@@ -368,8 +371,11 @@ jobs:
       - run: npm run pi:setup
       - name: Install Playwright Chromium
         run: node node_modules/@playwright/test/cli.js install chromium
-      - name: Verify Graph task and Merger conversation identity
-        run: node --test --test-name-pattern="literal task IDs and colliding Merger cards|prototype-like and Unicode task IDs|Merger history stays separate" scripts/graph-planning-fit.test.mjs
+      - name: Verify Graph, Merger and Planner conversation identity
+        run: >-
+          node scripts/run-ui-tests.mjs --test-concurrency=1
+          --test-name-pattern="literal task IDs and colliding Merger cards|prototype-like and Unicode task IDs|Merger history stays separate|output-only updates keep node messages stable|a delayed Stop response"
+          scripts/graph-planning-fit.test.mjs scripts/frontend-performance-ui.test.mjs
       - name: Verify macOS browser Graph publication and persistent Serial follow-up
         timeout-minutes: 10
         run: npm run test:macos-browser 2>&1 | tee "$RUNNER_TEMP/macos-browser.log"

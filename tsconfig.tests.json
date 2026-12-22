@@ -1,0 +1,20 @@
+{
+  "extends": "./tsconfig.engine.json",
+  "compilerOptions": {
+    "module": "ESNext",
+    "moduleResolution": "Bundler",
+    "jsx": "react-jsx",
+    "declaration": false,
+    "declarationMap": false,
+    "erasableSyntaxOnly": false,
+    "verbatimModuleSyntax": false
+  },
+  "include": [
+    "scripts/**/*.ts",
+    "scripts/**/*.tsx",
+    "scripts/**/*.mts",
+    "scripts/**/*.cts",
+    "src/**/*.d.ts",
+    "pi/packages/*/src/**/*.d.ts"
+  ]
+}

@@ -220,7 +220,7 @@ fn shared_dispatch_reuses_admission_but_revalidates_before_worker_launch() {
         fs::rename(&moved, &source).unwrap();
         assert_eq!(REPOSITORY_RESOLUTIONS.with(|count| count.get()), 1);
         let error = result.unwrap_err();
-        assert!(error.contains("绑定"), "{error}");
+        assert!(error.as_str().contains("绑定"), "{error}");
         runtime.finish(&join.execution, Err(error)).unwrap();
         assert_eq!(runtime.state.nodes["join"].status, "failed");
         assert!(runtime

@@ -1,4 +1,5 @@
 import type { ConversationSummary, PinDotColor, PlanMode, Snapshot } from "../../types";
+import type { HookRun } from "../../services/ambientHook";
 import type { RunSnapshotStore } from "../../services/runSnapshotStore";
 import {
   bindRunToWorkspace, partitionRunsByPinned, pinRunInWorkspace, promoteRunInWorkspace, reconcileWorkspaceConversations,
@@ -156,21 +157,32 @@ export class ConversationIndex {
 
   // A reconnect can report many Hook conversations. Merge the whole response
   // before persisting; the names are fallback labels, never title overrides.
-  recordHookRuns(repository: string, entries: { runId: string; name: string }[]) {
-    const ids = new Set<string>();
+  recordHookRuns(repository: string, entries: HookRun[]) {
+    const hookAuthors = new Set<string>();
+    const hookTargets = new Set<string>();
     const pinned = new Set(Object.keys(this.state.pinnedRuns));
-    let { workspaceRuns, runLabels } = this.state;
-    for (const { runId, name } of entries) {
+    let { workspaceRuns, runLabels, runUpdatedAt } = this.state;
+    for (const { runId, name, lastWakeAt } of entries) {
       if (!runId || this.snapshots.isDeleted(runId)) continue;
-      ids.add(runId);
+      if (lastWakeAt == null) {
+        hookAuthors.add(runId);
+      } else {
+        hookTargets.add(runId);
+        // A wake advances the date, but isn't a local send. Don't promote
+        // historical targets again on every focus or reconnect.
+        if (lastWakeAt > (runUpdatedAt[runId] ?? 0)) {
+          if (runUpdatedAt === this.state.runUpdatedAt) runUpdatedAt = { ...runUpdatedAt };
+          runUpdatedAt[runId] = lastWakeAt;
+        }
+      }
       workspaceRuns = bindRunToWorkspace(workspaceRuns, runId, repository, undefined, pinned);
       if (name && !runLabels[runId]) {
         if (runLabels === this.state.runLabels) runLabels = { ...runLabels };
         runLabels[runId] = name;
       }
     }
-    this.commit({ ...this.bound(workspaceRuns), runLabels });
-    return ids;
+    this.commit({ ...this.bound(workspaceRuns), runLabels, runUpdatedAt });
+    return { hookAuthors, hookTargets };
   }
 
   replaceProvisional(oldId: string, id: string, label: string, repository: string) {

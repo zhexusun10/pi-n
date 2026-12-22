@@ -1,4 +1,5 @@
 import type { AgentSession, AgentSessionEvent } from './pi-compat.ts';
+import type { PiNestedTools } from './pi-session-compat.ts';
 import { sharedStartup } from './session-startup.ts';
 import { ToolCallIds } from './tool-call-identity.ts';
 import { loopApplies, modelDispatch, nestedBinding, runToolLoop, type ToolChannel } from './tool-scope.ts';
@@ -10,16 +11,18 @@ type Agent = AgentSession['agent'];
 type Mode = Parameters<AgentSession['bindExtensions']>[0]['mode'];
 type RunnerBinding = ReturnType<typeof bindRunner>;
 interface SessionHooks {
+  nestedTools(): PiNestedTools;
   release(disposing?: boolean): void;
   stopStartupJobs(): Promise<void> | undefined;
 }
 
-function bindRunner(session: AgentSession, ids: ToolCallIds, applies: () => boolean, close: () => void) {
+function bindRunner(session: AgentSession, ids: ToolCallIds, applies: () => boolean, close: () => void,
+  nestedTools: SessionHooks['nestedTools']) {
   const runner = session.extensionRunner;
   const registry = runner.getModelRegistry();
   const results = bindToolResults(session, applies);
   let nested: ReturnType<typeof bindNestedExecution>;
-  try { nested = bindNestedExecution(session, ids, results, applies); }
+  try { nested = bindNestedExecution(nestedTools(), ids, results, applies); }
   catch (error) {
     // A partially rebuilt loader must not leave Agent hooks on the retry.
     results.dispose();
@@ -137,7 +140,7 @@ export function toolExecution(session: AgentSession) {
 }
 
 export function bindToolExecution(session: AgentSession, mode: Mode,
-  { release: onRelease, stopStartupJobs }: SessionHooks) {
+  { release: onRelease, stopStartupJobs, nestedTools }: SessionHooks) {
   const { agent } = session;
   const current = executions.get(agent);
   // Pi retains the previous mode on a partial rebind, even after failed startup.
@@ -170,7 +173,7 @@ export function bindToolExecution(session: AgentSession, mode: Mode,
       retireIfIdle();
     };
   }
-  let bound = bindRunner(session, ids, applies, close);
+  let bound = bindRunner(session, ids, applies, close, nestedTools);
   function refresh() {
     if (executions.get(agent) !== execution) return;
     if (session.extensionRunner === bound.runner) {
@@ -183,7 +186,7 @@ export function bindToolExecution(session: AgentSession, mode: Mode,
     }
     onRelease();
     bound.dispose();
-    bound = bindRunner(session, ids, applies, close);
+    bound = bindRunner(session, ids, applies, close, nestedTools);
   }
   function rebind(accepting: boolean) {
     execution.accepting = accepting;

@@ -85,7 +85,7 @@ pub(super) fn poll_snapshot(Request { service, body }: Request<'_>) -> ApiResult
 }
 
 fn trace_poll(acquired: std::time::Instant, path: &str) {
-    if crate::runtime::trace_enabled() {
+    if crate::trace_enabled() {
         eprintln!("[Pi^n] [SnapshotPoll] path={path} lock_hold_us={}", acquired.elapsed().as_micros());
     }
 }

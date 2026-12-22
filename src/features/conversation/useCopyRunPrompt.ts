@@ -1,11 +1,10 @@
-import { useRef } from "react";
+import { useRef, type Dispatch, type SetStateAction } from "react";
 import { useStableCallback } from "../../hooks/useStableCallback";
 import { t } from "../../i18n";
-import { runtimeService } from "../../services/runtime";
+import { historyApi } from "../../services/backend/history";
 import { ambientHookSummary } from "../../services/ambientHookMessage";
-import type { RunOperations } from "./useRunOperations";
 
-export function useCopyRunPrompt(setError: RunOperations["setError"]) {
+export function useCopyRunPrompt(setError: Dispatch<SetStateAction<string>>) {
   const copyPromptRequestRef = useRef(0);
   const handleCopyRunPrompt = async (runId: string, provisionalPrompt?: string) => {
     const request = ++copyPromptRequestRef.current;
@@ -25,7 +24,7 @@ export function useCopyRunPrompt(setError: RunOperations["setError"]) {
         try {
           // Labels are display caches and may be stale. Read the selected Run
           // without switching conversations or falling back to a cached title.
-          const snapshot = await runtimeService.history(runId);
+          const snapshot = await historyApi.history(runId);
           if (snapshot.runId !== runId) throw new Error("Run identity mismatch");
           prompt = snapshot.originalGoal;
         } catch {

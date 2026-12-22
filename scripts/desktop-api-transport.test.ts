@@ -13,7 +13,14 @@ import {
   getDesktopTitlebarInset, isMacosPlatform, isMacosTauriDesktop, isTauriDesktop, isWindowsTauriDesktop, usesAppleShortcuts,
 } from "../src/services/desktopPlatform.ts";
 import { getKeepAwakeStatus, setKeepAwake } from "../src/services/keepAwake.ts";
-import { runtimeService } from "../src/services/runtime.ts";
+import { workspaceCatalog } from "../src/services/backend/catalog.ts";
+import { connectionApi } from "../src/services/backend/connection.ts";
+import { historyApi } from "../src/services/backend/history.ts";
+import { conversationApi } from "../src/services/backend/conversation.ts";
+import { imageApi } from "../src/services/backend/images.ts";
+import { plannerApi } from "../src/services/backend/planner.ts";
+import { runQueries } from "../src/services/backend/runs.ts";
+import { settingsApi } from "../src/services/backend/settings.ts";
 import { RunSnapshotStore } from "../src/services/runSnapshotStore.ts";
 import { startSnapshotPolling } from "../src/services/snapshotPolling.ts";
 import {
@@ -35,7 +42,7 @@ import { piExtensions } from "../src/services/piExtensions.ts";
 import { providerAuth } from "../src/services/providerAuth.ts";
 import { defaultConfig, emptySnapshot } from "../src/types.ts";
 
-const { getDesktopBackendState, subscribeDesktopBackendState } = runtimeService;
+const { getDesktopBackendState, subscribeDesktopBackendState } = connectionApi;
 
 type TauriGlobal = typeof globalThis & {
   isTauri?: boolean;
@@ -192,10 +199,10 @@ test("browser mode retains exact relative /api URLs across all services without 
     assert.equal(getCachedApiUrl("/api/events"), "/api/events");
     assert.equal(await resolveApiUrl("/api/bootstrap"), "/api/bootstrap");
 
-    await runtimeService.snapshot();
-    const plan = await runtimeService.planGoalStream("Ship desktop", defaultConfig, () => {});
+    await runQueries.snapshot();
+    const plan = await plannerApi.planGoalStream("Ship desktop", defaultConfig, () => {});
     assert.equal(plan.runId, "run-1");
-    const blob = await runtimeService.getWorkspaceImage("run-1", "img.png");
+    const blob = await imageApi.getWorkspaceImage("run-1", "img.png");
     assert.equal(blob.size, 4);
     await piExtensions.catalog(true);
     providerAuth.setCachedCatalog(null);
@@ -214,7 +221,7 @@ test("browser mode retains exact relative /api URLs across all services without 
     // Browser network error copy stays unchanged.
     globalThis.fetch = (async () => { throw new TypeError("Failed to fetch"); }) as typeof fetch;
     await assert.rejects(
-      runtimeService.snapshot(),
+      runQueries.snapshot(),
       error => error instanceof Error && !(error instanceof DesktopBackendError) && /npm run backend/.test(error.message),
     );
   } finally {
@@ -269,8 +276,8 @@ test("Tauri mode waits for narrow backend_url IPC once and routes every service 
     assert.equal(getDesktopBackendState().phase, "connecting");
 
     providerAuth.setCachedCatalog(null);
-    const pendingSnapshot = runtimeService.snapshot();
-    const pendingImage = runtimeService.getWorkspaceImage("run-1", "a.webp");
+    const pendingSnapshot = runQueries.snapshot();
+    const pendingImage = imageApi.getWorkspaceImage("run-1", "a.webp");
     const pendingExtensions = piExtensions.catalog(true);
     const pendingProviders = providerAuth.catalog(true);
 
@@ -289,7 +296,7 @@ test("Tauri mode waits for narrow backend_url IPC once and routes every service 
     assert.equal(imageBlob.size, 3);
 
     // Subsequent streaming call reuses the cached dynamic origin without re-invoking IPC.
-    const plan = await runtimeService.planGoalStream("Stream in desktop", defaultConfig, () => {});
+    const plan = await plannerApi.planGoalStream("Stream in desktop", defaultConfig, () => {});
     assert.equal(plan.runId, "run-1");
 
     assert.deepEqual(commands, ["backend_url"]);
@@ -329,7 +336,7 @@ for (const reentry of ["ready", "error", "IPC"]) {
     const unsubscribe = subscribeDesktopBackendState(() => {
       if (getDesktopBackendState().phase === "connecting") joined = resolveBackendBaseUrl();
     });
-    const retry = runtimeService.retryDesktopBackend();
+    const retry = connectionApi.retryDesktopBackend();
     unsubscribe();
     assert.ok(joined, "retry announces connecting and starts IPC synchronously");
     await retry;
@@ -348,7 +355,7 @@ test("desktop URL waiters follow a refresh during ready publication and before t
   const unsubscribe = subscribeDesktopBackendState(() => {
     if (getDesktopBackendState().phase !== "ready") return;
     unsubscribe();
-    refresh = runtimeService.retryDesktopBackend();
+    refresh = connectionApi.retryDesktopBackend();
   });
   context.after(unsubscribe);
   const ready = resolveBackendBaseUrl();
@@ -367,7 +374,7 @@ test("superseded desktop waiters share even a fast replacement failure without w
   const waits = [
     resolveBackendBaseUrl(),
     resolveApiUrl("/api/snapshot", new AbortController().signal),
-    runtimeService.retryDesktopBackend(),
+    connectionApi.retryDesktopBackend(),
   ];
   await Promise.all(waits.map(wait => assert.rejects(wait, { kind: "closed" })));
   old.resolve("http://127.0.0.1:43101");
@@ -382,7 +389,7 @@ test("desktop readiness failure keeps concurrent read and write diagnostics inde
   installTauriInvoke(async () => { probes++; throw new Error("backend already shut down"); });
   context.after(clearTauriGlobals);
   const [write, read] = await Promise.allSettled([
-    runtimeService.control("pause", { runId: "one" }), runtimeService.snapshot(),
+    conversationApi.control("pause", { runId: "one" }), runQueries.snapshot(),
   ]);
   assert.equal(probes, 1);
   assert.ok(write.status === "rejected" && read.status === "rejected");
@@ -414,7 +421,7 @@ test("desktop startup shares slow readiness and lets the cold model catalog fini
   };
   providerAuth.setCachedCatalog(null);
   try {
-    const startup = runtimeService.bootstrap();
+    const startup = settingsApi.bootstrap();
     const catalog = providerAuth.catalog();
     const picker = providerAuth.catalog();
     const results = Promise.all([startup, catalog, picker]);
@@ -445,14 +452,14 @@ test("Windows login extends only the shared cold readiness attempt, not reconnec
   installTauriInvoke(() => ++probes === 1 ? cold.promise : new Promise(() => {}));
   try {
     (globalThis as TauriGlobal).__PI_N_WINDOWS_AUTOSTART__ = true;
-    const retry = runtimeService.retryDesktopBackend();
+    const retry = connectionApi.retryDesktopBackend();
     const waiting = resolveBackendBaseUrl();
     context.mock.timers.tick(119_999);
     assert.equal(probes, 1);
     cold.resolve("http://127.0.0.1:54322");
     assert.deepEqual(await Promise.all([retry, waiting]), [undefined, "http://127.0.0.1:54322"]);
 
-    const reconnect = assert.rejects(runtimeService.retryDesktopBackend(), error =>
+    const reconnect = assert.rejects(connectionApi.retryDesktopBackend(), error =>
       error instanceof DesktopBackendError && error.kind === "readiness_timeout" && isTransientReadError(error));
     context.mock.timers.tick(45_000);
     await reconnect;
@@ -470,7 +477,7 @@ test("desktop readiness timeout exposes retry and ignores a late IPC reply", asy
     ? new Promise<string>(resolve => { late = resolve; })
     : Promise.resolve("http://127.0.0.1:54322"));
   try {
-    const failed = assert.rejects(runtimeService.bootstrap(), { name: "DesktopBackendError", kind: "readiness_timeout" });
+    const failed = assert.rejects(settingsApi.bootstrap(), { name: "DesktopBackendError", kind: "readiness_timeout" });
     context.mock.timers.tick(45_000);
     await failed;
     assert.equal(getDesktopBackendState().phase, "error");
@@ -481,7 +488,7 @@ test("desktop readiness timeout exposes retry and ignores a late IPC reply", asy
     assert.equal(getDesktopBackendState().phase, "error");
     const phases: string[] = [];
     const unsubscribe = subscribeDesktopBackendState(() => phases.push(getDesktopBackendState().phase));
-    const retry = runtimeService.retryDesktopBackend();
+    const retry = connectionApi.retryDesktopBackend();
     unsubscribe();
     assert.deepEqual(phases, ["connecting"], "retry clears the error before bootstrap starts");
     assert.equal(await retry, undefined);
@@ -547,7 +554,7 @@ test("backend URL validation rejects non-loopback or malformed URLs and classifi
       throw "Pi^n backend exited unexpectedly after startup (exit status: 1).";
     });
     await assert.rejects(
-      runtimeService.bootstrap(),
+      settingsApi.bootstrap(),
       error => error instanceof DesktopBackendError && error.kind === "closed" && /exited unexpectedly/.test(error.message),
     );
     assert.equal(closedInvokes, 1);
@@ -575,7 +582,7 @@ test("Tauri fetch failure probes backend_url to report closed sidecar or transpa
       return jsonResponse(emptySnapshot);
     }) as typeof fetch;
 
-    const snap = await runtimeService.snapshot();
+    const snap = await runQueries.snapshot();
     assert.deepEqual(snap, emptySnapshot);
     assert.deepEqual(seenUrls, [
       "http://127.0.0.1:42001/api/snapshot",
@@ -596,7 +603,7 @@ test("Tauri fetch failure probes backend_url to report closed sidecar or transpa
     }) as typeof fetch;
 
     await assert.rejects(
-      runtimeService.snapshot(),
+      runQueries.snapshot(),
       error => error instanceof DesktopBackendError && error.kind === "closed" && /already shut down/.test(error.message),
     );
     assert.equal(getDesktopBackendState().phase, "error");
@@ -630,7 +637,7 @@ test("Tauri fetch failure probes backend_url to report closed sidecar or transpa
       return new Response(stream, { status: 200, headers: { "Content-Type": "text/event-stream" } });
     }) as typeof fetch;
     await assert.rejects(
-      runtimeService.planGoalStream("Long stream", defaultConfig, () => {}),
+      plannerApi.planGoalStream("Long stream", defaultConfig, () => {}),
       error => error instanceof DesktopBackendError && error.kind === "closed" && /exit status: 9/.test(error.message),
     );
     assert.equal(getDesktopBackendState().phase, "error");
@@ -881,7 +888,7 @@ for (const stale of ["completed", "missing"]) {
     await flushMicrotasks();
     assert.equal(reads, 1);
 
-    await runtimeService.retryDesktopBackend();
+    await connectionApi.retryDesktopBackend();
     late.resolve(stale === "missing" ? Response.json({ error: "Run not found" }, { status: 404 })
       : jsonResponse({ version: "old", activity: [], snapshot: { ...emptySnapshot, runId, phase: "completed",
         events: [{ type: "finished", sequence: 1, timestamp: 1 }] } }));
@@ -897,6 +904,43 @@ for (const stale of ["completed", "missing"]) {
   });
 }
 
+test("same-port desktop Retry separates history reads and workspace catalogs", async context => {
+  installTauriInvoke(async () => "http://127.0.0.1:43203");
+  context.after(clearTauriGlobals);
+  await resolveBackendBaseUrl();
+  const oldHistory = Promise.withResolvers<Response>();
+  const newHistory = Promise.withResolvers<Response>();
+  const oldFiles = Promise.withResolvers<Response>();
+  let histories = 0, files = 0, skills = 0;
+  context.mock.method(globalThis, "fetch", async (input: RequestInfo | URL) => {
+    switch (new URL(String(input)).pathname) {
+      case "/api/history": return ++histories === 1 ? oldHistory.promise : newHistory.promise;
+      case "/api/list_files": return ++files === 1 ? oldFiles.promise : jsonResponse({ files: ["new"] });
+      case "/api/list_skills": return jsonResponse({ skills: [{ name: "skill-" + ++skills }] });
+      default: throw new Error("Unexpected request: " + String(input));
+    }
+  });
+  const runId = "same-run", repo = "/same-path";
+  const before = historyApi.history(runId);
+  const delayed = workspaceCatalog.listFiles(repo);
+  assert.equal((await workspaceCatalog.listSkills(repo))[0].name, "skill-1");
+
+  await connectionApi.retryDesktopBackend();
+  const after = historyApi.history(runId);
+  assert.notEqual(before, after);
+  assert.deepEqual(await workspaceCatalog.listFiles(repo), ["new"]);
+  assert.equal((await workspaceCatalog.listSkills(repo))[0].name, "skill-2");
+  oldFiles.resolve(jsonResponse({ files: ["old"] }));
+  oldHistory.resolve(jsonResponse({ ...emptySnapshot, runId, title: "old" }));
+  assert.deepEqual(await delayed, ["old"]);
+  assert.equal((await before).title, "old");
+  assert.equal(historyApi.history(runId), after);
+  newHistory.resolve(jsonResponse({ ...emptySnapshot, runId, title: "new" }));
+  assert.equal((await after).title, "new");
+  assert.deepEqual(await workspaceCatalog.listFiles(repo), ["new"]);
+  assert.deepEqual({ histories, files, skills }, { histories: 2, files: 2, skills: 2 });
+});
+
 test("a cancelled bootstrap cannot enable SSE through late HTTP headers", async context => {
   const sources = mockEventSources(context);
   clearTauriGlobals();
@@ -904,7 +948,7 @@ test("a cancelled bootstrap cannot enable SSE through late HTTP headers", async 
   context.mock.method(globalThis, "fetch", () => late.promise);
   context.after(subscribeSnapshotChanges(() => {}));
   const controller = new AbortController();
-  const loading = runtimeService.bootstrap(controller.signal);
+  const loading = settingsApi.bootstrap(controller.signal);
   controller.abort();
   await assert.rejects(loading, error => error === controller.signal.reason);
   late.resolve(jsonResponse({ conversations: [] }, { "x-pi-n-events": "1" }));
@@ -923,7 +967,7 @@ test("a late relative response cannot enable desktop events when the shell attac
     return late.promise;
   };
   context.after(subscribeSnapshotChanges(() => {}));
-  const read = runtimeService.snapshot();
+  const read = runQueries.snapshot();
   // Attaching IPC at runtime doesn't reset the module or explicitly invalidate.
   (globalThis as TauriGlobal).__TAURI_INTERNALS__ = { invoke: async () => "http://127.0.0.1:43200" };
   await resolveBackendBaseUrl();
@@ -969,7 +1013,7 @@ for (const force of [false, true]) {
     emit(old);
     notifyExecutionSettled("run", "exec");
     if (!force) invalidateBackendBaseUrl();
-    const replacement = force ? runtimeService.retryDesktopBackend() : resolveBackendBaseUrl();
+    const replacement = force ? connectionApi.retryDesktopBackend() : resolveBackendBaseUrl();
     const retired = { closed: old.closed, connected: isRuntimeEventsConnected() };
     await replacement;
     enableRuntimeEvents(); // A fresh capability header must not bypass or duplicate the retry.
@@ -1024,7 +1068,7 @@ test("Tauri SSE discards a URL superseded between ready and EventSource construc
   const unsubscribe = subscribeDesktopBackendState(() => {
     if (getDesktopBackendState().phase !== "ready") return;
     unsubscribe();
-    queueMicrotask(() => { void runtimeService.retryDesktopBackend(); });
+    queueMicrotask(() => { void connectionApi.retryDesktopBackend(); });
   });
   context.after(unsubscribe);
   context.after(subscribeSnapshotChanges(() => {}));
@@ -1213,7 +1257,7 @@ test("getWorkspaceImage accepts all backend-supported image MIME types and rejec
           status: 200,
           headers: { "Content-Type": mime },
         })) as typeof fetch;
-      const blob = await runtimeService.getWorkspaceImage("run-1", "preview.img");
+      const blob = await imageApi.getWorkspaceImage("run-1", "preview.img");
       assert.equal(blob.size, 4, `expected ${mime} to succeed`);
     }
 
@@ -1224,7 +1268,7 @@ test("getWorkspaceImage accepts all backend-supported image MIME types and rejec
           headers: mime ? { "Content-Type": mime } : {},
         })) as typeof fetch;
       await assert.rejects(
-        runtimeService.getWorkspaceImage("run-1", "bad.img"),
+        imageApi.getWorkspaceImage("run-1", "bad.img"),
         /无法加载图片|Unable to load image/,
         `expected ${mime || "(empty)"} to be rejected`,
       );

@@ -1,3 +1,4 @@
+use crate::environment_contract::{CompositeResult, EnvironmentConfig, ResultDescriptor};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -7,9 +8,12 @@ mod feedback;
 mod metrics;
 mod planner_history;
 pub use delivery::{DeliveryStatus, WithdrawalScope};
-pub(crate) use delivery::{DeliveryEvidence, DeliveryIndex, DeliveryKey, DeliveryTarget, History as DeliveryHistory, RemovedInput};
+pub(crate) use delivery::{DeliveryFacts, DeliveryEvidence, DeliveryIndex, DeliveryKey, DeliveryTarget, History as DeliveryHistory, RemovedInput};
 pub use failure::{ExecutionFailure, FailureKind};
-pub(crate) use planner_history::{ConversationBranch, LogExtent, PlannerBranch, PlannerEditTarget};
+pub(crate) use planner_history::{
+    ConversationBranch, ExecutionHistoryFacts, ExecutionWindow, LogExtent, PlannerBranch, PlannerEditTarget,
+    PlannerHistoryFacts, PlannerReplacement,
+};
 pub use planner_history::{PlannerCut, PlannerPrefix};
 mod recovery_hints;
 mod reducer;
@@ -21,6 +25,8 @@ use metrics::merge_recorded_model;
 pub(crate) use metrics::{
     accumulate_live_metrics, append_preview, MetricStream, record_assistant_context, record_context_model, record_context_usage,
 };
+#[doc(hidden)]
+pub use metrics::MetricContextIndex;
 pub use metrics::{
     append_live_output, parse_context_from_tail, parse_execution_metrics, ExecutionMetrics,
     CacheWarming, PlanningRoleMetrics, RunMetrics, SessionContext, TokenUsage,
@@ -41,32 +47,7 @@ fn count_log_deserialization<'de, D: serde::Deserializer<'de>>(
     Ok(text)
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct Node {
-    pub id: String,
-    pub task: String,
-    /// Absent in graphs saved before per-node workspace selection.
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "workspace_choice"
-    )]
-    pub isolated_workspace: Option<bool>,
-}
-
-// Missing is a legacy node, but a supplied Graph IR value must be a boolean.
-fn workspace_choice<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<bool>, D::Error> {
-    bool::deserialize(d).map(Some)
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
-#[serde(deny_unknown_fields)]
-pub struct Edge {
-    pub from: String,
-    pub to: String,
-    pub feedback: bool,
-}
+pub use crate::compiler::{Edge, Graph, Node, Plan};
 
 /// Preserve ordinary public keys. Encode ambiguous pairs as JSON without a
 /// literal arrow, so their namespace cannot overlap an ordinary `from->to`.
@@ -78,44 +59,10 @@ pub(crate) fn feedback_key(from: &str, to: &str) -> String {
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, Default, PartialEq)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct Graph {
-    pub nodes: Vec<Node>,
-    pub edges: Vec<Edge>,
-}
-
-impl Graph {
-    pub(crate) fn planner_workspaces(&self) -> bool {
-        self.nodes
-            .iter()
-            .any(|node| node.isolated_workspace.is_some())
-    }
-
-    /// Keep an existing DAG distinguishable from an unannotated legacy import
-    /// even when an edit removes the last explicit workspace choice.
-    pub(crate) fn normalize_workspaces(&mut self, planned: bool) {
-        if planned && !self.planner_workspaces() {
-            for node in &mut self.nodes {
-                node.isolated_workspace = Some(false);
-            }
-        }
-    }
-}
-
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct Route {
     pub plan_type: String,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct Plan {
-    pub execution_batches: Vec<Vec<String>>,
-    pub root_nodes: Vec<String>,
-    pub terminals: Vec<String>,
-    pub warnings: Vec<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, Default, PartialEq)]
@@ -263,7 +210,7 @@ pub struct Config {
     #[serde(default = "default_planner_write_tools")]
     pub planner_write_tools: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub environment: Option<crate::environment::EnvironmentConfig>,
+    pub environment: Option<EnvironmentConfig>,
 }
 
 /// Saved Node Agent settings, before process-level environment overrides.
@@ -300,7 +247,7 @@ impl Config {
         node_agent_settings(&self.model, &self.thinking_level, &self.role_models)
     }
 
-    pub fn validate_model_settings(&self) -> Result<(), String> {
+    pub(crate) fn validate_model_selection(&self) -> Result<(), String> {
         let qualified = |model: &str| {
             model.is_empty()
                 || model.split_once('/').is_some_and(|(provider, id)| {
@@ -331,9 +278,6 @@ impl Config {
                     return Err(format!("Invalid {role} thinking level: {level}"));
                 }
             }
-        }
-        if let Some(environment) = &self.environment {
-            environment.validate()?;
         }
         Ok(())
     }
@@ -440,9 +384,9 @@ pub struct Execution {
     pub workspace_lineage: Vec<String>,
     pub after: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub input: Option<crate::environment::CompositeResult>,
+    pub input: Option<CompositeResult>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub result: Option<crate::environment::CompositeResult>,
+    pub result: Option<CompositeResult>,
     pub status: String,
     #[serde(default)]
     #[cfg_attr(
@@ -672,7 +616,7 @@ pub struct NodeState {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub feedback_continuation: Option<FeedbackContinuation>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub result: Option<crate::environment::CompositeResult>,
+    pub result: Option<CompositeResult>,
     pub error: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failure_kind: Option<FailureKind>,
@@ -760,10 +704,6 @@ impl NodeState {
             format!("Process these user messages in order. Image numbers refer to the attached images in order.\n\n{}", parts.join("\n\n"))
         };
         Some((prompt, (!images.is_empty()).then_some(images)))
-    }
-
-    pub(crate) fn failure(&self) -> Option<FailureKind> {
-        self.error.as_deref().map(|text| self.failure_kind.unwrap_or_else(|| FailureKind::classify(text)))
     }
 
     pub fn is_user_paused(&self) -> bool {
@@ -888,7 +828,7 @@ pub enum EventKind {
         execution_id: String,
         head: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        result: Option<crate::environment::CompositeResult>,
+        result: Option<CompositeResult>,
         invalidated: Vec<String>,
         /// Historical work in a superseded slot is retained without changing
         /// any active node, dependency or publication state.
@@ -999,33 +939,33 @@ pub enum EventKind {
     /// New Runs request admission before initializing native environments.
     EnvironmentPolicyRequested,
     EnvironmentPolicyResolved {
-        environment: Option<crate::environment::EnvironmentConfig>,
+        environment: Option<EnvironmentConfig>,
         reason: String,
     },
     EnvironmentInitialized {
-        result: crate::environment::CompositeResult,
+        result: CompositeResult,
     },
     ExecutionInputRecorded {
         execution_id: String,
-        input: crate::environment::CompositeResult,
+        input: CompositeResult,
     },
     ExecutionResultRecorded {
         execution_id: String,
-        result: crate::environment::CompositeResult,
+        result: CompositeResult,
     },
     ResultPublished {
-        descriptor: crate::environment::ResultDescriptor,
+        descriptor: ResultDescriptor,
     },
     ResultExecutionStarted {
-        input: crate::environment::CompositeResult,
+        input: CompositeResult,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         args: Vec<String>,
     },
     ResultExecutionPrepared {
-        input: crate::environment::CompositeResult,
+        input: CompositeResult,
     },
     ResultExecutionFinished {
-        descriptor: crate::environment::ResultDescriptor,
+        descriptor: ResultDescriptor,
     },
     ResultExecutionFailed {
         generation: String,
@@ -1409,10 +1349,10 @@ impl Event {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ResultExecution {
-    pub input: crate::environment::CompositeResult,
+    pub input: CompositeResult,
     #[serde(default)]
     pub args: Vec<String>,
-    pub result: Option<crate::environment::CompositeResult>,
+    pub result: Option<CompositeResult>,
     pub status: String,
     pub error: Option<String>,
 }
@@ -1591,11 +1531,11 @@ pub struct Snapshot {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pending_feedback: Vec<PendingFeedback>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub environment_baseline: Option<crate::environment::CompositeResult>,
+    pub environment_baseline: Option<CompositeResult>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub environment_policy: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub published_result: Option<crate::environment::ResultDescriptor>,
+    pub published_result: Option<ResultDescriptor>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub result_execution: Option<ResultExecution>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1603,11 +1543,11 @@ pub struct Snapshot {
     /// A separate ledger survives checkpoint replacement and never enters a fork.
     #[serde(skip)]
     pub warm_usage: BTreeMap<String, TokenUsage>,
-    /// Derived alongside Run metrics. (timestamp, reducer order) breaks ties
-    /// between simultaneous turns. Missing after deserialization until rebuilt.
+    /// Derived alongside Run metrics. Missing after deserialization until
+    /// replay rebuilds the per-session context owners.
     #[doc(hidden)]
     #[serde(skip)]
-    pub metric_context_order: Option<BTreeMap<String, (u64, usize)>>,
+    pub metric_context_index: Option<MetricContextIndex>,
 }
 
 impl Snapshot {
@@ -1919,6 +1859,7 @@ impl Snapshot {
     }
 
     pub fn interrupted_nodes(&self) -> Vec<String> {
+        let own_blocks = self.own_blocked_failures();
         self.nodes
             .iter()
             .filter_map(|(name, node)| {
@@ -1933,7 +1874,7 @@ impl Snapshot {
                     return Some(name.clone());
                 }
                 if node.status == "blocked"
-                    && self.node_has_own_blocked_failure(name)
+                    && own_blocks.contains(name.as_str())
                     && self.events.iter().rev().any(|event| {
                         matches!(
                             &event.kind,
@@ -2030,84 +1971,6 @@ impl Snapshot {
         })
     }
 
-    /// A blocked node belongs to its own failed attempt only when the
-    /// attempt-scoped Failed/Blocked pair still explains the current block.
-    /// Managed preparation failures can use different failure/block messages.
-    pub fn node_has_own_blocked_failure(&self, name: &str) -> bool {
-        let Some(node) = self.nodes.get(name).filter(|node| node.status == "blocked" && !node.dependency_blocked()) else {
-            return false;
-        };
-        let Some(latest) = self
-            .executions
-            .iter()
-            .rev()
-            .find(|execution| {
-                execution.node == name && !self.superseded_execution_ids.contains(&execution.id)
-            })
-            .filter(|execution| execution.status == "failed")
-        else {
-            return false;
-        };
-        let managed_preparation = self
-            .config
-            .as_ref()
-            .and_then(|config| config.environment.as_ref())
-            .is_some()
-            && self.execution_is_preparation_only(latest);
-        let merger_node = format!("merge:{name}");
-        let merger_blocked = self.execution_is_preparation_only(latest)
-            && node.error.as_deref().is_some_and(|error| {
-                error.starts_with("Workspace composition blocked: Merger failed:")
-            })
-            && self
-                .mergers
-                .iter()
-                .rev()
-                .find(|merger| merger.node == merger_node)
-                .is_some_and(|merger| merger.status == "failed")
-            && (self.is_standalone(latest) || !self.graph.edges.iter().any(|edge| {
-                !edge.feedback
-                    && edge.to == name
-                    && self.nodes.get(&edge.from).is_some_and(|upstream| {
-                        matches!(upstream.status.as_str(), "failed" | "blocked")
-                    })
-            }));
-        merger_blocked
-            || self.events.windows(2).any(|pair| {
-                matches!(
-                    (&pair[0].kind, &pair[1].kind),
-                    (EventKind::Failed { node: failed_node, execution_id: Some(id), error: failed_error, .. },
-                     EventKind::Blocked { node: blocked_node, error: blocked_error })
-                        if failed_node == name && blocked_node == name && id == &latest.id
-                            && node.error.as_deref() == Some(blocked_error.as_str())
-                            && (failed_error.as_str() == blocked_error.as_str() || managed_preparation)
-                )
-            })
-    }
-
-    /// A node's own composition failure is projected as blocked, even without
-    /// a managed environment. Distinguish it from a descendant blocked by an
-    /// upstream failure using the adjacent, attempt-scoped Failed/Blocked pair.
-    pub fn preparation_failed_nodes(&self) -> Vec<String> {
-        let managed = self
-            .config
-            .as_ref()
-            .and_then(|config| config.environment.as_ref())
-            .is_some();
-        self.nodes
-            .iter()
-            .filter_map(|(name, node)| {
-                if !matches!(node.status.as_str(), "failed" | "blocked") || node.dependency_blocked() {
-                    return None;
-                }
-                let latest = self.latest_attempt(name).filter(|e| e.status == "failed")?;
-                let own_blocked_failure = self.node_has_own_blocked_failure(name);
-                (own_blocked_failure || (managed && self.execution_is_preparation_only(latest)))
-                    .then(|| name.clone())
-            })
-            .collect()
-    }
-
     /// Run-wide and per-node browser hints share one indexed recovery pass.
     pub(crate) fn recovery_hints(&self) -> (bool, BTreeSet<String>) {
         recovery_hints::project(self)
@@ -2197,107 +2060,6 @@ impl Snapshot {
             .collect()
     }
 
-}
-
-pub fn is_interrupted_error(error: &str) -> bool {
-    let lower = error.to_ascii_lowercase();
-    lower.contains("application stopped during this execution")
-        || lower.contains("execution was interrupted")
-        || lower.contains("merger interrupted")
-        || lower.contains("0xc000013a")
-        || lower.contains("exit code: 130")
-        || lower.contains("exit code: 143")
-        || lower.contains("signal: sigint")
-        || lower.contains("signal: sigterm")
-        || error.contains("用户已停止本次执行")
-        || error.contains("用户手动暂停")
-        || error.contains("用户已暂停")
-        || error.contains("用户停止")
-        || error.contains("手动暂停")
-        || error.contains("已暂停")
-        || lower.contains("paused by user")
-        || lower.contains("stopped by user")
-        || lower.contains("manually paused")
-        || lower.contains("manually stopped")
-        || lower.contains("user paused")
-        || lower.contains("user stopped")
-}
-
-/// Credential failures live outside the Run: the task and its session are
-/// untouched, only the Provider authorization changed. Re-authenticating in
-/// Settings is the fix, so an explicit Continue may resume the same session
-/// instead of requiring a fabricated user instruction. Ordinary task failures
-/// are deliberately excluded: they keep requiring an intervention or a
-/// changed Node Agent model selection.
-pub fn is_credential_error(error: &str) -> bool {
-    let lower = error.to_ascii_lowercase();
-    lower.contains("oauth refresh failed")
-        || lower.contains("oauth refresh returned a token that expires too soon")
-        || lower.contains("oauth auth derivation failed")
-        || lower.contains("credential store read failed")
-        || lower.contains("credential store modify failed")
-        // A credential that cannot be encoded into an HTTP header fails before
-        // the provider request leaves the process. Re-entering the key fixes it.
-        || lower.contains("cannot convert argument to a bytestring because the character")
-        || lower.contains("api key auth failed")
-        || lower.contains("provider is not configured")
-        || lower.contains("invalid_grant")
-        || lower.contains("invalid_token")
-        || lower.contains("not authenticated")
-        || lower.contains("unauthenticated")
-        || lower.contains("authentication failed")
-        || lower.contains("unauthorized")
-}
-
-/// Provider transport failures (DNS/TCP/TLS/socket/proxy) end the turn before
-/// the task or its Pi session changed. Pi has already spent its automatic retry
-/// budget, so an explicit Continue may resume the unfinished turn instead of
-/// demanding a fabricated intervention message. Permanent or deterministic
-/// causes are deliberately excluded so Continue cannot loop on an unchanged
-/// failure: certificate validation, authentication, quota and context overflow
-/// keep their ordinary-failure or dedicated recovery paths.
-pub fn is_transport_error(error: &str) -> bool {
-    let lower = error.to_ascii_lowercase();
-    if is_credential_error(error)
-        || lower.contains("certificate")
-        || lower.contains("cert_")
-        || lower.contains("x509")
-        || lower.contains("unable to verify")
-        || lower.contains("context length")
-        || lower.contains("context_length")
-        || lower.contains("context window")
-        || lower.contains("maximum context")
-        || lower.contains("insufficient balance")
-        || lower.contains("quota")
-    {
-        return false;
-    }
-    lower.starts_with("connection error")
-        || lower.contains("connection reset")
-        || lower.contains("connection refused")
-        || lower.contains("connection lost")
-        || lower.contains("connection closed")
-        || lower.contains("client network socket disconnected")
-        || lower.contains("peer connection was lost")
-        || lower.contains("socket hang up")
-        || lower.contains("socket connection was closed")
-        || lower.contains("network error")
-        || lower.contains("fetch failed")
-        || lower.contains("failed to fetch")
-        || lower.contains("tls handshake failed")
-        || lower.contains("ssl handshake failed")
-        || lower.contains("premature close")
-        || lower.contains("unexpected eof")
-        || lower.contains("econnreset")
-        || lower.contains("econnrefused")
-        || lower.contains("econnaborted")
-        || lower.contains("etimedout")
-        || lower.contains("enotfound")
-        || lower.contains("eai_again")
-        || lower.contains("und_err_")
-        || lower.contains("err_network_changed")
-        || lower.contains("err_http2_")
-        || lower.contains("err_stream_")
 }
 
 pub fn now() -> u64 {

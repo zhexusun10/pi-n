@@ -30,7 +30,7 @@ export const suites = {
         'display-preferences.test.ts', 'app-storage.test.ts', 'landing-draft.test.ts', 'model-thinking-memory.test.ts', 'graph-elements.test.ts',
         'file-changes.test.ts', 'planner-user-turns.test.ts', 'planner-graph-edits.test.ts', 'planner-events.test.ts',
         'conversation-branch.test.ts', 'conversation-scroll.test.ts', 'transcript-window.test.ts',
-        'tool-output.test.ts', 'pi-tree-branch.test.ts', 'planner-branch.test.ts',
+        'tool-output.test.ts', 'planner-branch.test.ts',
         'node-working.test.ts', 'pending-steers.test.ts', 'frontend-i18n.test.ts',
         'workbench-split-ratio.test.ts', 'workspace-conversations.test.ts', 'workspace-store.test.ts', 'run-navigation.test.ts',
         'workspace-path-display.test.ts', 'runtime-completions.test.ts',
@@ -95,10 +95,10 @@ export const suites = {
       'runtime_pipeline_failure_kind', '--test-threads=2')],
   },
   'pi:host': {
-    description: 'Check engine types, private Pi access and host session lifetimes against the pinned SDK.',
+    description: 'Check engine types, private Pi access, session lifetimes and edit markers against the pinned SDK.',
     steps: [
       nodeTests('engine-boundaries.test.mjs'),
-      sourceTests('execution-retry.test.ts', 'session-startup.test.ts'),
+      sourceTests('execution-retry.test.ts', 'session-startup.test.ts', 'pi-tree-branch.test.ts'),
     ],
   },
   pi: {
@@ -122,9 +122,7 @@ export const suites = {
   native: {
     description: 'Native script suite plus Rust native/runtime-storage/Linux-sandbox tests.',
     steps: [{ suite: 'native:scripts' },
-      cargo('test', '--lib', 'native::tests'),
-      cargo('test', '--lib', 'native_runtime_storage::tests'),
-      cargo('test', '--lib', 'linux_sandbox::tests')],
+      cargo('test', '--lib', '--', 'native::tests', 'native_runtime_storage::tests', 'linux_sandbox::tests')],
   },
   filesystem: {
     description: 'Focused native ACLs, path identity, links and versioned snapshot integrity; Rust/Git, no browser or model calls.',

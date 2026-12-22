@@ -13,7 +13,10 @@ import ts from 'typescript';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
 const rel = file => relative(root, file).replaceAll('\\', '/');
-export const bindings = ['engine/pi-compat.ts', 'engine/pi-provider-compat.ts'];
+export const bindings = [
+  'engine/pi-compat.ts', 'engine/pi-provider-compat.ts', 'engine/pi-storage-compat.ts', 'engine/pi-session-compat.ts',
+  'engine/pi-history-compat.ts', 'engine/pi-cli-compat.ts', 'engine/pi-host-urls.ts',
+];
 const moduleRoots = ['engine', 'src'];
 const localPath = file => moduleRoots.some(dir => file === dir || file.startsWith(dir + '/'));
 const roots = [...moduleRoots, 'backend/src'];
@@ -94,7 +97,8 @@ function forwardedLocals(source) {
 export function references(source) {
   const result = [];
   const local = forwardedLocals(source);
-  function add(literal, typeOnly = false, { names, reExport = false, forwarded } = {}) {
+  const destructured = new Map();
+  function add(literal, typeOnly = false, { names, reExport = false, forwarded, lazyNames } = {}) {
     if (!literal || !ts.isStringLiteralLike(literal)) return;
     const specifier = literal.text;
     const path = specifier.split(/[?#]/, 1)[0];
@@ -103,6 +107,7 @@ export function references(source) {
       : path.startsWith('/') ? rel(resolve(root, '.' + path)) : path;
     const ref = { specifier, target, typeOnly: source.isDeclarationFile || typeOnly, names, reExport };
     if (forwarded?.length) ref.forwarded = forwarded;
+    if (lazyNames) ref.lazyNames = lazyNames;
     result.push(ref);
   }
   function visit(node) {
@@ -125,8 +130,16 @@ export function references(source) {
     } else if (ts.isImportEqualsDeclaration(node) && ts.isExternalModuleReference(node.moduleReference)) {
       const exported = local.names.has(node.name.text) || node.modifiers?.some(m => m.kind === ts.SyntaxKind.ExportKeyword);
       add(node.moduleReference.expression, node.isTypeOnly, { forwarded: exported ? ['*'] : undefined });
+    } else if (ts.isVariableDeclaration(node) && ts.isObjectBindingPattern(node.name) &&
+               node.initializer && ts.isAwaitExpression(node.initializer)) {
+      // Cold host entrypoints use const { capability } = await import(...).
+      // Keep these separate from static grants, and reject rest/computed keys.
+      const fields = node.name.elements;
+      if (fields.every(field => !field.dotDotDotToken && ts.isIdentifier(field.propertyName ?? field.name))) {
+        destructured.set(node.initializer.expression, fields.map(field => (field.propertyName ?? field.name).text));
+      }
     } else if (ts.isCallExpression(node) && loaderCall(node)) {
-      add(node.arguments[0], false, { forwarded: local.loads.has(node) ? ['*'] : undefined });
+      add(node.arguments[0], false, { forwarded: local.loads.has(node) ? ['*'] : undefined, lazyNames: destructured.get(node) });
     }
     ts.forEachChild(node, visit);
   }
@@ -160,21 +173,48 @@ export function reachable(edges, entry, include = () => true) {
 
 const service = name => 'src/services/' + name + '.ts';
 const http = ['apiBase', 'apiClient'];
-const streams = ['runtime', 'runtimeEvents', 'planningStream'];
-const transport = [...http, ...streams];
+const streams = ['runtime', 'runtimeEvents', 'planningStream', 'planningTransport'];
+// These are the only backend adapter imports of raw HTTP or the two
+// generic request helpers. A catalog needs the connection lifetime, not
+// the ability to POST; a file reader must not bypass the metadata path.
+const adapterCapabilities = {
+  ambient: ['metadata'],
+  attachments: ['metadata'],
+  catalog: ['getApiTransportSignal', 'metadata'],
+  connection: ['getApiTransportSignal', 'getDesktopBackendState', 'resolveBackendBaseUrl', 'subscribeDesktopBackendState'],
+  conversation: ['request'],
+  files: ['metadata'],
+  graph: ['request'],
+  history: ['getApiTransportSignal', 'jsonRequest', 'currentHistoryRevision', 'request'],
+  images: ['fetchApi', 'requestHeaders', 'retryLookupRead'],
+  metadata: ['jsonRequest'],
+  planner: ['postPlanningStream', 'beginSnapshotWrite', 'request'],
+  repositories: ['metadata'],
+  request: ['sendMetadata', 'requestPolicy'],
+  retention: ['request'],
+  runs: ['request'],
+  settings: ['resolveBackendBaseUrl', 'waitForRetry', 'request'],
+  transcripts: ['metadata'],
+};
+const adapters = Object.keys(adapterCapabilities).map(name => 'backend/' + name);
+const grants = new Map(Object.entries(adapterCapabilities).map(([name, imports]) =>
+  [service('backend/' + name), new Set(imports)]));
+const transport = [...http, ...streams, ...adapters];
 const passive = ['apiErrors', 'desktopPlatform'];
 
 // Check the last hop, including helpers, barrels and lazy loads. Product
-// services may call runtime. planningStream receives its POST by injection;
+// services may call typed backend adapters. planningStream receives its POST by injection;
 // it does not need access to raw requests or command policies.
 export function browserPortViolations(files, edges = runtimeGraph(files)) {
   const violations = [];
+  // Keep the former runtime path measurable on historical snapshots.
   const ports = new Set(['apiClient', 'runtime', 'runtimeEvents', 'providerAuth', 'webTerminal',
-    'acpSettings', 'webSearchSettings', 'piExtensions'].map(service));
+    'acpSettings', 'webSearchSettings', 'piExtensions', 'planningTransport'].map(service));
   const raw = new Set([...http, 'apiContract.generated']);
+  const internal = new Set(['backend/metadata', 'backend/request', 'planningTransport']);
   const active = new Set([...raw, ...streams, 'sseFrames']);
   const passivePaths = new Set([...passive, 'keepAwake'].map(service));
-  const serviceName = target => /^src\/services\/([^/]+?)(?:\.[cm]?[jt]sx?)?$/.exec(target)?.[1];
+  const serviceName = target => /^src\/services\/((?:backend\/)?[^/]+?)(?:\.[cm]?[jt]sx?)?$/.exec(target)?.[1];
   for (const [entry, imports] of files) {
     if (!entry.startsWith('src/')) continue;
     const isPassive = passivePaths.has(entry);
@@ -185,7 +225,7 @@ export function browserPortViolations(files, edges = runtimeGraph(files)) {
         for (const { target, typeOnly } of files.get(file)) {
           if (typeOnly) continue;
           const name = serviceName(target);
-          if (active.has(name)) violations.push(entry + ' reaches ' + service(name) + ' via ' + file);
+          if (active.has(name) || name?.startsWith('backend/')) violations.push(entry + ' reaches ' + service(name) + ' via ' + file);
           if (isPassive && /^react(?:-dom)?(?:\/|$)/.test(target)) {
             violations.push(entry + ' reaches ' + target + ' via ' + file);
           }
@@ -198,7 +238,11 @@ export function browserPortViolations(files, edges = runtimeGraph(files)) {
       // A namespace or lazy load of desktopPlatform carries the IPC getter too.
       const invoke = names ? names.includes('getTauriInvoke') : name === 'desktopPlatform';
       const forwardsInvoke = reExport || forwarded?.includes('getTauriInvoke') || forwarded?.includes('*');
-      if ((raw.has(name) && (!ports.has(entry) || reExport || forwarded?.length)) ||
+      const forwards = reExport || forwarded?.length;
+      const granted = names?.length && names.every(key => grants.get(entry)?.has(key));
+      if ((raw.has(name) && ((!ports.has(entry) && !granted) || forwards)) ||
+          (internal.has(name) && (!granted || forwards)) ||
+          (name?.startsWith('backend/') && forwards) ||
           (invoke && (!entry.startsWith('src/services/') || forwardsInvoke))) {
         violations.push(entry + ' takes ' + (names ?? '*') + ' from ' + target);
       }
@@ -223,11 +267,11 @@ function browserPorts(files, edges, consumers) {
   const all = [...transport, ...passive];
   const incoming = names => breadth(consumers, names, file => file.startsWith('src/'));
   const groups = {
-    http, streams, transport, passive, all,
+    http, streams, adapters, transport, passive, all,
     baseAndPlatform: ['apiBase', 'desktopPlatform'], clientAndErrors: ['apiClient', 'apiErrors'],
-    runtimeAndPlanning: ['runtime', 'planningStream'],
+    runtimeAndPlanning: ['runtime', 'planningStream', 'planningTransport', ...adapters],
   };
-  const readers = ['runNavigation', 'transcriptRetry', ...passive];
+  const readers = ['runNavigation', 'transcriptRetry', 'runtime', ...adapters, ...passive];
   return {
     consumers: Object.fromEntries(all.map(name => [name, incoming([name])])),
     unions: Object.fromEntries(Object.entries(groups).map(([key, names]) => [key, incoming(names)])),
@@ -377,12 +421,18 @@ export function engineProgram(snapshot) {
 // TypeScript accepts session['privateMethod'] even under strict mode. Use
 // the declaring class, including when the receiver or key is an alias.
 // The reasons for these exceptions live in docs/architecture/runtime.md.
-const displayQueue = ['_steeringMessages', '_followUpMessages', '_emitQueueUpdate'];
+const displayQueue = ['AgentSession._steeringMessages', 'AgentSession._followUpMessages'];
+const queueBinding = 'engine/pi-session-compat.ts#bindPiQueue';
+// A reviewed member is not a file-wide grant. E.g. a nested tool may
+// publish an event, but may not start a run or alter a display label.
 const reviewed = {
-  Agent: ['createLoopConfig'],
-  AgentSession: ['_preparePromptAndToolLoadout', '_emit', '_startRun', '_queueSteer', '_queueFollowUp', ...displayQueue],
-  DefaultPackageManager: ['getLegacyGlobalNpmInstallPath'],
-  SessionManager: ['_setSessionFile', '_loadEntries', '_rewriteFile'],
+  [queueBinding]: ['Agent.createLoopConfig', 'AgentSession._startRun', 'AgentSession._queueSteer',
+    'AgentSession._queueFollowUp', 'AgentSession._emit', ...displayQueue],
+  'engine/pi-session-compat.ts#piNestedTools': ['AgentSession._emit'],
+  'engine/pi-session-compat.ts#interceptLoadout': ['AgentSession._preparePromptAndToolLoadout'],
+  'engine/pi-cli-compat.ts#createHostPackageManager': ['DefaultPackageManager.getLegacyGlobalNpmInstallPath'],
+  'engine/pi-history-compat.ts#bindSessionFiles': ['SessionManager._setSessionFile', 'SessionManager._loadEntries',
+    'SessionManager._rewriteFile'],
 };
 
 const declaredByPi = decl => rel(decl.getSourceFile().fileName).startsWith('pi/packages/');
@@ -401,9 +451,9 @@ const physicalQueue = new Set([
   'AgentSession.getSteeringMessages', 'AgentSession.getFollowUpMessages',
 ]);
 
-function inQueueBinding(node) {
-  return ts.findAncestor(node, parent => ts.isFunctionDeclaration(parent) && parent.name?.text === 'bindPiQueue' &&
-    rel(parent.getSourceFile().fileName) === 'engine/pi-compat.ts');
+function operation(node) {
+  const owner = ts.findAncestor(node, parent => ts.isFunctionDeclaration(parent) && ts.isSourceFile(parent.parent));
+  return owner && rel(owner.getSourceFile().fileName) + '#' + owner.name?.text;
 }
 
 export function inspectEngine(program) {
@@ -414,15 +464,16 @@ export function inspectEngine(program) {
   };
   const members = new Set();
   const violations = [], computedImports = [], queueAccess = [];
-  const unused = new Set(Object.entries(reviewed).flatMap(([owner, keys]) => keys.map(key => `${owner}.${key}`)));
+  const unused = new Set(Object.entries(reviewed).flatMap(([owner, keys]) => keys.map(key => `${owner} ${key}`)));
   for (const file of program.getSourceFiles()) {
     const path = rel(file.fileName);
     if (!path.startsWith('engine/')) continue;
-    function check(node, receiver, key, unchecked = false) {
+    function check(node, receiver, key, access = 'typed') {
       const type = checker.getNonNullableType(checker.getTypeAtLocation(receiver));
       const { parent } = node;
       const op = ts.isBinaryExpression(parent) && parent.left === node ? parent.operatorToken.kind : ts.SyntaxKind.Unknown;
-      if (ts.isCallExpression(node) || (op >= ts.SyntaxKind.FirstAssignment && op <= ts.SyntaxKind.LastAssignment)) {
+      if (access === 'write' || access === 'unchecked' ||
+          (op >= ts.SyntaxKind.FirstAssignment && op <= ts.SyntaxKind.LastAssignment)) {
         if (key === 'dispose' && isSession(type)) sites.sessionDispose.push(path);
         if (key === 'reload' && isSession(type)) sites.sessionReload.push(path);
         if (key === 'bindExtensions' && isSession(type)) sites.sessionBind.push(path);
@@ -433,28 +484,29 @@ export function inspectEngine(program) {
         for (const decl of symbol?.declarations ?? []) {
           const owner = decl.parent.name?.text;
           const member = `${owner}.${key}`;
-          const display = owner === 'AgentSession' && displayQueue.includes(key) && !inQueueBinding(node);
+          const display = displayQueue.includes(member) && operation(node) !== queueBinding;
           if ((display || physicalQueue.has(member)) && !ts.isIndexedAccessTypeNode(node) && declaredByPi(decl)) {
             queueAccess.push([path, member]);
           }
           if (!(ts.getCombinedModifierFlags(decl) & (ts.ModifierFlags.Private | ts.ModifierFlags.Protected))) continue;
           if (!declaredByPi(decl)) continue;
           members.add(member);
-          if (!unchecked && path === 'engine/pi-compat.ts' && reviewed[owner]?.includes(key)) {
+          const binding = operation(node);
+          if (access !== 'unchecked' && reviewed[binding]?.includes(member)) {
             // Restoring a descriptor is a dependency, not a typed use that
             // justifies an exception on its own.
-            if (!ts.isCallExpression(node)) unused.delete(member);
+            if (access === 'typed') unused.delete(binding + ' ' + member);
             continue;
           }
           const { line } = file.getLineAndCharacterOfPosition(node.getStart());
-          violations.push(`${path}:${line + 1} ${member}` + (unchecked ? ' (unchecked write)' : ''));
+          violations.push(`${path}:${line + 1} ${member}` + (access === 'unchecked' ? ' (unchecked write)' : ''));
         }
       }
     }
-    function keyed(node, receiver, argument) {
+    function keyed(node, receiver, argument, access) {
       const index = checker.getTypeAtLocation(argument);
       for (const key of index.isUnion() ? index.types : [index]) {
-        if (key.isStringLiteral()) check(node, receiver, key.value);
+        if (key.isStringLiteral()) check(node, receiver, key.value, access);
       }
     }
     function visit(node) {
@@ -473,9 +525,9 @@ export function inspectEngine(program) {
         const method = checker.getResolvedSignature(node)?.declaration;
         const name = method?.name?.text ?? node.expression.name?.text ??
           node.expression.text ?? node.expression.argumentExpression?.text;
-        // Session policy passes bindPiQueue to the adapter. Only the
-        // adapter can invoke it or apply a returned display patch.
-        if (method?.body && inQueueBinding(method)) queueAccess.push([path, name]);
+        // Only the queue adapter may invoke the injected operation or
+        // apply a returned display patch.
+        if (method?.body && operation(method) === queueBinding) queueAccess.push([path, name]);
         // Count calls, not the installation/removal of a setter hook.
         if (name === 'setActiveTools' || name === 'setActiveToolsByName' ||
             method?.parent.name?.text === 'SetActiveToolsHandler') {
@@ -488,12 +540,17 @@ export function inspectEngine(program) {
         const [target, key] = node.arguments;
         if (target && path !== 'engine/session-owner.ts' && isSession(checker.getTypeAtLocation(node)) &&
             !isSession(checker.getTypeAtLocation(target))) sites.managerToSession.push(path);
+        if (method && ts.isModuleBlock(method.parent) && method.parent.parent.name.text === 'Reflect' && key &&
+            ['get', 'set', 'deleteProperty', 'defineProperty', 'getOwnPropertyDescriptor'].includes(name)) {
+          keyed(node, target, key, name === 'set' ? 'unchecked' : name.startsWith('get') ? 'read' : 'write');
+        }
         if (method?.parent.name?.text === 'ObjectConstructor') {
-          if (name === 'defineProperty' && key) keyed(node, target, key);
-          // Object.assign silently adds a new field when a pinned field is renamed.
-          if (name === 'assign') {
+          if (key && name === 'defineProperty') keyed(node, target, key, 'write');
+          if (key && name === 'getOwnPropertyDescriptor') keyed(node, target, key, 'read');
+          // Bulk writes silently add a new field when a pinned field is renamed.
+          if (name === 'assign' || name === 'defineProperties') {
             for (const source of node.arguments.slice(1)) {
-              for (const prop of checker.getTypeAtLocation(source).getProperties()) check(node, target, prop.name, true);
+              for (const prop of checker.getTypeAtLocation(source).getProperties()) check(node, target, prop.name, 'unchecked');
             }
           }
         }
@@ -515,6 +572,35 @@ export function production(file) {
 
 const deliverySource = file => file.startsWith('backend/src/') && file.endsWith('.rs') && production(file);
 
+function productionRust(code) {
+  return code.replace(/^([ \t]*)#\[cfg\(test\)\]\s*[^;{]*\{[\s\S]*?^\1\}/gm, '')
+    .replace(/\/\/[^\n]*|\/\*[\s\S]*?\*\/|"(?:\\.|[^"\\])*"/g, '');
+}
+
+// Direct crate-root references, not an attempt to resolve Rust names or
+// #[path] aliases. Track both the model and the leaves it is allowed to use.
+export function replayImports(snapshot) {
+  const result = {};
+  const files = snapshot?.keys() ?? sourceFiles('backend/src', ['.rs']);
+  for (const file of files) {
+    if (!deliverySource(file)) continue;
+    const layer = /^backend\/src\/(model|compiler|environment_contract|attachment_mentions|path_identity)(?:\/|\.rs$)/.exec(file)?.[1];
+    if (!layer) continue;
+    const targets = result[layer] ??= new Set();
+    const code = productionRust(snapshot ? snapshot.get(file) : readFileSync(join(root, file), 'utf8'));
+    for (const [, path] of code.matchAll(/\bcrate\s*::\s*(\w+|\*|\{[^;]+\})/g)) {
+      let group = path.startsWith('{') ? path.slice(1, -1) : path;
+      // Ignore nested names in use crate::{model::{A, B}, other::C}.
+      while (/\{[^{}]*\}/.test(group)) group = group.replace(/\{[^{}]*\}/g, '');
+      for (const member of group.split(',')) {
+        const name = member.trim().match(/^\w+|^\*/)?.[0];
+        if (name && name !== layer) targets.add(name);
+      }
+    }
+  }
+  return Object.fromEntries(Object.entries(result).map(([layer, names]) => [layer, [...names].sort()]));
+}
+
 export function deliverySites(snapshot) {
   const constructions = [], withdrawals = [];
   const files = snapshot?.keys() ?? sourceFiles('backend/src', ['.rs']);
@@ -523,8 +609,7 @@ export function deliverySites(snapshot) {
     const code = snapshot ? snapshot.get(file) : readFileSync(join(root, file), 'utf8');
     // Rustfmt-shaped test items can precede production code. Exclude patterns
     // (match guards/arms, let bindings and ..) rather than just counting emits.
-    const source = code.replace(/^([ \t]*)#\[cfg\(test\)\]\s*[^;{]*\{[\s\S]*?^\1\}/gm, '')
-      .replace(/\/\/[^\n]*|\/\*[\s\S]*?\*\/|"(?:\\.|[^"\\])*"/g, '');
+    const source = productionRust(code);
     const event = /\b(?:EventKind|Self)\s*::\s*((?:Planner|Node)SteerStatus|SteersWithdrawn)\s*\{([^{}]*)\}(?!\s*(?:if\b|=|\|))/g;
     for (const [, kind, fields] of source.matchAll(event)) {
       if (fields.includes('..')) continue;
@@ -547,7 +632,7 @@ function measure(snapshot) {
     edges,
     report: {
       privatePi: { count: members.length, members, violations: violations.length },
-      ...metrics, engine: counts(sites), delivery: counts(deliverySites(snapshot)),
+      ...metrics, engine: counts(sites), delivery: counts(deliverySites(snapshot)), replayImports: replayImports(snapshot),
     },
   };
 }
@@ -617,7 +702,7 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
         'Whole import/export type declarations and import types are erased. Inline type specifiers can leave a load under Node stripping; this is not a bundled graph.',
         'piImports counts distinct targets into pi/packages including type references; runtimeTargets excludes type-only targets. Only <package>/src/index.ts is a root. A subpath need not be private.',
         'Manager lookup proxy: calls outside the owner returning a full Pi AgentSession from a non-session input.',
-        'Rust status literals are candidates, not a Rust parse. Review unusual patterns, macros and inline tests.',
+        'Rust status literals and replayImports are source patterns, not a Rust parse. Only explicit crate:: paths are counted; review macros, aliases and inline tests.',
         'Git change breadth counts distinct source paths including inline tests, not standalone tests or generated files. Renames count both paths. Feature commits use first-parent diffs.',
         'git.browserEdges compares actual local runtime pairs from src, including generated code, with the requested baseline.',
         'Historical sources use current compiler settings, pinned Pi and review rules. Run boundary tests separately for type errors.',

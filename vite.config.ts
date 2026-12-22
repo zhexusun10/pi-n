@@ -36,6 +36,8 @@ export default defineConfig({
           // Settings, the shell and the transcript share these UI primitives.
           // Keep them in the existing startup chunk so dialogs can retry independently.
           if (path.endsWith("/src/components/CollapsibleCardBody.tsx") ||
+              path.endsWith("/src/components/ui/GlslShaderCanvas.tsx") ||
+              path.endsWith("/src/services/customBackground.ts") ||
               path.endsWith("/src/services/displayPreferences.ts")) return "ui-vendor";
           if (/\/node_modules\/(?:tailwind-merge|clsx|lucide-react)\//.test(path)) return "ui-vendor";
           // Keep React Flow and xterm inside their respective lazy components.

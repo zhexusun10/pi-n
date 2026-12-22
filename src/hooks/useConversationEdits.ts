@@ -1,11 +1,11 @@
 import { localizeError, t } from "../i18n";
-import { useCallback, useState, type Dispatch, type RefObject, type SetStateAction } from "react";
+import { useCallback, useState, type Dispatch, type SetStateAction } from "react";
 import type { Snapshot, PlanRouteType, PlanMode, ChatMessage, ImageAttachment, FileAttachment, ChatMessageVersion } from "../types";
 import { parseMessageAttachmentsAndText } from "../utils/attachmentUtils";
 import { extractLeadingAttachmentPrefix, prependAttachmentPrefix } from "../utils/attachmentPath";
 import { CompletedWithoutResultError, hasUnknownOutcome } from "../services/apiErrors";
 import { indexExecutionEvents, mergerContinuationReceipt } from "../services/executionIndex";
-import { runtimeService } from "../services/runtime";
+import type { ConversationPort } from "../services/conversationCommands";
 import {
   branchEditedMessageEntries, executionIdForMessage,
   executionIdForVersion, nodeConversationExecutions, openingEditTime,
@@ -28,6 +28,7 @@ interface PlannerReplacement {
 }
 
 interface ConversationEditsOptions {
+  conversation: Pick<ConversationPort, "editNode" | "editPlanner" | "control" | "snapshotForRun">;
   state: Snapshot;
   routeType: PlanRouteType;
   selected: string;
@@ -49,14 +50,14 @@ interface ConversationEditsOptions {
   isBootstrapReady: boolean;
   plannerRunning: boolean;
   active: boolean;
-  foregroundGeneration: RefObject<number>;
+  foregroundGeneration: { readonly current: number };
   acceptConversationSnapshot: (snapshot: Snapshot, runId: string, generation: number) => boolean;
   resumeAcceptedConversation: (receipt: Snapshot, generation: number) => Promise<Snapshot>;
 }
 
 /** Branch a durable turn and project the selected version into its owning conversation. */
 export function useConversationEdits({
-  state, routeType, selected, selectedMergerId, setSelectedMergerId, sessionEntries, effectiveMessages,
+  conversation, state, routeType, selected, selectedMergerId, setSelectedMergerId, sessionEntries, effectiveMessages,
   setSessionEntries, setGoal, setError, cancelEdit, startPlanGoal, run, requireRepository, repository,
   repositoryBlocked, repositoryError, isBootstrapReady, plannerRunning, active, foregroundGeneration,
   acceptConversationSnapshot, resumeAcceptedConversation,
@@ -191,7 +192,7 @@ export function useConversationEdits({
         let receipt: Snapshot;
         let readFailure: unknown;
         try {
-          receipt = await runtimeService.control(running ? "steer" : "continue_merger", {
+          receipt = await conversation.control(running ? "steer" : "continue_merger", {
             ...owner, requestId, instruction: edit.text, images: edit.images,
             literalSlash: edit.text.startsWith("/") || undefined,
           });
@@ -199,10 +200,10 @@ export function useConversationEdits({
         } catch (error) {
           if (!(error instanceof CompletedWithoutResultError) && !hasUnknownOutcome(error)) throw error;
           readFailure = error;
-          receipt = await runtimeService.snapshotForRun(owner.runId).catch(() => { throw error; });
+          receipt = await conversation.snapshotForRun(owner.runId).catch(() => { throw error; });
           if (receipt.runId !== owner.runId) throw error;
         }
-        const index = indexExecutionEvents(receipt.events);
+        const index = indexExecutionEvents(receipt);
         const sent = running ? index.lookup(submission) : mergerContinuationReceipt(receipt, owner, submission);
         if (readFailure && !sent) throw readFailure;
         const status = sent && index.receiptFor(sent);
@@ -258,7 +259,7 @@ export function useConversationEdits({
         if (!await requireEditRepository()) return false;
         if (!selectedNodeName) {
           if (routeType !== "graph" || !state.runId) throw new Error(t("当前没有可回退的 Planner 会话。"));
-          const snap = await runtimeService.editPlanner({ runId: state.runId,
+          const snap = await conversation.editPlanner({ runId: state.runId,
             oldText: selectedText, instruction: selectedText, hasImages: !!selectedVersionData.images?.length, versionIndex: selectedVersion });
           if (!acceptReceipt(snap)) return false;
           return replacePlannerTurn(snap, selectedText, { images: selectedVersionData.images }, selectedMessage, () => {
@@ -279,7 +280,7 @@ export function useConversationEdits({
         }
         const previousEventSequence = state.events.at(-1)?.sequence ?? Number.NEGATIVE_INFINITY;
         const preEditIds = new Set(sessionEntries.map(entry => entry.id));
-        const snap = await runtimeService.editNode({
+        const snap = await conversation.editNode({
           runId: state.runId, node: selectedNodeName, executionId: selectedExecution.id,
           oldText: selectedText, instruction: selectedText, images: selectedVersionData.images,
           versionIndex: selectedVersion,
@@ -318,7 +319,7 @@ export function useConversationEdits({
           runId: state.runId, oldText: oldBackendText, instruction: backendGoal, hasImages: !!nextImages?.length,
           messageTimestamp: targetMsg.piMessageTimestamp, plannerSteerId: targetMsg.plannerSteerId,
         };
-        const snap = await runtimeService.editPlanner(targetMsg.plannerSource ? { ...input, ...targetMsg.plannerSource } : input);
+        const snap = await conversation.editPlanner(targetMsg.plannerSource ? { ...input, ...targetMsg.plannerSource } : input);
         if (!acceptReceipt(snap)) return false;
         // Only Pi can distinguish an opening from an identical inline user.
         // The selector belongs to this edit, never the replacement launch.
@@ -353,7 +354,7 @@ export function useConversationEdits({
         }
         return run(async () => {
           if (!await requireEditRepository()) return false;
-          const snap = await runtimeService.editNode({
+          const snap = await conversation.editNode({
             runId: state.runId, node, executionId: first.id,
             oldText: state.originalGoal, instruction: backendGoal, images: nextImages,
           });
@@ -365,7 +366,7 @@ export function useConversationEdits({
       }
       if (state.runId && active) {
         try {
-          await runtimeService.control("stop", { runId: state.runId });
+          await conversation.control("stop", { runId: state.runId });
         } catch (error) { return reportEditError(error); }
         if (!isCurrent()) return false;
       }
@@ -446,7 +447,7 @@ export function useConversationEdits({
       }
       try {
         if (!await requireEditRepository()) return false;
-        const snap = await runtimeService.editPlanner({ runId: state.runId,
+        const snap = await conversation.editPlanner({ runId: state.runId,
           oldText: oldBackendText, instruction: backendGoal, hasImages: !!nextImages?.length });
         if (!acceptReceipt(snap)) return false;
         return replacePlannerTurn(snap, backendGoal, { displayText: backendGoal, files: parsedExisting.attachments, images: nextImages }, updatedMsg,
@@ -485,7 +486,7 @@ export function useConversationEdits({
       const dropTargetNodeEntries = targetMsg.userTurnOffset !== undefined || targetMsg.id === `task-${targetNodeName}`;
       return run(async () => {
         if (!await requireEditRepository()) return false;
-        const snap = await runtimeService.editNode({
+        const snap = await conversation.editNode({
           runId: state.runId, node: targetNodeName, executionId: execution.id,
           oldText: oldBackendText, instruction: backendGoal, images: nextImages,
           userTurnOffset: targetMsg.userTurnOffset,
@@ -507,7 +508,7 @@ export function useConversationEdits({
       });
     }
   }, [
-    repositoryBlocked, repositoryError, state, sessionEntries, effectiveMessages, routeType, selected,
+    conversation, repositoryBlocked, repositoryError, state, sessionEntries, effectiveMessages, routeType, selected,
     selectedMergerId, plannerRunning, isBootstrapReady, active, repository, startPlanGoal, startReplacement, requireRepository,
     acceptConversationSnapshot, resumeAcceptedConversation, run, foregroundGeneration, cancelEdit, setGoal, setError, setSessionEntries, setSelectedMergerId,
   ]);

@@ -1,16 +1,32 @@
 //! Prepare and run a dispatched node job.
 use super::*;
 
+/// Keep the engine's cause intact until the driver records the terminal event.
+pub type NodeResult = Result<(String, String), ExecutionFailure>;
+
+impl From<workspace::PreparationError> for ExecutionFailure {
+    fn from(error: workspace::PreparationError) -> Self {
+        match error {
+            workspace::PreparationError::Conflict(message) => {
+                Self::new(FailureKind::WorkspaceConflict, message)
+            }
+            workspace::PreparationError::Failed(message) => Self::new(FailureKind::Unknown, message),
+        }
+    }
+}
+
 pub fn perform(
     job: &Job,
     root: &Path,
     parents: &[String],
     on_output: impl FnMut(String),
-    on_prepared: impl FnMut(String) -> Result<(), String>,
-) -> Result<(String, String), String> {
-    perform_with_merger(job, root, parents, on_output, on_prepared, |_| {
-        Err("Merger event sink is unavailable".into())
-    })
+    mut on_prepared: impl FnMut(String) -> Result<(), String>,
+) -> NodeResult {
+    perform_with_merger(
+        job, root, parents, on_output,
+        |head| on_prepared(head).map_err(Into::into),
+        |_| Err("Merger event sink is unavailable".into()),
+    )
 }
 
 /// Whether `input` is still an input composition would merge. A post-publication
@@ -45,9 +61,9 @@ pub fn perform_with_merger(
     root: &Path,
     parents: &[String],
     on_output: impl FnMut(String),
-    on_prepared: impl FnMut(String) -> Result<(), String>,
+    on_prepared: impl FnMut(String) -> Result<(), ExecutionFailure>,
     on_merger_event: impl FnMut(EventKind) -> Result<(), String>,
-) -> Result<(String, String), String> {
+) -> NodeResult {
     let resources = job
         .config
         .environment
@@ -69,9 +85,9 @@ fn perform_with_merger_inner(
     root: &Path,
     parents: &[String],
     on_output: impl FnMut(String),
-    mut on_prepared: impl FnMut(String) -> Result<(), String>,
+    mut on_prepared: impl FnMut(String) -> Result<(), ExecutionFailure>,
     mut on_merger_event: impl FnMut(EventKind) -> Result<(), String>,
-) -> Result<(String, String), String> {
+) -> NodeResult {
     let repository = resolve_repository(root, &job.config)?;
     let path = Path::new(&job.execution.worktree);
     use super::plan::{ExecutionPlan, InputPlan, WorkspacePlan};
@@ -330,11 +346,10 @@ fn perform_with_merger_inner(
     // snapshot or create it once. Production workers already did this under
     // the per-source lock and passed the commit in through the Job.
     let materialized_base = if job.materialize_source && !source_tree {
-        Some(collect_source_snapshot(
-            &repository,
-            &exclusions,
-            job.expected_source_head.is_empty(),
-        )?)
+        Some(
+            collect_source_snapshot(&repository, &exclusions, job.expected_source_head.is_empty())
+                .map_err(crate::source_error::SourceError::into_message)?,
+        )
     } else {
         None
     };
@@ -491,7 +506,13 @@ fn perform_with_merger_inner(
                 Ok(())
             },
         )
-        .map_err(|error| format!("Cannot compose Graph workspace {}: {error}", path.display()))?
+        .map_err(|error| {
+            let error = ExecutionFailure::from(error);
+            ExecutionFailure::new(
+                error.kind(),
+                format!("Cannot compose Graph workspace {}: {error}", path.display()),
+            )
+        })?
     };
     if !reused && !crate::workspace_view::is_bound(path) {
         if let Some(source) = &job.copy_from_workspace {

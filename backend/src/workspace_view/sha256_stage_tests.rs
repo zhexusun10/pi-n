@@ -155,7 +155,10 @@ fn null_import_oids_are_rejected_before_index_replacement() {
         index,
         "an invalid importer response must not clear the retained private index"
     );
-    assert_eq!(result.unwrap_err(), "Invalid SHA-256 blob import response");
+    assert_eq!(
+        result.unwrap_err(),
+        SourceError::Failed("Invalid SHA-256 blob import response".into())
+    );
     assert_eq!(f.evidence(), before);
 }
 
@@ -288,7 +291,7 @@ fn staged_bytes_buffered_across_a_batch_flush_are_revalidated() {
     })
     .unwrap_err();
     assert_eq!(calls, 2);
-    assert_eq!(error, CHANGED);
+    assert_eq!(error, SourceError::Changed(CHANGED.into()));
     assert_eq!(fs::read(f.metadata.join("index")).unwrap(), old_index);
     assert_eq!(f.evidence(), before);
     stage(&f.root, &f.metadata, f.entries()).unwrap();
@@ -307,7 +310,7 @@ fn changed_buffered_bytes_fail_before_import_and_preserve_indices() {
         panic!("must validate bytes before import")
     })
     .unwrap_err();
-    assert_eq!(error, CHANGED);
+    assert_eq!(error, SourceError::Changed(CHANGED.into()));
     assert_eq!(fs::read(f.metadata.join("index")).unwrap(), index);
     assert_eq!(f.evidence(), before);
 }
@@ -323,7 +326,7 @@ fn mutation_after_import_is_reread_before_index_replacement_and_retry_succeeds()
         Ok(output)
     })
     .unwrap_err();
-    assert_eq!(error, CHANGED);
+    assert_eq!(error, SourceError::Changed(CHANGED.into()));
     assert_eq!(fs::read(f.metadata.join("index")).unwrap(), index);
     assert_eq!(f.evidence(), before);
     stage(&f.root, &f.metadata, f.entries()).unwrap();
@@ -340,13 +343,17 @@ fn importer_failure_and_malformed_responses_leave_index_and_refs_untouched() {
     let index = fs::read(f.metadata.join("index")).unwrap();
     for output in [
         Err("injected importer failure".to_string()),
+        Err(CHANGED.to_string()),
         Ok(Vec::new()),
         Ok(vec![0xff]),
         Ok(format!("{}\n", "a".repeat(64)).into_bytes()),
         Ok(format!("{}\n{}\n", "a".repeat(40), "b".repeat(40)).into_bytes()),
         Ok(format!("{}\n{}\n", "x".repeat(64), "b".repeat(64)).into_bytes()),
     ] {
-        assert!(stage_with(&f.root, &f.metadata, f.entries(), |_| output.clone()).is_err());
+        assert!(matches!(
+            stage_with(&f.root, &f.metadata, f.entries(), |_| output.clone()),
+            Err(SourceError::Failed(_))
+        ));
         assert_eq!(fs::read(f.metadata.join("index")).unwrap(), index);
         assert_eq!(f.evidence(), before);
     }
@@ -379,7 +386,7 @@ fn bounded_batches_survive_count_and_byte_limits_and_a_late_failure() {
         f.import(input)
     })
     .unwrap_err();
-    assert_eq!(error, "second batch failed");
+    assert_eq!(error, SourceError::Failed("second batch failed".into()));
     assert_eq!(calls, 2);
     assert_eq!(fs::read(f.metadata.join("index")).unwrap(), old_index);
     assert_eq!(f.evidence(), before);

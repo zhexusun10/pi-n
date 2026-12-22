@@ -37,6 +37,9 @@ impl MergerTarget {
         if !matches!(target.status.as_str(), "failed" | "blocked")
             || target.revision != previous.revision.max(1)
             || owns_conflict != Some(true)
+            // A removed and re-created target can be blocked at revision
+            // one without a newer Started. Its old conflict is retired.
+            || state.execution_branch().position(&previous.id).is_none()
         {
             return Err(ApiError::conflict(
                 "Target node no longer needs merge repair from this attempt",

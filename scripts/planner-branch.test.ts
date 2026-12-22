@@ -11,6 +11,27 @@ import { defaultConfig, emptySnapshot, type PlanningSummary, type Snapshot } fro
 const source = (id: string) => JSON.stringify({ type: 'pi_n_planning_source', planningId: id });
 const user = (text: string) => JSON.stringify({ type: 'message_start', message: { role: 'user', content: [{ type: 'text', text }] } });
 
+test('Planner uses projected byte windows, replacements and unresolved edits instead of guessing from history', () => {
+  const snapshot: Snapshot = { ...emptySnapshot, events: [
+    { sequence: 1, timestamp: 1, type: 'created', planning_id: 'old' },
+    { sequence: 2, timestamp: 2, type: 'planner_conversation_edited', old_instruction: 'same', instruction: 'replacement',
+      planner_cut: { removed_planning_ids: ['old'], removed_input_sequences: [] } },
+    { sequence: 3, timestamp: 3, type: 'graph_revised', planning_id: 'unrelated' },
+    { sequence: 4, timestamp: 4, type: 'graph_revised', planning_id: 'selected' },
+    { sequence: 5, timestamp: 5, type: 'planner_conversation_edited', old_instruction: 'legacy' },
+    { sequence: 6, timestamp: 6, type: 'planner_conversation_edited', old_instruction: 'unlocated' },
+  ], plannerHistory: {
+    removedPlanningIds: [], removedInputSequences: [5], prefixes: [{ planning_id: 'old', end_offset: 17 }],
+    replacements: [{ sequence: 2, planningId: 'selected' }], unresolvedEdits: [6],
+  } };
+  const current = plannerBranch(snapshot);
+  assert.equal(plannerLogEnd(current, 'old'), 17);
+  assert.equal(current.replacements.get('selected')?.instruction, 'replacement');
+  assert.equal(current.replacements.has('unrelated'), false);
+  assert.deepEqual(plannerReplayEdits(current).map(e => e.old_instruction), ['unlocated']);
+  assert.equal(plannerLogEnd(plannerBranch(snapshot.events), 'old'), 0, 'old sidecars still replay the event delta');
+});
+
 test('a recorded Planner cut follows the selected receipt across identical timestamps and assistant-only pages', () => {
   const keep = '11111111-1111-4111-8111-111111111111';
   const edited = '22222222-2222-4222-8222-222222222222';
@@ -95,6 +116,27 @@ test('a legacy edit cannot prune an equal-text modern replacement after its own 
   ]);
   const log = [source('new'), user('again'), 'retained'].join('\n');
   assert.equal(activePlannerOutput(log, plannerReplayEdits(branch), { planningIds: ['first', 'new'] }), log);
+});
+
+test('a retired replacement still clips the inline user and reply in the preceding Planner log', () => {
+  const snapshot: Snapshot = { ...emptySnapshot, events: [
+    { type: 'created', sequence: 1, timestamp: 1, planning_id: 'first' },
+    { type: 'planner_conversation_edited', sequence: 2, timestamp: 2, old_instruction: 'again', instruction: 'old' },
+    { type: 'graph_revised', sequence: 3, timestamp: 3, planning_id: 'middle' },
+    { type: 'planner_conversation_edited', sequence: 4, timestamp: 4, instruction: 'again',
+      planner_cut: { removed_planning_ids: ['middle'], removed_input_sequences: [2] } },
+    { type: 'graph_revised', sequence: 5, timestamp: 5, planning_id: 'new' },
+  ], plannerHistory: {
+    removedPlanningIds: ['middle'], removedInputSequences: [2], unresolvedEdits: [2], prefixes: [],
+    replacements: [{ planningId: 'new', sequence: 4 }],
+  } };
+  const prefix = [source('first'), user('goal'), 'kept'];
+  const replacement = [source('new'), user('again'), 'new reply'];
+  const log = [...prefix, user('again'), 'discarded reply', ...replacement].join('\n');
+  for (const branch of [plannerBranch(snapshot), plannerBranch(snapshot.events)]) {
+    assert.equal(activePlannerOutput(log, plannerReplayEdits(branch), { planningIds: ['first', 'new'] }),
+      [...prefix, ...replacement].join('\n'));
+  }
 });
 
 test('the first Planner attempt marker, not a later summary or foreign receipt, binds a replacement', () => {

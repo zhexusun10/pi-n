@@ -2,41 +2,30 @@
 // its next ordinal). RPC needs both a receipt snapshot and a live recorder for
 // detached descendants. Use Pi's recorder and runToolCall, not a second ledger.
 import { AsyncLocalStorage } from 'node:async_hooks';
-import {
-  contentText, NestedCallRecorder, nestedEventPublisher, runToolCall,
-  type AgentSession, type AgentSessionEvent, type AgentToolCall, type AgentToolCallOutcome, type ExtensionToolContext,
-} from './pi-compat.ts';
+import type { AgentSessionEvent, AgentToolCall, ExtensionToolContext } from './pi-compat.ts';
+import type { PiNestedTools } from './pi-session-compat.ts';
 import type { CallBinding, ToolCallIds } from './tool-call-identity.ts';
 import type { bindToolResults } from './tool-result-policy.ts';
 import { bindNestedCall, nestedBinding } from './tool-scope.ts';
-import { appendToolUsage, type UsageAPI } from './tool-usage.ts';
+import { appendToolUsage } from './tool-usage.ts';
 
 type ResultMessage = Extract<Extract<AgentSessionEvent, { type: 'message_start' }>['message'], { role: 'toolResult' }>;
 
-type Ledger = { binding: CallBinding; recorder: NestedCallRecorder; committed?: 'codemode' | 'nested' };
+type Ledger = { binding: CallBinding; recorder: ReturnType<PiNestedTools['recorder']>; committed?: 'codemode' | 'nested' };
 type Parent = { id: string; ledger: Ledger; next: number; permit?: { held: boolean } };
 
 // A session has one FIFO for exclusive child tools. Descendants of the
 // current holder inherit the permit instead of waiting on their own parent.
-export function bindNestedExecution(session: AgentSession, ids: ToolCallIds,
+export function bindNestedExecution(pi: PiNestedTools, ids: ToolCallIds,
   results: Pick<ReturnType<typeof bindToolResults>, 'nested' | 'finish'>, applies: () => boolean) {
-  const { extensionRunner: runner, agent } = session;
-  const create = runner.createToolContext;
-  const emit = nestedEventPublisher(session);
-  // Capture this runner's public extension actions. A late result must never
-  // look up a replacement session or bypass Pi's entry_appended event.
-  const { runtime } = session.resourceLoader.getExtensions();
-  const api: UsageAPI = { appendUsage(record) {
-    runtime.assertActive();
-    runtime.appendUsage(record);
-  } };
+  const { emit } = pi;
   const roots = new WeakMap<CallBinding, Parent>();
   const scope = new AsyncLocalStorage<Parent>();
   let queue = Promise.resolve();
   function root(binding: CallBinding) {
     let parent = roots.get(binding);
     if (!parent) {
-      parent = { id: binding.raw, next: 1, ledger: { binding, recorder: new NestedCallRecorder() } };
+      parent = { id: binding.raw, next: 1, ledger: { binding, recorder: pi.recorder() } };
       roots.set(binding, parent);
     }
     return parent;
@@ -54,8 +43,7 @@ export function bindNestedExecution(session: AgentSession, ids: ToolCallIds,
       await emit({ type: 'tool_execution_start', ...identity, args: toolCall.arguments });
       const child = { id, ledger, next: 1, permit: parent.permit };
       let release: (() => void) | undefined;
-      if (!child.permit?.held && (agent.toolExecution === 'sequential' ||
-          ctx.tools.find(tool => tool.name === name)?.executionMode === 'sequential')) {
+      if (!child.permit?.held && pi.sequential(ctx, name)) {
         const previous = queue;
         const gate = Promise.withResolvers<void>();
         queue = gate.promise;
@@ -65,32 +53,22 @@ export function bindNestedExecution(session: AgentSession, ids: ToolCallIds,
         child.permit = permit;
         release = () => { permit.held = false; gate.resolve(); };
       }
-      const execute = async (): Promise<AgentToolCallOutcome> => {
-        const { messages, tools } = agent.state;
-        const assistantMessage = messages.findLast(message => message.role === 'assistant');
-        if (!assistantMessage) return {
-          toolCall, isError: true,
-          result: { content: [{ type: 'text', text: 'No assistant message issued this call' }], details: {} },
-        };
-        return runToolCall(toolCall, {
-          assistantMessage, context: { messages, tools }, tools: ctx.tools,
-          signal: signal ?? parentSignal,
-          beforeToolCall: ({ args }) => runner.emitToolCall({ type: 'tool_call', ...identity, input: args as Record<string, unknown> }),
-          afterToolCall: results.nested(name, parentToolCallId),
-          onUpdate: partialResult => {
-            onUpdate?.(partialResult);
-            return emit({ type: 'tool_execution_update', ...identity, args: toolCall.arguments, partialResult });
-          },
-        });
-      };
+      const execute = () => pi.execute(ctx, toolCall, parentToolCallId, {
+        signal: signal ?? parentSignal,
+        afterToolCall: results.nested(name, parentToolCallId),
+        onUpdate: partialResult => {
+          onUpdate?.(partialResult);
+          return emit({ type: 'tool_execution_update', ...identity, args: toolCall.arguments, partialResult });
+        },
+      });
       const outcome = await scope.run(child, execute).finally(release);
       results.finish(outcome);
       const { toolCall: _, ...end } = outcome;
-      ledger.recorder.finish(record, end.isError, end.isError ? contentText(end.result.content) : '');
+      ledger.recorder.finish(record, end.isError, end.isError ? pi.contentText(end.result.content) : '');
       if (end.result.usage) {
         // Pi retains the first subtotal by reference. The extension owns the returned copy.
         const usage = structuredClone(end.result.usage);
-        if (ledger.committed) appendToolUsage(api, usage, ledger.committed);
+        if (ledger.committed) appendToolUsage(pi, usage, ledger.committed);
         else ledger.recorder.addUsage(usage);
       }
       await emit({ type: 'tool_execution_end', ...identity, ...end });
@@ -98,19 +76,13 @@ export function bindNestedExecution(session: AgentSession, ids: ToolCallIds,
     });
   }
 
-  const context: typeof create = (id, signal) => {
-    const ctx = create.call(runner, id, signal);
-    if (!applies()) return ctx;
+  const releaseContext = pi.bindContext((ctx, id, signal) => {
+    if (!applies()) return;
     const active = scope.getStore();
     const parent = active?.id === id && active.ledger.binding === nestedBinding(ctx.modelRegistry)
       ? active : root(ids.binding(id));
-    // Keep enumerable fields own for workspace adapters that spread the
-    // context, and preserve the non-enumerable live tools getter.
-    const fields = Object.getOwnPropertyDescriptors(ctx);
-    fields.executeTool.value = children(ctx, parent, signal);
-    return Object.create(Object.getPrototypeOf(ctx), fields);
-  };
-  runner.createToolContext = context;
+    return children(ctx, parent, signal);
+  });
   return {
     commit(message: ResultMessage) {
       const ledger = roots.get(ids.binding(message.toolCallId))?.ledger;
@@ -130,7 +102,7 @@ export function bindNestedExecution(session: AgentSession, ids: ToolCallIds,
       return () => recorder.snapshot();
     },
     dispose() {
-      if (runner.createToolContext === context) runner.createToolContext = create;
+      releaseContext();
       scope.disable();
     },
   };

@@ -2,19 +2,12 @@
 //! Resolve owned prefix links while observing, so later preflight never needs
 //! a recoverable W/S interpreter (or its links) to exist or execute.
 use super::{canonical, text, RuntimeFile};
-use serde::{Deserialize, Serialize};
+use crate::environment_contract::Selector;
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
     path::{Component, Path, PathBuf},
 };
-
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
-#[serde(deny_unknown_fields)]
-pub(super) struct Selector {
-    path: String,
-    target: String,
-}
 
 fn absolute(path: &str) -> bool {
     Path::new(path).is_absolute() && !path.contains('\0')

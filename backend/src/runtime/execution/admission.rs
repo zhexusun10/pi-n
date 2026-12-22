@@ -18,7 +18,7 @@ pub(super) struct Request<'a> {
 
 pub(super) enum Admission {
     Busy,
-    Blocked(String),
+    Blocked(ExecutionFailure),
     Ready {
         events: Vec<EventKind>,
         job: Box<Job>,

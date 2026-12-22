@@ -367,17 +367,17 @@ fs.writeFileSync(file, prompt);
     dir.join(format!("pi_n_{}.jsonl", e.session_id))
 }
 
-pub(super) fn block_before_prepared(rt: &mut Runtime, job: &mut Job) -> Result<(String, String), String> {
+pub(super) fn block_before_prepared(rt: &mut Runtime, job: &mut Job) -> crate::runtime::NodeResult {
     attach(rt, job);
     let result = perform_with_merger(
         job,
         &rt.root,
         &[],
         |_| panic!("blocked before launch"),
-        |_| Err("Workspace composition blocked".into()),
+        |_| Err(ExecutionFailure::new(FailureKind::WorkspaceConflict, "Workspace composition blocked")),
         |_| Err("unexpected merger".into()),
     );
-    assert_eq!(result.as_ref().unwrap_err(), "Workspace composition blocked");
+    assert_eq!(result.as_ref().unwrap_err().kind(), FailureKind::WorkspaceConflict);
     result
 }
 
@@ -526,7 +526,7 @@ fn standalone_merger_recovery_keeps_the_reviewers_turn_intent() {
     let question = rt.jobs().unwrap().remove(0);
     rt.finish(
         &question.execution,
-        Err("Workspace composition blocked".into()),
+        Err(ExecutionFailure::new(FailureKind::WorkspaceConflict, "Workspace composition blocked")),
     )
     .unwrap();
     let merger = Execution {

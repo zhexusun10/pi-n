@@ -52,13 +52,15 @@ impl Runtime {
         // A paused upstream turn can have a previously failed child. Only a
         // retry of all failures may reset that child's own attempt. If the
         // upstream result changes, Finished invalidates its consumers instead.
+        let own_blocks = std::cell::OnceCell::new();
         recovery.retain(|name| {
             self.state.nodes.get(name).is_some_and(|node| {
                 matches!(node.status.as_str(), "failed" | "blocked")
                     && ((!targeted && resume_failed)
                         || continuation_nodes.contains(name)
                         || (node.status == "blocked"
-                            && !self.state.node_has_own_blocked_failure(name)))
+                            && !own_blocks.get_or_init(|| self.state.own_blocked_failures())
+                                .contains(name.as_str())))
             })
         });
         if recovery.is_empty() {

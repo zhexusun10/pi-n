@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import type { PlanningSummary, Snapshot } from "../types";
-import { runtimeService } from "../services/runtime";
+import type { PlannerQueries } from "../services/runQueries";
 import type { RunSnapshotStore } from "../services/runSnapshotStore";
 import { snapshotBelongsToWorkspace, workspaceKey } from "../services/workspaceConversations";
 import { type createPlanningRecovery, hasCurrentPlanningRun, planningRecoveryDelay, recoveredPlanningForDisplay, runningPlanningFromSnapshot } from "../services/planningRecovery";
@@ -8,6 +8,7 @@ import { startVisibilityPolling } from "../services/visibilityPolling";
 import { useStableCallback } from "./useStableCallback";
 
 interface Options {
+  plannerQueries: PlannerQueries;
   snapshots: RunSnapshotStore;
   recovery: ReturnType<typeof createPlanningRecovery>;
   state: Snapshot;
@@ -23,7 +24,7 @@ interface Options {
 /** Directory summaries discover orphan turns only during startup. They may
  * select a conversation only through its own validated durable Run snapshot. */
 export function useStartupPlannerRecovery(options: Options) {
-  const { snapshots, recovery, state, repository, ready, busy, isPlanning } = options;
+  const { snapshots, plannerQueries, recovery, state, repository, ready, busy, isPlanning } = options;
   const onSelect = useStableCallback(options.onSelect);
   const onDiscover = useStableCallback(options.onDiscover);
   const onAttach = useStableCallback(options.onAttach);
@@ -54,14 +55,14 @@ export function useStartupPlannerRecovery(options: Options) {
       if (!current()) return;
       try {
         const since = snapshots.capture();
-        let summary = planningId ? await runtimeService.getPlanning(planningId, abort.signal)
-          : (await runtimeService.activePlannings(repository, abort.signal)).find(item => item.status === "running" && belongs(item));
+        let summary = planningId ? await plannerQueries.getPlanning(planningId, abort.signal)
+          : (await plannerQueries.activePlannings(repository, abort.signal)).find(item => item.status === "running" && belongs(item));
         if (!current() || !summary || !belongs(summary)) return;
         if (summary.status === "running") {
           const view = snapshots.getView();
           const known = view.runId === summary.runId && view.planningId === summary.planningId &&
             view.planning?.planningId === summary.planningId && view.planning.status === "running";
-          const snapshot = known ? view : await runtimeService.snapshotForRun(summary.runId!, abort.signal);
+          const snapshot = known ? view : await plannerQueries.snapshotForRun(summary.runId!, abort.signal);
           if (!current()) return;
           const restored = runningPlanningFromSnapshot(summary, snapshot, repository);
           if (!restored) {
@@ -77,7 +78,7 @@ export function useStartupPlannerRecovery(options: Options) {
           onDiscover(restored);
         } else {
           if (summary.status === "success") {
-            const snapshot = await runtimeService.getPlanningSnapshot(summary.planningId, repository, abort.signal);
+            const snapshot = await plannerQueries.getPlanningSnapshot(summary.planningId, repository, abort.signal);
             if (snapshot.runId !== summary.runId || !select(snapshot, since)) return;
           } else {
             void recovery.finish(recovery.begin(repository), summary, summary.planningId);
@@ -97,7 +98,7 @@ export function useStartupPlannerRecovery(options: Options) {
       return delay;
     });
     return () => { stop(); abort.abort(); };
-  }, [discover, repository, runId, state.planningId, state.phase, running, recovery, snapshots, onSelect, onDiscover]);
+  }, [discover, repository, runId, state.planningId, state.phase, running, recovery, snapshots, plannerQueries, onSelect, onDiscover]);
 
   // A persisted turn can reattach immediately after a stream drop. Do not erase
   // a discovered turn just because its snapshot has no planning summary yet.

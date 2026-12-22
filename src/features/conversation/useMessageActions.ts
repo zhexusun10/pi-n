@@ -9,17 +9,29 @@ import { executionDestination, type ComposerDestination, type ComposerSubmission
 import { indexConversationBranch } from "../../services/conversationBranch";
 import { indexExecutionEvents, mergerContinuationReceipt, plannerSteerReceipt } from "../../services/executionIndex";
 import { ApiRequestError, CompletedWithoutResultError, hasUnknownOutcome, RunNotFoundError } from "../../services/apiErrors";
-import { runtimeService } from "../../services/runtime";
 import { dispatchTiming } from "../../services/turnTiming";
 import type { ChatMessage, Snapshot } from "../../types";
 import type { PlannerSession } from "../planner/usePlannerSession";
 import type { ConversationSession } from "./useConversationSession";
-import type { RunOperations } from "./useRunOperations";
+import type { RunForeground } from "../../hooks/useRunForeground";
+import type { RunContext } from "./application/runPublication";
+import type { ConversationPort } from "../../services/conversationCommands";
+import type { RepositoryAccess } from "../../hooks/useRepositoryStatus";
+import type { RunReceipts } from "./useRunReceipts";
 
-export function useMessageActions(state: Snapshot, operations: RunOperations, planner: PlannerSession,
+interface MessageInputs extends RunContext {
+  foreground: Pick<RunForeground, "run" | "foregroundGeneration" | "runNavigation" | "setError">;
+  repository: Pick<RepositoryAccess, "repositoryBlocked" | "repositoryStatus" | "requireRepository">;
+  conversation: Omit<ConversationPort, "recoverStopped">;
+  receipts: Pick<RunReceipts, "acceptConversationSnapshot" | "resumeAcceptedConversation" | "applyForegroundSnapshot">;
+}
+
+export function useMessageActions(state: Snapshot, inputs: MessageInputs, planner: PlannerSession,
   session: ConversationSession, startPlanGoal: ReturnType<typeof usePlannerLifecycle>["startPlanGoal"], isBootstrapReady: boolean) {
-  const { config, run, snapshots, setError, foregroundGeneration, repositoryBlocked, repositoryStatus,
-    requireRepository, acceptConversationSnapshot, resumeAcceptedConversation, index } = operations;
+  const { config, snapshots, conversation, index } = inputs;
+  const { run, setError, foregroundGeneration, runNavigation } = inputs.foreground;
+  const { repositoryBlocked, repositoryStatus, requireRepository } = inputs.repository;
+  const { acceptConversationSnapshot, resumeAcceptedConversation, applyForegroundSnapshot } = inputs.receipts;
   const { beginLocalWork, endLocalWork } = snapshots.indicators;
   const { noteRunMessage } = index;
   const { goal, setGoal, routeType, selected, selectedMergerId, setSelectedMergerId, publishing, publicationFailed,
@@ -32,7 +44,7 @@ export function useMessageActions(state: Snapshot, operations: RunOperations, pl
   // turn into a steer if a writer appeared while we were preparing it.
   const ownsView = useStableCallback((destination: ComposerDestination) => {
     const view = snapshots.getView();
-    if (operations.runNavigation.pendingId !== null || destination.target.runId !== state.runId || view.runId !== state.runId) return false;
+    if (runNavigation.pendingId !== null || destination.target.runId !== state.runId || view.runId !== state.runId) return false;
     if (destination.kind === "starting") return routeType === "serial";
     if (destination.kind === "planner" || destination.kind === "revision") {
       return routeType !== "serial" && !selected && (destination.kind === "planner" || !plannerRunning);
@@ -132,9 +144,9 @@ export function useMessageActions(state: Snapshot, operations: RunOperations, pl
     // absence from this snapshot is not proof that the writer rejected it.
     const readBack = async () => {
       try {
-        const snapshot = await runtimeService.snapshotForRun(runId);
+        const snapshot = await conversation.snapshotForRun(runId);
         if (snapshot.runId !== runId) return;
-        operations.applyForegroundSnapshot(snapshot, generation, true);
+        applyForegroundSnapshot(snapshot, generation, true);
         return snapshot;
       } catch { return; }
     };
@@ -151,7 +163,7 @@ export function useMessageActions(state: Snapshot, operations: RunOperations, pl
       // submission and its own failure receipt can return this draft.
       const admission = (snapshot: Snapshot) => {
         if (kind === "continue") return mergerContinuationReceipt(snapshot, target, message);
-        const { lookup, receiptFor } = indexExecutionEvents(snapshot.events);
+        const { lookup, receiptFor } = indexExecutionEvents(snapshot);
         const sent = lookup(message);
         if (sent?.type === "steered" && sent.execution_id) {
           const status = receiptFor(sent);
@@ -174,8 +186,8 @@ export function useMessageActions(state: Snapshot, operations: RunOperations, pl
         let readFailure: unknown;
         try {
           receipt = kind === "intervene"
-            ? await runtimeService.control("intervene", { ...target, ...fields })
-            : await runtimeService.control(kind === "continue" ? "continue_merger" : interrupt ? "interrupt_steer" : "steer",
+            ? await conversation.control("intervene", { ...target, ...fields })
+            : await conversation.control(kind === "continue" ? "continue_merger" : interrupt ? "interrupt_steer" : "steer",
                 { ...target, ...fields });
           if (receipt?.runId !== runId) throw new CompletedWithoutResultError();
         } catch (error) {
@@ -241,10 +253,10 @@ export function useMessageActions(state: Snapshot, operations: RunOperations, pl
       let snapshot: Snapshot | undefined;
       let failure: unknown;
       try {
-        snapshot = await runtimeService.control(interrupt ? "interrupt_steer_planner" : "steer_planner",
+        snapshot = await conversation.control(interrupt ? "interrupt_steer_planner" : "steer_planner",
           { ...target, ...fields });
         if (snapshot.runId !== runId) throw new Error(t("执行记录与请求不匹配"));
-        operations.applyForegroundSnapshot(snapshot, generation, true);
+        applyForegroundSnapshot(snapshot, generation, true);
       } catch (error) {
         // Routing can reject a deleted Run before admission. In contrast,
         // failure to project a committed send cannot give the draft back.
@@ -278,7 +290,7 @@ export function useMessageActions(state: Snapshot, operations: RunOperations, pl
   };
 
   const { handleEditMessageSubmit, handleSwitchMessageVersion, retryPlannerReplacement } = useConversationEdits({
-    state, routeType, selected, selectedMergerId, setSelectedMergerId, sessionEntries, effectiveMessages,
+    conversation, state, routeType, selected, selectedMergerId, setSelectedMergerId, sessionEntries, effectiveMessages,
     setSessionEntries, setGoal, setError, cancelEdit: handleCancelEditMessage, startPlanGoal, run,
     requireRepository, repository: config.repository, repositoryBlocked, repositoryError: repositoryStatus?.error,
     isBootstrapReady, plannerRunning,
@@ -288,8 +300,8 @@ export function useMessageActions(state: Snapshot, operations: RunOperations, pl
   const withdrawMessages = async (owner: QueueOwner, requestId: string, queued?: QueuedMessageSelection) => {
     if (owner.runId !== state.runId) throw new Error(t("执行记录与请求不匹配"));
     const generation = foregroundGeneration.current;
-    const result = await runtimeService.withdrawMessages(owner, requestId, queued);
-    operations.applyForegroundSnapshot(result.snapshot, generation, true);
+    const result = await conversation.withdrawMessages(owner, requestId, queued);
+    applyForegroundSnapshot(result.snapshot, generation, true);
     return result.messages;
   };
 

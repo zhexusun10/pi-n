@@ -5,7 +5,11 @@ import { resolveGraphPhase } from "../src/lib/graphPhase.ts";
 import { graphWorkState, runHasActiveExecutions, runHasLiveWork } from "../src/lib/runPhase.ts";
 import { mergeSummaryIndicators } from "../src/services/runIndicators.ts";
 import { RunSnapshotStore } from "../src/services/runSnapshotStore.ts";
-import { emptySnapshot } from "../src/types.ts";
+import { emptySnapshot, type NodeState } from "../src/types.ts";
+import { executionFixture } from "./fixtures/execution.ts";
+
+const nodeState = (status: NodeState["status"]): NodeState =>
+  ({ status, revision: 1, head: null, instruction: "", error: null });
 import { isWaitingForBackgroundJobs } from "../src/components/views/workbench/workbenchLabels.ts";
 
 test('background waits only change the footer for the matching execution or Planner', () => {
@@ -116,23 +120,25 @@ test("bootstrap indicators preserve unread and local work across a batch of summ
 });
 
 test("run activity counts result launches and active planning but not queued dirty nodes or awaiting approval", () => {
-  const dirty = { nodes: { task: { status: "dirty" } } } as Parameters<typeof runHasActiveExecutions>[0];
+  const dirty = { nodes: { task: nodeState("dirty") } };
   assert.equal(runHasActiveExecutions(dirty), false);
   assert.equal(runHasLiveWork("paused", dirty), false);
   assert.equal(runHasLiveWork("awaiting_approval", dirty), false);
   assert.equal(runHasLiveWork("launching_result", dirty), true);
-  assert.equal(runHasLiveWork("completed", { planning: { status: "running" } } as Parameters<typeof runHasLiveWork>[1]), true);
+  assert.equal(runHasLiveWork("completed", { planning: {
+    planningId: "p", status: "running", roles: {}, totalPlanningDuration: 0, modelDuration: 0,
+  } }), true);
   assert.equal(runHasLiveWork("running", {
     planType: "serial",
-    nodes: { task: { status: "completed" } },
-    executions: [{ status: "completed" }],
-  } as Parameters<typeof runHasLiveWork>[1]), false,
+    nodes: { task: nodeState("completed") },
+    executions: [executionFixture()],
+  }), false,
     "a settled Serial node retires live work immediately even before Settled updates phase");
   assert.equal(runHasLiveWork("running", {
     planType: "serial",
-    nodes: { task: { status: "dirty" } },
-    executions: [{ status: "completed" }],
-  } as Parameters<typeof runHasLiveWork>[1]), true,
+    nodes: { task: nodeState("dirty") },
+    executions: [executionFixture()],
+  }), true,
     "a dirty Serial node awaiting redispatch stays live");
   const launching = { ...dirty, resultExecution: { status: "running" } };
   assert.equal(runHasActiveExecutions(launching), true);
@@ -175,14 +181,14 @@ test("a dirty downstream node waiting for feedback ancestors is not Working", ()
     { from: "deliver", to: "repair", feedback: true },
   ] };
   const nodes = {
-    root: { status: "completed" }, review: { status: "completed" },
-    repair: { status: "running" }, deliver: { status: "dirty" },
+    root: nodeState("completed"), review: nodeState("completed"),
+    repair: nodeState("running"), deliver: nodeState("dirty"),
   };
   assert.equal(nodeDependenciesCompleted(graph, nodes, "deliver"), false,
     "a transitive running ancestor blocks the dirty node");
   assert.equal(nodeDependenciesCompleted(graph, nodes, "repair"), true,
     "feedback edges do not participate in dependency readiness");
-  assert.equal(nodeDependenciesCompleted(graph, { ...nodes, repair: { status: "completed" } }, "deliver"), true);
+  assert.equal(nodeDependenciesCompleted(graph, { ...nodes, repair: nodeState("completed") }, "deliver"), true);
 });
 
 test("a standalone question or retry ignores the parent's failed question, not a queued graph input", () => {

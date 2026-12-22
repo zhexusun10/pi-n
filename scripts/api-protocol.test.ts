@@ -10,7 +10,12 @@ import {
   ReadTransportError, responseError, RunNotFoundError,
 } from '../src/services/apiErrors.ts';
 import { invalidateBackendBaseUrl, resetApiBaseForTest } from '../src/services/apiBase.ts';
-import { runtimeService } from '../src/services/runtime.ts';
+import { ambientApi } from '../src/services/backend/ambient.ts';
+import { conversationApi } from '../src/services/backend/conversation.ts';
+import { historyApi } from '../src/services/backend/history.ts';
+import { imageApi } from '../src/services/backend/images.ts';
+import { plannerApi } from '../src/services/backend/planner.ts';
+import { runQueries } from '../src/services/backend/runs.ts';
 import { piExtensions } from '../src/services/piExtensions.ts';
 import { RequestTimeoutError } from '../src/services/requestTimeout.ts';
 import type { SnapshotDelta } from '../src/services/apiContract.generated.ts';
@@ -44,6 +49,38 @@ test('snapshot deltas preserve unchanged identities, deletions, event order and 
   assert.throws(() => validateSnapshot({ runId: 'missing-graph' }));
 });
 
+test('snapshot deltas validate authoritative history before publishing it', () => {
+  const plannerHistory = { removedPlanningIds: [], removedInputSequences: [], prefixes: [{ planning_id: 'p' }],
+    replacements: [], unresolvedEdits: [] };
+  const executionHistory = { retiredIds: [], editSequences: [], removedInputSequences: [], prefixes: [] };
+  const deliveryFacts = { withdrawnSequences: [], queueOwners: [] };
+  const base = validateSnapshot({ ...emptySnapshot, plannerHistory, executionHistory, deliveryFacts });
+  const apply = (set: SnapshotDelta['set'], removed: string[] = []) => applySnapshotDelta(base, 'a', 'b', {
+    baseVersion: 'a', version: 'b', afterSequence: 0, events: [], set, removed,
+  });
+  const next = apply({ plannerHistory: { ...plannerHistory, prefixes: [{ planning_id: 'p', end_offset: 0 }] } });
+  assert.equal(next.plannerHistory?.prefixes[0].end_offset, 0);
+  assert.equal(base.plannerHistory?.prefixes[0].end_offset, undefined);
+  assert.equal(next.executionHistory, base.executionHistory);
+  assert.equal(next.deliveryFacts, base.deliveryFacts);
+  // A delta must not switch to legacy inference or let a later window reopen an unavailable log.
+  for (const key of ['plannerHistory', 'executionHistory', 'deliveryFacts']) {
+    assert.throws(() => apply({}, [key]), /Invalid/);
+  }
+  assert.throws(() => apply({ plannerHistory: { ...plannerHistory, prefixes: [
+    { planning_id: 'p' }, { planning_id: 'p', end_offset: 300 },
+  ] } }), /Invalid Planner history/);
+  const window = { executionId: 'e', editSequence: 1, endOffset: 0, editable: false };
+  assert.throws(() => validateSnapshot({ ...base, executionHistory: { ...executionHistory,
+    prefixes: [window, { ...window, endOffset: 300 }] } }), /Invalid execution history/);
+  assert.throws(() => apply({ plannerHistory: { ...plannerHistory, prefixes: [{ planning_id: 'p', end_offset: -1 }] } }));
+  assert.throws(() => apply({ executionHistory: { ...executionHistory, prefixes: [
+    { executionId: 'e', editSequence: 1, endOffset: Number.MAX_SAFE_INTEGER + 1, editable: true },
+  ] } }));
+  assert.throws(() => apply({ deliveryFacts: { ...deliveryFacts, withdrawnSequences: [0] } }));
+  assert.throws(() => validateSnapshot({ ...base, plannerHistory: null }));
+});
+
 test('snapshot deltas patch only matching live execution and merger rows', () => {
   const row = { id: 'live', status: 'running', outputBytes: 2, pid: null, metrics: null };
   const base = validateSnapshot({ ...emptySnapshot, runId: 'sparse',
@@ -73,7 +110,7 @@ function createPoll(runId: string) {
   const store = new RunSnapshotStore(emptySnapshot);
   return async () => {
     const ticket = store.beginPoll(runId, Math.max(performance.now(), store.status(runId).retryAt))!;
-    const result = await runtimeService.snapshotIfChanged(ticket.version, undefined, runId, ticket.base?.snapshot);
+    const result = await runQueries.snapshotIfChanged(ticket.version, undefined, runId, ticket.base?.snapshot);
     store.finishPoll(ticket, result);
     return result;
   };
@@ -184,7 +221,7 @@ test('Run lookup busy retries only reads, within the original timeout and attemp
       errorInfo: { code: 'RUN_LOOKUP_BUSY', message: 'busy', retryable: true },
     }), { status: 503, headers: { 'Content-Type': 'application/json' } }) :
       new Response('preview', { headers: { 'Content-Type': 'image/png' } });
-    assert.equal((await runtimeService.getAttachmentImage('preview.png', 'run')).type, 'image/png');
+    assert.equal((await imageApi.getAttachmentImage('preview.png', 'run')).type, 'image/png');
     assert.equal(calls, 2);
   } finally { globalThis.fetch = original; }
 });
@@ -299,7 +336,7 @@ test('queue HTTP identities and JSON selectors stay bound to the exact owner, op
     assert.equal(typeof executionId === 'string', typeof node === 'string');
     assert.notEqual(typeof executionId, typeof planningId);
     const token = new Headers(init.headers).get('X-Pi-N-Operation');
-    assert.ok(token?.startsWith(instance + ':'));
+    assert.ok(token && token.startsWith(instance + ':'));
     operations.push(token);
     const snapshot = { ...emptySnapshot, runId, executions: [{ node, id: executionId }] };
     return response({ snapshot, messages: [], executionId: wrongOwner ? 'wrong' : executionId, planningId,
@@ -309,18 +346,18 @@ test('queue HTTP identities and JSON selectors stay bound to the exact owner, op
     await jsonRequest('snapshot');
     for (const owner of [worker, { ...worker, runId: 'other' }, { ...worker, node: 'other' },
       { ...worker, executionId: 'publication' }, { runId: 'run', planningId: 'worker' }, { runId: 'run', planningId: 'new' }]) {
-      await runtimeService.withdrawMessages(owner, requestId);
+      await conversationApi.withdrawMessages(owner, requestId);
     }
     for (const action of ['send', 'withdraw'] as const) {
-      for (const id of ['one', 'two']) await runtimeService.withdrawMessages(worker, requestId, { id, action });
+      for (const id of ['one', 'two']) await conversationApi.withdrawMessages(worker, requestId, { id, action });
     }
-    await runtimeService.recoverStopped(worker.runId, worker.node, worker.executionId, new AbortController().signal, requestId);
+    await conversationApi.recoverStopped(worker.runId, worker.node, worker.executionId, new AbortController().signal, requestId);
     assert.equal(new Set(operations).size, operations.length);
-    await runtimeService.withdrawMessages(worker, requestId);
+    await conversationApi.withdrawMessages(worker, requestId);
     assert.equal(operations[0], operations.at(-1));
     wrongOwner = true;
-    await assert.rejects(runtimeService.withdrawMessages(worker, requestId));
-    await assert.rejects(runtimeService.withdrawMessages({ runId: worker.runId, planningId: 'new' }, requestId));
+    await assert.rejects(conversationApi.withdrawMessages(worker, requestId));
+    await assert.rejects(conversationApi.withdrawMessages({ runId: worker.runId, planningId: 'new' }, requestId));
   } finally { resetApiBaseForTest(); }
 });
 
@@ -348,12 +385,12 @@ test('Planner steer controls keep the exact attempt and UUID in the JSON and ope
     return response(replay, { 'x-pi-n-replayed': '1' });
   });
   try {
-    await runtimeService.snapshot();
+    await runQueries.snapshot();
     for (const action of ['steer_planner', 'interrupt_steer_planner'] as const) {
       const offset = operations.length;
       for (const planningId of ['A', 'B', 'A']) {
         const payload = { ...fields, planningId };
-        const sent = runtimeService.control(action, payload);
+        const sent = conversationApi.control(action, payload);
         if (planningId === 'B') {
           await assert.rejects(sent, error => error instanceof ApiRequestError && error.status === 409);
         } else {
@@ -368,7 +405,7 @@ test('Planner steer controls keep the exact attempt and UUID in the JSON and ope
     }
     assert.equal(controls.length, 6, 'no automatic resubmission');
     assert.equal(new Set(operations).size, 4, 'operation identity distinguishes both action and attempt');
-    await runtimeService.control('steer', { runId, requestId, instruction: 'same', node: 'planner', executionId: 'exec' });
+    await conversationApi.control('steer', { runId, requestId, instruction: 'same', node: 'planner', executionId: 'exec' });
     assert.deepEqual(controls.at(-1), { runId, requestId, instruction: 'same', action: 'steer', node: 'planner',
       executionId: 'exec', compact: true, detail: 'metadata' });
   } finally { resetApiBaseForTest(); }
@@ -393,7 +430,7 @@ test('a rotated desktop backend may retry reads but never replays a mutation or 
     await assert.rejects(jsonRequest('control', { action: 'pause' }));
     assert.deepEqual(calls.filter(url => url.endsWith('/control')), ['http://127.0.0.1:1421/api/control']);
     calls.length = 0;
-    await assert.rejects(runtimeService.planGoalStream('goal', {} as never, () => {}));
+    await assert.rejects(plannerApi.planGoalStream('goal', {} as never, () => {}));
     assert.equal(calls.length, 1);
   } finally { globalThis.fetch = original; host.__TAURI_INTERNALS__ = oldTauri; resetApiBaseForTest(); }
 });
@@ -409,11 +446,11 @@ test('a late response from the previous desktop backend cannot replace the curre
   resetApiBaseForTest();
   const lateResponse = Promise.withResolvers<Response>();
   const started = Promise.withResolvers<void>();
-  let operationId: string | null = null;
+  const operations: (string | null)[] = [];
   globalThis.fetch = async (input, init) => {
     const url = String(input);
     if (url.includes(':1421/')) { started.resolve(); return lateResponse.promise; }
-    if (url.endsWith('/control')) operationId = new Headers(init?.headers).get('X-Pi-N-Operation');
+    if (url.endsWith('/control')) operations.push(new Headers(init?.headers).get('X-Pi-N-Operation'));
     return response(null, { 'x-pi-n-instance': newInstance });
   };
   try {
@@ -425,7 +462,8 @@ test('a late response from the previous desktop backend cannot replace the curre
     lateResponse.resolve(response(null, { 'x-pi-n-instance': oldInstance }));
     await oldRead;
     await jsonRequest('control', { action: 'pause' });
-    assert.ok(operationId?.startsWith(newInstance + ':'), `write used stale epoch: ${operationId}`);
+    assert.equal(operations.length, 1);
+    assert.ok(operations[0]?.startsWith(newInstance + ':'), `write used stale epoch: ${operations[0]}`);
   } finally { globalThis.fetch = original; host.__TAURI_INTERNALS__ = oldTauri; resetApiBaseForTest(); }
 });
 
@@ -495,7 +533,7 @@ test('an interrupted stream from the old backend cannot tear down its replacemen
   const started = Promise.withResolvers<void>();
   let streamController!: ReadableStreamDefaultController<Uint8Array>;
   let plans = 0;
-  let operationId: string | null = null;
+  const operations: (string | null)[] = [];
   const oldInstance = '66666666-6666-4666-8666-666666666666';
   const newInstance = '77777777-7777-4777-8777-777777777777';
   globalThis.fetch = async (input, init) => {
@@ -506,13 +544,13 @@ test('an interrupted stream from the old backend cannot tear down its replacemen
         streamController = controller; started.resolve();
       } }), { headers: { 'Content-Type': 'text/event-stream', 'x-pi-n-instance': oldInstance } });
     }
-    if (url.endsWith('/control')) operationId = new Headers(init?.headers).get('X-Pi-N-Operation');
+    if (url.endsWith('/control')) operations.push(new Headers(init?.headers).get('X-Pi-N-Operation'));
     return response(url.endsWith('/operation_status') ? { state: 'unknown', response: null } : null,
       { 'x-pi-n-instance': url.includes(':1421/') ? oldInstance : newInstance });
   };
   try {
     await jsonRequest('snapshot');
-    const planning = runtimeService.planGoalStream('goal', {} as never, () => {});
+    const planning = plannerApi.planGoalStream('goal', {} as never, () => {});
     await started.promise;
     invalidateBackendBaseUrl();
     await jsonRequest('snapshot');
@@ -523,7 +561,8 @@ test('an interrupted stream from the old backend cannot tear down its replacemen
     assert.equal(resolutions, 2);
     assert.equal(plans, 1);
     await jsonRequest('control', { action: 'pause' });
-    assert.ok(operationId?.startsWith(newInstance + ':'));
+    assert.equal(operations.length, 1);
+    assert.ok(operations[0]?.startsWith(newInstance + ':'), `write used stale epoch: ${operations[0]}`);
   } finally { globalThis.fetch = original; host.__TAURI_INTERNALS__ = oldTauri; resetApiBaseForTest(); }
 });
 
@@ -533,7 +572,7 @@ test('read policy bounds Hook and reconnect metadata requests without issuing wr
   const requests: RequestInit[] = [];
   globalThis.fetch = async (_url, init) => { requests.push(init!); return new Promise<Response>(() => {}); };
   try {
-    const pending = [runtimeService.ambientHookRuns('/repo'), runtimeService.conversationRevisions(['run'])];
+    const pending = [ambientApi.ambientHookRuns('/repo'), runQueries.conversationRevisions(['run'])];
     const rejected = pending.map(request => assert.rejects(request, RequestTimeoutError));
     context.mock.timers.tick(15_000);
     await Promise.all(rejected);
@@ -602,8 +641,8 @@ test('a truncated write response recovers from the receipt and revalidates the r
     return response(emptySnapshot, { 'x-pi-n-instance': '33333333-3333-4333-8333-333333333333' });
   };
   try {
-    await runtimeService.snapshot();
-    assert.equal((await runtimeService.control('pause', { runId })).phase, 'completed');
+    await runQueries.snapshot();
+    assert.equal((await conversationApi.control('pause', { runId })).phase, 'completed');
     assert.deepEqual(calls, ['snapshot', 'control', 'operation_status', 'snapshot']);
   } finally { globalThis.fetch = original; resetApiBaseForTest(); }
 });
@@ -627,16 +666,16 @@ test('compact write receipts re-read only their own Run and preserve failures', 
     throw new TypeError('write response lost');
   });
   try {
-    await runtimeService.snapshot();
-    assert.equal((await runtimeService.control('pause', { runId })).phase, 'paused');
+    await runQueries.snapshot();
+    assert.equal((await conversationApi.control('pause', { runId })).phase, 'paused');
     assert.deepEqual(calls, ['snapshot', 'control', 'operation_status', 'snapshot']);
     outcome = { ...outcome, runId: 'different' };
-    await assert.rejects(runtimeService.control('pause', { runId }));
+    await assert.rejects(conversationApi.control('pause', { runId }));
     outcome = { status: 409, errorInfo: { code: 'CONFLICT', requestId: 'r', message: 'already settled', retryable: false } };
-    await assert.rejects(runtimeService.control('pause', { runId }), e => e instanceof ApiRequestError && e.code === 'CONFLICT');
+    await assert.rejects(conversationApi.control('pause', { runId }), e => e instanceof ApiRequestError && e.code === 'CONFLICT');
     assert.deepEqual(calls.slice(4), ['control', 'operation_status', 'control', 'operation_status']);
     outcome = { status: 200, projection: null };
-    await assert.rejects(runtimeService.control('pause', { runId }), e =>
+    await assert.rejects(conversationApi.control('pause', { runId }), e =>
       e instanceof Error && 'outcomeUnknown' in e && e.outcomeUnknown === false);
   } finally { resetApiBaseForTest(); }
 });
@@ -666,9 +705,9 @@ test('a failed refresh after a confirmed write never makes its outcome uncertain
     throw new TypeError('refresh failed');
   });
   try {
-    await runtimeService.snapshot();
+    await runQueries.snapshot();
     for (compact of [true, false]) {
-      await assert.rejects(runtimeService.control('pause', { runId }), error => {
+      await assert.rejects(conversationApi.control('pause', { runId }), error => {
         const failure = error as Error & { operationId?: string; outcomeUnknown?: boolean };
         assert.equal(failure.operationId, operationId);
         assert.equal(failure.outcomeUnknown, false);
@@ -681,7 +720,7 @@ test('a failed refresh after a confirmed write never makes its outcome uncertain
     // It must give the same advice against re-submitting the successful write.
     truncated = true;
     for (compact of [true, false]) {
-      await assert.rejects(runtimeService.control('pause', { runId }), error => {
+      await assert.rejects(conversationApi.control('pause', { runId }), error => {
         const failure = error as Error & { operationId?: string; outcomeUnknown?: boolean };
         assert.equal(failure.operationId, operationId);
         assert.equal(failure.outcomeUnknown, false);
@@ -692,7 +731,7 @@ test('a failed refresh after a confirmed write never makes its outcome uncertain
     assert.equal(calls.filter(command => command === 'control').length, 4);
     // A bounded command can exhaust its original deadline during the refresh.
     compact = stalled = true;
-    const rename = runtimeService.composerRename({ runId, title: 'New title' });
+    const rename = conversationApi.composerRename({ runId, title: 'New title' });
     await new Promise(resolve => setImmediate(resolve));
     assert.deepEqual(calls.slice(-3), ['composer_rename', 'operation_status', 'snapshot']);
     context.mock.timers.tick(15_000);
@@ -733,8 +772,8 @@ for (const [failure, mode] of [['lost', 'graph'], ['stalled', 'graph'], ['lost',
       return response({ ...emptySnapshot, runId, phase: 'completed' });
     });
     try {
-      await runtimeService.snapshot();
-      const work = runtimeService.planGoalStream('hello', {} as never, event => events.push(event.type), mode);
+      await runQueries.snapshot();
+      const work = plannerApi.planGoalStream('hello', {} as never, event => events.push(event.type), mode);
       await tick();
       if (failure === 'stalled') {
         context.mock.timers.tick(44_999);
@@ -801,8 +840,8 @@ for (const [name, wire, receipt] of [
     return response({ ...emptySnapshot, ...foreign }, { 'x-pi-n-instance': '99999999-9999-4999-8999-999999999999' });
   });
   try {
-    await runtimeService.snapshot();
-    await assert.rejects(runtimeService.planGoalStream('goal', {} as never, event => events.push(event), 'graph'), error => {
+    await runQueries.snapshot();
+    await assert.rejects(plannerApi.planGoalStream('goal', {} as never, event => events.push(event), 'graph'), error => {
       assert.ok(error instanceof Error && !(error instanceof ApiRequestError), 'never forward another turn’s diagnostic');
       assert.equal(hasUnknownOutcome(error), false);
       if (wire.startsWith('event: complete') || (receipt && ('response' in receipt ? receipt.response.status === 200 :
@@ -828,7 +867,7 @@ test('Planner JSON checks the operation separately from its refreshed revision',
     if (url.endsWith('/snapshot')) return response({ ...emptySnapshot, ...foreign, planning });
     return Response.json(status === 200 ? { result } : result, { status });
   });
-  const send = () => runtimeService.planGoalStream('goal', {} as never, event => events.push(event),
+  const send = () => plannerApi.planGoalStream('goal', {} as never, event => events.push(event),
     'graph', undefined, undefined, admitted.runId);
   assert.equal((await send()).planningId, 'B');
   assert.equal(events[0].type === 'complete' && events[0].completedPlanningId, 'A');
@@ -851,7 +890,7 @@ test('Planner checks the revision even when the first SSE frame is terminal', as
   let wire = '';
   t.mock.method(globalThis, 'fetch', async () => new Response(wire));
   for (wire of [started, plannerFrame('complete', { snapshot: { ...emptySnapshot, ...admitted } }), plannerFrame('error', failed)]) {
-    await assert.rejects(runtimeService.planGoalStream('goal', {} as never, event => events.push(event),
+    await assert.rejects(plannerApi.planGoalStream('goal', {} as never, event => events.push(event),
       'graph', undefined, undefined, 'other'), error => error instanceof Error && !(error instanceof ApiRequestError));
     assert.deepEqual(events, []);
   }
@@ -860,7 +899,7 @@ test('Planner checks the revision even when the first SSE frame is terminal', as
 test('a terminal SSE projection cannot confirm an empty Run even without a preceding start', async t => {
   const events: PlanStreamEvent[] = [];
   t.mock.method(globalThis, 'fetch', async () => new Response(plannerFrame('complete', emptySnapshot)));
-  await assert.rejects(runtimeService.planGoalStream('goal', {} as never, event => events.push(event)), CompletedWithoutResultError);
+  await assert.rejects(plannerApi.planGoalStream('goal', {} as never, event => events.push(event)), CompletedWithoutResultError);
   assert.deepEqual(events, []);
 });
 
@@ -869,7 +908,7 @@ test('a matching terminal SSE failure keeps its diagnostic and summary; Direct n
   const errorInfo = { code: 'CONFLICT', status: 409, message: failed.error, requestId: 'original' };
   let wire = started + plannerFrame('error', { ...failed, errorInfo });
   t.mock.method(globalThis, 'fetch', async () => new Response(wire));
-  const send = (mode: 'graph' | 'serial') => runtimeService.planGoalStream('goal', {} as never, event => events.push(event), mode);
+  const send = (mode: 'graph' | 'serial') => plannerApi.planGoalStream('goal', {} as never, event => events.push(event), mode);
   await assert.rejects(send('graph'), error => {
     assert.ok(error instanceof ApiRequestError && error.status === 409 && error.requestId === 'original');
     assert.deepEqual('summary' in error && error.summary, admitted);
@@ -900,8 +939,8 @@ for (const exit of ['abort', 'throw'] as const) test(`Planner ${exit} during dis
     return response(emptySnapshot, { 'x-pi-n-instance': '99999999-9999-4999-8999-999999999999' });
   });
   try {
-    await runtimeService.snapshot();
-    await assert.rejects(runtimeService.planGoalStream('goal', {} as never, event => {
+    await runQueries.snapshot();
+    await assert.rejects(plannerApi.planGoalStream('goal', {} as never, event => {
       events.push(event.type);
       if (exit === 'throw') throw reason;
       controller.abort(reason);
@@ -944,8 +983,8 @@ for (const source of ['SSE', 'pending receipt', 'Run-only receipt', 'Run-only SS
     return response({ operationId, state: 'completed', outcome: { status: 200, runId, planningId, projection: 'planner' } });
   });
   try {
-    await runtimeService.snapshot();
-    const work = runtimeService.planGoalStream('goal', {} as never, event => events.push(event), 'graph',
+    await runQueries.snapshot();
+    const work = plannerApi.planGoalStream('goal', {} as never, event => events.push(event), 'graph',
       undefined, undefined, runId, 'failed-source');
     await new Promise<void>(resolve => setImmediate(resolve));
     assert.deepEqual(calls, ['snapshot', 'plan_goal_stream', 'operation_status']);
@@ -976,8 +1015,8 @@ test('cancelling a stalled JSON Planner replay stops the body read without start
     return replay;
   });
   try {
-    await runtimeService.snapshot();
-    const work = runtimeService.planGoalStream('goal', {} as never, event => events.push(event), 'graph', controller.signal);
+    await runQueries.snapshot();
+    const work = plannerApi.planGoalStream('goal', {} as never, event => events.push(event), 'graph', controller.signal);
     await reading.promise;
     controller.abort(new Error('cancelled body'));
     await assert.rejects(work, error => error === controller.signal.reason);
@@ -1003,8 +1042,8 @@ test('cancelling the fresh Run read after a full receipt cannot publish a later 
     return projection.promise; // Ignore cancellation and finish later.
   });
   try {
-    await runtimeService.snapshot();
-    const work = runtimeService.planGoalStream('goal', {} as never, event => events.push(event), 'graph', controller.signal);
+    await runQueries.snapshot();
+    const work = plannerApi.planGoalStream('goal', {} as never, event => events.push(event), 'graph', controller.signal);
     await refreshing.promise;
     controller.abort(new Error('left'));
     await assert.rejects(work, error => error === controller.signal.reason);
@@ -1034,9 +1073,9 @@ test('a failed Planner receipt restores the admitted Run even if run_started nev
     return response({ state: 'completed', operationId: JSON.parse(String(init.body)).operationId, ...receipt });
   });
   try {
-    await runtimeService.snapshot();
+    await runQueries.snapshot();
     const events: string[] = [];
-    const send = (revision?: string) => runtimeService.planGoalStream('goal', {} as never, event => {
+    const send = (revision?: string) => plannerApi.planGoalStream('goal', {} as never, event => {
       events.push(event.type === 'run_started' ? event.runId : event.type === 'error' ? 'error:' + event.planningId : event.type);
     }, 'graph', undefined, undefined, revision);
     const conflict = (e: unknown) => e instanceof ApiRequestError && e.code === 'CONFLICT' && e.requestId === 'original';
@@ -1092,8 +1131,8 @@ test('an interrupted Planner response recovers its completed receipt without sta
         assert.equal(JSON.parse(String(init?.body)).runId, runId);
         return response({ ...emptySnapshot, runId, phase: 'completed' });
       };
-      await runtimeService.snapshot();
-      const result = await runtimeService.planGoalStream('goal', {} as never, event => events.push(event.type));
+      await runQueries.snapshot();
+      const result = await plannerApi.planGoalStream('goal', {} as never, event => events.push(event.type));
       assert.equal(result.phase, 'completed');
       assert.deepEqual(events, ['complete']);
       assert.deepEqual(calls, ['snapshot', 'plan_goal_stream', 'operation_status', 'snapshot']);
@@ -1118,9 +1157,9 @@ test('a confirmed Planner receipt survives a failed snapshot read but cannot rev
     throw new TypeError('read failed');
   });
   try {
-    await runtimeService.snapshot();
+    await runQueries.snapshot();
     const events: unknown[] = [];
-    const send = (mode: 'graph' | 'serial') => runtimeService.planGoalStream('goal', {} as never, event => events.push(event), mode);
+    const send = (mode: 'graph' | 'serial') => plannerApi.planGoalStream('goal', {} as never, event => events.push(event), mode);
     const confirmed = (error: unknown) => error instanceof CompletedWithoutResultError && error.cause instanceof ReadTransportError &&
       'outcomeUnknown' in error && error.outcomeUnknown === false;
     await assert.rejects(send('graph'), confirmed);
@@ -1147,9 +1186,9 @@ test('Planner cannot complete from a malformed or mismatched operation receipt',
       response: { status: 200, body: { result: { snapshot: { ...emptySnapshot, ...admitted } } } },
       outcome: token === undefined ? compact : undefined });
   });
-  await runtimeService.snapshot();
+  await runQueries.snapshot();
   for (token of ['other', '', undefined]) {
-    await assert.rejects(runtimeService.planGoalStream('goal', {} as never, event => events.push(event)), hasUnknownOutcome);
+    await assert.rejects(plannerApi.planGoalStream('goal', {} as never, event => events.push(event)), hasUnknownOutcome);
     assert.deepEqual(events.splice(0), [{ type: 'run_started', ...admitted }]);
   }
   assert.deepEqual(calls, ['snapshot', ...Array(3).fill(['plan_goal_stream', 'operation_status']).flat()]);
@@ -1169,12 +1208,38 @@ test('an interrupted Planner with no receipt retains its operation identity and 
     return new Response('', { headers: { 'Content-Type': 'text/event-stream' } });
   };
   try {
-    await runtimeService.snapshot();
-    await assert.rejects(runtimeService.planGoalStream('goal', {} as never, () => {}), error => {
+    await runQueries.snapshot();
+    await assert.rejects(plannerApi.planGoalStream('goal', {} as never, () => {}), error => {
       const uncertain = error as Error & { operationId?: string; outcomeUnknown?: boolean };
       return !!operationId && uncertain.operationId === operationId && uncertain.outcomeUnknown === true;
     });
   } finally { globalThis.fetch = original; resetApiBaseForTest(); }
+});
+
+test('aborting a Planner POST retires history reads started during the write', async t => {
+  resetApiBaseForTest();
+  t.after(resetApiBaseForTest);
+  const history = Promise.withResolvers<Response>();
+  const stream = Promise.withResolvers<Response>();
+  const controller = new AbortController();
+  const runId = 'cancelled-stream';
+  let reads = 0;
+  t.mock.method(globalThis, 'fetch', async (url: RequestInfo | URL) => {
+    if (String(url).endsWith('/plan_goal_stream')) return stream.promise;
+    assert.equal(String(url), '/api/history');
+    if (++reads === 1) return history.promise;
+    return response({ ...emptySnapshot, runId, title: 'new' });
+  });
+  const planning = plannerApi.planGoalStream('goal', {} as never, () => {}, 'graph', controller.signal);
+  const during = historyApi.history(runId);
+  controller.abort();
+  stream.reject(controller.signal.reason);
+  await assert.rejects(planning, e => e === controller.signal.reason);
+  const after = historyApi.history(runId);
+  history.resolve(response({ ...emptySnapshot, runId, title: 'old' }));
+  assert.equal((await during).title, 'old');
+  assert.equal((await after).title, 'new');
+  assert.equal(reads, 2);
 });
 
 test('cancelling a Planner stream preserves the cancellation reason without querying a receipt', async () => {
@@ -1195,8 +1260,8 @@ test('cancelling a Planner stream preserves the cancellation reason without quer
     } }), { headers: { 'Content-Type': 'text/event-stream' } });
   };
   try {
-    await runtimeService.snapshot();
-    await assert.rejects(runtimeService.planGoalStream('goal', {} as never, () => {}, undefined, controller.signal),
+    await runQueries.snapshot();
+    await assert.rejects(plannerApi.planGoalStream('goal', {} as never, () => {}, undefined, controller.signal),
       error => error === cancelled);
     assert.deepEqual(calls, ['snapshot', 'plan_goal_stream']);
   } finally { globalThis.fetch = original; resetApiBaseForTest(); }
@@ -1302,8 +1367,8 @@ test('Planner heartbeats reset the idle deadline and a stalled stream follows th
     return response(completed);
   });
   try {
-    await runtimeService.snapshot();
-    const work = runtimeService.planGoalStream('goal', {} as never, event => events.push(event));
+    await runQueries.snapshot();
+    const work = plannerApi.planGoalStream('goal', {} as never, event => events.push(event));
     await tick();
     for (let i = 0; i < 4; i++) {
       context.mock.timers.tick(15_000);
@@ -1329,7 +1394,7 @@ test('Planner heartbeats reset the idle deadline and a stalled stream follows th
     assert.deepEqual(events, [{ type: 'run_started', runId, planningId }, { type: 'planning_recovery', runId, planningId }]);
     context.mock.timers.tick(1500);
     assert.equal((await work).phase, 'completed');
-    assert.equal(events.at(-1).type, 'complete');
+    assert.equal(events.at(-1)?.type, 'complete');
     assert.deepEqual(calls, ['snapshot', 'plan_goal_stream', 'operation_status', 'operation_status', 'operation_status', 'snapshot']);
   } finally { resetApiBaseForTest(); }
 });
@@ -1349,8 +1414,8 @@ test('cancelling while the original Planner receipt is pending stops recovery re
     return new Response('', { headers: { 'Content-Type': 'text/event-stream' } });
   });
   try {
-    await runtimeService.snapshot();
-    const work = runtimeService.planGoalStream('goal', {} as never, () => {}, undefined, abort.signal);
+    await runQueries.snapshot();
+    const work = plannerApi.planGoalStream('goal', {} as never, () => {}, undefined, abort.signal);
     await new Promise(resolve => setImmediate(resolve));
     abort.abort();
     await assert.rejects(work, error => error === abort.signal.reason);

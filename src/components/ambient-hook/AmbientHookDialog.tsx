@@ -9,7 +9,7 @@ import { LazyConfirmModal } from "../modals/lazyDialogs";
 import { t } from "../../i18n";
 import type { HookDestination } from "../../services/ambientHook";
 import { ComposerModels } from "../../services/composerCommands";
-import { runtimeService } from "../../services/runtime";
+import { ambientApi } from "../../services/backend/ambient";
 import { dialogVeilMotion, largeDialogMotion } from "../modals/dialogMotion";
 import "./ambient-hook.css";
 
@@ -60,7 +60,7 @@ export function AmbientHookDialog({ repository, runId, direct, onSend, onClose }
     setError("");
     try {
       // Reuse the allocated Hook if Direct rejects the request and the user retries.
-      const draft = destination.current ?? await runtimeService.ambientHookDraft(repository, runId);
+      const draft = destination.current ?? await ambientApi.ambientHookDraft(repository, runId);
       if ((draft.currentRunId ?? "") !== (runId ?? "")) throw new Error(t("会话已切换，请重试。"));
       destination.current = draft;
       const { ambientHookPrompt } = await import("../../services/ambientHook");

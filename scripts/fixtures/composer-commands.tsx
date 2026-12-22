@@ -4,7 +4,7 @@ import { PromptBox } from "../../src/components/ui/chatgpt-prompt-input";
 import { ComposerModels, type ComposerScope } from "../../src/services/composerCommands";
 import type { ComposerDestination } from "../../src/services/composerDrafts";
 import { piExtensions } from "../../src/services/piExtensions";
-import { runtimeService } from "../../src/services/runtime";
+import { conversationApi } from "../../src/services/backend/conversation";
 import { defaultConfig, emptySnapshot, type RoleModelConfig, type Snapshot } from "../../src/types";
 import { updateRoleModelConfig } from "../../src/modelConfig";
 import "../../src/styles.css";
@@ -37,7 +37,7 @@ function Fixture() {
     else setConfig(config => updateRoleModelConfig(config, scope.role, settings));
   };
   const rename = async (runId: string, title: string) => {
-    const next = await runtimeService.composerRename({ runId, title });
+    const next = await conversationApi.composerRename({ runId, title });
     setCalls(calls => [...calls, { rename: { runId, title } }]);
     setSnapshot(next);
   };

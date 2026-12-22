@@ -2,12 +2,12 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
-import { defaultConfig, normalizeMaxFeedback, normalizeMaxParallel, type Config } from "../src/types.ts";
+import { defaultConfig, normalizeMaxFeedback, normalizeMaxParallel, type Config, type ThinkingLevel } from "../src/types.ts";
 import { applyModelConfig, availableCatalogModels, defaultRoleThinkingLevel, normalizeModelThinkingLevels, planningModelRoles, providerIdForModel, resolveExecutionModelAndThinking, resolveRetryModelAndThinking, roleModelConfig, updateRoleModelConfig } from "../src/modelConfig.ts";
 import { RoleModelSettings, roleModelFields } from "../src/components/RoleModelSettings.tsx";
 import { providerAuth, hasUnsupportedCredentialCharacters, loadStorageCatalog, type ProviderCatalog } from "../src/services/providerAuth.ts";
 import { t } from "../src/i18n/index.ts";
-import type { Execution } from "../src/types.ts";
+import { executionFixture } from "./fixtures/execution.ts";
 
 const catalog: ProviderCatalog = {
   providers: [
@@ -106,7 +106,7 @@ test("model selectors order version numbers descending within alphabetical famil
   const names = ["GPT-5.2", "GPT-4", "GPT-5.10", "Claude 3", "GPT-10", "GPT-5.3", "Claude 10", "GPT-6", "GPT-6.1", "GPT-5.1"];
   const versions: ProviderCatalog = {
     ...catalog,
-    models: names.map(name => ({ provider: "example", id: name, name, api: "test", contextWindow: 1000, available: true })),
+    models: names.map(name => ({ ...catalog.models[0], id: name, name })),
   };
   const { fields } = roleModelFields(defaultConfig, versions);
   assert.equal(fields.length, 2);
@@ -238,7 +238,16 @@ test("normalizing Node Agent preserves an unknown model's inherited thinking int
 });
 
 test("unknown capabilities disable controls and never invent seven choices or overwrite saved values", () => {
-  for (const models of [undefined, { ...catalog, models: catalog.models.map(({ thinkingLevels, thinkingLevelFallbacks, ...model }) => model) }]) {
+  const unknown: ProviderCatalog = { ...catalog, models: catalog.models.map(model => ({
+    ...model, thinkingLevels: [], thinkingLevelFallbacks: {},
+  })) };
+  // Older sidecars omitted these fields rather than returning empty capabilities.
+  const older = structuredClone(unknown);
+  for (const model of older.models) {
+    Reflect.deleteProperty(model, "thinkingLevels");
+    Reflect.deleteProperty(model, "thinkingLevelFallbacks");
+  }
+  for (const models of [undefined, unknown, older]) {
     assert.equal(normalizeModelThinkingLevels(legacy, models), legacy);
     for (const field of renderRoles(legacy, models)) {
       assert.equal(field.values.length, 1);
@@ -277,7 +286,7 @@ test("defaultRoleThinkingLevel defaults planner to highest and node agent to one
 test("when no providers are available or no model is set, neither missing thinking levels nor unconfigured model reasoning levels are displayed", () => {
   const empty: ProviderCatalog = {
     providers: [{ id: "example", name: "Example", methods: [], configured: false, authType: null }],
-    models: [{ provider: "example", id: "default", name: "Default", api: "test", contextWindow: 1000, available: false }],
+    models: [{ ...catalog.models[0], available: false, thinkingLevels: [], thinkingLevelFallbacks: {} }],
     warning: null,
   };
   const markup = renderToStaticMarkup(React.createElement(RoleModelSettings, { config: defaultConfig, setConfig: () => {}, catalog: empty, busy: false }));
@@ -613,12 +622,15 @@ test("ProviderAuthAdapter refuses to resolve a secret prompt with non-ASCII text
   }
 });
 
+const recordedMetrics = {
+  durationSeconds: 50, assistantMessages: 1, tools: 0, toolErrors: 0,
+  usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, reasoning: 0, totalTokens: 0 },
+};
+
 test("historical model labels require durable execution metrics", () => {
-  const execution: Execution = {
+  const execution = executionFixture({
     id: "exec-1",
     node: "task-1",
-    revision: 1,
-    attempt: 1,
     sessionId: "sess-1",
     worktree: "/path/to/worktree",
     before: "abc1234",
@@ -631,7 +643,7 @@ test("historical model labels require durable execution metrics", () => {
     ].join("\n"),
     startedAt: 1000,
     completedAt: 2000,
-  };
+  });
 
   const result = resolveExecutionModelAndThinking(execution, false, legacy, {});
   assert.equal(result.model, t("未设置模型"));
@@ -639,10 +651,10 @@ test("historical model labels require durable execution metrics", () => {
 });
 
 test("failed-node model overrides provide the next attempt's fallback without rewriting recorded model events", () => {
-  const execution: Execution = {
+  const execution = executionFixture({
     id: "retry", node: "task", revision: 1, attempt: 2, sessionId: "same-session", worktree: "/worktree",
     before: "base", after: null, status: "running", output: "", startedAt: 1000, completedAt: null,
-  };
+  });
   const replacement = { model: "replacement/coder", thinkingLevel: "high" as const };
   assert.deepEqual(resolveExecutionModelAndThinking(execution, false, legacy, {}, replacement), replacement);
   assert.deepEqual(resolveExecutionModelAndThinking(execution, false, legacy, {
@@ -650,15 +662,15 @@ test("failed-node model overrides provide the next attempt's fallback without re
   }, replacement), { model: "env/model", thinkingLevel: "off" });
   assert.equal(resolveExecutionModelAndThinking(execution, true, legacy, {}, replacement).model, legacy.model);
   execution.output = JSON.stringify({ type: "model_change", provider: "recorded", modelId: "original" });
-  execution.metrics = { model: "recorded/original" } as Execution["metrics"];
+  execution.metrics = { ...recordedMetrics, model: "recorded/original" };
   assert.equal(resolveExecutionModelAndThinking(execution, false, legacy, {}, replacement).model, "recorded/original");
 });
 
 test("Merger selections follow saved Node Agent changes unless overridden, without rewriting history", () => {
-  const execution: Execution = {
-    id: "merger", node: "merger", revision: 1, attempt: 1, sessionId: "session", worktree: "/worktree",
+  const execution = executionFixture({
+    id: "merger", node: "merger", sessionId: "session", worktree: "/worktree",
     before: "base", after: null, status: "running", output: "", startedAt: 1, completedAt: null,
-  };
+  });
   let config = legacy;
   for (const settings of [
     { model: "replacement/merger", thinkingLevel: "high" as const },
@@ -678,16 +690,16 @@ test("Merger selections follow saved Node Agent changes unless overridden, witho
     JSON.stringify({ type: "model_change", provider: "actual", modelId: "merger" }),
     JSON.stringify({ type: "thinking_level_change", thinkingLevel: "high" }),
   ].join("\n");
-  execution.metrics = { model: "actual/merger", thinkingLevel: "high" } as Execution["metrics"];
+  execution.metrics = { ...recordedMetrics, model: "actual/merger", thinkingLevel: "high" };
   assert.deepEqual(resolveExecutionModelAndThinking(execution, true, config, env),
     { model: "actual/merger", thinkingLevel: "high" });
 });
 
 test("retry selections are separate from historical attempts and respect environment overrides", () => {
-  const failed: Execution = {
-    id: "failed", node: "task", revision: 1, attempt: 1, sessionId: "session", worktree: "/worktree",
+  const failed = executionFixture({
+    id: "failed", node: "task", sessionId: "session", worktree: "/worktree",
     before: "base", after: null, status: "failed", output: "", startedAt: 1, completedAt: 2,
-  };
+  });
   const node = { status: "failed" as const, revision: 1, head: null, instruction: "", error: "quota",
     modelRetry: true, modelConfig: { model: "replacement/coder", thinkingLevel: "low" as const } };
   assert.deepEqual(resolveRetryModelAndThinking(failed, failed.id, node, legacy), node.modelConfig);
@@ -707,50 +719,46 @@ test("retry selections are separate from historical attempts and respect environ
 });
 
 test("execution metrics keep the actual model after a later settings change", () => {
-  const execution: Execution = {
-    id: "recorded", node: "task", revision: 1, attempt: 1, sessionId: "same-session", worktree: "/worktree",
+  const execution = executionFixture({
+    id: "recorded", node: "task", sessionId: "same-session", worktree: "/worktree",
     before: "base", after: null, status: "failed", output: "", startedAt: 1000, completedAt: 2000,
     metrics: {
-      durationSeconds: 50, assistantMessages: 1, tools: 0, toolErrors: 0,
-      usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, reasoning: 0, totalTokens: 0 },
+      ...recordedMetrics,
       model: "actual/provider-model", thinkingLevel: "xhigh",
     },
-  };
+  });
   const replacement = { model: "latest/config", thinkingLevel: "high" as const };
   assert.deepEqual(resolveExecutionModelAndThinking(execution, false, legacy, {}, replacement),
     { model: "actual/provider-model", thinkingLevel: "xhigh" });
 });
 
 test("completed attempts without metrics do not inherit mutable model selections", () => {
-  const execution: Execution = {
-    id: "legacy", node: "task", revision: 1, attempt: 1, sessionId: "session", worktree: "/worktree",
+  const execution = executionFixture({
+    id: "legacy", node: "task", sessionId: "session", worktree: "/worktree",
     before: "base", after: "head", status: "completed", output: "", startedAt: 1000, completedAt: 2000,
-  };
+  });
   const nodeOverride = { model: "antigravity/gemini-3.8-flash", thinkingLevel: "high" as const };
   assert.deepEqual(resolveExecutionModelAndThinking(execution, false, legacy, {}, nodeOverride), { model: t("未设置模型"), thinkingLevel: "" });
   execution.metrics = {
-    durationSeconds: 50, assistantMessages: 1, tools: 0, toolErrors: 0,
-    usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, reasoning: 0, totalTokens: 0 },
+    ...recordedMetrics,
     model: "actual/model", thinkingLevel: "xhigh",
   };
   assert.equal(resolveExecutionModelAndThinking(execution, false, legacy, {}, nodeOverride).model, "actual/model");
 });
 
 test("launch placeholders resolve current config before execution metrics arrive", () => {
-  const execution: Execution = {
+  const execution = executionFixture({
     id: "exec-2",
     node: "task-2",
-    revision: 1,
-    attempt: 1,
     sessionId: "sess-2",
     worktree: "/path/to/worktree-2",
     before: "1111111",
-    after: "2222222",
+    after: null,
     status: "running",
     output: "some regular non-json text\n",
     startedAt: 1000,
-    completedAt: 2000,
-  };
+    completedAt: null,
+  });
 
   const customConfig: Config = {
     ...defaultConfig,
@@ -959,7 +967,7 @@ test("ProviderSettings does not include 'configured API key' cards under bound c
     const catalogWithConfiguredKey: ProviderCatalog = {
       providers: [
         { id: "stored-prov", name: "Stored Provider", methods: [], configured: true, authSource: "stored", authType: "api_key" },
-        { id: "env-key-prov", name: "Configured Key Provider", methods: [], configured: true, authSource: "env", authEnvVar: "configured API key" },
+        { id: "env-key-prov", name: "Configured Key Provider", methods: [], configured: true, authSource: "env", authType: "api_key", authEnvVar: "configured API key" },
       ],
       models: [],
       warning: null,

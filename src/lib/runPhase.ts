@@ -19,6 +19,15 @@ const livePhaseNames = new Set([
 
 type WorkSnapshot = Partial<Pick<Snapshot, "planType" | "graph" | "executions" | "mergers" | "nodes" | "resultExecution" | "planning" | "activityFacts">>;
 
+/** Superseded executions, retained prefixes and removed tasks are not
+ * live attempts, even if an older Run omitted a supersession event. */
+export function inactiveConversationExecutions(state: Pick<Snapshot, "supersededExecutionIds" | "executionHistory">) {
+  const ids = new Set(state.supersededExecutionIds);
+  for (const id of state.executionHistory?.retiredIds ?? []) ids.add(id);
+  for (const window of state.executionHistory?.prefixes ?? []) ids.add(window.executionId);
+  return ids;
+}
+
 export function usesDependencyScheduling(graph?: Snapshot["graph"]) {
   return graph?.nodes.some(node => node.isolatedWorkspace != null) ?? false;
 }

@@ -48,7 +48,7 @@ test("confirmed language changes persist before reload; auto clears the override
   assert.throws(() => restartFrontendWithLanguage("zh-CN", {
     ...storage, setItem: () => { throw new Error("storage blocked"); },
   }, () => { events.push(["reload"]); }), /storage blocked/);
-  assert.deepEqual(events, [], "failure must not reload or discard unsaved settings");
+  assert.equal(events.length, 0, "failure must not reload or discard unsaved settings");
   assert.throws(() => restartFrontendWithLanguage("en", undefined, () => { events.push(["reload"]); }),
     /Local storage unavailable/);
   const originalDescriptor = Object.getOwnPropertyDescriptor(globalThis, "localStorage");

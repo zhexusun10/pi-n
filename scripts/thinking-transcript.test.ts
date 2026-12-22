@@ -11,6 +11,7 @@ import { summarizeActivityGroup } from "../src/services/activitySummary.ts";
 import { visibleTranscriptRows } from "../src/services/transcriptLayout.ts";
 import { groupCodeModeCalls } from "../src/services/codeModeGroups.ts";
 import { parseTranscriptChunkLines } from "../src/services/transcriptParser.ts";
+import { freshState } from "./fixtures/transcript.ts";
 import { TOOL_OUTPUT_PREVIEW_BYTES } from "../src/services/toolOutput.ts";
 import { upsertToolCall } from "../src/services/toolCallUpdates.ts";
 import { injectStreamingCursor } from "../src/components/MarkdownRenderer.tsx";
@@ -61,7 +62,7 @@ test("extension diagnostics remain visible in live Planner and replay without ex
   assert.equal(live.stage, "planning", "hook diagnostics must not manufacture a failed turn");
   assert.equal(live.items.length, 1);
   assert.equal(live.items[0].isError, true);
-  assert.match(live.items[0].content, /HOOK_FAILURE_MARKER/);
+  assert.match(live.items[0].content ?? "", /HOOK_FAILURE_MARKER/);
   const liveHtml = renderToStaticMarkup(createElement(PlannerTranscript, {
     items: live.items, isPlanning: true, locked: false, draft: "", onDraftChange() {}, onSendMessage: () => {}, onUserResize() {},
   }));
@@ -134,9 +135,7 @@ test("a streamed Planner tool card starts during generation and retains identity
 });
 
 test("replay renders a tool's generation and execution phases as one card", () => {
-  const state = { source: "planner", byteOffset: 0, leadingFragment: false, inTagThinking: false,
-    inFinalResponse: false, finalResponseSuppressed: false, seenFirstUser: false, pendingUserStart: false,
-    assistantStartIndex: 0, userMessageStarts: new Set<string>(), compacting: false };
+  const state = freshState("planner");
   const options = { showUserTurns: true, skipFirstUser: false };
   const pending = new Map<string, TranscriptItem>();
   let items = parseTranscriptChunkLines([JSON.stringify(start()), JSON.stringify(update("toolcall_start", 0, { toolName: "bash" }))], [], pending, state, options).currentItems;
@@ -185,11 +184,7 @@ test("Code Mode reports handled child failures separately from the successful sc
   const child = { toolName: "read", toolCallId: "script/1", parentToolCallId: "script" };
   const calls = [{ status: "ok", args: "PRIVATE_ARGS" }, { status: "error" }, { status: "cancelled" }];
   const finish = { type: "tool_execution_end", ...parent, durationMs: 510, result: { details: { calls } } };
-  const replay = (events: unknown[]) => parseTranscriptChunkLines(events.map(line), [], new Map(), {
-    source: "planner", byteOffset: 0, leadingFragment: false, inTagThinking: false, inFinalResponse: false,
-    finalResponseSuppressed: false, seenFirstUser: false, pendingUserStart: false, assistantStartIndex: 0,
-    userMessageStarts: new Set(), compacting: false,
-  }, { showUserTurns: false, skipFirstUser: false }).currentItems;
+  const replay = (events: unknown[]) => parseTranscriptChunkLines(events.map(line), [], new Map(), freshState("planner"), { showUserTurns: false, skipFirstUser: false }).currentItems;
   const items = replay([
     { type: "tool_execution_start", ...parent, args: { code: "const n = 1;\nreturn n" } },
     { type: "tool_execution_start", ...child, args: { path: "file" } },
@@ -398,11 +393,7 @@ test("giant tool arguments keep their card and shape, but only render a bounded 
   const content = "ARGS_HEAD " + "中🚀".repeat(TOOL_OUTPUT_PREVIEW_BYTES) + "HUGE_ARGS_TAIL";
   const result = parseTranscriptChunkLines([line({ type: "tool_execution_start", toolCallId: "giant-args",
     toolName: "write", args: { path: "src/big.ts", content },
-  }).trimEnd()], [], new Map(), {
-    source: "output", byteOffset: 0, leadingFragment: false, inTagThinking: false, inFinalResponse: false,
-    finalResponseSuppressed: false, seenFirstUser: false, pendingUserStart: false, assistantStartIndex: 0,
-    userMessageStarts: new Set(), compacting: false,
-  }, { showUserTurns: false, skipFirstUser: false });
+  }).trimEnd()], [], new Map(), freshState(), { showUserTurns: false, skipFirstUser: false });
   const item = result.currentItems[0];
   assert.equal(item.toolCallId, "giant-args");
   assert.equal(item.args?.path, "src/big.ts");
@@ -428,11 +419,7 @@ test("a giant tool result keeps its card and failure metadata, but only renders 
   const text = "PREVIEW_HEAD " + "中🚀".repeat(TOOL_OUTPUT_PREVIEW_BYTES) + "HUGE_OUTPUT_TAIL";
   const result = parseTranscriptChunkLines([line({ type: "tool_execution_end", toolCallId: "giant-tool", toolName: "bash",
     durationMs: 1234, isError: true, result: { content: [{ type: "text", text }], details: { exitCode: 2 } },
-  }).trimEnd()], [], new Map(), {
-    source: "output", byteOffset: 0, leadingFragment: false, inTagThinking: false, inFinalResponse: false,
-    finalResponseSuppressed: false, seenFirstUser: false, pendingUserStart: false, assistantStartIndex: 0,
-    userMessageStarts: new Set(), compacting: false,
-  }, { showUserTurns: false, skipFirstUser: false });
+  }).trimEnd()], [], new Map(), freshState(), { showUserTurns: false, skipFirstUser: false });
   const item = result.currentItems[0];
   assert.equal(result.currentItems.length, 1);
   assert.equal(item.toolCallId, "giant-tool");
@@ -489,11 +476,7 @@ for (const tool of ["Bash", "Code Mode"]) test(`background ${tool} launch receip
   const receipt = { type: "tool_execution_end" as const, ...call, durationMs: 501,
     result: { details, content: [{ type: "text", text }] } };
   const parse = (events: unknown[], tail?: TranscriptItem[]) => parseTranscriptChunkLines(
-    events.map(event => JSON.stringify(event)), [], new Map(), {
-      source: "output", byteOffset: 0, leadingFragment: false, inTagThinking: false, inFinalResponse: false,
-      finalResponseSuppressed: false, seenFirstUser: false, pendingUserStart: false, assistantStartIndex: 0,
-      userMessageStarts: new Set(), compacting: false,
-    }, { showUserTurns: false, skipFirstUser: false }, tail).currentItems;
+    events.map(event => JSON.stringify(event)), [], new Map(), freshState(), { showUserTurns: false, skipFirstUser: false }, tail).currentItems;
   const card = (item: TranscriptItem, defaultExpanded = true) => renderToStaticMarkup(createElement(ToolCallCard, { item, defaultExpanded }));
   const live = (events: PlannerAgentEvent[]) => {
     const consume = createPlannerTurn();
@@ -638,11 +621,7 @@ for (const tool of ["Bash", "Code Mode"]) test(`background ${tool} launch receip
 });
 
 test("tool output edited at message_end beats an older execution page and a late body fetch", () => {
-  const parse = (events: unknown[], tail?: TranscriptItem[]) => parseTranscriptChunkLines(events.map(line), [], new Map(), {
-    source: "output", byteOffset: 0, leadingFragment: false, inTagThinking: false, inFinalResponse: false,
-    finalResponseSuppressed: false, seenFirstUser: false, pendingUserStart: false, assistantStartIndex: 0,
-    userMessageStarts: new Set(), compacting: false,
-  }, { showUserTurns: false, skipFirstUser: false }, tail).currentItems;
+  const parse = (events: unknown[], tail?: TranscriptItem[]) => parseTranscriptChunkLines(events.map(line), [], new Map(), freshState(), { showUserTurns: false, skipFirstUser: false }, tail).currentItems;
   const call = { toolName: "bash", toolCallId: "b", isError: true, durationMs: 2 };
   const details = { exitCode: 7 };
   const original = { type: "tool_execution_end", ...call, result: { details },
@@ -668,11 +647,7 @@ test("tool-reported result truncation still marks the card", () => {
   const result = parseTranscriptChunkLines([line({ type: "tool_execution_end", toolCallId: "tool-truncated", toolName: "bash",
     result: { content: [{ type: "text", text: "partial output\n\n[Showing lines 1-10 of 20. Full output: /tmp/out]" }],
       details: { exitCode: 0, truncation: { truncated: true } } },
-  }).trimEnd()], [], new Map(), {
-    source: "output", byteOffset: 0, leadingFragment: false, inTagThinking: false, inFinalResponse: false,
-    finalResponseSuppressed: false, seenFirstUser: false, pendingUserStart: false, assistantStartIndex: 0,
-    userMessageStarts: new Set(), compacting: false,
-  }, { showUserTurns: false, skipFirstUser: false });
+  }).trimEnd()], [], new Map(), freshState(), { showUserTurns: false, skipFirstUser: false });
   const item = result.currentItems[0];
   assert.equal(item.truncated, true);
   const html = renderToStaticMarkup(createElement(ToolCallCard, { item, defaultExpanded: true }));
@@ -692,11 +667,7 @@ test("display projection markers do not present a truncated tool call", () => {
   const result = parseTranscriptChunkLines([line({ type: "tool_execution_end", toolCallId: "projected-tool", toolName: "bash",
     result: { content: [{ type: "text", text: "bounded display preview\n..." }],
       details: { exitCode: 0, truncated: true, displayTruncated: true } },
-  }).trimEnd()], [], new Map(), {
-    source: "output", byteOffset: 0, leadingFragment: false, inTagThinking: false, inFinalResponse: false,
-    finalResponseSuppressed: false, seenFirstUser: false, pendingUserStart: false, assistantStartIndex: 0,
-    userMessageStarts: new Set(), compacting: false,
-  }, { showUserTurns: false, skipFirstUser: false });
+  }).trimEnd()], [], new Map(), freshState(), { showUserTurns: false, skipFirstUser: false });
   const item = result.currentItems[0];
   assert.equal(item.truncated, false);
   const html = renderToStaticMarkup(createElement(ToolCallCard, { item, defaultExpanded: true }));
@@ -1186,25 +1157,13 @@ test("toolcall_start and toolcall_end settle running thinking blocks even when t
     ],
     [],
     new Map(),
-    {
-      source: "s",
-      byteOffset: 0,
-      leadingFragment: "",
-      inTagThinking: false,
-      inFinalResponse: false,
-      finalResponseSuppressed: false,
-      seenFirstUser: false,
-      pendingUserStart: false,
-      assistantStartIndex: 0,
-      userMessageStarts: [],
-      compacting: false,
-    },
-    {},
+    freshState("s"),
+    { showUserTurns: false, skipFirstUser: false },
   );
   const thinking = parsed.currentItems.find(item => item.type === "thinking");
   assert.equal(thinking?.status, "success");
 
-  let planner = { ...initialPlannerStream, items: [] };
+  let planner = initialPlannerStream;
   planner = applyPlannerThinkingUpdate(planner, { type: "thinking_start", contentIndex: 0 });
   planner = applyPlannerThinkingUpdate(planner, { type: "thinking_delta", contentIndex: 0, delta: "planning tool call" });
   assert.equal(planner.plannerThinkingActive, true);

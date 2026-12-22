@@ -768,14 +768,19 @@ test("live summary updates glide to the new width without replaying on mount or 
         window.changesAudit.setPlannerItems([item, { id: "read", type: "tool_call", toolName: "read", status: "running" }]);
         await changed;
         const animations = button.getAnimations({ subtree: true });
-        const icon = button.querySelector(".activity-summary-icon-wrap").getAnimations().length;
+        const icon = button.querySelector(".activity-summary-icon-wrap");
+        const label = button.querySelector(".activity-summary-text");
+        const iconCount = icon.getAnimations().length;
         for (const animation of animations) {
           animation.pause();
-          animation.currentTime = animation.effect.getTiming().duration / 3;
+          animation.currentTime = 0;
         }
+        const opacity = [label, icon].map(el => getComputedStyle(el).opacity);
+        for (const animation of animations) animation.currentTime = animation.effect.getTiming().duration / 3;
         const middle = x();
+        const overflow = getComputedStyle(label).textOverflow;
         for (const animation of animations) animation.finish();
-        return { initial, start, middle, end: x(), icon, count: animations.length };
+        return { initial, start, middle, end: x(), iconCount, opacity, overflow, count: animations.length };
       }, bash);
     };
     assert.equal((await update()).count, 0);
@@ -784,7 +789,9 @@ test("live summary updates glide to the new width without replaying on mount or 
     await page.locator(".initial-query-scroll.conversation-ready").waitFor();
     const result = await update();
     assert.equal(result.initial, 0);
-    assert.equal(result.icon, 1);
+    assert.equal(result.iconCount, 1);
+    assert.deepEqual(result.opacity, ["1", "1"], "a live update must not dim the label or blank the icon");
+    assert.equal(result.overflow, "clip", "a fitting label must not flash an ellipsis as the arrow moves");
     assert.ok(result.start < result.middle && result.middle < result.end, JSON.stringify(result));
     // Keep the very same row mounted while the system preference changes.
     const mounted = await trigger.elementHandle();
@@ -792,7 +799,58 @@ test("live summary updates glide to the new width without replaying on mount or 
     assert.equal((await update()).count, 0, "turning on reduced motion must take effect without reloading");
     await page.emulateMedia({ reducedMotion: "no-preference" });
     assert.ok((await update()).count > 0, "animations resume on the next update");
+
+    // When both labels already overflow, the arrow stays put and the real
+    // ellipsis must remain visible throughout consecutive updates.
+    await trigger.evaluate(button => { button.style.maxWidth = "80px"; });
+    const clipped = await update();
+    assert.equal(clipped.overflow, "ellipsis");
+    assert.equal(clipped.start, clipped.end);
+    assert.equal(clipped.count, clipped.iconCount, "no label animation when the width stays clamped");
     assert.ok(await mounted.evaluate(button => button.isConnected));
+    assert.deepEqual(errors, []);
+  } finally { await context.close(); }
+});
+
+test("live summary width progresses during bursts and stays steady for equal-length counts", { timeout: 30_000 }, async () => {
+  const { page, context, errors } = await fixture("planner&cards=1&settled=0");
+  try {
+    await page.getByTestId("collapse-cards-trigger").click();
+    const trigger = page.getByTestId("activity-summary-trigger");
+    await expect(trigger).toHaveCount(2);
+    const script = { id: "s", type: "tool_call", toolName: "codemode", toolCallId: "s", status: "running" };
+    await page.evaluate(item => window.changesAudit.setPlannerItems([item]), script);
+    await expect(trigger).toHaveText(["Code Mode"]);
+    await page.emulateMedia({ reducedMotion: "no-preference" });
+
+    const commands = Array.from({ length: 12 }, (_, i) => ({
+      id: "cmd" + i, type: "tool_call", toolCallId: "cmd" + i, parentToolCallId: script.id,
+      toolName: "bash", status: "success",
+    }));
+    const result = await trigger.evaluate(async (button, { script, commands }) => {
+      const arrow = button.querySelector(".activity-summary-chevron");
+      const x = () => arrow.getBoundingClientRect().left - button.getBoundingClientRect().left;
+      const frame = () => new Promise(resolve => requestAnimationFrame(resolve));
+      await frame();
+      const start = x();
+      for (let count = 1; count <= 9; count++) {
+        window.changesAudit.setPlannerItems([script, ...commands.slice(0, count)]);
+        await frame();
+      }
+      return { start, during: x() };
+    }, { script, commands });
+    assert.ok(result.during > result.start + 1, `arrow stalled until the burst ended: ${JSON.stringify(result)}`);
+
+    const settled = [];
+    for (const count of [10, 11, 12]) {
+      await page.evaluate(items => window.changesAudit.setPlannerItems(items), [script, ...commands.slice(0, count)]);
+      await expect(trigger).toHaveText(`Code Mode · ${count} commands`);
+      settled.push(await trigger.evaluate(button => {
+        for (const animation of button.getAnimations({ subtree: true })) animation.finish();
+        return button.querySelector(".activity-summary-chevron").getBoundingClientRect().left - button.getBoundingClientRect().left;
+      }));
+    }
+    assert.equal(new Set(settled).size, 1, `arrow moved between 10, 11 and 12 commands: ${settled}`);
     assert.deepEqual(errors, []);
   } finally { await context.close(); }
 });

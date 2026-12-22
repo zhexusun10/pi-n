@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import { executionFixture } from './fixtures/execution.ts';
 import { activeLocalNodeMessages, branchEditedMessageEntries, buildConversationTurns, claimRecordedTurns, findBranchTargetIndex, indexConversationBranch, nodeConversationExecutions, executionIdForMessage, executionIdForVersion, sessionEntriesAfterNodeEdit, versionsForEdit, type ConversationTurnShape } from '../src/services/conversationBranch.ts';
 import { emptySnapshot, type ChatMessage, type GraphEvent, type Snapshot } from '../src/types.ts';
 import { indexExecutionEvents } from '../src/services/executionIndex.ts';
@@ -15,9 +16,7 @@ function activeEvents(state: Snapshot, node: string) {
 }
 
 const task = { id: 'task', task: 'Start' };
-const work = { id: 'e', node: task.id, revision: 1, attempt: 1, sessionId: 's', worktree: '',
-  before: '', after: null, status: 'running', output: '', startedAt: 10, completedAt: null,
-  workspaceLineage: [], input: null, result: null, outputBytes: 0, pid: null, metrics: null };
+const work = executionFixture({ id: 'e', node: task.id, sessionId: 's', status: 'running', startedAt: 10, completedAt: null });
 
 test('Direct and node projections share message claims and transcript identity without leaking Merger steers', () => {
   const node = { id: 'merger', task: 'original' };
@@ -275,6 +274,27 @@ test('many identical rewritten sends hand off by ID in Direct, task and Merger, 
   }
 });
 
+test('a replacement Merger never inherits local input from a retired conflict', () => {
+  const node = 'merge:task';
+  const old = { ...work, id: 'old-helper', node, status: 'failed' };
+  const current = { ...work, id: 'new-helper', node };
+  const events: GraphEvent[] = [
+    { ...sent('old', 0), node, execution_id: old.id },
+    { ...sent('continued', 1), type: 'merger_continued', node, execution_id: old.id },
+    { ...sent('live', 2), node, execution_id: current.id },
+  ];
+  const copy = (id: string, executionId?: string): ChatMessage => ({
+    ...pending(id, 0), node, conversationKind: 'merger', executionId, delivery: executionId ? 'steered' : undefined,
+  });
+  const local = [copy('old', old.id), copy('late', old.id), copy('continued'), copy('live', current.id), copy('pending')];
+  const input = projection(events, local, { ...run, mergers: [old, current], executionHistory: {
+    retiredIds: [old.id], editSequences: [], removedInputSequences: [2, 3], prefixes: [],
+  } });
+  const rows = projectNodeMessages(input, node, true);
+  assert.deepEqual(idsOf(rows), ['live', 'pending']);
+  assert.deepEqual(rows[0].files, local[3].files);
+});
+
 test('an anonymous Merger opening cannot acknowledge any identified send by time or contents', () => {
   const mergers = [{ ...work, status: 'failed', completedAt: 12 }, { ...work, id: 'continued', attempt: 2, startedAt: 15 }];
   const opening = { ...sent('unused', 0), execution_id: 'continued', request_id: undefined, timestamp: 16 };
@@ -386,15 +406,15 @@ test('editing a completed turn hides the abandoned node branch but preserves ear
     ...emptySnapshot,
     supersededExecutionIds: ['second', 'third'],
     executions: [
-      { id: 'first', node: 'task', revision: 1, attempt: 1, sessionId: 's', worktree: '', before: '', after: '', status: 'completed', output: '', startedAt: 1, completedAt: 2 },
-      { id: 'second', node: 'task', revision: 2, attempt: 2, sessionId: 's', worktree: '', before: '', after: '', status: 'completed', output: '', startedAt: 3, completedAt: 4 },
-      { id: 'third', node: 'task', revision: 3, attempt: 3, sessionId: 's', worktree: '', before: '', after: '', status: 'completed', output: '', startedAt: 5, completedAt: 6 },
-      { id: 'edited', node: 'task', revision: 4, attempt: 4, sessionId: 's', worktree: '', before: '', after: '', status: 'completed', output: '', startedAt: 7, completedAt: 8 },
+      { ...work, id: 'first', revision: 1, attempt: 1, sessionId: 's', after: '', status: 'completed', startedAt: 1, completedAt: 2 },
+      { ...work, id: 'second', revision: 2, attempt: 2, sessionId: 's', after: '', status: 'completed', startedAt: 3, completedAt: 4 },
+      { ...work, id: 'third', revision: 3, attempt: 3, sessionId: 's', after: '', status: 'completed', startedAt: 5, completedAt: 6 },
+      { ...work, id: 'edited', revision: 4, attempt: 4, sessionId: 's', after: '', status: 'completed', startedAt: 7, completedAt: 8 },
     ],
     events: [
-      { sequence: 1, timestamp: 1, type: 'started', execution: { id: 'first' } as never },
+      { sequence: 1, timestamp: 1, type: 'started', execution: { id: 'first', node: 'task' } },
       { sequence: 2, timestamp: 3, type: 'invalidated', target: 'task', instruction: 'second', human: true },
-      { sequence: 3, timestamp: 3, type: 'started', execution: { id: 'second' } as never },
+      { sequence: 3, timestamp: 3, type: 'started', execution: { id: 'second', node: 'task' } },
       { sequence: 4, timestamp: 5, type: 'invalidated', target: 'task', instruction: 'third', human: true },
       { sequence: 5, timestamp: 7, type: 'conversation_edited', target: 'task', nodes: ['task'], instruction: 'replacement', from_event_sequence: 2, from_execution_id: 'second' },
     ],
@@ -419,7 +439,7 @@ test('upstream edits preserve descendant turns recorded before the anchor in the
 });
 
 test('editing a later Steer preserves earlier Steers from the superseded execution in the same session', () => {
-  const original = { id: 'original', node: 'task', revision: 1, attempt: 1, sessionId: 'same', worktree: '', before: '', after: '', status: 'paused', output: '', startedAt: 1, completedAt: 4 };
+  const original = { ...work, id: 'original', revision: 1, attempt: 1, sessionId: 'same', after: '', status: 'paused', startedAt: 1, completedAt: 4 };
   const replacement = { ...original, id: 'replacement', attempt: 2, startedAt: 5, status: 'running', completedAt: null };
   const state = { ...emptySnapshot, supersededExecutionIds: [original.id], executions: [original, replacement], events: [
     { type: 'started', sequence: 1, timestamp: 1, execution: original },
@@ -434,10 +454,17 @@ test('editing a later Steer preserves earlier Steers from the superseded executi
     ['keep this steer', 'edited steer']);
   assert.equal(executionIdForMessage(replayed, replayed.events[3]), replacement.id);
   assert.deepEqual(versionsForEdit(replayed, replayed.events[3]).map(version => version.text), ['replace this steer', 'edited steer']);
+  const edit = replayed.events[3];
+  for (const [first, second] of [[0, undefined], [undefined, 0]]) {
+    const recut = { ...replayed, events: [...replayed.events.slice(0, 3),
+      { ...edit, from_output_offset: first }, { ...edit, sequence: 5, from_output_offset: second }] };
+    assert.deepEqual(activeEvents(recut, 'task').filter(e => e.type === 'steered'), [],
+      'legacy recovery cannot widen an explicit empty cut');
+  }
 });
 
 test('cursor edits retain bounded transcript prefixes and recutting an earlier turn drops only its suffix', () => {
-  const original = { id: 'original', node: 'task', revision: 1, attempt: 1, sessionId: 'same', worktree: '', before: '', after: '', status: 'paused', output: '', startedAt: 1, completedAt: 4 };
+  const original = { ...work, id: 'original', revision: 1, attempt: 1, sessionId: 'same', after: '', status: 'paused', startedAt: 1, completedAt: 4 };
   const second = { ...original, id: 'second', attempt: 2, startedAt: 5, completedAt: 7 };
   const third = { ...original, id: 'third', attempt: 3, startedAt: 8, status: 'running', completedAt: null };
   const state = { ...emptySnapshot, supersededExecutionIds: [original.id, second.id], executions: [original, second, third], events: [
@@ -530,6 +557,67 @@ test('one branch serves many nodes without revisiting the whole log or pinning l
   assert.equal(visits, 0, 'a sparse output patch does not replay history');
 });
 
+test('a removed input cannot reappear from local copies if the node never started', () => {
+  const events = [{ type: 'node_messaged', sequence: 1, timestamp: 1, node: task.id, queued: true,
+    instruction: 'retired', request_id: 'old' }];
+  const state: Snapshot = { ...run, events, executions: [], executionHistory: {
+    retiredIds: [], editSequences: [], removedInputSequences: [1], prefixes: [],
+  } };
+  const old: ChatMessage = { id: 'msg-old', role: 'user', runId: run.runId, node: task.id,
+    text: 'retired', delivery: 'node_messaged', steerRequestId: 'old' };
+  const fresh = { ...old, id: 'msg-new', steerRequestId: 'new' };
+  const input = { state, index: indexExecutionEvents(state), effectiveMessages: [old, fresh] };
+  assert.deepEqual(idsOf(projectNodeMessages(input, task.id, false)), ['new']);
+});
+
+test('a legacy edit alias follows the recorded edit through a replacement and a fresh restart', () => {
+  const second = { ...work, id: 'second' }, third = { ...work, id: 'third' };
+  const send = { sequence: 1, timestamp: 1, type: 'node_messaged', node: task.id, request_id: 'source', instruction: 'old' };
+  const edit = { sequence: 3, timestamp: 3, type: 'conversation_edited', target: task.id, nodes: [task.id],
+    from_execution_id: work.id, from_event_sequence: 1, instruction: 'updated' };
+  const state: Snapshot = { ...run, events: [send, { ...started, sequence: 2, message_sequences: [1] },
+    edit, { ...started, sequence: 4, execution: second }], executions: [work, second],
+    supersededExecutionIds: [work.id], executionHistory: {
+      retiredIds: [], removedInputSequences: [1], editSequences: [3], prefixes: [],
+    } };
+  const local: ChatMessage = { id: 'msg-source', node: task.id, runId: state.runId, role: 'user',
+    text: 'updated', files: [{ name: 'kept.txt' }] };
+  const render = (state: Snapshot) => projectNodeMessages({
+    state, index: indexExecutionEvents(state), effectiveMessages: [local],
+  }, task.id, false);
+  const next = { ...state, executions: [...state.executions, third], supersededExecutionIds: [work.id, second.id],
+    executionHistory: { retiredIds: [], removedInputSequences: [1, 3], editSequences: [5], prefixes: [] } };
+  const replaced = { ...next, events: [...state.events, { ...edit, sequence: 5, from_execution_id: second.id,
+    from_event_sequence: 3, instruction: 'latest' }, { ...started, sequence: 6, execution: third }] };
+  const restarted = { ...next, events: [...state.events, { ...started, sequence: 5, execution: third, fresh_restart: true }],
+    executionHistory: { ...next.executionHistory, editSequences: [] } };
+  assert.deepEqual(render(replaced).map(row => row.text), ['latest']);
+  assert.deepEqual(render(restarted), []);
+  assert.deepEqual(render(state).map(row => [row.text, row.files?.[0].name]), [['updated', 'kept.txt']]);
+});
+
+test('a projection-only delta controls retained rows and editability even with an unchanged event array', () => {
+  const state = validateSnapshot({ ...run, executions: [work], events: [started, sent('kept', 0), sent('retired', 1),
+    { type: 'conversation_edited', sequence: 4, timestamp: 1, target: task.id, nodes: [task.id],
+      from_execution_id: work.id, from_output_offset: 500, retained_steer_sequences: [3] }],
+    executionHistory: { retiredIds: [], editSequences: [4], removedInputSequences: [3],
+      prefixes: [{ executionId: work.id, editSequence: 4, endOffset: 24, editable: true }] } });
+  const before = indexConversationBranch(state);
+  const [window] = before.executions;
+  assert.equal(window.historyEndOffset, 24);
+  assert.equal(window.historyReadOnly, false);
+  assert.deepEqual([...window.retainedSteerSequences!], [2]);
+  assert.equal(before.byNode.get(task.id)?.active.length, 0);
+  const after = applySnapshotDelta(state, '1', '2', { baseVersion: '1', version: '2', afterSequence: 4,
+    set: { executionHistory: { retiredIds: [work.id], editSequences: [], removedInputSequences: [2, 3, 4], prefixes: [] } },
+    events: [], removed: [] });
+  const retired = indexConversationBranch(after);
+  assert.equal(retired.index, before.index);
+  assert.equal(retired.executions.length, 0);
+  assert.equal(retired.keep(task.id, state.events[1]), false);
+  assert.equal(before.executions.length, 1);
+});
+
 test('a sealed inherited cut keeps the original log editable only after dispatch on its bound writer', () => {
   const middle = { ...work, id: 'middle', sessionId: 'middle' };
   const writer = { ...work, id: 'writer', sessionId: 'writer' };
@@ -598,7 +686,7 @@ test('scoped inputs ignore another node’s edit text, foreign anchors and withd
 });
 
 test('retained prefix ownership uses execution order even when start timestamps collide', () => {
-  const first = { id: 'first', node: 'task', revision: 1, attempt: 1, sessionId: 's', worktree: '', before: '', after: '', status: 'paused', output: '', startedAt: 1, completedAt: 2 };
+  const first = { ...work, id: 'first', revision: 1, attempt: 1, sessionId: 's', after: '', status: 'paused', startedAt: 1, completedAt: 2 };
   const second = { ...first, id: 'second', attempt: 2 };
   const third = { ...first, id: 'third', attempt: 3, status: 'running', completedAt: null };
   const state = { ...emptySnapshot, supersededExecutionIds: ['first', 'second'], executions: [first, second, third], events: [
@@ -639,9 +727,9 @@ test('queued turns use exact durable execution claims, not the next start or mat
   const state: Snapshot = { ...emptySnapshot,
     nodes: { task: { status: 'dirty', revision: 2, head: '', instruction: 'same', error: null, pendingMessages: [{ sequence: 3, instruction: 'same' }] } },
     events: [...messages,
-      { sequence: 4, timestamp: 4, type: 'started', execution: { id: 'other', node: 'other' } as never, message_sequences: [3] },
-      { sequence: 5, timestamp: 5, type: 'started', execution: { id: 'batch', node: 'task' } as never, message_sequences: [1, 2] },
-      { sequence: 6, timestamp: 6, type: 'started', execution: { id: 'unrelated-task-start', node: 'task' } as never, message_sequences: [] }],
+      { sequence: 4, timestamp: 4, type: 'started', execution: { id: 'other', node: 'other' }, message_sequences: [3] },
+      { sequence: 5, timestamp: 5, type: 'started', execution: { id: 'batch', node: 'task' }, message_sequences: [1, 2] },
+      { sequence: 6, timestamp: 6, type: 'started', execution: { id: 'unrelated-task-start', node: 'task' }, message_sequences: [] }],
   };
   assert.equal(executionIdForMessage(state, messages[0]), 'batch');
   assert.equal(executionIdForMessage(state, messages[1]), 'batch');
@@ -655,8 +743,7 @@ test('pre-start queued messages remain visible after dispatch and replay without
     type: 'node_messaged', sequence, timestamp: sequence, node: 'task', queued: true,
     instruction: 'same constraint', images: [{ type: 'image', mimeType: 'image/png', data: String(sequence) }],
   }));
-  const first = { id: 'first', node: 'task', revision: 1, attempt: 1, sessionId: 's', worktree: '',
-    before: '', after: null, status: 'running', output: '', startedAt: 5, completedAt: null };
+  const first = { ...work, id: 'first', startedAt: 5 };
   const state: Snapshot = { ...emptySnapshot,
     nodes: { task: { status: 'waiting', revision: 1, head: null, instruction: '', error: null,
       pendingMessages: messages.map(event => ({ sequence: event.sequence, instruction: event.instruction!, images: event.images })) } },
@@ -705,7 +792,7 @@ test('edited messages point at the new active execution, not the superseded anch
     ...emptySnapshot,
     events: [
       { sequence: 1, timestamp: 10, type: 'conversation_edited', target: 'task', nodes: ['task'], instruction: 'replacement', from_execution_id: 'old' },
-      { sequence: 2, timestamp: 20, type: 'started', execution: { id: 'new', node: 'task' } as never, message_sequences: [] },
+      { sequence: 2, timestamp: 20, type: 'started', execution: { id: 'new', node: 'task' }, message_sequences: [] },
     ],
   };
   assert.equal(executionIdForMessage(state, state.events[0]), 'new');
@@ -715,9 +802,9 @@ test('version lookup can recover a superseded branch anchor', () => {
     ...emptySnapshot,
     events: [
       { sequence: 1, timestamp: 10, type: 'invalidated', target: 'task', instruction: 'original' },
-      { sequence: 2, timestamp: 20, type: 'started', execution: { id: 'old', node: 'task' } as never },
+      { sequence: 2, timestamp: 20, type: 'started', execution: { id: 'old', node: 'task' } },
       { sequence: 3, timestamp: 30, type: 'conversation_edited', target: 'task', nodes: ['task'], instruction: 'replacement', old_instruction: 'original', from_execution_id: 'old' },
-      { sequence: 4, timestamp: 40, type: 'started', execution: { id: 'new', node: 'task' } as never },
+      { sequence: 4, timestamp: 40, type: 'started', execution: { id: 'new', node: 'task' } },
     ],
   };
   assert.equal(executionIdForMessage(state, state.events[2]), 'new');
@@ -819,13 +906,13 @@ test('a fresh restart supersedes prior attempts and their human turns', () => {
     ...emptySnapshot,
     supersededExecutionIds: ['attempt-1'],
     executions: [
-      { id: 'attempt-1', node: 'task', revision: 1, attempt: 1, sessionId: 'old', worktree: '', before: '', after: '', status: 'failed', output: '', startedAt: 1, completedAt: 2 },
-      { id: 'attempt-2', node: 'task', revision: 2, attempt: 2, sessionId: 'new', worktree: '', before: '', after: '', status: 'running', output: '', startedAt: 9, completedAt: null },
+      { ...work, id: 'attempt-1', revision: 1, attempt: 1, sessionId: 'old', after: '', status: 'failed', startedAt: 1, completedAt: 2 },
+      { ...work, id: 'attempt-2', revision: 2, attempt: 2, sessionId: 'new', after: '', status: 'running', startedAt: 9, completedAt: null },
     ],
     events: [
-      { sequence: 1, timestamp: 1, type: 'started', execution: { id: 'attempt-1', node: 'task' } as never },
+      { sequence: 1, timestamp: 1, type: 'started', execution: { id: 'attempt-1', node: 'task' } },
       { sequence: 2, timestamp: 2, type: 'invalidated', target: 'task', instruction: 'old repair instruction', human: true },
-      { sequence: 9, timestamp: 9, type: 'started', execution: { id: 'attempt-2', node: 'task' } as never },
+      { sequence: 9, timestamp: 9, type: 'started', execution: { id: 'attempt-2', node: 'task' } },
     ],
   };
   assert.deepEqual(indexConversationBranch(state).byNode.get('task')!.active.map(e => e.id), ['attempt-2']);
@@ -835,8 +922,7 @@ test('a fresh restart supersedes prior attempts and their human turns', () => {
 
 test('buildConversationTurns keeps pause/continue and retry executions below their owning follow-up turn', () => {
   const exec = (id: string, attempt: number, status: string, startedAt: number) => ({
-    id, node: 'task', revision: 1, attempt, sessionId: 's', worktree: '', before: '', after: '',
-    status, output: '', startedAt, completedAt: status === 'running' ? null : startedAt + 1,
+    ...work, id, node: 'task', attempt, status, startedAt, completedAt: status === 'running' ? null : startedAt + 1,
   });
   const executions = [
     exec('e1', 1, 'completed', 1),
@@ -849,7 +935,7 @@ test('buildConversationTurns keeps pause/continue and retry executions below the
     { id: 'steer-on-resumed', role: 'user', text: 'adjust while resumed', delivery: 'steered', executionId: 'e4-resumed' },
     { id: 'm2-pending', role: 'user', text: 'queued follow-up 2' },
   ];
-  const turns = buildConversationTurns({
+  const turns = buildConversationTurns<ConversationTurnShape>({
     initialTurn: { id: 'turn-0', isInitial: true, executions: [executions[0]] },
     messages,
     executions,
@@ -864,8 +950,7 @@ test('buildConversationTurns keeps pause/continue and retry executions below the
 
 test('buildConversationTurns preserves initial-turn retries and merger steer continuations', () => {
   const exec = (id: string, attempt: number, status: string, startedAt: number) => ({
-    id, node: 'merge:task', revision: 1, attempt, sessionId: 's', worktree: '', before: '', after: '',
-    status, output: '', startedAt, completedAt: startedAt + 1,
+    ...work, id, node: 'merge:task', attempt, status, startedAt, completedAt: startedAt + 1,
   });
   const executions = [
     exec('m1-failed', 1, 'failed', 1),
@@ -876,7 +961,7 @@ test('buildConversationTurns preserves initial-turn retries and merger steer con
     { id: 'cont-1', role: 'user', text: 'continue merge', delivery: 'steered', executionId: 'm3-continued' },
     { id: 'steer-2', role: 'user', text: 'also check tests', delivery: 'steered', executionId: 'm3-continued' },
   ];
-  const turns = buildConversationTurns({
+  const turns = buildConversationTurns<ConversationTurnShape>({
     initialTurn: { id: 'turn-0', isInitial: true, executions: [executions[0]] },
     messages,
     executions,
@@ -897,18 +982,18 @@ test('editing an older durable message not in local session entries prunes all l
   const later3: ChatMessage = { id: 'msg-u3', role: 'user', text: 'later 3', node: 'task', runId: 'run-1', steerRequestId: 'u3' };
   const postEdit: ChatMessage = { id: 'msg-u4', role: 'user', text: 'after edit', node: 'task', runId: 'run-1', steerRequestId: 'u4' };
   const events: GraphEvent[] = [
-    { sequence: 1, timestamp: 1, type: 'started', execution: { id: 'e1', node: 'task' } as never },
+    { sequence: 1, timestamp: 1, type: 'started', execution: { id: 'e1', node: 'task' } },
     { sequence: 2, timestamp: 2, type: 'invalidated', target: 'task', instruction: 'before edit', request_id: 'early', human: true },
-    { sequence: 3, timestamp: 3, type: 'started', execution: { id: 'e2', node: 'task' } as never, message_sequences: [2] },
+    { sequence: 3, timestamp: 3, type: 'started', execution: { id: 'e2', node: 'task' }, message_sequences: [2] },
     // Old durable message from a previous browser session (not present in local sessionEntries).
     { sequence: 4, timestamp: 4, type: 'invalidated', target: 'task', instruction: 'old message', human: true },
-    { sequence: 5, timestamp: 5, type: 'started', execution: { id: 'e3', node: 'task' } as never, message_sequences: [4] },
+    { sequence: 5, timestamp: 5, type: 'started', execution: { id: 'e3', node: 'task' }, message_sequences: [4] },
     { sequence: 6, timestamp: 6, type: 'invalidated', target: 'task', instruction: 'later 1', request_id: 'u1', human: true },
-    { sequence: 7, timestamp: 7, type: 'started', execution: { id: 'e4', node: 'task' } as never, message_sequences: [6] },
+    { sequence: 7, timestamp: 7, type: 'started', execution: { id: 'e4', node: 'task' }, message_sequences: [6] },
     { sequence: 8, timestamp: 8, type: 'invalidated', target: 'task', instruction: 'later 2', request_id: 'u2', human: true },
-    { sequence: 9, timestamp: 9, type: 'started', execution: { id: 'e5', node: 'task' } as never, message_sequences: [8] },
+    { sequence: 9, timestamp: 9, type: 'started', execution: { id: 'e5', node: 'task' }, message_sequences: [8] },
     { sequence: 10, timestamp: 10, type: 'invalidated', target: 'task', instruction: 'later 3', request_id: 'u3', human: true },
-    { sequence: 11, timestamp: 11, type: 'started', execution: { id: 'e6', node: 'task' } as never, message_sequences: [10] },
+    { sequence: 11, timestamp: 11, type: 'started', execution: { id: 'e6', node: 'task' }, message_sequences: [10] },
     {
       sequence: 12, timestamp: 12, type: 'conversation_edited', target: 'task', nodes: ['task'],
       from_event_sequence: 4, from_execution_id: 'e3', old_instruction: 'old message', instruction: 'edited old message', first_turn: false,
@@ -960,9 +1045,9 @@ test('earlier edit after a previous edit drops the previously edited copy and do
   const downstreamMsg: ChatMessage = { id: 'msg-down', role: 'user', text: 'downstream', node: 'b', runId: 'run-1', steerRequestId: 'down' };
   const prevEdited: ChatMessage = { id: 'event-6', role: 'user', text: 'previously edited', node: 'a', runId: 'run-1' };
   const events: GraphEvent[] = [
-    { sequence: 1, timestamp: 1, type: 'started', execution: { id: 'a1', node: 'a' } as never },
+    { sequence: 1, timestamp: 1, type: 'started', execution: { id: 'a1', node: 'a' } },
     { sequence: 2, timestamp: 2, type: 'invalidated', target: 'a', instruction: 'turn 1', human: true },
-    { sequence: 3, timestamp: 3, type: 'started', execution: { id: 'a2', node: 'a' } as never, message_sequences: [2] },
+    { sequence: 3, timestamp: 3, type: 'started', execution: { id: 'a2', node: 'a' }, message_sequences: [2] },
     { sequence: 6, timestamp: 6, type: 'invalidated', target: 'a', instruction: 'turn 2', human: true },
     { sequence: 7, timestamp: 7, type: 'conversation_edited', target: 'a', nodes: ['a'], from_event_sequence: 6, from_execution_id: 'a3', old_instruction: 'turn 2', instruction: 'previously edited', first_turn: false },
     { sequence: 8, timestamp: 8, type: 'invalidated', target: 'b', instruction: 'downstream', request_id: 'down', human: true },
@@ -1000,7 +1085,7 @@ test('first_turn edit drops pre-edit follow-ups even when opening text already c
   const oldFollowUp: ChatMessage = { id: 'msg-old', role: 'user', text: 'old follow-up', node: 'task', runId: 'run-1', steerRequestId: 'old' };
   const newFollowUp: ChatMessage = { id: 'msg-new', role: 'user', text: 'new follow-up', node: 'task', runId: 'run-1', steerRequestId: 'new' };
   const events: GraphEvent[] = [
-    { sequence: 1, timestamp: 1, type: 'started', execution: { id: 'e1', node: 'task' } as never },
+    { sequence: 1, timestamp: 1, type: 'started', execution: { id: 'e1', node: 'task' } },
     { sequence: 2, timestamp: 2, type: 'invalidated', target: 'task', instruction: 'old follow-up', request_id: 'old', human: true },
     { sequence: 3, timestamp: 3, type: 'conversation_edited', target: 'task', nodes: ['task'], from_event_sequence: 1, from_execution_id: 'e1', old_instruction: 'original goal', instruction: 'already updated', first_turn: true },
   ];
@@ -1027,7 +1112,7 @@ test('editing a follow-up preserves its local copy through an older opening edit
 });
 
 test('fresh restart drops pre-restart durable conversation_edited events and local session entries', () => {
-  const attempt1 = { id: 'attempt-1', node: 'task', revision: 1, attempt: 1, sessionId: 'old', worktree: '', before: '', after: '', status: 'completed', output: '', startedAt: 1, completedAt: 2 };
+  const attempt1 = { ...work, id: 'attempt-1', revision: 1, attempt: 1, sessionId: 'old', after: '', status: 'completed', startedAt: 1, completedAt: 2 };
   const attempt2 = { ...attempt1, id: 'attempt-2', revision: 2, attempt: 2, startedAt: 3, completedAt: 4 };
   const fresh = { ...attempt1, id: 'attempt-3', revision: 3, attempt: 3, sessionId: 'new', status: 'running', startedAt: 10, completedAt: null };
   const state: Snapshot = {
@@ -1079,7 +1164,7 @@ test('an old opening edit cannot discard a local replacement in a fresh conversa
 });
 
 test('first_turn edit with nonzero log header offset does not keep superseded execution as retained prefix', () => {
-  const first = { id: 'exec-1', node: 'task', revision: 1, attempt: 1, sessionId: 'sess', worktree: '', before: '', after: '', status: 'completed', output: '', startedAt: 1, completedAt: 2 };
+  const first = { ...work, id: 'exec-1', revision: 1, attempt: 1, sessionId: 'sess', after: '', status: 'completed', startedAt: 1, completedAt: 2 };
   const second = { ...first, id: 'exec-2', revision: 2, attempt: 2, startedAt: 3, completedAt: 4 };
   const state: Snapshot = {
     ...emptySnapshot,

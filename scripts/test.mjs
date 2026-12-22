@@ -7,8 +7,26 @@ import { fileURLToPath } from 'node:url';
 import { suites, suiteSteps } from './test-suites.mjs';
 
 export const root = fileURLToPath(new URL('../', import.meta.url));
-const testFile = /\.test\.(?:mjs|ts)$/;
+const scriptFile = /\.(?:[cm]?[jt]s|[jt]sx)$/;
+const isTestFile = path => scriptFile.test(path) && /\.(?:test|spec)\.[^.]+$/.test(path);
 const commandText = args => `node ${args.map(arg => /[\s"']/u.test(arg) ? JSON.stringify(arg) : arg).join(' ')}`;
+
+function checkedSteps(name, catalog = suites) {
+  const steps = suiteSteps(name, catalog);
+  if (!steps.length) throw new Error(`Empty test suite: ${name}`);
+  for (const args of steps) {
+    if (!args.length || args.some(arg => typeof arg !== 'string' || !arg)) {
+      throw new Error(`Invalid command in test:${name}`);
+    }
+    // An empty Node file list enables discovery across the whole checkout.
+    const nodeTest = args[0] === 'scripts/run-ui-tests.mjs' ||
+      (args[0] !== 'scripts/cargo.mjs' && args.includes('--test'));
+    if (nodeTest && !args.some(arg => arg.startsWith('scripts/') && isTestFile(arg))) {
+      throw new Error(`No explicit test files in test:${name}`);
+    }
+  }
+  return steps;
+}
 
 // Validate wiring, not test outcomes. Never import tests or launch prerequisites.
 export function checkInventory({ directory = root, catalog = suites } = {}) {
@@ -19,15 +37,10 @@ export function checkInventory({ directory = root, catalog = suites } = {}) {
       throw new Error(`Missing or stale npm entry point: test:${name}`);
     }
     const seen = new Set();
-    const steps = suiteSteps(name, catalog);
-    if (!steps.length) throw new Error(`Empty test suite: ${name}`);
-    for (const args of steps) {
-      if (!args.length || args.some(arg => typeof arg !== 'string' || !arg)) {
-        throw new Error(`Invalid command in test:${name}`);
-      }
-      for (const path of args.filter(arg => arg.startsWith('scripts/') && /\.(mjs|ts)$/.test(arg))) {
+    for (const args of checkedSteps(name, catalog)) {
+      for (const path of args.filter(arg => arg.startsWith('scripts/') && scriptFile.test(arg))) {
         if (!existsSync(join(directory, path))) throw new Error(`Missing script in test:${name}: ${path}`);
-        if (!testFile.test(path)) continue;
+        if (!isTestFile(path)) continue;
         if (seen.has(path)) throw new Error(`Duplicate test in test:${name}: ${path}`);
         seen.add(path);
         registered.add(path);
@@ -41,7 +54,7 @@ export function checkInventory({ directory = root, catalog = suites } = {}) {
     }
   }
   const discovered = readdirSync(join(directory, 'scripts'), { recursive: true })
-    .map(path => `scripts/${path.replaceAll('\\', '/')}`).filter(path => testFile.test(path));
+    .map(path => `scripts/${path.replaceAll('\\', '/')}`).filter(isTestFile);
   const missing = discovered.filter(path => !registered.has(path));
   if (missing.length) throw new Error(`Tests without a suite:\n${missing.join('\n')}`);
   return { suites: Object.keys(catalog).length, tests: registered.size };
@@ -113,7 +126,7 @@ function main(args) {
     console.error(`Unknown test suite: ${name}. Use --list to see available suites.`);
     return 2;
   }
-  const steps = suiteSteps(name);
+  const steps = checkedSteps(name);
   if (option === '--list') {
     for (const step of steps) console.log(commandText(step));
     return 0;

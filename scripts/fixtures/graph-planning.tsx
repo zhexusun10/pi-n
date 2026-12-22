@@ -1,6 +1,7 @@
 import React, { useState } from "react";
 import { createRoot } from "react-dom/client";
 import { GraphWorkbench } from "../../src/components/views/GraphWorkbench";
+import { workbenchDefaults } from "./workbench";
 import { TaskNode } from "../../src/components/graph/TaskNode";
 import { SmoothWorkflowEdge } from "../../src/components/graph/WorkflowEdge";
 import { useGraphElements } from "../../src/hooks/useGraphElements";
@@ -14,7 +15,6 @@ import "../../src/styles-workbench.css";
 const nodeTypes = { work: TaskNode };
 const edgeTypes = { workflow: SmoothWorkflowEdge };
 const noNewElements = new Set<string>();
-const noop = () => {};
 const config = { ...defaultConfig, repository: "/mock/project" };
 
 function Fixture() {
@@ -23,7 +23,7 @@ function Fixture() {
   const [planning, setPlanning] = useState(true);
   const [selected, setSelected] = useState("");
   const [selectedMergerId, setSelectedMergerId] = useState("");
-  const { nodes, edges } = useGraphElements(snapshot, selected, noNewElements);
+  const { nodes, edges } = useGraphElements(snapshot, selected, noNewElements, selectedMergerId);
   (window as any).graphFixture = {
     update: (patch: Partial<Snapshot>, isPlanning = planning) => {
       setSnapshot(previous => ({ ...previous, ...patch }));
@@ -31,13 +31,12 @@ function Fixture() {
     },
   };
   return <div style={{ display: "flex", height: "calc(100vh - 40px)", width: "100%" }}>
-    <GraphWorkbench state={snapshot} routeType="graph" selected={selected} setSelected={setSelected}
+    <GraphWorkbench {...workbenchDefaults} state={snapshot} routeType="graph" selected={selected} setSelected={setSelected}
       selectedMergerId={selectedMergerId} setSelectedMergerId={setSelectedMergerId}
       effectiveMessages={[]} isPlanning={planning}
-      plannerStream={{ runId: snapshot.runId, stage: planning ? "planning" : "completed", plannerText: "",
+      plannerStream={{ ...workbenchDefaults.plannerStream, runId: snapshot.runId, stage: planning ? "planning" : "completed", plannerText: "",
         items: [{ id: "graph-tool", type: "tool_call", toolName: "edit_graph", args: {}, status: "success" }] }}
-      onSendMessage={noop} onRequestConfirmation={noop} onControl={noop}
-      onOpenEditor={noop} onOpenApproval={noop} onOpenFile={noop} repoInfo={null} config={config}
+      config={config}
       active={false} locked={false} pendingRequest={false} publishing={false} publicationFailed={false}
       nodes={nodes} edges={edges} nodeTypes={nodeTypes} edgeTypes={edgeTypes} tokens={tokens} />
   </div>;

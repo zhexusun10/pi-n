@@ -49,7 +49,7 @@ export function usePlannerConversationState({
   effectiveMessages,
   revertedPlannerSteerIds,
 }: UsePlannerConversationStateParams) {
-  const branch = useMemo(() => plannerBranch(state.events), [state.events]);
+  const branch = useMemo(() => plannerBranch(state), [state.events, state.plannerHistory]);
   const origin = useContext(ConversationBranches);
   const inherited = origin?.runId === state.runId ? origin.inherited : undefined;
   const transferLog = useMemo(() => {

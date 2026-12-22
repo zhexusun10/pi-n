@@ -377,7 +377,7 @@ fn dag_turn_resolving_private_conflict_preserves_failed_handoff_across_restart()
     workspace::snapshot_node_for_run(path, &source, "b", Some(&rt.state.run_id)).unwrap();
     rt.finish(
         &jobs[1].execution,
-        Err("Workspace composition blocked".into()),
+        Err(ExecutionFailure::new(FailureKind::WorkspaceConflict, "Workspace composition blocked")),
     )
     .unwrap();
     finish_private(&mut rt, &jobs[0], "a.txt", "");
@@ -1147,7 +1147,7 @@ fn dag_turn_blocked_edit_refuses_prepared_or_unlogged_pi_input() {
         assert_eq!(question.resume_execution_id.as_ref(), Some(&review.execution.id));
         let result = if prepared {
             prepare_private(&mut rt, &mut question);
-            Err("Workspace composition blocked".into())
+            Err(ExecutionFailure::new(FailureKind::WorkspaceConflict, "Workspace composition blocked"))
         } else {
             // Contradictory evidence: an extra Pi user persisted even though
             // the Run has no matching Prepared or transcript row.
@@ -1227,7 +1227,7 @@ fn dag_turn_paused_questions_keep_their_own_recovery_after_merger_failure() {
     assert!(!question.feedback_source && question.parent_heads.is_empty());
     rt.finish(
         &question.execution,
-        Err("Workspace composition blocked".into()),
+        Err(ExecutionFailure::new(FailureKind::WorkspaceConflict, "Workspace composition blocked")),
     )
     .unwrap();
     let merger = Execution {

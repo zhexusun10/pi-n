@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { existsSync } from 'node:fs';
 import test from 'node:test';
 import ts from 'typescript';
 import { analyzeModules, engineProgram, inspectEngine, reportDiagnostics, sourceModules } from './architecture-metrics.mjs';
@@ -17,16 +18,26 @@ test('private Pi members stay inside the reviewed compatibility operations', () 
   const { violations, unused, members } = engine();
   assert.deepEqual(violations, []);
   assert.deepEqual(unused, [], 'Remove exceptions for private members the host no longer uses');
-  assert.ok(members.length <= 13, 'Do not reintroduce direct writes to Pi draft storage');
+  assert.ok(members.length <= 12, 'Keep display notifications on public snapshots and draft storage on Pi factories');
 });
 
-test('computed engine imports stay limited to the isolated Pi CLI and manager URLs', () => {
+test('computed engine imports stay limited to the isolated Pi CLI and manager URLs', async () => {
   // The literal graph cannot follow computed imports. Only these reviewed
   // links need a separate module identity from the extension's native SDK.
-  for (const [file, argument] of engine().computedImports) {
-    assert.equal(file, 'engine/pi-compat.ts', file + ': use a literal import');
-    assert.ok(['entry', 'hostModule(servicesPath)', "hostModule('core/session-manager.ts')",
-      "hostModule('core/package-manager.ts')"].includes(argument), 'Unreviewed Pi CLI link: ' + argument);
+  assert.deepEqual([...engine().computedImports].sort(), [
+    ['engine/pi-cli-compat.ts', 'entry'],
+    ['engine/pi-cli-compat.ts', 'serviceEntry'],
+    ['engine/pi-cli-compat.ts', 'hostPackages'],
+    ['engine/pi-history-compat.ts', 'hostSessions'],
+  ].sort());
+  const { cliLinks, hostSessions, hostPackages } = await import('../engine/pi-host-urls.ts');
+  const { entry, serviceEntry, scoped, commandTargets, commandUrls } = cliLinks();
+  for (const url of [entry, serviceEntry, hostSessions, hostPackages, ...commandUrls]) {
+    assert.ok([...scoped.values()].includes(url), 'CLI must use the same host URL: ' + url);
+  }
+  for (const url of [...scoped.keys(), ...commandTargets]) {
+    assert.ok(url.startsWith(new URL('../pi/packages/coding-agent/src/', import.meta.url).href) &&
+      existsSync(new URL(url)), 'Missing pinned Pi link: ' + url);
   }
 });
 
@@ -112,20 +123,30 @@ test('engine metrics resolve private keys, session returns and aliased or chaine
       declare class Agent { steer(): void; clearAllQueues(): void }
       declare class AgentSession {
         protected hidden: string; dispose(): void; reload(): void; bindExtensions(): void;
-        agent: Agent; clearQueue(): void; steer(): void; private _emitQueueUpdate(): void;
+        agent: Agent; clearQueue(): void; steer(): void; private _steeringMessages: string[];
+        private _startRun(): void; private _emit(): void;
       }
+      declare namespace Reflect { function get(object: object, key: string): unknown }
       declare function lookup(manager: object): AgentSession | undefined;
       declare function narrow(manager: object): { hidden: string; dispose(): void };
       declare function preserve(session: AgentSession): AgentSession;
       declare const agent: { steeringMode: string; followUpMode: string };
       declare const api: { setActiveTools(): void };
     `],
-    ['engine/pi-compat.ts', `
+    ['engine/pi-session-compat.ts', `
       function bindPiQueue(session: AgentSession, hooks: { post(): void }) {
         hooks.post();
-        return { sync() { session['_emitQueueUpdate'](); } };
+        return { sync() { session['_steeringMessages']; } };
       }
-      function bypass(session: AgentSession) { session['_emitQueueUpdate'](); }
+      function piNestedTools(session: AgentSession) {
+        session['_emit']();
+        session['_startRun']();
+        const key = '_steeringMessages';
+        Reflect.get(session, key);
+      }
+    `],
+    ['engine/pi-compat.ts', `
+      function piNestedTools(session: AgentSession) { session['_emit'](); }
     `],
     ['engine/example.ts', `
       const key = 'hidden';
@@ -137,6 +158,7 @@ test('engine metrics resolve private keys, session returns and aliased or chaine
       owner.bindExtensions = part.dispose;
       const method = 'reload';
       owner[method] = part.dispose;
+      Reflect.get(owner, method); // An inspected method is not another lifecycle write.
       part.dispose = () => {};
       type Enqueue = Agent['steer'];
       owner.steer();
@@ -160,11 +182,16 @@ test('engine metrics resolve private keys, session returns and aliased or chaine
   host.readFile = path => files.get(path);
   const { members, violations, sites, computedImports, queueAccess } = inspectEngine(ts.createProgram([...files.keys()], options, host));
   assert.deepEqual(queueAccess.map(([, name]) => name).sort(), [
-    'Agent.clearAllQueues', 'Agent.steer', 'AgentSession._emitQueueUpdate', 'AgentSession.clearQueue', 'bindPiQueue', 'sync',
+    'Agent.clearAllQueues', 'Agent.steer', 'AgentSession._steeringMessages', 'AgentSession.clearQueue', 'bindPiQueue', 'sync',
   ]);
   assert.deepEqual(computedImports, [['engine/example.ts', 'key'], ['engine/example.ts', "'./' + key"]]);
-  assert.deepEqual(members, ['AgentSession._emitQueueUpdate', 'AgentSession.hidden']);
-  assert.equal(violations.length, 1);
+  assert.deepEqual(members, ['AgentSession._emit', 'AgentSession._startRun', 'AgentSession._steeringMessages', 'AgentSession.hidden']);
+  assert.deepEqual(violations.map(site => site.replace(/:\d+ /, ' ')).sort(), [
+    'engine/example.ts AgentSession.hidden',
+    'engine/pi-compat.ts AgentSession._emit',
+    'engine/pi-session-compat.ts AgentSession._startRun',
+    'engine/pi-session-compat.ts AgentSession._steeringMessages',
+  ]);
   for (const group of [sites.managerToSession, sites.sessionBind, sites.sessionReload, sites.sessionDispose,
     sites.steeringMode, sites.followUpMode, sites.setActiveTools]) {
     assert.deepEqual(group, ['engine/example.ts']);

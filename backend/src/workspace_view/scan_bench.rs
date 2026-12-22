@@ -3,7 +3,7 @@ use super::*;
 use std::time::{Duration, Instant};
 
 // Retain the original algorithm only as the opt-in benchmark's reference.
-fn fixed(entries: &mut BTreeMap<String, Entry>, files: Vec<PendingFile>) -> Result<(), String> {
+fn fixed(entries: &mut BTreeMap<String, Entry>, files: Vec<PendingFile>) -> Result<(), SourceError> {
     let threads = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(1)
@@ -29,7 +29,7 @@ fn fixed(entries: &mut BTreeMap<String, Entry>, files: Vec<PendingFile>) -> Resu
                                 file_entry(&file.name, &file.absolute, &file.metadata)?,
                             ))
                         })
-                        .collect::<Result<Vec<_>, String>>()
+                        .collect::<Result<Vec<_>, SourceError>>()
                 })
             })
             .collect();
@@ -40,7 +40,7 @@ fn fixed(entries: &mut BTreeMap<String, Entry>, files: Vec<PendingFile>) -> Resu
                     .join()
                     .map_err(|_| "Project scan worker failed".to_string())?
             })
-            .collect::<Result<Vec<_>, String>>()
+            .collect::<Result<Vec<_>, SourceError>>()
     })?;
     for chunk in resolved {
         for (name, entry) in chunk {

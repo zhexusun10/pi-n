@@ -1,16 +1,26 @@
 import { t } from '../i18n';
-import type { Snapshot } from '../types';
+import type { PlanningSummary, Snapshot } from '../types';
 import type { SnapshotPollRequest, SnapshotPollResponse } from './apiContract.generated';
 import { applySnapshotDelta } from './snapshotDelta';
 
 export type NavigationRead = SnapshotPollResponse & { snapshot: Snapshot };
 
-type Read = <T>(command: 'conversation_revisions' | 'snapshot' | 'snapshot_if_changed',
+export type RunQueries = ReturnType<typeof createRunQueries>;
+export type PlannerQueries = Pick<RunQueries, 'listPlannings' | 'getPlanning' | 'activePlannings' | 'getPlanningSnapshot' | 'snapshotForRun'>;
+
+type Read = <T>(command: 'conversation_revisions' | 'snapshot' | 'snapshot_if_changed' |
+  'get_planning_snapshot' | 'get_planning' | 'list_plannings',
   body: Record<string, unknown>, signal?: AbortSignal) => Promise<T>;
 
 /** Read-side protocol. Scheduling, cancellation and publication belong to the caller. */
 export function createRunQueries(request: Read) {
   return {
+    getPlanningSnapshot: (planningId: string, repository: string, signal?: AbortSignal) =>
+      request<Snapshot>('get_planning_snapshot', { planningId, repository }, signal),
+    getPlanning: (planningId: string, signal?: AbortSignal) => request<PlanningSummary>('get_planning', { planningId }, signal),
+    listPlannings: (repository?: string, signal?: AbortSignal) => request<PlanningSummary[]>('list_plannings', repository ? { repository } : {}, signal),
+    activePlannings: (repository: string, signal?: AbortSignal) =>
+      request<PlanningSummary[]>('list_plannings', { repository, activeOnly: true }, signal),
     async conversationRevisions(runIds: string[], signal?: AbortSignal) {
       const revisions = await request<(number | null)[]>('conversation_revisions', { runIds }, signal);
       if (!Array.isArray(revisions) || revisions.length !== runIds.length ||

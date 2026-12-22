@@ -7,10 +7,9 @@ import { isCaseInsensitive, pathKey, toHostInput } from './path-identity.mjs';
 import { fileURLToPath } from 'node:url';
 import { discoveryExtensions, type CodeMode } from './codemode-discovery.ts';
 import { bundledGoalRail } from './goal.ts';
-import {
-  parsePiArgs, resolvePiCliInput, getHostManagers, SettingsManager, assertCurrentPiDirectories,
-  assertCurrentPiSettings, type InlineExtension,
-} from './pi-compat.ts';
+import { parsePiArgs, SettingsManager, type InlineExtension } from './pi-compat.ts';
+import { assertCurrentPiDirectories, resolveInstalledPackages, resolvePiCliInput } from './pi-cli-compat.ts';
+import { assertCurrentPiSettings } from './pi-storage-compat.ts';
 import { createBashTimeoutBridge, loadBundledSimpleTimeout, type BashTimeoutBridge } from './bash-timeout.ts';
 import { composerCommandsExtension, rpcQueueExtension } from './rpc-extensions.ts';
 import { loadBundledWebSearch } from './web-search.ts';
@@ -208,10 +207,7 @@ async function resolveGlobal() {
   const settings = existsSync(path) ? JSON.parse(readFileSync(path, 'utf8').replace(/^\uFEFF/, '')) : {};
   assertCurrentPiSettings(settings);
   const settingsManager = SettingsManager.inMemory(settings, { projectTrusted: false });
-  const { DefaultPackageManager } = await getHostManagers();
-  const manager = new DefaultPackageManager({ cwd: agentDir, agentDir, settingsManager, builtinExtensions: builtins });
-  // Settings must not install missing packages on the UI or agent startup path.
-  return manager.resolve(async () => 'skip');
+  return resolveInstalledPackages({ cwd: agentDir, agentDir, settingsManager, builtinExtensions: builtins });
 }
 export interface PiExtension {
   id: string;
@@ -430,11 +426,11 @@ async function resourcePaths(selection: ResourceSelection, state: ExtensionState
     // a prompt or an extension. A standalone preview has only explicit flags.
     if (!context) assertCurrentPiDirectories(cwd, directory, projectTrusted);
     const settingsManager = context?.settingsManager ?? SettingsManager.create(cwd, directory, { projectTrusted });
-    const { DefaultPackageManager } = await getHostManagers();
-    const manager = new DefaultPackageManager({ cwd, agentDir: directory, settingsManager, builtinExtensions: builtins });
     // Independent discovery only. Both inputs remain fresh for this binding;
     // precedence and factory initialization are applied after both complete.
-    const [global, local] = await Promise.all([resolveGlobal(), manager.resolve(async () => 'skip')]);
+    const [global, local] = await Promise.all([
+      resolveGlobal(), resolveInstalledPackages({ cwd, agentDir: directory, settingsManager, builtinExtensions: builtins }),
+    ]);
     const { identity, isBundled, pkgCache } = discoveryIndex();
     const sameGlobalAndDedicated = identity(directory) === identity(globalAgentDir());
     const globalById = new Map<string, typeof global.extensions[number]>();

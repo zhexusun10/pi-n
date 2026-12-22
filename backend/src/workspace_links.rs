@@ -1,6 +1,7 @@
 //! Project hardlink topology, independent of source/slot inode identities.
 //! Aliases outside the project are represented by owned private witnesses, never
 //! by linking a writable workspace inode to source, evidence or another slot.
+use crate::source_error::SourceError;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -50,7 +51,7 @@ fn safe(name: &str) -> Result<(), String> {
 
 pub(crate) fn capture_from_identities(
     files: impl IntoIterator<Item = (String, (u128, u64))>,
-) -> Result<Topology, String> {
+) -> Result<Topology, SourceError> {
     let mut groups: BTreeMap<u128, (Vec<String>, u64)> = BTreeMap::new();
     for (name, (identity, count)) in files {
         safe(&name)?;
@@ -61,7 +62,7 @@ pub(crate) fn capture_from_identities(
             .entry(identity)
             .or_insert_with(|| (Vec::new(), count));
         if group.1 != count {
-            return Err("Project hardlinks changed during capture".into());
+            return Err(SourceError::Changed("Project hardlinks changed during capture".into()));
         }
         group.0.push(name);
     }
@@ -244,4 +245,17 @@ pub(crate) fn restore(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_inconsistent_observations_of_the_same_inode_signal_drift() {
+        let changed = capture_from_identities([("a".into(), (1, 2)), ("b".into(), (1, 3))]);
+        assert!(matches!(changed, Err(SourceError::Changed(_))));
+        let invalid = capture_from_identities([("../a".into(), (1, 2))]);
+        assert!(matches!(invalid, Err(SourceError::Failed(_))));
+    }
 }

@@ -85,7 +85,7 @@ fn rooted_project_native_mismatch_is_rejected_before_missing_w_descriptor_recons
         |_| panic!("bad history input cannot prepare a writer"),
     )
     .unwrap_err();
-    assert!(error.contains("differs from codeRef"), "{error}");
+    assert!(error.as_str().contains("differs from codeRef"), "{error}");
     assert_eq!(
         fs::read_to_string(work.join("partial-code")).unwrap(),
         "keep W"

@@ -1,17 +1,18 @@
 use crate::{
     compiler::{compile, downstream},
     engine,
-    keyed_gates::KeyedGates,
     model::*,
     runtime_lock::{acquire, RuntimeLock},
+    source_capture::source_lock,
     store::Store,
-    workspace,
+    trace_enabled,
+    workspace::{self, collect_source_snapshot},
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::Arc,
 };
 use uuid::Uuid;
 
@@ -34,7 +35,7 @@ mod scheduler;
 mod slots;
 mod workspaces;
 mod worker;
-pub use worker::{perform, perform_with_merger};
+pub use worker::{perform, perform_with_merger, NodeResult};
 pub(crate) use result::perform_result;
 
 #[path = "feedback_continuation.rs"]
@@ -132,7 +133,15 @@ pub struct Job {
     pub initial_recovery: bool,
 }
 
-pub(crate) use crate::trace_enabled;
+/// Admission checks apply to the current machine. Replaying a Run must
+/// preserve its original environment even on a host that cannot execute it.
+pub fn validate_run_settings(config: &Config) -> Result<(), String> {
+    config.validate_model_selection()?;
+    if let Some(environment) = &config.environment {
+        environment.validate()?;
+    }
+    Ok(())
+}
 
 /// Test builds alone support actuator selection.
 #[cfg(feature = "fixture")]
@@ -160,92 +169,6 @@ pub(crate) fn resolve_repository(root: &Path, config: &Config) -> Result<PathBuf
     let repository = PathBuf::from(&config.repository);
     workspace::validate_binding(&repository)?;
     Ok(repository)
-}
-
-pub(crate) fn is_transient_source_change_error(error: &str) -> bool {
-    error.contains("Source changed while copying project Git")
-        || error.contains("Source changed while capturing its workspace")
-        || error.contains("Project changed while binding its byte snapshot")
-        || error.contains("Project changed while capturing SHA-256 bytes")
-        || error.contains("Project hardlinks changed during capture")
-        || error.contains("Workspace file changed while snapshotting:")
-        || error.contains("Source changed during private block clone")
-}
-
-pub(crate) const SOURCE_SNAPSHOT_RETRY_BACKOFFS: [std::time::Duration; 4] = [
-    std::time::Duration::from_millis(150),
-    std::time::Duration::from_millis(300),
-    std::time::Duration::from_millis(600),
-    std::time::Duration::from_millis(1000),
-];
-
-pub(crate) fn sleep_interruptible(duration: std::time::Duration) -> Result<(), String> {
-    let deadline = std::time::Instant::now() + duration;
-    loop {
-        crate::process_control::check_current_owner_stop()?;
-        let Some(remaining) = deadline.checked_duration_since(std::time::Instant::now()) else {
-            return Ok(());
-        };
-        if remaining.is_zero() {
-            return Ok(());
-        }
-        std::thread::sleep(remaining.min(std::time::Duration::from_millis(50)));
-    }
-}
-
-pub(crate) fn retry_transient_source_change<T>(
-    mut collect: impl FnMut() -> Result<T, String>,
-    backoffs: &[std::time::Duration],
-) -> Result<T, String> {
-    let mut attempt = 0usize;
-    loop {
-        crate::process_control::check_current_owner_stop()?;
-        match collect() {
-            Ok(value) => return Ok(value),
-            Err(error) if is_transient_source_change_error(&error) && attempt < backoffs.len() => {
-                sleep_interruptible(backoffs[attempt])?;
-                attempt += 1;
-            }
-            Err(error) => return Err(error),
-        }
-    }
-}
-
-// Serialize initial capture with Planner edits and publication across Runs.
-// Take this lock before the Run lock, never while holding it in the driver.
-static SOURCE_LOCKS: KeyedGates<PathBuf> = KeyedGates::new();
-
-pub(crate) fn source_lock(repository: &Path) -> Result<Arc<Mutex<()>>, String> {
-    SOURCE_LOCKS.get(PathBuf::from(crate::path_identity::path_key(repository)))
-}
-
-/// Collect (or reuse) the lazy source snapshot for a plain-directory job or
-/// the first private batch after shared-source promotion. `fresh` is true when this Run has no recorded snapshot yet: the current
-/// source files are force-collected then. Git work runs without the runtime
-/// lock; production callers serialize it with the per-source lock.
-pub(crate) fn collect_source_snapshot(
-    repository: &Path,
-    exclusions: &[String],
-    fresh: bool,
-) -> Result<String, String> {
-    if fresh {
-        let mut wait_budget = crate::engine::INITIAL_SOURCE_WRITE_WAIT;
-        return retry_transient_source_change(
-            || {
-                crate::engine::wait_for_source_writers_with_budget(repository, &mut wait_budget)?;
-                if workspace::is_standard_git(repository) {
-                    workspace::snapshot_repository_scoped(repository, exclusions)
-                } else {
-                    workspace::materialize_shadow_repo(repository, exclusions)
-                }
-            },
-            &SOURCE_SNAPSHOT_RETRY_BACKOFFS,
-        );
-    }
-    let shadow = workspace::shadow_repo_if_exists(repository)?
-        .ok_or_else(|| "临时 Git 快照不存在或已回收；请重新派发节点或开启新对话。".to_string())?;
-    let git_dir = shadow.to_str().ok_or("Invalid shadow path")?;
-    workspace::git(repository, &["--git-dir", git_dir, "rev-parse", "HEAD"])
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -964,7 +887,8 @@ impl Runtime {
     ) -> Result<String, String> {
         let repository = resolve_repository(&self.root, &job.config)?;
         let fresh = self.job_source_is_fresh(&repository)?;
-        let head = collect_source_snapshot(&repository, exclusions, fresh)?;
+        let head = collect_source_snapshot(&repository, exclusions, fresh)
+            .map_err(crate::source_error::SourceError::into_message)?;
         self.record_job_source(job, &repository, &head)?;
         Ok(head)
     }
@@ -1431,78 +1355,3 @@ mod tests;
 #[cfg(all(test, feature = "fixture"))]
 #[path = "feedback_settings_tests.rs"]
 mod feedback_settings_tests;
-
-#[cfg(test)]
-mod source_snapshot_retry_tests {
-    use super::*;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::time::Duration;
-
-    #[test]
-    fn retries_transient_source_change_until_success() {
-        let attempts = AtomicUsize::new(0);
-        let result = retry_transient_source_change(
-            || {
-                let n = attempts.fetch_add(1, Ordering::SeqCst);
-                if n < 2 {
-                    Err("Source changed while copying project Git (foo.txt modified); original data retained, retry preparation".into())
-                } else {
-                    Ok("deadbeef".to_string())
-                }
-            },
-            &[Duration::from_millis(1), Duration::from_millis(1)],
-        );
-        assert_eq!(result.unwrap(), "deadbeef");
-        assert_eq!(attempts.load(Ordering::SeqCst), 3);
-    }
-
-    #[test]
-    fn fails_immediately_on_non_transient_error_and_stops_after_budget() {
-        let non_transient_attempts = AtomicUsize::new(0);
-        let err = retry_transient_source_change(
-            || {
-                non_transient_attempts.fetch_add(1, Ordering::SeqCst);
-                Err::<String, String>("Unresolved merge conflicts remain".into())
-            },
-            &[Duration::from_millis(1), Duration::from_millis(1)],
-        )
-        .unwrap_err();
-        assert_eq!(err, "Unresolved merge conflicts remain");
-        assert_eq!(non_transient_attempts.load(Ordering::SeqCst), 1);
-
-        let exhausted_attempts = AtomicUsize::new(0);
-        let err = retry_transient_source_change(
-            || {
-                exhausted_attempts.fetch_add(1, Ordering::SeqCst);
-                Err::<String, String>(
-                    "Source changed while capturing its workspace; retry preparation".into(),
-                )
-            },
-            &[Duration::from_millis(1), Duration::from_millis(1)],
-        )
-        .unwrap_err();
-        assert!(err.contains("Source changed while capturing its workspace"));
-        assert_eq!(exhausted_attempts.load(Ordering::SeqCst), 3);
-    }
-
-    #[test]
-    fn recognizes_all_transient_source_capture_errors() {
-        for message in [
-            "Source changed while copying project Git (foo.txt modified)",
-            "Source changed while capturing its workspace; retry preparation",
-            "Project changed while binding its byte snapshot (a.txt disappeared); retry preparation",
-            "Project changed while capturing SHA-256 bytes",
-            "Project hardlinks changed during capture",
-            "Workspace file changed while snapshotting: /tmp/a.txt",
-            "Source changed during private block clone",
-        ] {
-            assert!(
-                is_transient_source_change_error(message),
-                "expected transient error: {message}"
-            );
-        }
-        assert!(!is_transient_source_change_error(
-            "Unresolved merge conflicts remain"
-        ));
-    }
-}

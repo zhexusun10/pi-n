@@ -61,7 +61,7 @@ pub(super) fn models(body: &Value, service: &Arc<Service>) -> ApiResult<Value> {
         }
     }
     config.role_models.insert(role, settings.clone());
-    config.validate_model_settings()?;
+    crate::runtime::validate_run_settings(&config)?;
     if let Some(node) = node {
         let current = &runtime.state.nodes[&node];
         if !current.model_override || current.model_config.as_ref() != Some(&settings) {

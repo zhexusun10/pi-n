@@ -2,7 +2,8 @@
 //! This is recovery evidence, never an environment import or relocation claim.
 use super::canonical;
 use crate::{native, workspace_files::Files};
-use serde::{Deserialize, Serialize};
+use crate::environment_contract::{RuntimeEvidence, RuntimeFile};
+use serde::Deserialize;
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
@@ -78,32 +79,6 @@ fn target_layout(path: &Path) -> Result<String, String> {
             Err(error) => return Err(error.to_string()),
         }
     }
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
-#[serde(tag = "location", rename_all = "snake_case", deny_unknown_fields)]
-enum RuntimeFile {
-    Root {
-        root: String,
-        path: String,
-        blob: String,
-    },
-    External {
-        path: String,
-        blob: String,
-    },
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct RuntimeEvidence {
-    schema: u32,
-    roots: BTreeMap<String, String>,
-    files: Vec<RuntimeFile>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    selectors: Option<Vec<selectors::Selector>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    external_selectors: Option<Vec<selectors::Selector>>,
 }
 
 fn valid_blob(blob: &str) -> bool {

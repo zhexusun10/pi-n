@@ -1,7 +1,8 @@
 // Pi exposes the next batch, not a read-only view of both unread lanes.
 // Keep temporary mode changes synchronous, invisible to callers and local to
 // this Agent. Only Pi owns the unread objects (including custom messages).
-import type { AgentSession, bindPiQueue, contentText, QueueUpdate } from './pi-compat.ts';
+import type { AgentSession, contentText } from './pi-compat.ts';
+import type { bindPiQueue, QueueUpdate } from './pi-session-compat.ts';
 
 type Agent = AgentSession['agent'];
 type Modes = Pick<Agent, 'steeringMode' | 'followUpMode'>;
@@ -47,9 +48,9 @@ export function someUnreadSteer(agent: Agent, matches: (message: object) => bool
 
 // Inject the pinned operations: tool admission imports this module without
 // loading the session SDK or acquiring an editor for any bound queue.
-type Pi = { bindPiQueue: typeof bindPiQueue; contentText: typeof contentText };
+export type PiQueue = { bindPiQueue: typeof bindPiQueue; contentText: typeof contentText };
 
-export function bindQueueAccess(session: AgentSession, pi: Pi, policy: {
+export function bindQueueAccess(session: AgentSession, pi: PiQueue, policy: {
   admission: Pick<Parameters<typeof bindPiQueue>[1], 'allowed' | 'commit'>;
   enabled(): boolean;
   isRpc(): boolean;
@@ -272,7 +273,11 @@ export function bindQueueAccess(session: AgentSession, pi: Pi, policy: {
     return new Set(items.filter((item): item is UserMessage => item.role === 'user' && posted[lane].has(item)));
   }
 
-  function publish(update: QueueUpdate, emit: (event: QueueUpdate) => void) {
+  // Pi already supplies a snapshot for native events. A host-only edit
+  // (withdrawal or selective clear) needs its own copies of both views.
+  function publish(emit: (event: QueueUpdate) => void, update: QueueUpdate = {
+    type: 'queue_update', steering: [...display('steering')], followUp: [...display('followUp')],
+  }) {
     if (posting) {
       // The actual enqueue follows publication. If a listener throws, Pi
       // never gets that far: its last raw post must not inherit the label.
@@ -333,8 +338,7 @@ export function bindQueueAccess(session: AgentSession, pi: Pi, policy: {
     return policy.admission.commit(() => {
       if (session.isStreaming || agent.state.isStreaming) throw new Error('Another prompt has already started');
       select(item, 'check');
-      return native.start({ messageType: 'user', prompt: text(item), images: images(item) },
-        () => prepared(opening => select(item, opening)));
+      return native.startUser(text(item), images(item), () => prepared(opening => select(item, opening)));
     });
   }
 

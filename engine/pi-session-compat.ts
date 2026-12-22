@@ -1,0 +1,204 @@
+// Only the host composition root imports this binding at runtime. Keep all
+// hooks on the admitted session, never on the SDK's shared prototypes.
+import { runToolCall, type AgentToolCallOutcome } from '../pi/packages/agent/src/index.ts';
+import type {
+  ToolExecutionStartEvent, ToolExecutionUpdateEvent, ToolExecutionEndEvent,
+} from '../pi/packages/coding-agent/src/index.ts';
+import {
+  NestedCallRecorder, contentText, type AgentSession, type AgentSessionEvent, type AgentToolCall,
+  type ExtensionToolContext, type LoadoutOptions,
+} from './pi-compat.ts';
+
+type ChildEvent = (ToolExecutionStartEvent | ToolExecutionUpdateEvent | ToolExecutionEndEvent) & { parentToolCallId: string };
+
+// Bind the original runner once. The host owns ordinals and delayed results,
+// not SDK method replacement, tool lookup or the session's event publisher.
+export function piNestedTools(session: AgentSession) {
+  const { extensionRunner: runner, agent } = session;
+  const { runtime } = session.resourceLoader.getExtensions();
+  return {
+    recorder: () => new NestedCallRecorder(),
+    contentText,
+    appendUsage(record: Parameters<typeof runtime.appendUsage>[0]) {
+      runtime.assertActive();
+      runtime.appendUsage(record);
+    },
+    async emit(event: ChildEvent) {
+      await runner.emit(event);
+      session['_emit'](event);
+    },
+    sequential(ctx: ExtensionToolContext, name: string) {
+      return agent.toolExecution === 'sequential' || ctx.tools.find(tool => tool.name === name)?.executionMode === 'sequential';
+    },
+    async execute(ctx: ExtensionToolContext, toolCall: AgentToolCall, parentToolCallId: string,
+      options: Pick<Parameters<typeof runToolCall>[1], 'signal' | 'afterToolCall' | 'onUpdate'>): Promise<AgentToolCallOutcome> {
+      const { messages, tools } = agent.state;
+      const assistantMessage = messages.findLast(message => message.role === 'assistant');
+      if (!assistantMessage) return {
+        toolCall, isError: true,
+        result: { content: [{ type: 'text', text: 'No assistant message issued this call' }], details: {} },
+      };
+      return runToolCall(toolCall, {
+        ...options, assistantMessage, context: { messages, tools }, tools: ctx.tools,
+        beforeToolCall: ({ args }) => runner.emitToolCall({
+          type: 'tool_call', toolName: toolCall.name, toolCallId: toolCall.id, parentToolCallId,
+          input: args as Record<string, unknown>,
+        }),
+      });
+    },
+    bindContext(bind: (ctx: ExtensionToolContext, id: string, signal?: AbortSignal) => ExtensionToolContext['executeTool'] | undefined) {
+      const create = runner.createToolContext;
+      const context: typeof create = (id, signal) => {
+        const ctx = create.call(runner, id, signal);
+        const execute = bind(ctx, id, signal);
+        if (!execute) return ctx;
+        // Preserve Pi's non-enumerable live tools getter and spreadable fields.
+        const fields = Object.getOwnPropertyDescriptors(ctx);
+        fields.executeTool.value = execute;
+        return Object.create(Object.getPrototypeOf(ctx), fields);
+      };
+      runner.createToolContext = context;
+      return () => { if (runner.createToolContext === context) runner.createToolContext = create; };
+    },
+  };
+}
+
+export type PiNestedTools = ReturnType<typeof piNestedTools>;
+
+export function interceptLoadout(session: AgentSession, project: (options: LoadoutOptions) => void) {
+  const prepare = session['_preparePromptAndToolLoadout'];
+  if (typeof prepare !== 'function') throw new Error('Unsupported Pi Code Mode loadout boundary');
+  const intercept: typeof prepare = (options, ...rest) => {
+    project(options);
+    return prepare.call(session, options, ...rest);
+  };
+  session['_preparePromptAndToolLoadout'] = intercept;
+  return () => {
+    if (session['_preparePromptAndToolLoadout'] === intercept) session['_preparePromptAndToolLoadout'] = prepare;
+  };
+}
+
+type QueueBatch = ReturnType<AgentSession['agent']['peekQueuedMessages']>;
+export type QueueUpdate = Extract<AgentSessionEvent, { type: 'queue_update' }>;
+
+// Public preflight runs *after* Pi chooses a lane (possibly after awaiting
+// auth) and publishes it. Guard all three commit points on this session only.
+export function bindPiQueue(session: AgentSession, hooks: {
+  commit(work: () => Promise<void>): Promise<void>;
+  allowed(): boolean;
+  post(lane: 'steering' | 'followUp', work: () => Promise<void>): Promise<void>;
+  drain(lane: 'steering' | 'followUp', poll: () => Promise<QueueBatch>): Promise<QueueBatch>;
+  receipt(message: Extract<QueueBatch[number], { role: 'user' }>, end: boolean): string | undefined;
+  publish(emit: (event: QueueUpdate) => void, native?: QueueUpdate): void;
+  prepared(messages: QueueBatch): QueueBatch;
+  ended(): void;
+  skipInitialSteer(): boolean;
+  isRpc(): boolean;
+  replacing(): boolean;
+}) {
+  const start = session['_startRun'];
+  const steer = session['_queueSteer'];
+  const followUp = session['_queueFollowUp'];
+  const { agent } = session;
+  const createLoopConfig = agent['createLoopConfig'];
+  const notify = session['_emit'];
+  // Validate the pinned surface before replacing the first hook.
+  if (![start, steer, followUp, createLoopConfig, notify].every(method => typeof method === 'function') ||
+      !Array.isArray(session['_steeringMessages']) || !Array.isArray(session['_followUpMessages'])) {
+    throw new Error('Unsupported Pi session input boundary');
+  }
+  // An attempt may be cancelled while before_agent_start is awaiting.
+  session['_startRun'] = (trigger, started) => hooks.commit(() =>
+    start.call(session, trigger, started && (() => { if (hooks.allowed()) started(); })));
+  session['_queueSteer'] = (...args) => hooks.commit(() => hooks.post('steering', () => steer.call(session, ...args)));
+  session['_queueFollowUp'] = (...args) => hooks.commit(() => hooks.post('followUp', () => followUp.call(session, ...args)));
+
+  // Pi applies extension edits in place, publishes synchronously and then
+  // persists the same user object. Project once, before *any* subscriber.
+  const emit = notify.bind(session);
+  session['_emit'] = event => {
+    if (event.type === 'queue_update') return hooks.publish(emit, event);
+    if (event.type === 'agent_end') hooks.ended(); // Also retire a batch interrupted by a throwing listener.
+    if ((event.type === 'message_start' || event.type === 'message_end') && event.message.role === 'user') {
+      const piNRequestId = hooks.receipt(event.message, event.type === 'message_end');
+      if (piNRequestId) {
+        const envelope = { ...event, piNRequestId };
+        return emit(envelope);
+      }
+    }
+    return emit(event);
+  };
+
+  // No public interrupt-without-drain or priority poll. Pi can poll again
+  // after an interrupted tool settles. Native loops retain Pi's behavior.
+  agent['createLoopConfig'] = options => {
+    if (hooks.skipInitialSteer()) options = { ...options, skipInitialSteeringPoll: true };
+    const config = createLoopConfig.call(agent, options);
+    const signal = agent.signal;
+    const rpc = hooks.isRpc();
+    // Turn updates can prepend arbitrary Agent messages to the drained
+    // batch. Project only that prefix; the context is existing history.
+    const prepare = config.prepareNextTurn;
+    if (prepare) config.prepareNextTurn = async context => {
+      const next = await prepare(context);
+      if (!next?.messages?.length) return next;
+      const messages = hooks.prepared(next.messages);
+      return messages === next.messages ? next : { ...next, messages };
+    };
+    let skip = options?.skipInitialSteeringPoll;
+    for (const key of ['getSteeringMessages', 'getFollowUpMessages'] as const) {
+      const poll = config[key];
+      const lane = key === 'getSteeringMessages' ? 'steering' : 'followUp';
+      if (poll) config[key] = () => {
+        if (signal?.aborted && (rpc || hooks.replacing())) return Promise.resolve([]);
+        if (lane === 'steering' && skip) {
+          skip = false;
+          return poll(); // Pi's empty first poll does not consume a label.
+        }
+        return hooks.drain(lane, poll);
+      };
+    }
+    return config;
+  };
+
+  // The public display views are read-only. A selected opening gets its
+  // own label for Pi to consume (steering first) and publish at message_start.
+  type Label = { lane: 'steering' | 'followUp'; text: string };
+  return {
+    sync(change: 'clear' | Label | (Label & { index: number; opening?: string }) |
+      { lane: Label['lane']; rejected: readonly string[] } | { lane: Label['lane']; update: QueueUpdate; unread: string[] }) {
+      if (change === 'clear') {
+        session['_steeringMessages'] = [];
+        session['_followUpMessages'] = [];
+      } else {
+        const labels = change.lane === 'steering' ? session['_steeringMessages'] : session['_followUpMessages'];
+        if ('rejected' in change) {
+          // Undo the failed append only if no clear replaced that view.
+          // Don't call the throwing listener again.
+          if (labels === change.rejected) labels.pop();
+          return;
+        }
+        if ('update' in change) {
+          // Amend Pi's in-flight snapshot rather than emitting another update.
+          labels.splice(0, labels.length, ...change.unread);
+          change.update[change.lane] = change.unread;
+          return;
+        }
+        if ('index' in change) {
+          if (labels[change.index] === change.text) labels.splice(change.index, 1);
+          if (change.opening !== undefined) {
+            session['_steeringMessages'].unshift(change.opening);
+            return;
+          }
+        } else labels.push(change.text);
+      }
+      // Host edits publish a public snapshot through the same pre-fan-out
+      // projection as native posts. Never expose the mutable label arrays.
+      hooks.publish(emit);
+    },
+    // Public prompt would expand already transformed input and rerun hooks.
+    startUser(prompt: string, images: Parameters<AgentSession['steer']>[1], started: () => void) {
+      return session['_startRun']({ messageType: 'user', prompt, images }, started);
+    },
+  };
+}

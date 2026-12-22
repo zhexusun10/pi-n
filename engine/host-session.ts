@@ -1,6 +1,7 @@
 // Only a host-created session enters this composition point. Its queues,
 // tool loops, retries and subscribers share the lifetime of the same session.
-import { getPromptCacheTtlMs, type AgentSession, type AssistantMessage } from './pi-compat.ts';
+import { contentText, getPromptCacheTtlMs, type AgentSession, type AssistantMessage } from './pi-compat.ts';
+import { bindPiQueue, interceptLoadout, piNestedTools } from './pi-session-compat.ts';
 import { reasoningDrop } from './contracts/reasoning-notice.ts';
 import { createSessionOwner } from './session-owner.ts';
 import { createSessionStartup } from './session-startup.ts';
@@ -27,7 +28,7 @@ export function bindHostSession(session: AgentSession, host: HostBinding = {}) {
   const startup = createSessionStartup();
   const retries = createExecutionRetries(session.settingsManager);
   const jobs = SessionJobs.forSession(session, () => boundToolExecution(session));
-  const queue = bindSessionQueue(session, {
+  const queue = bindSessionQueue(session, { bindPiQueue, contentText }, {
     admission: startup.admission,
     transport: () => host.transport,
     run: work => runToolExecution(session, work),
@@ -35,12 +36,19 @@ export function bindHostSession(session: AgentSession, host: HostBinding = {}) {
     steered: jobs.steered,
   });
   scopedSessions.add(session);
-  const owner = createSessionOwner(session, { setRpcMode: queue.setRpcMode, releaseRetries: retries.release, jobs });
+  const owner = createSessionOwner(session, {
+    setRpcMode: queue.setRpcMode, releaseRetries: retries.release, jobs,
+    interceptLoadout: project => interceptLoadout(session, project),
+  });
 
   // Pi starts extensions immediately on bind, but only after replacing the
   // runner on reload (and not at all if it has never been bound). Join the
   // same resources at that boundary, not while shutting down the old runner.
-  const hooks = { release: jobs.release, stopStartupJobs: jobs.stopStartupJobs };
+  // Resolve after Pi installs the runner on bind or reload. Detached calls
+  // keep the original capability object, never a getter for its successor.
+  const hooks = {
+    release: jobs.release, stopStartupJobs: jobs.stopStartupJobs, nestedTools: () => piNestedTools(session),
+  };
   type Prepare = (mode?: Parameters<typeof bindExtensions>[0]['mode']) => void;
   async function start(run: (prepare: Prepare) => Promise<void>) {
     let finishRetries: ReturnType<typeof retries.bind>;

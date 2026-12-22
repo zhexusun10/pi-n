@@ -2,6 +2,224 @@
 //! Dispatch rechecks physical ownership when claiming the slot.
 use super::*;
 
+/// Recovery belongs to the latest attempt, not to the text projected on a
+/// card. Index once for a whole graph, including after checkpoint replay.
+struct RecoveryIndex<'a> {
+    latest: BTreeMap<&'a str, &'a Execution>,
+    active: BTreeMap<&'a str, &'a Execution>,
+    running: BTreeSet<&'a str>,
+    blocked_dependencies: BTreeSet<&'a str>,
+    own_blocks: BTreeSet<&'a str>,
+    managed_preparation: BTreeSet<&'a str>,
+}
+
+enum BlockOrigin<'a> {
+    Attempt { id: &'a str, conflict: bool },
+    Merger,
+}
+
+/// Event evidence is rebuilt from the ordered log. Do not infer the current
+/// owner from a checkpoint's displayed error or the last failed row alone.
+struct FailureHistory<'a> {
+    prepared: BTreeSet<&'a str>,
+    failures: BTreeMap<&'a str, FailureKind>,
+    blocks: BTreeMap<&'a str, BlockOrigin<'a>>,
+}
+
+impl<'a> FailureHistory<'a> {
+    fn new(state: &'a Snapshot) -> Self {
+        // A Merger may block its node after a restart, without an adjacent
+        // Failed/Blocked pair. Only its latest, matching revision can own it.
+        let mut seen = BTreeSet::new();
+        let mut mergers = BTreeMap::new();
+        for merger in state.mergers.iter().rev() {
+            let Some(name) = merger.node.strip_prefix("merge:") else {
+                continue;
+            };
+            if seen.insert(name)
+                && merger.status == "failed"
+                && state
+                    .nodes
+                    .get(name)
+                    .is_some_and(|node| merger.revision == 0 || merger.revision == node.revision)
+            {
+                mergers.insert(merger.id.as_str(), name);
+            }
+        }
+        let mut prepared = BTreeSet::new();
+        let mut failures = BTreeMap::new();
+        let mut blocks = BTreeMap::new();
+        let mut previous: Option<&EventKind> = None;
+        for event in &state.events {
+            match &event.kind {
+                EventKind::Started { execution, .. } => {
+                    blocks.remove(execution.node.as_str());
+                }
+                EventKind::Prepared { execution_id, .. } => {
+                    prepared.insert(execution_id.as_str());
+                }
+                EventKind::Failed {
+                    execution_id: Some(id),
+                    error,
+                    ..
+                } => {
+                    failures.insert(id.as_str(), error.kind());
+                }
+                EventKind::Blocked { node, error } => {
+                    // An admission or upstream block supersedes older evidence,
+                    // even when its diagnostic happens to be byte-identical.
+                    blocks.remove(node.as_str());
+                    if let Some(EventKind::Failed {
+                        node: owner,
+                        execution_id: Some(id),
+                        error: failure,
+                        ..
+                    }) = previous
+                    {
+                        if owner == node && error.kind() != FailureKind::UpstreamBlocked {
+                            blocks.insert(
+                                node.as_str(),
+                                BlockOrigin::Attempt {
+                                    id,
+                                    conflict: failure.kind() == FailureKind::WorkspaceConflict
+                                        && error.kind() == FailureKind::WorkspaceConflict,
+                                },
+                            );
+                        }
+                    }
+                }
+                EventKind::MergerFailed { execution_id, .. } => {
+                    if let Some(name) = mergers.remove(execution_id.as_str()) {
+                        blocks.insert(name, BlockOrigin::Merger);
+                    }
+                }
+                _ => {}
+            }
+            previous = Some(&event.kind);
+        }
+        Self {
+            prepared,
+            failures,
+            blocks,
+        }
+    }
+
+    fn preparation_only(&self, execution: &Execution) -> bool {
+        execution.output_bytes == 0
+            && (self.failures.get(execution.id.as_str()) == Some(&FailureKind::SessionStart)
+                || !self.prepared.contains(execution.id.as_str()))
+    }
+}
+
+impl<'a> RecoveryIndex<'a> {
+    fn new(state: &'a Snapshot) -> Self {
+        let superseded: BTreeSet<_> = state
+            .superseded_execution_ids
+            .iter()
+            .map(String::as_str)
+            .collect();
+        let mut latest = BTreeMap::new();
+        let mut active = BTreeMap::new();
+        let mut running = BTreeSet::new();
+        for execution in &state.executions {
+            latest.insert(execution.node.as_str(), execution);
+            if !superseded.contains(execution.id.as_str()) {
+                active.insert(execution.node.as_str(), execution);
+            }
+            if execution.status == "running" {
+                running.insert(execution.node.as_str());
+            }
+        }
+        let mut blocked_dependencies = BTreeSet::new();
+        let mut failed_dependencies = BTreeSet::new();
+        for edge in state.graph.edges.iter().filter(|edge| !edge.feedback) {
+            let parent = state.nodes.get(&edge.from).map(|node| node.status.as_str());
+            if parent != Some("completed") {
+                blocked_dependencies.insert(edge.to.as_str());
+            }
+            if matches!(parent, Some("failed" | "blocked")) {
+                failed_dependencies.insert(edge.to.as_str());
+            }
+        }
+        let history = FailureHistory::new(state);
+        let managed = state
+            .config
+            .as_ref()
+            .is_some_and(|config| config.environment.is_some());
+        let mut own_blocks = BTreeSet::new();
+        let mut managed_preparation = BTreeSet::new();
+        for (&name, execution) in &active {
+            let Some(node) = state.nodes.get(name) else {
+                continue;
+            };
+            if execution.status != "failed"
+                || !matches!(node.status.as_str(), "failed" | "blocked")
+                || node.dependency_blocked()
+            {
+                continue;
+            }
+            let preparation = history.preparation_only(execution);
+            if managed && preparation && node.status == "failed" {
+                managed_preparation.insert(name);
+            }
+            if node.status != "blocked" {
+                continue;
+            }
+            let own = match history.blocks.get(name) {
+                Some(BlockOrigin::Attempt { id, conflict }) => {
+                    *id == execution.id && (*conflict || (managed && preparation))
+                }
+                Some(BlockOrigin::Merger) => {
+                    preparation
+                        && (state.is_standalone(execution) || !failed_dependencies.contains(name))
+                }
+                None => false,
+            };
+            if own {
+                own_blocks.insert(name);
+            }
+        }
+        Self {
+            latest,
+            active,
+            running,
+            blocked_dependencies,
+            own_blocks,
+            managed_preparation,
+        }
+    }
+}
+
+impl Snapshot {
+    pub fn node_has_own_blocked_failure(&self, name: &str) -> bool {
+        self.nodes
+            .get(name)
+            .is_some_and(|node| node.status == "blocked" && !node.dependency_blocked())
+            && RecoveryIndex::new(self).own_blocks.contains(name)
+    }
+
+    pub(crate) fn own_blocked_failures(&self) -> BTreeSet<&str> {
+        if self
+            .nodes
+            .values()
+            .any(|node| node.status == "blocked" && !node.dependency_blocked())
+        {
+            RecoveryIndex::new(self).own_blocks
+        } else {
+            BTreeSet::new()
+        }
+    }
+
+    pub fn preparation_failed_nodes(&self) -> Vec<String> {
+        let index = RecoveryIndex::new(self);
+        index
+            .own_blocks
+            .union(&index.managed_preparation)
+            .map(|name| (*name).to_owned())
+            .collect()
+    }
+}
+
 pub(super) fn project(state: &Snapshot) -> (bool, BTreeSet<String>) {
     if state.paused_direct_task() {
         return (true, BTreeSet::from(["task".into()]));
@@ -14,139 +232,15 @@ pub(super) fn project(state: &Snapshot) -> (bool, BTreeSet<String>) {
     {
         return (false, BTreeSet::new());
     }
-    let superseded: BTreeSet<_> = state
-        .superseded_execution_ids
-        .iter()
-        .map(String::as_str)
-        .collect();
-    let mut latest = BTreeMap::new();
-    let mut latest_active = BTreeMap::new();
-    let mut running = BTreeSet::new();
-    for execution in &state.executions {
-        latest.insert(execution.node.as_str(), execution);
-        if !superseded.contains(execution.id.as_str()) {
-            latest_active.insert(execution.node.as_str(), execution);
-        }
-        if execution.status == "running" {
-            running.insert(execution.node.as_str());
-        }
-    }
-    let mut prepared = BTreeSet::new();
-    let mut failures = BTreeMap::new();
-    for event in &state.events {
-        match &event.kind {
-            EventKind::Prepared { execution_id, .. } => {
-                prepared.insert(execution_id.as_str());
-            }
-            EventKind::Failed {
-                execution_id: Some(id),
-                error,
-                ..
-            } => {
-                failures.insert(id.as_str(), error.kind());
-            }
-            _ => {}
-        }
-    }
-    let preparation_only = |execution: &Execution| {
-        execution.status == "failed"
-            && execution.output_bytes == 0
-            && (failures.get(execution.id.as_str()) == Some(&FailureKind::SessionStart)
-                || !prepared.contains(execution.id.as_str()))
-    };
-    let managed = state
-        .config
-        .as_ref()
-        .and_then(|config| config.environment.as_ref())
-        .is_some();
-    let mut paired_failures = BTreeSet::new();
-    for pair in state.events.windows(2) {
-        let (
-            EventKind::Failed {
-                node: failed_node,
-                execution_id: Some(id),
-                error: failed_error,
-                ..
-            },
-            EventKind::Blocked {
-                node: blocked_node,
-                error: blocked_error,
-            },
-        ) = (&pair[0].kind, &pair[1].kind)
-        else {
-            continue;
-        };
-        if failed_node != blocked_node {
-            continue;
-        }
-        let Some(node) = state
-            .nodes
-            .get(blocked_node)
-            .filter(|node| node.status == "blocked")
-        else {
-            continue;
-        };
-        let Some(execution) = latest_active
-            .get(blocked_node.as_str())
-            .filter(|execution| execution.id == *id && execution.status == "failed")
-        else {
-            continue;
-        };
-        if node.error.as_deref() == Some(blocked_error.as_str())
-            && (failed_error.as_str() == blocked_error.as_str()
-                || (managed && preparation_only(execution)))
-        {
-            paired_failures.insert(blocked_node.as_str());
-        }
-    }
-    let mut blocked_dependencies = BTreeSet::new();
-    let mut failed_dependencies = BTreeSet::new();
-    for edge in state.graph.edges.iter().filter(|edge| !edge.feedback) {
-        if !state
-            .nodes
-            .get(&edge.from)
-            .is_some_and(|parent| parent.status == "completed")
-        {
-            blocked_dependencies.insert(edge.to.as_str());
-        }
-        if state
-            .nodes
-            .get(&edge.from)
-            .is_some_and(|parent| matches!(parent.status.as_str(), "failed" | "blocked"))
-        {
-            failed_dependencies.insert(edge.to.as_str());
-        }
-    }
-    let latest_mergers: BTreeMap<_, _> = state
-        .mergers
-        .iter()
-        .map(|merger| (merger.node.as_str(), merger))
-        .collect();
+    let index = RecoveryIndex::new(state);
     let candidates: BTreeSet<_> = state
         .nodes
         .iter()
         .filter_map(|(name, node)| {
-            if !matches!(node.status.as_str(), "failed" | "blocked") || node.dependency_blocked() {
-                return None;
-            }
-            let execution = latest_active.get(name.as_str())?;
-            if node.status == "failed" && execution.status == "failed" {
-                return Some(name.clone());
-            }
-            let preparation = preparation_only(execution);
-            let own_merger_failure = node.status == "blocked"
-                && preparation
-                && node.error.as_deref().is_some_and(|error| {
-                    error.starts_with("Workspace composition blocked: Merger failed:")
-                })
-                && latest_mergers
-                    .get(format!("merge:{name}").as_str())
-                    .is_some_and(|merger| merger.status == "failed")
-                && (state.is_standalone(execution) || !failed_dependencies.contains(name.as_str()));
-            (paired_failures.contains(name.as_str())
-                || own_merger_failure
-                || (managed && preparation))
-                .then(|| name.clone())
+            let execution = index.active.get(name.as_str())?;
+            ((node.status == "failed" && execution.status == "failed")
+                || index.own_blocks.contains(name.as_str()))
+            .then(|| name.clone())
         })
         .collect();
     let can_resume = state.recovery_is_idle() && !candidates.is_empty();
@@ -161,14 +255,15 @@ pub(super) fn project(state: &Snapshot) -> (bool, BTreeSet<String>) {
     let nodes = candidates
         .into_iter()
         .filter(|name| {
-            let previous = latest_active[name.as_str()];
-            !running.contains(name.as_str())
-                && (!blocked_dependencies.contains(name.as_str()) || state.is_standalone(previous))
+            let previous = index.active[name.as_str()];
+            !index.running.contains(name.as_str())
+                && (!index.blocked_dependencies.contains(name.as_str())
+                    || state.is_standalone(previous))
                 && (!publishing || state.retry_during_publication(previous))
                 && !mergers.iter().any(|merger| {
                     (!dag && state.isolated_workspaces != Some(true))
                         || merger.node == format!("merge:{name}")
-                        || latest.get(name.as_str()).is_some_and(|execution| {
+                        || index.latest.get(name.as_str()).is_some_and(|execution| {
                             crate::path_identity::same_path(
                                 std::path::Path::new(&execution.worktree),
                                 std::path::Path::new(&merger.worktree),

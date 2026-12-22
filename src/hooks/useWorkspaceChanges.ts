@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { runtimeService } from "../services/runtime";
+import { fileApi } from "../services/backend/files";
 import { startVisibilityPolling, type PollingController } from "../services/visibilityPolling";
 import type { Execution, FileChangeSummary, Snapshot } from "../types";
 import {
@@ -88,7 +88,7 @@ function hasRunningFile(summary: FileChangeSummary | undefined): boolean {
   return Boolean(summary.isRunning) || summary.files.some((file) => Boolean(file.isRunning));
 }
 
-type SummaryPage = Awaited<ReturnType<typeof runtimeService.getFileChanges>>;
+type SummaryPage = Awaited<ReturnType<typeof fileApi.getFileChanges>>;
 type LoadedSummary = Pick<SummaryPage, "summary" | "orderVersion">;
 type ScopedSummary = LoadedSummary & { key: string };
 type ReadPage = (offset: number, limit: number) => Promise<SummaryPage>;
@@ -249,7 +249,7 @@ export function useWorkspaceChanges({
       const startPageGeneration = pageGenerationRef.current;
       try {
         const readPage: ReadPage = (offset, limit) =>
-          runtimeService.getFileChanges(runId, scopedIds ?? undefined, abort.signal, { offset, limit });
+          fileApi.getFileChanges(runId, scopedIds ?? undefined, abort.signal, { offset, limit });
         const current = publishedRef.current;
         const limit = loadedLimitRef.current;
         let loaded: LoadedSummary | undefined;
@@ -333,7 +333,7 @@ export function useWorkspaceChanges({
     pageGenerationRef.current += 1;
     setLoadingMore(true);
     try {
-      const readPage = (pageOffset: number, limit: number) => runtimeService.getFileChanges(
+      const readPage = (pageOffset: number, limit: number) => fileApi.getFileChanges(
         runId, scopedIds ?? undefined, abort.signal, { offset: pageOffset, limit },
       );
       const loaded = current ? await appendSummaryPage(readPage, current, offset)

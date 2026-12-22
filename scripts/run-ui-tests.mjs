@@ -45,7 +45,9 @@ async function waitForWorkers() {
       process.kill(-child.pid, 0);
     } catch (error) {
       if (error.code === "ESRCH") return;
-      throw error;
+      // macOS can transiently deny the group probe as its last worker exits.
+      // EPERM is not proof of exit; retry within the existing shutdown deadline.
+      if (error.code !== "EPERM") throw error;
     }
     await delay(25);
   }

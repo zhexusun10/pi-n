@@ -2,7 +2,8 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
-import { runtimeService } from "../src/services/runtime.ts";
+import { retentionApi } from "../src/services/backend/retention.ts";
+import { transcriptApi } from "../src/services/backend/transcripts.ts";
 import { ExecutionTranscript, executionTranscriptCache } from "../src/components/ExecutionTranscript.tsx";
 import { VirtualizedTranscript } from "../src/components/VirtualizedTranscript.tsx";
 import { PlannerTranscript } from "../src/components/PlannerTranscript.tsx";
@@ -233,12 +234,12 @@ test("successful delete and clear invalidate transcript caches", async () => {
     executionTranscriptCache.set("retained:two", { text: "b", offset: 1, complete: true });
     planningTranscriptCache.set("deleted:planner", { text: "c", offset: 1, complete: true });
     planningTranscriptCache.set("retained:planner", { text: "d", offset: 1, complete: true });
-    await runtimeService.deleteRun("deleted");
+    await retentionApi.deleteRun("deleted");
     assert.equal(executionTranscriptCache.has("deleted:one"), false);
     assert.equal(executionTranscriptCache.has("retained:two"), true);
     assert.equal(planningTranscriptCache.has("deleted:planner"), false);
     assert.equal(planningTranscriptCache.has("retained:planner"), true);
-    await runtimeService.clearHistory();
+    await retentionApi.clearHistory();
     assert.equal(executionTranscriptCache.size, 0);
     assert.equal(planningTranscriptCache.size, 0);
   } finally { globalThis.fetch = original; executionTranscriptCache.clear(); planningTranscriptCache.clear(); }
@@ -265,12 +266,12 @@ test("workspace deletion invalidates every backend-owned conversation only after
       executionTranscriptCache.set(`${run}:node`, { text: "node", offset: 4, complete: true });
       planningTranscriptCache.set(`${run}:planner`, { text: "planner", offset: 7, complete: true });
     }
-    await assert.rejects(runtimeService.deleteWorkspace("/workspace"), /active/);
+    await assert.rejects(retentionApi.deleteWorkspace("/workspace"), /active/);
     assert.equal(executionTranscriptCache.size, 3);
     assert.equal(planningTranscriptCache.size, 3);
     assert.ok(controllers.every(controller => !controller.signal.aborted));
     reject = false;
-    assert.deepEqual(await runtimeService.deleteWorkspace("/workspace"), ["workspace-one", "workspace-two"]);
+    assert.deepEqual(await retentionApi.deleteWorkspace("/workspace"), ["workspace-one", "workspace-two"]);
     assert.deepEqual([...executionTranscriptCache.keys()], ["unrelated:node"]);
     assert.deepEqual([...planningTranscriptCache.keys()], ["unrelated:planner"]);
     assert.deepEqual(controllers.map(controller => controller.signal.aborted), [true, true, false]);
@@ -305,7 +306,7 @@ test("Planner revisions are independently reused and scoped to their Conversatio
 });
 
 test("an unavailable Planner prefix cannot read, compose or re-cache the abandoned assistant tail", async t => {
-  const read = t.mock.method(runtimeService, "getPlanningOutput", async () => { throw new Error("unexpected log read"); });
+  const read = t.mock.method(transcriptApi, "getPlanningOutput", async () => { throw new Error("unexpected log read"); });
   const { signal } = new AbortController();
   const source = (...ends: (number | undefined)[]) => planningTranscript("cut-run", ["plan", "removed"], {
     livePlanningId: "plan", branch: plannerBranch(ends.map(end_offset => ({
@@ -387,11 +388,11 @@ test("Planner prefix windows keep raw offsets across projections, paging, card h
     { type: "planner_conversation_edited", planner_cut: { removed_planning_ids: [], removed_input_sequences: [],
       prefix: { planning_id: "p1", request_id: "edited", end_offset } } },
   ]) });
-  const original = runtimeService.getPlanningOutput;
+  const original = transcriptApi.getPlanningOutput;
   const { signal } = new AbortController();
   const cursors: (number | undefined)[] = [];
   try {
-    runtimeService.getPlanningOutput = async (planningId, query) => {
+    transcriptApi.getPlanningOutput = async (planningId, query) => {
       assert.equal(query.kind, "tail");
       cursors.push(query.before);
       return { planningId, role: "planner", startOffset: 0, nextOffset: query.before!, totalBytes: 800,
@@ -419,13 +420,13 @@ test("Planner prefix windows keep raw offsets across projections, paging, card h
     assert.equal((await transcript.read("p1", { signal, before: 700 })).nextOffset, 500);
     assert.deepEqual(cursors, [500, 120, 500, 120, 0, 500]);
     await assert.rejects(transcript.hydrate("p1", [[455, 505]], signal));
-    runtimeService.getPlanningOutput = async planningId => ({ planningId, role: "planner", startOffset: 500,
+    transcriptApi.getPlanningOutput = async planningId => ({ planningId, role: "planner", startOffset: 500,
       nextOffset: 800, totalBytes: 800, content: "abandoned", running: false, complete: true, projection: "cards" });
     await assert.rejects(transcript.read("p1", { signal, projection: "cards" }));
     invalidateTranscriptCaches("run");
     assert.equal(transcript.initial("p1", true), null);
   } finally {
-    runtimeService.getPlanningOutput = original;
+    transcriptApi.getPlanningOutput = original;
     planningTranscriptCache.clear();
   }
 });

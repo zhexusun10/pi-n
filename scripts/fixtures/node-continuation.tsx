@@ -1,6 +1,8 @@
 import React, { useState } from "react";
 import { createRoot } from "react-dom/client";
 import { GraphWorkbench } from "../../src/components/views/GraphWorkbench";
+import { executionFixture } from "./execution";
+import { workbenchDefaults } from "./workbench";
 import { defaultConfig, emptySnapshot, type Snapshot } from "../../src/types";
 import { tokens } from "../../src/tokens";
 import "../../src/styles.css";
@@ -31,15 +33,16 @@ function Fixture() {
     : calls.some(call => call === "resume" || call === "resume_node:task")
       ? [{ kind: "workspace_prepare", nodes: ["task"] }] : [];
   const status = finalizing ? "running" : completed ? "completed" : "failed";
-  const state = { ...emptySnapshot, runId: "resume-run", config,
+  const state: Snapshot = { ...emptySnapshot, runId: "resume-run", config,
     phase: finalizing ? "running" : completed ? "completed" : "needs_attention", approved: true, canResume: !finalizing && !completed,
     planType: graph ? "graph" : "serial", originalGoal: "Original task", graph: { nodes: [{ id: "task", task: "Original task" }], edges: [] },
     ...(planner ? { planning: { planningId: "failed-planner", runId: "resume-run", planType: "graph", status: "failed", error: "failed",
+      roles: {}, totalPlanningDuration: 0, modelDuration: 0,
       repository: "/mock", worktree: params.get("private") === "path" ? "/private" : "/mock",
       workspaceExecutionId: params.get("private") === "id" ? "exec" : undefined } } : {}),
-    nodes: { task: { status, canResume: !finalizing && !completed, revision: 0, instruction: "", error: status === "failed" ? "failure" : undefined } },
-    executions: [{ id: "exec", node: "task", status, revision: 0, attempt: 1, output: "", startedAt: 1,
-      completedAt: finalizing ? null : 2, sessionId: "session", worktree: "/mock", before: "", after: "" }] } as Snapshot;
+    nodes: { task: { status, canResume: !finalizing && !completed, revision: 0, head: null, instruction: "", error: status === "failed" ? "failure" : null } },
+    executions: [executionFixture({ id: "exec", node: "task", status, revision: 0, attempt: 1, output: "", startedAt: 1,
+      completedAt: finalizing ? null : 2, sessionId: "session", worktree: "/mock", before: "", after: "" })] };
   const duringWriteback = mode === "graph" && params.has("writeback");
   if (duringWriteback) {
     state.phase = "publishing";
@@ -82,16 +85,14 @@ function Fixture() {
     };
   }
   const selected = mode === "publication-main" || planner ? "" : publicationMerger ? "merger:publication" : nodeMerger ? "merger:task" : graph ? "task" : "";
-  const noop = () => {};
   return <><output data-testid="calls">{calls.join("|")}</output>
-    <div style={{ height: 800, display: "flex" }}><GraphWorkbench state={state} activity={activity} routeType={graph ? "graph" : "serial"}
-      selected={selected} setSelected={noop} selectedMergerId={mergerMode && mode !== "publication-main" ? "merger-execution" : ""} setSelectedMergerId={noop}
-      effectiveMessages={[{ id: "initial", role: "user", text: "Original task" }]} isPlanning={false} plannerStream={{ items: [] }}
+    <div style={{ height: 800, display: "flex" }}><GraphWorkbench {...workbenchDefaults} state={state} activity={activity} routeType={graph ? "graph" : "serial"}
+      selected={selected} selectedMergerId={mergerMode && mode !== "publication-main" ? "merger-execution" : ""}
+      effectiveMessages={[{ id: "initial", role: "user", text: "Original task" }]} isPlanning={false}
       onSendMessage={text => { setCalls(previous => [...previous, `send:${text}`]); return true; }}
       onContinuePlanner={() => setCalls(previous => [...previous, "resume_planner"])}
-      onRequestConfirmation={noop} onControl={(action, extra) => setCalls(previous => [...previous, extra?.node ? `${action}:${extra.node}` : action])}
-      onOpenEditor={noop} onOpenApproval={noop} onOpenFile={noop}
-      repoInfo={null} config={config} active={finalizing || mergerRunning || !!writer || duringWriteback} locked={false} pendingRequest={false}
+      onControl={(action, extra) => setCalls(previous => [...previous, extra?.node ? `${action}:${extra.node}` : action])}
+      config={config} active={finalizing || mergerRunning || !!writer || duringWriteback} locked={false} pendingRequest={false}
       publishing={duringWriteback || (publicationMerger && mergerRunning)} publicationFailed={publicationMerger && mergerStatus === "failed"}
       nodes={[]} edges={[]} nodeTypes={{}} edgeTypes={{}} tokens={tokens} /></div></>;
 }

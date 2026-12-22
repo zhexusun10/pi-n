@@ -562,6 +562,33 @@ test("literal task IDs and colliding Merger cards open separate conversations", 
     await page.locator(".node-task-card").getByText("PROMPT_join-helper", { exact: true }).waitFor();
     await page.locator(`.react-flow__node[data-id="${previousHelperId}"]`).click();
     await page.locator(".node-task-card").getByText("TASK_CLAIMANT", { exact: true }).waitFor();
+
+    // Once the input is retired, neither its old helper nor a different
+    // task that reclaimed the card spelling may keep this selection.
+    await movedHelper.click();
+    await page.locator(".node-task-card").getByText("PROMPT_join-helper", { exact: true }).waitFor();
+    await page.evaluate(() => window.graphFixture.update({
+      executionHistory: { retiredIds: ["join-helper"], editSequences: [], removedInputSequences: [], prefixes: [] },
+    }, false));
+    await movedHelper.waitFor({ state: "detached" });
+    await page.locator(".node-task-card").waitFor({ state: "detached", timeout: 3000 });
+    assert.equal(await page.locator(".task-node.selected").count(), 0);
+
+    // A literal node can also take over the publication card's old ID.
+    // The publication keeps its own prompt until the user selects the task.
+    const oldPublication = "merger:publication#";
+    await page.locator(`.react-flow__node[data-id="${oldPublication}"]`).click();
+    await page.locator(".node-task-card").getByText("PROMPT_publish-helper", { exact: true }).waitFor();
+    const withClaimant = { ...nextGraph, nodes: [...nextGraph.nodes, { id: oldPublication, task: "NEW_TASK" }] };
+    await page.evaluate(graph => window.graphFixture.update({ graph }, false), withClaimant);
+    const literalPublication = page.locator(`.task-node[data-node-id="${oldPublication}"]`);
+    await literalPublication.waitFor();
+    assert.equal(await page.locator(".node-task-card").getByText("PROMPT_publish-helper", { exact: true }).count(), 1);
+    await literalPublication.click();
+    await page.locator(".node-task-card").getByText("NEW_TASK", { exact: true }).waitFor();
+    await page.evaluate(graph => window.graphFixture.update({ graph }, false), nextGraph);
+    await literalPublication.waitFor({ state: "detached" });
+    await page.locator(".node-task-card").waitFor({ state: "detached", timeout: 3000 });
     assert.deepEqual(errors, []);
   } finally { await context.close(); }
 });

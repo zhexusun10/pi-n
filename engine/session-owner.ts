@@ -1,12 +1,11 @@
 // Return only runner-scoped queries and actions, never an AgentSession.
-import {
-  interceptLoadout, type AgentSession, type ExtensionAPI, type ExtensionContext, type LoadoutOptions, type ToolDefinition,
-} from './pi-compat.ts';
+import type { AgentSession, ExtensionAPI, ExtensionContext, LoadoutOptions, ToolDefinition } from './pi-compat.ts';
 import type { SessionJobs } from './session-jobs.ts';
 
 type Actions = {
   setRpcMode(rpc: boolean): void;
   releaseRetries(): void;
+  interceptLoadout(project: Project): () => void;
   jobs: Pick<ReturnType<typeof SessionJobs.forSession>, 'bind' | 'stopped'>;
 };
 type Runtime = ReturnType<AgentSession['resourceLoader']['getExtensions']>['runtime'];
@@ -24,7 +23,7 @@ function registration(session: AgentSession, actions: Actions) {
       releaseLoadout?.();
       const runtime: Pick<Runtime, 'getActiveTools' | 'setActiveTools' | 'refreshTools'> =
         session.resourceLoader.getExtensions().runtime;
-      const restore = interceptLoadout(session, project);
+      const restore = actions.interceptLoadout(project);
       function dispose() {
         if (releaseLoadout !== dispose) return;
         releaseLoadout = undefined;

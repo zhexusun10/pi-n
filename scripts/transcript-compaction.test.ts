@@ -6,7 +6,9 @@ import { VirtualizedTranscript } from "../src/components/VirtualizedTranscript.t
 import { CompactedCard } from "../src/components/CompactedCard.tsx";
 import { ActivitySummaryRow } from "../src/components/ActivitySummaryRow.tsx";
 import { TranscriptNoticeCard } from "../src/components/TranscriptNoticeCard.tsx";
-import { parsePrependedTranscriptChunk, parseTranscriptChunkLines, type ParseTranscriptChunkState } from "../src/services/transcriptParser.ts";
+import { parsePrependedTranscriptChunk, parseTranscriptChunkLines } from "../src/services/transcriptParser.ts";
+import type { PlannerAgentEvent } from "../src/types.ts";
+import { freshState } from "./fixtures/transcript.ts";
 import { visibleTranscriptRows } from "../src/services/transcriptLayout.ts";
 import { codeModeActivity } from "../src/services/codeModeGroups.ts";
 import { translate } from "../src/i18n/index.ts";
@@ -22,20 +24,6 @@ import {
 } from "../src/services/plannerStream.ts";
 
 const line = (event: unknown) => JSON.stringify(event) + "\n";
-
-const freshState = (): ParseTranscriptChunkState => ({
-  source: "output",
-  byteOffset: 0,
-  leadingFragment: false,
-  inTagThinking: false,
-  inFinalResponse: false,
-  finalResponseSuppressed: false,
-  seenFirstUser: false,
-  pendingUserStart: false,
-  assistantStartIndex: 0,
-  userMessageStarts: new Set<string>(),
-  compacting: false,
-});
 
 const parse = (events: unknown[], state = freshState()) =>
   parseTranscriptChunkLines(
@@ -58,7 +46,7 @@ test("final assistant calls retire removed stream placeholders in Planner, repla
     { type: "tool_execution_start", toolName: "read", toolCallId: b.id, args: b.arguments },
     { type: "tool_execution_end", toolName: "read", toolCallId: b.id, result: { content: [] } },
     { type: "agent_end" },
-  ] as const;
+  ] satisfies PlannerAgentEvent[];
   const consume = createPlannerTurn();
   let live = initialPlannerStream;
   for (const event of events) live = consume({ type: "planner", event }, true).stream!(live);
@@ -102,7 +90,7 @@ test("a removed anonymous call does not survive a final reply with other calls",
     { type: "tool_execution_start", toolName: "read", toolCallId: kept.id, args: kept.arguments },
     { type: "tool_execution_end", toolName: "read", toolCallId: kept.id, result: { content: [] } },
     { type: "agent_end" },
-  ] as const;
+  ] satisfies PlannerAgentEvent[];
   const consume = createPlannerTurn();
   let live = initialPlannerStream;
   for (const event of events) live = consume({ type: "planner", event }, true).stream!(live);
@@ -138,7 +126,7 @@ test("Code Mode keeps caught MCP failures without executions in Planner and sess
       { type: "tool_execution_start", ...script },
       { type: "tool_execution_end", ...child, result: { content: [{ type: "text", text: "file" }] } },
       { type: "tool_execution_end", ...script, result: { details, content: [{ type: "text", text: "done" }] } },
-    ] as const;
+    ] satisfies PlannerAgentEvent[];
     const consume = createPlannerTurn();
     let live = initialPlannerStream;
     for (const event of events) live = consume({ type: "planner", event }, true).stream!(live);
@@ -174,7 +162,7 @@ test("Code Mode successful models and a cancelled tool share one count in Planne
       { type: "tool_execution_start", ...child },
       { type: "tool_execution_end", ...child, isError: true, result: { content: [{ type: "text", text: "cancelled" }] } },
       { type: "tool_execution_end", ...script, isError: true, result: { details } },
-    ] as const;
+    ] satisfies PlannerAgentEvent[];
     let live = initialPlannerStream;
     const consume = createPlannerTurn();
     for (const event of events) live = consume({ type: "planner", event }, true).stream!(live);
@@ -270,7 +258,7 @@ test("background Code Mode children do not split streaming Markdown or hide the 
   const nested = [
     { type: "tool_execution_start", ...child },
     { type: "tool_execution_end", ...child, result: { content: [{ type: "text", text: "file" }] } },
-  ] as const;
+  ] satisfies PlannerAgentEvent[];
   const prefix = "```xml\n";
   const suffix = "<think>literal</think>\n```";
   const delta = (text: string) => ({ type: "message_update", assistantMessageEvent: { type: "text_delta", delta: text } } as const);
@@ -287,7 +275,7 @@ test("background Code Mode children do not split streaming Markdown or hide the 
       { type: "agent_settled" },
       ...(when === "after" ? nested : []),
       { type: "tool_execution_end", ...script, result: { details: { backgroundStatus: "stopped" } } },
-    ] as const;
+    ] satisfies PlannerAgentEvent[];
     const consume = createPlannerTurn();
     let live = initialPlannerStream;
     for (const event of events) live = consume({ type: "planner", event }, false).stream!(live);

@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { RequestError } from '@agentclientprotocol/sdk/unstable';
-import { resolveToCwd } from '../pi-provider-compat.ts';
+import { resolveToCwd } from '../pi-storage-compat.ts';
 import { bindDescendant } from '../tool-call-identity.ts';
 
 const text = value => ({ type: 'text', text: value });

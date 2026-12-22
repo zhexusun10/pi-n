@@ -70,12 +70,52 @@ function checkEvents(events: unknown[], sequence: number) {
   return sequence;
 }
 
-function checkFields(value: unknown, incremental = false): asserts value is Snapshot {
+const identifier = (id: unknown): id is string => typeof id === 'string' && !!id;
+const sequence = (n: unknown) => Number.isSafeInteger(n) && Number(n) > 0;
+const offset = (n: unknown) => Number.isSafeInteger(n) && Number(n) >= 0;
+const list = (rows: unknown, valid: (row: unknown) => boolean) => Array.isArray(rows) && rows.every(valid);
+
+// Each log has one final window. Last-write-wins could widen a previous cut.
+function validPrefixes(rows: unknown, key: 'planning_id' | 'executionId', valid: (row: Record<string, unknown>) => boolean) {
+  const seen = new Set<string>();
+  return list(rows, row => {
+    if (!record(row)) return false;
+    const id = row[key];
+    if (!identifier(id) || seen.has(id)) return false;
+    seen.add(id);
+    return valid(row);
+  });
+}
+
+// A full snapshot from an old sidecar may omit facts. A delta that drops
+// existing facts must trigger a full read, not reopen logs via legacy inference.
+function checkHistory(value: Record<string, unknown>, base?: Snapshot) {
+  const { plannerHistory: planner, executionHistory: execution, deliveryFacts: delivery } = value;
+  if (planner !== base?.plannerHistory &&
+      (!record(planner) || !list(planner.removedPlanningIds, identifier) || !list(planner.removedInputSequences, sequence) ||
+        !list(planner.unresolvedEdits, sequence) ||
+        !list(planner.replacements, row => record(row) && sequence(row.sequence) && identifier(row.planningId)) ||
+        !validPrefixes(planner.prefixes, 'planning_id', row =>
+          (row.end_offset === undefined || offset(row.end_offset)) &&
+          (row.request_id === undefined || identifier(row.request_id))))) throw new Error('Invalid Planner history');
+  if (execution !== base?.executionHistory &&
+      (!record(execution) || !list(execution.retiredIds, identifier) || !list(execution.editSequences, sequence) ||
+        !list(execution.removedInputSequences, sequence) ||
+        !validPrefixes(execution.prefixes, 'executionId', row => sequence(row.editSequence) &&
+          offset(row.endOffset) && typeof row.editable === 'boolean'))) throw new Error('Invalid execution history');
+  if (delivery !== base?.deliveryFacts &&
+      (!record(delivery) || !list(delivery.withdrawnSequences, sequence) || !list(delivery.queueOwners, identifier))) {
+    throw new Error('Invalid delivery facts');
+  }
+}
+
+function checkFields(value: unknown, base?: Snapshot): asserts value is Snapshot {
   if (!record(value) || typeof value.runId !== 'string' || !record(value.graph) ||
       !Array.isArray(value.graph.nodes) || !Array.isArray(value.graph.edges) ||
       !record(value.nodes) || !Array.isArray(value.executions) || !Array.isArray(value.events) ||
       typeof value.phase !== 'string') throw new Error('Invalid browser snapshot');
-  if (!incremental || !verifiedGraphs.has(value.graph)) {
+  checkHistory(value, base);
+  if (!base || !verifiedGraphs.has(value.graph)) {
     if (value.graph.nodes.some(node => !record(node) || typeof node.id !== 'string' || typeof node.task !== 'string' ||
         (node.isolatedWorkspace !== undefined && typeof node.isolatedWorkspace !== 'boolean')) ||
         value.graph.edges.some(edge => !record(edge) || typeof edge.from !== 'string' || typeof edge.to !== 'string')) {
@@ -83,7 +123,7 @@ function checkFields(value: unknown, incremental = false): asserts value is Snap
     }
     verifiedGraphs.add(value.graph);
   }
-  if (!incremental || !verifiedNodes.has(value.nodes)) {
+  if (!base || !verifiedNodes.has(value.nodes)) {
     for (const node of Object.values(value.nodes)) {
       if (!record(node) || typeof node.status !== 'string' || !statuses.has(node.status)) throw new Error('Unsupported node status');
     }
@@ -147,7 +187,7 @@ export function applySnapshotDelta(base: Snapshot, baseVersion: string, version:
     }
   }
   next.events = delta.events.length ? [...base.events, ...delta.events] : base.events;
-  checkFields(next, true);
+  checkFields(next, base);
   if (delta.events.length) {
     verified.set(next.events, { sequence: last, length: next.events.length, id: Symbol(), parent: verified.get(base.events)?.id });
   }

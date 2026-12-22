@@ -913,7 +913,7 @@ fn missing_session_after_observed_activity_never_restarts_the_original_task() {
             runtime
                 .finish(
                     &retry.execution,
-                    Err("Cannot resume node session: missing history".into()),
+                    Err(ExecutionFailure::new(FailureKind::SessionStart, "Cannot resume node session: missing history")),
                 )
                 .unwrap();
             runtime.jobs().unwrap();
@@ -954,7 +954,8 @@ fn production_continue_fails_closed_when_an_active_session_is_missing() {
         |_| {},
     )
     .unwrap_err();
-    assert!(error.contains("Cannot resume node session"), "{error}");
+    assert_eq!(error.kind(), FailureKind::SessionStart);
+    assert!(error.as_str().contains("Cannot resume node session"), "{error}");
 }
 
 #[test]
@@ -990,7 +991,7 @@ fn pause_before_session_persisted_recovers_initial_task_despite_startup_output()
                 .request_execution_stop(if run_wide { None } else { Some("task") })
                 .unwrap();
             runtime
-                .finish(&first.execution, Err("Execution stopped by user".into()))
+                .finish(&first.execution, Err(ExecutionFailure::new(FailureKind::ProcessInterrupted, "Execution stopped by user")))
                 .unwrap();
             let root = runtime.root.clone();
             drop(runtime);
@@ -1053,7 +1054,7 @@ fn unmanaged_composition_failure_can_retry_without_forking_a_missing_session() {
     runtime
         .finish(
             first,
-            Err("Workspace composition failed: opaque underlying error".into()),
+            Err(ExecutionFailure::new(FailureKind::WorkspaceConflict, "Workspace composition failed: opaque underlying error")),
         )
         .unwrap();
     runtime.jobs().unwrap();
@@ -1109,6 +1110,58 @@ fn unmanaged_composition_failure_can_retry_without_forking_a_missing_session() {
 }
 
 #[test]
+fn typed_worker_failure_survives_finish_replay_and_replaced_block() {
+    let (_temp, _source, mut runtime) = setup(true, single());
+    runtime.approve().unwrap();
+    let job = runtime.jobs().unwrap().remove(0);
+    let failure = ExecutionFailure::new(FailureKind::WorkspaceConflict, "unauthorized");
+    runtime.finish(&job.execution, Err(failure)).unwrap();
+    let replay = runtime.store.load(&runtime.state.run_id).unwrap();
+    for state in [&runtime.state, &replay] {
+        assert_eq!(state.nodes["task"].failure(), Some(FailureKind::WorkspaceConflict));
+        assert!(state.node_has_own_blocked_failure("task"));
+        assert!(state.can_resume_node("task"));
+    }
+
+    // The active block may have a different translation from the Failed event.
+    // A newer, unrelated block with identical text must revoke that ownership.
+    let mut projected = replay;
+    let block = projected.events.iter_mut().rev().find_map(|event| match &mut event.kind {
+        EventKind::Blocked { error, .. } => Some(error),
+        _ => None,
+    }).unwrap();
+    *block = ExecutionFailure::new(FailureKind::WorkspaceConflict, "工作区冲突");
+    projected.nodes.get_mut("task").unwrap().error = Some("工作区冲突".into());
+    assert!(projected.node_has_own_blocked_failure("task"));
+    let sequence = projected.events.last().unwrap().sequence + 1;
+    apply(&mut projected, &Event {
+        sequence,
+        timestamp: now(),
+        kind: EventKind::Blocked {
+            node: "task".into(),
+            error: ExecutionFailure::new(FailureKind::WorkspaceConflict, "工作区冲突"),
+        },
+    });
+    assert!(!projected.node_has_own_blocked_failure("task"));
+    assert!(!projected.can_resume_node("task"));
+}
+
+#[test]
+fn untyped_diagnostic_does_not_block_or_authorize_session_recovery() {
+    let (_temp, _source, mut runtime) = setup(true, single());
+    runtime.approve().unwrap();
+    let mut job = runtime.jobs().unwrap().remove(0);
+    prepare_edit_job(&mut runtime, &mut job);
+    runtime
+        .finish(&job.execution, Err("Cannot open node session: Workspace composition blocked".into()))
+        .unwrap();
+    let replay = runtime.store.load(&runtime.state.run_id).unwrap();
+    assert_eq!(replay.nodes["task"].failure(), Some(FailureKind::Unknown));
+    assert_eq!(replay.nodes["task"].status, "failed");
+    assert!(!replay.execution_is_preparation_only(&replay.executions[0]));
+}
+
+#[test]
 fn upstream_block_does_not_turn_an_old_descendant_failure_into_a_recovery_root() {
     let graph = Graph {
         nodes: ["first", "after"]
@@ -1127,26 +1180,23 @@ fn upstream_block_does_not_turn_an_old_descendant_failure_into_a_recovery_root()
     };
     let (_temp, _source, mut runtime) = setup(true, graph);
     runtime.approve().unwrap();
-    let first = runtime.jobs().unwrap().remove(0);
-    runtime
-        .finish(
-            &first.execution,
-            Ok((runtime.state.base.clone(), "done".into())),
-        )
-        .unwrap();
+    let mut first = runtime.jobs().unwrap().remove(0);
+    prepare_edit_job(&mut runtime, &mut first);
+    finish_retained_turn(&mut runtime, &first);
     let after = runtime.jobs().unwrap().remove(0);
     runtime
         .finish(&after.execution, Err("old descendant failure".into()))
         .unwrap();
     runtime.intervene("first", "recompute first").unwrap();
-    let again = runtime.jobs().unwrap().remove(0);
+    let mut again = runtime.jobs().unwrap().remove(0);
+    prepare_edit_job(&mut runtime, &mut again);
     runtime
         .finish(&again.execution, Err("new upstream failure".into()))
         .unwrap();
     runtime
         .emit(EventKind::Blocked {
             node: "after".into(),
-            error: "Required upstream branch failed or is blocked".into(),
+            error: ExecutionFailure::upstream_blocked(),
         })
         .unwrap();
     runtime.jobs().unwrap();
@@ -1194,7 +1244,7 @@ fn check_implicit_unpause_after_intervention(error: &str) {
     runtime
         .finish(
             interrupted,
-            Err("Application stopped during this execution".into()),
+            Err(ExecutionFailure::new(FailureKind::HostInterrupted, "Application stopped during this execution")),
         )
         .unwrap();
     runtime.finish(unknown, Err(error.into())).unwrap();

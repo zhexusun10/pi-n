@@ -36,7 +36,7 @@ test("Planner domain and workbench selectors cannot reach UI or transport throug
     for (const dependency of imports(path.join(src, file))) {
       const route = [...chain, file, dependency].join(" -> ");
       assert.doesNotMatch(dependency, ui, route);
-      assert.doesNotMatch(dependency, /^(?:features\/[^/]+\/application\/|services\/(?:runtime|apiClient|apiBase)\.ts$)/, route);
+      assert.doesNotMatch(dependency, /^(?:features\/[^/]+\/application\/|services\/(?:backend\/|(?:runtime|apiClient|apiBase|planningTransport)\.ts$))/, route);
       if (/\.tsx?$/.test(dependency)) visit(dependency, [...chain, file]);
     }
   }

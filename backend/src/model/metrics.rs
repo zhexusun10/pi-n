@@ -240,41 +240,57 @@ pub struct SessionContext {
     pub tokens: usize,
     #[serde(default)]
     pub peak: usize,
-    /// Actual Pi model window, or a catalog fallback for older sessions.
+    /// Actual window recorded by Pi. Catalog estimates are display-only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub window: Option<usize>,
 }
 
-/// Newer turns describe the session's current context; older ones only raise
-/// the peak. `stamp` orders turns so a resumed session keeps the latest value.
-#[allow(clippy::too_many_arguments)]
-fn record_session_context(
-    contexts: &mut BTreeMap<String, SessionContext>,
-    stamps: &mut BTreeMap<String, (u64, usize)>,
-    session_id: &str,
-    tokens: usize,
-    peak: usize,
-    snapshot: Option<&SessionContext>,
-    stamp: (u64, usize),
-    model: Option<&str>,
-) {
-    // A Pi snapshot can explicitly say the count is unknown (e.g. immediately
-    // after compaction). A legacy missing counter must not erase a prior turn.
-    if snapshot.is_none() && tokens == 0 && peak == 0 {
-        return;
-    }
-    let entry = contexts.entry(session_id.to_string()).or_default();
-    entry.peak = entry
-        .peak
-        .max(peak)
-        .max(tokens)
-        .max(snapshot.map_or(0, |context| context.peak));
-    if (snapshot.is_some() || tokens > 0) && stamp >= stamps.get(session_id).copied().unwrap_or_default() {
-        entry.tokens = snapshot.map_or(tokens, |context| context.tokens);
-        entry.window = snapshot
-            .and_then(|context| context.window)
-            .or_else(|| model.and_then(crate::model_window::context_window));
-        stamps.insert(session_id.to_string(), stamp);
+/// Scratch state shared by the full and incremental folds. The turn that
+/// wins the context timestamp also owns its model, never the turn that set
+/// the peak. Catalog data is not evidence and must not enter this fold.
+#[derive(Clone, Debug, Default)]
+pub struct MetricContextIndex {
+    order: BTreeMap<String, (u64, usize)>,
+    pub(crate) models_without_window: BTreeMap<String, String>,
+}
+
+impl MetricContextIndex {
+    #[allow(clippy::too_many_arguments)]
+    fn record(
+        &mut self,
+        contexts: &mut BTreeMap<String, SessionContext>,
+        session_id: &str,
+        tokens: usize,
+        peak: usize,
+        snapshot: Option<&SessionContext>,
+        stamp: (u64, usize),
+        model: Option<&str>,
+    ) {
+        // Explicit unknown tokens (e.g. after compaction) supersede an old
+        // count. A legacy turn with only a peak cannot replace the owner.
+        if snapshot.is_none() && tokens == 0 && peak == 0 {
+            return;
+        }
+        let entry = contexts.entry(session_id.to_string()).or_default();
+        entry.peak = entry.peak.max(peak).max(tokens).max(snapshot.map_or(0, |c| c.peak));
+        if (snapshot.is_none() && tokens == 0)
+            || stamp < self.order.get(session_id).copied().unwrap_or_default()
+        {
+            return;
+        }
+        entry.tokens = snapshot.map_or(tokens, |c| c.tokens);
+        entry.window = snapshot.and_then(|c| c.window);
+        self.order.insert(session_id.to_string(), stamp);
+        match model.filter(|m| !m.is_empty() && entry.window.is_none()) {
+            Some(model) => {
+                if self.models_without_window.get(session_id).map(String::as_str) != Some(model) {
+                    self.models_without_window.insert(session_id.to_owned(), model.to_owned());
+                }
+            }
+            None => {
+                self.models_without_window.remove(session_id);
+            }
+        }
     }
 }
 
@@ -641,16 +657,16 @@ impl Snapshot {
     }
 
     pub fn compute_run_metrics(&self) -> RunMetrics {
-        self.fold_run_metrics(&mut BTreeMap::new())
+        self.fold_run_metrics(&mut MetricContextIndex::default())
     }
 
     pub(crate) fn rebuild_run_metrics(&mut self) {
-        let mut stamps = BTreeMap::new();
-        self.run_metrics = Some(self.fold_run_metrics(&mut stamps));
-        self.metric_context_order = Some(stamps);
+        let mut index = MetricContextIndex::default();
+        self.run_metrics = Some(self.fold_run_metrics(&mut index));
+        self.metric_context_index = Some(index);
     }
 
-    fn fold_run_metrics(&self, context_stamps: &mut BTreeMap<String, (u64, usize)>) -> RunMetrics {
+    fn fold_run_metrics(&self, index: &mut MetricContextIndex) -> RunMetrics {
         // Pi reports uncached input, cache reads, and output per assistant
         // message. Summing them yields processed-token volume across all model
         // calls, not a unique-context size; cache reads repeat the prompt.
@@ -694,9 +710,8 @@ impl Snapshot {
                         .as_deref()
                         .and_then(|value| value.parse::<u64>().ok())
                         .unwrap_or(0);
-                    record_session_context(
+                    index.record(
                         &mut session_context,
-                        context_stamps,
                         session_id,
                         metrics.context_tokens,
                         metrics.context_peak,
@@ -734,9 +749,8 @@ impl Snapshot {
                         .entry(exec.session_id.clone())
                         .or_default()
                         .accumulate(&metrics.usage);
-                    record_session_context(
+                    index.record(
                         &mut session_context,
-                        context_stamps,
                         &exec.session_id,
                         metrics.context_tokens,
                         metrics.context_peak,
@@ -792,7 +806,7 @@ impl RunMetrics {
     /// high-water marks and duration changes need the canonical ordered fold.
     pub(crate) fn advance_execution(
         &mut self,
-        stamps: &mut BTreeMap<String, (u64, usize)>,
+        index: &mut MetricContextIndex,
         position: usize,
         exec: &Execution,
         old: &ExecutionMetrics,
@@ -829,8 +843,8 @@ impl RunMetrics {
             // A new session can activate an existing warm charge. Let the full
             // fold classify it once rather than guessing its Planner ownership.
             self.session_usage.get_mut(&exec.session_id)?.accumulate(&delta);
-            record_session_context(
-                &mut self.session_context, stamps, &exec.session_id,
+            index.record(
+                &mut self.session_context, &exec.session_id,
                 new.context_tokens, new.context_peak, new.context_usage.as_ref(),
                 (exec.completed_at.unwrap_or(exec.started_at), position + 1), new.model.as_deref(),
             );

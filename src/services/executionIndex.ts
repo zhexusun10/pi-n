@@ -60,7 +60,7 @@ function record(rows: Map<string, Delivery>, key: string, event: GraphEvent, sub
   }
 }
 
-function fold(events: readonly GraphEvent[]): ExecutionEventIndex {
+function fold(events: readonly GraphEvent[], facts?: Snapshot["deliveryFacts"]): ExecutionEventIndex {
   const bySequence = new Map<number, GraphEvent>();
   const byNode = new Map<string, GraphEvent[]>();
   const owners = new Map<string, string>();
@@ -79,9 +79,10 @@ function fold(events: readonly GraphEvent[]): ExecutionEventIndex {
   const latestVersion = new Map<number, GraphEvent>();
   const versionSource = new Map<number, GraphEvent>();
   let serialImages: GraphEvent["images"];
-  function withdraw(execution: string, sequence: number, before: number) {
+  function removeSubmission(sequence: number) {
     const sent = bySequence.get(sequence);
-    if (sent?.execution_id !== execution || sent.type !== "steered" || !(sequence < before)) return;
+    if (sent?.type !== "steered" || !sent.execution_id) return;
+    const execution = sent.execution_id;
     removed.add(sequence);
     bySequence.delete(sequence);
     if (sent.request_id) {
@@ -137,16 +138,20 @@ function fold(events: readonly GraphEvent[]): ExecutionEventIndex {
       case "node_steer_status":
         if (execution && id) {
           const key = requestKey(execution, id);
-          const row = deliveries.get(key);
-          // The server has adjudicated both receipt forms. The paired
-          // sequence reference is redundant for an identified withdrawal.
-          if (row && event.status === "withdrawn") withdraw(execution, row.submission.sequence, event.sequence);
-          else record(deliveries, key, event, false);
+          if (event.status !== "withdrawn") record(deliveries, key, event, false);
+          else if (!facts) {
+            const sent = deliveries.get(key)?.submission;
+            if (sent && sent.sequence < event.sequence) removeSubmission(sent.sequence);
+          }
         }
         break;
       case "steers_withdrawn":
-        if (!execution || !Array.isArray(event.message_sequences)) break;
-        for (const sequence of event.message_sequences) withdraw(execution, sequence, event.sequence);
+        // Old sidecars have no final receipt projection. Never apply this
+        // legacy inference on top of the server's (possibly empty) decision.
+        if (facts || !execution || !Array.isArray(event.message_sequences)) break;
+        for (const sequence of event.message_sequences) {
+          if (sequence < event.sequence && bySequence.get(sequence)?.execution_id === execution) removeSubmission(sequence);
+        }
         break;
       case "execution_stop_requested":
         for (const id of event.execution_ids ?? []) {
@@ -188,6 +193,7 @@ function fold(events: readonly GraphEvent[]): ExecutionEventIndex {
     if (claim && !nodes[node]?.pendingMessages?.some(m => m.sequence === event.sequence)) return claim;
   }
 
+  if (facts) for (const sequence of facts.withdrawnSequences) removeSubmission(sequence);
   const { lookup, originalLookup } = inputs.finish(removed);
   let withdrawals: ExecutionEventIndex["withdrawals"];
   if (removed.size) {
@@ -202,8 +208,8 @@ function fold(events: readonly GraphEvent[]): ExecutionEventIndex {
     Object.freeze(visibleEvents);
     withdrawals = { removed, requests, anonymous, visibleEvents, lookup: originalLookup };
   }
-  const queueOwners = new Set<string>();
-  for (const { submission, status } of deliveries.values()) {
+  const queueOwners = new Set(facts?.queueOwners);
+  if (!facts) for (const { submission, status } of deliveries.values()) {
     if (status === "submitted" || status === "queued" || status === "unknown") queueOwners.add(submission.execution_id!);
   }
   function receiptFor(input: ChatMessage | GraphEvent) {
@@ -224,7 +230,7 @@ function fold(events: readonly GraphEvent[]): ExecutionEventIndex {
  * can bind this request to the new writer, including after a lost reply. */
 export function mergerContinuationReceipt(snapshot: Snapshot, owner: ExecutionQueue, submission: ChatMessage) {
   if (snapshot.runId !== owner.runId || !submission.steerRequestId) return;
-  const sent = indexExecutionEvents(snapshot.events).lookup(submission);
+  const sent = indexExecutionEvents(snapshot).lookup(submission);
   if (sent?.type === "merger_continued" && sent.node === owner.node &&
       sent.previous_execution_id === owner.executionId &&
       snapshot.mergers?.some(item => item.id === sent.execution_id && item.node === owner.node)) return sent;
@@ -232,8 +238,8 @@ export function mergerContinuationReceipt(snapshot: Snapshot, owner: ExecutionQu
 
 /** A replay can carry a newer current attempt. Only the submission's
  * original (Run, attempt, request) proves admission. */
-export function plannerSteerReceipt(snapshot: Pick<Snapshot, "runId" | "events"> | undefined, owner: PlannerQueue, id: string) {
-  const row = snapshot?.runId === owner.runId ? indexExecutionEvents(snapshot.events).planner.get(id) : undefined;
+export function plannerSteerReceipt(snapshot: Pick<Snapshot, "runId" | "events" | "deliveryFacts"> | undefined, owner: PlannerQueue, id: string) {
+  const row = snapshot?.runId === owner.runId ? indexExecutionEvents(snapshot).planner.get(id) : undefined;
   const match = row?.submission.planning_id === owner.planningId ? row : undefined;
   return { recorded: !!match, status: match?.status, error: match?.receipt?.error };
 }
@@ -241,17 +247,21 @@ export function plannerSteerReceipt(snapshot: Pick<Snapshot, "runId" | "events">
 // No Run or snapshot ownership: only verified immutable event histories and
 // our own projection of those histories can share a fold. Nodes and execution
 // rows change independently and never belong to the cache.
-const indexes = new WeakMap<readonly GraphEvent[], { prefix?: symbol; index: ExecutionEventIndex }>();
+const indexes = new WeakMap<readonly GraphEvent[], {
+  prefix?: symbol; facts?: Snapshot["deliveryFacts"]; index: ExecutionEventIndex;
+}>();
 
-export function indexExecutionEvents(events: readonly GraphEvent[]): ExecutionEventIndex {
+export function indexExecutionEvents(source: readonly GraphEvent[] | Pick<Snapshot, "events" | "deliveryFacts">): ExecutionEventIndex {
+  const events = "events" in source ? source.events : source;
+  const facts = "events" in source ? source.deliveryFacts : undefined;
   const prefix = verifiedEventPrefix(events);
   const cached = indexes.get(events);
-  if (cached && cached.prefix === prefix) return cached.index;
-  const index = fold(events);
+  if (cached && cached.prefix === prefix && cached.facts === facts) return cached.index;
+  const index = fold(events, facts);
   if (prefix) {
-    indexes.set(events, { prefix, index });
+    indexes.set(events, { prefix, facts, index });
     // The filtered array shares all lookups but has no more removals to apply.
-    if (index.withdrawals) indexes.set(index.visibleEvents, { index: { ...index, withdrawals: undefined } });
+    if (index.withdrawals) indexes.set(index.visibleEvents, { facts, index: { ...index, withdrawals: undefined } });
   }
   return index;
 }

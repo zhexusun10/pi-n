@@ -8,7 +8,7 @@ import {
   registerImageBlobUrl,
   unregisterImageBlobUrl,
 } from "../../services/originalImagePreview";
-import { runtimeService } from "../../services/runtime";
+import { imageApi } from "../../services/backend/images";
 import { ImageContextMenu } from "../ui/ImageContextMenu";
 import type { ContextMenuAnchor } from "../ui/context-menu";
 
@@ -61,7 +61,7 @@ export function ImagePreviewModal({
     if (!open || (!originalPath && !sessionOriginalKey)) return;
     let cancelled = false;
     let url: string | undefined;
-    void readOriginalImage({ originalPath, runId, sessionOriginalKey }, runtimeService.getAttachmentImage)
+    void readOriginalImage({ originalPath, runId, sessionOriginalKey }, imageApi.getAttachmentImage)
       .then(blob => {
         if (cancelled || !blob) return;
         url = registerImageBlobUrl(URL.createObjectURL(blob), blob);

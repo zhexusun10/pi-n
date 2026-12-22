@@ -88,7 +88,7 @@ export const GraphWorkbench: React.FC<GraphWorkbenchProps> = React.memo(function
   const composerDrafts = useMemo(() => props.composerDrafts ?? new ComposerDrafts(), [props.composerDrafts, sourceState.runId]);
   // Output-only snapshots retain the event array. Don't rebuild the filtered
   // log or its index on every byte update after the first withdrawal.
-  const index = useMemo(() => indexExecutionEvents(sourceState.events), [sourceState.events]);
+  const index = useMemo(() => indexExecutionEvents(sourceState), [sourceState.events, sourceState.deliveryFacts]);
   const withdrawals = useMemo(() => executionWithdrawals(index), [index]);
   const { events, messages: effectiveMessages } = useMemo(() => {
     const projected = projectWithdrawnSteers(sourceState, sourceMessages, withdrawals);
@@ -134,6 +134,20 @@ export const GraphWorkbench: React.FC<GraphWorkbenchProps> = React.memo(function
   if (state.runId.startsWith("pending-")) provisionalRunIdRef.current = state.runId;
   const currentRunKey = (state.runId && provisionalRunIdRef.current) || state.runId || state.originalGoal || "initial";
   const nodeView = routeType === "graph" && !!selectedNode;
+  // A revision can remove the open card while its conversation is visible.
+  // Return to Planner rather than retargeting a stale selection by name.
+  useLayoutEffect(() => {
+    if (routeType !== "graph" || !selected) return;
+    // A task selection has no Merger execution ID. If a helper now owns
+    // that card spelling, the original task is gone.
+    const retired = selectedMergerId
+      ? state.executionHistory?.retiredIds.includes(selectedMergerId) || state.supersededExecutionIds?.includes(selectedMergerId)
+      : node.isMerger;
+    if (nodeView && !retired) return;
+    setSelected("");
+    setSelectedMergerId("");
+  }, [routeType, selected, selectedMergerId, nodeView, node.isMerger, state.executionHistory, state.supersededExecutionIds,
+    setSelected, setSelectedMergerId]);
   // Route resolution and Direct selection don't change the scroller. Creating
   // a node or mounting a publication Merger's first attempt does replace it.
   const paneKey = routeType === "serial" ? "main" : routeType === "graph" && selected ? selected : "planner";

@@ -1,6 +1,7 @@
 import React from "react";
 import { createRoot } from "react-dom/client";
 import { GraphWorkbench } from "../../src/components/views/GraphWorkbench";
+import { workbenchDefaults } from "./workbench";
 import { defaultConfig, emptySnapshot, type Snapshot } from "../../src/types";
 import { tokens } from "../../src/tokens";
 import "../../src/styles.css";
@@ -12,7 +13,7 @@ const params = new URLSearchParams(location.search);
 const running = params.get("running") !== "false";
 const goal = params.get("sameGoal") === "true" ? "REPEATED INSTRUCTION" : "ORIGINAL GOAL";
 const config = { ...defaultConfig, repository: "/mock", model: "test/model" };
-const planning = { planningId: "recovery-plan", status: running ? "running" : "failed", roles: {}, createdAt: 1, runId: "recovery-run" };
+const planning = { planningId: "recovery-plan", status: running ? "running" : "failed", roles: {}, totalPlanningDuration: 0, modelDuration: 0, createdAt: 1, runId: "recovery-run" };
 const state: Snapshot = { ...emptySnapshot, runId: "recovery-run", config, planType: "graph", phase: running ? "planning" : "planning_failed",
   planningId: "recovery-plan", planning, originalGoal: goal, graph: { nodes: [], edges: [] },
   events: [
@@ -23,13 +24,12 @@ const state: Snapshot = { ...emptySnapshot, runId: "recovery-run", config, planT
     { type: "planner_steer_status", sequence: 5, timestamp: 5, planning_id: "recovery-plan", request_id: ids[1], status: "queued" },
   ],
 };
-const noop = () => {};
 createRoot(document.getElementById("root")!).render(<div style={{ height: 800, display: "flex" }}>
-  <GraphWorkbench state={state} routeType="graph" selected="" setSelected={noop} selectedMergerId="" setSelectedMergerId={noop}
-    effectiveMessages={[{ id: "initial", role: "user", text: goal }]} plannerStream={{ items: [] }}
+  <GraphWorkbench {...workbenchDefaults} state={state} routeType="graph"
+    effectiveMessages={[{ id: "initial", role: "user", text: goal }]}
     isPlanning={running} recoveredPlanning={running ? planning : undefined}
-    onSendMessage={() => false} onRequestConfirmation={noop} onControl={noop} onAddManualNode={async () => false}
-    onOpenEditor={noop} onOpenApproval={noop} onOpenFile={noop} repoInfo={null} config={config} active={false}
+    onSendMessage={() => false}
+    config={config} active={false}
     locked={false} pendingRequest={false} publishing={false} publicationFailed={false}
     nodes={[]} edges={[]} nodeTypes={{}} edgeTypes={{}} tokens={tokens} />
 </div>);

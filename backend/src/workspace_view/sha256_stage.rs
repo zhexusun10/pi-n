@@ -1,5 +1,5 @@
 //! Bounded raw-blob import for SHA-256 repositories (unsupported by libgit2).
-use super::Entry;
+use super::{Entry, SourceError};
 use crate::workspace;
 use std::{
     collections::BTreeMap,
@@ -49,7 +49,7 @@ impl Batch {
         &mut self,
         index: &mut Vec<u8>,
         import: &mut impl FnMut(&[u8]) -> Result<Vec<u8>, String>,
-    ) -> Result<(), String> {
+    ) -> Result<(), SourceError> {
         if self.pending.is_empty() {
             return Ok(());
         }
@@ -81,12 +81,12 @@ impl Batch {
     }
 }
 
-fn verify_file(display_name: &str, file: &Path, blob: &str) -> Result<(), String> {
+fn verify_file(display_name: &str, file: &Path, blob: &str) -> Result<(), SourceError> {
     let len = fs::metadata(file)
         .map_err(|e| super::map_snapshot_io_error(e, display_name))?
         .len();
     if super::file_blob(display_name, file, len)?.to_string() != blob {
-        return Err(CHANGED.into());
+        return Err(SourceError::Changed(CHANGED.into()));
     }
     Ok(())
 }
@@ -124,7 +124,7 @@ fn executable_paths(
     Ok(paths)
 }
 
-fn read_small(display_name: &str, file: &Path, blob: &str) -> Result<Option<Vec<u8>>, String> {
+fn read_small(display_name: &str, file: &Path, blob: &str) -> Result<Option<Vec<u8>>, SourceError> {
     // A growing file cannot turn a small-file batch into an unbounded read.
     let mut bytes = Vec::new();
     fs::File::open(file)
@@ -142,7 +142,7 @@ fn read_small(display_name: &str, file: &Path, blob: &str) -> Result<Option<Vec<
         .to_string()
         != blob
     {
-        return Err(CHANGED.into());
+        return Err(SourceError::Changed(CHANGED.into()));
     }
     Ok(Some(bytes))
 }
@@ -151,7 +151,7 @@ pub(super) fn stage(
     path: &Path,
     metadata: &Path,
     entries: BTreeMap<String, Entry>,
-) -> Result<(), String> {
+) -> Result<(), SourceError> {
     let args = [
         "--git-dir",
         metadata.to_str().ok_or("Invalid graph Git")?,
@@ -171,7 +171,7 @@ fn stage_with(
     metadata: &Path,
     entries: BTreeMap<String, Entry>,
     mut import: impl FnMut(&[u8]) -> Result<Vec<u8>, String>,
-) -> Result<(), String> {
+) -> Result<(), SourceError> {
     let prefix = [
         "--git-dir",
         metadata.to_str().ok_or("Invalid graph Git")?,

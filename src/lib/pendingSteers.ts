@@ -29,7 +29,7 @@ export function executionWithdrawals(source: readonly GraphEvent[] | ExecutionEv
 export type ExecutionWithdrawals = ReturnType<typeof executionWithdrawals>;
 
 export function projectWithdrawnSteers(source: Snapshot, messages: readonly ChatMessage[],
-  withdrawals = executionWithdrawals(source.events)) {
+  withdrawals = executionWithdrawals(indexExecutionEvents(source))) {
   const { visibleEvents, removed, lookup, recalled } = withdrawals;
   if (!visibleEvents || source.events === visibleEvents) return { state: source, messages };
   const retained = (recalled.size ? numberSteers(messages) : messages).flatMap(message => {

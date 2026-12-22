@@ -25,7 +25,8 @@ import {
   subscribeRuntimeEventsStatus,
   subscribeSnapshotChanges,
 } from "../src/services/runtimeEvents.ts";
-import { runtimeService } from "../src/services/runtime.ts";
+import { conversationApi } from "../src/services/backend/conversation.ts";
+import { historyApi } from "../src/services/backend/history.ts";
 import { emptySnapshot, type Snapshot, type TranscriptItem } from "../src/types.ts";
 
 const fullMarkdown = (text: string, streaming: boolean) => sanitizeHtml(marked.parse(streaming ? repairStreamingMarkdown(text) : text,
@@ -140,7 +141,7 @@ test("stale poll responses back off only their own Run and never acknowledge a n
 test("failed polls retain their base and pushes, cap retries, and ignore superseded failures", () => {
   const snapshot = { ...emptySnapshot, runId: "retry", phase: "running" };
   const store = new RunSnapshotStore(snapshot);
-  store.finishPoll(store.beginPoll("retry", 0)!, { version: "base", snapshot }, "", 0);
+  store.finishPoll(store.beginPoll("retry", 0)!, { version: "base", snapshot, activity: [] }, "", 0);
   let now = 100;
   for (const delay of [750, 1500, 3000, 6000, 8000, 8000]) {
     const ticket = store.beginPoll("retry", now)!;
@@ -157,7 +158,7 @@ test("failed polls retain their base and pushes, cap retries, and ignore superse
     now += delay;
   }
   const ticket = store.beginPoll("retry", now)!;
-  store.finishPoll(ticket, { version: "latest", snapshot }, "", now);
+  store.finishPoll(ticket, { version: "latest", snapshot, activity: [] }, "", now);
   assert.equal(store.status("retry").pending, null);
   const stale = store.beginPoll("retry", now)!;
   store.commit(snapshot);
@@ -381,12 +382,12 @@ test("only in-flight histories are deduplicated; failure and success both allow 
     return new Response(JSON.stringify(fail ? { error: "failed" } : { result: emptySnapshot }), { status: fail ? 500 : 200 });
   };
   try {
-    const first = runtimeService.history("perf-dedupe");
-    const second = runtimeService.history("perf-dedupe");
+    const first = historyApi.history("perf-dedupe");
+    const second = historyApi.history("perf-dedupe");
     assert.equal(first, second); release();
     await assert.rejects(first); assert.equal(calls, 1);
     fail = false; gate = Promise.resolve();
-    await runtimeService.history("perf-dedupe"); await runtimeService.history("perf-dedupe");
+    await historyApi.history("perf-dedupe"); await historyApi.history("perf-dedupe");
     assert.equal(calls, 3, "settled state must not be cached across actions");
   } finally { release(); globalThis.fetch = original; }
 });
@@ -401,15 +402,15 @@ test("history deduplication never crosses a mutating action or lets old cleanup 
     return new Response(JSON.stringify({ result: emptySnapshot }));
   };
   try {
-    const before = runtimeService.history("action-dedupe");
-    const action = runtimeService.control("pause", { runId: "action-dedupe" });
-    const during = runtimeService.history("action-dedupe");
+    const before = historyApi.history("action-dedupe");
+    const action = conversationApi.control("pause", { runId: "action-dedupe" });
+    const during = historyApi.history("action-dedupe");
     assert.notEqual(during, before);
     finishAction(); await action;
-    const after = runtimeService.history("action-dedupe");
+    const after = historyApi.history("action-dedupe");
     assert.notEqual(after, during);
     releases[0](); releases[1](); await before; await during;
-    assert.equal(runtimeService.history("action-dedupe"), after, "older finally handlers must leave the new request indexed");
+    assert.equal(historyApi.history("action-dedupe"), after, "older finally handlers must leave the new request indexed");
     releases[2](); await after;
   } finally { finishAction?.(); releases.forEach(release => release()); globalThis.fetch = original; }
 });

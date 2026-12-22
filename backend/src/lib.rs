@@ -18,6 +18,7 @@ pub mod api_contract {
     }
 }
 mod attachment_inputs;
+mod attachment_mentions;
 mod byte_channel;
 pub mod cleanup;
 #[cfg(test)]
@@ -30,6 +31,7 @@ pub mod compiler;
 pub mod engine;
 pub mod environment;
 mod environment_automatic;
+mod environment_contract;
 pub mod environment_discovery;
 pub mod environment_resources;
 pub mod file_changes;
@@ -59,6 +61,8 @@ pub mod sandbox;
 pub mod server;
 pub mod session_branch;
 pub mod snapshot_view;
+mod source_capture;
+mod source_error;
 mod startup;
 pub mod store;
 pub use pi_n_host::terminal;

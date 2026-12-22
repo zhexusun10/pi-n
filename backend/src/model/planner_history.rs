@@ -4,15 +4,26 @@ use super::{DeliveryHistory, Event, EventKind, Snapshot};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashMap, HashSet};
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+mod projection;
+pub(crate) use projection::{ExecutionHistoryFacts, ExecutionWindow, PlannerHistoryFacts, PlannerReplacement};
+
+#[derive(Clone, Debug, Serialize, Deserialize, ts_rs::TS)]
 pub struct PlannerPrefix {
     pub planning_id: String,
-    /// Extension-generated inline users need not have a queue receipt.
+    // Extension-generated inline users need not have a queue receipt.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
     pub request_id: Option<String>,
-    /// Exclusive byte cursor in this attempt's original planner.jsonl.
+    // Exclusive byte cursor in this attempt's original planner.jsonl.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(type = "number", optional)]
     pub end_offset: Option<u64>,
+}
+
+impl PlannerPrefix {
+    fn extent(&self) -> LogExtent<u64> {
+        self.end_offset.map_or(LogExtent::Unavailable, LogExtent::Bounded)
+    }
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -76,14 +87,16 @@ impl Snapshot {
         branch
     }
 
+    pub(crate) fn initial_conversation(&self) -> ConversationBranch {
+        ConversationBranch { executions: self.initial_executions(), ..Default::default() }
+    }
+
     // Admit before applying cuts: a duplicate after an edit must neither
     // resurrect its request nor claim the pending Planner replacement.
     pub(crate) fn prompt_submissions(&self) -> impl Iterator<Item = &Event> {
         let mut deliveries = DeliveryHistory::default();
         let mut inputs = Vec::new();
-        let mut branch = ConversationBranch {
-            executions: self.initial_executions(), ..Default::default()
-        };
+        let mut branch = self.initial_conversation();
         for event in &self.events {
             if deliveries.read(event) {
                 branch.observe(event);
@@ -133,6 +146,7 @@ struct PlannerTurn {
     sequence: i64,
     timestamp: u64,
     replacement: bool,
+    unresolved: bool,
     opening: bool,
     prompt: Option<String>,
     attempt: Option<PlannerAttempt>,
@@ -153,7 +167,7 @@ pub(crate) struct PlannerBranch {
     by_id: HashMap<String, usize>,
     removed_planning_ids: BTreeSet<String>,
     removed_input_sequences: BTreeSet<i64>,
-    prefixes: HashMap<String, LogExtent<u64>>,
+    prefixes: HashMap<String, PlannerPrefix>,
     legacy_opening: Option<i64>,
 }
 
@@ -173,7 +187,7 @@ impl PlannerBranch {
         if !self.planning_active(id) {
             return LogExtent::Unavailable;
         }
-        self.prefixes.get(id).copied().unwrap_or(LogExtent::Complete)
+        self.prefixes.get(id).map_or(LogExtent::Complete, PlannerPrefix::extent)
     }
 
     pub(crate) fn end_offset(&self, id: &str) -> Option<u64> {
@@ -207,6 +221,7 @@ impl PlannerBranch {
         if let EventKind::PlannerConversationEdited {
             first_turn, instruction, planner_cut, old_instruction, from_message_timestamp, ..
         } = kind {
+            let mut unresolved = false;
             if let Some(cut) = planner_cut {
                 // Even an empty recorded delta is authoritative.
                 self.apply(cut);
@@ -216,9 +231,12 @@ impl PlannerBranch {
                 self.legacy_opening = Some(*sequence);
             } else if let Some(start) = self.legacy_start(old_instruction, *from_message_timestamp) {
                 self.apply(&self.suffix(start));
+            } else {
+                // Only these pre-cursor edits still need the reader's original log rows.
+                unresolved = true;
             }
             self.turns.push(PlannerTurn {
-                sequence: *sequence, timestamp: *timestamp, replacement: true, opening: *first_turn,
+                sequence: *sequence, timestamp: *timestamp, replacement: true, unresolved, opening: *first_turn,
                 prompt: (!*first_turn).then(|| instruction.clone()), attempt: None,
             });
             return;
@@ -237,7 +255,7 @@ impl PlannerBranch {
         } else {
             if review || !self.turns.last().is_some_and(|t| t.attempt.is_none() && self.input_active(t.sequence)) {
                 self.turns.push(PlannerTurn {
-                    sequence: *sequence, timestamp: *timestamp, replacement: false, opening: false,
+                    sequence: *sequence, timestamp: *timestamp, replacement: false, unresolved: false, opening: false,
                     prompt: None, attempt: None,
                 });
             }
@@ -301,9 +319,8 @@ impl PlannerBranch {
         self.removed_input_sequences.extend(&cut.removed_input_sequences);
         if let Some(prefix) = &cut.prefix {
             let id = &prefix.planning_id;
-            if self.planning_active(id) {
-                let next = prefix.end_offset.map_or(LogExtent::Unavailable, LogExtent::Bounded);
-                self.prefixes.insert(id.clone(), self.extent(id).min(next));
+            if prefix.extent() < self.extent(id) {
+                self.prefixes.insert(id.clone(), prefix.clone());
             }
         }
     }
@@ -381,7 +398,7 @@ impl PlannerBranch {
 fn legacy_prompt(mut text: &str) -> &str {
     loop {
         text = text.trim();
-        let body = crate::attachment_inputs::strip_leading_managed_mentions(text);
+        let body = crate::attachment_mentions::strip_leading_managed_mentions(text);
         if body.len() < text.len() {
             text = body;
             continue;
@@ -399,6 +416,7 @@ fn legacy_prompt(mut text: &str) -> &str {
 /// An execution can be superseded as runnable work and still own part of
 /// the conversation. The byte end, Pi entry end and receipt set travel together.
 struct ExecutionPrefix {
+    edit_sequence: i64,
     extent: LogExtent<usize>,
     entry_end: Option<usize>,
     before: i64,
@@ -408,10 +426,12 @@ struct ExecutionPrefix {
 #[derive(Default)]
 struct NodeHistory {
     attempts: Vec<String>,
+    // Composition attempts belong to this graph input, not to a task
+    // literally named "merge:<id>" or to the publication Merger.
+    mergers: Vec<String>,
     inputs: Vec<i64>,
     // Only pending messages and explicit claims cross a revision boundary.
     reset: i64,
-    reclaimed: HashSet<i64>,
 }
 
 #[derive(Default)]
@@ -420,6 +440,8 @@ pub(crate) struct ExecutionBranch {
     order: HashMap<String, Option<i64>>,
     nodes: HashMap<String, NodeHistory>,
     prefixes: HashMap<String, ExecutionPrefix>,
+    // A later cut can retire the attempt that claimed a queued message.
+    claims: HashMap<i64, Vec<i64>>,
 }
 
 impl ExecutionBranch {
@@ -436,15 +458,25 @@ impl ExecutionBranch {
                     self.reset(&execution.node, sequence);
                 }
                 self.start(&execution.node, &execution.id, sequence);
-                if let Some(claims) = message_sequences {
-                    let history = self.nodes.get_mut(&execution.node).unwrap();
-                    history.reclaimed.extend(claims.iter().copied().filter(|&seq| seq < history.reset));
+                if let Some(claims) = message_sequences.as_ref().filter(|ids| !ids.is_empty()) {
+                    self.claims.insert(sequence, claims.clone());
                 }
             }
             EventKind::MergerStarted { execution } => {
                 self.order.insert(execution.id.clone(), Some(sequence));
+                if let Some(target) = execution.node.strip_prefix("merge:") {
+                    self.nodes
+                        .entry(target.into())
+                        .or_default()
+                        .mergers
+                        .push(execution.id.clone());
+                }
             }
-            EventKind::NodeMessaged { node, .. } | EventKind::Invalidated { target: node, human: true, .. } => {
+            // Pre-cursor edits can retain earlier anonymous *event text*.
+            // Tagged Steers always need the receipt index or actual log rows.
+            EventKind::Steered { node, request_id: None, .. }
+            | EventKind::NodeMessaged { node, .. }
+            | EventKind::Invalidated { target: node, human: true, .. } => {
                 self.nodes.entry(node.clone()).or_default().inputs.push(sequence);
             }
             EventKind::ConversationEdited {
@@ -478,13 +510,24 @@ impl ExecutionBranch {
                 } else {
                     from_output_offset.map_or(LogExtent::Unavailable, LogExtent::Bounded)
                 };
-                let previous = self.prefixes.get(from_execution_id);
-                if previous.is_some_and(|p| p.extent < extent) {
-                    return;
-                }
+                // A known empty prefix rules out even anonymous event text.
+                // Keep that decision when a missing cursor precedes or follows
+                // it, without granting any bytes or changing the Pi entry end.
+                let empty = extent == LogExtent::Bounded(0);
+                let previous = match self.prefixes.get_mut(from_execution_id) {
+                    Some(p) if p.extent < extent => {
+                        if empty {
+                            p.steers = Some(HashSet::new());
+                        }
+                        return;
+                    }
+                    Some(p) => Some(&*p),
+                    None => None,
+                };
                 let before = previous.map_or(sequence, |p| p.before);
                 let prior = previous.and_then(|p| p.steers.as_ref());
                 let steers = match retained_steer_sequences {
+                    _ if empty => Some(HashSet::new()),
                     Some(ids) => Some(ids.iter().copied().filter(|id| {
                         *id < before && prior.is_none_or(|set| set.contains(id))
                     }).collect()),
@@ -494,7 +537,7 @@ impl ExecutionBranch {
                 let entry_end = previous.and_then(|p| p.entry_end).into_iter()
                     .chain(session_cut.map(|cut| cut.entry_index)).min();
                 self.prefixes.insert(from_execution_id.clone(), ExecutionPrefix {
-                    extent, before, steers, entry_end,
+                    edit_sequence: sequence, extent, before, steers, entry_end,
                 });
             }
             EventKind::GraphRevised { graph, invalidated, .. } => {
@@ -524,7 +567,16 @@ impl ExecutionBranch {
         self.retire(node, None);
         if let Some(history) = self.nodes.get_mut(node) {
             history.reset = sequence;
-            history.reclaimed.clear();
+        }
+    }
+
+    // A new Pi session alone need not replace the graph inputs: a node
+    // can start fresh after its Merger has repaired the workspace.
+    fn retire_mergers(&mut self, node: &str) {
+        if let Some(history) = self.nodes.get_mut(node) {
+            for id in history.mergers.drain(..) {
+                self.order.insert(id, None);
+            }
         }
     }
 
@@ -533,12 +585,14 @@ impl ExecutionBranch {
         // drops the entire node, even if its name is later reused.
         for node in invalidated {
             self.reset(node, sequence);
+            self.retire_mergers(node);
         }
         if let Some(graph) = graph {
             let keep: HashSet<_> = graph.nodes.iter().map(|node| node.id.as_str()).collect();
             let removed: Vec<_> = self.nodes.keys().filter(|id| !keep.contains(id.as_str())).cloned().collect();
             for node in removed {
                 self.retire(&node, None);
+                self.retire_mergers(&node);
                 self.nodes.remove(&node);
             }
         }
@@ -548,9 +602,48 @@ impl ExecutionBranch {
         self.order.get(id).copied().flatten()
     }
 
-    pub(crate) fn input_active(&self, node: &str, sequence: i64, pending: &HashSet<i64>) -> bool {
-        self.nodes.get(node).is_some_and(|history| history.inputs.binary_search(&sequence).is_ok()
-            && (sequence >= history.reset || pending.contains(&sequence) || history.reclaimed.contains(&sequence)))
+    /// Resolve after all edits. Before the first surviving dispatch (or a
+    /// reset), only an explicit claim on this branch or the node's pending
+    /// queue can keep an input. A superseded log with a cut is still an anchor.
+    pub(crate) fn visible_inputs(&self, state: &Snapshot, superseded: &HashSet<&str>) -> HashSet<i64> {
+        let mut visible = HashSet::new();
+        for (node, history) in &self.nodes {
+            let Some(&first_input) = history.inputs.first() else { continue };
+            let mut boundary = history.reset;
+            let mut claimed = HashSet::new();
+            for id in &history.attempts {
+                if superseded.contains(id.as_str()) && !self.prefixes.contains_key(id) {
+                    continue;
+                }
+                let Some(start) = self.position(id) else { continue };
+                if boundary == 0 {
+                    boundary = start;
+                }
+                if first_input >= boundary {
+                    break;
+                }
+                if let Some(ids) = self.claims.get(&start) {
+                    claimed.extend(ids.iter().copied().filter(|&seq| seq < boundary));
+                }
+            }
+            if first_input < boundary {
+                if let Some(owner) = state.nodes.get(node) {
+                    claimed.extend(owner.pending_messages.iter().map(|m| m.sequence));
+                }
+            }
+            visible.extend(history.inputs.iter().copied().filter(|seq| *seq >= boundary || claimed.contains(seq)));
+        }
+        visible
+    }
+
+    /// A historical edit without a byte cursor may keep earlier anonymous
+    /// submissions as text only. Never authorize a log read, a tagged receipt,
+    /// a publication input or a known zero-byte cut using this fallback.
+    pub(crate) fn steer_visible(&self, superseded: &HashSet<&str>, visible: &HashSet<i64>, id: &str, sequence: i64) -> bool {
+        self.steer_active(superseded, id, sequence) || self.prefixes.get(id).is_some_and(|prefix| {
+            prefix.extent == LogExtent::Unavailable && prefix.steers.is_none()
+                && sequence < prefix.before && visible.contains(&sequence)
+        })
     }
 
     pub(crate) fn extent(&self, superseded: &HashSet<&str>, id: &str) -> LogExtent<usize> {
@@ -640,9 +733,7 @@ mod tests {
                     instruction: "same".into(), images: None, receipt_in_metadata: true,
                 },
             };
-            let mut branch = PlannerBranch::default();
-            branch.observe(&send(1));
-            branch.observe(&Event {
+            let edit = Event {
                 sequence: 2, timestamp: 1, kind: EventKind::PlannerConversationEdited {
                     first_turn: true, old_instruction: "same".into(), instruction: "new".into(),
                     literal_slash: false, selected_version: None, from_message_timestamp: None,
@@ -650,13 +741,44 @@ mod tests {
                         removed_planning_ids: BTreeSet::from(["plan".into()]), ..Default::default()
                     }),
                 },
-            });
-            branch.observe(&send(3));
+            };
+            let state = Snapshot { events: vec![send(1), edit, send(3)], ..Default::default() };
+            let branch = state.planner_branch();
+            let view = crate::snapshot_view::snapshot_metadata(&state).unwrap();
+            assert_eq!(view["plannerHistory"]["removedPlanningIds"], serde_json::json!(["plan"]));
+            assert_eq!(view["plannerHistory"]["removedInputSequences"],
+                if legacy { serde_json::json!([1]) } else { serde_json::json!([1, 3]) });
             assert!(!branch.input_active(1));
             assert_eq!(branch.input_active(3), legacy);
             assert!(!branch.planning_active("plan"));
             assert_eq!(branch.extent("plan"), LogExtent::Unavailable);
         }
+    }
+
+    #[test]
+    fn retiring_a_replacement_preserves_the_legacy_cut_in_the_earlier_log() {
+        let plan = |id: &str| EventKind::PlannerTurnAborted {
+            planning: crate::model::PlanningSummary { planning_id: id.into(), ..Default::default() },
+        };
+        let edit = |old: &str, next: &str, planner_cut| EventKind::PlannerConversationEdited {
+            literal_slash: false, first_turn: false, selected_version: None,
+            old_instruction: old.into(), instruction: next.into(),
+            from_message_timestamp: None, from_occurrence: None, planner_cut,
+        };
+        let events = [
+            plan("first"), edit("inline", "intermediate", None), plan("middle"),
+            edit("intermediate", "inline", Some(PlannerCut {
+                removed_planning_ids: BTreeSet::from(["middle".into()]),
+                removed_input_sequences: BTreeSet::from([2]), ..Default::default()
+            })),
+            plan("new"),
+        ].into_iter().enumerate().map(|(i, kind)| Event { sequence: i as i64 + 1, timestamp: 1, kind }).collect();
+        let state = Snapshot { events, ..Default::default() };
+        let view = crate::snapshot_view::snapshot_metadata(&state).unwrap();
+        let history = &view["plannerHistory"];
+        assert_eq!(history["removedInputSequences"], serde_json::json!([2]));
+        assert_eq!(history["replacements"], serde_json::json!([{"sequence":4,"planningId":"new"}]));
+        assert_eq!(history["unresolvedEdits"], serde_json::json!([2]));
     }
 
     #[test]

@@ -889,7 +889,7 @@ fn load_run_search_data(
         })
     }).peekable();
     let mergers: HashSet<_> = state.mergers.iter().map(|e| e.id.as_str()).collect();
-    let pending = state.nodes.values().flat_map(|n| n.pending_messages.iter().map(|m| m.sequence)).collect();
+    let visible = execution_branch.visible_inputs(&state, &superseded);
     for cand in candidates {
         while let Some((_, prompt)) = prompts.next_if(|(seq, _)| *seq <= cand.sequence) {
             user_messages.push(prompt);
@@ -898,9 +898,9 @@ fn load_run_search_data(
             continue;
         }
         let active = if let Some(id) = &cand.execution_id {
-            execution_branch.steer_active(&superseded, id, cand.sequence)
-        } else if let Some(node) = &cand.node {
-            execution_branch.input_active(node, cand.sequence, &pending)
+            execution_branch.steer_visible(&superseded, &visible, id, cand.sequence)
+        } else if cand.node.is_some() {
+            visible.contains(&cand.sequence)
         } else {
             planner_branch.input_active(cand.sequence)
         };
@@ -1363,12 +1363,12 @@ fn clean_user_message(raw: &str) -> String {
             tail.trim_start_matches([' ', '\t', '\r', '\n'])
         } else {
             let boundary = out.is_empty() || out.ends_with(char::is_whitespace);
-            let Some(consumed) = boundary.then(|| match_managed_attachment_mention(rest)).flatten() else {
+            let Some((_, tail)) = boundary.then(|| crate::attachment_mentions::managed_mention(rest)).flatten() else {
                 out.push('@');
                 start = pos + 1;
                 continue;
             };
-            rest[consumed..].trim_start_matches([' ', '\t'])
+            tail.trim_start_matches([' ', '\t'])
         };
         start = text.len() - tail.len();
         if start > file {
@@ -1377,67 +1377,6 @@ fn clean_user_message(raw: &str) -> String {
     }
     let trimmed = out.trim();
     if trimmed.len() == out.len() { out } else { trimmed.to_owned() }
-}
-
-fn match_managed_attachment_mention(text: &str) -> Option<usize> {
-    let after_at = text.strip_prefix('@')?;
-    let (path, consumed) = if let Some(quoted) = after_at.strip_prefix('"') {
-        let mut escaped = false;
-        let mut end = None;
-        for (idx, ch) in quoted.char_indices() {
-            if escaped {
-                escaped = false;
-                continue;
-            }
-            if ch == '\\' {
-                escaped = true;
-            } else if ch == '"' {
-                end = Some(idx);
-                break;
-            } else if ch == '\n' || ch == '\r' {
-                return None;
-            }
-        }
-        let end = end?;
-        (&quoted[..end], 1 + 1 + end + 1)
-    } else {
-        let end = after_at
-            .find(char::is_whitespace)
-            .unwrap_or(after_at.len());
-        (&after_at[..end], 1 + end)
-    };
-    if is_managed_attachment_path(path) {
-        Some(consumed)
-    } else {
-        None
-    }
-}
-
-fn is_managed_attachment_path(path: &str) -> bool {
-    let normalized = path.replace('\\', "/");
-    let Some((_, after_marker)) = normalized.split_once("/attachment-inputs/") else {
-        return false;
-    };
-    let mut segments = after_marker.split('/');
-    let Some(first) = segments.next() else {
-        return false;
-    };
-    let Some(second) = segments.next() else {
-        return false;
-    };
-    if uuid::Uuid::parse_str(first).is_err() {
-        return false;
-    }
-    match segments.next() {
-        None => !second.is_empty() && second != "." && second != "..",
-        Some(filename) => {
-            segments.next().is_none()
-                && uuid::Uuid::parse_str(second).is_ok()
-                && !filename.is_empty()
-                && filename != "."
-                && filename != ".."
-        }
-    }
 }
 
 fn normalize_whitespace(text: &str) -> String {

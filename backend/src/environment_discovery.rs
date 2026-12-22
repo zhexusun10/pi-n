@@ -18,17 +18,8 @@ use uuid::Uuid;
 
 #[path = "environment_runtime_evidence.rs"]
 mod runtime_evidence;
-pub use runtime_evidence::RuntimeEvidence;
+pub use crate::environment_contract::{AmbientEnvironmentHint, Binding, RuntimeEvidence};
 
-/// Non-owning description of an external environment actually selected by a
-/// business Bash tool. It is evidence for the next Node, never an authorization.
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct AmbientEnvironmentHint {
-    pub manager: String,
-    pub selector: String,
-    pub executable: String,
-}
 impl AmbientEnvironmentHint {
     pub(crate) fn validate(&self) -> Result<(), String> {
         if self.manager.is_empty()
@@ -44,19 +35,6 @@ impl AmbientEnvironmentHint {
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct Binding {
-    pub kind: String,
-    pub prefix: String,
-    pub abi: String,
-    /// Ownership root for `prefix`, explicit in every bound launch.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub root: Option<String>,
-    /// Bounded native files observed with the ABI proof. Required when bound.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub runtime_evidence: Option<RuntimeEvidence>,
-}
 impl Binding {
     pub(crate) fn validate(&self) -> Result<(), String> {
         environment::safe_relative(&self.prefix)?;
@@ -126,7 +104,16 @@ fn canonical(path: &Path) -> Result<PathBuf, String> {
     let canonical = crate::path_identity::actual_path(&canonical).unwrap_or(canonical);
     Ok(native::host_path(&canonical))
 }
+const OUTSIDE_WORKSPACE: &str =
+    "Environment prefix must belong to this workspace; shared host environments are not adopted";
+
 fn owned(root: &Path, prefix: &Path) -> Result<String, String> {
+    owned_relative(root, prefix)?.ok_or_else(|| OUTSIDE_WORKSPACE.into())
+}
+
+// Only a non-member may fall through to another root. Resolution and policy
+// failures are terminal, even if a path contains the non-membership diagnostic.
+fn owned_relative(root: &Path, prefix: &Path) -> Result<Option<String>, String> {
     let root = canonical(root)?;
     let prefix = if prefix.is_absolute() {
         prefix.to_path_buf()
@@ -136,7 +123,7 @@ fn owned(root: &Path, prefix: &Path) -> Result<String, String> {
             .join(prefix)
     };
     let prefix = native::host_path(&prefix);
-    let relative = prefix
+    let Some(relative) = prefix
         .strip_prefix(&root)
         .ok()
         .or_else(|| {
@@ -153,7 +140,9 @@ fn owned(root: &Path, prefix: &Path) -> Result<String, String> {
                 .and_then(|alias| prefix.strip_prefix(alias).ok())
         })
         .filter(|relative| !relative.as_os_str().is_empty())
-        .ok_or("Environment prefix must belong to this workspace; shared host environments are not adopted")?;
+    else {
+        return Ok(None);
+    };
     let name = text(relative);
     environment::safe_relative(&name)?;
     real_child_path(&root, &root.join(relative), false)?;
@@ -180,7 +169,7 @@ fn owned(root: &Path, prefix: &Path) -> Result<String, String> {
     {
         return Err("Environment prefix overlaps Runtime/engine state or excluded caches".into());
     }
-    Ok(name)
+    Ok(Some(name))
 }
 fn roots<'a>(workspace: &'a Path, state: Option<&'a Path>) -> Vec<(&'static str, &'a Path)> {
     match state {
@@ -224,17 +213,15 @@ pub(crate) fn binding_root_label(
 /// fails ownership (excluded scope, link escape) is a policy error; a path that
 /// does not belong to a root simply continues to the next candidate.
 fn owned_any(roots: &[(&'static str, &Path)], prefix: &Path) -> Result<(String, String), String> {
-    let mut outside = None;
+    if roots.is_empty() {
+        return Err("Environment prefix has no owned root".into());
+    }
     for (label, root) in roots {
-        match owned(root, prefix) {
-            Ok(relative) => return Ok(((*label).to_string(), relative)),
-            Err(error) if error.contains("must belong to this workspace") => {
-                outside = Some(error);
-            }
-            Err(error) => return Err(error),
+        if let Some(relative) = owned_relative(root, prefix)? {
+            return Ok(((*label).to_string(), relative));
         }
     }
-    Err(outside.unwrap_or_else(|| "Environment prefix has no owned root".into()))
+    Err(OUTSIDE_WORKSPACE.into())
 }
 
 fn write(path: &Path, bytes: &[u8]) -> Result<(), String> {

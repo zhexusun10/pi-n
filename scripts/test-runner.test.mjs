@@ -1,9 +1,11 @@
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { once } from 'node:events';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { PassThrough } from 'node:stream';
+import { pathToFileURL } from 'node:url';
 import test from 'node:test';
 import { watchLibtestProgress } from './cargo.mjs';
 import { checkInventory, root, runSteps, sanitizedTestEnv } from './test.mjs';
@@ -40,7 +42,7 @@ test('every script test has an executable suite and every suite has an npm entry
 
 test('production acceptance suites share one Cargo build without fixture features', () => {
   const build = ['scripts/cargo.mjs', 'build', '--manifest-path', 'backend/Cargo.toml', '--bin', 'pi-n'];
-  for (const suite of ['hardening', 'extensions', 'prewarm', 'merger', 'windows-native',
+  for (const suite of ['hardening', 'extensions', 'bindings', 'prewarm', 'merger', 'windows-native',
     'macos-browser', 'graph-workspace', 'acp-compile']) {
     const builds = suiteSteps(suite).filter(([runner, cmd]) => runner === 'scripts/cargo.mjs' && cmd === 'build');
     assert.deepEqual(builds, [build], suite);
@@ -136,6 +138,23 @@ test('inventory is read-only and detects unregistered tests, including nested fi
   assert.throws(f.check, /Tests without a suite:\nscripts\/nested\/two.test.ts/);
   f.catalog.small.steps[0].push('scripts/nested/two.test.ts');
   assert.deepEqual(f.check(), { suites: 1, tests: 2 });
+});
+
+test('inventory catches JS and TS variants and refuses implicit Node test discovery', t => {
+  const f = inventoryFixture(t);
+  for (const name of ['two.test.js', 'three.test.cjs', 'four.spec.mts', 'five.test.tsx']) {
+    const path = `scripts/${name}`;
+    writeFileSync(join(f.directory, path), 'throw new Error("inventory must not load test code")');
+    assert.throws(f.check, /Tests without a suite/);
+    f.catalog.small.steps[0].push(path);
+  }
+  assert.deepEqual(f.check(), { suites: 1, tests: 5 });
+  for (const args of [['--test'], ['--import', 'tsx', '--test'], ['scripts/node-ts.mjs', '--test'],
+    ['scripts/run-ui-tests.mjs', '--test-concurrency=3']]) {
+    f.catalog.small.steps.push(args);
+    assert.throws(f.check, /No explicit test files in test:small/);
+    f.catalog.small.steps.pop();
+  }
 });
 
 test('inventory rejects missing files, duplicate execution and broken npm wiring', t => {
@@ -306,21 +325,34 @@ writeFileSync(${JSON.stringify(readyFile)}, 'ready');
 `);
   const env = { ...process.env, PI_N_TEST_BROWSER_WS_ENDPOINT: 'ws://127.0.0.1:1/unused' };
   delete env.NODE_TEST_CONTEXT;
-  const runner = spawn(process.execPath, [join(root, 'scripts/run-ui-tests.mjs'), fakeTest], {
-    env,
-    stdio: 'ignore',
+  // Reproduce the transient macOS group-probe error on any POSIX runner.
+  // Only preload in the supervisor; neither the worker nor real signals are mocked.
+  const preload = join(dir, 'probe.mjs');
+  writeFileSync(preload, `
+const kill = process.kill;
+process.kill = function (pid, signal) {
+  if (pid < 0 && signal === 0) {
+    process.kill = kill;
+    throw Object.assign(new Error('group still exiting'), { code: 'EPERM' });
+  }
+  return kill.call(this, pid, signal);
+};
+`);
+  const runner = spawn(process.execPath, ['--import', pathToFileURL(preload).href, join(root, 'scripts/run-ui-tests.mjs'), fakeTest], {
+    env, stdio: ['ignore', 'ignore', 'pipe'],
   });
+  let stderr = '';
+  runner.stderr.setEncoding('utf8').on('data', chunk => { stderr += chunk; });
   const deadline = Date.now() + 10000;
   while (!existsSync(readyFile) && Date.now() < deadline) {
-    assert.equal(runner.exitCode, null, 'runner exited before test started');
+    assert.equal(runner.exitCode, null, stderr || 'runner exited before test started');
     await new Promise(resolve => setTimeout(resolve, 25));
   }
   assert.ok(existsSync(readyFile), 'fake UI test never started');
+  // A worker can inherit stderr. Check the supervisor's exit, not the last pipe closing.
+  const exited = once(runner, 'exit');
   runner.kill('SIGTERM');
-  const [code] = await new Promise((resolve, reject) => {
-    runner.once('error', reject);
-    runner.once('close', (exitCode, signal) => resolve([exitCode, signal]));
-  });
-  assert.equal(code, 143);
+  const [code] = await exited;
+  assert.equal(code, 143, stderr);
   assert.equal(readFileSync(cleanedFile, 'utf8'), 'ok');
 });

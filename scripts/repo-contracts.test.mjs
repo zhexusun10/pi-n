@@ -6,7 +6,7 @@ import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import {
   analyzeModules, bindings, browserEdgeChanges, browserPortViolations, changeBreadth, deliverySites,
-  piReferences, production, reachable, sourceFiles, sourceModules,
+  piReferences, production, reachable, replayImports, sourceFiles, sourceModules,
 } from './architecture-metrics.mjs';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
@@ -41,9 +41,83 @@ test('architecture boundaries keep domain code independent of HTTP, React views 
   assert.deepEqual(violations, [], 'See docs/architecture/runtime.md before introducing a reverse dependency');
 });
 
+test('graph compilation and source capture have no reverse dependency on Run orchestration', () => {
+  for (const file of sourceFiles('backend/src', ['.rs'])) {
+    if (!production(file)) continue;
+    const name = file.slice('backend/src/'.length);
+    if (!/^(?:compiler|engine|graph_merge|source_capture|source_error|workspace)(?:\/|\.rs$)/.test(name)) continue;
+    const source = readFileSync(join(root, file), 'utf8');
+    const excludes = /^(?:compiler|source_capture|source_error)[./]/.test(name)
+      ? ['engine', 'graph_merge', 'model', 'runtime', 'store', 'workspace']
+      : ['runtime'];
+    for (const layer of excludes) {
+      const reference = new RegExp(String.raw`\b(?:crate|super)\s*::\s*${layer}\b|\buse\s+(?:crate|super)::\{[^;]*\b${layer}\b`);
+      assert.doesNotMatch(source, reference, file + ' imports ' + layer);
+    }
+  }
+});
+
+test('Run replay depends on data contracts and graph/path rules, not storage, host admission or a catalog', () => {
+  const imports = replayImports();
+  const leaves = ['attachment_mentions', 'compiler', 'environment_contract', 'path_identity'];
+  for (const leaf of leaves) assert.deepEqual(imports[leaf], [], leaf + ' reaches another backend subsystem');
+  assert.deepEqual(imports.model.filter(name => !leaves.includes(name)), []);
+  // Detect newly introduced dependencies in grouped imports and skip inline
+  // test setup, including tests that exercise the browser projection.
+  const example = new Map([['backend/src/model/metrics.rs', `
+    use crate::{model::{A, B}, native::host, store};
+    fn fold() { crate::model_window::context_window("test"); }
+    #[cfg(test)]
+    mod tests {
+        use crate::snapshot_view::*;
+    }
+  `]]);
+  assert.deepEqual(replayImports(example).model, ['model_window', 'native', 'store']);
+});
+
 function assertBrowserBoundaries(files) {
   assert.deepEqual(browserPortViolations(files), []);
 }
+
+test('conversation actions, edits and Planner recovery use injected ports, not the runtime facade', () => {
+  const { edges } = analyzeModules(allModules());
+  for (const path of ['features/conversation/useMessageActions', 'hooks/useConversationEdits',
+    'features/planner/usePlannerSession', 'hooks/useStartupPlannerRecovery', 'services/conversationCommands',
+    'features/planner/useGraphActions', 'hooks/usePlannerLifecycle', 'services/completionNotifications',
+    'hooks/useRunForeground', 'features/conversation/useRunReceipts',
+    'features/conversation/application/foreground', 'features/conversation/application/runPublication']) {
+    const entry = 'src/' + path + '.ts';
+    const dependencies = reachable(edges, entry);
+    assert.deepEqual([...dependencies].filter(file => file.startsWith('src/services/backend/')), [], entry);
+    for (const service of ['runtime', 'apiClient', 'apiBase', 'planningStream', 'planningTransport']) {
+      assert.ok(!dependencies.has('src/services/' + service + '.ts'), entry + ' reaches ' + service);
+    }
+  }
+});
+
+test('typed backend adapters keep unrelated features out of their dependency closures', () => {
+  const { edges } = analyzeModules(allModules());
+  const service = name => 'src/services/' + name + '.ts';
+  assert.ok(!edges.has(service('runtime')), 'Do not restore an aggregate service facade');
+  for (const entry of edges.keys()) {
+    if (!entry.startsWith('src/services/backend/')) continue;
+    const loaded = reachable(edges, entry);
+    for (const [owner, dependencies] of [
+      ['planner', ['planningTransport', 'planningStream', 'sseFrames']],
+      ['conversation', ['conversationCommands', 'runControls']],
+      ['retention', ['transcriptCache']],
+    ]) {
+      if (entry === service('backend/' + owner)) continue;
+      for (const dependency of dependencies) {
+        assert.ok(!loaded.has(service(dependency)), entry + ' reaches ' + dependency);
+      }
+    }
+  }
+  for (const name of ['ambient', 'attachments', 'catalog', 'connection', 'files', 'images', 'repositories', 'transcripts']) {
+    const entry = service('backend/' + name);
+    assert.ok(!reachable(edges, entry).has(service('snapshotDelta')), entry + ' loads snapshot policy');
+  }
+});
 
 test('browser application and views cannot load transport through helpers', () => {
   assertBrowserBoundaries(allModules());
@@ -101,7 +175,9 @@ test('browser HTTP and IPC capabilities are not view facts or service barrel exp
     export { desktop };
   `);
   check('src/services/product.ts', "import { runtimeService } from './runtime';");
-  check('src/services/planningStream.ts', "import type { postPlanningStream } from './apiClient';");
+  check('src/services/planningStream.ts', "import type { postPlanningStream } from './planningTransport';");
+  check('src/services/backend/planner.ts', "import { postPlanningStream } from '../planningTransport';");
+  check('src/services/backend/files.ts', "import { metadata } from './metadata';");
 
   for (const [entry, source] of [
     [view, "import { isTauriDesktop as desktop } from '@/services/apiBase';"],
@@ -110,6 +186,16 @@ test('browser HTTP and IPC capabilities are not view facts or service barrel exp
     ['src/lib/helper.ts', "import * as policies from '/src/services/apiContract.generated.ts?lazy';"],
     [barrel, "export { COMMAND_POLICIES as policies } from './apiContract.generated';"],
     [barrel, "const api = require('./apiBase');"],
+    [view, "import { request } from '@/services/backend/request';"],
+    [barrel, "export * from './backend/metadata';"],
+    [barrel, "export { fileApi } from './backend/files';"],
+    ['src/services/backend/catalog.ts', "import { fetchApi } from '../apiBase';"],
+    ['src/services/backend/images.ts', "import { jsonRequest } from '../apiClient';"],
+    ['src/services/backend/files.ts', "import { sendMetadata } from './metadata';"],
+    ['src/services/backend/planner.ts', "export { postPlanningStream } from '../planningTransport';"],
+    ['src/services/backend/files.ts', "export { metadata } from './metadata';"],
+    ['src/services/backend/files.ts', "import { jsonRequest } from '../apiClient';"],
+    ['src/services/planningStream.ts', "import { postPlanningStream } from './planningTransport';"],
     ['src/services/planningStream.ts', "import { postPlanningStream } from './apiClient';"],
     ['src/services/runtime.ts', "import { jsonRequest as raw } from './apiClient'; export { raw as send };"],
     ['src/services/runtime.ts', "export const client = await import('./apiClient');"],
@@ -136,7 +222,8 @@ test('passive browser ports cannot load transport or React through a helper', ()
     ]);
     const check = () => assertBrowserBoundaries(sourceModules({ snapshot }));
     check();
-    for (const port of ['apiBase', 'apiClient', 'apiContract.generated', 'runtime', 'runtimeEvents', 'planningStream', 'sseFrames']) {
+    for (const port of ['apiBase', 'apiClient', 'apiContract.generated', 'runtime', 'runtimeEvents', 'planningStream',
+      'planningTransport', 'backend/runs', 'sseFrames']) {
       snapshot.set('src/services/' + port + '.ts', '');
       snapshot.set('src/lib/helper.ts', "import('@/services/" + port + "');");
       assert.throws(check, /reaches src\/services\//, port);
@@ -183,19 +270,22 @@ test('upstream Pi SDK/CLI imports stay isolated inside the engine Pi compatibili
 function assertPiLoads(files) {
   // Review actual defining modules, not a budget that trades one private
   // import for another. The provider must not load the coding-agent barrel.
-  const shared = ['core/settings-manager'];
   const codingAgent = {
-    'engine/pi-compat.ts': [...shared, 'index', 'cli/agent-dir-arg', 'cli/setup', 'core/keybindings',
-      'core/extensions/jiti-loader', 'core/extensions/virtual-modules', 'core/mcp-servers',
-      'core/nested-tool-calls', 'core/output-guard', 'core/session-export',
-      'extensions/mcp/config', 'extensions/mcp/index'],
-    'engine/pi-provider-compat.ts': [...shared, 'core/model-config', 'core/model-resolver',
-      'core/model-runtime', 'core/prompt-templates', 'core/skills', 'utils/paths'],
+    'engine/pi-compat.ts': ['index', 'core/extensions/jiti-loader', 'core/extensions/virtual-modules',
+      'core/mcp-servers', 'core/nested-tool-calls', 'core/output-guard', 'extensions/mcp/config',
+      'extensions/mcp/index'],
+    'engine/pi-provider-compat.ts': ['core/settings-manager', 'core/model-config', 'core/model-resolver',
+      'core/model-runtime', 'core/prompt-templates', 'core/skills'],
+    'engine/pi-storage-compat.ts': ['utils/paths'],
+    'engine/pi-cli-compat.ts': ['index', 'cli/agent-dir-arg', 'cli/setup', 'core/keybindings', 'core/settings-manager'],
+    'engine/pi-history-compat.ts': ['core/session-manager', 'core/session-export'],
   };
   for (const { name, target, typeOnly } of piReferences(files)) {
     if (typeOnly) continue;
-    // Public package roots, AI API entry points and codemode/source.
-    if (/^pi\/packages\/(?:(?!coding-agent\/)[^/]+\/src\/index|ai\/src\/api\/[^/]+|codemode\/src\/source)\.ts$/.test(target)) continue;
+    if (name === 'engine/pi-compat.ts' &&
+        /^pi\/packages\/(?:(?:schema|ai|mcp)\/src\/index|ai\/src\/api\/[^/]+|codemode\/src\/source)\.ts$/.test(target)) continue;
+    if (name === 'engine/pi-session-compat.ts' && target === 'pi/packages/agent/src/index.ts') continue;
+    if (name === 'engine/pi-provider-compat.ts' && target === 'pi/packages/ai/src/index.ts') continue;
     assert.ok(codingAgent[name]?.some(path => target === 'pi/packages/coding-agent/src/' + path + '.ts'),
       'Unreviewed Pi load: ' + name + ' -> ' + target);
   }
@@ -210,11 +300,81 @@ test('Pi runtime imports stay on public entry points or reviewed binding-specifi
     /Unreviewed Pi load/);
 });
 
+// Grant individual operations, not a whole binding. In particular ACP
+// history cannot link the CLI, and extensions cannot install session hooks.
+function assertHostCapabilities(files) {
+  const grants = {
+    'engine/pi-session-compat': {
+      'engine/host-session.ts': ['bindPiQueue', 'interceptLoadout', 'piNestedTools'],
+    },
+    'engine/pi-cli-compat': {
+      'engine/entrypoint.mjs': ['resolvePiCliInput'],
+      'engine/global-extensions.ts': ['resolvePiCliInput', 'resolveInstalledPackages', 'assertCurrentPiDirectories'],
+      'engine/pi-cli-services.ts': ['resolvePiCliInput', 'assertCurrentPiDirectories', 'createCliSettings', 'linkPiCli'],
+    },
+    'engine/pi-history-compat': {
+      'engine/acp/agent.mjs': ['getHostSessionManager'],
+      'engine/acp/compile.mjs': ['getHostSessionManager'],
+      'engine/acp/v2.mjs': ['getHostSessionManager'],
+      'engine/entrypoint.mjs': ['exportPiSessionBranch'],
+      'engine/pi-cli-compat.ts': ['getHostSessionManager', 'isPiSessionFile'],
+      'engine/pi-cli-services.ts': ['claimDraft', 'getHostSessionManager'],
+    },
+    'engine/pi-host-urls': {
+      'engine/pi-history-compat.ts': ['hostSessions'],
+      'engine/pi-cli-compat.ts': ['cliLinks', 'hostPackages'],
+    },
+    'engine/pi-provider-compat': {
+      'engine/provider-host.ts': ['createPiNModelRuntime', 'getProviderDeviceId', 'getModelThinkingCapabilities'],
+      'engine/acp/catalog.mjs': ['acpDiscovery', 'getModelThinkingCapabilities'],
+      'engine/pi-cli-services.ts': ['createPiNModelRuntime'],
+    },
+    'engine/pi-storage-compat': {
+      'engine/acp/content.mjs': ['resolveToCwd'],
+      'engine/tool-registry.ts': ['normalizePath'],
+      'engine/workspace-tools.ts': ['resolveToCwd'],
+      'engine/global-extensions.ts': ['assertCurrentPiSettings'],
+      'engine/pi-history-compat.ts': ['resolveToCwd'],
+      'engine/pi-provider-compat.ts': ['guardPiSettingsStorage'],
+      'engine/pi-cli-compat.ts': ['assertCurrentPiSettings', 'guardPiSettingsStorage', 'resolveToCwd'],
+    },
+  };
+  for (const [file, refs] of files) {
+    for (const { target, names, lazyNames, typeOnly, reExport, forwarded } of refs) {
+      const owners = grants[target.replace(/\.[cm]?[jt]sx?$/, '')];
+      if (!owners || typeOnly) continue;
+      const used = names ?? lazyNames;
+      assert.ok(!reExport && !forwarded && used?.length && used.every(key => owners[file]?.includes(key)),
+        file + ' takes or forwards ' + (used ?? '*') + ' from ' + target);
+    }
+  }
+}
+
+test('host-only capabilities stay with their owners, including destructured lazy imports', () => {
+  assertHostCapabilities(allModules());
+  const check = (file, source) => assertHostCapabilities(sourceModules({ snapshot: new Map([[file, source]]) }));
+  const acp = 'engine/acp/agent.mjs';
+  check(acp, "const { getHostSessionManager: sessions } = await import('../pi-history-compat.ts');");
+  check('engine/session-owner.ts', "import type { bindPiQueue } from './pi-session-compat.ts';");
+  for (const source of [
+    "const { claimDraft: claim } = await import('../pi-history-compat.ts');",
+    "const { getHostSessionManager, ...all } = await import('../pi-history-compat.ts');",
+    "const all = await import('../pi-history-compat.ts');",
+    "export { getHostSessionManager } from '../pi-history-compat.ts';",
+    "const { getHostSessionManager: s } = await import('../pi-history-compat.ts'); export { s };",
+  ]) assert.throws(() => check(acp, source), /takes or forwards/);
+  assert.throws(() => check('engine/global-extensions.ts', "import { getHostPackageManager } from './pi-cli-compat.ts';"),
+    /takes or forwards/);
+  assert.throws(() => check('engine/pi-compat.ts', "export * from './pi-session-compat.ts';"), /takes or forwards/);
+  assert.throws(() => check('engine/session-queue.ts', "import { bindPiQueue } from './pi-session-compat';"), /takes or forwards/);
+});
+
 function assertRuntimeBoundaries({ edges, cycles }) {
   assert.deepEqual(cycles, [], 'Cyclic runtime components');
   for (const name of bindings) {
     assert.ok(edges.has(name), 'Missing compatibility binding: ' + name);
     for (const file of reachable(edges, name)) {
+      if (file === 'engine/pi-compat.ts') assert.equal(name, 'engine/pi-session-compat.ts', name + ' reaches the SDK barrel');
       if (!bindings.includes(file)) assert.match(file,
         /^engine\/(?:contracts\/|(?:agent-dir|path-identity|model-config-overlay|model-visibility)\.mjs$)/,
         'Pi binding reaches ' + file);
@@ -246,6 +406,7 @@ test('tool observers and extension adapters cannot load the host tool pipeline',
   for (const [name, allowed] of [
     ['tool-scope', observations],
     ['tool-file-evidence', observations],
+    ['nested-execution', [...observations, 'engine/tool-usage.ts']],
     ['tool-context', [...observations, 'engine/codemode-usage.ts', 'engine/tool-usage.ts']],
     ['steer-tools', ['engine/queue-access.ts']],
   ]) {
@@ -275,6 +436,7 @@ test('tool observers and extension adapters cannot load the host tool pipeline',
     }
   }
   for (const name of ['global-extensions', 'session-jobs', 'bash-timeout', 'codemode-background']) exclude(name, hooks);
+  exclude('tool-execution', bindings.map(path => path.slice('engine/'.length, -3)));
   for (const name of ['prompt-extension', 'tool-registry', 'session-owner', 'rpc-extensions', 'nested-execution']) {
     exclude(name, [...hooks, 'session-jobs', 'foreground-jobs']);
   }

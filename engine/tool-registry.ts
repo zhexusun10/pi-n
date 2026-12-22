@@ -1,10 +1,8 @@
 // Adapt only tools the host still owns. Keep live selection separate from
 // the declarations captured by a request that is already in flight.
 import { bindLoadout, removeCommand, toolDefinition } from './session-owner.ts';
-import {
-  normalizePath, type LoadoutOptions, type BashToolOptions, type ExtensionAPI,
-  type ExtensionContext, type ToolDefinition,
-} from './pi-compat.ts';
+import type { LoadoutOptions, BashToolOptions, ExtensionAPI, ExtensionContext, ToolDefinition } from './pi-compat.ts';
+import { normalizePath } from './pi-storage-compat.ts';
 import { isWorkspaceTool, markWorkspaceTool } from './tool-outcome.ts';
 
 // Pi's settings already reflect project trust. Never reopen settings by cwd.

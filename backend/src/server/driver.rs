@@ -1,6 +1,6 @@
 //! Dispatch jobs, commit worker output and drive publication.
 use super::*;
-use crate::runtime::DispatchMode;
+use crate::runtime::{DispatchMode, NodeResult};
 
 #[cfg(test)]
 mod tests;
@@ -12,7 +12,7 @@ pub(super) use output::OutputMessage;
 pub(super) use output::{output_channel, persist_outputs};
 
 enum DriverCompletion {
-    Node(Box<Execution>, Result<(String, String), String>),
+    Node(Box<Execution>, NodeResult),
     Publication(Result<(), String>),
     Preflight(Result<Box<crate::runtime::BatchPreflight>, String>),
 }
@@ -78,7 +78,7 @@ pub(super) fn drive_locked(service: &Arc<Service>, runtime: std::sync::MutexGuar
                     let acquired = std::time::Instant::now();
                     if let Some(error) = failure.get().filter(|_| !writer_stopped) {
                         writer_stopped = true;
-                        halt = Some(error.clone());
+                        halt = Some(error.to_string());
                         // Stop only this driver's attempts, not a concurrent Planner
                         // or a sibling Run. Still drain completion and Flush replies.
                         stop.extend(runtime.state.executions.iter().filter(|e| e.status == "running")
@@ -107,7 +107,7 @@ pub(super) fn drive_locked(service: &Arc<Service>, runtime: std::sync::MutexGuar
                         .collect();
                     (jobs, runtime.root.clone(), parents, acquired)
                 };
-                if crate::runtime::trace_enabled() {
+                if crate::trace_enabled() {
                     eprintln!("[Pi^n] [Dispatch] run={run_id} lock_wait_us={} lock_hold_us={} jobs={}",
                         acquired.duration_since(waiting).as_micros(), acquired.elapsed().as_micros(), jobs.len());
                 }
@@ -288,11 +288,13 @@ pub(super) fn drive_locked(service: &Arc<Service>, runtime: std::sync::MutexGuar
                             // the source checkout, but it does not serialize sessions
                             // from different Runs or attempt to reconcile their writes.
                             crate::process_control::with_owner(&node_owner, || {
-                                crate::process_control::check_current_owner_stop()?;
-                                if let Some(error) = writer_health.get() { return Err(error.clone()); }
+                                crate::process_control::check_current_owner_stop_typed()?;
+                                if let Some(error) = writer_health.get() {
+                                    return Err(error.clone());
+                                }
                                 if let Some(baseline) = baseline {
                                     baseline.capture(&job.run_id, &job.execution, &job.config.repository, Some(&root));
-                                    crate::process_control::check_current_owner_stop()?;
+                                    crate::process_control::check_current_owner_stop_typed()?;
                                 }
                                 if job.materialize_source {
                                     materialize_job_source_in_batch(
@@ -301,7 +303,7 @@ pub(super) fn drive_locked(service: &Arc<Service>, runtime: std::sync::MutexGuar
                                         &mut job,
                                         batch_materializer.as_deref(),
                                     )?;
-                                    crate::process_control::check_current_owner_stop()?;
+                                    crate::process_control::check_current_owner_stop_typed()?;
                                 }
                                 let activity_key =
                                     format!("prepare-{}", job.execution.id);
@@ -325,7 +327,7 @@ pub(super) fn drive_locked(service: &Arc<Service>, runtime: std::sync::MutexGuar
                                         }
                                     },
                                     |head| {
-                                        crate::process_control::check_current_owner_stop()?;
+                                        crate::process_control::check_current_owner_stop_typed()?;
                                         clear_activity(&job.run_id, &activity_key);
                                         service
                                             .runtime
@@ -334,7 +336,8 @@ pub(super) fn drive_locked(service: &Arc<Service>, runtime: std::sync::MutexGuar
                                             .emit(EventKind::Prepared {
                                                 execution_id: job.execution.id.clone(),
                                                 head,
-                                            })?;
+                                            })
+                                            .map_err(|message| ExecutionFailure::new(FailureKind::Persistence, message))?;
                                         // A completed copy releases its estimate; actual
                                         // allocation (e.g. CoW) can be much smaller. Do not
                                         // wait for the entire agent turn to refill slots.
@@ -368,7 +371,7 @@ pub(super) fn drive_locked(service: &Arc<Service>, runtime: std::sync::MutexGuar
                             // Fail this node explicitly rather than leaving it running
                             // or losing the entire drive loop to a spawn panic.
                             if let Err(error) = spawn_service.commit_worker(|runtime| {
-                                runtime.finish(&execution, Err(format!("Cannot start node worker: {error}")))
+                                runtime.finish(&execution, Err(format!("Cannot start node worker: {error}").into()))
                             }) {
                                 halt.get_or_insert(error);
                             }

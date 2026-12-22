@@ -1,6 +1,5 @@
 import type { Snapshot } from "../types";
 import { getTauriInvoke, isTauriDesktop } from "./desktopPlatform";
-import { runtimeService } from "./runtime";
 
 const SEND_DESKTOP_NOTIFICATION_COMMAND = "send_desktop_notification";
 const DESKTOP_NOTIFICATION_PERMISSION_STATUS_COMMAND = "desktop_notification_permission_status";
@@ -8,7 +7,6 @@ const REQUEST_DESKTOP_NOTIFICATION_PERMISSION_COMMAND = "request_desktop_notific
 const OPEN_DESKTOP_NOTIFICATION_SETTINGS_COMMAND = "open_desktop_notification_settings";
 const TAKE_PENDING_NOTIFICATION_CLICK_COMMAND = "take_pending_notification_click";
 export const DESKTOP_NOTIFICATION_CLICKED_EVENT = "pi-n://notification-clicked";
-const NOTIFICATION_TAIL_BYTES = 64 * 1024;
 const DEFAULT_MAX_BODY_CHARS = 220;
 
 export type NotificationPermissionState = NotificationPermission | "unsupported";
@@ -65,21 +63,10 @@ function normalizeOutputChunk(chunk: FinalOutputChunk): { content: string; leadi
   return { content: chunk.content ?? "", leadingFragment: Boolean(chunk.leadingFragment) };
 }
 
-const defaultFetcher: FinalOutputFetcher = {
-  async getExecutionOutput(runId, executionId, signal) {
-    const page = await runtimeService.getExecutionOutput(runId, executionId, { kind: "tail", limit: NOTIFICATION_TAIL_BYTES }, signal);
-    return { content: page.content, leadingFragment: page.startOffset > 0 };
-  },
-  async getPlanningOutput(planningId, signal) {
-    const page = await runtimeService.getPlanningOutput(planningId, { kind: "tail", limit: NOTIFICATION_TAIL_BYTES }, signal);
-    return { content: page.content, leadingFragment: page.startOffset > 0 };
-  },
-};
-
 export async function resolveFinalAgentOutput(
   runId: string,
   snapshot: Snapshot | null,
-  fetcher: FinalOutputFetcher = defaultFetcher,
+  fetcher: FinalOutputFetcher,
   signal?: AbortSignal,
 ): Promise<string> {
   if (signal?.aborted || snapshot?.runId !== runId) return "";

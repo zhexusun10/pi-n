@@ -2,7 +2,7 @@
 
 use super::{
     inspect_scoped, is_bound, is_git_entry_name, load_ready_exclusions, mode, name, restore_entry,
-    scan, scan_with_stats_and_git_exclusions, Entry, FileStatKey, StatCutoff, View,
+    scan, scan_with_stats_and_git_exclusions, Entry, FileStatKey, SourceError, StatCutoff, View,
 };
 use crate::{native_copy, path_safety::real_child_path, workspace};
 use std::{
@@ -133,7 +133,7 @@ pub(super) fn nested_git_exclusions<'a>(
 }
 
 pub(super) fn inspect_git(project: &Path) -> Result<InspectedGit, String> {
-    inspect_git_with_stats(project, &[], None, None, None)
+    inspect_git_with_stats(project, &[], None, None, None).map_err(SourceError::into_message)
 }
 
 pub(super) fn inspect_git_with_stats(
@@ -142,7 +142,7 @@ pub(super) fn inspect_git_with_stats(
     reuse: Option<(&BTreeMap<String, Entry>, &BTreeMap<String, FileStatKey>)>,
     record_cutoff: Option<StatCutoff>,
     out_stats: Option<&mut BTreeMap<String, FileStatKey>>,
-) -> Result<InspectedGit, String> {
+) -> Result<InspectedGit, SourceError> {
     let Some((common, current, git_file, git_link)) = git_roots(project)? else {
         return Ok((None, false, false, vec![], BTreeMap::new(), vec![]));
     };
@@ -351,7 +351,7 @@ pub(super) fn inspect_git_with_stats(
                 .replace(&root, "{workspace}")
                 .into_bytes(),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => vec![],
-            Err(e) => return Err(e.to_string()),
+            Err(e) => return Err(e.to_string().into()),
         }
     } else {
         // Reference host configuration by filename, never serialize its auth
@@ -394,7 +394,7 @@ fn copy_project_git(
     target: &Path,
     git_entries: &BTreeMap<String, Entry>,
     excluded_git_dirs: &[String],
-) -> Result<(), String> {
+) -> Result<(), SourceError> {
     let (common, current, _, _) = git_roots(project)?.ok_or("Missing project Git")?;
     let is_excluded_git_dir = |base: &Path, relative: &Path| {
         excluded_git_dirs
@@ -503,7 +503,7 @@ fn copy_project_git(
             ],
         )?;
     }
-    restore_git_metadata(target, git_entries)
+    restore_git_metadata(target, git_entries).map_err(Into::into)
 }
 // Both trees are newly allocated private evidence, never source/user data.
 // Remove only leaves that the worktree-specific copy will actually replace.
@@ -551,7 +551,7 @@ pub(super) fn copy_project_repositories(
     project: &Path,
     record: &Path,
     view: &View,
-) -> Result<(), String> {
+) -> Result<(), SourceError> {
     if let Some(git_entries) = &view.git_entries {
         let excluded_git_dirs =
             nested_git_exclusions(project, view.repositories.keys().map(String::as_str))?;
@@ -701,7 +701,7 @@ pub(super) fn copy_git(
     recorded: Option<&BTreeMap<String, Entry>>,
 ) -> Result<(), String> {
     fs::create_dir(target).map_err(|e| e.to_string())?;
-    native_copy::copy_tree(source, target, git_ignored_entry)?;
+    native_copy::copy_tree(source, target, git_ignored_entry).map_err(SourceError::into_message)?;
     if let Some(entries) =
         recorded.filter(|entries| !entries.contains_key("objects/info/alternates"))
     {

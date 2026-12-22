@@ -5,7 +5,7 @@ import { BranchDivider, ExecutionEnd } from "./ReplyActions";
 import { flushSync } from "react-dom";
 import { Loader2 } from "lucide-react";
 import type { Execution, ImageAttachment } from "../types";
-import { runtimeService } from "../services/runtime";
+import { transcriptApi } from "../services/backend/transcripts";
 import { combineAbortSignals } from "../services/requestTimeout";
 import type { EditTranscriptUser } from "./TranscriptRow";
 import { VirtualizedTranscript } from "./VirtualizedTranscript";
@@ -295,7 +295,7 @@ function ExecutionHistory({
   // A page the reader has not scrolled to yet: it stays out of the layout until
   // its insertion point reaches the viewport top, so extending the history never
   // compensates the scroll position under an active gesture.
-  const pendingOlder = useRef<Awaited<ReturnType<typeof runtimeService.getExecutionOutput>> | null>(null);
+  const pendingOlder = useRef<Awaited<ReturnType<typeof transcriptApi.getExecutionOutput>> | null>(null);
   const [holdingOlder, setHoldingOlder] = useState(false);
   const commitPendingOlder = useStableCallback((fromScroll = false) => {
     const page = pendingOlder.current;
@@ -349,7 +349,7 @@ function ExecutionHistory({
     setLoadingOlder(true); setShowOlderLoading(preserveReading); setError("");
     if (preserveReading) markTranscriptPrepend(wrapperRef.current);
     try {
-      const page = await runtimeService.getExecutionOutput(runId, execution.id, {
+      const page = await transcriptApi.getExecutionOutput(runId, execution.id, {
         kind: "tail", before: before.start, limit: reservation?.bytes ?? olderLimit, endOffset, projection: beforeProj,
       }, signal);
       if (signal.aborted) return;
@@ -400,7 +400,7 @@ function ExecutionHistory({
     if (liveExpandInFlightRef.current) return liveExpandInFlightRef.current.promise;
     const abort = new AbortController();
     const signal = combineAbortSignals(abort.signal, lifetime.current);
-    const promise = runtimeService.getExecutionOutput(
+    const promise = transcriptApi.getExecutionOutput(
       runId, execution.id, { kind: "tail", limit: OLDER_TRANSCRIPT_BYTES, endOffset }, signal,
     ).then(page => {
       if (signal.aborted) return;
@@ -457,7 +457,7 @@ function ExecutionHistory({
     const prefetchLimit = prefetchProj === "cards"
       ? SUMMARY_OLDER_TRANSCRIPT_BYTES
       : OLDER_TRANSCRIPT_BYTES;
-    void runtimeService.getExecutionOutput(
+    void transcriptApi.getExecutionOutput(
       runId, execution.id, { kind: "tail", before: currentWin.end, limit: prefetchLimit, endOffset, projection: prefetchProj }, signal,
     ).then(page => {
       if (signal.aborted) return;
@@ -546,7 +546,7 @@ function ExecutionHistory({
           : (upgradingFromSummary
             ? (targetProjection === "cards" ? SUMMARY_OLDER_TRANSCRIPT_BYTES : OLDER_TRANSCRIPT_BYTES)
             : INITIAL_TRANSCRIPT_BYTES);
-        const page = await runtimeService.getExecutionOutput(runId, execution.id,
+        const page = await transcriptApi.getExecutionOutput(runId, execution.id,
           upgradeFullRange ? { kind: "full", endOffset }
             : before ? { kind: "forward", offset, endOffset, projection: targetProjection }
             : { kind: "tail", limit: initialLimit, endOffset, projection: targetProjection }, signal);
@@ -657,7 +657,7 @@ function ExecutionHistory({
     }
     for (const key of keys) hydratingKeysRef.current.add(key);
     setHydratingKeys(new Set(hydratingKeysRef.current));
-    void runtimeService.getExecutionOutput(runId, execution.id, { kind: "hydrate", ranges, endOffset }, signal)
+    void transcriptApi.getExecutionOutput(runId, execution.id, { kind: "hydrate", ranges, endOffset }, signal)
       .then(page => {
         if (signal.aborted) return;
         if (page.projection !== "hydrated") {

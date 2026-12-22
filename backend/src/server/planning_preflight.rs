@@ -45,7 +45,7 @@ pub(super) fn validate_planning_models_preflight(
     fetch_catalog: impl Fn() -> Option<serde_json::Value>,
 ) -> Result<(), String> {
     let resolved_mode = resolve_plan_mode(mode)?;
-    config.validate_model_settings()?;
+    crate::runtime::validate_run_settings(config)?;
     if config.environment.is_some() && resolved_mode != "graph" {
         return Err(
             "Managed environments require explicit Graph routing; Serial is not silently changed"

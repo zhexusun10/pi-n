@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type Dispatch, type MutableRefObject, type SetStateAction } from "react";
 import { t } from "../../../i18n";
-import { runtimeService } from "../../../services/runtime";
+import { workspaceCatalog } from "../../../services/backend/catalog";
 import { slashQuery } from "../../../services/composerCommands";
 import { startVisibilityPolling } from "../../../services/visibilityPolling";
 import type { SkillItem } from "../../../types";
@@ -80,7 +80,7 @@ export function usePromptSuggestions({
       // Wait for both reads before retrying, so one fast failure cannot
       // start overlapping workspace scans while the other read is stalled.
       const [files, skills] = await Promise.allSettled([
-        runtimeService.listFiles(repository, force), runtimeService.listSkills(repository, force),
+        workspaceCatalog.listFiles(repository, force), workspaceCatalog.listSkills(repository, force),
       ]);
       if (generation !== completionsGenerationRef.current) return false;
       if (files.status === "fulfilled") setWorkspaceFiles(files.value);

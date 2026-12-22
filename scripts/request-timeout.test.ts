@@ -2,7 +2,9 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { RequestTimeoutError, combineAbortSignals, withRequestTimeout } from "../src/services/requestTimeout.ts";
 import { createUuid } from "../src/lib/uuid.ts";
-import { runtimeService } from "../src/services/runtime.ts";
+import { fileApi } from "../src/services/backend/files.ts";
+import { historyApi } from "../src/services/backend/history.ts";
+import { settingsApi } from "../src/services/backend/settings.ts";
 import { emptySnapshot } from "../src/types.ts";
 import { emptyFileChangeSummary } from "../src/services/fileChanges.ts";
 
@@ -55,15 +57,15 @@ test("timed-out history leaves the deduplication map and bootstrap does not retr
   let calls = 0;
   globalThis.fetch = async () => { calls++; return new Promise<Response>(() => {}); };
   try {
-    const history = runtimeService.history("timeout-history");
-    assert.equal(runtimeService.history("timeout-history"), history);
+    const history = historyApi.history("timeout-history");
+    assert.equal(historyApi.history("timeout-history"), history);
     const rejected = assert.rejects(history, RequestTimeoutError);
     context.mock.timers.tick(15_000); await rejected;
     globalThis.fetch = async () => { calls++; return response(emptySnapshot); };
-    assert.deepEqual(await runtimeService.history("timeout-history"), emptySnapshot);
+    assert.deepEqual(await historyApi.history("timeout-history"), emptySnapshot);
     assert.equal(calls, 2);
     globalThis.fetch = async () => { calls++; return new Promise<Response>(() => {}); };
-    const bootstrap = runtimeService.bootstrap();
+    const bootstrap = settingsApi.bootstrap();
     const failed = assert.rejects(bootstrap, RequestTimeoutError);
     context.mock.timers.tick(15_000); await failed;
     assert.equal(calls, 3, "a deadline must not trigger three more stalled bootstrap attempts");
@@ -81,7 +83,7 @@ test("file change reads are bounded and carry an explicit empty or multi-executi
       signal = init?.signal;
       return new Promise<Response>(() => {});
     };
-    const scoped = runtimeService.getFileChanges("changes-run", ["first", "second"]);
+    const scoped = fileApi.getFileChanges("changes-run", ["first", "second"]);
     const rejected = assert.rejects(scoped, RequestTimeoutError);
     context.mock.timers.tick(15_000);
     await rejected;
@@ -94,9 +96,9 @@ test("file change reads are bounded and carry an explicit empty or multi-executi
       return response({ runId: body.runId, executionId: body.executionId ?? null,
         executionIds: body.executionIds ?? null, summary: emptyFileChangeSummary });
     };
-    await runtimeService.getFileChanges("changes-run", []);
+    await fileApi.getFileChanges("changes-run", []);
     assert.deepEqual(bodies[1].executionIds, []);
-    await runtimeService.getFileChanges("changes-run", "first");
+    await fileApi.getFileChanges("changes-run", "first");
     assert.equal(bodies[2].executionId, "first");
     assert.equal(bodies[2].executionIds, undefined);
   } finally { globalThis.fetch = original; }
@@ -106,8 +108,8 @@ test("older backends cannot leak a run aggregate into an execution scope", async
   const original = globalThis.fetch;
   try {
     globalThis.fetch = async () => response({ runId: "changes-run", executionId: null, summary: emptyFileChangeSummary });
-    await assert.rejects(runtimeService.getFileChanges("changes-run", []));
-    await assert.rejects(runtimeService.getFileChanges("changes-run", ["first"]));
+    await assert.rejects(fileApi.getFileChanges("changes-run", []));
+    await assert.rejects(fileApi.getFileChanges("changes-run", ["first"]));
   } finally { globalThis.fetch = original; }
 });
 
@@ -123,7 +125,7 @@ test("malformed file-change responses are rejected before they reach component s
       summary: { ...emptyFileChangeSummary, files: [file], totalFiles: 1, modifiedCount: 1 } }));
     for (const result of [null, {}, { runId: "changes-run", executionId: null, executionIds: null }, ...malformedFiles]) {
       globalThis.fetch = async () => response(result);
-      await assert.rejects(runtimeService.getFileChanges("changes-run"), /Invalid file changes response/);
+      await assert.rejects(fileApi.getFileChanges("changes-run"), /Invalid file changes response/);
     }
   } finally { globalThis.fetch = original; }
 });
@@ -137,7 +139,7 @@ test("settings body stalls are bounded", async context => {
       result.json = () => new Promise<never>(() => {});
       return result;
     };
-    const settings = runtimeService.saveConfig({} as never);
+    const settings = settingsApi.saveConfig({} as never);
     const rejected = assert.rejects(settings, RequestTimeoutError);
     await Promise.resolve();
     context.mock.timers.tick(15_000); await rejected;

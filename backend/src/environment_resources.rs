@@ -3,44 +3,12 @@
 use crate::{
     environment::EnvironmentConfig, native_runtime_storage, path_safety::real_child_path, workspace,
 };
-use serde::{Deserialize, Serialize};
+pub use crate::environment_contract::{Device, Resources};
 use std::{
     fs,
     path::{Path, PathBuf},
     process::Command,
 };
-
-#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct Resources {
-    /// Windows Job aggregate committed memory, not a per-process RSS estimate.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub memory_bytes: Option<u64>,
-    /// Windows Job CPU hard cap in basis points (10000 = all host CPUs).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cpu_rate: Option<u32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub device: Option<Device>,
-    /// Initialization can involve large offline packages; finite, explicit limit.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub initialize_timeout_seconds: Option<u64>,
-    /// None permits long-running result workloads until explicit cancellation.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub result_timeout_seconds: Option<u64>,
-    /// Bounded stdout/stderr retention for long native workloads.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub max_output_bytes: Option<u64>,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct Device {
-    pub backend: String,
-    /// CUDA uses exact GPU UUIDs, never host ordinals or all available devices.
-    pub ids: Vec<String>,
-    /// Existing absolute native nvidia-smi; no PATH lookup or global fallback.
-    pub probe: String,
-}
 
 impl Resources {
     pub fn validate(&self) -> Result<(), String> {
@@ -178,6 +146,20 @@ pub(crate) fn acquire(config: &EnvironmentConfig) -> Result<DeviceLease, String>
 }
 
 fn acquire_ids(parent: &Path, ids: &[String]) -> Result<DeviceLease, String> {
+    match try_acquire_ids(parent, ids)? {
+        LeaseAttempt::Acquired(lease) => Ok(lease),
+        LeaseAttempt::Busy(id) => Err(format!(
+            "Native CUDA device lease busy: {id}; retry when the current writer drains"
+        )),
+    }
+}
+
+enum LeaseAttempt {
+    Acquired(DeviceLease),
+    Busy(String),
+}
+
+fn try_acquire_ids(parent: &Path, ids: &[String]) -> Result<LeaseAttempt, String> {
     let mut keys = ids.to_vec();
     keys.sort();
     let mut files = Vec::new();
@@ -187,12 +169,12 @@ fn acquire_ids(parent: &Path, ids: &[String]) -> Result<DeviceLease, String> {
         }
         let path = parent.join(format!("cuda-{}.lock", id.to_ascii_lowercase()));
         real_child_path(parent, &path, true)?;
-        let file = native_runtime_storage::lock_file(&path, false)?.ok_or_else(|| {
-            format!("Native CUDA device lease busy: {id}; retry when the current writer drains")
-        })?;
+        let Some(file) = native_runtime_storage::lock_file(&path, false)? else {
+            return Ok(LeaseAttempt::Busy(id));
+        };
         files.push(file);
     }
-    Ok(DeviceLease { _files: files })
+    Ok(LeaseAttempt::Acquired(DeviceLease { _files: files }))
 }
 
 pub(crate) fn bind(command: &mut Command, config: &EnvironmentConfig) -> Result<(), String> {
@@ -238,11 +220,12 @@ mod tests {
     fn acquire_released(root: &Path, ids: &[String]) -> DeviceLease {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         loop {
-            match acquire_ids(root, ids) {
-                Ok(lease) => return lease,
-                Err(error) if error.contains("busy") && std::time::Instant::now() < deadline => {
+            match try_acquire_ids(root, ids) {
+                Ok(LeaseAttempt::Acquired(lease)) => return lease,
+                Ok(LeaseAttempt::Busy(_)) if std::time::Instant::now() < deadline => {
                     std::thread::sleep(std::time::Duration::from_millis(20));
                 }
+                Ok(LeaseAttempt::Busy(id)) => panic!("Device lease was not released: {id}"),
                 Err(error) => panic!("Device leases were not released: {error}"),
             }
         }
@@ -312,7 +295,7 @@ mod tests {
         }
         let acquired = root.path().join("ready").exists();
         let busy = acquired
-            && matches!(acquire_ids(root.path(), std::slice::from_ref(&id)), Err(error) if error.contains("busy"));
+            && matches!(try_acquire_ids(root.path(), std::slice::from_ref(&id)), Ok(LeaseAttempt::Busy(key)) if key == id);
         child.kill().unwrap();
         child.wait().unwrap();
         assert!(

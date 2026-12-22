@@ -296,7 +296,7 @@ fn node_input_recovery_blocked_preparation_preserves_all_accepted_input() {
     runtime
         .finish(
             &first.execution,
-            Err("Workspace composition failed: temporary error".into()),
+            Err(ExecutionFailure::new(FailureKind::WorkspaceConflict, "Workspace composition failed: temporary error")),
         )
         .unwrap();
     runtime.jobs().unwrap();

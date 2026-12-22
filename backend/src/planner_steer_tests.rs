@@ -509,7 +509,8 @@ fn delivery_identity_sdk_branch_contract() {
     assert_eq!(retained, [follow, steer]);
     let (session, _) = session_export::main_session_file(&root, &replay).unwrap().unwrap();
     let page = get_planning_output(plan, "planner".into(), 0, false, None, Some(at), &service).unwrap();
-    let payload = json!({"ids":ids, "snapshot":replay, "log":log, "session":session, "page":page});
+    let view = crate::snapshot_view::snapshot_metadata(&replay).unwrap();
+    let payload = json!({"ids":ids, "snapshot":view, "log":log, "session":session, "page":page});
     let path = temp.path().join("replay.json");
     fs::write(&path, payload.to_string()).unwrap();
     let output = Command::new("node")

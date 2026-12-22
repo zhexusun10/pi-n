@@ -1555,6 +1555,34 @@ test("first-launch workspace discovery is asynchronous and restores the detected
   } finally { await context.close(); }
 });
 
+test("first-launch discovery retires the old picker operation without locking the new composer", { timeout: 30_000 }, async () => {
+  let discovery, picker;
+  const fresh = { ...bootstrap, config: { ...config, repository: "" }, snapshot: empty, repositoryInfo: null, conversations: [] };
+  const { context, page, errors } = await app(async (route, command, body) => {
+    if (command === "bootstrap") { await route.fulfill({ json: { result: fresh } }); return true; }
+    if (command === "detect_repository") { discovery = route; return true; }
+    if (command === "pick_repository") { picker = route; return true; }
+    if (command === "repository_status") {
+      await route.fulfill({ json: { result: { repository: body.repository, valid: true, error: null } } });
+      return true;
+    }
+    return false;
+  }, null);
+  try {
+    await until(() => !!discovery);
+    const add = page.getByRole("button", { name: "Add or open a local Git repository" });
+    await add.click();
+    await until(() => !!picker);
+    await discovery.fulfill({ json: { result: { path: "/discovered", name: "Discovered workspace" } } });
+    await page.locator(".project-workspace-item.active").waitFor();
+    await picker.fulfill({ json: { result: { supported: true, cancelled: true } } });
+    await add.and(page.locator('[aria-busy="false"]')).waitFor();
+    await page.locator(".landing-screen textarea").fill("Continue in this workspace");
+    await until(() => page.locator(".landing-screen .prompt-box-send-btn").isEnabled());
+    assert.deepEqual(errors, []);
+  } finally { await context.close(); }
+});
+
 test("first-launch discovery cannot be overwritten by an older settings response", { timeout: 30_000 }, async () => {
   let discovery, saving;
   const fresh = { ...bootstrap, config: { ...config, repository: "" }, snapshot: empty, repositoryInfo: null, conversations: [] };
@@ -2391,7 +2419,12 @@ for (const rejectResume of [false, true]) test(
       actions.push(body.action);
       if (body.action === "intervene") {
         assert.equal(body.node, "task");
-        current = { ...current, nodes: { ...current.nodes, task: { ...current.nodes.task, status: "dirty", error: null } } };
+        assert.ok(body.requestId);
+        // Runtime records the exact human intervention. A dirty node alone
+        // cannot distinguish our accepted turn from unrelated invalidation.
+        current = { ...current, nodes: { ...current.nodes, task: { ...current.nodes.task, status: "dirty", error: null } },
+          events: [...current.events, { type: "invalidated", sequence: current.events.length + 1, timestamp: Date.now(),
+            nodes: ["task"], target: "task", human: true, instruction: body.instruction, request_id: body.requestId }] };
       } else {
         assert.equal(body.action, "resume_after_intervention");
         if (rejectResume && actions.length === 2) {

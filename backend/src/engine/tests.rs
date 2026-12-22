@@ -2732,6 +2732,17 @@ fn clean_model_error_formats_json_and_plain_messages() {
 }
 
 #[test]
+fn only_the_cli_warning_for_the_bound_session_signals_blank_fallback() {
+    let warning = "Warning: No project session found with id 'x'; creating a new session with that id.";
+    assert!(session_creation_warning(warning, Some("x")));
+    assert!(session_creation_warning(&format!("\x1b[33m{warning}\x1b[39m"), Some("x")));
+    assert!(!session_creation_warning(warning, Some("other")));
+    assert!(!session_creation_warning(warning, None));
+    assert!(!session_creation_warning(&format!("ordinary error: {warning}"), Some("x")));
+    assert_eq!(provider_failure("Pi failed to resume the existing session").kind(), FailureKind::Unknown);
+}
+
+#[test]
 fn failed_resume_cleans_only_new_complete_blank_sessions() {
     let temp = tempfile::tempdir().unwrap();
     let id = uuid::Uuid::new_v4().to_string();
@@ -2771,7 +2782,7 @@ fn resuming_existing_session_rejects_silent_blank_session_fallback() {
 print(f"Warning: No project session found with id 'x'; creating a new session with that id.", file=sys.stderr, flush=True)
 sys.stdin.read()
 print(json.dumps({'type':'message_end','message':{'role':'assistant','content':[{'type':'text','text':'SHOULD_SUCCEED_ON_NEW'}]}}), flush=True)
-"#,
+"#.replace("id 'x'", &format!("id '{session_id}'")),
         )
         .unwrap();
     let config = Config {
@@ -2826,7 +2837,7 @@ print(json.dumps({'type':'message_end','message':{'role':'assistant','content':[
     )
     .unwrap();
     let mut output = String::new();
-    let resumed = run_pi(
+    let resumed = run_pi_scoped(
         PiRequest {
             role: PiRole::Planner,
             config: &config,
@@ -2842,10 +2853,13 @@ print(json.dumps({'type':'message_end','message':{'role':'assistant','content':[
             images: None,
         },
         |line| output.push_str(&line),
+        None,
+        None,
     )
     .unwrap_err();
+    assert_eq!(resumed.kind(), FailureKind::SessionStart);
     assert!(
-        resumed.contains("failed to resume the existing session"),
+        resumed.as_str().contains("failed to resume the existing session"),
         "{resumed}"
     );
     assert!(

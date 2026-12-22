@@ -5,7 +5,7 @@ import { utf8Bytes } from "../lib/BoundedLruCache";
 import type { ExecutionEventIndex } from "./executionIndex";
 import { plannerDeliveryVisible, plannerRowKey } from "./plannerSteers";
 import { legacyPlannerReceipts, plannerUserFrames, type LegacyPlannerReceipts } from "./plannerText";
-import { runtimeService } from "./runtime";
+import { transcriptApi } from "./backend/transcripts";
 import { cacheTranscriptWindow, composePlanningOutput, planningTranscriptCache, planningTranscriptKey, transcriptFromCache } from "./transcriptCache";
 import { normalizeTranscriptProjection, type TranscriptProjectionMode, type TranscriptWindow } from "./transcriptWindow";
 
@@ -76,7 +76,7 @@ export function planningTranscript(runId: string, ids: readonly string[], {
     const { end } = log;
     const tail = offset === undefined || end !== undefined;
     const cursor = end === undefined ? before : Math.min(before ?? end, end);
-    const page = await runtimeService.getPlanningOutput(id, tail
+    const page = await transcriptApi.getPlanningOutput(id, tail
       ? { kind: "tail", before: cursor, limit, projection } : { kind: "forward", offset, limit, projection }, signal);
     if (end === undefined) return page;
     const totalBytes = Math.min(page.totalBytes, end);
@@ -89,7 +89,7 @@ export function planningTranscript(runId: string, ids: readonly string[], {
     if (!log || log.unavailable || !ranges.length) throw new Error(t("执行记录与请求不匹配"));
     const { end } = log;
     if (end !== undefined && ranges.some(([, stop]) => stop > end)) throw new Error(t("执行记录与请求不匹配"));
-    const page = await runtimeService.getPlanningOutput(id, { kind: "hydrate", ranges }, signal);
+    const page = await transcriptApi.getPlanningOutput(id, { kind: "hydrate", ranges }, signal);
     if (end !== undefined && page.nextOffset > end) throw new Error(t("执行记录与请求不匹配"));
     return page;
   }

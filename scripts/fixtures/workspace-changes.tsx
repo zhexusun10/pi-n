@@ -1,6 +1,8 @@
 import React, { useState } from "react";
 import { createRoot } from "react-dom/client";
 import { GraphWorkbench } from "../../src/components/views/GraphWorkbench";
+import { executionFixture } from "./execution";
+import { workbenchDefaults } from "./workbench";
 import { fixtureFileChangeSummary } from "./current-api.mjs";
 import { defaultConfig, emptySnapshot, publicationMergerCardId, type Execution, type FileChangeItem, type OpenWorkspaceFileRequest, type Snapshot } from "../../src/types";
 import { tokens } from "../../src/tokens";
@@ -8,7 +10,6 @@ import "../../src/styles.css";
 import "../../src/styles-workbench.css";
 import "../../src/styles-planning.css";
 
-const noop = () => {};
 const config = { ...defaultConfig, repository: "/project", model: "test/model" };
 const files: FileChangeItem[] = [
   { path: "src/components/Button.tsx", status: "modified", additions: 2, deletions: 1, source: "edit", nodes: ["worker"] },
@@ -145,13 +146,12 @@ function Fixture() {
   const cardsMode = params.get("cards") === "1";
   const outputText = params.has("bytes") ? "" : cardsMode ? cardsConversationOutput : params.get("long") === "1" ? longConversationOutput
     : JSON.stringify({ type: "message_end", message: { role: "assistant", content: [{ type: "text", text: "The implementation is ready for review." }] } }) + "\n";
-  const execution: Execution = {
+  const execution = executionFixture({
     id: "execution", node: "worker", revision: 0, attempt: 1,
     sessionId: "session", worktree: "/project", before: "", after: "",
     status: running ? "running" : "completed", startedAt: repeatedAttempts ? 2 : 1, completedAt: running ? null : 3,
     outputBytes: params.has("bytes") ? Number(params.get("bytes")) : new TextEncoder().encode(outputText).length,
-    output: "",
-  };
+  });
   const attempts: Execution[] = repeatedAttempts || (params.get("grow-attempts") === "1" && revision > 0)
     ? [{ ...execution, id: "execution-prior", attempt: 1, status: "completed", startedAt: 1, completedAt: 2 }, { ...execution, attempt: 2 }]
     : [execution];
@@ -172,12 +172,12 @@ function Fixture() {
   };
 
   return <div style={{ height: "100dvh", display: "flex", padding: "12px", boxSizing: "border-box" }}>
-    <GraphWorkbench state={state} routeType={mode === "serial" ? "serial" : "graph"}
+    <GraphWorkbench {...workbenchDefaults} state={state} routeType={mode === "serial" ? "serial" : "graph"}
       selected={selected} setSelected={setSelected} selectedMergerId={selectedMergerId} setSelectedMergerId={setSelectedMergerId}
       effectiveMessages={[]} isPlanning={mode === "planner" && running}
-      plannerStream={{ runId: "changes-run", items: mode === "planner" && cardsMode ? plannerItems : [] }}
-      onSendMessage={noop} onRequestConfirmation={noop} onControl={noop}
-      onOpenEditor={noop} onOpenApproval={noop} repoInfo={null} config={config}
+      plannerStream={mode === "planner" ? { ...workbenchDefaults.plannerStream, runId: state.runId,
+        stage: running ? "planning" : "completed", items: cardsMode ? plannerItems : [] } : workbenchDefaults.plannerStream}
+      config={config}
       onOpenFile={request => { openRequests.push(request); }}
       active={running} locked={false} pendingRequest={false} publishing={false} publicationFailed={false}
       nodes={[]} edges={[]} nodeTypes={{}} edgeTypes={{}} tokens={tokens} />

@@ -1,6 +1,8 @@
 use super::*;
 use crate::model::{Config, Execution, Graph, Node, PlanningSummary};
 use crate::store::Store;
+use crate::snapshot_view::snapshot_metadata;
+use serde_json::json;
 
 fn test_config(repo: &str) -> Config {
     serde_json::from_value(serde_json::json!({
@@ -865,8 +867,6 @@ fn search_respects_conversation_edited_output_prefix_and_excludes_abandoned_suff
 #[test]
 fn search_and_publication_keep_only_retained_execution_steers_after_replay() {
     use crate::server::publication_driver::merger_query;
-    use crate::snapshot_view::snapshot_metadata;
-    use serde_json::json;
     let root = tempfile::tempdir().unwrap();
     let db = root.path().join("events.sqlite");
     let store = Store::open(&db).unwrap();
@@ -1013,6 +1013,63 @@ fn search_and_publication_keep_only_retained_execution_steers_after_replay() {
     check(&state, &[], &["prior-delivery", "later-delivery", "next-delivery", "new-input"]);
     forget_search_index(&db);
     crate::store::forget_catalog(&db);
+}
+
+#[test]
+fn projected_history_keeps_only_claims_on_the_surviving_dispatch() {
+    let message = |queued| EventKind::NodeMessaged {
+        node: "task".into(), instruction: "same".into(), images: None,
+        queued, literal_slash: false, request_id: None,
+    };
+    let first = test_execution("first", "task", 1, Some(2));
+    let second = test_execution("second", "task", 3, None);
+    let start = |execution, ids| EventKind::Started {
+        execution, fresh_restart: false, message_sequences: Some(ids),
+    };
+    let events = [
+        message(false), message(true), message(true), start(first.clone(), vec![2]), start(second.clone(), vec![3]),
+    ].into_iter().enumerate().map(|(i, kind)| Event { sequence: i as i64 + 1, timestamp: 1, kind }).collect();
+    let mut state = Snapshot { events, executions: vec![first, second], ..Default::default() };
+    let removed = |s: &Snapshot| snapshot_metadata(s).unwrap()["executionHistory"]["removedInputSequences"].clone();
+    assert_eq!(removed(&state), json!([1]));
+    state.superseded_execution_ids.push("first".into());
+    assert_eq!(removed(&state), json!([1, 2]));
+    let pending = serde_json::from_value(json!({"sequence":2, "instruction":"same"})).unwrap();
+    state.nodes.entry("task".into()).or_default().pending_messages.push(pending);
+    assert_eq!(removed(&state), json!([1]), "a restored queue still owns the input");
+}
+
+#[test]
+fn projected_history_preserves_pre_cursor_anonymous_text_without_reopening_a_log() {
+    let execution = test_execution("exec", "task", 1, Some(2));
+    let steer = |request_id| EventKind::Steered {
+        execution_id: execution.id.clone(), node: "task".into(), request_id,
+        instruction: "same".into(), images: None,
+    };
+    let edit = |from_output_offset| EventKind::ConversationEdited {
+        literal_slash: false, target: "task".into(), nodes: vec!["task".into()],
+        instruction: "edited".into(), images: None, writer_execution_id: None, session_cut: None,
+        from_execution_id: execution.id.clone(), from_event_sequence: 4, from_output_offset,
+        retained_steer_sequences: None, old_instruction: "same".into(),
+        first_turn: false, selected_version: None, source_direct: false,
+    };
+    for (offset, removed) in [(None, json!([3, 4, 6])), (Some(0), json!([2, 3, 4, 6]))] {
+        let events = [
+            EventKind::Started { execution: execution.clone(), message_sequences: None, fresh_restart: false },
+            steer(None), steer(Some("request".into())), steer(None), edit(offset), steer(None),
+        ].into_iter().enumerate().map(|(i, kind)| Event { sequence: i as i64 + 1, timestamp: 1, kind }).collect();
+        let mut state = Snapshot { events, executions: vec![execution.clone()],
+            superseded_execution_ids: vec![execution.id.clone()], ..Default::default() };
+        let view = snapshot_metadata(&state).unwrap();
+        assert_eq!(view["executionHistory"]["prefixes"][0]["endOffset"], 0);
+        assert_eq!(view["executionHistory"]["removedInputSequences"], removed);
+        assert_eq!(state.prompt_submissions().count(), 0, "display text is not delivery proof");
+
+        state.events.push(Event { sequence: 7, timestamp: 1, kind: edit(offset.is_none().then_some(0)) });
+        let recut = snapshot_metadata(&state).unwrap();
+        assert_eq!(recut["executionHistory"]["removedInputSequences"], json!([2, 3, 4, 5, 6]),
+            "an explicit empty cut wins in either order");
+    }
 }
 
 #[test]

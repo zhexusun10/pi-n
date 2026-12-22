@@ -437,7 +437,7 @@ fn publication_retry_accepts_existing_merger_commit_superseding_parent_metadata(
         })
         .unwrap_err();
     assert_eq!(first_calls, 1);
-    assert!(first_err.contains("simulated interruption"), "{first_err}");
+    assert!(matches!(&first_err, SourceError::Failed(message) if message.contains("simulated interruption")), "{first_err}");
 
     // Second attempt: retry against the retained workspace whose HEAD is
     // already the sealed Merger commit descending from all parents.

@@ -132,20 +132,12 @@ export interface FileDiffRequest {
   nodes?: string[];
 }
 
-export type { Execution, Snapshot, RuntimeActivity } from "./services/apiContract.generated";
-import type { Execution, Snapshot } from "./services/apiContract.generated";
+export type { Execution, Snapshot, RuntimeActivity, PlannerPrefix } from "./services/apiContract.generated";
+import type { Execution, Snapshot, PlannerPrefix } from "./services/apiContract.generated";
 export interface ReplyCheckpoint {
   executionId?: string;
   entryId?: string;
   timestamp?: number;
-}
-
-/** The owner and exclusive UTF-8 end are independent of queue delivery.
- * An extension may add an inline user without submitting a request. */
-export interface PlannerPrefix {
-  planning_id: string;
-  request_id?: string;
-  end_offset?: number;
 }
 
 /** A durable edit removes whole attempts, individual inputs, and optionally

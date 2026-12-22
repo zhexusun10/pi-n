@@ -7,10 +7,13 @@ import { DesktopBackendError } from "../../services/apiErrors";
 import { deduceRouteType } from "../../services/executionRoute";
 import { getGitBootstrapStatus, retryGitBootstrap, type GitBootstrapStatus } from "../../services/gitBootstrap";
 import { providerAuth } from "../../services/providerAuth";
-import { runtimeService } from "../../services/runtime";
+import { connectionApi } from "../../services/backend/connection";
+import { repositoryApi } from "../../services/backend/repositories";
+import { settingsApi } from "../../services/backend/settings";
 import { snapshotBelongsToWorkspace, workspaceKey } from "../../services/workspaceConversations";
 import { emptySnapshot, type HostPreflight } from "../../types";
-import type { RunOperations } from "../conversation/useRunOperations";
+import type { RunForeground } from "../../hooks/useRunForeground";
+import type { RunContext } from "../conversation/application/runPublication";
 import type { PlannerSession } from "../planner/usePlannerSession";
 import type { Settings } from "../settings/useSettings";
 import type { WorkspaceStore } from "./workspaceStore";
@@ -19,9 +22,11 @@ function bootstrapError(error: unknown): string {
   return error instanceof DesktopBackendError ? error.message : String(error);
 }
 
-export function useWorkspaceBootstrap(workspace: WorkspaceStore, settings: Settings, operations: RunOperations,
+type BootstrapInputs = Pick<RunContext, "snapshots" | "index"> & Pick<RunForeground, "retire" | "setError">;
+
+export function useWorkspaceBootstrap(workspace: WorkspaceStore, settings: Settings, inputs: BootstrapInputs,
   planner: PlannerSession, resetSessionMessages: () => void, setIsInitialViewReady: (ready: boolean) => void) {
-  const { snapshots, index, setError, runNavigation } = operations;
+  const { snapshots, index, setError, retire } = inputs;
   const { acceptedSettingsRef, isBootstrapReady, setConfig, snapshotModelConfig } = settings;
   const { planningRecovery, setRouteType, setGoal, setSelected } = planner;
   const setState = snapshots.updateView;
@@ -29,9 +34,9 @@ export function useWorkspaceBootstrap(workspace: WorkspaceStore, settings: Setti
   const [recheckingHostPreflight, setRecheckingHostPreflight] = useState(false);
   const [gitBootstrap, setGitBootstrap] = useState<GitBootstrapStatus | null>(null);
   const desktopBackend = useSyncExternalStore(
-    runtimeService.subscribeDesktopBackendState,
-    runtimeService.getDesktopBackendState,
-    runtimeService.getDesktopBackendState,
+    connectionApi.subscribeDesktopBackendState,
+    connectionApi.getDesktopBackendState,
+    connectionApi.getDesktopBackendState,
   );
   const [isSidebarReady, setIsSidebarReady] = useState(false);
   const [supportsAmbientHooks, setSupportsAmbientHooks] = useState(false);
@@ -47,7 +52,7 @@ export function useWorkspaceBootstrap(workspace: WorkspaceStore, settings: Setti
     const scope = planningRecovery.begin();
     const acceptedAtStart = acceptedSettingsRef.current;
     const since = snapshots.capture();
-    const data = await runtimeService.bootstrap(signal);
+    const data = await settingsApi.bootstrap(signal);
     if (signal.aborted) return;
     const restoreView = planningRecovery.current(scope);
     setSupportsAmbientHooks(data.supportsAmbientHooks === true);
@@ -60,11 +65,11 @@ export function useWorkspaceBootstrap(workspace: WorkspaceStore, settings: Setti
     setError(previous => previous === t("正在加载后端设置，请稍后重试；若加载失败，请在侧边栏重试。") ? "" : previous);
 
     if (discover) {
-      void runtimeService.inspectWorkspace().then(detected => {
+      void repositoryApi.inspectWorkspace().then(detected => {
         if (!detected || signal.aborted || !planningRecovery.current(scope)) return;
         // Binding the discovered workspace supersedes operations that began
         // without one, but must not write backend defaults itself.
-        runNavigation.leave();
+        retire();
         const path = workspace.open(detected);
         settings.bindDiscovered({ ...detected, path }, next);
       }).catch(() => {});
@@ -150,7 +155,7 @@ export function useWorkspaceBootstrap(workspace: WorkspaceStore, settings: Setti
     setError("");
     // Start synchronously so the banner clears and initialize() and catalog()
     // join this same readiness attempt, outside their HTTP deadlines.
-    const retry = runtimeService.retryDesktopBackend();
+    const retry = connectionApi.retryDesktopBackend();
     if (!isBootstrapReady) {
       void retry.catch(() => {});
       await initialize();
@@ -168,7 +173,7 @@ export function useWorkspaceBootstrap(workspace: WorkspaceStore, settings: Setti
   const recheckHostPreflight = useCallback(async () => {
     setRecheckingHostPreflight(true);
     try {
-      const next = await runtimeService.hostPreflight();
+      const next = await settingsApi.hostPreflight();
       setHostPreflight(next);
     } catch (err) {
       setError(bootstrapError(err));

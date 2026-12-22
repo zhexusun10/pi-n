@@ -1,6 +1,8 @@
 import { t } from "../i18n";
 import { useEffect, useRef } from "react";
-import { runtimeService } from "../services/runtime";
+import { connectionApi } from "../services/backend/connection";
+import { runQueries } from "../services/backend/runs";
+import { notificationTails } from "../services/backend/transcripts";
 import type { RunSnapshotStore } from "../services/runSnapshotStore";
 import { isTauriDesktop } from "../services/desktopPlatform";
 import { runCompletionEvidence } from "../services/runCompletion";
@@ -48,16 +50,16 @@ export function useRunCompletionNotifications({
         const controller = new AbortController();
         pending.current.set(runId, { completion, controller });
         // A queued completion must not fetch its tail or notify through a replacement sidecar.
-        const signal = runtimeService.untilBackendChange(controller.signal);
+        const signal = connectionApi.untilBackendChange(controller.signal);
         const current = () => !signal.aborted && pending.current.get(runId)?.controller === controller &&
           !store.isDeleted(runId) && preferences.current.completionNotifications;
         void (async () => {
           try {
             const cached = store.latest(runId);
-            const fetched = cached ?? await runtimeService.snapshotForRun(runId, signal).catch(() => null);
+            const fetched = cached ?? await runQueries.snapshotForRun(runId, signal).catch(() => null);
             const snapshot = store.latest(runId) ?? fetched;
             if (!snapshot || !current() || runCompletionEvidence(snapshot)?.key !== completion) return;
-            const finalOutput = await resolveFinalAgentOutput(runId, snapshot, undefined, signal);
+            const finalOutput = await resolveFinalAgentOutput(runId, snapshot, notificationTails, signal);
             const latest = store.latest(runId) ?? snapshot;
             if (!current() || runCompletionEvidence(latest)?.key !== completion) return;
             const { activeWorkspaceKey, getRunLabel, sound } = preferences.current;

@@ -208,7 +208,7 @@ fn model_saved_during_a_composition_failure_is_applied_after_the_block() {
     runtime
         .finish(
             &job.execution,
-            Err("Workspace composition failed: unavailable".into()),
+            Err(ExecutionFailure::new(FailureKind::WorkspaceConflict, "Workspace composition failed: unavailable")),
         )
         .unwrap();
     assert_eq!(runtime.state.nodes["task"].status, "blocked");
@@ -503,7 +503,7 @@ fn blocked_composition_failure_uses_the_new_model_after_restart() {
     runtime
         .finish(
             &failed.execution,
-            Err("Workspace composition failed: unavailable".into()),
+            Err(ExecutionFailure::new(FailureKind::WorkspaceConflict, "Workspace composition failed: unavailable")),
         )
         .unwrap();
     runtime.jobs().unwrap();
@@ -578,13 +578,9 @@ fn an_upstream_block_does_not_rewrite_a_descendants_historical_override() {
     };
     let (_temp, _source, mut runtime) = setup(true, graph);
     runtime.approve().unwrap();
-    let first = runtime.jobs().unwrap().remove(0);
-    runtime
-        .finish(
-            &first.execution,
-            Ok((runtime.state.base.clone(), "done".into())),
-        )
-        .unwrap();
+    let mut first = runtime.jobs().unwrap().remove(0);
+    prepare_edit_job(&mut runtime, &mut first);
+    finish_retained_turn(&mut runtime, &first);
     let after = runtime.jobs().unwrap().remove(0);
     runtime
         .finish(&after.execution, Err("old failure".into()))
@@ -597,7 +593,7 @@ fn an_upstream_block_does_not_rewrite_a_descendants_historical_override() {
     runtime
         .emit(EventKind::Blocked {
             node: "after".into(),
-            error: "Required upstream branch failed or is blocked".into(),
+            error: ExecutionFailure::upstream_blocked(),
         })
         .unwrap();
     runtime.jobs().unwrap();
@@ -658,7 +654,7 @@ fn preparation_only_failure_is_resumable_without_a_conversation_turn() {
     runtime
         .emit(EventKind::Blocked {
             node: failed.execution.node.clone(),
-            error: "Workspace composition blocked".into(),
+            error: ExecutionFailure::new(FailureKind::WorkspaceConflict, "Workspace composition blocked"),
         })
         .unwrap();
     runtime.jobs().unwrap();
@@ -1260,7 +1256,7 @@ fn credential_failure_is_continued_without_a_synthetic_message() {
     runtime
         .finish(
             &failed.execution,
-            Err("OAuth refresh failed for openai: OpenAI OAuth token request failed (400): { \"error\": \"invalid_grant\" }".into()),
+            Err(ExecutionFailure::provider("OAuth refresh failed for openai: OpenAI OAuth token request failed (400): { \"error\": \"invalid_grant\" }".into())),
         )
         .unwrap();
     runtime.jobs().unwrap(); // The failed root blocks its dependent.
@@ -1331,7 +1327,7 @@ fn header_invalid_credentials_enable_continue_without_a_synthetic_message() {
     runtime
         .finish(
             &failed.execution,
-            Err("Cannot convert argument to a ByteString because the character at index 45 has a value of 19978 which is greater than 255.".into()),
+            Err(ExecutionFailure::provider("Cannot convert argument to a ByteString because the character at index 45 has a value of 19978 which is greater than 255.".into())),
         )
         .unwrap();
     runtime.jobs().unwrap();
@@ -1355,7 +1351,7 @@ fn provider_transport_failure_enables_continue_without_a_synthetic_message() {
     // workspace are intact, so Continue must be the manual retry path.
     record_session(&runtime, &failed.execution);
     runtime
-        .finish(&failed.execution, Err("Connection error.".into()))
+        .finish(&failed.execution, Err(ExecutionFailure::provider("Connection error.".into())))
         .unwrap();
     runtime.jobs().unwrap();
     assert_eq!(runtime.state.phase, "needs_attention");
@@ -1392,57 +1388,4 @@ fn provider_transport_failure_enables_continue_without_a_synthetic_message() {
         !runtime.state.can_resume(),
         "a queued recovery is no longer offered twice"
     );
-}
-
-#[test]
-fn transport_recovery_classification_stays_narrow() {
-    for error in [
-        "Connection error.",
-        "Connection error. This may be caused by passing an undici dispatcher",
-        "read ECONNRESET",
-        "socket hang up",
-        "fetch failed",
-        "TLS handshake failed: stream closed",
-    ] {
-        assert!(crate::model::is_transport_error(error), "{error}");
-        assert!(!crate::model::is_interrupted_error(error), "{error}");
-    }
-    for error in [
-        "Provider quota exhausted",
-        "boom",
-        "user paused",
-        "application stopped during this execution",
-        "Authentication failed",
-        "OAuth refresh failed for openai: invalid_grant",
-        "context length exceeded",
-        "context_length_exceeded",
-        "TLS handshake failed: certificate has expired",
-        "insufficient balance",
-    ] {
-        assert!(!crate::model::is_transport_error(error), "{error}");
-    }
-}
-
-#[test]
-fn credential_recovery_classification_stays_narrow() {
-    for error in [
-        "OAuth refresh failed for openai: OpenAI OAuth token request failed (400): { \"error\": \"invalid_grant\" }",
-        "OAuth refresh returned a token that expires too soon for openai",
-        "Credential store read failed for openai",
-        "API key auth failed for provider openai",
-        "Provider is not configured: openai",
-        "Cannot convert argument to a ByteString because the character at index 45 has a value of 19978 which is greater than 255.",
-    ] {
-        assert!(crate::model::is_credential_error(error), "{error}");
-        assert!(!crate::model::is_interrupted_error(error), "{error}");
-    }
-    for error in [
-        "Provider quota exhausted",
-        "Pi exited with exit code: 1",
-        "boom",
-        "user paused",
-        "application stopped during this execution",
-    ] {
-        assert!(!crate::model::is_credential_error(error), "{error}");
-    }
 }

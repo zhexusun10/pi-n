@@ -2,19 +2,30 @@ import { useEffect, useState } from "react";
 import { useStableCallback } from "../../hooks/useStableCallback";
 import { useWorkspaceTerminals } from "../../hooks/useWorkspaceTerminals";
 import { t } from "../../i18n";
-import { runtimeService } from "../../services/runtime";
+import { repositoryApi } from "../../services/backend/repositories";
+import { retentionApi } from "../../services/backend/retention";
 import { normalizeWorkspacePath, selectWorkspaceProject, workspaceKey } from "../../services/workspaceConversations";
 import { emptySnapshot, type ProjectItem } from "../../types";
 import type { ConversationSession } from "../conversation/useConversationSession";
-import type { RunOperations } from "../conversation/useRunOperations";
+import type { RunForeground } from "../../hooks/useRunForeground";
+import type { RunContext } from "../conversation/application/runPublication";
+import type { ConfirmModalState } from "../../components/modals/ConfirmModal";
+import type { RepositoryAccess } from "../../hooks/useRepositoryStatus";
 import type { PlannerSession } from "../planner/usePlannerSession";
 import type { Settings } from "../settings/useSettings";
 import type { WorkspaceStore } from "./workspaceStore";
 
-export function useWorkspaceActions(workspace: WorkspaceStore, settings: Settings, operations: RunOperations,
+interface WorkspaceInputs extends Pick<RunContext, "index" | "snapshots"> {
+  repositoryStatus: RepositoryAccess["repositoryStatus"];
+  foreground: Pick<RunForeground, "run" | "foregroundGeneration">;
+  setConfirmModal: (confirmation: ConfirmModalState) => void;
+}
+
+export function useWorkspaceActions(workspace: WorkspaceStore, settings: Settings, inputs: WorkspaceInputs,
   session: ConversationSession, planningRecovery: PlannerSession["planningRecovery"]) {
   const { config: { repository }, isBootstrapReady, selectRepository } = settings;
-  const { repositoryStatus, run, setConfirmModal, foregroundGeneration, index, snapshots } = operations;
+  const { repositoryStatus, setConfirmModal, index, snapshots } = inputs;
+  const { run, foregroundGeneration } = inputs.foreground;
   const { detachForeground, showHome, forgetRuns, clearWorkspaceDraft } = session;
   const workspaceTerminals = useWorkspaceTerminals(repository);
   const [isOpeningProject, setIsOpeningProject] = useState(false);
@@ -26,7 +37,7 @@ export function useWorkspaceActions(workspace: WorkspaceStore, settings: Setting
     return run(async () => {
       try {
         const pending = planningRecovery.capture(repository);
-        const info = await runtimeService.pickRepository();
+        const info = await repositoryApi.pickRepository();
         if (!planningRecovery.current(pending)) return;
         if (!info) {
           void planningRecovery.restore(pending, snapshots.getView());
@@ -94,7 +105,7 @@ export function useWorkspaceActions(workspace: WorkspaceStore, settings: Setting
           throw new Error(t("项目仍有正在进行的任务，请先停止并等待结束。"));
         }
         // Only the backend knows the complete set, including Runs never opened here.
-        const deleted = await runtimeService.deleteWorkspace(project.path);
+        const deleted = await retentionApi.deleteWorkspace(project.path);
         forgetRuns(new Set(deleted), key);
         clearWorkspaceDraft(project.path);
         workspaceTerminals.closeTerminalForPath(project.path);

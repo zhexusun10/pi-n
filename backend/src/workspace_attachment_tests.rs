@@ -736,11 +736,11 @@ fn graph_planner_images_persist_under_run_attachments_and_support_session_branch
     assert!(prompt.starts_with("@\""));
     assert!(prompt.ends_with(" Implement this layout"));
     assert_eq!(
-        attachment_inputs::strip_leading_managed_mentions(&prompt),
+        crate::attachment_mentions::strip_leading_managed_mentions(&prompt),
         "Implement this layout"
     );
     assert_eq!(
-        attachment_inputs::strip_leading_managed_mentions("@src/App.tsx keep this"),
+        crate::attachment_mentions::strip_leading_managed_mentions("@src/App.tsx keep this"),
         "@src/App.tsx keep this"
     );
 

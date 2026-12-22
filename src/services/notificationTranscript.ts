@@ -1,5 +1,6 @@
 import type { Execution, Snapshot, TranscriptItem } from "../types";
 import { parseTranscriptChunkLines, type ParseTranscriptChunkState } from "./transcriptParser";
+import { inactiveConversationExecutions } from "../lib/runPhase";
 import { runCompletionEvidence } from "./runCompletion";
 import { completePlannerAnswer, plannerBranch, type PlannerBranch } from "../lib/plannerHistory";
 
@@ -32,9 +33,9 @@ function fallbackPlanningId(snapshot: Snapshot, branch: PlannerBranch) {
  * Only lightweight snapshots lacking a terminal source need clock ordering. */
 export function selectFinalOutputSources(snapshot: Snapshot | null): OutputSource[] {
   if (!snapshot) return [];
-  const branch = plannerBranch(snapshot.events);
+  const branch = plannerBranch(snapshot);
   const source = runCompletionEvidence(snapshot, branch)?.source;
-  const superseded = new Set(snapshot.supersededExecutionIds);
+  const superseded = inactiveConversationExecutions(snapshot);
   let execution: Execution | undefined;
   for (const attempts of [snapshot.executions, snapshot.mergers]) {
     for (const attempt of attempts ?? []) {

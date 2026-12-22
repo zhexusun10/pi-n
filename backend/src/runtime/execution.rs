@@ -441,7 +441,7 @@ impl Runtime {
                 Admission::Blocked(error) => {
                     self.emit(EventKind::Blocked {
                         node: node.id,
-                        error: error.into(),
+                        error,
                     })?;
                     blocked = true;
                 }
@@ -1092,7 +1092,7 @@ impl Runtime {
         execution: &Execution,
         workspace: &Workspace<'_>,
         node_environment: Option<crate::environment::Environments>,
-    ) -> Result<Environment, String> {
+    ) -> Result<Environment, ExecutionFailure> {
         let node = request.node;
         let config = request.config;
         let state = &self.state.nodes[&node.id];
@@ -1230,16 +1230,13 @@ impl Runtime {
                     .environment_baseline
                     .as_ref()
                     .ok_or("Environment baseline is missing")?;
-                match store.select_for_workspace(
+                store.select_for_workspace(
                     &node.id,
                     &inputs,
                     &execution.worktree,
                     baseline,
                     environment_previous.as_ref(),
-                ) {
-                    Ok(selected) => selected,
-                    Err(error) => return Err(error),
-                }
+                )?
             } else {
                 self.state
                     .environment_baseline
@@ -1289,7 +1286,10 @@ impl Runtime {
                     !Self::same_workspace_path(Path::new(path), Path::new(&execution.worktree))
                 })
             {
-                return Err("Workspace composition blocked: fixed environment cannot move to another physical slot; no silent path repair/serialization".into());
+                return Err(ExecutionFailure::new(
+                    FailureKind::WorkspaceConflict,
+                    "Workspace composition blocked: fixed environment cannot move to another physical slot; no silent path repair/serialization",
+                ));
             }
             store.record_selected(&execution.id, &execution.before, &selected)?;
             environment_input = Some(selected);
@@ -1450,7 +1450,7 @@ impl Runtime {
     pub fn finish(
         &mut self,
         execution: &Execution,
-        result: Result<(String, String), String>,
+        result: NodeResult,
     ) -> Result<Option<(String, String)>, String> {
         let (outcome, reclaim) = self.finish_deferring_slot_reclaim(execution, result)?;
         if let Some(plan) = reclaim {
@@ -1464,7 +1464,7 @@ impl Runtime {
     pub(crate) fn finish_deferring_slot_reclaim(
         &mut self,
         execution: &Execution,
-        result: Result<(String, String), String>,
+        result: NodeResult,
     ) -> Result<(Option<(String, String)>, Option<SlotReclaimPlan>), String> {
         crate::process_control::clear_owner_stop(&crate::process_control::execution_owner(
             &self.state.run_id,
@@ -1474,7 +1474,10 @@ impl Runtime {
         // A worker may return success concurrently with the user's pause. The
         // persisted request wins; never publish or send feedback from that turn.
         let result = if self.state.execution_stop_requests.contains(&execution.id) {
-            Err("用户已暂停本次执行；点击继续可恢复未完成的会话。".to_string())
+            Err(ExecutionFailure::new(
+                FailureKind::UserPaused,
+                "用户已暂停本次执行；点击继续可恢复未完成的会话。",
+            ))
         } else {
             result
         };
@@ -1490,7 +1493,7 @@ impl Runtime {
                     self.environments()?
                 };
                 if let Some(store) = node_environment {
-                    let evidence = (|| {
+                    let evidence = (|| -> Result<_, ExecutionFailure> {
                         let input = store.load_record_metadata(&execution.id, "before")?;
                         let result = store.load_record_metadata(&execution.id, "after")?;
                         if input.domain != result.domain
@@ -1655,30 +1658,27 @@ impl Runtime {
                 ))
             }
             Err(error) => {
-                // Stop kills Pi's process tree; its nonzero exit code is a
-                // consequence of the user's action, not a model failure.
-                let error = if self.state.stop_requested
-                    && !self.state.execution_stop_requests.contains(&execution.id)
+                // A targeted pause has already replaced the result above.
+                // Otherwise the Run stop and disk monitor outrank the worker.
+                let failure = if self.state.execution_stop_requests.contains(&execution.id) {
+                    error
+                } else if self.state.stop_requested {
+                    ExecutionFailure::new(
+                        FailureKind::UserStopped,
+                        "用户已停止本次执行；可以修改消息或重新运行。",
+                    )
+                } else if !stale && self.disk_permits.get(&execution.id)
+                    .and_then(disk::Permit::shortage).is_some()
                 {
-                    "用户已停止本次执行；可以修改消息或重新运行。".to_string()
+                    ExecutionFailure::new(FailureKind::WorkspaceDisk, error.into_message())
                 } else {
                     error
                 };
                 eprintln!(
-                    "[Pi^n] [Execution] Node '{}' failed: {error}",
+                    "[Pi^n] [Execution] Node '{}' failed: {failure}",
                     execution.node
                 );
-                let kind = if self.state.execution_stop_requests.contains(&execution.id) {
-                    FailureKind::UserPaused
-                } else if self.state.stop_requested {
-                    FailureKind::UserStopped
-                } else if !stale && self.disk_permits.get(&execution.id)
-                    .and_then(disk::Permit::shortage).is_some()
-                {
-                    FailureKind::WorkspaceDisk
-                } else {
-                    FailureKind::classify(&error)
-                };
+                let kind = failure.kind();
                 // Pin only at an actual preflight block, not on the scheduler's
                 // hot path. Missing or damaged evidence must not suppress Failed.
                 let failure = if !stale
@@ -1693,10 +1693,12 @@ impl Runtime {
                             &dir, &execution.session_id, Path::new(&execution.worktree),
                         ))
                         .ok();
-                    ExecutionFailure::preflight_conflict(error.clone(), seal)
+                    ExecutionFailure::preflight_conflict(failure.into_message(), seal)
                 } else {
-                    ExecutionFailure::new(kind, error.clone())
+                    failure
                 };
+                let block = (!stale && kind == FailureKind::WorkspaceConflict)
+                    .then(|| ExecutionFailure::new(kind, failure.as_str()));
                 self.emit(EventKind::Failed {
                     node: execution.node.clone(),
                     execution_id: Some(execution.id.clone()),
@@ -1707,10 +1709,10 @@ impl Runtime {
                 if stale {
                     return Ok((None, None));
                 }
-                if kind == FailureKind::WorkspaceConflict {
+                if let Some(error) = block {
                     self.emit(EventKind::Blocked {
                         node: execution.node.clone(),
-                        error: ExecutionFailure::new(kind, error),
+                        error,
                     })?;
                 }
                 self.sync_failed_node_models(Some(std::slice::from_ref(&execution.node)))?;

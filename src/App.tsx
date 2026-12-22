@@ -3,11 +3,17 @@ import { AlertTriangle, LoaderCircle, X } from "lucide-react";
 import { motion, AnimatePresence } from "motion/react";
 import { t, localizeError } from "./i18n";
 import { emptySnapshot, type OpenWorkspaceFileRequest } from "./types";
-import { ModalHost } from "./app/ModalHost";
+import { ModalHost, type WorkbenchModal } from "./app/ModalHost";
+import type { ConfirmModalState } from "./components/modals/ConfirmModal";
 import { RuntimeController } from "./app/RuntimeController";
 import { SidebarContainer } from "./app/SidebarContainer";
 import { runHasActiveExecutions } from "./lib/runPhase";
-import { runtimeService } from "./services/runtime";
+import { conversationApi } from "./services/backend/conversation";
+import { runQueries } from "./services/backend/runs";
+import { fileApi } from "./services/backend/files";
+import { graphApi } from "./services/backend/graph";
+import { plannerApi } from "./services/backend/planner";
+import { providerAuth } from "./services/providerAuth";
 import { ComposerModels } from "./services/composerCommands";
 import { landingDraftKey } from "./services/landingDraft";
 import { applyAccentColor, useAccentColor, useCompileModeHidden, useCustomAccentHex, useCustomAccentSecondaryHex, useCustomLandingBackground, useLandingBackground } from "./services/displayPreferences";
@@ -28,7 +34,9 @@ import { useAmbientHookAuthor } from "./features/ambientHooks/useAmbientHooks";
 import { useConversationActions } from "./features/conversation/useConversationActions";
 import { useConversationSession } from "./features/conversation/useConversationSession";
 import { useMessageActions } from "./features/conversation/useMessageActions";
-import { useRunOperations } from "./features/conversation/useRunOperations";
+import { useRunReceipts } from "./features/conversation/useRunReceipts";
+import { useRunForeground } from "./hooks/useRunForeground";
+import { useRepositoryStatus } from "./hooks/useRepositoryStatus";
 import { useGraphActions } from "./features/planner/useGraphActions";
 import { usePlannerSession } from "./features/planner/usePlannerSession";
 import { useSettings, useSettingsActions } from "./features/settings/useSettings";
@@ -77,22 +85,37 @@ export default function App() {
   const settings = useSettings(workspaceStore, state.runId);
   const { config, repoInfo, dataPath, envOverrides, isBootstrapReady } = settings;
   const index = useWorkspaceRunIndex(snapshots, state);
-  const operations = useRunOperations(snapshots, index, config);
-  const { modal, setModal, confirmModal, setConfirmModal, error, setError, busy, repositoryBlocked, loadingRunId, retryResume } = operations;
+  const runs = { config, snapshots, index };
+  const foreground = useRunForeground(snapshots, runQueries.navigationSnapshot);
+  const { error, setError, busy, loadingRunId, foregroundGeneration, retire } = foreground;
+  const repository = useRepositoryStatus(config.repository);
+  const { repositoryStatus, repositoryBlocked, readLocalStatus } = repository;
+  const [modal, setModal] = useState<WorkbenchModal>(null);
+  const [confirmModal, setConfirmModal] = useState<ConfirmModalState | null>(null);
+  const closeDialogs = () => { setModal(null); setConfirmModal(null); };
 
   // Settings can be ready before compatibility indexing and foreground restore.
   // Directory discovery must not race either into choosing the startup view.
   const [isInitialViewReady, setIsInitialViewReady] = useState(false);
-  const planner = usePlannerSession(state, operations, isInitialViewReady);
+  const planner = usePlannerSession(state, {
+    ...runs, conversation: conversationApi, plannerQueries: runQueries, busy, setError, foregroundGeneration,
+  }, isInitialViewReady);
   const { isPlanning, backendPlanning, recoveredPlanning, failedPlanning, routeType, isAgentWorking } = planner;
-  const session = useConversationSession(state, operations, planner, dataPath);
+  const receipts = useRunReceipts(runs, foreground, conversationApi, planner.hasAttachedRequest);
+  const { retryResume, setComposerSnapshot, applyForegroundSnapshot } = receipts;
+  const session = useConversationSession(state, { ...runs, foreground, closeDialogs }, planner, dataPath);
   const { isSidebarReady, supportsAmbientHooks, desktopBackend, retryDesktopBackend, hostPreflight,
     recheckingHostPreflight, gitBootstrap, handleRetryGitBootstrap, recheckHostPreflight } = useWorkspaceBootstrap(
-    workspaceStore, settings, operations, planner, session.resetSessionMessages, setIsInitialViewReady,
+    workspaceStore, settings, { snapshots, index, setError, retire }, planner, session.resetSessionMessages, setIsInitialViewReady,
   );
-  const workspace = useWorkspaceActions(workspaceStore, settings, operations, session, planner.planningRecovery);
+  const workspace = useWorkspaceActions(workspaceStore, settings, {
+    snapshots, index, foreground, repositoryStatus, setConfirmModal,
+  }, session, planner.planningRecovery);
   const { workspaceTerminals } = workspace;
-  const settingsActions = useSettingsActions(settings, operations, session.detachForeground);
+  const settingsActions = useSettingsActions(settings, {
+    setModal, setError, setComposerSnapshot, foregroundGeneration,
+    detachForeground: session.detachForeground, navigationPending: loadingRunId !== null,
+  });
 
   // A recovered Planner turn must not lock the composer: the user may still
   // steer the live process or send a follow-up once the turn settles.
@@ -108,18 +131,27 @@ export default function App() {
     state.phase !== "planning_failed";
   const workbench = useWorkbenchLoading(isLandingView, navigationPending);
   const { Workbench, workbenchLoadFailed, waitingForConversation, showLandingView, showWorkbenchLoadStatus } = workbench;
-  const conversation = useConversationActions({ state, operations, session, planner, settings, workspace, workbench });
+  const conversation = useConversationActions({
+    state, snapshots, index, foreground, session, planner, settings, workspace, workbench,
+    setConfirmModal, setModal, setComposerSnapshot,
+  });
   const inherited = useMemo(() => state.events.find(event => event.type === "conversation_branched"), [state.events]);
   const hideCompileMode = useCompileModeHidden();
   const branches = useMemo(() => state.planType === "serial"
     ? { runId: state.runId, inherited, branch: conversation.branchRun, allowCompile: !hideCompileMode }
     : inherited ? { runId: state.runId, inherited } : null,
     [state.planType, state.runId, inherited, conversation.branchRun, hideCompileMode]);
-  const graph = useGraphActions(state, planner, operations, session.composerDrafts);
-  const { startPlanGoal, handlePlanGoal, continuePlanner } = usePlannerLifecycle({
-    state, operations, planner, session, isBootstrapReady, envOverrides,
+  const graph = useGraphActions(state, planner, session.composerDrafts, {
+    config, snapshots, foreground, repository, receipts, setModal, commands: graphApi, conversation: conversationApi,
   });
-  const messages = useMessageActions(state, operations, planner, session, startPlanGoal, isBootstrapReady);
+  const { startPlanGoal, handlePlanGoal, continuePlanner } = usePlannerLifecycle({
+    ...runs, state, foreground, planner, session, isBootstrapReady, envOverrides, repositoryStatus,
+    setModal, applyForegroundSnapshot, snapshotForRun: runQueries.snapshotForRun,
+    planning: plannerApi, getCatalog: providerAuth.getCachedCatalog,
+  });
+  const messages = useMessageActions(state, {
+    ...runs, foreground, repository, receipts, conversation: conversationApi,
+  }, planner, session, startPlanGoal, isBootstrapReady);
   const { retryPlannerReplacement } = messages;
   const authorHook = useAmbientHookAuthor(state, setError, routeType, startPlanGoal, messages.send);
   const plan = useStableCallback(async (val: string, options?: Parameters<typeof handlePlanGoal>[1]) =>
@@ -128,7 +160,7 @@ export default function App() {
   const openApproval = useStableCallback(() => setModal("approval"));
   const openFile = useStableCallback(async (request: OpenWorkspaceFileRequest) => {
     try {
-      await runtimeService.openWorkspaceFile(request);
+      await fileApi.openWorkspaceFile(request);
     } catch (error) {
       const detail = error instanceof Error ? error.message : String(error);
       setError(t("无法打开文件：{0}", localizeError(detail)));
@@ -186,7 +218,7 @@ export default function App() {
             snapshots={snapshots}
             ambientHooksReady={isInitialViewReady && supportsAmbientHooks}
             activeRepo={config.repository}
-            readLocalStatus={operations.readLocalStatus}
+            readLocalStatus={readLocalStatus}
             onSelectProject={workspace.selectProject}
             onOpenProject={workspace.openProject}
             isOpeningProject={workspace.isOpeningProject}

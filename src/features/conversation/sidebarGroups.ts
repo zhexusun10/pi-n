@@ -5,7 +5,7 @@ interface GroupOptions {
   runs: readonly string[];
   archivedRunIds?: ReadonlySet<string>;
   showArchivedRuns: boolean;
-  hookRuns?: ReadonlySet<string>;
+  hookAuthors?: ReadonlySet<string>;
   hasProjectHooks?: boolean;
   pinnedRuns: Readonly<Record<string, PinDotColor>>;
   runSections?: Readonly<Record<string, string>>;
@@ -23,7 +23,7 @@ export const sectionKey = (name: string) => `section:${name}`;
 
 /** Preserve the saved drag order within each group. Calendar days, not 24-hour
  * durations, keep local midnight stable across daylight saving transitions. */
-export function groupSidebarRuns({ runs, archivedRunIds, showArchivedRuns, hookRuns, hasProjectHooks,
+export function groupSidebarRuns({ runs, archivedRunIds, showArchivedRuns, hookAuthors, hasProjectHooks,
   pinnedRuns, runSections = {}, workspaceSections = [], collapsedGroups, runCardKeys, runUpdatedAt, today }: GroupOptions) {
   const yesterday = new Date(today);
   yesterday.setDate(yesterday.getDate() - 1);
@@ -37,7 +37,7 @@ export function groupSidebarRuns({ runs, archivedRunIds, showArchivedRuns, hookR
     if (Boolean(archivedRunIds?.has(id)) !== showArchivedRuns) continue;
     if (!showArchivedRuns && pinnedRuns[id]) buckets['置顶'].push(id);
     else if (!showArchivedRuns && section) sections.get(section)!.push(id);
-    else if (!showArchivedRuns && hookRuns?.has(id)) buckets.Ambient.push(id);
+    else if (!showArchivedRuns && hookAuthors?.has(id)) buckets.Ambient.push(id);
     else {
       const key = runCardKeys[id] ?? id;
       const updated = runUpdatedAt[id] ?? (key.startsWith('pending-') ? Number(key.slice(8)) : 0);

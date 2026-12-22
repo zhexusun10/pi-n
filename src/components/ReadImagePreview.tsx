@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState } from "react";
 import { t } from "../i18n";
 import { registerImageBlobUrl, unregisterImageBlobUrl } from "../services/originalImagePreview";
-import { runtimeService } from "../services/runtime";
+import { imageApi } from "../services/backend/images";
 import { isSafeInlineImageDataUrl } from "../services/workspaceImages";
 import type { TranscriptItem } from "../types";
 import { ImagePreviewModal } from "./modals/ImagePreviewModal";
@@ -49,8 +49,8 @@ function Preview({ image, file, scope }: {
     let url: string | undefined;
     void loadImage(signal, async () => {
       const blob = snapshot
-        ? await runtimeService.getReadImage(scope.runId, snapshot, signal)
-        : await runtimeService.getWorkspaceImage(scope.runId, path, scope.executionId, signal);
+        ? await imageApi.getReadImage(scope.runId, snapshot, signal)
+        : await imageApi.getWorkspaceImage(scope.runId, path, scope.executionId, signal);
       signal.throwIfAborted();
       url = registerImageBlobUrl(URL.createObjectURL(blob), blob);
       await decodeImageUrl(url, signal);

@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { executionFixture } from "./fixtures/execution.ts";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { SessionTokenUsage } from "../src/components/SessionTokenUsage.tsx";
@@ -179,9 +180,8 @@ test("completed run copy includes compact task tokens and cached percentage in b
 const sessionUsage = (input: number, output: number): TokenUsage => ({
   input, output, cacheRead: 0, cacheWrite: 0, reasoning: 0, totalTokens: input + output, consumedTokens: input + output,
 });
-const attempt = (id: string, sessionId: string, startedAt: number, usage?: TokenUsage): Execution => ({
-  id, node: "node", revision: 1, attempt: 1, sessionId, worktree: "", before: "", after: null,
-  status: "completed", output: "", startedAt, completedAt: startedAt + 1_000,
+const attempt = (id: string, sessionId: string, startedAt: number, usage?: TokenUsage): Execution => executionFixture({
+  id, node: "node", sessionId, startedAt, completedAt: startedAt + 1_000,
   metrics: usage ? { durationSeconds: 1, assistantMessages: 1, tools: 0, toolErrors: 0, usage } : null,
 });
 const plannerTurn = (planningId: string, sessionId: string, usage?: TokenUsage): PlanningSummary => ({
@@ -264,20 +264,23 @@ test("a failed Planner turn without a session never borrows a neighboring sessio
   const earlier = plannerTurn("earlier", "session-a", sessionUsage(100, 10));
   earlier.createdAt = 1_000;
   const failed: PlanningSummary = { planningId: "failed", status: "failed", createdAt: 4_000,
-    roles: { planner: { durationSeconds: 2 } } };
+    totalPlanningDuration: 2, modelDuration: 0, roles: {} };
   const later = plannerTurn("later", "session-b", sessionUsage(200, 20));
   later.createdAt = 8_000;
   for (const turns of [[earlier, failed], [earlier, failed, later]]) {
     assert.equal(plannerResolvedSessionId(turns, "failed"), undefined);
     assert.deepEqual(plannerSessionTiming(turns, { latestId: "failed" }), { startedAt: 4_000, priorDurationSeconds: 0 });
     assert.equal(plannerSessionUsageThrough(turns, "failed").usage, undefined);
+    const zero = { ...failed, roles: { planner: { model: "", durationSeconds: 2,
+      assistantMessages: 0, tools: 0, toolErrors: 0, usage: sessionUsage(0, 0) } } };
+    assert.equal(plannerSessionUsageThrough(turns.map(turn => turn === failed ? zero : turn), "failed").usage?.totalTokens, 0);
   }
 });
 
 test("pending review/follow-up turn inherits the prior Planner session identity before Pi starts", () => {
   const first = plannerTurn("turn-1", "planner-a", sessionUsage(40, 4));
   const pendingReview: PlanningSummary = {
-    planningId: "review-2",
+    planningId: "review-2", totalPlanningDuration: 0, modelDuration: 0,
     roles: { planner: { model: "", durationSeconds: 0, assistantMessages: 0, tools: 0, toolErrors: 0, usage: sessionUsage(0, 0) } },
   };
   assert.equal(plannerResolvedSessionId([first, pendingReview], "review-2"), "planner-a");

@@ -46,7 +46,7 @@ fn feedback_waits_for_and_stops_running_doomed_node_merger() {
     execute(&mut runtime, review);
     let sibling = jobs.iter().find(|j| j.execution.node == "sibling").unwrap();
     runtime
-        .finish(&sibling.execution, Err("Workspace composition blocked: conflict".into()))
+        .finish(&sibling.execution, Err(ExecutionFailure::new(FailureKind::WorkspaceConflict, "Workspace composition blocked: conflict")))
         .unwrap();
     assert_eq!(runtime.state.nodes["sibling"].status, "blocked");
     let merger_id = Uuid::new_v4().to_string();

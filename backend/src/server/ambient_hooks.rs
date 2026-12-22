@@ -278,7 +278,7 @@ impl Definition {
 
     fn record_target(&self, db: &Connection, repository: &str, run: &str) -> Result<(), String> {
         db.execute(
-            "INSERT OR IGNORE INTO hook_runs VALUES (?1,?2,?3)",
+            "INSERT OR IGNORE INTO hook_runs(project,run_id,name) VALUES (?1,?2,?3)",
             params![
                 crate::path_identity::path_key(Path::new(repository)),
                 run,
@@ -363,6 +363,19 @@ fn initialize_database(root: &Path) -> Result<Connection, String> {
             CREATE INDEX deliveries_recent ON deliveries(hook, received_at);
             PRAGMA user_version=2;
         ",
+        )
+        .map_err(|e| e.to_string())?;
+    }
+    if version < 3 {
+        // Old receipts use seconds and may predate received_at. A claim alone
+        // (e.g. a failed trigger script) isn't evidence of a wake.
+        tx.execute_batch(
+            "ALTER TABLE hook_runs ADD COLUMN last_wake_at INTEGER;
+             UPDATE hook_runs SET last_wake_at=(
+                 SELECT MAX(COALESCE(received_at,0))*1000 FROM deliveries
+                 WHERE run_id=hook_runs.run_id AND status='submitted'
+             );
+             PRAGMA user_version=3;",
         )
         .map_err(|e| e.to_string())?;
     }
@@ -605,11 +618,16 @@ pub(super) fn runs(body: &Value, service: &Arc<Service>) -> Result<Value, String
         Ok(json!({"runs":runs, "hasHooks":has_hooks}))
     };
     let mut query = db
-        .prepare("SELECT run_id, name FROM hook_runs WHERE project=?1")
+        .prepare(
+            "SELECT run_id, name, last_wake_at FROM hook_runs
+             WHERE project=?1 AND (NOT ?2 OR last_wake_at IS NOT NULL)",
+        )
         .map_err(|e| e.to_string())?;
     let rows = query
-        .query_map([&project], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        .query_map(params![project, include_availability], |r| {
+            let name: String = r.get(1)?;
+            let wake: Option<i64> = r.get(2)?;
+            Ok((r.get::<_, String>(0)?, (name, wake)))
         })
         .map_err(|e| e.to_string())?
         .collect::<Result<std::collections::BTreeMap<_, _>, _>>()
@@ -623,14 +641,19 @@ pub(super) fn runs(body: &Value, service: &Arc<Service>) -> Result<Value, String
     // delivery target or mistake the selected Compile for its Direct writer.
     let mut rows = rows;
     artifacts::for_each_author(&reader, &db, &root, &project, |_, run| {
-        rows.entry(run).or_insert_with(|| "Ambient Hook".into());
+        rows.entry(run)
+            .or_insert_with(|| ("Ambient Hook".into(), None));
     })?;
     let ids: Vec<_> = rows.keys().map(String::as_str).collect();
     let visible = reader.visible_run_ids(&ids)?;
     let mut result = Vec::new();
-    for (id, name) in rows {
+    for (id, (name, wake)) in rows {
         if visible.contains(&id) {
-            result.push(json!({"runId":id, "name":name}));
+            let mut item = json!({"runId":id, "name":name});
+            if let Some(at) = wake.filter(|_| include_availability) {
+                item["lastWakeAt"] = json!(at);
+            }
+            result.push(item);
         }
     }
     response(result)
@@ -639,6 +662,36 @@ pub(super) fn runs(body: &Value, service: &Arc<Service>) -> Result<Value, String
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn ambient_hook_sidebar_recovers_only_delivered_wakes_on_upgrade() {
+        let root = tempfile::tempdir().unwrap();
+        let db = initialize_database(root.path()).unwrap();
+        db.execute_batch(
+            "ALTER TABLE hook_runs DROP COLUMN last_wake_at;
+             PRAGMA user_version=2;
+             INSERT INTO hook_runs VALUES ('repo','target','CI'), ('repo','failed','CI'), ('repo','old','CI');
+             INSERT INTO deliveries(hook,event,body,run_id,status,received_at) VALUES
+                ('a','legacy','{}','old','submitted',NULL),
+                ('a','first','{}','target','submitted',10),
+                ('b','second','{}','target','submitted',15),
+                ('a','late','{}','target','failed',20),
+                ('a','other','{}','failed','failed',30);",
+        )
+        .unwrap();
+        let db = initialize_database(root.path()).unwrap();
+        let timestamp = |run: &str| {
+            db.query_row(
+                "SELECT last_wake_at FROM hook_runs WHERE run_id=?1",
+                [run],
+                |r| r.get::<_, Option<i64>>(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(timestamp("old"), Some(0));
+        assert_eq!(timestamp("target"), Some(15_000));
+        assert_eq!(timestamp("failed"), None);
+    }
+
     #[test]
     fn ambient_external_wire_keeps_old_receipt_bytes_and_rejects_ambiguous_envelopes() {
         let raw = r#"  {"type":"job","payload":{"z":1,"a":["工作",true]},"id":"retry"}"#;
@@ -1011,6 +1064,7 @@ printf '%s\n' '{"type":"message_end","message":{"role":"assistant","content":[{"
             {"provider":"mock","id":"worker","available":true,"thinkingLevels":["low"]},
             {"provider":"mock","id":"planner","available":true,"thinkingLevels":["medium","high"]}
         ]});
+        let db = initialize_database(&root).unwrap();
         for route in ["graph", "serial"] {
             let mut manifest = json!({
                 "name":"Build","wakeEvent":"build","matchFields":{},
@@ -1044,7 +1098,27 @@ printf '%s\n' '{"type":"message_end","message":{"role":"assistant","content":[{"
                 .unwrap()
                 .unwrap();
             let prompt = task.finish(None, |_| unreachable!()).unwrap();
-            deliver(&service, repo, &definition, &id, prompt, Some(&catalog)).unwrap();
+            definition.record_target(&db, repo, &id).unwrap();
+            let before = crate::model::now();
+            deliver(
+                &service,
+                &db,
+                repo,
+                &definition,
+                &id,
+                prompt,
+                Some(&catalog),
+            )
+            .unwrap();
+            let request = json!({"repository":repo,"includeAvailability":true});
+            let sidebar = runs(&request, &service).unwrap();
+            let card = sidebar["runs"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|r| r["runId"] == id)
+                .unwrap();
+            assert!(card["lastWakeAt"].as_u64().unwrap() >= before);
             let state = history(id.clone(), &service).unwrap();
             assert_eq!(state.plan_type.as_deref(), Some(route));
             assert_eq!(state.run_id, id);
@@ -1070,6 +1144,7 @@ printf '%s\n' '{"type":"message_end","message":{"role":"assistant","content":[{"
                 definition.planner_thinking_level = Some("medium".into());
                 deliver(
                     &service,
+                    &db,
                     repo,
                     &definition,
                     &id,
@@ -1124,12 +1199,28 @@ impl Drop for WorkerSlot {
 
 fn deliver(
     service: &Arc<Service>,
+    db: &Connection,
     repo: &str,
     definition: &Definition,
     run: &str,
     prompt: String,
     catalog: Option<&Value>,
 ) -> Result<(), String> {
+    // Record admission, not the earlier resource binding or the end of a
+    // potentially long Planner turn. A sidebar write must never retry a send.
+    let note_wake = || {
+        if let Err(error) = db.execute(
+            "UPDATE hook_runs SET last_wake_at=?3 WHERE project=?1 AND run_id=?2",
+            params![
+                crate::path_identity::path_key(Path::new(repo)),
+                run,
+                crate::model::now()
+            ],
+        ) {
+            eprintln!("Cannot record Hook wake: {error}");
+        }
+        sse::notify_hook_runs_changed();
+    };
     let new_run = definition.target_run_id.is_none();
     let target = service_for_run(service, run, new_run)?;
     let (mode, config) = if new_run {
@@ -1179,6 +1270,7 @@ fn deliver(
                     Some(Uuid::new_v4().to_string()),
                     &target,
                 )?;
+                note_wake();
                 let queued = receipt.events.last().is_some_and(|event| {
                     matches!(event.kind, EventKind::NodeMessaged { queued: true, .. })
                 });
@@ -1219,6 +1311,7 @@ fn deliver(
                 if let Some(error) = key.failure(&receipt) {
                     return Err(error.to_owned());
                 }
+                note_wake();
                 return Ok(());
             }
             (Mode::Compile, None) => {}
@@ -1242,7 +1335,7 @@ fn deliver(
                     eprintln!("Cannot title Hook conversation: {error}");
                 }
             }
-            sse::notify_hook_runs_changed();
+            note_wake();
         },
         |_| {},
         |_| {},
@@ -1506,6 +1599,7 @@ fn receive(
                             internal::dispatch(&run, origin.lineage, || {
                                 deliver(
                                     &service,
+                                    &db,
                                     &repository,
                                     &definition,
                                     &run,
@@ -1513,7 +1607,6 @@ fn receive(
                                     catalog.as_ref(),
                                 )
                             })?;
-                            sse::notify_hook_runs_changed();
                             Ok("submitted")
                         }),
                     None => match result {

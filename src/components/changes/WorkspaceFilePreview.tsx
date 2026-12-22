@@ -2,7 +2,7 @@ import { useEffect, useState } from "react";
 import { FileCode2, FileDiff, Loader2, X } from "lucide-react";
 import { localizeError, t } from "../../i18n";
 import { isTransientReadError } from "../../services/apiErrors";
-import { runtimeService } from "../../services/runtime";
+import { fileApi } from "../../services/backend/files";
 import type { FileDiffLine } from "../../types";
 import type { FilePreviewRequest } from "../markdownFileLinks";
 import { DiffLinesView } from "./ChangedFileRow";
@@ -21,7 +21,7 @@ export function WorkspaceFilePreview({ id, file, onSelectChanges, onClose }: {
   useEffect(() => {
     setReading(true);
     const abort = new AbortController();
-    runtimeService.getWorkspaceFilePreview(file.runId, file.path, file.executionId, abort.signal)
+    fileApi.getWorkspaceFilePreview(file.runId, file.path, file.executionId, abort.signal)
       .then(({ path, content }) => {
         if (abort.signal.aborted) return;
         const lines = content === null ? null : content === "" ? [] : content.replace(/\r?\n$/, "").split(/\r?\n/)

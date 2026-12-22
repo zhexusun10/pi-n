@@ -2,7 +2,9 @@ import { useCallback, useRef } from "react";
 import { t } from "../i18n";
 import { applyModelConfig, updateRoleModelConfig } from "../modelConfig";
 import { type ComposerScope } from "../services/composerCommands";
-import { runtimeService } from "../services/runtime";
+import { conversationApi } from "../services/backend/conversation";
+import { runQueries } from "../services/backend/runs";
+import { settingsApi } from "../services/backend/settings";
 import { setCompileModeHidden } from "../services/displayPreferences";
 import { readStorageJson, STORAGE_KEYS, writeStorageJson, writeStorageString } from "../services/appStorage";
 import { normalizeWorkspacePath, snapshotBelongsToWorkspace } from "../services/workspaceConversations";
@@ -25,7 +27,7 @@ export interface UseConfigPersistenceOptions {
   setIsBootstrapReady: React.Dispatch<React.SetStateAction<boolean>>;
   stateRunId: string;
   displayedRunIdRef: React.MutableRefObject<string>;
-  foregroundGeneration: React.MutableRefObject<number>;
+  foregroundGeneration: { readonly current: number };
   navigationPending: boolean;
   detachForeground: (repository: string) => void;
   setComposerSnapshot: (snapshot: Snapshot) => boolean;
@@ -70,7 +72,7 @@ export function useConfigPersistence({
   // before sending the next so acknowledged writes follow selection order.
   const saveConfigInOrder = useCallback((buildConfig: (saved: Config | null) => Config, runId?: string, hideCompileMode?: boolean) => {
     const write = configSaveQueue.current.then(async () => {
-      const boot = await runtimeService.saveConfig(buildConfig(lastSavedDefaults.current), runId, hideCompileMode);
+      const boot = await settingsApi.saveConfig(buildConfig(lastSavedDefaults.current), runId, hideCompileMode);
       lastSavedDefaults.current = boot.config;
       // Only an explicit edit writes this global switch. Another window may
       // have changed it since bootstrap, even during a model-only save.
@@ -93,7 +95,7 @@ export function useConfigPersistence({
     if (runId && !runId.startsWith("pending-")) {
       void (async () => {
         try {
-          const snapshot = await runtimeService.snapshotForRun(runId);
+          const snapshot = await runQueries.snapshotForRun(runId);
           if (generation !== foregroundGeneration.current || readGeneration !== settingsReadGeneration.current) return;
           if (snapshot.runId === runId && snapshotBelongsToWorkspace(snapshot, config.repository)) {
             const conversationConfig = snapshotModelConfig(snapshot, config.repository);
@@ -203,7 +205,7 @@ export function useConfigPersistence({
       // into that conversation while persistence is in flight.
       const saveGeneration = ++defaultSaveGeneration.current;
       setConfig((previous) => updateRoleModelConfig(previous, scope.role, settings));
-      let boot: Awaited<ReturnType<typeof runtimeService.saveConfig>>;
+      let boot: Awaited<ReturnType<typeof settingsApi.saveConfig>>;
       try {
         // Apply only this role's change to the last acknowledged defaults.
         // The visible config can still contain a rejected optimistic choice.
@@ -242,7 +244,7 @@ export function useConfigPersistence({
       }
       return;
     }
-    const snapshot = await runtimeService.composerModels({ ...scope, settings });
+    const snapshot = await conversationApi.composerModels({ ...scope, settings });
     if (generation !== foregroundGeneration.current || displayedRunIdRef.current !== scope.runId) return;
     if (!setComposerSnapshot(snapshot)) return;
     if (!scope.node) {

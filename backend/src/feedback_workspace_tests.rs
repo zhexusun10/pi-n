@@ -847,7 +847,7 @@ fn fan_in_tracked_file_conflict_invokes_git_merger() {
     assert!(result
         .as_ref()
         .unwrap_err()
-        .contains("Workspace composition blocked"));
+        .kind() == crate::model::FailureKind::WorkspaceConflict);
     runtime.finish(&joined.execution, result).unwrap();
     assert_eq!(runtime.state.nodes["join"].status, "blocked");
 }
@@ -1161,7 +1161,7 @@ fn retry_private_edit(rt: &mut Runtime, edit: &Job, file: &Path, script: &Path) 
             Ok(())
         },
     );
-    assert!(failed.as_ref().unwrap_err().contains("history changed"));
+    assert!(failed.as_ref().unwrap_err().as_str().contains("history changed"));
     assert!(rt.node_session_missing(&edit.execution));
     assert!(!Path::new(&edit.execution.worktree)
         .join("observed.txt")
@@ -1255,7 +1255,7 @@ fn replaced_edit_writer_cannot_receive_the_replacement_during_setup_or_retry() {
     );
     let error = result.as_ref().unwrap_err();
     for private in [secret, "foreign history"] {
-        assert!(!error.contains(private) && !output.contains(private));
+        assert!(!error.as_str().contains(private) && !output.contains(private));
     }
     assert!(!source.join("received.txt").exists());
     assert_eq!(fs::read_to_string(&file).unwrap(), altered);
@@ -1870,8 +1870,9 @@ printf '%s\n' '{"type":"message_end","message":{"role":"assistant","content":[{"
         },
     );
     let error = result.unwrap_err();
+    assert_eq!(error.kind(), crate::model::FailureKind::Protocol);
     assert_eq!(
-        error,
+        error.as_str(),
         "Feedback protocol error: final line must be exactly <ACCEPT> or <FEEDBACK>"
     );
     runtime.finish(&review.execution, Err(error)).unwrap();
@@ -1969,7 +1970,7 @@ printf '%s\n' '{"type":"message_end","message":{"role":"assistant","content":[{"
 
     // The stopped worker reports its kill, then the verdict resolves immediately.
     runtime
-        .finish(&related_execution, Err("Execution paused by user".into()))
+        .finish(&related_execution, Err(ExecutionFailure::new(FailureKind::ProcessInterrupted, "Execution paused by user")))
         .unwrap();
     assert_eq!(runtime.state.nodes["related"].status, "failed");
     let repair = runtime.jobs().unwrap().remove(0);

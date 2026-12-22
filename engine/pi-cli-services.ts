@@ -3,11 +3,12 @@
 import { join } from 'node:path';
 import { resolveAgentDir } from './agent-dir.mjs';
 import {
-  assertCurrentPiDirectories, createAgentSessionFromServices as createSession, createCliSettings,
-  getAgentDir, getHostManagers, claimDraft, linkPiCli, resolvePiCliInput, type AgentSession, type InlineExtension,
+  createAgentSessionFromServices as createSession, getAgentDir, type AgentSession, type InlineExtension,
   type MainOptions, type AgentSessionServices, type CreateAgentSessionServicesOptions,
   type CreateAgentSessionFromServicesOptions,
 } from './pi-compat.ts';
+import { assertCurrentPiDirectories, createCliSettings, linkPiCli, resolvePiCliInput } from './pi-cli-compat.ts';
+import { claimDraft, getHostSessionManager } from './pi-history-compat.ts';
 import { createPiNModelRuntime } from './pi-provider-compat.ts';
 import { bindHostSession, type HostBinding } from './host-session.ts';
 import type { CliDiscovery } from './global-extensions.ts';
@@ -37,7 +38,7 @@ export async function createAgentSessionFromServices(options: CreateAgentSession
     if (initial.isPersisted() || initial.getEntryCount() || options.sessionStartEvent) {
       throw new Error('Expected a fresh home session');
     }
-    const { SessionManager } = await getHostManagers();
+    const SessionManager = await getHostSessionManager();
     const sessionManager = SessionManager.create(initial.getCwd(), host.draftDirectory, { id: initial.getSessionId() });
     delete host.draftDirectory;
     options = { ...options, sessionManager };

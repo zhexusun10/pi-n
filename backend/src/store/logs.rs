@@ -135,9 +135,9 @@ pub(super) fn apply_output(
         if let Some(stream) = streams.get_mut(id).filter(|s| s.bytes == offset) {
             let previous = stream.push(text).then(|| stream.live(execution)).flatten();
             if let Some(old) = &previous {
-                let applied = state.run_metrics.as_mut().zip(state.metric_context_order.as_mut())
-                    .and_then(|(totals, stamps)| totals.advance_execution(stamps, position, execution, old));
-                if applied.is_none() { state.metric_context_order = None; }
+                let applied = state.run_metrics.as_mut().zip(state.metric_context_index.as_mut())
+                    .and_then(|(totals, index)| totals.advance_execution(index, position, execution, old));
+                if applied.is_none() { state.metric_context_index = None; }
             }
             append_preview(execution, text, bytes);
             // An arbitrary partial record cannot grow the live cursor forever.
@@ -146,7 +146,7 @@ pub(super) fn apply_output(
         } else {
             streams.remove(id);
             let changed = accumulate_live_metrics(execution, text);
-            if changed { state.metric_context_order = None; }
+            if changed { state.metric_context_index = None; }
             append_preview(execution, text, bytes);
             changed
         }
@@ -292,7 +292,7 @@ impl Store {
         }
         // Live output folds usage into the running attempt's metrics, so the
         // session totals must reflect it before the terminal event arrives.
-        if metrics_changed && state.metric_context_order.is_none() {
+        if metrics_changed && state.metric_context_index.is_none() {
             state.rebuild_run_metrics();
         }
         self.execution_offsets.borrow_mut().extend(offsets);

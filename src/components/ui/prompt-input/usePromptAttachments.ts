@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState, type MutableRefObject } from "react";
 import { t } from "../../../i18n";
-import { runtimeService } from "../../../services/runtime";
+import { attachmentApi } from "../../../services/backend/attachments";
 import type { ComposerDraftAttachment, ComposerDrafts } from "../../../services/composerDrafts";
 import { extractDroppedFiles, hasDraggedFiles } from "../../../utils/fileDrop";
 import {
@@ -333,7 +333,7 @@ export function usePromptAttachments({
     }
     // Reclaim external attachment uploaded during an earlier rejected send.
     if (removed?.uploadedPath) {
-      void runtimeService
+      void attachmentApi
         .deleteWorkspaceFile(removed.uploadedPath, removed.uploadedContext?.repository, removed.uploadedContext)
         .catch(() => {});
     }

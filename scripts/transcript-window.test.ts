@@ -7,7 +7,8 @@ import { activitySummaryAnchor, matchActivitySummary, retainedRowAnchor, rowOffs
 import { applyPlannerToolExecutionEnd, initialPlannerStream } from "../src/services/plannerStream.ts";
 import { summarizeActivityGroup } from "../src/services/activitySummary.ts";
 import { applyHydratedCardPatches, collectHydrationRanges, extractHydratedCardPatches, hydrationKeyForItem, isItemHydrated } from "../src/services/cardHydration.ts";
-import { parseTranscriptChunkLines, type ParseTranscriptChunkState } from "../src/services/transcriptParser.ts";
+import { parseTranscriptChunkLines } from "../src/services/transcriptParser.ts";
+import { freshState } from "./fixtures/transcript.ts";
 import { translate } from "../src/i18n/index.ts";
 import type { TranscriptItem } from "../src/types.ts";
 
@@ -410,11 +411,7 @@ test("read images stay separate in live and compact history, including adjacent 
       args: { path: call.toolCallId === "text" ? "note.png" : "shot" } }),
     JSON.stringify({ type: "tool_execution_end", toolName: "read", ...call }),
   ]);
-  const state: ParseTranscriptChunkState = {
-    source: "exec", byteOffset: 0, leadingFragment: false, inTagThinking: false,
-    inFinalResponse: false, finalResponseSuppressed: false, seenFirstUser: false,
-    pendingUserStart: false, assistantStartIndex: 0, userMessageStarts: new Set(), compacting: false,
-  };
+  const state = freshState("exec");
   const { currentItems } = parseTranscriptChunkLines(lines, [], new Map(), state, { showUserTurns: false, skipFirstUser: false });
   assert.deepEqual(currentItems.map(item => item.readImage), [
     undefined, undefined, { kind: "snapshot", id: snapshot.piNReadImageId }, { kind: "workspace" },
@@ -444,12 +441,8 @@ test("collapsed activity summaries show confirmed creations from tool results", 
     JSON.stringify({ type: "tool_execution_start", toolName: call.toolName, toolCallId: call.toolCallId, args: { path } }),
     JSON.stringify({ type: "tool_execution_end", ...call }),
   ]);
-  const state: ParseTranscriptChunkState = {
-    source: "exec", byteOffset: 0, leadingFragment: false, inTagThinking: false,
-    inFinalResponse: false, finalResponseSuppressed: false, seenFirstUser: false,
-    pendingUserStart: false, assistantStartIndex: 0, userMessageStarts: new Set(), compacting: false,
-  };
-  const { currentItems } = parseTranscriptChunkLines(lines, [], new Map(), state, { showUserTurns: false });
+  const state = freshState("exec");
+  const { currentItems } = parseTranscriptChunkLines(lines, [], new Map(), state, { showUserTurns: false, skipFirstUser: false });
   assert.equal(summarizeActivityGroup(currentItems.slice(0, 1), zh).text, "新建 a.txt");
   assert.equal(summarizeActivityGroup(currentItems.slice(0, 4), en).text, "Created 2 files · Wrote 1 file · Edited 1 file");
   assert.equal(currentItems[4].createdFile, undefined);
@@ -760,11 +753,7 @@ test("card-shell projections validate byte cursors, enforce LRU string sizing, a
       },
     }),
   ];
-  const state: ParseTranscriptChunkState = {
-    source: "plan-1", byteOffset: 0, leadingFragment: false, inTagThinking: false,
-    inFinalResponse: false, finalResponseSuppressed: false, seenFirstUser: false,
-    pendingUserStart: false, assistantStartIndex: 0, userMessageStarts: new Set(), compacting: false,
-  };
+  const state = freshState("plan-1");
   const { currentItems } = parseTranscriptChunkLines(projectedLines, [], new Map(), state, { showUserTurns: false, skipFirstUser: false });
   const tool = currentItems.find(item => item.type === "tool_call")!;
   const thinking = currentItems.find(item => item.type === "thinking")!;
@@ -975,21 +964,13 @@ test("parseTranscriptChunkLines drops oversized truncated JSONL event fragments 
     type: "message_end",
     message: { role: "assistant", content: [{ type: "text", text: "Clean reply" }] },
   });
-  const state: ParseTranscriptChunkState = {
-    source: "main",
-    byteOffset: 0,
-    assistantStartIndex: 0,
-    inTagThinking: false,
-    inFinalResponse: false,
-    finalResponseSuppressed: false,
-    compacting: false,
-  };
+  const state = freshState("main");
   const { currentItems } = parseTranscriptChunkLines(
     [truncatedAgentEnd, validAssistant],
     [],
     new Map(),
     state,
-    { leadingFragment: false },
+    { showUserTurns: false, skipFirstUser: false },
   );
   assert.equal(currentItems.length, 1);
   assert.equal(currentItems[0].content, "Clean reply");
@@ -1022,16 +1003,8 @@ test("parseTranscriptChunkLines preserves argsOmitted when toolcall_start preced
       piNRawRange: [320, 900],
     }),
   ];
-  const state: ParseTranscriptChunkState = {
-    source: "main",
-    byteOffset: 0,
-    assistantStartIndex: 0,
-    inTagThinking: false,
-    inFinalResponse: false,
-    finalResponseSuppressed: false,
-    compacting: false,
-  };
-  const { currentItems } = parseTranscriptChunkLines(lines, [], new Map(), state, { leadingFragment: false });
+  const state = freshState("main");
+  const { currentItems } = parseTranscriptChunkLines(lines, [], new Map(), state, { showUserTurns: false, skipFirstUser: false });
   assert.equal(currentItems.length, 1);
   assert.equal(currentItems[0].argsOmitted, true);
   assert.equal(currentItems[0].resultOmitted, true);

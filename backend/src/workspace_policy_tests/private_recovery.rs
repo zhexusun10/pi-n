@@ -709,7 +709,7 @@ fn failed_private_retry_rejects_missing_or_rewritten_work_without_borrowing_sibl
             )
             .unwrap_err();
             assert!(
-                error.contains("missing or reassigned") || error.contains("prepared Git history"),
+                error.as_str().contains("missing or reassigned") || error.as_str().contains("prepared Git history"),
                 "{error}"
             );
             runtime.finish(&retry.execution, Err(error)).unwrap();

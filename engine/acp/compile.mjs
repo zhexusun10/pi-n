@@ -4,10 +4,10 @@ import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { root } from '../../scripts/pi-baseline.mjs';
 import { resolveAgentDir } from '../agent-dir.mjs';
-import { getHostManagers } from '../pi-compat.ts';
+import { getHostSessionManager } from '../pi-history-compat.ts';
 import { cleanEnvironment } from './pi-rpc.mjs';
 
-const { SessionManager } = await getHostManagers();
+const SessionManager = await getHostSessionManager();
 
 function executable() {
   const name = process.platform === 'win32' ? 'pi-n.exe' : 'pi-n';

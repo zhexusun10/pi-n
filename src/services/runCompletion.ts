@@ -1,6 +1,6 @@
 import type { Snapshot } from "../types";
 import { completePlannerAnswer, plannerBranch, type PlannerBranch } from "../lib/plannerHistory";
-import { runHasLiveWork } from "../lib/runPhase";
+import { inactiveConversationExecutions, runHasLiveWork } from "../lib/runPhase";
 
 export function isCompletionNotificationPhase(phase: string, snapshot?: Pick<Snapshot, "planType" | "config"> | null): boolean {
   return phase === "completed" || phase === "followup" ||
@@ -15,7 +15,7 @@ export interface RunCompletionEvidence { key: string; sequence: number; source?:
 export function runCompletionEvidence(snapshot: Snapshot, branch?: PlannerBranch): RunCompletionEvidence | undefined {
   if (!isCompletionNotificationPhase(snapshot.phase, snapshot) || runHasLiveWork(snapshot.phase, snapshot)) return;
   const approval = snapshot.phase === "awaiting_approval";
-  const superseded = new Set(snapshot.supersededExecutionIds);
+  const superseded = inactiveConversationExecutions(snapshot);
   // Write-back can close a turn after the answer was committed. It owns the
   // notification key, while the preceding successful agent owns its text.
   let settlement: RunCompletionEvidence | undefined;
@@ -33,7 +33,7 @@ export function runCompletionEvidence(snapshot: Snapshot, branch?: PlannerBranch
         const planningId = event.planning_id || event.planning?.planningId;
         // A recovered terminal event can arrive after a cut. Neither success
         // nor failure from a retired attempt can supersede the new answer.
-        if (planningId && !completePlannerAnswer(branch ??= plannerBranch(snapshot.events), planningId)) continue;
+        if (planningId && !completePlannerAnswer(branch ??= plannerBranch(snapshot), planningId)) continue;
         if (event.type === "planning_failed" || event.type === "planner_turn_aborted" ||
             event.planning?.status === "failed") return settlement;
         if (planningId && event.planning?.status === "success") return evidence({ kind: "planning", planningId });
@@ -67,7 +67,7 @@ export function runCompletionEvidence(snapshot: Snapshot, branch?: PlannerBranch
   const sequence = snapshot.events.at(-1)?.sequence ?? 0;
   if (approval) {
     const id = snapshot.planning?.planningId;
-    return id && snapshot.planning?.status === "success" && completePlannerAnswer(branch ?? plannerBranch(snapshot.events), id)
+    return id && snapshot.planning?.status === "success" && completePlannerAnswer(branch ?? plannerBranch(snapshot), id)
       ? { key: `plan:${id}`, sequence } : undefined;
   }
   const terminal = [...snapshot.executions, ...(snapshot.mergers ?? [])]

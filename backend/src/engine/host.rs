@@ -45,7 +45,7 @@ impl AgentHost {
         output: &mut impl FnMut(String),
         operation: Option<&process_control::OperationControl>,
     ) -> Result<String, ExecutionFailure> {
-        if crate::runtime::trace_enabled() {
+        if crate::trace_enabled() {
             eprintln!(
                 "[Pi^n] [Launch] role={} stage={} agent_launch_ms={}",
                 request.role.name(),

@@ -128,7 +128,7 @@ pub(super) fn save_settings_projection(
     metadata: bool,
 ) -> ApiResult<Bootstrap> {
     config.environment = None; // Native admission is Runtime-owned, never a UI default.
-    config.validate_model_settings()?;
+    crate::runtime::validate_run_settings(&config)?;
     config.max_feedback = normalize_max_feedback(config.max_feedback);
     config.max_parallel = normalize_max_parallel(config.max_parallel);
     let mut runtime = service.runtime.lock()?;

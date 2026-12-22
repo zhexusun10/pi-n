@@ -354,16 +354,14 @@ fn runtime_pipeline_writer_notifies_before_flush_and_fails_all_barriers() {
     assert_eq!(*signal, 1);
     drop(signal);
     let error = failure.get().unwrap();
-    assert!(error.contains("simulated disk failure"));
+    assert_eq!(error.kind(), FailureKind::Persistence);
+    assert!(error.as_str().contains("simulated disk failure"));
     for _ in 0..2 {
         let (reply, ack) = std::sync::mpsc::channel();
         tx.send(OutputMessage::Flush(reply)).unwrap();
-        assert_eq!(
-            &ack.recv_timeout(Duration::from_secs(2))
-                .unwrap()
-                .unwrap_err(),
-            error
-        );
+        let flushed = ack.recv_timeout(Duration::from_secs(2)).unwrap().unwrap_err();
+        assert_eq!(flushed.kind(), FailureKind::Persistence);
+        assert_eq!(flushed.as_str(), error.as_str());
     }
     drop(tx);
     worker.join().unwrap();

@@ -4,7 +4,8 @@ import { availableCatalogModels, roleModelConfig, normalizeModelThinkingLevels, 
 import type { ThinkingLevel } from "../types";
 import { providerAuth } from "../services/providerAuth";
 import { piExtensions } from "../services/piExtensions";
-import { runtimeService } from "../services/runtime";
+import { ambientApi } from "../services/backend/ambient";
+import { conversationApi } from "../services/backend/conversation";
 import type { HookDestination } from "../services/ambientHook";
 import { copyTextToClipboard } from "../services/externalLink";
 import { createUuid } from "../lib/uuid";
@@ -41,13 +42,13 @@ const WEB_SEARCH_COMMAND = "pi-better-web-search";
 function answerDialog(address: CommandAddress, id: string, answer: ExtensionAnswer) {
   const response = { ...answer, type: "extension_ui_response" as const, id };
   return "runId" in address
-    ? runtimeService.composerCommand({ ...address, operation: "respond", response })
-    : runtimeService.extensionCommand({ ...address, operation: "respond", response });
+    ? conversationApi.composerCommand({ ...address, operation: "respond", response })
+    : conversationApi.extensionCommand({ ...address, operation: "respond", response });
 }
 
 async function cancelDialogs(address: CommandAddress, requests: ExtensionUIRequest[]) {
   if (!("runId" in address)) {
-    await runtimeService.extensionCommand({ ...address, operation: "cancel" }).catch(() => {});
+    await conversationApi.extensionCommand({ ...address, operation: "cancel" }).catch(() => {});
     return;
   }
   await Promise.all(requests.filter(isDialog).map(request =>
@@ -136,7 +137,7 @@ export function useComposerCommands({ text, repository, runId, node, nodeSession
   useEffect(() => () => {
     const instance = menuDraft.current;
     menuDraft.current = undefined;
-    if (instance) void runtimeService.extensionCommand({ operation: 'release', repository: commandRepository, instance }).catch(() => {});
+    if (instance) void conversationApi.extensionCommand({ operation: 'release', repository: commandRepository, instance }).catch(() => {});
   }, [scopeKey, commandRepository, selectionRevision]);
 
   useLayoutEffect(() => {
@@ -162,13 +163,13 @@ export function useComposerCommands({ text, repository, runId, node, nodeSession
         if (!liveOwner || !runId || liveOwner.runId !== runId || liveOwner.node !== node ||
             !(liveOwner.executionId ?? liveOwner.planningId)) throw new CommandCatalogError(t("会话已切换，请重试。"));
         const target = { ...liveOwner };
-        const catalog = await runtimeService.composerCommand<PiCommandCatalog>({ ...target, operation: "catalog" });
+        const catalog = await conversationApi.composerCommand<PiCommandCatalog>({ ...target, operation: "catalog" });
         if (!isCommandCatalog(catalog) || "draftId" in catalog) throw new CommandCatalogError(t("扩展指令加载失败，请重试。"));
         return { catalog, target };
       }
       const activeDraftId = home ? extensionDraftIds.get(draftKey) : undefined;
       const sameDraft = () => current() && extensionDraftIds.get(draftKey) === activeDraftId;
-      const read = (draftId?: string) => runtimeService.extensionCommand<PiCommandCatalog & { draftExpired?: boolean; draftId?: string }>({
+      const read = (draftId?: string) => conversationApi.extensionCommand<PiCommandCatalog & { draftExpired?: boolean; draftId?: string }>({
         repository: commandRepository, model: settings.model, operation: 'catalog', nodeScope: !!modelNode, mode: commandMode,
         ...(home ? { home, draftId, plannerWriteTools, thinkingLevel: settings.thinkingLevel, refresh } : {}),
       });
@@ -188,7 +189,7 @@ export function useComposerCommands({ text, repository, runId, node, nodeSession
       if (home && (!sameDraft() || (draftId && draftId !== catalog.draftId) ||
           (catalog.draftId && catalog.draftId !== catalog.instance))) {
         if (!draftId && catalog.draftId === catalog.instance) {
-          void runtimeService.extensionCommand({ operation: 'release', repository: commandRepository, instance: catalog.instance }).catch(() => {});
+          void conversationApi.extensionCommand({ operation: 'release', repository: commandRepository, instance: catalog.instance }).catch(() => {});
         }
         throw new CommandCatalogError(t("会话已切换，请重试。"));
       }
@@ -325,7 +326,7 @@ export function useComposerCommands({ text, repository, runId, node, nodeSession
       // Only a submitted description allocates a Hook. Keep the command prefix
       // in the editable draft, never in the request sent to the writer.
       const draft = hookRetry.current?.text === text ? hookRetry.current.draft
-        : await runtimeService.ambientHookDraft(commandRepository, runId);
+        : await ambientApi.ambientHookDraft(commandRepository, runId);
       const { ambientHookPrompt } = await import("../services/ambientHook");
       if (!isDraftCurrent()) return "menu";
       if ((draft.currentRunId ?? "") !== (runId ?? "")) throw new Error(t("会话已切换，请重试。"));
@@ -351,7 +352,7 @@ export function useComposerCommands({ text, repository, runId, node, nodeSession
       if (context?.rename) {
         await context.rename(runId, title);
       } else {
-        await runtimeService.composerRename({ runId, title });
+        await conversationApi.composerRename({ runId, title });
       }
       if (!isDraftCurrent()) return "menu";
       showNotice(t("已重命名对话：{0}", title), AUTO_DISMISS_NOTICE_MS);
@@ -482,11 +483,11 @@ export function useComposerCommands({ text, repository, runId, node, nodeSession
         // An abandoned invocation keeps draining only its own dialogs. Join an
         // in-flight poll before the final drain of events preceding the ack.
         let polling: Promise<void> | null = null;
-        const poll = () => polling ??= runtimeService.composerCommand<ExtensionUIRequest[]>({ ...address, operation: "poll" })
+        const poll = () => polling ??= conversationApi.composerCommand<ExtensionUIRequest[]>({ ...address, operation: "poll" })
           .then(events => isActive() ? applyEvents(events) : cancelDialogs(address, events))
           .catch(() => { if (!isActive()) clearInterval(timer); }).finally(() => { polling = null; });
         const timer = setInterval(poll, 200);
-        const result = await waitInView(runtimeService.composerCommand({ ...address, operation: "execute", text: commandText })
+        const result = await waitInView(conversationApi.composerCommand({ ...address, operation: "execute", text: commandText })
           .finally(() => clearInterval(timer)).then(async result => {
             await polling;
             await poll();
@@ -506,7 +507,7 @@ export function useComposerCommands({ text, repository, runId, node, nodeSession
           menuDraft.current = undefined;
           extensionDraftIds.set(draftKey, resolved.draftId);
         }
-        await runtimeService.extensionCommand({ ...address, operation: 'execute', model: settings.model, home, nodeScope: !!modelNode, mode: commandMode,
+        await conversationApi.extensionCommand({ ...address, operation: 'execute', model: settings.model, home, nodeScope: !!modelNode, mode: commandMode,
           // The Planner may be idle while the rest of the graph is running.
           ...(speedCommand && runId && !runId.startsWith('pending-') && !modelNode
             ? { fastRunId: runId } : {}),
@@ -514,7 +515,7 @@ export function useComposerCommands({ text, repository, runId, node, nodeSession
             ? { timeoutRunId: runId, timeoutNodeSessionId: modelNode ? nodeSessionId : undefined } : {}),
           draftId: resolved.draftId, text: commandText });
         while (isActive()) {
-          const state = await runtimeService.extensionCommand<StandaloneCommandState>({ ...address, operation: 'poll' });
+          const state = await conversationApi.extensionCommand<StandaloneCommandState>({ ...address, operation: 'poll' });
           if (!isActive()) return "menu";
           applyEvents(state.events);
           if (state.status === 'failed') throw new Error(state.error);

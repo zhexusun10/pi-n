@@ -73,26 +73,23 @@ test('copyTextToClipboard falls back to the document copy command inside a modal
   const trigger = new FakeElement();
   trigger.dialog = dialog;
   const body = new FakeElement();
-  let created: FakeElement | null = null;
+  const created = new FakeElement();
   host.HTMLElement = FakeElement;
   host.document = {
     body,
     activeElement: trigger,
-    createElement() {
-      created = new FakeElement();
-      return created;
-    },
+    createElement() { return created; },
     execCommand(command: string) {
       return command === 'copy'
-        && dialog.children.includes(created!)
+        && dialog.children.includes(created)
         && body.children.length === 0
-        && Boolean(created?.selected)
-        && created?.value === 'https://auth.example/login';
+        && Boolean(created.selected)
+        && created.value === 'https://auth.example/login';
     },
   };
   try {
     assert.equal(await copyTextToClipboard('https://auth.example/login'), true);
-    assert.equal(created?.removed, true, 'the temporary copy field is removed');
+    assert.equal(created.removed, true, 'the temporary copy field is removed');
     assert.equal(trigger.focused, true, 'focus returns to the modal trigger after copying');
   } finally {
     if (originalDocument === undefined) delete host.document;

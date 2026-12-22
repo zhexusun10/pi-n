@@ -313,6 +313,58 @@ fn retry_publication_rejects_concurrent_running_merger_and_stale_node_merger_is_
 }
 
 #[test]
+fn node_merger_cannot_repair_a_recreated_target_blocked_before_dispatch() {
+    let (_temp, service, run, previous, _source) = setup("merge:task");
+    {
+        let mut runtime = service.runtime.lock().unwrap();
+        let mut graph = runtime.state.graph.clone();
+        runtime
+            .revise_graph(Graph::default(), PlanningSummary::default())
+            .unwrap();
+        graph.nodes.push(Node {
+            id: "parent".into(),
+            task: "new input".into(),
+            isolated_workspace: Some(false),
+        });
+        graph.edges.push(Edge {
+            from: "parent".into(),
+            to: "task".into(),
+            feedback: false,
+        });
+        runtime
+            .revise_graph(graph, PlanningSummary::default())
+            .unwrap();
+        // No Started event for the replacement: it can have the same
+        // revision and status as the old target without owning its conflict.
+        runtime
+            .emit(EventKind::Blocked {
+                node: "parent".into(),
+                error: "preparation failed".into(),
+            })
+            .unwrap();
+        runtime
+            .emit(EventKind::Blocked {
+                node: "task".into(),
+                error: ExecutionFailure::upstream_blocked(),
+            })
+            .unwrap();
+        assert_eq!(runtime.state.nodes["task"].revision, previous.revision.max(1));
+    }
+    let result = continue_with(&service, &run, &previous, "repair old conflict".into());
+    wait_for_worker(&service);
+    assert!(result.unwrap_err().contains("no longer needs merge repair"));
+    let runtime = service.runtime.lock().unwrap();
+    assert_eq!(runtime.state.mergers.len(), 1);
+    assert!(runtime.state.nodes["task"].dependency_blocked());
+    let replayed = runtime.store.load(&run).unwrap();
+    let view = snapshot_metadata(&replayed).unwrap();
+    assert_eq!(
+        view["executionHistory"]["retiredIds"],
+        serde_json::json!([previous.id])
+    );
+}
+
+#[test]
 fn node_merger_rejects_repair_after_a_new_attempt_fails_in_the_same_workspace() {
     let (_temp, service, run, previous, _source) = setup("merge:task");
     {
@@ -1896,10 +1948,10 @@ if (input.trim() === "Resolve merge conflicts") {
         EventKind::Started { execution: exec2, message_sequences: Some(msg_seqs), fresh_restart: false },
     ]).unwrap();
     rt.emit(EventKind::Failed {
-        node: "join".into(), execution_id: Some(exec2_id), error: "Workspace composition blocked".into(),
+        node: "join".into(), execution_id: Some(exec2_id), error: ExecutionFailure::new(FailureKind::WorkspaceConflict, "Workspace composition blocked"),
         output_bytes: 0, metrics: None,
     }).unwrap();
-    rt.emit(EventKind::Blocked { node: "join".into(), error: "Workspace composition blocked".into() }).unwrap();
+    rt.emit(EventKind::Blocked { node: "join".into(), error: ExecutionFailure::new(FailureKind::WorkspaceConflict, "Workspace composition blocked") }).unwrap();
 
     // `merge:join` continuation repairs the conflict and emits MergerFinished -> `join` becomes dirty.
     let repair_id = Uuid::new_v4().to_string();

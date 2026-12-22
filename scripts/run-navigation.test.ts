@@ -1,11 +1,13 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { createForeground } from "../src/features/conversation/application/foreground.ts";
+import { createRunPublication } from "../src/features/conversation/application/runPublication.ts";
 import { createRunNavigation } from "../src/services/runNavigation.ts";
 import { RunSnapshotStore } from "../src/services/runSnapshotStore.ts";
 import { startSnapshotPolling } from "../src/services/snapshotPolling.ts";
 import { dispatchSnapshotChangedForTest } from "../src/services/runtimeEvents.ts";
 import { RunNotFoundError } from "../src/services/apiErrors.ts";
-import { runtimeService } from "../src/services/runtime.ts";
+import { runQueries } from "../src/services/backend/runs.ts";
 import { defaultConfig, emptySnapshot, type Snapshot } from "../src/types.ts";
 
 const snapshot = (runId: string, repository = "/here"): Snapshot => ({ ...emptySnapshot, runId, config: { ...defaultConfig, repository } });
@@ -49,7 +51,7 @@ test("a versioned navigation skips the duplicate full poll and drafts keep only 
     await new Promise(resolve => setImmediate(resolve));
   };
   try {
-    const navigation = createRunNavigation(store, runtimeService.navigationSnapshot, () => {});
+    const navigation = createRunNavigation(store, runQueries.navigationSnapshot, () => {});
     await navigation.open("chosen", { repository: "/here", onSelect: () => {
       targets.viewedRunId = "chosen";
       targets.viewedPhase = "completed";
@@ -153,6 +155,23 @@ test("releasing a draft without a cached projection forces a full read", () => {
   assert.deepEqual(store.getView(), saved);
 });
 
+test("navigation started from an abort handler supersedes the read that triggered it", async () => {
+  const { navigation, reads, store, loading } = fixture();
+  const first = navigation.open("first", { repository: "/here", onSelect: () => assert.fail() });
+  let last: Promise<void> | undefined;
+  reads.get("first")!.signal.addEventListener("abort", () => {
+    last = navigation.open("last", { repository: "/here", onSelect: () => {} });
+  });
+  const middle = navigation.open("middle", { repository: "/here", onSelect: () => assert.fail() });
+  assert.equal(navigation.pendingId, "last");
+  assert.equal(reads.has("middle"), false);
+  reads.get("first")!.resolve(snapshot("first"));
+  reads.get("last")!.resolve(snapshot("last"));
+  await Promise.all([first, middle, last]);
+  assert.deepEqual(loading, ["first", "middle", "last", null]);
+  assert.equal(store.getView().runId, "last");
+});
+
 test("a late notification cannot switch workspaces or unlock a newer sidebar navigation", async () => {
   const { navigation, reads, loading, store } = fixture();
   const old = navigation.open("notification", { repository: "/here", findProject: () => project, onSelect: () => assert.fail("stale notification") });
@@ -213,10 +232,95 @@ test("an evicted newer projection triggers a single fresh navigation read", asyn
   }
 });
 
+test("retiring the foreground settles busy state before a new workspace can start work", async () => {
+  const { navigation, reads, loading } = fixture();
+  const busy: boolean[] = [], errors: string[] = [];
+  const foreground = createForeground(navigation.cancel, value => busy.push(value), error => errors.push(error));
+  const read = navigation.open("previous", { repository: "/here", onSelect: () => assert.fail() });
+  const old = Promise.withResolvers<void>(), next = Promise.withResolvers<void>();
+  const oldWork = foreground.run(() => old.promise);
+  const generation = foreground.foregroundGeneration.current;
+  let replacement: Promise<boolean> | undefined;
+  reads.get("previous")!.signal.addEventListener("abort", () => {
+    replacement = foreground.run(() => next.promise);
+  });
+
+  // Automatic workspace discovery retires a pending read and operations
+  // together. Its synchronous abort handlers already see the new lifetime.
+  foreground.retire();
+  assert.notEqual(foreground.foregroundGeneration.current, generation);
+  assert.deepEqual(busy, [true, false, true]);
+  assert.deepEqual(loading, ["previous", null]);
+  reads.get("previous")!.resolve(snapshot("previous"));
+  old.reject(new Error("obsolete failure"));
+  await read;
+  assert.equal(await oldWork, false);
+  assert.deepEqual(errors, ["", ""]);
+  assert.deepEqual(busy, [true, false, true]);
+  next.resolve();
+  assert.equal(await replacement, true);
+  assert.deepEqual(busy, [true, false, true, false]);
+});
+
+test("only the last current operation clears busy and read cancellation does not detach work", async () => {
+  const { navigation } = fixture();
+  const busy: boolean[] = [];
+  const foreground = createForeground(navigation.cancel, value => busy.push(value), () => {});
+  const a = Promise.withResolvers<void>(), b = Promise.withResolvers<void>();
+  const first = foreground.run(() => a.promise);
+  const second = foreground.run(() => b.promise);
+  navigation.cancel();
+  a.resolve();
+  assert.equal(await first, true);
+  assert.deepEqual(busy, [true]);
+  b.resolve();
+  assert.equal(await second, true);
+  assert.deepEqual(busy, [true, false]);
+  const ordinary = foreground.run(async () => true);
+  const accepted = foreground.run(async () => true, { acceptWhenDetached: true });
+  foreground.retire();
+  assert.equal(await ordinary, false);
+  assert.equal(await accepted, true);
+  assert.deepEqual(busy, [true, false, true, false]);
+});
+
+test("Run receipts separate acceptance, publication and view ownership", () => {
+  const { navigation, store } = fixture();
+  const foreground = createForeground(navigation.cancel, () => {}, () => {});
+  const indexed: string[] = [];
+  let preview = true;
+  const publish = createRunPublication({
+    snapshots: store, repository: "/here", recordRunToWorkspace: id => indexed.push(id),
+  }, foreground.foregroundGeneration, () => preview);
+  const generation = foreground.foregroundGeneration.current;
+  const graph = { nodes: [{ id: "preview", task: "preview" }], edges: [] };
+  store.updateView({ ...snapshot("initial"), graph });
+  const fresh = { ...snapshot("initial"), events: [{ sequence: 2, timestamp: 1, type: "status" }] };
+  assert.ok(publish.applyForegroundSnapshot(fresh, generation, true));
+  assert.deepEqual(store.getView().graph, graph, "a composer write preserves a Planner preview");
+  assert.equal(publish.applyForegroundSnapshot(snapshot("initial"), generation), false);
+  assert.equal(publish.acceptConversationSnapshot(snapshot("initial"), "initial", generation), true);
+  assert.equal(store.getView().events.at(-1)?.sequence, 2);
+  assert.throws(() => publish.acceptConversationSnapshot(snapshot("other"), "initial", generation));
+  assert.equal(store.latest("other"), undefined);
+
+  preview = false;
+  assert.ok(publish.setComposerSnapshot(fresh));
+  assert.deepEqual(store.getView().graph, fresh.graph);
+  assert.equal(publish.applyForegroundSnapshot(snapshot("foreign", "/other"), generation), false);
+  foreground.retire();
+  assert.equal(publish.acceptConversationSnapshot(snapshot("old"), "old", generation), false);
+  assert.equal(store.latest("old")?.runId, "old", "detached work still publishes to its own Run");
+  store.remove("gone");
+  assert.equal(publish.applyForegroundSnapshot(snapshot("gone"), foreground.foregroundGeneration.current), false);
+  assert.deepEqual(indexed, ["initial", "foreign", "old"]);
+  assert.equal(store.getView().runId, "initial");
+});
+
 test("leaving the view retires an obsolete not-found error without pruning the card", async () => {
   const { navigation, reads, store } = fixture();
   const open = navigation.open("old", { repository: "/here", onSelect: () => assert.fail(), onMissing: store.remove });
-  navigation.leave();
+  createForeground(navigation.cancel, () => {}, () => {}).retire();
   reads.get("old")!.reject(new RunNotFoundError("old"));
   await open;
   assert.equal(navigation.pendingId, null);

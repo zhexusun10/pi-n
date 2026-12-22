@@ -11,7 +11,7 @@ import {
   Play,
 } from "lucide-react";
 import { isMacosPlatform, isWindowsPlatform, isWindowsTauriDesktop } from "../../services/desktopPlatform";
-import { runtimeService } from "../../services/runtime";
+import { attachmentApi } from "../../services/backend/attachments";
 import { ComposerDrafts, liveQueue } from "../../services/composerDrafts";
 import { useStreamingBehavior } from "../../services/displayPreferences";
 import { useComposerCommands } from "../../hooks/useComposerCommands";
@@ -537,7 +537,7 @@ export const PromptBox = React.forwardRef<HTMLTextAreaElement, PromptBoxProps>(
         try {
           const prepared = await prepareSubmission({ attachments: submittedAttachments, restoredImages,
             repository, runId, node, drafts: submitDrafts, key: submitKey, isCurrent,
-            upload: runtimeService.writeWorkspaceFile });
+            upload: attachmentApi.writeWorkspaceFile });
           if (!prepared || !isCurrent()) return;
           ({ structuredImages, externalFiles, fileMentions } = prepared);
         } catch (err) {

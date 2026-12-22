@@ -11,7 +11,7 @@ test("sidebar group offsets preserve pin priority, provisional date and archive 
   const today = new Date(2026, 2, 10).getTime();
   const input = { today, runs: ["early", "new", "hook", "pin", "archived"],
     runCardKeys: { new: `pending-${today}` }, runUpdatedAt: { early: today - 1 },
-    archivedRunIds: new Set(["archived"]), hookRuns: new Set(["hook", "pin", "archived"]),
+    archivedRunIds: new Set(["archived"]), hookAuthors: new Set(["hook", "pin", "archived"]),
     pinnedRuns: { pin: DEFAULT_PIN_DOT_COLOR } };
   const { groups } = groupSidebarRuns({ ...input, showArchivedRuns: false });
   assert.deepEqual(groups.map(g => [g.start, ...g.ids]), [[0, "pin"], [1, "hook"], [2, "new"], [3, "early"]]);
@@ -23,7 +23,7 @@ test("sidebar sections have independent keys and folded groups consume no drag s
   const { groups, sectionNames } = groupSidebarRuns({
     runs: ["pin", "a", "new", "hook", "b", "early"], pinnedRuns: { pin: DEFAULT_PIN_DOT_COLOR },
     runSections: { a: "今天的任务", b: "今天的任务", pin: "今天的任务", other: "Elsewhere" }, collapsedGroups: ["置顶", "今天"],
-    showArchivedRuns: false, hookRuns: new Set(["hook", "b"]), runCardKeys: {}, runUpdatedAt: { new: Date.now() }, today: Date.now() - 1000,
+    showArchivedRuns: false, hookAuthors: new Set(["hook", "b"]), runCardKeys: {}, runUpdatedAt: { new: Date.now() }, today: Date.now() - 1000,
   });
   assert.deepEqual(sectionNames, ["今天的任务"]);
   assert.deepEqual(groups.map(g => [g.key, g.start, ...g.ids]), [
@@ -46,6 +46,42 @@ function fixture(t: TestContext) {
   const snapshots = new RunSnapshotStore(emptySnapshot);
   return { index: new ConversationIndex(snapshots), snapshots, writes, values };
 }
+
+test("Hook wakes date new and existing cards without refreshing history on reconnect", t => {
+  const { index, snapshots } = fixture(t);
+  const today = new Date(2026, 2, 10).getTime();
+  const tomorrow = new Date(2026, 2, 11).getTime();
+  const sentAt = { existing: today - 1, recent: today + 100 };
+  writeStorageJson(STORAGE_KEYS.runLastSentAt, sentAt);
+  index.restore(["existing", "recent", "writer"].map(runId => ({
+    runId, repository: "/repo", title: runId, updatedAt: today - 1,
+  })), [], snapshots.capture());
+  const entries = [
+    { runId: "writer", name: "Ambient Hook" },
+    { runId: "existing", name: "Ambient Hook", lastWakeAt: today },
+    { runId: "new", name: "Build", lastWakeAt: today + 1 },
+    { runId: "recent", name: "Review", lastWakeAt: today - 1 },
+    { runId: "old", name: "Test", lastWakeAt: today - 1 },
+  ];
+  const { hookAuthors, hookTargets } = index.recordHookRuns("/repo", entries);
+  const state = index.getSnapshot();
+  assert.deepEqual(hookTargets, new Set(["existing", "new", "recent", "old"]));
+  assert.equal(state.runLabels.existing, "existing");
+  assert.equal(state.runLabels.new, "Build");
+  assert.deepEqual(state.runLastSentAt, sentAt);
+  const groups = (day: number) => groupSidebarRuns({
+    runs: state.workspaceRuns["/repo"], runUpdatedAt: state.runUpdatedAt, runCardKeys: state.runCardKeys,
+    pinnedRuns: state.pinnedRuns, showArchivedRuns: false, hookAuthors, today: day,
+  }).groups.map(g => [g.key, ...g.ids]);
+  assert.deepEqual(groups(today), [
+    ["Ambient", "writer"], ["今天", "new", "recent", "existing"], ["昨天", "old"],
+  ]);
+  index.recordHookRuns("/repo", entries);
+  assert.equal(index.getSnapshot(), state);
+  assert.deepEqual(groups(tomorrow), [
+    ["Ambient", "writer"], ["昨天", "new", "recent", "existing"], ["更早", "old"],
+  ]);
+});
 
 test("bootstrap hydrates the validated data path and only retains unavailable hints", t => {
   const { snapshots } = fixture(t);

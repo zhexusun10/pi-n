@@ -348,6 +348,7 @@ test("home background saves only after acceptance, persists, and preserves the a
       return route.fulfill({ json: { result: { ...bootstrap, config: body.config } } });
     }
     const defaults = { bootstrap, history: conversation, snapshot: conversation, load_run: conversation,
+      storage_usage: { dataBytes: 1024, workspaceBytes: 0, engineBytes: 0, partial: false },
       get_file_changes: fixtureFileChanges(body), extension_command: { instance: "standalone", commands: [] },
       snapshot_if_changed: { version: "fixed", snapshot: null }, repository_status: { repository, valid: true, error: null },
       list_plannings: [], list_files: { files: [] }, list_skills: { skills: [] }, provider_auth: catalog,

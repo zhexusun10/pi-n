@@ -372,6 +372,51 @@ const RunTitle = React.memo(function RunTitle({ id, text, working }: { id: strin
   </span>;
 });
 
+// A pin replaces the pulse in place. Hook targets keep the clock alongside either one.
+const RunStatus = React.memo(function RunStatus({ pinColor, working, hookTarget, reduceMotion }: {
+  pinColor?: PinDotColor;
+  working: boolean;
+  hookTarget: boolean;
+  reduceMotion: boolean;
+}) {
+  const showDot = !!pinColor || working;
+  const slideClock = hookTarget && !reduceMotion;
+  const pinTransition = { duration: pinColor && !reduceMotion ? 0.2 : 0, ease: CARD_EASE };
+  const dot = (
+    <AnimatePresence initial={false}>
+      {showDot && (
+        <motion.span
+          key="run-dot"
+          className="run-dot-slot"
+          aria-hidden="true"
+          initial={slideClock || pinTransition.duration ? { opacity: 0, scale: 0 } : false}
+          animate={{ opacity: 1, scale: 1 }}
+          exit={{ opacity: 0, scale: 0, transition: hookTarget ? { duration: 0 } : pinTransition }}
+          transition={slideClock ? { duration: 0.16, delay: 0.05, ease: CARD_EASE } : pinTransition}
+        >
+          <span
+            className={pinColor
+              ? `run-dot run-pin-dot is-color-${pinColor}${working ? " is-working" : ""}`
+              : "run-dot running-pulse"}
+            data-pin-color={pinColor}
+          />
+        </motion.span>
+      )}
+    </AnimatePresence>
+  );
+  if (!hookTarget) return dot;
+  return (
+    <span className={`run-hook-status${showDot ? " has-dot" : ""}`}>
+      <svg width="14" height="14" viewBox="0 0 14 14" fill="none" stroke="currentColor"
+        strokeLinecap="round" strokeLinejoin="round" role="img" aria-label={t("由 Ambient Hook 触发")}>
+        <circle cx="7" cy="7" r="6" />
+        <path d="M7 3.5V7l-1.65 1.65" />
+      </svg>
+      {dot}
+    </span>
+  );
+});
+
 /**
  * Conversation card. The caller keys it by a stable card key so adopting a
  * durable Run ID after the provisional card reuses the same node instead of
@@ -462,7 +507,8 @@ interface SidebarProps {
   openedProjectSeq?: number;
   runs: string[];
   archivedRunIds?: ReadonlySet<string>;
-  hookRuns?: ReadonlySet<string>;
+  hookAuthors?: ReadonlySet<string>;
+  hookTargets?: ReadonlySet<string>;
   hasProjectHooks?: boolean;
   pinnedRuns?: Readonly<Record<string, PinDotColor>>;
   runSections: Readonly<Record<string, string>>;
@@ -572,7 +618,8 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(({
   openedProjectSeq = 0,
   runs,
   archivedRunIds,
-  hookRuns,
+  hookAuthors,
+  hookTargets,
   hasProjectHooks,
   pinnedRuns = {},
   runSections,
@@ -647,9 +694,9 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(({
   const visibleProjectKeys = React.useMemo(() => new Set(visibleProjects.map(({ key }) => key)), [visibleProjects]);
   const today = useTodayStart();
   const { groups: runGroups, sectionNames, total: runCount } = React.useMemo(() => groupSidebarRuns({
-    runs, archivedRunIds, showArchivedRuns, hookRuns, hasProjectHooks, pinnedRuns, runSections, workspaceSections,
+    runs, archivedRunIds, showArchivedRuns, hookAuthors, hasProjectHooks, pinnedRuns, runSections, workspaceSections,
     collapsedGroups, runCardKeys, runUpdatedAt, today,
-  }), [runs, archivedRunIds, showArchivedRuns, hookRuns, hasProjectHooks, pinnedRuns, runSections, workspaceSections,
+  }), [runs, archivedRunIds, showArchivedRuns, hookAuthors, hasProjectHooks, pinnedRuns, runSections, workspaceSections,
     collapsedGroups, runCardKeys, runUpdatedAt, today]);
   const visibleRuns = React.useMemo(() => runGroups.flatMap(group => group.ids), [runGroups]);
 
@@ -1116,27 +1163,8 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(({
           });
         }}
       >
-        {/* Share the status slot so pinning a running card keeps its title in place. */}
-        <AnimatePresence initial={false}>
-          {(pinColor || isThisRunActive) && (
-            <motion.span
-              key="run-dot"
-              className="run-dot-slot"
-              aria-hidden="true"
-              initial={reduceMotion || !pinColor ? false : { opacity: 0, scale: 0 }}
-              animate={{ opacity: 1, scale: 1 }}
-              exit={{ opacity: 0, scale: 0 }}
-              transition={{ duration: reduceMotion || !pinColor ? 0 : 0.2, ease: CARD_EASE }}
-            >
-              <span
-                className={pinColor
-                  ? `run-dot run-pin-dot is-color-${pinColor}${isThisRunActive ? " is-working" : ""}`
-                  : "run-dot running-pulse"}
-                data-pin-color={pinColor}
-              />
-            </motion.span>
-          )}
-        </AnimatePresence>
+        <RunStatus pinColor={pinColor} working={isThisRunActive}
+          hookTarget={!!hookTargets?.has(id)} reduceMotion={reduceMotion} />
         <RunTitle id={id} text={labelText} working={isThisRunActive} />
         {selection && (
           <span className="run-selection-mark" aria-hidden="true">{selection.has(id) && <Check size={11} strokeWidth={3} />}</span>

@@ -104,7 +104,9 @@ impl Request {
         }
         let lock = source_lock(&self.repository)?;
         let _guard = lock.lock().map_err(|e| e.to_string())?;
-        collect_source_snapshot(&self.repository, &paths, true).map(Some)
+        collect_source_snapshot(&self.repository, &paths, true)
+            .map(Some)
+            .map_err(crate::source_error::SourceError::into_message)
     }
 
     fn execute(&self, provisional: &mut Option<ProvisionalVersion>, background: bool) -> Events {

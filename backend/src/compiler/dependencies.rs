@@ -56,7 +56,7 @@ mod tests {
             ("join", "verify", false),
             ("verify", "b", true),
         ] {
-            graph.edges.push(crate::model::Edge {
+            graph.edges.push(super::super::Edge {
                 from: from.into(),
                 to: to.into(),
                 feedback,

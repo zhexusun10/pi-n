@@ -6,7 +6,32 @@ use super::{
     private_git_dir, private_slot_layout, repository_git, rollback_shadow_head, scope_contains,
     shadow_repo_dir, shadow_repo_if_exists, shadow_use_lock, stage_scoped_local, SlotGitGuard,
 };
+use crate::{source_capture, source_error::SourceError};
 use std::path::Path;
+
+/// Collect a new input before the first private batch, or reuse the
+/// existing shadow. Callers serialize this work with the per-source lock
+/// outside the Run lock.
+pub(crate) fn collect_source_snapshot(
+    repository: &Path,
+    exclusions: &[String],
+    fresh: bool,
+) -> Result<String, SourceError> {
+    if fresh {
+        let mut wait_budget = source_capture::INITIAL_SOURCE_WRITE_WAIT;
+        return source_capture::capture(repository, &mut wait_budget, || {
+            if is_standard_git(repository) {
+                snapshot_repository_scoped(repository, exclusions)
+            } else {
+                super::capture_shadow_repo(repository, exclusions)
+            }
+        });
+    }
+    let shadow = shadow_repo_if_exists(repository)?
+        .ok_or_else(|| "临时 Git 快照不存在或已回收；请重新派发节点或开启新对话。".to_string())?;
+    let git_dir = shadow.to_str().ok_or("Invalid shadow path")?;
+    git(repository, &["--git-dir", git_dir, "rev-parse", "HEAD"]).map_err(Into::into)
+}
 
 /// Internal snapshot label. All Graph commits stay private; delivery never
 /// creates a commit in the user's repository.
@@ -262,7 +287,7 @@ pub fn pin_repository_head(repository: &Path, head: &str) -> Result<(), String> 
 /// This never stages, commits or moves the user's branch/index, including for an
 /// unborn repository.
 pub fn snapshot_repository(path: &Path) -> Result<String, String> {
-    snapshot_repository_scoped(path, &[])
+    snapshot_repository_scoped(path, &[]).map_err(SourceError::into_message)
 }
 
 /// A private Planner/node slot owns its own Git database (visible or hidden).
@@ -282,7 +307,7 @@ fn snapshot_private_workspace_scoped(path: &Path, exclusions: &[String]) -> Resu
 pub(crate) fn snapshot_repository_scoped(
     path: &Path,
     exclusions: &[String],
-) -> Result<String, String> {
+) -> Result<String, SourceError> {
     snapshot_source_scoped(path, exclusions, true)
 }
 
@@ -291,7 +316,7 @@ pub(crate) fn snapshot_repository_scoped(
 /// against a retained input, so it must not pay for the durable record that a
 /// real snapshot requires. The result is a tree object; `rev-parse <result>^{tree}`
 /// and `read-tree` accept it exactly like a snapshot commit.
-pub(crate) fn live_tree_scoped(path: &Path, exclusions: &[String]) -> Result<String, String> {
+pub(crate) fn live_tree_scoped(path: &Path, exclusions: &[String]) -> Result<String, SourceError> {
     snapshot_source_scoped(path, exclusions, false)
 }
 
@@ -299,16 +324,16 @@ fn snapshot_source_scoped(
     path: &Path,
     exclusions: &[String],
     evidence: bool,
-) -> Result<String, String> {
+) -> Result<String, SourceError> {
     if private_slot_layout(path) {
         if !evidence {
             if !git(path, &["diff", "--name-only", "--diff-filter=U"])?.is_empty() {
                 return Err("Unresolved merge conflicts remain".into());
             }
             stage_scoped_local(path, exclusions)?;
-            return git(path, &["write-tree"]);
+            return git(path, &["write-tree"]).map_err(Into::into);
         }
-        return snapshot_private_workspace_scoped(path, exclusions);
+        return snapshot_private_workspace_scoped(path, exclusions).map_err(Into::into);
     }
     if is_standard_git(path) {
         if !git(path, &["diff", "--name-only", "--diff-filter=U"])?.is_empty()
@@ -644,7 +669,7 @@ fn snapshot_source_scoped(
                 if head_moved {
                     rollback_shadow_head(&canonical, prior_head.as_deref());
                 }
-                return Err(error);
+                return Err(error.into());
             }
         };
         head_moved |= prior_head.as_deref() != Some(head.as_str());

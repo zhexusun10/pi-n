@@ -1,15 +1,17 @@
 import { t } from "../i18n";
 import { admitPlanner, plannerIdentity, type PlannerAdmission } from "../lib/plannerAdmission";
 import type { Config, ImageAttachment, PlanMode, PlanStreamEvent, PlanningSummary, Snapshot } from "../types";
-import type { postPlanningStream } from "./apiClient";
+import type { postPlanningStream } from "./planningTransport";
 import { CompletedWithoutResultError, responseError, RunNotFoundError } from "./apiErrors";
 import { validateSnapshot } from "./snapshotDelta";
 
 type Failure = { runId?: string; planningId?: string; summary?: PlanningSummary; error?: string };
 
+export type PlanGoalStream = ReturnType<typeof createPlanningStream>;
+
 export function createPlanningStream(
   post: typeof postPlanningStream,
-  invalidate: () => void,
+  settle: () => void,
   snapshotForRun: (runId: string, signal?: AbortSignal) => Promise<Snapshot>,
 ) {
   return async function planGoalStream(
@@ -17,7 +19,6 @@ export function createPlanningStream(
     mode?: PlanMode, signal?: AbortSignal, images?: ImageAttachment[], revisionRunId?: string,
     continuePlanningId?: string, extensionDraftId?: string, literalSlash?: boolean,
   ): Promise<Snapshot> {
-    invalidate();
     let owner: PlannerAdmission = { runId: revisionRunId };
     const direct = mode === "serial";
     let following = false;
@@ -41,7 +42,7 @@ export function createPlanningStream(
     }, signal, follow);
 
     const fail = (body: Failure, status?: number, replayed = true): never => {
-      invalidate();
+      settle();
       const failed = admitPlanner(owner, "error", body);
       const error = responseError(body, status, requestId, operationId);
       if (!replayed) throw error; // An HTTP rejection before the stream is not admission.
@@ -97,7 +98,7 @@ export function createPlanningStream(
         if (completed) follow(completed.runId, completed.planningId);
         throw Object.assign(new CompletedWithoutResultError(error), { requestId, operationId, outcomeUnknown: false });
       } finally {
-        invalidate();
+        settle();
       }
       signal?.throwIfAborted();
       onEvent({ type: "complete", snapshot, completedPlanningId: direct ? undefined : completed.planningId });

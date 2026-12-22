@@ -1410,7 +1410,7 @@ fn history_rejects_unbound_other_root_ownership_without_touching_live_state_or_h
             true,
         )
         .unwrap_err();
-    assert!(error.contains("workspace:business-env"), "{error}");
+    assert!(error.to_string().contains("workspace:business-env"), "{error}");
     assert_eq!(
         fs::read_to_string(path.join("business.txt")).unwrap(),
         "recorded code"
@@ -1739,6 +1739,42 @@ fn future_model_settings_never_clear_a_legacy_runs_frozen_policy_or_composite_re
         defaults.environment.is_none(),
         "New Runs must get backend admission, not a previous Run's policy"
     );
+}
+
+#[test]
+fn replay_of_a_foreign_environment_is_not_host_admission() {
+    use crate::model::{apply, Config, Event, EventKind, Snapshot};
+
+    // Only recorded facts are needed. No executable, catalog or actual
+    // environment on this machine can authorize a foreign platform.
+    let config: Config = serde_json::from_value(serde_json::json!({
+        "repository": "/recorded", "model": "test/example",
+        "environment": {
+            "mode": "native-workspace", "platform": "foreign", "arch": "other",
+            "scopes": ["venv"], "layout": "fixed", "baseline": ["/recorded/python"],
+            "launch": { "entry": "/recorded/python", "path": [], "shell": "/recorded/sh" },
+            "resources": { "maxOutputBytes": 8192 }
+        }
+    })).unwrap();
+    let event = Event {
+        sequence: 1, timestamp: 1,
+        kind: EventKind::Created {
+            config, goal: "load history".into(), graph: Default::default(),
+            planning_id: None, planning: None,
+        },
+    };
+    let mut state = Snapshot::default();
+    apply(&mut state, &event);
+    let recorded = state.config.as_ref().unwrap();
+    let policy = recorded.environment.as_ref().unwrap();
+    assert_eq!(policy.platform, "foreign");
+    assert_eq!(policy.resources.as_ref().unwrap().max_output_bytes, Some(8192));
+    assert!(recorded.validate_model_selection().is_ok());
+    assert!(crate::runtime::validate_run_settings(recorded).unwrap_err().contains("architecture"));
+    let mut invalid_model = recorded.clone();
+    invalid_model.model = "no-provider".into();
+    assert!(crate::runtime::validate_run_settings(&invalid_model).unwrap_err().contains("provider/model"));
+    assert_eq!(crate::snapshot_view::checkpoint_projection(&state)["config"]["environment"]["platform"], "foreign");
 }
 
 #[test]

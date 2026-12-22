@@ -1,4 +1,4 @@
-use crate::keyed_gates::KeyedGates;
+use crate::{keyed_gates::KeyedGates, source_error::SourceError};
 use serde::{Deserialize, Serialize};
 #[cfg(any(target_os = "macos", windows))]
 use std::process::Command;
@@ -14,6 +14,8 @@ use std::{
 mod blob;
 mod checkout_space;
 mod collection;
+mod preparation_error;
+pub(crate) use preparation_error::PreparationError;
 mod git_command;
 mod shadow_gc;
 mod snapshot;
@@ -59,7 +61,8 @@ pub(crate) use shadow_gc::{
     prune_shadow_unreachable_for_source_with_retention,
 };
 pub(crate) use snapshot::{
-    commit_summary_record, live_tree_scoped, recover_snapshot_readiness, snapshot_detached_planner_scoped,
+    collect_source_snapshot, commit_summary_record, live_tree_scoped, recover_snapshot_readiness,
+    snapshot_detached_planner_scoped,
     snapshot_merger_scoped, snapshot_node_scoped, snapshot_repository_scoped,
     SNAPSHOT_COMMIT_MESSAGE,
 };
@@ -1161,6 +1164,10 @@ fn rollback_shadow_head(canonical: &Path, prior_head: Option<&str>) {
 /// the metadata when needed, then force-collect the current source files into
 /// one commit so a usable `HEAD` exists. This is the only lazy creation point.
 pub fn materialize_shadow_repo(target: &Path, exclusions: &[String]) -> Result<String, String> {
+    capture_shadow_repo(target, exclusions).map_err(SourceError::into_message)
+}
+
+fn capture_shadow_repo(target: &Path, exclusions: &[String]) -> Result<String, SourceError> {
     let canonical = canonical_workspace_path(target)?;
     let shadow_path = shadow_repo_dir(&canonical)?;
     let shadow_lock = shadow_use_lock(&shadow_path)?;
@@ -1240,7 +1247,7 @@ pub fn materialize_shadow_repo(target: &Path, exclusions: &[String]) -> Result<S
                     if head_moved {
                         rollback_shadow_head(&canonical, prior_head.as_deref());
                     }
-                    return Err(error);
+                    return Err(error.into());
                 }
             };
             if !changed {
@@ -1264,13 +1271,13 @@ pub fn materialize_shadow_repo(target: &Path, exclusions: &[String]) -> Result<S
         if head_moved {
             rollback_shadow_head(&canonical, prior_head.as_deref());
         }
-        return Err(error);
+        return Err(error.into());
     }
     let head = match bridge_plain_snapshot(&canonical) {
         Ok(head) => head,
         Err(error) => {
             rollback_shadow_head(&canonical, prior_head.as_deref());
-            return Err(error);
+            return Err(error.into());
         }
     };
     if !crate::workspace_view::has_record(&canonical, &head) {
@@ -1827,6 +1834,7 @@ pub(crate) fn prepare_with_merger_expected_for_run_scoped(
         repository, path, base, parents, expected_source_head, run_id, exclusions,
         prepare_view, checkout_space::check, resolve,
     )
+    .map_err(PreparationError::into_message)
 }
 
 /// Select the final space gate explicitly. Only dispatched private jobs have
@@ -1843,7 +1851,7 @@ pub(crate) fn prepare_with_checkout_gate(
     prepare_view: bool,
     check_space: impl Fn(&Path, &str, bool) -> Result<(), String>,
     mut resolve: impl FnMut() -> Result<(), String>,
-) -> Result<String, String> {
+) -> Result<String, PreparationError> {
     let run_id = run_id.or_else(|| {
         path.parent()?
             .file_name()?
@@ -1892,7 +1900,7 @@ pub(crate) fn prepare_with_checkout_gate(
         .is_some_and(|path| crate::path_identity::same_path(path, &canonical_repo))
     {
         if is_standard_git(repository) {
-            return git(repository, &["rev-parse", "HEAD"]);
+            return git(repository, &["rev-parse", "HEAD"]).map_err(Into::into);
         } else {
             let shadow = shadow_repo_if_exists(&canonical_repo)?
                 .ok_or_else(|| missing_shadow_error(&canonical_repo))?;
@@ -1900,7 +1908,8 @@ pub(crate) fn prepare_with_checkout_gate(
             return git(
                 &canonical_repo,
                 &["--git-dir", git_dir_str, "rev-parse", "HEAD"],
-            );
+            )
+            .map_err(Into::into);
         }
     }
 
@@ -1998,7 +2007,7 @@ pub(crate) fn prepare_with_checkout_gate(
         "sha256" => {
             git(path, &["init", "-q", "--object-format=sha256"])?;
         }
-        _ => return Err(format!("Unsupported Git object format: {object_format}")),
+        _ => return Err(format!("Unsupported Git object format: {object_format}").into()),
     }
     // Internal trees contain physical project bytes, not clean-filter output.
     // This applies only to graph Git; the visible project keeps its own rules.
@@ -2174,7 +2183,7 @@ pub(crate) fn prepare_with_checkout_gate(
             }
             Err(error) => {
                 let _ = checkout("refs/pi-n/base");
-                return Err(error);
+                return Err(error.into());
             }
         }
     } else {
@@ -2197,13 +2206,13 @@ pub(crate) fn prepare_with_checkout_gate(
             if pending.as_deref() != Some(incoming.as_str())
                 || git(path, &["diff", "--name-only", "--diff-filter=U"])?.is_empty()
             {
-                return Err(format!(
+                return Err(PreparationError::Conflict(format!(
                     "Workspace composition blocked at {}: {error}",
                     path.display()
-                ));
+                )));
             }
             if let Err(merger_error) = resolve() {
-                return Err(format!("Workspace composition blocked at {}. The conflicted worktree is preserved; retry the node to re-attempt composition.\nMerger: {merger_error}", path.display()));
+                return Err(PreparationError::Conflict(format!("Workspace composition blocked at {}. The conflicted worktree is preserved; retry the node to re-attempt composition.\nMerger: {merger_error}", path.display())));
             }
             if git(path, &["rev-parse", "--verify", "MERGE_HEAD"]).is_ok()
                 || !git(path, &["diff", "--name-only", "--diff-filter=U"])?.is_empty()
@@ -2212,7 +2221,7 @@ pub(crate) fn prepare_with_checkout_gate(
                 // tracked changes mean the Merger left the merge unfinished.
                 || !git(path, &["status", "--porcelain", "--untracked-files=no"])?.is_empty()
             {
-                return Err(format!("Workspace composition blocked at {}. Merger did not finish a clean merge preserving the incoming parent; the worktree is preserved and retrying the node re-attempts composition.", path.display()));
+                return Err(PreparationError::Conflict(format!("Workspace composition blocked at {}. Merger did not finish a clean merge preserving the incoming parent; the worktree is preserved and retrying the node re-attempts composition.", path.display())));
             }
             if let Ok(merged) = git(path, &["rev-parse", "HEAD"]) {
                 if crate::workspace_view::has_record(&canonical_repo, &merged) {
@@ -2283,7 +2292,7 @@ pub(crate) fn prepare_with_checkout_gate(
             exclusions,
             observed,
         )
-        .map_err(|error| format!("Cannot seal prepared Graph project view: {error}"));
+        .map_err(|error| format!("Cannot seal prepared Graph project view: {error}").into());
     }
     Ok(head)
 }

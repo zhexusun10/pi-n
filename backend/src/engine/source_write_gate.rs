@@ -5,136 +5,11 @@
 //! mutating tools per canonical repository lets Compile's source snapshots and
 //! publication deliveries pause briefly until an in-flight write/edit/bash call
 //! finishes, without intercepting or altering Serial's native tool execution.
+use crate::source_capture::SourceWriter;
 use serde_json::Value;
-use std::{
-    collections::HashMap,
-    path::Path,
-    sync::{
-        atomic::{AtomicU64, Ordering},
-        Condvar, Mutex, OnceLock,
-    },
-    time::{Duration, Instant},
-};
+use std::{collections::HashMap, path::Path};
 
-pub(crate) const INITIAL_SOURCE_WRITE_WAIT: Duration = Duration::from_secs(4);
-
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-enum OwnerKey {
-    Run(String),
-    Anonymous(u64),
-}
-
-#[derive(Default)]
-struct GateState {
-    /// repo_key -> (owner -> active mutating tool count)
-    active: HashMap<String, HashMap<OwnerKey, usize>>,
-}
-
-struct Gate {
-    state: Mutex<GateState>,
-    changed: Condvar,
-}
-
-impl Gate {
-    fn new() -> Self {
-        Self {
-            state: Mutex::new(GateState::default()),
-            changed: Condvar::new(),
-        }
-    }
-
-    fn add(&self, repo_key: &str, owner: &OwnerKey, delta: usize) {
-        if delta == 0 {
-            return;
-        }
-        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let entry = guard
-            .active
-            .entry(repo_key.to_string())
-            .or_default()
-            .entry(owner.clone())
-            .or_insert(0);
-        *entry = entry.saturating_add(delta);
-    }
-
-    fn sub(&self, repo_key: &str, owner: &OwnerKey, delta: usize) {
-        if delta == 0 {
-            return;
-        }
-        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let mut became_idle = false;
-        if let Some(owners) = guard.active.get_mut(repo_key) {
-            if let Some(count) = owners.get_mut(owner) {
-                *count = count.saturating_sub(delta);
-                if *count == 0 {
-                    owners.remove(owner);
-                    became_idle = true;
-                }
-            }
-            if owners.is_empty() {
-                guard.active.remove(repo_key);
-                became_idle = true;
-            }
-        }
-        drop(guard);
-        if became_idle {
-            self.changed.notify_all();
-        }
-    }
-
-    fn has_other_active(&self, guard: &GateState, repo_key: &str, exclude_run: Option<&str>) -> bool {
-        let Some(owners) = guard.active.get(repo_key) else {
-            return false;
-        };
-        owners.iter().any(|(owner, count)| {
-            *count > 0
-                && !matches!(
-                    (owner, exclude_run),
-                    (OwnerKey::Run(id), Some(excluded)) if !excluded.is_empty() && id == excluded
-                )
-        })
-    }
-
-    fn wait_idle(
-        &self,
-        repo_key: &str,
-        exclude_run: Option<&str>,
-        max_wait: Duration,
-    ) -> Result<bool, String> {
-        let deadline = Instant::now() + max_wait;
-        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        loop {
-            if !self.has_other_active(&guard, repo_key, exclude_run) {
-                return Ok(true);
-            }
-            crate::process_control::check_current_owner_stop()?;
-            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
-                return Ok(false);
-            };
-            if remaining.is_zero() {
-                return Ok(false);
-            }
-            let slice = remaining.min(Duration::from_millis(50));
-            let (next, _) = self
-                .changed
-                .wait_timeout(guard, slice)
-                .unwrap_or_else(|e| e.into_inner());
-            guard = next;
-        }
-    }
-}
-
-fn gate() -> &'static Gate {
-    static GATE: OnceLock<Gate> = OnceLock::new();
-    GATE.get_or_init(Gate::new)
-}
-
-fn next_anonymous_id() -> u64 {
-    static NEXT: AtomicU64 = AtomicU64::new(1);
-    NEXT.fetch_add(1, Ordering::Relaxed)
-}
-
-pub(crate) fn is_mutating_source_tool(name: &str) -> bool {
+fn is_mutating_source_tool(name: &str) -> bool {
     matches!(
         name.trim().to_ascii_lowercase().as_str(),
         "write"
@@ -150,12 +25,10 @@ pub(crate) fn is_mutating_source_tool(name: &str) -> bool {
     )
 }
 
-/// Per-turn RAII tracker attached to turns running directly in a source
-/// repository. Dropping the tracker releases any unclosed tool counts so a
-/// crashed or aborted process can never leave the gate stuck.
+/// One turn can have many overlapping tools. Only its busy/idle transitions
+/// cross the source boundary; the engine alone interprets Pi events.
 pub(crate) struct SourceWriteTracker {
-    repo_key: String,
-    owner: OwnerKey,
+    writer: SourceWriter,
     // Child calls can span agent_settled and outlive script cancellation.
     // Keep their counts until the matching end event or RPC teardown.
     active_ids: HashMap<String, bool>,
@@ -165,31 +38,22 @@ pub(crate) struct SourceWriteTracker {
 
 impl SourceWriteTracker {
     pub(crate) fn new(repository: &Path, run_id: Option<&str>) -> Self {
-        let owner = match run_id.filter(|id| !id.is_empty()) {
-            Some(id) => OwnerKey::Run(id.to_string()),
-            None => OwnerKey::Anonymous(next_anonymous_id()),
-        };
         Self {
-            repo_key: crate::path_identity::path_key(repository),
-            owner,
+            writer: SourceWriter::new(repository, run_id),
             active_ids: HashMap::new(),
             unnamed_active: 0,
             background: false,
         }
     }
 
-    // A launch receipt ends the tool call, not the write. Count the whole
-    // registry once, independently of agent_end/agent_settled and foreground IDs.
+    fn update_writer(&mut self) {
+        self.writer.set_active(self.background || self.unnamed_active > 0 || !self.active_ids.is_empty());
+    }
+
+    // A launch receipt ends the tool call, not the write.
     pub(super) fn background_jobs(&mut self, active: bool) {
-        if self.background == active {
-            return;
-        }
         self.background = active;
-        if active {
-            gate().add(&self.repo_key, &self.owner, 1);
-        } else {
-            gate().sub(&self.repo_key, &self.owner, 1);
-        }
+        self.update_writer();
     }
 
     pub(crate) fn observe_event(&mut self, event: &Value) {
@@ -210,12 +74,9 @@ impl SourceWriteTracker {
                     .filter(|s| !s.is_empty())
                 {
                     let nested = event["parentToolCallId"].as_str().is_some_and(|id| !id.is_empty());
-                    if self.active_ids.insert(id.to_string(), nested).is_none() {
-                        gate().add(&self.repo_key, &self.owner, 1);
-                    }
+                    self.active_ids.insert(id.to_string(), nested);
                 } else {
                     self.unnamed_active = self.unnamed_active.saturating_add(1);
-                    gate().add(&self.repo_key, &self.owner, 1);
                 }
             }
             "tool_execution_end" => {
@@ -224,9 +85,7 @@ impl SourceWriteTracker {
                     .and_then(Value::as_str)
                     .filter(|s| !s.is_empty())
                 {
-                    if self.active_ids.remove(id).is_some() {
-                        gate().sub(&self.repo_key, &self.owner, 1);
-                    }
+                    self.active_ids.remove(id);
                 } else if self.unnamed_active > 0
                     && event
                         .get("toolName")
@@ -234,73 +93,24 @@ impl SourceWriteTracker {
                         .is_none_or(is_mutating_source_tool)
                 {
                     self.unnamed_active -= 1;
-                    gate().sub(&self.repo_key, &self.owner, 1);
                 }
             }
             "agent_end" | "agent_settled" => {
-                self.release_tools(true);
+                self.active_ids.retain(|_, nested| *nested);
+                self.unnamed_active = 0;
             }
-            _ => {}
+            _ => return,
         }
+        self.update_writer();
     }
-
-    fn release_tools(&mut self, keep_nested: bool) {
-        let active = self.active_ids.len().saturating_add(self.unnamed_active);
-        self.active_ids.retain(|_, nested| keep_nested && *nested);
-        self.unnamed_active = 0;
-        let released = active - self.active_ids.len();
-        if released > 0 {
-            gate().sub(&self.repo_key, &self.owner, released);
-        }
-    }
-}
-
-impl Drop for SourceWriteTracker {
-    fn drop(&mut self) {
-        self.release_tools(false);
-        self.background_jobs(false);
-    }
-}
-
-/// Wait up to `max_wait` for active mutating tools from other runs on
-/// `repository` to finish. Returns `Ok(true)` when idle, `Ok(false)` when
-/// `max_wait` elapsed, or `Err` if the current owner was stopped.
-pub(crate) fn wait_for_source_writers_idle(
-    repository: &Path,
-    max_wait: Duration,
-) -> Result<bool, String> {
-    if max_wait.is_zero() {
-        crate::process_control::check_current_owner_stop()?;
-        return Ok(false);
-    }
-    let repo_key = crate::path_identity::path_key(repository);
-    let current = crate::process_control::current_owner();
-    let exclude = current
-        .as_deref()
-        .map(|owner| owner.split(':').next().unwrap_or(owner));
-    gate().wait_idle(&repo_key, exclude, max_wait)
-}
-
-/// Wait for active source writers using a shared remaining `budget`, deducting
-/// the elapsed wait time so retries cannot multiply the maximum stall.
-pub(crate) fn wait_for_source_writers_with_budget(
-    repository: &Path,
-    budget: &mut Duration,
-) -> Result<bool, String> {
-    if budget.is_zero() {
-        crate::process_control::check_current_owner_stop()?;
-        return Ok(false);
-    }
-    let started = Instant::now();
-    let idle = wait_for_source_writers_idle(repository, *budget)?;
-    *budget = budget.saturating_sub(started.elapsed());
-    Ok(idle)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::source_capture::{wait_for_source_writers_idle, wait_for_source_writers_with_budget};
     use serde_json::json;
+    use std::time::{Duration, Instant};
 
     #[test]
     fn background_jobs_hold_writer_across_settlement_and_releases_on_exit_or_drop() {
@@ -488,7 +298,7 @@ mod tests {
         let repo_snap = repo.clone();
         let snapshotter = std::thread::spawn(move || {
             crate::process_control::with_owner("compile-run", || {
-                crate::runtime::collect_source_snapshot(&repo_snap, &[], true)
+                crate::workspace::collect_source_snapshot(&repo_snap, &[], true)
             })
         });
         std::thread::sleep(Duration::from_millis(80));

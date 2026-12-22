@@ -863,15 +863,28 @@ fn revise_graph_blocks_active_node_merger_and_advances_blocked_revision() {
 
     runtime
         .emit(EventKind::MergerFailed {
-            execution_id: merger.id,
+            execution_id: merger.id.clone(),
             output_bytes: 0,
             metrics: None,
             error: "stopped".into(),
         })
         .unwrap();
+    // A change on another branch must not retire this conflict, even
+    // when the new task has the same wire name as the helper.
+    let mut independent = runtime.state.graph.clone();
+    independent.nodes.push(Node {
+        isolated_workspace: None,
+        id: "merge:join".into(),
+        task: "unrelated".into(),
+    });
+    runtime
+        .revise_graph(independent, PlanningSummary::default())
+        .unwrap();
+    assert!(runtime.state.execution_branch().position(&merger.id).is_some());
     runtime
         .revise_graph(updated, PlanningSummary::default())
         .unwrap();
+    assert!(runtime.state.execution_branch().position(&merger.id).is_none());
     assert_eq!(runtime.state.nodes["join"].status, "waiting");
     assert_eq!(
         runtime.state.nodes["join"].revision,

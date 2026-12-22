@@ -1,5 +1,12 @@
 use super::*;
 
+fn observed_change(error: &SourceError) -> &str {
+    let SourceError::Changed(message) = error else {
+        panic!("expected an observed source change, got {error:?}");
+    };
+    message
+}
+
 #[test]
 fn parallel_project_collection_survives_snapshot_and_fork() {
     let temp = tempfile::tempdir().unwrap();
@@ -58,7 +65,7 @@ fn source_capture_keeps_identity_checks_and_revalidates_live_files() {
     let user_index = bytes(&source.join(".git/index"));
 
     let error = capture_source(&source, &head, "wrong identity").unwrap_err();
-    assert!(error.contains("Source changed while capturing"), "{error}");
+    assert!(observed_change(&error).contains("Source changed while capturing"), "{error}");
     assert!(!target.exists());
     // An unspecified identity accepts a freshly inspected view, while an
     // explicit matching identity reuses its immutable evidence unchanged.
@@ -77,8 +84,8 @@ fn source_capture_keeps_identity_checks_and_revalidates_live_files() {
     fs::write(source.join("tracked.txt"), "changed after inspection\n").unwrap();
     let error = capture_source_with_view(&source, &next, &identity, &[], view).unwrap_err();
     assert!(
-        error.contains("Source changed while copying project Git")
-            && error.contains("tracked.txt modified"),
+        observed_change(&error).contains("Source changed while copying project Git")
+            && observed_change(&error).contains("tracked.txt modified"),
         "{error}"
     );
     assert!(!record_path(&source, &next).unwrap().exists());
@@ -369,20 +376,20 @@ fn cold_source_staging_reuses_inspected_view_and_validates_duplicate_blobs() {
     fs::write(source.join("dup-b.txt"), "grown-shared-bytes\n").unwrap();
     let err = stage_project_with_view(&source, &shadow_stale, &view).unwrap_err();
     assert!(
-        err.contains("Project changed while binding its byte snapshot"),
+        observed_change(&err).contains("Project changed while binding its byte snapshot"),
         "{err}"
     );
     fs::write(source.join("dup-b.txt"), "edited-bytes\n").unwrap();
     let err = stage_project_with_view(&source, &shadow_stale, &view).unwrap_err();
     assert!(
-        err.contains("Project changed while binding its byte snapshot"),
+        observed_change(&err).contains("Project changed while binding its byte snapshot"),
         "{err}"
     );
     fs::write(source.join("dup-b.txt"), "shared-bytes\n").unwrap();
     fs::write(source.join("unique-10.txt"), "same-len-edit").unwrap();
     let err = stage_project_with_view(&source, &shadow_stale, &view).unwrap_err();
     assert!(
-        err.contains("Project changed while binding its byte snapshot"),
+        observed_change(&err).contains("Project changed while binding its byte snapshot"),
         "{err}"
     );
     fs::write(source.join("unique-10.txt"), "payload-10\n").unwrap();
@@ -562,8 +569,8 @@ fn concurrent_file_removal_reports_snapshot_change_with_path_instead_of_bare_not
     fs::remove_file(repo.join("ephemeral.tmp")).unwrap();
     let err = stage_project_with_view(&repo, &shadow, &view).unwrap_err();
     assert!(
-        err.contains("Project changed while binding its byte snapshot")
-            && err.contains("ephemeral.tmp disappeared"),
+        observed_change(&err).contains("Project changed while binding its byte snapshot")
+            && observed_change(&err).contains("ephemeral.tmp disappeared"),
         "{err}"
     );
 }
@@ -636,8 +643,8 @@ fn stat_reused_capture_caches_old_files_and_still_detects_content_or_metadata_ch
     )
     .unwrap_err();
     assert!(
-        err.contains("Source changed while copying project Git")
-            && err.contains("old.txt modified"),
+        observed_change(&err).contains("Source changed while copying project Git")
+            && observed_change(&err).contains("old.txt modified"),
         "{err}"
     );
 
@@ -661,8 +668,8 @@ fn stat_reused_capture_caches_old_files_and_still_detects_content_or_metadata_ch
     )
     .unwrap_err();
     assert!(
-        err_mode.contains("Source changed while copying project Git")
-            && err_mode.contains("old.txt modified"),
+        observed_change(&err_mode).contains("Source changed while copying project Git")
+            && observed_change(&err_mode).contains("old.txt modified"),
         "{err_mode}"
     );
 }
@@ -694,8 +701,8 @@ fn windows_snapshot_detects_same_size_rewrite_with_preserved_mtime() {
     let error = capture_source_with_inspection(&repo, head, &identity, &[], inspected).unwrap_err();
     assert!(!has_record(&repo, head));
     assert!(
-        error.contains("Source changed while copying project Git")
-            && error.contains("old.txt modified"),
+        observed_change(&error).contains("Source changed while copying project Git")
+            && observed_change(&error).contains("old.txt modified"),
         "{error}"
     );
 }

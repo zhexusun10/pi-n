@@ -160,7 +160,7 @@ fn run_planner(
     drop(tools);
     let metrics = output.finish(start.elapsed().as_secs_f64())?;
     lifecycle.check_cancelled()?;
-    result.map_err(ExecutionFailure::from)?;
+    result?;
     if turn.input.kind == TurnKind::Review {
         notify_planning_output(&lifecycle.owner, &turn.running.planning_id);
     }

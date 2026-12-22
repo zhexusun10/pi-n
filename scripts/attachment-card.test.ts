@@ -19,7 +19,7 @@ test("attachment preparation fences late receipts and quotes external mentions",
   const options = { attachments: [{ attachmentId: "item", file, imagePreview: null }],
     repository: "/project", runId: "run", node: "task", key: "draft", restoredImages: [],
     isCurrent: () => current, drafts: { updateAttachment: (key: string) => { receipts.push(key); } },
-    upload: async () => ({ path: "/external/a b.txt" }) };
+    upload: async () => ({ name: file.name, path: "/external/a b.txt" }) };
   const result = await prepareSubmission(options);
   assert.deepEqual(result?.fileMentions, ['@"/external/a b.txt"']);
   assert.deepEqual(result?.externalFiles, [file]);

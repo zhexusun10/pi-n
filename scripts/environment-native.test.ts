@@ -263,7 +263,7 @@ test('native managed environment: install once, real Pi tools, editable/launcher
     let initialize: string[] = [python, '-m', 'venv', '{workspace}/.venv'];
     let hook: string | null = null;
     if (ml) {
-      const condaPath = ml.conda.replace(/\\/g, '/').replace(/^([A-Za-z]):/, (_, drive) => `/${drive.toLowerCase()}`);
+      const condaPath = ml.conda.replace(/\\/g, '/').replace(/^([A-Za-z]):/, (_: string, drive: string) => `/${drive.toLowerCase()}`);
       const pkgs = join(dirname(dirname(ml.conda)), 'pkgs');
       const script = `const {spawnSync}=require('node:child_process'); const path=require('node:path'); const [conda,wheels,workspace,packages]=process.argv.slice(1); const prefix=path.join(workspace,'.venv'); const env={...process.env,CONDA_PKGS_DIRS:packages}; for(const key of ['CONDA_PREFIX','CONDA_DEFAULT_ENV','CONDA_SHLVL','CONDA_PROMPT_MODIFIER']) delete env[key]; for(const [exe,args] of [[conda,['create','--prefix',prefix,'--offline','--yes','--copy','python=3.12.11']],[path.join(prefix,'python.exe'),['-I','-m','pip','--isolated','install','--no-index','--find-links',wheels,'torch==2.8.0+cu128','numpy==2.3.1']]]) {const out=spawnSync(exe,args,{stdio:'inherit',env,maxBuffer:8*1024*1024}); if(out.error){console.error(out.error);process.exit(1)} if(out.status!==0)process.exit(out.status||1)}`;
       initialize = [process.execPath, '-e', script, ml.conda, ml.wheels, '{workspace}', pkgs];
@@ -334,7 +334,7 @@ test('native managed environment: install once, real Pi tools, editable/launcher
       assert.equal((await launch(chain[0].input.launchRef)).environment, undefined, 'A starts empty');
       assert.equal((await launch(chain[0].result.launchRef)).environment.kind, conda ? 'conda' : 'venv');
     }
-    assert.ok(chain.every(execution => execution.worktree === workspace));
+    assert.ok(chain.every((execution: { worktree: string }) => execution.worktree === workspace));
     assert.equal(chain[1].result.environmentRef, chain[2].result.environmentRef, 'declared pycache does not fork E');
     assert.equal(commands.filter(command => command.includes('pip install')).length, 1);
     assert.equal((await readFile(join(source, 'ml_probe.py'), 'utf8')).replaceAll('\r\n', '\n'), code('C'));

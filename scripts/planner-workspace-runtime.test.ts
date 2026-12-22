@@ -135,8 +135,8 @@ test('graph feedback rule handles customPrompt without pre-initialized sections 
 test('legacy Planner steers use only the admitted Run receipts when resuming a persisted Pi session', async t => {
   const { mkdtempSync, rmSync, writeFileSync, readFileSync } = await import('node:fs');
   const { tmpdir } = await import('node:os');
-  const { getHostManagers } = await import('../engine/pi-compat.ts');
-  const { SessionManager } = await getHostManagers();
+  const { getHostSessionManager } = await import('../engine/pi-history-compat.ts');
+  const SessionManager = await getHostSessionManager();
   const { createHarness } = await import('./fixtures/pi-session.ts');
   const { contentText, fauxAssistantMessage } = await import('../pi/packages/ai/src/index.ts');
   const root = mkdtempSync(join(tmpdir(), 'pi-n-steer-replay-'));

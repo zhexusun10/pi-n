@@ -20,19 +20,23 @@ interface OpenRun {
  * Superseding a read never stops its Planner or invalidates durable poll data. */
 export function createRunNavigation(store: RunSnapshotStore,
   read: (id: string, signal: AbortSignal) => Promise<Snapshot | NavigationRead>, pendingChanged: (id: string | null) => void) {
-  const generation = { current: 0 };
   let pending: { id: string; controller: AbortController } | null = null;
   const cancel = (id?: string) => {
     if (!pending || (id !== undefined && pending.id !== id)) return;
-    pending.controller.abort();
+    const { controller } = pending;
     pending = null;
     pendingChanged(null);
+    controller.abort();
   };
   const open = async (id: string, options: OpenRun) => {
     if (!id || store.isDeleted(id)) return;
-    pending?.controller.abort();
+    const previous = pending;
     const request = pending = { id, controller: new AbortController() };
     pendingChanged(id);
+    // Abort handlers can synchronously start another navigation. Install
+    // ownership first and don't issue a read if it has already been lost.
+    previous?.controller.abort();
+    if (pending !== request) return;
     const current = () => pending === request && !store.isDeleted(id) && (options.stillRelevant?.() ?? true);
     try {
       // A newer poll may have left the bounded cache before this read returns.
@@ -68,8 +72,5 @@ export function createRunNavigation(store: RunSnapshotStore,
       if (pending === request) { pending = null; pendingChanged(null); }
     }
   };
-  // A view change also retires foreground action/UI callbacks. Replacing only
-  // a metadata read of the same view must not invalidate those operations.
-  const leave = () => { generation.current++; cancel(); };
-  return { open, cancel, leave, generation, get pendingId() { return pending?.id ?? null; } };
+  return { open, cancel, get pendingId() { return pending?.id ?? null; } };
 }

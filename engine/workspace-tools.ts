@@ -8,8 +8,9 @@ import {
   resolveSourceCaseInsensitive,
   toHostInput,
 } from './path-identity.mjs';
+import { resolveToCwd } from './pi-storage-compat.ts';
 import {
-  resolveToCwd, createReadToolDefinition, createFindToolDefinition, createGrepToolDefinition,
+  createReadToolDefinition, createFindToolDefinition, createGrepToolDefinition,
   createLsToolDefinition, createWriteToolDefinition, createEditToolDefinition, type ExtensionAPI, type ToolDefinition,
 } from './pi-compat.ts';
 import { registerWorkspaceAdapters } from './tool-registry.ts';

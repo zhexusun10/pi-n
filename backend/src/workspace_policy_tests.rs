@@ -82,7 +82,7 @@ fn prepare_private(runtime: &mut Runtime, job: &mut Job) {
         },
         |_| Err("unexpected composition conflict".into()),
     );
-    assert_eq!(result.unwrap_err(), "prepared only");
+    assert_eq!(result.unwrap_err().as_str(), "prepared only");
 }
 
 #[cfg(feature = "fixture")]

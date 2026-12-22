@@ -3,8 +3,10 @@ use crate::{
     compiler,
     engine::{PiModelConfig, PiRequest, PiRole},
     model::*,
-    runtime::{perform_with_merger, source_lock, Runtime},
+    runtime::{perform_with_merger, Runtime},
     snapshot_view::snapshot_metadata,
+    source_capture::source_lock,
+    source_error::SourceError,
 };
 use serde::Serialize;
 use std::{
@@ -254,23 +256,15 @@ fn active_direct_runs_for_repository(
     active.into_iter().collect()
 }
 
-fn is_concurrent_source_writer_error(error: &str) -> bool {
-    crate::runtime::is_transient_source_change_error(error)
-        || error.contains("while capturing publication")
-        || error.contains("changed during publication")
-        || error.contains("changed while applying publication")
-        || error.contains("Source files changed before installing")
-        || error.contains("Cannot acquire source Git index lease")
-}
-
 fn annotate_concurrent_source_writer_error(
     repository: &std::path::Path,
     run_id: &str,
-    error: String,
+    error: SourceError,
 ) -> String {
-    if !is_concurrent_source_writer_error(&error) {
-        return error;
-    }
+    let error = match error {
+        SourceError::Failed(message) => return message,
+        SourceError::Changed(message) | SourceError::LeaseBusy(message) => message,
+    };
     let active = active_direct_runs_for_repository(repository, run_id);
     if active.is_empty() {
         error
@@ -324,7 +318,7 @@ fn materialize_job_source_in_batch(
                 runtime.job_source_is_fresh(&repository)?,
             )
         };
-        let head = match crate::runtime::collect_source_snapshot(&repository, &exclusions, fresh) {
+        let head = match crate::workspace::collect_source_snapshot(&repository, &exclusions, fresh) {
             Ok(head) => head,
             Err(error) => {
                 return Err(annotate_concurrent_source_writer_error(
@@ -536,7 +530,7 @@ fn bootstrap_projection(
         });
     config.max_feedback = normalize_max_feedback(config.max_feedback);
     config.max_parallel = normalize_max_parallel(config.max_parallel);
-    config.validate_model_settings()?;
+    crate::runtime::validate_run_settings(&config)?;
     // Settings are future-Run defaults, not an environment selection surface.
     // Historical Run/descriptor policies remain in their immutable projections.
     config.environment = None;
@@ -1024,7 +1018,7 @@ fn configured_prewarm_config(runtime: &Runtime) -> Option<Config> {
     }
     saved.map(|s| s.config)
         .or_else(|| runtime.state.config.clone())
-        .filter(|config| config.validate_model_settings().is_ok())
+        .filter(|config| crate::runtime::validate_run_settings(config).is_ok())
         .filter(|config| !config.repository.trim().is_empty())
 }
 

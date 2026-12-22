@@ -12,9 +12,9 @@ async function emit() {
   const { createHarness } = await import('./pi-session.ts');
   const { fauxAssistantMessage } = await import('../../pi/packages/ai/src/index.ts');
   const { AgentSessionRuntime, runRpcMode } = await import('../../pi/packages/coding-agent/src/index.ts');
-  const { getHostManagers } = await import('../../engine/pi-compat.ts');
+  const { getHostSessionManager } = await import('../../engine/pi-history-compat.ts');
   const { rpcQueueExtension } = await import('../../engine/rpc-extensions.ts');
-  const { SessionManager } = await getHostManagers();
+  const SessionManager = await getHostSessionManager();
   const dir = process.argv[process.argv.indexOf('--session-dir') + 1];
   const sessionManager = SessionManager.create(process.cwd(), dir, { id: process.env.PI_N_ACTIVE_RUN_ID });
   const h = await createHarness({ host: { transport: 'mailbox' }, sessionManager, tools: [],
@@ -45,7 +45,8 @@ async function check() {
   const { indexExecutionEvents } = await import('../../src/services/executionIndex.ts');
   const { parseTranscriptChunkLines } = await import('../../src/services/transcriptParser.ts');
   const { freshSegmentState } = await import('../../src/services/planningSegments.ts');
-  const { runtimeService } = await import('../../src/services/runtime.ts');
+  const { historyApi } = await import('../../src/services/backend/history.ts');
+  const { transcriptApi } = await import('../../src/services/backend/transcripts.ts');
   const { exportConversation } = await import('../../src/services/conversationExport.ts');
   const { t } = await import('../../src/i18n/index.ts');
   const { ids, snapshot, log, session, page } = JSON.parse(readFileSync(path, 'utf8'));
@@ -71,14 +72,17 @@ async function check() {
   assert.deepEqual(users.map(row => row.plannerSteerId), expected);
   assert.ok(users.every(row => row.content === 'same'));
   assert.deepEqual(events.filter(e => e.type === 'planner_steer_submitted').map(e => e.request_id), ids);
-  const deliveries = indexExecutionEvents(events).planner;
+  assert.ok(snapshot.plannerHistory && snapshot.deliveryFacts);
+  const deliveries = indexExecutionEvents(snapshot).planner;
   assert.equal(deliveries.get(recalled).status, 'withdrawn');
   const receipts = events.filter(e => e.type === 'planner_steer_status');
   assert.deepEqual(receipts.filter(e => e.status === 'queued').map(e => e.request_id), ids);
   const consumed = receipts.filter(e => e.status === 'consumed');
   assert.deepEqual(consumed.map(e => [e.request_id, e.user_turn_offset]),
     users.slice(1).map(row => [row.plannerSteerId, row.userTurnOffset]));
-  const branch = plannerBranch(events);
+  // Readers consume the resolved metadata, not the persisted edit delta.
+  for (const event of events) delete event.planner_cut;
+  const branch = plannerBranch(snapshot);
   assert.equal(branch.prefixes.get(planningId).request_id, edit);
   assert.deepEqual(branch.removedInputSequences, new Set([recalled, edit, suffix].map(id => deliveries.get(id).submission.sequence)));
   const end = plannerLogEnd(branch, planningId);
@@ -87,8 +91,8 @@ async function check() {
   assert.ok(end > page.content.length, 'cursor must span multibyte text');
 
   // Only intercept I/O. A request for the uncut log must not pass on a pre-clipped page.
-  runtimeService.exportHistory = async id => { assert.equal(id, runId); return snapshot; };
-  runtimeService.getPlanningOutput = async (id, query) => {
+  historyApi.exportHistory = async id => { assert.equal(id, runId); return snapshot; };
+  transcriptApi.getPlanningOutput = async (id, query) => {
     assert.equal(id, planningId);
     assert.deepEqual(query, { kind: 'forward', offset: 0, limit: end });
     return page;

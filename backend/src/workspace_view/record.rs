@@ -4,7 +4,7 @@ use super::{
     equality, inspect_scoped_with_stats, inspect_source_scoped_with_stats, is_bound, mark_ready_at,
     normalization,
     project_git::{copy_project_repositories, copy_recorded_repositories},
-    Entry, SourceInspection, View,
+    Entry, SourceError, SourceInspection, View,
 };
 #[cfg(test)]
 use super::{SourceStatSnapshot, VIEW_SCHEMA};
@@ -153,7 +153,7 @@ pub(crate) fn view_identity(view: &View) -> Result<String, String> {
         .map_err(|e| e.to_string())?
         .to_string())
 }
-pub(crate) fn capture_source(source: &Path, head: &str, identity: &str) -> Result<(), String> {
+pub(crate) fn capture_source(source: &Path, head: &str, identity: &str) -> Result<(), SourceError> {
     capture_source_view(source, head, identity, &[], None)
 }
 /// Capture evidence from a view the caller already inspected for this snapshot,
@@ -165,7 +165,7 @@ pub(crate) fn capture_source_with_view(
     identity: &str,
     exclusions: &[String],
     view: View,
-) -> Result<(), String> {
+) -> Result<(), SourceError> {
     capture_source_view(
         source,
         head,
@@ -185,7 +185,7 @@ pub(crate) fn capture_source_with_inspection(
     identity: &str,
     exclusions: &[String],
     inspected: SourceInspection,
-) -> Result<(), String> {
+) -> Result<(), SourceError> {
     capture_source_view(source, head, identity, exclusions, Some(inspected))
 }
 /// Capture a source view that omits managed environment/cache scopes, so a
@@ -195,7 +195,7 @@ pub(crate) fn capture_source_scoped(
     source: &Path,
     head: &str,
     exclusions: &[String],
-) -> Result<(), String> {
+) -> Result<(), SourceError> {
     capture_source_view(source, head, "", exclusions, None)
 }
 struct PendingDirGuard(Option<PathBuf>);
@@ -221,7 +221,7 @@ fn capture_source_view(
     identity: &str,
     exclusions: &[String],
     inspected: Option<SourceInspection>,
-) -> Result<(), String> {
+) -> Result<(), SourceError> {
     let SourceInspection { view, stats } = match inspected {
         Some(inspected) => inspected,
         None => inspect_source_scoped_with_stats(source, exclusions)?,
@@ -230,7 +230,9 @@ fn capture_source_view(
     // a saved view. Keep those contracts separate (including legacy records).
     let observed_identity = view_identity(&view)?;
     if !identity.is_empty() && observed_identity != identity {
-        return Err("Source changed while capturing its workspace; retry preparation".into());
+        return Err(SourceError::Changed(
+            "Source changed while capturing its workspace; retry preparation".into(),
+        ));
     }
     let target = record_path(source, head)?;
     if target.exists() {
@@ -253,12 +255,12 @@ fn capture_source_view(
         None,
     )?;
     if after != view {
-        return Err(match equality::first_diff_detail(&view, &after) {
+        return Err(SourceError::Changed(match equality::first_diff_detail(&view, &after) {
             Some(detail) => format!(
                 "Source changed while copying project Git ({detail}); original data retained, retry preparation"
             ),
             None => "Source changed while copying project Git; original data retained, retry preparation".into(),
-        });
+        }));
     }
     save(&pending, &view)?;
     if let Err(error) = fs::rename(&pending, &target) {
@@ -269,7 +271,7 @@ fn capture_source_view(
             return Err(format!(
                 "Cannot publish project-view record {}: {error}",
                 target.display()
-            ));
+            ).into());
         }
     }
     pending_guard.disarm();
@@ -336,7 +338,7 @@ pub(super) fn capture_node_view(
     if let Some(record) = inherited {
         copy_recorded_repositories(record, &pending, view)?;
     } else {
-        copy_project_repositories(path, &pending, view)?;
+        copy_project_repositories(path, &pending, view).map_err(SourceError::into_message)?;
         super::checkout::save_hints(path, &pending, view, large_files);
     }
     record.save(&pending)?;

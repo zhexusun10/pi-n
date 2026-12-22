@@ -373,7 +373,7 @@ fn resolved_preparation_is_not_a_completed_node_execution() {
         .emit(EventKind::Failed {
             node: "task".into(),
             execution_id: Some(first.execution.id.clone()),
-            error: "Workspace composition blocked".into(),
+            error: ExecutionFailure::new(FailureKind::WorkspaceConflict, "Workspace composition blocked"),
             output_bytes: 0,
             metrics: None,
         })

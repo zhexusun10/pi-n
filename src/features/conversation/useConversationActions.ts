@@ -8,7 +8,9 @@ import { workspaceKey } from "../../services/workspaceConversations";
 import { deduceRouteType } from "../../services/executionRoute";
 import { prefetchFileChangeSummary } from "../../services/fileChanges";
 import { initialPlannerStream } from "../../services/plannerStream";
-import { runtimeService } from "../../services/runtime";
+import { conversationApi } from "../../services/backend/conversation";
+import { fileApi } from "../../services/backend/files";
+import { retentionApi } from "../../services/backend/retention";
 import { invalidateTranscriptCaches } from "../../services/transcriptCache";
 import { emptySnapshot, type PinDotColor, type PlanMode, type ProjectItem, type ReplyCheckpoint, type Snapshot } from "../../types";
 import type { PlannerSession } from "../planner/usePlannerSession";
@@ -16,11 +18,17 @@ import type { Settings } from "../settings/useSettings";
 import type { useWorkspaceActions } from "../workspace/useWorkspaceActions";
 import type { ConversationSession } from "./useConversationSession";
 import { useCopyRunPrompt } from "./useCopyRunPrompt";
-import type { RunOperations } from "./useRunOperations";
+import type { RunForeground } from "../../hooks/useRunForeground";
+import type { RunContext } from "./application/runPublication";
+import type { ConfirmModalState } from "../../components/modals/ConfirmModal";
+import type { RunReceipts } from "./useRunReceipts";
 
-interface Options {
+interface Options extends Pick<RunContext, "index" | "snapshots"> {
   state: Snapshot;
-  operations: RunOperations;
+  foreground: Pick<RunForeground, "runNavigation" | "foregroundGeneration" | "run" | "setError" | "loadingRunId">;
+  setConfirmModal: (confirmation: ConfirmModalState) => void;
+  setModal: (modal: null) => void;
+  setComposerSnapshot: RunReceipts["setComposerSnapshot"];
   session: ConversationSession;
   planner: PlannerSession;
   settings: Settings;
@@ -28,9 +36,11 @@ interface Options {
   workbench: Pick<ReturnType<typeof useWorkbenchLoading>, "beginNavigation" | "beginNewConversation">;
 }
 
-export function useConversationActions({ state, operations, session, planner, settings, workspace, workbench }: Options) {
-  const { snapshots, index, runNavigation, foregroundGeneration, run, setError, setConfirmModal, setModal,
-    loadingRunId, setComposerSnapshot } = operations;
+export function useConversationActions({
+  state, snapshots, index, foreground, session, planner, settings, workspace, workbench,
+  setConfirmModal, setModal, setComposerSnapshot,
+}: Options) {
+  const { runNavigation, foregroundGeneration, run, setError, loadingRunId } = foreground;
   const { config, displayedRunIdRef, isBootstrapReady, selectConversation } = settings;
   const currentRepoPath = workspaceKey(config.repository);
   const { findProject, selectProjectIdentity } = workspace;
@@ -66,7 +76,7 @@ export function useConversationActions({ state, operations, session, planner, se
     const current = snapshots.getView().runId;
     const ordered = [...selected].sort((a, b) => Number(a === current) - Number(b === current));
     for (const runIdToDelete of ordered) {
-      await runtimeService.deleteRun(runIdToDelete);
+      await retentionApi.deleteRun(runIdToDelete);
       const viewed = snapshots.getView().runId === runIdToDelete;
       forgetRuns(new Set([runIdToDelete]));
       if (!viewed) continue;
@@ -132,7 +142,7 @@ export function useConversationActions({ state, operations, session, planner, se
     if (!isBootstrapReady) throw new Error(t("正在加载后端设置，请稍后重试；若加载失败，请在侧边栏重试。"));
     const generation = foregroundGeneration.current;
     if (!runId || runId !== state.runId || displayedRunIdRef.current !== state.runId) throw new Error(t("会话已切换，请重试。"));
-    const snapshot = await runtimeService.composerRename({ runId, title });
+    const snapshot = await conversationApi.composerRename({ runId, title });
     if (generation !== foregroundGeneration.current || displayedRunIdRef.current !== runId) return;
     setComposerSnapshot(snapshot);
   };
@@ -163,7 +173,7 @@ export function useConversationActions({ state, operations, session, planner, se
       return;
     }
     if (id !== state.runId || isPlanning || recoveredPlanning) detachForeground(config.repository);
-    prefetchFileChangeSummary(id, () => runtimeService.getFileChanges(id, undefined, undefined, { offset: 0, limit: 60 }));
+    prefetchFileChangeSummary(id, () => fileApi.getFileChanges(id, undefined, undefined, { offset: 0, limit: 60 }));
     void runNavigation.open(id, {
       repository: config.repository,
       findProject: source === "notification" ? findProject : undefined,
@@ -171,7 +181,7 @@ export function useConversationActions({ state, operations, session, planner, se
       onForeignOwner: index.recordRunToWorkspace,
       onMissing(missing) {
         const viewed = snapshots.getView().runId === missing;
-        // Explicit deletes already invalidate transcripts in runtimeService.
+        // Explicit deletes already invalidate transcripts in the retention adapter.
         invalidateTranscriptCaches(missing);
         forgetRuns(new Set([missing]));
         setError("");
@@ -188,7 +198,7 @@ export function useConversationActions({ state, operations, session, planner, se
     const generation = foregroundGeneration.current;
     try {
       await run(async () => {
-        const fork = await runtimeService.branchConversation(id, checkpoint, mode);
+        const fork = await conversationApi.branchConversation(id, checkpoint, mode);
         const repository = fork.config?.repository || config.repository;
         index.recordRunToWorkspace(fork.runId, repository, fork.title || fork.originalGoal, fork.planType ?? mode ?? "serial");
         index.noteRunMessage(fork.runId, repository, false);

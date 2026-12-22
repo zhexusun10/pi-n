@@ -10,6 +10,8 @@ import type { BashTimeoutBridge } from './bash-timeout.ts';
 
 export type { CodeMode } from './tool-registry.ts';
 
+const environmentHint = /^You can inspect PI_\* environment variables for current model and session details\.?$/;
+
 // Pi passes plain strings through before_agent_start, then copies the final
 // sections onto each continuation. Resolve ownership once per run, before
 // the first projection: additions around the intact preview belong to the
@@ -109,6 +111,16 @@ export function discoveryExtensions(preference: CodeMode, directory: string, glo
     const api: ExtensionAPI = {
       ...pi,
       getActiveTools: () => rendering ?? selection?.executing() ?? pi.getActiveTools(),
+      // pi-trim covers system messages, not api(), describeTool() or ALL_TOOLS.
+      // Filter only Code Mode's view; other extensions still see the original guidelines.
+      getAllTools() {
+        return pi.getAllTools().map(tool => {
+          const rules = tool.promptGuidelines;
+          if (!rules?.length) return tool;
+          const promptGuidelines = rules.filter(rule => !environmentHint.test(rule.trim()));
+          return promptGuidelines.length === rules.length ? tool : { ...tool, promptGuidelines };
+        });
+      },
       registerTool(tool) {
         // Pi resolves replacements and restores the branch's tool selection
         // before session_start. Keep the definition available for both steps,

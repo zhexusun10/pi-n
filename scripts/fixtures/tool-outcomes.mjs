@@ -32,14 +32,15 @@ async function emit() {
   const { writeRawStdout, waitForRawStdoutBackpressure } = await import('../../pi/packages/coding-agent/src/core/output-guard.ts');
   const { toJsonEvent } = await import('../../pi/packages/coding-agent/src/modes/json-event.ts');
   const { serializeJsonLine } = await import('../../pi/packages/coding-agent/src/modes/rpc/jsonl.ts');
-  const { getHostManagers, createCodemodeExtension, obj } = await import('../../engine/pi-compat.ts');
+  const { createCodemodeExtension, obj } = await import('../../engine/pi-compat.ts');
+  const { getHostSessionManager } = await import('../../engine/pi-history-compat.ts');
   const { createBashTimeoutBridge, loadBundledSimpleTimeout } = await import('../../engine/bash-timeout.ts');
   const { withBackgroundCodemode } = await import('../../engine/codemode-background.ts');
   const { bindBashOutputDirectory } = await import('../../engine/bash-output-path.mjs');
   process.env.PI_TIMEOUT_SETTINGS = join(dir, 'timer.json');
   bindBashOutputDirectory({ mode: 'rpc', sessionDir: dir });
   const bridge = createBashTimeoutBridge('direct');
-  const { SessionManager } = await getHostManagers();
+  const SessionManager = await getHostSessionManager();
   const manager = SessionManager.create(dir, dir);
   const charge = input => {
     const base = fauxAssistantMessage('').usage;

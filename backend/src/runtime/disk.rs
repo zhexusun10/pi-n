@@ -578,7 +578,7 @@ mod tests {
                 Err("prepared only".into())
             },
         );
-        assert_eq!(result.unwrap_err(), "prepared only");
+        assert_eq!(result.unwrap_err().as_str(), "prepared only");
         let source = rt.source_repository().unwrap().unwrap();
         let path = Path::new(&parent.execution.worktree);
         // Keep the full-copy test independent of filesystem support for
@@ -631,9 +631,9 @@ mod tests {
             .unwrap_err()
         };
         let error = prepare(&mut rt, &job);
-        assert!(error.contains("磁盘空间不足"), "{error}");
+        assert!(error.as_str().contains("磁盘空间不足"), "{error}");
         assert!(
-            error.contains("513 MiB") && error.contains("512 MiB"),
+            error.as_str().contains("513 MiB") && error.as_str().contains("512 MiB"),
             "{error}"
         );
         assert!(!Path::new(&job.execution.worktree)
@@ -656,7 +656,7 @@ mod tests {
         let retry = rt.jobs().unwrap().remove(0);
         assert_eq!(retry.execution.attempt, 2);
         assert!(!retry.source_direct && !retry.materialize_source);
-        assert_eq!(prepare(&mut rt, &retry), "reached Prepared");
+        assert_eq!(prepare(&mut rt, &retry).as_str(), "reached Prepared");
         assert!(rt.disk_permits.is_empty());
         assert!(!RESERVED.lock().unwrap().contains_key(&volume));
         TEST_SPACE.set(None);

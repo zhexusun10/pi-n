@@ -15,6 +15,7 @@ npm run dev
 - Production UI: `npm run build && npm start`
 - Desktop shell: `npm run desktop:dev` / `npm run desktop:build`
 - Targeted tests: `npm run test:list` (run only the smallest targeted file/filter for your change)
+- Without running tests: `npm run test:inventory` checks suite wiring; after Pi setup, `npm run check:tests` type-checks TypeScript tests and browser fixtures.
 - [Runtime architecture and invariants](docs/architecture/runtime.md): Run ownership, projection ordering, lock rules and focused checks.
 
 Never commit credentials, `.env`, auth files, or local `engine/model-data-local/` overrides. Report security issues privately per [SECURITY.md](SECURITY.md).

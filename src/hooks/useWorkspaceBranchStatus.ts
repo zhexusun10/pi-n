@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import type { ReadLocalStatus } from "./useRepositoryStatus";
 import { useStableCallback } from "./useStableCallback";
 import { localizeError } from "../i18n";
-import { runtimeService } from "../services/runtime";
+import { repositoryApi } from "../services/backend/repositories";
 import { startVisibilityPolling } from "../services/visibilityPolling";
 import type { GitBranchStatus } from "../types";
 
@@ -77,7 +77,7 @@ export function useWorkspaceBranchStatus(repository: string | null, readLocalSta
       if (background?.trigger === "open" && (fetchExpiry.current.get(key) ?? 0) > performance.now()) {
         return { status: target };
       }
-      const next = await runtimeService.syncWorkspaceBranch(
+      const next = await repositoryApi.syncWorkspaceBranch(
         repository, target.branch, target.upstream, operation === "refresh" ? "fetch" : "pull", controller.signal,
       );
       if (controller.signal.aborted) return null;

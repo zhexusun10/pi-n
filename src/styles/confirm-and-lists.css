@@ -604,6 +604,26 @@
   color: var(--text-secondary);
 }
 
+.run-hook-status {
+  order: 1;
+  position: relative;
+  display: grid;
+  grid-template-columns: 12px;
+  place-items: center;
+  flex: none;
+  width: 12px;
+  color: color-mix(in srgb, var(--text-secondary) 35%, var(--text-tertiary));
+}
+
+/* Keep the dot at the right edge. Growing left by one slot plus the card
+   gap moves the clock and the title's truncation edge together. */
+.run-hook-status.has-dot { width: 30px; }
+.run-hook-status .run-dot-slot { position: absolute; right: 0; width: 12px; }
+
+@media (prefers-reduced-motion: no-preference) {
+  .run-hook-status { transition: width 220ms var(--sidebar-anim-ease); }
+}
+
 .run-dot-slot {
   display: inline-flex;
   align-items: center;

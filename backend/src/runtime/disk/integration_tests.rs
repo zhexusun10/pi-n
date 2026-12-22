@@ -9,7 +9,7 @@ fn capacity(volume: u64, bytes: u64) {
     TEST_SPACE.set(Some((volume, HEADROOM + bytes)));
 }
 
-fn prepare(rt: &mut Runtime, job: &Job) -> String {
+fn prepare(rt: &mut Runtime, job: &Job) -> ExecutionFailure {
     let root = rt.root.clone();
     perform(
         job,
@@ -61,7 +61,7 @@ fn warm_dense_slot_is_credited_once_and_only_for_matching_bytes() {
         "only the new file needs a copy"
     );
     capacity(volume, MIB);
-    assert_eq!(prepare(&mut rt, job), "reached Prepared");
+    assert_eq!(prepare(&mut rt, job).as_str(), "reached Prepared");
     assert_eq!(fs::read(idle.join("added.txt")).unwrap(), b"delta");
     assert_eq!(
         fs::read(idle.join(name)).unwrap(),
@@ -94,7 +94,7 @@ fn disappearing_seed_requires_top_up_and_preserves_other_workers() {
     // both upgrade their 16 MiB reservations to a dense 32 MiB checkout.
     capacity(volume, 34 * MIB);
     let error = prepare(&mut rt, &jobs[0]);
-    assert!(error.contains("磁盘空间不足"), "{error}");
+    assert!(error.as_str().contains("磁盘空间不足"), "{error}");
     assert!(!Path::new(&jobs[0].execution.worktree).join(name).exists());
     assert_eq!(RESERVED.lock().unwrap()[&volume], MIN_COPY);
     rt.finish(&jobs[0].execution, Err(error)).unwrap();
@@ -126,7 +126,7 @@ fn disappearing_seed_requires_top_up_and_preserves_other_workers() {
             Err("reached Prepared".into())
         },
     );
-    assert_eq!(result.unwrap_err(), "reached Prepared");
+    assert_eq!(result.unwrap_err().as_str(), "reached Prepared");
     assert!(!RESERVED.lock().unwrap().contains_key(&volume));
     let slot = Path::new(&sibling.execution.worktree);
     assert_eq!(
@@ -146,7 +146,7 @@ fn disappearing_seed_requires_top_up_and_preserves_other_workers() {
     assert_eq!(retry[0].execution.node, "n0");
     assert!(!retry[0].source_direct && retry[0].initial_recovery);
     assert_eq!(retry[0].task, jobs[0].task);
-    assert_eq!(prepare(&mut rt, &retry[0]), "reached Prepared");
+    assert_eq!(prepare(&mut rt, &retry[0]).as_str(), "reached Prepared");
     assert_eq!(rt.state.nodes["n1"].status, "completed");
     TEST_SPACE.set(None);
 }
@@ -171,7 +171,7 @@ fn sparse_discount_does_not_select_an_unverified_nonempty_slot() {
     ));
     rt.attach_job_source(&mut job, &[]).unwrap();
     capacity(volume, MIN_COPY);
-    assert_eq!(prepare(&mut rt, &job), "reached Prepared");
+    assert_eq!(prepare(&mut rt, &job).as_str(), "reached Prepared");
     assert_eq!(fs::read(stale.join("partial")).unwrap(), b"keep");
     TEST_SPACE.set(None);
 }
@@ -193,7 +193,7 @@ fn sparse_fresh_slot_beats_recycling_a_slot_missing_the_weight() {
     assert!(!Runtime::same_workspace_path(&idle, &path));
     rt.attach_job_source(&mut job, &[]).unwrap();
     capacity(volume, MIN_COPY);
-    assert_eq!(prepare(&mut rt, &job), "reached Prepared");
+    assert_eq!(prepare(&mut rt, &job).as_str(), "reached Prepared");
     assert_eq!(
         fs::read(path.join(name)).unwrap(),
         fs::read(source.join(name)).unwrap()

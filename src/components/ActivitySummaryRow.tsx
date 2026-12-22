@@ -193,16 +193,24 @@ class SummaryLabel extends React.PureComponent<SummaryLabelProps> {
       // Let flex layout clamp the new width before moving the chevron to it.
       const label = this.label.current!;
       const width = getComputedStyle(label).width;
-      this.labelAnimation = label.animate([
-        { width: fromWidth, opacity: 0.55 },
-        { width, opacity: 1 },
-      ], labelMotion);
+      if (fromWidth !== width) {
+        // Reveal new text without dimming the whole line or showing a
+        // temporary ellipsis on a label that fits at its final width.
+        const textOverflow = label.scrollWidth > label.clientWidth ? "ellipsis" : "clip";
+        this.labelAnimation = label.animate([
+          { width: fromWidth, textOverflow },
+          { width, textOverflow },
+        ], labelMotion);
+        // Start on this frame. Otherwise a tool update on every frame can
+        // replace each pending animation before it has made any progress.
+        const now = document.timeline.currentTime;
+        if (now !== null) this.labelAnimation.startTime = now;
+      }
     }
-    if (prev.icon !== this.props.icon) {
-      this.iconAnimation?.cancel();
+    if (prev.icon !== this.props.icon && this.iconAnimation?.playState !== "running") {
       this.iconAnimation = this.icon.current!.animate([
-        { opacity: 0, transform: "translateY(2px)" },
-        { opacity: 1, transform: "none" },
+        { transform: "scale(0.9)" },
+        { transform: "none" },
       ], labelMotion);
     }
   }

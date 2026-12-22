@@ -76,9 +76,9 @@ fn run_node(rt: &mut Runtime, job: &Job) {
         .unwrap();
     }
     rt.finish(&job.execution, result).unwrap();
-    assert_eq!(
-        error, None,
-        "worker in {}: {output}",
+    assert!(
+        error.is_none(),
+        "worker in {}: {error:?}, {output}",
         job.execution.worktree
     );
     assert_eq!(rt.state.nodes["a"].status, "completed");

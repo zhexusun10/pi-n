@@ -1,5 +1,5 @@
 import { createContext, useContext, useEffect, useLayoutEffect, useMemo, useRef, type ReactNode, type RefObject } from "react";
-import { runtimeService } from "../services/runtime";
+import { imageApi } from "../services/backend/images";
 import { registerImageBlobUrl, unregisterImageBlobUrl } from "../services/originalImagePreview";
 import { isTranscriptPinned, notifyTranscriptContentGrowth, transcriptScrollParent, TRANSCRIPT_SCROLL_ADJUSTED_EVENT } from "../services/transcriptScroll";
 import { markdownImageSize } from "../services/markdownImageSize";
@@ -221,7 +221,7 @@ export function useWorkspaceImages(root: RefObject<HTMLDivElement | null>, html:
         const entry: ImageResource = {
           abort,
           pending: loadImage(abort.signal, async () => {
-            const blob = await runtimeService.getWorkspaceImage(runId, path, executionId, abort.signal);
+            const blob = await imageApi.getWorkspaceImage(runId, path, executionId, abort.signal);
             if (abort.signal.aborted || store.entries.get(path) !== entry) throw new Error("Image retired");
             const url = registerImageBlobUrl(URL.createObjectURL(blob), blob);
             entry.url = url;

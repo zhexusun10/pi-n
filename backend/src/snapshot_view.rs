@@ -3,9 +3,12 @@
 use crate::model::{Event, EventKind, Execution, Snapshot};
 use serde::Serialize;
 use serde_json::{json, Value};
+use std::borrow::Cow;
 use ts_rs::TS;
 
+mod metrics;
 mod output_cursor;
+use metrics::browser_run_metrics;
 pub(crate) use output_cursor::{BrowserBase, OutputCursor};
 
 #[derive(Serialize, TS)]
@@ -569,6 +572,12 @@ pub(crate) struct SnapshotProjection<'a> {
     publication: Option<&'a crate::model::Publication>,
     #[ts(type = "GraphEvent[]")]
     events: Vec<EventMetadata<'a>>,
+    #[ts(optional)]
+    planner_history: Option<crate::model::PlannerHistoryFacts>,
+    #[ts(optional)]
+    execution_history: Option<crate::model::ExecutionHistoryFacts>,
+    #[ts(optional)]
+    delivery_facts: Option<crate::model::DeliveryFacts>,
     approved: bool,
     paused: bool,
     #[ts(optional)]
@@ -586,7 +595,7 @@ pub(crate) struct SnapshotProjection<'a> {
     #[ts(type = "{ status: string } | null", optional)]
     result_execution: Option<&'a crate::model::ResultExecution>,
     #[ts(type = "RunMetrics | null", optional)]
-    run_metrics: Option<&'a crate::model::RunMetrics>,
+    run_metrics: Option<Cow<'a, crate::model::RunMetrics>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     #[ts(type = "'serial' | 'graph'", optional)]
     plan_type: Option<&'a str>,
@@ -618,28 +627,32 @@ pub fn snapshot_metadata(state: &Snapshot) -> Result<Value, String> {
         }
     }
     let mut deliveries = crate::model::DeliveryHistory::default();
+    let mut branch = state.initial_conversation();
     let mut previous_graph: Option<&crate::model::Graph> = None;
-    let events = state.events.iter()
-        .filter_map(|event| match &event.kind {
-            _ if !deliveries.read(event) => None,
-            EventKind::Output { .. } => None,
+    let mut events = Vec::new();
+    for event in &state.events {
+        if !deliveries.read(event) || matches!(event.kind, EventKind::Output { .. }) {
+            continue;
+        }
+        branch.observe(event);
+        events.push(match &event.kind {
             EventKind::SteersWithdrawn { execution_id, message_sequences } => {
                 let sequences: Vec<_> = message_sequences.iter().filter(|&&seq|
                     seq < event.sequence && deliveries.withdrawn(execution_id, seq)).collect();
-                Some(EventMetadata::Projected(json!({
+                EventMetadata::Projected(json!({
                     "type": "steers_withdrawn", "execution_id": execution_id,
                     "message_sequences": sequences, "sequence": event.sequence, "timestamp": event.timestamp,
-                })))
+                }))
             }
             EventKind::Finished {
                 execution_id, head, ..
-            } => Some(EventMetadata::Finished {
+            } => EventMetadata::Finished {
                 kind: "finished",
                 execution_id,
                 head,
                 sequence: event.sequence,
                 timestamp: event.timestamp,
-            }),
+            },
             _ => {
                 let goal = event.planning_summary().is_some_and(|plan|
                     goals.get(plan.planning_id.as_str()) == Some(&event.sequence));
@@ -658,10 +671,10 @@ pub fn snapshot_metadata(state: &Snapshot) -> Result<Value, String> {
                         }
                     }
                 }
-                Some(EventMetadata::Projected(value))
+                EventMetadata::Projected(value)
             }
-        })
-        .collect::<Vec<_>>();
+        });
+    }
     let (can_resume, resumable) = state.recovery_hints();
     // Persist failure events as recorded; expose user interruptions as a
     // distinct UI state. Ordinary provider errors stay failed.
@@ -792,6 +805,9 @@ pub fn snapshot_metadata(state: &Snapshot) -> Result<Value, String> {
         superseded_execution_ids: Some(&state.superseded_execution_ids),
         publication: state.publication.as_ref(),
         events,
+        planner_history: Some(branch.planner.facts(state)),
+        execution_history: Some(branch.executions.facts(state)),
+        delivery_facts: Some(deliveries.facts()),
         approved: state.approved,
         paused: state.paused,
         can_resume: Some(can_resume),
@@ -802,7 +818,7 @@ pub fn snapshot_metadata(state: &Snapshot) -> Result<Value, String> {
         environment_baseline: &state.environment_baseline,
         published_result: &state.published_result,
         result_execution: state.result_execution.as_ref(),
-        run_metrics: state.run_metrics.as_ref(),
+        run_metrics: browser_run_metrics(state),
         plan_type: state.plan_type.as_deref(),
         // File changes are read on demand through `get_file_changes`: a
         // build-heavy Run can hold tens of thousands of paths, and the first
@@ -818,7 +834,7 @@ pub fn snapshot_metadata(state: &Snapshot) -> Result<Value, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{Event, EventKind, Graph, PlanningSummary};
+    use crate::model::{Event, EventKind, ExecutionFailure, FailureKind, Graph, PlanningSummary};
 
     #[test]
     fn batched_recovery_matches_individual_checks_for_mixed_nodes_and_mergers() {
@@ -971,8 +987,27 @@ mod tests {
                 assert_eq!(nodes.contains(name), state.can_resume_node(name));
             }
         };
+        // A familiar diagnostic and even a failed merger row cannot substitute
+        // for a terminal event. The actual observation works in any language.
+        assert!(!state.node_has_own_blocked_failure("task"));
+        assert!(state.resumable_nodes().is_empty());
+        state.events.push(Event {
+            sequence: 0,
+            timestamp: 0,
+            kind: EventKind::MergerFailed {
+                execution_id: "merge-attempt".into(),
+                error: "conflict".into(),
+                output_bytes: 0,
+                metrics: None,
+            },
+        });
+        state.nodes.get_mut("task").unwrap().error = Some("合并未完成".into());
         check(&state);
+        assert!(state.node_has_own_blocked_failure("task"));
         assert!(state.resumable_nodes().contains("task"));
+        state.mergers[0].revision = 2;
+        assert!(!state.node_has_own_blocked_failure("task"));
+        state.mergers[0].revision = 1;
         state.events.push(Event {
             sequence: 1,
             timestamp: 1,
@@ -990,7 +1025,7 @@ mod tests {
             kind: EventKind::Failed {
                 node: "task".into(),
                 execution_id: Some("attempt".into()),
-                error: "Cannot open node session: missing".into(),
+                error: ExecutionFailure::new(FailureKind::SessionStart, "会话不存在"),
                 output_bytes: 0,
                 metrics: None,
             },
@@ -1048,7 +1083,7 @@ mod tests {
                     kind: EventKind::Failed {
                         node: name.clone(),
                         execution_id: Some(name.clone()),
-                        error: "preparation failed".into(),
+                        error: ExecutionFailure::new(FailureKind::WorkspaceConflict, "preparation failed"),
                         output_bytes: 0,
                         metrics: None,
                     },
@@ -1058,7 +1093,7 @@ mod tests {
                     timestamp: 1,
                     kind: EventKind::Blocked {
                         node: name.clone(),
-                        error: "preparation failed".into(),
+                        error: ExecutionFailure::new(FailureKind::WorkspaceConflict, "preparation failed"),
                     },
                 });
             }

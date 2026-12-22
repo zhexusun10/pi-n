@@ -3,26 +3,12 @@ import test from "node:test";
 import { calculatePlannerDurationMs, formatSessionStartTime, formatTimeTookDuration } from "../src/components/ExecutionTimeTook.tsx";
 import { calculateExecutionDurationMs, executionSessionTiming } from "../src/services/sessionMetrics.ts";
 import { formatToolDuration } from "../src/utils/toolTiming.ts";
+import { executionFixture } from "./fixtures/execution.ts";
 import type { Execution } from "../src/types.ts";
 import { executionTurnDurationMs, graphExecutionDurationMs, plannerTurnDurationMs } from "../src/services/transcriptDurations.ts";
 
-function createMockExecution(overrides: Partial<Execution> = {}): Execution {
-  return {
-    id: "exec-1",
-    node: "agent-a",
-    revision: 1,
-    attempt: 1,
-    sessionId: "session-1",
-    worktree: "/tmp/worktree",
-    before: "abc",
-    after: "def",
-    status: "completed",
-    output: "test output",
-    startedAt: 1000,
-    completedAt: 5000,
-    ...overrides,
-  };
-}
+const createMockExecution = (overrides: Partial<Execution> = {}) =>
+  executionFixture({ node: "agent-a", startedAt: 1000, completedAt: 5000, ...overrides });
 
 test("turn duration includes fast replies but excludes live attempts and abandoned prefixes", () => {
   const execution = createMockExecution({ completedAt: 1700 });
@@ -103,10 +89,10 @@ test("finishing an execution does not drop preparation and snapshot time", () =>
       assistantMessages: 1,
       tools: 2,
       toolErrors: 0,
-      usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, reasoning: 0 },
+      usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, reasoning: 0, totalTokens: 0 },
     },
   });
-  assert.equal(calculateExecutionDurationMs({ ...exec, completedAt: null, status: "running" }, 4900), 3900);
+  assert.equal(calculateExecutionDurationMs({ ...exec, completedAt: null }, 4900), 3900);
   assert.equal(calculateExecutionDurationMs(exec, 5200), 4000);
 });
 
@@ -221,7 +207,7 @@ test("calculatePlannerDurationMs returns 0 when isPlanning is true without start
 test("session time accumulates across a resumed execution session", () => {
   const first = createMockExecution({ id: "first", sessionId: "session-a", startedAt: 1_000, completedAt: 5_000,
     metrics: { durationSeconds: 3.5, assistantMessages: 1, tools: 0, toolErrors: 0,
-      usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, reasoning: 0 } } });
+      usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, reasoning: 0, totalTokens: 0 } } });
   const followUp = createMockExecution({ id: "follow-up", sessionId: "session-a", startedAt: 10_000, completedAt: null,
     status: "running", metrics: null });
   const forked = createMockExecution({ id: "forked", sessionId: "session-b", startedAt: 20_000, completedAt: 25_000 });
@@ -240,7 +226,7 @@ test("Planner time took adds earlier turns of the same Planner session", async (
   const role = (sessionId: string | undefined, sessionStart: number | undefined, durationSeconds: number) => ({
     model: "planner/model", sessionId, sessionStart: sessionStart === undefined ? undefined : String(sessionStart),
     durationSeconds, assistantMessages: 1, tools: 0, toolErrors: 0,
-    usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, reasoning: 0 },
+    usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, reasoning: 0, totalTokens: 0 },
   });
   const turn = (planningId: string, planner: ReturnType<typeof role>, createdAt: number) => ({
     planningId, roles: { planner }, totalPlanningDuration: planner.durationSeconds, modelDuration: planner.durationSeconds, createdAt,
@@ -276,7 +262,7 @@ test("Planner time took adds earlier turns of the same Planner session", async (
     { type: "planner_workspace_selected", planning: { ...first, roles: { planner: role("planner-session", undefined, 0) } } },
     { type: "created", planning: first },
     { type: "graph_revised", planning: second },
-  ] as any);
+  ]);
   assert.deepEqual(summaries.map(item => item.planningId), ["turn-1", "turn-2"]);
   assert.equal(summaries[0].roles.planner.durationSeconds, 60, "the committed summary replaces its running placeholder");
   // A stale running copy must not erase a settled turn's session timing.

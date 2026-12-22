@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ChevronRight, FileDiff, Loader2, X } from "lucide-react";
 import { t } from "../../i18n";
-import { runtimeService } from "../../services/runtime";
+import { fileApi } from "../../services/backend/files";
 import type { FileChangeItem, FileChangeSummary, FileDiffResult } from "../../types";
 import { edgeScrollbarProps } from "../ui/edgeScrollbar";
 import { ChangeDiffStats } from "./ChangeDiffStats";
@@ -157,7 +157,7 @@ export const WorkspaceChangesPane = React.memo(function WorkspaceChangesPane({
 
   const loadDiff = useCallback(
     (item: FileChangeItem, signal: AbortSignal): Promise<FileDiffResult> =>
-      runtimeService.getFileDiff(
+      fileApi.getFileDiff(
         {
           runId,
           path: item.path,

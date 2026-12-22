@@ -330,7 +330,8 @@ pub(crate) fn perform_result(
                     vec![],
                     present && job.retry,
                     !present,
-                )?;
+                )
+                .map_err(workspace::PreparationError::into_message)?;
                 control.check()?;
                 on_prepared(input.clone())?;
                 let session = job

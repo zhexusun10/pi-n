@@ -1,7 +1,7 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { locale, t } from "../../i18n";
-import { runtimeService } from "../../services/runtime";
+import { historyApi } from "../../services/backend/history";
 import { ambientHookSummary } from "../../services/ambientHookMessage";
 import { formatManagedAttachmentDisplayLabel } from "../../utils/attachmentPath";
 
@@ -27,7 +27,7 @@ export function RunHoverPreview({ id, runId, anchor, provisionalPrompt, onDismis
       try {
         const result = runId.startsWith("pending-")
           ? { firstPrompt: provisionalPrompt ?? "", updatedAt: Number(runId.slice(8)) }
-          : await runtimeService.conversationPreview(runId, controller.signal);
+          : await historyApi.conversationPreview(runId, controller.signal);
         if (!controller.signal.aborted && typeof result?.firstPrompt === "string"
           && Number.isFinite(new Date(result.updatedAt).getTime())) {
           setPreview(result);

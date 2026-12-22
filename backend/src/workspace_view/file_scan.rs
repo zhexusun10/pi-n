@@ -1,5 +1,5 @@
 //! Bounded work distribution for an already walked set of regular files.
-use super::{file_entry, file_entry_with_identity, Entry, PendingFile};
+use super::{file_entry, file_entry_with_identity, Entry, PendingFile, SourceError};
 use std::{
     collections::BTreeMap,
     sync::{
@@ -12,7 +12,7 @@ pub(super) fn fill(
     entries: &mut BTreeMap<String, Entry>,
     files: Vec<PendingFile>,
     threads: usize,
-) -> Result<(), String> {
+) -> Result<(), SourceError> {
     fill_with(entries, files, threads, |file| {
         file_entry(&file.name, &file.absolute, &file.metadata)
     })
@@ -22,7 +22,7 @@ pub(super) fn fill_tree_only(
     entries: &mut BTreeMap<String, Entry>,
     files: Vec<PendingFile>,
     threads: usize,
-) -> Result<(), String> {
+) -> Result<(), SourceError> {
     fill_with(entries, files, threads, |file| {
         super::file_tree_entry(&file.name, &file.absolute, &file.metadata)
     })
@@ -33,7 +33,7 @@ pub(super) fn fill_with_identities(
     identities: &mut BTreeMap<String, (u128, u64)>,
     files: Vec<PendingFile>,
     threads: usize,
-) -> Result<(), String> {
+) -> Result<(), SourceError> {
     let resolved = resolve_files(files, threads, |file| {
         file_entry_with_identity(&file.name, &file.absolute, &file.metadata)
     })?;
@@ -48,8 +48,8 @@ fn fill_with(
     entries: &mut BTreeMap<String, Entry>,
     files: Vec<PendingFile>,
     threads: usize,
-    resolve: impl Fn(&PendingFile) -> Result<Entry, String> + Sync,
-) -> Result<(), String> {
+    resolve: impl Fn(&PendingFile) -> Result<Entry, SourceError> + Sync,
+) -> Result<(), SourceError> {
     for (name, entry) in resolve_files(files, threads, resolve)? {
         entries.insert(name, entry);
     }
@@ -59,13 +59,13 @@ fn fill_with(
 fn resolve_files<T: Send + Sync>(
     files: Vec<PendingFile>,
     threads: usize,
-    resolve: impl Fn(&PendingFile) -> Result<T, String> + Sync,
-) -> Result<Vec<(String, T)>, String> {
+    resolve: impl Fn(&PendingFile) -> Result<T, SourceError> + Sync,
+) -> Result<Vec<(String, T)>, SourceError> {
     assert!(threads > 0, "Project scan requires a worker");
     // The caller chooses the worker count and when to use the parallel path.
     // These slots live only for this scan. Every claimed file runs the same
     // byte read, hashing and metadata capture as the sequential path.
-    let resolved: Vec<OnceLock<Result<T, String>>> =
+    let resolved: Vec<OnceLock<Result<T, SourceError>>> =
         (0..files.len()).map(|_| OnceLock::new()).collect();
     let next = AtomicUsize::new(0);
     std::thread::scope(|scope| {

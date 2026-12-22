@@ -1,10 +1,15 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { t } from "../i18n";
 import { RequestTimeoutError } from "../services/requestTimeout";
-import { runtimeService } from "../services/runtime";
+import { repositoryApi } from "../services/backend/repositories";
 import { shareJson } from "../services/structuralSharing";
 
-type Binding = Omit<Awaited<ReturnType<typeof runtimeService.repositoryStatus>>, "branchStatus">;
+type Binding = Omit<Awaited<ReturnType<typeof repositoryApi.repositoryStatus>>, "branchStatus">;
+
+async function requireRepository(repository: string) {
+  const status = await repositoryApi.repositoryStatus(repository);
+  if (!status.valid) throw new Error(status.error || t("项目绑定已失效，请重新选择目录。"));
+}
 
 // The sidebar's local Git poll already validates the selected binding. Publish
 // that part independently so a branch change does not re-render the whole App.
@@ -21,8 +26,7 @@ export function useRepositoryStatus(repository: string) {
     const ticket = ++latest.current;
     const current = () => !signal.aborted && ticket === latest.current;
     const read = async (withBranch: boolean) => {
-      const { branchStatus, ...status } = await runtimeService.repositoryStatus(path, signal, withBranch);
-      if (status.repository !== path) throw new Error("Unexpected repository status");
+      const { branchStatus, ...status } = await repositoryApi.repositoryStatus(path, signal, withBranch);
       if (current()) setBinding(previous => shareJson(previous, status));
       return branchStatus ?? null;
     };
@@ -41,7 +45,10 @@ export function useRepositoryStatus(repository: string) {
       throw error;
     }
   }, []);
-  return { repositoryStatus: binding?.repository === repository ? binding : undefined, readLocalStatus };
+  const repositoryStatus = binding?.repository === repository ? binding : undefined;
+  const repositoryBlocked = !!repository && repositoryStatus?.valid === false;
+  return { repositoryStatus, repositoryBlocked, requireRepository, readLocalStatus };
 }
 
-export type ReadLocalStatus = ReturnType<typeof useRepositoryStatus>["readLocalStatus"];
+export type RepositoryAccess = ReturnType<typeof useRepositoryStatus>;
+export type ReadLocalStatus = RepositoryAccess["readLocalStatus"];

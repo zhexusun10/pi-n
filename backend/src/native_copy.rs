@@ -1,5 +1,6 @@
 //! Private byte views: native CoW clones where supported, otherwise reliable
 //! copies. No writable hard links, shared mutable inode, or execution fallback.
+use crate::source_error::SourceError;
 use std::{fs, io, path::Path};
 
 pub(crate) mod sparse;
@@ -10,7 +11,7 @@ pub(crate) enum CopyKind {
     Bytes,
 }
 
-pub(crate) fn copy(source: &Path, destination: &Path) -> Result<CopyKind, String> {
+pub(crate) fn copy(source: &Path, destination: &Path) -> Result<CopyKind, SourceError> {
     copy_with_clone(source, destination, clone)
 }
 
@@ -18,7 +19,7 @@ fn copy_with_clone(
     source: &Path,
     destination: &Path,
     clone_file: impl FnOnce(&Path, &Path) -> io::Result<()>,
-) -> Result<CopyKind, String> {
+) -> Result<CopyKind, SourceError> {
     if try_clone_with(source, destination, clone_file)? {
         return Ok(CopyKind::Clone);
     }
@@ -140,7 +141,7 @@ impl SeedCopies {
 
 /// Optional checkout seeds must never consume a second full copy. `false`
 /// means no clone was made and the caller should use the Git blob instead.
-pub(crate) fn try_clone(source: &Path, destination: &Path) -> Result<bool, String> {
+pub(crate) fn try_clone(source: &Path, destination: &Path) -> Result<bool, SourceError> {
     try_clone_with(source, destination, clone)
 }
 
@@ -148,20 +149,20 @@ fn try_clone_with(
     source: &Path,
     destination: &Path,
     clone_file: impl FnOnce(&Path, &Path) -> io::Result<()>,
-) -> Result<bool, String> {
+) -> Result<bool, SourceError> {
     match fs::symlink_metadata(destination) {
         Ok(_) => {
-            return Err(format!(
+            return Err(SourceError::Failed(format!(
                 "Private copy destination already exists: {}",
                 destination.display()
-            ));
+            )));
         }
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
         Err(error) => {
-            return Err(format!(
+            return Err(SourceError::Failed(format!(
                 "Cannot inspect private copy destination {}: {error}",
                 destination.display()
-            ));
+            )));
         }
     }
     let metadata = fs::symlink_metadata(source).map_err(|e| e.to_string())?;
@@ -185,12 +186,16 @@ fn try_clone_with(
             Ok(true)
         }
         // Native clone operations clean up only their own partial files.
-        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Err(format!(
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Err(SourceError::Failed(format!(
             "Private copy destination already exists: {}",
             destination.display()
-        )),
+        ))),
         Err(error) if unsupported(&error) => Ok(false),
-        Err(error) => Err(format!("Native private clone failed: {error}")),
+        // A short read of the block clone's tail means the observed source shrank.
+        Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => {
+            Err(SourceError::Changed(format!("Native private clone failed: {error}")))
+        }
+        Err(error) => Err(format!("Native private clone failed: {error}").into()),
     }
 }
 
@@ -200,24 +205,24 @@ pub(crate) fn copy_tree(
     source: &Path,
     destination: &Path,
     excluded: impl Fn(&Path) -> bool,
-) -> Result<(), String> {
+) -> Result<(), SourceError> {
     if !fs::symlink_metadata(source)
         .map_err(|error| error.to_string())?
         .is_dir()
     {
-        return Err(format!(
+        return Err(SourceError::Failed(format!(
             "Workspace copy source is not a directory: {}",
             source.display()
-        ));
+        )));
     }
     if !fs::symlink_metadata(destination)
         .map_err(|error| error.to_string())?
         .is_dir()
     {
-        return Err(format!(
+        return Err(SourceError::Failed(format!(
             "Workspace copy destination is not a directory: {}",
             destination.display()
-        ));
+        )));
     }
     let source = source.canonicalize().map_err(|error| error.to_string())?;
     let destination = destination
@@ -234,7 +239,7 @@ fn copy_directory(
     destination: &Path,
     relative: &Path,
     excluded: &impl Fn(&Path) -> bool,
-) -> Result<(), String> {
+) -> Result<(), SourceError> {
     for item in fs::read_dir(source).map_err(|error| error.to_string())? {
         let item = item.map_err(|error| error.to_string())?;
         let name = item.file_name();
@@ -251,16 +256,16 @@ fn copy_directory(
         } else if kind.is_dir() {
             match fs::symlink_metadata(&to) {
                 Ok(existing) if existing.file_type().is_symlink() || !existing.is_dir() => {
-                    return Err(format!(
+                    return Err(SourceError::Failed(format!(
                         "Ordinary workspace directory collides with {}",
                         to.display()
-                    ));
+                    )));
                 }
                 Ok(_) => {}
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {
                     fs::create_dir(&to).map_err(|error| error.to_string())?;
                 }
-                Err(error) => return Err(error.to_string()),
+                Err(error) => return Err(error.to_string().into()),
             }
             copy_directory(&from, &to, &child_relative, excluded)?;
             fs::set_permissions(&to, metadata.permissions()).map_err(|error| error.to_string())?;
@@ -268,10 +273,10 @@ fn copy_directory(
             copy(&from, &to)?;
             fs::set_permissions(&to, metadata.permissions()).map_err(|error| error.to_string())?;
         } else {
-            return Err(format!(
+            return Err(SourceError::Failed(format!(
                 "Unsupported special workspace file: {}",
                 from.display()
-            ));
+            )));
         }
     }
     Ok(())
@@ -478,7 +483,7 @@ fn clone_blocks(mut source: fs::File, destination: &mut fs::File, size: u64) -> 
         let mut tail = vec![0u8; tail_len];
         source.read_exact(&mut tail).map_err(|error| {
             if error.kind() == io::ErrorKind::UnexpectedEof {
-                io::Error::other("Source changed during private block clone")
+                io::Error::new(error.kind(), "Source changed during private block clone")
             } else {
                 error
             }
@@ -537,6 +542,26 @@ mod tests {
         assert!(copy(&source, &a).is_err());
         assert_eq!(fs::read(&a).unwrap(), b"private replacement");
         eprintln!("Native filesystem private copy outcome: {kind:?}");
+    }
+
+    #[test]
+    fn clone_short_read_carries_change_but_matching_diagnostic_does_not() {
+        let tmp = tempfile::tempdir().unwrap();
+        let source = tmp.path().join("source");
+        let target = tmp.path().join("target");
+        fs::write(&source, vec![0; 65537]).unwrap();
+        let fail = |kind| {
+            copy_with_clone(&source, &target, |_, _| {
+                Err(io::Error::new(kind, "Source changed during private block clone"))
+            })
+            .unwrap_err()
+        };
+        let changed = fail(io::ErrorKind::UnexpectedEof);
+        let failed = fail(io::ErrorKind::Other);
+        assert_eq!(changed.to_string(), failed.to_string());
+        assert!(matches!(changed, SourceError::Changed(_)));
+        assert!(matches!(failed, SourceError::Failed(_)));
+        assert!(!target.exists());
     }
 
     #[test]
@@ -635,7 +660,7 @@ mod tests {
             Err(io::Error::from(io::ErrorKind::AlreadyExists))
         });
 
-        assert!(result.unwrap_err().contains("destination already exists"));
+        assert!(result.unwrap_err().to_string().contains("destination already exists"));
         assert_eq!(fs::read(destination).unwrap(), b"concurrent writer");
     }
 

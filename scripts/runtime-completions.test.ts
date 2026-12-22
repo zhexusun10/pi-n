@@ -1,13 +1,36 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { RunNotFoundError } from "../src/services/apiErrors.ts";
-import { runtimeService } from "../src/services/runtime.ts";
+import { attachmentApi } from "../src/services/backend/attachments.ts";
+import { workspaceCatalog } from "../src/services/backend/catalog.ts";
+import { conversationApi } from "../src/services/backend/conversation.ts";
+import { graphApi } from "../src/services/backend/graph.ts";
+import { historyApi } from "../src/services/backend/history.ts";
+import { plannerApi } from "../src/services/backend/planner.ts";
+import { repositoryApi } from "../src/services/backend/repositories.ts";
+import { retentionApi } from "../src/services/backend/retention.ts";
+import { runQueries } from "../src/services/backend/runs.ts";
+import { settingsApi } from "../src/services/backend/settings.ts";
+import { transcriptApi } from "../src/services/backend/transcripts.ts";
 import { executionTranscriptCache } from "../src/services/transcriptCache.ts";
 import { hasCurrentPlanningRun } from "../src/services/planningRecovery.ts";
 import { emptySnapshot, defaultConfig, type Snapshot } from "../src/types.ts";
 
 const response = (result: unknown) => new Response(JSON.stringify({ result }), {
   headers: { "Content-Type": "application/json" },
+});
+
+test("repository status only validates the requested binding, with or without branch data", async t => {
+  let result: unknown;
+  t.mock.method(globalThis, "fetch", async () => response(result));
+  for (const includeBranch of [false, true]) {
+    const read = () => repositoryApi.repositoryStatus("/requested", undefined, includeBranch);
+    for (result of [null, { repository: "/other", valid: true }, { repository: "/requested", valid: "true" }]) {
+      await assert.rejects(read(), /Unexpected repository status/);
+    }
+    result = { repository: "/requested", valid: false, missing: true };
+    assert.deepEqual(await read(), result);
+  }
 });
 
 test("Run load failures stop at the authoritative endpoint and validate response ownership", async () => {
@@ -20,12 +43,29 @@ test("Run load failures stop at the authoritative endpoint and validate response
         calls.push(String(url));
         return new Response(JSON.stringify({ error }), { status: 400 });
       };
-      await assert.rejects(runtimeService.loadRun("requested"));
+      await assert.rejects(historyApi.loadRun("requested"));
       assert.deepEqual(calls, ["/api/load_run"], "a failed load cannot be bypassed by snapshot/history");
     }
     globalThis.fetch = async () => response({ ...emptySnapshot, runId: "other" });
-    await assert.rejects(runtimeService.loadRun("requested"), /不匹配|match/i);
+    await assert.rejects(historyApi.loadRun("requested"), /不匹配|match/i);
   } finally { globalThis.fetch = original; }
+});
+
+test("deleting a workspace retires a pending catalog read without blocking the replacement", async t => {
+  const first = Promise.withResolvers<Response>();
+  let reads = 0;
+  t.mock.method(globalThis, "fetch", async (input: RequestInfo | URL) => {
+    if (String(input).endsWith("/delete_workspace")) return response([]);
+    return ++reads === 1 ? first.promise : response({ files: ["new.ts"] });
+  });
+  const repo = "/test/catalog-recreate";
+  const old = workspaceCatalog.listFiles(repo);
+  await retentionApi.deleteWorkspace(repo);
+  assert.deepEqual(await workspaceCatalog.listFiles(repo), ["new.ts"]);
+  first.resolve(response({ files: ["old.ts"] }));
+  assert.deepEqual(await old, ["old.ts"]);
+  assert.deepEqual(await workspaceCatalog.listFiles(repo), ["new.ts"]);
+  assert.equal(reads, 2);
 });
 
 test("an empty skill refresh removes cached skills rather than resurrecting them", async () => {
@@ -34,9 +74,9 @@ test("an empty skill refresh removes cached skills rather than resurrecting them
   const repository = "/test/removed-skills";
   try {
     globalThis.fetch = async () => response({ skills: ++calls === 1 ? [{ name: "removed", description: "", path: "/old", scope: "workspace" }] : [] });
-    assert.equal((await runtimeService.listSkills(repository, true)).length, 1);
-    assert.deepEqual(await runtimeService.listSkills(repository, true), []);
-    assert.deepEqual(await runtimeService.listSkills(repository), []);
+    assert.equal((await workspaceCatalog.listSkills(repository, true)).length, 1);
+    assert.deepEqual(await workspaceCatalog.listSkills(repository, true), []);
+    assert.deepEqual(await workspaceCatalog.listSkills(repository), []);
     assert.equal(calls, 2, "the authoritative empty result is cached");
   } finally { globalThis.fetch = original; }
 });
@@ -49,7 +89,7 @@ for (const type of ["files", "skills"] as const) {
     const repository = `/test/ordered-${type}`;
     const old = type === "files" ? ["old.ts"] : [{ name: "old", description: "", path: "/old", scope: "workspace" }];
     const current = type === "files" ? ["new.ts"] : [{ name: "new", description: "", path: "/new", scope: "workspace" }];
-    const load = type === "files" ? runtimeService.listFiles : runtimeService.listSkills;
+    const load = type === "files" ? workspaceCatalog.listFiles : workspaceCatalog.listSkills;
     try {
       globalThis.fetch = async () => ++requests === 1
         ? new Promise<Response>(resolve => { release = resolve; })
@@ -80,10 +120,10 @@ for (const operation of ["upload", "delete"] as const) {
       globalThis.fetch = async url => String(url).endsWith("list_files")
         ? (++reads, response({ files: ["src/index.ts"] }))
         : response({ name: "input.txt", path, success: true });
-      assert.deepEqual(await runtimeService.listFiles(repository, true), ["src/index.ts"]);
-      if (operation === "upload") await runtimeService.writeWorkspaceFile(new File(["fixture"], "input.txt"), repository);
-      else await runtimeService.deleteWorkspaceFile(path, repository);
-      assert.deepEqual(await runtimeService.listFiles(repository), ["src/index.ts"]);
+      assert.deepEqual(await workspaceCatalog.listFiles(repository, true), ["src/index.ts"]);
+      if (operation === "upload") await attachmentApi.writeWorkspaceFile(new File(["fixture"], "input.txt"), repository);
+      else await attachmentApi.deleteWorkspaceFile(path, repository);
+      assert.deepEqual(await workspaceCatalog.listFiles(repository), ["src/index.ts"]);
       assert.equal(reads, 1, "external attachments do not mutate repository files or invalidate list_files cache");
     } finally {
       globalThis.fetch = originalFetch;
@@ -96,7 +136,7 @@ for (const type of ["files", "skills"] as const) {
   test(`failed ${type} reads remain retryable without caching an empty result or erasing a valid cache`, async () => {
     const original = globalThis.fetch;
     const repository = `/test/retry-${type}`;
-    const load = type === "files" ? runtimeService.listFiles : runtimeService.listSkills;
+    const load = type === "files" ? workspaceCatalog.listFiles : workspaceCatalog.listSkills;
     const current = type === "files" ? ["recovered.ts"] : [{ name: "recovered", description: "Available again", path: "/skill", scope: "workspace" }];
     let fail = true, calls = 0;
     try {
@@ -137,7 +177,7 @@ test("attachment requests preserve Run targeting and reject missing, legacy or t
       sent = JSON.parse(String(init?.body));
       return response(result);
     };
-    assert.deepEqual(await runtimeService.writeWorkspaceFile(file, "/repo", {
+    assert.deepEqual(await attachmentApi.writeWorkspaceFile(file, "/repo", {
       runId, node: "merge:worker", attachmentId: id,
     }), result);
     assert.equal(sent?.runId, runId);
@@ -145,7 +185,7 @@ test("attachment requests preserve Run targeting and reject missing, legacy or t
     assert.equal(sent?.attachmentId, id);
     assert.equal(commands.at(-1), "/api/write_workspace_attachment");
     result = { name: file.name, path: windowsPath };
-    assert.deepEqual(await runtimeService.writeWorkspaceFile(file, "/repo", { runId: "", node: "" }), result);
+    assert.deepEqual(await attachmentApi.writeWorkspaceFile(file, "/repo", { runId: "", node: "" }), result);
     assert.equal(Object.hasOwn(sent!, "runId"), false, "a failed/empty conversation uploads without a Run ID");
     assert.equal(Object.hasOwn(sent!, "node"), false);
     for (const invalid of [
@@ -156,10 +196,10 @@ test("attachment requests preserve Run targeting and reject missing, legacy or t
       `/data/other/${id}/中文说明.txt`,
     ]) {
       result = { name: file.name, path: invalid };
-      await assert.rejects(runtimeService.writeWorkspaceFile(file, "/repo"));
+      await assert.rejects(attachmentApi.writeWorkspaceFile(file, "/repo"));
     }
     globalThis.fetch = async () => new Response(JSON.stringify({ error: "Cannot delete attachment" }), { status: 400 });
-    await assert.rejects(runtimeService.deleteWorkspaceFile(path, "/repo"), /Cannot delete attachment/);
+    await assert.rejects(attachmentApi.deleteWorkspaceFile(path, "/repo"), /Cannot delete attachment/);
   } finally {
     globalThis.fetch = originalFetch;
     globalThis.FileReader = originalReader;
@@ -189,8 +229,8 @@ test("unsupported safe attachment APIs never fall back to legacy mutating comman
       }
       return new Response(JSON.stringify({ error: "Unknown command" }), { status: 400 });
     };
-    await assert.rejects(runtimeService.writeWorkspaceFile(new File(["fixture"], "original.txt"), "/repo"));
-    await assert.rejects(runtimeService.deleteWorkspaceFile("original.txt", "/repo"));
+    await assert.rejects(attachmentApi.writeWorkspaceFile(new File(["fixture"], "original.txt"), "/repo"));
+    await assert.rejects(attachmentApi.deleteWorkspaceFile("original.txt", "/repo"));
     assert.deepEqual(calls, ["/api/write_workspace_attachment", "/api/delete_workspace_attachment"]);
     assert.equal(projectFile, "uncommitted original");
   } finally {
@@ -206,7 +246,7 @@ test("aborted requests retain their cancellation error instead of reporting a ba
   controller.abort(cancellation);
   try {
     globalThis.fetch = async () => { throw cancellation; };
-    await assert.rejects(runtimeService.snapshot(controller.signal), error => error === cancellation);
+    await assert.rejects(runQueries.snapshot(controller.signal), error => error === cancellation);
   } finally { globalThis.fetch = original; }
 });
 
@@ -220,13 +260,13 @@ test("targeted snapshot reads reject a different conversation even inside the sa
       assert.ok(init?.signal, "navigation cancellation is passed through");
       return response(result);
     };
-    assert.equal((await runtimeService.snapshotForRun("requested", controller.signal)).runId, "requested");
+    assert.equal((await runQueries.snapshotForRun("requested", controller.signal)).runId, "requested");
     for (const runId of ["other", "", undefined]) {
       result = { ...emptySnapshot, runId, config: defaultConfig };
-      await assert.rejects(runtimeService.snapshotForRun("requested", controller.signal));
+      await assert.rejects(runQueries.snapshotForRun("requested", controller.signal));
     }
     result = null;
-    await assert.rejects(runtimeService.snapshotForRun("requested", controller.signal), error => error instanceof Error && !(error instanceof TypeError));
+    await assert.rejects(runQueries.snapshotForRun("requested", controller.signal), error => error instanceof Error && !(error instanceof TypeError));
   } finally { globalThis.fetch = original; }
 });
 
@@ -239,16 +279,16 @@ test("transcript queries reject pages from another Run, execution, Planner attem
   try {
     for (const override of [{ runId: "other" }, { executionId: "another" }, { executionId: undefined }]) {
       globalThis.fetch = async () => response({ ...execution, ...override });
-      await assert.rejects(runtimeService.getExecutionOutput("r", "e", { kind: "forward", offset: 0 }), /不匹配|match/i);
-      await assert.rejects(runtimeService.getExecutionOutput("r", "e", { kind: "hydrate", ranges: range }), /不匹配|match/i);
+      await assert.rejects(transcriptApi.getExecutionOutput("r", "e", { kind: "forward", offset: 0 }), /不匹配|match/i);
+      await assert.rejects(transcriptApi.getExecutionOutput("r", "e", { kind: "hydrate", ranges: range }), /不匹配|match/i);
     }
     for (const override of [{ planningId: "other" }, { role: "worker" }, { planningId: undefined }]) {
       globalThis.fetch = async () => response({ ...planner, ...override });
-      await assert.rejects(runtimeService.getPlanningOutput("p", { kind: "tail" }), /不匹配|match/i);
-      await assert.rejects(runtimeService.getPlanningOutput("p", { kind: "hydrate", ranges: range }), /不匹配|match/i);
+      await assert.rejects(transcriptApi.getPlanningOutput("p", { kind: "tail" }), /不匹配|match/i);
+      await assert.rejects(transcriptApi.getPlanningOutput("p", { kind: "hydrate", ranges: range }), /不匹配|match/i);
     }
     globalThis.fetch = async () => response(execution);
-    await assert.rejects(runtimeService.getExecutionOutput("r", "e", { kind: "full", endOffset: 10 }), /不匹配|match/i);
+    await assert.rejects(transcriptApi.getExecutionOutput("r", "e", { kind: "full", endOffset: 10 }), /不匹配|match/i);
   } finally { globalThis.fetch = original; }
 });
 
@@ -261,12 +301,12 @@ test("transcript queries keep tail, forward, full and hydration wire ranges dist
       requests.push(body);
       return response({ ...body, content: "", startOffset: 0, nextOffset: 0, totalBytes: 0, complete: true });
     };
-    await runtimeService.getExecutionOutput("r", "e", { kind: "tail", before: 120, endOffset: 250, limit: 100, projection: "cards" });
-    await runtimeService.getExecutionOutput("r", "e", { kind: "full", endOffset: 250 });
-    await runtimeService.getExecutionOutput("r", "e", { kind: "hydrate", ranges: [[0, 10]], endOffset: 250 });
-    await runtimeService.getPlanningOutput("p", { kind: "forward", offset: 12, limit: 200 });
-    await runtimeService.getPlanningOutput("p", { kind: "tail", before: 0, projection: "summary" });
-    await runtimeService.getPlanningOutput("p", { kind: "hydrate", ranges: [[0, 10]] });
+    await transcriptApi.getExecutionOutput("r", "e", { kind: "tail", before: 120, endOffset: 250, limit: 100, projection: "cards" });
+    await transcriptApi.getExecutionOutput("r", "e", { kind: "full", endOffset: 250 });
+    await transcriptApi.getExecutionOutput("r", "e", { kind: "hydrate", ranges: [[0, 10]], endOffset: 250 });
+    await transcriptApi.getPlanningOutput("p", { kind: "forward", offset: 12, limit: 200 });
+    await transcriptApi.getPlanningOutput("p", { kind: "tail", before: 0, projection: "summary" });
+    await transcriptApi.getPlanningOutput("p", { kind: "hydrate", ranges: [[0, 10]] });
     const execution = { runId: "r", executionId: "e", endOffset: 250 };
     const planner = { planningId: "p", role: "planner" };
     assert.deepEqual(requests, [
@@ -287,11 +327,11 @@ test("only explicit missing-Run responses make deletion idempotent and invalidat
   let status = 400, error = "Run not found";
   try {
     globalThis.fetch = async () => new Response(JSON.stringify({ error }), { status });
-    await assert.rejects(runtimeService.snapshotForRun("missing-run"), failure =>
+    await assert.rejects(runQueries.snapshotForRun("missing-run"), failure =>
       failure instanceof RunNotFoundError && failure.runId === "missing-run");
     executionTranscriptCache.set(key, cached);
     executionTranscriptCache.set(otherKey, cached);
-    await runtimeService.deleteRun("missing-run");
+    await retentionApi.deleteRun("missing-run");
     assert.equal(executionTranscriptCache.has(key), false);
     assert.equal(executionTranscriptCache.has(otherKey), true);
 
@@ -302,11 +342,11 @@ test("only explicit missing-Run responses make deletion idempotent and invalidat
       { status: 404, error: "Not found" },
     ]) {
       ({ status, error } = failure);
-      await assert.rejects(runtimeService.deleteRun("missing-run"), failure => !(failure instanceof RunNotFoundError));
+      await assert.rejects(retentionApi.deleteRun("missing-run"), failure => !(failure instanceof RunNotFoundError));
       assert.equal(executionTranscriptCache.has(key), true, "failed deletion must retain the transcript");
     }
     globalThis.fetch = async () => { throw new Error("Run not found"); };
-    await assert.rejects(runtimeService.deleteRun("missing-run"), failure => !(failure instanceof RunNotFoundError));
+    await assert.rejects(retentionApi.deleteRun("missing-run"), failure => !(failure instanceof RunNotFoundError));
     assert.equal(executionTranscriptCache.has(key), true, "a transport failure is not proof of deletion");
   } finally {
     globalThis.fetch = original;
@@ -332,10 +372,10 @@ test("Plan rootNodes pass through snapshot and compile APIs without translation"
       result.json = async () => ({ result: value });
       return result;
     };
-    assert.deepEqual((await runtimeService.snapshot()).plan, expectedPlan);
-    assert.deepEqual((await runtimeService.bootstrap()).snapshot.plan, expectedPlan);
-    assert.deepEqual((await runtimeService.snapshotIfChanged(null)).snapshot?.plan, expectedPlan);
-    assert.deepEqual(await runtimeService.compileGraph(emptySnapshot.graph), expectedPlan);
+    assert.deepEqual((await runQueries.snapshot()).plan, expectedPlan);
+    assert.deepEqual((await settingsApi.bootstrap()).snapshot.plan, expectedPlan);
+    assert.deepEqual((await runQueries.snapshotIfChanged(null)).snapshot?.plan, expectedPlan);
+    assert.deepEqual(await graphApi.compileGraph(emptySnapshot.graph), expectedPlan);
     assert.deepEqual(plan.rootNodes, ["root"]);
     assert.equal(Object.hasOwn(plan, "roots"), false);
   } finally { globalThis.fetch = original; }
@@ -357,25 +397,25 @@ test("current completion statuses and literal user content pass through snapshot
         : command === "snapshot_if_changed" ? { version: "legacy-v1", snapshot: wire } : wire);
     };
     const reads = [
-      () => runtimeService.snapshot(),
-      () => runtimeService.snapshotForRun(wire.runId),
-      () => runtimeService.history(wire.runId),
-      () => runtimeService.loadRun(wire.runId),
-      () => runtimeService.getPlanningSnapshot("planning", "/mock"),
-      () => runtimeService.control("pause"),
-      () => runtimeService.saveGraph(wire.graph, defaultConfig),
-      () => runtimeService.planGoal("goal", defaultConfig),
-      () => runtimeService.editPlanner({ runId: wire.runId, oldText: "old", instruction: "new" }),
-      () => runtimeService.editNode({ runId: wire.runId, node: "done", executionId: "exec", oldText: "old", instruction: "new" }),
+      () => runQueries.snapshot(),
+      () => runQueries.snapshotForRun(wire.runId),
+      () => historyApi.history(wire.runId),
+      () => historyApi.loadRun(wire.runId),
+      () => runQueries.getPlanningSnapshot("planning", "/mock"),
+      () => conversationApi.control("pause", { runId: wire.runId }),
+      () => graphApi.saveGraph(wire.graph, defaultConfig),
+      () => plannerApi.planGoal("goal", defaultConfig),
+      () => conversationApi.editPlanner({ runId: wire.runId, oldText: "old", instruction: "new" }),
+      () => conversationApi.editNode({ runId: wire.runId, node: "done", executionId: "exec", oldText: "old", instruction: "new" }),
     ];
     for (const read of reads) assert.deepEqual(await read(), expected);
-    assert.deepEqual((await runtimeService.bootstrap()).snapshot, expected);
-    assert.deepEqual((await runtimeService.saveConfig(defaultConfig)).snapshot, expected);
-    const poll = await runtimeService.snapshotIfChanged(null, undefined, wire.runId);
+    assert.deepEqual((await settingsApi.bootstrap()).snapshot, expected);
+    assert.deepEqual((await settingsApi.saveConfig(defaultConfig)).snapshot, expected);
+    const poll = await runQueries.snapshotIfChanged(null, undefined, wire.runId);
     assert.equal(poll.version, "legacy-v1");
     assert.deepEqual(poll.snapshot, expected);
     globalThis.fetch = async () => response({ version: "legacy-v1", snapshot: null });
-    assert.equal((await runtimeService.snapshotIfChanged("legacy-v1")).snapshot, null);
+    assert.equal((await runQueries.snapshotIfChanged("legacy-v1")).snapshot, null);
     assert.equal(wire.nodes.completed.status, "completed", "the wire fixture is not rewritten");
   } finally { globalThis.fetch = original; }
 });
@@ -393,9 +433,9 @@ test("current snapshots retain identity and unsupported statuses are rejected wi
       result.json = async () => ({ result: wire });
       return result;
     };
-    assert.equal(await runtimeService.snapshot(), current);
+    assert.equal(await runQueries.snapshot(), current);
     wire = legacy;
-    await assert.rejects(runtimeService.snapshot(), /Unsupported node status/);
+    await assert.rejects(runQueries.snapshot(), /Unsupported node status/);
     assert.equal(legacy.nodes.task.status, "done");
   } finally { globalThis.fetch = original; }
 });
@@ -412,7 +452,7 @@ test("Planner completion streams retain current rootNodes and node status", asyn
         `event: complete\ndata: ${JSON.stringify(wrapped ? { snapshot: wire } : wire)}\n\n`,
         { headers: { "Content-Type": "text/event-stream" } },
       );
-      const result = await runtimeService.planGoalStream("goal", defaultConfig, event => {
+      const result = await plannerApi.planGoalStream("goal", defaultConfig, event => {
         if (event.type === "complete") notified = event.snapshot;
       });
       assert.equal(result.nodes.task.status, "completed");
@@ -443,7 +483,7 @@ for (const newline of ["\n", "\r\n", "\r"]) {
         },
         cancel() { cancelled = true; },
       }));
-      const result = await runtimeService.planGoalStream("goal", defaultConfig, event => events.push(event.type));
+      const result = await plannerApi.planGoalStream("goal", defaultConfig, event => events.push(event.type));
       assert.deepEqual(result, snapshot);
       assert.deepEqual(events, ["run_started", "complete"]);
       assert.equal(cancelled, true, "terminal events release unread stream bytes");
@@ -481,7 +521,7 @@ test("a terminal Planner revision completes without waiting for SSE EOF", { time
       },
       cancel() { cancelled = true; },
     }), { headers: { "Content-Type": "text/event-stream" } });
-    const result = await runtimeService.planGoalStream("Append a planning instruction", {} as import("../src/types.ts").Config,
+    const result = await plannerApi.planGoalStream("Append a planning instruction", {} as import("../src/types.ts").Config,
       event => events.push(event.type), "graph", undefined, undefined, snapshot.runId);
     assert.deepEqual(result, snapshot);
     assert.deepEqual(events, ["complete"]);
@@ -498,7 +538,7 @@ test("planning stream preserves the persisted Run identity through completion", 
       `event: run_started\ndata: {"runId":"saved-run"}\n\nevent: complete\ndata: ${JSON.stringify({ snapshot })}\n\n`,
       { headers: { "Content-Type": "text/event-stream" } },
     );
-    const result = await runtimeService.planGoalStream("Goal", {} as import("../src/types.ts").Config,
+    const result = await plannerApi.planGoalStream("Goal", {} as import("../src/types.ts").Config,
       event => { if (event.type === "run_started") events.push(event.runId!); });
     assert.deepEqual(events, [result.runId]);
   } finally { globalThis.fetch = original; }
@@ -520,7 +560,7 @@ test("pickRepository surfaces rejection errors instead of falling back to window
       headers: { "Content-Type": "application/json" },
     });
     await assert.rejects(
-      runtimeService.pickRepository(),
+      repositoryApi.pickRepository(),
       (err: Error) => err.message === bindingError,
       "inaccessible workspace rejection must throw instead of falling back to path prompt"
     );
@@ -542,7 +582,7 @@ test("pickRepository returns null without prompting when native picker is cancel
   };
   try {
     globalThis.fetch = async () => response({ supported: true, repository: null, cancelled: true });
-    const result = await runtimeService.pickRepository();
+    const result = await repositoryApi.pickRepository();
     assert.equal(result, null);
     assert.equal(promptCalled, false);
   } finally {
@@ -573,7 +613,7 @@ test("pickRepository falls back to window.prompt only when picker is unsupported
       }
       return response({});
     };
-    const result = await runtimeService.pickRepository();
+    const result = await repositoryApi.pickRepository();
     assert.equal(promptCalled, true, "window.prompt must be called when picker is unsupported");
     assert.deepEqual(result, { path: "/manual/project", name: "project" });
   } finally {
@@ -608,7 +648,7 @@ test("pickRepository uses native desktop folder picker IPC in Tauri mode", async
       }
       return response({});
     };
-    const result = await runtimeService.pickRepository();
+    const result = await repositoryApi.pickRepository();
     assert.deepEqual(result, { path: "/Users/alex/demo-repo", name: "demo-repo" });
     assert.equal(backendPickCalled, false);
     assert.equal(calls.some((call) => call.cmd === "pick_desktop_folder"), true);
@@ -640,7 +680,7 @@ test("pickRepository falls back to the backend picker when desktop folder IPC re
       }
       return response({});
     };
-    const result = await runtimeService.pickRepository();
+    const result = await repositoryApi.pickRepository();
     assert.deepEqual(result, { path: "/tmp/repo", name: "repo" });
     assert.equal(backendPickCalled, true);
   } finally {
@@ -672,15 +712,15 @@ test("deleteWorkspace invalidates cached files and skills for the deleted reposi
       return response({});
     };
     const repo = "/tmp/deleted-workspace-cache-test";
-    assert.deepEqual(await runtimeService.listFiles(repo), ["file-1.ts"]);
-    assert.deepEqual(await runtimeService.listSkills(repo), [{ name: "skill-1", description: "" }]);
+    assert.deepEqual(await workspaceCatalog.listFiles(repo), ["file-1.ts"]);
+    assert.deepEqual(await workspaceCatalog.listSkills(repo), [{ name: "skill-1", description: "" }]);
     // Cached reads do not hit fetch again.
-    assert.deepEqual(await runtimeService.listFiles(repo), ["file-1.ts"]);
+    assert.deepEqual(await workspaceCatalog.listFiles(repo), ["file-1.ts"]);
     assert.equal(fileFetchCount, 1);
 
-    await runtimeService.deleteWorkspace(repo);
-    assert.deepEqual(await runtimeService.listFiles(repo), ["file-2.ts"]);
-    assert.deepEqual(await runtimeService.listSkills(repo), [{ name: "skill-2", description: "" }]);
+    await retentionApi.deleteWorkspace(repo);
+    assert.deepEqual(await workspaceCatalog.listFiles(repo), ["file-2.ts"]);
+    assert.deepEqual(await workspaceCatalog.listSkills(repo), [{ name: "skill-2", description: "" }]);
     assert.equal(fileFetchCount, 2);
     assert.equal(skillFetchCount, 2);
   } finally {

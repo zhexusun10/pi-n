@@ -4,6 +4,7 @@ export const en: Record<string, string> = {
   "编写项目事件 Hook": "Author a project event hook",
   "新建 Ambient Hook": "New Ambient Hook",
   "管理 Ambient Hook": "Manage Ambient Hooks",
+  "由 Ambient Hook 触发": "Triggered by Ambient Hook",
   "新建 Hook": "New Hook",
   "需关注": "Needs attention",
   "搜索 Hook": "Search Hooks",

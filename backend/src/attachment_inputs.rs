@@ -12,19 +12,12 @@ use std::{
 };
 use uuid::Uuid;
 
-pub(crate) const BUCKET: &str = "attachment-inputs";
+use crate::attachment_mentions::{managed_mention, parse_path, AttachmentPath};
+pub(crate) use crate::attachment_mentions::{valid_name, BUCKET};
 // Display-only snapshots must never be mounted alongside user uploads in
 // another agent's sandbox or accepted by the attachment deletion API.
 pub(crate) const READ_IMAGE_BUCKET: &str = "read-images";
 pub(crate) const MAX_ATTACHMENT_IMAGE_BYTES: u64 = 32 * 1024 * 1024;
-
-pub(crate) fn valid_name(name: &str) -> bool {
-    !name.is_empty()
-        && !matches!(name, "." | "..")
-        && !name
-            .chars()
-            .any(|c| c.is_control() || matches!(c, '/' | '\\' | ':'))
-}
 
 fn ensure_directory(root: &Path, path: &Path) -> Result<(), String> {
     let relative = path
@@ -276,48 +269,6 @@ pub(crate) fn store_run_images(
     Ok(stored)
 }
 
-fn is_managed_attachment_path(path: &str) -> bool {
-    if path.contains('\0') || path.contains('\r') || path.contains('\n') {
-        return false;
-    }
-    let marker = format!("/{BUCKET}/");
-    let Some((_, suffix)) = path.rsplit_once(&marker) else {
-        return false;
-    };
-    let parts: Vec<&str> = suffix.split('/').collect();
-    match parts.as_slice() {
-        [run_id, attachment_id, filename] => {
-            Uuid::parse_str(run_id).is_ok()
-                && Uuid::parse_str(attachment_id).is_ok()
-                && valid_name(filename)
-        }
-        [attachment_id, filename] => Uuid::parse_str(attachment_id).is_ok() && valid_name(filename),
-        _ => false,
-    }
-}
-
-/// Strip leading `@<path>` / `@"<path>"` mentions that point into Pi^n's
-/// external `attachment-inputs/` store, leaving the user's message text intact.
-pub(crate) fn strip_leading_managed_mentions(mut text: &str) -> &str {
-    loop {
-        let trimmed = text.trim_start_matches([' ', '\t']);
-        let Some((_, rest)) = managed_mention(trimmed) else { return text };
-        text = rest.trim_start_matches([' ', '\t']);
-    }
-}
-
-fn managed_mention(text: &str) -> Option<(String, &str)> {
-    let after_at = text.strip_prefix('@')?;
-    let (candidate, rest) = if after_at.starts_with('"') {
-        let mut values = serde_json::Deserializer::from_str(after_at).into_iter::<String>();
-        (values.next()?.ok()?, &after_at[values.byte_offset()..])
-    } else {
-        let end = after_at.find(char::is_whitespace).unwrap_or(after_at.len());
-        (after_at[..end].to_string(), &after_at[end..])
-    };
-    is_managed_attachment_path(&candidate).then_some((candidate, rest))
-}
-
 /// A fork must not mount the parent's entire attachment directory (it can
 /// contain later turns). Rebind only scoped mentions in retained user input.
 pub(crate) fn fork_mentions(root: &Path, source: &str, target: &str, text: &mut String) -> Result<(), String> {
@@ -390,26 +341,8 @@ fn verify_managed_path(
         return Err(reject_message.into());
     }
     let normalized = display_path(candidate);
-    let marker = format!("/{BUCKET}/");
-    let Some((prefix, suffix)) = normalized.rsplit_once(&marker) else {
-        return Err(reject_message.into());
-    };
-    let parts: Vec<&str> = suffix.split('/').collect();
-    let (scope_run, id, name) = match parts.as_slice() {
-        [run_id, attachment_id, filename]
-            if Uuid::parse_str(run_id).is_ok()
-                && Uuid::parse_str(attachment_id).is_ok()
-                && valid_name(filename) =>
-        {
-            (Some(*run_id), *attachment_id, *filename)
-        }
-        [attachment_id, filename]
-            if Uuid::parse_str(attachment_id).is_ok() && valid_name(filename) =>
-        {
-            (None, *attachment_id, *filename)
-        }
-        _ => return Err(reject_message.into()),
-    };
+    let AttachmentPath { prefix, scope_run, id, name } =
+        parse_path(&normalized).ok_or_else(|| reject_message.to_owned())?;
     let directory = attachment_directory(root, scope_run, id)?;
     let expected = directory.join(name);
     // Verify the supplied absolute path points at the exact managed location

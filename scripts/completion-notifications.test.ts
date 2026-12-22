@@ -16,31 +16,12 @@ import {
 } from '../src/services/completionNotifications.ts';
 import { RunSnapshotStore } from '../src/services/runSnapshotStore.ts';
 import { runCompletionEvidence } from '../src/services/runCompletion.ts';
+import { executionFixture } from './fixtures/execution.ts';
 import { emptySnapshot, type Execution, type Snapshot } from '../src/types.ts';
 
-function makeExecution(overrides: Partial<Execution> = {}): Execution {
-  return {
-    id: 'exec-1',
-    node: 'task',
-    revision: 1,
-    attempt: 1,
-    sessionId: 'sess-1',
-    worktree: '/tmp/wt',
-    before: 'abc',
-    after: 'def',
-    workspaceLineage: [],
-    input: null,
-    result: null,
-    status: 'completed',
-    startedAt: 1000,
-    completedAt: 2000,
-    output: '',
-    outputBytes: 0,
-    pid: null,
-    metrics: null,
-    ...overrides,
-  };
-}
+const makeExecution = (overrides: Partial<Execution> = {}) => executionFixture({
+  sessionId: 'sess-1', worktree: '/tmp/wt', before: 'abc', after: 'def', startedAt: 1000, completedAt: 2000, ...overrides,
+});
 
 function makeSnapshot(overrides: Partial<Snapshot> = {}): Snapshot {
   return {
@@ -445,7 +426,7 @@ test('sendCompletionNotification uses Web Notification API in browser mode only 
   const host = globalThis as Record<string, unknown>;
   const prevDoc = host.document;
   const prevNotification = host.Notification;
-  const created: Array<{ title: string; body?: string; silent?: boolean; instance: FakeNotification }> = [];
+  const created: Array<{ title: string; body?: string; silent?: NotificationOptions['silent']; instance: FakeNotification }> = [];
 
   class FakeNotification {
     static permission: NotificationPermission = 'granted';

@@ -5,7 +5,7 @@ import { motion, useIsPresent, useReducedMotion } from "motion/react";
 import { Loader2, MessageSquare, Search, X } from "lucide-react";
 import { t, localizeError } from "../../i18n";
 import { usesAppleShortcuts } from "../../services/desktopPlatform";
-import { runtimeService } from "../../services/runtime";
+import { historyApi } from "../../services/backend/history";
 import type { ConversationSearchMatch } from "../../services/apiContract.generated";
 import { useDialogFocus } from "../../hooks/useDialogFocus";
 import { formatManagedAttachmentDisplayLabel } from "../../utils/attachmentPath";
@@ -69,7 +69,7 @@ export function SearchModal({
   useEffect(() => {
     if (!hasRepository) return;
     const controller = new AbortController();
-    void runtimeService
+    void historyApi
       .searchConversations(repository, "", { warm: true }, controller.signal)
       .catch(() => {});
     return () => controller.abort();
@@ -91,7 +91,7 @@ export function SearchModal({
       const seq = ++requestSeqRef.current;
       setLoading(true);
       try {
-        const result = await runtimeService.searchConversations(
+        const result = await historyApi.searchConversations(
           repository,
           nextQuery,
           undefined,

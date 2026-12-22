@@ -3,7 +3,7 @@
 //! Project bytes remain Git blobs; no live-source copy is used on a retry/fork.
 #[cfg(target_os = "macos")]
 use crate::path_safety::real_child_path;
-use crate::{graph_merge::ResolutionError, workspace};
+use crate::{graph_merge::ResolutionError, source_error::SourceError, workspace};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -325,30 +325,26 @@ pub(crate) struct SourceInspection {
 /// the streaming path so a big artifact never lands in a buffer.
 const IN_MEMORY_HASH_LIMIT: u64 = 8 * 1024 * 1024;
 
-fn snapshot_changed_error(path: &str, disappeared: bool) -> String {
-    if disappeared {
-        format!(
-            "Project changed while binding its byte snapshot ({path} disappeared); retry preparation"
-        )
-    } else {
-        format!(
-            "Project changed while binding its byte snapshot ({path}); retry preparation"
-        )
-    }
+fn snapshot_changed_error(path: &str, disappeared: bool) -> SourceError {
+    let detail = if disappeared { " disappeared" } else { "" };
+    SourceError::Changed(format!(
+        "Project changed while binding its byte snapshot ({path}{detail}); retry preparation"
+    ))
 }
 
-fn map_snapshot_io_error(error: std::io::Error, path: &str) -> String {
+fn map_snapshot_io_error(error: std::io::Error, path: &str) -> SourceError {
     if error.kind() == std::io::ErrorKind::NotFound {
         snapshot_changed_error(path, true)
     } else {
-        format!("{path}: {error}")
+        format!("{path}: {error}").into()
     }
 }
 
-fn file_blob(display_name: &str, path: &Path, len: u64) -> Result<git2::Oid, String> {
+fn file_blob(display_name: &str, path: &Path, len: u64) -> Result<git2::Oid, SourceError> {
     if len <= IN_MEMORY_HASH_LIMIT {
         let bytes = fs::read(path).map_err(|e| map_snapshot_io_error(e, display_name))?;
-        return git2::Oid::hash_object(git2::ObjectType::Blob, &bytes).map_err(|e| e.to_string());
+        return git2::Oid::hash_object(git2::ObjectType::Blob, &bytes)
+            .map_err(|e| e.to_string().into());
     }
     git2::Oid::hash_file(git2::ObjectType::Blob, path).map_err(|e| {
         if e.code() == git2::ErrorCode::NotFound
@@ -357,7 +353,7 @@ fn file_blob(display_name: &str, path: &Path, len: u64) -> Result<git2::Oid, Str
         {
             snapshot_changed_error(display_name, true)
         } else {
-            format!("{display_name}: {e}")
+            format!("{display_name}: {e}").into()
         }
     })
 }
@@ -390,6 +386,7 @@ fn scan_with_stats(
         record_cutoff,
         out_stats,
     )
+    .map_err(SourceError::into_message)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -402,7 +399,7 @@ fn scan_with_stats_and_git_exclusions(
     reuse: Option<(&BTreeMap<String, Entry>, &BTreeMap<String, FileStatKey>)>,
     record_cutoff: Option<StatCutoff>,
     out_stats: Option<&mut BTreeMap<String, FileStatKey>>,
-) -> Result<(), String> {
+) -> Result<(), SourceError> {
     // Git metadata is scanned verbatim (apart from volatile lock files,
     // macOS host metadata, and submodule gitdirs already captured as nested
     // repositories), not through project collection rules. Its walk never
@@ -447,6 +444,7 @@ fn scan_scoped(
     scan_scoped_with_stats(
         root, relative, entries, git, owner, exclusions, tracked, None, None, None,
     )
+    .map_err(SourceError::into_message)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -461,7 +459,7 @@ fn scan_scoped_with_stats(
     reuse: Option<(&BTreeMap<String, Entry>, &BTreeMap<String, FileStatKey>)>,
     record_cutoff: Option<StatCutoff>,
     out_stats: Option<&mut BTreeMap<String, FileStatKey>>,
-) -> Result<(), String> {
+) -> Result<(), SourceError> {
     let mut files = Vec::new();
     let tracked_index = workspace::TrackedPathIndex::new(root, tracked);
     walk_scoped_with_nested(
@@ -510,7 +508,7 @@ fn scan_tree_only(
     entries: &mut BTreeMap<String, Entry>,
     exclusions: &[String],
     tracked: &std::collections::BTreeSet<String>,
-) -> Result<(), String> {
+) -> Result<(), SourceError> {
     let mut files = Vec::new();
     let tracked_index = workspace::TrackedPathIndex::new(root, tracked);
     walk_scoped_with_nested(
@@ -542,6 +540,7 @@ fn scan_scoped_with_links(
     scan_scoped_with_links_and_stats(
         root, relative, entries, git, owner, exclusions, tracked, nested_git, None, None, None,
     )
+    .map_err(SourceError::into_message)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -557,7 +556,7 @@ fn scan_scoped_with_links_and_stats(
     reuse: Option<(&BTreeMap<String, Entry>, &BTreeMap<String, FileStatKey>)>,
     record_cutoff: Option<StatCutoff>,
     out_stats: Option<&mut SourceStatSnapshot>,
-) -> Result<crate::workspace_links::Topology, String> {
+) -> Result<crate::workspace_links::Topology, SourceError> {
     let mut files = Vec::new();
     let tracked_index = workspace::TrackedPathIndex::new(root, tracked);
     walk_scoped_with_nested(
@@ -620,7 +619,7 @@ fn scan_scoped_with_links_and_stats(
 
 /// Identity of one regular file: bytes and the supplemental metadata a project
 /// view records for it.
-fn file_entry(display_name: &str, absolute: &Path, metadata: &fs::Metadata) -> Result<Entry, String> {
+fn file_entry(display_name: &str, absolute: &Path, metadata: &fs::Metadata) -> Result<Entry, SourceError> {
     Ok(Entry::File {
         mode: mode(metadata),
         blob: file_blob(display_name, absolute, metadata.len())?.to_string(),
@@ -634,7 +633,7 @@ fn file_tree_entry(
     display_name: &str,
     absolute: &Path,
     metadata: &fs::Metadata,
-) -> Result<Entry, String> {
+) -> Result<Entry, SourceError> {
     Ok(Entry::File {
         mode: mode(metadata),
         blob: file_blob(display_name, absolute, metadata.len())?.to_string(),
@@ -646,7 +645,7 @@ fn file_entry_with_identity(
     display_name: &str,
     absolute: &Path,
     metadata: &fs::Metadata,
-) -> Result<(Entry, (u128, u64)), String> {
+) -> Result<(Entry, (u128, u64)), SourceError> {
     let blob = file_blob(display_name, absolute, metadata.len())?.to_string();
     let (extra, identity) = crate::workspace_metadata::capture_with_identity(absolute, metadata)?;
     Ok((
@@ -665,7 +664,7 @@ fn file_entry_with_identity(
 fn fill_file_entries(
     entries: &mut BTreeMap<String, Entry>,
     files: Vec<PendingFile>,
-) -> Result<(), String> {
+) -> Result<(), SourceError> {
     const PARALLEL_THRESHOLD: usize = 256;
     let threads = std::thread::available_parallelism()
         .map(|count| count.get())
@@ -684,7 +683,7 @@ fn fill_file_entries(
 fn fill_file_entries_tree_only(
     entries: &mut BTreeMap<String, Entry>,
     files: Vec<PendingFile>,
-) -> Result<(), String> {
+) -> Result<(), SourceError> {
     const PARALLEL_THRESHOLD: usize = 256;
     let threads = std::thread::available_parallelism()
         .map(|count| count.get())
@@ -704,7 +703,7 @@ fn fill_file_entries_with_links_into(
     entries: &mut BTreeMap<String, Entry>,
     identities: &mut BTreeMap<String, (u128, u64)>,
     files: Vec<PendingFile>,
-) -> Result<(), String> {
+) -> Result<(), SourceError> {
     const PARALLEL_THRESHOLD: usize = 256;
     const MAX_WORKERS: usize = if cfg!(any(windows, target_os = "macos")) {
         8
@@ -738,7 +737,7 @@ fn walk_scoped(
     owner: &Path,
     exclusions: &[String],
     tracked: &std::collections::BTreeSet<String>,
-) -> Result<(), String> {
+) -> Result<(), SourceError> {
     let tracked_index = workspace::TrackedPathIndex::new(root, tracked);
     walk_scoped_with_nested(
         root,
@@ -777,7 +776,7 @@ fn walk_scoped_with_nested(
     tracked: &workspace::TrackedPathIndex<'_>,
     mut nested_git: Option<&mut std::collections::BTreeSet<String>>,
     tree_only: bool,
-) -> Result<(), String> {
+) -> Result<(), SourceError> {
     for item in fs::read_dir(root.join(relative)).map_err(|e| e.to_string())? {
         let item = item.map_err(|e| e.to_string())?;
         let path = relative.join(item.file_name());
@@ -846,13 +845,13 @@ fn walk_scoped_with_nested(
                 )?;
             } else if let Some((special, _)) = special_entry(&metadata) {
                 if special == "socket" {
-                    return Err(format!("Workspace capability gap: live Unix socket {} cannot be reconstructed as an equivalent endpoint; remove it from the source before preparing a workspace", absolute.display()));
+                    return Err(format!("Workspace capability gap: live Unix socket {} cannot be reconstructed as an equivalent endpoint; remove it from the source before preparing a workspace", absolute.display()).into());
                 }
             } else {
                 return Err(format!(
                     "Workspace capability gap: special project entry {}",
                     absolute.display()
-                ));
+                ).into());
             }
             continue;
         }
@@ -864,7 +863,7 @@ fn walk_scoped_with_nested(
             }
         } else if let Some((special, device)) = special_entry(&metadata) {
             if special == "socket" {
-                return Err(format!("Workspace capability gap: live Unix socket {} cannot be reconstructed as an equivalent endpoint; remove it from the source before preparing a workspace", absolute.display()));
+                return Err(format!("Workspace capability gap: live Unix socket {} cannot be reconstructed as an equivalent endpoint; remove it from the source before preparing a workspace", absolute.display()).into());
             }
             Entry::Special {
                 special: special.into(),
@@ -893,7 +892,7 @@ fn walk_scoped_with_nested(
             return Err(format!(
                 "Workspace capability gap: special project entry {}",
                 absolute.display()
-            ));
+            ).into());
         };
         entries.insert(name(&path)?, entry);
     }
@@ -1088,7 +1087,9 @@ fn inspect(source: &Path) -> Result<View, String> {
 }
 
 fn inspect_scoped(source: &Path, owner: &Path, exclusions: &[String]) -> Result<View, String> {
-    Ok(inspect_scoped_with_stats(source, owner, exclusions, None, None)?.0)
+    inspect_scoped_with_stats(source, owner, exclusions, None, None)
+        .map(|(view, _)| view)
+        .map_err(SourceError::into_message)
 }
 
 fn inspect_scoped_with_stats(
@@ -1097,7 +1098,7 @@ fn inspect_scoped_with_stats(
     exclusions: &[String],
     reuse: Option<(&View, &SourceStatSnapshot)>,
     record_cutoff: Option<StatCutoff>,
-) -> Result<(View, SourceStatSnapshot), String> {
+) -> Result<(View, SourceStatSnapshot), SourceError> {
     let source = host_canonical(source)?;
     let data = workspace::data_root();
     if data.exists() && workspace::scope_contains(&data, &source) {
@@ -1210,7 +1211,7 @@ fn inspect_scoped_with_stats(
 /// Raw capture avoids clean/smudge/EOL filters changing the physical baseline.
 /// The index belongs to graph Git, never the source or visible project Git.
 #[cfg(test)]
-pub(crate) fn stage_project(path: &Path, metadata: &Path) -> Result<String, String> {
+pub(crate) fn stage_project(path: &Path, metadata: &Path) -> Result<String, SourceError> {
     stage_project_scoped(path, metadata, &[])
 }
 
@@ -1218,7 +1219,7 @@ pub(crate) fn stage_project_scoped(
     path: &Path,
     metadata: &Path,
     exclusions: &[String],
-) -> Result<String, String> {
+) -> Result<String, SourceError> {
     let mut entries = BTreeMap::new();
     let tracked = workspace::project_tracked_paths(path);
     scan_tree_only(path, &mut entries, exclusions, &tracked)?;
@@ -1233,7 +1234,7 @@ pub(crate) fn live_tree_scoped(
     metadata: &Path,
     exclusions: &[String],
     old_head: Option<&str>,
-) -> Result<String, String> {
+) -> Result<String, SourceError> {
     let mut entries = BTreeMap::new();
     let tracked = workspace::project_tracked_paths(path);
     scan_tree_only(path, &mut entries, exclusions, &tracked)?;
@@ -1246,7 +1247,7 @@ pub(crate) fn stage_project_with_view(
     path: &Path,
     metadata: &Path,
     view: &View,
-) -> Result<String, String> {
+) -> Result<String, SourceError> {
     stage_project_entries_inner(path, metadata, &view.entries, true, None)
 }
 
@@ -1259,6 +1260,7 @@ fn stage_project_entries(
     entries: &BTreeMap<String, Entry>,
 ) -> Result<String, String> {
     stage_project_entries_inner(path, metadata, entries, true, None)
+        .map_err(SourceError::into_message)
 }
 
 fn stage_project_entries_inner(
@@ -1267,7 +1269,7 @@ fn stage_project_entries_inner(
     entries: &BTreeMap<String, Entry>,
     update_index: bool,
     old_head: Option<&str>,
-) -> Result<String, String> {
+) -> Result<String, SourceError> {
     // macOS host bookkeeping is not project output. Match the exact same
     // project-Git tracking boundary used by `walk_scoped_with_nested`, so a
     // newly staged (uncommitted) `.DS_Store` in the project `.git` stays
@@ -1334,7 +1336,8 @@ fn stage_project_entries_inner(
                         path.to_str().ok_or("Invalid project root")?,
                         "write-tree",
                     ],
-                );
+                )
+                .map_err(Into::into);
             }
             result.map_err(|e| e.to_string())?
         }
@@ -1510,7 +1513,7 @@ type MissingBlobEntry = (String, PathBuf, u64, Vec<(String, PathBuf)>);
 fn write_missing_blobs_fast_import(
     metadata: &Path,
     missing: &BTreeMap<git2::Oid, MissingBlobEntry>,
-) -> Result<(), String> {
+) -> Result<(), SourceError> {
     use std::io::Write;
     const BATCH_ENTRIES: usize = 512;
     const BATCH_BYTES: usize = 16 * 1024 * 1024;
@@ -1564,14 +1567,14 @@ fn write_missing_blobs_fast_import(
         count += 1;
         payload += bytes.len();
     }
-    flush(&mut input, &mut count, &mut payload)
+    flush(&mut input, &mut count, &mut payload).map_err(Into::into)
 }
 
 fn write_missing_blobs(
     metadata: &Path,
     repository: &git2::Repository,
     missing: BTreeMap<git2::Oid, MissingBlobEntry>,
-) -> Result<(), String> {
+) -> Result<(), SourceError> {
     const PACK_IMPORT_THRESHOLD: usize = 512;
     if missing.len() >= PACK_IMPORT_THRESHOLD {
         return write_missing_blobs_fast_import(metadata, &missing);
@@ -1587,7 +1590,7 @@ fn write_missing_blobs(
                      file: &Path,
                      expected_len: u64,
                      duplicates: &[(String, PathBuf)]|
-     -> Result<(), String> {
+     -> Result<(), SourceError> {
         let bytes = fs::read(file).map_err(|e| map_snapshot_io_error(e, rel_name))?;
         if bytes.len() as u64 != expected_len {
             return Err(snapshot_changed_error(rel_name, false));
@@ -1627,7 +1630,7 @@ fn write_missing_blobs(
         .into_iter()
         .map(|(oid, (rel_name, file, len, duplicates))| (oid, rel_name, file, len, duplicates))
         .collect();
-    let results: Vec<std::sync::OnceLock<Result<(), String>>> = (0..items.len())
+    let results: Vec<std::sync::OnceLock<Result<(), SourceError>>> = (0..items.len())
         .map(|_| std::sync::OnceLock::new())
         .collect();
     let next = std::sync::atomic::AtomicUsize::new(0);
@@ -1688,7 +1691,7 @@ fn stage_sha256(
     path: &Path,
     metadata: &Path,
     entries: BTreeMap<String, Entry>,
-) -> Result<(), String> {
+) -> Result<(), SourceError> {
     sha256_stage::stage(path, metadata, entries)
 }
 
@@ -1705,7 +1708,7 @@ pub(crate) fn inspect_source_scoped(source: &Path, exclusions: &[String]) -> Res
 pub(crate) fn inspect_source_scoped_with_stats(
     source: &Path,
     exclusions: &[String],
-) -> Result<SourceInspection, String> {
+) -> Result<SourceInspection, SourceError> {
     let cutoff = FileStatKey::safe_cutoff(std::time::SystemTime::now());
     let (view, stats) = inspect_scoped_with_stats(source, source, exclusions, None, cutoff)?;
     Ok(SourceInspection { view, stats })
@@ -1925,7 +1928,8 @@ fn assemble_view_with_repositories(
     let excluded_git_dirs =
         nested_git_exclusions(path, repositories.keys().map(String::as_str))?;
     let (git_entries, git_file, git_link, git_config, git_files, git_global) =
-        inspect_git_with_stats(path, &excluded_git_dirs, None, None, None)?;
+        inspect_git_with_stats(path, &excluded_git_dirs, None, None, None)
+            .map_err(SourceError::into_message)?;
     let root = fs::symlink_metadata(path).map_err(|e| e.to_string())?;
     let git_file_metadata = if git_file {
         let file = path.join(".git");
@@ -2000,7 +2004,8 @@ fn node_view_with_stats(
             exclusions,
             reuse.map(|previous| (&previous.view, &previous.stats)),
             cutoff,
-        )?;
+        )
+        .map_err(SourceError::into_message)?;
         set_source_keys(&mut view, source);
         return Ok(Some((view, None, capture_stats.then_some(stats))));
     }
@@ -2510,7 +2515,7 @@ fn accept_resolution_checked(
         Vec::new()
     };
     let metadata = workspace::private_git_dir(path).ok_or("Missing private graph Git")?;
-    stage_project_scoped(path, &metadata, exclusions)?;
+    stage_project_scoped(path, &metadata, exclusions).map_err(SourceError::into_message)?;
     // Also reject explicitly staged markers or a mere touch of the original
     // conflict. Limit this check to the actual conflict paths, not unrelated
     // inherited files (which may legitimately contain fixture markers).

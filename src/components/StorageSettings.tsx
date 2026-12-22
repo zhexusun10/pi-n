@@ -5,7 +5,7 @@ import { SettingsRefreshButton } from "./ui/SettingsRefreshButton";
 import { t } from "../i18n";
 import type { StorageUsage } from "../services/apiContract.generated";
 import { copyTextToClipboard } from "../services/externalLink";
-import { runtimeService } from "../services/runtime";
+import { settingsApi } from "../services/backend/settings";
 import { normalizeWorkspacePath } from "../services/workspaceConversations";
 import { formatFileSize } from "../utils/attachmentUtils";
 
@@ -29,7 +29,7 @@ export function StorageSettings({ dataPath, scrollRoot }: { dataPath: string; sc
   useEffect(() => {
     if (!nearby || !present || !refreshing) return;
     const controller = new AbortController();
-    void runtimeService.storageUsage(controller.signal).catch(() => null).then(result => {
+    void settingsApi.storageUsage(controller.signal).catch(() => null).then(result => {
       if (controller.signal.aborted) return;
       setUsage(result);
       setRefreshing(false);

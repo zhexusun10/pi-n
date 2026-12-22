@@ -412,7 +412,7 @@ fn retry_after_failed_snapshot_fetch_restores_readiness_before_launch() {
     let head = workspace::git(path, &["rev-parse", "HEAD"]).unwrap();
     assert_ne!(head, base);
     assert!(crate::workspace_view::validate_ready(path, &source).is_err());
-    runtime.finish(&job.execution, Err(error)).unwrap();
+    runtime.finish(&job.execution, Err(error.into())).unwrap();
     runtime.jobs().unwrap();
     let root = runtime.root.clone();
     drop(runtime);
@@ -460,7 +460,7 @@ fn failed_preparation_retry_recovers_the_last_prepared_attempt_in_the_same_sessi
     runtime
         .finish(
             &worker.execution,
-            Err("Application stopped during this execution".into()),
+            Err(ExecutionFailure::new(FailureKind::HostInterrupted, "Application stopped during this execution")),
         )
         .unwrap();
     runtime.pause(false).unwrap();
@@ -514,7 +514,7 @@ fn recovery_refuses_changed_inputs_without_resetting_partial_work() {
         runtime
             .finish(
                 &worker.execution,
-                Err("Application stopped during this execution".into()),
+                Err(ExecutionFailure::new(FailureKind::HostInterrupted, "Application stopped during this execution")),
             )
             .unwrap();
         runtime.pause(false).unwrap();
@@ -536,7 +536,7 @@ fn recovery_refuses_changed_inputs_without_resetting_partial_work() {
         )
         .unwrap_err();
         assert!(
-            error.contains("input") && error.contains("preserv"),
+            error.as_str().contains("input") && error.as_str().contains("preserv"),
             "{error}"
         );
         assert_eq!(workspace::git(&path, &["rev-parse", "HEAD"]).unwrap(), head);
@@ -557,7 +557,7 @@ fn recovery_ignores_a_reclaimed_parent_head_instead_of_calling_it_a_changed_inpu
     runtime
         .finish(
             &worker.execution,
-            Err("Application stopped during this execution".into()),
+            Err(ExecutionFailure::new(FailureKind::HostInterrupted, "Application stopped during this execution")),
         )
         .unwrap();
     runtime.pause(false).unwrap();
@@ -607,7 +607,7 @@ fn recovery_still_refuses_an_unresolvable_parent_head_for_standard_git() {
     runtime
         .finish(
             &worker.execution,
-            Err("Application stopped during this execution".into()),
+            Err(ExecutionFailure::new(FailureKind::HostInterrupted, "Application stopped during this execution")),
         )
         .unwrap();
     runtime.pause(false).unwrap();
@@ -623,7 +623,7 @@ fn recovery_still_refuses_an_unresolvable_parent_head_for_standard_git() {
     )
     .unwrap_err();
     assert!(
-        error.contains("input") && error.contains("preserv"),
+        error.as_str().contains("input") && error.as_str().contains("preserv"),
         "{error}"
     );
     assert_eq!(workspace::git(&path, &["rev-parse", "HEAD"]).unwrap(), head);
@@ -638,7 +638,7 @@ fn recovery_refuses_missing_workspace_without_creating_a_replacement() {
     runtime
         .finish(
             &worker.execution,
-            Err("Application stopped during this execution".into()),
+            Err(ExecutionFailure::new(FailureKind::HostInterrupted, "Application stopped during this execution")),
         )
         .unwrap();
     runtime.pause(false).unwrap();
@@ -655,7 +655,7 @@ fn recovery_refuses_missing_workspace_without_creating_a_replacement() {
     )
     .unwrap_err();
     assert!(
-        error.contains("workspace") && error.contains("preserv"),
+        error.as_str().contains("workspace") && error.as_str().contains("preserv"),
         "{error}"
     );
     assert!(
@@ -691,7 +691,7 @@ fn recovery_refuses_rewritten_history_without_touching_dirty_files() {
     runtime
         .finish(
             &worker.execution,
-            Err("Application stopped during this execution".into()),
+            Err(ExecutionFailure::new(FailureKind::HostInterrupted, "Application stopped during this execution")),
         )
         .unwrap();
     runtime.pause(false).unwrap();
@@ -705,7 +705,7 @@ fn recovery_refuses_rewritten_history_without_touching_dirty_files() {
         |_| panic!("must fail before Prepared"),
     )
     .unwrap_err();
-    assert!(error.contains("prepared Git history"), "{error}");
+    assert!(error.as_str().contains("prepared Git history"), "{error}");
     assert_eq!(workspace::git(&path, &["rev-parse", "HEAD"]).unwrap(), head);
     assert_eq!(
         fs::read(path.join("branch_b/__pycache__/model.pyc")).unwrap(),
@@ -847,7 +847,7 @@ fn interrupted_fan_in_merger_handoff_continues_and_resolves_after_restart() {
             runtime.emit(EventKind::Prepared {
                 execution_id: retry.execution.id.clone(),
                 head: prepared,
-            })
+            }).map_err(Into::into)
         },
         |_| Ok(()),
     );

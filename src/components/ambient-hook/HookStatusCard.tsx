@@ -6,7 +6,7 @@ import { CollapsibleCardBody } from "../CollapsibleCardBody";
 import type { HookActivity, HookArtifacts, HookListenerRuntime } from "../../services/ambientHook";
 import { HOOK_GUIDE_SEPARATOR, HOOK_MESSAGE_PREFIX } from "../../services/ambientHookMessage";
 import { ComposerModels } from "../../services/composerCommands";
-import { runtimeService } from "../../services/runtime";
+import { ambientApi } from "../../services/backend/ambient";
 
 interface Props {
   group: HookArtifacts;
@@ -135,7 +135,7 @@ export function HookStatusCard({ group, repository, runId, locked, stale, visibl
     setOperation("pause");
     setError("");
     try {
-      const result = await runtimeService.setAmbientHookPaused(repository, id, !paused);
+      const result = await ambientApi.setAmbientHookPaused(repository, id, !paused);
       refresh(id, result.paused);
     } catch {
       setError(t("未能更新 Hook 状态，请重试。"));

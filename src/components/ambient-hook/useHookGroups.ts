@@ -1,11 +1,11 @@
 import { useCallback, useEffect, useState } from "react";
 import type { HookArtifacts } from "../../services/ambientHook";
-import { runtimeService } from "../../services/runtime";
+import { ambientApi } from "../../services/backend/ambient";
 import { subscribeHookActivity, subscribeRuntimeEventsStatus } from "../../services/runtimeEvents";
 
 export function useHookArtifacts(repository: string, ids: string, working = false) {
   const load = useCallback((signal: AbortSignal) =>
-    runtimeService.ambientHookArtifacts(repository, ids.split(","), signal), [repository, ids]);
+    ambientApi.ambientHookArtifacts(repository, ids.split(","), signal), [repository, ids]);
   return useHookGroups(load, ids, working);
 }
 

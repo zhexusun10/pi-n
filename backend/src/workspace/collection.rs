@@ -1491,7 +1491,8 @@ fn stage_scoped_impl(path: &Path, exclusions: &[String], local: bool) -> Result<
             path,
             &private_git_dir(path).ok_or("Missing graph Git")?,
             exclusions,
-        )?;
+        )
+        .map_err(crate::source_error::SourceError::into_message)?;
         return Ok(());
     }
     #[cfg(target_os = "macos")]
@@ -1652,6 +1653,7 @@ pub(crate) fn copy_ordinary_files(
                         .is_some_and(|data_rel| scope_contains_at(&source, relative, data_rel))
             })
     })
+    .map_err(crate::source_error::SourceError::into_message)
 }
 
 fn tracked_paths(repository: &Path) -> Result<std::collections::BTreeSet<String>, String> {

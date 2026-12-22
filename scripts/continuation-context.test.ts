@@ -1,11 +1,12 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import workspacePolicy from '../engine/prompt-extension.ts';
-import { getHostManagers, type SessionManager as HostSessionManager } from '../engine/pi-compat.ts';
+import type { SessionManager as HostSessionManager } from '../engine/pi-compat.ts';
+import { getHostSessionManager } from '../engine/pi-history-compat.ts';
 import { transformMessages } from '../pi/packages/ai/src/api/transform-messages.ts';
 import { convertToLlm } from '../pi/packages/coding-agent/src/index.ts';
 
-const { SessionManager } = await getHostManagers();
+const SessionManager = await getHostSessionManager();
 const marker = { role: 'custom', customType: 'pi-n-interrupted-continuation', content: [] };
 const user = { role: 'user', content: 'task' };
 const toolCall = { role: 'assistant', stopReason: 'toolUse', timestamp: 42, content: [{ type: 'toolCall', id: 'call-1', name: 'bash' }] };

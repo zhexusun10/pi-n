@@ -12,7 +12,8 @@ import { indexConversationBranch, type ConversationBranch, type ConversationExec
 import { ambientHookSummary } from "./ambientHookMessage";
 import { deduceRouteType } from "./executionRoute";
 import { triggerBrowserDownload } from "./imageActions";
-import { runtimeService } from "./runtime";
+import { historyApi } from "./backend/history";
+import { transcriptApi } from "./backend/transcripts";
 import { plannerDeliveryVisible } from "./plannerSteers";
 import { legacyPlannerReceipts, plannerUserRows, type LegacyPlannerReceipts } from "./plannerText";
 import { parseTranscriptChunkLines } from "./transcriptParser";
@@ -176,11 +177,11 @@ function appendLog(messages: Message[], source: Planner | Worker, content: strin
 
 function readPlanner(plan: Planner) {
   return readLog((offset, limit) =>
-    runtimeService.getPlanningOutput(plan.id, { kind: "forward", offset, limit }), plan.endOffset);
+    transcriptApi.getPlanningOutput(plan.id, { kind: "forward", offset, limit }), plan.endOffset);
 }
 
 async function plannerExport(snapshot: Snapshot, deliveries?: ExecutionEventIndex["planner"]) {
-  const branch = plannerBranch(snapshot.events);
+  const branch = plannerBranch(snapshot);
   let history = deliveries && branch;
   const receipts = deliveries && legacyPlannerReceipts(deliveries);
   const ids = new Set(plannerTurnIds(snapshot.events, branch));
@@ -226,7 +227,7 @@ async function plannerExport(snapshot: Snapshot, deliveries?: ExecutionEventInde
 }
 
 async function renderConversation(id: string, trace: boolean) {
-  const snapshot = await runtimeService.exportHistory(id, trace ? "trace" : "markdown");
+  const snapshot = await historyApi.exportHistory(id, trace ? "trace" : "markdown");
   if (snapshot.runId !== id) throw new Error(t("执行记录与请求不匹配"));
   const branch = snapshot.events.find(event => event.type === "conversation_branched");
   const conversation = trace ? undefined : indexConversationBranch(snapshot);
@@ -255,7 +256,7 @@ async function renderConversation(id: string, trace: boolean) {
   const logs: { kind: string; id: string; content: string }[] = [];
   for (const source of sources) {
     const { text } = source.kind === "planner" ? source.replay ?? await readPlanner(source) :
-      await readLog((offset, limit, endOffset) => runtimeService.getExecutionOutput(id, source.id,
+      await readLog((offset, limit, endOffset) => transcriptApi.getExecutionOutput(id, source.id,
         { kind: "forward", offset, limit, endOffset }), source.endOffset);
     // Never fall back from a retained prefix to the abandoned full output.
     const content = source.kind === "execution" && source.endOffset === undefined ? text || source.fallback || "" : text;
@@ -278,7 +279,7 @@ const fileTypes = {
 export async function exportConversation(id: string, format: ExportFormat) {
   let content: string;
   if (format === "pi-session") {
-    const session = await runtimeService.exportPiSession(id);
+    const session = await historyApi.exportPiSession(id);
     if (!session) throw new Error(t("此对话没有已保存的主 Pi session。"));
     if (session.runId !== id || typeof session.content !== "string" || !session.content) throw new Error(t("执行记录与请求不匹配"));
     content = session.content;

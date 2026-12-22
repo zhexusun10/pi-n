@@ -206,7 +206,8 @@ impl Runtime {
         } else {
             vec![(
                 "$publication".into(),
-                store.select("$publication", &terminals)?,
+                store.select("$publication", &terminals)
+                    .map_err(workspace::PreparationError::into_message)?,
             )]
         };
         for (_, input) in &inputs {
@@ -365,7 +366,8 @@ impl PublicationJob {
                     vec![],
                     false,
                     true,
-                )?;
+                )
+                .map_err(workspace::PreparationError::into_message)?;
             }
             // Every independent entry delivers the same published project code;
             // only its environment/launch differs. Keep the publication head as

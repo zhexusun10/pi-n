@@ -10,7 +10,8 @@ import { bundledTrim, bundledContinuity, bundledGoalRail, goalRailId, bundledSim
 import { pathKey } from '../engine/path-identity.mjs';
 import workspacePolicy from '../engine/prompt-extension.ts';
 import { loadPiNMcpConfig, projectMcpCatalog } from '../engine/mcp-config.ts';
-import { contentText, createBashToolDefinition, getHostManagers, loadMcpConfig, type ToolDefinition } from '../engine/pi-compat.ts';
+import { contentText, createBashToolDefinition, loadMcpConfig, type ToolDefinition } from '../engine/pi-compat.ts';
+import { getHostPackageManager } from '../engine/pi-cli-compat.ts';
 import { createBashTimeoutBridge } from '../engine/bash-timeout.ts';
 import { parseArgs } from '../pi/packages/coding-agent/src/index.ts';
 import { buildSystemPromptState, normalizeBuildSystemPromptOptions, diffSystemPromptSections } from '../pi/packages/coding-agent/src/core/system-prompt.ts';
@@ -183,7 +184,7 @@ test('task discovery overlaps global and local reads without running factories',
   const f = fixture();
   const probe = (await extensionCatalog(f.own)).extensions.find(extension => !extension.bundled)!;
   await setExtensionEnabled(f.own, probe.id, true);
-  const { DefaultPackageManager } = await getHostManagers();
+  const DefaultPackageManager = await getHostPackageManager();
   const original = DefaultPackageManager.prototype.resolve;
   let release!: () => void;
   const gate = new Promise<void>(resolve => { release = resolve; });
@@ -191,6 +192,7 @@ test('task discovery overlaps global and local reads without running factories',
   DefaultPackageManager.prototype.resolve = async function (...args) {
     if (++calls === 2) release();
     await gate;
+    assert.equal(await args[0]?.('npm:missing'), 'skip', 'catalog discovery must not install packages');
     return original.apply(this, args);
   };
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -2006,6 +2008,7 @@ test('Code Mode uses native Bash with the session timeout and hides direct decla
         assert.equal(!!session.extensionRunner.getCommand('bg'), role !== 'graph');
         if (usingCode) {
           const description = session.getToolDefinition('codemode')!.description;
+          assert.match(description, /To discover tools, `return await api/);
           assert.equal(description.includes('"background":true'), role !== 'graph');
           assert.equal(Object.hasOwn(bashSchema().properties, 'background'), false);
         }
@@ -2063,7 +2066,7 @@ test('Code Mode uses native Bash with the session timeout and hides direct decla
         assert.match(resultText, /\[30720,7,false\]/);
         assert.equal(resultText.match(/\bbash\(args:/g)?.length, 3, 'api, describeTool and ALL_TOOLS retain Bash signatures');
         assert.match(resultText, /Use read to examine files/);
-        assert.match(resultText, /You can inspect PI_\*/, 'scripts receive Pi tool metadata before system prompt trimming');
+        assert.doesNotMatch(resultText, /You can inspect PI_\*/, 'script lookups must not reintroduce the trimmed environment hint');
         assert.match(bash.promptGuidelines!.join('\n'), /You can inspect PI_\*/, 'the registered tool stays intact');
         if (role === 'planner' && codeMode === 'only') {
           const ctx = session.extensionRunner.createToolContext('timer', undefined);

@@ -1057,7 +1057,7 @@ fn matches_user_text(text: &str, old_text: &str, planner: bool) -> bool {
     // multiline prompt. Older Planner turns included a workspace/status list.
     let matches = |body: &str| {
         let body = body.trim();
-        body == old_text || crate::attachment_inputs::strip_leading_managed_mentions(body) == old_text
+        body == old_text || crate::attachment_mentions::strip_leading_managed_mentions(body) == old_text
     };
     if matches(normalized) {
         return true;

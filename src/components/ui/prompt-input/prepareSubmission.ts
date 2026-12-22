@@ -1,7 +1,7 @@
 import { t } from '../../../i18n';
 import type { ComposerDraftAttachment, ComposerDrafts } from '../../../services/composerDrafts';
 import { indexOriginalImagePath, rememberSessionOriginalImage } from '../../../services/originalImagePreview';
-import type { runtimeService } from '../../../services/runtime';
+import type { attachmentApi } from '../../../services/backend/attachments';
 import type { ImageAttachment } from '../../../types';
 import { MAX_EXTERNAL_ATTACHMENT_BYTES, MAX_TOTAL_INLINE_IMAGE_BASE64_BYTES, visionImageMimeType } from './shared';
 
@@ -14,7 +14,7 @@ interface Submission {
   drafts: Pick<ComposerDrafts, 'updateAttachment'>;
   key: string;
   isCurrent: () => boolean;
-  upload: typeof runtimeService.writeWorkspaceFile;
+  upload: typeof attachmentApi.writeWorkspaceFile;
 }
 
 /** Preparation can outlive the selected conversation. Only the originating

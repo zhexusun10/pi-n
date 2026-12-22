@@ -1,5 +1,5 @@
 use crate::{
-    model::{Config, Execution, ExecutionFailure},
+    model::{Config, Execution, ExecutionFailure, FailureKind},
     process_control,
 };
 use serde_json::Value;
@@ -41,10 +41,6 @@ mod tool_output;
 #[cfg(all(test, feature = "fixture"))]
 mod tool_outcome_contract;
 pub(crate) use tool_output::{project_background_end, project_session_read_image};
-
-pub(crate) use source_write_gate::{
-    wait_for_source_writers_with_budget, INITIAL_SOURCE_WRITE_WAIT,
-};
 
 #[cfg(not(feature = "fixture"))]
 mod lingering;
@@ -1062,7 +1058,7 @@ pub(crate) fn run_planner_turn(
     request: PiRequest<'_>,
     planning_id: &str,
     on_output: impl FnMut(String),
-) -> Result<String, String> {
+) -> Result<String, ExecutionFailure> {
     if request.role != PiRole::Planner
         || planning_id.trim().is_empty()
         || request.binding("PI_N_ACTIVE_RUN_ID").is_none()
@@ -1070,7 +1066,6 @@ pub(crate) fn run_planner_turn(
         return Err("Expected an admitted Planner turn with a Run and planning ID".into());
     }
     run_pi_inner(request, on_output, None, None, Some(planning_id))
-        .map_err(ExecutionFailure::into_message)
 }
 
 // The backend can itself be started by a Pi tool or an idle command worker.
@@ -1221,8 +1216,7 @@ fn run_pi_inner(
             }
         }
         drop(gate); // This host remains registered to the session across both owners.
-        return run_resumed(host, &request, planning_id, on_output, timeout, launch_started, false)
-            .map_err(Into::into);
+        return run_resumed(host, &request, planning_id, on_output, timeout, launch_started, false);
     }
     // Production always runs the pinned, Pi^n-owned entrypoint. Persisted
     // legacy command fields cannot select a different engine implementation.
@@ -1557,8 +1551,7 @@ fn run_pi_inner(
     if !resuming_existing_session && !host::requires_fresh_binding(&request) {
         if let Some(host) = home::claim(&request, &command)? {
             drop(gate);
-            return run_resumed(host, &request, planning_id, on_output, timeout, launch_started, true)
-                .map_err(Into::into);
+            return run_resumed(host, &request, planning_id, on_output, timeout, launch_started, true);
         }
     }
     #[cfg(not(feature = "fixture"))]
@@ -1760,7 +1753,7 @@ fn run_pi_inner(
     };
     let result = host.drive(&request, binding, &mut on_output, operation);
     if let (Some(session_id), Err(error)) = (request.session_id, &result) {
-        if resuming_existing_session && error.as_str().contains("failed to resume the existing session") {
+        if resuming_existing_session && error.kind() == FailureKind::SessionStart {
             remove_stray_blank_sessions(request.session_dir, session_id, &existing_sessions);
         }
     }
@@ -1850,9 +1843,25 @@ struct SessionChannels {
     parked: Arc<AtomicBool>,
 }
 
+// Pi CLI reports its blank-session fallback only on stderr. Decode the
+// warning at the pipe, never from a provider message or a formatted failure.
+fn session_creation_warning(line: &str, session_id: Option<&str>) -> bool {
+    let Some(id) = session_id else { return false };
+    let line = line.trim();
+    let line = line.strip_prefix("\x1b[33m").unwrap_or(line);
+    let line = line.strip_suffix("\x1b[39m").unwrap_or(line);
+    line.strip_prefix("Warning: No project session found with id '")
+        .and_then(|rest| rest.strip_suffix("'; creating a new session with that id."))
+        == Some(id)
+}
+
+fn provider_failure(message: &str) -> ExecutionFailure {
+    ExecutionFailure::provider(clean_model_error(message))
+}
+
 struct TurnOutcome {
     final_text: String,
-    agent_error: Option<String>,
+    agent_error: Option<ExecutionFailure>,
     input_error: Option<std::io::Error>,
     timed_out: bool,
     settled: bool,
@@ -1891,7 +1900,7 @@ fn run_turn(
     binding: &mut host::TurnBinding,
     on_output: &mut impl FnMut(String),
 ) -> Result<TurnOutcome, String> {
-    let trace = crate::runtime::trace_enabled();
+    let trace = crate::trace_enabled();
     let mut timing = trace.then(|| timing::Timing::new(request, binding));
     let channels = &mut host.channels;
     let process_tree = &host.tree;
@@ -1961,9 +1970,7 @@ fn run_turn(
         match channels.receiver.recv_timeout(output_buffer.wait_timeout()) {
             Ok((is_error, line)) => {
                 if is_error {
-                    if line.contains("No project session found with id")
-                        && line.contains("creating a new session with that id")
-                    {
+                    if session_creation_warning(&line, request.session_id) {
                         if resuming_existing_session {
                             let trimmed = line.trim();
                             if !trimmed.is_empty() {
@@ -1972,9 +1979,10 @@ fn run_turn(
                             stderr_tail = line.clone();
                             output_buffer.flush(&mut *on_output)?;
                             on_output(format!("[stderr] {line}\n"));
-                            agent_error = Some(
-                                "Pi failed to resume the existing session and attempted to create a new session without prior context".into(),
-                            );
+                            agent_error = Some(ExecutionFailure::new(
+                                FailureKind::SessionStart,
+                                "Pi failed to resume the existing session and attempted to create a new session without prior context",
+                            ));
                             process_tree.terminate();
                             let _ = child.kill();
                             break;
@@ -2099,12 +2107,11 @@ fn run_turn(
                             if event["id"].as_str() == Some(initial_rpc_id)
                                 && event["success"] == false
                             {
-                                agent_error = Some(
+                                agent_error = Some(provider_failure(
                                     event["error"]
                                         .as_str()
-                                        .unwrap_or("Pi rejected the initial prompt")
-                                        .to_string(),
-                                );
+                                        .unwrap_or("Pi rejected the initial prompt"),
+                                ));
                                 turn.settle();
                             }
                             if let (Some(id), Some(pending)) =
@@ -2155,12 +2162,11 @@ fn run_turn(
                                 })
                                 .unwrap_or_default();
                             if matches!(message["stopReason"].as_str(), Some("error" | "aborted")) {
-                                agent_error = Some(
+                                agent_error = Some(provider_failure(
                                     message["errorMessage"]
                                         .as_str()
-                                        .unwrap_or("Pi assistant failed")
-                                        .to_string(),
-                                );
+                                        .unwrap_or("Pi assistant failed"),
+                                ));
                             } else {
                                 // Pi can emit a transient error before its own successful retry.
                                 // Keep the stream, but judge the final assistant response.
@@ -2178,7 +2184,7 @@ fn run_turn(
                                     .as_str()
                                     .filter(|s| !s.trim().is_empty())
                                 {
-                                    agent_error = Some(err.to_string());
+                                    agent_error = Some(provider_failure(err));
                                 }
                             }
                         }
@@ -2204,14 +2210,12 @@ fn run_turn(
                                         .as_str()
                                         .filter(|s| !s.trim().is_empty());
                                     if is_err_stop {
-                                        agent_error = Some(
-                                            err_msg
-                                                .unwrap_or("Pi assistant failed")
-                                                .to_string(),
-                                        );
+                                        agent_error = Some(provider_failure(
+                                            err_msg.unwrap_or("Pi assistant failed"),
+                                        ));
                                     } else if last_assistant["stopReason"].is_null() {
                                         if let Some(err) = err_msg {
-                                            agent_error = Some(err.to_string());
+                                            agent_error = Some(provider_failure(err));
                                         }
                                     }
                                 }
@@ -2223,7 +2227,7 @@ fn run_turn(
                                 .or_else(|| event["error"].as_str())
                                 .or_else(|| event["message"].as_str())
                                 .unwrap_or("Pi encountered an error");
-                            agent_error = Some(msg.to_string());
+                            agent_error = Some(provider_failure(msg));
                         }
                         _ => {}
                     }
@@ -2324,7 +2328,10 @@ fn run_turn(
         eprintln!("[Pi^n] [Turn] role={} first_model_delta_ms={first_delta:?} first_text_delta_ms={first_text_delta:?} pipe_peak_bytes={} pid={} stage={}", request.role.name(), channels.receiver.peak_bytes(), child.id(), binding.stage);
     }
     if storage_failed {
-        agent_error = Some("Pi could not save the background job result".into());
+        agent_error = Some(ExecutionFailure::new(
+            FailureKind::Persistence,
+            "Pi could not save the background job result",
+        ));
     } else if delivery_failed {
         agent_error = Some("Pi could not deliver the background job result".into());
     } else if !timed_out && agent_error.is_none() && (lost_jobs || background.holds_rpc(false)) {
@@ -2506,7 +2513,7 @@ fn finish_turn(
         }
         thread::sleep(Duration::from_millis(10));
     };
-    let interruption = operation.and_then(|op| process_tree.interruption_kind(op, status));
+    let interruption = process_tree.interruption_kind(operation, status);
     let mut input_error = outcome.input_error;
     while let Ok(Err(error)) = channels.input_receiver.try_recv() {
         if input_error.is_none() {
@@ -2545,7 +2552,7 @@ fn finish_turn(
         ).into());
     }
     if let Some(error) = outcome.agent_error {
-        return Err(clean_model_error(&error).into());
+        return Err(error);
     }
     if !status.success() && !settled_response {
         let mut stderr_summary = process_failure_tail(&outcome.stderr_lines);
@@ -2564,7 +2571,7 @@ fn finish_turn(
         };
         return Err(match interruption {
             Some(kind) => ExecutionFailure::new(kind, message),
-            None => message.into(),
+            None => ExecutionFailure::provider(message),
         });
     }
     if !status.success() {
@@ -2629,7 +2636,7 @@ fn run_resumed(
     timeout: Option<Duration>,
     launch_started: Instant,
     from_home: bool,
-) -> Result<String, String> {
+) -> Result<String, ExecutionFailure> {
     if request.role == PiRole::NodeAgent {
         invalidate_warm_node();
     }
@@ -2640,13 +2647,13 @@ fn run_resumed(
             return Err("A resumed session requires an owning execution".into());
         }
     };
-    if let Err(error) = process_control::check_current_owner_stop() {
+    if let Err(error) = process_control::check_current_owner_stop_typed() {
         host.retire();
         return Err(error);
     }
     if let Err(error) = process_control::reassign_owner(&host.tree, &owner) {
         host.retire();
-        return Err(error);
+        return Err(error.into());
     }
     // Drop anything the settled turn left buffered and resume forwarding before
     // sending the new prompt.
@@ -2657,7 +2664,7 @@ fn run_resumed(
         Ok(pair) => pair,
         Err(error) => {
             host.retire();
-            return Err(error);
+            return Err(error.into());
         }
     };
     let mut event = serde_json::json!({
@@ -2679,7 +2686,7 @@ fn run_resumed(
         child: ChildReaper::new(host.child, host.tree.clone()), tree: host.tree,
         channels: host.channels, managed: false, source_role: true,
         resource_generation: host.resource_generation,
-    }.drive(request, binding, &mut on_output, None).map_err(ExecutionFailure::into_message)
+    }.drive(request, binding, &mut on_output, None)
 }
 
 /// A malformed verdict is a protocol error, not a node failure: the runtime
@@ -2741,10 +2748,11 @@ pub fn execute(
     images: Option<&[crate::model::ImageAttachment]>,
     root: &Path,
     on_output: impl FnMut(String),
-) -> Result<String, String> {
+) -> Result<String, ExecutionFailure> {
     #[cfg(feature = "fixture")]
     if config.engine == crate::fixture::ENGINE {
-        return crate::fixture::execute(execution, task.text, feedback_source, on_output);
+        return crate::fixture::execute(execution, task.text, feedback_source, on_output)
+            .map_err(Into::into);
     }
     if agent_kind == AgentKind::Serial
         && !source_native_agent(
@@ -2772,7 +2780,7 @@ pub fn execute(
     if resume_execution_id.is_some() && !initial_recovery && !cfg!(feature = "fixture") {
         let access = process_control::session_access(&execution.session_id)?;
         let _gate = access.lock().map_err(|error| error.to_string())?;
-        process_control::check_current_owner_stop()?;
+        process_control::check_current_owner_stop_typed()?;
         process_control::check_session_writer_stop(&execution.session_id)?;
         crate::session_branch::validate_and_rebind_session_cwd(
             &session_dir,
@@ -2785,7 +2793,9 @@ pub fn execute(
                 )
             },
         )
-        .map_err(|error| format!("Cannot resume node session: {error}"))?;
+        .map_err(|error| {
+            ExecutionFailure::new(FailureKind::SessionStart, format!("Cannot resume node session: {error}"))
+        })?;
     }
     let model_config = PiModelConfig::resolve(PiRole::NodeAgent, config);
     let effective_config = model_config.effective_config(config);
@@ -2794,7 +2804,7 @@ pub fn execute(
         extra_args.push("--thinking");
         extra_args.push(thinking.as_str());
     }
-    run_pi(
+    run_pi_scoped(
         PiRequest {
             role: PiRole::NodeAgent,
             config: &effective_config,
@@ -2823,6 +2833,8 @@ pub fn execute(
             images,
         },
         on_output,
+        None,
+        None,
     )
 }
 
@@ -2869,13 +2881,13 @@ pub fn repair_feedback_verdict(
     resume_execution_id: Option<&str>,
     root: &Path,
     on_output: &mut impl FnMut(String),
-) -> Result<String, String> {
+) -> Result<String, ExecutionFailure> {
     let mut output = output;
     for attempt in 1..=FEEDBACK_REPAIR_ATTEMPTS {
         if validate_feedback_verdict(&output).is_ok() {
             return Ok(output);
         }
-        process_control::check_current_owner_stop()?;
+        process_control::check_current_owner_stop_typed()?;
         let empty = is_empty_feedback(&output);
         let prompt = if empty {
             eprintln!(
@@ -2905,7 +2917,9 @@ pub fn repair_feedback_verdict(
             &mut *on_output,
         )?;
     }
-    validate_feedback_verdict(&output).map(|_| output)
+    validate_feedback_verdict(&output)
+        .map_err(|message| ExecutionFailure::new(FailureKind::Protocol, message))?;
+    Ok(output)
 }
 
 #[cfg(test)]

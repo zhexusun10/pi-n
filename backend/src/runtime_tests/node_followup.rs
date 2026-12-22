@@ -363,7 +363,7 @@ fn failed_preflight_edit_requires_a_genuinely_unwritten_session() {
             Ok(())
         },
     );
-    assert!(result.unwrap_err().contains("appeared during initial recovery"));
+    assert!(result.unwrap_err().as_str().contains("appeared during initial recovery"));
     assert_eq!(fs::read_to_string(file).unwrap(), body);
     assert!(Path::new(&retry.execution.worktree).is_dir());
 }

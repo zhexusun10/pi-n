@@ -31,7 +31,16 @@ pub fn apply_without_metrics(state: &mut Snapshot, event: &Event) -> bool {
 /// of each event nor the per-turn accounting map. Full replay retains its own
 /// events in order and rebuilds accounting once, including checkpoint history.
 pub(crate) fn project_event(state: &mut Snapshot, event: &Event) -> bool {
-    state.metric_context_order = None;
+    let changed = reduce_event(state, event);
+    // A log-only append can leave the metrics unchanged. Keep the matching
+    // context owners for both live accounting and display in that case.
+    if changed {
+        state.metric_context_index = None;
+    }
+    changed
+}
+
+fn reduce_event(state: &mut Snapshot, event: &Event) -> bool {
     // A worker can drain after an ancestor invalidated its inputs. Record
     // the attempt's terminal history, but never update the newer node or
     // select the old result for delivery. Replay must make the same decision.

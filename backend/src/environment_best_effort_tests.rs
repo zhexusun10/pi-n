@@ -1423,7 +1423,7 @@ fn best_effort_ignored_input_corruption_fails_before_a_writer_or_reset() {
         |_| panic!("Agent must not run"),
         |_| panic!("view must not prepare"),
     );
-    assert!(result.unwrap_err().contains("Damaged workspace file blob"));
+    assert!(result.unwrap_err().as_str().contains("Damaged workspace file blob"));
     assert_eq!(
         fs::read_to_string(state_of(&runtime, &c.execution.worktree).join(".venv/marker")).unwrap(),
         "A"

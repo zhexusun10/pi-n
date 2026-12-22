@@ -117,6 +117,7 @@ pub(super) struct EditTree {
 
 pub(super) enum ReadFor<'a> {
     Selection(&'a str, Option<&'a LegacyPlannerSteers>),
+    Followup(&'a [ExecutionUser], &'a [u8; 20]),
     Fork,
     Retry(&'a crate::model::NodeSessionCut),
     Commit(&'a SessionPin, WriterIndex),
@@ -191,6 +192,30 @@ struct Message<'a> {
 }
 
 impl Message<'_> {
+    // This is a retention proof, not a text search. Every persisted user
+    // must agree with an earlier delivery in order, including its identity.
+    fn verify_delivery(
+        self,
+        id: &str,
+        delivered: &mut std::slice::Iter<'_, ExecutionUser>,
+    ) -> Result<(), String> {
+        match self.role.as_deref() {
+            Some("user") => {}
+            None | Some("") => return Err(CHANGED.into()),
+            _ => return Ok(()),
+        }
+        let expected = delivered.next().ok_or(CHANGED)?;
+        let user = self.project(expected.session_text(), None);
+        if !user.matched
+            || (expected.entry_id.is_none() && expected.timestamp.is_none())
+            || expected.entry_id.as_deref().is_some_and(|key| key != id)
+            || expected.timestamp.is_some_and(|t| user.timestamp != Some(t))
+        {
+            return Err(CHANGED.into());
+        }
+        Ok(())
+    }
+
     fn project(self, text: &str, receipts: Option<&LegacyPlannerSteers>) -> User {
         let has_content = self.parts.is_some();
         let mut planner = None;
@@ -436,10 +461,17 @@ impl EditTree {
         let mut hash = Sha1::new();
         let mut index = WriterIndex::default();
         let mut selection = None;
+        let mut followup = None;
         let mut boundary = None;
         let mut retry = None;
         match purpose {
             ReadFor::Selection(text, receipts) => selection = Some((text, receipts)),
+            ReadFor::Followup(delivered, seal) => {
+                if delivered.is_empty() || file.parent.is_some() || file.inherited_count.is_some() {
+                    return Err(CHANGED.into());
+                }
+                followup = Some((delivered.iter(), seal));
+            }
             ReadFor::Fork => boundary = file.inherited_count,
             ReadFor::Retry(cut) => retry = Some(cut),
             ReadFor::Commit(pin, pinned) => {
@@ -471,13 +503,17 @@ impl EditTree {
             }
             len += size as u64;
             hash.update(line.as_bytes());
-            let row = Row::parse(&line, selection.is_some())?;
+            let row = Row::parse(&line, selection.is_some() || followup.is_some())?;
             let kind = row.kind.as_deref().ok_or("Missing Pi session entry type")?;
             let id = row.id.ok_or("Pi session entry has no identity")?;
             let parent = row.parent.ok_or("Invalid Pi session parent")?;
             let position = index.topology.entries.len();
             index.topology.push(kind, Arc::from(id.as_ref()), parent.as_deref())?;
-            if let (Some((text, receipts)), Some(message)) = (selection, row.message) {
+            if let Some((delivered, _)) = &mut followup {
+                if kind == "message" {
+                    row.message.ok_or(CHANGED)?.verify_delivery(&id, delivered)?;
+                }
+            } else if let (Some((text, receipts)), Some(message)) = (selection, row.message) {
                 if kind == "message" && message.role.as_deref() == Some("user") {
                     users.insert(position, message.project(text, receipts));
                 }
@@ -502,6 +538,12 @@ impl EditTree {
             return Err("Pi session has no conversation".into());
         }
         index.topology.mark_active();
+        if let Some((mut remaining, seal)) = followup {
+            if remaining.next().is_some() || index.topology.entries.iter().any(|entry| !entry.active) {
+                return Err(CHANGED.into());
+            }
+            file.verify(hash.clone(), seal)?;
+        }
         let history = History {
             count: index.topology.entries.len(),
             bytes: len - file.header_len,
@@ -581,6 +623,11 @@ pub(crate) fn session_stamp(
         return Err(CHANGED.into());
     }
     Ok((SessionStamp { bytes, seal: file.seal(body)? }, appended))
+}
+
+pub(crate) fn writer_seal(directory: &Path, id: &str, cwd: &Path) -> Result<[u8; 20], String> {
+    let (file, input, _) = SessionFile::open(directory, id, cwd, false)?;
+    file.seal(body_hash(input, Sha1::new())?)
 }
 
 pub(crate) fn verify_edited_session(

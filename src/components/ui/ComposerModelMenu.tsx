@@ -23,6 +23,9 @@ import type { Config, ModelRole, RoleModelConfig, ThinkingLevel } from "../../ty
 
 export interface ComposerModelMenuProps {
   triggerRef: React.RefObject<HTMLButtonElement | null>;
+  menuRef: React.RefObject<HTMLDivElement | null>;
+  submenuRef: React.RefObject<HTMLDivElement | null>;
+  pendingFocusKey: React.RefObject<string | null>;
   pointerFocus: boolean;
   menuId: string;
   catalog: ProviderCatalog | null;
@@ -104,6 +107,9 @@ const SUBMENU_CLOSE_DELAY_MS = 220;
 
 export default function ComposerModelMenu({
   triggerRef,
+  menuRef,
+  submenuRef,
+  pendingFocusKey,
   pointerFocus,
   menuId,
   catalog,
@@ -158,9 +164,7 @@ export default function ComposerModelMenu({
     side: "right",
   });
 
-  const menuRef = useRef<HTMLDivElement>(null);
   const listRef = useRef<HTMLDivElement>(null);
-  const submenuRef = useRef<HTMLDivElement>(null);
   const rowRefs = useRef<Map<string, HTMLButtonElement>>(new Map());
   const submenuTimerRef = useRef<number | null>(null);
   const lastPointerRef = useRef<{ x: number; y: number } | null>(null);
@@ -206,8 +210,8 @@ export default function ComposerModelMenu({
   }, []);
 
   useEffect(() => {
-    if (present) loadCatalog(false);
-  }, [loadCatalog, present]);
+    if (present && !triggerRef.current?.closest("[inert]")) loadCatalog(false);
+  }, [loadCatalog, present, triggerRef]);
 
   const entries = useMemo<PickerModelEntry[]>(() => {
     const list: PickerModelEntry[] = [];
@@ -278,7 +282,7 @@ export default function ComposerModelMenu({
         ? prev
         : { left, top, maxHeight, placement },
     );
-  }, [triggerRef]);
+  }, [triggerRef, menuRef]);
 
   useLayoutEffect(() => {
     if (!present) return;
@@ -296,6 +300,9 @@ export default function ComposerModelMenu({
       setSubmenuKey(null);
       return;
     }
+    // A retained workbench can become inert during the download. Its portal
+    // lives outside that subtree and must not reclaim focus during navigation.
+    if (triggerRef.current?.closest("[inert]")) return onClose();
     const activeRow = currentModel ? rowRefs.current.get(currentModel) : undefined;
     if (activeRow) {
       activeRow.scrollIntoView({ block: "nearest" });
@@ -304,7 +311,7 @@ export default function ComposerModelMenu({
       ?? menuRef.current?.querySelector<HTMLButtonElement>(".composer-model-item:not(:disabled)")
       ?? menuRef.current;
     target?.focus({ preventScroll: true });
-  }, [present, clearSubmenuTimer]);
+  }, [present, clearSubmenuTimer, triggerRef, menuRef, onClose]);
 
   useLayoutEffect(() => {
     if (entries.length === 0 || document.activeElement !== menuRef.current) return;
@@ -313,7 +320,7 @@ export default function ComposerModelMenu({
       ?? menuRef.current?.querySelector<HTMLButtonElement>(".composer-model-item:not(:disabled)");
     target?.scrollIntoView({ block: "nearest" });
     target?.focus({ preventScroll: true });
-  }, [entries.length, currentModel, settingsReady]);
+  }, [entries.length, currentModel, settingsReady, menuRef]);
 
   const placeSubmenu = useCallback(() => {
     if (!submenuKey) return;
@@ -350,7 +357,7 @@ export default function ComposerModelMenu({
         ? prev
         : { left, top, side },
     );
-  }, [submenuKey, menuPos]);
+  }, [submenuKey, menuPos, menuRef, submenuRef]);
 
   useLayoutEffect(() => {
     if (!present || !submenuKey || !submenuEntry) return;
@@ -364,37 +371,7 @@ export default function ComposerModelMenu({
     const observer = new ResizeObserver(placeSubmenu);
     observer.observe(submenu);
     return () => observer.disconnect();
-  }, [present, submenuKey, submenuEntry, placeSubmenu]);
-
-  useEffect(() => {
-    if (!present) return;
-    const containsTarget = (target: EventTarget | null) => {
-      if (!(target instanceof Node)) return false;
-      if (triggerRef.current?.contains(target)) return true;
-      if (menuRef.current?.contains(target)) return true;
-      if (submenuRef.current?.contains(target)) return true;
-      return false;
-    };
-    const onOutsidePointer = (event: Event) => {
-      if (!containsTarget(event.target)) onClose(false);
-    };
-    const onScroll = (event: Event) => {
-      if (!containsTarget(event.target)) {
-        onClose(false);
-      }
-    };
-    const onResize = () => onClose(false);
-    window.addEventListener("pointerdown", onOutsidePointer, true);
-    window.addEventListener("scroll", onScroll, true);
-    window.addEventListener("contextmenu", onOutsidePointer, true);
-    window.addEventListener("resize", onResize);
-    return () => {
-      window.removeEventListener("pointerdown", onOutsidePointer, true);
-      window.removeEventListener("scroll", onScroll, true);
-      window.removeEventListener("contextmenu", onOutsidePointer, true);
-      window.removeEventListener("resize", onResize);
-    };
-  }, [present, triggerRef, onClose]);
+  }, [present, submenuKey, submenuEntry, placeSubmenu, submenuRef]);
 
   const isHeadingTowardSubmenu = useCallback((currX: number, currY: number): boolean => {
     const prev = lastPointerRef.current;
@@ -411,7 +388,7 @@ export default function ComposerModelMenu({
       edgeX, subRect.top - 14,
       edgeX, subRect.bottom + 14,
     );
-  }, []);
+  }, [menuRef, submenuRef]);
 
   const scheduleSubmenuUpdate = useCallback((nextKey: string | null, immediate = false) => {
     clearSubmenuTimer();
@@ -588,17 +565,14 @@ export default function ComposerModelMenu({
     void handleSelect(entry.key, undefined, fromKeyboard);
   };
 
-  const handleMenuKeyDown = (event: React.KeyboardEvent<HTMLDivElement>) => {
-    if (event.key === "Escape") {
-      event.preventDefault();
-      event.stopPropagation();
-      onClose(true);
-      return;
-    }
-    if (event.key === "Tab") {
-      event.stopPropagation();
-      onClose(true);
-      return;
+  const busy = !settingsReady || (catalogLoading && !entries.length);
+  const moveMenuFocus = (key: string) => {
+    if (!["ArrowDown", "ArrowUp", "ArrowRight", "Home", "End"].includes(key)) return;
+    // The import can finish before the catalog. The same loading card must
+    // accept focus movement on either side of that handoff.
+    if (busy) {
+      pendingFocusKey.current = key;
+      return true;
     }
     const items = Array.from(
       menuRef.current?.querySelectorAll<HTMLButtonElement>(".composer-model-item:not(:disabled)") ?? [],
@@ -606,28 +580,29 @@ export default function ComposerModelMenu({
     if (items.length === 0) return;
     const currentIdx = items.indexOf(document.activeElement as HTMLButtonElement);
 
-    if (event.key === "ArrowRight") {
-      const focused = items[currentIdx];
-      const key = focused?.getAttribute("data-entry-key");
-      const target = key ? entries.find(item => item.key === key) : undefined;
-      if (target && target.thinkingLevels.length > 1) {
-        event.preventDefault();
-        event.stopPropagation();
-        openAndFocusSubmenu(target.key);
-      }
-      return;
+    if (key === "ArrowRight") {
+      const entryKey = items[currentIdx]?.getAttribute("data-entry-key");
+      const target = entries.find(item => item.key === entryKey);
+      if (!target || target.thinkingLevels.length < 2) return;
+      openAndFocusSubmenu(target.key);
+      return true;
     }
-    if (!["ArrowDown", "ArrowUp", "Home", "End"].includes(event.key)) return;
-    event.preventDefault();
-    event.stopPropagation();
-    const next = event.key === "Home"
+    const next = key === "Home"
       ? 0
-      : event.key === "End"
+      : key === "End"
         ? items.length - 1
-        : (currentIdx + (event.key === "ArrowDown" ? 1 : -1) + items.length) % items.length;
+        : (currentIdx + (key === "ArrowDown" ? 1 : -1) + items.length) % items.length;
     items[next]?.scrollIntoView({ block: "nearest" });
     items[next]?.focus({ preventScroll: true });
+    return true;
   };
+
+  // Carry over only focus movement, never an activation or a save.
+  useLayoutEffect(() => {
+    if (!present || busy || !pendingFocusKey.current) return;
+    if (menuRef.current?.contains(document.activeElement)) moveMenuFocus(pendingFocusKey.current);
+    pendingFocusKey.current = null;
+  }, [present, menuRef, pendingFocusKey, busy]);
 
   const handleSubmenuKeyDown = (event: React.KeyboardEvent<HTMLDivElement>) => {
     if (event.key === "ArrowLeft" || event.key === "Escape") {
@@ -639,11 +614,6 @@ export default function ComposerModelMenu({
       if (parentKey) {
         rowRefs.current.get(parentKey)?.focus({ preventScroll: true });
       }
-      return;
-    }
-    if (event.key === "Tab") {
-      event.stopPropagation();
-      onClose(true);
       return;
     }
     if (!["ArrowDown", "ArrowUp", "Home", "End"].includes(event.key)) return;
@@ -677,7 +647,7 @@ export default function ComposerModelMenu({
           role="menu"
           tabIndex={-1}
           aria-label={t("选择模型")}
-          aria-busy={!settingsReady || (catalogLoading && !entries.length)}
+          aria-busy={busy}
           className={`composer-model-menu${compact ? " is-compact" : ""}`}
           data-testid="composer-model-menu"
           data-pointer-focus={pointerFocus || undefined}
@@ -695,7 +665,11 @@ export default function ComposerModelMenu({
             if (event.pointerType === "touch") return;
             scheduleSubmenuUpdate(null, false);
           }}
-          onKeyDown={handleMenuKeyDown}
+          onKeyDown={event => {
+            if (!moveMenuFocus(event.key)) return;
+            event.preventDefault();
+            event.stopPropagation();
+          }}
         >
           {entries.length > 0 && catalogError ? (
             <div className="composer-model-status" role="status">

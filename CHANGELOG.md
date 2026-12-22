@@ -43,6 +43,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Recalling queued messages now rechecks delivery before returning drafts. Switching Planner turns no longer brings back a consumed message as a pending card.
 - Recalling a message keeps repeated text and image messages attached to the right execution, including when replaying older conversations without request IDs.
 - Reloading project extensions after changing the Harness default keeps the current session’s Code Mode selection. New commands and skills still appear on reload.
+- Editing a reviewer follow-up blocked during workspace preparation now keeps earlier replies, even to an identical question, without reopening the review or rerunning dependent tasks.
+- The composer now loads the model picker on demand. You can retry a failed download without losing your draft, and switching Runs closes the picker.
 
 ## [2.8.6] - 2026-12-21
 

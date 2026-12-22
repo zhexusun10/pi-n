@@ -43,98 +43,25 @@ fn reopen_input_runtime(runtime: Runtime) -> Runtime {
 }
 
 fn existing_input_runtime(mode: &str) -> (TempDir, PathBuf, Runtime) {
-    let (temp, source, mut runtime) = setup(true, single());
-    if mode == "serial" {
-        runtime.set_route("serial").unwrap();
+    // Selecting source isolation doesn't undo a PrivateBatchSelected receipt.
+    // Start a real shared run instead of overriding setup()'s private scope.
+    let graph = single();
+    let (temp, source, mut runtime, config) = runtime_fixture(true, &graph);
+    runtime.create(graph, config).unwrap();
+    if mode == "private" {
+        record_private_batch(&mut runtime);
     }
+    runtime.set_route(if mode == "serial" { "serial" } else { "graph" }).unwrap();
     runtime.approve().unwrap();
-    if mode == "shared" {
-        runtime
-            .emit(EventKind::WorkspaceIsolationSelected { isolated: false })
-            .unwrap();
-    }
     (temp, source, runtime)
 }
 
-/// Persist the same per-attempt launch and session evidence as a consumed turn.
 /// Earlier attempts can have activity while a later bound input is still unread.
 fn consume_input(runtime: &mut Runtime, job: &Job) {
-    use std::io::Write;
     let mut prepared = job.clone();
-    attach(runtime, &mut prepared);
-    let job = &prepared;
-    let path = Path::new(&job.execution.worktree);
-    if !job.source_direct && !path.is_dir() {
-        workspace::prepare(
-            Path::new(&job.config.repository),
-            path,
-            &job.execution.before,
-            &job.parent_heads,
-        )
-        .unwrap();
-    }
-    if let Some(anchor) = &job.session_fork {
-        crate::session_branch::fork_session(
-            &runtime.root.join("sessions").join(&anchor.id),
-            &anchor.session_id,
-            Path::new(&anchor.worktree),
-            &runtime.root.join("sessions").join(&job.execution.id),
-            &job.execution.session_id,
-            path,
-        )
-        .unwrap();
-    }
-    let origin = job
-        .resume_execution_id
-        .as_deref()
-        .unwrap_or(&job.execution.id);
-    let directory = runtime.root.join("sessions").join(origin);
-    fs::create_dir_all(&directory).unwrap();
-    let suffix = format!("_{}.jsonl", job.execution.session_id);
-    let session = fs::read_dir(&directory)
-        .unwrap()
-        .map(|entry| entry.unwrap().path())
-        .find(|path| {
-            path.file_name()
-                .unwrap()
-                .to_string_lossy()
-                .ends_with(&suffix)
-        })
-        .unwrap_or_else(|| directory.join(format!("test{suffix}")));
-    if !session.exists() {
-        fs::write(&session, format!("{}\n", serde_json::json!({
-            "type":"session", "version":3, "piNFormat":1, "piNRunId":runtime.state.run_id,
-            "id":job.execution.session_id, "cwd":job.execution.worktree,
-        }))).unwrap();
-    }
-    let mut content = vec![serde_json::json!({"type":"text", "text":job.task})];
-    content.extend(
-        job.images
-            .iter()
-            .flatten()
-            .map(|image| serde_json::to_value(image).unwrap()),
-    );
-    writeln!(
-        fs::OpenOptions::new().append(true).open(session).unwrap(),
-        "{}",
-        serde_json::json!({
-            "type":"message", "id":Uuid::new_v4().to_string(), "parentId":null,
-            "message":{"role":"user", "content":content},
-        })
-    )
-    .unwrap();
-    runtime
-        .emit(EventKind::Prepared {
-            execution_id: job.execution.id.clone(),
-            head: job.execution.before.clone(),
-        })
-        .unwrap();
-    runtime
-        .emit(EventKind::Output {
-            execution_id: job.execution.id.clone(),
-            text: "model already processed this turn".into(),
-        })
-        .unwrap();
+    prepare_edit_job(runtime, &mut prepared);
+    assert!(prepared.session_fork.is_none());
+    record_pi_turn(runtime, &prepared, "model already processed this turn");
 }
 
 fn claimed(state: &Snapshot, execution_id: &str) -> Vec<i64> {
@@ -593,6 +520,7 @@ fn node_input_recovery_existing_session_keeps_unstarted_passive_turn() {
         for append_followup in [false, true] {
             let (_temp, _source, mut runtime) = existing_input_runtime(mode);
             let first = runtime.jobs().unwrap().remove(0);
+            assert_eq!(first.source_direct, mode != "private");
             consume_input(&mut runtime, &first);
             runtime
                 .finish(
@@ -687,19 +615,10 @@ fn node_input_recovery_existing_session_does_not_prepend_consumed_directive() {
     for mode in ["serial", "shared", "private"] {
         for equal_text in [false, true] {
             let (_temp, _source, mut runtime) = existing_input_runtime(mode);
-            let first = runtime.jobs().unwrap().remove(0);
-            consume_input(&mut runtime, &first);
-            let head = if first.source_direct || mode == "serial" {
-                String::new()
-            } else {
-                runtime.latest_source_head().to_string()
-            };
-            runtime
-                .finish(
-                    &first.execution,
-                    Ok((head, "initial task completed".into())),
-                )
-                .unwrap();
+            let mut first = runtime.jobs().unwrap().remove(0);
+            assert_eq!(first.source_direct, mode != "private");
+            prepare_edit_job(&mut runtime, &mut first);
+            finish_retained_turn(&mut runtime, &first);
             runtime
                 .intervene_with_images(
                     "task",
@@ -886,7 +805,11 @@ fn node_message_queue_batches_fifo_text_images_and_identical_turns() {
     for route in ["serial", "graph"] {
         let (_temp, _source, mut runtime) = setup(true, single());
         runtime.set_route(route).unwrap();
-        let first = complete_first(&mut runtime);
+        runtime.approve().unwrap();
+        let mut opening = runtime.jobs().unwrap().remove(0);
+        prepare_edit_job(&mut runtime, &mut opening);
+        let head = finish_retained_turn(&mut runtime, &opening);
+        let first = opening.execution;
         runtime.pause(true).unwrap();
         let texts = [
             "first\n<file path=\"notes.txt\">附件内容🚀</file>",
@@ -914,6 +837,12 @@ fn node_message_queue_batches_fifo_text_images_and_identical_turns() {
         runtime.pause(false).unwrap();
         let job = runtime.jobs().unwrap().remove(0);
         assert_eq!(job.execution.session_id, first.session_id);
+        assert_eq!(job.resume_execution_id.as_ref(), Some(&first.id));
+        assert!(job.session_fork.is_none());
+        assert_eq!(job.execution.worktree, first.worktree);
+        assert_eq!(job.execution.before, head);
+        assert_eq!(job.source_direct, route == "serial");
+        assert_eq!(job.inherit_workspace, route == "graph");
         let mut previous_end = 0;
         for text in texts {
             let position = job.task[previous_end..].find(text).unwrap() + previous_end;

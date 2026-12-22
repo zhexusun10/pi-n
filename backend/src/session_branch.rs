@@ -17,7 +17,7 @@ mod lineage;
 use edit_tree::{EditTree, SessionPin};
 #[cfg(not(feature = "fixture"))]
 pub(crate) use edit_tree::{session_stamp, SessionStamp};
-pub(crate) use edit_tree::{read_session_entry, verify_edit_retry, verify_edited_session};
+pub(crate) use edit_tree::{read_session_entry, verify_edit_retry, verify_edited_session, writer_seal};
 pub(crate) use files::find_session_path;
 pub(crate) use lineage::prepare_execution_user_branch;
 
@@ -971,7 +971,8 @@ pub struct UserBranch {
     ancestors: Vec<SessionPin>,
     selected_goal: bool,
     pub(crate) selected_id: String,
-    selected_index: usize,
+    /// None keeps the entire tip for an input which never reached Pi.
+    selected_index: Option<usize>,
     pub(crate) selected_timestamp: Option<u64>,
     pub(crate) selected_occurrence: usize,
     pub(crate) planner_user: Option<PlannerUser>,
@@ -982,6 +983,45 @@ pub struct UserBranch {
     parent: Option<String>,
     pub first_user_turn: bool,
     pub first_in_execution: bool,
+}
+
+/// A blocked, never-launched prompt has no Pi ID. Pin the leaf following
+/// the verified deliveries instead; its exclusive cut retains every entry.
+pub(crate) fn prepare_followup_branch(
+    directory: &Path,
+    run: &str,
+    writer: &crate::model::Execution,
+    delivered: &[ExecutionUser],
+    seal: &[u8; 20],
+) -> Result<UserBranch, String> {
+    let tree = EditTree::read(
+        directory,
+        &writer.session_id,
+        Path::new(&writer.worktree),
+        edit_tree::ReadFor::Followup(delivered, seal),
+    )?;
+    if tree.pin.file.run.as_deref() != Some(run) {
+        return Err("Pi session belongs to another Run".into());
+    }
+    let entries = &tree.index.topology.entries;
+    let leaf = entries.last().ok_or("Missing Pi session history")?.id.to_string();
+    Ok(UserBranch {
+        writer: tree.pin,
+        ancestors: Vec::new(),
+        selected_goal: false,
+        selected_id: leaf.clone(),
+        selected_index: None,
+        selected_timestamp: None,
+        selected_occurrence: 0,
+        planner_user: None,
+        retained_requests: HashSet::new(),
+        active: true,
+        previous_user: None,
+        parent: Some(leaf),
+        first_user_turn: false,
+        first_in_execution: true,
+        writer_index: tree.index,
+    })
 }
 
 pub fn prepare_node_user_branch(
@@ -1209,7 +1249,7 @@ fn prepare_user_branch(
         ancestors: Vec::new(),
         selected_goal: user.goal,
         selected_id: selected.id.to_string(),
-        selected_index: candidate,
+        selected_index: Some(candidate),
         selected_timestamp: user.timestamp,
         selected_occurrence: matches.iter().position(|&index| index == candidate).unwrap_or(0),
         planner_user: user.planner,
@@ -1231,12 +1271,12 @@ impl UserBranch {
             ancestor.recheck_ancestor()?;
         }
         let tree = self.writer.recheck_writer(self.writer_index)?;
-        if self.active {
+        if self.active && self.selected_index.is_some() {
             tree.require_active(&self.selected_id)?;
         } else if tree.pin.history != self.writer.history {
-            // A saved version has no active ID to recheck. Do not reuse its
-            // parent on a different tip, even after append-only progress.
-            return Err("Pi session changed while selecting a saved version".into());
+            // Neither a saved version nor an undelivered input can reselect
+            // a different tip, even after append-only progress.
+            return Err("Pi session changed while selecting the edit boundary".into());
         }
         let marker = json!({
             "type": "custom", "id": Uuid::new_v4().to_string(), "parentId": self.parent,
@@ -1246,7 +1286,7 @@ impl UserBranch {
         let line = format!("{marker}\n");
         let mut branch = PreparedBranch {
             session_cut: crate::model::NodeSessionCut {
-                entry_index: self.selected_index,
+                entry_index: self.selected_index.unwrap_or(tree.index.topology.entries.len()),
                 writer_bytes: tree.len + line.len() as u64,
                 writer_seal: tree.seal_after(&line)?,
             },

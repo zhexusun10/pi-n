@@ -74,6 +74,10 @@ pub struct ExecutionFailure {
     error: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     failure_kind: Option<FailureKind>,
+    /// Only an in-place, blocked follow-up can retain a writer at failure.
+    /// A legacy failure or a failed read cannot authorize a later tip edit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    preflight_writer_seal: Option<[u8; 20]>,
 }
 
 impl ExecutionFailure {
@@ -84,9 +88,27 @@ impl ExecutionFailure {
     pub(crate) fn new(kind: FailureKind, message: impl Into<String>) -> Self {
         Self {
             failure_kind: Some(kind),
+            preflight_writer_seal: None,
             error: message.into(),
         }
     }
+
+    pub(crate) fn preflight_conflict(message: String, seal: Option<[u8; 20]>) -> Self {
+        Self {
+            preflight_writer_seal: seal,
+            ..Self::new(FailureKind::WorkspaceConflict, message)
+        }
+    }
+
+    // The seal identifies a file, not the reason a launch stopped. Never
+    // infer edit authority from the display text of an untyped failure.
+    pub(crate) fn blocked_writer_seal(&self) -> Option<&[u8; 20]> {
+        match self.failure_kind {
+            Some(FailureKind::WorkspaceConflict) => self.preflight_writer_seal.as_ref(),
+            _ => None,
+        }
+    }
+
     pub fn kind(&self) -> FailureKind {
         self.failure_kind
             .unwrap_or_else(|| FailureKind::classify(&self.error))

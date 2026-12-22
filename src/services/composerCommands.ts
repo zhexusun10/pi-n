@@ -18,6 +18,7 @@ export const ComposerModels = createContext<{
   snapshot: Pick<Snapshot, "planType" | "nodes">;
   envOverrides: Record<string, string>;
   ready?: boolean;
+  navigationPending?: boolean;
   save: (scope: ComposerScope, settings: RoleModelConfig) => Promise<void>;
   supportsAmbientHooks?: boolean;
   hookIndex?: HookConversationIndex;

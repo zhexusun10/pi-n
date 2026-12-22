@@ -1,3 +1,4 @@
+use super::dag_review_regressions::{assert_inherited, assert_review_fork, block_before_prepared, run_turn};
 use super::*;
 
 #[path = "delivered_edits.rs"]
@@ -894,45 +895,278 @@ fn dag_turn_private_history_edit_after_delivery_uses_current_source() {
     assert!(path.join("change.txt").exists() && path.join("later.txt").exists());
 }
 
-#[test]
-fn dag_turn_edit_of_blocked_standalone_reviewer_stays_standalone() {
-    let (_temp, _source, mut rt) = adaptive(false, reviewed(&["review"]), true, 1);
-    let owner = rt.jobs().unwrap().remove(0);
-    finish_shared(&mut rt, &owner, "");
+const QUESTION: &str = "Explain this decision";
+
+fn delivered_review(repeat: bool) -> (TempDir, PathBuf, Runtime, Job, PathBuf) {
+    let (temp, source, mut rt) = adaptive(false, reviewed(&["review"]), true, 1);
+    let mut owner = rt.jobs().unwrap().remove(0);
+    assert!(owner.source_direct);
+    run_turn(&mut rt, &mut owner, "owner.txt", "done");
     let mut review = rt.jobs().unwrap().remove(0);
-    prepare_private(&mut rt, &mut review);
-    finish_private(&mut rt, &review, "review.txt", "<ACCEPT>");
+    assert!(review.feedback_source && !review.source_direct);
+    let file = run_turn(&mut rt, &mut review, "review.txt", "<ACCEPT>");
     assert!(rt.jobs().unwrap().is_empty());
     deliver_batch(&mut rt);
     assert!(rt.jobs().unwrap().is_empty());
     assert_eq!(rt.state.phase, "completed");
+    if repeat {
+        // Deliver the exact same question once. Its execution is neither
+        // the next edit target nor the owner of the session directory.
+        rt.intervene("review", QUESTION).unwrap();
+        let mut previous = rt.jobs().unwrap().remove(0);
+        assert_eq!(previous.task, QUESTION);
+        assert_eq!(previous.resume_execution_id.as_ref(), Some(&review.execution.id));
+        assert!(!previous.feedback_source && previous.session_fork.is_none());
+        assert_eq!(run_turn(&mut rt, &mut previous, "previous.txt", "earlier answer"), file);
+        assert!(rt.jobs().unwrap().is_empty());
+        deliver_batch(&mut rt);
+        assert!(rt.jobs().unwrap().is_empty());
+        assert_eq!(rt.state.phase, "completed");
+    }
+    (temp, source, rt, review, file)
+}
 
-    rt.intervene("review", "Explain this decision").unwrap();
-    let question = rt.jobs().unwrap().remove(0);
+fn blocked_question(rt: &mut Runtime, review: &Job) -> Job {
+    rt.intervene("review", QUESTION).unwrap();
+    let mut question = rt.jobs().unwrap().remove(0);
+    assert_eq!(question.resume_execution_id.as_ref(), Some(&review.execution.id));
+    assert_eq!(question.execution.worktree, review.execution.worktree);
+    assert_eq!(question.execution.session_id, review.execution.session_id);
+    assert!(question.session_fork.is_none() && !question.feedback_source);
     assert!(rt.state.is_standalone(&question.execution));
-    rt.finish(
-        &question.execution,
-        Err("Workspace composition blocked".into()),
-    )
-    .unwrap();
+    let result = block_before_prepared(rt, &mut question);
+    rt.finish(&question.execution, result).unwrap();
     assert!(rt.jobs().unwrap().is_empty());
     assert_eq!(rt.state.nodes["review"].status, "blocked");
-    rt.edit_node_message(
-        "review",
-        &question.execution.id,
-        &question.task,
-        "Explain briefly",
-        None,
-    )
-    .unwrap();
-    let mut edited = rt.jobs().unwrap().remove(0);
-    assert_eq!(edited.task, "Explain briefly");
-    assert!(rt.state.is_standalone(&edited.execution));
-    assert!(!edited.feedback_source);
-    prepare_private(&mut rt, &mut edited);
-    finish_private(&mut rt, &edited, "answer.txt", "ordinary answer");
-    assert_eq!(rt.state.nodes["review"].status, "completed");
-    assert!(rt.state.pending_feedback.is_empty());
+    assert_eq!(rt.store.log_bytes(&rt.state.run_id, &question.execution.id).unwrap(), 0);
+    assert!(!rt.state.events.iter().any(|e| matches!(&e.kind,
+        EventKind::Prepared { execution_id, .. } if execution_id == &question.execution.id)));
+    question
+}
+
+#[test]
+fn dag_turn_edit_of_blocked_standalone_reviewer_stays_standalone() {
+    for repeat in [false, true] {
+        let (_temp, source, mut rt, review, file) = delivered_review(repeat);
+        let prior = fs::read_to_string(&file).unwrap();
+        let question = blocked_question(&mut rt, &review);
+        assert_eq!(question.task, QUESTION);
+        assert_eq!(fs::read_to_string(&file).unwrap(), prior);
+        rt.state = rt.store.load(&rt.state.run_id).unwrap();
+        let claim = rt.state.events.iter().rev().find(|e| matches!(&e.kind,
+            EventKind::Invalidated { target, .. } if target == "review")).unwrap().sequence;
+        rt.edit_node_message(
+            "review",
+            &question.execution.id,
+            &question.task,
+            "Explain briefly",
+            None,
+        )
+        .unwrap();
+        rt.state = rt.store.load(&rt.state.run_id).unwrap();
+        assert_eq!(rt.state.superseded_execution_ids, [question.execution.id.clone()]);
+        assert_eq!(rt.state.graph, reviewed(&["review"]));
+        let writer = rt.state.node_edit_writer("review").unwrap();
+        assert_eq!(writer.id, question.execution.id);
+        assert_eq!(rt.state.node_session_origin(writer).id, review.execution.id);
+        assert!(matches!(rt.state.pending_node_edit("review"),
+            Some(EventKind::ConversationEdited {
+                from_execution_id, from_event_sequence, from_output_offset: None, first_turn: false,
+                writer_execution_id: None, source_direct: true, session_cut: Some(cut), ..
+            }) if from_execution_id == &question.execution.id && *from_event_sequence == claim
+                && cut.entry_index == prior.lines().count() - 1));
+        let history = fs::read_to_string(&file).unwrap();
+        let leaf: serde_json::Value = serde_json::from_str(prior.lines().last().unwrap()).unwrap();
+        let marker: serde_json::Value = serde_json::from_str(history.strip_prefix(&prior).unwrap()).unwrap();
+        assert_eq!(marker["customType"], "pi-n-edit");
+        assert_eq!(marker["parentId"], leaf["id"]);
+
+        fs::write(source.join("later.txt"), "current").unwrap();
+        let mut edited = rt.jobs().unwrap().remove(0);
+        assert_eq!(edited.task, "Explain briefly");
+        assert!(rt.state.is_standalone(&edited.execution));
+        assert!(!edited.feedback_source && !edited.source_direct);
+        assert!(edited.history_edit && !edited.initial_recovery && !edited.continuation);
+        assert!(edited.edit_seal.is_some());
+        assert_review_fork(&edited, &review);
+        if repeat {
+            // Preparation can succeed and launch can still fail before the
+            // fork. Resume must retry the sealed edit, not the failed text.
+            prepare_private(&mut rt, &mut edited);
+            assert!(rt.node_session_missing(&edited.execution));
+            rt.finish(&edited.execution, Err("interrupted before fork".into())).unwrap();
+            assert!(rt.jobs().unwrap().is_empty());
+            rt.resume_node("review").unwrap();
+            let mut jobs = rt.jobs().unwrap();
+            assert_eq!(jobs.len(), 1);
+            let retry = jobs.remove(0);
+            assert_review_fork(&retry, &review);
+            assert_eq!(retry.execution.worktree, edited.execution.worktree);
+            assert_eq!(retry.task, edited.task);
+            assert!(rt.state.is_standalone(&retry.execution));
+            assert!(!retry.feedback_source && !retry.initial_recovery && !retry.continuation);
+            assert_eq!(retry.edit_seal, edited.edit_seal);
+            edited = retry;
+        }
+        let writer = run_turn(&mut rt, &mut edited, "answer.txt", "ordinary answer");
+        assert_inherited(&writer, &file, &history);
+        assert!(Path::new(&edited.execution.worktree).join("later.txt").is_file());
+        assert_eq!(rt.state.nodes["review"].status, "completed");
+        assert!(rt.state.pending_feedback.is_empty());
+        assert!(rt.jobs().unwrap().is_empty());
+        deliver_batch(&mut rt);
+        assert!(rt.jobs().unwrap().is_empty());
+        assert_eq!(rt.state.phase, "completed");
+        assert_eq!(fs::read_to_string(source.join("answer.txt")).unwrap(), edited.task);
+        let count = rt.state.events.len();
+        assert!(rt.edit_node_message("review", &question.execution.id, QUESTION, "stale", None).is_err());
+        assert_eq!(rt.state.events.len(), count);
+    }
+}
+
+#[test]
+fn dag_turn_blocked_edit_requires_the_same_writer_and_one_bound_claim() {
+    let (_temp, _source, mut rt, review, file) = delivered_review(true);
+    let question = blocked_question(&mut rt, &review);
+    let id = &question.execution.id;
+    let prior = fs::read_to_string(&file).unwrap();
+    let reject = |rt: &mut Runtime, old: &str| {
+        let history = fs::read(&file).ok();
+        let count = rt.state.events.len();
+        assert!(rt.edit_node_message("review", id, old, "unsafe", None).is_err());
+        assert_eq!(rt.state.events.len(), count);
+        assert_eq!(fs::read(&file).ok(), history);
+        assert!(rt.state.execution_stop_requests.is_empty());
+    };
+    reject(&mut rt, &review.task);
+    // A matching directive cannot stand in for a lost or ambiguous binding.
+    let bound = rt.state.events.iter().position(|e| matches!(&e.kind,
+        EventKind::NodeInputBound { execution_id, .. } if execution_id == id)).unwrap();
+    rt.state.events.remove(bound);
+    reject(&mut rt, QUESTION);
+    rt.state = rt.store.load(&rt.state.run_id).unwrap();
+    let duplicate = rt.state.events[bound].clone();
+    rt.state.events.insert(bound, duplicate);
+    reject(&mut rt, QUESTION);
+    rt.state = rt.store.load(&rt.state.run_id).unwrap();
+
+    // Equal text is not authority to cut the already-delivered claim.
+    let earlier = rt.state.events.iter().find(|e| matches!(&e.kind,
+        EventKind::Invalidated { target, instruction, .. } if target == "review" && instruction == QUESTION
+    )).unwrap().sequence;
+    let claims = rt.state.events.iter_mut().find_map(|e| match &mut e.kind {
+        EventKind::Started { execution, message_sequences, .. } if execution.id == *id =>
+            message_sequences.as_mut(),
+        _ => None,
+    }).unwrap();
+    assert_ne!(claims[0], earlier);
+    claims[0] = earlier;
+    reject(&mut rt, QUESTION);
+    rt.state = rt.store.load(&rt.state.run_id).unwrap();
+
+    // Neither an older unsealed failure nor a contrary durable cause
+    // authorizes a tip edit, even with identical display text.
+    for (field, replacement) in [
+        ("preflight_writer_seal", None),
+        ("failure_kind", None),
+        ("failure_kind", Some("session_start")),
+    ] {
+        let failure = rt.state.events.iter_mut().find_map(|e| match &mut e.kind {
+            EventKind::Failed { execution_id: Some(failed), error, .. } if failed == id => Some(error),
+            _ => None,
+        }).unwrap();
+        let mut value = serde_json::to_value(&*failure).unwrap();
+        if let Some(replacement) = replacement {
+            value[field] = replacement.into();
+        } else {
+            value.as_object_mut().unwrap().remove(field).unwrap();
+        }
+        *failure = serde_json::from_value(value).unwrap();
+        reject(&mut rt, QUESTION);
+        rt.state = rt.store.load(&rt.state.run_id).unwrap();
+    }
+
+    let parked = file.with_extension("parked");
+    fs::rename(&file, &parked).unwrap();
+    reject(&mut rt, QUESTION);
+    fs::write(&file, &prior).unwrap();
+    reject(&mut rt, QUESTION); // same bytes at the same path, not the same writer
+    fs::remove_file(&file).unwrap();
+    fs::rename(&parked, &file).unwrap();
+    for altered in [
+        prior.replace("earlier answer", "tampered"),
+        prior.replace(QUESTION, "tampered"),
+        prior.replace(&review.execution.session_id, &Uuid::new_v4().to_string()),
+    ] {
+        assert_ne!(altered, prior);
+        fs::write(&file, altered).unwrap();
+        reject(&mut rt, QUESTION);
+    }
+    fs::write(&file, &prior).unwrap();
+    rt.edit_node_message("review", id, QUESTION, "safe", None).unwrap();
+    // The marker also pins the writer across replay and private admission.
+    rt.state = rt.store.load(&rt.state.run_id).unwrap();
+    let marked = fs::read_to_string(&file).unwrap();
+    fs::write(&file, marked.replace("earlier answer", "tampered")).unwrap();
+    assert!(rt.jobs().is_err());
+    assert_eq!(rt.state.executions.last().unwrap().id, *id);
+}
+
+#[test]
+fn dag_turn_blocked_edit_cannot_abandon_progress_during_drain() {
+    let (_temp, _source, mut rt, review, file) = delivered_review(false);
+    let question = blocked_question(&mut rt, &review);
+    let writer = rt.state.node_edit_writer("review").unwrap();
+    let seal = rt.state.events.iter().find_map(|event| match &event.kind {
+        EventKind::Failed { execution_id: Some(id), error, .. } if id == &question.execution.id =>
+            error.blocked_writer_seal().copied(),
+        _ => None,
+    }).unwrap();
+    let log = rt.store.execution_log_page(&rt.state.run_id, &review.execution.id, 0, usize::MAX).unwrap();
+    let branch = crate::session_branch::prepare_followup_branch(
+        file.parent().unwrap(), &rt.state.run_id, writer,
+        &crate::session_branch::execution_users(&log.content).unwrap(), &seal,
+    ).unwrap();
+    // The former tip is still active, but committing to it would discard
+    // a new append. An undelivered prompt has no user ID to reselect.
+    let prior = fs::read_to_string(&file).unwrap();
+    let leaf: serde_json::Value = serde_json::from_str(prior.lines().last().unwrap()).unwrap();
+    let tail = serde_json::json!({"type":"session_info","id":"late","parentId":leaf["id"]});
+    let changed = format!("{prior}{tail}\n");
+    fs::write(&file, &changed).unwrap();
+    assert!(branch.commit().is_err());
+    assert_eq!(fs::read_to_string(file).unwrap(), changed);
+}
+
+#[test]
+fn dag_turn_blocked_edit_refuses_prepared_or_unlogged_pi_input() {
+    for prepared in [false, true] {
+        let (_temp, _source, mut rt, review, file) = delivered_review(true);
+        rt.intervene("review", QUESTION).unwrap();
+        let mut question = rt.jobs().unwrap().remove(0);
+        assert_eq!(question.resume_execution_id.as_ref(), Some(&review.execution.id));
+        let result = if prepared {
+            prepare_private(&mut rt, &mut question);
+            Err("Workspace composition blocked".into())
+        } else {
+            // Contradictory evidence: an extra Pi user persisted even though
+            // the Run has no matching Prepared or transcript row.
+            let result = block_before_prepared(&mut rt, &mut question);
+            let history = fs::read_to_string(&file).unwrap();
+            let leaf: serde_json::Value = serde_json::from_str(history.lines().last().unwrap()).unwrap();
+            let extra = serde_json::json!({"type":"message","id":"extra","parentId":leaf["id"],
+                "message":{"role":"user","content":QUESTION,"timestamp":question.execution.started_at}});
+            fs::write(&file, format!("{history}{extra}\n")).unwrap();
+            result
+        };
+        rt.finish(&question.execution, result).unwrap();
+        assert!(rt.jobs().unwrap().is_empty());
+        let history = fs::read(&file).unwrap();
+        let count = rt.state.events.len();
+        assert!(rt.edit_node_message("review", &question.execution.id, QUESTION, "unsafe", None).is_err());
+        assert_eq!(rt.state.events.len(), count);
+        assert_eq!(fs::read(&file).unwrap(), history);
+    }
 }
 
 #[test]

@@ -404,17 +404,32 @@ impl Runtime {
             selector
         });
         let lookup_text = row.map_or(source.lookup_text, ExecutionUser::session_text);
-        // A failed launch may have claimed an opening or follow-up but
-        // never sent it. Only that writer's own bound input can be replaced
-        // without a Pi file, never a historical selection or a saved version.
-        if delivery.id == writer.id
-            && delivery.session_id == writer.session_id
-            && delivery.status == "failed"
-            && request.selected_version.is_none()
-            && evidence.users.is_empty()
-            && self.node_session_missing(delivery)
-            && !self.node_session_has_activity(delivery)
-        {
+        // Never locate an unlogged failed follow-up by text in an earlier
+        // delivery, even if the two attempts share a millisecond.
+        if delivery.status == "failed" && row.is_none() {
+            if delivery.id != writer.id
+                || delivery.session_id != writer.session_id
+                || source.anchor.id != writer.id
+                || request.selected_version.is_some()
+                || !evidence.users.is_empty()
+                || self.state.stale_node_attempt(writer)
+            {
+                return Err(NOT_RETAINED.into());
+            }
+            // A planned fork is neither a blank opening nor an in-place
+            // resume. Its first attempt is not a from-zero dispatch.
+            let origin = self.state.node_session_origin(writer);
+            if !self.state.events.iter().any(|e| matches!(&e.kind,
+                EventKind::Started { execution, fresh_restart: true, .. } if execution.id == origin.id))
+            {
+                return Err(NOT_RETAINED.into());
+            }
+            if self.node_session_has_activity(writer) {
+                return self.prepare_blocked_followup(writer, lookup_text, evidence).map(Some);
+            }
+            if !self.node_session_missing(writer) {
+                return Err(NOT_RETAINED.into());
+            }
             let bound = self
                 .node_input_binding(&delivery.id)
                 .is_some_and(|(input, ..)| input.trim() == lookup_text.trim());
@@ -440,6 +455,102 @@ impl Runtime {
             return Err(NOT_RETAINED.into());
         }
         Ok(Some(branch))
+    }
+
+    /// This cut is in the Run only: one standalone directive was claimed
+    /// and bound, but composition stopped before the worker could launch.
+    /// Keep the existing Pi writer's entire active path, including its reply.
+    fn prepare_blocked_followup(
+        &self,
+        writer: &Execution,
+        text: &str,
+        evidence: &TurnEvidence<'_>,
+    ) -> Result<UserBranch, String> {
+        let state = &self.state;
+        let directive = evidence.directive.ok_or(NOT_RETAINED)?;
+        let EventKind::Invalidated {
+            target, instruction, images, literal_slash, human: true, source_direct: true, ..
+        } = &directive.kind else {
+            return Err(NOT_RETAINED.into());
+        };
+        if target != &writer.node
+            || text.trim() != instruction
+            || !state.is_standalone(writer)
+            || !state.node_has_own_blocked_failure(target)
+            || !state.nodes[target].pending_messages.is_empty()
+            || writer.pid.is_some()
+            || writer.output_bytes != 0
+            || self.store.log_bytes(&state.run_id, &writer.id)? != 0
+            || self.node_input_binding(&writer.id) != Some((instruction, images.as_deref(), *literal_slash))
+        {
+            return Err(NOT_RETAINED.into());
+        }
+
+        // There must be one admission for this execution in exactly this
+        // order. A second binding, Prepared (even SessionStart), or a Steer
+        // would make the no-delivery proof ambiguous.
+        let mut admission = state.events.iter().filter(|e| match &e.kind {
+            EventKind::Started { execution, .. } => execution.id == writer.id,
+            EventKind::NodeInputBound { execution_id, .. }
+            | EventKind::Prepared { execution_id, .. }
+            | EventKind::Steered { execution_id, .. }
+            | EventKind::Failed { execution_id: Some(execution_id), .. } => execution_id == &writer.id,
+            _ => false,
+        });
+        let bound = admission.next().ok_or(NOT_RETAINED)?;
+        let start = admission.next().ok_or(NOT_RETAINED)?;
+        let failed = admission.next().ok_or(NOT_RETAINED)?;
+        let EventKind::Started { execution, message_sequences: Some(claims), fresh_restart: false } =
+            &start.kind else {
+            return Err(NOT_RETAINED.into());
+        };
+        let EventKind::Failed { node, error, output_bytes: 0, .. } = &failed.kind else {
+            return Err(NOT_RETAINED.into());
+        };
+        if node != target
+            || admission.next().is_some()
+            || !matches!(bound.kind, EventKind::NodeInputBound { .. })
+            || bound.sequence <= directive.sequence
+            || bound.sequence >= evidence.started
+            || claims != &[directive.sequence]
+            || execution.node != writer.node
+            || execution.session_id != writer.session_id
+            || execution.worktree != writer.worktree
+            || execution.attempt != writer.attempt
+            || execution.revision != writer.revision
+        {
+            return Err(NOT_RETAINED.into());
+        }
+        let seal = error.blocked_writer_seal().ok_or(NOT_RETAINED)?;
+
+        // Reconcile every earlier delivery in this writer, not an arbitrary
+        // equal prompt. An interrupted chain or transferred history needs its
+        // own evidence; this proof only covers a settled, in-place resume.
+        let origin = state.node_session_origin(writer);
+        let mut users = Vec::new();
+        let mut attempts = state.executions.iter().filter(|e| e.node == writer.node)
+            .skip_while(|e| e.id != origin.id);
+        for prior in attempts.by_ref().take_while(|e| e.id != writer.id) {
+            if prior.status != "completed"
+                || prior.session_id != writer.session_id
+                || prior.worktree != writer.worktree
+                || state.superseded_execution_ids.contains(&prior.id)
+                || self.store.log_bytes(&state.run_id, &prior.id)? != prior.output_bytes
+            {
+                return Err(NOT_RETAINED.into());
+            }
+            let delivered = self.edit_users(prior, None)?;
+            if delivered.is_empty() {
+                return Err(NOT_RETAINED.into());
+            }
+            users.extend(delivered);
+        }
+        if users.is_empty() || attempts.next().is_some() {
+            return Err(NOT_RETAINED.into());
+        }
+        session_branch::prepare_followup_branch(
+            &self.node_session_directory(writer)?, &state.run_id, writer, &users, seal,
+        )
     }
 
     /// A pending marker can outlive this Runtime. Neither another edit nor

@@ -133,6 +133,154 @@ async function setupPage({ planType = "graph", running = false, twoRuns = false,
   return { context, page, errors };
 }
 
+async function setupComposerPicker(t) {
+  const emitted = [...chunks.values()];
+  const startup = staticClosure(emitted.find(item => item.isEntry));
+  const menus = emitted.filter(item => item.modules.some(id =>
+    id.replaceAll("\\", "/").endsWith("/src/components/ui/ComposerModelMenu.tsx")));
+  assert.equal(menus.length, 1, "the production build must include the real model menu exactly once");
+  const [chunk] = menus;
+  assert.ok(!startup.has(chunk.fileName), "the model menu body must stay out of initial JS");
+  assert.ok([...startup].some(name => chunks.get(name).dynamicImports.includes(chunk.fileName)),
+    "the initial selector must load the menu dynamically");
+  for (const dependency of chunk.imports) assert.ok(startup.has(dependency),
+    `the picker cannot retry a cached failure of static dependency ${dependency}`);
+
+  const { page, context, errors } = await setupPage();
+  t.after(() => context.close());
+  page.setDefaultTimeout(5000);
+  const models = [["model", "Alpha"], ["other", "Beta"]].map(([id, name]) => ({ provider: "test", id, name,
+    api: "mock", contextWindow: 1000, available: true, thinkingLevels: ["off"], thinkingLevelFallbacks: {} }));
+  await page.route("**/api/provider_auth", route => route.fulfill({ json: { result: { providers: [], models, warning: null } } }));
+  await page.route("**/api/save_config", route => route.fulfill({
+    json: { result: { config: route.request().postDataJSON().config } },
+  }));
+  const assetPath = `/${chunk.fileName}`;
+  const requests = [];
+  page.on("request", request => requests.push(new URL(request.url()).pathname));
+  const writes = () => requests.filter(path => /^\/api\/(save_config|composer_models|plan_goal|plan_goal_stream)$/.test(path));
+  await page.goto(origin, { waitUntil: "networkidle" });
+  const draft = page.locator(".landing-screen textarea");
+  const trigger = page.getByRole("button", { name: /Select model and thinking level: Alpha/ });
+  const menu = page.getByRole("menu", { name: "Select model", exact: true });
+  await draft.fill("Keep this draft");
+  await trigger.hover();
+  assert.equal(await trigger.getAttribute("aria-haspopup"), "menu");
+  assert.equal(await trigger.getAttribute("aria-expanded"), "false");
+  assert.ok(!requests.includes(assetPath), "startup, editing and hovering must not fetch the menu");
+  return { page, errors, asset: origin + assetPath, draft, trigger, menu, writes };
+}
+
+test("composer model picker ignores a late first download after Escape and opens again by keyboard", { timeout: 20_000 }, async t => {
+  const { page, errors, asset, draft, trigger, menu, writes } = await setupComposerPicker(t);
+  const gate = Promise.withResolvers();
+  // Hold both modulepreload and import if the browser requests the asset twice.
+  await page.route(asset, async route => { await gate.promise; await route.continue(); });
+  try {
+    const started = page.waitForRequest(asset);
+    await page.mouse.down();
+    const request = await started;
+    await page.mouse.up();
+    assert.equal(await trigger.getAttribute("aria-expanded"), "true");
+    assert.equal(await menu.getAttribute("aria-busy"), "true");
+    await page.keyboard.press("Escape");
+    await menu.waitFor({ state: "hidden" });
+    assert.equal(await trigger.getAttribute("aria-expanded"), "false");
+    assert.equal(await trigger.evaluate(el => el === document.activeElement), true);
+    assert.equal(await draft.inputValue(), "Keep this draft");
+    await draft.fill("Edited after Escape");
+    gate.resolve();
+    const response = await request.response();
+    assert.ok(response?.ok(), "the held menu request must actually succeed");
+    await response.finished();
+    await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+    assert.equal(await trigger.getAttribute("aria-expanded"), "false");
+    assert.equal(await menu.count(), 0);
+    assert.equal(await draft.evaluate(el => el === document.activeElement), true);
+    assert.equal(await draft.inputValue(), "Edited after Escape");
+    assert.deepEqual(writes(), []);
+
+    await trigger.press("ArrowDown");
+    const current = menu.getByRole("menuitem", { name: "Alpha" });
+    await current.waitFor();
+    assert.equal(await current.evaluate(el => el === document.activeElement), true);
+    const menuId = await menu.getAttribute("id");
+    assert.ok(menuId && await trigger.getAttribute("aria-controls") === menuId);
+    await page.keyboard.press("ArrowDown");
+    const save = page.waitForResponse("**/api/save_config");
+    await page.keyboard.press("Enter");
+    assert.equal((await save).request().postDataJSON().config.model, "test/other");
+    await page.getByRole("button", { name: /Select model and thinking level: Beta/ }).waitFor();
+    await menu.waitFor({ state: "hidden" });
+    assert.deepEqual(writes(), ["/api/save_config"]);
+    assert.equal(await draft.inputValue(), "Edited after Escape");
+    assert.deepEqual(errors, []);
+  } finally { gate.resolve(); }
+});
+
+test("composer model picker retries a failed download without losing the draft", { timeout: 20_000 }, async t => {
+  const { page, errors, asset, draft, trigger, menu, writes } = await setupComposerPicker(t);
+  let offline = true;
+  await page.route(asset, route => offline ? route.fulfill({ status: 503, body: "offline" }) : route.continue());
+  const failed = page.waitForResponse(asset);
+  await trigger.press("Enter");
+  assert.equal((await failed).status(), 503);
+  const retry = menu.getByRole("button", { name: "Retry", exact: true });
+  await retry.waitFor();
+  assert.equal(await retry.evaluate(el => el === document.activeElement), true);
+  assert.equal(await draft.inputValue(), "Keep this draft");
+  offline = false;
+  const recovered = page.waitForResponse(response => response.url() === asset && response.ok());
+  await retry.click();
+  await recovered;
+  await menu.getByRole("menuitem", { name: "Alpha" }).waitFor();
+  await page.keyboard.press("Escape");
+  assert.equal(await trigger.getAttribute("aria-expanded"), "false");
+  assert.equal(await draft.inputValue(), "Keep this draft");
+  assert.deepEqual(writes(), []);
+  assert.deepEqual(errors, []);
+});
+
+test("composer model picker keeps an arrow through a slow workbench catalog and closes on Run navigation", { timeout: 20_000 }, async t => {
+  const { page, context, errors } = await setupPage({ planType: "serial", twoRuns: true });
+  t.after(() => context.close());
+  page.setDefaultTimeout(5000);
+  const catalog = Promise.withResolvers();
+  await page.route("**/api/provider_auth", route => catalog.resolve(route));
+  await page.goto(origin, { waitUntil: "domcontentloaded" });
+  await page.locator('[data-run-id="lazy-run"]').click();
+  const composer = page.locator(".pane-bottom-chat");
+  const trigger = composer.getByTestId("composer-model-selector");
+  const menu = page.getByTestId("composer-model-menu");
+  await composer.locator("textarea").fill("Keep this conversation draft");
+  await trigger.press("ArrowDown");
+  // Wait for the import but not the catalog: the spinner looks the same across the handoff.
+  await menu.locator(".composer-model-list").waitFor();
+  assert.equal(await menu.getAttribute("aria-busy"), "true");
+  await page.keyboard.press("ArrowRight");
+  const model = { provider: "test", id: "model", name: "Alpha", api: "mock", contextWindow: 1000,
+    available: true, thinkingLevels: ["off", "low", "high"], thinkingLevelFallbacks: {} };
+  await (await catalog.promise).fulfill({ json: { result: { providers: [], models: [model], warning: null } } });
+  const submenu = page.getByTestId("composer-thinking-submenu");
+  await submenu.locator('[role="menuitemradio"]:focus').waitFor();
+
+  // No outside pointerdown: the body portals must also stop accepting keys when the Run becomes inert.
+  const snapshot = Promise.withResolvers();
+  await page.route("**/api/snapshot", route => route.request().postDataJSON().runId === "other-run"
+    ? snapshot.resolve(route) : route.fallback());
+  await page.locator('[data-run-id="other-run"]').press("Enter");
+  const pending = await snapshot.promise;
+  await page.locator(".workspace-view-wrapper[inert]").waitFor();
+  await menu.waitFor({ state: "detached" });
+  await submenu.waitFor({ state: "detached" });
+  assert.equal(await trigger.getAttribute("aria-expanded"), "false");
+  assert.equal(await composer.locator("textarea").inputValue(), "Keep this conversation draft");
+  await pending.fulfill({ status: 503, json: { error: "Picker snapshot failed" } });
+  await page.getByRole("alert").filter({ hasText: "Picker snapshot failed" }).waitFor();
+  assert.equal(await trigger.getAttribute("aria-expanded"), "false", "restoring the Run must not reopen the menu");
+  assert.deepEqual(errors, []);
+});
+
 test("Chinese Direct conversations download neither English nor graph code, and typeset math on demand", { timeout: 20_000 }, async () => {
   const { context, page, errors } = await setupPage({ language: "zh-CN", planType: "serial", twoRuns: true, math: true });
   const requests = [];

@@ -20,11 +20,17 @@ fn remove_reviewer(plan: &mut Graph) {
         .retain(|edge| edge.from != "review" && edge.to != "review");
 }
 
-fn prepare_next(rt: &mut Runtime, name: &str) -> Job {
+fn next_private(rt: &mut Runtime, name: &str) -> Job {
     let mut jobs = rt.jobs().unwrap();
     assert_eq!(jobs.len(), 1);
-    let mut job = jobs.remove(0);
+    let job = jobs.remove(0);
     assert_eq!(job.execution.node, name);
+    assert!(!job.source_direct);
+    job
+}
+
+fn prepare_next(rt: &mut Runtime, name: &str) -> Job {
+    let mut job = next_private(rt, name);
     prepare_private(rt, &mut job);
     job
 }
@@ -301,6 +307,107 @@ fn standalone_failed_question_cannot_mask_a_revised_graph() {
     assert!(review.feedback_source);
 }
 
+// A local print-mode worker persists exactly the messages it receives and
+// reports. In particular, only the runtime can create a fork before launch.
+pub(super) fn run_turn(rt: &mut Runtime, job: &mut Job, file: &str, answer: &str) -> PathBuf {
+    let script = rt.root.join("review.cjs");
+    fs::write(&script, r#"
+const fs = require("node:fs");
+const path = require("node:path");
+const arg = key => process.argv[process.argv.indexOf(key) + 1];
+const id = arg("--session-id");
+const session = path.join(arg("--session-dir"), "pi_n_" + id + ".jsonl");
+const [file, answer, mode] = process.argv.slice(2);
+if (mode === "new") {
+    const header = {type:"session", version:3, piNFormat:1, piNRunId:process.env.PI_N_ACTIVE_RUN_ID,
+                    id, cwd:process.cwd(), timestamp:new Date().toISOString()};
+    fs.writeFileSync(session, JSON.stringify(header) + "\n", {flag:"wx"});
+}
+const [header, ...history] = fs.readFileSync(session, "utf8").trimEnd().split("\n").map(JSON.parse);
+if (header.id !== id || header.cwd !== process.cwd()) throw Error("wrong writer");
+let parentId = history.at(-1)?.id ?? null;
+const prompt = fs.readFileSync(0, "utf8");
+for (const [role, text] of [["user", prompt], ["assistant", answer]]) {
+    const message = {role, content:[{type:"text", text}], timestamp:Date.now()};
+    const row = {type:"message", id:process.env.PI_N_NODE_EXECUTION_ID + role, parentId,
+                 timestamp:new Date().toISOString(), message};
+    fs.appendFileSync(session, JSON.stringify(row) + "\n");
+    parentId = row.id;
+    console.log(JSON.stringify({type:"message_end", message}));
+}
+fs.writeFileSync(file, prompt);
+"#).unwrap();
+    attach(rt, job);
+    job.config.pi_command = crate::native::trusted_node().unwrap().to_string_lossy().into_owned();
+    let new = job.resume_execution_id.is_none() && job.session_fork.is_none();
+    job.config.pi_args = vec![
+        script.to_string_lossy().into_owned(),
+        file.into(),
+        answer.into(),
+        if new { "new" } else { "resume" }.into(),
+    ];
+    let e = &job.execution;
+    let root = rt.root.clone();
+    let mut output = String::new();
+    let result = perform(
+        job,
+        &root,
+        &[],
+        |text| output.push_str(&text),
+        |head| rt.emit(EventKind::Prepared { execution_id: e.id.clone(), head }),
+    );
+    assert_eq!(result.as_ref().unwrap().1, answer, "{output}");
+    let dir = rt.node_session_directory(e).unwrap();
+    assert_eq!(dir, rt.root.join("sessions").join(job.resume_execution_id.as_ref().unwrap_or(&e.id)));
+    crate::session_branch::validate_session(&dir, &e.session_id, Path::new(&e.worktree)).unwrap();
+    assert_eq!(fs::read_to_string(Path::new(&e.worktree).join(file)).unwrap(), job.task);
+    rt.emit(EventKind::Output { execution_id: e.id.clone(), text: output }).unwrap();
+    rt.finish(e, result).unwrap();
+    assert_eq!(rt.state.nodes[&e.node].status, "completed");
+    dir.join(format!("pi_n_{}.jsonl", e.session_id))
+}
+
+pub(super) fn block_before_prepared(rt: &mut Runtime, job: &mut Job) -> Result<(String, String), String> {
+    attach(rt, job);
+    let result = perform_with_merger(
+        job,
+        &rt.root,
+        &[],
+        |_| panic!("blocked before launch"),
+        |_| Err("Workspace composition blocked".into()),
+        |_| Err("unexpected merger".into()),
+    );
+    assert_eq!(result.as_ref().unwrap_err(), "Workspace composition blocked");
+    result
+}
+
+pub(super) fn assert_review_fork(job: &Job, original: &Job) {
+    assert!(job.resume_execution_id.is_none());
+    assert_ne!(job.execution.worktree, original.execution.worktree);
+    assert_ne!(job.execution.session_id, original.execution.session_id);
+    let origin = job.session_fork.as_ref().unwrap();
+    assert_eq!(origin.node, "review");
+    assert_eq!(origin.id, original.execution.id);
+    assert_eq!(origin.session_id, original.execution.session_id);
+    assert_eq!(origin.worktree, original.execution.worktree);
+}
+
+pub(super) fn assert_inherited(file: &Path, parent: &Path, prior: &str) {
+    assert_eq!(fs::read_to_string(parent).unwrap(), prior);
+    let fork = fs::read_to_string(file).unwrap();
+    let (header, body) = fork.split_once('\n').unwrap();
+    let header: serde_json::Value = serde_json::from_str(header).unwrap();
+    assert_eq!(header["parentSession"], serde_json::json!(crate::native::host_path(parent)));
+    let inherited = prior.split_once('\n').unwrap().1;
+    assert_eq!(header["piNInheritedEntries"], inherited.lines().count());
+    let suffix = body.strip_prefix(inherited).unwrap();
+    assert_eq!(suffix.lines().count(), 2);
+    let leaf: serde_json::Value = serde_json::from_str(inherited.lines().last().unwrap()).unwrap();
+    let user: serde_json::Value = serde_json::from_str(suffix.lines().next().unwrap()).unwrap();
+    assert_eq!(user["parentId"], leaf["id"]);
+    assert_eq!(user["message"]["role"], "user");
+}
+
 #[test]
 fn standalone_manual_resolution_does_not_reopen_the_review_or_its_children() {
     let mut graph = review_graph();
@@ -314,54 +421,96 @@ fn standalone_manual_resolution_does_not_reopen_the_review_or_its_children() {
         to: "child".into(),
         feedback: false,
     });
+    check_manual_resolution(graph, true);
+}
+
+#[test]
+fn standalone_manual_resolution_reuses_the_live_review_writer() {
+    check_manual_resolution(review_graph(), false);
+}
+
+fn check_manual_resolution(graph: Graph, handoff: bool) {
     let (_temp, source, mut rt) = adaptive(false, graph, true, 2);
-    complete_owner(&mut rt);
-    let review = prepare_next(&mut rt, "review");
-    finish_private(&mut rt, &review, "review.txt", "<ACCEPT>");
-    let child = prepare_next(&mut rt, "child");
-    finish_private(&mut rt, &child, "child.txt", "");
+    let mut owner = next_private(&mut rt, "owner");
+    run_turn(&mut rt, &mut owner, "owner.txt", "done");
+    let mut review = next_private(&mut rt, "review");
+    assert!(review.feedback_source);
+    let file = run_turn(&mut rt, &mut review, "review.txt", "<ACCEPT>");
+    let prior = fs::read_to_string(&file).unwrap();
+    let occupant = if handoff {
+        let mut child = next_private(&mut rt, "child");
+        assert_eq!(child.execution.worktree, review.execution.worktree);
+        run_turn(&mut rt, &mut child, "child.txt", "done");
+        child.execution.id
+    } else {
+        review.execution.id.clone()
+    };
     complete_initial_delivery(&mut rt);
+    let slot = rt.state.workspace_owner(&review.execution).unwrap();
+    assert_eq!(slot.id, occupant);
+    assert!(Path::new(&slot.worktree).is_dir());
 
     rt.intervene("review", "Explain this decision").unwrap();
-    let question = rt.jobs().unwrap().remove(0);
-    // Prepare the real checkout but fail before Prepared / Pi delivery. An
+    let mut question = next_private(&mut rt, "review");
+    assert!(!question.feedback_source && rt.state.is_standalone(&question.execution));
+    let in_place = |job: &Job| {
+        assert_eq!(job.resume_execution_id.as_ref(), Some(&review.execution.id));
+        assert_eq!(job.execution.session_id, review.execution.session_id);
+        assert_eq!(job.execution.worktree, review.execution.worktree);
+        assert!(job.session_fork.is_none());
+    };
+    if handoff {
+        assert_review_fork(&question, &review);
+    } else {
+        in_place(&question);
+    }
+    // Only the checkout exists for an unprepared fork. In place, an
     // existing session does not prove the latest question was delivered.
-    let origin = question.resume_execution_id.as_ref().unwrap();
-    let session = rt.root.join("sessions").join(origin);
-    fs::create_dir_all(&session).unwrap();
-    fs::write(
-        session.join(format!("test_{}.jsonl", question.execution.session_id)),
-        "{}\n",
-    )
-    .unwrap();
-    let result = perform_with_merger(
-        &question,
-        &rt.root,
-        &[],
-        |_| {},
-        |_| Err("Workspace composition blocked".into()),
-        |_| Err("unexpected merger".into()),
-    );
-    assert_eq!(
-        result.as_ref().unwrap_err(),
-        "Workspace composition blocked"
-    );
+    let result = block_before_prepared(&mut rt, &mut question);
+    assert_eq!(rt.node_session_missing(&question.execution), handoff);
+    assert_eq!(fs::read_to_string(&file).unwrap(), prior);
     let path = Path::new(&question.execution.worktree);
     fs::write(path.join("resolution.txt"), "manual").unwrap();
     workspace::snapshot_node_for_run(path, &source, "review", Some(&rt.state.run_id)).unwrap();
     rt.finish(&question.execution, result).unwrap();
     assert!(rt.jobs().unwrap().is_empty());
+    if handoff {
+        // A planned fork with no child file isn't a blank first launch.
+        let count = rt.state.events.len();
+        assert!(rt.edit_node_message("review", &question.execution.id, &question.task, "unsafe", None).is_err());
+        assert_eq!(rt.state.events.len(), count);
+        assert_eq!(fs::read_to_string(&file).unwrap(), prior);
+    }
     rt.resolved("review").unwrap();
     let mut rt = reopen(rt);
-    assert_eq!(rt.state.nodes["child"].status, "completed");
-    let retry = prepare_next(&mut rt, "review");
+    if handoff {
+        assert_eq!(rt.state.nodes["child"].status, "completed");
+    }
+    let mut retry = next_private(&mut rt, "review");
     assert!(!retry.feedback_source && rt.state.is_standalone(&retry.execution));
     assert_eq!(retry.task, "Explain this decision");
-    finish_private(&mut rt, &retry, "answer.txt", "plain answer");
+    assert_eq!(retry.execution.worktree, question.execution.worktree);
+    assert!(!retry.initial_recovery && !retry.continuation);
+    if handoff {
+        assert_review_fork(&retry, &review);
+        assert_ne!(retry.execution.session_id, question.execution.session_id);
+    } else {
+        in_place(&retry);
+    }
+    let writer = run_turn(&mut rt, &mut retry, "answer.txt", "plain answer");
+    if handoff {
+        assert_inherited(&writer, &file, &prior);
+        assert_eq!(rt.state.workspace_owner(&review.execution).unwrap().id, occupant);
+    } else {
+        assert_eq!(writer, file);
+        assert!(fs::read_to_string(writer).unwrap().starts_with(&prior));
+    }
     assert!(rt.jobs().unwrap().is_empty());
     deliver_batch(&mut rt);
-    assert!(source.join("answer.txt").exists());
+    assert_eq!(fs::read_to_string(source.join("answer.txt")).unwrap(), retry.task);
+    assert_eq!(fs::read_to_string(source.join("resolution.txt")).unwrap(), "manual");
     assert!(rt.jobs().unwrap().is_empty());
+    assert!(rt.state.pending_feedback.is_empty());
     assert_eq!(rt.state.phase, "completed");
 }
 

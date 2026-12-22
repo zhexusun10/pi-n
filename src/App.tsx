@@ -152,8 +152,8 @@ export default function App() {
   const rename = useStableCallback(conversation.renameComposerConversation);
   const composerModels = useMemo(() => ({
     config, snapshot: { planType: state.planType, nodes: state.nodes }, envOverrides, ready: isBootstrapReady,
-    save, rename, supportsAmbientHooks, authorHook, hookIndex: index, openHookRun: conversation.handleLoadRun,
-  }), [config, state.planType, state.nodes, envOverrides, isBootstrapReady, save, rename, supportsAmbientHooks, authorHook, index, conversation.handleLoadRun]);
+    navigationPending, save, rename, supportsAmbientHooks, authorHook, hookIndex: index, openHookRun: conversation.handleLoadRun,
+  }), [config, state.planType, state.nodes, envOverrides, isBootstrapReady, navigationPending, save, rename, supportsAmbientHooks, authorHook, index, conversation.handleLoadRun]);
 
   return (
     <ComposerModels.Provider value={composerModels}>

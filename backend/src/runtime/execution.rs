@@ -1676,10 +1676,28 @@ impl Runtime {
                 } else {
                     FailureKind::classify(&error)
                 };
+                // Pin only at an actual preflight block, not on the scheduler's
+                // hot path. Missing or damaged evidence must not suppress Failed.
+                let failure = if !stale
+                    && kind == FailureKind::WorkspaceConflict
+                    && self.state.is_standalone(execution)
+                    && self.state.node_session_origin(execution).id != execution.id
+                    && !self.state.events.iter().any(|e| matches!(&e.kind,
+                        EventKind::Prepared { execution_id, .. } if execution_id == &execution.id))
+                {
+                    let seal = self.node_session_directory(execution)
+                        .and_then(|dir| crate::session_branch::writer_seal(
+                            &dir, &execution.session_id, Path::new(&execution.worktree),
+                        ))
+                        .ok();
+                    ExecutionFailure::preflight_conflict(error.clone(), seal)
+                } else {
+                    ExecutionFailure::new(kind, error.clone())
+                };
                 self.emit(EventKind::Failed {
                     node: execution.node.clone(),
                     execution_id: Some(execution.id.clone()),
-                    error: ExecutionFailure::new(kind, error.clone()),
+                    error: failure,
                     output_bytes: 0,
                     metrics: None,
                 })?;

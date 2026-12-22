@@ -266,7 +266,8 @@ fn successful_node_followups_use_the_latest_selection_without_rewriting_history(
                 runtime.state.config.clone().unwrap()
             };
             runtime.approve().unwrap();
-            let first = runtime.jobs().unwrap().remove(0);
+            let mut first = runtime.jobs().unwrap().remove(0);
+            prepare_edit_job(&mut runtime, &mut first);
             record_session(&runtime, &first.execution);
             let mut latest = replacement(&previous);
             let node = latest.role_models.get_mut("nodeAgent").unwrap();
@@ -275,12 +276,7 @@ fn successful_node_followups_use_the_latest_selection_without_rewriting_history(
             if save_while_running {
                 runtime.update_node_models(&latest).unwrap();
             }
-            runtime
-                .finish(
-                    &first.execution,
-                    Ok((runtime.state.base.clone(), "done".into())),
-                )
-                .unwrap();
+            let head = finish_retained_turn(&mut runtime, &first);
             if !save_while_running {
                 runtime.update_node_models(&latest).unwrap();
             }
@@ -329,6 +325,12 @@ fn successful_node_followups_use_the_latest_selection_without_rewriting_history(
                 Some("low")
             );
             assert_eq!(followup.execution.session_id, first.execution.session_id);
+            assert_eq!(followup.resume_execution_id.as_ref(), Some(&first.execution.id));
+            assert!(followup.session_fork.is_none());
+            assert_eq!(followup.execution.worktree, first.execution.worktree);
+            assert_eq!(followup.execution.before, head);
+            assert_eq!(followup.source_direct, route == "serial");
+            assert_eq!(followup.inherit_workspace, route == "graph");
             assert_eq!(runtime.state.executions[0].metrics, original_metrics);
         }
     }

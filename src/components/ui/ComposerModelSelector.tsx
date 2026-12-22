@@ -1,6 +1,7 @@
 import { useCallback, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
-import { AnimatePresence } from "motion/react";
-import { Zap } from "lucide-react";
+import { createPortal } from "react-dom";
+import { AnimatePresence, useIsPresent } from "motion/react";
+import { Loader2, Zap } from "lucide-react";
 import { t } from "../../i18n";
 import { BoundedLruCache } from "../../lib/BoundedLruCache";
 import {
@@ -14,8 +15,57 @@ import { ComposerModels } from "../../services/composerCommands";
 import { piExtensions, type FastMode } from "../../services/piExtensions";
 import { providerAuth } from "../../services/providerAuth";
 import type { ModelRole, PlanMode, RoleModelConfig, ThinkingLevel } from "../../types";
-import ComposerModelMenu from "./ComposerModelMenu";
+import type { ComposerModelMenuProps } from "./ComposerModelMenu";
+import { lazySurface } from "./lazySurface";
 import "./composer-model-selector.css";
+
+// Keep the first press interactive while the optional picker downloads. Only
+// the mounted surface receives the result; resolution never toggles the selector.
+function MenuStatus({
+  menuRef, triggerRef, pendingFocusKey, menuId, compact, pointerFocus, onClose, retry,
+}: ComposerModelMenuProps & { retry?: () => void }) {
+  const present = useIsPresent();
+  useLayoutEffect(() => {
+    const trigger = triggerRef.current;
+    const card = menuRef.current;
+    if (!present || !trigger || !card) return;
+    if (trigger.closest("[inert]")) return onClose();
+    pendingFocusKey.current = null;
+    const { top, right, bottom } = trigger.getBoundingClientRect();
+    card.style.left = `${Math.max(8, right - card.offsetWidth)}px`;
+    card.style.top = `${top >= card.offsetHeight + 16 ? top - card.offsetHeight - 8 : bottom + 8}px`;
+    (card.querySelector("button") ?? card).focus({ preventScroll: true });
+  }, [present, triggerRef, menuRef, pendingFocusKey, retry, onClose]);
+
+  return present && createPortal(
+    <div ref={menuRef} id={menuId} role="menu" tabIndex={-1} aria-busy={!retry} aria-label={t("选择模型")}
+      className={`composer-model-menu${compact ? " is-compact" : ""}`} data-testid="composer-model-menu"
+      data-pointer-focus={pointerFocus || undefined} onClick={event => event.stopPropagation()}
+      onKeyDown={event => {
+        if (retry || !["ArrowDown", "ArrowUp", "ArrowRight", "Home", "End"].includes(event.key)) return;
+        event.preventDefault();
+        event.stopPropagation();
+        pendingFocusKey.current = event.key;
+      }}
+      onBlur={event => {
+        // A touch may focus the trigger before its click toggles the menu.
+        const next = event.relatedTarget;
+        if (next && next !== triggerRef.current && !event.currentTarget.contains(next)) onClose();
+      }}>
+      <div className="composer-model-empty" role="status" aria-label={retry ? undefined : t("正在加载可用模型…")}>
+        {retry ? <>
+          {t("模型列表加载失败，请重试。")}
+          <button type="button" className="composer-model-empty-action" onClick={retry}>{t("重试")}</button>
+        </> : <Loader2 className="spin" size={14} aria-hidden="true" />}
+      </div>
+    </div>, document.body,
+  );
+}
+
+const ComposerModelMenu = lazySurface("ComposerModelMenu", () => import("./ComposerModelMenu"),
+  (props, retry) => <MenuStatus {...props} retry={retry} />,
+  props => <MenuStatus {...props} />,
+);
 
 interface ComposerModelSelectorProps {
   runId?: string;
@@ -167,12 +217,23 @@ export function ComposerModelSelector(props: ComposerModelSelectorProps) {
   const settingsIdentityRef = useRef(settingsKey);
   settingsIdentityRef.current = settingsKey;
 
-  const [open, setOpen] = useState(false);
+  const present = useIsPresent();
+  // Different drafts can share the same model save scope. A pending menu
+  // belongs to the view that opened it, not the next consumer of that scope.
+  const menuScope = JSON.stringify([scopeKey, props.extensionDraftKey, props.nodeSessionId]);
+  const [openScope, setOpenScope] = useState<string | null>(null);
+  // The portaled menu isn't inside the retained workbench's inert subtree.
+  // End its lifetime at navigation start, even without an outside pointer.
+  const canOpen = present && !effectiveDisabled && !!context && !context.navigationPending;
+  const open = canOpen && openScope === menuScope;
   const [pointerFocus, setPointerFocus] = useState(false);
   const [optimistic, setOptimistic] = useState<{
     scope: string; settings: Required<RoleModelConfig>; pendingVerification: boolean;
   } | null>(null);
   const triggerRef = useRef<HTMLButtonElement>(null);
+  const menuRef = useRef<HTMLDivElement>(null);
+  const submenuRef = useRef<HTMLDivElement>(null);
+  const pendingFocusKey = useRef<string | null>(null);
   const toggledOnPress = useRef(false);
   const mountedRef = useRef(true);
   const saveGenerationRef = useRef(0);
@@ -209,7 +270,7 @@ export function ComposerModelSelector(props: ComposerModelSelectorProps) {
   }, []);
 
   const closeMenu = useCallback((restoreFocus = false) => {
-    setOpen(false);
+    setOpenScope(null);
     if (restoreFocus && triggerRef.current?.isConnected) {
       triggerRef.current.focus({ preventScroll: true });
     }
@@ -218,24 +279,44 @@ export function ComposerModelSelector(props: ComposerModelSelectorProps) {
   useEffect(() => {
     saveGenerationRef.current += 1;
     setOptimistic(null);
-    setOpen(false);
   }, [scopeKey]);
 
-  useEffect(() => {
-    if (effectiveDisabled && open) {
-      setOpen(false);
+  // The status card and loaded menus share one dismissal lifetime, including
+  // outside presses on controls which prevent the browser's default focus move.
+  useLayoutEffect(() => {
+    if (!open) {
+      pendingFocusKey.current = null;
+      setOpenScope(null);
+      return;
     }
-  }, [effectiveDisabled, open]);
+    const outside = (event: Event) => {
+      const target = event.target;
+      if (target instanceof Node && (triggerRef.current?.contains(target) ||
+          menuRef.current?.contains(target) || submenuRef.current?.contains(target))) return;
+      closeMenu();
+    };
+    const resize = () => closeMenu();
+    window.addEventListener("pointerdown", outside, true);
+    window.addEventListener("scroll", outside, true);
+    window.addEventListener("contextmenu", outside, true);
+    window.addEventListener("resize", resize);
+    return () => {
+      window.removeEventListener("pointerdown", outside, true);
+      window.removeEventListener("scroll", outside, true);
+      window.removeEventListener("contextmenu", outside, true);
+      window.removeEventListener("resize", resize);
+    };
+  }, [open, closeMenu]);
 
   if (!context) return null;
 
   const toggleMenu = () => {
-    if (effectiveDisabled) return;
+    if (!canOpen) return;
     if (open) {
       closeMenu();
     } else {
       onNoticeClear?.();
-      setOpen(true);
+      setOpenScope(menuScope);
     }
   };
 
@@ -275,6 +356,12 @@ export function ComposerModelSelector(props: ComposerModelSelectorProps) {
       // React capture also covers the portaled menus, including keyboard use after a mouse open.
       onPointerDownCapture={() => setPointerFocus(true)}
       onKeyDownCapture={() => setPointerFocus(false)}
+      onKeyDown={event => {
+        if (!open || (event.key !== "Escape" && event.key !== "Tab")) return;
+        if (event.key === "Escape") event.preventDefault();
+        event.stopPropagation();
+        closeMenu(true);
+      }}
     >
       <button
         ref={triggerRef}
@@ -324,10 +411,13 @@ export function ComposerModelSelector(props: ComposerModelSelectorProps) {
         )}
       </button>
 
-      <AnimatePresence>
+      <AnimatePresence key={menuScope}>
         {open && (
           <ComposerModelMenu
             triggerRef={triggerRef}
+            menuRef={menuRef}
+            submenuRef={submenuRef}
+            pendingFocusKey={pendingFocusKey}
             pointerFocus={pointerFocus}
             menuId={menuId}
             catalog={catalog}

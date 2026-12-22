@@ -259,50 +259,104 @@ fn graph_followup_on_terminal_workspace_updates_without_rerunning_descendants() 
             feedback: false,
         }],
     };
-    let (_temp, _source, mut runtime) = setup(true, graph);
+    let (_temp, source, mut runtime) = setup(true, graph);
     runtime.approve().unwrap();
-    let first = runtime.jobs().unwrap();
-    for job in &first {
-        runtime
-            .finish(
-                &job.execution,
-                Ok((runtime.state.base.clone(), "completed".into())),
-            )
-            .unwrap();
+    let mut first = runtime.jobs().unwrap();
+    assert_eq!(first.len(), 2);
+    for job in &mut first {
+        prepare_edit_job(&mut runtime, job);
+        finish_retained_turn(&mut runtime, job);
     }
-    let child = runtime.jobs().unwrap().remove(0);
-    runtime
-        .finish(
-            &child.execution,
-            Ok((runtime.state.base.clone(), "completed".into())),
-        )
-        .unwrap();
+    let parent = runtime.latest_node_execution("parent").unwrap().clone();
+    let independent = runtime.latest_node_execution("independent").unwrap().clone();
+    assert_ne!(parent.worktree, independent.worktree);
+
+    let mut child = runtime.jobs().unwrap().remove(0);
+    assert_eq!(child.execution.node, "child");
+    assert_eq!(child.execution.worktree, parent.worktree);
+    assert!(child.inherit_workspace);
+    assert_ne!(child.execution.session_id, parent.session_id);
+    assert!(child.resume_execution_id.is_none() && child.session_fork.is_none());
+    prepare_edit_job(&mut runtime, &mut child);
+    let child_head = finish_retained_turn(&mut runtime, &child);
+    // The child owns the checkout, not the parent's conversation.
+    let owner = runtime.state.workspace_owner(&parent).unwrap();
+    assert_eq!(owner.id, child.execution.id);
+    assert_eq!(Some(&owner.before), parent.after.as_ref());
+
     runtime.intervene("parent", "continue parent").unwrap();
     assert_eq!(runtime.state.nodes["parent"].status, "dirty");
     // Unchanged until the follow-up actually produces a new result.
     assert_eq!(runtime.state.nodes["child"].status, "completed");
     assert_eq!(runtime.state.nodes["independent"].status, "completed");
-    let next = runtime.jobs().unwrap().remove(0);
+    let mut next = runtime.jobs().unwrap().remove(0);
     assert_eq!(next.execution.node, "parent");
     assert_eq!(next.task, "continue parent");
     assert!(next.resume_execution_id.is_some());
-    runtime
-        .finish(
-            &next.execution,
-            Ok(("changed-parent".into(), "completed".into())),
-        )
-        .unwrap();
+    assert_eq!(next.resume_execution_id.as_ref(), Some(&parent.id));
+    assert_eq!(next.execution.session_id, parent.session_id);
+    assert!(next.session_fork.is_none());
+    assert_eq!(next.execution.worktree, child.execution.worktree);
+    assert!(next.inherit_workspace);
+    assert_eq!(next.execution.before, child_head);
+    prepare_edit_job(&mut runtime, &mut next);
+    let changed_parent = finish_retained_turn(&mut runtime, &next);
+    assert_ne!(changed_parent, child_head);
+    let terminal_file = Path::new(&next.execution.worktree).join("child.txt");
+    assert_eq!(fs::read_to_string(terminal_file).unwrap(), child.task);
+    assert!(!source.join("child.txt").exists());
     assert_eq!(runtime.state.nodes["parent"].status, "completed");
     assert_eq!(runtime.state.nodes["child"].status, "completed");
     assert_eq!(
         runtime.state.nodes["child"].head.as_deref(),
-        Some("changed-parent")
+        Some(changed_parent.as_str())
     );
     assert_eq!(runtime.state.nodes["independent"].status, "completed");
+    assert_eq!(runtime.state.nodes["independent"].head, independent.after);
     assert!(
         runtime.jobs().unwrap().is_empty(),
         "the terminal descendant is not rerun after a shared-workspace reply"
     );
+}
+
+#[test]
+fn graph_followup_on_missing_terminal_forks_its_own_history_from_the_sealed_result() {
+    let (temp, _source, mut runtime) = setup(true, single());
+    runtime.approve().unwrap();
+    let mut first = runtime.jobs().unwrap().remove(0);
+    prepare_edit_job(&mut runtime, &mut first);
+    let head = finish_retained_turn(&mut runtime, &first);
+    let previous = &first.execution;
+    let path = Path::new(&previous.worktree);
+    // Leave the recorded owner, Git and state metadata in place. None of
+    // these can substitute for the missing checkout when binding a writer.
+    assert!(path.starts_with(runtime.run_workspace_root()));
+    fs::rename(path, temp.path().join("retired")).unwrap();
+    assert!(!path.exists());
+    assert!(workspace::private_git_dir(path).is_some());
+    assert!(crate::workspace_state::process_root(path).unwrap().is_dir());
+    assert_eq!(runtime.state.workspace_owner(previous).unwrap().id, previous.id);
+
+    runtime.intervene("task", "continue task").unwrap();
+    let mut next = runtime.jobs().unwrap().remove(0);
+    assert_eq!(next.task, "continue task");
+    assert_eq!(next.execution.before, head);
+    assert_ne!(next.execution.worktree, previous.worktree);
+    assert!(!next.source_direct && !next.inherit_workspace && next.preserved_workspace.is_none());
+    assert_ne!(next.execution.session_id, previous.session_id);
+    assert!(next.resume_execution_id.is_none());
+    let fork = next.session_fork.as_ref().unwrap();
+    assert_eq!(fork.node, previous.node);
+    assert_eq!(fork.id, previous.id);
+    assert_eq!(fork.session_id, previous.session_id);
+    assert_eq!(fork.worktree, previous.worktree);
+    prepare_edit_job(&mut runtime, &mut next);
+    let task = Path::new(&next.execution.worktree).join("task.txt");
+    assert_eq!(fs::read_to_string(task).unwrap(), first.task);
+    assert!(!path.exists());
+    // This helper stops at Prepared, before production would write the fork.
+    assert!(runtime.node_session_missing(&next.execution));
+    assert!(!runtime.node_session_missing(previous));
 }
 
 #[test]

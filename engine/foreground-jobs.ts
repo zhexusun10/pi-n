@@ -223,6 +223,7 @@ export class ForegroundJobs {
       let spill: (TrackedLog & { footer?: string }) | undefined;
       let inline: T | undefined;
       let deliver: (() => void) | undefined;
+      let reviewing = false;
       let failed: { error: unknown } | undefined;
       let committed: ToolDecision | undefined;
       try {
@@ -264,6 +265,7 @@ export class ForegroundJobs {
         if (route !== 'deliver') {
           inline = value;
         } else if (!controller.signal.aborted) {
+          reviewing = true;
           const message = failed && (failed.error instanceof Error ? failed.error.message : String(failed.error));
           const raw: AgentToolResult<unknown> = value ?? {
             content: [{ type: 'text', text: message ?? 'Tool failed' }],
@@ -347,9 +349,10 @@ export class ForegroundJobs {
           }
         }
         if (spill && life.transferred) await spill.remove();
-        // Never keep an empty receipt placeholder after a quiet stop. Live
-        // Bash, on the other hand, can have real output worth retaining.
-        if (life.transferred && controller.signal.aborted && (call.script || guarded)) await reservation?.remove();
+        // A quiet stop while the job is still running keeps the empty log the
+        // launch receipt points to. Cancellation during result review releases
+        // the temporary placeholder instead of retaining a second file.
+        if (life.transferred && controller.signal.aborted && reviewing && (call.script || guarded)) await reservation?.remove();
         const terminal = life.close();
         this.jobs.delete(id);
         charge.commit();

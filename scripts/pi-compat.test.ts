@@ -1470,7 +1470,7 @@ test('bundled pi-simple-timeout cooperates with pi-n-workspace-policy without ba
       assert.ok(receipt.job_id);
       assert.equal(receipt.exit_code, null);
       assert.equal((result.details as any).jobId, receipt.job_id);
-      assert.match(receipt.output, /resumed automatically/);
+      assert.match(receipt.output, /notified automatically/);
       return receipt;
     };
     const inline = await policyExt.tools.get('bash')!.definition.execute(

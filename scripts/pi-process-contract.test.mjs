@@ -606,7 +606,7 @@ function checkStoppedJobs(entries, results) {
 
 function checkStoppedContext(requests, stopped, completed) {
   const receipt = (index, call) => requests[index].messages.find(m => m.role === 'tool' && m.tool_call_id === call).content;
-  assert.match(receipt(1, stopped), /resumed automatically/i);
+  assert.match(receipt(1, stopped), /notified automatically/i);
   assert.match(receipt(2, stopped), /stopped.*no completion notification/i);
   assert.equal(receipt(2, completed), receipt(1, completed), 'the other job keeps its original receipt');
 }
@@ -728,7 +728,7 @@ for (const launch of ['explicit', 'steer', 'reload']) test(launch === 'reload'
         assert.equal(dirname(path), sessionDir);
         assert.equal(basename(path), `pi-codemode-${jobId}.log`);
         assert.ok(receipt.result.content[0].text.includes(`Full output: ${fullOutputPath}`));
-        assert.ok(receipt.result.content[0].text.endsWith('Continue independent work or end your turn. You will be resumed automatically with the script output.'));
+        assert.equal(receipt.result.content[0].text.split('\n').at(-1), 'You will be notified automatically with the output when the script finishes.');
         assert.doesNotMatch(receipt.result.content[0].text, /Do not poll|start another copy/i);
         assert.ok(events.some(e => e.method === 'notify' && e.message.includes(jobId) && e.message.includes(path)));
         if (receipt.toolCallId === 'script') {
@@ -949,7 +949,7 @@ for (const [scenario, name] of [
       const { fullOutputPath } = delayed.result.details;
       const receipt = delayed.result.content[0].text;
       assert.ok(receipt.includes(`Full output: ${fullOutputPath}`));
-      assert.ok(receipt.endsWith('Continue independent work or end your turn. You will be resumed automatically with the output when the command exits.'));
+      assert.equal(receipt.split('\n').at(-1), 'You will be notified automatically with the output when the command finishes.');
       assert.doesNotMatch(receipt, /Do not poll|start another copy/i);
       assert.equal(delayed.result.structuredContent.full_output_path, fullOutputPath);
       assert.ok(events.some(e => e.method === 'notify' && e.message.includes(resolvePath(directory, fullOutputPath))));

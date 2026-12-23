@@ -21,11 +21,36 @@ test("turn duration includes fast replies but excludes live attempts and abandon
   }
 });
 
+test("turn duration includes the interrupted part of a paused and resumed turn", () => {
+  const interrupted = createMockExecution({ id: "paused", startedAt: 1_000, completedAt: 3_000, status: "failed" });
+  const resumed = createMockExecution({ id: "resumed", startedAt: 10_000, completedAt: 12_000 });
+  // The idle gap between pause and Continue is not working time.
+  assert.equal(executionTurnDurationMs(resumed, [interrupted, resumed]), 4_000);
+  // A superseded prefix does not add duplicate history.
+  assert.equal(executionTurnDurationMs(resumed, [{ ...interrupted, historyEndOffset: 40 }, resumed]), 2_000);
+  // A live continuation hides the previous duration until it settles.
+  assert.equal(executionTurnDurationMs({ ...resumed, completedAt: null, status: "running" }, [interrupted, resumed]), undefined);
+  // Executions from another turn are not included.
+  assert.equal(executionTurnDurationMs(resumed, [resumed]), 2_000);
+});
+
 test("turn duration uses the current Planner attempt rather than session totals", () => {
   const turn = { planningId: "review", totalPlanningDuration: 3.5, roles: {}, modelDuration: 2 };
   assert.equal(plannerTurnDurationMs(turn), 3500);
   assert.equal(plannerTurnDurationMs({ ...turn, status: "running" }), undefined);
   assert.equal(plannerTurnDurationMs({ ...turn, totalPlanningDuration: 0 }), undefined);
+});
+
+test("Planner turn duration adds its interrupted continuation segments", () => {
+  const interrupted = { planningId: "interrupted", status: "failed", totalPlanningDuration: 5, roles: {}, modelDuration: 4.5 };
+  const continued = { planningId: "continued", status: "success", totalPlanningDuration: 2, roles: {},
+    modelDuration: 1.8, continuedFrom: "interrupted" };
+  assert.equal(plannerTurnDurationMs(continued, [interrupted, continued]), 7000);
+  // A new Planner message in the same session starts its own clock.
+  const followUp = { planningId: "follow-up", status: "success", totalPlanningDuration: 3, roles: {}, modelDuration: 3 };
+  assert.equal(plannerTurnDurationMs(followUp, [interrupted, continued, followUp]), 3000);
+  // A missing predecessor falls back to the settled turn itself.
+  assert.equal(plannerTurnDurationMs(continued, [continued]), 2000);
 });
 
 test("turn duration counts parallel Graph executions once and ignores earlier revisions", () => {

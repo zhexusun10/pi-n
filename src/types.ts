@@ -215,6 +215,8 @@ export interface PlanningSummary {
   planType?: PlanRouteType;
   goal?: string;
   runId?: string;
+  /** Failed Planner attempt this turn continues after an interruption. */
+  continuedFrom?: string;
 }
 
 export interface SkillItem {

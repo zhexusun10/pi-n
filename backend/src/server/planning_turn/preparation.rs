@@ -82,6 +82,7 @@ pub(super) fn prepare(lifecycle: &Lifecycle, input: Admitted) -> ApiResult<Turn>
             request.goal.clone()
         }),
         run_id: Some(owner.clone()),
+        continued_from: request.continue_planning_id.clone(),
         ..Default::default()
     };
     if request.mode == "graph" {

@@ -711,6 +711,11 @@ console.log(JSON.stringify({type:'message_end',message:{role:'assistant',content
         .unwrap();
     assert_eq!(interrupted.status.as_deref(), Some("failed"));
     assert_ne!(interrupted.planning_id, failed.planning_id);
+    assert_eq!(
+        interrupted.continued_from.as_deref(),
+        Some(failed.planning_id.as_str()),
+        "recovery keeps the interrupted continuation link"
+    );
     fs::write(temp.path().join("fail-once"), "").unwrap();
     let failed_again = plan_goal_internal_with_options(
         "original goal".into(),
@@ -730,6 +735,10 @@ console.log(JSON.stringify({type:'message_end',message:{role:'assistant',content
     .unwrap();
     assert_ne!(failed_again.planning_id, failed.planning_id);
     assert_eq!(
+        failed_again.continued_from.as_deref(),
+        Some(interrupted.planning_id.as_str())
+    );
+    assert_eq!(
         resumed.runtime.lock().unwrap().state.phase,
         "planning_failed"
     );
@@ -748,6 +757,10 @@ console.log(JSON.stringify({type:'message_end',message:{role:'assistant',content
     )
     .unwrap();
     assert_eq!(result.run_id, run_id);
+    assert_eq!(
+        result.planning.as_ref().and_then(|planning| planning.continued_from.as_deref()),
+        Some(failed_again.planning_id.as_str())
+    );
     assert_eq!(
         result
             .graph

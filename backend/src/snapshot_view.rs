@@ -107,6 +107,8 @@ struct PlanningSummaryView<'a> {
     goal: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     run_id: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    continued_from: Option<&'a str>,
 }
 
 fn planning_summary_view<'a>(
@@ -127,6 +129,7 @@ fn planning_summary_view<'a>(
         plan_type: summary.plan_type.as_deref(),
         goal: include_goal.then(|| summary.goal.as_deref()).flatten(),
         run_id: summary.run_id.as_deref(),
+        continued_from: summary.continued_from.as_deref(),
     }
 }
 

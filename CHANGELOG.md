@@ -25,6 +25,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- After a reply is interrupted and continued, the Workbench footer's `Worked for …` time now includes the whole turn's active time instead of only the resumed segment. Idle time between pause and Continue is excluded, and continued Planner turns use the same rule.
 - Editing a sent message no longer shifts the conversation down for a reader who is scrolled up. The edit swaps the node's execution, and the outgoing transcript used to unmount before the replacement loaded, briefly collapsing the page and clamping the scroll position; the reader's offset is now carried across the swap and restored once the replacement transcript is ready, so the edited bubble stays where it was.
 - Confirming an inline edit of a sent user message keeps keyboard focus on that message instead of dropping it to the page body while the replacement previews, then returns focus to the message action when the edit settles.
 - Refreshing Local changes now reads the checkout after the click, even when an earlier scan is still running. A late result cannot replace the refreshed list.

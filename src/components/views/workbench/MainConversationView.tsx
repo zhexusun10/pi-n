@@ -412,7 +412,8 @@ export const MainConversationView: React.FC<MainConversationViewProps> = ({
               label={t("会话信息")}
               showWorking={isMainViewWorking}
               waitingForBackgroundJobs={isWaitingForBackgroundJobs(activity, serialExecution)}
-              turnDurationMs={serialExecution?.id === inherited?.execution_id ? undefined : executionTurnDurationMs(serialExecution)}
+              turnDurationMs={serialExecution?.id === inherited?.execution_id ? undefined
+                : executionTurnDurationMs(serialExecution, serialTurns.at(-1)?.executions)}
               workingInPlace={Boolean(latestFollowUp)}
               holdWorkingForReply={holdWorkingForReply}
               compacting={isMainViewWorking && !!serialExecution?.id && !!compactingAttempts[serialExecution.id]}
@@ -577,7 +578,8 @@ export const MainConversationView: React.FC<MainConversationViewProps> = ({
             label={t("规划会话信息")}
             showWorking={isMainViewWorking}
             waitingForBackgroundJobs={isWaitingForBackgroundJobs(activity, "planner")}
-            turnDurationMs={plannerActivityRunning ? undefined : plannerTurnDurationMs(failedPlanning ?? state.planning ?? plannerTurnHistory.at(-1))}
+            turnDurationMs={plannerActivityRunning ? undefined
+              : plannerTurnDurationMs(failedPlanning ?? state.planning ?? plannerTurnHistory.at(-1), plannerTurnHistory)}
             workingInPlace={plannerStream.isContinuation && plannerStream.runId === state.runId}
             compacting={isMainViewCompacting}
             workingLabel={publicationWorkingLabel}

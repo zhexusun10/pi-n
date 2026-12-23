@@ -653,18 +653,28 @@ test("working indicator and footer controls follow the message stream bottom ins
     assert.equal(initialHeight, 35);
     assert.deepEqual(await card.evaluate(el => ['.proj-name-row strong', '.proj-branch-name', '.proj-branch-detail']
       .map(selector => getComputedStyle(el.querySelector(selector)).fontSize)), ['14px', '12px', '12px']);
+    const preview = page.getByRole('tooltip');
+    await card.hover();
+    await preview.getByText('7 个文件变更', { exact: true }).waitFor();
+    for (const text of ['main', '1234abcd', 'origin/main', '↑1 · 0↓']) {
+      await expect(preview.getByText(text, { exact: true })).toBeVisible();
+    }
     await card.click({ button: 'right' });
-    await menu.getByRole('status').getByText('7 个文件变更', { exact: true }).waitFor();
+    await menu.waitFor();
+    await expect(preview).toHaveCount(0);
+    await expect(menu).not.toContainText('7 个文件变更');
+    await expect(menu).not.toContainText('origin/main');
     assert.equal(await pull.count(), 0);
     // Opening the menu must never touch the remote on its own.
     assert.deepEqual(branchOperations, ['fetch']);
     assert.equal(await menu.getByRole('menuitem', { name: '检查远程更新', exact: true }).count(), 0);
     branchStatus = { ...branchStatus, commit: '5678abcd' };
     await refresh.click();
-    await menu.getByText('5678abcd', { exact: true }).waitFor();
+    await expect.poll(() => branchOperations.length).toBe(2);
+    await expect(menu).not.toContainText('5678abcd');
     assert.equal(await refresh.getAttribute('aria-busy'), 'true');
     assert.equal(await refresh.getAttribute('aria-disabled'), 'true');
-    assert.equal(await pull.count(), 0, 'local status is visible while the remote fetch is still pending');
+    assert.equal(await pull.count(), 0);
     fetchReply.resolve();
     await pull.waitFor();
     assert.deepEqual(branchOperations, ['fetch', 'fetch']);
@@ -673,6 +683,9 @@ test("working indicator and footer controls follow the message stream bottom ins
     await page.keyboard.press('Escape');
     await menu.waitFor({ state: 'detached' });
     assert.ok(await card.evaluate(el => document.activeElement === el));
+    await card.hover();
+    await expect(preview).toContainText('5678abcd');
+    await expect(preview).toContainText('↑0 · 1↓');
     await card.click({ button: 'right' });
     await pull.click();
     await menu.getByRole('alert').waitFor();
@@ -681,6 +694,10 @@ test("working indicator and footer controls follow the message stream bottom ins
     await menu.waitFor({ state: 'detached' });
     assert.deepEqual(branchOperations, ['fetch', 'fetch', 'pull', 'pull']);
     assert.equal((await chip.textContent()).trim(), 'main');
+    await card.hover();
+    await expect(preview).toContainText('↑0 · 0↓');
+    await page.mouse.move(600, 300);
+    await expect(preview).toHaveCount(0);
     // Restoring a hidden app performs one refresh even when focus also fires.
     await page.evaluate(() => {
       for (const hidden of [true, false]) {

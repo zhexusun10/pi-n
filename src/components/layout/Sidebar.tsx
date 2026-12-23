@@ -19,12 +19,14 @@ import { RunGroupHeading } from "./RunGroupHeading";
 import { hasRunHeading, useSidebarRunWindow } from "./useSidebarRunWindow";
 import { NewSectionDialog, RunSectionAction } from "./RunSectionAction";
 import { ListChecks } from "lucide-react";
+import { useSidebarPreview } from "./SidebarPreview";
+import { WorkspaceHoverPreview } from "./WorkspaceHoverPreview";
 import { RunHoverPreview } from "./RunHoverPreview";
 import { ContextMenu, ContextMenuSubmenu, contextMenuAnchor, type ContextMenuAnchor } from "../ui/context-menu";
 import { PiBrandMark } from "../ui/PiBrandMark";
 import { sidebarScrollbarProps } from "../ui/edgeScrollbar";
 import type { ReadLocalStatus } from "../../hooks/useRepositoryStatus";
-import { branchAheadBehind, useWorkspaceBranchStatus } from "../../hooks/useWorkspaceBranchStatus";
+import { branchAheadBehind, useWorkspaceBranchStatus, type WorkspaceBranchState } from "../../hooks/useWorkspaceBranchStatus";
 import { WorkspaceBranchMenuSection } from "./WorkspaceBranchMenuSection";
 import { prefetchLocalChanges } from "../../services/localChanges";
 import type { BranchRun } from "../ConversationBranches";
@@ -319,7 +321,8 @@ const WorkspaceItem: React.FC<{
   reduceMotion: boolean;
   entranceMode: CardEntranceMode;
   placeholderHeight?: number;
-  isActive: boolean;
+  activeBranch: WorkspaceBranchState | null;
+  previewEnabled: boolean;
   menuOpen: boolean;
   onClick: () => void;
   onPointerDown: (event: React.PointerEvent<HTMLButtonElement>) => void;
@@ -332,7 +335,8 @@ const WorkspaceItem: React.FC<{
   reduceMotion,
   entranceMode,
   placeholderHeight,
-  isActive,
+  activeBranch,
+  previewEnabled,
   menuOpen,
   onClick,
   onPointerDown,
@@ -341,24 +345,30 @@ const WorkspaceItem: React.FC<{
 }) => {
   const ref = React.useRef<HTMLButtonElement | null>(null);
   useCardEntrance(ref, entranceMode, index, reduceMotion, PROJECT_LIST_GAP, placeholderHeight);
+  const isPresent = useIsPresent();
+  const { preview, trigger } = useSidebarPreview(previewEnabled && isPresent, onPointerDown);
   return (
-    <motion.button
-      ref={ref}
-      type="button"
-      aria-label={`${project.name}\n${workspacePathDisplay(project.path)}`}
-      aria-current={isActive ? "true" : undefined}
-      aria-haspopup="menu"
-      aria-expanded={menuOpen}
-      data-workspace-key={workspaceId}
-      className={`project-workspace-item ${isActive ? "active" : ""}`}
-      onClick={onClick}
-      onPointerDown={onPointerDown}
-      onContextMenu={onContextMenu}
-      onKeyDown={onContextMenu}
-      {...cardMotion(reduceMotion, PROJECT_LIST_GAP)}
-    >
-      {children}
-    </motion.button>
+    <>
+      <motion.button
+        ref={ref}
+        type="button"
+        aria-label={`${project.name}\n${workspacePathDisplay(project.path)}`}
+        aria-current={activeBranch ? "true" : undefined}
+        aria-haspopup="menu"
+        aria-expanded={menuOpen}
+        data-workspace-key={workspaceId}
+        className={`project-workspace-item ${activeBranch ? "active" : ""}`}
+        onClick={onClick}
+        {...trigger}
+        onContextMenu={onContextMenu}
+        onKeyDown={onContextMenu}
+        {...cardMotion(reduceMotion, PROJECT_LIST_GAP)}
+      >
+        {children}
+      </motion.button>
+      {preview && <WorkspaceHoverPreview {...preview} key={project.path} repository={project.path}
+        activeBranch={activeBranch} />}
+    </>
   );
 };
 
@@ -444,11 +454,8 @@ const RunItem: React.FC<{
   children: React.ReactNode;
 }> = ({ runId, index, reduceMotion, entranceMode, pinColor, className = "", onClick, onPointerDown, onContextMenu, selected, checked, canOpenMenu, disabled, busy, menuOpen, previewEnabled, provisionalPrompt, children }) => {
   const ref = React.useRef<HTMLButtonElement | null>(null);
-  const previewId = React.useId();
-  const [previewAnchor, setPreviewAnchor] = useState<HTMLButtonElement | null>(null);
-  const closePreview = React.useCallback(() => setPreviewAnchor(null), []);
   const isPresent = useIsPresent();
-  const showPreview = previewEnabled && isPresent && previewAnchor;
+  const { preview, trigger } = useSidebarPreview(previewEnabled && isPresent, onPointerDown);
   useCardEntrance(ref, entranceMode, index, reduceMotion, 0);
   return (
     <>
@@ -462,35 +469,20 @@ const RunItem: React.FC<{
         inert={!isPresent}
         aria-haspopup={canOpenMenu ? "menu" : undefined}
         aria-expanded={canOpenMenu ? menuOpen : undefined}
-        aria-describedby={showPreview ? previewId : undefined}
         data-run-id={runId}
         data-run-index={index}
         data-pinned={pinColor ? "true" : undefined}
         data-pin-color={pinColor}
         className={`run-item ${className}`.trim()}
         onClick={onClick}
-        onPointerEnter={event => {
-          if (previewEnabled && event.pointerType !== "touch" && event.buttons === 0) setPreviewAnchor(event.currentTarget);
-        }}
-        onPointerLeave={closePreview}
-        onFocus={event => {
-          if (previewEnabled && event.currentTarget.matches(":focus-visible")) setPreviewAnchor(event.currentTarget);
-        }}
-        onBlur={closePreview}
-        onPointerDown={event => {
-          closePreview();
-          onPointerDown(event);
-        }}
+        {...trigger}
         onContextMenu={onContextMenu}
         onKeyDown={onContextMenu}
         {...cardMotion(reduceMotion)}
       >
         {children}
       </motion.button>
-      {showPreview && (
-        <RunHoverPreview key={runId} id={previewId} runId={runId} anchor={previewAnchor}
-          provisionalPrompt={provisionalPrompt} onDismiss={closePreview} />
-      )}
+      {preview && <RunHoverPreview {...preview} key={runId} runId={runId} provisionalPrompt={provisionalPrompt} />}
     </>
   );
 };
@@ -1086,7 +1078,8 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(({
         reduceMotion={reduceMotion}
         entranceMode={entranceMode}
         placeholderHeight={projectsPlaceholderHeightRef.current}
-        isActive={isActive}
+        activeBranch={isActive ? activeBranch : null}
+        previewEnabled={isReady && !isCollapsed && !projectsCollapsed && !runContextMenu && !projectContextMenu}
         menuOpen={projectContextMenu?.project.path === proj.path}
         onClick={() => onSelectProject(proj)}
         onPointerDown={(event) => {
@@ -1471,16 +1464,14 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(({
           label={projectContextMenu.project.name}
           onClose={() => setProjectContextMenu(null)}
         >
-          <WorkspaceBranchMenuSection
-            key={projectContextMenu.project.path}
-            repository={projectContextMenu.project.path}
-            branch={showBranchActions ? activeBranch : null}
-            onSynced={(restoreFocus) => {
-              if (restoreFocus && projectContextMenu.trigger.isConnected) projectContextMenu.trigger.focus({ preventScroll: true });
-              setProjectContextMenu(null);
-            }}
-          />
           {showBranchActions && <>
+            <WorkspaceBranchMenuSection
+              branch={activeBranch}
+              onSynced={(restoreFocus) => {
+                if (restoreFocus && projectContextMenu.trigger.isConnected) projectContextMenu.trigger.focus({ preventScroll: true });
+                setProjectContextMenu(null);
+              }}
+            />
             {localChangesItem}
             <div className="context-menu-divider workspace-branch-menu-divider" />
           </>}

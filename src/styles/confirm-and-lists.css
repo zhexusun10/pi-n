@@ -386,7 +386,8 @@
   overflow: hidden;
 }
 
-.sidebar-skeleton-item::after {
+.sidebar-skeleton-item::after,
+.workspace-branch-summary .sidebar-skeleton-line::after {
   content: "";
   position: absolute;
   inset: 0;

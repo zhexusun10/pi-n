@@ -1,4 +1,4 @@
-import { memo, useCallback, useEffect, useId, useState } from "react";
+import { memo, useCallback, useEffect, useId, useRef, useState } from "react";
 import { ChevronDown, ChevronRight, GitBranch, RefreshCw } from "lucide-react";
 import { useIsPresent } from "motion/react";
 import { localizeError, t } from "../../i18n";
@@ -61,6 +61,10 @@ export const LocalChangesPane = memo(function LocalChangesPane(props: Props) {
   return <CheckoutChanges key={props.review.project.path} {...props} />;
 });
 
+// Worktree scan cadence: fast while changing, backing off on a stable checkout.
+const SCAN_BACKOFF_MS = [2_000, 4_000, 9_000];
+const SCAN_ERROR_RETRY_MS = 6_000;
+
 function CheckoutChanges({ review, hasGraphPane, onClose }: Props) {
   const { project } = review;
   const id = useId();
@@ -70,31 +74,45 @@ function CheckoutChanges({ review, hasGraphPane, onClose }: Props) {
   const [limit, setLimit] = useState(MAX_RENDERED_FILE_CHANGES);
   const [refreshVersion, setRefreshVersion] = useState(0);
   const [reading, setReading] = useState(changes === undefined);
+  const lastRef = useRef<LocalFileChanges | null | undefined>(cachedLocalChanges(project.path)?.page);
 
   useEffect(() => {
     if (!present) return;
     let stopped = false;
     let initial = true;
+    // The worktree scan is expensive: while results keep changing poll at 2s,
+    // but back off (2s -> 4s -> 9s) on a stable checkout. Any detected change,
+    // focus, visibility or manual refresh returns to the fast cadence.
+    let idle = 0;
     const polling = startVisibilityPolling(async () => {
       try {
         const mode = !initial ? "poll" : refreshVersion > 0 ? "refresh" : "handoff";
         const result = await readLocalChanges(project.path, limit, mode);
         if (stopped) return null;
-        setChanges(previous => shareJson(previous, result));
+        const next = shareJson(lastRef.current, result);
+        const unchanged = next === lastRef.current;
+        lastRef.current = next;
+        setChanges(next);
         setError("");
-        return result ? 3_000 : Infinity;
+        if (!result) return Infinity;
+        idle = unchanged ? Math.min(idle + 1, SCAN_BACKOFF_MS.length - 1) : 0;
+        return SCAN_BACKOFF_MS[idle];
       } catch (cause) {
         if (stopped) return null;
         setError(localizeError(cause));
-        return 15_000;
+        return SCAN_ERROR_RETRY_MS;
       } finally {
         initial = false;
         if (!stopped) setReading(false);
       }
     });
-    window.addEventListener("focus", polling.wake);
+    const wake = () => { idle = 0; polling.wake(); };
+    const onVisible = () => { if (!document.hidden) idle = 0; };
+    window.addEventListener("focus", wake);
+    document.addEventListener("visibilitychange", onVisible);
     return () => {
-      window.removeEventListener("focus", polling.wake);
+      window.removeEventListener("focus", wake);
+      document.removeEventListener("visibilitychange", onVisible);
       stopped = true;
       polling();
     };

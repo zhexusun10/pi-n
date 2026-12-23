@@ -3,13 +3,15 @@ import type { ReadLocalStatus } from "./useRepositoryStatus";
 import { useStableCallback } from "./useStableCallback";
 import { localizeError } from "../i18n";
 import { repositoryApi } from "../services/backend/repositories";
+import { cachedLocalChanges, cacheLocalBranch } from "../services/localChanges";
 import { startVisibilityPolling } from "../services/visibilityPolling";
 import type { GitBranchStatus } from "../types";
 
 export type BranchSyncOperation = "refresh" | "pull";
 
 export interface WorkspaceBranchState {
-  status: GitBranchStatus | null;
+  /** Undefined while loading; null for a checkout with no Git status. */
+  status: GitBranchStatus | null | undefined;
   busy: BranchSyncOperation | null;
   error: string;
   /** Refreshes local refs without fetching from a remote. */
@@ -18,9 +20,6 @@ export interface WorkspaceBranchState {
   sync: (operation: BranchSyncOperation) => Promise<{ status: GitBranchStatus | null } | null>;
 }
 
-// Last known status per workspace, so switching back shows the chip immediately
-// instead of unmounting it until the next poll answers.
-const lastStatus = new Map<string, GitBranchStatus>();
 const POLL_INTERVAL_MS = 2_000;
 const IDLE_INTERVAL_MS = 5_000;
 const FETCH_TTL_MS = 5 * 60_000;
@@ -33,15 +32,14 @@ function sameStatus(a: GitBranchStatus | null, b: GitBranchStatus | null): boole
 
 /** One serial poll owns binding and local branch status. Pass null to stay idle. */
 export function useWorkspaceBranchStatus(repository: string | null, readLocalStatus: ReadLocalStatus): WorkspaceBranchState {
-  const [entry, setEntry] = useState<{ repository: string | null; status: GitBranchStatus | null }>({ repository, status: null });
+  const [entry, setEntry] = useState<{ repository: string; status: GitBranchStatus | null }>();
   // Never expose another workspace's status while this one is still loading.
   const status = repository === null ? null
-    : entry.repository === repository ? entry.status : lastStatus.get(repository) ?? null;
+    : entry?.repository === repository ? entry.status : cachedLocalChanges(repository)?.branch;
   const setStatus = useCallback((next: GitBranchStatus | null) => {
     if (!repository) return;
-    if (next) lastStatus.set(repository, next);
-    else lastStatus.delete(repository);
-    setEntry(previous => previous.repository === repository && sameStatus(previous.status, next)
+    cacheLocalBranch(repository, next);
+    setEntry(previous => previous?.repository === repository && sameStatus(previous.status, next)
       ? previous : { repository, status: next });
   }, [repository]);
   const [busy, setBusy] = useState<BranchSyncOperation | null>(null);
@@ -64,7 +62,7 @@ export function useWorkspaceBranchStatus(repository: string | null, readLocalSta
     revision.current++;
     setBusy(operation);
     try {
-      let target = background?.local ?? status;
+      let target = background?.local ?? status ?? null;
       if (operation === "refresh" && !background) {
         // Publish the local state before waiting on the remote. Fetch only the
         // upstream of the branch that is currently checked out.
@@ -135,7 +133,12 @@ export function useWorkspaceBranchStatus(repository: string | null, readLocalSta
           if (next?.branch && next.upstream) void refreshOnOpen(trigger, next);
         }
         return unchanged ? IDLE_INTERVAL_MS : POLL_INTERVAL_MS;
-      } catch { return IDLE_INTERVAL_MS; }
+      } catch {
+        if (!controller.signal.aborted && since === revision.current && cachedLocalChanges(repository)?.branch === undefined) {
+          setEntry(previous => previous?.repository === repository ? previous : { repository, status: null });
+        }
+        return IDLE_INTERVAL_MS;
+      }
     });
     wake.current = polling.wake;
     window.addEventListener("focus", polling.wake);

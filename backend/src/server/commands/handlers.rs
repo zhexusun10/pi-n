@@ -309,7 +309,7 @@ pub(super) fn read_repository_status(Request { body, .. }: Request<'_>) -> ApiRe
         if body["includeBranch"] == true {
             status["branchStatus"] = value(branch_status::read(root))?;
         }
-        // Only the open workspace menu requests a worktree scan. Ordinary
+        // Workspace opens and hover previews request a worktree scan. Ordinary
         // branch polling and pre-write binding checks remain metadata-only.
         if body["includeLocalChangeCount"] == true {
             status["localChangeCount"] = value(crate::file_changes::local::change_count(root)?)?;

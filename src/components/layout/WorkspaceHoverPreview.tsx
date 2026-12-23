@@ -1,0 +1,86 @@
+import { useEffect, useState } from "react";
+import { t } from "../../i18n";
+import type { WorkspaceBranchState } from "../../hooks/useWorkspaceBranchStatus";
+import { repositoryApi } from "../../services/backend/repositories";
+import { cachedLocalChanges, cacheLocalBranch, readLocalChangeCount, type LocalCount } from "../../services/localChanges";
+import { SidebarPreview, type PreviewAnchor } from "./SidebarPreview";
+
+export function WorkspaceHoverPreview({ repository, activeBranch, ...anchor }: PreviewAnchor & {
+  repository: string;
+  activeBranch: WorkspaceBranchState | null;
+}) {
+  const inactive = !activeBranch;
+  const [localStatus, setLocalStatus] = useState(() => cachedLocalChanges(repository)?.branch);
+  useEffect(() => {
+    // The active card already has a live git poll. Read inactive refs once on
+    // hover; cached values paint immediately while the read is in flight.
+    if (!inactive) return;
+    const controller = new AbortController();
+    repositoryApi.repositoryStatus(repository, controller.signal, true).then(result => {
+      if (controller.signal.aborted) return;
+      const next = result.branchStatus ?? null;
+      cacheLocalBranch(repository, next);
+      setLocalStatus(next);
+    }).catch(() => {
+      if (!controller.signal.aborted) setLocalStatus(previous => previous ?? null);
+    });
+    return () => controller.abort();
+  }, [inactive, repository]);
+
+  // A cached count may be stale, so never paint it up front: show the skeleton
+  // until the fresh hover read lands.
+  const [count, setCount] = useState<LocalCount | undefined>(undefined);
+  const [failed, setFailed] = useState(false);
+  useEffect(() => {
+    // The worktree scan is expensive: load it once per hover, never poll it.
+    const controller = new AbortController();
+    readLocalChangeCount(repository, controller.signal, true).then(next => {
+      if (controller.signal.aborted) return;
+      setCount(next);
+      setFailed(false);
+    }).catch(() => {
+      if (!controller.signal.aborted) setFailed(true);
+    });
+    return () => controller.abort();
+  }, [repository]);
+
+  const status = activeBranch ? activeBranch.status : localStatus;
+  if (status === null && count === null) return null;
+  const pending = count === undefined && !failed;
+  const { branch, commit, upstream, ahead, behind } = status ?? {};
+  return (
+    <SidebarPreview {...anchor}>
+      <div className="workspace-branch-summary" aria-busy={status === undefined || pending}>
+        {status === undefined ? (
+          <div className="workspace-branch-skeleton" aria-hidden="true">
+            <span className="sidebar-skeleton-line" />
+            <span className="sidebar-skeleton-line" />
+            <span className="sidebar-skeleton-line" />
+            <span className="sidebar-skeleton-line" />
+          </div>
+        ) : status && <>
+          <div className="workspace-branch-title">
+            <strong>{branch ?? t("分离的 HEAD")}</strong>
+            <code>{commit}</code>
+          </div>
+          <div className="workspace-branch-status">
+            {upstream ? <>
+              <span className="workspace-branch-upstream">{upstream}</span>
+              <span aria-label={t("上游 {0} · 领先 {1} · 落后 {2}", upstream, ahead ?? "—", behind ?? "—")}>
+                ↑{ahead ?? "—"} · {behind ?? "—"}↓
+              </span>
+            </> : branch && (commit ? t("无上游分支") : t("尚无提交"))}
+          </div>
+        </>}
+        {count !== null && (
+          <div className="workspace-branch-changes" aria-busy={pending}>
+            {count === undefined
+              ? failed ? t("无法加载本地变更。") : <span className="sidebar-skeleton-line" aria-hidden="true" />
+              : typeof count === "object" ? t("已暂存 {0} · 未暂存 {1}", count.staged, count.unstaged)
+              : count === 1 ? t("1 个文件变更") : t("{0} 个文件变更", count)}
+          </div>
+        )}
+      </div>
+    </SidebarPreview>
+  );
+}

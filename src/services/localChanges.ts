@@ -1,4 +1,4 @@
-import type { FileChangeSummary, LocalFileChanges } from "../types";
+import type { FileChangeSummary, GitBranchStatus, LocalFileChanges } from "../types";
 import { connectionApi } from "./backend/connection";
 import { fileApi } from "./backend/files";
 import { repositoryApi } from "./backend/repositories";
@@ -9,6 +9,7 @@ type Page = LocalFileChanges | null;
 type Entry = {
   controller: AbortController;
   signal: AbortSignal;
+  branch?: GitBranchStatus | null;
   count?: LocalCount;
   countVersion: number;
   page?: Page;
@@ -36,11 +37,30 @@ function entryFor(repository: string) {
   }
   cache.delete(repository);
   cache.set(repository, entry);
-  if (cache.size > MAX_CACHED_CHECKOUTS) forgetLocalChanges(cache.keys().next().value!);
+  if (cache.size > MAX_CACHED_CHECKOUTS) {
+    // Prefer dropping branch-only entries so hovering many cards cannot evict
+    // the checkout whose Local changes pane is open or loading.
+    let victim: string | undefined;
+    for (const key of cache.keys()) {
+      if (key === repository) continue;
+      const candidate = cache.get(key)!;
+      if (candidate.page === undefined && candidate.count === undefined && !candidate.pending) {
+        victim = key;
+        break;
+      }
+      victim ??= key;
+    }
+    if (victim !== undefined) forgetLocalChanges(victim);
+  }
   return entry;
 }
 
-export function cachedLocalChanges(repository: string): Readonly<Pick<Entry, "page" | "count">> | undefined {
+export function cacheLocalBranch(repository: string, status: GitBranchStatus | null) {
+  const entry = entryFor(repository);
+  entry.branch = status;
+}
+
+export function cachedLocalChanges(repository: string): Readonly<Pick<Entry, "page" | "branch" | "count">> | undefined {
   const entry = cache.get(repository);
   return entry && !entry.signal.aborted ? entry : undefined;
 }

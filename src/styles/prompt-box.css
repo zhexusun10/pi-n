@@ -851,6 +851,7 @@
 :root.window-inactive .thinking-icon-box.pulse,
 :root.window-inactive .react-flow__edge.animated path,
 :root.window-inactive .sidebar-skeleton-item::after,
+:root.window-inactive .workspace-branch-summary .sidebar-skeleton-line::after,
 :root.window-inactive .thinking-streaming-cursor,
 :root.window-inactive .working-indicator-dot {
   animation-play-state: paused !important;

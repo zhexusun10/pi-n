@@ -270,6 +270,7 @@
   }
 
   .sidebar-skeleton-item::after,
+  .workspace-branch-summary .sidebar-skeleton-line::after,
   .sidebar-skeleton-wrap,
   .project-workspace-item,
   .projects-placeholder,
@@ -564,28 +565,42 @@
 .proj-branch-detail { flex-shrink: 0; }
 .proj-branch.behind { color: var(--brand-default); }
 
-/* Git summary at the top of the workspace card's menu. */
-.workspace-branch-menu-summary {
-  padding: 3px 7px 2px;
-  font-size: 12px;
+/* Match the branch/commit, upstream/divergence and change-count rows. */
+.workspace-branch-skeleton {
+  display: grid;
+  grid-template-columns: 1fr 64px;
+  grid-auto-rows: 18px;
+  align-items: center;
+  column-gap: 10px;
+  margin-bottom: 1px;
+}
+.workspace-branch-skeleton > :first-child { width: 62%; }
+.workspace-branch-skeleton > :last-child { width: 80%; justify-self: end; }
+.workspace-branch-changes .sidebar-skeleton-line { width: 56%; }
+.workspace-branch-summary .sidebar-skeleton-line {
+  position: relative;
+  overflow: hidden;
+}
+.workspace-branch-summary {
+  min-width: 150px;
   /* Tall enough that overflow:hidden children do not clip descenders (g, p). */
   line-height: 18px;
   color: var(--text-secondary);
 }
-.workspace-branch-menu-status {
+.workspace-branch-status {
   display: flex;
   align-items: baseline;
   gap: 8px;
   white-space: nowrap;
 }
-.workspace-branch-menu-changes {
+.workspace-branch-changes {
   display: flex;
   align-items: center;
   min-height: 18px;
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
 }
-.workspace-branch-menu-upstream {
+.workspace-branch-upstream {
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -593,14 +608,14 @@
   padding-block: 3px;
   margin-block: -3px;
 }
-.workspace-branch-menu-title {
+.workspace-branch-title {
   display: flex;
   align-items: baseline;
   gap: 6px;
   margin-bottom: 1px;
   color: var(--text-primary);
 }
-.workspace-branch-menu-title strong {
+.workspace-branch-title strong {
   min-width: 0;
   padding-block: 3px;
   margin-block: -3px;
@@ -608,16 +623,20 @@
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-.workspace-branch-menu-title code {
+.workspace-branch-title code {
   flex-shrink: 0;
   margin-inline-start: auto;
   color: var(--text-secondary);
   font-size: 11px;
 }
 .workspace-branch-menu-divider { margin: 1px 2px; }
-.workspace-branch-menu-summary ~ [aria-disabled="true"] { opacity: 0.6; cursor: wait; }
+.context-menu .context-menu-item[aria-disabled="true"][aria-busy] { opacity: 0.6; cursor: wait; }
 .workspace-branch-error {
-  margin-top: 6px;
+  padding: 4px 7px;
+  max-width: 280px;
+  font-size: 12px;
+  line-height: 18px;
+  color: var(--text-secondary);
   user-select: text;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
@@ -762,11 +781,11 @@
 }
 
 .context-menu[data-sidebar-menu],
-.sidebar-run-preview {
+.sidebar-preview {
   background: var(--bg-canvas);
 }
 
-.sidebar-run-preview {
+.sidebar-preview {
   position: fixed;
   z-index: 9400;
   width: max-content;

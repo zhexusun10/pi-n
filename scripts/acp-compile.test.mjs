@@ -35,7 +35,7 @@ test('ACP v2 Compile gates the entire turn and resumes the same Planner messages
   assert.equal(api.approvals.length, 2);
   assert.equal(f.requests.length, 1);
   const bash = f.requests[0].tools.find(tool => tool.function.name === 'bash').function;
-  assert.equal(Object.hasOwn(bash.parameters.properties, 'background'), false);
+  assert.equal(Object.hasOwn(bash.parameters.properties, 'background'), true);
 });
 
 test('ACP v2 forks the replayed Direct transcript even when Compile wrote last', { timeout: 45000 }, async t => {
@@ -133,7 +133,7 @@ test('ACP Compile auto-approves real graphs and only streams Planner, including 
   }
 });
 
-test('ACP Compile keeps Code Mode only in the foreground through graph edits, Node Bash and review', { timeout: 90000 }, async t => {
+test('ACP Compile allows background Code Mode through graph edits, Node Bash and review', { timeout: 90000 }, async t => {
   const f = await fixture();
   writeFileSync(join(f.agent, 'extensions.json'), JSON.stringify({ codeMode: 'only', overrides: {} }));
   const api = await connect(f);
@@ -149,10 +149,9 @@ test('ACP Compile keeps Code Mode only in the foreground through graph edits, No
   assert.match(review.content, /"status":\s*"completed"/);
   assert.match(review.content, /NODE_ACTION/);
   assert.equal((await ask(api, sessionId, 'background-probe')).stopReason, 'end_turn');
-  assert.match(f.requests.at(-1).messages.at(-1).content, /@options only supports .*background/);
   for (const request of f.requests) {
     assert.deepEqual(request.tools.map(tool => tool.function.name), ['codemode']);
-    assert.doesNotMatch(request.tools[0].function.description, /"background":true/);
+    assert.match(request.tools[0].function.description, /"background":true/);
   }
 });
 

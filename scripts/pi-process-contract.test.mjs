@@ -612,8 +612,8 @@ function checkStoppedContext(requests, stopped, completed) {
 }
 
 for (const launch of ['explicit', 'steer', 'reload']) test(launch === 'reload'
-  ? 'reload stops steered codemode scripts and drains their children before releasing Direct and Planner'
-  : `${launch} background codemode keeps native Bash, supports /bg stop and wakes idle Direct and Planner once`, { timeout: 45000 }, async () => {
+  ? 'reload stops steered codemode scripts and drains their children before releasing Direct, Planner and Graph nodes'
+  : `${launch} background codemode keeps native Bash, supports /bg stop and wakes idle Direct, Planner and Graph nodes once`, { timeout: 60000 }, async () => {
   const steer = launch !== 'explicit';
   const call = (id, code, index = 0) => ({ index, id, type: 'function',
     function: { name: 'codemode', arguments: JSON.stringify({ code }) } });
@@ -633,9 +633,9 @@ for (const launch of ['explicit', 'steer', 'reload']) test(launch === 'reload'
     return { content: requests.length === 2 ? 'waiting' : 'done' };
   };
   await withProviderAudit('background-script', respond, async ({ directory, agent, run, requests, serverErrors }) => {
-    for (const [role, codeMode] of [['node', 'auto'], ['planner', 'only']]) {
+    for (const [role, codeMode] of [['node', 'auto'], ['graph', 'auto'], ['planner', 'only']]) {
       requests.length = 0;
-      const timeoutEnabled = role === 'node';
+      const timeoutEnabled = role !== 'planner';
       const overrides = timeoutEnabled ? {} : { 'npm:pi-simple-timeout': false };
       writeFileSync(join(agent, 'extensions.json'), JSON.stringify({ overrides, codeMode }));
       const finish = join(directory, 'finish');
@@ -648,9 +648,9 @@ for (const launch of ['explicit', 'steer', 'reload']) test(launch === 'reload'
       const sessionDir = join(directory, role + '-session');
       mkdirSync(sessionDir);
       const args = ['--session-dir', sessionDir];
-      if (role === 'node') args.push('--tools', '+codemode');
-      const events = await run(role, args,
-        'Run both scripts', role === 'node' ? 'serial' : undefined, (event, send) => {
+      if (role !== 'planner') args.push('--tools', '+codemode');
+      const events = await run(role === 'planner' ? 'planner' : 'node', args,
+        'Run both scripts', role === 'node' ? 'serial' : role === 'graph' ? 'node' : undefined, (event, send) => {
           if (event.type === 'extension_ui_request' && event.title === 'pi-n:tool-file-evidence:v1') {
             send({ type: 'extension_ui_response', id: event.id, confirmed: true });
           }
@@ -750,7 +750,7 @@ for (const launch of ['explicit', 'steer', 'reload']) test(launch === 'reload'
       const callIds = ['script/1', 'script/2', 'script/3'];
       assert.deepEqual(children.map(e => e.toolCallId), callIds);
       assert.equal(children[1].isError, timeoutEnabled);
-      if (role === 'node') {
+      if (role !== 'planner') {
         const samples = events.filter(e => e.title === 'pi-n:tool-file-evidence:v1').map(e => JSON.parse(e.message));
         assert.deepEqual(samples.filter(e => e.phase === 'begin' && e.id.startsWith('script/')).map(e => e.id), callIds);
       }

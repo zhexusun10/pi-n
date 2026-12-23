@@ -67,6 +67,7 @@ export async function fixture() {
     if (process.env[key]) env[key] = process.env[key];
   }
   const requests = [];
+  let bgCalls = 0;
   const waiting = Promise.withResolvers();
   // The client releases each stage only after observing the previous one live.
   const progress = Object.fromEntries(['start', 'args', 'read', 'search', 'command'].map(key => [key, Promise.withResolvers()]));
@@ -105,6 +106,16 @@ export async function fixture() {
         emit({ tool_calls: [{ index: 0, function: { arguments: JSON.stringify(args) } }] });
         emit({}, 'tool_calls');
       } else emit({ content: 'Piⁿ:finished' }, 'stop');
+      res.end('data: [DONE]\n\n');
+      return;
+    }
+    if (JSON.stringify(messages).includes('background-proof')) {
+      bgCalls++;
+      if (bgCalls === 1) {
+        emit({ tool_calls: [{ id: 'bg-job', index: 0, type: 'function', function: { name: 'bash',
+          arguments: JSON.stringify({ command: 'until test -f bg-finish; do sleep 0.05; done; printf bg-result-done', background: true, timeout: 60 }) } }] });
+        emit({}, 'tool_calls');
+      } else emit({ content: bgCalls === 2 ? 'Piⁿ:waiting' : 'Piⁿ:resumed' }, 'stop');
       res.end('data: [DONE]\n\n');
       return;
     }

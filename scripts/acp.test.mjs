@@ -201,7 +201,6 @@ for (const version of [1, 2]) test(`ACP v${version} keeps /timeout and /bg local
     const opened = await api.call('session/new', project);
     const initial = opened.availableCommands ?? api.updates.find(update => update.availableCommands).availableCommands;
     assert.equal(initial.some(command => command.name === 'timeout'), enabled);
-    assert.ok(!initial.some(command => command.name === 'bg'));
     return opened.sessionId;
   };
   const send = async (sessionId, message, error) => {
@@ -220,7 +219,7 @@ for (const version of [1, 2]) test(`ACP v${version} keeps /timeout and /bg local
   const sessionId = await open('only', false);
   await send(sessionId, '/timeout 60s', /pi-simple-timeout/);
   assert.ok(!api.updates.some(update => update.availableCommands?.some(command => command.name === 'timeout')));
-  await send(sessionId, '/bg stop 12345678', /\/bg is unavailable/);
+  await send(sessionId, '/bg stop 12345678');
   assert.equal(f.requests.length, 0);
   await send(sessionId, 'normal message');
   assert.equal(reply(api), 'Piⁿ:hello');
@@ -228,7 +227,7 @@ for (const version of [1, 2]) test(`ACP v${version} keeps /timeout and /bg local
   assert.doesNotMatch(JSON.stringify(f.requests[0].messages), /\/timeout 60s|\/bg stop|Unexpected prompt/);
   await api.call('session/set_config_option', { sessionId, configId: 'mode', value: 'compile', ...(version === 2 ? { type: 'id' } : {}) });
   await send(sessionId, '/timeout', /Direct mode/);
-  await send(sessionId, '/bg', /\/bg is unavailable/);
+  await send(sessionId, '/bg', /Direct mode/);
   assert.equal(api.approvals.length, 0);
   assert.equal(f.requests.length, 1);
   await api.call('session/close', { sessionId });
@@ -238,10 +237,35 @@ for (const version of [1, 2]) test(`ACP v${version} keeps /timeout and /bg local
     await send(active, '/timeout\t60s');
     assert.ok(api.updates.some(update => update.availableCommands?.some(command => command.name === 'timeout')));
     assert.match(reply(api), /Bash default timeout set to 60s/);
-    await send(active, '/bg', /\/bg is unavailable/);
+    await send(active, '/bg');
+    assert.match(reply(api), /No running background jobs/);
     assert.equal(f.requests.length, 0);
     await api.call('session/close', { sessionId: active });
   }
+});
+
+test('ACP Direct holds the turn open until a background Bash job finishes', { timeout: 45000 }, async t => {
+  const f = await fixture();
+  writeFileSync(join(f.agent, 'extensions.json'), JSON.stringify({ codeMode: 'off', overrides: { 'npm:pi-simple-timeout': true } }));
+  const api = await connect(f);
+  t.after(async () => { try { await api.close(); } finally { f.close(); } });
+  f.allow = true;
+  const { sessionId } = await api.call('session/new', { cwd: f.project, mcpServers: [] });
+  const pending = ask(api, sessionId, 'background-proof');
+  let settled = false;
+  pending.then(() => { settled = true; }, () => { settled = true; });
+  // The model answers the launch receipt (foreground settles) while the job is
+  // still pending; the ACP turn must stay open instead of reporting idle.
+  await t.waitFor(() => assert.ok(f.requests.length >= 2), { timeout: 20000 });
+  await new Promise(resolve => setTimeout(resolve, 1200));
+  assert.equal(settled, false, 'the turn must not finish while the background job is pending');
+  assert.ok(!api.updates.some(u => u.sessionUpdate === 'state_update' && u.state === 'idle'));
+  // Release the job; its result wakes exactly one follow-up turn, then settles.
+  writeFileSync(join(f.project, 'bg-finish'), '');
+  const result = await pending;
+  assert.equal(result.stopReason, 'end_turn');
+  assert.equal(f.requests.length, 3, 'the job result wakes exactly one follow-up turn');
+  assert.match(reply(api), /Piⁿ:resumed/);
 });
 
 test('ACP Bash honors the session trust decision with the timeout plugin in and out of Code Mode', { timeout: 45000 }, async () => {

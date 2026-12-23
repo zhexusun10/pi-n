@@ -1448,9 +1448,6 @@ fn run_pi_inner(
         command.env_remove("PI_N_ISOLATE_PARALLEL_NODES");
     }
     if request.role == PiRole::Planner {
-        // ACP has no /bg controls or job display. Keep both Bash and scripts
-        // in the foreground, including during the driver's post-task review.
-        command.env("PI_N_ACP_COMPILE", ACP_COMPILE.get().is_some().to_string());
         command.env(
             "PI_N_FEEDBACK_ENABLED",
             config.feedback_enabled.to_string(),
@@ -1921,8 +1918,8 @@ fn run_turn(
     let mut exited_at = None;
     let mut timed_out = false;
     let mut turn = host::TurnState::default();
-    let allow_background = rpc_agent && ACP_COMPILE.get().is_none() && (request.role == PiRole::Planner
-        || (request.role == PiRole::NodeAgent && request_agent_kind(request) == Some("serial")));
+    let allow_background = rpc_agent
+        && (request.role == PiRole::Planner || request.role == PiRole::NodeAgent);
     let mut background = host::BackgroundJobs::default();
     // A model retry can recover its own error but cannot restore another
     // job's lost delivery. Keep that failure for the entire RPC turn.

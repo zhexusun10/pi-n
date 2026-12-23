@@ -84,9 +84,9 @@ export class Session {
 
   commands(commands) {
     this.skills.clear();
-    // ACP does not own background jobs. Reserved commands must never resolve
-    // to a prompt template when the corresponding extension is missing.
-    const available = commands.filter(({ name, source }) => name !== 'bg' && !(name === 'timeout' && source === 'prompt'));
+    // Reserved commands must never resolve to a prompt template when the
+    // corresponding extension is missing.
+    const available = commands.filter(({ name, source }) => !((name === 'timeout' || name === 'bg') && source === 'prompt'));
     return available.map(({ name, description, source }) => {
       if (source === 'skill' && name.startsWith('skill:')) {
         this.skills.add(name.slice(6));
@@ -157,7 +157,7 @@ export class Session {
     return { configOptions: this.config() };
   }
 
-  async acquire(turn, timeoutCommand) {
+  async acquire(turn, localCommand) {
     await this.closing;
     const settings = enabledSettings();
     const trusted = this.options.trusted || settings.trustProject;
@@ -175,11 +175,11 @@ export class Session {
     }
     // A reused worker may have reloaded its extensions. Pi would send an
     // unknown slash command to the model, so check the live registry first.
-    if (starting || timeoutCommand) {
+    if (starting || localCommand) {
       const { commands } = await this.rpc.request('get_commands');
       await this.publishCommands(commands);
-      if (timeoutCommand && !commands.some(command => command.name === 'timeout' && command.source === 'extension')) {
-        throw invalid('/timeout requires pi-simple-timeout. Enable it in Piⁿ Settings → Extensions.');
+      if (localCommand && !commands.some(command => command.name === localCommand && command.source === 'extension')) {
+        throw invalid(`/${localCommand} requires pi-simple-timeout. Enable it in Piⁿ Settings → Extensions.`);
       }
     }
     const state = await this.rpc.request('get_state');
@@ -246,16 +246,15 @@ export class Session {
     const cancel = () => this.cancel();
     signal?.addEventListener('abort', cancel, { once: true });
     try {
-      if (/^\/bg(?:\s|$)/.test(input.message)) throw invalid('/bg is unavailable in ACP. Manage background jobs in Piⁿ Workbench.');
-      const timeoutCommand = /^\/timeout(?:\s|$)/.test(input.message);
+      const localCommand = /^\/(timeout|bg)(?:\s|$)/.exec(input.message)?.[1];
       if (this.mode === 'compile') {
-        if (timeoutCommand) throw invalid('/timeout is only available in ACP Direct mode.');
+        if (localCommand) throw invalid(`/${localCommand} is only available in ACP Direct mode.`);
         return await this.compile(input, turn);
       }
-      const rpc = await this.acquire(turn, timeoutCommand);
+      const rpc = await this.acquire(turn, localCommand);
       turn.cancellation.signal.throwIfAborted();
       // Pi separates extension commands from arguments at the first ASCII space.
-      if (timeoutCommand) input.message = input.message.replace(/^\/timeout\s+/, '/timeout ');
+      if (localCommand) input.message = input.message.replace(/^\/(timeout|bg)\s+/, '/$1 ');
       // A package skill may only have appeared after binding extensions.
       if (/^\/?\$/.test(input.message)) input.message = promptContent(prompt, this.skills).message;
       // RPC acknowledges preflight, NOT completion. Wait through tools, retries and /goal.

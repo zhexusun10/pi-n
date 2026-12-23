@@ -37,7 +37,7 @@ test("repository status only validates the requested binding, with or without br
 
 test("workspace counts fall back only for a legacy status and never count a partial page as the whole checkout", async t => {
   const repository = "/checkout";
-  const read = () => readLocalChangeCount(repository, new AbortController().signal, true);
+  const read = () => readLocalChangeCount(repository, new AbortController().signal);
   let status: Record<string, unknown> = { repository, valid: true };
   let staged = emptyFileChangeSummary;
   let lists = 0;

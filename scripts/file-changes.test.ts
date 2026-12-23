@@ -16,7 +16,7 @@ import { fileApi } from "../src/services/backend/files.ts";
 import { repositoryApi } from "../src/services/backend/repositories.ts";
 import { cachedLocalChanges, forgetLocalChanges, readLocalChangeCount, readLocalChanges } from "../src/services/localChanges.ts";
 
-test("an older backend's fresh count does not join a list scan started before the click", async t => {
+test("an older backend's fresh hover count reads its own list without touching the pane cache", async t => {
   const repository = "/mock/legacy";
   t.after(() => forgetLocalChanges(repository));
   const signal = new AbortController().signal;
@@ -27,33 +27,102 @@ test("an older backend's fresh count does not join a list scan started before th
   t.mock.method(repositoryApi, "localChangeCount", async () => undefined);
   t.mock.method(fileApi, "getLocalFileChanges", () => ++reads === 1 ? oldPage.promise : newPage.promise);
   const old = readLocalChanges(repository, 60, "poll");
-  const fresh = readLocalChangeCount(repository, signal, true);
+  const fresh = readLocalChangeCount(repository, signal);
   await new Promise(resolve => setImmediate(resolve));
   assert.equal(reads, 2);
+  assert.equal(cachedLocalChanges(repository)?.page, undefined);
   newPage.resolve(page("new.ts"));
   assert.deepEqual(await fresh, 1);
+  assert.equal(cachedLocalChanges(repository)?.page, undefined, "hover fallback does not fill the pane cache");
   oldPage.resolve(page("old.ts"));
   await old;
-  assert.equal(cachedLocalChanges(repository)?.count, 1);
+  assert.equal(cachedLocalChanges(repository)?.page, undefined, "an older pending list cannot backfill stale rows after a fresh hover scan");
+});
+
+test("a slow hover count cannot invalidate a page read started after it", async t => {
+  const repository = "/mock/race";
+  t.after(() => forgetLocalChanges(repository));
+  const signal = new AbortController().signal;
+  const countGate = Promise.withResolvers<number | undefined>();
+  const pageGate = Promise.withResolvers<any>();
+  const page = { repository, branch: "main", staged: fixtureFileChangeSummary([]),
+    unstaged: fixtureFileChangeSummary([{ path: "new.ts", status: "modified", additions: 1, deletions: 0 }]) };
+  let lists = 0;
+  t.mock.method(repositoryApi, "localChangeCount", () => countGate.promise);
+  t.mock.method(fileApi, "getLocalFileChanges", () => { lists++; return pageGate.promise; });
+  const hover = readLocalChangeCount(repository, signal);
+  const list = readLocalChanges(repository, 60, "poll");
+  pageGate.resolve(page);
+  await list;
+  countGate.resolve(5);
+  assert.equal(await hover, 5);
+  assert.equal((await readLocalChanges(repository, 60, "handoff"))?.unstaged.files[0].path, "new.ts");
+  assert.equal(lists, 1, "the newer cached page remains a valid handoff");
+});
+
+test("a hover count keeps ownership of a page read started after it", async t => {
+  const repository = "/mock/race-pending";
+  t.after(() => forgetLocalChanges(repository));
+  const signal = new AbortController().signal;
+  const countGate = Promise.withResolvers<number | undefined>();
+  const pageGate = Promise.withResolvers<any>();
+  const page = (path: string) => ({ repository, branch: "main", staged: fixtureFileChangeSummary([]),
+    unstaged: fixtureFileChangeSummary([{ path, status: "modified", additions: 1, deletions: 0 }]) });
+  let reads = 0;
+  t.mock.method(repositoryApi, "localChangeCount", () => countGate.promise);
+  t.mock.method(fileApi, "getLocalFileChanges", () => ++reads === 1 ? Promise.resolve(page("old.ts")) : pageGate.promise);
+  assert.equal((await readLocalChanges(repository, 60, "refresh"))?.unstaged.files[0].path, "old.ts");
+  const hover = readLocalChangeCount(repository, signal);
+  const newer = readLocalChanges(repository, 60, "refresh");
+  countGate.resolve(5);
+  assert.equal(await hover, 5);
+  pageGate.resolve(page("new.ts"));
+  await newer;
   assert.equal(cachedLocalChanges(repository)?.page?.unstaged.files[0].path, "new.ts");
 });
 
-test("a fresh local page owns its count even if paged or an older menu request finishes late", async t => {
-  const repository = "/mock/checkout";
+test("hover counts stay uncached and invalidate stale pane handoff pages", async t => {
+  const repository = "/mock/uncached";
   t.after(() => forgetLocalChanges(repository));
   const signal = new AbortController().signal;
-  const slow = Promise.withResolvers<number | null>();
-  const group = { ...fixtureFileChangeSummary([{ path: "a", status: "modified", additions: 1, deletions: 0 }]), totalFiles: 75 };
+  const group = fixtureFileChangeSummary([{ path: "a", status: "modified", additions: 1, deletions: 0 }]);
   const page = { repository, branch: "main", totalFiles: 130, staged: group, unstaged: group };
-  t.mock.method(repositoryApi, "localChangeCount", async () => slow.promise);
-  t.mock.method(fileApi, "getLocalFileChanges", async () => page);
-  const oldCount = readLocalChangeCount(repository, signal);
+  let count: number | null | undefined = 12;
+  let lists = 0;
+  t.mock.method(repositoryApi, "localChangeCount", async () => count);
+  t.mock.method(fileApi, "getLocalFileChanges", async () => { lists++; return page; });
+  assert.equal(await readLocalChangeCount(repository, signal), 12);
+  assert.equal(cachedLocalChanges(repository), undefined, "fresh hover count does not create a cache entry");
+  count = undefined;
+  assert.equal(await readLocalChangeCount(repository, signal), 130);
+  assert.equal(lists, 1);
+  assert.equal(cachedLocalChanges(repository), undefined, "legacy hover fallback does not fill the pane cache");
   await readLocalChanges(repository, 1, "refresh");
-  assert.equal(cachedLocalChanges(repository)?.count, 130);
-  slow.resolve(null);
-  assert.equal(await oldCount, 130);
-  assert.equal(cachedLocalChanges(repository)?.count, 130);
-  assert.deepEqual(cachedLocalChanges(repository)?.page, page);
+  assert.equal(cachedLocalChanges(repository)?.page?.totalFiles, 130);
+  count = 7;
+  assert.equal(await readLocalChangeCount(repository, signal), 7);
+  assert.equal(cachedLocalChanges(repository)?.page?.totalFiles, 130);
+  assert.equal("count" in cachedLocalChanges(repository)!, false, "cached entries keep no derived count");
+  count = null;
+  assert.equal(await readLocalChangeCount(repository, signal), null);
+  assert.equal(cachedLocalChanges(repository)?.page, null, "a non-git count clears a stale git page");
+});
+
+test("a legacy hover scan invalidates a cached page even when its count matches", async t => {
+  const repository = "/mock/legacy-cache";
+  t.after(() => forgetLocalChanges(repository));
+  const signal = new AbortController().signal;
+  const group = fixtureFileChangeSummary([{ path: "a.ts", status: "modified", additions: 1, deletions: 0 }]);
+  const page = { repository, branch: "main", totalFiles: 1, staged: fixtureFileChangeSummary([]), unstaged: group };
+  let lists = 0;
+  t.mock.method(repositoryApi, "localChangeCount", async () => undefined);
+  t.mock.method(fileApi, "getLocalFileChanges", async () => { lists++; return page; });
+  await readLocalChanges(repository, 60, "refresh");
+  assert.equal(lists, 1);
+  assert.equal(await readLocalChangeCount(repository, signal), 1);
+  assert.equal(lists, 2);
+  await readLocalChanges(repository, 60, "handoff");
+  assert.equal(lists, 3, "the pane scans anew because the hover scan discarded fresher rows");
 });
 
 test("file-change summary cache is run-scoped and invalidated per Run or globally", () => {

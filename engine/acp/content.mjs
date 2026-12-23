@@ -121,9 +121,31 @@ export class Turn {
   settled = Promise.withResolvers();
   streamed = new Set();
   calls = new Map();
+  // Mirror the native run_turn background hold: the turn stays open while jobs
+  // are pending or a wake is in flight, across agent_settled and wake turns.
+  bgPending = false;
+  bgWaking = false;
+  agentSettled = false;
+  settledAborted = false;
+
+  holdsBackground() {
+    const failed = this.settledAborted || this.last?.stopReason === 'error';
+    return this.bgWaking || (this.bgPending && !failed);
+  }
+
+  maybeSettle() {
+    if (this.agentSettled && !this.holdsBackground()) this.settled.resolve(this.settledAborted);
+  }
 
   *updates(cwd, event) {
     const { type, message, assistantMessageEvent: delta, toolCallId } = event;
+    if (type === 'pi_n_bash_jobs') {
+      this.bgPending = event.pending != 0;
+      this.bgWaking = event.waking === true;
+      this.maybeSettle();
+      return;
+    }
+    if (type === 'agent_start') this.agentSettled = false;
     if (type === 'message_start' && message.role === 'assistant') {
       this.messageId = randomUUID();
       this.streamed.clear();
@@ -168,7 +190,11 @@ export class Turn {
       // Aborted or retried streams need not reach tool_execution_start/end.
       for (const id of this.calls.keys()) yield toolResult(id, undefined, 'failed');
       this.calls.clear();
-      if (type === 'agent_settled') this.settled.resolve(event.aborted);
+      if (type === 'agent_settled') {
+        this.agentSettled = true;
+        this.settledAborted = event.aborted;
+        this.maybeSettle();
+      }
     }
   }
 }

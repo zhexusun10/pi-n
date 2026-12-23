@@ -55,10 +55,10 @@ export async function runAcpWorker(args: string[]) {
       });
     },
   };
-  // Neither adapter owns background work after the foreground turn ends.
-  // Use the existing foreground-only timeout policy without changing user settings.
+  // The Direct worker owns background jobs like any Direct session; the ACP
+  // adapter holds the turn open until they finish. Match Direct's job policy.
   const discover = executionResourcePlan(args, resolveAgentDir(), 'node', {
-    role: 'direct', bridge: createBashTimeoutBridge('node'), search: undefined, timeout: undefined,
+    role: 'direct', bridge: createBashTimeoutBridge('direct'), search: undefined, timeout: undefined,
   });
   // MCP registration errors must never prevent the approval hook from loading.
   const extensions: InlineExtension[] = [policy];

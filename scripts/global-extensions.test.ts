@@ -799,10 +799,10 @@ test('Compile spares keep separate timeout bridges and never reuse Direct or ano
   }
 });
 
-test('pi-simple-timeout keeps Node and Merger foreground-only across replay, settings changes and prewarm', async () => {
+test('pi-simple-timeout keeps the Merger foreground-only across replay and settings changes', async () => {
   const f = fixture();
   const env = ['PI_N_MODE', 'PI_N_AGENT_KIND', 'PI_N_EXECUTION_KIND', 'PI_N_ORIGINAL_ROOT',
-    'PI_TIMEOUT_SETTINGS', 'PI_CODING_AGENT_DIR', 'PI_N_ACTIVE_RUN_ID'];
+    'PI_TIMEOUT_SETTINGS', 'PI_CODING_AGENT_DIR', 'PI_N_ACTIVE_RUN_ID', 'PI_N_ACP_COMPILE', 'PI_N_COMMAND_PROJECT'];
   const previous = new Map(env.map(key => [key, process.env[key]]));
   const file = join(f.own, 'timeout.json');
   try {
@@ -810,10 +810,12 @@ test('pi-simple-timeout keeps Node and Merger foreground-only across replay, set
     process.env.PI_CODING_AGENT_DIR = f.own;
     process.env.PI_N_ORIGINAL_ROOT = f.workspace;
     process.env.PI_N_ACTIVE_RUN_ID = 'worker-timeout';
-    for (const [role, kind, warm] of [['node', 'source', false], ['node', 'graph', true], ['merger', 'graph', false]] as const) {
+    delete process.env.PI_N_ACP_COMPILE;
+    for (const [role, kind, warm] of [['merger', 'graph', false]] as const) {
       process.env.PI_N_MODE = role;
       process.env.PI_N_EXECUTION_KIND = kind;
-      if (role === 'node') process.env.PI_N_AGENT_KIND = 'node'; else delete process.env.PI_N_AGENT_KIND;
+      delete process.env.PI_N_AGENT_KIND;
+      delete process.env.PI_N_COMMAND_PROJECT;
       writeFileSync(file, JSON.stringify({ version: 1, defaultTimeoutSeconds: 42, backgroundEnabled: true }));
       const prepared = warm ? await prepareHostExtensions(f.own, role) : undefined;
       const resources = await executionResources([], f.own, role, prepared);
@@ -883,6 +885,64 @@ test('pi-simple-timeout keeps Node and Merger foreground-only across replay, set
   }
 });
 
+test('pi-simple-timeout gives Graph nodes background Bash and /bg across fresh and prewarm binding, including under ACP', async () => {
+  const f = fixture();
+  const env = ['PI_N_MODE', 'PI_N_AGENT_KIND', 'PI_N_EXECUTION_KIND', 'PI_N_ORIGINAL_ROOT',
+    'PI_TIMEOUT_SETTINGS', 'PI_CODING_AGENT_DIR', 'PI_N_ACTIVE_RUN_ID', 'PI_N_ACP_COMPILE', 'PI_N_COMMAND_PROJECT'];
+  const previous = new Map(env.map(key => [key, process.env[key]]));
+  const file = join(f.own, 'timeout.json');
+  try {
+    process.env.PI_TIMEOUT_SETTINGS = file;
+    process.env.PI_CODING_AGENT_DIR = f.own;
+    process.env.PI_N_ORIGINAL_ROOT = f.workspace;
+    process.env.PI_N_ACTIVE_RUN_ID = 'graph-timeout';
+    process.env.PI_N_MODE = 'node';
+    process.env.PI_N_AGENT_KIND = 'node';
+    process.env.PI_N_EXECUTION_KIND = 'graph';
+    process.env.PI_N_ACP_COMPILE = 'true';
+    delete process.env.PI_N_COMMAND_PROJECT;
+    writeFileSync(file, JSON.stringify({ version: 1, defaultTimeoutSeconds: 42, backgroundEnabled: true }));
+    for (const warm of [false, true]) {
+      const prepared = warm ? await prepareHostExtensions(f.own, 'node') : undefined;
+      const resources = await executionResources([], f.own, 'node', prepared);
+      const tools = new Map(), commands = new Map(), starts: Function[] = [];
+      const entries: any[] = [];
+      const pi = {
+        on(name: string, handler: Function) { if (name === 'session_start') starts.push(handler); },
+        registerCommand(name: string, command: any) { commands.set(name, command); },
+        registerTool(tool: any) { tools.set(tool.name, tool); },
+        appendEntry(customType: string, data: unknown) { entries.push({ type: 'custom', customType, data }); },
+        getAllTools: builtinBash, getActiveTools: () => ['bash'],
+      };
+      for (const name of [workspacePolicyName, simpleTimeoutName]) {
+        const item = resources.extensionFactories.find(item => typeof item !== 'function' && item.name === name);
+        assert.ok(item && typeof item !== 'function');
+        await item.factory(pi as any);
+      }
+      assert.equal(tools.has('bash'), false, 'wait for the Pi registry');
+      let choices: string[] = [];
+      const ctx = {
+        cwd: f.workspace, hasUI: true,
+        sessionManager: { getBranch: () => entries, getSessionId: () => 'graph-node' },
+        ui: { notify() {}, select(_title: string, items: string[]) { choices = items; return items.find(item => item.startsWith('30s')) ?? items[0]; } },
+      };
+      for (const start of starts) await start({}, ctx);
+      assert.equal(entries.at(-1).data, true, 'the session keeps the background default');
+      const bash = tools.get('bash');
+      assert.match(JSON.stringify(bash.parameters), /background/);
+      assert.match(bash.description, /background/i);
+      assert.ok(commands.has('bg'), 'Graph nodes manage background jobs with /bg');
+      await commands.get('timeout').handler('', ctx);
+      assert.ok(choices.some(choice => /background/i.test(choice)), '/timeout offers the background switch');
+    }
+  } finally {
+    for (const [key, value] of previous) {
+      if (value === undefined) delete process.env[key]; else process.env[key] = value;
+    }
+    f.close();
+  }
+});
+
 test('Compile nodes and ACP ignore stale timeout text in Code Mode tool declarations', async t => {
   const f = fixture();
   const keys = ['PI_N_MODE', 'PI_N_AGENT_KIND', 'PI_N_COMMAND_PROJECT', 'PI_N_ACTIVE_RUN_ID', 'PI_TIMEOUT_SETTINGS'];
@@ -901,7 +961,7 @@ test('Compile nodes and ACP ignore stale timeout text in Code Mode tool declarat
   for (const acp of [false, true]) {
     process.env.PI_N_AGENT_KIND = acp ? 'serial' : 'node';
     const prepared = acp
-      ? { role: 'direct', bridge: createBashTimeoutBridge('node'), search: undefined, timeout: undefined }
+      ? { role: 'direct', bridge: createBashTimeoutBridge('foreground'), search: undefined, timeout: undefined }
       : await prepareHostExtensions(f.own, 'node');
     const resources = await executionResources([], f.own, 'node', prepared);
     const timeout = resources.extensionFactories.find(item => typeof item !== 'function' && item.name === simpleTimeoutName);
@@ -1191,7 +1251,8 @@ for (const variant of ['standalone /bg', 'plain Auto', 'excluded']) test(`discov
   const f = fixture();
   t.after(() => f.close());
   const excluded = variant === 'excluded';
-  const bridge = createBashTimeoutBridge(variant === 'plain Auto' ? 'node' : 'direct');
+  // A foreground-only worker bridge keeps plain Auto free of live overrides.
+  const bridge = createBashTimeoutBridge(variant === 'plain Auto' ? 'foreground' : 'direct');
   const discovery = discoveryExtensions(excluded ? 'only' : 'auto', f.own, () => f.global, bridge, false);
   const h = await createHarness({ initialActiveToolNames: ['read'], excludedToolNames: excluded ? ['codemode'] : undefined,
     extensionFactories: [discovery.codemode, discovery.mcp] });
@@ -2005,11 +2066,11 @@ test('Code Mode uses native Bash with the session timeout and hides direct decla
         const bashSchema = () => session.getToolDefinition('bash')!.parameters as ReturnType<typeof createBashToolDefinition>['parameters'];
         assert.equal(active.includes('codemode'), usingCode);
         assert.ok(session.extensionRunner.getCommand('timeout'));
-        assert.equal(!!session.extensionRunner.getCommand('bg'), role !== 'graph');
+        assert.ok(session.extensionRunner.getCommand('bg'));
         if (usingCode) {
           const description = session.getToolDefinition('codemode')!.description;
           assert.match(description, /To discover tools, `return await api/);
-          assert.equal(description.includes('"background":true'), role !== 'graph');
+          assert.ok(description.includes('"background":true'));
           assert.equal(Object.hasOwn(bashSchema().properties, 'background'), false);
         }
         assert.equal(session.getToolDefinition('bash')!.description.includes('20 KiB'), !usingCode);
@@ -3168,7 +3229,7 @@ export default function (pi) {
       assert.equal(state.commands.includes('pi-continuity'), enabled);
       const commands = JSON.parse(output.split('\n').find(line => line.includes('"id":"ready"'))!).data.commands;
       assert.equal(commands.some((command: any) => command.name === 'timeout'), enabled);
-      assert.equal(commands.some((command: any) => command.name === 'bg'), false, 'Compile nodes never register /bg');
+      assert.equal(commands.some((command: any) => command.name === 'bg'), enabled, 'Graph nodes register /bg with the Bash plugin');
       assert.ok(state.commands.includes('pi-trim'));
       assert.equal(state.tools.includes('web_search'), enabled, 'prepared runtime loads the bundled web search tool');
     }

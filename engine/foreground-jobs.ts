@@ -170,7 +170,8 @@ export class ForegroundJobs {
     let reservation: TrackedLog | undefined;
     const response = Promise.withResolvers<T>();
     let timer: NodeJS.Timeout | undefined;
-    let inScriptWindow = !!call.script && !explicit;
+    // Steer-eligible foreground calls (Bash and scripts) share one launch window.
+    let inSteerWindow = !explicit && !!call.handoff;
     let unscopedSteer = false;
     let finalize: ReturnType<Handoff['promote']> | undefined;
     const cancel = (source: 'caller' | 'job' | 'shutdown') => {
@@ -187,7 +188,7 @@ export class ForegroundJobs {
     const job: Running = {
       command: call.command, life, progress, binding: call.handoff?.binding,
       detach: (reason, queued) => {
-        if (reason === 'steer' && inScriptWindow) {
+        if (reason === 'steer' && inSteerWindow) {
           // Only unscoped requests have no queue entry to recheck at 500 ms.
           if (!queued) unscopedSteer = true;
           return;
@@ -241,9 +242,9 @@ export class ForegroundJobs {
         }
         // A steer can arrive before execution or during it. Share the explicit
         // launch window, measured once from startup, not from each message.
-        if (explicit || inScriptWindow) {
+        if (explicit || inSteerWindow) {
           timer = setTimeout(() => {
-            inScriptWindow = false;
+            inSteerWindow = false;
             if (life.running && (explicit || unscopedSteer || call.handoff?.steered)) job.detach(life.policy);
           }, 500);
         }
@@ -373,7 +374,6 @@ export class ForegroundJobs {
       response.reject(error);
       console.warn('Could not deliver background tool result', error);
     });
-    if (!inScriptWindow && call.handoff?.steered) job.detach('steer');
     return response.promise;
   }
 

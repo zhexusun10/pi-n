@@ -178,8 +178,8 @@ export const suites = {
     steps: [productionBuild, nodeTests('acp-compile.test.mjs')],
   },
   'graph-workspace': {
-    description: 'Private Graph path acceptance through native launch, source Planner inspection and recovery; scripted loopback responses.',
-    steps: [productionBuild, nodeTests('graph-workspace-acceptance.test.mjs')],
+    description: 'Private Graph path acceptance through native launch, source Planner inspection, recovery and background-job hold; scripted loopback responses.',
+    steps: [productionBuild, nodeTests('graph-workspace-acceptance.test.mjs', 'graph-background-acceptance.test.mjs')],
   },
   merger: {
     description: 'Production backend build and native Git composition/publication acceptance.',

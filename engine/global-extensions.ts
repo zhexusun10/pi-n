@@ -340,10 +340,11 @@ export async function executionResources(input: string[], defaultDirectory: stri
   // the foreground-only policy of a Compile node or Merger.
   const mainCommands = !process.env.PI_N_AGENT_KIND && process.env.PI_N_COMMAND_PROJECT !== undefined;
   const boundRole = role === 'node' && (process.env.PI_N_AGENT_KIND === 'serial' || mainCommands) ? 'direct' : role;
-  // ACP authorizes one foreground turn. Keep Planner's workspace and tools,
-  // but use the same foreground-only job policy as the Direct ACP worker.
-  const acpPlanner = boundRole === 'planner' && process.env.PI_N_ACP_COMPILE === 'true';
-  if (prepared?.role !== boundRole || acpPlanner) prepared = undefined;
+  // An idle command worker runs a single command with no execution to keep
+  // open. Every real role (Planner, Direct, Graph node) owns background jobs
+  // uniformly, including under ACP.
+  const foregroundOnly = boundRole === 'node' && process.env.PI_N_COMMAND_PROJECT !== undefined;
+  if (prepared?.role !== boundRole || foregroundOnly) prepared = undefined;
   const preferences = readExtensionState(directory);
   const state = preferences.overrides;
   // The Merger has a fixed allowlist and never mounts Pi's Code Mode or MCP extensions.
@@ -364,7 +365,7 @@ export async function executionResources(input: string[], defaultDirectory: stri
     && (getOverride(state, simpleTimeoutId) ?? bundledDefault(simpleTimeoutId));
   // A home Planner installs the workspace bash tool only at Run admission.
   // Keep its timeout settings on the bridge even before that host exists.
-  const bridge = prepared?.bridge ?? createBashTimeoutBridge(acpPlanner ? 'node' : boundRole);
+  const bridge = prepared?.bridge ?? createBashTimeoutBridge(foregroundOnly ? 'foreground' : boundRole);
   const bashTimeoutBridge = simpleTimeoutEnabled ? bridge : undefined;
   const extensionFactories: InlineExtension[] = [{
     name: workspacePolicyName,

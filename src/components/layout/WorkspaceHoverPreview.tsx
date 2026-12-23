@@ -27,14 +27,13 @@ export function WorkspaceHoverPreview({ repository, activeBranch, ...anchor }: P
     return () => controller.abort();
   }, [inactive, repository]);
 
-  // A cached count may be stale, so never paint it up front: show the skeleton
-  // until the fresh hover read lands.
+  // The count is read fresh for each hover and never painted from the cache.
   const [count, setCount] = useState<LocalCount | undefined>(undefined);
   const [failed, setFailed] = useState(false);
   useEffect(() => {
     // The worktree scan is expensive: load it once per hover, never poll it.
     const controller = new AbortController();
-    readLocalChangeCount(repository, controller.signal, true).then(next => {
+    readLocalChangeCount(repository, controller.signal).then(next => {
       if (controller.signal.aborted) return;
       setCount(next);
       setFailed(false);

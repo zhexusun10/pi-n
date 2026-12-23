@@ -1880,8 +1880,17 @@ emit(type='pi_n_bash_jobs', pending=2, waking=False)
 emit(type='pi_n_bash_jobs', pending=1, waking=False)
 answer('initial')
 if scenario == 'crash': sys.exit(1)
-if scenario in ('node', 'merger'):
+if scenario == 'merger':
     sys.stdin.read() # stale job frames must not keep a worker alive
+    sys.exit(0)
+if scenario == 'graph':
+    # A Graph node stays running while its background jobs are active.
+    time.sleep(0.8) # longer than the idle handoff window
+    emit(type='pi_n_bash_jobs', pending=0, waking=True)
+    emit(type='agent_start')
+    answer('resumed')
+    emit(type='pi_n_bash_jobs', pending=0, waking=False)
+    sys.stdin.read()
     sys.exit(0)
 if scenario == 'wake':
     command = json.loads(sys.stdin.readline())
@@ -1923,16 +1932,20 @@ sys.stdin.read()
     let launch = |scenario: &str| {
         let mut output = String::new();
         let role = match scenario {
-            "node" => PiRole::NodeAgent,
+            "graph" => PiRole::NodeAgent,
             "merger" => PiRole::Merger,
             _ => PiRole::Planner,
         };
+        let mut environment = vec![("PI_N_TEST_NODE_RPC", "1".into()), ("PI_N_ACTIVE_RUN_ID", run.clone())];
+        if scenario == "graph" {
+            environment.push(("PI_N_AGENT_KIND", "node".into()));
+        }
         let result = run_pi_inner(PiRequest {
             role,
             config: &config, cwd: temp.path(), task: scenario.into(),
             session_dir: &temp.path().join(&run), extension: None, tools: None,
             session_id: None, extra_args: vec![], system_prompt: None, images: None,
-            environment: vec![("PI_N_TEST_NODE_RPC", "1".into()), ("PI_N_ACTIVE_RUN_ID", run.clone())],
+            environment,
         }, |line| output.push_str(&line), Some(Duration::from_secs(8)), None,
             (role == PiRole::Planner).then_some(scenario)).map_err(ExecutionFailure::into_message);
         assert!(!output.contains("pi_n_bash_jobs"));
@@ -1956,9 +1969,10 @@ sys.stdin.read()
         assert_eq!(handle.join().unwrap().unwrap(), "resumed");
     });
     assert!(composer::session(&id).is_err());
-    for scenario in ["stop", "node", "merger"] {
+    for scenario in ["stop", "merger"] {
         assert_eq!(launch(scenario).unwrap(), "initial");
     }
+    assert_eq!(launch("graph").unwrap(), "resumed");
     assert!(launch("crash").unwrap_err().contains("background jobs"));
     assert!(launch("lost").unwrap_err().contains("background jobs"));
     assert!(launch("error").unwrap_err().contains("deliver"));

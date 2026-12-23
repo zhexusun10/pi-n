@@ -10,11 +10,10 @@ type Entry = {
   controller: AbortController;
   signal: AbortSignal;
   branch?: GitBranchStatus | null;
-  count?: LocalCount;
-  countVersion: number;
   page?: Page;
+  pageReadSeq: number;
   fetchedAt: number;
-  pending?: { limit: number; task: Promise<Page> };
+  pending?: { limit: number; task: Promise<Page>; seq: number };
 };
 
 // Keep only first pages, never patches. A menu can unmount before the
@@ -33,18 +32,21 @@ function entryFor(repository: string) {
   let entry = cache.get(repository);
   if (!entry || entry.signal.aborted) {
     const controller = new AbortController();
-    entry = { controller, signal: connectionApi.untilBackendChange(controller.signal), fetchedAt: 0, countVersion: 0 };
+    entry = {
+      controller, signal: connectionApi.untilBackendChange(controller.signal),
+      pageReadSeq: 0, fetchedAt: 0,
+    };
   }
   cache.delete(repository);
   cache.set(repository, entry);
   if (cache.size > MAX_CACHED_CHECKOUTS) {
-    // Prefer dropping branch-only entries so hovering many cards cannot evict
-    // the checkout whose Local changes pane is open or loading.
+    // Prefer dropping branch-only entries so cached branch details for many
+    // checkouts cannot evict the Local changes pane's first page or pending read.
     let victim: string | undefined;
     for (const key of cache.keys()) {
       if (key === repository) continue;
       const candidate = cache.get(key)!;
-      if (candidate.page === undefined && candidate.count === undefined && !candidate.pending) {
+      if (candidate.page === undefined && !candidate.pending) {
         victim = key;
         break;
       }
@@ -60,7 +62,7 @@ export function cacheLocalBranch(repository: string, status: GitBranchStatus | n
   entry.branch = status;
 }
 
-export function cachedLocalChanges(repository: string): Readonly<Pick<Entry, "page" | "branch" | "count">> | undefined {
+export function cachedLocalChanges(repository: string): Readonly<Pick<Entry, "page" | "branch">> | undefined {
   const entry = cache.get(repository);
   return entry && !entry.signal.aborted ? entry : undefined;
 }
@@ -75,6 +77,12 @@ function countFiles(changes: Page): LocalCount {
     return { staged: staged.totalFiles, unstaged: unstaged.totalFiles };
   }
   return new Set([...staged.files, ...unstaged.files].map(file => file.path)).size;
+}
+
+function sameCount(left: LocalCount, right: LocalCount) {
+  if (left === right) return true;
+  return !!left && !!right && typeof left === "object" && typeof right === "object" &&
+    left.staged === right.staged && left.unstaged === right.unstaged;
 }
 
 function firstPage(group: FileChangeSummary) {
@@ -92,26 +100,19 @@ export function readLocalChanges(
   if (mode === "handoff" && limit === FILE_CHANGES_PAGE_SIZE && entry.page !== undefined &&
     performance.now() - entry.fetchedAt < HANDOFF_MS) return Promise.resolve(entry.page);
 
-  const version = ++nextRead;
+  const seq = ++nextRead;
   const task = fileApi.getLocalFileChanges(repository, limit, entry.signal).then(page => {
     // Only the latest refresh or enlarged page may update the handoff cache.
     if (entry.pending?.task === task && !entry.signal.aborted) {
-      const count = countFiles(page);
-      // Card status and the pane read independently. Never stamp a page
-      // fresh if a newer status already disagrees with it.
-      if (version < entry.countVersion && count !== entry.count) return page;
       entry.page = page && { ...page, staged: firstPage(page.staged), unstaged: firstPage(page.unstaged) };
+      entry.pageReadSeq = seq;
       entry.fetchedAt = performance.now();
-      if (version > entry.countVersion) {
-        entry.count = count;
-        entry.countVersion = version;
-      }
     }
     return page;
   }).finally(() => {
     if (entry.pending?.task === task) entry.pending = undefined;
   });
-  entry.pending = { limit, task };
+  entry.pending = { limit, task, seq };
   return task;
 }
 
@@ -119,22 +120,36 @@ export function prefetchLocalChanges(repository: string) {
   void readLocalChanges(repository).catch(() => {}); // The pane owns errors and retries.
 }
 
-export async function readLocalChangeCount(repository: string, signal: AbortSignal, fresh = false): Promise<LocalCount> {
-  const entry = entryFor(repository);
-  const version = ++nextRead;
-  const count = await repositoryApi.localChangeCount(repository, signal);
-  signal.throwIfAborted();
-  entry.signal.throwIfAborted();
-  if (version < entry.countVersion && entry.count !== undefined) return entry.count;
-  if (count === undefined) {
-    const page = await readLocalChanges(repository, FILE_CHANGES_PAGE_SIZE, fresh ? "refresh" : "handoff");
-    signal.throwIfAborted();
-    entry.signal.throwIfAborted();
-    return entry.count !== undefined ? entry.count : countFiles(page);
+/** Read a fresh checkout count for a hover preview without filling the pane cache. */
+export async function readLocalChangeCount(repository: string, signal: AbortSignal): Promise<LocalCount> {
+  const scope = connectionApi.untilBackendChange(signal);
+  let seq = ++nextRead;
+  const count = await repositoryApi.localChangeCount(repository, scope);
+  scope.throwIfAborted();
+  const legacy = count === undefined;
+  // On an older backend the fallback list starts after the status probe; a
+  // list read that started while the probe was pending is older than it.
+  if (legacy) seq = ++nextRead;
+  const result = legacy
+    // Older backend: read one bounded page without claiming the pane's handoff.
+    ? countFiles(await fileApi.getLocalFileChanges(repository, FILE_CHANGES_PAGE_SIZE, scope))
+    : count;
+  scope.throwIfAborted();
+  const entry = cache.get(repository);
+  if (entry && !entry.signal.aborted) {
+    // Never let a response that finishes after a newer page read invalidate it.
+    // Only cached pages and pending reads that predate this fresh observation
+    // can be stale; newer pending reads keep ownership of the handoff.
+    if (entry.pending && entry.pending.seq < seq) entry.pending = undefined;
+    const cachedPage = entry.page;
+    if (cachedPage !== undefined && entry.pageReadSeq < seq &&
+      (legacy || !sameCount(countFiles(cachedPage), result))) {
+      if (result === null) {
+        entry.page = null;
+        entry.pageReadSeq = seq;
+      }
+      entry.fetchedAt = -Infinity;
+    }
   }
-  entry.countVersion = version;
-  if (count !== entry.count) entry.fetchedAt = -Infinity;
-  entry.count = count;
-  if (count === null) entry.page = null;
-  return count;
+  return result;
 }

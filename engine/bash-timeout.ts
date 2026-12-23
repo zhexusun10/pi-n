@@ -29,7 +29,7 @@ export function createBashTimeoutBridge(role = 'node'): BashTimeoutBridge {
   let host: ((policy?: BashTimeoutPolicy) => void) | undefined;
   let currentPolicy: BashTimeoutPolicy | undefined;
   return {
-    allowBackground: role === 'planner' || role === 'direct',
+    allowBackground: role === 'planner' || role === 'direct' || role === 'node',
     hasBashHost: () => role === 'planner' || host !== undefined,
     setBashHost: nextHost => {
       host = nextHost;
@@ -49,7 +49,7 @@ export function createBashTimeoutBridge(role = 'node'): BashTimeoutBridge {
 }
 
 // The plugin offers its Bash background switch in both /bg and the /timeout
-// menu. Keep the latter foreground-only for workers and during Code Mode.
+// menu. Keep the latter foreground-only for idle/ACP workers and during Code Mode.
 function timeoutCommands(pi: ExtensionAPI, allowBackground: boolean, inCodeMode: () => boolean,
   config: typeof import('../node_modules/pi-simple-timeout/lib/config.ts')): ExtensionAPI['registerCommand'] {
   return (name, command) => {

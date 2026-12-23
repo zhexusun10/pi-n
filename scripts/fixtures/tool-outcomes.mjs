@@ -133,7 +133,7 @@ async function emit() {
       const command = "printf '%s%s' unreviewed- sentinel; " + (timeout ? 'exec sleep 3' :
         (detached ? `until test -f ${gate}; do sleep 0.03; done; ` : '') + `exit ${exit ?? 0}`);
       const call = script ? fauxToolCall('codemode', { code: 'await tools.meter({}); return await tools.meter({})' }, { id: 'same' })
-        : fauxToolCall('bash', { command, background: route === 'explicit' || route === 'window', timeout: timeout ? 0.25 : 12 }, { id: 'same' });
+        : fauxToolCall('bash', { command, background: route === 'explicit' || route === 'window', timeout: timeout ? 0.9 : 12 }, { id: 'same' });
       const waiting = abortDelivery ? async () => {
         // Let the real worker finish while the model is streaming. Abort
         // before Pi drains its queue: no notification enters the Pi tree.

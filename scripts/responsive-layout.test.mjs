@@ -384,8 +384,11 @@ test(`desktop workbench adapts to available width and short windows (${reducedMo
       await page.mouse.move(0, 350, { steps: 8 });
       await page.mouse.up();
       await page.locator(".sidebar.is-collapsed").waitFor({ state: "attached" });
-      assert.equal(await page.locator(".workbench").evaluate(el => el.getBoundingClientRect().left), 0,
-        "releasing a closed sidebar does not bounce the workbench back to its previous position");
+      // The frame keeps sliding shut for --sidebar-slide-duration after release,
+      // and is-collapsed attaches mid-drag. Assert the settled position so a
+      // mid-animation frame is not mistaken for a bounce back to the old width.
+      await expect.poll(() => page.locator(".workbench").evaluate(el => el.getBoundingClientRect().left),
+        { message: "releasing a closed sidebar does not bounce the workbench back to its previous position" }).toBe(0);
     };
     await dragClosed();
     await switcher.waitFor({ state: "hidden" });

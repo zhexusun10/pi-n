@@ -2564,7 +2564,7 @@ test('Bash evidence survives replaced event input and reload during a promoted r
       return true;
     },
   }) });
-  const call = (id: string) => fauxAssistantMessage([fauxToolCall('bash', { command: 'exit 7' }, { id })], { stopReason: 'toolUse' });
+  const call = (id: string) => fauxAssistantMessage([fauxToolCall('bash', { command: id === 'late' ? 'sleep 1; exit 7' : 'exit 7' }, { id })], { stopReason: 'toolUse' });
   harness.setResponses([call('early'), fauxAssistantMessage('done'), call('late'), fauxAssistantMessage('waiting')]);
   await session.prompt('run', { source: 'rpc' });
   const exitCode = (getToolResult(harness, 'bash').details as any).exitCode;
@@ -2999,7 +2999,7 @@ for (const phase of ['streaming', 'preflight']) test(`RPC steer during ${phase} 
       await session.bindExtensions({ mode: 'rpc' });
       if (name === 'codemode') simulateSlowScripts(t, session);
       session.sendCustomMessage = async message => { delivered.resolve(message); };
-      const args: Record<string, string> = name === 'bash' ? { command: 'printf private-output; exit 7' } : { code: 'return "private-output"' };
+      const args: Record<string, string> = name === 'bash' ? { command: 'printf private-output; sleep 1; exit 7' } : { code: 'return "private-output"' };
       const request = () => fauxAssistantMessage([fauxToolCall(name, args, { id: 'same' })], { stopReason: 'toolUse' });
       harness.setResponses([request(), fauxAssistantMessage('waiting')]);
       const turn = session.prompt('run', { source: 'rpc' });
@@ -3065,7 +3065,7 @@ test('promoted Bash settles with a generic error when filtered text throws on ac
   t.after(async () => { release.resolve(); await bridge.jobs?.shutdown(); h.cleanup(); });
   await h.session.bindExtensions({ mode: 'rpc' });
   h.session.sendCustomMessage = async message => { delivered.resolve(JSON.stringify(message)); };
-  h.setResponses([fauxAssistantMessage(fauxToolCall('bash', { command: 'printf private-output' }), { stopReason: 'toolUse' }),
+  h.setResponses([fauxAssistantMessage(fauxToolCall('bash', { command: 'printf private-output; sleep 1' }), { stopReason: 'toolUse' }),
     fauxAssistantMessage('waiting')]);
   const turn = h.session.prompt('start', { source: 'rpc' });
   await ready.promise;
@@ -3222,7 +3222,7 @@ for (const name of ['bash', 'codemode'] as const) test(`RPC ${name} preflight ho
       session.agent.steeringMode = 'one-at-a-time';
       if (name === 'codemode') simulateSlowScripts(t, session);
       session.sendCustomMessage = async () => {};
-      const args: Record<string, string> = name === 'bash' ? { command: 'printf inline-ok' } : { code: 'return "inline-ok"' };
+      const args: Record<string, string> = name === 'bash' ? { command: 'sleep 1; printf inline-ok' } : { code: 'return "inline-ok"' };
       h.setResponses([fauxAssistantMessage(fauxToolCall(name, args, { id: 'call' }), { stopReason: 'toolUse' }),
         fauxAssistantMessage('done'), fauxAssistantMessage('next')]);
       const turn = session.prompt('run', { source: 'rpc' });
@@ -3250,6 +3250,42 @@ for (const name of ['bash', 'codemode'] as const) test(`RPC ${name} preflight ho
       h.cleanup();
     }
   }
+});
+
+test('a steered foreground Bash that finishes within the launch window returns inline', { timeout: 10000 }, async t => {
+  const { createHarness, getMessageText, getToolResult } = await import('./fixtures/pi-session.ts');
+  const { fauxAssistantMessage, fauxToolCall } = await import('../pi/packages/ai/src/index.ts');
+  const dir = mkdtempSync(join(tmpdir(), 'pi-n-bash-window-'));
+  const previous = process.env.PI_TIMEOUT_SETTINGS;
+  process.env.PI_TIMEOUT_SETTINGS = join(dir, 'timer.json');
+  t.after(() => {
+    if (previous === undefined) delete process.env.PI_TIMEOUT_SETTINGS; else process.env.PI_TIMEOUT_SETTINGS = previous;
+    rmSync(dir, { recursive: true, force: true });
+  });
+  const bridge = createBashTimeoutBridge('direct');
+  const ready = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
+  const h = await createHarness({
+    host: { transport: 'mailbox' },
+    initialActiveToolNames: ['bash'],
+    extensionFactories: [
+      await loadBundledSimpleTimeout(bridge),
+      pi => { pi.on('tool_call', async () => { ready.resolve(); await release.promise; }); },
+    ],
+  });
+  t.after(async () => { release.resolve(); await bridge.jobs?.shutdown(); h.cleanup(); });
+  await h.session.bindExtensions({ mode: 'rpc' });
+  h.session.sendCustomMessage = async () => { assert.fail('a command that finishes in the window must not wake the agent'); };
+  h.setResponses([fauxAssistantMessage(fauxToolCall('bash', { command: 'printf inline-ok' }), { stopReason: 'toolUse' }),
+    fauxAssistantMessage('done')]);
+  const turn = h.session.prompt('run', { source: 'rpc' });
+  await ready.promise;
+  await h.session.steer('move on', undefined, { source: 'rpc' });
+  release.resolve();
+  await turn;
+  const result = getToolResult(h, 'bash');
+  assert.equal((result.details as { jobId?: string }).jobId, undefined, 'no background job inside the launch window');
+  assert.match(getMessageText(result), /inline-ok/);
+  assert.equal(bridge.jobs!.foreground.list().length, 0);
 });
 
 test('a literal slash steer deferred during settlement still transfers the next foreground wait', { timeout: 10_000 }, async t => {

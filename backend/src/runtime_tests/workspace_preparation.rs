@@ -420,7 +420,7 @@ fn record_job_source_preserves_history_edit_base_and_clears_materialize_source()
     job.expected_source_head = pinned_base.into();
 
     runtime
-        .record_job_source(&mut job, &source, refreshed_head)
+        .record_job_source(&mut job, &source, refreshed_head, None)
         .unwrap();
     assert_eq!(
         job.execution.before, pinned_base,
@@ -441,7 +441,7 @@ fn record_job_source_preserves_history_edit_base_and_clears_materialize_source()
     source_job.execution.before = pinned_base.into();
     source_job.expected_source_head = pinned_base.into();
     runtime
-        .record_job_source(&mut source_job, &source, refreshed_head)
+        .record_job_source(&mut source_job, &source, refreshed_head, None)
         .unwrap();
     assert_eq!(source_job.execution.before, refreshed_head);
     assert_eq!(source_job.expected_source_head, refreshed_head);

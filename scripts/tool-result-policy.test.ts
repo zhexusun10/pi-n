@@ -648,8 +648,8 @@ for (const rebind of [true, false]) test(`RPC background result keeps its policy
   await started.promise;
   if (rebind) await session.steer('move on', undefined, { source: 'rpc' });
   else await session.prompt('move on', { source: 'rpc', streamingBehavior: 'steer' });
-  assert.match(bridge.jobs!.list(), /codemode/, 'RPC handoff must not require queue identity tags');
   await turn;
+  assert.match(bridge.jobs!.list(), /codemode/, 'RPC handoff must not require queue identity tags');
   await session.bindExtensions({ mode: 'print' });
   // An old lease must not opt an unrelated print-mode turn into RPC filtering.
   h.setResponses([fauxAssistantMessage(fauxToolCall('sensitive', {}), { stopReason: 'toolUse' }), fauxAssistantMessage('printed')]);

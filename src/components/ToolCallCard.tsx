@@ -96,7 +96,25 @@ function CodeModeSteps({ id, calls, total, ...controls }:
   NestedCallControls & { id: string; calls: TranscriptItem[]; total: number }) {
   const views = React.useContext(StepViews);
   const [{ issuesOnly, limit }, setView] = useState(() => views?.get(id) ?? { issuesOnly: false, limit: CALL_PAGE });
+  const pendingFocus = useRef<{ from: Element; button: HTMLButtonElement; firstNew: number } | null>(null);
+  const steps = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    const pending = pendingFocus.current;
+    pendingFocus.current = null;
+    if (!pending || pending.from.isConnected) return;
+    const doc = pending.from.ownerDocument;
+    if (doc.activeElement !== doc.body) return;
+    // Filtering may hide the focused call. On the last page the More
+    // button itself disappears; continue at the first newly shown call.
+    const next = pending.button.isConnected ? pending.button
+      : steps.current?.children[pending.firstNew]?.querySelector<HTMLElement>(".tool-call-header");
+    next?.focus({ preventScroll: true });
+  }, [issuesOnly, limit]);
   const changeView = (view: StepView, button: HTMLButtonElement) => {
+    const from = button.ownerDocument.activeElement;
+    if (from && button.closest(".codemode-children")?.contains(from)) {
+      pendingFocus.current = { from, button, firstNew: limit };
+    }
     views?.set(id, view);
     setView(view);
     controls.onChildResize?.(!view.issuesOnly || view.limit > limit, button);
@@ -110,14 +128,16 @@ function CodeModeSteps({ id, calls, total, ...controls }:
       <span className="section-label">{t("工具调用")}</span>
       {calls.length < total && <span>{t("当前记录含 {0}/{1} 次调用", calls.length, total)}</span>}
       {issues.length > 0 && <button type="button" className="codemode-filter" aria-pressed={filter}
+        onMouseDown={event => event.preventDefault()}
         onClick={e => changeView({ issuesOnly: !filter, limit }, e.currentTarget)}>
         <AlertCircle size={12} aria-hidden="true" />{t("只看异常 ({0})", issues.length)}
       </button>}
     </div>
-    <div className="codemode-steps">
+    <div className="codemode-steps" ref={steps}>
       {rows.slice(0, limit).map(child => <NestedCall key={child.id} item={child} {...controls} />)}
     </div>
     {remaining > 0 && <button type="button" className="codemode-more"
+      onMouseDown={event => event.preventDefault()}
       onClick={e => changeView({ issuesOnly, limit: limit + CALL_PAGE }, e.currentTarget)}>
       <ChevronDown size={13} aria-hidden="true" />{t("显示更多调用（剩余 {0} 次）", remaining)}
     </button>}

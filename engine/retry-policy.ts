@@ -1,5 +1,6 @@
 import { releaseRetries } from './session-owner.ts';
 import { sharedStartup } from './session-startup.ts';
+import { overrideMethods } from './instance-methods.ts';
 import type { SettingsManager, InlineExtension } from './pi-compat.ts';
 
 // SettingsManager rebuilds its effective settings on every save, even in
@@ -41,7 +42,7 @@ export function createExecutionRetries(settings: SettingsManager) {
 
 function install(settings: SettingsManager) {
   const { getProviderRetrySettings, getSettings } = settings;
-  const policy = {
+  return overrideMethods(settings, {
     getRetryEnabled: () => budget.enabled,
     getRetrySettings: () => ({ ...budget }),
     // Keep Pi's provider timeouts. Only the Agent may retry the request.
@@ -51,15 +52,5 @@ function install(settings: SettingsManager) {
       current.retry = { ...current.retry, ...budget, provider: { ...current.retry?.provider, maxRetries: 0 } };
       return current;
     },
-  };
-  const keys = Object.keys(policy) as (keyof typeof policy)[];
-  const previous = keys.map(key => [key, Object.getOwnPropertyDescriptor(settings, key)] as const);
-  Object.assign(settings, policy);
-  return () => {
-    for (const [key, descriptor] of previous) {
-      if (settings[key] !== policy[key]) continue;
-      if (descriptor) Object.defineProperty(settings, key, descriptor);
-      else Reflect.deleteProperty(settings, key);
-    }
-  };
+  });
 }

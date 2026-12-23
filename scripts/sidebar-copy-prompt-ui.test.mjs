@@ -57,7 +57,7 @@ async function openApp(handler, language = "en", reducedMotion = "reduce", testB
       history: snapshot(body.runId, `Prompt ${body.runId}`),
       snapshot: body.runId ? snapshot(body.runId, `Prompt ${body.runId}`) : empty,
       snapshot_if_changed: { version: "fixed", snapshot: null },
-      repository_status: { repository, valid: true, error: null },
+      repository_status: { repository, valid: true, error: null, localChangeCount: null },
       detect_repository: { path: repository, name: "Sidebar", branch: "main", head: "", clean: true },
       list_plannings: [], list_files: { files: [] }, list_skills: { skills: [] },
       provider_auth: { providers: [{ id: "test", name: "Test", configured: true, methods: [] }], models: [], warning: null },
@@ -2614,7 +2614,7 @@ test("/name renames sidebar conversation cards in main Graph and Serial dialogs,
       await route.fulfill({ json: { result: buildSnapshot(body.runId, `Prompt ${body.runId}`) } });
       return true;
     }
-    if (command === "composer_command") {
+    if ((command === "composer_command" || command === "extension_command") && body.operation === "catalog") {
       await route.fulfill({ json: { result: { instance: "i", commands: [] } } });
       return true;
     }
@@ -2694,7 +2694,7 @@ test("adding workspace and conversation cards opens space smoothly without opaci
       if (command === "plan_goal_stream") {
         await planningGate;
         await route.fulfill({ contentType: "text/event-stream", body:
-          `event: run_started\ndata: ${JSON.stringify({ runId: "conv-3" })}\n\nevent: complete\ndata: ${JSON.stringify({ snapshot: snapshot("conv-3", body.goal) })}\n\n` });
+          `event: run_started\ndata: ${JSON.stringify({ runId: "conv-3" })}\n\nevent: complete\ndata: ${JSON.stringify({ snapshot: { ...snapshot("conv-3", body.goal), config: body.config } })}\n\n` });
         return;
       }
       const defaults = {
@@ -2702,7 +2702,7 @@ test("adding workspace and conversation cards opens space smoothly without opaci
           { runId: "conv-1", repository: "/mock/ws-2", title: "Existing one", phase: "completed", planType: "serial" },
           { runId: "conv-2", repository: "/mock/ws-2", title: "Existing two", phase: "completed", planType: "serial" },
         ], dataPath: "/mock", repositoryInfo: null },
-        repository_status: { repository: body.repository, valid: true, error: null },
+        repository_status: { repository: body.repository, valid: true, error: null, localChangeCount: null },
         detect_repository: { path: body.repository, name: "Workspace", branch: "main", head: "", clean: true },
         snapshot_if_changed: { version: "fixed", snapshot: null },
         list_plannings: [], list_files: { files: [] }, list_skills: { skills: [] },
@@ -2857,7 +2857,7 @@ for (const reducedMotion of ["no-preference"]) {
           snapshot: body.runId ? runSnap(body.runId) : empty,
           history: body.runId ? runSnap(body.runId) : empty,
           snapshot_if_changed: { version: "fixed", snapshot: null },
-          repository_status: { repository: body.repository, valid: true, error: null },
+          repository_status: { repository: body.repository, valid: true, error: null, localChangeCount: null },
           detect_repository: { path: body.repository, name: body.repository === ws2 ? "Beta" : "Alpha", branch: "main", head: "", clean: true },
           list_plannings: [], list_files: { files: [] }, list_skills: { skills: [] },
           provider_auth: { providers: [{ id: "test", name: "Test", configured: true, methods: [] }], models: [], warning: null },

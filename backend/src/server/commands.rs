@@ -483,6 +483,15 @@ static COMMANDS: &[Command] = &[
     json("list_skills", Primary, READ, |r| {
         value(list_skills(r.service, r.arg("repository")?)?)
     }),
+    json("get_local_file_changes", Primary, READ, |r| {
+        value(crate::file_changes::local::changes(r.arg("repository")?, r.arg("limit")?)?)
+    }),
+    json("get_local_file_diff", Primary, READ, |r| {
+        value(local_change(&r.body)?.diff()?)
+    }),
+    json("open_local_file", Primary, BOUNDED, |r| {
+        launch_file(&local_change(&r.body)?.open_target()?)
+    }),
     json("get_file_changes", DurableOrActive, READ, |r| {
         get_file_changes(&r.body, r.service)
     }),

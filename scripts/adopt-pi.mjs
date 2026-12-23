@@ -6,6 +6,7 @@ import { copyFileSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSy
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { root, source, verifyBaseline } from './pi-baseline.mjs';
+import { deriveCliLinks } from './pi-cli-graph.mjs';
 
 const hash = path => createHash('sha256').update(readFileSync(path)).digest('hex');
 const git = (...args) => execFileSync('git', ['-C', source, ...args], {
@@ -33,6 +34,7 @@ export function candidateLock(sha, dataDir = join(source, 'packages/ai/src/provi
     forkCommit: sha,
     packageVersion: pkg.version,
     packageLockSha256: hash(join(source, 'package-lock.json')),
+    cliLinks: deriveCliLinks(),
     modelData,
   };
 }

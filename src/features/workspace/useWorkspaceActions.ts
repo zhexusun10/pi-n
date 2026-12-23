@@ -5,7 +5,7 @@ import { t } from "../../i18n";
 import { repositoryApi } from "../../services/backend/repositories";
 import { retentionApi } from "../../services/backend/retention";
 import { normalizeWorkspacePath, selectWorkspaceProject, workspaceKey } from "../../services/workspaceConversations";
-import { emptySnapshot, type ProjectItem } from "../../types";
+import { emptySnapshot, type ProjectItem, type WorkspaceDirectory } from "../../types";
 import type { ConversationSession } from "../conversation/useConversationSession";
 import type { RunForeground } from "../../hooks/useRunForeground";
 import type { RunContext } from "../conversation/application/runPublication";
@@ -30,6 +30,13 @@ export function useWorkspaceActions(workspace: WorkspaceStore, settings: Setting
   const workspaceTerminals = useWorkspaceTerminals(repository);
   const [isOpeningProject, setIsOpeningProject] = useState(false);
   const [openedProjectSeq, setOpenedProjectSeq] = useState(0);
+
+  // Inspect the clicked card without navigating away from the current draft
+  // or conversation. A deliberate workspace switch dismisses the review.
+  const [localProject, setLocalProject] = useState<WorkspaceDirectory | null>(null);
+  const openLocalChanges = useStableCallback(({ path, name }: ProjectItem) => setLocalProject({ path, name }));
+  const closeLocalChanges = useStableCallback(() => setLocalProject(null));
+  useEffect(closeLocalChanges, [repository, closeLocalChanges]);
 
   const openProject = useStableCallback(() => {
     if (isOpeningProject) return;
@@ -110,6 +117,7 @@ export function useWorkspaceActions(workspace: WorkspaceStore, settings: Setting
         clearWorkspaceDraft(project.path);
         workspaceTerminals.closeTerminalForPath(project.path);
         workspace.remove(project.path);
+        setLocalProject(current => current && workspaceKey(current.path) === key ? null : current);
         if (generation === foregroundGeneration.current && workspaceKey(repository) === key) leaveProject();
       }),
     });
@@ -130,6 +138,7 @@ export function useWorkspaceActions(workspace: WorkspaceStore, settings: Setting
 
   return {
     workspaceTerminals, isOpeningProject, openedProjectSeq, openProject, selectProject, selectProjectIdentity,
+    localProject, openLocalChanges, closeLocalChanges,
     removeProject, archiveProject, unarchiveProject, reorderProjects: workspace.reorder, findProject: workspace.findProject,
   };
 }

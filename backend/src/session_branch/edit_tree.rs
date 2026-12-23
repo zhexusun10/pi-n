@@ -181,6 +181,38 @@ pub(crate) fn read_session_entry<'a>(
     Ok(Some(row))
 }
 
+/// Older dispatches have no byte cursor. Match the prior user entries in
+/// file order against this writer's earlier output, using IDs/timestamps as
+/// well as text. A new equal message still counts as a new delivery.
+pub(crate) fn legacy_input_delivered(
+    mut reader: BufReader<fs::File>,
+    inherited: u64,
+    prior: &[ExecutionUser],
+) -> Result<bool, String> {
+    let mut line = String::new();
+    let mut expected = prior.iter();
+    let mut skipped = 0;
+    while let Some(row) = read_session_entry(&mut reader, &mut line)? {
+        if skipped < inherited {
+            skipped += 1;
+            continue;
+        }
+        if row.role() != Some("user") {
+            continue;
+        }
+        if expected.len() == 0 {
+            return Ok(true);
+        }
+        row.message.ok_or(CHANGED)?.verify_delivery(
+            row.id.as_deref().ok_or(CHANGED)?, &mut expected,
+        )?;
+    }
+    if skipped != inherited || expected.len() != 0 {
+        return Err(CHANGED.into());
+    }
+    Ok(false)
+}
+
 #[derive(Default)]
 struct Message<'a> {
     role: Option<Cow<'a, str>>,

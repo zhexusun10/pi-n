@@ -2,6 +2,7 @@
 //! Pi^n never reads auth.json or implements credential refresh/storage.
 #[cfg(not(feature = "fixture"))]
 use crate::engine::prewarm::{Pool, Ticket, Worker};
+use crate::model_window::CatalogWindows;
 use serde_json::Value;
 use std::{
     io::{BufRead, BufReader, Write},
@@ -9,13 +10,22 @@ use std::{
     process::{Child, Command, Stdio},
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
-        mpsc, Mutex, OnceLock,
+        mpsc, Arc, Mutex, OnceLock,
     },
     thread,
     time::{Duration, Instant},
 };
 
 static TRANSPORT: OnceLock<Transport> = OnceLock::new();
+
+// Estimate lookups must not initialize the transport, acquire its IPC lock,
+// or refresh credentials. Clone only the index, never the response.
+pub(crate) fn cached_model_windows() -> CatalogWindows {
+    TRANSPORT
+        .get()
+        .and_then(Transport::cached_windows)
+        .unwrap_or_default()
+}
 
 // Match verifyBaseline in scripts/pi-baseline.mjs. Packaged runtimes verify
 // their bundled manifest in Node; don't wait for the host Git probe/download
@@ -195,13 +205,19 @@ impl Worker for Bridge {
     }
 }
 
+struct CachedCatalog {
+    // Picker preferences affect the wire response, not model capacities.
+    response: Option<Arc<Value>>,
+    windows: CatalogWindows,
+}
+
 struct Transport {
     active: Mutex<Option<Bridge>>,
     // Provider/model discovery is read-only and is shared by startup,
     // Settings and the composer. Keep the last accepted result in the
     // backend too, so a second Settings opening does not re-enter the
     // single Provider/Auth IPC bridge while it is warming up.
-    catalog_cache: Mutex<Option<Value>>,
+    catalog_cache: Mutex<Option<CachedCatalog>>,
     catalog_singleflight: Mutex<()>,
     catalog_generation: AtomicU64,
     stopped: AtomicBool,
@@ -229,10 +245,50 @@ impl Transport {
         }
     }
 
-    fn store_catalog_cache(&self, expected_generation: u64, value: Value) {
+    fn accept_result(&self, operation: &str, generation: u64, result: &Value) {
+        let complete = result["status"] == "complete";
+        if operation == "catalog" {
+            self.store_catalog_cache(generation, result.clone());
+        } else if operation == "logout"
+            || (complete && matches!(operation, "login" | "poll" | "respond" | "cancel"))
+        {
+            self.invalidate_catalog_cache();
+        } else if operation == "set_model_visibility"
+            || (operation == "extension_command" && complete)
+        {
+            // Picker edits and extension commands can change preferences,
+            // but a completed command is not a completed login. Reload the
+            // picker on its next read without losing online-only estimates.
+            if let Ok(mut cache) = self.catalog_cache.lock() {
+                if let Some(catalog) = cache.as_mut() {
+                    catalog.response = None;
+                }
+            }
+        }
+    }
+
+    fn cached_windows(&self) -> Option<CatalogWindows> {
+        Some(self.catalog_cache.lock().ok()?.as_ref()?.windows.clone())
+    }
+
+    fn cached_response(&self) -> Option<Value> {
+        if self.stopped.load(Ordering::SeqCst) {
+            return None;
+        }
+        // Copy the potentially large wire response outside the lock shared
+        // with snapshot readers.
+        let response = self.catalog_cache.lock().ok()?.as_ref()?.response.clone()?;
+        Some((*response).clone())
+    }
+
+    fn store_catalog_cache(&self, expected_generation: u64, response: Value) {
+        let windows = CatalogWindows::from_response(&response);
         if let Ok(mut cache) = self.catalog_cache.lock() {
             if self.catalog_generation.load(Ordering::SeqCst) == expected_generation {
-                *cache = Some(value);
+                *cache = Some(CachedCatalog {
+                    response: Some(Arc::new(response)),
+                    windows,
+                });
             }
         }
     }
@@ -262,27 +318,27 @@ impl Transport {
         body: Value,
         start: impl FnOnce() -> Result<Bridge, String>,
     ) -> Result<Value, String> {
+        let operation = body["operation"].as_str().unwrap_or_default();
         if body["version"] != 1
             || !matches!(
-                body["operation"].as_str(),
-                Some(
-                    "catalog"
-                        | "acp_settings"
-                        | "configure_acp"
-                        | "add_to_t3"
-                        | "model_visibility"
-                        | "set_model_visibility"
-                        | "login"
-                        | "poll"
-                        | "respond"
-                        | "cancel"
-                        | "logout"
-                        | "extension_command"
-                )
+                operation,
+                "catalog"
+                    | "acp_settings"
+                    | "configure_acp"
+                    | "add_to_t3"
+                    | "model_visibility"
+                    | "set_model_visibility"
+                    | "login"
+                    | "poll"
+                    | "respond"
+                    | "cancel"
+                    | "logout"
+                    | "extension_command"
             )
         {
             return Err("Invalid Provider/Auth Adapter operation".into());
         }
+        let generation = self.catalog_generation.load(Ordering::SeqCst);
         let mut active = self.active.lock().map_err(|_| "Adapter lock unavailable")?;
         if self.stopped.load(Ordering::SeqCst) {
             return Err("Provider/Auth Adapter stopped".into());
@@ -310,7 +366,13 @@ impl Transport {
                 self.stopped.load(Ordering::SeqCst)
             });
         match response {
-            Ok(value) if value.get("error").is_none() => Ok(value["result"].clone()),
+            Ok(mut value) if value.get("error").is_none() => {
+                // Publish in IPC order, before releasing active. A delayed cold
+                // read must not undo a later explicit refresh or picker edit.
+                let result = value.get_mut("result").map(Value::take).unwrap_or_default();
+                self.accept_result(operation, generation, &result);
+                Ok(result)
+            }
             Ok(_) => {
                 Err("Provider/Auth operation failed. Refresh providers or restart login.".into())
             }
@@ -340,58 +402,32 @@ impl Transport {
 }
 
 pub fn request(body: Value) -> Result<Value, String> {
-    let operation = body["operation"]
-        .as_str()
-        .unwrap_or_default()
-        .to_owned();
-    let catalog = operation == "catalog";
+    let catalog = body["operation"] == "catalog";
     let refresh = body["refresh"].as_bool().unwrap_or(false);
     let cacheable_request = body["version"].as_u64() == Some(1) && catalog && !refresh;
     let transport = TRANSPORT.get_or_init(Transport::new);
-    if cacheable_request && !transport.stopped.load(Ordering::SeqCst) {
-        if let Ok(cache) = transport.catalog_cache.lock() {
-            if let Some(value) = cache.as_ref() {
-                return Ok(value.clone());
-            }
+    // Join cold reads, then publish through the same generation check as
+    // an explicit refresh. Keep the lease through cache publication.
+    let _singleflight = if cacheable_request && !transport.stopped.load(Ordering::SeqCst) {
+        if let Some(response) = transport.cached_response() {
+            return Ok(response);
         }
-        // Singleflight cold cacheable `catalog` requests so concurrent callers
-        // wait once and share the populated cache instead of invoking Node.js
-        // repeatedly.
-        let _singleflight = transport
+        let lease = transport
             .catalog_singleflight
             .lock()
             .map_err(|_| "Catalog lock unavailable")?;
-        if !transport.stopped.load(Ordering::SeqCst) {
-            if let Ok(cache) = transport.catalog_cache.lock() {
-                if let Some(value) = cache.as_ref() {
-                    return Ok(value.clone());
-                }
-            }
+        if let Some(response) = transport.cached_response() {
+            return Ok(response);
         }
-        let catalog_generation = transport.catalog_generation.load(Ordering::SeqCst);
-        let result = transport.request(body)?;
-        transport.store_catalog_cache(catalog_generation, result.clone());
-        crate::model_window::remember_catalog(&result);
-        return Ok(result);
-    }
-    if operation == "logout" {
+        Some(lease)
+    } else {
+        None
+    };
+    if body["operation"] == "logout" {
+        // Fence an in-flight read even before logout acquires the IPC lock.
         transport.invalidate_catalog_cache();
     }
-    let catalog_generation = transport.catalog_generation.load(Ordering::SeqCst);
-    let result = transport.request(body)?;
-    if catalog {
-        transport.store_catalog_cache(catalog_generation, result.clone());
-    }
-    if operation == "logout"
-        || operation == "set_model_visibility"
-        || result["status"] == "complete"
-    {
-        transport.invalidate_catalog_cache();
-    }
-    if catalog {
-        crate::model_window::remember_catalog(&result);
-    }
-    Ok(result)
+    transport.request(body)
 }
 
 /// Import-only readiness. Does not enumerate/check credentials or call a model.
@@ -730,19 +766,66 @@ mod tests {
     }
 
     #[test]
+    fn picker_edits_and_commands_preserve_online_windows_until_credentials_change() {
+        let transport = Transport::new();
+        let generation = transport.catalog_generation.load(Ordering::SeqCst);
+        let catalog = serde_json::json!({"models": [
+            {"provider":"online", "id":"runtime-only", "contextWindow":123456}
+        ]});
+        for (operation, result) in [
+            (
+                "set_model_visibility",
+                serde_json::json!({"hiddenModels":["online/runtime-only"]}),
+            ),
+            (
+                "extension_command",
+                serde_json::json!({"status":"complete"}),
+            ),
+        ] {
+            transport.accept_result("catalog", generation, &catalog);
+            assert_eq!(transport.cached_response().as_ref(), Some(&catalog));
+            transport.accept_result(operation, generation, &result);
+            assert!(transport.cached_response().is_none(), "{operation}");
+            assert_eq!(
+                transport
+                    .cached_windows()
+                    .and_then(|index| index.estimate("online/runtime-only")),
+                Some(123456),
+                "{operation}"
+            );
+        }
+        transport.accept_result(
+            "poll",
+            generation,
+            &serde_json::json!({"status":"complete"}),
+        );
+        assert!(transport.cached_windows().is_none());
+    }
+
+    #[test]
     fn stale_in_flight_catalog_does_not_overwrite_concurrent_invalidation() {
         let transport = Transport::new();
+        let response = |window| {
+            serde_json::json!({
+                "models": [{"provider":"test", "id":"model", "contextWindow":window}]
+            })
+        };
         let before = transport.catalog_generation.load(Ordering::SeqCst);
+        transport.store_catalog_cache(before, response(100));
+        let previous_view = transport.cached_windows().unwrap();
         transport.invalidate_catalog_cache();
-        transport.store_catalog_cache(before, serde_json::json!({ "providers": ["stale"] }));
-        assert!(transport.catalog_cache.lock().unwrap().is_none());
+        transport.store_catalog_cache(before, response(200));
+        assert!(transport.cached_response().is_none());
+        assert!(transport.cached_windows().is_none());
 
         let current = transport.catalog_generation.load(Ordering::SeqCst);
-        let fresh = serde_json::json!({ "providers": ["fresh"] });
-        transport.store_catalog_cache(current, fresh.clone());
+        transport.store_catalog_cache(current, response(300));
+        transport.store_catalog_cache(before, response(400));
+        assert_eq!(transport.cached_response(), Some(response(300)));
         assert_eq!(
-            transport.catalog_cache.lock().unwrap().as_ref(),
-            Some(&fresh)
+            transport.cached_windows().unwrap().estimate("test/model"),
+            Some(300)
         );
+        assert_eq!(previous_view.estimate("test/model"), Some(100));
     }
 }

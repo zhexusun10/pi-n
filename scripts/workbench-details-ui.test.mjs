@@ -617,7 +617,8 @@ test("working indicator and footer controls follow the message stream bottom ins
           }
           result = branchStatus;
           break;
-        case "repository_status": result = { repository, valid: true, error: null, ...(body.includeBranch && { branchStatus }) }; break;
+        case "repository_status": result = { repository, valid: true, error: null, ...(body.includeBranch && { branchStatus }),
+          ...(body.includeLocalChangeCount && { localChangeCount: 7 }) }; break;
         case "detect_repository": result = repositoryInfo; break;
         case "list_plannings": result = []; break;
         case "list_files": result = { files: [] }; break;
@@ -653,7 +654,7 @@ test("working indicator and footer controls follow the message stream bottom ins
     assert.deepEqual(await card.evaluate(el => ['.proj-name-row strong', '.proj-branch-name', '.proj-branch-detail']
       .map(selector => getComputedStyle(el.querySelector(selector)).fontSize)), ['14px', '12px', '12px']);
     await card.click({ button: 'right' });
-    await menu.getByRole('status').waitFor();
+    await menu.getByRole('status').getByText('7 个文件变更', { exact: true }).waitFor();
     assert.equal(await pull.count(), 0);
     // Opening the menu must never touch the remote on its own.
     assert.deepEqual(branchOperations, ['fetch']);

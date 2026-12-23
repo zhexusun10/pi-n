@@ -221,6 +221,7 @@ const APP_ERRORS_ZH: Record<string, string> = {
   "This message is no longer queued": "这条消息已不在队列中。",
   "Pi did not start the queued message": "Pi 未能发送这条排队消息。",
   "Pi did not withdraw the queued message": "Pi 未能撤回这条排队消息。",
+  "The plan changed; reload and review it before approving": "执行计划已变更，请刷新并重新检查后再批准。",
   "Manual nodes require an existing Graph run": "只能在已有的 Compile 运行中添加节点。",
   "Wait for the published result to finish before adding a node": "请等待已发布结果的运行结束后再添加节点。",
   "Wait for publication or the active follow-up to finish before adding a node": "请等待发布或正在进行的后续任务结束后再添加节点。",
@@ -252,6 +253,10 @@ export function localizeError(error: unknown, language: Locale = locale): string
   if (language === "zh-CN") {
     const prefix = message.startsWith("Error: ") ? "Error: " : "";
     const detail = prefix ? message.slice(prefix.length) : message;
+    const branch = /^Source branch changed; restore (.+) before continuing$/.exec(detail);
+    if (branch) return prefix + `源项目的分支已变更。请切回 ${branch[1]}，然后点击「继续」。`;
+    const publication = /^Source branch changed since the workspace snapshot; restore (.+) and retry publication$/.exec(detail);
+    if (publication) return prefix + `源项目的分支已变更。请切回 ${publication[1]}，然后重试回写。`;
     return annotateProviderError(prefix + (APP_ERRORS_ZH[detail] ?? detail), language);
   }
   if (!/\p{Script=Han}/u.test(message)) return annotateProviderError(message, language);

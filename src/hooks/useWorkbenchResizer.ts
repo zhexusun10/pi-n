@@ -1,4 +1,4 @@
-import { useCallback, useLayoutEffect, useRef, useState, type PointerEvent as ReactPointerEvent, type KeyboardEvent as ReactKeyboardEvent } from "react";
+import { useCallback, useLayoutEffect, useRef, useState, type PointerEvent as ReactPointerEvent, type KeyboardEvent as ReactKeyboardEvent, type RefObject } from "react";
 import { useStableCallback } from "./useStableCallback";
 
 export const DEFAULT_SPLIT_RATIO = 0.6;
@@ -69,17 +69,20 @@ export function shouldCollapseGraphPane(pointerX: number, containerWidth: number
 /** Resize via CSS variable percentage so dragging does not trigger React re-renders, while maintaining split ratio across container resizing. */
 export function useWorkbenchResizer({
   onCollapse,
+  containerRef,
   collapsed = false,
   storageKey = SPLIT_RATIO_STORAGE_KEY,
   defaultRatio = DEFAULT_SPLIT_RATIO,
 }: {
   onCollapse?: () => void;
+  containerRef?: RefObject<HTMLDivElement | null>;
   collapsed?: boolean;
   storageKey?: string;
   defaultRatio?: number;
 } = {}) {
   const collapse = useStableCallback(() => onCollapse?.());
-  const workbenchRef = useRef<HTMLDivElement>(null);
+  const ownRef = useRef<HTMLDivElement>(null);
+  const workbenchRef = containerRef ?? ownRef;
   const [ratiosByKey, setRatiosByKey] = useState<Record<string, number>>(() => ({
     [storageKey]: getStoredRatio(undefined, storageKey, defaultRatio),
   }));
@@ -100,7 +103,7 @@ export function useWorkbenchResizer({
       workbenchRef.current.style.setProperty("--workbench-split-ratio", String(splitRatio));
       workbenchRef.current.style.setProperty("--workbench-left-width", `${splitRatio * 100}%`);
     }
-  }, [storageKey, splitRatio]);
+  }, [storageKey, splitRatio, workbenchRef]);
 
   useLayoutEffect(() => () => removeDragListenersRef.current?.(), []);
 
@@ -108,7 +111,7 @@ export function useWorkbenchResizer({
     currentRatioRef.current = ratio;
     workbenchRef.current?.style.setProperty("--workbench-split-ratio", String(ratio));
     workbenchRef.current?.style.setProperty("--workbench-left-width", `${ratio * 100}%`);
-  }, []);
+  }, [workbenchRef]);
 
   // Restore the pre-drag split only after the full-width class has committed.
   // Restoring it while the drag is still visible makes the divider jump back
@@ -171,7 +174,7 @@ export function useWorkbenchResizer({
     window.addEventListener("pointerup", onPointerUp);
     window.addEventListener("pointercancel", onPointerCancel);
     window.addEventListener("blur", onBlur);
-  }, [applyRatio, collapse, onCollapse, storageKey]);
+  }, [applyRatio, collapse, onCollapse, storageKey, workbenchRef]);
 
   const handleResizeKeyDown = useCallback((event: ReactKeyboardEvent) => {
     const width = workbenchRef.current?.getBoundingClientRect().width;
@@ -190,7 +193,7 @@ export function useWorkbenchResizer({
     applyRatio(next);
     setRatiosByKey(prev => ({ ...prev, [storageKey]: next }));
     persistRatio(next, undefined, storageKey);
-  }, [applyRatio, collapse, onCollapse, storageKey]);
+  }, [applyRatio, collapse, onCollapse, storageKey, workbenchRef]);
 
   const handleResetResizer = useCallback(() => {
     currentRatioRef.current = defaultRatio;
@@ -200,7 +203,7 @@ export function useWorkbenchResizer({
       workbenchRef.current.style.setProperty("--workbench-left-width", `${defaultRatio * 100}%`);
     }
     persistRatio(defaultRatio, undefined, storageKey);
-  }, [defaultRatio, storageKey]);
+  }, [defaultRatio, storageKey, workbenchRef]);
 
   return {
     workbenchRef,

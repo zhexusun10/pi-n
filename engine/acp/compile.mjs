@@ -4,10 +4,8 @@ import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { root } from '../../scripts/pi-baseline.mjs';
 import { resolveAgentDir } from '../agent-dir.mjs';
-import { getHostSessionManager } from '../pi-history-compat.ts';
+import { openAcpTranscriptWriter } from '../pi-history-compat.ts';
 import { cleanEnvironment } from './pi-rpc.mjs';
-
-const SessionManager = await getHostSessionManager();
 
 function executable() {
   const name = process.platform === 'win32' ? 'pi-n.exe' : 'pi-n';
@@ -22,15 +20,14 @@ function executable() {
 
 // This JSONL is a display projection only. Runtime owns Planner context, graph
 // history, and all worker sessions in its own per-conversation store.
-function transcript(session, { message, images }, piNAcpMessageId) {
+async function transcript(session, { message, images }, piNAcpMessageId) {
   const { plannerDirectory, plannerFile, cwd, id } = session.options;
   mkdirSync(plannerDirectory, { recursive: true, mode: 0o700 });
-  const history = plannerFile ? SessionManager.open(plannerFile, plannerDirectory)
-    : SessionManager.create(cwd, plannerDirectory, { id });
+  const history = await openAcpTranscriptWriter(plannerFile, { cwd, id, directory: plannerDirectory });
   history.appendModelChange(session.model.provider, session.model.id);
   history.appendThinkingLevelChange(session.thinking);
   history.appendMessage({ role: 'user', content: [{ type: 'text', text: message }, ...images], timestamp: Date.now(), piNAcpMessageId });
-  session.options.plannerFile = history.getSessionFile();
+  session.options.plannerFile = history.file;
   return history;
 }
 
@@ -67,7 +64,7 @@ export async function runCompile(session, input, turn, trustProject) {
       if (signal.aborted) continue;
       const event = JSON.parse(line);
       if (event.type === 'error') throw new Error(event.error);
-      if (event.type === 'started') history = transcript(session, input, turn.userMessageId);
+      if (event.type === 'started') history = await transcript(session, input, turn.userMessageId);
       if (event.type === 'complete') complete = true;
       if (!history || !['message_start', 'message_update', 'message_end'].includes(event.type)) continue;
       if (event.type === 'message_end') {

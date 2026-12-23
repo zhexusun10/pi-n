@@ -334,7 +334,7 @@ impl Runtime {
         })
     }
 
-    fn edit_users(&self, delivery: &Execution, end: Option<usize>) -> Result<Vec<ExecutionUser>, String> {
+    pub(in crate::runtime) fn edit_users(&self, delivery: &Execution, end: Option<usize>) -> Result<Vec<ExecutionUser>, String> {
         // Never scan past an earlier cut, even to disambiguate equal turns.
         // The in-memory preview is evidence only when it is the whole log.
         let run = &self.state.run_id;

@@ -65,16 +65,41 @@ pub fn filter_display_ignored(summary: FileChangeSummary, state: &Snapshot) -> F
         .with_incomplete(summary.incomplete)
 }
 
+/// Match the sidebar before paging: pin the main README and CHANGELOG,
+/// then their nested or localized versions, then other Markdown files.
+pub(super) fn document_priority(path: &str) -> u8 {
+    let name = path.rsplit('/').next().unwrap_or(path);
+    let (stem, ext) = name.rsplit_once('.').unwrap_or((name, ""));
+    if stem != name
+        && !["md", "markdown", "mdx"]
+            .iter()
+            .any(|e| ext.eq_ignore_ascii_case(e))
+    {
+        return 5;
+    }
+    let base = stem.split('.').next().unwrap_or(stem);
+    let offset = if path != name || base != stem { 2 } else { 0 };
+    if base.eq_ignore_ascii_case("readme") {
+        offset
+    } else if base.eq_ignore_ascii_case("changelog") {
+        offset + 1
+    } else if stem != name {
+        4
+    } else {
+        5
+    }
+}
+
+/// Local Git groups and Run pages share the same order. A status or line
+/// count update must not move a path across the page boundary.
+pub(super) fn sort_review_files(files: &mut [FileChangeItem]) {
+    files.sort_unstable_by(|a, b| a.path.cmp(&b.path));
+    files.sort_by_cached_key(|item| document_priority(&item.path));
+}
+
 /// Independent reads with different order versions cannot be joined by offset.
 pub(crate) fn rank_summary_files(files: &mut [FileChangeItem]) -> String {
-    files.sort_unstable_by(|first, second| {
-        let lead = |item: &FileChangeItem| matches!(item.status.as_str(), "added" | "deleted");
-        let changed = |item: &FileChangeItem| item.additions + item.deletions;
-        lead(second)
-            .cmp(&lead(first))
-            .then_with(|| changed(second).cmp(&changed(first)))
-            .then_with(|| first.path.cmp(&second.path))
-    });
+    sort_review_files(files);
     let mut order = DefaultHasher::new();
     for item in files {
         item.path.hash(&mut order);
@@ -83,10 +108,8 @@ pub(crate) fn rank_summary_files(files: &mut [FileChangeItem]) -> String {
 }
 
 pub fn cap_summary_files(mut summary: FileChangeSummary, limit: usize) -> FileChangeSummary {
-    if summary.files.len() > limit {
-        rank_summary_files(&mut summary.files);
-        summary.files.truncate(limit);
-    }
+    sort_review_files(&mut summary.files);
+    summary.files.truncate(limit);
     summary
 }
 
@@ -161,4 +184,31 @@ pub fn refresh_live_content_versions(summary: &mut FileChangeSummary, state: &Sn
             );
         }
     }
+}
+
+#[test]
+fn run_reviews_prioritize_documents_before_the_page_cutoff() {
+    let mut files = [
+        "z.rs",
+        "a.rs",
+        "docs/guide.mdx",
+        "z.markdown",
+        "README.MD",
+        "CHANGELOG.md",
+    ]
+    .map(|path| super::path_change_item(path.into(), None, "modified", "", ""));
+    files[0].status = "added".into();
+    files[0].additions = 100;
+    rank_summary_files(&mut files);
+    assert_eq!(
+        files.map(|item| item.path),
+        [
+            "README.MD",
+            "CHANGELOG.md",
+            "docs/guide.mdx",
+            "z.markdown",
+            "a.rs",
+            "z.rs"
+        ]
+    );
 }

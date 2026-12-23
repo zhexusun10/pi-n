@@ -1,7 +1,9 @@
 //! Bind a node's model input independently of its physical workspace. The
 //! worker and the durable Started transaction must receive the same turn.
-use super::plan::InputPlan;
+use super::plan::{InputPlan, SessionPlan};
 use super::*;
+use crate::session_branch;
+use std::io::Seek;
 
 pub(super) enum InputSource {
     /// A previous dispatch claimed these messages but never delivered them.
@@ -28,6 +30,88 @@ pub(super) struct BoundInput {
 }
 
 impl Runtime {
+    fn input_session(&self, execution: &Execution) -> Result<Option<session_branch::Session>, String> {
+        let directory = self.node_session_directory(execution)?;
+        let session = session_branch::find_session_file(&directory, &execution.session_id)?;
+        if let Some((_, _, header)) = &session {
+            session_branch::validate_node_binding(header, &self.state.run_id, execution)?;
+        }
+        Ok(session)
+    }
+
+    fn session_body_bytes(&self, execution: &Execution) -> Option<u64> {
+        let (_, mut reader, _) = self.input_session(execution).ok()??;
+        let size = reader.get_ref().metadata().ok()?.len();
+        size.checked_sub(reader.stream_position().ok()?)
+    }
+
+    /// Prepared seals files, not the prompt. A user entry can be durable
+    /// before the first output flush. Only a proven empty suffix permits replay.
+    pub(super) fn prepared_input_unread(&self, execution: &Execution) -> Result<bool, String> {
+        let mut prepared = false;
+        let cursor = self.state.events.iter().rev().find_map(|event| match &event.kind {
+            EventKind::Prepared { execution_id, .. } if execution_id == &execution.id => {
+                prepared = true;
+                None
+            }
+            EventKind::NodeInputBound { execution_id, session_bytes, .. }
+                if execution_id == &execution.id => Some(*session_bytes),
+            _ => None,
+        });
+        // A Continue has no prompt. A preparation-only failure has a
+        // separate recovery path that doesn't require opening a session.
+        let Some(cursor) = cursor.filter(|_| prepared) else {
+            return Ok(false);
+        };
+        if self.execution_has_session_activity(execution) {
+            return Ok(false);
+        }
+        self.input_delivered(execution, cursor)
+            .map(|delivered| !delivered)
+            .map_err(|error| format!("Cannot verify Pi input delivery for {}: {error}", execution.node))
+    }
+
+    fn input_delivered(&self, execution: &Execution, cursor: Option<u64>) -> Result<bool, String> {
+        let Some((_, reader, header)) = self.input_session(execution)? else {
+            // A fork can stop before its file exists, but a lost writer with
+            // prior activity must never become a new conversation.
+            if self.state.node_session_origin(execution).id == execution.id
+                || !self.node_session_has_activity(execution)
+            {
+                return Ok(false);
+            }
+            return Err("Missing Pi session with previous activity".into());
+        };
+        if let Some(cursor) = cursor {
+            return session_branch::input_delivered(reader, cursor);
+        }
+
+        // Upgrade a dispatch without a byte cursor (including a transient
+        // read error at admission). Never guess from prompt text or time alone.
+        let mut prior = Vec::new();
+        for previous in self.state.executions.iter()
+            .take_while(|e| e.id != execution.id)
+            .filter(|e| e.node == execution.node && e.session_id == execution.session_id)
+        {
+            prior.extend(self.edit_users(previous, None)?);
+        }
+        let inherited = header["piNInheritedEntries"].as_u64().unwrap_or(0);
+        session_branch::legacy_input_delivered(reader, inherited, &prior)
+    }
+
+    pub(super) fn input_was_unread(&self, execution: &Execution) -> bool {
+        self.state.events.iter().rev().any(|event| matches!(&event.kind,
+            EventKind::Failed { execution_id: Some(id), error, .. }
+                if id == &execution.id && error.input_pending))
+    }
+
+    pub(super) fn empty_opening_session(&self, execution: &Execution) -> bool {
+        self.input_was_unread(execution)
+            && self.input_session(execution).is_ok_and(|session| {
+                session.is_some_and(|(_, reader, _)| session_branch::input_delivered(reader, 0) == Ok(false))
+            })
+    }
+
     pub(super) fn bind_node_input(
         &self,
         node: &Node,
@@ -142,15 +226,26 @@ impl Runtime {
 impl BoundInput {
     pub(super) fn start_events(
         &self,
-        state: &NodeState,
+        runtime: &Runtime,
         execution: &Execution,
-        fresh_restart: bool,
+        session: &SessionPlan<String, Box<Execution>>,
     ) -> (Vec<EventKind>, Option<String>) {
+        let state = &runtime.state.nodes[&execution.node];
         let mut events = Vec::new();
         let mut feedback_delivery_id = None;
         if self.mode != InputPlan::Continue {
+            // A fork copies exactly the source body but replaces its header.
+            // Do not count a previous turn (even one with identical text) as
+            // evidence that the new prompt reached Pi.
+            let session_bytes = match session {
+                SessionPlan::New => Some(0),
+                SessionPlan::Existing(_) if self.mode == InputPlan::RecoverInitial => Some(0),
+                SessionPlan::Existing(_) => runtime.session_body_bytes(execution),
+                SessionPlan::Fork(writer) => runtime.session_body_bytes(writer),
+            };
             events.push(EventKind::NodeInputBound {
                 execution_id: execution.id.clone(),
+                session_bytes,
                 literal_slash: self.literal_slash,
                 instruction: self.task.clone(),
                 images: self.images.clone(),
@@ -182,7 +277,7 @@ impl BoundInput {
                     .map(|msg| msg.sequence)
                     .collect(),
             ),
-            fresh_restart,
+            fresh_restart: matches!(session, SessionPlan::New),
         });
         (events, feedback_delivery_id)
     }

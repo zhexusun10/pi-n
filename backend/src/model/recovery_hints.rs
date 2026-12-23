@@ -147,7 +147,14 @@ impl<'a> RecoveryIndex<'a> {
             .as_ref()
             .is_some_and(|config| config.environment.is_some());
         let mut own_blocks = BTreeSet::new();
-        let mut managed_preparation = BTreeSet::new();
+        // Admission failures have no Started/Failed pair. Do not attribute
+        // them to an older attempt (which might even have completed).
+        let mut managed_preparation: BTreeSet<_> = state
+            .nodes
+            .iter()
+            .filter(|(_, node)| node.admission_blocked())
+            .map(|(name, _)| name.as_str())
+            .collect();
         for (&name, execution) in &active {
             let Some(node) = state.nodes.get(name) else {
                 continue;
@@ -155,6 +162,7 @@ impl<'a> RecoveryIndex<'a> {
             if execution.status != "failed"
                 || !matches!(node.status.as_str(), "failed" | "blocked")
                 || node.dependency_blocked()
+                || node.admission_blocked()
             {
                 continue;
             }
@@ -237,8 +245,9 @@ pub(super) fn project(state: &Snapshot) -> (bool, BTreeSet<String>) {
         .nodes
         .iter()
         .filter_map(|(name, node)| {
-            let execution = index.active.get(name.as_str())?;
-            ((node.status == "failed" && execution.status == "failed")
+            (node.admission_blocked()
+                || (node.status == "failed"
+                    && index.active.get(name.as_str()).is_some_and(|e| e.status == "failed"))
                 || index.own_blocks.contains(name.as_str()))
             .then(|| name.clone())
         })
@@ -255,11 +264,15 @@ pub(super) fn project(state: &Snapshot) -> (bool, BTreeSet<String>) {
     let nodes = candidates
         .into_iter()
         .filter(|name| {
-            let previous = index.active[name.as_str()];
+            let node = &state.nodes[name];
+            let previous = index.active.get(name.as_str()).filter(|_| !node.admission_blocked());
             !index.running.contains(name.as_str())
                 && (!index.blocked_dependencies.contains(name.as_str())
-                    || state.is_standalone(previous))
-                && (!publishing || state.retry_during_publication(previous))
+                    || previous.map_or_else(
+                        || node.pending_intent() == TurnIntent::Standalone,
+                        |e| state.is_standalone(e),
+                    ))
+                && (!publishing || previous.is_some_and(|e| state.retry_during_publication(e)))
                 && !mergers.iter().any(|merger| {
                     (!dag && state.isolated_workspaces != Some(true))
                         || merger.node == format!("merge:{name}")

@@ -1940,6 +1940,7 @@ if (input.trim() === "Resolve merge conflicts") {
     let msg_seqs: Vec<i64> = rt.state.nodes["join"].pending_messages.iter().map(|m| m.sequence).collect();
     rt.emit_outputs(vec![
         EventKind::NodeInputBound {
+            session_bytes: None,
             literal_slash: false,
             execution_id: exec2_id.clone(),
             instruction: "Add structured logging".into(),

@@ -2088,6 +2088,61 @@ fn dag_turn_private_node_with_only_shared_parents_uses_the_frozen_baseline() {
 
 #[cfg(feature = "fixture")]
 #[test]
+fn compile_audit_retry_transient_admission_error() {
+    let mut plan = graph(&["A", "B"], &[("A", "B", false)]);
+    for node in &mut plan.nodes {
+        node.isolated_workspace = Some(true);
+    }
+    let (_temp, _source, mut rt) = setup(plan, state_policy(), "");
+    rt.intervene("A", "keep this").unwrap();
+    // Simulate temporarily inaccessible environment metadata without relying
+    // on the test user's file permissions. No execution has claimed the input.
+    let launch = &rt.state.environment_baseline.as_ref().unwrap().launch_ref;
+    let file = rt.root.join("environments").join(&rt.state.run_id)
+        .join("launches").join(format!("{launch}.json"));
+    let saved = fs::read(&file).unwrap();
+    fs::remove_file(&file).unwrap();
+    assert!(rt.jobs().unwrap().is_empty());
+    assert!(rt.state.nodes["A"].admission_blocked());
+    assert!(rt.state.nodes["B"].dependency_blocked());
+    // An older Blocked event only carried the environment error. Require
+    // the matching batch, not just the error kind, to restore authority.
+    for include_batch in [true, false] {
+        let mut legacy = Snapshot::default();
+        for mut event in rt.state.events.clone() {
+            match &mut event.kind {
+                EventKind::ExecutionBatchStarted { .. } if !include_batch => continue,
+                EventKind::Blocked { node, error } if node == "A" => {
+                    *error = ExecutionFailure::new(FailureKind::Unknown, error.as_str());
+                }
+                _ => {}
+            }
+            apply(&mut legacy, &event);
+        }
+        assert_eq!(legacy.can_resume_node("A"), include_batch);
+        assert!(!legacy.can_resume_node("B"));
+    }
+    let root = rt.root.clone();
+    drop(rt);
+    let mut rt = Runtime::open(&root).unwrap();
+    assert!(rt.state.executions.is_empty());
+    assert!(rt.state.can_resume());
+    assert!(rt.state.can_resume_node("A"));
+    assert!(!rt.state.can_resume_node("B"));
+    rt.resume_node("A").unwrap();
+    assert_eq!(rt.state.nodes["B"].status, "waiting");
+    assert!(rt.jobs().unwrap().is_empty(), "admission still checks the input");
+    fs::write(file, saved).unwrap();
+    rt.pause(false).unwrap();
+    let next = rt.jobs().unwrap();
+    assert_eq!(next.len(), 1);
+    assert_eq!(next[0].execution.node, "A");
+    assert_eq!(next[0].task, "A\n\nkeep this");
+    assert!(!next[0].continuation);
+}
+
+#[cfg(feature = "fixture")]
+#[test]
 fn dag_blocked_private_admission_releases_the_slot_for_a_shared_consumer() {
     let mut plan = graph(
         &["A", "fixed", "reader", "after"],

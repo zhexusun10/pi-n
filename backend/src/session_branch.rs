@@ -17,7 +17,7 @@ mod lineage;
 use edit_tree::{EditTree, SessionPin};
 #[cfg(not(feature = "fixture"))]
 pub(crate) use edit_tree::{session_stamp, SessionStamp};
-pub(crate) use edit_tree::{read_session_entry, verify_edit_retry, verify_edited_session, writer_seal};
+pub(crate) use edit_tree::{legacy_input_delivered, read_session_entry, verify_edit_retry, verify_edited_session, writer_seal};
 pub(crate) use files::find_session_path;
 pub(crate) use lineage::prepare_execution_user_branch;
 
@@ -200,6 +200,59 @@ fn read_session_header(
     Ok((header, first))
 }
 
+/// Inspect only entries after the dispatch boundary, not the inherited
+/// prefix (whose header is rewritten on a fork). Never interpret a damaged
+/// or truncated session as proof that sending the prompt again is safe.
+pub(crate) fn input_delivered(
+    mut reader: std::io::BufReader<fs::File>,
+    cursor: u64,
+) -> Result<bool, String> {
+    use std::io::{BufRead, Read, Seek, SeekFrom};
+    let start = reader.stream_position().map_err(|e| e.to_string())?;
+    let offset = start.checked_add(cursor).ok_or("Invalid Pi input boundary")?;
+    let size = reader.get_ref().metadata().map_err(|e| e.to_string())?.len();
+    if size < offset {
+        return Err("Pi session truncated before the input boundary".into());
+    }
+    if size == offset {
+        return Ok(false);
+    }
+    reader.seek(SeekFrom::Start(offset - 1)).map_err(|e| e.to_string())?;
+    let mut last = [0];
+    reader.read_exact(&mut last).map_err(|e| e.to_string())?;
+    if last != *b"\n" {
+        return Err("Invalid Pi input boundary".into());
+    }
+    // Extensions can append metadata larger than the startup log preview.
+    // Read one record at a time and stop at the first user turn.
+    let mut line = String::new();
+    loop {
+        line.clear();
+        if reader.read_line(&mut line).map_err(|e| e.to_string())? == 0 {
+            return Ok(false);
+        }
+        if !line.ends_with('\n') {
+            return Err("Incomplete Pi session entry".into());
+        }
+        let entry: Value = serde_json::from_str(&line).map_err(|e| e.to_string())?;
+        if entry["type"] == "message" && entry["message"]["role"] == "user" {
+            return Ok(true);
+        }
+        if !startup_metadata(&entry) {
+            return Err("Unexpected Pi activity after the input boundary".into());
+        }
+    }
+}
+
+pub(crate) fn startup_metadata(entry: &Value) -> bool {
+    match entry["type"].as_str() {
+        Some("model_change" | "thinking_level_change" | "session_info") => true,
+        Some("custom") => entry["customType"] != "pi-n-edit",
+        Some("message") => entry["message"]["role"] == "system",
+        _ => false,
+    }
+}
+
 /// An edit selects a new leaf in an otherwise populated session. A retry
 /// can resend its bound input only if that cut is still the tip, allowing
 /// startup metadata but no persisted user or model activity after the cut.
@@ -230,8 +283,7 @@ pub(crate) fn edit_awaits_input(directory: &Path, session_id: &str) -> bool {
             Some("custom") if entry["customType"] == "pi-n-edit" => {
                 return entry["data"]["fromId"].is_string() && entry["id"].is_string();
             }
-            Some("model_change" | "thinking_level_change" | "session_info" | "custom") => {}
-            Some("message") if entry["message"]["role"] == "system" => {}
+            _ if startup_metadata(&entry) => {}
             _ => return false,
         }
     }

@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import { ChevronRight, FileDiff, Loader2, X } from "lucide-react";
 import { t } from "../../i18n";
 import { fileApi } from "../../services/backend/files";
+import { FILE_CHANGES_PAGE_SIZE } from "../../services/fileChanges";
 import type { FileChangeItem, FileChangeSummary, FileDiffResult } from "../../types";
 import { edgeScrollbarProps } from "../ui/edgeScrollbar";
 import { ChangeDiffStats } from "./ChangeDiffStats";
@@ -92,7 +93,32 @@ export const WorkspaceChangesTrigger = React.memo(function WorkspaceChangesTrigg
   </button>;
 });
 
-export const MAX_RENDERED_FILE_CHANGES = 60;
+export const MAX_RENDERED_FILE_CHANGES = FILE_CHANGES_PAGE_SIZE;
+
+// Mirror file_changes::projection::document_priority before the render limit.
+// Keep root documents ahead of translations and per-package copies.
+function documentPriority(path: string) {
+  const name = path.slice(path.lastIndexOf("/") + 1).toLowerCase();
+  const stem = name.replace(/\.(?:md|markdown|mdx)$/, "");
+  if (stem === name && name.includes(".")) return 5;
+  const base = stem.split(".", 1)[0];
+  const variant = path.includes("/") || base !== stem;
+  if (base === "readme") return variant ? 2 : 0;
+  if (base === "changelog") return variant ? 3 : 1;
+  return stem !== name ? 4 : 5;
+}
+
+// Rust pages paths in UTF-8 byte order (Unicode scalar order). Locale
+// collation can move a newly loaded row ahead of the page already on screen.
+function comparePaths(left: string, right: string) {
+  for (let i = 0; i < left.length && i < right.length; i++) {
+    const a = left.codePointAt(i)!;
+    const b = right.codePointAt(i)!;
+    if (a !== b) return a - b;
+    if (a > 0xffff) i++;
+  }
+  return left.length - right.length;
+}
 
 interface WorkspaceChangesPaneProps {
   id: string;
@@ -138,23 +164,6 @@ export const WorkspaceChangesPane = React.memo(function WorkspaceChangesPane({
     () => JSON.stringify([runId, scopedExecutionIds ?? null]),
     [runId, scopedExecutionIds],
   );
-  const [expandedPaths, setExpandedPaths] = useState<Set<string>>(() => new Set());
-  const [visibleLimit, setVisibleLimit] = useState(MAX_RENDERED_FILE_CHANGES);
-
-  useEffect(() => {
-    setExpandedPaths(new Set());
-    setVisibleLimit(MAX_RENDERED_FILE_CHANGES);
-  }, [effectiveViewScopeKey]);
-
-  const toggleFile = useCallback((path: string) => {
-    setExpandedPaths((prev) => {
-      const next = new Set(prev);
-      if (next.has(path)) next.delete(path);
-      else next.add(path);
-      return next;
-    });
-  }, []);
-
   const loadDiff = useCallback(
     (item: FileChangeItem, signal: AbortSignal): Promise<FileDiffResult> =>
       fileApi.getFileDiff(
@@ -171,24 +180,10 @@ export const WorkspaceChangesPane = React.memo(function WorkspaceChangesPane({
     [runId, scopedExecutionIds],
   );
 
-  const orderedFiles = useMemo(
-    () => [...summary.files].sort((a, b) => a.path.localeCompare(b.path)),
-    [summary.files],
-  );
-  const visibleFiles = orderedFiles.length > visibleLimit
-    ? orderedFiles.slice(0, visibleLimit)
-    : orderedFiles;
-  const remainingCount = Math.max(0, summary.totalFiles - visibleFiles.length);
-  const canLoadMoreLocal = orderedFiles.length > visibleFiles.length;
-  const canLoadMoreRemote = !canLoadMoreLocal && remainingCount > 0 && !remoteExhausted && Boolean(onLoadMore);
-  const handleLoadMore = useCallback(() => {
-    if (canLoadMoreLocal) {
-      setVisibleLimit((current) => Math.min(orderedFiles.length, current + MAX_RENDERED_FILE_CHANGES));
-    } else if (onLoadMore) {
-      setVisibleLimit((current) => Math.max(current, orderedFiles.length + MAX_RENDERED_FILE_CHANGES));
-      onLoadMore();
-    }
-  }, [canLoadMoreLocal, onLoadMore, orderedFiles.length]);
+  const list = useFileChangeList({
+    runId, viewScopeKey: effectiveViewScopeKey, scopeKey, summary, isLoaded, loadingMore,
+    remoteExhausted, onLoadMore, onOpenFile, loadDiff, refreshVersion,
+  });
   if (preview) {
     return <WorkspaceFilePreview key={JSON.stringify(preview)} id={id} file={preview} onClose={onClose} onSelectChanges={onSelectChanges} />;
   }
@@ -199,8 +194,34 @@ export const WorkspaceChangesPane = React.memo(function WorkspaceChangesPane({
       ? t("暂无文件变更")
       : "";
 
+  const subtoolbar = (
+    <div className="changes-pane-summary" data-testid="workspace-changes-summary">
+      {fileCountLabel && <span className="changes-pane-file-count">{fileCountLabel}</span>}
+      {hasChanges && (
+        <ChangeDiffStats
+          additions={summary.totalAdditions}
+          deletions={summary.totalDeletions}
+          hideZero
+        />
+      )}
+    </div>
+  );
+  return <ChangesPaneFrame id={id} hasGraphPane={hasGraphPane} onSelectGraph={onSelectGraph}
+    title={t("文件变更")} subtoolbar={subtoolbar} onClose={onClose}>
+    {list}
+  </ChangesPaneFrame>;
+});
+
+type FrameProps = Pick<WorkspaceChangesPaneProps, "id" | "hasGraphPane" | "onSelectGraph" | "onClose"> & {
+  title: string;
+  className?: string;
+  subtoolbar: React.ReactNode;
+  children: React.ReactNode;
+};
+
+export function ChangesPaneFrame({ id, title, className, hasGraphPane, onSelectGraph, onClose, subtoolbar, children }: FrameProps) {
   return (
-    <div className="changes-pane" data-testid="workspace-changes-pane">
+    <div className={className ? `changes-pane ${className}` : "changes-pane"} data-testid="workspace-changes-pane">
       <div className="graph-toolbar changes-pane-toolbar">
         <div className="toolbar-left">
           {hasGraphPane ? (
@@ -223,13 +244,13 @@ export const WorkspaceChangesPane = React.memo(function WorkspaceChangesPane({
                 data-testid="right-pane-tab-changes"
               >
                 <FileDiff size={14} aria-hidden="true" />
-                <span>{t("文件变更")}</span>
+                <span>{title}</span>
               </button>
             </div>
           ) : (
             <div className="changes-pane-title">
               <FileDiff size={15} className="changes-pane-title-icon" aria-hidden="true" />
-              <strong>{t("文件变更")}</strong>
+              <strong>{title}</strong>
             </div>
           )}
         </div>
@@ -248,16 +269,7 @@ export const WorkspaceChangesPane = React.memo(function WorkspaceChangesPane({
       </div>
 
       <div className="changes-pane-subtoolbar">
-        <div className="changes-pane-summary" data-testid="workspace-changes-summary">
-          {fileCountLabel && <span className="changes-pane-file-count">{fileCountLabel}</span>}
-          {hasChanges && (
-            <ChangeDiffStats
-              additions={summary.totalAdditions}
-              deletions={summary.totalDeletions}
-              hideZero
-            />
-          )}
-        </div>
+        {subtoolbar}
       </div>
 
       <div
@@ -268,52 +280,106 @@ export const WorkspaceChangesPane = React.memo(function WorkspaceChangesPane({
         role="region"
         aria-label={t("文件变更列表")}
       >
-        {!isLoaded ? (
-          <div className="changes-pane-state" role="status" aria-label={t("正在读取文件变更…")}>
-            <Loader2 size={14} className="spin" aria-hidden="true" />
-          </div>
-        ) : visibleFiles.length === 0 ? (
-          <div className="changes-pane-state changes-panel-empty">
-            {t("暂无可显示的文件变更")}
-          </div>
-        ) : (
-          <div className="changes-pane-list">
-            {visibleFiles.map((item) => (
-              <ChangedFileRow
-                key={item.path}
-                runId={runId}
-                viewScopeKey={effectiveViewScopeKey}
-                scopeKey={scopeKey}
-                item={item}
-                expanded={expandedPaths.has(item.path)}
-                onToggle={toggleFile}
-                onOpenFile={onOpenFile}
-                loadDiff={loadDiff}
-                refreshVersion={refreshVersion}
-              />
-            ))}
-            {remainingCount > 0 && (
-              <div className="changes-panel-truncated" data-testid="workspace-changes-truncated">
-                {(canLoadMoreLocal || canLoadMoreRemote) && (
-                  <button
-                    type="button"
-                    className="changed-file-diff-more-btn"
-                    data-testid="workspace-changes-load-more"
-                    disabled={loadingMore}
-                    aria-busy={loadingMore}
-                    onClick={handleLoadMore}
-                  >
-                    {t("加载更多 {0} 个", Math.min(MAX_RENDERED_FILE_CHANGES, remainingCount))}
-                  </button>
-                )}
-                <span className="changes-panel-truncated-hint">
-                  {t("还有 {0} 个文件变更未显示", remainingCount)}
-                </span>
-              </div>
-            )}
-          </div>
-        )}
+        {children}
       </div>
     </div>
   );
-});
+}
+
+type ListProps = Pick<WorkspaceChangesPaneProps,
+  "summary" | "isLoaded" | "loadingMore" | "remoteExhausted" | "onLoadMore" | "onOpenFile" | "refreshVersion"> & {
+  runId?: string;
+  viewScopeKey: string;
+  scopeKey: string;
+  loadDiff: (item: FileChangeItem, signal: AbortSignal) => Promise<FileDiffResult>;
+};
+
+// Keep disclosure and paging state in the owner so a temporary preview (or
+// folding a Git group) doesn't discard which files the reader expanded.
+export function useFileChangeList({ runId, viewScopeKey, scopeKey, summary, isLoaded, loadingMore,
+  remoteExhausted, onLoadMore, onOpenFile, loadDiff, refreshVersion }: ListProps) {
+  const [expandedPaths, setExpandedPaths] = useState<Set<string>>(() => new Set());
+  const [visibleLimit, setVisibleLimit] = useState(MAX_RENDERED_FILE_CHANGES);
+
+  useEffect(() => {
+    setExpandedPaths(new Set());
+    setVisibleLimit(MAX_RENDERED_FILE_CHANGES);
+  }, [viewScopeKey]);
+
+  const toggleFile = useCallback((path: string) => {
+    setExpandedPaths((prev) => {
+      const next = new Set(prev);
+      if (next.has(path)) next.delete(path);
+      else next.add(path);
+      return next;
+    });
+  }, []);
+
+  const orderedFiles = useMemo(
+    () => summary.files
+      .map(file => ({ file, priority: documentPriority(file.path) }))
+      .sort((a, b) => a.priority - b.priority || comparePaths(a.file.path, b.file.path))
+      .map(({ file }) => file),
+    [summary.files],
+  );
+  const visibleFiles = orderedFiles.length > visibleLimit
+    ? orderedFiles.slice(0, visibleLimit)
+    : orderedFiles;
+  const remainingCount = Math.max(0, summary.totalFiles - visibleFiles.length);
+  const canLoadMoreLocal = orderedFiles.length > visibleFiles.length;
+  const canLoadMoreRemote = !canLoadMoreLocal && remainingCount > 0 && !remoteExhausted && Boolean(onLoadMore);
+  const handleLoadMore = useCallback(() => {
+    if (canLoadMoreLocal) {
+      setVisibleLimit((current) => Math.min(orderedFiles.length, current + MAX_RENDERED_FILE_CHANGES));
+    } else if (onLoadMore) {
+      setVisibleLimit((current) => Math.max(current, orderedFiles.length + MAX_RENDERED_FILE_CHANGES));
+      onLoadMore();
+    }
+  }, [canLoadMoreLocal, onLoadMore, orderedFiles.length]);
+
+  return !isLoaded ? (
+    <div className="changes-pane-state" role="status" aria-label={t("正在读取文件变更…")}>
+      <Loader2 size={14} className="spin" aria-hidden="true" />
+    </div>
+  ) : visibleFiles.length === 0 ? (
+    <div className="changes-pane-state changes-panel-empty">
+      {t("暂无可显示的文件变更")}
+    </div>
+  ) : (
+    <div className="changes-pane-list">
+      {visibleFiles.map((item) => (
+        <ChangedFileRow
+          key={item.path}
+          runId={runId}
+          viewScopeKey={viewScopeKey}
+          scopeKey={scopeKey}
+          item={item}
+          expanded={expandedPaths.has(item.path)}
+          onToggle={toggleFile}
+          onOpenFile={onOpenFile}
+          loadDiff={loadDiff}
+          refreshVersion={refreshVersion}
+        />
+      ))}
+      {remainingCount > 0 && (
+        <div className="changes-panel-truncated" data-testid="workspace-changes-truncated">
+          {(canLoadMoreLocal || canLoadMoreRemote) && (
+            <button
+              type="button"
+              className="changed-file-diff-more-btn"
+              data-testid="workspace-changes-load-more"
+              disabled={loadingMore}
+              aria-busy={loadingMore}
+              onClick={handleLoadMore}
+            >
+              {t("加载更多 {0} 个", Math.min(MAX_RENDERED_FILE_CHANGES, remainingCount))}
+            </button>
+          )}
+          <span className="changes-panel-truncated-hint">
+            {t("还有 {0} 个文件变更未显示", remainingCount)}
+          </span>
+        </div>
+      )}
+    </div>
+  );
+}

@@ -18,50 +18,35 @@ impl Runtime {
         previous: &'a Execution,
         continuation: bool,
         retry_turn: bool,
-    ) -> RetryEvidence<'a> {
+    ) -> Result<RetryEvidence<'a>, String> {
         let node = &self.state.nodes[&request.node.id];
         let mut evidence = RetryEvidence::default();
         let edit = (retry_turn && node.feedback_continuation.is_none())
             .then(|| self.retry_edit_writer(previous))
             .flatten();
         if !self.node_session_missing(previous) {
-            // Prepared seals the workspace, not delivery. An edited opening
-            // already has a session file, but its new branch can still be empty.
-            let edit_awaiting_delivery = || {
-                self.state.events.iter().rev().any(|e| matches!(&e.kind,
-                    EventKind::ConversationEdited { target, .. } if target == &previous.node))
-                    && !self.execution_has_session_activity(previous)
-                    && self.node_session_directory(previous).is_ok_and(|directory| {
-                        crate::session_branch::edit_awaits_input(&directory, &previous.session_id)
-                    })
-            };
             evidence.unstarted_bound_input = retry_turn
                 && node.feedback_continuation.is_none()
                 && node.edit_execution_id.is_none()
-                && self.state.events.iter().rev().any(|e| matches!(&e.kind,
-                    EventKind::Started { execution, fresh_restart: false, .. } if execution.id == previous.id))
-                && self.state.events.iter().rev().any(|e| matches!(&e.kind,
-                    EventKind::NodeInputBound { execution_id, .. } if execution_id == &previous.id))
-                && ((previous.pid.is_none() && self.state.execution_is_preparation_only(previous))
-                    || edit_awaiting_delivery());
+                && self.bound_input_pending(previous)?;
             // A missing or replaced marker cannot turn an undelivered
             // replacement into a Continue against an unrelated session.
             evidence.edit_retry = edit.filter(|_| !self.execution_has_session_activity(previous));
-            return evidence;
+            return Ok(evidence);
         }
 
         let same_session =
             |e: &Execution| e.node == previous.node && e.session_id == previous.session_id;
         if self.node_session_has_activity(previous) {
             evidence.edit_retry = edit;
-            return evidence;
+            return Ok(evidence);
         }
         // A failure before fork creation must retry the edited writer,
         // never the last non-superseded attempt or a blank session.
         if let Some((writer, cut)) = edit {
             evidence.edit_retry = Some((writer, cut));
             evidence.fallback_anchor = Some(writer);
-            return evidence;
+            return Ok(evidence);
         }
         if retry_turn || request.feedback_undelivered {
             evidence.fallback_anchor = self.retry_anchor(request, node);
@@ -96,9 +81,9 @@ impl Runtime {
             {
                 if id == &previous.id {
                     interrupted |= error.kind().interrupted();
-                    preparation_interrupted |= matches!(
+                    preparation_interrupted |= error.input_pending || matches!(
                         error.kind(),
-                        FailureKind::HostInterrupted | FailureKind::WorkspaceDisk
+                        FailureKind::HostInterrupted | FailureKind::WorkspaceDisk | FailureKind::ProcessInterrupted
                     );
                 }
             }
@@ -132,7 +117,35 @@ impl Runtime {
             });
         evidence.failed_before_session = restart && failed_opening;
         evidence.initial_recovery = interrupted_opening || restart;
-        evidence
+        Ok(evidence)
+    }
+
+    fn bound_input_pending(&self, previous: &Execution) -> Result<bool, String> {
+        // Recheck after settlement, including terminal events from before
+        // input_pending existed. Don't turn damaged evidence into Continue.
+        let interrupted = self.state.events.iter().rev().any(|event| matches!(&event.kind,
+            EventKind::Failed { execution_id: Some(id), error, .. }
+                if id == &previous.id && (error.input_pending || error.kind().interrupted())));
+        if interrupted && self.prepared_input_unread(previous)? {
+            return Ok(true);
+        }
+        let resumed = self.state.events.iter().rev().any(|e| matches!(&e.kind,
+            EventKind::Started { execution, fresh_restart: false, .. } if execution.id == previous.id));
+        let bound = self.state.events.iter().rev().any(|e| matches!(&e.kind,
+            EventKind::NodeInputBound { execution_id, .. } if execution_id == &previous.id));
+        if !resumed || !bound {
+            return Ok(false);
+        }
+        if previous.pid.is_none() && self.state.execution_is_preparation_only(previous) {
+            return Ok(true);
+        }
+        // Older edits have a durable cut even without a byte boundary.
+        Ok(self.state.events.iter().rev().any(|e| matches!(&e.kind,
+            EventKind::ConversationEdited { target, .. } if target == &previous.node))
+            && !self.execution_has_session_activity(previous)
+            && self.node_session_directory(previous).is_ok_and(|directory| {
+                crate::session_branch::edit_awaits_input(&directory, &previous.session_id)
+            }))
     }
 
     /// Only an uninterrupted chain of failed launches can retry a cut.

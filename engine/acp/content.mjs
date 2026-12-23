@@ -87,17 +87,9 @@ function* replayNested(cwd, message, parentId) {
 
 // Replay only the active branch, including entries before the last compaction.
 // Do not re-run commands, approvals or tools while importing a thread.
-export function* replay(cwd, { entries, leafId }) {
-  const byId = new Map(entries.map(entry => [entry.id, entry]));
-  const messages = [];
-  while (byId.has(leafId)) {
-    const entry = byId.get(leafId);
-    byId.delete(leafId);
-    if (entry.type === 'message') messages.push(entry);
-    leafId = entry.parentId;
-  }
+export function* replay(cwd, messages) {
   const calls = new Map();
-  for (const { id: entryId, message } of messages.reverse()) {
+  for (const { id: entryId, message } of messages) {
     const id = message.piNAcpMessageId ?? entryId;
     if (message.role === 'toolResult') {
       const call = calls.get(message.toolCallId);

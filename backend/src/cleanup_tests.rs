@@ -281,6 +281,7 @@ fn directory(path: &std::path::Path) {
 }
 
 const BASH_LOG: &str = "pi-bash-0123456789abcdef.log";
+const CODEMODE_LOG: &str = "pi-codemode-0123456789abcdef.log";
 
 #[test]
 fn read_image_snapshots_survive_workspace_cleanup_until_their_run_is_deleted() {
@@ -351,6 +352,7 @@ fn deletion_removes_sessions_mergers_planning_and_planner_sessions_only_for_its_
     for path in owned.iter().chain([&unrelated]) {
         directory(path);
         fs::write(path.join(BASH_LOG), "session log").unwrap();
+        fs::write(path.join(CODEMODE_LOG), "script log").unwrap();
     }
     // Neither a familiar filename nor a path in tool output conveys ownership.
     let host_log = temp.path().join(BASH_LOG);
@@ -367,6 +369,7 @@ fn deletion_removes_sessions_mergers_planning_and_planner_sessions_only_for_its_
     assert_eq!(fs::read_to_string(host_log).unwrap(), "host");
     assert_eq!(fs::read_to_string(project_log).unwrap(), "project");
     assert_eq!(fs::read_to_string(unrelated.join(BASH_LOG)).unwrap(), "session log");
+    assert_eq!(fs::read_to_string(unrelated.join(CODEMODE_LOG)).unwrap(), "script log");
     assert!(unrelated.join("nested/dependencies/file").is_file());
     assert_eq!(
         fs::read_to_string(source.join("user.txt")).unwrap(),

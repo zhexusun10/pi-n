@@ -1,4 +1,4 @@
-import { defineConfig } from "vite";
+import { defineConfig, normalizePath } from "vite";
 import react from "@vitejs/plugin-react";
 import tailwindcss from "@tailwindcss/vite";
 import { fileURLToPath, URL } from "node:url";
@@ -60,7 +60,8 @@ export default defineConfig({
       // empty module or publish an HMR update until the save has settled.
       awaitWriteFinish: { stabilityThreshold: 200, pollInterval: 20 },
       ignored: [
-        "**/backend/**",
+        // Ignore the Rust crate, not the frontend adapters in src/services/backend.
+        normalizePath(fileURLToPath(new URL("./backend", import.meta.url))) + "/**",
         "**/src-tauri/**",
         "**/target/**",
         "**/.pi-n/**",

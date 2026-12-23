@@ -304,13 +304,16 @@ pub(super) fn planning_snapshot(Request { body, service }: Request<'_>) -> ApiRe
 pub(super) fn read_repository_status(Request { body, .. }: Request<'_>) -> ApiResult<Value> {
     let repository: String = argument(&body, "repository")?;
     let mut status = repository_status(repository.clone())?;
-    if body
-        .get("includeBranch")
-        .and_then(serde_json::Value::as_bool)
-        == Some(true)
-        && status["valid"] == true
-    {
-        status["branchStatus"] = value(branch_status::read(std::path::Path::new(&repository)))?;
+    if status["valid"] == true {
+        let root = std::path::Path::new(&repository);
+        if body["includeBranch"] == true {
+            status["branchStatus"] = value(branch_status::read(root))?;
+        }
+        // Only the open workspace menu requests a worktree scan. Ordinary
+        // branch polling and pre-write binding checks remain metadata-only.
+        if body["includeLocalChangeCount"] == true {
+            status["localChangeCount"] = value(crate::file_changes::local::change_count(root)?)?;
+        }
     }
     Ok(status)
 }

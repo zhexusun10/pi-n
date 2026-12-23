@@ -128,6 +128,43 @@ pub(super) fn load(path: &Path) -> Result<View, String> {
     Ok(view)
 }
 
+/// Older Runs stored the original checkout in the immutable source view,
+/// not in the publication receipt. Never substitute the current checkout or
+/// the shadow's own HEAD. The captured HEAD must match the recorded blob.
+pub(crate) fn recorded_source_branch(source: &Path, head: &str) -> Result<Option<String>, String> {
+    let record = record_path(source, head)?;
+    let shadow = workspace::shadow_repo_dir(source)?;
+    let checked = |name: &str| {
+        crate::path_safety::real_child_path(&shadow, &record.join(name), true)?
+            .ok_or_else(|| format!("Missing source snapshot {name}"))
+    };
+    checked("view.json")?;
+    checked("checksum")?;
+    let view = load(&record)?;
+    if view.source != crate::path_identity::path_key(source) {
+        return Err("Source snapshot belongs to a different project".into());
+    }
+    let Some(entries) = view.git_entries else { return Ok(None) };
+    let Some(Entry::File { blob, .. }) = entries.get("HEAD") else {
+        return Err("Missing Git HEAD in source snapshot".into());
+    };
+    let bytes = fs::read(checked("git/HEAD")?).map_err(|e| e.to_string())?;
+    if git2::Oid::hash_object(git2::ObjectType::Blob, &bytes)
+        .map_err(|e| e.to_string())?.to_string() != *blob
+    {
+        return Err("Damaged Git HEAD in source snapshot".into());
+    }
+    let value = std::str::from_utf8(&bytes).map_err(|e| e.to_string())?.trim_end_matches(['\r', '\n']);
+    if let Some(reference) = value.strip_prefix("ref: ") {
+        if reference.starts_with("refs/") && git2::Reference::is_valid_name(reference) {
+            return Ok(Some(reference.into()));
+        }
+    } else if matches!(value.len(), 40 | 64) && value.bytes().all(|c| c.is_ascii_hexdigit()) {
+        return Ok(Some(value.into()));
+    }
+    Err("Invalid Git HEAD in source snapshot".into())
+}
+
 pub(crate) fn has_record(source: &Path, head: &str) -> bool {
     record_path(source, head).is_ok_and(|path| path.join("view.json").is_file())
 }

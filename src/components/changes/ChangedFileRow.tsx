@@ -11,7 +11,8 @@ const INITIAL_VISIBLE_DIFF_LINES = 300;
 const DIFF_LINE_PAGE_SIZE = 300;
 
 interface ChangedFileRowProps {
-  runId: string;
+  /** Live workspace rows are never stored in the Run diff cache. */
+  runId?: string;
   viewScopeKey: string;
   scopeKey: string;
   item: FileChangeItem;
@@ -215,7 +216,9 @@ export const ChangedFileRow = React.memo(function ChangedFileRow({
   loadDiff,
   refreshVersion,
 }: ChangedFileRowProps) {
-  const meta = STATUS_META[item.status] ?? STATUS_META.modified;
+  const meta = item.source === "untracked"
+    ? { letter: "U", label: () => t("未跟踪") }
+    : STATUS_META[item.status] ?? STATUS_META.modified;
   const slash = item.path.lastIndexOf("/");
   const directory = slash >= 0 ? item.path.slice(0, slash + 1) : "";
   const name = slash >= 0 ? item.path.slice(slash + 1) : item.path;
@@ -234,7 +237,7 @@ export const ChangedFileRow = React.memo(function ChangedFileRow({
     data?: FileDiffResult;
     error?: string;
   }>(() => {
-    const cached = getCachedFileDiff(cacheKey);
+    const cached = runId && getCachedFileDiff(cacheKey);
     return cached ? { status: "loaded", viewScopeKey, data: cached } : { status: "idle", viewScopeKey };
   });
   const [retryCount, setRetryCount] = useState(0);
@@ -273,7 +276,7 @@ export const ChangedFileRow = React.memo(function ChangedFileRow({
     if (!expanded) return;
     const bypassCache = completed || retryBypassKeyRef.current === cacheKey;
     retryBypassKeyRef.current = null;
-    if (!bypassCache) {
+    if (runId && !bypassCache) {
       const cached = getCachedFileDiff(cacheKey);
       if (cached) {
         setDiffState({ status: "loaded", viewScopeKey, data: cached });
@@ -296,7 +299,7 @@ export const ChangedFileRow = React.memo(function ChangedFileRow({
       .then((result) => {
         if (abort.signal.aborted) return;
         // Avoid pinning an empty diff while a file edit is still in flight.
-        if (!item.isRunning || result.binary || result.lines.length > 0) {
+        if (runId && (!item.isRunning || result.binary || result.lines.length > 0)) {
           cacheFileDiff(cacheKey, runId, result);
         }
         setDiffState({ status: "loaded", viewScopeKey, data: result });

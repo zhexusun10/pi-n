@@ -363,10 +363,24 @@ impl Runtime {
             // Only applied verdicts contribute inputs. DAGs consume the
             // sealed commits; legacy batches publish before every repair.
             let bind_inputs = !self.batch_workspaces() || self.state.planner_workspaces();
+            let scope = downstream(&self.state.graph, &pending.to);
+            // A late session append can win after the worker settled. Commit
+            // that observation with invalidation so replay never reads files
+            // and cannot both inherit and enqueue the same user turn.
+            for name in &scope {
+                if name == &pending.to || self.state.nodes[name].feedback_claims.is_empty() {
+                    continue;
+                }
+                if let Some(attempt) = self.state.latest_attempt(name) {
+                    if self.input_was_unread(attempt) && !self.prepared_input_unread(attempt)? {
+                        events.push(EventKind::NodeInputDelivered {
+                            execution_id: attempt.id.clone(),
+                        });
+                    }
+                }
+            }
             events.push(EventKind::Invalidated {
-                nodes: downstream(&self.state.graph, &pending.to)
-                    .into_iter()
-                    .collect(),
+                nodes: scope.into_iter().collect(),
                 target: pending.to.clone(),
                 instruction: instructions.join("\n\n"),
                 literal_slash: false,
@@ -430,6 +444,13 @@ impl Runtime {
             })
             .flat_map(|edge| downstream(&self.state.graph, &edge.to))
             .collect()
+    }
+
+    pub(super) fn feedback_interrupts(&self, node: &str) -> bool {
+        self.state.pending_feedback.iter().any(|pending| {
+            !pending.accepted && self.feedback_request_is_current(pending)
+                && self.feedback_scope(&pending.from).contains(node)
+        })
     }
 
     fn scope_has_running(&self, scope: &BTreeSet<String>) -> bool {

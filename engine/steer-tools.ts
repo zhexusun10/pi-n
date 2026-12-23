@@ -9,6 +9,7 @@ type Snapshot = () => NestedToolCalls | undefined;
 export interface Handoff {
   readonly binding: CallBinding;
   readonly steered: boolean;
+  readonly liveBashOutput?: boolean;
   readonly snapshot?: Snapshot;
   promote(): Finalize;
 }
@@ -25,7 +26,8 @@ export interface SteerExecution {
 /** One admission per model invocation. Pi's before/after hooks share the
  * original tool call; the tool executor can resolve only its current dispatch
  * slot. Neither input objects nor a provider's reusable ID are lifecycle keys. */
-export function bindSteerTools(agent: AgentSession['agent'], { lookup, promote }: SteerExecution) {
+export function bindSteerTools(agent: AgentSession['agent'], { lookup, promote }: SteerExecution,
+  runner: AgentSession['extensionRunner']) {
   const before = agent.beforeToolCall;
   const prepared = new WeakMap<CallBinding, { loop: object; context: Prepared }>();
   let generating = false;
@@ -74,13 +76,22 @@ export function bindSteerTools(agent: AgentSession['agent'], { lookup, promote }
       const slot = prepared.get(binding);
       if (!slot || slot.loop !== lookup.dispatch() || slot.context.toolCall.name !== name) return;
       prepared.delete(binding);
-      const steered = !!targets && someUnreadSteer(agent, message => {
-        const target = targets?.get(message);
-        return target === 'reply' || !!target?.has(binding);
-      });
       // Only the successful claim receives this call's continuing recorder.
       const snapshot = name === 'codemode' ? lookup.snapshot(binding) : undefined;
-      return { binding, steered, snapshot, promote: () => promote(binding, slot.context) };
+      return {
+        binding, snapshot,
+        // A raw stream cannot be recalled after a result handler redacts it.
+        liveBashOutput: !runner.hasHandlers('tool_result'),
+        // A script can outlive a withdrawal during its launch window. Check
+        // the original targets at handoff, not just when the call was claimed.
+        get steered() {
+          return !!targets && someUnreadSteer(agent, message => {
+            const target = targets?.get(message);
+            return target === 'reply' || !!target?.has(binding);
+          });
+        },
+        promote: () => promote(binding, slot.context),
+      };
     },
   };
 }

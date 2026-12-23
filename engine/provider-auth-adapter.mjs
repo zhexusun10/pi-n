@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { readModelVisibility, saveModelVisibility } from './model-visibility.mjs';
+import { modelContextWindow } from './model-context.mjs';
 import { KNOWN_PROVIDER_ENV_VARS, resolveAgentDir } from './agent-dir.mjs';
 
 // Credentials are emitted verbatim as HTTP header values. Non-ASCII input can
@@ -46,7 +47,7 @@ function purgeEnvVarsForProvider(providerId) {
 // refresh are owned by the injected upstream ModelRuntime, never by Pi^n.
 export class ProviderAuthAdapter {
   /**
-   * @param {typeof import('./pi-provider-compat.ts').createPiNModelRuntime} createRuntime
+   * @param {typeof import('./pi-provider-compat.ts').createProviderRuntime} createRuntime
    * @param {{timeoutMs?: number, retentionMs?: number,
    *   getDeviceId?: typeof import('./pi-provider-compat.ts').getProviderDeviceId,
    *   getThinkingCapabilities?: typeof import('./pi-provider-compat.ts').getModelThinkingCapabilities}} [options]
@@ -125,7 +126,7 @@ export class ProviderAuthAdapter {
         id: m.id,
         name: m.name,
         api: m.api,
-        contextWindow: m.contextWindow,
+        contextWindow: modelContextWindow(m),
         ...this.getThinkingCapabilities(m),
         available: available.has(`${m.provider}/${m.id}`),
         hidden: hidden.has(`${m.provider}/${m.id}`)

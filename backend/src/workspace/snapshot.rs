@@ -9,6 +9,46 @@ use super::{
 use crate::{source_capture, source_error::SourceError};
 use std::path::Path;
 
+pub(crate) struct RunSource {
+    pub head: String,
+    pub branch: Option<String>,
+}
+
+/// Capture the checkout identity under the same source lock as the tree.
+/// A different branch can have the very same commit and working files.
+pub(crate) fn collect_run_source(
+    repository: &Path,
+    exclusions: &[String],
+    fresh: bool,
+    legacy_snapshot: Option<&str>,
+) -> Result<RunSource, SourceError> {
+    let checkout = || -> Result<Option<String>, String> {
+        if !fresh || !is_standard_git(repository) {
+            return Ok(None);
+        }
+        let branch = super::source_branch(repository)?;
+        if branch == "HEAD" {
+            return git(repository, &["rev-parse", "--verify", "HEAD"]).map(Some);
+        }
+        Ok(Some(branch))
+    };
+    let branch = checkout()?;
+    // An upgraded Run may refresh before its first publication retry. Do
+    // not bind that refresh to whatever branch happens to be active now.
+    if let Some(previous) = legacy_snapshot.filter(|_| fresh) {
+        if let Some(expected) = super::legacy_source_branch(repository, previous)? {
+            if branch.as_ref() != Some(&expected) {
+                return Err(format!("Source branch changed; restore {expected} before continuing").into());
+            }
+        }
+    }
+    let head = collect_source_snapshot(repository, exclusions, fresh)?;
+    if checkout()? != branch {
+        return Err(SourceError::Changed("Source branch changed while capturing the workspace".into()));
+    }
+    Ok(RunSource { head, branch })
+}
+
 /// Collect a new input before the first private batch, or reuse the
 /// existing shadow. Callers serialize this work with the per-source lock
 /// outside the Run lock.

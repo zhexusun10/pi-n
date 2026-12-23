@@ -1,7 +1,11 @@
 import assert from 'node:assert/strict';
-import { rmSync } from 'node:fs';
+import { randomBytes } from 'node:crypto';
+import { existsSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { test } from 'node:test';
 import { ForegroundJobs, type CompletedOutput } from '../engine/foreground-jobs.ts';
+import { SteerLog } from '../engine/bash-capture.ts';
 import { ToolLifecycle } from '../engine/tool-lifecycle.ts';
 import { executionFacts, resolveResult } from '../engine/tool-outcome.ts';
 import type { AgentToolResult } from '../engine/pi-compat.ts';
@@ -87,6 +91,7 @@ for (const [kind, output] of [
   await started.promise;
   t.mock.timers.tick(500);
   const path = (await launch).details.fullOutputPath;
+  assert.ok(path, 'explicit Bash launches include a log path');
   t.after(() => rmSync(path, { force: true }));
   release.resolve();
   const { message, result } = await delivered.promise;
@@ -99,6 +104,133 @@ for (const [kind, output] of [
   assert.ok(message.includes(status));
   assert.ok(message.includes('END_OF_COMMAND'));
   assert.equal(message.split('[Output truncated; showing tail]').length - 1, 1);
+});
+
+for (const replaced of [false, true]) test(`a lost live Bash log is not advertised at completion (replaced: ${replaced})`, async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const started = Promise.withResolvers<void>(), finish = Promise.withResolvers<void>();
+  const delivered = Promise.withResolvers<{ message: string; result: CompletedOutput }>();
+  const jobs = new ForegroundJobs(() => {}, (_, message, result) => delivered.resolve({ message, result }));
+  t.after(async () => { finish.resolve(); await jobs.shutdown(); });
+  const launch = jobs.startBash({ toolCallId: 'gone' }, [{ command: 'fixture' }, undefined, async (_, write) => {
+    started.resolve();
+    await finish.promise;
+    write(Buffer.from((replaced ? '&'.repeat(6_000) : '') + 'command output'));
+    return { content: [], details: undefined, structuredContent: { exit_code: 0 } };
+  }]);
+  await started.promise;
+  t.mock.timers.tick(500);
+  const path = (await launch).details.fullOutputPath!;
+  t.after(() => rmSync(path, { force: true }));
+  rmSync(path);
+  if (replaced) writeFileSync(path, 'unrelated file', { flag: 'wx' });
+  finish.resolve();
+  const { message, result } = await delivered.promise;
+  if (replaced) {
+    assert.equal(readFileSync(path, 'utf8'), 'unrelated file');
+    const fallback = result.fullOutputPath!;
+    assert.ok(fallback && fallback !== path);
+    t.after(() => rmSync(fallback, { force: true }));
+    assert.equal(readFileSync(fallback, 'utf8'), '&'.repeat(6_000) + 'command output');
+  } else assert.equal(result.fullOutputPath, undefined);
+  for (const preview of [message, result.text]) {
+    assert.ok(!preview.includes(path));
+    assert.match(preview, /completed.*command output/s);
+    if (replaced) {
+      assert.ok(preview.includes(result.fullOutputPath!));
+      assert.doesNotMatch(preview, /Could not save/);
+    } else assert.match(preview, /Could not save the full output/);
+  }
+});
+
+for (const live of [false, true]) test(`a steered Bash job leaves a replacement file alone (live: ${live})`, async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'pi-n-steer-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const path = join(dir, 'output.log');
+  const capture = new SteerLog(path, live);
+  capture.append(Buffer.from('original'), undefined);
+  assert.equal(capture.promote(), path);
+  renameSync(path, join(dir, 'moved.log'));
+  writeFileSync(path, 'new file'); // Same length, different owner.
+  assert.equal(await capture.close(live ? undefined : 'reviewed'), undefined);
+  assert.equal(readFileSync(path, 'utf8'), 'new file');
+});
+
+test('a filtered background Bash log stays private until review and both previews are bounded', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const started = Promise.withResolvers<void>(), finish = Promise.withResolvers<void>();
+  const reviewing = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
+  const delivered = Promise.withResolvers<{ message: string; result: CompletedOutput }>();
+  const jobs = new ForegroundJobs(() => {}, (_, message, result) => delivered.resolve({ message, result }));
+  t.after(async () => { finish.resolve(); release.resolve(); await jobs.shutdown(); });
+  const safe = 'x'.repeat(200000) + 'END';
+  const launch = jobs.startBash({
+    toolCallId: 'filtered',
+    handoff: {
+      binding: { raw: 'filtered', id: 'filtered' }, steered: false,
+      promote: () => async (_, _signal, execution) => {
+        reviewing.resolve();
+        await release.promise;
+        return resolveResult('bash', execution, { failed: false,
+          result: { content: [{ type: 'text', text: safe }], details: {} } });
+      },
+    },
+  }, [{ command: 'fixture' }, undefined, async (_, write) => {
+    write(Buffer.from('private-output'));
+    started.resolve();
+    await finish.promise;
+    return { content: [], details: undefined, structuredContent: { exit_code: 0 } };
+  }]);
+  await started.promise;
+  t.mock.timers.tick(500);
+  const path = (await launch).details.fullOutputPath!;
+  t.after(() => rmSync(path, { force: true }));
+  finish.resolve();
+  await reviewing.promise;
+  assert.equal(readFileSync(path, 'utf8'), '');
+  release.resolve();
+  const { message, result } = await delivered.promise;
+  assert.equal(readFileSync(path, 'utf8'), safe);
+  for (const preview of [message, result.text]) {
+    assert.ok(Buffer.byteLength(preview) <= 20 * 1024);
+    assert.match(preview, /END/);
+    assert.doesNotMatch(preview, /private-output/);
+  }
+});
+
+for (const failure of ['missing', 'write error']) test(`promoted Bash drops a failed native log path (${failure})`, async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'pi-n-spill-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const path = join(dir, 'native.log');
+  writeFileSync(path, 'partial');
+  const started = Promise.withResolvers<void>(), finish = Promise.withResolvers<void>();
+  const delivered = Promise.withResolvers<{ message: string; result: CompletedOutput }>();
+  const jobs = new ForegroundJobs(() => {}, (_, message, result) => delivered.resolve({ message, result }));
+  t.after(async () => { finish.resolve(); await jobs.shutdown(); });
+  const launch = jobs.run<AgentToolResult<unknown>>({
+    command: 'fixture', toolCallId: 'native',
+    async execute(_, _file, capture) {
+      capture!.observe({ fullOutputPath: path });
+      started.resolve();
+      await finish.promise;
+      if (failure === 'missing') rmSync(path);
+      else capture!.observe({ fullOutputError: 'ENOSPC' });
+      return { content: [{ type: 'text', text: 'tail' }], details: { exitCode: 0 } };
+    },
+    receipt: (_, _started, log) => ({ content: [], details: { log } }),
+    result: () => ({ text: 'tail', truncated: true }),
+  });
+  await started.promise;
+  jobs.steer();
+  assert.deepEqual((await launch).details, { log: path });
+  finish.resolve();
+  const { message, result } = await delivered.promise;
+  assert.equal(result.fullOutputPath, undefined);
+  assert.equal(result.decision.verdict, 'completed');
+  for (const preview of [message, result.text]) {
+    assert.ok(!preview.includes(path));
+    assert.match(preview, /tail[\s\S]*Could not save the full output/);
+  }
 });
 
 function* orders<T>(events: readonly T[]): Generator<T[]> {
@@ -192,6 +324,8 @@ for (const policy of ['window', 'steer'] as const) {
         const controller = new AbortController();
         const launched: string[] = [], delivered: string[] = [], billed: number[] = [];
         let executions = 0, filters = 0;
+        const spill = join(tmpdir(), `pi-codemode-${randomBytes(8).toString('hex')}.txt`);
+        t.after(() => rmSync(spill, { force: true }));
         const jobs = new ForegroundJobs(id => launched.push(id), (id, content) => {
           delivered.push(id);
           published.resolve(content);
@@ -215,7 +349,9 @@ for (const policy of ['window', 'steer'] as const) {
             started.resolve();
             await finish.promise;
             if (failure) throw new Error('private failure');
-            return { content: [{ type: 'text', text: 'private success' }], details: { calls: [] }, usage: usage(3) };
+            writeFileSync(spill, 'private success', { flag: 'wx' });
+            return { content: [{ type: 'text', text: `private preview\n\n[Full output: ${spill} (read with offset/limit)]` }],
+              details: { calls: [], fullOutputPath: spill }, usage: usage(3) };
           },
           receipt(_id, _started, path) {
             if (path) t.after(() => rmSync(path, { force: true }));
@@ -224,9 +360,13 @@ for (const policy of ['window', 'steer'] as const) {
           result: value => ({ text: value.content[0].type === 'text' ? value.content[0].text : '' }),
         });
         await started.promise;
+        t.mock.timers.tick(350);
         jobs.steer();
-        assert.equal(launched.length, policy === 'steer' ? 1 : 0);
-        t.mock.timers.tick(500);
+        t.mock.timers.tick(149);
+        jobs.steer();
+        assert.equal(launched.length, 0);
+        t.mock.timers.tick(1);
+        assert.equal(launched.length, 1, 'steers do not restart the launch window');
         await result;
         jobs.steer();
         finish.resolve();
@@ -242,6 +382,7 @@ for (const policy of ['window', 'steer'] as const) {
           assert.match(content, /filtered/);
           assert.doesNotMatch(content, /private/);
         } else await stop;
+        assert.equal(existsSync(spill), false, `${cancel} should not retain raw script output`);
         assert.deepEqual([executions, launched.length, filters], [1, 1, 1]);
         assert.deepEqual(delivered, cancel === 'caller' ? [id] : []);
         assert.equal(jobs.stop(id), undefined);

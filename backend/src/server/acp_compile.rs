@@ -155,7 +155,8 @@ fn execute() -> Result<(), String> {
                 .rev()
                 .find_map(|e| match e.kind {
                     EventKind::StopRequested => Some(true),
-                    EventKind::Paused { .. } | EventKind::WorkspaceDiskPaused { .. } => Some(false),
+                    EventKind::Paused { .. } | EventKind::WorkspaceDiskPaused { .. }
+                    | EventKind::DispatchPaused { .. } => Some(false),
                     _ => None,
                 })
                 == Some(true))

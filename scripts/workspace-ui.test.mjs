@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { fixtureSummaries, fixtureFileChanges } from "./fixtures/current-api.mjs";
+import { expect } from "@playwright/test";
+import { fixtureSummaries, fixtureFileChanges, fixtureFileChangeSummary } from "./fixtures/current-api.mjs";
 import { connectOrLaunchBrowser } from "./fixtures/ui-browser.mjs";
 import test, { before, after } from "node:test";
 import { createServer } from "vite";
@@ -71,6 +72,240 @@ async function sampleHomeComposerToggle(page, expanded, collapsedHeight) {
   }), { expanded, collapsedHeight });
 }
 
+for (const reducedMotion of ["reduce", "no-preference"]) test(`workspace card Local changes uses the shared sidebar on Home and in Direct and Compile (${reducedMotion})`, { timeout: 45_000 }, async () => {
+  const alpha = { path: "/mock/alpha", name: "Alpha" };
+  const beta = { path: "/mock/beta", name: "Beta" };
+  const config = { repository: alpha.path, model: "test/model" };
+  const empty = { runId: "", phase: "draft", originalGoal: "", graph: { nodes: [], edges: [] }, nodes: {},
+    executions: [], events: [], mergers: [], approved: false, paused: false, base: "", feedbackCounts: {} };
+  const runs = ["serial", "graph"].map(planType => ({
+    ...empty, config, runId: planType, originalGoal: planType, planType, phase: "completed",
+    graph: { nodes: [{ id: "task", task: "Test" }], edges: [] },
+    nodes: { task: { status: "completed", revision: 0, instruction: "" } },
+  }));
+  const shared = { path: "src/shared.ts", status: "modified", additions: 1, deletions: 1 };
+  const untracked = { path: "z-notes.md", status: "added", source: "untracked", additions: 2, deletions: 0 };
+  let version = "first";
+  let plain = false;
+  const calls = [], errors = [];
+  const context = await browser.newContext({ viewport: { width: 1280, height: 768 }, locale: "en-US", reducedMotion });
+  try {
+    await context.addInitScript(projects => {
+      localStorage.setItem("pi_n_language_v1", "en");
+      localStorage.setItem("pi_n_projects", JSON.stringify(projects.map((p, i) => ({ ...p, id: p.path, lastOpened: 2 - i }))));
+    }, [alpha, beta]);
+    await context.route("**/api/*", async route => {
+      const command = new URL(route.request().url()).pathname.slice(5);
+      const body = route.request().postDataJSON();
+      calls.push({ command, body });
+      const snapshot = runs.find(run => run.runId === body.runId) ?? empty;
+      const data = {
+        bootstrap: { config, snapshot: empty, runs: runs.map(r => r.runId), conversations: fixtureSummaries(runs),
+          repositoryInfo: alpha, dataPath: "/mock/.pi-n" },
+        history: snapshot, snapshot, snapshot_if_changed: { version: "fixed", snapshot: null },
+        repository_status: { repository: body.repository, valid: true }, list_plannings: [], list_files: { files: [] },
+        list_skills: { skills: [] }, provider_auth: { providers: [], models: [] },
+        get_file_changes: fixtureFileChanges(body, fixtureFileChangeSummary([{ ...shared, path: "run-only.ts" }])),
+        get_local_file_changes: plain ? null : { repository: body.repository, branch: "main",
+          staged: fixtureFileChangeSummary([shared]),
+          unstaged: { ...fixtureFileChangeSummary([{ ...shared, contentVersion: version }, untracked]), incomplete: true } },
+        get_local_file_diff: { path: body.path, runId: "", lines: [{ kind: "added", text: body.staged ? "index" : version }] },
+        open_local_file: { path: body.path },
+      };
+      await route.fulfill({ json: { result: data[command] ?? null } }).catch(() => {});
+    });
+    const page = await context.newPage();
+    page.setDefaultTimeout(8_000);
+    page.on("pageerror", error => errors.push(String(error)));
+    await page.goto(origin, { timeout: 20_000 });
+    const card = name => page.locator(".project-workspace-item", { hasText: name });
+    const open = async name => {
+      await card(name).click({ button: "right" });
+      // A running backend without localChangeCount still reports both groups.
+      if (!plain) await expect(page.getByRole("menu").getByRole("status")).toContainText("2 files changed");
+      await page.getByRole("menuitem", { name: "Local changes", exact: true }).click();
+      await expect(page.getByTestId("workspace-changes-summary")).toContainText(name);
+    };
+    const pane = page.getByTestId("workspace-changes-pane");
+    const close = page.getByTestId("workspace-changes-close");
+    const draft = page.locator(".landing-screen textarea");
+    await draft.fill("Keep this draft");
+    assert.ok(!calls.some(c => c.command === "get_local_file_changes"));
+    await open("Beta");
+    await expect(card("Alpha")).toHaveAttribute("aria-current", "true");
+    await expect(pane.getByText("main")).toBeVisible();
+    await expect(pane.locator(".changed-file-status")).toHaveText(["M", "U", "M"]);
+    await expect(pane).toHaveCSS("animation-name", reducedMotion === "reduce" ? "none" : "local-changes-enter");
+    await pane.evaluate(el => Promise.allSettled(el.getAnimations().map(animation => animation.finished)));
+    // Incomplete totals omit the right-hand +/- stats, not the left alignment.
+    const insets = await pane.locator(".local-changes-heading").evaluateAll(headings =>
+      headings.map(button => button.querySelector("svg").getBoundingClientRect().left - button.getBoundingClientRect().left));
+    assert.ok(insets.length === 2 && insets[0] === insets[1] && insets[1] < 12, JSON.stringify(insets));
+    assert.ok(!calls.some(c => c.command === "get_file_changes" || c.command === "get_local_file_diff"));
+    const divider = page.getByRole("separator", { name: "Resize file changes panel" });
+    await expect(pane).toHaveCSS("width", "320px");
+    await divider.press("ArrowLeft");
+    await expect(pane).toHaveCSS("width", "344px");
+    const input = await draft.boundingBox();
+    assert.ok(input.x + input.width < (await pane.boundingBox()).x);
+    const both = pane.locator('[data-file-path="src/shared.ts"]');
+    for (const row of await both.all()) await row.locator(".changed-file-row").click();
+    await expect(pane.locator(".diff-line-code")).toHaveText(["index", "first"]);
+    version = "second";
+    await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+    await expect(pane.locator(".diff-line-code")).toHaveText(["index", "second"]);
+    await both.last().locator(".changed-file-open-btn").click();
+    await expect.poll(() => calls.find(c => c.command === "open_local_file")?.body).toMatchObject({
+      repository: beta.path, staged: false, path: shared.path,
+    });
+    assert.ok(calls.filter(c => c.command.includes("local_file")).every(c => c.body.repository === beta.path && !c.body.runId));
+    plain = true;
+    await open("Alpha");
+    await expect(pane).toContainText("This workspace is not a Git repository.");
+    await expect(both).toHaveCount(0);
+    plain = false;
+    const refresh = pane.getByRole("button", { name: "Refresh local changes" });
+    await page.route("**/api/get_local_file_changes", route =>
+      route.fulfill({ status: 503, json: { error: "Checkout unavailable" } }), { times: 1 });
+    await refresh.click();
+    await expect(pane.getByRole("alert")).toContainText("Checkout unavailable");
+    await pane.getByRole("button", { name: "Retry" }).click();
+    await expect(both).toHaveCount(2);
+    await page.setViewportSize({ width: 600, height: 768 });
+    await expect(divider).toBeHidden();
+    await expect(draft).toBeHidden();
+    await close.click();
+    await expect(pane).toHaveCount(0);
+    await expect(draft).toBeVisible();
+    await expect(draft).toHaveValue("Keep this draft");
+    await page.setViewportSize({ width: 1280, height: 768 });
+
+    for (const mode of ["serial", "graph"]) {
+      await page.locator(`.run-item[data-run-id="${mode}"]`).click();
+      const trigger = page.getByTestId("workspace-changes-trigger");
+      await expect(trigger).toBeEnabled();
+      await open("Beta");
+      await expect(both).toHaveCount(2);
+      if (mode === "serial") await expect(pane).toHaveCSS("animation-name", reducedMotion === "reduce" ? "none" : "local-changes-enter");
+      await expect(trigger).toHaveAttribute("aria-expanded", "false");
+      await trigger.click();
+      await expect(pane).toContainText("run-only.ts");
+      await expect(trigger).toHaveAttribute("aria-expanded", "true");
+      await open("Alpha");
+      await expect(both).toHaveCount(2);
+      await expect(pane).toHaveCount(1);
+      if (mode === "graph") await page.getByTestId("right-pane-tab-graph").click();
+      else await close.click();
+      await expect(pane).toHaveCount(0);
+      if (mode === "graph") await expect(page.locator(".graph-view-layer")).toBeVisible();
+    }
+    await open("Alpha");
+    await card("Beta").click();
+    await expect(pane).toHaveCount(0);
+    await expect(card("Beta")).toHaveAttribute("aria-current", "true");
+    assert.deepEqual(errors, []);
+  } finally { await context.close(); }
+});
+
+for (const active of [true, false]) test(`Local changes delays cold spinners and hands off a pending prefetch without blanking cached rows (active: ${active})`, { timeout: 30_000 }, async () => {
+  const project = { path: "/mock/project", name: "Project" };
+  const checkout = active ? project : { path: "/mock/other", name: "Other" };
+  const config = { repository: project.path, model: "test/model" };
+  const snapshot = { runId: "", phase: "draft", graph: { nodes: [], edges: [] }, nodes: {}, executions: [], events: [] };
+  const context = await browser.newContext({ viewport: { width: 1280, height: 768 }, locale: "en-US", reducedMotion: "reduce" });
+  let counts = 0, lists = 0;
+  const countGates = [Promise.withResolvers(), Promise.withResolvers()];
+  const listGates = [Promise.withResolvers(), Promise.withResolvers()];
+  try {
+    await context.addInitScript(projects => {
+      localStorage.setItem("pi_n_language_v1", "en");
+      localStorage.setItem("pi_n_projects", JSON.stringify(projects.map((p, i) => ({ ...p, id: p.path, lastOpened: 2 - i }))));
+    }, active ? [project] : [project, checkout]);
+    await context.route("**/api/*", async route => {
+      const command = new URL(route.request().url()).pathname.slice(5);
+      const body = route.request().postDataJSON();
+      let result = {
+        bootstrap: { config, snapshot, runs: [], conversations: [], repositoryInfo: project, dataPath: "/mock/.pi-n" },
+        repository_status: { repository: body.repository, valid: true, branchStatus: { branch: "main", commit: "12345678" } },
+        list_plannings: [], list_files: { files: [] }, list_skills: { skills: [] }, provider_auth: { providers: [], models: [] },
+      }[command] ?? null;
+      if (command === "repository_status" && body.includeLocalChangeCount) {
+        result.localChangeCount = await countGates[counts++]?.promise;
+      }
+      if (command === "get_local_file_changes") {
+        const path = await listGates[lists++]?.promise;
+        result = { repository: checkout.path, branch: "main", staged: fixtureFileChangeSummary([]),
+          unstaged: fixtureFileChangeSummary([{ path, status: "modified", additions: 1, deletions: 1 }]) };
+      }
+      await route.fulfill({ json: { result } }).catch(() => {});
+    });
+    const page = await context.newPage();
+    await page.clock.install();
+    await page.goto(origin);
+    const card = page.locator(".project-workspace-item", { hasText: checkout.name });
+    await expect(page.locator(".project-workspace-item.active")).toContainText("main");
+    await page.clock.pauseAt(new Date(await page.evaluate(() => Date.now()) + 1000));
+    const count = page.locator(".workspace-branch-menu-changes");
+    const action = page.getByRole("menuitem", { name: "Local changes", exact: true });
+    const pane = page.getByTestId("workspace-changes-pane");
+    const openMenu = async () => {
+      await card.click({ button: "right" });
+      await expect(count).toBeVisible();
+      await page.clock.runFor(10);
+    };
+    await openMenu();
+    await expect.poll(() => counts).toBe(1);
+    await page.clock.runFor(180);
+    await expect(count.locator(".spin")).toHaveCount(0);
+    await page.clock.runFor(20);
+    await expect(count.locator(".spin")).toHaveCount(1);
+    countGates[0].resolve(1);
+    await expect(count).toHaveText("1 file changed");
+    assert.equal(lists, 0, "reading the menu count alone does not trigger a full list");
+    await action.hover();
+    await expect.poll(() => lists).toBe(1);
+    await action.click();
+    await expect(pane).toBeVisible();
+    await page.clock.runFor(180);
+    await expect(pane.locator(".spin")).toHaveCount(0);
+    await page.clock.runFor(30);
+    await expect(pane.locator(".spin")).toHaveCount(1);
+    listGates[0].resolve("first.ts");
+    await expect(pane).toContainText("first.ts");
+    assert.equal(lists, 1, "the menu and pane share the first read");
+    await page.getByTestId("workspace-changes-close").click();
+    await page.clock.runFor(1_500);
+    await expect(pane).toHaveCount(0);
+
+    await openMenu();
+    await expect.poll(() => counts).toBe(2);
+    await page.clock.runFor(300);
+    await expect(count).toHaveText("1 file changed");
+    await expect(count.locator(".spin")).toHaveCount(0);
+    countGates[1].resolve(2);
+    await expect(count).toHaveText("2 files changed");
+    await action.focus();
+    await expect.poll(() => lists).toBe(2);
+    await action.press("Enter");
+    await expect(pane).toContainText("first.ts");
+    await page.clock.runFor(300);
+    await expect(pane.locator(".spin")).toHaveCount(0);
+    listGates[1].resolve("updated.ts");
+    await expect(pane).toContainText("updated.ts");
+    await expect(pane).not.toContainText("first.ts");
+    assert.equal(lists, 2);
+    await page.route("**/api/get_local_file_changes", route =>
+      route.fulfill({ status: 503, json: { error: "Temporary error" } }), { times: 1 });
+    await page.clock.runFor(3_100);
+    await expect(pane.getByRole("alert")).toContainText("Temporary error");
+    await expect(pane).toContainText("updated.ts");
+    await expect(pane.locator(".spin")).toHaveCount(0);
+  } finally {
+    for (const gate of [...countGates, ...listGates]) gate.resolve();
+    await context.close();
+  }
+});
+
 test("new workspace refreshes Git locally and throttles upstream fetches on switch", { timeout: 30_000 }, async () => {
   const alpha = { path: "/mock/alpha", name: "Alpha" };
   const beta = { path: "/mock/beta", name: "Beta" };
@@ -78,6 +313,8 @@ test("new workspace refreshes Git locally and throttles upstream fetches on swit
   const snapshot = { runId: "", phase: "draft", graph: { nodes: [], edges: [] }, nodes: {}, executions: [], events: [] };
   const context = await browser.newContext({ viewport: { width: 1280, height: 768 }, locale: "en-US", reducedMotion: "reduce" });
   let betaBranch = null;
+  let localCount = 83;
+  const countReads = [];
   const remoteOps = [];
   const status = branch => branch === null ? null : { branch, commit: "1234abcd",
     upstream: branch.startsWith("tracked") ? `origin/${branch}` : null, ahead: null, behind: null };
@@ -93,9 +330,15 @@ test("new workspace refreshes Git locally and throttles upstream fetches on swit
       switch (command) {
         case "bootstrap": result = { config, snapshot, runs: [], conversations: [], repositoryInfo: alpha, dataPath: "/mock/.pi-n" }; break;
         case "pick_repository": result = { supported: true, repository: beta }; break;
-        case "repository_status": result = { repository: body.repository, valid: true,
-          ...(body.includeBranch && { branchStatus: status(body.repository === beta.path ? betaBranch : "main") }),
-        }; break;
+        case "repository_status":
+          result = { repository: body.repository, valid: true,
+            ...(body.includeBranch && { branchStatus: status(body.repository === beta.path ? betaBranch : "main") }),
+          };
+          if (body.includeLocalChangeCount) {
+            countReads.push(body.repository);
+            result.localChangeCount = body.repository === beta.path ? localCount : 7;
+          }
+          break;
         case "list_plannings": result = []; break;
         case "list_files": result = { files: [] }; break;
         case "list_skills": result = { skills: [] }; break;
@@ -155,6 +398,7 @@ test("new workspace refreshes Git locally and throttles upstream fetches on swit
     await readAfter(openBeta);
     await branchChip("reopened").waitFor({ timeout: 5_000 });
 
+    assert.deepEqual(countReads, [], "ordinary branch polling does not enumerate changed files");
     const menu = page.getByRole("menu", { name: "Beta" });
     betaBranch = "opened-menu";
     await readAfter(async () => {
@@ -162,12 +406,30 @@ test("new workspace refreshes Git locally and throttles upstream fetches on swit
       await menu.waitFor();
     });
     await branchChip("opened-menu").waitFor({ timeout: 5_000 });
+    const count = menu.locator(".workspace-branch-menu-summary .workspace-branch-menu-changes");
+    await expect(count).toHaveText("83 files changed");
+    assert.ok(await count.evaluate(row => row.previousElementSibling.matches(".workspace-branch-menu-status")));
+    const local = menu.getByRole("menuitem", { name: "Local changes", exact: true });
+    await expect(local).toBeVisible();
+    assert.equal(await local.evaluate(item => item.previousElementSibling.textContent.trim()), "Refresh Git status");
+    localCount = 1;
     betaBranch = "refreshed";
     await readAfter(() => menu.getByRole("menuitem", { name: "Refresh Git status" }).click());
     await branchChip("refreshed").waitFor({ timeout: 5_000 });
+    await expect(count).toHaveText("1 file changed");
+    localCount = 0;
+    await page.clock.runFor(3_000);
+    await expect(count).toHaveText("0 files changed");
     assert.deepEqual(remoteOps, [], "branches without upstreams never fetch or pull");
 
     await page.keyboard.press("Escape");
+    await inactiveAlpha.click({ button: "right" });
+    await page.clock.runFor(20);
+    await expect(page.getByRole("menu", { name: "Alpha" }).getByRole("status")).toHaveText("7 files changed");
+    await expect(card).toContainText("Beta");
+    await page.keyboard.press("Escape");
+    await page.clock.runFor(4_000);
+    assert.deepEqual(countReads, [beta.path, beta.path, beta.path, alpha.path], "closing the menu stops the count poll");
     const switchTo = async name => {
       await page.locator(".project-workspace-item", { hasText: name }).click();
       await card.getByText(name, { exact: true }).waitFor();
@@ -569,7 +831,7 @@ test("workspace removal commits backend deletion before pruning indexes and surv
         case "extension_command": result = { instance: "standalone", commands: [] }; break;
         case "load_run": case "history": case "snapshot": result = snapshots[body.runId] || empty; break;
         case "snapshot_if_changed": result = { version: "mock-1", snapshot: snapshots[body.runId] || null }; break;
-        case "repository_status": result = { repository: body.repository, valid: true, error: null }; break;
+        case "repository_status": result = { repository: body.repository, valid: true, error: null, localChangeCount: null }; break;
         case "detect_repository": result = info(body.path || body.repository); break;
         case "list_plannings": result = []; break;
         case "list_files": result = { files: [] }; break;
@@ -792,7 +1054,7 @@ test("removing active workspace returns to home landing page instead of switchin
         case "extension_command": result = { instance: "standalone", commands: [] }; break;
         case "load_run": case "history": case "snapshot": result = snapshots[body.runId] || empty; break;
         case "snapshot_if_changed": result = { version: "mock-1", snapshot: snapshots[body.runId] || null }; break;
-        case "repository_status": result = { repository: body.repository, valid: true, error: null }; break;
+        case "repository_status": result = { repository: body.repository, valid: true, error: null, localChangeCount: null }; break;
         case "detect_repository": result = info(body.path || body.repository); break;
         case "list_plannings": result = []; break;
         case "list_files": result = { files: [] }; break;

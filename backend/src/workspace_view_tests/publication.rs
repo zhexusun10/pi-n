@@ -1,6 +1,37 @@
 use super::*;
 
 #[test]
+fn compile_audit_legacy_checkout_uses_only_verified_source_evidence() {
+    for detached in [true, false] {
+        let temp = tempfile::tempdir().unwrap();
+        let repo = if detached {
+            let repo = source(&temp);
+            workspace::git(&repo, &["checkout", "-q", "--detach"]).unwrap();
+            repo
+        } else {
+            let repo = temp.path().join("unborn");
+            fs::create_dir(&repo).unwrap();
+            workspace::git(&repo, &["init", "-q"]).unwrap();
+            fs::write(repo.join("before"), "uncommitted").unwrap();
+            repo
+        };
+        let expected = if detached {
+            workspace::git(&repo, &["rev-parse", "HEAD"]).unwrap()
+        } else {
+            workspace::git(&repo, &["symbolic-ref", "HEAD"]).unwrap()
+        };
+        let head = workspace::snapshot_repository(&repo).unwrap();
+        let read = || workspace::legacy_source_branch(&repo, &head);
+        assert_eq!(read().unwrap().as_deref(), Some(expected.as_str()));
+        let archived = record::record_path(&repo, &head).unwrap().join("git/HEAD");
+        fs::write(&archived, "ref: refs/heads/substitute\n").unwrap();
+        assert!(read().is_err());
+        fs::remove_file(archived).unwrap();
+        assert!(read().is_err());
+    }
+}
+
+#[test]
 fn publication_retains_empty_directories_added_to_source_after_fork() {
     for (plain, hardlinks, source_file_edit) in [
         (false, false, false),
@@ -423,7 +454,7 @@ fn publication_retry_accepts_existing_merger_commit_superseding_parent_metadata(
     // same retained state as a failed publication retry).
     let mut first_calls = 0usize;
     let first_err =
-        crate::graph_merge::merge_graph_scoped_at(&repo, &heads, &[], &pub_path, |ws| {
+        crate::graph_merge::merge_graph_scoped_at(&repo, &heads, &[], &pub_path, None, |ws| {
             first_calls += 1;
             prepare_conflicts(&repo, ws)?;
             let target_dir = ws.join("backend/target");
@@ -441,7 +472,7 @@ fn publication_retry_accepts_existing_merger_commit_superseding_parent_metadata(
 
     // Second attempt: retry against the retained workspace whose HEAD is
     // already the sealed Merger commit descending from all parents.
-    let published = crate::graph_merge::merge_graph_scoped_at(&repo, &heads, &[], &pub_path, |_| {
+    let published = crate::graph_merge::merge_graph_scoped_at(&repo, &heads, &[], &pub_path, None, |_| {
         panic!("retained merger commit already includes all parents")
     })
     .unwrap();

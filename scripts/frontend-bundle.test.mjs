@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { fixtureSummaries, fixtureFileChanges, fixtureExecutionPage } from "./fixtures/current-api.mjs";
-import { mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -846,11 +846,14 @@ test("a failed workbench load preserves the draft without a reload button and lo
 
 test("development source saves do not cache a temporarily empty module", { timeout: 30_000 }, async () => {
   const root = await realpath(await mkdtemp(path.join(tmpdir(), "pi-n-source-save-")));
-  const source = path.join(root, "NodeTaskCard.js");
+  // A broad backend/** exclusion used to leave the old adapter in Vite's cache.
+  const relative = "src/services/backend/repositories.js";
+  const source = path.join(root, relative);
   let dev, watcherReady;
   const ready = new Promise(resolve => { watcherReady = resolve; });
   try {
-    await writeFile(source, 'export const NodeTaskCard = () => "Before save";');
+    await mkdir(path.dirname(source), { recursive: true });
+    await writeFile(source, 'export const localChangeCount = () => "Before save";');
     dev = await createServer({
       configFile: fileURLToPath(new URL("../vite.config.ts", import.meta.url)),
       root, cacheDir: path.join(root, ".vite"), logLevel: "error",
@@ -859,22 +862,22 @@ test("development source saves do not cache a temporarily empty module", { timeo
     });
     await dev.listen();
     await ready;
-    const url = `http://127.0.0.1:${dev.httpServer.address().port}/NodeTaskCard.js`;
-    const readCard = async () => {
+    const url = `http://127.0.0.1:${dev.httpServer.address().port}/${relative}`;
+    const readCount = async () => {
       const response = await fetch(url);
       assert.equal(response.status, 200);
       const module = await import(`data:text/javascript,${encodeURIComponent(await response.text())}`);
-      return module.NodeTaskCard?.();
+      return module.localChangeCount?.();
     };
-    assert.equal(await readCard(), "Before save");
+    assert.equal(await readCount(), "Before save");
     // Model an editor truncating then rewriting a file. Only disposable source
     // is touched; the live checkout and its running dev server are left alone.
     await writeFile(source, "");
     await new Promise(resolve => setTimeout(resolve, 100));
-    assert.equal(await readCard(), "Before save", "serve the last complete module while the write is unfinished");
-    await writeFile(source, 'export const NodeTaskCard = () => "After save";');
+    assert.equal(await readCount(), "Before save", "serve the last complete module while the write is unfinished");
+    await writeFile(source, 'export const localChangeCount = () => "After save";');
     const deadline = Date.now() + 5000;
-    while (await readCard() !== "After save") {
+    while (await readCount() !== "After save") {
       assert.ok(Date.now() < deadline, "the completed save must eventually invalidate the old module");
       await new Promise(resolve => setTimeout(resolve, 20));
     }

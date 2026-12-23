@@ -6,6 +6,7 @@ export function diskPauseText(events: GraphEvent[]): string | undefined {
   for (let i = events.length - 1; i >= 0; i--) {
     const event = events[i];
     if (event.type === "paused") break; // A later user pause or resume supersedes the warning.
+    if (event.type === "dispatch_paused") return localizeError(event.error);
     if (event.type !== "workspace_disk_paused" || !event.path) continue;
     if (event.available_bytes == null || event.required_bytes == null) {
       return t("无法估算独立工作区的磁盘空间。请检查 {0} 的访问权限，然后点击「继续」重试。", event.path);

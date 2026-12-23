@@ -1,8 +1,9 @@
 import {
-  observeScrollGestures,
   TRANSCRIPT_CONTENT_GROWTH_EVENT,
   TRANSCRIPT_FINAL_OUTPUT_EVENT,
+  TRANSCRIPT_READING_TARGET_EVENT,
   TRANSCRIPT_SCROLL_ADJUSTED_EVENT,
+  transcriptReadingTarget,
 } from "../../services/transcriptScroll";
 import { quantizeTransitionStep, scrollPixelStep } from "../../services/pixelQuantization";
 import {
@@ -50,8 +51,13 @@ let lastAppliedEased = 0;
 let transitionGeneration = 0;
 let transitionOnComplete: (() => void) | null = null;
 
+type CardsTransitionInput = {
+  /** Pass null to return to the footer's original position and follow mode. */
+  setReadingRow: (row: HTMLElement | null) => boolean;
+  onScrollGesture: (direction: number) => void;
+};
 
-let activeTransitionAnchor: CardsTransitionAnchor | null = null;
+let activeTransitionAnchor: (CardsTransitionAnchor & CardsTransitionInput) | null = null;
 
 function projectScrollRange(overflow: number) {
   let from = overflow, to = overflow;
@@ -483,6 +489,10 @@ export function hasActiveCardsTransitionAnchor() {
   return activeTransitionAnchor !== null;
 }
 
+export function cardsTransitionFor(scroller: HTMLElement): CardsTransitionInput | null {
+  return activeTransitionAnchor?.scroller === scroller ? activeTransitionAnchor : null;
+}
+
 // The selected message can sit in the middle of the list. Project the
 // virtual window around it instead of around the list's bottom at handoff.
 export function cardsTransitionReadingAnchor(list: HTMLElement | null) {
@@ -547,6 +557,13 @@ export function finishCardsTransitionAnchor() {
       if (activeTransitionAnchor !== anchor) return;
       syncTransitionAnchorScroll(true);
       cancelCardsTransitionAnchor();
+      // The footer press cleared the list's reading position, and our own
+      // scroll adjustments changed its baseline. Hand back only a target
+      // the reader still owns, so late card resizes keep it in view.
+      const target = transcriptReadingTarget(anchor.scroller);
+      if (target && anchor.trigger?.contains(target)) {
+        anchor.scroller.dispatchEvent(new CustomEvent(TRANSCRIPT_READING_TARGET_EVENT, { detail: target }));
+      }
     });
   });
 }
@@ -561,7 +578,8 @@ export function beginCardsTransitionAnchor(
 ) {
   const trigger = readingRow ?? footer;
   const previous = activeTransitionAnchor;
-  const targetTop = trigger?.getBoundingClientRect().top ?? 0;
+  const footerTop = footer?.getBoundingClientRect().top ?? 0;
+  const targetTop = readingRow?.getBoundingClientRect().top ?? footerTop;
   const carriedRoom = pinToBottom && scroller && previous?.scroller === scroller && previous.tailRoom
     ? Math.max(0, scroller.scrollTop - (scroller.scrollHeight - scroller.clientHeight - previous.tailRoom)) : 0;
   cancelCardsTransitionAnchor();
@@ -580,25 +598,21 @@ export function beginCardsTransitionAnchor(
   if (scroller) {
     // An interruption releases the anchor, not the card animation.
     if (carriedRoom) scroller.style.setProperty(TAIL_ROOM, `${carriedRoom}px`);
-    const cancel = (event: Event) => {
-      // Clicking the same footer reverses the transition; keep its displayed
-      // scroll range intact between pointerdown and the next click handler.
-      if (event.type === "pointerdown" && event.target instanceof Node && footer?.contains(event.target)) return;
+    const interrupt = () => {
       detachCardsTransitionAnchor();
       onUserInterrupt?.();
     };
-    const releaseGestures = observeScrollGestures(scroller, ({ event, deltaY }) => {
-      const anchor = activeTransitionAnchor;
-      if (!anchor || !deltaY || (anchor.pinToBottom && deltaY > 0)) return;
-      if (readingRow || !footer?.isConnected) {
-        cancel(event);
-        return;
+    const onPointerDown = ({ target, button }: PointerEvent) => {
+      if (target instanceof Element) {
+        // A second footer press can reverse the transition. A press on
+        // reply text can start a selection that takes over the anchor.
+        if (footer?.contains(target)) return;
+        if (button === 0 && target.closest(".chat-message-row") &&
+            !target.closest("button, [role=button], a, input, textarea")) return;
       }
-      // Dropping the footer outright would let the virtualizer pick an
-      // unrelated row several groups earlier for even a one-pixel scroll.
-      anchor.gesture ??= { scrollTop: scroller.scrollTop, offset: 0 };
-    });
-    scroller.addEventListener("pointerdown", cancel, { passive: true });
+      interrupt();
+    };
+    scroller.addEventListener("pointerdown", onPointerDown, { passive: true });
     // Live streaming output (assistant text wraps, new rows, growing cards) can
     // resize the conversation between animation frames while GraphWorkbench's
     // own auto-scroll is suppressed. Compensate synchronously before paint so
@@ -622,7 +636,7 @@ export function beginCardsTransitionAnchor(
     }
     scroller.addEventListener(TRANSCRIPT_FINAL_OUTPUT_EVENT, syncLiveScroll);
     scroller.addEventListener(TRANSCRIPT_CONTENT_GROWTH_EVENT, syncLiveScroll);
-    activeTransitionAnchor = {
+    const anchor: CardsTransitionAnchor & CardsTransitionInput = {
       scroller,
       trigger,
       pinToBottom,
@@ -633,15 +647,35 @@ export function beginCardsTransitionAnchor(
       startScroll: scroller.scrollTop,
       startBias: 0,
       targetScroll: null,
+      setReadingRow(row) {
+        // Tab can scroll between links within one tall message. Rebase
+        // even for the same row, or the next frame undoes native navigation.
+        if (!row && anchor.trigger === footer) return false;
+        anchor.trigger = row ?? footer;
+        anchor.targetTop = row?.getBoundingClientRect().top ?? footerTop;
+        anchor.pinToBottom = !row && pinToBottom;
+        anchor.gesture = null;
+        return true;
+      },
+      onScrollGesture(direction) {
+        if (anchor.pinToBottom && direction > 0) return;
+        if (anchor.trigger !== footer || !footer?.isConnected) {
+          interrupt();
+          return;
+        }
+        // Dropping the footer outright would let the virtualizer pick an
+        // unrelated row several groups earlier for even a one-pixel scroll.
+        anchor.gesture ??= { scrollTop: scroller.scrollTop, offset: 0 };
+      },
       cleanup: () => {
         scroller.style.removeProperty(TAIL_ROOM);
         observer?.disconnect();
         scroller.removeEventListener(TRANSCRIPT_FINAL_OUTPUT_EVENT, syncLiveScroll);
         scroller.removeEventListener(TRANSCRIPT_CONTENT_GROWTH_EVENT, syncLiveScroll);
-        releaseGestures();
-        scroller.removeEventListener("pointerdown", cancel);
+        scroller.removeEventListener("pointerdown", onPointerDown);
       },
     };
+    activeTransitionAnchor = anchor;
   }
   // Always schedule a tick so even transitions with zero visible summary rows
   // complete promptly instead of waiting for a fallback timeout.

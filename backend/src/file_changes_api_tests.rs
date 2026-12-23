@@ -22,6 +22,269 @@ pub(super) fn read_changes(
 }
 
 #[test]
+fn local_file_changes_use_the_card_checkout_without_a_run_or_index_writes() {
+    use serde_json::json;
+
+    let temp = tempfile::tempdir().unwrap();
+    let repo = temp.path().join("source");
+    fs::create_dir(&repo).unwrap();
+    let service = Arc::new(Service {
+        runtime: Mutex::new(Runtime::open_lazy(temp.path()).unwrap()),
+        driving: AtomicBool::new(false),
+        drive_signal: (Mutex::new(0), Condvar::new()),
+        planning: AtomicBool::new(false),
+        extension: PathBuf::new(),
+    });
+    let git = |args: &[&str]| crate::workspace::git(&repo, args).unwrap();
+    let changes = |limit: usize| {
+        dispatch(
+            &service,
+            "get_local_file_changes",
+            json!({ "repository": repo, "limit": limit }),
+        )
+        .unwrap()
+    };
+    let diff = |path: &str, staged: bool| {
+        dispatch(
+            &service,
+            "get_local_file_diff",
+            json!({ "repository": repo, "path": path, "staged": staged }),
+        )
+        .unwrap()
+    };
+
+    let menu_count = || {
+        dispatch(
+            &service,
+            "repository_status",
+            json!({ "repository": repo, "includeLocalChangeCount": true }),
+        )
+        .unwrap()["localChangeCount"]
+            .clone()
+    };
+    assert!(changes(60).is_null());
+    assert!(menu_count().is_null());
+    git(&["init", "-b", "topic"]);
+    git(&["config", "core.autocrlf", "false"]);
+    fs::write(repo.join(".gitignore"), "ignored\n").unwrap();
+    fs::write(repo.join("both.txt"), "original\n").unwrap();
+    fs::write(repo.join("delete"), "gone\n").unwrap();
+    fs::write(repo.join("old"), "moved\n").unwrap();
+    git(&["add", "."]);
+    assert_eq!(changes(60)["staged"]["totalFiles"], 4);
+    assert_eq!(menu_count(), 4);
+    assert_eq!(diff("both.txt", true)["lines"][1]["text"], "original");
+    git(&["commit", "-qm", "base"]);
+    assert_eq!(changes(60)["unstaged"]["totalFiles"], 0);
+    assert_eq!(menu_count(), 0);
+    let binding = dispatch(&service, "repository_status", json!({ "repository": repo })).unwrap();
+    assert!(binding.get("localChangeCount").is_none());
+
+    fs::write(repo.join("both.txt"), "index\n").unwrap();
+    git(&["add", "both.txt"]);
+    git(&["mv", "old", "new name"]);
+    fs::write(repo.join("both.txt"), "working\n").unwrap();
+    fs::remove_file(repo.join("delete")).unwrap();
+    fs::write(repo.join(" 新 文件.txt"), "first\nsecond").unwrap();
+    fs::write(repo.join("binary"), b"\0data").unwrap();
+    fs::write(repo.join("ignored"), "ignored\n").unwrap();
+    fs::write(repo.join(".pi-n-test"), "internal\n").unwrap();
+    let index = fs::read(repo.join(".git/index")).unwrap();
+    let page = changes(1);
+    assert_eq!(page["staged"]["files"].as_array().unwrap().len(), 1);
+    assert_eq!(page["staged"]["totalFiles"], 2);
+    assert_eq!(page["unstaged"]["totalFiles"], 4);
+    // The staged rename counts once, as does both.txt across the two groups.
+    assert_eq!(menu_count(), 5);
+    let all = changes(60);
+    assert_eq!(all["repository"], json!(repo));
+    assert_eq!(all["branch"], "topic");
+    assert_eq!(all["staged"]["files"][1]["oldPath"], "old");
+    assert_eq!(all["staged"]["files"][1]["status"], "renamed");
+    assert_eq!(all["unstaged"]["files"][0]["source"], "untracked");
+    assert_eq!(all["unstaged"]["totalAdditions"], 3);
+    assert_eq!(all["unstaged"]["totalDeletions"], 2);
+    assert_eq!(diff(" 新 文件.txt", false)["lines"][1]["text"], "second");
+    assert_eq!(diff("binary", false)["binary"], true);
+    assert_eq!(diff("delete", false)["lines"][1]["kind"], "removed");
+    let staged = diff("both.txt", true);
+    let working = diff("both.txt", false);
+    assert_eq!(staged["lines"][1]["text"], "original");
+    assert_eq!(staged["lines"][2]["text"], "index");
+    assert_eq!(working["lines"][1]["text"], "index");
+    assert_eq!(working["lines"][2]["text"], "working");
+    let renamed =
+        json!({ "repository": repo, "path": "new name", "oldPath": "old", "staged": true });
+    assert_eq!(
+        dispatch(&service, "get_local_file_diff", renamed.clone()).unwrap()["oldPath"],
+        "old"
+    );
+    assert_eq!(
+        local_change(&renamed).unwrap().open_target().unwrap(),
+        repo.join("new name").canonicalize().unwrap()
+    );
+
+    fs::write(repo.join("both.txt"), "changed\n").unwrap();
+    let updated = changes(60);
+    assert_ne!(
+        all["unstaged"]["files"][2]["contentVersion"],
+        updated["unstaged"]["files"][2]["contentVersion"]
+    );
+    assert_eq!(all["staged"], updated["staged"]);
+    assert_eq!(index, fs::read(repo.join(".git/index")).unwrap());
+    git(&["add", "-u", "--", "delete"]);
+    fs::write(repo.join("delete"), "recreated\n").unwrap();
+    assert_eq!(menu_count(), 5);
+}
+
+#[test]
+fn local_file_changes_prioritize_documents_before_capping_each_git_group() {
+    use crate::file_changes::local::changes;
+    let temp = tempfile::tempdir().unwrap();
+    let repo = temp.path();
+    let git = |args: &[&str]| crate::workspace::git(repo, args).unwrap();
+    git(&["init", "-q"]);
+    for name in [
+        "0.rs",
+        "1.rs",
+        "2.rs",
+        "z.markdown",
+        "README.zh-CN.md",
+        "Changelog.md",
+        "readme.MD",
+    ] {
+        fs::write(repo.join(name), "staged\n").unwrap();
+    }
+    git(&["add", "."]);
+    fs::write(repo.join("0.rs"), "modified\n").unwrap();
+    fs::create_dir(repo.join("docs")).unwrap();
+    for name in [
+        "3.rs",
+        "4.rs",
+        "5.rs",
+        "6.rs",
+        "docs/CHANGELOG",
+        "docs/README.md",
+        "notes.mdx",
+    ] {
+        fs::write(repo.join(name), "untracked\n").unwrap();
+    }
+    let read = |limit| serde_json::to_value(changes(repo.into(), Some(limit)).unwrap()).unwrap();
+    let page = read(3);
+    let paths = |group: &serde_json::Value| {
+        group["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| item["path"].as_str().unwrap().to_owned())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        paths(&page["staged"]),
+        ["readme.MD", "Changelog.md", "README.zh-CN.md"]
+    );
+    assert_eq!(
+        paths(&page["unstaged"]),
+        ["docs/README.md", "docs/CHANGELOG", "notes.mdx"]
+    );
+    assert_eq!(page["unstaged"]["totalFiles"], 8);
+    let next = read(4);
+    assert_eq!(next["staged"]["files"][3]["path"], "z.markdown");
+    assert_eq!(next["unstaged"]["files"][3]["path"], "0.rs");
+}
+
+#[test]
+fn local_file_changes_reject_non_members_and_do_not_follow_links_or_search_parents() {
+    use crate::file_changes::local::{changes, file};
+    let temp = tempfile::tempdir().unwrap();
+    let repo = temp.path().to_owned();
+    crate::workspace::git(&repo, &["init", "-q"]).unwrap();
+    let dir = repo.join("sub");
+    fs::create_dir(&dir).unwrap();
+    fs::write(repo.join(".gitignore"), "ignored\n").unwrap();
+    fs::write(repo.join("ignored"), "secret\n").unwrap();
+    fs::write(dir.join("ok"), "changed\n").unwrap();
+    assert!(changes(dir, None).unwrap().is_none());
+    assert!(changes(PathBuf::from("."), None).is_err());
+    for path in [
+        "ignored",
+        "../outside",
+        ".git/HEAD",
+        ".pi-n/data",
+        "sub",
+        ":(glob)**",
+        "*",
+    ] {
+        assert!(
+            file(repo.clone(), path.into(), None, false).is_err(),
+            "{path}"
+        );
+    }
+    assert!(file(
+        repo.clone(),
+        "sub/ok".into(),
+        Some("../outside".into()),
+        false
+    )
+    .is_err());
+    assert!(file(repo.clone(), "sub/ok".into(), None, true).is_err());
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink("ignored", repo.join("link")).unwrap();
+        let link = file(repo, "link".into(), None, false).unwrap();
+        assert!(link.open_target().is_err());
+        assert!(link
+            .diff()
+            .unwrap()
+            .lines
+            .iter()
+            .any(|line| line.text == "ignored"));
+    }
+}
+
+#[test]
+fn local_file_changes_keep_linked_worktree_paths_literal_and_previews_bounded() {
+    use crate::file_changes::{
+        file_diff::MAX_DIFF_LINES_PER_FILE,
+        local::{changes, file},
+    };
+    let temp = tempfile::tempdir().unwrap();
+    let main = temp.path().join("main");
+    let linked = temp.path().join("linked");
+    fs::create_dir(&main).unwrap();
+    let git = |args: &[&str]| crate::workspace::git(&main, args).unwrap();
+    git(&["init", "-q"]);
+    fs::write(main.join("file[1].txt"), "before\n").unwrap();
+    fs::write(main.join("file1.txt"), "other\n").unwrap();
+    git(&["add", "."]);
+    git(&["commit", "-qm", "base"]);
+    git(&["worktree", "add", "-b", "review", linked.to_str().unwrap()]);
+    fs::write(linked.join("file[1].txt"), "after\n").unwrap();
+    fs::write(linked.join("file1.txt"), "do not include this line\n").unwrap();
+    fs::write(
+        linked.join("new.txt"),
+        "x\n".repeat(MAX_DIFF_LINES_PER_FILE + 1),
+    )
+    .unwrap();
+    let read = |repo| serde_json::to_value(changes(repo, None).unwrap()).unwrap();
+    assert_eq!(read(main)["unstaged"]["totalFiles"], 0);
+    assert_eq!(read(linked.clone())["unstaged"]["totalFiles"], 3);
+    let diff = file(linked.clone(), "file[1].txt".into(), None, false)
+        .unwrap()
+        .diff()
+        .unwrap();
+    assert_eq!(diff.lines.len(), 3);
+    assert_eq!(diff.lines[2].text, "after");
+    let new = file(linked, "new.txt".into(), None, false)
+        .unwrap()
+        .diff()
+        .unwrap();
+    assert_eq!(new.lines.len(), MAX_DIFF_LINES_PER_FILE);
+    assert!(new.truncated);
+    assert_eq!(new.hidden_lines, 1);
+}
+
+#[test]
 fn file_changes_api_unions_scoped_paths_before_capping_and_preserves_empty_scope() {
     let temp = tempfile::TempDir::new().unwrap();
     let source = temp.path().join("source");

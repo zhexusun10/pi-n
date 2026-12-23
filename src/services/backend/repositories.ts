@@ -17,6 +17,16 @@ export const repositoryApi = {
     if (status?.repository !== repository || typeof status.valid !== "boolean") throw new Error("Unexpected repository status");
     return status;
   },
+  async localChangeCount(repository: string, signal: AbortSignal) {
+    const status = await metadata<{ repository: string; valid: boolean; localChangeCount?: number | null }>(
+      "repository_status", { repository, includeLocalChangeCount: true }, signal,
+    );
+    if (status?.repository !== repository || status.valid !== true) return null;
+    const count = status.localChangeCount;
+    // An older backend may support the list but not this fast count.
+    if (count === undefined) return undefined;
+    return count !== null && Number.isSafeInteger(count) && count >= 0 ? count : null;
+  },
   syncWorkspaceBranch: (repository: string, branch: string, upstream: string, operation: "fetch" | "pull", signal: AbortSignal) =>
     metadata<GitBranchStatus | null>("sync_workspace_branch", { repository, branch, upstream, operation }, signal),
   inspectWorkspace,

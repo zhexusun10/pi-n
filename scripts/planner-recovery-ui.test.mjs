@@ -17,7 +17,7 @@ for (const approved of [false, true]) {
       originalGoal: "", graph: { nodes: [], edges: [] }, nodes: {} };
     const info = { path: "/a", name: "Alpha", branch: "main", head: "", clean: true };
     const gate = deferred();
-    let requested = false, polls = 0, saved;
+    let requested = false, polls = 0, saved, approval;
     const errors = [];
     const context = await ui.browser.newContext({ viewport: { width: 1280, height: 900 }, locale: "en-US", reducedMotion: "reduce" });
     await context.addInitScript(() => {
@@ -52,7 +52,17 @@ for (const approved of [false, true]) {
         case "save_graph":
           saved = body;
           draft.graph = body.graph;
+          draft.events = [{ type: "draft_edited", sequence: 42, timestamp: 12 }];
           result = draft;
+          break;
+        case "control":
+          approval = body;
+          if (body.draftSequence !== draft.events.at(-1).sequence) {
+            const message = "The plan changed; reload and review it before approving";
+            await route.fulfill({ status: 409, json: { error: message, errorInfo: { code: "CONFLICT", message, retryable: false, requestId: "stale" } } });
+            return;
+          }
+          result = { ...draft, approved: true, phase: "running" };
           break;
         case "plan_goal_stream":
           assert.equal(body.revisionRunId, draft.runId);
@@ -113,6 +123,22 @@ for (const approved of [false, true]) {
         await page.locator(".node-task-content").getByText("Adjusted task", { exact: true }).waitFor();
         assert.equal(await page.locator(".workspace-details .working-indicator").count(), 0,
           "proposed rework is not executing before approval");
+        await bottom.getByRole("button", { name: "Approve", exact: true }).click();
+        const confirm = page.getByRole("button", { name: "Approve and start" });
+        await confirm.waitFor();
+        // The poll updates the task without changing the visible totals.
+        draft.graph = { ...draft.graph, nodes: [{ ...draft.graph.nodes[0], task: "Another edit" }] };
+        draft.events = [...draft.events, { type: "draft_edited", sequence: 43, timestamp: 13 }];
+        await page.locator(".node-task-content").getByText("Another edit", { exact: true }).waitFor();
+        await confirm.click();
+        await waitFor(() => !!approval);
+        assert.equal(approval.action, "approve");
+        assert.equal(approval.runId, draft.runId);
+        assert.equal(approval.draftSequence, 42);
+        await confirm.waitFor({ state: "hidden" });
+        await bottom.getByRole("button", { name: "Approve", exact: true }).click();
+        await confirm.click();
+        await waitFor(() => approval.draftSequence === 43);
       } else await page.locator(".workbench.historical-settled").waitFor();
       assert.deepEqual(errors, []);
     } finally { gate.resolve(); await context.close(); }

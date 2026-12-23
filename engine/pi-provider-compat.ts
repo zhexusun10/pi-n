@@ -3,11 +3,15 @@
 // sessions, CLI, TUI, tools, or extension loading. Keep these upstream paths
 // here so a Pi upgrade can verify this binding independently.
 import { join } from 'node:path';
-import { clampThinkingLevel, getSupportedThinkingLevels, type AnyModel, type Api, type Model, type ModelThinkingLevel } from '../pi/packages/ai/src/index.ts';
+import {
+  clampThinkingLevel, getSupportedThinkingLevels, isModelType,
+  type AnyModel, type Api, type Model, type ModelThinkingLevel,
+} from '../pi/packages/ai/src/index.ts';
 import { ModelConfig } from '../pi/packages/coding-agent/src/core/model-config.ts';
 import { ModelRuntime } from '../pi/packages/coding-agent/src/core/model-runtime.ts';
 import { guardPiSettingsStorage } from './pi-storage-compat.ts';
 import { resolveAgentDir } from './agent-dir.mjs';
+import { modelContextWindow } from './model-context.mjs';
 
 // Keep file settings off the provider readiness and catalog paths. The SDK
 // root also exports SettingsManager and loadSkills, but starts session code.
@@ -30,14 +34,15 @@ export async function acpDiscovery(cwd: string, trusted: boolean, globalDir: str
   const dirs = [agentDir, ...(trusted ? [join(cwd, '.pi')] : [])];
   const { skills } = loadSkills({ ...paths, skillPaths: [...new Set([...dirs, globalDir])].map(dir => join(dir, 'skills')) });
   const { templates } = loadPromptTemplates({ ...paths, promptPaths: dirs.map(dir => join(dir, 'prompts')) });
-  const runtime = await createPiNModelRuntime({ allowModelNetwork: false, signal: AbortSignal.timeout(15000) });
+  const runtime = await createProviderRuntime({ allowModelNetwork: false, signal: AbortSignal.timeout(15000) }, agentDir);
   try {
     const initial = await findInitialModel({
       modelRuntime: runtime, scopedModels: [], isContinuing: false, modelThinkingLevels,
       defaultProvider: settings.getDefaultProvider(), defaultModelId: settings.getDefaultModel(),
       defaultThinkingLevel: settings.getDefaultThinkingLevel(),
     });
-    return { models: runtime.getAvailableSnapshot(), initial, modelThinkingLevels, skills, templates };
+    return { models: runtime.getAvailableSnapshot().map(projectModel),
+      initial: { ...initial, model: projectModel(initial.model) }, modelThinkingLevels, skills, templates };
   } finally {
     await runtime.dispose();
   }
@@ -62,55 +67,62 @@ async function loadProviders(path: string) {
   return Object.fromEntries(config.getProviderIds().map(id => [id, config.getProvider(id)]));
 }
 
-const openAIContextFloor = 500_000;
+type RuntimeOptions = Parameters<typeof ModelRuntime.create>[0];
 
-function withContextFloor<T extends AnyModel | undefined>(model: T): T {
-  if (!model || (model.provider !== 'openai' && model.provider !== 'openai-codex') ||
-      !('contextWindow' in model) || model.contextWindow >= openAIContextFloor) return model;
-  return { ...model, contextWindow: openAIContextFloor };
+// Discovery and sign-in need the validated overlay, not an instrumented
+// execution runtime. Catalog windows are projected on the outgoing DTO.
+export async function createProviderRuntime(options: RuntimeOptions = {}, agentDir = resolveAgentDir()) {
+  const { overlayRuntimeOptions } = await import('./model-config-overlay.mjs');
+  return ModelRuntime.create(await overlayRuntimeOptions(options, agentDir, loadProviders));
 }
 
-export async function createPiNModelRuntime(options: Parameters<typeof ModelRuntime.create>[0] = {}) {
-  // Settings checks and ACP replay don't need the host's model policies.
-  // Bind both to the directory selected before any async work.
+function projectModel<T extends AnyModel | undefined>(model: T): T {
+  // Classifiers have windows too, but do not use chat compaction.
+  if (!model || !isModelType(model, 'chat')) return model;
+  const contextWindow = modelContextWindow(model);
+  return contextWindow === model.contextWindow ? model : { ...model, contextWindow };
+}
+
+// Pi exposes no single post-composition projection: typed, mixed, physical
+// and available catalogs can each bypass the others. A new public reader
+// returning a model (or list) must fail the pin's type check until reviewed.
+type CatalogReaders = {
+  [K in keyof ModelRuntime as ModelRuntime[K] extends (...args: never[]) => infer R
+    ? [Extract<Awaited<R>, AnyModel | readonly AnyModel[]>] extends [never] ? never : K
+    : never]: ModelRuntime[K];
+};
+
+export async function createPiNModelRuntime(options: RuntimeOptions = {}) {
   const agentDir = resolveAgentDir();
-  const [{ overlayRuntimeOptions }, { promptCachePolicy }] = await Promise.all([
-    import('./model-config-overlay.mjs'),
-    import('./model-visibility.mjs'),
-  ]);
-  const runtime = await ModelRuntime.create(await overlayRuntimeOptions(options, agentDir, loadProviders));
-
-  // Apply only at request time, after Pi has selected a physical model.
-  // Retention, the session key itself and all authentication remain Pi-owned.
+  const { promptCachePolicy } = await import('./model-visibility.mjs');
   const cachePolicy = promptCachePolicy(agentDir);
+  const runtime = await createProviderRuntime(options, agentDir);
+
+  // Keep the real receiver for internal calls (notably virtual routing) and
+  // project only after Pi applies refreshes, local overrides and extensions.
+  const one = <A extends unknown[], M extends AnyModel | undefined>(read: (...args: A) => M) =>
+    (...args: A) => projectModel(read.call(runtime, ...args));
+  const many = <A extends unknown[], M extends AnyModel>(read: (...args: A) => readonly M[]) =>
+    (...args: A) => read.call(runtime, ...args).map(projectModel);
+  const available = <A extends unknown[], M extends AnyModel>(read: (...args: A) => Promise<readonly M[]>) =>
+    async (...args: A) => (await read.call(runtime, ...args)).map(projectModel);
+
+  Object.assign(runtime, {
+    getModel: one(runtime.getModel),
+    getPhysicalModel: one(runtime.getPhysicalModel),
+    getModelOfType: one(runtime.getModelOfType),
+    getModels: many(runtime.getModels),
+    getModelsOfType: many(runtime.getModelsOfType),
+    getAllModels: many(runtime.getAllModels),
+    getAvailableSnapshot: many(runtime.getAvailableSnapshot),
+    getAvailable: available(runtime.getAvailable),
+    getAvailableOfType: available(runtime.getAvailableOfType),
+    getAllAvailable: available(runtime.getAllAvailable),
+  } satisfies CatalogReaders);
+
+  // Only at request time, once Pi has selected a physical model.
   const streamSimple = runtime.streamSimple.bind(runtime);
-  runtime.streamSimple = (model, context, options) =>
-    streamSimple(cachePolicy(model), context, options);
-
-  // Apply the floor on read, after Pi merges built-ins, remote refreshes, local
-  // overrides and extensions. Never mutate shared models or credential stores.
-  const getModel = runtime.getModel.bind(runtime);
-  const getPhysicalModel = runtime.getPhysicalModel.bind(runtime);
-  const getModels = runtime.getModels.bind(runtime);
-  const getAvailable = runtime.getAvailable.bind(runtime);
-  const getAvailableSnapshot = runtime.getAvailableSnapshot.bind(runtime);
-  runtime.getModel = (...args) => withContextFloor(getModel(...args));
-  runtime.getPhysicalModel = (...args) => withContextFloor(getPhysicalModel(...args));
-  runtime.getModels = (...args) => getModels(...args).map(withContextFloor);
-  runtime.getAvailable = async (...args) => (await getAvailable(...args)).map(withContextFloor);
-  runtime.getAvailableSnapshot = () => getAvailableSnapshot().map(withContextFloor);
-
-  // The extension registry exposes the typed and mixed catalogs separately.
-  const getModelOfType = runtime.getModelOfType.bind(runtime);
-  const getModelsOfType = runtime.getModelsOfType.bind(runtime);
-  const getAvailableOfType = runtime.getAvailableOfType.bind(runtime);
-  const getAllModels = runtime.getAllModels.bind(runtime);
-  const getAllAvailable = runtime.getAllAvailable.bind(runtime);
-  runtime.getModelOfType = (...args) => withContextFloor(getModelOfType(...args));
-  runtime.getModelsOfType = (...args) => getModelsOfType(...args).map(withContextFloor);
-  runtime.getAvailableOfType = async (...args) => (await getAvailableOfType(...args)).map(withContextFloor);
-  runtime.getAllModels = (...args) => getAllModels(...args).map(withContextFloor);
-  runtime.getAllAvailable = async (...args) => (await getAllAvailable(...args)).map(withContextFloor);
+  runtime.streamSimple = (model, context, options) => streamSimple(cachePolicy(model), context, options);
   return runtime;
 }
 

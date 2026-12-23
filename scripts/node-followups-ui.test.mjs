@@ -1122,8 +1122,10 @@ test("late node sends and edits cannot overwrite another workspace or its compos
   } finally { sendGate.resolve(); editGate.resolve(); await context.close(); }
 });
 
-for (const kind of ["publication", "node"]) {
-  test(`appending to a settled ${kind} merger keeps its continuation output below the appended message`, { timeout: 45_000 }, async () => {
+for (const scenario of ["publication", "node", "failed-handoff"]) {
+  const handoff = scenario === "failed-handoff";
+  const kind = handoff ? "publication" : scenario;
+  test(`appending to a settled ${scenario} merger keeps its continuation output below the appended message`, { timeout: 45_000 }, async () => {
     const config = { repository: "/a", model: "mock/model", thinkingLevel: "low", maxParallel: 2, maxFeedback: 3, autoApprove: true };
     const output = text => `${JSON.stringify({ type: "message_end", message: { role: "assistant", content: [{ type: "text", text }] } })}\n`;
     const mergerNode = kind === "publication" ? "merger" : "merge:task";
@@ -1145,7 +1147,7 @@ for (const kind of ["publication", "node"]) {
     let current = {
       runId: `${kind}-merger-order-run`, config, planType: "graph",
       phase: kind === "publication" ? "publication_failed" : "needs_attention",
-      approved: true, paused: false, base: "base",
+      approved: true, paused: handoff, base: "base",
       originalGoal: "Resolve conflicts", graph: { nodes: [{ id: "task", task: "Do task" }], edges: [] },
       nodes: { task: { status: kind === "publication" ? "completed" : "blocked", revision: 1, instruction: "", error: null } },
       executions: [taskExec],
@@ -1196,6 +1198,11 @@ for (const kind of ["publication", "node"]) {
         case "control": {
           actions.push({ action: body.action, executionId: body.executionId, node: body.node });
           const sequence = current.events.length + 1;
+          if (handoff && body.action === "resume_after_intervention") {
+            return route.fulfill({ status: 400, json: {
+              error: "Publication has its own lifecycle; wait for it to finish or retry failed publication",
+            } });
+          }
           if (body.action === "continue_merger") {
             await continueGate.promise;
             const second = {
@@ -1204,13 +1211,14 @@ for (const kind of ["publication", "node"]) {
               output: output("Continuation merger output"),
             };
             current = {
-              ...current, phase: "running",
+              // Starting a repair leaves the failed publication paused until retry_publication.
+              ...current, phase: handoff ? "publication_failed" : "running",
               mergers: [...current.mergers, second],
               events: [
                 ...current.events,
                 { type: "merger_started", sequence, timestamp: 10, execution: second },
                 { sequence: sequence + 1, timestamp: 11, node: mergerNode, execution_id: second.id, instruction: body.instruction,
-                  ...(kind === "publication" ? { type: "steered" } : {
+                  ...(kind === "publication" && !handoff ? { type: "steered" } : {
                     type: "merger_continued", previous_execution_id: first.id, request_id: body.requestId,
                   }) },
               ],
@@ -1287,6 +1295,9 @@ for (const kind of ["publication", "node"]) {
         "continuation merger output renders below the appended follow-up message",
       );
 
+      if (handoff) {
+        assert.deepEqual(actions.map(item => item.action), ["continue_merger"]);
+      }
       assert.equal(await page.getByText("Follow-up merger instruction", { exact: true }).count(), 1);
       assert.equal(await page.locator(".queued-steer-message").count(), 0);
       assert.equal(await page.getByRole("alert").count(), 0);

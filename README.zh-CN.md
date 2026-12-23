@@ -120,7 +120,7 @@
 
 ### Code Mode
 
-模型可以用一段 JavaScript [串联多次工具调用](docs/user-guide.md#code-mode)。在 Direct 和 Planner 中，用 Steer 追加指令时，正在运行的脚本会转到后台。用 `/bg` 查看任务，或用 `/bg stop <id>` 停止指定任务。
+模型可以用一段 JavaScript [串联多次工具调用](docs/user-guide.md#code-mode)。在 Direct 和 Planner 中，用 Steer 追加指令时，只有运行超过 500 毫秒的脚本才会转到后台。用 `/bg` 查看任务，或用 `/bg stop <id>` 停止指定任务。
 
 <p align="center">
   <picture>

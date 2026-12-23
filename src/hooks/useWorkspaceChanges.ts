@@ -5,6 +5,7 @@ import type { Execution, FileChangeSummary, Snapshot } from "../types";
 import {
   cacheFileChangeSummary,
   emptyFileChangeSummary,
+  FILE_CHANGES_PAGE_SIZE,
   getCachedFileChangeSummary,
   getInFlightFileChangePrefetch,
   invalidateFileDiffCache,
@@ -35,7 +36,6 @@ export interface WorkspaceChangesViewModel {
 
 const REFRESH_INTERVAL_MS = 2_000;
 const MAX_RETRY_INTERVAL_MS = 32_000;
-const FILE_CHANGES_PAGE_SIZE = 60;
 const MAX_BACKEND_PAGE_LIMIT = 500;
 
 function sameStringList(a?: string[], b?: string[]): boolean {

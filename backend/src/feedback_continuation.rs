@@ -10,7 +10,7 @@ const AFFECTED_TEMPLATE: &str = "feedback-updated.md";
 
 impl Runtime {
     /// Returns true if an execution has evidence of actual model or tool
-    /// activity (or unreadable/oversized output), rather than only host startup
+    /// activity (or unreadable output), rather than only host startup
     /// lifecycle lines emitted before Pi persisted a session file.
     pub(super) fn execution_has_session_activity(&self, execution: &Execution) -> bool {
         if execution.status == "completed" {
@@ -22,34 +22,39 @@ impl Runtime {
         if execution.output_bytes == 0 {
             return true;
         }
-        const MAX_STARTUP_LOG_BYTES: usize = 64 * 1024;
-        if execution.output_bytes > MAX_STARTUP_LOG_BYTES {
+        let Ok(logged) = self.store.log_bytes(&self.state.run_id, &execution.id) else {
             return true;
-        }
-        let logged = match self.store.log_bytes(&self.state.run_id, &execution.id) {
-            Ok(bytes) => bytes,
-            Err(_) => return true,
         };
-        let output = if logged > 0 {
-            if logged > MAX_STARTUP_LOG_BYTES {
+        let activity = |line: &str| !line.trim().is_empty() && !Self::is_pre_session_output_line(line);
+        if logged == 0 {
+            return execution.output_bytes != execution.output.len()
+                || execution.output.lines().any(activity);
+        }
+        // Page until the first model record. A plugin's startup entry may
+        // itself span several pages; size alone is not evidence of a turn.
+        let mut offset = 0;
+        let mut line = String::new();
+        while offset < logged {
+            let Ok(page) = self.store.execution_log_page(
+                &self.state.run_id, &execution.id, offset, 64 * 1024,
+            ) else {
+                return true;
+            };
+            if page.total_bytes != logged || page.next_offset <= offset {
                 return true;
             }
-            match self
-                .store
-                .execution_log_page(&self.state.run_id, &execution.id, 0, logged)
-            {
-                Ok(page) if page.complete => page.content,
-                _ => return true,
+            for part in page.content.split_inclusive('\n') {
+                line.push_str(part);
+                if part.ends_with('\n') {
+                    if activity(&line) {
+                        return true;
+                    }
+                    line.clear();
+                }
             }
-        } else if execution.output_bytes == execution.output.len() {
-            execution.output.clone()
-        } else {
-            return true;
-        };
-        output
-            .lines()
-            .filter(|line| !line.trim().is_empty())
-            .any(|line| !Self::is_pre_session_output_line(line))
+            offset = page.next_offset;
+        }
+        activity(&line)
     }
 
     fn is_pre_session_output_line(line: &str) -> bool {
@@ -64,6 +69,10 @@ impl Runtime {
             return false;
         };
         match kind {
+            // RPC asks for context statistics at launch, concurrently with
+            // the input hooks. Neither it nor a setup entry is a model turn.
+            "pi_n_context_usage" => true,
+            "entry_appended" => crate::session_branch::startup_metadata(&value["entry"]),
             "pi_n_process_started"
             | "pi_n_session_resumed"
             | "pi_n_process_exited"
@@ -147,7 +156,7 @@ impl Runtime {
                 // fork was written. Keep the last real own-history anchor,
                 // but never skip a missing session with model/tool activity.
                 let unstarted = previous.status == "failed"
-                    && self.node_session_missing(previous)
+                    && (self.node_session_missing(previous) || self.empty_opening_session(previous))
                     && !self.node_session_has_activity(previous);
                 let previous = if unstarted {
                     // Never queue a continuation pointing at a startup-killed
@@ -156,6 +165,7 @@ impl Runtime {
                     // fresh instead of failing forever in `fork_session`.
                     self.state.executions.iter().rev().find(|execution| {
                         execution.node == node
+                            && execution.session_id != previous.session_id
                             && execution.completed_at.is_some()
                             && !self.state.superseded_execution_ids.contains(&execution.id)
                             && !self.node_session_missing(execution)

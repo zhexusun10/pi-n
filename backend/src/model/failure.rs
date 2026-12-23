@@ -17,6 +17,8 @@ pub enum FailureKind {
     Transport,
     SessionStart,
     WorkspaceConflict,
+    /// Admission stopped before Started. No attempt owns this block.
+    Admission,
     UpstreamBlocked,
     Persistence,
     Protocol,
@@ -93,6 +95,9 @@ pub struct ExecutionFailure {
     /// A legacy failure or a failed read cannot authorize a later tip edit.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     preflight_writer_seal: Option<[u8; 20]>,
+    /// Keep claims pending until admission rechecks the Pi append window.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) input_pending: bool,
 }
 
 impl ExecutionFailure {
@@ -110,6 +115,7 @@ impl ExecutionFailure {
         Self {
             failure_kind: Some(kind),
             preflight_writer_seal: None,
+            input_pending: false,
             error: message.into(),
         }
     }

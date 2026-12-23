@@ -43,7 +43,7 @@ use record::{encode_normalized_value, legacy_normalized_bytes, normalized_bytes,
 use record::{capture_node_view, load, node_view_identity, record_path, ViewRecord};
 pub(crate) use record::{
     capture_source, capture_source_scoped, capture_source_with_inspection, has_record,
-    record_matches, recorded_links, source_record_changed, view_identity,
+    record_matches, recorded_links, recorded_source_branch, source_record_changed, view_identity,
 };
 pub(crate) use runtime_inputs::verify_native_inputs;
 pub(crate) use snapshot_recovery::recover_snapshot_readiness;

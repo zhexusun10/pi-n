@@ -1295,6 +1295,7 @@ fn deliver(
                 let receipt = dispatch_control(
                     ControlRequest {
                         action: ControlAction::SteerPlanner,
+                        draft_sequence: None,
                         run_id: Some(run.into()),
                         planning_id: Some(planning_id.clone()),
                         request_id: Some(request_id.clone()),

@@ -50,6 +50,7 @@ fn events_and_checkpoints_share_bytes_without_changing_replay_or_image_metadata(
             vec![
                 EventKind::NodeInputBound {
                     execution_id: "attempt".into(),
+                    session_bytes: None,
                     literal_slash: false,
                     instruction: "hello".into(),
                     images: Some(vec![image("second"), inline]),

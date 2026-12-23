@@ -139,6 +139,11 @@ pub(super) fn feedback_input_delivered(
             matches!(&event.kind, EventKind::Prepared { execution_id, .. } if execution_id == id)
         });
         if session.is_some() && prepared {
+            // A stop between fork and receipt creation can leave inherited
+            // history. Require both the recorded and the current append check.
+            if runtime.input_was_unread(started) && runtime.prepared_input_unread(started)? {
+                return Ok(false);
+            }
             return Err("Feedback delivery evidence is missing for a prepared session; refusing to guess consumption".into());
         }
         return Ok(false);

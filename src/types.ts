@@ -76,7 +76,7 @@ export interface FileChangeItem {
   isRunning?: boolean;
   nodes?: string[];
   executionIds?: string[];
-  source?: "git" | "write" | "write-delta" | "edit" | "bash" | "bash-candidate" | "bash-verified" | "workspace-snapshot" | "operation";
+  source?: "git" | "untracked" | "write" | "write-delta" | "edit" | "bash" | "bash-candidate" | "bash-verified" | "workspace-snapshot" | "operation";
   contentVersion?: string;
 }
 
@@ -102,6 +102,21 @@ export interface OpenWorkspaceFileRequest {
   path: string;
   executionIds?: string[];
   nodes?: string[];
+}
+
+/** A local change belongs to a checkout and one side of its index, not a Run. */
+export interface LocalFileRequest {
+  repository: string;
+  path: string;
+  oldPath?: string;
+  staged: boolean;
+}
+
+export interface LocalFileChanges {
+  repository: string;
+  branch: string | null;
+  staged: FileChangeSummary;
+  unstaged: FileChangeSummary;
 }
 
 export type DiffLineKind = "hunk" | "context" | "added" | "removed" | "note";

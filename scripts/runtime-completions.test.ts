@@ -8,6 +8,8 @@ import { graphApi } from "../src/services/backend/graph.ts";
 import { historyApi } from "../src/services/backend/history.ts";
 import { plannerApi } from "../src/services/backend/planner.ts";
 import { repositoryApi } from "../src/services/backend/repositories.ts";
+import { emptyFileChangeSummary } from "../src/services/fileChanges.ts";
+import { cachedLocalChanges, readLocalChangeCount, readLocalChanges } from "../src/services/localChanges.ts";
 import { retentionApi } from "../src/services/backend/retention.ts";
 import { runQueries } from "../src/services/backend/runs.ts";
 import { settingsApi } from "../src/services/backend/settings.ts";
@@ -31,6 +33,54 @@ test("repository status only validates the requested binding, with or without br
     result = { repository: "/requested", valid: false, missing: true };
     assert.deepEqual(await read(), result);
   }
+});
+
+test("workspace counts fall back only for a legacy status and never count a partial page as the whole checkout", async t => {
+  const repository = "/checkout";
+  const read = () => readLocalChangeCount(repository, new AbortController().signal, true);
+  let status: Record<string, unknown> = { repository, valid: true };
+  let staged = emptyFileChangeSummary;
+  let lists = 0;
+  t.mock.method(globalThis, "fetch", async (input: RequestInfo | URL) => {
+    if (String(input).endsWith("/repository_status")) return response(status);
+    assert.ok(String(input).endsWith("/get_local_file_changes"));
+    lists++;
+    return response({ repository, branch: "main", staged,
+      unstaged: { ...emptyFileChangeSummary, totalFiles: 123, modifiedCount: 123 } });
+  });
+  assert.equal(await read(), 123);
+  staged = { ...emptyFileChangeSummary, totalFiles: 1, addedCount: 1 };
+  assert.deepEqual(await read(), { staged: 1, unstaged: 123 });
+  status.localChangeCount = 0;
+  assert.equal(await read(), 0);
+  status.localChangeCount = null;
+  assert.equal(await read(), null);
+  status = { repository: "/other", valid: true };
+  assert.equal(await read(), null);
+  assert.equal(lists, 2);
+});
+
+test("local change reads share only one checkout and cannot repopulate a removed workspace", async t => {
+  const repository = "/review";
+  const pending = Promise.withResolvers<Response>();
+  let reads = 0;
+  const page = (branch: string) => response({ repository, branch, staged: emptyFileChangeSummary, unstaged: emptyFileChangeSummary });
+  t.mock.method(globalThis, "fetch", async (input: RequestInfo | URL) => {
+    if (String(input).endsWith("/delete_workspace")) return response([]);
+    return ++reads === 1 ? pending.promise : page("fresh");
+  });
+  const first = readLocalChanges(repository);
+  assert.equal(readLocalChanges(repository), first);
+  const cancelled = assert.rejects(first, { name: "AbortError" });
+  await retentionApi.deleteWorkspace(repository);
+  await cancelled;
+  assert.equal(cachedLocalChanges(repository), undefined);
+  assert.equal((await readLocalChanges(repository))?.branch, "fresh");
+  pending.resolve(page("old"));
+  assert.equal(cachedLocalChanges(repository)?.page?.branch, "fresh");
+  assert.equal(cachedLocalChanges("/different"), undefined);
+  assert.equal((await readLocalChanges(repository))?.branch, "fresh");
+  assert.equal(reads, 2);
 });
 
 test("Run load failures stop at the authoritative endpoint and validate response ownership", async () => {

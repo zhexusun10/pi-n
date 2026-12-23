@@ -165,7 +165,7 @@ impl Lifecycle {
             .events
             .iter()
             .rev()
-            .find(|event| matches!(event.kind, EventKind::Paused { .. } | EventKind::WorkspaceDiskPaused { .. }));
+            .find(|event| matches!(event.kind, EventKind::Paused { .. } | EventKind::WorkspaceDiskPaused { .. } | EventKind::DispatchPaused { .. }));
         if latest.is_some_and(|event| event.sequence == sequence) {
             if let Err(error) = runtime.resume_scheduling() {
                 eprintln!("Cannot resume scheduling after Planner revision: {error}");
@@ -360,6 +360,7 @@ fn reconcile_approval(service: &Arc<Service>, state: &Snapshot) -> ApiResult<Opt
 pub(in crate::server) fn approve_manually(
     service: &Arc<Service>,
     expected: Option<&str>,
+    draft_sequence: Option<i64>,
 ) -> ApiResult<Snapshot> {
     let changed =
         || ApiError::conflict("Run changed; reload this conversation before controlling it");
@@ -368,8 +369,14 @@ pub(in crate::server) fn approve_manually(
         if expected.is_some_and(|id| id != runtime.state.run_id) {
             return Err(changed());
         }
-        PendingDraft::capture(&runtime.state)
-            .ok_or("Only a compiled, unapproved graph can be approved")?
+        let draft = PendingDraft::capture(&runtime.state)
+            .ok_or("Only a compiled, unapproved graph can be approved")?;
+        // Ignore unrelated events (e.g. renames), but never approve an edit
+        // that landed between the user's click and this request.
+        if draft_sequence.is_some_and(|seen| draft.approval_sequence.is_some_and(|seq| seq > seen)) {
+            return Err(ApiError::conflict("The plan changed; reload and review it before approving"));
+        }
+        draft
     };
     let snapshot = draft
         .approve(service, Approval::Manual)?

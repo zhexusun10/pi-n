@@ -83,16 +83,16 @@ async function open({ params, client, method, signal }, v2 = false) {
     if (probe) return previous.selection();
     return previous.resume(params);
   }
-  let manager, file, plannerFile;
+  let transcript, file, plannerFile;
+  let id = create ? randomUUID() : params.sessionId;
   let mode = 'direct';
   if (!create) {
     if (fork && v2 && (previous?.active || previous?.syncing || previous?.mode === 'compile')) throw invalid('Only idle Direct sessions can be forked');
     if (fork && params.cursorId != null && (!v2 || params.cursorId !== previous?.cursorId)) throw invalid('Only the latest end cursor is supported');
-    const { getHostSessionManager } = await import('../pi-history-compat.ts');
-    const SessionManager = await getHostSessionManager();
+    const { findAcpTranscript, readAcpTranscript } = await import('../pi-transcript-compat.ts');
     // Never interpret a client-supplied sessionId as a path or a prefix.
-    file = SessionManager.findById(cwd, params.sessionId, directory);
-    plannerFile = SessionManager.findById(cwd, params.sessionId, plannerDirectory);
+    file = findAcpTranscript(cwd, params.sessionId, directory);
+    plannerFile = findAcpTranscript(cwd, params.sessionId, plannerDirectory);
     if (!file && !plannerFile) throw RequestError.sessionNotFound(params.sessionId);
     // A live v2 Direct session can replay and advertise a fork cursor even
     // when Compile wrote more recently. Use timestamps only for cold restores.
@@ -104,22 +104,24 @@ async function open({ params, client, method, signal }, v2 = false) {
       await close(params.sessionId);
     }
     if (fork) {
-      manager = SessionManager.forkFrom(file, cwd, directory);
-      file = manager.getSessionFile();
+      const { forkAcpTranscript } = await import('../pi-history-compat.ts');
+      const forked = await forkAcpTranscript(file, { cwd, id, directory });
+      file = forked.file;
+      id = forked.id;
       plannerFile = undefined;
-    } else manager = mode === 'compile' ? SessionManager.open(plannerFile, plannerDirectory) : SessionManager.open(file, directory);
+    }
+    transcript = readAcpTranscript(mode === 'compile' ? plannerFile : file, id, cwd);
   }
-  const id = manager?.getSessionId() ?? randomUUID();
   if (signal.aborted || loggedOut) throw RequestError.requestCancelled();
   if (sessions.has(id)) throw RequestError.invalidParams(undefined, 'Session already opening');
   const current = new Session({ id, directory, cwd, mode, file, plannerDirectory, plannerFile, v2, notices: v2 || notices,
     trusted, mcpServers: params.mcpServers ?? [] }, client);
-  if (probe) return current.open(manager, params);
+  if (probe) return current.open(transcript, params);
   sessions.set(id, current);
   try {
-    const setup = await current.open(manager, v2 ? params : method === 'session/load');
+    const setup = await current.open(transcript, v2 ? params : method === 'session/load');
     if (signal.aborted || sessions.get(id) !== current) throw RequestError.requestCancelled();
-    if (v2 && method === 'session/resume') return await current.resume(params, manager);
+    if (v2 && method === 'session/resume') return await current.resume(params, transcript);
     return create || fork ? { sessionId: id, ...setup } : setup;
   } catch (error) {
     if (sessions.get(id) === current) await close(id);
@@ -189,11 +191,10 @@ for (const app of [v1, v2]) {
     .onNotification('session/cancel', ({ params }) => sessions.get(params.sessionId)?.cancel())
     .onRequest('session/list', async ({ params }) => {
       requireAccess();
-      const { getHostSessionManager } = await import('../pi-history-compat.ts');
-      const SessionManager = await getHostSessionManager();
-      const list = dir => params.cwd ? SessionManager.list(project(params.cwd), dir) : SessionManager.listAll(dir);
-      const history = await list(directory);
-      if (statSync(plannerDirectory, { throwIfNoEntry: false })) history.push(...await list(plannerDirectory));
+      const { listAcpTranscripts } = await import('../pi-transcript-compat.ts');
+      const cwd = params.cwd ? project(params.cwd) : undefined;
+      const history = await listAcpTranscripts(directory, cwd);
+      if (statSync(plannerDirectory, { throwIfNoEntry: false })) history.push(...await listAcpTranscripts(plannerDirectory, cwd));
       const latest = new Map();
       for (const item of history.sort((a, b) => b.modified - a.modified)) if (!latest.has(item.id)) latest.set(item.id, item);
       return { sessions: [...latest.values()].map(({ id, cwd, name, firstMessage, modified }) => ({

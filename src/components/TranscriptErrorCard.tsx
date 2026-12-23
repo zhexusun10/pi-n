@@ -64,7 +64,8 @@ export const TranscriptErrorCard = memo(function TranscriptErrorCard({ item, exp
 
   return <div ref={cardRef} className="tool-call-card error transcript-error-card" data-testid="transcript-error-card">
     <div className="transcript-error-header">
-      <button type="button" className="transcript-error-toggle" onClick={toggle} aria-expanded={isExpanded}>{headerContent}</button>
+      <button type="button" className="transcript-error-toggle" aria-expanded={isExpanded}
+        onMouseDown={event => event.preventDefault()} onClick={toggle}>{headerContent}</button>
       <button type="button" className="tool-copy-btn transcript-error-copy" onClick={copy} aria-label={copied ? t("已复制") : t("复制错误")} title={copied ? t("已复制") : t("复制错误")}>
         {copied ? <Check size={13} aria-hidden="true" /> : <Copy size={13} aria-hidden="true" />}
       </button>

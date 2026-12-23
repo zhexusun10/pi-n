@@ -9,10 +9,10 @@ const invalid = message => RequestError.invalidParams(undefined, message);
 
 // V2 replays replace entities, rather than appending a second copy to a
 // client's existing transcript. Thoughts and text have separate ID spaces.
-function* history(cwd, manager) {
+function* history(cwd, transcript) {
   const messages = new Map();
   const updates = [];
-  for (const update of replay(cwd, { entries: manager.getEntries(), leafId: manager.getLeafId() })) {
+  for (const update of replay(cwd, transcript.messages)) {
     if (!update.messageId) { updates.push(update); continue; }
     const sessionUpdate = update.sessionUpdate.replace(/_chunk$/, '');
     const key = `${sessionUpdate}:${update.messageId}`;
@@ -49,8 +49,8 @@ export class Session extends BaseSession {
     return { configOptions: this.config(), availableCommands: this.availableCommands };
   }
 
-  async open(manager, params) {
-    await this.setup(manager);
+  async open(transcript, params) {
+    await this.setup(transcript);
     return this.defaults(params);
   }
 
@@ -66,10 +66,9 @@ export class Session extends BaseSession {
     return this.selection();
   }
 
-  remember(manager) {
-    for (const entry of manager.getEntries()) {
-      const messageId = entry.message?.piNAcpMessageId;
-      if (entry.message?.role === 'user' && messageId?.startsWith('key-')) {
+  remember(transcript) {
+    for (const messageId of transcript.userMessageIds) {
+      if (messageId.startsWith('key-')) {
         this.submissions.set(messageId, Promise.resolve({ messageId }));
       }
     }
@@ -88,19 +87,18 @@ export class Session extends BaseSession {
       }
       if (!restored && params.configOptions?.length) this.defaults(params);
       if (restored || params.replayFrom) {
-        const { getHostSessionManager } = await import('../pi-history-compat.ts');
-        const SessionManager = await getHostSessionManager();
-        const { file, directory, plannerFile, plannerDirectory } = this.options;
-        const load = (path, dir) => path && (path === restored?.getSessionFile() ? restored : SessionManager.open(path, dir));
+        const { readAcpTranscript } = await import('../pi-transcript-compat.ts');
+        const { file, plannerFile } = this.options;
+        const load = path => path && (path === restored?.file ? restored : readAcpTranscript(path, this.id, this.cwd));
         // Both contexts belong to the same ACP session for retry purposes,
         // but only the selected mode's transcript may be replayed.
-        const direct = (restored || this.mode === 'direct') && load(file, directory);
-        const planner = (restored || this.mode === 'compile') && load(plannerFile, plannerDirectory);
+        const direct = (restored || this.mode === 'direct') && load(file);
+        const planner = (restored || this.mode === 'compile') && load(plannerFile);
         if (direct) this.remember(direct);
         if (planner) this.remember(planner);
         if (params.replayFrom) {
-          const manager = this.mode === 'compile' ? planner : direct;
-          if (manager) for (const update of history(this.cwd, manager)) await this.update(update);
+          const transcript = this.mode === 'compile' ? planner : direct;
+          if (transcript) for (const update of history(this.cwd, transcript)) await this.update(update);
           await this.endCursor();
           await this.update({ sessionUpdate: 'replay_complete' });
         }

@@ -1,6 +1,8 @@
 import type { FileChangeSummary, FileDiffResult } from "../types";
 import { BoundedLruCache } from "../lib/BoundedLruCache";
 
+export const FILE_CHANGES_PAGE_SIZE = 60;
+
 export const emptyFileChangeSummary: FileChangeSummary = {
   files: [],
   totalFiles: 0,

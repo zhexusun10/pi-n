@@ -102,25 +102,23 @@ export class Session {
   }
 
   // Opening a picker or replaying a thread is metadata work, not a turn.
-  async setup(manager) {
+  async setup(transcript) {
     const trusted = this.options.trusted || enabledSettings().trustProject;
     const { models, availableModels, commands, initial, thinking } = await discover(this.cwd, trusted);
     this.models = models;
     this.modelOptions = availableModels.map(({ modelId, name }) => ({ value: modelId, name }));
     this.hasThinking = availableModels.some(model => model._meta.reasoningEfforts);
-    const context = manager?.buildSessionContext();
-    const saved = context?.model;
+    const saved = transcript?.model;
     const model = saved && models.get(key({ provider: saved.provider, id: saved.modelId }));
-    this.select(model || initial, context?.thinkingLevel ?? initial.preferred ?? thinking);
+    this.select(model || initial, transcript?.thinkingLevel ?? initial.preferred ?? thinking);
     this.directCommands = commands;
     return availableModels;
   }
 
-  async open(manager, load) {
-    const availableModels = await this.setup(manager);
+  async open(transcript, load) {
+    const availableModels = await this.setup(transcript);
     if (load) {
-      const history = { entries: manager.getEntries(), leafId: manager.getLeafId() };
-      for (const update of replay(this.cwd, history)) await this.update(update);
+      for (const update of replay(this.cwd, transcript.messages)) await this.update(update);
     }
     await this.publishCommands(this.mode === 'compile' ? [] : this.directCommands);
     return { configOptions: this.config(), modes: { currentModeId: this.mode, availableModes: modes },

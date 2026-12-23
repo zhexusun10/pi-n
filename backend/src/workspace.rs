@@ -61,7 +61,8 @@ pub(crate) use shadow_gc::{
     prune_shadow_unreachable_for_source_with_retention,
 };
 pub(crate) use snapshot::{
-    collect_source_snapshot, commit_summary_record, live_tree_scoped, recover_snapshot_readiness,
+    collect_run_source, collect_source_snapshot, commit_summary_record, live_tree_scoped,
+    recover_snapshot_readiness, RunSource,
     snapshot_detached_planner_scoped,
     snapshot_merger_scoped, snapshot_node_scoped, snapshot_repository_scoped,
     SNAPSHOT_COMMIT_MESSAGE,
@@ -804,6 +805,32 @@ impl Drop for MergerGitView {
             }
         }
     }
+}
+
+pub(crate) fn legacy_source_branch(repository: &Path, snapshot: &str) -> Result<Option<String>, String> {
+    let git = is_standard_git(repository);
+    if !git && !crate::workspace_view::has_record(repository, snapshot) {
+        return Ok(None);
+    }
+    let branch = crate::workspace_view::recorded_source_branch(repository, snapshot)
+        .map_err(|error| format!("Cannot verify the original checkout; refusing publication: {error}"))?;
+    if git != branch.is_some() {
+        return Err("Source checkout type changed; restore the original project before continuing".into());
+    }
+    Ok(branch)
+}
+
+/// Full symbolic name (also for unborn branches) or HEAD for a detached
+/// checkout. A failed lookup or lossy UTF-8 conversion is not a branch ID.
+pub(crate) fn source_branch(repository: &Path) -> Result<String, String> {
+    let (bytes, code) = run_git_bytes_allowing(
+        repository, &["symbolic-ref", "-q", "HEAD"], None, None, false, &[1],
+    )?;
+    if code == Some(1) {
+        return Ok("HEAD".into());
+    }
+    let name = String::from_utf8(bytes).map_err(|_| "Non-UTF-8 Git branch name")?;
+    Ok(name.trim_end_matches(['\r', '\n']).into())
 }
 
 /// Only a confirmed unborn local branch has no source commit. A failed

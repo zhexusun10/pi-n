@@ -1,14 +1,16 @@
-// The ACP history path and branch export do not need a CLI, AgentSession,
-// extension loader, package manager or model runtime. Load only the SDK's
-// file manager and serializer, and patch only the isolated host constructor.
-import { existsSync, fstatSync, readFileSync, mkdirSync, openSync, readSync, writeFileSync, closeSync } from 'node:fs';
-import { SessionManager as SdkSessionManager } from '../pi/packages/coding-agent/src/core/session-manager.ts';
-import { serializeSessionBranch } from '../pi/packages/coding-agent/src/core/session-export.ts';
+// Writable Pi sessions use an isolated host constructor. Only a real fork,
+// a Compile turn or the CLI can request one; history inspection never does.
+import { existsSync, readFileSync, mkdirSync, openSync, writeFileSync, closeSync } from 'node:fs';
+import {
+  SessionManager as SdkSessionManager, type FileEntry, type NewSessionOptions,
+} from '../pi/packages/coding-agent/src/core/session-manager.ts';
+import {
+  assertCurrentSessionHeader, checkPiSessionFile, readPiSnapshot, PI_N_SESSION_FORMAT, PI_SESSION_VERSION,
+} from './pi-transcript-compat.ts';
 import { resolveToCwd as resolvePiPath } from './pi-storage-compat.ts';
 import { restoreLegacyPlannerMessage } from './contracts/planner-steer.ts';
 import { hostSessions } from './pi-host-urls.ts';
 
-const PI_N_SESSION_FORMAT = 1;
 let hostManager: Promise<typeof SdkSessionManager> | undefined;
 
 export function getHostSessionManager() {
@@ -31,98 +33,76 @@ export function claimDraft(manager: SdkSessionManager) {
   markNewSession(manager);
 }
 
-function assertCurrentSessionHeader(header: any) {
-  if (header?.type !== 'session' || header.version !== 3 || header.piNFormat !== PI_N_SESSION_FORMAT) {
-    throw new Error('Unsupported Pi^n Pi session format');
-  }
-  const run = process.env.PI_N_ACTIVE_RUN_ID;
-  if (run && header.piNRunId !== run) throw new Error('Pi session belongs to another Pi^n Run');
-}
-
 function markNewSession(manager: SdkSessionManager) {
   const header = manager.getHeader();
-  if (header?.type !== 'session' || header.version !== 3) throw new Error('Unsupported Pi^n Pi session format');
+  if (header?.type !== 'session' || header.version !== PI_SESSION_VERSION) throw new Error('Unsupported Pi^n Pi session format');
   Object.assign(header, { piNFormat: PI_N_SESSION_FORMAT,
     piNRunId: process.env.PI_N_ACTIVE_RUN_ID ?? null });
 }
 
-// Startup must reject root-level session files but leave unrelated extension
-// logs alone. This probe is not authorization to open or repair the file.
-export function isPiSessionFile(path: string) {
-  try {
-    const { header } = readPiHeader(path, Infinity);
-    return header?.type === 'session' && !!header.cwd;
-  } catch (error) {
-    if (error instanceof SyntaxError || (error as NodeJS.ErrnoException).code) return false;
-    throw error;
-  }
-}
-
-function readPiHeader(path: string, limit = 1024 * 1024): { header: any; complete: boolean } {
-  const fd = openSync(path, 'r');
-  try {
-    const chunks: Buffer[] = [];
-    let count = 0;
-    while (count < limit) {
-      const bytes = Buffer.alloc(Math.min(64 * 1024, limit - count));
-      const size = readSync(fd, bytes, 0, bytes.length, count);
-      if (!size) break;
-      const newline = bytes.subarray(0, size).indexOf(10);
-      chunks.push(bytes.subarray(0, newline < 0 ? size : newline));
-      count += size;
-      if (newline >= 0) return { header: JSON.parse(Buffer.concat(chunks).toString('utf8')), complete: true };
-    }
-    if (!count) return { header: null, complete: false };
-    if (count === limit) throw new Error('Unsupported Pi^n Pi session header');
-    return { header: JSON.parse(Buffer.concat(chunks).toString('utf8')), complete: false };
-  } finally { closeSync(fd); }
-}
-
-// Read a fixed prefix through one descriptor. SessionManager.open can migrate a
-// file; an export must never write to the live session or run workspace extensions.
-export function exportPiSessionBranch(path: string, sessionId: string, runId: string): string {
-  const fd = openSync(path, 'r');
-  let source: string;
-  try {
-    const size = fstatSync(fd).size;
-    if (size > 64 * 1024 * 1024) throw new Error('Pi session exceeds the 64 MiB export limit');
-    const bytes = Buffer.alloc(size);
-    for (let pos = 0; pos < size;) {
-      const n = readSync(fd, bytes, pos, size - pos, pos);
-      if (!n) throw new Error('Pi session changed during export; try again');
-      pos += n;
-    }
-    source = bytes.toString('utf8');
-  } finally { closeSync(fd); }
-  if (!source.endsWith('\n')) throw new Error('Incomplete Pi session; try again after the turn finishes');
-  const entries = source.trimEnd().split('\n').map(line => {
-    try { return JSON.parse(line); } catch { throw new Error('Invalid Pi session entry'); }
-  });
-  const header = entries[0];
-  assertCurrentSessionHeader(header);
-  if (header.id !== sessionId || header.piNRunId !== runId || typeof header.cwd !== 'string' || !header.cwd) {
-    throw new Error('Pi session belongs to another conversation');
-  }
-  // getBranch expects a well-formed append-only tree. Reject orphaned, duplicate
-  // and cyclic entries rather than publishing a partial or non-resumable export.
-  const seen = new Set<string>();
-  for (const e of entries.slice(1)) {
-    if (!e || e.type === 'session' || typeof e.id !== 'string' || !e.id || seen.has(e.id) ||
-      (e.parentId !== null && !seen.has(e.parentId))) throw new Error('Invalid Pi session tree');
-    seen.add(e.id);
-  }
-  if (!seen.size) throw new Error('Pi session has no entries yet');
-  return serializeSessionBranch(SdkSessionManager.inMemory(header.cwd, undefined, entries));
-}
+// A Home draft can acquire a Run after the isolated constructor was loaded.
+const cliOwner = () => ({ kind: 'cli' as const, runId: process.env.PI_N_ACTIVE_RUN_ID });
 
 function admitSessionPath(path: string) {
   const resolved = resolvePiPath(path);
-  if (existsSync(resolved)) {
-    const { header, complete } = readPiHeader(resolved);
-    if (!complete) throw new Error('Unsupported Pi^n Pi session header');
-    assertCurrentSessionHeader(header);
-  }
+  if (existsSync(resolved)) checkPiSessionFile(resolved, cliOwner());
   return resolved;
+}
+
+// Project old Planner envelopes before indexing or copying entries. Never
+// rewrite the source or project into exports, ACP reads or nested SDK sessions.
+function plannerEntries<T extends FileEntry>(sessionId: string, entries: T[]): T[] {
+  const path = process.env.PI_N_PLANNER_LEGACY_REQUEST;
+  const run = process.env.PI_N_ACTIVE_RUN_ID;
+  if (!path || !run || process.env.PI_N_MODE !== 'planner' || sessionId !== run) return entries;
+  const request = JSON.parse(readFileSync(path, 'utf8'));
+  if (request.runId !== run || !request.legacyPlannerSteers) return entries;
+  return entries.map(entry => {
+    if (entry.type !== 'message' || entry.message?.role !== 'user') return entry;
+    const message = restoreLegacyPlannerMessage(entry.message, request.legacyPlannerSteers);
+    return message === entry.message ? entry : { ...entry, message };
+  });
+}
+
+// A fork writes only its target. Pi's native fork constructs an unmarked
+// header, so use its public factory for the filename and stamp before flush.
+function writeFork(SessionManager: typeof SdkSessionManager, source: string,
+  { cwd, directory, options, acpId }: { cwd: string; directory?: string; options?: NewSessionOptions; acpId?: string }) {
+  const parentSession = resolvePiPath(source);
+  if (!existsSync(parentSession)) throw new Error('Cannot fork a missing session');
+  const original = readPiSnapshot(parentSession, acpId === undefined ? cliOwner() : { kind: 'acp', id: acpId, cwd });
+  const entries = plannerEntries(original.getSessionId(), original.getEntries());
+  const target = SessionManager.create(cwd, directory, { ...options, parentSession });
+  const header = target.getHeader()!;
+  Object.assign(header, { piNInheritedEntries: entries.length });
+  const file = target.getSessionFile()!;
+  mkdirSync(target.getSessionDir(), { recursive: true });
+  const fd = openSync(file, 'wx');
+  try {
+    writeFileSync(fd, `${JSON.stringify(header)}\n`);
+    for (const entry of entries) writeFileSync(fd, `${JSON.stringify(entry)}\n`);
+  } finally { closeSync(fd); }
+  return { file, id: target.getSessionId(), directory: target.getSessionDir() };
+}
+
+type AcpSession = { cwd: string; id: string; directory: string };
+
+export async function forkAcpTranscript(source: string, { cwd, id, directory }: AcpSession) {
+  return writeFork(await getHostSessionManager(), source, { cwd, directory, acpId: id });
+}
+
+export async function openAcpTranscriptWriter(file: string | undefined, { cwd, id, directory }: AcpSession) {
+  const SessionManager = await getHostSessionManager();
+  const owner = { kind: 'acp' as const, id, cwd };
+  if (file) checkPiSessionFile(file, owner);
+  const writer = file ? SessionManager.open(file, directory) : SessionManager.create(cwd, directory, { id });
+  assertCurrentSessionHeader(writer.getHeader(), owner);
+  return {
+    file: writer.getSessionFile()!,
+    appendModelChange: writer.appendModelChange.bind(writer),
+    appendThinkingLevelChange: writer.appendThinkingLevelChange.bind(writer),
+    appendMessage: writer.appendMessage.bind(writer),
+  };
 }
 
 function bindSessionFiles(SessionManager: typeof SdkSessionManager) {
@@ -148,23 +128,8 @@ function bindSessionFiles(SessionManager: typeof SdkSessionManager) {
   sessionPrototype['_loadEntries'] = function (entries, ...args) {
     const persisted = this.isPersisted();
     const header = persisted ? entries[0] : entries.find(entry => entry.type === 'session');
-    if (persisted || header) assertCurrentSessionHeader(header);
-    // Current v3 sessions are append-only. Project the legacy envelope before
-    // Pi builds its index so compaction and extensions see the same clean turn
-    // as the provider. Do not touch exports, nested SDK sessions or other Runs.
-    const path = process.env.PI_N_PLANNER_LEGACY_REQUEST;
-    const run = process.env.PI_N_ACTIVE_RUN_ID;
-    if (path && run && persisted && process.env.PI_N_MODE === 'planner'
-        && header?.type === 'session' && header.id === run) {
-      const request = JSON.parse(readFileSync(path, 'utf8'));
-      if (request.runId === run && request.legacyPlannerSteers) {
-        entries = entries.map(entry => {
-          if (entry.type !== 'message' || entry.message?.role !== 'user') return entry;
-          const message = restoreLegacyPlannerMessage(entry.message, request.legacyPlannerSteers);
-          return message === entry.message ? entry : { ...entry, message };
-        });
-      }
-    }
+    if (persisted || header) assertCurrentSessionHeader(header, cliOwner());
+    if (persisted && header?.type === 'session') entries = plannerEntries(header.id, entries);
     return loadEntries.call(this, entries, ...args);
   };
   const newSession = SessionManager.prototype.newSession;
@@ -175,7 +140,7 @@ function bindSessionFiles(SessionManager: typeof SdkSessionManager) {
   };
   const createBranchedSession = sessionPrototype.createBranchedSession;
   sessionPrototype.createBranchedSession = function (...args) {
-    assertCurrentSessionHeader(this.getHeader());
+    assertCurrentSessionHeader(this.getHeader(), cliOwner());
     const ownRewrite = Object.getOwnPropertyDescriptor(this, '_rewriteFile');
     const rewrite = this['_rewriteFile'];
     // This synchronous SDK operation constructs a fresh header itself. Tag that
@@ -194,23 +159,7 @@ function bindSessionFiles(SessionManager: typeof SdkSessionManager) {
     }
   };
   SessionManager.forkFrom = function (source, cwd, directory, options) {
-    // Validate before upstream can create a target file. Seed the current header
-    // ourselves because upstream forkFrom constructs an unmarked Pi-only header.
-    // Pi's open() creates a new session for a missing path. A fork must fail.
-    const parentSession = resolvePiPath(source);
-    if (!existsSync(parentSession)) throw new Error('Cannot fork a missing session');
-    const original = SessionManager.open(parentSession);
-    assertCurrentSessionHeader(original.getHeader());
-    const target = SessionManager.create(cwd, directory, { ...options, parentSession });
-    const header = target.getHeader()!;
-    Object.assign(header, { piNInheritedEntries: original.getEntryCount() });
-    const path = target.getSessionFile()!;
-    mkdirSync(target.getSessionDir(), { recursive: true });
-    const fd = openSync(path, 'wx');
-    try {
-      writeFileSync(fd, `${JSON.stringify(header)}\n`);
-      for (const entry of original.getEntries()) writeFileSync(fd, `${JSON.stringify(entry)}\n`);
-    } finally { closeSync(fd); }
-    return SessionManager.open(path, target.getSessionDir());
+    const fork = writeFork(SessionManager, source, { cwd, directory, options });
+    return SessionManager.open(fork.file, fork.directory);
   };
 }

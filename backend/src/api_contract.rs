@@ -316,6 +316,9 @@ pub enum StreamingBehavior {
 #[serde(rename_all = "camelCase")]
 pub struct ControlRequest {
     pub action: ControlAction,
+    // Last Run event seen by the client approving a draft. Older clients omit it.
+    #[ts(type = "number", optional)]
+    pub draft_sequence: Option<i64>,
     #[ts(optional)]
     pub streaming_behavior: Option<StreamingBehavior>,
     #[ts(optional)]

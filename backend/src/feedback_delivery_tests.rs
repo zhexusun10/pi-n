@@ -197,6 +197,28 @@ fn feedback_delivery_prepared_fork_is_not_a_consumed_notice() {
 }
 
 #[test]
+fn feedback_delivery_restart_after_fork_before_receipt_keeps_the_notice() {
+    let (_temp, mut runtime, _, recheck) = ready_rechecks_with_images(Some(vec![image("new")]));
+    runtime.emit(EventKind::Prepared {
+        execution_id: recheck.execution.id.clone(),
+        head: String::new(),
+    }).unwrap();
+    // Fork succeeded; the process stopped before record_feedback_input.
+    let mut fork_only = recheck.clone();
+    fork_only.feedback_delivery_id = None;
+    bind(&runtime, &fork_only);
+    let root = runtime.root.clone();
+    drop(runtime);
+    let mut runtime = Runtime::open(&root).unwrap();
+    runtime.pause(false).unwrap();
+    let retry = runtime.jobs().unwrap().remove(0);
+    assert_eq!(retry.task, recheck.task);
+    assert_eq!(retry.images, recheck.images);
+    assert!(!retry.continuation);
+    assert_eq!(retry.execution.session_id, recheck.execution.session_id);
+}
+
+#[test]
 fn feedback_delivery_user_followup_after_failed_fork_retains_notice_and_anchor() {
     for fork_created in [false, true] {
         let (_temp, mut runtime, review, recheck) = ready_rechecks();

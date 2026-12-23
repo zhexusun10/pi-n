@@ -474,7 +474,7 @@ pub(super) fn drive_locked(service: &Arc<Service>, runtime: std::sync::MutexGuar
                 if matches!(runtime.state.phase.as_str(), "publishing" | "merging") {
                     let _ = runtime.emit(EventKind::PublicationFailed { error });
                 } else {
-                    let _ = runtime.emit(EventKind::Paused { paused: true });
+                    let _ = runtime.emit(EventKind::DispatchPaused { error });
                 }
             }
         }

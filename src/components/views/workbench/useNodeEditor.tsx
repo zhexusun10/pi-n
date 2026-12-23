@@ -32,7 +32,6 @@ export function useNodeEditor({ state, selected, setSelected, setSelectedMergerI
   useEffect(() => {
     cancel();
     setMenu(null);
-    setSelectedMergerId("");
     return () => { form.current = null; };
   }, [state.runId]);
   useEffect(() => {

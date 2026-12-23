@@ -25,6 +25,7 @@ fn preflight_generation(state: &Snapshot, dag: bool) -> Option<i64> {
                     | EventKind::Paused { .. }
                     | EventKind::StopRequested
                     | EventKind::WorkspaceDiskPaused { .. }
+                    | EventKind::DispatchPaused { .. }
                     | EventKind::GraphRevised { .. }
                     | EventKind::ManualGraphRevised { .. }
                     | EventKind::DraftEdited { .. }
@@ -55,6 +56,7 @@ struct Request {
     sealed_fallback: bool,
     worktrees: PathBuf,
     head: String,
+    legacy_snapshot: Option<String>,
     capture: bool,
     // DAG dispatch seals each source epoch before starting any worker.
     // Legacy private batches retain lazy materialization.
@@ -66,10 +68,10 @@ struct Request {
 }
 
 enum Prepared {
-    Ready(Vec<EventKind>, disk::Budget, Option<String>),
+    Ready(Vec<EventKind>, disk::Budget, Option<workspace::RunSource>),
     // The private source is immutable now. Shared workers can run during
     // native initialization without entering the private checkout's inputs.
-    Sealed(Vec<EventKind>, String),
+    Sealed(Vec<EventKind>, workspace::RunSource),
     Deferred(disk::Shortage),
 }
 
@@ -93,7 +95,7 @@ impl Request {
             || (!self.has_baseline && self.policy.as_ref().is_some_and(|p| p.import_source))
     }
 
-    fn pin(&self, policy: Option<&EnvironmentConfig>) -> Result<Option<String>, String> {
+    fn pin(&self, policy: Option<&EnvironmentConfig>) -> Result<Option<workspace::RunSource>, String> {
         let Some(mut paths) = self.pin_exclusions.clone() else {
             return Ok(None);
         };
@@ -104,7 +106,7 @@ impl Request {
         }
         let lock = source_lock(&self.repository)?;
         let _guard = lock.lock().map_err(|e| e.to_string())?;
-        collect_source_snapshot(&self.repository, &paths, true)
+        workspace::collect_run_source(&self.repository, &paths, true, self.legacy_snapshot.as_deref())
             .map(Some)
             .map_err(crate::source_error::SourceError::into_message)
     }
@@ -144,10 +146,10 @@ impl Request {
         };
         if let Some(policy) = policy.filter(|_| !self.has_baseline) {
             if background && !policy.import_source {
-                if let Some(head) = self.pin(Some(policy))? {
+                if let Some(source) = self.pin(Some(policy))? {
                     // Reprice checkouts against the sealed tree after capture.
                     // An explicit environment import still needs source exclusion.
-                    return Ok(Prepared::Sealed(events, head));
+                    return Ok(Prepared::Sealed(events, source));
                 }
             }
             let store = Environments::new(&self.root, &self.run, policy)?;
@@ -185,7 +187,7 @@ pub(crate) struct BatchPreflight {
     stage: Stage,
     active: Vec<Arc<Request>>,
     pub(super) budget: Option<disk::Budget>,
-    pub(super) pinned_source: Option<String>,
+    pub(super) pinned_source: Option<workspace::RunSource>,
     provisional: Option<ProvisionalVersion>,
 }
 
@@ -466,6 +468,7 @@ impl Runtime {
             sealed_fallback: dag.is_some_and(|inputs| inputs.sealed_fallback),
             worktrees: self.run_workspace_root(),
             head: head.to_owned(),
+            legacy_snapshot: self.unbound_source_snapshot().map(str::to_owned),
             capture: head.is_empty() && (!self.active() || planned_private.is_some()),
             pin_exclusions: if new_batch && planned_private.is_some() {
                 Some(self.exclusions()?)
@@ -509,9 +512,9 @@ impl Runtime {
             }
         }
         match result? {
-            Prepared::Sealed(mut events, head) => {
+            Prepared::Sealed(mut events, source) => {
                 self.remember_source(&self.state.run_id, repository)?;
-                events.push(EventKind::SourceSnapshotted { head });
+                self.record_source_snapshot(&mut events, source)?;
                 self.emit_outputs(events)?;
                 // Re-enter with a pinned source. This request cannot capture
                 // again and no source writer could start before the commit.

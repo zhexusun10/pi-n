@@ -216,6 +216,136 @@ mod turn_lifecycle {
         .unwrap()
     }
 
+    fn private_draft() -> (tempfile::TempDir, Arc<Service>, String, Snapshot) {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("runtime");
+        let service = service(&root);
+        let repo = crate::fixture::repository(&root).unwrap();
+        let mut config = config(&repo);
+        config.engine = crate::fixture::ENGINE.into();
+        config.auto_approve = false;
+        config.post_task_review = false;
+        let graph = Graph {
+            nodes: vec![Node {
+                id: "task".into(),
+                task: "original task".into(),
+                isolated_workspace: Some(true),
+            }],
+            edges: vec![],
+        };
+        let reviewed = save_graph(None, graph, config, None, &service).unwrap();
+        (temp, service, reviewed.run_id.clone(), reviewed)
+    }
+
+    #[test]
+    fn compile_audit_approve_edits_before_admission() {
+        let (_temp, service, run, reviewed) = private_draft();
+        // A second client can edit the draft while the browser checks the repository.
+        let approve = |snapshot: &Snapshot| {
+            let request = serde_json::from_value(serde_json::json!({
+                "runId": run, "action": "approve",
+                "draftSequence": snapshot.events.last().unwrap().sequence,
+            }))
+            .unwrap();
+            dispatch_control(request, &service)
+        };
+        let mut replacement = reviewed.graph.clone();
+        replacement.nodes[0].task = "unreviewed task".into();
+        replacement.nodes[0].isolated_workspace = Some(false);
+        let edited = save_graph(
+            None,
+            replacement,
+            reviewed.config.clone().unwrap(),
+            Some(run.clone()),
+            &service,
+        )
+        .unwrap();
+        // Park the driver: observe approval without launching a worker.
+        service.driving.store(true, Ordering::SeqCst);
+        let error = approve(&reviewed).unwrap_err();
+        assert_eq!(error.code.status(), 409);
+        assert!(!service.runtime.lock().unwrap().state.approved);
+        assert!(approve(&edited).unwrap().approved);
+    }
+
+    #[test]
+    fn compile_audit_branch_switch_before_publication_capture() {
+        let (_temp, service, run, reviewed) = private_draft();
+        let config = reviewed.config.unwrap();
+        let repo = PathBuf::from(&config.repository);
+        let git = |args: &[&str]| crate::workspace::git(&repo, args).unwrap();
+        let old_ref = git(&["symbolic-ref", "HEAD"]);
+        let old_oid = git(&["rev-parse", "HEAD"]);
+        let (root, publication) = {
+            let mut rt = service.runtime.lock().unwrap();
+            rt.approve().unwrap();
+            let job = rt.jobs().unwrap().remove(0);
+            assert!(!job.source_direct);
+            assert_eq!(rt.state.source_branch.as_deref(), Some(old_ref.as_str()));
+            let root = rt.root.clone();
+            let result = crate::runtime::perform(
+                &job,
+                &root,
+                &[],
+                |_| {},
+                |head| {
+                    rt.emit(EventKind::Prepared {
+                        execution_id: job.execution.id.clone(),
+                        head,
+                    })
+                },
+            )
+            .unwrap();
+            assert!(PathBuf::from(&job.execution.worktree)
+                .join("task.md")
+                .exists());
+            rt.finish(&job.execution, Ok(result)).unwrap();
+            assert!(rt.jobs().unwrap().is_empty());
+            assert_eq!(rt.state.phase, "publishing");
+            (root, rt.state.publication.clone().unwrap())
+        };
+        assert_eq!(repo, PathBuf::from(&publication.repository));
+        // The receipt is durable. Change only the branch before its worker
+        // captures the checkout. There is no explicit Retry or re-approval.
+        git(&["checkout", "-q", "-b", "other"]);
+        assert_ne!(git(&["symbolic-ref", "HEAD"]), old_ref);
+        assert_eq!(git(&["rev-parse", "HEAD"]), old_oid);
+        assert!(!repo.join("task.md").exists());
+        let publish = |receipt| {
+            publication_driver::publish_batch(
+                &service, &root, &run, config.clone(), String::new(), receipt,
+            )
+        };
+        let retry = |error: String| {
+            assert!(error.contains("Source branch changed"), "{error}");
+            assert!(!repo.join("task.md").exists());
+            let mut rt = service.runtime.lock().unwrap();
+            rt.emit(EventKind::PublicationFailed { error }).unwrap();
+            rt.state = rt.store.load(&run).unwrap();
+            assert_eq!(rt.state.source_branch.as_deref(), Some(old_ref.as_str()));
+            rt.retry_publication().unwrap();
+            rt.state.publication.clone().unwrap()
+        };
+        let second = retry(publish(publication).unwrap_err());
+        // Upgrade path: even without SourceBranchBound, the original
+        // source view (not today's checkout or the private result) owns HEAD.
+        {
+            let mut rt = service.runtime.lock().unwrap();
+            rt.state.source_branch = None;
+            let head = rt.unbound_source_snapshot().unwrap();
+            let archived = crate::workspace::legacy_source_branch(&repo, head).unwrap();
+            assert_eq!(archived.as_deref(), Some(old_ref.as_str()));
+            assert!(crate::workspace::collect_run_source(&repo, &[], true, Some(head)).is_err());
+        }
+        let third = retry(publish(second).unwrap_err());
+        git(&["checkout", "-q", old_ref.strip_prefix("refs/heads/").unwrap()]);
+        publish(third).unwrap();
+        assert!(repo.join("task.md").exists());
+        assert_eq!(git(&["symbolic-ref", "HEAD"]), old_ref);
+        assert_eq!(git(&["rev-parse", "HEAD"]), old_oid);
+        assert_eq!(service.runtime.lock().unwrap().state.executions.len(), 1);
+    }
+
     #[test]
     fn deferred_approval_only_starts_the_matching_draft_once() {
         let (_temp, service, run) = draft();

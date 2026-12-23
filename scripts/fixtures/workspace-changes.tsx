@@ -139,7 +139,7 @@ function Fixture() {
   const [plannerItems, setPlannerItems] = useState(plannerCardItems);
   const [revision, setRevision] = useState(0);
   const [selected, setSelected] = useState(mode === "node" || mode === "waiting" ? "worker" : mode === "merger" ? publicationMergerCardId : "");
-  const [selectedMergerId, setSelectedMergerId] = useState("");
+  const [selectedMergerId, setSelectedMergerId] = useState(mode === "merger" ? "merger-execution" : "");
   const summary = fixtureFileChangeSummary(empty ? [] : (writeDebug ? [{ path: "src/components/WriteOnly.tsx", status: "added" as const, additions: 2, deletions: 0, source: "write" as const }] : shownFiles).map((file, index) => ({
     ...file, additions: file.additions + (index === 0 ? revision : 0),
   })), false);

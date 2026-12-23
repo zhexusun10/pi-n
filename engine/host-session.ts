@@ -6,6 +6,7 @@ import { reasoningDrop } from './contracts/reasoning-notice.ts';
 import { createSessionOwner } from './session-owner.ts';
 import { createSessionStartup } from './session-startup.ts';
 import { createExecutionRetries } from './retry-policy.ts';
+import { overrideMethods } from './instance-methods.ts';
 import { bindSessionQueue, type Transport } from './session-queue.ts';
 import { SessionJobs } from './session-jobs.ts';
 import { bindToolExecution, boundToolExecution, runToolExecution, toolExecution } from './tool-execution.ts';
@@ -24,7 +25,6 @@ const scopedSessions = new WeakSet<AgentSession>();
 export function bindHostSession(session: AgentSession, host: HostBinding = {}) {
   if (scopedSessions.has(session)) return;
   const { bindExtensions, reload, subscribe, dispose } = session;
-  const originalReload = Object.getOwnPropertyDescriptor(session, 'reload');
   const startup = createSessionStartup();
   const retries = createExecutionRetries(session.settingsManager);
   const jobs = SessionJobs.forSession(session, () => boundToolExecution(session));
@@ -92,16 +92,13 @@ export function bindHostSession(session: AgentSession, host: HostBinding = {}) {
       boundToolExecution(session)?.refresh();
     }
   });
-  session.reload = hostReload;
+  const restoreReload = overrideMethods(session, { reload: hostReload });
 
   // Direct SDK disposal skips session_shutdown. A single host hook keeps
   // disposal independent of RPC rebinds, failed startup and retry policy.
   session.dispose = () => {
     startup.dispose();
-    if (session.reload === hostReload) {
-      if (originalReload) Object.defineProperty(session, 'reload', originalReload);
-      else Reflect.deleteProperty(session, 'reload');
-    }
+    restoreReload();
     try {
       try { boundToolExecution(session)?.dispose(); }
       finally { owner.dispose(); }

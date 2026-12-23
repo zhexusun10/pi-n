@@ -7,9 +7,35 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Right-click a workspace card to see the number of locally changed files, counting partially staged paths once. Choose **Local changes** (below **Refresh Git status** when available) to review them. The File changes sidebar slides in with staged, unstaged and untracked files, even on Home. The view follows the selected checkout without switching conversations or changing the Git index.
+
 ### Changed
 
+- The workspace menu and Local changes pane reuse recent results while refreshing in the background. Hovering or focusing Local changes prepares the first page, and only cold reads longer than 200 ms show a spinner.
+- Local and conversation file changes list README and CHANGELOG first, followed by other Markdown files, even when the list spans multiple pages.
+- Code Mode now saves truncated text and background output as `pi-codemode-<id>.log` alongside `pi-bash-<id>.log` in the session directory. Conversation cleanup covers both. Image storage is unchanged.
+- When a user instruction moves a running job to the background, Bash and Code Mode now show `Full output:` and the log path before the reason in the launch receipt. `/bg` also lists the path. Bash logs retain output from before the switch. Updated `pi-simple-timeout` to 0.4.5. Both tools keep polling guidance in their descriptions instead of repeating it in launch receipts.
+- In Direct and Planner, steering a Code Mode script now uses the same 500 ms launch window as background Bash. Scripts that finish within the window return inline without a job ID or completion notification. Withdrawing all steers before the window closes keeps the script in the foreground.
 - Hiding Compile mode fades out the home subtitle and gently lowers the title without changing its horizontal position. Showing Compile reverses the transition.
+- Model discovery and sign-in now use Pi's unmodified runtime. Model selection, execution and offline estimates share one context-window policy. Pi upgrades check the CLI's factory imports and the public methods the host replaces.
+
+### Fixed
+
+- Inactive workspace cards now show slow reads and errors when loading the local change count. Loading more file changes no longer moves mixed-case or Unicode paths ahead of rows already on screen.
+- Reopening the workbench preserves a selected Merger conversation while its attempt is still active in the history.
+- Background Bash completions no longer point to a deleted or replaced log. Stopping a Code Mode job during result review now removes its temporary output.
+- Background Bash jobs now wait for result filters before publishing logs and no longer keep duplicate copies of long output. Code Mode logs retain the full text when Pi clips the preview. Completion messages omit failed log paths, and filtered Bash previews stay bounded.
+- The workspace menu can read local file counts from backends that only provide the changes list. Vite now reloads edits to `src/services/backend/` instead of leaving the menu stuck on a loading indicator.
+- Compile now checks the draft shown when approval opened. If the plan changes before confirmation, it must be reviewed again.
+- Private runs, including older saved runs, refuse to write back to another Git branch even at the same commit. A branch mismatch that pauses dispatch now shows which branch to restore.
+- Pausing, restarting or receiving feedback during node startup preserves unread instructions and images. Pi startup records no longer count as delivery, and a late saved user message prevents duplicate delivery.
+- Compile can retry a node blocked before launch, including on older runs, without retrying blocked dependents. Continuing a failed publication Merger no longer triggers a spurious Run resume error.
+- Looking up ACP options, replaying a thread or forking a session no longer repairs or rewrites the original transcript. These operations still recover valid messages after an interrupted write, including a complete final message without a trailing newline.
+- The Pi session picker now uses the same managed packages as normal startup. Opening it with `--resume` no longer probes global npm installations for missing packages.
+- Older conversations discard stale context-window estimates after credential changes but keep online model limits when picker or prompt-cache preferences change. Classifiers keep their own limits and no longer override offline chat estimates for the same model ID.
+- **Expand cards** keeps selected text and keyboard-focused links in view as reasoning finishes loading. Tab and arrow keys still work during the animation. Opening error details or filtering and expanding Code Mode calls no longer takes focus from the draft.
 
 ## [2.8.8] - 2026-12-23
 

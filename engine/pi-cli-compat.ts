@@ -11,7 +11,8 @@ import { applyAgentDirArg } from '../pi/packages/coding-agent/src/cli/agent-dir-
 import { FileSettingsStorage } from '../pi/packages/coding-agent/src/core/settings-manager.ts';
 import { migrateKeybindingsConfig } from '../pi/packages/coding-agent/src/core/keybindings.ts';
 import { assertCurrentPiSettings, guardPiSettingsStorage, resolveToCwd as resolvePiPath } from './pi-storage-compat.ts';
-import { getHostSessionManager, isPiSessionFile } from './pi-history-compat.ts';
+import { getHostSessionManager } from './pi-history-compat.ts';
+import { isPiSessionFile } from './pi-transcript-compat.ts';
 import { cliLinks, hostPackages } from './pi-host-urls.ts';
 import { resolveAgentDir } from './agent-dir.mjs';
 
@@ -45,23 +46,16 @@ export async function resolveInstalledPackages(options: ConstructorParameters<ty
 // provider modules on their ordinary URLs. No hooks remain at execution time.
 async function loadHostCli(bindings: string) {
   await Promise.all([getHostSessionManager(), getHostPackageManager()]);
-  const { entry, serviceEntry, servicesTarget, commandTargets, commandUrls, scoped } = cliLinks();
-  const parents = new Set(scoped.values());
-  let linked = false;
+  const { entry, serviceEntry, redirects } = cliLinks(bindings);
   const hooks = registerHooks({
     resolve(specifier, context, nextResolve) {
       const parent = context.parentURL;
-      if (!parent || !parents.has(parent) || !specifier.startsWith('.')) return nextResolve(specifier, context);
-      const target = new URL(specifier, parent).href;
-      if (parent === entry && target === servicesTarget) {
-        linked = true;
-        return { url: bindings, shortCircuit: true };
-      }
-      if (commandUrls.has(parent) && commandTargets.has(target)) {
-        return { url: bindings, shortCircuit: true };
-      }
-      const url = scoped.get(target);
-      return url ? { url, shortCircuit: true } : nextResolve(specifier, context);
+      const links = parent && redirects.get(parent);
+      if (!links || !specifier.startsWith('.')) return nextResolve(specifier, context);
+      const link = links.get(new URL(specifier, parent).href);
+      if (!link) return nextResolve(specifier, context);
+      link.linked = true;
+      return { url: link.url, shortCircuit: true };
     },
   });
   try {
@@ -70,7 +64,9 @@ async function loadHostCli(bindings: string) {
     const [cli, services]: [Pick<Sdk, 'main'>, Pick<Sdk, 'createAgentSessionServices'>] = await Promise.all([
       import(entry), import(serviceEntry),
     ]);
-    if (!linked) throw new Error('Unsupported Pi CLI session services binding');
+    for (const links of redirects.values()) for (const [target, link] of links) {
+      if (!link.linked) throw new Error('Missing Pi CLI host link: ' + target);
+    }
     return { main: cli.main, createServices: services.createAgentSessionServices };
   } finally {
     hooks.deregister();

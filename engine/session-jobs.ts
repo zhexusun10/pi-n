@@ -169,7 +169,7 @@ export class SessionJobs {
         const execution = bound();
         if (!execution?.accepting) throw new Error('Background jobs need a bound RPC session.');
         current?.detach();
-        const tools = bindSteerTools(session.agent, execution);
+        const tools = bindSteerTools(session.agent, execution, session.extensionRunner);
         // Pi stops streaming before agent_settled handlers finish. Wait for
         // the public event before sending idle results, even simultaneous ones.
         const unsubscribe = session.subscribe(event => {

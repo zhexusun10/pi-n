@@ -1,5 +1,39 @@
 import React, { useRef, useEffect } from "react";
 import { motion, useAnimationControls, useIsPresent } from "motion/react";
+import { t } from "../../../i18n";
+
+export function PaneResizer({ isResizing, reduceMotion, splitRatio, label, resizerRef, onStartResize, onResizeKeyDown, onResetResizer }: {
+  isResizing: boolean;
+  reduceMotion: boolean | null;
+  splitRatio: number;
+  label: string;
+  resizerRef?: React.Ref<HTMLDivElement>;
+  onStartResize: React.PointerEventHandler<HTMLDivElement>;
+  onResizeKeyDown: React.KeyboardEventHandler<HTMLDivElement>;
+  onResetResizer: () => void;
+}) {
+  return (
+    <motion.div
+      className={`workbench-resizer ${isResizing ? "active" : ""}`}
+      initial={reduceMotion ? false : { opacity: 0 }}
+      animate={{ opacity: 1 }}
+      exit={{ opacity: 0 }}
+      transition={{ duration: reduceMotion ? 0 : 0.45, ease: [0.22, 1, 0.36, 1] }}
+      ref={resizerRef}
+      role="separator"
+      tabIndex={0}
+      aria-orientation="vertical"
+      aria-label={label}
+      aria-description={t("左右拖动调整宽度，继续向右拖动可收起；双击恢复默认，Enter 收起")}
+      aria-valuenow={Math.round((1 - splitRatio) * 100)}
+      onPointerDown={onStartResize}
+      onKeyDown={onResizeKeyDown}
+      onDoubleClick={onResetResizer}
+    >
+      <div className="resizer-handle" />
+    </motion.div>
+  );
+}
 
 /** Replay a short entrance on the node itself whenever `token` changes.
  *

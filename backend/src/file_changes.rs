@@ -952,17 +952,18 @@ fn edge_fingerprint(file: &mut fs::File, metadata: &fs::Metadata, include_mtime:
 }
 
 pub(super) fn stamp_working_tree_versions(root: &Path, items: &mut BTreeMap<String, FileChangeItem>) {
-    for (path, item) in items.iter_mut() {
-        let Some(version) = item.content_version.as_deref() else {
-            continue;
-        };
-        if let Some(old_oid) = version
-            .strip_prefix("git-wt:")
-            .and_then(|rest| rest.strip_suffix("..wt"))
-        {
-            if let Some(fp) = file_content_fingerprint(&root.join(path)) {
-                item.content_version = Some(format!("git:{old_oid}..{fp}"));
-            }
+    for item in items.values_mut() {
+        stamp_working_tree_version(root, item);
+    }
+}
+
+fn stamp_working_tree_version(root: &Path, item: &mut FileChangeItem) {
+    if let Some(old_oid) = item.content_version.as_deref()
+        .and_then(|version| version.strip_prefix("git-wt:"))
+        .and_then(|rest| rest.strip_suffix("..wt"))
+    {
+        if let Some(fp) = file_content_fingerprint(&root.join(&item.path)) {
+            item.content_version = Some(format!("git:{old_oid}..{fp}"));
         }
     }
 }
@@ -2023,6 +2024,7 @@ pub(crate) mod direct_preview;
 mod direct_snapshot;
 pub mod file_diff;
 mod git_diff;
+pub(crate) mod local;
 pub(crate) mod operations;
 mod projection;
 pub(crate) use projection::rank_summary_files;

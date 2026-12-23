@@ -932,6 +932,11 @@ pub enum EventKind {
     SharedWorkspaceReviewRequested {
         execution_id: String,
     },
+    /// The first private Git input fixes the checkout for all of this Run's
+    /// publications, including retries. A detached checkout uses its commit.
+    SourceBranchBound {
+        branch: String,
+    },
     /// Native Planner writes survive a failed/cancelled revision too.
     SourceSnapshotted {
         head: String,
@@ -1023,6 +1028,11 @@ pub enum EventKind {
     Paused {
         paused: bool,
     },
+    /// Dispatch halted before a node could own the error. Resume retries
+    /// admission without discarding the pending turn.
+    DispatchPaused {
+        error: String,
+    },
     /// No worker was started for the deferred copy. Continue re-probes both
     /// destinations instead of replaying a stale space measurement.
     WorkspaceDiskPaused {
@@ -1077,6 +1087,9 @@ pub enum EventKind {
     /// of Pi consumption; only an unstarted-input recovery may resend it.
     NodeInputBound {
         execution_id: String,
+        /// Bytes before this prompt, excluding the header rewritten on fork/rebind.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session_bytes: Option<u64>,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         literal_slash: bool,
         instruction: String,
@@ -1168,6 +1181,11 @@ pub enum EventKind {
         execution_id: String,
         head: String,
         nodes: Vec<String>,
+    },
+    /// Pi appended the interrupted input after Failed, before the feedback
+    /// recheck forked its history. Do not return its claims to the FIFO.
+    NodeInputDelivered {
+        execution_id: String,
     },
     FeedbackContinuationQueued {
         node: String,
@@ -1511,6 +1529,8 @@ pub struct Snapshot {
     /// the immutable approval-time commit (empty on adaptive batch Runs).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub latest_source_base: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_branch: Option<String>,
     /// Last delivered internal Git result, not the user's source HEAD. Files-only
     /// publication leaves the user's branch/index unchanged.
     #[serde(default)]

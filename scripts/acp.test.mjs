@@ -5,6 +5,49 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { ask, connect, fixture, launcher, reply } from './fixtures/acp.mjs';
 
+test('ACP metadata, replay and forks leave the original unterminated transcript untouched', { timeout: 30000 }, async t => {
+  const f = await fixture();
+  let api = await connect(f, 2);
+  t.after(async () => { try { await api.close(); } finally { f.close(); } });
+  const sessionId = 'd66d9163-01e0-4989-8146-b74d041afd7c';
+  const request = { cwd: f.project, sessionId };
+  const dir = join(f.agent, 'acp-sessions');
+  const file = join(dir, 'history.jsonl');
+  const header = { type: 'session', version: 3, piNFormat: 1, id: sessionId, cwd: f.project };
+  const message = (id, parentId) => ({ type: 'message', id, parentId, message: { role: 'user', content: id, timestamp: 1 } });
+  const entries = [
+    header, message('start', null), message('abandoned', 'start'),
+    { type: 'model_change', id: 'model', parentId: 'start', provider: 'fixture', modelId: 'vision/test' },
+    { type: 'thinking_level_change', id: 'level', parentId: 'model', thinkingLevel: 'low' },
+    { type: 'compaction', id: 'cut', parentId: 'level', firstKeptEntryId: 'level', summary: 'summary' },
+    message('end', 'cut'),
+  ];
+  const source = entries.map(row => JSON.stringify(row)).join('\n');
+  writeFileSync(file, source);
+  const unchanged = () => assert.equal(readFileSync(file, 'utf8'), source);
+  const { configOptions } = await api.call('session/options', request);
+  assert.equal(configOptions.find(o => o.configId === 'model').currentValue, 'fixture/vision/test');
+  assert.equal(configOptions.find(o => o.configId === 'thinking').currentValue, 'low');
+  unchanged();
+  const resume = { ...request, replayFrom: { type: 'start' } };
+  for (let pass = 0; pass < 2; pass++) {
+    api.updates.length = 0;
+    await api.call('session/resume', resume);
+    assert.deepEqual(api.updates.filter(u => u.sessionUpdate === 'user_message').map(u => u.messageId), ['start', 'end']);
+    unchanged();
+  }
+  const fork = await api.call('session/fork', request);
+  assert.notEqual(fork.sessionId, sessionId);
+  assert.equal(readdirSync(dir).length, 2);
+  unchanged();
+  await api.close();
+  api = await connect(f, 1);
+  await api.call('session/load', { ...request, mcpServers: [] });
+  assert.deepEqual(api.updates.filter(u => u.sessionUpdate === 'user_message_chunk').map(u => u.content.text), ['start', 'end']);
+  unchanged();
+  assert.equal(f.requests.length, 0);
+});
+
 test('ACP v2 discovers options, approves a tool, replays stable IDs and deduplicates retries across restarts', { timeout: 30000 }, async t => {
   const f = await fixture();
   let api = await connect(f, 2);

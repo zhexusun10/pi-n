@@ -8,6 +8,7 @@ import {
 import { canAdaptBash, piBashOptions, registerWorkspaceAdapters, scriptToolOwner } from './tool-registry.ts';
 import { SessionJobs, backgroundCommand, type SessionJobBridge } from './session-jobs.ts';
 import { inScript, inToolPhase } from './tool-scope.ts';
+import { capturingBash } from './bash-capture.ts';
 import { createSessionTimeout } from './bash-timeout-session.ts';
 
 type TimeoutModule = typeof import('../node_modules/pi-simple-timeout/lib/bash-timeout.ts');
@@ -126,8 +127,10 @@ export async function loadBundledSimpleTimeout(bridge: BashTimeoutBridge) {
   }
 
   const createTool = (settings: Parameters<TimeoutFactory>[0], view?: (text: string) => string) => {
-    const tool = originalBashTimeout.createDefaultTimeoutBashToolDefinition(settings);
     const jobs = settings.backgroundEnabled ? bridge.jobs : undefined;
+    const tool = originalBashTimeout.createDefaultTimeoutBashToolDefinition(jobs ? {
+      ...settings, createBaseDefinition: capturingBash,
+    } : settings);
     const execute = tool.execute.bind(tool);
     tool.execute = (...args) => {
       // A background script can outlive an Auto mode switch. Its subsequent
@@ -146,8 +149,7 @@ export async function loadBundledSimpleTimeout(bridge: BashTimeoutBridge) {
       return execute(...args);
     };
     if (jobs) {
-      // A promoted foreground call keeps native output capture. Its completion
-      // supplies a log path only when the foreground output was truncated.
+      // A steer still transfers the wait if log creation fails.
       if (tool.outputSchema) tool.outputSchema = Type.Union([tool.outputSchema, Type.Object({
         job_id: Type.String(), output: Type.String(), truncated: Type.Literal(false),
         exit_code: Type.Null(), wall_time_seconds: Type.Number(),

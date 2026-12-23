@@ -4,7 +4,7 @@ import { createServer } from 'node:http';
 import { createInterface } from 'node:readline';
 import { mkdtempSync, rmSync, mkdirSync, writeFileSync, readFileSync, readdirSync, symlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { dirname, join, resolve as resolvePath } from 'node:path';
+import { basename, dirname, join, resolve as resolvePath } from 'node:path';
 import { test } from 'node:test';
 import { root, lock } from './pi-baseline.mjs';
 
@@ -617,7 +617,7 @@ for (const launch of ['explicit', 'steer', 'reload']) test(launch === 'reload'
   const steer = launch !== 'explicit';
   const call = (id, code, index = 0) => ({ index, id, type: 'function',
     function: { name: 'codemode', arguments: JSON.stringify({ code }) } });
-  const background = `// @options: {"background":${!steer},"timeout_ms":15000}\n`;
+  const background = `// @options: {"background":${!steer},"timeout_ms":15000,"max_output_tokens":120}\n`;
   const respond = requests => {
     if (requests.length === 1) return { tool_calls: [
       call('cancel', background + 'await tools.bash({command:"exec sleep 30", timeout:15})'),
@@ -625,9 +625,11 @@ for (const launch of ['explicit', 'steer', 'reload']) test(launch === 'reload'
         const timed = await tools.bash({command:"sleep 0.4; printf normal"}).then(r => r.output, e => e.message);
         const next = await tools.bash({command:"sleep 0.4; printf again; printf %030720d 1; exit 7", timeout:5});
         store("nested", result.output);
-        return ["script-" + result.output + "-" + next.output.slice(0,5), next.output.length, next.exit_code, next.truncated, timed].join(":");`, 1),
+        return ["script-" + result.output + "-" + next.output.slice(0,5), next.output.length, next.exit_code, next.truncated, timed].join(":") + "x".repeat(1200) + "END";`, 1),
     ] };
-    if (requests.length === 3 && launch !== 'reload') return { tool_calls: [call('verify', 'return "stored-" + load("nested")')] };
+    if (requests.length === 3 && launch !== 'reload') return { tool_calls: [
+      call('verify', '// @options: {"max_output_tokens":30}\nreturn "stored-" + load("nested") + "v".repeat(1200)'),
+    ] };
     return { content: requests.length === 2 ? 'waiting' : 'done' };
   };
   await withProviderAudit('background-script', respond, async ({ directory, agent, run, requests, serverErrors }) => {
@@ -717,15 +719,31 @@ for (const launch of ['explicit', 'steer', 'reload']) test(launch === 'reload'
         assert.match(JSON.stringify(requests[1].messages), /Handle the new instruction/);
         for (const receipt of receipts) {
           assert.match(receipt.result.content[0].text, /because a new user instruction arrived/);
-          assert.equal(receipt.result.details.fullOutputPath, undefined);
           assert.ok(!events.slice(events.indexOf(receipt) + 1).some(e => e.type === 'tool_execution_update' && e.toolCallId === receipt.toolCallId));
         }
-      } else {
-        for (const receipt of receipts) {
-          assert.equal(dirname(resolvePath(directory, receipt.result.details.fullOutputPath)), sessionDir);
+      }
+      for (const receipt of receipts) {
+        const { fullOutputPath, jobId } = receipt.result.details;
+        const path = resolvePath(directory, fullOutputPath);
+        assert.equal(dirname(path), sessionDir);
+        assert.equal(basename(path), `pi-codemode-${jobId}.log`);
+        assert.ok(receipt.result.content[0].text.includes(`Full output: ${fullOutputPath}`));
+        assert.ok(receipt.result.content[0].text.endsWith('Continue independent work or end your turn. You will be resumed automatically with the script output.'));
+        assert.doesNotMatch(receipt.result.content[0].text, /Do not poll|start another copy/i);
+        assert.ok(events.some(e => e.method === 'notify' && e.message.includes(jobId) && e.message.includes(path)));
+        if (receipt.toolCallId === 'script') {
+          const content = readFileSync(path, 'utf8');
+          assert.match(content, /script-nested-ok-again/);
+          assert.ok(content.includes('x'.repeat(1200) + 'END'), 'the job log contains the full script output');
         }
       }
-      assert.ok(events.some(e => e.method === 'notify' && receipts.every(r => e.message.includes(r.result.details.jobId))));
+      const inline = events.find(e => e.type === 'tool_execution_end' && e.toolCallId === 'verify');
+      const inlinePath = resolvePath(directory, inline.result.details.fullOutputPath);
+      assert.equal(dirname(inlinePath), sessionDir);
+      assert.match(basename(inlinePath), /^pi-codemode-[a-f0-9]{16}\.log$/);
+      assert.equal(readFileSync(inlinePath, 'utf8'), 'stored-nested-ok' + 'v'.repeat(1200));
+      assert.equal(readdirSync(sessionDir).filter(name => name.startsWith('pi-codemode-')).length, 3,
+        'one foreground spill and two jobs, without a duplicate preview file');
       // Receipt commit must not reset the script's counters. Later calls
       // still have independent identities, cards and evidence.
       const children = events.filter(e => e.type === 'tool_execution_end' && e.parentToolCallId === 'script');
@@ -804,7 +822,8 @@ for (const [scenario, name] of [
     } } }));
     for (const role of ['node', 'planner']) {
       requests.length = 0;
-      delayedCommand = role === 'node' ? "printf 'job-done <&> Full output:'; exit 7" : "printf '%030000d' 1; printf 'job-done <&> Full output:'";
+      const padding = steer ? 130000 : 30000;
+      delayedCommand = role === 'node' ? "printf 'job-done <&> Full output:'; exit 7" : `printf '%0${padding}d' 1; printf 'job-done <&> Full output:'`;
       // The foreground plugin fits this output into its normal budget. XML
       // escaping in the deferred model notification expands it past 20 KiB.
       const escapedOutput = steer && role === 'node';
@@ -912,17 +931,29 @@ for (const [scenario, name] of [
       const logs = {
         'job-0': 'inline-done Full output:', 'job-1': '',
         'job-2': '1'.padStart(30000, '0'), 'job-3': '2'.padStart(60000, '0'),
-        ...(steer ? {} : { 'job-4': (role === 'planner' ? '1'.padStart(30000, '0') : '') + 'job-done <&> Full output:' }),
+        'job-4': (steer ? 'ready' : '') + (escapedOutput ? '&'.repeat(6000) : '') +
+          (role === 'planner' ? '1'.padStart(padding, '0') : '') + 'job-done <&> Full output:',
       };
       for (const [id, output] of Object.entries(logs)) {
         const event = events.find(e => e.type === 'tool_execution_end' && e.toolCallId === id);
         // Planner maps paths inside the workspace to relative paths.
         const path = resolvePath(directory, event.result.details.fullOutputPath);
         assert.equal(dirname(path), sessionDir, `${role} ${id} should be deleted with the session`);
+        assert.match(basename(path), /^pi-bash-[a-f0-9]{16}\.log$/);
         assert.equal(readFileSync(path, 'utf8'), output);
       }
+      assert.equal(readdirSync(sessionDir).filter(name => /^pi-bash-.*\.log$/.test(name)).length,
+        Object.keys(logs).length, 'each command owns just one output file');
       const completions = events.filter(event => event.type === 'message_end' && event.message.customType === 'bash-background-result');
       const delayed = receipts.find(event => event.toolCallId === 'job-4');
+      const { fullOutputPath } = delayed.result.details;
+      const receipt = delayed.result.content[0].text;
+      assert.ok(receipt.includes(`Full output: ${fullOutputPath}`));
+      assert.ok(receipt.endsWith('Continue independent work or end your turn. You will be resumed automatically with the output when the command exits.'));
+      assert.doesNotMatch(receipt, /Do not poll|start another copy/i);
+      assert.equal(delayed.result.structuredContent.full_output_path, fullOutputPath);
+      assert.ok(events.some(e => e.method === 'notify' && e.message.includes(resolvePath(directory, fullOutputPath))));
+      assert.equal(completions[0].message.details.fullOutputPath, resolvePath(directory, fullOutputPath));
       assert.deepEqual(completions.map(event => event.message.details.jobId), [delayed.result.details.jobId]);
       const notification = saved.find(entry => entry.type === 'custom_message' && entry.customType === 'bash-background-result');
       const launch = saved.find(entry => entry.type === 'message' && entry.message.role === 'toolResult' &&

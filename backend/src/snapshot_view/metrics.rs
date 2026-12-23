@@ -5,7 +5,12 @@ use crate::model::RunMetrics;
 // at the host catalog while folding events or encoding a checkpoint. The
 // ordinary path (Pi supplied its window) borrows the metrics unchanged.
 pub(super) fn browser_run_metrics(state: &Snapshot) -> Option<Cow<'_, RunMetrics>> {
-    project_run_metrics(state, crate::model_window::context_window)
+    let catalog = std::cell::OnceCell::new();
+    project_run_metrics(state, |model| {
+        catalog
+            .get_or_init(crate::provider_auth::cached_model_windows)
+            .estimate(model)
+    })
 }
 
 fn project_run_metrics(

@@ -18,11 +18,15 @@ export function useRunReceipts(
   const { acceptConversationSnapshot } = publication;
   const [pendingResume, setPendingResume] = useState<{ runId: string; generation: number; error: string } | null>(null);
 
+  // Failed write-back also sets paused. Its Merger can run independently;
+  // only an explicit retry_publication may release that barrier.
+  const canAutoResume = (snapshot: Snapshot) =>
+    snapshot.paused && !["publishing", "merging", "publication_failed"].includes(snapshot.phase);
   const resumeAcceptedConversation = async (receipt: Snapshot, generation: number) => {
     const runId = receipt.runId;
     const stillPaused = () => generation === foregroundGeneration.current &&
-      snapshots.getView().runId === runId && snapshots.getView().paused;
-    if (!receipt.paused || !stillPaused()) return receipt;
+      snapshots.getView().runId === runId && canAutoResume(snapshots.getView());
+    if (!canAutoResume(receipt) || !stillPaused()) return receipt;
     try {
       const resumed = await conversation.control("resume_after_intervention", { runId });
       if (acceptConversationSnapshot(resumed, runId, generation)) setPendingResume(null);
@@ -38,7 +42,7 @@ export function useRunReceipts(
   };
 
   const retryResume = pendingResume?.error === error && pendingResume.generation === foregroundGeneration.current &&
-    snapshots.getView().runId === pendingResume.runId && snapshots.getView().paused
+    snapshots.getView().runId === pendingResume.runId && canAutoResume(snapshots.getView())
     ? () => pendingResume.generation === foregroundGeneration.current && run(async () => {
       const receipt = snapshots.getView();
       if (receipt.runId !== pendingResume.runId) return false;

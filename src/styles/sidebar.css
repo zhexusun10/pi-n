@@ -564,7 +564,7 @@
 .proj-branch-detail { flex-shrink: 0; }
 .proj-branch.behind { color: var(--brand-default); }
 
-/* Branch summary at the top of the active workspace card's menu. */
+/* Git summary at the top of the workspace card's menu. */
 .workspace-branch-menu-summary {
   padding: 3px 7px 2px;
   font-size: 12px;
@@ -576,6 +576,13 @@
   display: flex;
   align-items: baseline;
   gap: 8px;
+  white-space: nowrap;
+}
+.workspace-branch-menu-changes {
+  display: flex;
+  align-items: center;
+  min-height: 18px;
+  font-variant-numeric: tabular-nums;
   white-space: nowrap;
 }
 .workspace-branch-menu-upstream {

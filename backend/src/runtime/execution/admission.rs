@@ -135,8 +135,7 @@ impl Runtime {
             Ok(choice) => choice,
             Err(error) => return Ok(Admission::Blocked(error)),
         };
-        let (events, feedback_delivery_id) =
-            input.start_events(state, &execution, matches!(session, Session::New));
+        let (events, feedback_delivery_id) = input.start_events(self, &execution, &session);
         let (resume_execution_id, session_fork) = match session {
             Session::New => (None, None),
             Session::Existing(id) => (Some(id), None),

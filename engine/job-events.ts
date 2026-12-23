@@ -30,6 +30,18 @@ export function isJobNotice(message: Message): message is JobNotice {
   return typeof details?.jobId === 'string' && typeof details.toolCallId === 'string';
 }
 
+export function launchText(tool: 'bash' | 'codemode', id: string, path: string | undefined, steered: boolean) {
+  const bash = tool === 'bash';
+  const subject = bash ? 'command' : 'script';
+  const result = bash ? 'output when the command exits' : 'script output';
+  return [
+    `Started background ${tool} job ${id}.`,
+    path ? `Full output: ${path}` : 'Could not create the output log.',
+    ...(steered ? [`The ${subject} moved to the background because a new user instruction arrived.`] : []),
+    `Continue independent work or end your turn. You will be resumed automatically with the ${result}.`,
+  ].join('\n');
+}
+
 export function launchDetails(jobId: string) {
   return { jobId, backgroundStatus: 'launched' as const };
 }

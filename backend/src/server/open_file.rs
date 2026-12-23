@@ -402,8 +402,20 @@ pub(super) fn open_workspace_file(
         open_file_context(&runtime.state)
     };
     let roots = open_file_roots(&context, scope.as_deref(), &nodes)?;
-    let target = resolve_open_file_target(&roots, &path)?;
-    open_path_with_system(&target).map_err(ApiError::internal)?;
-    let display = crate::native::host_path(&target);
+    launch_file(&resolve_open_file_target(&roots, &path)?)
+}
+
+pub(super) fn local_change(body: &serde_json::Value) -> ApiResult<crate::file_changes::local::LocalFile> {
+    Ok(crate::file_changes::local::file(
+        argument(body, "repository")?,
+        argument(body, "path")?,
+        argument(body, "oldPath")?,
+        argument(body, "staged")?,
+    )?)
+}
+
+pub(super) fn launch_file(target: &Path) -> ApiResult<serde_json::Value> {
+    open_path_with_system(target).map_err(ApiError::internal)?;
+    let display = crate::native::host_path(target);
     Ok(serde_json::json!({ "path": display.to_string_lossy() }))
 }

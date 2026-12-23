@@ -215,10 +215,13 @@ test("topology Pause/Continue controls running nodes and distinguishes paused at
     await bottom.getByText("Continue first resumes paused tasks; retry other failed nodes afterward.").waitFor();
     await page.locator(".back-to-query-btn").click();
     await checkPlanningControl("Resume", "resume-planner");
-    current = { ...current, events: [{ type: "workspace_disk_paused", sequence: 1, timestamp: 3000,
+    const branchError = "Source branch changed; restore refs/heads/main before continuing";
+    current = { ...current, events: [{ type: "dispatch_paused", sequence: 1, timestamp: 2900, error: branchError }] };
+    await bottom.getByRole("alert").filter({ hasText: branchError }).waitFor();
+    current = { ...current, events: [{ type: "workspace_disk_paused", sequence: 2, timestamp: 3000,
       path: "/work", required_bytes: 3 * 2 ** 30, available_bytes: 2 ** 30 }] };
     const diskWarning = bottom.getByRole("alert");
-    await diskWarning.waitFor();
+    await diskWarning.filter({ hasText: "disk space" }).waitFor();
     assert.match(await diskWarning.innerText(), /disk space.*\/work.*3\.00 GiB.*1\.00 GiB.*Resume/);
     await bottom.getByRole("button", { name: "Resume", exact: true }).click();
     await page.locator('[data-node-id="task"] .status', { hasText: "Running" }).waitFor();

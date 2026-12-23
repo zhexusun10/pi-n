@@ -95,6 +95,42 @@ test("temporary footer cards cannot take focus from a draft or leave focus on a 
   } finally { await context.close(); }
 });
 
+test("opening details in expanded error and Code Mode cards leaves the draft focused", async () => {
+  const { page, context } = await fixture(1100, 1, { reducedMotion: true });
+  try {
+    await page.evaluate(() => window.changesAudit.setPlannerItems([
+      { id: "error", type: "system", status: "error", content: "Previous attempt failed." },
+      { id: "script", type: "tool_call", toolName: "codemode", toolCallId: "script", status: "success" },
+      ...Array.from({ length: 21 }, (_, i) => ({
+        id: `call_${i}`, type: "tool_call", toolName: "bash", parentToolCallId: "script", toolCallId: `call_${i}`,
+        args: { command: "pwd" }, status: i === 0 ? "error" : "success",
+      })),
+    ]));
+    const input = page.locator(".pane-bottom-chat textarea");
+    await input.fill("Keep editing this draft");
+    await input.evaluate(el => el.setSelectionRange(5, 12));
+    await page.getByTestId("collapse-cards-trigger").click();
+    for (const selector of [".transcript-error-toggle", ".codemode > .tool-call-header", ".codemode-filter", ".codemode-filter", ".codemode-more"]) {
+      await page.locator(selector).click();
+      assert.deepEqual(await input.evaluate(el => [el === document.activeElement, el.selectionStart, el.selectionEnd]),
+        [true, 5, 12], selector);
+    }
+    assert.equal(await page.locator(".nested-call").count(), 20);
+    await page.locator(".codemode-more").press("Enter");
+    assert.equal(await page.locator(".nested-call").count(), 21);
+    assert.ok(await page.locator(".nested-call .tool-call-header").last().evaluate(el => el === document.activeElement));
+    const error = page.locator(".transcript-error-toggle");
+    await error.press("Space");
+    assert.equal(await error.getAttribute("aria-expanded"), "false");
+    assert.ok(await error.evaluate(el => document.activeElement === el));
+    await page.locator(".nested-call .tool-call-header").nth(1).focus();
+    const filter = page.locator(".codemode-filter");
+    await filter.click();
+    assert.equal(await page.locator(".nested-call").count(), 1);
+    assert.ok(await filter.evaluate(el => document.activeElement === el), "hiding the focused call must not lose keyboard focus");
+  } finally { await context.close(); }
+});
+
 test("expanding cards above and below selected text keeps the reading row in view through virtualization", async () => {
   const { page, context } = await fixture(600, 1.5);
   try {
@@ -126,6 +162,115 @@ test("expanding cards above and below selected text keeps the reading row in vie
       assert.deepEqual(sample, { text: "Keep this sentence in view.", top });
     }
     assert.equal(await page.getByTestId("activity-summary-row").count(), 0);
+  } finally { await context.close(); }
+});
+
+async function prepareReadingToggle(page, content, tools = 48) {
+  await page.evaluate(({ content, tools }) => window.changesAudit.setPlannerItems([
+    { id: "intro", type: "text", role: "assistant", content: "Earlier progress.\n\n".repeat(20), status: "success" },
+    { id: "thought", type: "thinking", role: "assistant", content: "Checking.", status: "running" },
+    { id: "reading", type: "text", role: "assistant", content, status: "success" },
+    ...Array.from({ length: tools }, (_, i) => ({
+      id: `tool_${i}`, type: "tool_call", toolName: "bash", args: { command: `echo ${i}` }, status: "success",
+    })),
+  ]), { content, tools });
+  await page.locator('[data-transcript-id="reading"] p').first().waitFor();
+  await page.clock.install();
+  await page.clock.pauseAt(await page.evaluate(() => Date.now() + 300));
+  const box = await page.getByTestId("collapse-cards-trigger").boundingBox();
+  return () => page.mouse.click(box.x + 8, box.y + 8);
+}
+
+for (const scenario of ["selection", "keyboard focus during expansion", "double-click during expansion", "reduced motion"]) {
+  test(`footer expansion preserves the reply being read when reasoning settles: ${scenario}`, async () => {
+    const { page, context } = await fixture(620, 1, { settled: false, reducedMotion: scenario === "reduced motion" });
+    try {
+      const keyboard = scenario === "keyboard focus during expansion";
+      const mouse = scenario === "double-click during expansion";
+      const expand = mouse
+        ? await prepareReadingToggle(page, "Readable text", 6)
+        : await prepareReadingToggle(page, "[Keep reading](https://example.com)");
+      const read = () => page.evaluate(() => {
+        const el = document.querySelector('[data-transcript-id="reading"]');
+        return { top: el?.getBoundingClientRect().top, focused: el?.contains(document.activeElement), text: getSelection().toString() };
+      });
+      if (keyboard || mouse) {
+        await expand();
+        await page.clock.runFor(64);
+        if (keyboard) {
+          await page.locator(".workspace-details-trigger").first().focus();
+          await page.keyboard.press("Shift+Tab");
+        } else {
+          const box = await page.getByText("Readable text", { exact: true }).boundingBox();
+          await page.mouse.dblclick(box.x + 4, box.y + 8);
+        }
+      } else {
+        await page.getByRole("link", { name: "Keep reading" }).evaluate(el => getSelection().selectAllChildren(el));
+      }
+      const before = await read();
+      assert.equal(before.focused, keyboard);
+      assert.equal(before.text.trim(), keyboard ? "" : mouse ? "Readable" : "Keep reading");
+      if (!keyboard && !mouse) await expand();
+      await page.clock.runFor(480);
+      assert.deepEqual(await read(), before, "the swap must not scroll away or unmount the reading target");
+      const thought = page.locator(".thinking-card");
+      const height = (await thought.boundingBox()).height;
+      // ResizeObserver runs on the browser's rendering clock, not the mocked one.
+      await page.clock.resume();
+      await page.evaluate(() => window.changesAudit.setPlannerItems(rows => rows.map(row => row.id === "thought"
+        ? { ...row, content: "Late reasoning.\n\n".repeat(20), status: "success" } : row)));
+      await page.waitForFunction(h => document.querySelector(".thinking-card")?.getBoundingClientRect().height > h + 100, height);
+      await page.evaluate(() => new Promise(resolve => requestAnimationFrame(resolve)));
+      assert.deepEqual(await read(), before, "late card growth must still respect the reading target");
+    } finally { await context.close(); }
+  });
+}
+
+test("Tab during expansion follows a second link in the same reply and then the footer", async () => {
+  const { page, context } = await fixture(620, 1, { settled: false });
+  try {
+    const expand = await prepareReadingToggle(page,
+      "[First](https://example.org)\n\n" + "Long reply.\n\n".repeat(28) + "[Last](https://example.com)");
+    const details = page.locator(".workspace-details-trigger").first();
+    const top = async el => (await el.boundingBox()).y;
+    const footerTop = await top(details);
+    await expand();
+    await page.clock.runFor(64);
+    await details.focus();
+    for (const [key, name] of [["Shift+Tab", "Last"], ["Shift+Tab", "First"], ["Tab", "Last"]]) {
+      await page.keyboard.press(key);
+      const link = page.getByRole("link", { name, exact: true });
+      const y = await top(link);
+      assert.ok(y > 0 && y < footerTop);
+      await page.clock.runFor(32);
+      assert.ok(await link.evaluate(el => el === document.activeElement));
+      assert.equal(await top(link), y, "the previous anchor must not undo keyboard navigation");
+    }
+    await page.keyboard.press("Tab");
+    await page.clock.runFor(480);
+    assert.ok(await details.evaluate(el => el === document.activeElement));
+    assert.equal(await top(details), footerTop);
+    assert.equal(await page.locator(".initial-query-scroll").getAttribute("data-transcript-following"), "true");
+  } finally { await context.close(); }
+});
+
+test("keyboard scrolling takes over from the focused reply during expansion", async () => {
+  const { page, context } = await fixture(620, 1, { settled: false });
+  try {
+    const expand = await prepareReadingToggle(page, "[Keep reading](https://example.com)");
+    await expand();
+    await page.clock.runFor(64);
+    const link = page.getByRole("link", { name: "Keep reading" });
+    await link.focus();
+    const top = await link.evaluate(el => {
+      el.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowUp", bubbles: true }));
+      el.closest(".initial-query-scroll").scrollTop -= 40;
+      return el.getBoundingClientRect().top;
+    });
+    for (const ms of [64, 360]) {
+      await page.clock.runFor(ms);
+      assert.equal((await link.boundingBox()).y, top);
+    }
   } finally { await context.close(); }
 });
 

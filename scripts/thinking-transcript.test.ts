@@ -472,7 +472,7 @@ for (const tool of ["Bash", "Code Mode"]) test(`background ${tool} launch receip
   const args = bash ? { command: "sleep 1; exit 7", background: true } : { code: '// @options: {"background":true}\nreturn "done"' };
   const start = { type: "tool_execution_start" as const, ...call, args };
   const details = { jobId: "abc", backgroundStatus: "launched" };
-  const text = bash ? "Started background bash job abc.\nFull output: /log" : "Started background codemode job abc.\nLog: /log";
+  const text = bash ? "Started background bash job abc.\nFull output: /log" : "Started background codemode job abc.\nFull output: /log";
   const receipt = { type: "tool_execution_end" as const, ...call, durationMs: 501,
     result: { details, content: [{ type: "text", text }] } };
   const parse = (events: unknown[], tail?: TranscriptItem[]) => parseTranscriptChunkLines(

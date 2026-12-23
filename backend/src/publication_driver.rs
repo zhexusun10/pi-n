@@ -206,10 +206,20 @@ pub(super) fn publish_batch(
     publication: crate::model::Publication,
 ) -> Result<(), String> {
     let repository = PathBuf::from(&publication.repository);
-    // Recovery captures belonged to an older scheduler. New handoffs publish
-    // completed inputs only and retain unfinished writers in their own slots.
-    {
+    let owns_receipt = |state: &Snapshot| {
+        state.run_id == run_id
+            && matches!(state.phase.as_str(), "publishing" | "merging")
+            && state.publication.as_ref().is_some_and(|current| {
+                current.heads == publication.heads && current.repository == publication.repository
+            })
+    };
+    let (preflight, base_commit, fallback_base, source_branch, source_snapshot) = {
         let runtime = service.runtime.lock().map_err(|e| e.to_string())?;
+        if !owns_receipt(&runtime.state) {
+            return Err("Stale publication worker cannot deliver files for another receipt".into());
+        }
+        // Recovery captures belonged to an older scheduler. New handoffs publish
+        // completed inputs only and retain unfinished writers in their own slots.
         if runtime
             .state
             .batch_handoff
@@ -218,9 +228,9 @@ pub(super) fn publish_batch(
         {
             return Err("Unsupported batch recovery handoff format".into());
         }
-    }
-    let (preflight, base_commit, fallback_base) = {
-        let runtime = service.runtime.lock().map_err(|error| error.to_string())?;
+        if let Some(layout) = runtime.publication_live_writer()? {
+            return Err(format!("Cannot publish over a live writer: {layout}"));
+        }
         let latest = runtime.latest_source_head().to_owned();
         let base = if !runtime.state.base.is_empty() {
             runtime.state.base.clone()
@@ -229,14 +239,20 @@ pub(super) fn publish_batch(
         } else {
             runtime.state.publication_base().to_owned()
         };
-        (runtime.publication_environment_input(), base, latest)
+        (
+            runtime.publication_environment_input(),
+            base,
+            latest,
+            runtime.state.source_branch.clone(),
+            runtime.unbound_source_snapshot().unwrap_or(&runtime.state.latest_source_base).to_owned(),
+        )
     };
-    {
-        let runtime = service.runtime.lock().map_err(|error| error.to_string())?;
-        if let Some(layout) = runtime.publication_live_writer()? {
-            return Err(format!("Cannot publish over a live writer: {layout}"));
-        }
-    }
+    // Never authorize an upgraded Git receipt from the branch that happens
+    // to be checked out at Retry. Read archived views outside the Run lock.
+    let source_branch = match source_branch {
+        Some(branch) => Some(branch),
+        None => crate::workspace::legacy_source_branch(&repository, &source_snapshot)?,
+    };
     let (head, descriptor) =
         crate::process_control::with_owner(&crate::process_control::publication_owner(run_id), || {
         let exclusions = service
@@ -257,6 +273,7 @@ pub(super) fn publish_batch(
             &publication.heads,
             &exclusions,
             &publication_path,
+            source_branch.as_deref(),
             |publication_workspace| {
                 let attempt = service
                     .runtime
@@ -318,12 +335,7 @@ pub(super) fn publish_batch(
         })
         .ok_or("Files delivered. Could not read the publication diff. Retry publication to finish saving the change summary.")?;
     let mut runtime = service.runtime.lock().map_err(|e| e.to_string())?;
-    if runtime.state.run_id != run_id
-        || !matches!(runtime.state.phase.as_str(), "publishing" | "merging")
-        || runtime.state.publication.as_ref().is_none_or(|current| {
-            current.heads != publication.heads || current.repository != publication.repository
-        })
-    {
+    if !owns_receipt(&runtime.state) {
         return Err("Stale publication worker cannot commit to this Run".into());
     }
     eprintln!("[Pi^n] [Publication] Files delivered; internal result: {head}");

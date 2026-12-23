@@ -15,7 +15,7 @@ const root = fileURLToPath(new URL('../', import.meta.url));
 const rel = file => relative(root, file).replaceAll('\\', '/');
 export const bindings = [
   'engine/pi-compat.ts', 'engine/pi-provider-compat.ts', 'engine/pi-storage-compat.ts', 'engine/pi-session-compat.ts',
-  'engine/pi-history-compat.ts', 'engine/pi-cli-compat.ts', 'engine/pi-host-urls.ts',
+  'engine/pi-transcript-compat.ts', 'engine/pi-history-compat.ts', 'engine/pi-cli-compat.ts', 'engine/pi-host-urls.ts',
 ];
 const moduleRoots = ['engine', 'src'];
 const localPath = file => moduleRoots.some(dir => file === dir || file.startsWith(dir + '/'));
@@ -94,11 +94,11 @@ function forwardedLocals(source) {
 
 // Match source dependencies as TypeScript parses them. A type-only reference
 // still crosses a package boundary, but cannot start a runtime cycle.
-export function references(source) {
+export function references(source, onComputedImport) {
   const result = [];
   const local = forwardedLocals(source);
   const destructured = new Map();
-  function add(literal, typeOnly = false, { names, reExport = false, forwarded, lazyNames } = {}) {
+  function add(literal, typeOnly = false, { names, reExport = false, forwarded, lazyNames, dynamic, sideEffect } = {}) {
     if (!literal || !ts.isStringLiteralLike(literal)) return;
     const specifier = literal.text;
     const path = specifier.split(/[?#]/, 1)[0];
@@ -108,6 +108,8 @@ export function references(source) {
     const ref = { specifier, target, typeOnly: source.isDeclarationFile || typeOnly, names, reExport };
     if (forwarded?.length) ref.forwarded = forwarded;
     if (lazyNames) ref.lazyNames = lazyNames;
+    if (dynamic) ref.dynamic = true;
+    if (sideEffect) ref.sideEffect = true;
     result.push(ref);
   }
   function visit(node) {
@@ -124,6 +126,7 @@ export function references(source) {
         ? ['*'] : items?.filter(item => local.names.has(item.name.text)).map(original);
       add(node.moduleSpecifier, (node.importClause ?? node).isTypeOnly, {
         names, reExport: ts.isExportDeclaration(node), forwarded,
+        sideEffect: ts.isImportDeclaration(node) && !node.importClause,
       });
     } else if (ts.isImportTypeNode(node)) {
       add(node.argument.literal, true);
@@ -139,7 +142,10 @@ export function references(source) {
         destructured.set(node.initializer.expression, fields.map(field => (field.propertyName ?? field.name).text));
       }
     } else if (ts.isCallExpression(node) && loaderCall(node)) {
-      add(node.arguments[0], false, { forwarded: local.loads.has(node) ? ['*'] : undefined, lazyNames: destructured.get(node) });
+      const [specifier] = node.arguments;
+      if (specifier && !ts.isStringLiteralLike(specifier)) onComputedImport?.(node);
+      add(specifier, false, { dynamic: true, forwarded: local.loads.has(node) ? ['*'] : undefined,
+        lazyNames: destructured.get(node) });
     }
     ts.forEachChild(node, visit);
   }
@@ -435,6 +441,43 @@ const reviewed = {
     'SessionManager._rewriteFile'],
 };
 
+// Public APIs are safe to call, not automatically safe to replace. Keep one
+// grant per declaration and installing operation, including function-valued
+// properties, temporary guards and callbacks on the Agent's loop config.
+const reviewedOverrides = {
+  'engine/host-session.ts#bindHostSession': ['AgentSession.bindExtensions', 'AgentSession.reload',
+    'AgentSession.subscribe', 'AgentSession.dispose'],
+  [queueBinding]: ['AgentLoopConfig.prepareNextTurn', 'AgentLoopConfig.getSteeringMessages',
+    'AgentLoopConfig.getFollowUpMessages'],
+  'engine/queue-access.ts#bindQueueAccess': ['Agent.clearSteeringQueue', 'Agent.clearFollowUpQueue',
+    'Agent.steer', 'Agent.followUp', 'AgentSession.clearQueue'],
+  'engine/session-queue.ts#bindSessionQueue': ['Agent.prompt', 'Agent.continue', 'AgentSession.prompt',
+    'AgentSession.steer', 'AgentSession.followUp', 'AgentSession.sendCustomMessage', 'PromptOptions.preflightResult'],
+  'engine/pi-session-compat.ts#piNestedTools': ['ExtensionRunner.createToolContext'],
+  'engine/tool-execution.ts#bindRunner': ['ExtensionRunner.emit', 'ExtensionRunner.emitMessageEnd'],
+  'engine/tool-result-policy.ts#bindToolResults': ['ExtensionRunner.emitToolResult', 'Agent.prepareRequest', 'Agent.afterToolCall'],
+  'engine/steer-tools.ts#bindSteerTools': ['Agent.beforeToolCall'],
+  'engine/tool-registry.ts#bindDiscoveryLoadout': ['ExtensionActions.getActiveTools', 'ExtensionActions.setActiveTools',
+    'ExtensionActions.refreshTools'],
+  'engine/bash-timeout.ts#loadBundledSimpleTimeout': ['ToolDefinition.execute'],
+  'engine/rpc-extensions.ts#composerCommandsExtension': ['ExtensionUIContext.custom'],
+  'engine/command-drafts.ts#runHomeSession': ['InlineExtension.factory', 'ResourceLoader.getSystemPrompt'],
+  'engine/pi-cli-compat.ts#createCliSettings': ['SettingsManager.setProjectTrusted'],
+  'engine/pi-cli-services.ts#createAgentSessionServices': ['ResourceLoader.reload'],
+  'engine/pi-cli-services.ts#runPiCommandCli': ['SessionManager.appendMessage', 'SessionManager.getSessionFile',
+    'SessionManager.getSessionDir', 'ModelRuntime.stream', 'ModelRuntime.streamSimple', 'ModelRuntime.classify',
+    'ModelRuntime.generateImages', 'AgentSession.sendCustomMessage', 'AgentSession.prompt'],
+  'engine/pi-history-compat.ts#bindSessionFiles': ['SessionManager.open', 'SessionManager.newSession',
+    'SessionManager.createBranchedSession', 'SessionManager.forkFrom'],
+  'engine/retry-policy.ts#install': ['SettingsManager.getRetryEnabled', 'SettingsManager.getRetrySettings',
+    'SettingsManager.getProviderRetrySettings', 'SettingsManager.getSettings'],
+  'engine/pi-provider-compat.ts#createPiNModelRuntime': ['ModelRuntime.streamSimple', 'ModelRuntime.getModel',
+    'ModelRuntime.getModelOfType', 'ModelRuntime.getModels', 'ModelRuntime.getModelsOfType', 'ModelRuntime.getPhysicalModel',
+    'ModelRuntime.getAvailable', 'ModelRuntime.getAvailableSnapshot', 'ModelRuntime.getAvailableOfType',
+    'ModelRuntime.getAllModels', 'ModelRuntime.getAllAvailable'],
+};
+const piGrants = table => new Set(Object.entries(table).flatMap(([owner, keys]) => keys.map(key => `${owner} ${key}`)));
+
 const declaredByPi = decl => rel(decl.getSourceFile().fileName).startsWith('pi/packages/');
 
 function isSession(type) {
@@ -452,7 +495,12 @@ const physicalQueue = new Set([
 ]);
 
 function operation(node) {
-  const owner = ts.findAncestor(node, parent => ts.isFunctionDeclaration(parent) && ts.isSourceFile(parent.parent));
+  const owner = ts.findAncestor(node, parent => {
+    if (ts.isFunctionDeclaration(parent)) return ts.isSourceFile(parent.parent);
+    if (!ts.isVariableDeclaration(parent)) return false;
+    const statement = parent.parent.parent;
+    return ts.isVariableStatement(statement) && ts.isSourceFile(statement.parent);
+  });
   return owner && rel(owner.getSourceFile().fileName) + '#' + owner.name?.text;
 }
 
@@ -464,7 +512,8 @@ export function inspectEngine(program) {
   };
   const members = new Set();
   const violations = [], computedImports = [], queueAccess = [];
-  const unused = new Set(Object.entries(reviewed).flatMap(([owner, keys]) => keys.map(key => `${owner} ${key}`)));
+  const unused = piGrants(reviewed);
+  const overrides = new Set(), overrideViolations = [], unusedOverrides = piGrants(reviewedOverrides);
   for (const file of program.getSourceFiles()) {
     const path = rel(file.fileName);
     if (!path.startsWith('engine/')) continue;
@@ -472,8 +521,9 @@ export function inspectEngine(program) {
       const type = checker.getNonNullableType(checker.getTypeAtLocation(receiver));
       const { parent } = node;
       const op = ts.isBinaryExpression(parent) && parent.left === node ? parent.operatorToken.kind : ts.SyntaxKind.Unknown;
-      if (access === 'write' || access === 'unchecked' ||
-          (op >= ts.SyntaxKind.FirstAssignment && op <= ts.SyntaxKind.LastAssignment)) {
+      const write = access === 'write' || access === 'unchecked' || ts.isDeleteExpression(parent) ||
+        (op >= ts.SyntaxKind.FirstAssignment && op <= ts.SyntaxKind.LastAssignment);
+      if (write) {
         if (key === 'dispose' && isSession(type)) sites.sessionDispose.push(path);
         if (key === 'reload' && isSession(type)) sites.sessionReload.push(path);
         if (key === 'bindExtensions' && isSession(type)) sites.sessionBind.push(path);
@@ -482,13 +532,26 @@ export function inspectEngine(program) {
       for (const item of type.isUnion() ? type.types : [type]) {
         const symbol = item.getProperty(key);
         for (const decl of symbol?.declarations ?? []) {
-          const owner = decl.parent.name?.text;
+          const owner = decl.parent.name?.text ?? (ts.isTypeLiteralNode(decl.parent)
+            ? ts.findAncestor(decl, ts.isTypeAliasDeclaration)?.name.text : undefined);
           const member = `${owner}.${key}`;
           const display = displayQueue.includes(member) && operation(node) !== queueBinding;
           if ((display || physicalQueue.has(member)) && !ts.isIndexedAccessTypeNode(node) && declaredByPi(decl)) {
             queueAccess.push([path, member]);
           }
-          if (!(ts.getCombinedModifierFlags(decl) & (ts.ModifierFlags.Private | ts.ModifierFlags.Protected))) continue;
+          if (!(ts.getCombinedModifierFlags(decl) & (ts.ModifierFlags.Private | ts.ModifierFlags.Protected))) {
+            if (!write || !declaredByPi(decl)) continue;
+            const property = checker.getNonNullableType(checker.getTypeOfSymbolAtLocation(symbol, node));
+            if (!property.getCallSignatures().length) continue;
+            const binding = operation(node);
+            overrides.add(member);
+            if (reviewedOverrides[binding]?.includes(member)) unusedOverrides.delete(binding + ' ' + member);
+            else {
+              const { line } = file.getLineAndCharacterOfPosition(node.getStart());
+              overrideViolations.push(`${path}:${line + 1} ${member}`);
+            }
+            continue;
+          }
           if (!declaredByPi(decl)) continue;
           members.add(member);
           const binding = operation(node);
@@ -544,14 +607,16 @@ export function inspectEngine(program) {
             ['get', 'set', 'deleteProperty', 'defineProperty', 'getOwnPropertyDescriptor'].includes(name)) {
           keyed(node, target, key, name === 'set' ? 'unchecked' : name.startsWith('get') ? 'read' : 'write');
         }
-        if (method?.parent.name?.text === 'ObjectConstructor') {
-          if (key && name === 'defineProperty') keyed(node, target, key, 'write');
-          if (key && name === 'getOwnPropertyDescriptor') keyed(node, target, key, 'read');
-          // Bulk writes silently add a new field when a pinned field is renamed.
-          if (name === 'assign' || name === 'defineProperties') {
-            for (const source of node.arguments.slice(1)) {
-              for (const prop of checker.getTypeAtLocation(source).getProperties()) check(node, target, prop.name, 'unchecked');
-            }
+        const object = method?.parent.name?.text === 'ObjectConstructor';
+        if (object && key && name === 'defineProperty') keyed(node, target, key, 'write');
+        if (object && key && name === 'getOwnPropertyDescriptor') keyed(node, target, key, 'read');
+        // Inspect temporary guards at the typed call site, not inside the
+        // generic installer where the receiver and keys have been erased.
+        const temporary = name === 'overrideMethods' && method &&
+          rel(method.getSourceFile().fileName) === 'engine/instance-methods.ts';
+        if (temporary || (object && (name === 'assign' || name === 'defineProperties'))) {
+          for (const source of node.arguments.slice(1)) {
+            for (const prop of checker.getTypeAtLocation(source).getProperties()) check(node, target, prop.name, 'unchecked');
           }
         }
       }
@@ -559,7 +624,8 @@ export function inspectEngine(program) {
     }
     visit(file);
   }
-  return { sites, members: [...members].sort(), violations, unused: [...unused], computedImports, queueAccess };
+  return { sites, members: [...members].sort(), violations, unused: [...unused], computedImports, queueAccess,
+    overrides: [...overrides].sort(), overrideViolations, unusedOverrides: [...unusedOverrides] };
 }
 
 // Same three source roots as the audit. Exclude standalone tests, generated
@@ -626,12 +692,13 @@ function counts(groups) {
 
 function measure(snapshot) {
   const program = engineProgram(snapshot);
-  const { members, violations, sites } = inspectEngine(program);
+  const { members, violations, sites, overrides, overrideViolations } = inspectEngine(program);
   const { metrics, edges } = analyzeModules(sourceModules({ snapshot, program }));
   return {
     edges,
     report: {
       privatePi: { count: members.length, members, violations: violations.length },
+      publicPiOverrides: { count: overrides.length, members: overrides, violations: overrideViolations.length },
       ...metrics, engine: counts(sites), delivery: counts(deliverySites(snapshot)), replayImports: replayImports(snapshot),
     },
   };
@@ -695,6 +762,7 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
       workingTree,
       caveats: [
         'Static sites, not executions or policy owners. Dynamic keys and indirect writes can escape detection.',
+        'publicPiOverrides counts distinct public Pi methods and callable properties written through typed receivers, not public API calls.',
         'runtime follows binding dependencies; runtimeConsumers follows importers. Both count other engine modules; reachable includes direct.',
         'browserPorts counts src consumers or outgoing local dependencies; reachable includes direct. Unions retain sibling consumers. Null means no matching module. Violations use the browser port guard on production modules.',
         'Imports, re-exports and literal import()/require() calls only. Resolve @/ under src and ignore query/hash; computed paths are not inferred.',

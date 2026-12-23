@@ -357,6 +357,7 @@ pub(crate) fn merge_graph_scoped_at(
     heads: &[String],
     exclusions: &[String],
     path: &Path,
+    expected_branch: Option<&str>,
     resolve: impl FnMut(&Path) -> Result<(), String>,
 ) -> Result<String, SourceError> {
     publication::publish_with_options(
@@ -364,7 +365,10 @@ pub(crate) fn merge_graph_scoped_at(
         heads,
         exclusions,
         Some(path),
-        publication::PublishOptions::concurrent_friendly(),
+        publication::PublishOptions {
+            expected_branch,
+            ..publication::PublishOptions::concurrent_friendly()
+        },
         resolve,
     )
 }
@@ -1847,7 +1851,7 @@ mod tests {
         // conflict markers into a new file, and left MERGE_HEAD pending.
         // Retrying publication (ResolutionIndex::Collect) must still reject it.
         let heads = vec![head_a.clone(), head_b.clone()];
-        let err = super::merge_graph_scoped_at(&source, &heads, &[], &pub_slot, |ws| {
+        let err = super::merge_graph_scoped_at(&source, &heads, &[], &pub_slot, None, |ws| {
             crate::workspace_view::prepare_conflicts_scoped(&source, ws, &[])?;
             std::fs::write(ws.join("shared.txt"), "resolved\n").map_err(|e| e.to_string())?;
             std::fs::write(ws.join("new-module.txt"), markers).map_err(|e| e.to_string())?;
@@ -1861,7 +1865,7 @@ mod tests {
         assert!(super::unmerged_paths(&pub_slot).unwrap().is_empty());
 
         let retry_err =
-            super::merge_graph_scoped_at(&source, &heads, &[], &pub_slot, |_| Ok(())).unwrap_err();
+            super::merge_graph_scoped_at(&source, &heads, &[], &pub_slot, None, |_| Ok(())).unwrap_err();
         assert!(
             retry_err.to_string().contains("new-module.txt:1: leftover conflict marker"),
             "retry_publication must reject markers in newly added files: {retry_err}"
@@ -1873,7 +1877,7 @@ mod tests {
         git_in(&pub_slot, &["commit", "--no-edit"]);
         assert!(super::pending(&pub_slot).is_none());
         let retry_self_commit_err =
-            super::merge_graph_scoped_at(&source, &heads, &[], &pub_slot, |_| Ok(())).unwrap_err();
+            super::merge_graph_scoped_at(&source, &heads, &[], &pub_slot, None, |_| Ok(())).unwrap_err();
         assert!(
             retry_self_commit_err.to_string().contains("new-module.txt:1: leftover conflict marker"),
             "retry_publication must reject self-committed conflict markers: {retry_self_commit_err}"
@@ -1881,7 +1885,7 @@ mod tests {
 
         // Removing the markers lets retry_publication succeed cleanly and clears evidence.
         std::fs::write(pub_slot.join("new-module.txt"), "clean\n").unwrap();
-        super::merge_graph_scoped_at(&source, &heads, &[], &pub_slot, |_| Ok(())).unwrap();
+        super::merge_graph_scoped_at(&source, &heads, &[], &pub_slot, None, |_| Ok(())).unwrap();
         assert_eq!(std::fs::read_to_string(source.join("new-module.txt")).unwrap(), "clean\n");
         assert!(crate::workspace_view::merge_patch_base(&pub_slot).unwrap().is_none());
     }

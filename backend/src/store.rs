@@ -97,6 +97,7 @@ fn event_kind_name(kind: &EventKind) -> &'static str {
         EventKind::ExecutionBatchStarted { .. } => "execution_batch_started",
         EventKind::BatchHandoffRequested { .. } => "batch_handoff_requested",
         EventKind::SharedWorkspaceReviewRequested { .. } => "shared_workspace_review_requested",
+        EventKind::SourceBranchBound { .. } => "source_branch_bound",
         EventKind::SourceSnapshotted { .. } => "source_snapshotted",
         EventKind::EnvironmentPolicyRequested => "environment_policy_requested",
         EventKind::EnvironmentPolicyResolved { .. } => "environment_policy_resolved",
@@ -116,6 +117,7 @@ fn event_kind_name(kind: &EventKind) -> &'static str {
         EventKind::ConversationBranched { .. } => "conversation_branched",
         EventKind::Paused { .. } => "paused",
         EventKind::WorkspaceDiskPaused { .. } => "workspace_disk_paused",
+        EventKind::DispatchPaused { .. } => "dispatch_paused",
         EventKind::NodeModelOverrideUpdated { .. } => "node_model_override_updated",
         EventKind::ConversationModelsUpdated { .. } => "conversation_models_updated",
         EventKind::RecoveryQueued { .. } => "recovery_queued",
@@ -125,6 +127,7 @@ fn event_kind_name(kind: &EventKind) -> &'static str {
         EventKind::Started { .. } => "started",
         EventKind::Prepared { .. } => "prepared",
         EventKind::NodeInputBound { .. } => "node_input_bound",
+        EventKind::NodeInputDelivered { .. } => "node_input_delivered",
         EventKind::Steered { .. } => "steered",
         EventKind::NodeSteerStatus { .. } => "node_steer_status",
         EventKind::SteersWithdrawn { .. } => "steers_withdrawn",
@@ -161,6 +164,7 @@ fn event_execution_id(kind: &EventKind) -> Option<&str> {
         }
         EventKind::Prepared { execution_id, .. }
         | EventKind::NodeInputBound { execution_id, .. }
+        | EventKind::NodeInputDelivered { execution_id }
         | EventKind::ExecutionInputRecorded { execution_id, .. }
         | EventKind::ExecutionResultRecorded { execution_id, .. }
         | EventKind::PlannerWorkspaceSnapshotted { execution_id, .. }
@@ -768,6 +772,14 @@ impl Store {
                         matches!(node.status.as_str(), "waiting" | "dirty")
                             && (node.continuation || node.source_direct_recovery || !node.pending_messages.is_empty())
                     }))
+                    // A pre-admission checkpoint lacks the status *before*
+                    // Blocked. Let the reducer distinguish an unstarted native
+                    // turn from a conflict belonging to a failed execution.
+                    && !(state.environment_baseline.is_some()
+                        && state.config.as_ref().is_some_and(|c| c.environment.is_some())
+                        && state.nodes.values().any(|node| node.status == "blocked"
+                            && matches!(node.failure_kind, Some(crate::model::FailureKind::Unknown
+                                | crate::model::FailureKind::WorkspaceConflict))))
                     // Old ambiguous budget keys cannot be split reliably. Replay
                     // the authoritative Feedback events with their literal endpoints.
                     && !state.feedback_counts.keys().any(|key| key.matches("->").nth(1).is_some())

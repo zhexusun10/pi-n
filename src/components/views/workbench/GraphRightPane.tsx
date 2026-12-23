@@ -8,7 +8,8 @@ import { checkoutSpaceErrorText, diskPauseText } from "./workbenchLabels";
 import { graphFeedbackEnabled } from "../../../hooks/useGraphElements";
 import { lazySurface } from "../../ui/lazySurface";
 import { WorkspaceChangesPane } from "../../changes/WorkspaceChangesPanel";
-import { ChangesOverlayPresence, FooterControlsGroup, FooterProgressLabel, FooterStatusLabel, GraphPanePresence } from "./PaneMotion";
+import { LocalChangesPane, type LocalReview } from "../../changes/LocalChangesPane";
+import { ChangesOverlayPresence, FooterControlsGroup, FooterProgressLabel, FooterStatusLabel, GraphPanePresence, PaneResizer } from "./PaneMotion";
 import { formatCacheHitRate, formatTokenCount, consumedTokenCount } from "../../../utils/tokenUsage";
 
 const GraphCanvas = lazySurface("GraphCanvas",
@@ -48,6 +49,7 @@ type GraphRightPaneProps = {
   };
   changes: {
     review: FileReviewPane;
+    local?: LocalReview | null;
     onClose: () => void;
     onEntered: () => void;
   };
@@ -109,6 +111,10 @@ export function GraphRightPane({
     splitRatio, reduceMotion, graphViewportKey, changesOverlaySettled,
   } = layout;
 
+  const reviewPane = changes.local && !review.preview
+    ? <LocalChangesPane review={changes.local} hasGraphPane={hasGraphPane} onClose={onClose} />
+    : <WorkspaceChangesPane {...review} hasGraphPane={hasGraphPane} onSelectGraph={onClose} onClose={onClose} />;
+
   const footerMotion = reduceMotion ? { duration: 0 } : { duration: 0.24, ease: [0.22, 1, 0.36, 1] as const };
 
   // A newly opened Conversation paints both panes immediately. Only later
@@ -117,26 +123,10 @@ export function GraphRightPane({
     <AnimatePresence mode="wait" initial={false} onExitComplete={onExitComplete}>
       {showRightPane && (
         <GraphPanePresence key={graphViewportKey}>
-          <motion.div
-            className={`workbench-resizer ${isResizing ? "active" : ""}`}
-            initial={reduceMotion ? false : { opacity: 0 }}
-            animate={{ opacity: 1 }}
-            exit={{ opacity: 0 }}
-            transition={{ duration: reduceMotion ? 0 : 0.45, ease: [0.22, 1, 0.36, 1] }}
-            ref={setGraphResizerRef}
-            role="separator"
-            tabIndex={0}
-            aria-orientation="vertical"
-            aria-label={showingChangesPane && review.preview ? t("调整文件预览面板宽度")
-              : showingChangesPane && !hasGraphPane ? t("调整文件变更面板宽度") : t("调整执行拓扑图宽度")}
-            aria-description={t("左右拖动调整宽度，继续向右拖动可收起；双击恢复默认，Enter 收起")}
-            aria-valuenow={Math.round((1 - splitRatio) * 100)}
-            onPointerDown={onStartResize}
-            onKeyDown={onResizeKeyDown}
-            onDoubleClick={onResetResizer}
-          >
-            <div className="resizer-handle" />
-          </motion.div>
+          <PaneResizer isResizing={isResizing} reduceMotion={reduceMotion} splitRatio={splitRatio}
+            resizerRef={setGraphResizerRef} onStartResize={onStartResize} onResizeKeyDown={onResizeKeyDown}
+            onResetResizer={onResetResizer} label={showingChangesPane && review.preview ? t("调整文件预览面板宽度")
+              : showingChangesPane && !hasGraphPane ? t("调整文件变更面板宽度") : t("调整执行拓扑图宽度")} />
 
           <div className="graph-pane-aperture">
             <motion.div
@@ -296,24 +286,12 @@ export function GraphRightPane({
                         reduceMotion={reduceMotion}
                         onEntered={onEntered}
                       >
-                        <WorkspaceChangesPane
-                          {...review}
-                          hasGraphPane={hasGraphPane}
-                          onSelectGraph={onClose}
-                          onClose={onClose}
-                        />
+                        {reviewPane}
                       </ChangesOverlayPresence>
                     )}
                   </AnimatePresence>
                 </>
-              ) : (
-                <WorkspaceChangesPane
-                  {...review}
-                  hasGraphPane={false}
-                  onSelectGraph={onClose}
-                  onClose={onClose}
-                />
-              )}
+              ) : reviewPane}
             </motion.div>
           </div>
         </GraphPanePresence>

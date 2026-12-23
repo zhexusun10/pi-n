@@ -1,8 +1,35 @@
 import { t } from "../../i18n";
-import type { FileChangeSummary, FileDiffRequest, FileDiffResult, OpenWorkspaceFileRequest } from "../../types";
+import type { FileChangeSummary, FileDiffRequest, FileDiffResult, LocalFileChanges, LocalFileRequest, OpenWorkspaceFileRequest } from "../../types";
 import { metadata } from "./metadata";
 
+function invalidSummary(summary: FileChangeSummary) {
+  const optionalStrings = (value: unknown) => value === undefined ||
+    (Array.isArray(value) && value.every(item => typeof item === "string"));
+  return !summary ||
+    (summary.incomplete !== undefined && typeof summary.incomplete !== "boolean") ||
+    !Array.isArray(summary.files) || summary.files.some(file =>
+      !file || typeof file.path !== "string" || !["added", "modified", "deleted", "renamed"].includes(file.status) ||
+      (file.oldPath !== undefined && typeof file.oldPath !== "string") ||
+      (file.contentVersion !== undefined && typeof file.contentVersion !== "string") ||
+      !optionalStrings(file.nodes) || !optionalStrings(file.executionIds) ||
+      [file.additions, file.deletions].some(value => !Number.isSafeInteger(value) || value < 0)) ||
+    [summary.totalFiles, summary.addedCount, summary.modifiedCount,
+      summary.deletedCount, summary.renamedCount, summary.totalAdditions,
+      summary.totalDeletions].some(value => !Number.isInteger(value) || value < 0);
+}
+
 export const fileApi = {
+  getLocalFileChanges: async (repository: string, limit: number, signal?: AbortSignal) => {
+    const result = await metadata<LocalFileChanges | null>("get_local_file_changes", { repository, limit }, signal);
+    if (result !== null && (!result || result.repository !== repository ||
+      (result.branch !== null && typeof result.branch !== "string") ||
+      invalidSummary(result.staged) || invalidSummary(result.unstaged))) {
+      throw new Error("Invalid local file changes response");
+    }
+    return result;
+  },
+  getLocalFileDiff: (input: LocalFileRequest, signal?: AbortSignal) =>
+    metadata<FileDiffResult>("get_local_file_diff", { ...input }, signal),
   getFileChanges: async (
     runId: string,
     execution?: string | string[],
@@ -25,21 +52,9 @@ export const fileApi = {
       ...(pagination?.limit !== undefined ? { limit: pagination.limit } : {}),
     }, signal);
     const expectedId = typeof execution === "string" && execution ? execution : null;
-    const optionalStrings = (value: unknown) => value === undefined ||
-      (Array.isArray(value) && value.every(item => typeof item === "string"));
     if (!result || result.runId !== runId || result.executionId !== expectedId ||
       (!Array.isArray(execution) && result.executionIds !== null) ||
-      (result.orderVersion !== undefined && typeof result.orderVersion !== "string") || !result.summary ||
-      (result.summary.incomplete !== undefined && typeof result.summary.incomplete !== "boolean") ||
-      !Array.isArray(result.summary.files) || result.summary.files.some(file =>
-        !file || typeof file.path !== "string" || !["added", "modified", "deleted", "renamed"].includes(file.status) ||
-        (file.oldPath !== undefined && typeof file.oldPath !== "string") ||
-        (file.contentVersion !== undefined && typeof file.contentVersion !== "string") ||
-        !optionalStrings(file.nodes) || !optionalStrings(file.executionIds) ||
-        [file.additions, file.deletions].some(value => !Number.isSafeInteger(value) || value < 0)) ||
-      [result.summary.totalFiles, result.summary.addedCount, result.summary.modifiedCount,
-      result.summary.deletedCount, result.summary.renamedCount, result.summary.totalAdditions,
-      result.summary.totalDeletions].some(value => !Number.isInteger(value) || value < 0)) {
+      (result.orderVersion !== undefined && typeof result.orderVersion !== "string") || invalidSummary(result.summary)) {
       throw new Error("Invalid file changes response");
     }
     // Returned data must describe the requested execution scope.
@@ -53,6 +68,6 @@ export const fileApi = {
     metadata<FileDiffResult>("get_file_diff", { ...input }, signal),
   getWorkspaceFilePreview: (runId: string, path: string, executionId?: string, signal?: AbortSignal) =>
     metadata<{ path: string; content: string | null }>("get_workspace_file_preview", { runId, path, executionId }, signal),
-  openWorkspaceFile: (input: OpenWorkspaceFileRequest) =>
-    metadata<{ path: string }>("open_workspace_file", { ...input }),
+  openWorkspaceFile: (input: OpenWorkspaceFileRequest | LocalFileRequest) =>
+    metadata<{ path: string }>("repository" in input ? "open_local_file" : "open_workspace_file", { ...input }),
 };

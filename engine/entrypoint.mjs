@@ -56,8 +56,12 @@ if (verified) {
   if (process.argv[2] === "--pi-n-export-session") {
     // A read-only export must not bootstrap the execution CLI or session hooks.
     if (process.argv.length !== 6) throw new Error("Invalid Pi session export arguments");
-    const { exportPiSessionBranch } = await import("./pi-history-compat.ts");
-    const jsonl = exportPiSessionBranch(process.argv[3], process.argv[4], process.argv[5]);
+    const { exportPiSessionBranch } = await import("./pi-transcript-compat.ts");
+    const [path, id, runId] = process.argv.slice(3);
+    if (process.env.PI_N_ACTIVE_RUN_ID && process.env.PI_N_ACTIVE_RUN_ID !== runId) {
+      throw new Error("Pi session belongs to another Pi^n Run");
+    }
+    const jsonl = exportPiSessionBranch(path, id, runId);
     await new Promise((resolve, reject) => process.stdout.write(jsonl, error => error ? reject(error) : resolve()));
   } else if (acp && process.argv[loginIndex] !== "login") {
     await import("./acp/agent.mjs");

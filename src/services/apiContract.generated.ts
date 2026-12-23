@@ -13,7 +13,7 @@ export type ConversationSummary = { runId: string, repository: string, title: st
 export type Snapshot = { runId: string, originalGoal: string, activityFacts?: RunActivityFacts, title?: string, isolatedWorkspaces?: boolean | null, privateBatch?: Array<string>, batchHandoff?: { recoveryExecutionIds: string[]; consumers?: string[] } | null, planningId?: string, planning?: PlanningSummary | null, graph: Graph, config: Config | null, modelConfig?: ConversationModelConfig | null, plan: Plan | null, nodes: Record<string, NodeState>, executions: Array<Execution>, mergers?: Array<Execution>, supersededExecutionIds?: Array<string>, publication?: Publication | null, events: GraphEvent[], plannerHistory?: PlannerHistoryFacts, executionHistory?: ExecutionHistoryFacts, deliveryFacts?: DeliveryFacts, approved: boolean, paused: boolean, canResume?: boolean, phase: string, base: string, feedbackCounts: Record<string, number>, resultExecution?: { status: string } | null, runMetrics?: RunMetrics | null, planType?: 'serial' | 'graph', fileChangesOmitted?: boolean, fileChanges?: FileChangeSummary, stopRequested?: boolean, };
 export type ControlAction = "approve" | "reject" | "pause" | "resume" | "resume_node" | "resume_after_intervention" | "resolve" | "retry_publication" | "stop" | "stop_planner" | "stop_merger" | "cancel" | "steer" | "steer_planner" | "interrupt_steer" | "interrupt_steer_planner" | "message_node" | "intervene" | "continue_merger";
 export type StreamingBehavior = "steer" | "followUp";
-export type ControlRequest = { action: ControlAction, streamingBehavior?: StreamingBehavior, literalSlash?: boolean, runId?: string, node?: string, executionId?: string, planningId?: string, instruction?: string, requestId?: string, images?: ImageAttachment[], };
+export type ControlRequest = { action: ControlAction, draftSequence?: number, streamingBehavior?: StreamingBehavior, literalSlash?: boolean, runId?: string, node?: string, executionId?: string, planningId?: string, instruction?: string, requestId?: string, images?: ImageAttachment[], };
 export type JsonValue = number | string | boolean | Array<JsonValue> | { [key in string]?: JsonValue } | null;
 export type ErrorCode = "RUN_NOT_FOUND" | "RUN_LOOKUP_BUSY" | "PLANNER_INACTIVE" | "NOT_FOUND" | "CONFLICT" | "INVALID_REQUEST" | "INTERNAL_ERROR" | "UNKNOWN_COMMAND" | "OPERATION_IN_PROGRESS" | "OPERATION_OUTCOME_UNKNOWN" | "IDEMPOTENCY_CONFLICT" | "CAPACITY_EXCEEDED";
 export type ApiErrorInfo = { code: ErrorCode, status?: number, message: string, retryable: boolean, requestId: string, };
@@ -66,6 +66,8 @@ export const COMMAND_POLICIES = {
   "get_execution_output": {"":{"read":true,"bounded":true,"mutatesSnapshot":false}},
   "get_file_changes": {"":{"read":true,"bounded":true,"mutatesSnapshot":false}},
   "get_file_diff": {"":{"read":true,"bounded":true,"mutatesSnapshot":false}},
+  "get_local_file_changes": {"":{"read":true,"bounded":true,"mutatesSnapshot":false}},
+  "get_local_file_diff": {"":{"read":true,"bounded":true,"mutatesSnapshot":false}},
   "get_merger_prompt": {"":{"read":true,"bounded":true,"mutatesSnapshot":false}},
   "get_planning": {"":{"read":true,"bounded":true,"mutatesSnapshot":false}},
   "get_planning_output": {"":{"read":true,"bounded":true,"mutatesSnapshot":false}},
@@ -80,6 +82,7 @@ export const COMMAND_POLICIES = {
   "list_plannings": {"":{"read":true,"bounded":true,"mutatesSnapshot":false}},
   "list_skills": {"":{"read":true,"bounded":true,"mutatesSnapshot":false}},
   "load_run": {"":{"read":false,"bounded":false,"mutatesSnapshot":true}},
+  "open_local_file": {"":{"read":false,"bounded":true,"mutatesSnapshot":false}},
   "open_workspace_file": {"":{"read":false,"bounded":true,"mutatesSnapshot":false}},
   "operation_status": {"":{"read":true,"bounded":true,"mutatesSnapshot":false}},
   "pi_extensions": {"":{"read":false,"bounded":true,"mutatesSnapshot":false},"catalog":{"read":true,"bounded":true,"mutatesSnapshot":false},"fast_status":{"read":true,"bounded":true,"mutatesSnapshot":false},"mcp_catalog":{"read":true,"bounded":true,"mutatesSnapshot":false},"web_search_settings":{"read":true,"bounded":true,"mutatesSnapshot":false}},

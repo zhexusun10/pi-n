@@ -228,7 +228,7 @@ pub(super) fn control_with_request_id(
         .map_err(|_| ApiError::invalid("Unknown action"))?;
     dispatch_control(ControlRequest {
         action, node, instruction, run_id, execution_id, images, request_id,
-        planning_id: None, streaming_behavior: None, literal_slash: None,
+        planning_id: None, streaming_behavior: None, literal_slash: None, draft_sequence: None,
     }, service)
 }
 
@@ -369,10 +369,10 @@ impl ControlRequest {
 
     fn transition(self, service: &Arc<Service>) -> ApiResult<Snapshot> {
         use ControlAction::*;
-        let Self { action, node, run_id, .. } = self;
+        let Self { action, node, run_id, draft_sequence, .. } = self;
         check_transition(service, action)?;
         if action == Approve {
-            return approve_manually(service, run_id.as_deref());
+            return approve_manually(service, run_id.as_deref(), draft_sequence);
         }
         let mut runtime = service.runtime.lock()?;
         if run_id

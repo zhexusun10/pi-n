@@ -4,7 +4,7 @@ mod atomic_files;
 
 use super::compose_graph_scoped;
 use crate::{source_capture, source_error::SourceError};
-use crate::workspace::{self, git, repository_git};
+use crate::workspace::{self, git, repository_git, source_branch};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeSet, HashSet},
@@ -77,7 +77,9 @@ impl Drop for PublicationTiming<'_> {
 }
 
 #[derive(Clone, Copy, Debug, Default)]
-pub(crate) struct PublishOptions {
+pub(crate) struct PublishOptions<'a> {
+    /// Bound by the Run's first private source snapshot, before publication.
+    pub(crate) expected_branch: Option<&'a str>,
     /// When true, concurrent source edits whose paths are strictly disjoint
     /// from this publication's changed paths are preserved in place instead of
     /// failing delivery.
@@ -90,9 +92,10 @@ pub(crate) struct PublishOptions {
     pub(crate) retry_pre_apply_source_changes: bool,
 }
 
-impl PublishOptions {
+impl PublishOptions<'_> {
     pub(crate) fn concurrent_friendly() -> Self {
         Self {
+            expected_branch: None,
             reconcile_disjoint_source_changes: true,
             retry_pre_apply_source_changes: true,
         }
@@ -245,14 +248,18 @@ fn read_optional(path: &Path) -> Result<Option<Vec<u8>>, String> {
     }
 }
 
-fn source_branch(repository: &Path) -> Result<String, String> {
-    match git(repository, &["symbolic-ref", "-q", "HEAD"]) {
-        Ok(branch) => Ok(branch),
-        Err(_) => {
-            git(repository, &["rev-parse", "--verify", "HEAD"])?;
-            Ok("HEAD".into())
-        }
+fn verify_target_branch(
+    expected: Option<&str>,
+    branch: &str,
+    source_head: &str,
+) -> Result<(), String> {
+    let actual = if branch == "HEAD" { source_head } else { branch };
+    if let Some(expected) = expected.filter(|expected| *expected != actual) {
+        return Err(format!(
+            "Source branch changed since the workspace snapshot; restore {expected} and retry publication"
+        ));
     }
+    Ok(())
 }
 
 fn source_index(repository: &Path) -> Result<PathBuf, String> {
@@ -276,8 +283,10 @@ fn verify_source(
     journal: &Path,
     prepared: &Prepared,
     allow_index_retry: bool,
+    expected_branch: Option<&str>,
 ) -> Result<(), AttemptError> {
     let branch = fs::read_to_string(journal.join("source-branch")).map_err(|e| e.to_string())?;
+    verify_target_branch(expected_branch, &branch, &prepared.source_head)?;
     if source_branch(repository)? != branch {
         return Err(SourceError::Changed("Source branch changed during publication; retry before checkout, or restore the captured branch to finish an interrupted checkout".into()).into());
     }
@@ -397,6 +406,7 @@ fn capture_publication_input(
     standard: bool,
     exclusions: &[String],
     wait_budget: &mut Duration,
+    expected_branch: Option<&str>,
 ) -> Result<(String, String), SourceError> {
     let input_path = journal.join("input.json");
     let (branch, source_head, index, input) = source_capture::capture(repository, wait_budget, || {
@@ -410,6 +420,11 @@ fn capture_publication_input(
         } else {
             String::new()
         };
+        // Check inside every capture attempt, not only before waiting for
+        // source writers. Never journal input from an unrelated checkout.
+        if let Some(branch) = &branch {
+            verify_target_branch(expected_branch, branch, &source_head)?;
+        }
         let index = if standard {
             read_optional(&source_index(repository)?)?
         } else {
@@ -522,6 +537,9 @@ fn publish_once(
     validate_private_paths(repository, &path)?;
     let root = path.with_extension("publication");
     let standard = workspace::is_standard_git(repository);
+    if !standard && options.expected_branch.is_some() {
+        return Err("Source Git checkout is missing; restore it before publication".into());
+    }
     let journal = select_attempt(repository, &root, standard, exclusions)?;
     crate::path_safety::real_child_path(&root, &journal, false)?;
     let prepared_path = journal.join("prepared.json");
@@ -548,7 +566,9 @@ fn publish_once(
         serde_json::from_slice(&fs::read(&input_path).map_err(|e| e.to_string())?)
             .map_err(|e| e.to_string())?
     } else {
-        capture_publication_input(repository, &journal, standard, exclusions, wait_budget)?
+        capture_publication_input(
+            repository, &journal, standard, exclusions, wait_budget, options.expected_branch,
+        )?
     };
     capture.complete();
     let compose = progress.start("compose");
@@ -1072,12 +1092,12 @@ fn deliver(
     source_capture::wait_for_source_writers_with_budget(repository, wait_budget)?;
     let applying = journal.join("applying").exists();
     if standard {
-        verify_source(repository, journal, prepared, !applying)?;
+        verify_source(repository, journal, prepared, !applying, options.expected_branch)?;
     }
     with_source_lease(repository, journal, standard, || {
         let applying = journal.join("applying").exists();
         if standard {
-            verify_source(repository, journal, prepared, !applying)?;
+            verify_source(repository, journal, prepared, !applying, options.expected_branch)?;
         }
         atomic_files::cleanup_temporaries(repository, journal, &prepared.input, &prepared.result)?;
         let live = workspace::live_tree_scoped(repository, exclusions)?;
@@ -1165,7 +1185,7 @@ fn deliver(
             }
         }
         if standard {
-            verify_source(repository, journal, prepared, false)?;
+            verify_source(repository, journal, prepared, false, options.expected_branch)?;
         }
         save_once(&journal.join("installed"), prepared.result.as_bytes())?;
         record_delivery(repository, prepared, standard, &pin)?;
@@ -1421,7 +1441,7 @@ mod tests {
         fs::write(source.join("input"), "before").unwrap();
         let mut budget = Duration::ZERO;
         let (source_head, input) =
-            capture_publication_input(&source, &journal, true, &[], &mut budget).unwrap();
+            capture_publication_input(&source, &journal, true, &[], &mut budget, None).unwrap();
         let prepared = Prepared {
             source_head,
             result: input.clone(),
@@ -1429,7 +1449,7 @@ mod tests {
         };
         let failure = || {
             let AttemptError::Fatal(SourceError::Changed(message)) =
-                verify_source(&source, &journal, &prepared, false).unwrap_err()
+                verify_source(&source, &journal, &prepared, false, None).unwrap_err()
             else {
                 panic!("verification after installation must never retry");
             };

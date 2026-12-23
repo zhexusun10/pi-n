@@ -312,6 +312,21 @@ for (const [mode, phase] of [["merger", "completed"], ["node", "followup"]]) {
   });
 }
 
+test("loading a second file page keeps the backend's path order across case and Unicode", async () => {
+  const first = Array.from({ length: 60 }, (_, i) => `Z/${String(i).padStart(2, "0")}.ts`);
+  const paths = [...first, "a.ts", "Ａ.ts", "😀.ts"];
+  const { page, context, errors } = await fixture("serial&settled=1", undefined, ({ offset = 0, limit = 60 }) =>
+    ({ ...changesResult(paths.slice(offset, offset + limit), paths.length), orderVersion: "test", offset }));
+  try {
+    await page.getByTestId("workspace-changes-trigger").click();
+    await expect.poll(() => filePaths(page)).toEqual(first);
+    await page.getByTestId("workspace-changes-load-more").click();
+    await expect(page.getByTestId("changed-file-item")).toHaveCount(paths.length);
+    assert.deepEqual(await filePaths(page), paths);
+    assert.deepEqual(errors, []);
+  } finally { await context.close(); }
+});
+
 test("metadata scoped aggregation preserves capped totals without double-counting attempts", { timeout: 30_000 }, async () => {
   const requests = [];
   const result = changesResult(Array.from({ length: 60 }, (_, i) => `src/file-${i}.ts`), 120);
@@ -862,6 +877,20 @@ test("serial node selection does not capture or restore the conversation scroll 
   } finally { await context.close(); }
 });
 
+for (const mode of ["serial", "planner", "node", "merger"]) test(`${mode}: README and CHANGELOG lead Markdown files before the visible row limit`, async () => {
+  const code = Array.from({ length: 60 }, (_, i) => `a/${String(i).padStart(2, "0")}.ts`);
+  const docs = ["readme.MD", "CHANGELOG.md", "docs/README.zh-CN.md", "docs/Changelog", "b.md", "guides/z.MARKDOWN", "index.mdx"];
+  const paths = [...code, "changelog.ts", ...docs.toReversed()];
+  const { page, context, errors } = await fixture(mode, undefined, () => changesResult(paths));
+  try {
+    await page.getByTestId("workspace-changes-trigger").click();
+    await expect.poll(() => filePaths(page)).toEqual([...docs, ...code].slice(0, 60));
+    await page.getByTestId("workspace-changes-load-more").click();
+    await expect.poll(() => filePaths(page)).toEqual([...docs, ...code, "changelog.ts"]);
+    assert.deepEqual(errors, []);
+  } finally { await context.close(); }
+});
+
 test("large change sets mount zero rows while closed and render at most 60 rows when opened", { timeout: 30_000 }, async () => {
   const { page, context, errors } = await fixture("serial&many=1");
   try {
@@ -1023,15 +1052,16 @@ for (const viewportWidth of [1000, 1280]) test(`toggling File changes resizes th
         userRight: bubble.getBoundingClientRect().right,
         paneRight: pane.getBoundingClientRect().right,
       });
-      // ResizeObserver restores the reading position after layout, before paint.
-      const nextPaint = () => new Promise(resolve => requestAnimationFrame(() => setTimeout(resolve, 0)));
+      // Sample each reflow after the viewport's own ResizeObserver, before
+      // paint. A timeout can force the next layout before its observers run.
       const frames = [sample()];
+      const observer = new ResizeObserver(() => frames.push(sample()));
+      observer.observe(pane);
+      observer.observe(stream);
       button.click();
-      const start = performance.now();
-      do {
-        await nextPaint();
-        frames.push(sample());
-      } while (performance.now() - start < 600);
+      await new Promise(resolve => setTimeout(resolve, 600));
+      observer.disconnect();
+      frames.push(sample());
       return frames;
     });
 

@@ -278,7 +278,8 @@ function assertPiLoads(files) {
       'core/model-runtime', 'core/prompt-templates', 'core/skills'],
     'engine/pi-storage-compat.ts': ['utils/paths'],
     'engine/pi-cli-compat.ts': ['index', 'cli/agent-dir-arg', 'cli/setup', 'core/keybindings', 'core/settings-manager'],
-    'engine/pi-history-compat.ts': ['core/session-manager', 'core/session-export'],
+    'engine/pi-transcript-compat.ts': ['core/session-manager', 'core/session-export'],
+    'engine/pi-history-compat.ts': ['core/session-manager'],
   };
   for (const { name, target, typeOnly } of piReferences(files)) {
     if (typeOnly) continue;
@@ -312,12 +313,18 @@ function assertHostCapabilities(files) {
       'engine/global-extensions.ts': ['resolvePiCliInput', 'resolveInstalledPackages', 'assertCurrentPiDirectories'],
       'engine/pi-cli-services.ts': ['resolvePiCliInput', 'assertCurrentPiDirectories', 'createCliSettings', 'linkPiCli'],
     },
-    'engine/pi-history-compat': {
-      'engine/acp/agent.mjs': ['getHostSessionManager'],
-      'engine/acp/compile.mjs': ['getHostSessionManager'],
-      'engine/acp/v2.mjs': ['getHostSessionManager'],
+    'engine/pi-transcript-compat': {
+      'engine/acp/agent.mjs': ['findAcpTranscript', 'listAcpTranscripts', 'readAcpTranscript'],
+      'engine/acp/v2.mjs': ['readAcpTranscript'],
       'engine/entrypoint.mjs': ['exportPiSessionBranch'],
-      'engine/pi-cli-compat.ts': ['getHostSessionManager', 'isPiSessionFile'],
+      'engine/pi-cli-compat.ts': ['isPiSessionFile'],
+      'engine/pi-history-compat.ts': ['checkPiSessionFile', 'assertCurrentSessionHeader', 'readPiSnapshot',
+        'PI_N_SESSION_FORMAT', 'PI_SESSION_VERSION'],
+    },
+    'engine/pi-history-compat': {
+      'engine/acp/agent.mjs': ['forkAcpTranscript'],
+      'engine/acp/compile.mjs': ['openAcpTranscriptWriter'],
+      'engine/pi-cli-compat.ts': ['getHostSessionManager'],
       'engine/pi-cli-services.ts': ['claimDraft', 'getHostSessionManager'],
     },
     'engine/pi-host-urls': {
@@ -325,9 +332,9 @@ function assertHostCapabilities(files) {
       'engine/pi-cli-compat.ts': ['cliLinks', 'hostPackages'],
     },
     'engine/pi-provider-compat': {
-      'engine/provider-host.ts': ['createPiNModelRuntime', 'getProviderDeviceId', 'getModelThinkingCapabilities'],
+      'engine/provider-host.ts': ['createProviderRuntime', 'getProviderDeviceId', 'getModelThinkingCapabilities'],
       'engine/acp/catalog.mjs': ['acpDiscovery', 'getModelThinkingCapabilities'],
-      'engine/pi-cli-services.ts': ['createPiNModelRuntime'],
+      'engine/pi-cli-services.ts': ['createPiNModelRuntime', 'createProviderRuntime'],
     },
     'engine/pi-storage-compat': {
       'engine/acp/content.mjs': ['resolveToCwd'],
@@ -335,6 +342,7 @@ function assertHostCapabilities(files) {
       'engine/workspace-tools.ts': ['resolveToCwd'],
       'engine/global-extensions.ts': ['assertCurrentPiSettings'],
       'engine/pi-history-compat.ts': ['resolveToCwd'],
+      'engine/pi-transcript-compat.ts': ['resolveToCwd', 'pathsEqual'],
       'engine/pi-provider-compat.ts': ['guardPiSettingsStorage'],
       'engine/pi-cli-compat.ts': ['assertCurrentPiSettings', 'guardPiSettingsStorage', 'resolveToCwd'],
     },
@@ -354,14 +362,17 @@ test('host-only capabilities stay with their owners, including destructured lazy
   assertHostCapabilities(allModules());
   const check = (file, source) => assertHostCapabilities(sourceModules({ snapshot: new Map([[file, source]]) }));
   const acp = 'engine/acp/agent.mjs';
-  check(acp, "const { getHostSessionManager: sessions } = await import('../pi-history-compat.ts');");
+  check(acp, "const { readAcpTranscript: read } = await import('../pi-transcript-compat.ts');");
   check('engine/session-owner.ts', "import type { bindPiQueue } from './pi-session-compat.ts';");
   for (const source of [
+    "const { getHostSessionManager: sessions } = await import('../pi-history-compat.ts');",
+    "const { openAcpTranscriptWriter } = await import('../pi-history-compat.ts');",
+    "const { readPiSnapshot } = await import('../pi-transcript-compat.ts');",
     "const { claimDraft: claim } = await import('../pi-history-compat.ts');",
-    "const { getHostSessionManager, ...all } = await import('../pi-history-compat.ts');",
+    "const { forkAcpTranscript, ...all } = await import('../pi-history-compat.ts');",
     "const all = await import('../pi-history-compat.ts');",
-    "export { getHostSessionManager } from '../pi-history-compat.ts';",
-    "const { getHostSessionManager: s } = await import('../pi-history-compat.ts'); export { s };",
+    "export { forkAcpTranscript } from '../pi-history-compat.ts';",
+    "const { forkAcpTranscript: fork } = await import('../pi-history-compat.ts'); export { fork };",
   ]) assert.throws(() => check(acp, source), /takes or forwards/);
   assert.throws(() => check('engine/global-extensions.ts', "import { getHostPackageManager } from './pi-cli-compat.ts';"),
     /takes or forwards/);
@@ -374,9 +385,11 @@ function assertRuntimeBoundaries({ edges, cycles }) {
   for (const name of bindings) {
     assert.ok(edges.has(name), 'Missing compatibility binding: ' + name);
     for (const file of reachable(edges, name)) {
+      if (name === 'engine/pi-transcript-compat.ts') assert.equal(file, 'engine/pi-storage-compat.ts',
+        'Transcript queries must not load writable sessions or other host policies');
       if (file === 'engine/pi-compat.ts') assert.equal(name, 'engine/pi-session-compat.ts', name + ' reaches the SDK barrel');
       if (!bindings.includes(file)) assert.match(file,
-        /^engine\/(?:contracts\/|(?:agent-dir|path-identity|model-config-overlay|model-visibility)\.mjs$)/,
+        /^engine\/(?:contracts\/|(?:agent-dir|path-identity|model-config-overlay|model-visibility|model-context)\.mjs$)/,
         'Pi binding reaches ' + file);
     }
   }

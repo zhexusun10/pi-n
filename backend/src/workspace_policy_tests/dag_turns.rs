@@ -546,6 +546,224 @@ fn pause_prepared_opening(rt: &mut Runtime, job: &Job) {
 }
 
 #[test]
+fn compile_audit_interrupted_opening_before_pi_creates_the_session() {
+    let plan = planned(&["worker"], &[], &[]);
+    let (_temp, _source, mut rt) = adaptive(false, plan, true, 1);
+    rt.intervene_with_images("worker", "keep this", Some(vec![opening_image()])).unwrap();
+    let first = rt.jobs().unwrap().remove(0);
+    rt.emit(EventKind::Prepared {
+        execution_id: first.execution.id.clone(),
+        head: String::new(),
+    }).unwrap();
+    // Actual Pi RPC startup before the input hook returns.
+    rt.emit(EventKind::Output {
+        execution_id: first.execution.id.clone(),
+        text: concat!(
+            "{\"type\":\"pi_n_process_started\",\"pid\":1234}\n",
+            "{\"type\":\"entry_appended\",\"entry\":{\"type\":\"custom\",\"customType\":\"pi-timeout:background\",\"data\":false}}\n",
+            "{\"type\":\"pi_n_context_usage\"}\n"
+        ).into(),
+    }).unwrap();
+    rt.finish(&first.execution, Err(ExecutionFailure::new(
+        FailureKind::ProcessInterrupted, "lost process before input",
+    ))).unwrap();
+    assert!(rt.jobs().unwrap().is_empty());
+    rt.state = rt.store.load(&rt.state.run_id).unwrap();
+    rt.resume_node("worker").unwrap();
+    let retry = rt.jobs().unwrap().remove(0);
+    assert!(retry.initial_recovery && !retry.continuation);
+    assert_eq!(retry.task, first.task);
+    assert_eq!(retry.images, first.images);
+}
+
+#[test]
+fn compile_audit_prepared_followup() {
+    for (prepared, delivered, unreadable_at_bind) in [
+        (false, false, false), (true, false, false), (true, true, false),
+        (true, false, true), (true, true, true),
+    ] {
+        let plan = planned(&["worker"], &[], &[]);
+        let (_temp, _source, mut rt) = adaptive(false, plan, true, 1);
+        let first = rt.jobs().unwrap().remove(0);
+        let file = persist_shared_opening(&mut rt, &first);
+        let mut history = fs::read_to_string(&file).unwrap();
+        // Identical text on the old branch is not evidence of a new delivery.
+        rt.intervene_with_images("worker", &first.task, Some(vec![opening_image()]))
+            .unwrap();
+        if unreadable_at_bind {
+            // A torn line at admission leaves no cursor, just like older Runs.
+            fs::write(&file, format!("{history}{{")).unwrap();
+        }
+        let second = rt.jobs().unwrap().remove(0);
+        assert_eq!(first.execution.session_id, second.execution.session_id);
+        assert_eq!(second.task, first.task);
+        if prepared {
+            rt.emit(EventKind::Prepared {
+                execution_id: second.execution.id.clone(),
+                head: String::new(),
+            })
+            .unwrap();
+            let info = serde_json::json!({"type":"custom","id":"info","parentId":"opening",
+                "customType":"plugin-startup","data":"m".repeat(66_000)});
+            history.push_str(&format!("{info}\n"));
+            let output = serde_json::json!({"type":"entry_appended","entry":info});
+            rt.emit(EventKind::Output {
+                execution_id: second.execution.id.clone(),
+                text: format!("{output}\n"),
+            }).unwrap();
+            if delivered {
+                // A user entry can be durable even when Output has not flushed.
+                let user = serde_json::json!({"type":"message","id":"next","parentId":"info",
+                    "message":{"role":"user","content":second.task}});
+                history.push_str(&format!("{user}\n"));
+            }
+            fs::write(&file, &history).unwrap();
+        }
+        let root = rt.root.clone();
+        drop(rt);
+        let mut rt = Runtime::open(&root).unwrap();
+        assert_eq!(fs::read_to_string(&file).unwrap(), history);
+        assert_eq!(rt.state.phase, "paused");
+        rt.pause(false).unwrap();
+        let retry = rt.jobs().unwrap().remove(0);
+        assert_eq!(retry.execution.session_id, first.execution.session_id);
+        assert_eq!(retry.continuation, delivered);
+        if delivered {
+            assert!(retry.task.is_empty() && retry.images.is_none());
+        } else {
+            assert_eq!(retry.task, second.task);
+            assert_eq!(retry.images, second.images);
+        }
+    }
+}
+
+#[test]
+fn compile_audit_retry_waits_for_readable_delivery_evidence() {
+    let plan = planned(&["worker"], &[], &[]);
+    let (_temp, _source, mut rt) = adaptive(false, plan, true, 1);
+    let first = rt.jobs().unwrap().remove(0);
+    let file = persist_shared_opening(&mut rt, &first);
+    let old = fs::read_to_string(&file).unwrap();
+    rt.intervene_with_images("worker", "keep this", Some(vec![opening_image()])).unwrap();
+    let second = rt.jobs().unwrap().remove(0);
+    fs::write(&file, format!("{old}{{")).unwrap();
+    pause_prepared_opening(&mut rt, &second);
+    let error = rt.jobs().err().expect("neither resend nor silently continue");
+    assert!(error.contains("Cannot verify Pi input delivery"), "{error}");
+    assert_eq!(rt.state.executions.len(), 2);
+    fs::write(&file, old).unwrap();
+    let retry = rt.jobs().unwrap().remove(0);
+    assert_eq!(retry.task, second.task);
+    assert_eq!(retry.images, second.images);
+}
+
+#[test]
+fn compile_audit_prepared_pause_followup() {
+    let plan = planned(&["worker"], &[], &[]);
+    let (_temp, _source, mut rt) = adaptive(false, plan, true, 1);
+    let first = rt.jobs().unwrap().remove(0);
+    let file = persist_shared_opening(&mut rt, &first);
+    let old = fs::read(&file).unwrap();
+    rt.intervene("worker", "follow up before pause").unwrap();
+    let second = rt.jobs().unwrap().remove(0);
+    pause_prepared_opening(&mut rt, &second);
+    assert_eq!(fs::read(&file).unwrap(), old);
+    let retry = rt.jobs().unwrap().remove(0);
+    assert_eq!(retry.task, second.task);
+
+    // A late Pi append after settlement still wins over the retry decision.
+    pause_prepared_opening(&mut rt, &retry);
+    let user = serde_json::json!({"type":"message","id":"late","parentId":"opening",
+        "message":{"role":"user","content":retry.task}});
+    fs::write(file, format!("{}{user}\n", String::from_utf8(old).unwrap())).unwrap();
+    let again = rt.jobs().unwrap().remove(0);
+    assert!(again.continuation && again.task.is_empty());
+}
+
+#[test]
+fn compile_audit_prepared_queued_before_feedback() {
+    for (has_file, delivered, late) in [
+        (false, false, false), (true, false, false),
+        (true, true, false), (true, true, true),
+    ] {
+        check_feedback_interruption(has_file, delivered, late);
+    }
+}
+
+fn check_feedback_interruption(has_file: bool, delivered: bool, late: bool) {
+    let mut plan = planned(
+        &["writer", "review", "child"],
+        &[],
+        &[("writer", "review"), ("writer", "child")],
+    );
+    plan.edges.push(Edge {
+        from: "review".into(),
+        to: "writer".into(),
+        feedback: true,
+    });
+    let (_temp, _source, mut rt) = adaptive(false, plan, true, 2);
+    let worker = rt.jobs().unwrap().remove(0);
+    rt.intervene_with_images("child", "use blue", Some(vec![opening_image()]))
+        .unwrap();
+    finish_shared(&mut rt, &worker, "ok");
+    let jobs = rt.jobs().unwrap();
+    let child = jobs.iter().find(|j| j.execution.node == "child").unwrap();
+    let review = jobs.iter().find(|j| j.execution.node == "review").unwrap();
+    assert!(child.task.contains("use blue"));
+    rt.emit(EventKind::Prepared {
+        execution_id: child.execution.id.clone(),
+        head: String::new(),
+    })
+    .unwrap();
+    let write_session = |rt: &Runtime| {
+        let execution = &child.execution;
+        let directory = rt.node_session_directory(execution).unwrap();
+        fs::create_dir_all(&directory).unwrap();
+        let file = directory.join(format!("test_{}.jsonl", execution.session_id));
+        let header = serde_json::json!({"type":"session","version":3,"piNFormat":1,
+            "id":execution.session_id,"piNRunId":rt.state.run_id,"cwd":execution.worktree});
+        let mut history = format!("{header}\n");
+        if delivered {
+            let user = serde_json::json!({"type":"message","id":"child","parentId":null,
+                "message":{"role":"user","content":child.task}});
+            history.push_str(&format!("{user}\n"));
+        }
+        fs::write(file, history).unwrap();
+    };
+    if has_file && !late {
+        write_session(&rt);
+    }
+    finish_shared(&mut rt, review, "redo\n<FEEDBACK>");
+    rt.drain_feedback().unwrap();
+    // Cancellation can reach a worker before there is a process to stop.
+    let failure = if has_file {
+        ExecutionFailure::from("cancelled at startup")
+    } else {
+        ExecutionFailure::new(FailureKind::ProcessInterrupted, "interrupted by feedback")
+    };
+    rt.finish(&child.execution, Err(failure)).unwrap();
+    rt.state = rt.store.load(&rt.state.run_id).unwrap();
+    assert_eq!(rt.state.nodes["child"].feedback_claims.is_empty(), delivered && !late);
+    if late {
+        write_session(&rt);
+    }
+    let repair = rt.jobs().unwrap().remove(0);
+    rt.state = rt.store.load(&rt.state.run_id).unwrap();
+    assert_eq!(repair.execution.node, "writer");
+    finish_shared(&mut rt, &repair, "done");
+    let after = rt.jobs().unwrap();
+    let retried = after.iter().find(|j| j.execution.node == "child").unwrap();
+    if delivered {
+        assert!(!retried.task.contains("use blue"));
+        assert!(retried.images.is_none());
+        assert!(retried.session_fork.is_some());
+    } else {
+        assert_eq!(retried.task, child.task);
+        assert_eq!(retried.images, child.images);
+    }
+}
+
+#[test]
 fn dag_turn_revised_opening_edit_pause_checks_delivery_on_the_edited_branch() {
     for delivered in [false, true] {
         let plan = planned(&["worker"], &[], &[]);

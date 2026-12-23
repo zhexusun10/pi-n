@@ -1,6 +1,7 @@
 import type { Snapshot } from "../../types";
 import { RunNotFoundError } from "../apiErrors";
 import { invalidateTranscriptCaches } from "../transcriptCache";
+import { forgetLocalChanges } from "../localChanges";
 import { forgetWorkspaceCatalog } from "./catalog";
 import { request } from "./request";
 
@@ -28,6 +29,7 @@ export const retentionApi = {
     const deleted = await request<string[]>("delete_workspace", { repository });
     for (const runId of deleted) invalidateTranscriptCaches(runId);
     forgetWorkspaceCatalog(repository);
+    forgetLocalChanges(repository);
     return deleted;
   },
 };

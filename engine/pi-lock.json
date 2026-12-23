@@ -5,6 +5,66 @@
   "forkCommit": "968e93846beaa5c881d32ed95dd8b7be072e323f",
   "packageVersion": "1.11.0",
   "packageLockSha256": "f6136199133e048855e7746c7ee9c3ef45c189a0d416237d9d54942b61748221",
+  "cliLinks": {
+    "cli/auth-check.ts": [
+      "core/model-runtime.ts"
+    ],
+    "cli/project-trust.ts": [
+      "cli/startup-ui.ts"
+    ],
+    "cli/session-picker.ts": [
+      "cli/startup-ui.ts"
+    ],
+    "cli/startup-ui.ts": [
+      "core/package-manager.ts",
+      "core/settings-manager.ts"
+    ],
+    "core/agent-session-runtime.ts": [
+      "core/agent-session-services.ts",
+      "core/session-manager.ts"
+    ],
+    "core/agent-session-services.ts": [
+      "core/model-runtime.ts",
+      "core/resource-loader.ts",
+      "core/settings-manager.ts"
+    ],
+    "core/export-html/index.ts": [
+      "core/session-manager.ts"
+    ],
+    "core/resource-loader.ts": [
+      "core/package-manager.ts",
+      "core/settings-manager.ts"
+    ],
+    "main.ts": [
+      "cli/auth-check.ts",
+      "cli/project-trust.ts",
+      "cli/session-picker.ts",
+      "cli/startup-ui.ts",
+      "core/agent-session-runtime.ts",
+      "core/agent-session-services.ts",
+      "core/export-html/index.ts",
+      "core/model-runtime.ts",
+      "core/session-manager.ts",
+      "core/settings-manager.ts",
+      "modes/index.ts",
+      "package-manager-cli.ts"
+    ],
+    "modes/index.ts": [
+      "modes/interactive/interactive-mode.ts"
+    ],
+    "modes/interactive/interactive-mode.ts": [
+      "core/agent-session-runtime.ts",
+      "core/package-manager.ts",
+      "core/session-manager.ts"
+    ],
+    "package-manager-cli.ts": [
+      "cli/project-trust.ts",
+      "core/model-runtime.ts",
+      "core/package-manager.ts",
+      "core/resource-loader.ts",
+      "core/settings-manager.ts"
+    ]
+  },
   "modelData": {
     ".manifest.json": "3b0876a093dffc1f35ef515de57fa979d7fa7ec60a984eb1fb81412e09e323c9",
     "amazon-bedrock.json": "31d0307ee976371ad30c4a387ecd08472cf4325a955f4db7032141fc728f646f",

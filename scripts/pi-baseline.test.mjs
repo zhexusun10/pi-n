@@ -4,7 +4,7 @@ import { createHash } from 'node:crypto';
 import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { test } from 'node:test';
 import {
@@ -96,7 +96,7 @@ test('Pi runtime keeps upstream Read and Bash limits without extensions', async 
   assert.equal(readFileSync(fullOutputPath, 'utf8'), bashOutput);
 });
 
-test('a prepared Pi runtime routes only Bash logs after the session is bound', async t => {
+test('a prepared Pi runtime routes only Bash and Code Mode text logs after the session is bound', async t => {
   const dir = mkdtempSync(join(tmpdir(), 'pi-n-bound-logs-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   installPiRuntimeResolver();
@@ -121,12 +121,27 @@ test('a prepared Pi runtime routes only Bash logs after the session is bound', a
     t.after(() => rmSync(path, { force: true }));
     return dirname(path);
   };
+  const scriptOutput = async extension => {
+    const path = await writeOutputFile('pi-codemode', extension, 'fixture');
+    t.after(() => rmSync(path, { force: true }));
+    assert.equal(readFileSync(path, 'utf8'), 'fixture');
+    return path;
+  };
   t.after(() => bindBashOutputDirectory({ noSession: true }));
   bindBashOutputDirectory({ mode: 'rpc', sessionDir: dir, noSession: true });
   assert.equal(await bashDirectory(), originalTemp);
+  const unbound = await scriptOutput('.txt');
+  assert.equal(dirname(unbound), originalTemp);
+  assert.match(basename(unbound), /^pi-codemode-[a-f0-9]{16}\.txt$/);
   assert.equal(pluginPath('background.ts').join(originalTemp, log), join(originalTemp, log));
   bindBashOutputDirectory({ mode: 'rpc', sessionDir: dir });
   assert.equal(await bashDirectory(), dir);
+  const script = await scriptOutput('.txt');
+  assert.equal(dirname(script), dir);
+  assert.match(basename(script), /^pi-codemode-[a-f0-9]{16}\.log$/);
+  const image = await scriptOutput('.png');
+  assert.equal(dirname(image), originalTemp);
+  assert.ok(image.endsWith('.png'));
   for (const file of ['background.ts', 'bash-output.ts']) {
     assert.equal(pluginPath(file).join(originalTemp, log), join(dir, log));
     assert.equal(pluginPath(file).join(originalTemp, 'other.log'), join(originalTemp, 'other.log'));

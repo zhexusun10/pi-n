@@ -508,6 +508,7 @@ impl<N: Serialize> Serialize for Checkpoint<'_, N> {
         map.serialize_entry("phase", &state.phase)?;
         map.serialize_entry("base", &state.base)?;
         map.serialize_entry("latestSourceBase", &state.latest_source_base)?;
+        map.serialize_entry("sourceBranch", &state.source_branch)?;
         map.serialize_entry("publishedHead", &state.published_head)?;
         map.serialize_entry("publishedHeads", &state.published_heads)?;
         if dag {
@@ -1323,6 +1324,7 @@ mod tests {
             timestamp: 42,
             kind: EventKind::NodeInputBound {
                 execution_id: "worker".into(),
+                session_bytes: None,
                 instruction: "complete recovery input".into(),
                 literal_slash: false,
                 images: Some(vec![crate::model::ImageAttachment {
@@ -1383,8 +1385,8 @@ mod tests {
             projected["files"].as_array().unwrap().len(),
             crate::file_changes::MAX_DISPLAYED_FILE_CHANGES
         );
-        // Added files lead the retained slice, matching the browser display order.
-        assert_eq!(projected["files"][0]["status"], "added");
+        // Within a tier, retain path order rather than ranking by line count.
+        assert_eq!(projected["files"][0]["path"], "UI/.next/standalone/node_modules/pkg-0.js");
     }
 
     #[test]

@@ -120,7 +120,7 @@ Designed for all-day engineering, Pi<sup>n</sup> lets **deep execution inspectio
 
 ### Code Mode
 
-The model can [chain tool calls](docs/user-guide.md#code-mode) using JavaScript. In Direct and Planner, steering moves a running script to the background. Use `/bg` to list jobs or `/bg stop <id>` to stop one.
+The model can [chain tool calls](docs/user-guide.md#code-mode) using JavaScript. In Direct and Planner, steering moves a running script to the background only if it runs longer than 500 ms. Use `/bg` to list jobs or `/bg stop <id>` to stop one.
 
 <p align="center">
   <picture>

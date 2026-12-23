@@ -441,7 +441,7 @@ impl Runtime {
                 Admission::Blocked(error) => {
                     self.emit(EventKind::Blocked {
                         node: node.id,
-                        error,
+                        error: ExecutionFailure::new(FailureKind::Admission, error.into_message()),
                     })?;
                     blocked = true;
                 }
@@ -590,6 +590,7 @@ impl Runtime {
                     !editing && (continuation || pending_followup || repaired_merger.is_some());
                 self.retry_evidence(request, previous, continuation, retry_turn)
             })
+            .transpose()?
             .unwrap_or_default();
         let edit_seal = if editing {
             let writer = resume.ok_or("Missing edited Pi session")?;

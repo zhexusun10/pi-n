@@ -311,15 +311,18 @@ fn materialize_job_source_in_batch(
         let _source_guard = lock.lock().map_err(|error| error.to_string())?;
         // Short lock: read the managed-environment exclusions and this Run's
         // snapshot freshness, then release before any Git work.
-        let (exclusions, fresh) = {
+        let (exclusions, fresh, legacy_snapshot) = {
             let runtime = service.runtime.lock().map_err(|error| error.to_string())?;
             (
                 runtime.exclusions()?,
                 runtime.job_source_is_fresh(&repository)?,
+                runtime.unbound_source_snapshot().map(str::to_owned),
             )
         };
-        let head = match crate::workspace::collect_source_snapshot(&repository, &exclusions, fresh) {
-            Ok(head) => head,
+        let crate::workspace::RunSource { head, branch } = match crate::workspace::collect_run_source(
+            &repository, &exclusions, fresh, legacy_snapshot.as_deref(),
+        ) {
+            Ok(source) => source,
             Err(error) => {
                 return Err(annotate_concurrent_source_writer_error(
                     &repository,
@@ -333,7 +336,7 @@ fn materialize_job_source_in_batch(
             .runtime
             .lock()
             .map_err(|error| error.to_string())?
-            .record_job_source(job, &repository, &head)?;
+            .record_job_source(job, &repository, &head, branch)?;
         Ok(head)
     };
     match batch_materializer {
@@ -344,7 +347,7 @@ fn materialize_job_source_in_batch(
                     .runtime
                     .lock()
                     .map_err(|error| error.to_string())?
-                    .record_job_source(job, &repository, &head)?;
+                    .record_job_source(job, &repository, &head, None)?;
             }
             Ok(())
         }

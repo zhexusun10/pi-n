@@ -610,9 +610,9 @@ impl Runtime {
                 resumed: !capture,
             });
         }
-        if let Some(head) = slot.pinned_source.take() {
+        if let Some(source) = slot.pinned_source.take() {
             self.remember_source(&self.state.run_id, &repository)?;
-            events.push(EventKind::SourceSnapshotted { head });
+            self.record_source_snapshot(&mut events, source)?;
         }
         self.emit_outputs(events)?;
         slot.confirm_baseline(&self.state);

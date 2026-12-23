@@ -1,8 +1,8 @@
-import { useEffect, useMemo, useState, type KeyboardEvent as ReactKeyboardEvent } from "react";
+import { useEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from "react";
 import { AlertTriangle, LoaderCircle, X } from "lucide-react";
 import { motion, AnimatePresence } from "motion/react";
 import { t, localizeError } from "./i18n";
-import { emptySnapshot, type OpenWorkspaceFileRequest } from "./types";
+import { emptySnapshot, type LocalFileRequest, type OpenWorkspaceFileRequest } from "./types";
 import { ModalHost, type WorkbenchModal } from "./app/ModalHost";
 import type { ConfirmModalState } from "./components/modals/ConfirmModal";
 import { RuntimeController } from "./app/RuntimeController";
@@ -21,6 +21,7 @@ import { DesktopTitlebar, useDesktopTitlebar } from "./components/layout/Desktop
 import { UpdateBanner } from "./components/UpdateBanner";
 import { ConversationBranches } from "./components/ConversationBranches";
 import { SessionLandingView } from "./components/views/LandingView";
+import { lazySurface } from "./components/ui/lazySurface";
 import { FloatingPathsBackground } from "./components/ui/floating-paths";
 import { TerminalDockBoundary } from "./components/terminal/TerminalDockBoundary";
 import { WorkspaceTerminalContext } from "./hooks/useWorkspaceTerminals";
@@ -43,6 +44,17 @@ import { useSettings, useSettingsActions } from "./features/settings/useSettings
 import { WorkspaceStore } from "./features/workspace/workspaceStore";
 import { useWorkspaceActions } from "./features/workspace/useWorkspaceActions";
 import { useWorkspaceBootstrap } from "./features/workspace/useWorkspaceBootstrap";
+
+const LandingChangesPane = lazySurface("LandingChangesPane",
+  () => import("./components/changes/LandingChangesPane"),
+  ({ review }, retry) => <div className="floating-error-banner-container">
+    <div role="alert" className="workbench-module-status is-error">
+      {t("无法加载本地变更。")}
+      <button type="button" onClick={retry}>{t("重试")}</button>
+      <button type="button" onClick={review.onClose} aria-label={t("关闭文件变更")}><X size={14} /></button>
+    </div>
+  </div>,
+);
 
 const layoutFocusContainerSelector = ".main, .main-view-stage, .workspace-view-wrapper, .workbench, .initial-query-scroll";
 
@@ -111,7 +123,8 @@ export default function App() {
   const workspace = useWorkspaceActions(workspaceStore, settings, {
     snapshots, index, foreground, repositoryStatus, setConfirmModal,
   }, session, planner.planningRecovery);
-  const { workspaceTerminals } = workspace;
+  const { workspaceTerminals, localProject, closeLocalChanges } = workspace;
+  const stageRef = useRef<HTMLDivElement>(null);
   const settingsActions = useSettingsActions(settings, {
     setModal, setError, setComposerSnapshot, foregroundGeneration,
     detachForeground: session.detachForeground, navigationPending: loadingRunId !== null,
@@ -157,8 +170,8 @@ export default function App() {
   const plan = useStableCallback(async (val: string, options?: Parameters<typeof handlePlanGoal>[1]) =>
     (await handlePlanGoal(val, options)) !== false);
   const openEditor = useStableCallback(() => setModal("editor"));
-  const openApproval = useStableCallback(() => setModal("approval"));
-  const openFile = useStableCallback(async (request: OpenWorkspaceFileRequest) => {
+  const { openApproval } = graph;
+  const openFile = useStableCallback(async (request: OpenWorkspaceFileRequest | LocalFileRequest) => {
     try {
       await fileApi.openWorkspaceFile(request);
     } catch (error) {
@@ -166,6 +179,9 @@ export default function App() {
       setError(t("无法打开文件：{0}", localizeError(detail)));
     }
   });
+  const localReview = useMemo(() => localProject && ({
+    project: localProject, onOpenFile: openFile, onClose: closeLocalChanges,
+  }), [localProject, openFile, closeLocalChanges]);
   const openHookManager = useStableCallback(() => setModal("hooks"));
   const handleOpenSearch = useStableCallback(() => {
     setModal("search");
@@ -221,6 +237,7 @@ export default function App() {
             readLocalStatus={readLocalStatus}
             onSelectProject={workspace.selectProject}
             onOpenProject={workspace.openProject}
+            onOpenLocalChanges={workspace.openLocalChanges}
             isOpeningProject={workspace.isOpeningProject}
             onRemoveProject={workspace.removeProject}
             onArchiveProject={workspace.archiveProject}
@@ -400,7 +417,7 @@ export default function App() {
             </div>
 
             {/* Shared inputs must stay opaque; only local content/decorations fade. */}
-            <div className="main-view-stage">
+            <div className="main-view-stage" ref={stageRef}>
               {showLandingView || !Workbench ? (
                 <SessionLandingView
                   key="landing-view"
@@ -460,6 +477,7 @@ export default function App() {
                     onOpenEditor={openEditor}
                     onOpenApproval={openApproval}
                     onOpenFile={openFile}
+                    localReview={localReview}
                     repoInfo={repoInfo}
                     config={config}
                     active={planner.active}
@@ -471,6 +489,9 @@ export default function App() {
                   </ConversationBranches.Provider>
                 </div>
               )}
+              {showLandingView && <AnimatePresence>
+                {localReview && <LandingChangesPane key="local" review={localReview} stageRef={stageRef} />}
+              </AnimatePresence>}
             </div>
             {workspaceTerminals.supported && workspaceTerminals.docks.map(dock => (
               <TerminalDockBoundary

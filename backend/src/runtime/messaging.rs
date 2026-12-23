@@ -35,6 +35,10 @@ impl Runtime {
         let source_direct_nodes: Vec<_> = roots
             .iter()
             .filter(|name| {
+                let node = &self.state.nodes[*name];
+                if node.admission_blocked() {
+                    return node.pending_intent() == TurnIntent::Standalone;
+                }
                 self.state.latest_attempt(name).is_some_and(|execution| {
                     execution.status == "failed" && self.state.is_standalone(execution)
                 })
@@ -59,6 +63,7 @@ impl Runtime {
                     && ((!targeted && resume_failed)
                         || continuation_nodes.contains(name)
                         || (node.status == "blocked"
+                            && !node.admission_blocked()
                             && !own_blocks.get_or_init(|| self.state.own_blocked_failures())
                                 .contains(name.as_str())))
             })
@@ -358,6 +363,7 @@ impl Runtime {
                     instruction,
                     images,
                     literal_slash,
+                    ..
                 } if execution_id == id => {
                     Some((instruction.as_str(), images.as_deref(), *literal_slash))
                 }

@@ -1,71 +1,76 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::{OnceLock, RwLock};
+use std::sync::{Arc, OnceLock};
+
+use serde_json::Value;
 
 type FileWindows = BTreeMap<String, usize>;
 
-/// Fallback for legacy sessions without an actual Pi context snapshot. Prefer
-/// the latest Pi provider catalog, then installed/user model files; never guess
-/// capacity from a model name. Active sessions report their own window directly.
-pub(crate) fn context_window(model: &str) -> Option<usize> {
-    let window = dynamic_catalog()
-        .read()
-        .ok()
-        .and_then(|windows| windows.get(model).copied())
-        .or_else(|| catalog().get(model).copied())?;
-    Some(project_window(model, window))
-}
+/// This index belongs to one accepted Provider/Auth response, not a second
+/// global cache. A projection may hold it across a concurrent refresh.
+#[derive(Clone, Default)]
+pub(crate) struct CatalogWindows(Arc<BTreeMap<String, usize>>);
 
-// Keep pre-refresh file lookups consistent with engine/pi-provider-compat.ts.
-// Recorded session snapshots continue to describe the window used at the time.
-fn project_window(model: &str, window: usize) -> usize {
-    match model.split_once('/') {
-        Some(("openai" | "openai-codex", _)) => window.max(500_000),
-        _ => window,
+impl CatalogWindows {
+    pub(crate) fn from_response(value: &Value) -> Self {
+        let windows = value["models"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|model| window_record(model, None))
+            .map(|(provider, id, window)| (format!("{provider}/{id}"), window))
+            .collect();
+        Self(Arc::new(windows))
+    }
+
+    /// Only for legacy contexts with no recorded window. Provider/Auth
+    /// already applied session policy; never reinterpret its result here.
+    pub(crate) fn estimate(&self, model: &str) -> Option<usize> {
+        self.0
+            .get(model)
+            .copied()
+            .or_else(|| catalog().get(model).copied())
     }
 }
 
-fn dynamic_catalog() -> &'static RwLock<BTreeMap<String, usize>> {
-    static WINDOWS: OnceLock<RwLock<BTreeMap<String, usize>>> = OnceLock::new();
-    WINDOWS.get_or_init(|| RwLock::new(BTreeMap::new()))
+fn window_record<'a>(
+    model: &'a Value,
+    default_provider: Option<&'a str>,
+) -> Option<(&'a str, &'a str, usize)> {
+    // A classifier can share both its provider and ID with a chat model.
+    if model.get("type").is_some_and(|kind| kind != "chat") {
+        return None;
+    }
+    let provider = model["provider"]
+        .as_str()
+        .filter(|name| !name.is_empty())
+        .or(default_provider)?;
+    let id = model["id"].as_str()?;
+    let window = usize::try_from(model["contextWindow"].as_u64()?).ok()?;
+    (!provider.is_empty() && !id.is_empty() && window > 0).then_some((provider, id, window))
 }
 
-/// Provider/Auth already enumerates Pi's runtime models for preflight/settings.
-/// Preserve that backend result for old sessions, including network models that
-/// do not occur in the shipped files. This cache never overrides live snapshots.
-pub(crate) fn remember_catalog(value: &serde_json::Value) {
-    let Some(windows) = catalog_models(value) else {
-        return;
+// Only unprojected offline records need the engine's minimum. Match the
+// actual provider, never a prefix of the combined provider/model display ID.
+fn file_window(model: &Value, default_provider: Option<&str>) -> Option<(String, usize)> {
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Policy {
+        providers: Vec<String>,
+        minimum_window: usize,
+    }
+    static POLICY: OnceLock<Policy> = OnceLock::new();
+    let policy = POLICY.get_or_init(|| {
+        serde_json::from_str(include_str!("../../engine/model-context.json"))
+            .expect("invalid model context policy")
+    });
+    let (provider, id, window) = window_record(model, default_provider)?;
+    let window = if policy.providers.iter().any(|name| name == provider) {
+        window.max(policy.minimum_window)
+    } else {
+        window
     };
-    if let Ok(mut catalog) = dynamic_catalog().write() {
-        *catalog = windows;
-    }
-}
-
-fn catalog_models(value: &serde_json::Value) -> Option<BTreeMap<String, usize>> {
-    let models = value.get("models").and_then(|models| models.as_array())?;
-    let mut windows = BTreeMap::new();
-    for model in models {
-        let (Some(provider), Some(id), Some(window)) = (
-            model
-                .get("provider")
-                .and_then(|v| v.as_str())
-                .filter(|v| !v.is_empty()),
-            model
-                .get("id")
-                .and_then(|v| v.as_str())
-                .filter(|v| !v.is_empty()),
-            model
-                .get("contextWindow")
-                .and_then(|v| v.as_u64())
-                .and_then(|v| usize::try_from(v).ok())
-                .filter(|v| *v > 0),
-        ) else {
-            continue;
-        };
-        windows.insert(format!("{provider}/{id}"), window);
-    }
-    Some(windows)
+    Some((format!("{provider}/{id}"), window))
 }
 
 fn catalog() -> &'static BTreeMap<String, usize> {
@@ -98,10 +103,11 @@ fn agent_model_files() -> Vec<PathBuf> {
         .map(|path| path.join("models.json"))
         .collect();
     // Match the runtime overlay: Pi's local definitions win when not isolated.
-    if std::env::var_os("PI_N_ISOLATED_PI_MODELS").as_deref() != Some(std::ffi::OsStr::new("1"))
-    {
-        if let Some(home) = home {
-            files.push(home.join(".pi/agent/models.json"));
+    if std::env::var_os("PI_N_ISOLATED_PI_MODELS").as_deref() != Some(std::ffi::OsStr::new("1")) {
+        if let Some(path) = crate::native::environment_path("PI_N_UPSTREAM_PI_MODELS")
+            .or_else(|| home.map(|home| home.join(".pi/agent/models.json")))
+        {
+            files.push(path);
         }
     }
     files
@@ -125,23 +131,11 @@ fn load_agent_models(path: &Path) -> BTreeMap<String, usize> {
         let Some(models) = provider.get("models").and_then(|models| models.as_array()) else {
             continue;
         };
-        for model in models {
-            let (Some(id), Some(window)) = (
-                model.get("id").and_then(|value| value.as_str()),
-                model.get("contextWindow").and_then(|value| value.as_u64()),
-            ) else {
-                continue;
-            };
-            let provider = model
-                .get("provider")
-                .and_then(|value| value.as_str())
-                .filter(|provider| !provider.is_empty())
-                .unwrap_or(provider_key);
-            if id.is_empty() || window == 0 {
-                continue;
-            }
-            windows.insert(format!("{provider}/{id}"), window as usize);
-        }
+        windows.extend(
+            models
+                .iter()
+                .filter_map(|model| file_window(model, Some(provider_key))),
+        );
     }
     windows
 }
@@ -190,20 +184,8 @@ fn load(directory: &Path) -> BTreeMap<String, FileWindows> {
             let Some(models) = provider_models.as_object() else {
                 continue;
             };
-            for model in models.values() {
-                let (Some(provider), Some(id), Some(window)) = (
-                    model.get("provider").and_then(|value| value.as_str()),
-                    model.get("id").and_then(|value| value.as_str()),
-                    model.get("contextWindow").and_then(|value| value.as_u64()),
-                ) else {
-                    continue;
-                };
-                if provider.is_empty() || id.is_empty() || window == 0 {
-                    continue;
-                }
-                windows
-                    .entry(format!("{provider}/{id}"))
-                    .or_insert(window as usize);
+            for (id, window) in models.values().filter_map(|model| file_window(model, None)) {
+                windows.entry(id).or_insert(window);
             }
         }
         files.insert(name.to_string(), windows);
@@ -217,15 +199,28 @@ mod tests {
 
     #[test]
     fn openai_context_floor_only_raises_smaller_windows_for_direct_providers() {
+        let project = |provider: &str, window: usize| {
+            let model = serde_json::json!({"id": "custom/model", "contextWindow": window});
+            file_window(&model, Some(provider)).unwrap().1
+        };
         for provider in ["openai", "openai-codex"] {
-            let model = format!("{provider}/custom/model");
-            assert_eq!(project_window(&model, 272_000), 500_000);
-            assert_eq!(project_window(&model, 500_000), 500_000);
-            assert_eq!(project_window(&model, 1_050_000), 1_050_000);
+            assert_eq!(project(provider, 272_000), 500_000);
+            assert_eq!(project(provider, 500_000), 500_000);
+            assert_eq!(project(provider, 1_050_000), 1_050_000);
         }
-        for model in ["openrouter/openai/gpt-6", "azure/gpt-6", "openai-proxy/gpt-6"] {
-            assert_eq!(project_window(model, 128_000), 128_000);
+        for provider in ["openrouter", "azure", "openai-proxy", "openai/other"] {
+            assert_eq!(project(provider, 128_000), 128_000);
         }
+    }
+
+    #[test]
+    fn provider_catalog_is_authoritative_and_uses_chat_identity() {
+        let windows = CatalogWindows::from_response(&serde_json::json!({"models": [
+            {"provider": "openai", "id": "custom/model", "contextWindow": 12345},
+            {"provider": "openai", "id": "custom/model", "type": "classifier", "contextWindow": 654321},
+            {"provider": "openai", "id": "custom/model", "contextWindow": 0}
+        ]}));
+        assert_eq!(windows.estimate("openai/custom/model"), Some(12345));
     }
 
     fn write_provider(directory: &Path, name: &str, models: &[(&str, u64)]) {
@@ -267,7 +262,7 @@ mod tests {
         std::fs::write(data.join("broken.json"), "{").unwrap();
 
         let windows = flatten(load(&data));
-        assert_eq!(windows.get("openai/gpt-6.1-sol"), Some(&272_000));
+        assert_eq!(windows.get("openai/gpt-6.1-sol"), Some(&500_000));
         assert_eq!(windows.len(), 1);
         // Another provider reusing a model id must not inherit the window.
         assert_eq!(windows.get("azure/gpt-6.1-sol"), None);
@@ -303,6 +298,8 @@ mod tests {
                         // must still be the prefix used by the configured model.
                         { "id": "cline-pass/deepseek-v4.1-flash", "contextWindow": 500_000 },
                         { "id": "explicit", "provider": "custom", "contextWindow": 128_000 },
+                        { "id": "explicit", "provider": "custom", "type": "classifier", "contextWindow": 999_999 },
+                        { "id": "image-only", "type": "image", "contextWindow": 12_345 },
                         { "id": "no-window" },
                         { "id": "zero", "contextWindow": 0 },
                     ]

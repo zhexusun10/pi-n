@@ -3,20 +3,23 @@
 import { join } from 'node:path';
 import { resolveAgentDir } from './agent-dir.mjs';
 import {
-  createAgentSessionFromServices as createSession, getAgentDir, type AgentSession, type InlineExtension,
+  createAgentSessionFromServices as createSession, getAgentDir, SettingsManager as PiSettings, type AgentSession, type InlineExtension,
   type MainOptions, type AgentSessionServices, type CreateAgentSessionServicesOptions,
   type CreateAgentSessionFromServicesOptions,
 } from './pi-compat.ts';
 import { assertCurrentPiDirectories, createCliSettings, linkPiCli, resolvePiCliInput } from './pi-cli-compat.ts';
 import { claimDraft, getHostSessionManager } from './pi-history-compat.ts';
-import { createPiNModelRuntime } from './pi-provider-compat.ts';
+import { createPiNModelRuntime, createProviderRuntime } from './pi-provider-compat.ts';
 import { bindHostSession, type HostBinding } from './host-session.ts';
 import type { CliDiscovery } from './global-extensions.ts';
 import { executionRetryPolicy } from './retry-policy.ts';
 import { decodeMailboxFrame } from './rpc-prompt.ts';
+import { overrideMethods } from './instance-methods.ts';
 
-export const ModelRuntime = { create: createPiNModelRuntime };
-export const SettingsManager = { create: createCliSettings };
+// Bare CLI factories are for auth and package commands. Only a session's
+// services need execution policies and the request-time cache setting.
+export const ModelRuntime = { create: createProviderRuntime };
+export const SettingsManager = { create: createCliSettings, inMemory: PiSettings.inMemory };
 
 let preparedCli: ReturnType<typeof linkPiCli> | undefined;
 export function preparePiCli() {
@@ -168,15 +171,6 @@ export async function runPiCommandCli(args: string[], discover: CliDiscovery,
     // A reload retains the same session. Promotion permanently drops the guard.
     if (live || restore.length) return;
     const blocked = () => { throw new Error('This operation requires an active conversation.'); };
-    function replace<T extends object, K extends keyof T>(target: T, key: K, value: T[K]) {
-      const own = Object.getOwnPropertyDescriptor(target, key);
-      target[key] = value;
-      restore.push(() => {
-        if (target[key] !== value) return;
-        if (own) Object.defineProperty(target, key, own);
-        else Reflect.deleteProperty(target, key);
-      });
-    }
     const manager = session.sessionManager;
     if (home) {
       if (!manager.isPersisted() || manager.getSessionDir() !== home.directory) throw new Error('Unexpected draft storage');
@@ -187,48 +181,51 @@ export async function runPiCommandCli(args: string[], discover: CliDiscovery,
       const append = manager.appendMessage.bind(manager);
       const file = manager.getSessionFile.bind(manager);
       const directory = manager.getSessionDir.bind(manager);
-      replace(manager, 'appendMessage', message => {
-        if (!live && (message.role === 'user' || message.role === 'assistant')) return blocked();
-        return append(message);
-      });
-      replace(manager, 'getSessionFile', () => live ? file() : undefined);
-      replace(manager, 'getSessionDir', () => live ? directory() : '');
+      restore.push(overrideMethods(manager, {
+        appendMessage(message) {
+          if (!live && (message.role === 'user' || message.role === 'assistant')) return blocked();
+          return append(message);
+        },
+        getSessionFile: () => live ? file() : undefined,
+        getSessionDir: () => live ? directory() : '',
+      }));
     }
     // complete and completeSimple delegate to the corresponding stream.
-    for (const key of ['stream', 'streamSimple', 'classify', 'generateImages'] as const) {
-      replace(session.modelRuntime, key, blocked);
-    }
-    const send = session.sendCustomMessage;
-    replace(session, 'sendCustomMessage', async function (message, options) {
-      if (options?.triggerTurn && options.deliverAs !== 'nextTurn') blocked();
-      return send.call(session, message, options);
-    });
-    const prompt = session.prompt;
-    replace(session, 'prompt', async function (this: AgentSession, text, promptOptions) {
-      const action = home && promptOptions?.source === 'rpc' ? decodeMailboxFrame(text) : undefined;
-      if (home && (action?.kind === 'promote' || action?.kind === 'refresh')) {
-        if (!this.isIdle || this.sessionManager !== manager ||
-            this.messages.some(message => message.role === 'user' || message.role === 'assistant')) {
-          throw new Error('Expected an idle draft');
-        }
-        if (action.kind === 'refresh') {
-          if (await home.refresh()) await this.reload();
+    restore.push(overrideMethods(session.modelRuntime, {
+      stream: blocked, streamSimple: blocked, classify: blocked, generateImages: blocked,
+    }));
+    const { sendCustomMessage, prompt } = session;
+    restore.push(overrideMethods(session, {
+      async sendCustomMessage(message, options) {
+        if (options?.triggerTurn && options.deliverAs !== 'nextTurn') blocked();
+        return sendCustomMessage.call(session, message, options);
+      },
+      async prompt(this: AgentSession, text, promptOptions) {
+        const action = home && promptOptions?.source === 'rpc' ? decodeMailboxFrame(text) : undefined;
+        if (home && (action?.kind === 'promote' || action?.kind === 'refresh')) {
+          if (!this.isIdle || this.sessionManager !== manager ||
+              this.messages.some(message => message.role === 'user' || message.role === 'assistant')) {
+            throw new Error('Expected an idle draft');
+          }
+          if (action.kind === 'refresh') {
+            if (await home.refresh()) await this.reload();
+            promptOptions?.preflightResult?.('handled');
+            return;
+          }
+          await home.promote(action.binding, this);
+          claimDraft(manager);
+          live = true;
+          release();
           promptOptions?.preflightResult?.('handled');
           return;
         }
-        await home.promote(action.binding, this);
-        claimDraft(manager);
-        live = true;
-        release();
-        promptOptions?.preflightResult?.('handled');
-        return;
-      }
-      // Pi only dispatches slash commands with expansion enabled and a literal
-      // space separator. A slash-shaped sendUserMessage is otherwise a prompt.
-      const name = text.startsWith('/') && promptOptions?.expandPromptTemplates !== false ? text.slice(1).split(' ', 1)[0] : undefined;
-      if (!name || !this.extensionRunner.getCommand(name)) throw new Error('Only registered extension commands can run without a conversation.');
-      return prompt.call(this, text, promptOptions);
-    });
+        // Pi only dispatches slash commands with expansion enabled and a literal
+        // space separator. A slash-shaped sendUserMessage is otherwise a prompt.
+        const name = text.startsWith('/') && promptOptions?.expandPromptTemplates !== false ? text.slice(1).split(' ', 1)[0] : undefined;
+        if (!name || !this.extensionRunner.getCommand(name)) throw new Error('Only registered extension commands can run without a conversation.');
+        return prompt.call(this, text, promptOptions);
+      },
+    }));
   }
   try {
     await runPiCli(args, {

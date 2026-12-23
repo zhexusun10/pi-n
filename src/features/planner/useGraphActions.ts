@@ -1,4 +1,5 @@
-import { useEffect } from "react";
+import { useEffect, useRef } from "react";
+import { ApiRequestError } from "../../services/apiErrors";
 import { useStableCallback } from "../../hooks/useStableCallback";
 import { executionQueueKind } from "../../lib/steerDelivery";
 import { indexExecutionEvents } from "../../services/executionIndex";
@@ -6,6 +7,7 @@ import { ComposerDrafts } from "../../services/composerDrafts";
 import { deduceRouteType } from "../../services/executionRoute";
 import type { graphApi } from "../../services/backend/graph";
 import { dispatchTiming } from "../../services/turnTiming";
+import { snapshotEventSequence } from "../../services/snapshotOrdering";
 import type { GraphAction } from "../../services/runControls";
 import type { Graph, ManualNodeRequest, Snapshot } from "../../types";
 import type { RunForeground } from "../../hooks/useRunForeground";
@@ -23,7 +25,7 @@ interface GraphInputs extends Pick<RunContext, "config" | "snapshots"> {
   receipts: Pick<RunReceipts, "applyForegroundSnapshot" | "setComposerSnapshot">;
   conversation: Pick<ConversationPort, "control" | "recoverStopped">;
   commands: Pick<typeof graphApi, "saveGraph" | "updateUnstartedNodeTask" | "addManualNode">;
-  setModal: (modal: null) => void;
+  setModal: (modal: "approval" | null) => void;
 }
 
 export function useGraphActions(state: Snapshot, planner: PlannerSession, drafts: ComposerDrafts, inputs: GraphInputs) {
@@ -62,9 +64,22 @@ export function useGraphActions(state: Snapshot, planner: PlannerSession, drafts
     if (stopped) recoverStopped(stopped, scope);
   };
 
+  // Polls can replace the draft behind an open dialog. Confirm only the
+  // version the user opened, not the latest render of the same Run.
+  const review = useRef<{ runId: string; sequence: number } | null>(null);
+  const openApproval = useStableCallback(() => {
+    review.current = { runId: state.runId, sequence: snapshotEventSequence(state) };
+    setModal("approval");
+  });
+
   const control = (action: GraphAction, extra: { node?: string } = {}) => run(async () => {
     const sentAt = performance.now();
     const generation = foregroundGeneration.current;
+    const draft = action === "approve" && routeType === "graph" ? review.current : null;
+    if (action === "approve" && routeType === "graph" && draft?.runId !== state.runId) {
+      setModal(null);
+      throw new Error("The plan changed; reload and review it before approving");
+    }
     const startsWork = ["approve", "resume", "resume_node", "retry_publication"].includes(action) && !!state.runId;
     const workToken = startsWork ? Symbol(action) : null;
     if (workToken) beginLocalWork(workToken, state.runId);
@@ -81,7 +96,7 @@ export function useGraphActions(state: Snapshot, planner: PlannerSession, drafts
         snapshot = await conversation.control(action, { runId, node });
       } else {
         if (action === 'approve') dispatchTiming('node', sentAt)(runId);
-        snapshot = await conversation.control(action, { runId });
+        snapshot = await conversation.control(action, { runId, draftSequence: draft?.sequence });
       }
       if (action === "pause") {
         if (snapshot.runId !== runId || snapshots.isDeleted(runId)) return false;
@@ -89,6 +104,11 @@ export function useGraphActions(state: Snapshot, planner: PlannerSession, drafts
       }
       if (!applyForegroundSnapshot(snapshot, generation)) return false;
       setModal(null);
+    } catch (error) {
+      if (draft && generation === foregroundGeneration.current && error instanceof ApiRequestError && error.status === 409) {
+        setModal(null);
+      }
+      throw error;
     } finally {
       if (workToken) endLocalWork(workToken);
     }
@@ -139,7 +159,7 @@ export function useGraphActions(state: Snapshot, planner: PlannerSession, drafts
   }, [routeType, state.planType, state.phase, busy, repositoryBlocked]);
 
   return {
-    save, interrupt: useStableCallback(interrupt), control: useStableCallback(control), addManualNode: useStableCallback(addManualNode),
+    openApproval, save, interrupt: useStableCallback(interrupt), control: useStableCallback(control), addManualNode: useStableCallback(addManualNode),
     updateUnstartedNodeTask: useStableCallback(updateUnstartedNodeTask),
   };
 }

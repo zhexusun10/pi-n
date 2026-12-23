@@ -3,9 +3,9 @@ import { useStableCallback } from "../../../hooks/useStableCallback";
 import type { Snapshot, PlanRouteType, Execution, ChatMessage } from "../../../types";
 import { captureViewScrollState, resolveViewScroll, CONVERSATION_BOTTOM_THRESHOLD, distanceFromBottom as remainingScroll, type ViewScrollState } from "../../../services/conversationScroll";
 import {
-  beginCardsTransitionAnchor, cancelCardsTransitionAnchor, finishCardsTransitionAnchor,
+  beginCardsTransitionAnchor, cancelCardsTransitionAnchor, cardsTransitionFor, finishCardsTransitionAnchor,
   prepareLiveCardsExpand, CARDS_TRANSITION_MAX_DURATION_MS, type CardsTransitionPhase,
-} from "../../ActivitySummaryRow";
+} from "../../activity-summary/transitionCoordinator";
 import { getConversationViewport } from "../../AnimatedDisclosure";
 import { setCollapseCards } from "../../../services/displayPreferences";
 import {
@@ -24,8 +24,7 @@ import { observeWorkbenchScrollbar } from "../../ui/edgeScrollbar";
 
 // Only a persistent message can anchor the swap between summaries and cards.
 // Ignore selections outside the viewport (including behind the composer).
-function visibleReadingRow(scroller: HTMLElement) {
-  const target = transcriptReadingTarget(scroller);
+function visibleReadingRow(scroller: HTMLElement, target = transcriptReadingTarget(scroller)) {
   const row = target?.closest(".chat-message-row")?.closest<HTMLElement>("[data-transcript-id]");
   if (!row || !target) return null;
   // The footer preserves focus on mousedown. A previously clicked Markdown
@@ -480,6 +479,7 @@ export function useConversationViewport({
           userGestureUpRef.current = false;
         }
       }
+      if (direction) cardsTransitionFor(el)?.onScrollGesture(direction);
     };
     const releaseScrollbar = observeWorkbenchScrollbar(el);
     const releaseGestures = observeScrollGestures(el, ({ event, deltaY }) => {
@@ -544,6 +544,7 @@ export function useConversationViewport({
         if (pausedFollow && !historyReadingRef.current && !scrollbarGestureRef.current && remainingScroll(el) <= 2) {
           userGestureUpRef.current = false;
           setUserScrolledUp(false);
+          cardsTransitionFor(el)?.setReadingRow(null);
         }
         readingTarget = null;
         pausedFollow = false;
@@ -555,6 +556,11 @@ export function useConversationViewport({
       userScrolledAwayRef.current = true;
       userGestureUpRef.current = true;
       setUserScrolledUp(true);
+      const transition = cardsTransitionFor(el);
+      if (transition) {
+        const row = visibleReadingRow(el, target);
+        if (row) transition.setReadingRow(row);
+      }
       el.dispatchEvent(new CustomEvent(TRANSCRIPT_READING_TARGET_EVENT, { detail: target }));
     };
     let focusFrame: number | null = null;
@@ -562,6 +568,10 @@ export function useConversationViewport({
       const target = event.target;
       if (!(target instanceof HTMLElement) || target === el) return;
       syncReadingTarget();
+      if (target.matches(".workspace-details-trigger:focus-visible") && cardsTransitionFor(el)?.setReadingRow(null)) {
+        // Tab returned to the footer. Check for Latest at its settled position.
+        userGestureUpRef.current = false;
+      }
       if (latestScrollRef.current) stopLatestForReader();
       const distance = remainingScroll(el);
       // Browsers can scroll the focused element into view before focusin and
@@ -599,6 +609,10 @@ export function useConversationViewport({
       }
     };
     const onPointerUp = (event: PointerEvent) => {
+      // A double-click can select a word before selectionchange is delivered.
+      if (pointerHeldRef.current && cardsTransitionFor(el) && el.ownerDocument.getSelection()?.isCollapsed === false) {
+        syncReadingTarget();
+      }
       pointerHeldRef.current = false;
       const gesture = scrollbarGestureRef.current;
       if (!gesture || gesture.pointerId !== event.pointerId) return;

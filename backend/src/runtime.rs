@@ -620,9 +620,21 @@ impl Runtime {
                 }
             }
         }
-        // A late checkout denial and its scheduling barrier must replay
-        // together. Do not replace a user pause or a publication lifecycle.
-        if let EventKind::Failed { execution_id: Some(id), error, .. } = &kind {
+        if let EventKind::Failed { node, execution_id: Some(id), error, output_bytes, .. } = &mut kind {
+            // A feedback stop can surface as an ordinary startup error. An
+            // unrelated provider failure is not evidence of interruption.
+            if error.kind().interrupted() || self.feedback_interrupts(node) {
+                error.input_pending = self.state.executions.iter().rev()
+                    .find(|execution| execution.id == *id)
+                    .is_some_and(|execution| {
+                        // A transient read error must not discard claims.
+                        // Admission rechecks before it can send anything.
+                        *output_bytes == execution.output_bytes
+                            && self.prepared_input_unread(execution).unwrap_or(true)
+                    });
+            }
+            // A late checkout denial and its scheduling barrier must replay
+            // together. Do not replace a user pause or a publication lifecycle.
             if error.kind() == FailureKind::WorkspaceDisk && !self.state.paused
                 && !matches!(self.state.phase.as_str(), "publishing" | "merging" | "publication_failed")
             {
@@ -827,6 +839,36 @@ impl Runtime {
             || workspace::shadow_repo_if_exists(repository)?.is_none())
     }
 
+    /// Before SourceBranchBound, only the first source view proves the
+    /// original checkout. A graph revision or a published result isn't it.
+    pub(crate) fn unbound_source_snapshot(&self) -> Option<&str> {
+        if self.state.source_branch.is_some() {
+            return None;
+        }
+        self.state.events.iter().find_map(|event| match &event.kind {
+            EventKind::SourceSnapshotted { head } if !head.is_empty() => Some(head.as_str()),
+            _ => None,
+        })
+    }
+
+    /// The checkout is part of the Run's publication target. A later source
+    /// refresh must not silently redirect already sealed results.
+    fn record_source_snapshot(
+        &self,
+        events: &mut Vec<EventKind>,
+        source: workspace::RunSource,
+    ) -> Result<(), String> {
+        if let Some(expected) = &self.state.source_branch {
+            if source.branch.as_ref() != Some(expected) {
+                return Err(format!("Source branch changed; restore {expected} before continuing"));
+            }
+        } else if let Some(branch) = source.branch {
+            events.push(EventKind::SourceBranchBound { branch });
+        }
+        events.push(EventKind::SourceSnapshotted { head: source.head });
+        Ok(())
+    }
+
     /// Record ownership, the `SourceSnapshotted` event and the
     /// resolved base on the Job. Must be called after the (lock-free) Git
     /// collection; it only needs a short runtime lock.
@@ -835,12 +877,13 @@ impl Runtime {
         job: &mut Job,
         repository: &Path,
         head: &str,
+        branch: Option<String>,
     ) -> Result<(), String> {
         self.remember_source(&job.run_id, repository)?;
-        if head != self.latest_source_head() {
-            self.emit(EventKind::SourceSnapshotted {
-                head: head.to_string(),
-            })?;
+        if head != self.latest_source_head() || branch.is_some() {
+            let mut events = Vec::new();
+            self.record_source_snapshot(&mut events, workspace::RunSource { head: head.into(), branch })?;
+            self.emit_outputs(events)?;
         }
         let source_based =
             job.execution.before.is_empty() || job.execution.before == job.expected_source_head;
@@ -887,9 +930,10 @@ impl Runtime {
     ) -> Result<String, String> {
         let repository = resolve_repository(&self.root, &job.config)?;
         let fresh = self.job_source_is_fresh(&repository)?;
-        let head = collect_source_snapshot(&repository, exclusions, fresh)
-            .map_err(crate::source_error::SourceError::into_message)?;
-        self.record_job_source(job, &repository, &head)?;
+        let workspace::RunSource { head, branch } =
+            workspace::collect_run_source(&repository, exclusions, fresh, self.unbound_source_snapshot())
+                .map_err(crate::source_error::SourceError::into_message)?;
+        self.record_job_source(job, &repository, &head, branch)?;
         Ok(head)
     }
 

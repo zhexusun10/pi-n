@@ -3,7 +3,7 @@ import { ambientHookSummary } from "../../services/ambientHookMessage";
 import { t } from "../../i18n";
 import React, { useState } from "react";
 import { AnimatePresence, motion, useIsPresent, useReducedMotion } from "motion/react";
-import { Plus, Settings2, Moon, Sun, Trash2, Copy, Hash, Split, Forward, Loader2, createLucideIcon, RotateCcw, Search, Pin, PinOff, Check, ChevronDown } from "lucide-react";
+import { Plus, Settings2, Moon, Sun, Trash2, Copy, Hash, Split, Forward, Loader2, createLucideIcon, RotateCcw, Search, Pin, PinOff, Check, ChevronDown, FileDiff } from "lucide-react";
 import { DEFAULT_PIN_DOT_COLOR, PIN_DOT_COLORS, type PinDotColor, type PlanMode, type ProjectItem } from "../../types";
 import { readStorageString, STORAGE_KEYS, storedPinColor, writeStorageString } from "../../services/appStorage";
 import { toggleDarkMode, useCompileModeHidden, useDarkMode, useThemePreference } from "../../services/displayPreferences";
@@ -26,6 +26,7 @@ import { sidebarScrollbarProps } from "../ui/edgeScrollbar";
 import type { ReadLocalStatus } from "../../hooks/useRepositoryStatus";
 import { branchAheadBehind, useWorkspaceBranchStatus } from "../../hooks/useWorkspaceBranchStatus";
 import { WorkspaceBranchMenuSection } from "./WorkspaceBranchMenuSection";
+import { prefetchLocalChanges } from "../../services/localChanges";
 import type { BranchRun } from "../ConversationBranches";
 
 export { normalizeWorkspacePath } from "../../services/workspaceConversations";
@@ -499,6 +500,7 @@ interface SidebarProps {
   activeRepo: string;
   readLocalStatus: ReadLocalStatus;
   onSelectProject: (proj: ProjectItem) => void;
+  onOpenLocalChanges: (project: ProjectItem) => void;
   onOpenProject: () => void;
   onRemoveProject: (project: ProjectItem) => void;
   onArchiveProject: (project: ProjectItem) => void;
@@ -610,6 +612,7 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(({
   activeRepo,
   readLocalStatus,
   onSelectProject,
+  onOpenLocalChanges,
   onOpenProject,
   onRemoveProject,
   onArchiveProject,
@@ -1240,6 +1243,26 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(({
   );
 
   const isMenuProjectArchived = Boolean(projectContextMenu?.project.archived);
+  const showBranchActions = projectContextMenu && workspaceKey(projectContextMenu.project.path) === activeRepoKey && activeBranch.status;
+  const localChangesItem = projectContextMenu && (
+    <button
+      type="button"
+      role="menuitem"
+      tabIndex={-1}
+      className="context-menu-item"
+      onPointerEnter={() => prefetchLocalChanges(projectContextMenu.project.path)}
+      onFocus={() => prefetchLocalChanges(projectContextMenu.project.path)}
+      onClick={() => {
+        prefetchLocalChanges(projectContextMenu.project.path);
+        setProjectContextMenu(null);
+        if (initialCollapse() === "auto") setCollapse("auto");
+        onOpenLocalChanges(projectContextMenu.project);
+      }}
+    >
+      <FileDiff size={14} />
+      <span>{t("本地变更")}</span>
+    </button>
+  );
   const hideCompileMode = useCompileModeHidden();
   const isMenuRunArchived = Boolean(runContextMenu && archivedRunIds?.has(runContextMenu.runId));
   const isMenuRunPending = Boolean(runContextMenu?.runId.startsWith("pending-"));
@@ -1448,15 +1471,19 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(({
           label={projectContextMenu.project.name}
           onClose={() => setProjectContextMenu(null)}
         >
-          {workspaceKey(projectContextMenu.project.path) === activeRepoKey && (
-            <WorkspaceBranchMenuSection
-              branch={activeBranch}
-              onSynced={(restoreFocus) => {
-                if (restoreFocus && projectContextMenu.trigger.isConnected) projectContextMenu.trigger.focus({ preventScroll: true });
-                setProjectContextMenu(null);
-              }}
-            />
-          )}
+          <WorkspaceBranchMenuSection
+            key={projectContextMenu.project.path}
+            repository={projectContextMenu.project.path}
+            branch={showBranchActions ? activeBranch : null}
+            onSynced={(restoreFocus) => {
+              if (restoreFocus && projectContextMenu.trigger.isConnected) projectContextMenu.trigger.focus({ preventScroll: true });
+              setProjectContextMenu(null);
+            }}
+          />
+          {showBranchActions && <>
+            {localChangesItem}
+            <div className="context-menu-divider workspace-branch-menu-divider" />
+          </>}
           <button
             type="button"
             role="menuitem"
@@ -1471,6 +1498,7 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(({
             <Copy size={14} />
             <span>{t("复制仓库路径")}</span>
           </button>
+          {!showBranchActions && localChangesItem}
           <button
             type="button"
             role="menuitem"

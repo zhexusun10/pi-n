@@ -21,6 +21,32 @@ test('private Pi members stay inside the reviewed compatibility operations', () 
   assert.ok(members.length <= 12, 'Keep display notifications on public snapshots and draft storage on Pi factories');
 });
 
+test('public Pi methods and callbacks are replaced only by reviewed operations', () => {
+  const { overrideViolations, unusedOverrides } = engine();
+  assert.deepEqual(overrideViolations, []);
+  assert.deepEqual(unusedOverrides, [], 'Remove obsolete public override grants');
+});
+
+test('temporary method guards restore only their own changes, including after partial installation', async () => {
+  const { overrideMethods } = await import('../engine/instance-methods.ts');
+  const instance = Object.create({ first: () => 1 });
+  Object.defineProperty(instance, 'second', { value: () => 2, writable: true });
+  const original = Object.getOwnPropertyDescriptor(instance, 'second');
+  const restore = overrideMethods(instance, { first: () => 3, second: () => 4 });
+  assert.equal(instance.first(), 3);
+  assert.equal(instance.second(), 4);
+  instance.first = () => 5;
+  restore();
+  assert.equal(instance.first(), 5, 'a later owner must survive release');
+  assert.deepEqual(Object.getOwnPropertyDescriptor(instance, 'second'), original);
+  delete instance.first;
+  Object.defineProperty(instance, 'second', { writable: false });
+  assert.throws(() => overrideMethods(instance, { first: () => 6, second: () => 7 }));
+  assert.equal(Object.hasOwn(instance, 'first'), false);
+  assert.equal(instance.first(), 1);
+  assert.throws(() => overrideMethods(instance, { missing: () => 0 }), /Unsupported host method/);
+});
+
 test('computed engine imports stay limited to the isolated Pi CLI and manager URLs', async () => {
   // The literal graph cannot follow computed imports. Only these reviewed
   // links need a separate module identity from the extension's native SDK.
@@ -31,13 +57,63 @@ test('computed engine imports stay limited to the isolated Pi CLI and manager UR
     ['engine/pi-history-compat.ts', 'hostSessions'],
   ].sort());
   const { cliLinks, hostSessions, hostPackages } = await import('../engine/pi-host-urls.ts');
-  const { entry, serviceEntry, scoped, commandTargets, commandUrls } = cliLinks();
-  for (const url of [entry, serviceEntry, hostSessions, hostPackages, ...commandUrls]) {
-    assert.ok([...scoped.values()].includes(url), 'CLI must use the same host URL: ' + url);
+  const { deriveCliLinks } = await import('./pi-cli-graph.mjs');
+  const { lock } = await import('./pi-baseline.mjs');
+  assert.deepEqual(lock.cliLinks, deriveCliLinks(), 'Regenerate Pi host links with pi:adopt and review the factory paths');
+  const bindings = new URL('../engine/pi-cli-services.ts', import.meta.url).href;
+  const { entry, serviceEntry, redirects } = cliLinks(bindings);
+  const base = new URL('../pi/packages/coding-agent/src/', import.meta.url).href;
+  const targets = new Set();
+  for (const [parent, links] of redirects) {
+    assert.ok(parent.startsWith(base) && parent.endsWith('?pi-n'), 'Non-host importer: ' + parent);
+    for (const [target, { url }] of links) {
+      assert.ok(target.startsWith(base) && existsSync(new URL(target)), 'Missing pinned Pi link: ' + target);
+      assert.ok(url === bindings || url === target + '?pi-n');
+      targets.add(url);
+    }
   }
-  for (const url of [...scoped.keys(), ...commandTargets]) {
-    assert.ok(url.startsWith(new URL('../pi/packages/coding-agent/src/', import.meta.url).href) &&
-      existsSync(new URL(url)), 'Missing pinned Pi link: ' + url);
+  for (const url of [entry, serviceEntry]) assert.ok(redirects.has(url), 'Unlinked CLI root: ' + url);
+  for (const url of [bindings, hostSessions, hostPackages]) assert.ok(targets.has(url), 'Missing host factory: ' + url);
+});
+
+test('CLI links follow new transitive factory consumers without redirecting SDK or type imports', async () => {
+  const { deriveCliLinks } = await import('./pi-cli-graph.mjs');
+  const files = {
+    'main.ts': `
+      import { createAgentSessionServices } from './core/agent-session-services.ts';
+      import { SessionManager } from './core/session-manager.ts';
+      import { ModelRuntime } from './core/model-runtime.ts';
+      import { start } from './cli/helper.ts';
+      import './index.ts';
+      import './extensions/index.ts';
+      import './unrelated.ts';
+    `,
+    'core/agent-session-services.ts': "import { SettingsManager } from './settings-manager.ts'; import './sdk.ts';",
+    'cli/helper.ts': "export { start } from './nested.ts';",
+    'cli/nested.ts': "import { DefaultPackageManager as Local } from '../core/package-manager.ts';",
+    'unrelated.ts': `
+      import type { DefaultPackageManager } from './core/package-manager.ts';
+      import { CredentialSynchronizationError, type ModelRuntime } from './core/model-runtime.ts';
+    `,
+  };
+  const graph = () => deriveCliLinks(name => files[name]);
+  assert.deepEqual(graph(), {
+    'main.ts': ['cli/helper.ts', 'core/agent-session-services.ts', 'core/model-runtime.ts', 'core/session-manager.ts'],
+    'cli/helper.ts': ['cli/nested.ts'],
+    'cli/nested.ts': ['core/package-manager.ts'],
+    'core/agent-session-services.ts': ['core/settings-manager.ts'],
+  });
+  files['cli/helper.ts'] = "const load = () => import('./nested.ts');";
+  assert.throws(graph, /lazy Pi CLI binding/);
+  files['cli/helper.ts'] = "const path = './nested.ts'; const load = () => import(path);";
+  assert.throws(graph, /computed Pi CLI import/);
+  for (const source of [
+    "import { DefaultPackageManager } from '../index.ts';",
+    "import * as sdk from '@earendil-works/pi-coding-agent';",
+    "const load = () => import('../index.ts');",
+  ]) {
+    files['cli/helper.ts'] = source;
+    assert.throws(graph, /factory through SDK/);
   }
 });
 
@@ -121,6 +197,12 @@ test('engine metrics resolve private keys, session returns and aliased or chaine
   const files = new Map([
     ['pi/packages/example.d.ts', `
       declare class Agent { steer(): void; clearAllQueues(): void }
+      declare class ModelRuntime {
+        getModel(): void; getModels(): void; getAllModels(): void; streamSimple?: () => void;
+      }
+      interface ObjectConstructor { assign(target: object, source: object): object }
+      declare const Object: ObjectConstructor;
+      declare namespace Reflect { function set(object: object, key: string, value: unknown): void }
       declare class AgentSession {
         protected hidden: string; dispose(): void; reload(): void; bindExtensions(): void;
         agent: Agent; clearQueue(): void; steer(): void; private _steeringMessages: string[];
@@ -147,6 +229,22 @@ test('engine metrics resolve private keys, session returns and aliased or chaine
     `],
     ['engine/pi-compat.ts', `
       function piNestedTools(session: AgentSession) { session['_emit'](); }
+    `],
+    ['engine/instance-methods.ts', 'declare function overrideMethods(target: object, methods: object): void;'],
+    ['engine/pi-provider-compat.ts', `
+      function createPiNModelRuntime(runtime: ModelRuntime) {
+        runtime.getModel = () => {}; // reviewed for this operation only
+      }
+      function other(runtime: ModelRuntime) {
+        const install = overrideMethods;
+        install(runtime, { getModel() {} });
+        Object.assign(runtime, { getModels() {} });
+        const name = 'getAllModels';
+        Reflect.set(runtime, name, () => {});
+        delete runtime.streamSimple;
+        const native = runtime.getModel;
+        native(); // no write
+      }
     `],
     ['engine/example.ts', `
       const key = 'hidden';
@@ -180,7 +278,11 @@ test('engine metrics resolve private keys, session returns and aliased or chaine
   const options = { noLib: true, types: [], strict: true };
   const host = ts.createCompilerHost(options);
   host.readFile = path => files.get(path);
-  const { members, violations, sites, computedImports, queueAccess } = inspectEngine(ts.createProgram([...files.keys()], options, host));
+  const { members, violations, sites, computedImports, queueAccess, overrideViolations } =
+    inspectEngine(ts.createProgram([...files.keys()], options, host));
+  assert.deepEqual(overrideViolations.filter(site => site.includes('ModelRuntime.')).map(site => site.split(' ')[1]).sort(), [
+    'ModelRuntime.getAllModels', 'ModelRuntime.getModel', 'ModelRuntime.getModels', 'ModelRuntime.streamSimple',
+  ]);
   assert.deepEqual(queueAccess.map(([, name]) => name).sort(), [
     'Agent.clearAllQueues', 'Agent.steer', 'AgentSession._steeringMessages', 'AgentSession.clearQueue', 'bindPiQueue', 'sync',
   ]);

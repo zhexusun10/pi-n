@@ -43,6 +43,10 @@ impl NodeState {
         TurnIntent::from_standalone(standalone)
     }
 
+    pub(crate) fn admission_blocked(&self) -> bool {
+        self.status == "blocked" && self.failure() == Some(FailureKind::Admission)
+    }
+
     pub(crate) fn dependency_blocked(&self) -> bool {
         self.status == "blocked" && self.failure() == Some(FailureKind::UpstreamBlocked)
     }

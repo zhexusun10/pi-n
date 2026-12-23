@@ -397,7 +397,7 @@ fn reduce_event(state: &mut Snapshot, event: &Event) -> bool {
                 }
             }
         }
-        EventKind::WorkspaceDiskPaused { .. } => {
+        EventKind::WorkspaceDiskPaused { .. } | EventKind::DispatchPaused { .. } => {
             state.paused = true;
             state.phase = "paused".into();
         }
@@ -462,6 +462,7 @@ fn reduce_event(state: &mut Snapshot, event: &Event) -> bool {
                 if !matches!(node.status.as_str(), "failed" | "blocked") {
                     continue;
                 }
+                let admission = node.admission_blocked();
                 let mut continuation = !pending_followup
                     && continuation_nodes.contains(name)
                     && (*resume_failed
@@ -470,7 +471,8 @@ fn reduce_event(state: &mut Snapshot, event: &Event) -> bool {
                 // A failed multi-source repair has a queued user continuation
                 // that duplicates the node instruction. Claim it so the retry
                 // keeps the feedback batch input and cannot re-batch the text.
-                if pending_followup
+                if !admission
+                    && pending_followup
                     && node.pending_messages.len() == 1
                     && node.human_instruction
                     && node.pending_messages[0].instruction == node.instruction
@@ -496,9 +498,9 @@ fn reduce_event(state: &mut Snapshot, event: &Event) -> bool {
                 .into();
                 node.error = None;
                 node.failure_kind = None;
-                // A preflight block can precede Started. The pending edit,
-                // not an older failed attempt, still owns this dispatch.
-                if node.edit_execution_id.is_none() {
+                // Admission did not claim a turn. Preserve its original input,
+                // session mode and intent rather than resuming an older attempt.
+                if !admission && node.edit_execution_id.is_none() {
                     node.continuation = continuation;
                     node.source_direct_recovery = standalone;
                 }
@@ -591,6 +593,9 @@ fn reduce_event(state: &mut Snapshot, event: &Event) -> bool {
                     }
                 }
             }
+        }
+        EventKind::SourceBranchBound { branch } => {
+            state.source_branch.get_or_insert_with(|| branch.clone());
         }
         EventKind::SourceSnapshotted { head } => {
             if !head.is_empty() {
@@ -906,7 +911,7 @@ fn reduce_event(state: &mut Snapshot, event: &Event) -> bool {
             // from an earlier attempt that reached the model.
             if !superseded && !state.nodes[node].feedback_claims.is_empty() {
                 // The current Failed event is appended after projection.
-                let unstarted = state.executions.iter().rev()
+                let unstarted = error.input_pending || state.executions.iter().rev()
                     .find(|e| Some(&e.id) == execution_id.as_ref())
                     .is_some_and(|e| {
                         e.pid.is_none() && e.output_bytes == 0
@@ -919,9 +924,28 @@ fn reduce_event(state: &mut Snapshot, event: &Event) -> bool {
             }
         }
         EventKind::Blocked { node, error } => {
+            // An old environment-selection error carried the underlying
+            // cause, not Admission. Require a matching private dispatch that
+            // never reached Started. A bare Unknown, a prior attempt or a
+            // Merger conflict does not confer permission to continue.
+            let current = &state.nodes[node];
+            let admission = matches!(error.kind(), FailureKind::Unknown | FailureKind::WorkspaceConflict)
+                && matches!(current.status.as_str(), "waiting" | "dirty")
+                && current.edit_execution_id.is_none()
+                && state.environment_baseline.is_some()
+                && state.config.as_ref().is_some_and(|c| c.environment.is_some())
+                && state.events.iter().rev().find_map(|event| match &event.kind {
+                    EventKind::ExecutionBatchStarted { nodes, isolated, .. } =>
+                        Some(*isolated && nodes.contains(node)),
+                    EventKind::SourceSnapshotted { .. } | EventKind::SourceBranchBound { .. }
+                    | EventKind::NodeInputBound { .. } | EventKind::FeedbackContinuationQueued { .. } => None,
+                    EventKind::Started { execution, .. } if &execution.node != node => None,
+                    EventKind::Blocked { node: other, .. } if other != node => None,
+                    _ => Some(false),
+                }) == Some(true);
             let node = state.nodes.get_mut(node).unwrap();
             node.status = "blocked".into();
-            node.failure_kind = Some(error.kind());
+            node.failure_kind = Some(if admission { FailureKind::Admission } else { error.kind() });
             node.error = Some(error.as_str().into());
         }
         EventKind::WorkspaceResolved {
@@ -975,6 +999,13 @@ fn reduce_event(state: &mut Snapshot, event: &Event) -> bool {
             if state.phase != "publication_failed" {
                 state.publication = None;
                 state.phase = if state.paused { "paused" } else { "running" }.into();
+            }
+        }
+        EventKind::NodeInputDelivered { execution_id } => {
+            if let Some(execution) = state.executions.iter().rev().find(|e| e.id == *execution_id) {
+                if let Some(node) = state.nodes.get_mut(&execution.node) {
+                    node.feedback_claims.clear();
+                }
             }
         }
         EventKind::FeedbackContinuationQueued { node, continuation } => {

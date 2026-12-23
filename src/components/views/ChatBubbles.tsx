@@ -173,7 +173,12 @@ export function EditableUserBubble({
   currentVersionIndex?: number;
   onSwitchVersion?: (targetIndex: number) => void;
 }) {
+  const cardRef = useRef<HTMLDivElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const editButtonRef = useRef<HTMLButtonElement>(null);
+  const copyButtonRef = useRef<HTMLButtonElement>(null);
+  const restoreEditFocusRef = useRef(false);
+  const wasEditingRef = useRef(editing);
   const composingRef = useRef(false);
   const compositionEndedAtRef = useRef(0);
   const [copied, setCopied] = useState(false);
@@ -205,6 +210,24 @@ export function EditableUserBubble({
   // in its editor: a poll or a failed resume must never roll back durable turns.
   const previewingEdit = editing && submitting;
   const showEditor = editing && !submitting;
+  const preserveFocusForEdit = () => {
+    if (cardRef.current?.contains(document.activeElement)) restoreEditFocusRef.current = true;
+  };
+  const restoreFocusAfterEdit = () => {
+    const card = cardRef.current;
+    if (!card?.isConnected) return;
+    const editButton = editButtonRef.current;
+    if (editButton?.isConnected && !editButton.disabled) {
+      editButton.focus({ preventScroll: true });
+      return;
+    }
+    const copyButton = copyButtonRef.current;
+    if (copyButton?.isConnected) {
+      copyButton.focus({ preventScroll: true });
+      return;
+    }
+    card.focus({ preventScroll: true });
+  };
   const readText = previewingEdit ? draft.trim() : cleanText;
   const previewEnd = useMemo(() => computeUserBubblePreviewEnd(readText), [readText]);
   const isCollapsible = previewEnd < readText.length;
@@ -315,6 +338,32 @@ export function EditableUserBubble({
     const end = textarea.value.length;
     textarea.setSelectionRange(end, end);
   }, [showEditor]);
+
+  // The pending preview unmounts the editor and its buttons before the branch
+  // settles. Keep focus on the card instead of dropping it to <body>, then
+  // return it to the message actions once editing ends.
+  useLayoutEffect(() => {
+    const wasEditing = wasEditingRef.current;
+    wasEditingRef.current = editing;
+    if (editing) {
+      if (showEditor) {
+        restoreEditFocusRef.current = false;
+        return;
+      }
+      if (submitting && restoreEditFocusRef.current) {
+        const card = cardRef.current;
+        if (card && !card.contains(document.activeElement)) card.focus({ preventScroll: true });
+      }
+      return;
+    }
+    if (!wasEditing || !restoreEditFocusRef.current) return;
+    restoreEditFocusRef.current = false;
+    // A click elsewhere during the pending edit already moved focus there.
+    const active = document.activeElement;
+    if (active && active !== document.body && active !== document.documentElement &&
+        !cardRef.current?.contains(active)) return;
+    restoreFocusAfterEdit();
+  }, [editing, showEditor, submitting]);
 
   // Confirming the original message retries from the same conversation turn.
   const hasContent = draft.trim().length > 0 || previewImages.length > 0;
@@ -432,6 +481,7 @@ export function EditableUserBubble({
     const value = draft.trim();
     const currentEditImages = editImagesRef.current;
     if ((!value && !currentEditImages.length) || disabled || submittingRef.current) return;
+    preserveFocusForEdit();
     submittingRef.current = true;
     setSubmitting(true);
     setPasteError("");
@@ -496,6 +546,10 @@ export function EditableUserBubble({
     onDraftChange(cleanText);
     onEdit?.();
   };
+  const cancelEdit = () => {
+    preserveFocusForEdit();
+    onCancel();
+  };
   const queueModifier = onQueueAction && (isMacosPlatform() ? "Option" : "Alt");
   const actOnQueue = async (action: QueuedMessageAction) => {
     if (!onQueueAction || disabled || submittingRef.current) return;
@@ -513,7 +567,7 @@ export function EditableUserBubble({
   };
 
   return (
-    <div className={`chat-user-message-card-wrapper${showEditor ? " inline-editing" : ""}`}>
+    <div ref={cardRef} tabIndex={-1} className={`chat-user-message-card-wrapper${showEditor ? " inline-editing" : ""}`}>
       <div className="chat-bubble-body">
         <div className="chat-user-bubble-stack">
           {/* 附件卡片（完全复用与输入框一致的预览卡片） */}
@@ -593,7 +647,7 @@ export function EditableUserBubble({
                       if (event.key === "Escape") {
                         if (event.nativeEvent.isComposing || composingRef.current || event.keyCode === 229) return;
                         event.stopPropagation();
-                        if (!submittingRef.current) onCancel();
+                        if (!submittingRef.current) cancelEdit();
                       } else if (event.key === "Enter" && !event.shiftKey) {
                         if (
                           event.nativeEvent.isComposing ||
@@ -665,7 +719,7 @@ export function EditableUserBubble({
       <div className="chat-bubble-tools">
         {previewingEdit ? null : showEditor ? (
           <>
-            <button type="button" className="chat-bubble-action-btn" onClick={onCancel}
+            <button type="button" className="chat-bubble-action-btn" onClick={cancelEdit}
               disabled={submitting} aria-label={t("取消修改")}>
               <X size={14} />
             </button>
@@ -679,6 +733,7 @@ export function EditableUserBubble({
             <MessageTime timestamp={timestamp} />
             <button
               type="button"
+              ref={copyButtonRef}
               className={`chat-message-copy-btn${copied ? " copied" : ""}`}
               onClick={handleCopy}
               onTransitionEnd={onCopyFadeEnd}
@@ -689,6 +744,7 @@ export function EditableUserBubble({
             {onEdit && (
               <button
                 type="button"
+                ref={editButtonRef}
                 className="chat-message-edit-btn"
                 disabled={disabled}
                 onClick={beginEdit}

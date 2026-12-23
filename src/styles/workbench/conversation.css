@@ -77,6 +77,11 @@
   max-width: 72%;
 }
 
+/* Transient focus anchor while a submitted edit previews without its editor. */
+.chat-user-message-card-wrapper:focus {
+  outline: none;
+}
+
 /* The 14px margin and 12px column gap (16px + 10px in a transcript) already
    fit the tools. Pending rows keep the toolbar in flow above delivery notices. */
 .chat-message-row.user:not(.queued-steer-message, .planner-steer-message) > .chat-user-message-card-wrapper {

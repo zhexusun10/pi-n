@@ -157,6 +157,37 @@ test("inline message edits deduplicate click/Enter and preserve a rejected draft
   } finally { await context.close(); }
 });
 
+test("confirming an inline message edit keeps keyboard focus on the message", { timeout: 30_000 }, async () => {
+  const { context, page, errors } = await fixture("bubble");
+  try {
+    const editor = page.locator(".chat-bubble-edit-textarea");
+    const card = page.locator(".chat-user-message-card-wrapper");
+    const focusedInCard = () => card.evaluate(element => element.contains(document.activeElement));
+    await editor.fill("Edited message");
+    assert.equal(await editor.evaluate(element => element === document.activeElement), true);
+    await page.locator(".chat-bubble-action-btn.send").click();
+    assert.equal(await focusedInCard(), true, "the pending preview must not drop focus to the page body");
+    await page.evaluate(() => window.audit.resolve(true));
+    await page.waitForFunction(() => !document.querySelector(".chat-bubble-edit-textarea"));
+    const edit = page.locator(".chat-message-edit-btn");
+    assert.equal(await edit.evaluate(element => element === document.activeElement), true,
+      "a finished edit returns focus to the message action");
+    await edit.click();
+    await editor.waitFor();
+    await editor.fill("Rejected message");
+    await editor.press("Enter");
+    assert.equal(await focusedInCard(), true, "confirming with Enter previews without losing focus");
+    await page.evaluate(() => window.audit.resolve(false));
+    await page.waitForFunction(() => {
+      const textarea = document.querySelector(".chat-bubble-edit-textarea");
+      return textarea && !textarea.disabled;
+    });
+    assert.equal(await editor.evaluate(element => element === document.activeElement), true,
+      "a rejected edit returns focus to the retained draft");
+    assert.deepEqual(errors, []);
+  } finally { await context.close(); }
+});
+
 for (const [name, draft] of [["bubble", "你好"], ["bubbleWithImage", "更新说明\n" + "请检查自动换行。".repeat(8)]]) {
   test(`${name}: inline resend keeps the editor, submitted preview and accepted bubble aligned`, { timeout: 30_000 }, async () => {
     const { context, page, errors } = await fixture(name, undefined, "no-preference");

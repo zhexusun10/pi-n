@@ -367,14 +367,6 @@
   pointer-events: none;
 }
 
-/* Keep the subtitle's width for horizontal alignment, but center only the visible lines. */
-.landing-subtitle[aria-hidden="true"] {
-  visibility: hidden;
-  height: 0;
-  margin-top: 0;
-  overflow: hidden;
-}
-
 .landing-subtitle-key {
   font-weight: var(--font-weight-semibold);
   color: var(--text-primary);

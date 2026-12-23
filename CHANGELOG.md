@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- Hiding Compile mode fades out the home subtitle and gently lowers the title without changing its horizontal position. Showing Compile reverses the transition.
+
 ## [2.8.8] - 2026-12-23
 
 ### Changed

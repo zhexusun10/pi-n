@@ -59,6 +59,26 @@ async function assertHomeBounds(page) {
   }, "the background and composer share the space beside the docked sidebar");
 }
 
+async function saveWithTitleTransition(page, hidden) {
+  const title = page.locator(".landing-title").first();
+  const before = await title.boundingBox();
+  await Promise.all([
+    page.waitForFunction(({ y, hidden }) => {
+      const current = document.querySelector(".landing-title").getBoundingClientRect();
+      const subtitle = document.querySelector(".landing-subtitle").parentElement;
+      const opacity = Number(getComputedStyle(subtitle).opacity);
+      return opacity > 0 && opacity < 1 && (hidden ? current.y > y : current.y < y);
+    }, { y: before.y, hidden }),
+    page.locator(".save-config-btn").click(),
+  ]);
+  await page.waitForFunction(hidden => {
+    const subtitle = document.querySelector(".landing-subtitle").parentElement;
+    return getComputedStyle(subtitle).opacity === (hidden ? "0" : "1") &&
+      subtitle.style.height === (hidden ? "0px" : "auto");
+  }, hidden);
+  assert.equal((await title.boundingBox()).x, before.x, "the title moves only vertically");
+}
+
 async function assertSloganAligned(page, selector) {
   const delta = await page.evaluate(selector => {
     const center = target => {
@@ -254,7 +274,7 @@ test("home always starts in Direct and Settings groups execution and UI cards cl
     await compile.click();
     await assertSloganAligned(page, ".landing-composer .prompt-box-mode-selector");
     const firstLine = page.locator(".landing-title").first();
-    const titleX = (await firstLine.boundingBox()).x;
+    const titleBefore = await firstLine.boundingBox();
     await openSettings(page);
     assert.equal(await hide.isChecked(), false);
     await overview.check();
@@ -268,7 +288,9 @@ test("home always starts in Direct and Settings groups execution and UI cards cl
     assert.equal(hideCompileMode, true);
     assert.equal(await modes.count(), 0);
     assert.equal(await page.locator(".landing-subtitle").isVisible(), false);
-    assert.equal((await firstLine.boundingBox()).x, titleX, "hiding Compile keeps the title horizontally in place");
+    const titleAfter = await firstLine.boundingBox();
+    assert.equal(titleAfter.x, titleBefore.x, "hiding Compile keeps the title horizontally in place");
+    assert.ok(titleAfter.y > titleBefore.y, "the title moves down when the subtitle disappears");
     const titleOffset = await page.locator(".landing-title-space").evaluate(space => {
       const { top, bottom } = space.getBoundingClientRect();
       const [first, second] = space.querySelectorAll(".landing-title");
@@ -290,18 +312,19 @@ test("home always starts in Direct and Settings groups execution and UI cards cl
     assert.equal(await overview.isEnabled(), true);
     assert.equal(await overview.isChecked(), true, "hiding Compile must not erase the overview opt-in");
     for (const button of await buttons.all()) await button.click();
-    await page.locator(".save-config-btn").click();
+    await saveWithTitleTransition(page, false);
     await actions.first().click();
     assert.equal(await page.getByRole("menuitem").count(), 2);
     assert.equal(await page.getByTestId("composer-terminal-action").count(), 0);
     await page.keyboard.press("Escape");
     assert.equal(await direct.getAttribute("aria-pressed"), "true");
     await compile.click();
+    await assertSloganAligned(page, ".landing-composer .prompt-box-mode-selector");
     await openSettings(page);
     await hide.check();
     await buttons.first().click();
     await buttons.last().click();
-    await page.locator(".save-config-btn").click();
+    await saveWithTitleTransition(page, true);
     await compile.waitFor({ state: "detached" });
     await actions.first().waitFor({ state: "detached" });
     assert.equal(await actions.count(), 0);

@@ -122,16 +122,31 @@ export const LandingView: React.FC<LandingViewProps> = React.memo(({
                 <PiBrandMark monochrome className="landing-brand-mark" />
                 .
               </motion.p>
-              <motion.p
-                className="landing-subtitle"
+              {/* Collapse only the height so both title lines keep their original horizontal anchor. */}
+              <motion.div
                 aria-hidden={hideCompileMode || undefined}
-                initial={lineInitial}
-                animate={lineAnimate}
-                transition={{ duration: reduceMotion ? 0 : TITLE_ENTER_DURATION, delay: reduceMotion ? 0 : 0.18, ease: TITLE_ENTER_EASE }}
+                initial={false}
+                animate={{
+                  height: hideCompileMode ? 0 : "auto",
+                  opacity: hideCompileMode ? 0 : 1,
+                  visibility: hideCompileMode ? "hidden" : "visible",
+                }}
+                transition={{
+                  height: { duration: reduceMotion ? 0 : 0.36, ease: TITLE_ENTER_EASE },
+                  opacity: { duration: reduceMotion ? 0 : TITLE_EXIT_DURATION },
+                  visibility: { duration: 0, delay: !reduceMotion && hideCompileMode ? TITLE_EXIT_DURATION : 0 },
+                }}
               >
-                <span className="landing-subtitle-key">Direct</span> with one pi.
-                {" "}<span className="landing-subtitle-key">Compile</span> into many.
-              </motion.p>
+                <motion.p
+                  className="landing-subtitle"
+                  initial={lineInitial}
+                  animate={lineAnimate}
+                  transition={{ duration: reduceMotion ? 0 : TITLE_ENTER_DURATION, delay: reduceMotion ? 0 : 0.18, ease: TITLE_ENTER_EASE }}
+                >
+                  <span className="landing-subtitle-key">Direct</span> with one pi.
+                  {" "}<span className="landing-subtitle-key">Compile</span> into many.
+                </motion.p>
+              </motion.div>
             </motion.div>
           </div>
         </div>

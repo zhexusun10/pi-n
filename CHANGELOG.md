@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.8.9] - 2026-12-24
+
 ### Added
 
 - Hover over a workspace card to see the branch, commit, upstream, ahead/behind counts and number of locally changed files, counting partially staged paths once. Git status refreshes when the workspace opens; the file count loads on hover. Right-click and choose **Local changes** (below **Refresh Git status** when available) to review them. The File changes sidebar slides in with staged, unstaged and untracked files, even on Home. The view follows the selected checkout without switching conversations or changing the Git index.
@@ -2791,7 +2793,9 @@ Baseline release. The changelog is restarted from the current codebase at v1.1.0
   - **Configurable**: Can be toggled on/off in Settings (`postTaskReview`, enabled by default).
   - **Loop engineering**: When combined with Auto Approve, creates a robust, closed-loop engineering cycle that autonomously plans, executes, verifies, and iterates until the Planner concludes.
 
-[Unreleased]: https://github.com/zhexusun10/pi-n/compare/v2.8.7...HEAD
+[Unreleased]: https://github.com/zhexusun10/pi-n/compare/v2.8.9...HEAD
+[2.8.9]: https://github.com/zhexusun10/pi-n/compare/v2.8.8...v2.8.9
+[2.8.8]: https://github.com/zhexusun10/pi-n/compare/v2.8.7...v2.8.8
 [2.8.7]: https://github.com/zhexusun10/pi-n/compare/v2.8.6...v2.8.7
 [2.8.6]: https://github.com/zhexusun10/pi-n/compare/v2.8.5...v2.8.6
 [2.8.5]: https://github.com/zhexusun10/pi-n/compare/v2.8.4...v2.8.5

@@ -604,7 +604,8 @@ export default function(pi) {
     assert.equal(sourceNodeState.success, true, sourceNode.diagnostics);
     sourceNode.child.stdin.write(`${JSON.stringify({ id: 'source-node-prompt', type: 'prompt', message: 'SENTINEL-source-direct-node' })}\n`);
     await sourceNode.wait(() => sourceNode.events.find(event => event.type === 'agent_settled'));
-    checkBash(requests.at(-1), false);
+    // Graph nodes own background jobs uniformly, even when bound source-direct.
+    checkBash(requests.at(-1), true);
     const sourceNodeSystem = requests.at(-1).messages
       .filter(message => ['system', 'developer'].includes(message.role)).map(message => message.content).join('\n');
     assert.match(sourceNodeSystem, /Show file paths clearly when working with files/);

@@ -545,6 +545,30 @@ mod tests {
         assert!(status.success(), "git {args:?}");
     }
 
+    // `warm_run_changes` silently skips when the shared cache is momentarily
+    // busy. Capture a retrying fence first so assertions on warmed entries
+    // measure the frozen history, not lock scheduling.
+    fn warm_run(state: &crate::model::Snapshot, store: &crate::store::Store, root: &Path) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let fence = loop {
+            match crate::file_changes::capture_warm_fence(state, None) {
+                Ok(fence) => break fence,
+                Err(error) => {
+                    assert!(
+                        error.contains("retry the read"),
+                        "unexpected warm-fence error: {error}"
+                    );
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "file-change cache stayed busy: {error}"
+                    );
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+            }
+        };
+        crate::file_changes::warm_scoped_changes(state, store, Some(root), None, &fence);
+    }
+
     fn lead(path: &str, status: &str, source: &str) -> FileChangeItem {
         FileChangeItem {
             path: path.into(),
@@ -1340,7 +1364,7 @@ mod tests {
         };
         let blocked = data.path().join("file-changes").join(run).join("changes.json.tmp");
         fs::create_dir(&blocked).unwrap();
-        crate::file_changes::warm_run_changes(&state, &store, Some(data.path()));
+        warm_run(&state, &store, data.path());
 
         // The user commits everything while the first verified save is blocked.
         git(root, &["add", "-A"]);
@@ -1358,7 +1382,7 @@ mod tests {
             .all(|file| file.source.as_deref() == Some(VERIFIED_SOURCE)));
 
         fs::remove_dir(blocked).unwrap();
-        crate::file_changes::warm_run_changes(&state, &store, Some(data.path()));
+        warm_run(&state, &store, data.path());
         // A retry saves the original observation, even though HEAD now matches the tree.
         crate::file_changes::invalidate_run(run);
         crate::file_changes::hydrate_run(data.path(), run);

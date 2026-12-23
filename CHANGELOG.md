@@ -25,6 +25,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Editing a sent message no longer shifts the conversation down for a reader who is scrolled up. The edit swaps the node's execution, and the outgoing transcript used to unmount before the replacement loaded, briefly collapsing the page and clamping the scroll position; the reader's offset is now carried across the swap and restored once the replacement transcript is ready, so the edited bubble stays where it was.
 - Confirming an inline edit of a sent user message keeps keyboard focus on that message instead of dropping it to the page body while the replacement previews, then returns focus to the message action when the edit settles.
 - Refreshing Local changes now reads the checkout after the click, even when an earlier scan is still running. A late result cannot replace the refreshed list.
 - Inactive workspace cards now show slow reads and errors when loading the local change count. Loading more file changes no longer moves mixed-case or Unicode paths ahead of rows already on screen.
@@ -41,6 +42,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Older conversations discard stale context-window estimates after credential changes but keep online model limits when picker or prompt-cache preferences change. Classifiers keep their own limits and no longer override offline chat estimates for the same model ID.
 - **Expand cards** keeps selected text and keyboard-focused links in view as reasoning finishes loading. Tab and arrow keys still work during the animation. Opening error details or filtering and expanding Code Mode calls no longer takes focus from the draft.
 - The responsive layout test now waits for the sidebar's slide-shut animation to settle after a drag-close before checking the workbench position, instead of sampling a mid-animation frame and reporting a false bounce.
+- The prepared-host acceptance now expects background Bash on a source-direct Graph node, matching the unified background-job policy. The frozen Bash history test captures a retrying file-change cache fence instead of failing when parallel tests momentarily hold the shared cache lock.
 
 ## [2.8.8] - 2026-12-23
 

@@ -1,5 +1,22 @@
 use super::*;
 
+// A header alone represents a session that never received its opening input.
+fn persist_private_opening(runtime: &Runtime, job: &Job) {
+    let execution = &job.execution;
+    let dir = runtime.root.join("sessions").join(&execution.id);
+    fs::create_dir_all(&dir).unwrap();
+    let header = serde_json::json!({
+        "type": "session", "version": 3, "piNFormat": 1, "piNRunId": runtime.state.run_id,
+        "id": execution.session_id, "cwd": execution.worktree,
+    });
+    let user = serde_json::json!({
+        "type": "message", "id": "opening", "parentId": null,
+        "message": {"role": "user", "content": job.task, "timestamp": execution.started_at},
+    });
+    let file = dir.join(format!("test_{}.jsonl", execution.session_id));
+    fs::write(file, format!("{header}\n{user}\n")).unwrap();
+}
+
 #[cfg(feature = "fixture")]
 #[test]
 fn paused_private_nodes_resume_in_place_before_delivery_or_new_work() {
@@ -37,10 +54,7 @@ fn paused_private_nodes_resume_in_place_before_delivery_or_new_work() {
                 fs::write(path.join("partial.txt"), "unfinished untracked work").unwrap();
                 fs::remove_file(path.join("deleted.txt")).unwrap();
                 if has_session {
-                    let session = runtime.root.join("sessions").join(&job.execution.id);
-                    fs::create_dir_all(&session).unwrap();
-                    fs::write(session.join(format!("test_{}.jsonl", job.execution.session_id)),
-                        format!("{}\n", serde_json::json!({"type":"session", "id":job.execution.session_id, "cwd":job.execution.worktree}))).unwrap();
+                    persist_private_opening(&runtime, &job);
                 }
                 paused.push(job.execution);
             } else if job.execution.node == "failed" {
@@ -219,10 +233,8 @@ fn paused_private_node_stop_holds_delivery_until_followup_finishes() {
         fs::remove_file(path.join("deleted.txt")).unwrap();
         let staged = workspace::git(path, &["diff", "--cached"]).unwrap();
         if has_session {
-            let session = runtime.root.join("sessions").join(&original.id);
-            fs::create_dir_all(&session).unwrap();
-            fs::write(session.join(format!("test_{}.jsonl", original.session_id)),
-                format!("{}\n", serde_json::json!({"type":"session", "id":original.session_id, "cwd":original.worktree}))).unwrap();
+            let job = jobs.iter().find(|job| job.execution.id == original.id).unwrap();
+            persist_private_opening(&runtime, job);
         }
         runtime.request_execution_stop(Some("a")).unwrap();
         runtime.finish(&original, Err("stopped".into())).unwrap();

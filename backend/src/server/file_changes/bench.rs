@@ -149,10 +149,12 @@ fn file_change_projection_reuses_pages_during_assistant_output() {
 }
 
 #[test]
-fn file_change_projection_refreshes_rank_after_external_edit() {
+fn file_change_projection_refreshes_counts_without_reordering_after_external_edit() {
     let (env, service, scope) = fixture(3);
-    let body = serde_json::json!({"runId": scope.run, "executionId": "exec", "limit": 1});
+    let body = serde_json::json!({"runId": scope.run, "executionId": "exec", "offset": 2, "limit": 1});
     let initial = read_changes(&body, &service);
+    assert_eq!(initial["summary"]["files"][0]["path"], "file-0002.txt");
+    assert_eq!(initial["summary"]["totalAdditions"], 3);
     fs::write(
         env.path().join("repo/file-0002.txt"),
         "base\nextra\nlines\n",
@@ -161,7 +163,8 @@ fn file_change_projection_refreshes_rank_after_external_edit() {
     let deadline = Instant::now() + Duration::from_secs(6);
     let changed = loop {
         let page = read_changes(&body, &service);
-        if page["orderVersion"] != initial["orderVersion"] {
+        assert_eq!(page["orderVersion"], initial["orderVersion"]);
+        if page["summary"]["totalAdditions"] != initial["summary"]["totalAdditions"] {
             break page;
         }
         assert!(
@@ -171,6 +174,7 @@ fn file_change_projection_refreshes_rank_after_external_edit() {
         std::thread::sleep(Duration::from_millis(50));
     };
     assert_eq!(changed["summary"]["files"][0]["path"], "file-0002.txt");
+    assert_eq!(changed["summary"]["files"][0]["additions"], 2);
     assert_eq!(changed["summary"]["totalAdditions"], 4);
 }
 

@@ -257,8 +257,12 @@ async function check() {
   assert.equal(terminals.at(-1).data.piNJobResult.result.details.backgroundStatus, 'completed');
   for (const [i, [, , filter, status, tokens]] of cases.entries()) {
     if (status === 'interrupted') assert.match(bodies[i], /^Command cancelled/);
-    else if (filter === 'throw') assert.equal(bodies[i], 'Could not process the background tool result.');
-    else assert.ok(bodies[i].includes('reviewed-' + tokens + 'x'.repeat(2400)));
+    else if (filter === 'throw') {
+      const { fullOutputPath } = deliveries[delivered.indexOf(cases[i])].details;
+      const error = 'Could not process the background tool result.';
+      assert.equal(bodies[i], `${error}\n\nFull output: ${fullOutputPath}`);
+      assert.equal(readFileSync(fullOutputPath, 'utf8'), error, 'the log must not expose unreviewed output');
+    } else assert.ok(bodies[i].includes('reviewed-' + tokens + 'x'.repeat(2400)));
   }
   for (const [i, entry] of deliveries.entries()) {
     const verdict = delivered[i][3] === 'success' ? 'completed' : 'failed';

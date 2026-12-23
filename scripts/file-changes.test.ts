@@ -12,6 +12,49 @@ import { applyPlannerToolExecutionEnd, initialPlannerStream } from "../src/servi
 import { translate } from "../src/i18n/index.ts";
 
 import { fixtureFileChangeSummary } from "./fixtures/current-api.mjs";
+import { fileApi } from "../src/services/backend/files.ts";
+import { repositoryApi } from "../src/services/backend/repositories.ts";
+import { cachedLocalChanges, forgetLocalChanges, readLocalChangeCount, readLocalChanges } from "../src/services/localChanges.ts";
+
+test("an older backend's fresh count does not join a list scan started before the click", async t => {
+  const repository = "/mock/legacy";
+  t.after(() => forgetLocalChanges(repository));
+  const signal = new AbortController().signal;
+  const oldPage = Promise.withResolvers<any>(), newPage = Promise.withResolvers<any>();
+  const page = (path: string) => ({ repository, branch: "main", staged: fixtureFileChangeSummary([]),
+    unstaged: fixtureFileChangeSummary([{ path, status: "modified", additions: 1, deletions: 0 }]) });
+  let reads = 0;
+  t.mock.method(repositoryApi, "localChangeCount", async () => undefined);
+  t.mock.method(fileApi, "getLocalFileChanges", () => ++reads === 1 ? oldPage.promise : newPage.promise);
+  const old = readLocalChanges(repository, 60, "poll");
+  const fresh = readLocalChangeCount(repository, signal, true);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(reads, 2);
+  newPage.resolve(page("new.ts"));
+  assert.deepEqual(await fresh, 1);
+  oldPage.resolve(page("old.ts"));
+  await old;
+  assert.equal(cachedLocalChanges(repository)?.count, 1);
+  assert.equal(cachedLocalChanges(repository)?.page?.unstaged.files[0].path, "new.ts");
+});
+
+test("a fresh local page owns its count even if paged or an older menu request finishes late", async t => {
+  const repository = "/mock/checkout";
+  t.after(() => forgetLocalChanges(repository));
+  const signal = new AbortController().signal;
+  const slow = Promise.withResolvers<number | null>();
+  const group = { ...fixtureFileChangeSummary([{ path: "a", status: "modified", additions: 1, deletions: 0 }]), totalFiles: 75 };
+  const page = { repository, branch: "main", totalFiles: 130, staged: group, unstaged: group };
+  t.mock.method(repositoryApi, "localChangeCount", async () => slow.promise);
+  t.mock.method(fileApi, "getLocalFileChanges", async () => page);
+  const oldCount = readLocalChangeCount(repository, signal);
+  await readLocalChanges(repository, 1, "refresh");
+  assert.equal(cachedLocalChanges(repository)?.count, 130);
+  slow.resolve(null);
+  assert.equal(await oldCount, 130);
+  assert.equal(cachedLocalChanges(repository)?.count, 130);
+  assert.deepEqual(cachedLocalChanges(repository)?.page, page);
+});
 
 test("file-change summary cache is run-scoped and invalidated per Run or globally", () => {
   const first = fixtureFileChangeSummary([{ path: "src/a.ts", status: "added", additions: 1, deletions: 0 }]);

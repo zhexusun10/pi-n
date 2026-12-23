@@ -115,6 +115,8 @@ export interface LocalFileRequest {
 export interface LocalFileChanges {
   repository: string;
   branch: string | null;
+  /** Unique paths across both groups before paging; absent on older backends. */
+  totalFiles?: number;
   staged: FileChangeSummary;
   unstaged: FileChangeSummary;
 }

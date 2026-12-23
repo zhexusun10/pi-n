@@ -94,6 +94,7 @@ export class SteerLog {
   private failed = false;
 
   get log() { return this.reservation?.path; }
+  currentPath() { return this.reservation?.currentPath(); }
 
   constructor(path: string, live: boolean) {
     this.path = path;
@@ -117,7 +118,8 @@ export class SteerLog {
     this.stream?.end();
     if (this.flushed && this.reservation) {
       const source = this.native, reservation = this.reservation;
-      this.linked = this.flushed.then(() => followSpill(source, reservation)).catch(() => undefined);
+      this.linked = this.flushed.then(() => followSpill(source, reservation))
+        .then(linked => this.reservation = linked).catch(() => undefined);
     }
   }
 
@@ -139,7 +141,7 @@ export class SteerLog {
       // Never advertise a path Pi hasn't opened yet. Reserve the job
       // name instead and adopt the stream after the executor closes it.
       this.reservation = this.live && this.native?.pin() ? this.native : reserveLog(this.path);
-      return this.log;
+      return this.currentPath();
     }
     try {
       const fd = openSync(this.path, 'wx', 0o600);
@@ -158,6 +160,7 @@ export class SteerLog {
     if (this.stream && !this.stream.writableEnded) this.stream.end();
     await this.flushed;
     await this.linked;
+    if (!this.live) await this.reservation?.remove();
     if (this.log && this.native && this.native.path !== this.log) await this.native.remove();
   }
 

@@ -10,6 +10,7 @@ type Entry = {
   controller: AbortController;
   signal: AbortSignal;
   count?: LocalCount;
+  countVersion: number;
   page?: Page;
   fetchedAt: number;
   pending?: { limit: number; task: Promise<Page> };
@@ -18,6 +19,7 @@ type Entry = {
 // Keep only first pages, never patches. A menu can unmount before the
 // lazy Home pane mounts, so the checkout owns the shared read, not the menu.
 const cache = new Map<string, Entry>();
+let nextRead = 0;
 const HANDOFF_MS = 1_000;
 const MAX_CACHED_CHECKOUTS = 8;
 
@@ -30,7 +32,7 @@ function entryFor(repository: string) {
   let entry = cache.get(repository);
   if (!entry || entry.signal.aborted) {
     const controller = new AbortController();
-    entry = { controller, signal: connectionApi.untilBackendChange(controller.signal), fetchedAt: 0 };
+    entry = { controller, signal: connectionApi.untilBackendChange(controller.signal), fetchedAt: 0, countVersion: 0 };
   }
   cache.delete(repository);
   cache.set(repository, entry);
@@ -45,6 +47,7 @@ export function cachedLocalChanges(repository: string): Readonly<Pick<Entry, "pa
 
 function countFiles(changes: Page): LocalCount {
   if (!changes) return null;
+  if (changes.totalFiles !== undefined) return changes.totalFiles;
   const { staged, unstaged } = changes;
   if (!staged.totalFiles || !unstaged.totalFiles) return staged.totalFiles + unstaged.totalFiles;
   // Missing rows can overlap, so never infer a total from two partial lists.
@@ -69,14 +72,20 @@ export function readLocalChanges(
   if (mode === "handoff" && limit === FILE_CHANGES_PAGE_SIZE && entry.page !== undefined &&
     performance.now() - entry.fetchedAt < HANDOFF_MS) return Promise.resolve(entry.page);
 
+  const version = ++nextRead;
   const task = fileApi.getLocalFileChanges(repository, limit, entry.signal).then(page => {
     // Only the latest refresh or enlarged page may update the handoff cache.
     if (entry.pending?.task === task && !entry.signal.aborted) {
+      const count = countFiles(page);
+      // Card status and the pane read independently. Never stamp a page
+      // fresh if a newer status already disagrees with it.
+      if (version < entry.countVersion && count !== entry.count) return page;
       entry.page = page && { ...page, staged: firstPage(page.staged), unstaged: firstPage(page.unstaged) };
       entry.fetchedAt = performance.now();
-      const count = countFiles(page);
-      // A truncated list can't improve on an exact status count.
-      if (count === null || typeof count === "number" || typeof entry.count !== "number") entry.count = count;
+      if (version > entry.countVersion) {
+        entry.count = count;
+        entry.countVersion = version;
+      }
     }
     return page;
   }).finally(() => {
@@ -92,12 +101,18 @@ export function prefetchLocalChanges(repository: string) {
 
 export async function readLocalChangeCount(repository: string, signal: AbortSignal, fresh = false): Promise<LocalCount> {
   const entry = entryFor(repository);
+  const version = ++nextRead;
   const count = await repositoryApi.localChangeCount(repository, signal);
   signal.throwIfAborted();
   entry.signal.throwIfAborted();
+  if (version < entry.countVersion && entry.count !== undefined) return entry.count;
   if (count === undefined) {
-    return countFiles(await readLocalChanges(repository, FILE_CHANGES_PAGE_SIZE, fresh ? "poll" : "handoff"));
+    const page = await readLocalChanges(repository, FILE_CHANGES_PAGE_SIZE, fresh ? "refresh" : "handoff");
+    signal.throwIfAborted();
+    entry.signal.throwIfAborted();
+    return entry.count !== undefined ? entry.count : countFiles(page);
   }
+  entry.countVersion = version;
   if (count !== entry.count) entry.fetchedAt = -Infinity;
   entry.count = count;
   if (count === null) entry.page = null;

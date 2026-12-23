@@ -94,6 +94,7 @@ fn local_file_changes_use_the_card_checkout_without_a_run_or_index_writes() {
     assert_eq!(page["staged"]["files"].as_array().unwrap().len(), 1);
     assert_eq!(page["staged"]["totalFiles"], 2);
     assert_eq!(page["unstaged"]["totalFiles"], 4);
+    assert_eq!(page["totalFiles"], 5, "count overlap before capping either group");
     // The staged rename counts once, as does both.txt across the two groups.
     assert_eq!(menu_count(), 5);
     let all = changes(60);
@@ -135,6 +136,7 @@ fn local_file_changes_use_the_card_checkout_without_a_run_or_index_writes() {
     git(&["add", "-u", "--", "delete"]);
     fs::write(repo.join("delete"), "recreated\n").unwrap();
     assert_eq!(menu_count(), 5);
+    assert_eq!(changes(1)["totalFiles"], 5, "a recreated deletion counts once");
 }
 
 #[test]

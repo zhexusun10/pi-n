@@ -25,9 +25,11 @@ const MAX_LOCAL_FILES: usize = 2_000;
 const CHANGED: &str = "文件状态已变化，请刷新本地变更。";
 
 #[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 pub(crate) struct LocalChanges {
     repository: PathBuf,
     branch: Option<String>,
+    total_files: usize,
     staged: FileChangeSummary,
     unstaged: FileChangeSummary,
 }
@@ -155,18 +157,15 @@ pub(crate) fn changes(
     let limit = limit
         .unwrap_or(MAX_DISPLAYED_FILE_CHANGES)
         .clamp(1, MAX_LOCAL_FILES);
-    let mut staged = FileChangeSummary::from_files(
-        tracked(&repository, true, &[])?.into_values().collect(),
-        false,
-        None,
-    );
-    sort_review_files(&mut staged.files);
-    staged.files.truncate(limit);
+    // Count the union before either group is capped. Reuse the tracked maps
+    // rather than scanning status again or retaining all untracked names.
+    let staged = tracked(&repository, true, &[])?;
+    let mut worktree = tracked(&repository, false, &[])?;
+    let mut total_files = staged.len() + worktree.keys().filter(|p| !staged.contains_key(*p)).count();
 
     // Git lists untracked names in path order, not review order. Keep just
     // one prefix per tier so late README files can still make the first page
     // without allocating a row or reading content for every untracked file.
-    let mut worktree = tracked(&repository, false, &[])?;
     let other_paths = untracked(&repository, &[])?;
     let mut tiers = BTreeMap::<_, Vec<&str>>::new();
     let mut other_count = 0usize;
@@ -174,16 +173,23 @@ pub(crate) fn changes(
         .split_terminator('\0')
         .filter(|path| reviewable(path))
     {
+        // The index can change between diff and ls-files. Prefer the row
+        // already read if the same path just became untracked.
+        if worktree.contains_key(path) {
+            continue;
+        }
+        total_files += usize::from(!staged.contains_key(path));
         other_count += 1;
         let tier = tiers.entry(document_priority(path)).or_default();
         if tier.len() < limit {
             tier.push(path);
         }
     }
+    let mut staged = FileChangeSummary::from_files(staged.into_values().collect(), false, None);
+    sort_review_files(&mut staged.files);
+    staged.files.truncate(limit);
     for path in tiers.into_values().flatten().take(limit) {
-        worktree
-            .entry(path.to_owned())
-            .or_insert_with(|| untracked_item(path));
+        worktree.insert(path.to_owned(), untracked_item(path));
     }
     let omitted = other_count.saturating_sub(limit);
     let mut unstaged = FileChangeSummary::from_files(worktree.into_values().collect(), false, None);
@@ -209,6 +215,7 @@ pub(crate) fn changes(
     Ok(Some(LocalChanges {
         branch: branch_name(&repository),
         repository,
+        total_files,
         staged,
         unstaged,
     }))

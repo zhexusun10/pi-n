@@ -9,7 +9,12 @@ import { projectCalls, type CallBinding } from './tool-call-identity.ts';
 
 export type JobIdentity = { toolName: string; toolCallId: string };
 // Stopping during review suppresses the body, not an already observed exit.
-export type JobProgress = { charge: ResultCharge; execution?: ExecutionFacts };
+export type JobProgress = {
+  charge: ResultCharge;
+  execution?: ExecutionFacts;
+  /** Resolve the still-owned log at publication, not the original receipt string. */
+  outputPath?: () => string | undefined;
+};
 export type Job = {
   binding: CallBinding;
   progress: JobProgress;
@@ -17,7 +22,6 @@ export type Job = {
   script?: ScriptJob;
   view?: (text: string) => string;
   started: number;
-  fullOutputPath?: string;
 };
 
 type Message = Extract<AgentSessionEvent, { type: 'message_end' }>['message'];
@@ -56,7 +60,8 @@ export function jobResult(id: string, job: Job, end: JobEnd) {
   const execution = output?.decision.execution ?? job.progress.execution;
   const backgroundStatus = end.kind === 'stopped' ? 'stopped' : end.output.decision.verdict;
   let text = output?.text ?? (script ? 'Script stopped' : 'Command cancelled');
-  if (!output && job.fullOutputPath && !script) text += `\n\nFull output: ${job.fullOutputPath}`;
+  const stoppedLog = !output && !script && job.progress.outputPath?.();
+  if (stoppedLog) text += `\n\nFull output: ${stoppedLog}`;
   if (job.view) {
     try { text = job.view(text); }
     catch { text = '[Background Bash output unavailable]'; }

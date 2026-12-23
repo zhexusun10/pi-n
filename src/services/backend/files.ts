@@ -23,7 +23,10 @@ export const fileApi = {
     const result = await metadata<LocalFileChanges | null>("get_local_file_changes", { repository, limit }, signal);
     if (result !== null && (!result || result.repository !== repository ||
       (result.branch !== null && typeof result.branch !== "string") ||
-      invalidSummary(result.staged) || invalidSummary(result.unstaged))) {
+      invalidSummary(result.staged) || invalidSummary(result.unstaged) ||
+      (result.totalFiles !== undefined && (!Number.isSafeInteger(result.totalFiles) ||
+        result.totalFiles < Math.max(result.staged.totalFiles, result.unstaged.totalFiles) ||
+        result.totalFiles > result.staged.totalFiles + result.unstaged.totalFiles)))) {
       throw new Error("Invalid local file changes response");
     }
     return result;

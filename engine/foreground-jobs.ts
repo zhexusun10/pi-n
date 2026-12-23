@@ -16,7 +16,7 @@ import { ResultCharge, type ToolUsageSink } from './tool-usage.ts';
 type Execute = TimeoutTool['execute'];
 type Result = Awaited<ReturnType<Execute>>;
 
-type Launch = { toolCallId: string; view?: (text: string) => string; script?: ScriptJob; fullOutputPath?: string; handoff?: Handoff };
+type Launch = { toolCallId: string; view?: (text: string) => string; script?: ScriptJob; handoff?: Handoff };
 type Launched = (id: string, call: Launch & { progress: JobProgress }, started: number) => void;
 // The formatter may choose a body, never an exit code or a verdict.
 type Output = {
@@ -67,7 +67,7 @@ interface ForegroundCall<T> extends Launch {
 
 interface Running {
   command: string;
-  log?: string;
+  progress: JobProgress;
   binding?: Handoff['binding'];
   life: ToolLifecycle;
   detach(reason: LaunchPolicy, queued?: boolean): void;
@@ -129,8 +129,11 @@ export class ForegroundJobs {
   }
 
   list() {
-    return [...this.jobs].flatMap(([id, job]) => job.life.background
-      ? [`${id}: ${JSON.stringify(job.command.slice(0, 200))}${job.log ? '\n' + job.log : ''}`] : []);
+    return [...this.jobs].flatMap(([id, job]) => {
+      if (!job.life.background) return [];
+      const path = job.progress.outputPath?.();
+      return [`${id}: ${JSON.stringify(job.command.slice(0, 200))}${path ? '\n' + path : ''}`];
+    });
   }
 
   stop(id: string) {
@@ -182,7 +185,7 @@ export class ForegroundJobs {
     };
     const listener = call.signal && addAbortListener(call.signal, () => cancel('caller'));
     const job: Running = {
-      command: call.command, life, binding: call.handoff?.binding,
+      command: call.command, life, progress, binding: call.handoff?.binding,
       detach: (reason, queued) => {
         if (reason === 'steer' && inScriptWindow) {
           // Only unscoped requests have no queue entry to recheck at 500 ms.
@@ -192,14 +195,17 @@ export class ForegroundJobs {
         if (!life.detach(reason)) return;
         listener?.[Symbol.dispose]();
         finalize = call.handoff?.promote();
-        if (capture) job.log = capture.promote();
-        else {
+        if (capture) {
+          const log = capture;
+          log.promote();
+          progress.outputPath = () => log.currentPath();
+        } else {
           reservation ??= reserveLog(publicPath);
-          job.log = reservation?.path;
+          progress.outputPath = reservation?.currentPath;
         }
-        const receipt = call.receipt(id, started, job.log);
+        const receipt = call.receipt(id, started, progress.outputPath?.());
         charge.transfer();
-        this.launched(id, { ...call, fullOutputPath: job.log, progress }, started);
+        this.launched(id, { ...call, progress }, started);
         response.resolve(receipt);
       },
       stop: async source => {
@@ -221,7 +227,9 @@ export class ForegroundJobs {
       let committed: ToolDecision | undefined;
       try {
         if (controller.signal.aborted) throw aborted();
-        if (explicit) {
+        // Scripts have no live stream. Reserve their log only if the wait
+        // actually transfers, not for an inline result in the launch window.
+        if (explicit && !call.script) {
           file = await open(path, 'wx+', 0o600);
           // captureBash destroys its stream before review, so take the
           // identity while the handle still belongs to this job.
@@ -312,6 +320,7 @@ export class ForegroundJobs {
               } else if (!await reservation.owns()) log = undefined;
             }
           } catch {
+            await reservation?.remove();
             log = undefined;
           }
 
@@ -333,11 +342,14 @@ export class ForegroundJobs {
         if (capture) await capture.discard();
         if (file) {
           await file.close().catch(() => {});
-          if (!life.transferred && (call.script || controller.signal.aborted || failed)) {
+          if (!life.transferred && (controller.signal.aborted || failed)) {
             await (spill ?? reservation)?.remove();
           }
         }
         if (spill && life.transferred) await spill.remove();
+        // Never keep an empty receipt placeholder after a quiet stop. Live
+        // Bash, on the other hand, can have real output worth retaining.
+        if (life.transferred && controller.signal.aborted && (call.script || guarded)) await reservation?.remove();
         const terminal = life.close();
         this.jobs.delete(id);
         charge.commit();

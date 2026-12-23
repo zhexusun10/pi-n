@@ -13,9 +13,13 @@ type LogIdentity = Pick<BigIntStats, 'dev' | 'ino'>;
 
 // A receipt is public while a command runs. Neither a matching name nor a
 // matching byte count proves that the file is still the one we created.
-async function sameLog(path: string, owner: LogIdentity) {
-  const target = await lstat(path, { bigint: true }).catch(() => undefined);
+function sameLog(target: BigIntStats | undefined, owner: LogIdentity) {
   return target?.isFile() && target.dev === owner.dev && target.ino === owner.ino;
+}
+
+function inspect(path: string) {
+  try { return lstatSync(path, { bigint: true, throwIfNoEntry: false }); }
+  catch { return undefined; }
 }
 
 // Pin a spill when the executor reports it, before a steer or a slow
@@ -24,16 +28,18 @@ async function sameLog(path: string, owner: LogIdentity) {
 export function trackLog(path: string, identity?: LogIdentity) {
   const pin = () => {
     if (identity) return identity;
-    try {
-      const stats = lstatSync(path, { bigint: true, throwIfNoEntry: false });
-      if (stats?.isFile()) identity = stats;
-    } catch { /* An unavailable log cannot be handed off. */ }
+    const stats = inspect(path);
+    if (stats?.isFile()) identity = stats;
     return identity;
   };
   pin();
-  const owns = async (target = path) => !!identity && sameLog(target, identity);
+  const owns = async (target = path) => !!identity &&
+    sameLog(await lstat(target, { bigint: true }).catch(() => undefined), identity);
   return {
     path, owns, pin,
+    // Receipts, /bg and quiet stops are synchronous. A previously pinned
+    // identity is not evidence that the public name still belongs to us.
+    currentPath: () => identity && sameLog(inspect(path), identity) ? path : undefined,
     async remove() {
       if (await owns()) await unlink(path).catch(() => {});
     },

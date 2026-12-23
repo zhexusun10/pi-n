@@ -108,11 +108,11 @@ export class SessionJobs {
     this.write = write;
     this.validTimeout = validTimeout;
     this.api = pi;
-    this.foreground = new ForegroundJobs((id, { toolCallId, view, script, fullOutputPath, handoff, progress }, started) => {
+    this.foreground = new ForegroundJobs((id, { toolCallId, view, script, handoff, progress }, started) => {
       // Only a prepared RPC dispatch has an alias. Never look it up again
       // when a steer (possibly from outside the loop) transfers the wait.
       const binding = handoff?.binding ?? { raw: toolCallId, id: toolCallId };
-      const job: Job = { binding, started, view, script, fullOutputPath, progress };
+      const job: Job = { binding, started, view, script, progress };
       this.pending.set(id, job);
       // A native launch cannot acquire an RPC lease on a later rebind.
       const owner = handoff && this.#binding;

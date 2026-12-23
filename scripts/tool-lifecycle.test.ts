@@ -7,6 +7,7 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { ForegroundJobs, type CompletedOutput } from '../engine/foreground-jobs.ts';
 import { SteerLog } from '../engine/bash-capture.ts';
+import { jobResult, type Job } from '../engine/job-events.ts';
 import { ToolLifecycle } from '../engine/tool-lifecycle.ts';
 import { executionFacts, resolveResult } from '../engine/tool-outcome.ts';
 import type { AgentToolResult } from '../engine/pi-compat.ts';
@@ -144,6 +145,45 @@ for (const replaced of [false, true]) test(`a lost live Bash log is not advertis
   }
 });
 
+for (const beforeSteer of [true, false]) test(`replacement logs stay out of Bash receipts, /bg and stops (before steer: ${beforeSteer})`, async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'pi-n-receipt-'));
+  const path = join(dir, 'native.log');
+  const started = Promise.withResolvers<void>(), finish = Promise.withResolvers<void>();
+  let job!: Job;
+  const jobs = new ForegroundJobs((_, { progress }, started) => {
+    job = { progress, started, binding: { id: 'call', raw: 'call' } };
+  }, () => assert.fail('unexpected wake'));
+  t.after(async () => { finish.resolve(); await jobs.shutdown(); rmSync(dir, { recursive: true, force: true }); });
+  const launch = jobs.run<AgentToolResult<unknown>>({
+    command: 'fixture', toolCallId: 'call',
+    async execute(_, _file, capture) {
+      writeFileSync(path, 'original');
+      capture!.observe({ fullOutputPath: path });
+      started.resolve();
+      await finish.promise;
+      return { content: [], details: {} };
+    },
+    receipt: (id, _started, log) => ({ content: [], details: { id, log } }),
+    result: () => ({ text: 'unused' }),
+  });
+  await started.promise;
+  if (!beforeSteer) jobs.steer();
+  renameSync(path, join(dir, 'original.log'));
+  writeFileSync(path, 'replaced');
+  if (beforeSteer) jobs.steer();
+  const { id, log } = (await launch).details as { id: string; log?: string };
+  if (log && log !== path) t.after(() => rmSync(log, { force: true }));
+  if (beforeSteer) assert.notEqual(log, path);
+  else assert.equal(log, path);
+  assert.ok(!jobs.list()[0].includes(path));
+  const stop = jobs.stop(id);
+  finish.resolve();
+  assert.equal(await stop, true);
+  const { frame } = jobResult(id, job, { kind: 'stopped' });
+  assert.ok(!frame.result.content[0].text.includes(path));
+  assert.equal(readFileSync(path, 'utf8'), 'replaced');
+});
+
 for (const live of [false, true]) test(`a steered Bash job leaves a replacement file alone (live: ${live})`, async t => {
   const dir = mkdtempSync(join(tmpdir(), 'pi-n-steer-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
@@ -232,7 +272,10 @@ for (const filtered of [false, true]) test(`Code Mode leaves a spill replaced du
   assert.equal(readFileSync(path, 'utf8'), 'unrelated');
   assert.equal(result.fullOutputPath, filtered ? log : undefined);
   if (filtered) assert.equal(readFileSync(log, 'utf8'), 'reviewed');
-  else assert.match(result.text, /Could not save the full output/);
+  else {
+    assert.match(result.text, /Could not save the full output/);
+    assert.equal(existsSync(log), false, 'failed handoff should release its empty reservation');
+  }
 });
 
 test('a filtered background Bash log stays private until review and both previews are bounded', async t => {
@@ -403,6 +446,7 @@ for (const policy of ['window', 'steer'] as const) {
         const controller = new AbortController();
         const launched: string[] = [], delivered: string[] = [], billed: number[] = [];
         let executions = 0, filters = 0;
+        let reservation: string | undefined;
         const spill = join(tmpdir(), `pi-codemode-${randomBytes(8).toString('hex')}.txt`);
         t.after(() => rmSync(spill, { force: true }));
         const jobs = new ForegroundJobs(id => launched.push(id), (id, content) => {
@@ -433,6 +477,7 @@ for (const policy of ['window', 'steer'] as const) {
               details: { calls: [], fullOutputPath: spill }, usage: usage(3) };
           },
           receipt(_id, _started, path) {
+            reservation = path;
             if (path) t.after(() => rmSync(path, { force: true }));
             return { content: [], details: { calls: [] } };
           },
@@ -460,7 +505,10 @@ for (const policy of ['window', 'steer'] as const) {
           const content = await published.promise;
           assert.match(content, /filtered/);
           assert.doesNotMatch(content, /private/);
-        } else await stop;
+        } else {
+          await stop;
+          assert.ok(reservation && !existsSync(reservation), 'stopped script should release its empty reservation');
+        }
         assert.equal(existsSync(spill), false, `${cancel} should not retain raw script output`);
         assert.deepEqual([executions, launched.length, filters], [1, 1, 1]);
         assert.deepEqual(delivered, cancel === 'caller' ? [id] : []);

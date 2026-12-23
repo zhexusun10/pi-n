@@ -67,7 +67,7 @@ export const suites = {
       'frontend-audit.test.mjs', 'markdown-rendering-ui.test.mjs', 'provider-auth-ui.test.mjs',
       'composer-input-ui.test.mjs', 'composer-attachments-ui.test.mjs', 'thinking-stream-ui.test.mjs',
       'transcript-following-ui.test.mjs', 'transcript-scrollbar-gutters-ui.test.mjs', 'snapshot-polling-ui.test.mjs',
-      'planner-recovery-ui.test.mjs', 'topology-controls-ui.test.mjs', 'node-followups-ui.test.mjs',
+      'planner-recovery-ui.test.mjs', 'topology-controls-ui.test.mjs', 'node-followups-ui.test.mjs', 'edit-scroll-position-ui.test.mjs',
       'conversation-history-ui.test.mjs', 'conversation-history-cache-ui.test.mjs', 'conversation-history-scroll-ui.test.mjs',
       'conversation-session-details-ui.test.mjs', 'conversation-planner-turns-ui.test.mjs', 'conversation-navigation-ui.test.mjs',
     )],

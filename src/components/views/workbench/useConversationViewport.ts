@@ -462,6 +462,8 @@ export function useConversationViewport({
     // away. Do not let it disable following before the first output arrives.
     const applyReaderIntent = (direction: number) => {
       stopLatestForReader();
+      // A real reader gesture takes over from any pending edit-swap restore.
+      if (direction) executionSwapScrollRef.current.pending = null;
       if (direction < 0 && (el.scrollTop > 1 || remainingScroll(el) > CONVERSATION_BOTTOM_THRESHOLD)) {
         userScrolledAwayRef.current = true;
         userGestureUpRef.current = true;
@@ -803,6 +805,22 @@ export function useConversationViewport({
 
       if (suppressAutoScrollRef.current) return;
 
+      // An edit/retry swapped the execution and the outgoing transcript's
+      // unmount clamped scrollTop while the replacement was still loading.
+      // Once the replacement has grown back enough to hold the reader's old
+      // offset, restore it instead of leaving the conversation parked lower.
+      const swap = executionSwapScrollRef.current;
+      if (swap.pending !== null && isUserScrolledUpRef.current &&
+          currentScrollHeight >= swap.pending + el.clientHeight) {
+        el.scrollTop = swap.pending;
+        swap.pending = null;
+        lastScrollTopRef.current = el.scrollTop;
+        prevScrollHeightRef.current = currentScrollHeight;
+        el.dispatchEvent(new Event(TRANSCRIPT_SCROLL_ADJUSTED_EVENT));
+        handleChatScroll();
+        return;
+      }
+
       // Keep the newest output visible while content arrives. This includes the
       // initial preparation window: returning early there left a freshly opened
       // history stuck at the top until the user scrolled manually. A viewport
@@ -972,6 +990,33 @@ export function useConversationViewport({
 
   const savedPlannerViewKey = JSON.stringify([conversationViewKey, conversationGenerationRef.current, savedPlannerKey]);
   const foregroundExecutionId = foregroundExecution?.id;
+  // An edit or retry swaps the foreground execution. The outgoing transcript
+  // unmounts before the replacement loads, so the content briefly collapses and
+  // the browser clamps scrollTop away from the reader's position. Track the
+  // reader's offset per execution and carry it across the swap; the resize
+  // observer restores it once the replacement transcript has grown back enough
+  // to hold it. The swap is detected during render because the replacement
+  // transcript's own layout effect reports output ready before this hook's
+  // layout effects run.
+  const executionSwapScrollRef = useRef<{ execId?: string; scrollTop: number; pending: number | null }>({
+    execId: undefined, scrollTop: 0, pending: null,
+  });
+  {
+    const swap = executionSwapScrollRef.current;
+    if (swap.execId !== foregroundExecutionId) {
+      swap.pending = swap.execId !== undefined && isUserScrolledUpRef.current && !isPreparingConversationRef.current
+        ? swap.scrollTop : null;
+      swap.execId = foregroundExecutionId;
+    }
+  }
+  useLayoutEffect(() => {
+    const el = chatScrollRef.current;
+    const swap = executionSwapScrollRef.current;
+    if (!el) { swap.execId = undefined; swap.pending = null; return; }
+    if (swap.pending === null && isUserScrolledUpRef.current && !isPreparingConversationRef.current) {
+      swap.scrollTop = el.scrollTop;
+    }
+  });
   // Re-entering the same view must not reuse readiness if an intervening read stalled.
   const foregroundExecutionKey = JSON.stringify([conversationViewKey, conversationGenerationRef.current, foregroundExecutionId]);
   const foregroundExecutionReady = readyForegroundExecution === foregroundExecutionKey;

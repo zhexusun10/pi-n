@@ -59,14 +59,18 @@ function firstPage(group: FileChangeSummary) {
     { ...group, files: group.files.slice(0, FILE_CHANGES_PAGE_SIZE) };
 }
 
-export function readLocalChanges(repository: string, limit = FILE_CHANGES_PAGE_SIZE, fresh = false): Promise<Page> {
+export function readLocalChanges(
+  repository: string, limit = FILE_CHANGES_PAGE_SIZE, mode: "handoff" | "poll" | "refresh" = "handoff",
+): Promise<Page> {
   const entry = entryFor(repository);
-  if (entry.pending && entry.pending.limit >= limit) return entry.pending.task;
-  if (!fresh && limit === FILE_CHANGES_PAGE_SIZE && entry.page !== undefined &&
+  // A refresh must sample the checkout after the click, not join a slow
+  // poll that may already have read the previous index.
+  if (mode !== "refresh" && entry.pending && entry.pending.limit >= limit) return entry.pending.task;
+  if (mode === "handoff" && limit === FILE_CHANGES_PAGE_SIZE && entry.page !== undefined &&
     performance.now() - entry.fetchedAt < HANDOFF_MS) return Promise.resolve(entry.page);
 
   const task = fileApi.getLocalFileChanges(repository, limit, entry.signal).then(page => {
-    // A larger page supersedes a late first-page read.
+    // Only the latest refresh or enlarged page may update the handoff cache.
     if (entry.pending?.task === task && !entry.signal.aborted) {
       entry.page = page && { ...page, staged: firstPage(page.staged), unstaged: firstPage(page.unstaged) };
       entry.fetchedAt = performance.now();
@@ -91,7 +95,9 @@ export async function readLocalChangeCount(repository: string, signal: AbortSign
   const count = await repositoryApi.localChangeCount(repository, signal);
   signal.throwIfAborted();
   entry.signal.throwIfAborted();
-  if (count === undefined) return countFiles(await readLocalChanges(repository, FILE_CHANGES_PAGE_SIZE, fresh));
+  if (count === undefined) {
+    return countFiles(await readLocalChanges(repository, FILE_CHANGES_PAGE_SIZE, fresh ? "poll" : "handoff"));
+  }
   if (count !== entry.count) entry.fetchedAt = -Infinity;
   entry.count = count;
   if (count === null) entry.page = null;

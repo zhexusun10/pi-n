@@ -74,10 +74,11 @@ function CheckoutChanges({ review, hasGraphPane, onClose }: Props) {
   useEffect(() => {
     if (!present) return;
     let stopped = false;
-    let fresh = refreshVersion > 0;
+    let initial = true;
     const polling = startVisibilityPolling(async () => {
       try {
-        const result = await readLocalChanges(project.path, limit, fresh);
+        const mode = !initial ? "poll" : refreshVersion > 0 ? "refresh" : "handoff";
+        const result = await readLocalChanges(project.path, limit, mode);
         if (stopped) return null;
         setChanges(previous => shareJson(previous, result));
         setError("");
@@ -87,7 +88,7 @@ function CheckoutChanges({ review, hasGraphPane, onClose }: Props) {
         setError(localizeError(cause));
         return 15_000;
       } finally {
-        fresh = true;
+        initial = false;
         if (!stopped) setReading(false);
       }
     });

@@ -841,12 +841,13 @@ impl Runtime {
 
     /// Before SourceBranchBound, only the first source view proves the
     /// original checkout. A graph revision or a published result isn't it.
-    pub(crate) fn unbound_source_snapshot(&self) -> Option<&str> {
-        if self.state.source_branch.is_some() {
-            return None;
+    pub(crate) fn source_binding(&self) -> Option<workspace::SourceBinding> {
+        if let Some(branch) = &self.state.source_branch {
+            return Some(workspace::SourceBinding::Branch(branch.clone()));
         }
         self.state.events.iter().find_map(|event| match &event.kind {
-            EventKind::SourceSnapshotted { head } if !head.is_empty() => Some(head.as_str()),
+            EventKind::SourceSnapshotted { head } if !head.is_empty() =>
+                Some(workspace::SourceBinding::Legacy(head.clone())),
             _ => None,
         })
     }
@@ -931,7 +932,7 @@ impl Runtime {
         let repository = resolve_repository(&self.root, &job.config)?;
         let fresh = self.job_source_is_fresh(&repository)?;
         let workspace::RunSource { head, branch } =
-            workspace::collect_run_source(&repository, exclusions, fresh, self.unbound_source_snapshot())
+            workspace::collect_run_source(&repository, exclusions, fresh, self.source_binding().as_ref())
                 .map_err(crate::source_error::SourceError::into_message)?;
         self.record_job_source(job, &repository, &head, branch)?;
         Ok(head)

@@ -23,13 +23,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Refreshing Local changes now reads the checkout after the click, even when an earlier scan is still running. A late result cannot replace the refreshed list.
 - Inactive workspace cards now show slow reads and errors when loading the local change count. Loading more file changes no longer moves mixed-case or Unicode paths ahead of rows already on screen.
 - Reopening the workbench preserves a selected Merger conversation while its attempt is still active in the history.
-- Background Bash completions no longer point to a deleted or replaced log. Stopping a Code Mode job during result review now removes its temporary output.
+- Background Bash and Code Mode check that output files still belong to the job before publishing or removing them. Replacing a log during a steer or result review no longer causes an unrelated file to be linked, moved or deleted. Stopping a Code Mode job during result review removes its temporary output.
 - Background Bash jobs now wait for result filters before publishing logs and no longer keep duplicate copies of long output. Code Mode logs retain the full text when Pi clips the preview. Completion messages omit failed log paths, and filtered Bash previews stay bounded.
 - The workspace menu can read local file counts from backends that only provide the changes list. Vite now reloads edits to `src/services/backend/` instead of leaving the menu stuck on a loading indicator.
 - Compile now checks the draft shown when approval opened. If the plan changes before confirmation, it must be reviewed again.
-- Private runs, including older saved runs, refuse to write back to another Git branch even at the same commit. A branch mismatch that pauses dispatch now shows which branch to restore.
+- Private runs, including older saved runs, refuse to write back to another Git branch even at the same commit. Dispatch checks the branch before updating the internal snapshot and shows which branch to restore on mismatch.
 - Pausing, restarting or receiving feedback during node startup preserves unread instructions and images. Pi startup records no longer count as delivery, and a late saved user message prevents duplicate delivery.
 - Compile can retry a node blocked before launch, including on older runs, without retrying blocked dependents. Continuing a failed publication Merger no longer triggers a spurious Run resume error.
 - Looking up ACP options, replaying a thread or forking a session no longer repairs or rewrites the original transcript. These operations still recover valid messages after an interrupted write, including a complete final message without a trailing newline.

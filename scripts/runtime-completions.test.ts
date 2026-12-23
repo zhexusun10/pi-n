@@ -60,6 +60,27 @@ test("workspace counts fall back only for a legacy status and never count a part
   assert.equal(lists, 2);
 });
 
+test("refreshing local changes supersedes a slow read without losing the new page to its late result", async t => {
+  const repository = "/refresh";
+  const slow = Promise.withResolvers<Response>();
+  const page = (branch: string) => response({ repository, branch, staged: emptyFileChangeSummary, unstaged: emptyFileChangeSummary });
+  let reads = 0;
+  t.mock.method(globalThis, "fetch", async () => ++reads === 1 ? slow.promise : page("current"));
+  const first = readLocalChanges(repository);
+  const refreshed = readLocalChanges(repository, undefined, "refresh");
+  try {
+    assert.notEqual(first, refreshed);
+    assert.equal(readLocalChanges(repository), refreshed, "hover still shares the new request");
+    assert.equal(readLocalChanges(repository, undefined, "poll"), refreshed, "polls do not duplicate a refresh");
+    assert.equal((await refreshed)?.branch, "current");
+  } finally {
+    slow.resolve(page("stale"));
+    await first;
+  }
+  assert.equal((await readLocalChanges(repository))?.branch, "current");
+  assert.equal(reads, 2);
+});
+
 test("local change reads share only one checkout and cannot repopulate a removed workspace", async t => {
   const repository = "/review";
   const pending = Promise.withResolvers<Response>();

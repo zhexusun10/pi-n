@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { randomBytes } from 'node:crypto';
-import { existsSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { createWriteStream, existsSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { finished } from 'node:stream/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -154,6 +155,84 @@ for (const live of [false, true]) test(`a steered Bash job leaves a replacement 
   writeFileSync(path, 'new file'); // Same length, different owner.
   assert.equal(await capture.close(live ? undefined : 'reviewed'), undefined);
   assert.equal(readFileSync(path, 'utf8'), 'new file');
+});
+
+for (const live of [true, false]) test(`a promoted Bash spill cannot be replaced before completion (live: ${live})`, async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'pi-n-spill-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const native = join(dir, 'native.log');
+  writeFileSync(native, 'original');
+  const capture = new SteerLog(join(dir, 'job.log'), live);
+  capture.observe({ fullOutputPath: native });
+  const receipt = capture.promote()!;
+  renameSync(native, join(dir, 'original.log'));
+  writeFileSync(native, 'replaced', { flag: 'wx' });
+  assert.equal(await capture.close(), undefined);
+  assert.equal(readFileSync(native, 'utf8'), 'replaced');
+  if (receipt !== native) assert.equal(existsSync(receipt), false, 'discard the unused reservation');
+});
+
+test('a steer can arrive while Pi is still opening its native Bash spill', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'pi-n-opening-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const native = join(dir, 'native.log');
+  const capture = new SteerLog(join(dir, 'job.log'), true);
+  const stream = createWriteStream(native, { flags: 'wx' });
+  stream.write('before');
+  capture.observe({ fullOutputPath: native });
+  const receipt = capture.promote()!;
+  stream.end(' after');
+  await finished(stream);
+  capture.observe({ fullOutputPath: native });
+  assert.equal(await capture.close(), receipt);
+  assert.equal(readFileSync(receipt, 'utf8'), 'before after');
+});
+
+for (const filtered of [false, true]) test(`Code Mode leaves a spill replaced during review alone (filtered: ${filtered})`, async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const path = join(tmpdir(), `pi-codemode-${randomBytes(8).toString('hex')}.txt`);
+  const moved = path + '.moved';
+  const started = Promise.withResolvers<void>(), finish = Promise.withResolvers<void>();
+  const delivery = Promise.withResolvers<CompletedOutput>();
+  const jobs = new ForegroundJobs(() => {}, (_, _message, result) => delivery.resolve(result));
+  t.after(async () => {
+    finish.resolve();
+    await jobs.shutdown();
+    for (const file of [path, moved]) rmSync(file, { force: true });
+  });
+  const launch = jobs.run<AgentToolResult<unknown>>({
+    policy: 'window', command: 'fixture', toolCallId: 'call', script: { toolCallId: 'call', background: true },
+    handoff: {
+      binding: { raw: 'call', id: 'call' }, steered: false,
+      promote: () => async (raw, _signal, execution) => {
+        renameSync(path, moved);
+        writeFileSync(path, 'unrelated', { flag: 'wx' });
+        const result = filtered ? { ...raw, content: [{ type: 'text' as const, text: 'reviewed' }] } : raw;
+        return resolveResult('codemode', execution, { result, failed: false });
+      },
+    },
+    async execute() {
+      started.resolve();
+      await finish.promise;
+      writeFileSync(path, 'original', { flag: 'wx' });
+      return { content: [{ type: 'text', text: `preview\n\n[Full output: ${path} (read with offset/limit)]` }],
+        details: { calls: [], fullOutputPath: path } };
+    },
+    receipt(_, _started, log) {
+      t.after(() => rmSync(log!, { force: true }));
+      return { content: [], details: { log } };
+    },
+    result: () => ({ text: 'preview', truncated: true }),
+  });
+  await started.promise;
+  t.mock.timers.tick(500);
+  const { log } = (await launch).details as { log: string };
+  finish.resolve();
+  const result = await delivery.promise;
+  assert.equal(readFileSync(path, 'utf8'), 'unrelated');
+  assert.equal(result.fullOutputPath, filtered ? log : undefined);
+  if (filtered) assert.equal(readFileSync(log, 'utf8'), 'reviewed');
+  else assert.match(result.text, /Could not save the full output/);
 });
 
 test('a filtered background Bash log stays private until review and both previews are bounded', async t => {

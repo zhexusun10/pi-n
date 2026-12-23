@@ -215,7 +215,7 @@ for (const active of [true, false]) test(`Local changes delays cold spinners and
   const context = await browser.newContext({ viewport: { width: 1280, height: 768 }, locale: "en-US", reducedMotion: "reduce" });
   let counts = 0, lists = 0;
   const countGates = [Promise.withResolvers(), Promise.withResolvers()];
-  const listGates = [Promise.withResolvers(), Promise.withResolvers()];
+  const listGates = Array.from({ length: 4 }, () => Promise.withResolvers());
   try {
     await context.addInitScript(projects => {
       localStorage.setItem("pi_n_language_v1", "en");
@@ -294,11 +294,22 @@ for (const active of [true, false]) test(`Local changes delays cold spinners and
     await expect(pane).toContainText("updated.ts");
     await expect(pane).not.toContainText("first.ts");
     assert.equal(lists, 2);
+
+    // A manual refresh supersedes the current poll, even when Git has
+    // not returned the older list yet.
+    await page.clock.runFor(3_100);
+    await expect.poll(() => lists).toBe(3);
+    await pane.getByRole("button", { name: "Refresh local changes" }).click();
+    await page.clock.runFor(20);
+    await expect.poll(() => lists).toBe(4);
+    listGates[3].resolve("refreshed.ts");
+    await expect(pane).toContainText("refreshed.ts");
+    listGates[2].resolve("stale.ts");
     await page.route("**/api/get_local_file_changes", route =>
       route.fulfill({ status: 503, json: { error: "Temporary error" } }), { times: 1 });
     await page.clock.runFor(3_100);
     await expect(pane.getByRole("alert")).toContainText("Temporary error");
-    await expect(pane).toContainText("updated.ts");
+    await expect(pane).toContainText("refreshed.ts");
     await expect(pane.locator(".spin")).toHaveCount(0);
   } finally {
     for (const gate of [...countGates, ...listGates]) gate.resolve();

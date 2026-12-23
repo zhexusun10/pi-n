@@ -7,7 +7,7 @@ import type { AgentToolResult } from './pi-compat.ts';
 import type { TimeoutTool } from './bash-timeout.ts';
 import type { Handoff } from './steer-tools.ts';
 import { captureBash, SteerLog, type BashArguments } from './bash-capture.ts';
-import { adoptSpill, jobLogPath, replaceLog, reserveLog, sameLog, scriptSpill, type LogIdentity } from './job-log.ts';
+import { adoptSpill, jobLogPath, replaceLog, reserveLog, scriptSpill, trackLog, type TrackedLog } from './job-log.ts';
 import { ToolLifecycle, type LaunchPolicy } from './tool-lifecycle.ts';
 import { launchDetails, launchText, type JobProgress } from './job-events.ts';
 import { bashFailure, decide, executionFacts, type ToolDecision } from './tool-outcome.ts';
@@ -164,7 +164,7 @@ export class ForegroundJobs {
     const path = explicit && guarded ? jobLogPath(kind) : publicPath;
     const controller = new AbortController();
     let capture = explicit || call.script ? undefined : new SteerLog(path, !guarded);
-    let reservation: LogIdentity | undefined;
+    let reservation: TrackedLog | undefined;
     const response = Promise.withResolvers<T>();
     let timer: NodeJS.Timeout | undefined;
     let inScriptWindow = !!call.script && !explicit;
@@ -193,10 +193,9 @@ export class ForegroundJobs {
         listener?.[Symbol.dispose]();
         finalize = call.handoff?.promote();
         if (capture) job.log = capture.promote();
-        else if (explicit && !guarded) job.log = path;
         else {
-          reservation = reserveLog(publicPath);
-          if (reservation) job.log = publicPath;
+          reservation ??= reserveLog(publicPath);
+          job.log = reservation?.path;
         }
         const receipt = call.receipt(id, started, job.log);
         charge.transfer();
@@ -213,18 +212,22 @@ export class ForegroundJobs {
 
     const run = async () => {
       let file: FileHandle | undefined;
+      // Guarded Bash and truncated scripts both hand off a private file.
+      // Only the script preview carries a footer that must be removed.
+      let spill: (TrackedLog & { footer?: string }) | undefined;
       let inline: T | undefined;
       let deliver: (() => void) | undefined;
       let failed: { error: unknown } | undefined;
       let committed: ToolDecision | undefined;
-      let spill: ReturnType<typeof scriptSpill>;
       try {
         if (controller.signal.aborted) throw aborted();
         if (explicit) {
           file = await open(path, 'wx+', 0o600);
           // captureBash destroys its stream before review, so take the
           // identity while the handle still belongs to this job.
-          if (!guarded) reservation = await file.stat({ bigint: true });
+          const output = trackLog(path, await file.stat({ bigint: true }));
+          if (guarded) spill = output;
+          else reservation = output;
           if (controller.signal.aborted) throw aborted();
         }
         // A steer can arrive before execution or during it. Share the explicit
@@ -270,7 +273,7 @@ export class ForegroundJobs {
               ? { ...block, text: withoutBashFooter(block.text) } : block);
             bash.text = withoutBashFooter(bash.text);
           }
-          if (spill) {
+          if (spill?.footer) {
             const { footer } = spill;
             raw.content = raw.content.map(block => block.type === 'text'
               ? { ...block, text: block.text.replace(footer, '') } : block);
@@ -287,29 +290,26 @@ export class ForegroundJobs {
           const changed = decision.processing === 'failed' || text !== original;
           const display: Output = changed ? { text } : bash || call.result(result as T);
 
-          let log = job.log;
+          let log = reservation?.path;
           try {
             if (file) {
               await file.close();
               file = undefined;
             }
-            if (log && reservation && !await sameLog(log, reservation)) log = undefined;
             if (capture) {
               log = await capture.close(changed ? text : undefined);
               capture = undefined;
-            } else if (log && changed) {
-              await replaceLog(log, text);
-            } else if (log && call.script) {
-              if (spill) {
-                await adoptSpill(spill.path, log);
+            } else if (reservation) {
+              if (changed || (call.script && !spill)) {
+                await replaceLog(reservation, text);
+              } else if (failed) {
+                // captureBash returns command failures; only capture itself threw.
+                await reservation.remove();
+                log = undefined;
+              } else if (spill) {
+                await adoptSpill(spill, reservation);
                 spill = undefined;
-              } else await replaceLog(log, text);
-            } else if (log && failed) {
-              // captureBash returns command failures; only capture itself threw.
-              await unlink(log).catch(() => {});
-              log = undefined;
-            } else if (log && guarded) {
-              await adoptSpill(path, log);
+              } else if (!await reservation.owns()) log = undefined;
             }
           } catch {
             log = undefined;
@@ -330,13 +330,14 @@ export class ForegroundJobs {
       } finally {
         clearTimeout(timer);
         listener?.[Symbol.dispose]();
-        if (spill) await unlink(spill.path).catch(() => {});
         if (capture) await capture.discard();
         if (file) {
           await file.close().catch(() => {});
-          if (!life.transferred && (call.script || controller.signal.aborted || failed)) await unlink(path).catch(() => {});
+          if (!life.transferred && (call.script || controller.signal.aborted || failed)) {
+            await (spill ?? reservation)?.remove();
+          }
         }
-        if (path !== publicPath && life.transferred) await unlink(path).catch(() => {});
+        if (spill && life.transferred) await spill.remove();
         const terminal = life.close();
         this.jobs.delete(id);
         charge.commit();

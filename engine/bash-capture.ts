@@ -1,12 +1,12 @@
 // The timeout plugin supplies a streaming Bash executor, not a job registry.
 // Capture bytes once under the same launch/stop owner as Code Mode.
 import { createWriteStream, fstatSync, openSync, type WriteStream } from 'node:fs';
-import { lstat, unlink, type FileHandle } from 'node:fs/promises';
+import { lstat, type FileHandle } from 'node:fs/promises';
 import { Readable } from 'node:stream';
 import { finished } from 'node:stream/promises';
 import { stripVTControlCharacters } from 'node:util';
 import { createBashToolDefinition, createLocalBashOperations, truncateTail } from './pi-compat.ts';
-import { adoptSpill, followSpill, replaceLog, reserveLog, sameLog, type LogIdentity } from './job-log.ts';
+import { adoptSpill, followSpill, replaceLog, reserveLog, trackLog, type TrackedLog } from './job-log.ts';
 import { bashFailure } from './tool-outcome.ts';
 
 type PluginStart = import('../node_modules/pi-simple-timeout/lib/background.ts').BackgroundJobs['start'];
@@ -58,6 +58,8 @@ export const capturingBash: typeof createBashToolDefinition = (cwd, options) => 
         claim(result);
         return result;
       } catch (error) {
+        // A timeout can close the stream without a final progress update.
+        capture.observe();
         claim(last);
         throw error;
       }
@@ -85,12 +87,13 @@ export class SteerLog {
   private chunks: Buffer[] = [];
   private bytes = 0;
   private stream?: WriteStream;
-  private reservation?: LogIdentity;
+  private reservation?: TrackedLog;
   private flushed?: Promise<boolean>;
-  private linked?: Promise<boolean>;
-  private native?: string;
+  private linked?: Promise<TrackedLog | undefined>;
+  private native?: TrackedLog;
   private failed = false;
-  log?: string;
+
+  get log() { return this.reservation?.path; }
 
   constructor(path: string, live: boolean) {
     this.path = path;
@@ -103,17 +106,18 @@ export class SteerLog {
 
   observe(details?: { fullOutputPath?: string; fullOutputError?: string }) {
     if (details?.fullOutputError) this.failed = true;
-    if (!details?.fullOutputPath || this.native) return;
-    this.native = details.fullOutputPath;
+    if (this.native) {
+      // Retry only an as-yet unopened stream, never a lost identity.
+      this.native.pin();
+      return;
+    }
+    if (!details?.fullOutputPath) return;
+    this.native = trackLog(details.fullOutputPath);
     this.chunks = [];
     this.stream?.end();
-    if (this.stream && this.log && this.reservation) {
+    if (this.flushed && this.reservation) {
       const source = this.native, reservation = this.reservation;
-      this.linked = this.flushed!.then(async () => {
-        if (!await sameLog(this.path, reservation)) return false;
-        await followSpill(source, this.path);
-        return true;
-      }).catch(() => false);
+      this.linked = this.flushed.then(() => followSpill(source, reservation)).catch(() => undefined);
     }
   }
 
@@ -131,19 +135,20 @@ export class SteerLog {
   }
 
   promote() {
-    if (this.live && this.native) return this.log = this.native;
-    if (!this.live) {
-      this.reservation = reserveLog(this.path);
-      return this.log = this.reservation ? this.path : undefined;
+    if (!this.live || this.native) {
+      // Never advertise a path Pi hasn't opened yet. Reserve the job
+      // name instead and adopt the stream after the executor closes it.
+      this.reservation = this.live && this.native?.pin() ? this.native : reserveLog(this.path);
+      return this.log;
     }
     try {
       const fd = openSync(this.path, 'wx', 0o600);
       const stream = this.stream = createWriteStream(this.path, { fd });
       this.flushed = finished(stream).then(() => true, () => false);
-      this.reservation = fstatSync(fd, { bigint: true });
+      this.reservation = trackLog(this.path, fstatSync(fd, { bigint: true }));
       for (const chunk of this.chunks) stream.write(chunk);
       this.chunks = [];
-      return this.log = this.path;
+      return this.log;
     } catch {
       return undefined;
     }
@@ -153,44 +158,40 @@ export class SteerLog {
     if (this.stream && !this.stream.writableEnded) this.stream.end();
     await this.flushed;
     await this.linked;
-    if (this.log && this.native && this.native !== this.log) await unlink(this.native).catch(() => {});
+    if (this.log && this.native && this.native.path !== this.log) await this.native.remove();
   }
 
   async close(replacement?: string) {
     if (this.stream && !this.stream.writableEnded) this.stream.end();
     const flushed = !this.flushed || await this.flushed;
     const linked = await this.linked;
-    const { native, log } = this;
-    if (!log || (!linked && this.reservation && !await sameLog(log, this.reservation))) {
-      if (native && native !== log) await unlink(native).catch(() => {});
-      return;
-    }
+    const { native } = this;
+    const log = linked ?? this.reservation;
     try {
+      if (!log) return;
       if (replacement !== undefined) {
         await replaceLog(log, replacement);
       } else if (native) {
         // Pi can report a pending stream as saved before its final flush.
         if (this.failed) throw new Error('Native log unavailable');
-        if (linked) {
-          // rename() is a no-op between names pointing at the same inode.
-          const source = await lstat(native, { bigint: true });
-          const owned = await sameLog(log, source);
-          await unlink(native);
-          if (!owned) return;
+        // Hard links already point at the original inode. Never rename
+        // or unlink a replacement at either end of the handoff.
+        if (linked || native === log) {
+          if (!await log.owns()) return;
         } else await adoptSpill(native, log);
       } else if (!flushed || this.failed || this.bytes > 64 * 1024) {
         throw new Error('Incomplete log');
       } else if (!this.live) {
         await replaceLog(log, Buffer.concat(this.chunks));
-      } else if ((await lstat(log)).size !== this.bytes) {
+      } else if (!await log.owns() || (await lstat(log.path)).size !== this.bytes) {
         throw new Error('Incomplete log');
       }
-      return log;
+      return log.path;
     } catch {
-      if (this.reservation && await sameLog(log, this.reservation)) await unlink(log).catch(() => {});
+      await log?.remove();
     } finally {
       this.chunks = [];
-      if (native && native !== log && (replacement !== undefined || this.failed)) await unlink(native).catch(() => {});
+      if (native && native.path !== log?.path) await native.remove();
     }
   }
 }

@@ -213,7 +213,7 @@ pub(super) fn publish_batch(
                 current.heads == publication.heads && current.repository == publication.repository
             })
     };
-    let (preflight, base_commit, fallback_base, source_branch, source_snapshot) = {
+    let (preflight, base_commit, fallback_base, source_binding) = {
         let runtime = service.runtime.lock().map_err(|e| e.to_string())?;
         if !owns_receipt(&runtime.state) {
             return Err("Stale publication worker cannot deliver files for another receipt".into());
@@ -243,16 +243,14 @@ pub(super) fn publish_batch(
             runtime.publication_environment_input(),
             base,
             latest,
-            runtime.state.source_branch.clone(),
-            runtime.unbound_source_snapshot().unwrap_or(&runtime.state.latest_source_base).to_owned(),
+            runtime.source_binding().unwrap_or_else(|| {
+                crate::workspace::SourceBinding::Legacy(runtime.state.latest_source_base.clone())
+            }),
         )
     };
     // Never authorize an upgraded Git receipt from the branch that happens
     // to be checked out at Retry. Read archived views outside the Run lock.
-    let source_branch = match source_branch {
-        Some(branch) => Some(branch),
-        None => crate::workspace::legacy_source_branch(&repository, &source_snapshot)?,
-    };
+    let source_branch = source_binding.resolve(&repository)?;
     let (head, descriptor) =
         crate::process_control::with_owner(&crate::process_control::publication_owner(run_id), || {
         let exclusions = service

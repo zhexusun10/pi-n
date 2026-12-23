@@ -326,17 +326,29 @@ mod turn_lifecycle {
             rt.retry_publication().unwrap();
             rt.state.publication.clone().unwrap()
         };
+        // A dispatch refresh must fail before the wrong checkout can
+        // advance the shared shadow history, even at the same user commit.
+        {
+            let binding = service.runtime.lock().unwrap().source_binding();
+            let shadow = || crate::workspace::repository_git(&repo, &["rev-parse", "HEAD"]).unwrap();
+            let before = shadow();
+            fs::write(repo.join("other-only.txt"), "other branch").unwrap();
+            let refresh = crate::workspace::collect_run_source(&repo, &[], true, binding.as_ref());
+            assert_eq!(shadow(), before, "rejected refresh must not record an input");
+            assert!(refresh.is_err_and(|error| error.to_string().contains(&old_ref)));
+            fs::remove_file(repo.join("other-only.txt")).unwrap();
+        }
         let second = retry(publish(publication).unwrap_err());
         // Upgrade path: even without SourceBranchBound, the original
         // source view (not today's checkout or the private result) owns HEAD.
-        {
+        let binding = {
             let mut rt = service.runtime.lock().unwrap();
             rt.state.source_branch = None;
-            let head = rt.unbound_source_snapshot().unwrap();
-            let archived = crate::workspace::legacy_source_branch(&repo, head).unwrap();
-            assert_eq!(archived.as_deref(), Some(old_ref.as_str()));
-            assert!(crate::workspace::collect_run_source(&repo, &[], true, Some(head)).is_err());
-        }
+            rt.source_binding().unwrap()
+        };
+        let archived = binding.resolve(&repo).unwrap();
+        assert_eq!(archived.as_deref(), Some(old_ref.as_str()));
+        assert!(crate::workspace::collect_run_source(&repo, &[], true, Some(&binding)).is_err());
         let third = retry(publish(second).unwrap_err());
         git(&["checkout", "-q", old_ref.strip_prefix("refs/heads/").unwrap()]);
         publish(third).unwrap();

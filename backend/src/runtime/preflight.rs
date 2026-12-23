@@ -56,7 +56,7 @@ struct Request {
     sealed_fallback: bool,
     worktrees: PathBuf,
     head: String,
-    legacy_snapshot: Option<String>,
+    source_binding: Option<workspace::SourceBinding>,
     capture: bool,
     // DAG dispatch seals each source epoch before starting any worker.
     // Legacy private batches retain lazy materialization.
@@ -106,7 +106,7 @@ impl Request {
         }
         let lock = source_lock(&self.repository)?;
         let _guard = lock.lock().map_err(|e| e.to_string())?;
-        workspace::collect_run_source(&self.repository, &paths, true, self.legacy_snapshot.as_deref())
+        workspace::collect_run_source(&self.repository, &paths, true, self.source_binding.as_ref())
             .map(Some)
             .map_err(crate::source_error::SourceError::into_message)
     }
@@ -468,7 +468,7 @@ impl Runtime {
             sealed_fallback: dag.is_some_and(|inputs| inputs.sealed_fallback),
             worktrees: self.run_workspace_root(),
             head: head.to_owned(),
-            legacy_snapshot: self.unbound_source_snapshot().map(str::to_owned),
+            source_binding: self.source_binding(),
             capture: head.is_empty() && (!self.active() || planned_private.is_some()),
             pin_exclusions: if new_batch && planned_private.is_some() {
                 Some(self.exclusions()?)

@@ -1,5 +1,5 @@
 import { randomBytes } from 'node:crypto';
-import { closeSync, constants, fstatSync, openSync, type BigIntStats } from 'node:fs';
+import { closeSync, constants, fstatSync, lstatSync, openSync, type BigIntStats } from 'node:fs';
 import { copyFile, link, lstat, open, rename, unlink } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
@@ -9,21 +9,44 @@ export function jobLogPath(tool: 'bash' | 'codemode', id = randomBytes(8).toStri
   return outputPath(tmpdir(), `pi-${tool}-${id}.log`);
 }
 
-export type LogIdentity = Pick<BigIntStats, 'dev' | 'ino'>;
+type LogIdentity = Pick<BigIntStats, 'dev' | 'ino'>;
 
 // A receipt is public while a command runs. Neither a matching name nor a
 // matching byte count proves that the file is still the one we created.
-export async function sameLog(path: string, owner: LogIdentity) {
+async function sameLog(path: string, owner: LogIdentity) {
   const target = await lstat(path, { bigint: true }).catch(() => undefined);
   return target?.isFile() && target.dev === owner.dev && target.ino === owner.ino;
 }
+
+// Pin a spill when the executor reports it, before a steer or a slow
+// result filter can give another file time to take its name. Pi's first
+// progress update may precede the asynchronous open of its write stream.
+export function trackLog(path: string, identity?: LogIdentity) {
+  const pin = () => {
+    if (identity) return identity;
+    try {
+      const stats = lstatSync(path, { bigint: true, throwIfNoEntry: false });
+      if (stats?.isFile()) identity = stats;
+    } catch { /* An unavailable log cannot be handed off. */ }
+    return identity;
+  };
+  pin();
+  const owns = async (target = path) => !!identity && sameLog(target, identity);
+  return {
+    path, owns, pin,
+    async remove() {
+      if (await owns()) await unlink(path).catch(() => {});
+    },
+  };
+}
+export type TrackedLog = ReturnType<typeof trackLog>;
 
 // Reserve the public name before publishing a receipt. A job subject to
 // review must not expose its raw bytes while the review is pending.
 export function reserveLog(path: string) {
   try {
     const fd = openSync(path, 'wx', 0o600);
-    try { return fstatSync(fd, { bigint: true }); }
+    try { return trackLog(path, fstatSync(fd, { bigint: true })); }
     finally { closeSync(fd); }
   } catch {
     return undefined;
@@ -35,15 +58,20 @@ function stagingPath(path: string) {
   return join(dirname(path), `pi-${tool}-${randomBytes(8).toString('hex')}.log`);
 }
 
-// Never reopen the published name for writing: it may have been replaced
-// by the time the command exits. Publish the reviewed file atomically.
-export async function replaceLog(path: string, text: string | Buffer) {
-  const staged = stagingPath(path);
+// Check the destination after staging, not before a potentially slow
+// write or cross-volume copy. Never reopen the public name for writing.
+async function publish(staged: string, target: TrackedLog) {
+  if (!await target.owns()) throw new Error('Output log replaced');
+  await rename(staged, target.path);
+}
+
+export async function replaceLog(target: TrackedLog, text: string | Buffer) {
+  const staged = stagingPath(target.path);
   const handle = await open(staged, 'wx', 0o600);
   try {
     try { await handle.writeFile(text); }
     finally { await handle.close(); }
-    await rename(staged, path);
+    await publish(staged, target);
   }
   catch (error) {
     await unlink(staged).catch(() => {});
@@ -63,36 +91,40 @@ export function scriptSpill(details: unknown, text: string, jobPath: string) {
     if (path !== join(dirname(jobPath), name)) return;
   } else if (!/^pi-codemode-[a-f0-9]{16}\.txt$/.test(name) || path !== join(tmpdir(), name)) return;
   const footer = `\n\n[Full output: ${path} (read with offset/limit)]`;
-  if (text.includes(footer)) return { path, footer };
+  if (text.includes(footer)) return { ...trackLog(path), footer };
 }
 
 // Keep an unfiltered live log readable when Pi takes over streaming. Pi
 // still needs the original name to read its result before the final handoff.
 // On filesystems without hard links, adoptSpill publishes it at completion.
-export async function followSpill(source: string, path: string) {
-  const staged = stagingPath(path);
-  await link(source, staged);
-  try { await rename(staged, path); }
+export async function followSpill(source: TrackedLog, target: TrackedLog) {
+  const staged = stagingPath(target.path);
+  await link(source.path, staged);
+  try {
+    const owner = source.pin();
+    if (!owner || !await source.owns(staged)) throw new Error('Output log replaced');
+    await publish(staged, target);
+    return trackLog(target.path, owner);
+  }
   catch (error) {
     await unlink(staged).catch(() => {});
     throw error;
   }
 }
 
-export async function adoptSpill(source: string, path: string) {
-  if (!(await lstat(source)).isFile()) throw new Error('Invalid output file');
-  if (source === path) return;
-  try { await rename(source, path); }
+export async function adoptSpill(source: TrackedLog, target: TrackedLog) {
+  if (!await source.owns()) throw new Error('Invalid output file');
+  try { await publish(source.path, target); }
   catch (error) {
     if ((error as NodeJS.ErrnoException).code !== 'EXDEV') throw error;
     // The temporary directory and the RPC session may be on different volumes.
-    const staged = stagingPath(path);
-    await copyFile(source, staged, constants.COPYFILE_EXCL);
-    try { await rename(staged, path); }
+    const staged = stagingPath(target.path);
+    await copyFile(source.path, staged, constants.COPYFILE_EXCL);
+    try { await publish(staged, target); }
     catch (error) {
       await unlink(staged).catch(() => {});
       throw error;
     }
-    await unlink(source).catch(() => {});
+    await source.remove();
   }
 }

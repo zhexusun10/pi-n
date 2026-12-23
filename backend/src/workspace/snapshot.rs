@@ -14,63 +14,82 @@ pub(crate) struct RunSource {
     pub branch: Option<String>,
 }
 
+/// A Run carries either an explicit checkout or the original view that
+/// proves it. Reading an archived view must happen outside the Run lock.
+#[derive(PartialEq, Eq)]
+pub(crate) enum SourceBinding {
+    Branch(String),
+    Legacy(String),
+}
+
+impl SourceBinding {
+    pub(crate) fn resolve(&self, repository: &Path) -> Result<Option<String>, String> {
+        match self {
+            Self::Branch(branch) => Ok(Some(branch.clone())),
+            Self::Legacy(snapshot) => super::legacy_source_branch(repository, snapshot),
+        }
+    }
+}
+
+fn checkout(repository: &Path) -> Result<Option<String>, String> {
+    if !is_standard_git(repository) {
+        return Ok(None);
+    }
+    let branch = super::source_branch(repository)?;
+    if branch == "HEAD" {
+        return git(repository, &["rev-parse", "--verify", "HEAD"]).map(Some);
+    }
+    Ok(Some(branch))
+}
+
 /// Capture the checkout identity under the same source lock as the tree.
 /// A different branch can have the very same commit and working files.
 pub(crate) fn collect_run_source(
     repository: &Path,
     exclusions: &[String],
     fresh: bool,
-    legacy_snapshot: Option<&str>,
+    binding: Option<&SourceBinding>,
 ) -> Result<RunSource, SourceError> {
-    let checkout = || -> Result<Option<String>, String> {
-        if !fresh || !is_standard_git(repository) {
-            return Ok(None);
-        }
-        let branch = super::source_branch(repository)?;
-        if branch == "HEAD" {
-            return git(repository, &["rev-parse", "--verify", "HEAD"]).map(Some);
-        }
-        Ok(Some(branch))
+    if !fresh {
+        let shadow = shadow_repo_if_exists(repository)?
+            .ok_or_else(|| "临时 Git 快照不存在或已回收；请重新派发节点或开启新对话。".to_string())?;
+        let git_dir = shadow.to_str().ok_or("Invalid shadow path")?;
+        let head = git(repository, &["--git-dir", git_dir, "rev-parse", "HEAD"])?;
+        return Ok(RunSource { head, branch: None });
+    }
+    let branch = match binding {
+        Some(binding) => binding.resolve(repository)?,
+        None => checkout(repository)?,
     };
-    let branch = checkout()?;
-    // An upgraded Run may refresh before its first publication retry. Do
-    // not bind that refresh to whatever branch happens to be active now.
-    if let Some(previous) = legacy_snapshot.filter(|_| fresh) {
-        if let Some(expected) = super::legacy_source_branch(repository, previous)? {
-            if branch.as_ref() != Some(&expected) {
-                return Err(format!("Source branch changed; restore {expected} before continuing").into());
-            }
+    let mut wait_budget = source_capture::INITIAL_SOURCE_WRITE_WAIT;
+    let head = source_capture::capture(repository, &mut wait_budget, || {
+        // Check after waiting for writers, on every retry. Capturing first
+        // would already advance shadow HEAD and alter later merge ancestry.
+        if checkout(repository)? != branch {
+            return Err(match &branch {
+                Some(expected) => format!("Source branch changed; restore {expected} before continuing"),
+                None => "Source checkout type changed; restore the original project before continuing".into(),
+            }.into());
         }
-    }
-    let head = collect_source_snapshot(repository, exclusions, fresh)?;
-    if checkout()? != branch {
-        return Err(SourceError::Changed("Source branch changed while capturing the workspace".into()));
-    }
+        let head = if branch.is_some() {
+            snapshot_repository_scoped(repository, exclusions)?
+        } else {
+            super::capture_shadow_repo(repository, exclusions)?
+        };
+        if checkout(repository)? != branch {
+            return Err(SourceError::Changed("Source branch changed while capturing the workspace".into()));
+        }
+        Ok(head)
+    })?;
     Ok(RunSource { head, branch })
 }
 
-/// Collect a new input before the first private batch, or reuse the
-/// existing shadow. Callers serialize this work with the per-source lock
-/// outside the Run lock.
 pub(crate) fn collect_source_snapshot(
     repository: &Path,
     exclusions: &[String],
     fresh: bool,
 ) -> Result<String, SourceError> {
-    if fresh {
-        let mut wait_budget = source_capture::INITIAL_SOURCE_WRITE_WAIT;
-        return source_capture::capture(repository, &mut wait_budget, || {
-            if is_standard_git(repository) {
-                snapshot_repository_scoped(repository, exclusions)
-            } else {
-                super::capture_shadow_repo(repository, exclusions)
-            }
-        });
-    }
-    let shadow = shadow_repo_if_exists(repository)?
-        .ok_or_else(|| "临时 Git 快照不存在或已回收；请重新派发节点或开启新对话。".to_string())?;
-    let git_dir = shadow.to_str().ok_or("Invalid shadow path")?;
-    git(repository, &["--git-dir", git_dir, "rev-parse", "HEAD"]).map_err(Into::into)
+    collect_run_source(repository, exclusions, fresh, None).map(|source| source.head)
 }
 
 /// Internal snapshot label. All Graph commits stay private; delivery never

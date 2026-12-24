@@ -1,11 +1,14 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { FileCode2, FileDiff, Loader2, X } from "lucide-react";
 import { localizeError, t } from "../../i18n";
 import { isTransientReadError } from "../../services/apiErrors";
 import { fileApi } from "../../services/backend/files";
+import { imageApi } from "../../services/backend/images";
 import type { FileDiffLine } from "../../types";
 import type { FilePreviewRequest } from "../markdownFileLinks";
+import { isImageFileName } from "../markdownFileIcons";
 import { DiffLinesView } from "./ChangedFileRow";
+import { FileImagePreview } from "./FileImagePreview";
 
 type Preview = { path: string; lines: FileDiffLine[] | null } | { error: string; retryable: boolean };
 
@@ -37,6 +40,11 @@ export function WorkspaceFilePreview({ id, file, onSelectChanges, onClose }: {
 
   const path = result && "path" in result ? result.path : file.path;
   const location = file.line ? `${path}:${file.line}` : path;
+  const showImagePreview = result !== null && !("error" in result) && isImageFileName(path);
+  const loadImage = useCallback(
+    (signal: AbortSignal) => imageApi.getWorkspaceImage(file.runId, path, file.executionId, signal),
+    [file.runId, path, file.executionId],
+  );
   return (
     <div className="changes-pane file-preview-pane" data-testid="workspace-file-preview" id={id} role="region" aria-label={t("文件预览")}>
       <div className="graph-toolbar changes-pane-toolbar">
@@ -64,10 +72,27 @@ export function WorkspaceFilePreview({ id, file, onSelectChanges, onClose }: {
           {result.retryable && <button type="button" className="changed-file-diff-retry" disabled={reading}
             aria-busy={reading} onClick={() => setRetry(count => count + 1)}>{t("重试")}</button>}
         </div>
-      ) : !result.lines?.length ? (
-        <div className="changes-pane-state">{result.lines ? t("文件为空") : t("二进制文件")}</div>
       ) : (
-        <DiffLinesView path={path} lines={result.lines} preview={file} />
+        <>
+          {showImagePreview && (
+            <div className="changes-pane-image-preview">
+              <FileImagePreview
+                key={`${file.runId}:${path}:${retry}`}
+                path={path}
+                name={path.split("/").pop()}
+                reloadKey={`${file.runId}:${path}:${retry}`}
+                load={loadImage}
+                runId={file.runId}
+              />
+            </div>
+          )}
+          {!result.lines?.length ? (
+            result.lines ? <div className="changes-pane-state">{t("文件为空")}</div>
+              : showImagePreview ? null : <div className="changes-pane-state">{t("二进制文件")}</div>
+          ) : (
+            <DiffLinesView path={path} lines={result.lines} preview={file} />
+          )}
+        </>
       )}
     </div>
   );

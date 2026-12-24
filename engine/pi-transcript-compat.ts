@@ -28,9 +28,15 @@ export function assertCurrentSessionHeader(value: unknown, owner: Owner): assert
     if (owner.runId && header.piNRunId !== owner.runId) throw new Error('Pi session belongs to another Pi^n Run');
     return;
   }
+  const hostSpelling = (value: string) => process.platform === 'win32'
+    ? value
+      .replace(/^\\\\\?\\UNC\\/i, '\\\\').replace(/^\\\\\?\\/, '')
+      .replace(/^\/\/\?\/UNC\//i, '//').replace(/^\/\/\?\//, '')
+    : value;
   const matches = header.id === owner.id && typeof header.cwd === 'string' && header.cwd &&
     (owner.kind === 'export' ? header.piNRunId === owner.runId :
-      header.piNRunId == null && pathsEqual(resolveToCwd(header.cwd), resolveToCwd(owner.cwd)));
+      header.piNRunId == null &&
+        pathsEqual(hostSpelling(resolveToCwd(header.cwd)), hostSpelling(resolveToCwd(owner.cwd))));
   if (!matches) throw new Error('Pi session belongs to another conversation');
 }
 

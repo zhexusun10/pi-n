@@ -75,6 +75,88 @@ fn is_windows_drive_path(path: &str) -> bool {
         && (bytes[2] == b'/' || bytes[2] == b'\\')
 }
 
+#[cfg(windows)]
+fn msys_windows_drive_path(path: &str) -> Option<String> {
+    let rest = path
+        .strip_prefix("/cygdrive/")
+        .or_else(|| path.strip_prefix("/mnt/"))
+        .or_else(|| path.strip_prefix('/'))?;
+    let bytes = rest.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b'/' {
+        return Some(format!(
+            "{}:/{}",
+            (bytes[0] as char).to_ascii_uppercase(),
+            &rest[2..]
+        ));
+    }
+    (bytes.len() == 1 && bytes[0].is_ascii_alphabetic())
+        .then(|| format!("{}:/", (bytes[0] as char).to_ascii_uppercase()))
+}
+
+fn percent_decode(value: &str) -> Result<String, String> {
+    let bytes = value.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%' {
+            if index + 2 >= bytes.len() {
+                return Err("Invalid workspace image path".into());
+            }
+            let hex = |byte: u8| match byte {
+                b'0'..=b'9' => Some(byte - b'0'),
+                b'a'..=b'f' => Some(byte - b'a' + 10),
+                b'A'..=b'F' => Some(byte - b'A' + 10),
+                _ => None,
+            };
+            let (Some(high), Some(low)) = (hex(bytes[index + 1]), hex(bytes[index + 2])) else {
+                return Err("Invalid workspace image path".into());
+            };
+            out.push((high << 4) | low);
+            index += 3;
+        } else {
+            out.push(bytes[index]);
+            index += 1;
+        }
+    }
+    String::from_utf8(out).map_err(|_| "Invalid workspace image path".into())
+}
+
+fn decode_file_url(raw: &str) -> Result<Option<String>, String> {
+    if !raw
+        .get(..7)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("file://"))
+    {
+        return Ok(None);
+    }
+    let rest = &raw[7..];
+    let path = if rest
+        .get(..10)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("localhost/"))
+    {
+        &rest[9..]
+    } else if rest.starts_with('/')
+        || (rest.len() >= 2 && rest.as_bytes()[0].is_ascii_alphabetic() && rest.as_bytes()[1] == b':')
+    {
+        rest
+    } else {
+        // Reject remote hosts such as file://evil.test/tmp/a.png.
+        return Err("Invalid workspace image path".into());
+    };
+    let path = path
+        .split(|character| character == '?' || character == '#')
+        .next()
+        .unwrap_or_default();
+    let mut decoded = percent_decode(path)?;
+    if decoded.len() >= 3
+        && decoded.starts_with('/')
+        && decoded.as_bytes()[1].is_ascii_alphabetic()
+        && decoded.as_bytes()[2] == b':'
+    {
+        decoded.remove(0);
+    }
+    Ok(Some(decoded))
+}
+
 fn canonicalize_allowed_path(candidate: &Path) -> Result<PathBuf, String> {
     let canonical = fs::canonicalize(candidate).map_err(|error| error.to_string())?;
     if has_forbidden_segment(&canonical) {
@@ -103,7 +185,13 @@ fn resolve_image_target(
     if raw_path.is_empty() || raw_path.starts_with('\\') || raw_path.chars().any(char::is_control) {
         return Err("Invalid workspace image path".into());
     }
-    let normalized = raw_path.replace('\\', "/");
+    let path_text = decode_file_url(raw_path)?.unwrap_or_else(|| raw_path.to_string());
+    if path_text.is_empty() || path_text.chars().any(char::is_control) {
+        return Err("Invalid workspace image path".into());
+    }
+    let normalized = path_text.replace('\\', "/");
+    #[cfg(windows)]
+    let normalized = msys_windows_drive_path(&normalized).unwrap_or(normalized);
 
     // 1. /tmp and /private/tmp paths resolve against temp_roots first (for deterministic
     //    cross-platform temp handling and test isolation).
@@ -483,9 +571,88 @@ pub(super) fn get_workspace_image(
     Ok(read_image(&roots, &temp_roots, &path)?)
 }
 
+pub(super) fn get_local_file_image(
+    _service: &Arc<Service>,
+    body: &serde_json::Value,
+) -> ApiResult<(Vec<u8>, &'static str)> {
+    let repository: String = argument(body, "repository")?;
+    let path: String = argument(body, "path")?;
+    let old_path: Option<String> = argument(body, "oldPath")?;
+    let staged: bool = argument(body, "staged")?;
+    let file = crate::file_changes::local::file(repository.into(), path, old_path, staged)?;
+    let (name, bytes) = file.image_bytes()?;
+    if bytes.len() as u64 > MAX_IMAGE_BYTES {
+        return Err(ApiError::invalid("Image file exceeds 20 MiB"));
+    }
+    let mime = detect_image_mime(Path::new(&name), &bytes)
+        .ok_or_else(|| ApiError::invalid("Unsupported image format"))?;
+    Ok((bytes, mime))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn workspace_images_decode_file_urls_and_windows_drive_prefixes() {
+        assert_eq!(
+            decode_file_url("file:///C:/Users/demo/My%20Shot.png").unwrap(),
+            Some("C:/Users/demo/My Shot.png".to_string())
+        );
+        assert_eq!(
+            decode_file_url("file:///C%3A/Users/demo/shot.png").unwrap(),
+            Some("C:/Users/demo/shot.png".to_string())
+        );
+        assert_eq!(
+            decode_file_url("file://localhost/tmp/shot.png#fragment").unwrap(),
+            Some("/tmp/shot.png".to_string())
+        );
+        assert!(decode_file_url("file://evil.test/tmp/shot.png").is_err());
+        assert!(decode_file_url("file:///C:/Users/%ZZ.png").is_err());
+        assert_eq!(decode_file_url("C:/Users/demo/shot.png").unwrap(), None);
+        #[cfg(windows)]
+        for (input, expected) in [
+            ("/c/Users/demo/shot.png", Some("C:/Users/demo/shot.png")),
+            ("/cygdrive/d/shot.png", Some("D:/shot.png")),
+            ("/mnt/c/Users/demo/shot.png", Some("C:/Users/demo/shot.png")),
+            ("/tmp/shot.png", None),
+        ] {
+            assert_eq!(msys_windows_drive_path(input).as_deref(), expected, "{input}");
+        }
+    }
+
+    #[test]
+    fn local_file_images_read_staged_index_and_worktree_bytes() {
+        use crate::runtime::Runtime;
+        use std::sync::{atomic::AtomicBool, Condvar, Mutex};
+        let temp = tempfile::tempdir().unwrap();
+        let repo = temp.path().join("repo");
+        fs::create_dir(&repo).unwrap();
+        let service = Arc::new(Service {
+            runtime: Mutex::new(Runtime::open_lazy(temp.path()).unwrap()),
+            driving: AtomicBool::new(false),
+            drive_signal: (Mutex::new(0), Condvar::new()),
+            planning: AtomicBool::new(false),
+            extension: PathBuf::new(),
+        });
+        let git = |args: &[&str]| crate::workspace::git(&repo, args).unwrap();
+        git(&["init", "-q"]);
+        git(&["config", "core.autocrlf", "false"]);
+        let staged_png = [b"\x89PNG\r\n\x1a\n".as_slice(), b"staged"].concat();
+        let working_png = [b"\x89PNG\r\n\x1a\n".as_slice(), b"working"].concat();
+        fs::write(repo.join("shot.png"), &staged_png).unwrap();
+        git(&["add", "shot.png"]);
+        fs::write(repo.join("shot.png"), &working_png).unwrap();
+        let body = |staged: bool| {
+            serde_json::json!({ "repository": repo, "path": "shot.png", "staged": staged })
+        };
+        let (bytes, mime) = get_local_file_image(&service, &body(true)).unwrap();
+        assert_eq!(mime, "image/png");
+        assert_eq!(bytes, staged_png, "staged rows preview the index blob");
+        let (bytes, mime) = get_local_file_image(&service, &body(false)).unwrap();
+        assert_eq!(mime, "image/png");
+        assert_eq!(bytes, working_png, "unstaged rows preview the worktree file");
+    }
 
     #[test]
     fn workspace_images_require_run_and_execution_scope_and_fall_back_to_source() {

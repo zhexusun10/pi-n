@@ -149,7 +149,7 @@ export class Session {
     } else if (configId === 'mode' && modes.some(mode => mode.id === value)) {
       if (this.mode !== value) {
         this.mode = value;
-        if (value === 'compile') void this.release();
+        if (value === 'compile') void this.release()?.catch(() => {});
         if (!initial) void this.publishCommands(value === 'compile' ? [] : this.directCommands).catch(() => {});
       }
     } else if (configId === 'thinking' && this.model.levels.includes(value)) this.thinking = value;
@@ -166,9 +166,13 @@ export class Session {
     const starting = !this.rpc;
     if (starting) {
       if (this.options.file && !existsSync(this.options.file)) throw RequestError.sessionNotFound(this.id);
-      this.lease = claimWorker(settings.maxWorkers);
+      this.lease = await claimWorker(settings.maxWorkers);
       this.trusted = trusted;
       this.policyReady = false;
+      if (turn.cancellation.signal.aborted) {
+        await this.release();
+        turn.cancellation.signal.throwIfAborted();
+      }
       const rpc = this.rpc = new PiRpc({ ...this.options, trusted },
         event => { if (this.rpc === rpc) this.event(event); },
         error => { if (this.rpc === rpc) this.turn?.settled.reject(error); });
@@ -219,7 +223,12 @@ export class Session {
     const { runCompile } = await import('./compile.mjs');
     signal.throwIfAborted();
     const settings = enabledSettings();
-    this.lease = claimWorker(settings.maxWorkers);
+    const lease = await claimWorker(settings.maxWorkers);
+    if (signal.aborted) {
+      lease.release();
+      signal.throwIfAborted();
+    }
+    this.lease = lease;
     this.compileTask = runCompile(this, input, turn, this.options.trusted || settings.trustProject);
     try {
       await this.compileTask;
@@ -280,7 +289,7 @@ export class Session {
       try { settings = enabledSettings(); } catch { /* Disabled mid-turn. */ }
       if (this.rpc && !this.rpc.error && this.policyReady && settings?.idleMinutes && !this.closed) {
         const lease = this.lease;
-        lease.park(() => { if (this.lease === lease && !this.turn) void this.release(); });
+        lease.park(() => { if (this.lease === lease && !this.turn) void this.release()?.catch(() => {}); });
       } else await this.release();
     }
   }
@@ -294,7 +303,7 @@ export class Session {
   releaseIfIdle(settings) {
     if (!this.turn && this.rpc && (!settings || !this.lease.held(settings.maxWorkers) ||
         this.trusted !== (this.options.trusted || settings.trustProject) ||
-        Date.now() - this.idleSince >= settings.idleMinutes * 60000)) void this.release();
+        Date.now() - this.idleSince >= settings.idleMinutes * 60000)) void this.release()?.catch(() => {});
   }
 
   release() {

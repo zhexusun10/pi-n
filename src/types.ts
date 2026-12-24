@@ -231,9 +231,9 @@ export interface WorkspaceDirectory {
   name: string;
 }
 
-export const PIN_DOT_COLORS = ["black", "coral", "blue", "yellow"] as const;
+export const PIN_DOT_COLORS = ["accent", "black", "coral", "blue", "yellow"] as const;
 export type PinDotColor = (typeof PIN_DOT_COLORS)[number];
-export const DEFAULT_PIN_DOT_COLOR: PinDotColor = "black";
+export const DEFAULT_PIN_DOT_COLOR: PinDotColor = "accent";
 
 const pinDotColorSet = new Set<string>(PIN_DOT_COLORS);
 export function isPinDotColor(value: unknown): value is PinDotColor {

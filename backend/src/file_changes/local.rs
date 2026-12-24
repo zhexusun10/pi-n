@@ -11,6 +11,7 @@ use crate::workspace::{project_git, project_git_bytes, validate_binding};
 use serde::Serialize;
 use std::{
     collections::{BTreeMap, HashSet},
+    io::Read,
     path::{Path, PathBuf},
 };
 
@@ -22,7 +23,20 @@ const GIT: &[&str] = &[
     "--literal-pathspecs",
 ];
 const MAX_LOCAL_FILES: usize = 2_000;
+const MAX_LOCAL_IMAGE_BYTES: u64 = 20 * 1024 * 1024;
 const CHANGED: &str = "文件状态已变化，请刷新本地变更。";
+
+/// Interactive review reads must not queue behind a wedged repository: bound
+/// them and terminate the tracked Git child on timeout.
+const LOCAL_GIT_DEADLINE: std::time::Duration = std::time::Duration::from_secs(5);
+fn bounded<T: Send + 'static>(
+    work: impl FnOnce() -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
+    match super::bash_verify::within_deadline(LOCAL_GIT_DEADLINE, work) {
+        Some(result) => result,
+        None => Err("Local Git review timed out".into()),
+    }
+}
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -71,6 +85,11 @@ fn reviewable(path: &str) -> bool {
 /// The workspace menu needs the whole checkout count, not the truncated
 /// groups or their line statistics. The caller has validated the binding.
 pub(crate) fn change_count(root: &Path) -> Result<Option<usize>, String> {
+    let root = root.to_path_buf();
+    bounded(move || change_count_inner(&root))
+}
+
+fn change_count_inner(root: &Path) -> Result<Option<usize>, String> {
     if !root.join(".git").try_exists().map_err(|e| e.to_string())? {
         return Ok(None);
     }
@@ -143,6 +162,13 @@ fn is_untracked(item: &FileChangeItem) -> bool {
 }
 
 pub(crate) fn changes(
+    repository: PathBuf,
+    limit: Option<usize>,
+) -> Result<Option<LocalChanges>, String> {
+    bounded(move || changes_inner(repository, limit))
+}
+
+fn changes_inner(
     repository: PathBuf,
     limit: Option<usize>,
 ) -> Result<Option<LocalChanges>, String> {
@@ -240,6 +266,15 @@ pub(crate) fn file(
     old_path: Option<String>,
     staged: bool,
 ) -> Result<LocalFile, String> {
+    bounded(move || file_inner(root, path, old_path, staged))
+}
+
+fn file_inner(
+    root: PathBuf,
+    path: String,
+    old_path: Option<String>,
+    staged: bool,
+) -> Result<LocalFile, String> {
     validate_binding(&root)?;
     let path = validate_relative_diff_path(&path)?;
     let old_path = old_path
@@ -275,6 +310,55 @@ impl LocalFile {
             .ok_or_else(|| CHANGED.to_owned())
     }
 
+    /// Preview bytes for an image in review. Staged rows read the index blob so
+    /// a later worktree edit does not leak into the staged review; unstaged and
+    /// untracked rows read the bounded worktree file.
+    pub(crate) fn image_bytes(self) -> Result<(String, Vec<u8>), String> {
+        bounded(move || self.image_bytes_inner())
+    }
+
+    fn image_bytes_inner(self) -> Result<(String, Vec<u8>), String> {
+        if self.item.status == "deleted" {
+            return Err(CHANGED.into());
+        }
+        let bytes = if self.staged {
+            let repo = git2::Repository::open(&self.root).map_err(|e| e.to_string())?;
+            let index = repo.index().map_err(|e| e.to_string())?;
+            let entry = index
+                .get_path(Path::new(&self.item.path), 0)
+                .ok_or(CHANGED)?;
+            if u64::from(entry.file_size) > MAX_LOCAL_IMAGE_BYTES {
+                return Err("Image file exceeds 20 MiB".into());
+            }
+            let blob = repo.find_blob(entry.id).map_err(|e| e.to_string())?;
+            if blob.size() as u64 > MAX_LOCAL_IMAGE_BYTES {
+                return Err("Image file exceeds 20 MiB".into());
+            }
+            blob.content().to_vec()
+        } else {
+            let target =
+                crate::path_safety::real_child_path(&self.root, &self.root.join(&self.item.path), true)?
+                    .ok_or_else(|| CHANGED.to_owned())?;
+            let file = std::fs::File::open(&target).map_err(|e| e.to_string())?;
+            let metadata = file.metadata().map_err(|e| e.to_string())?;
+            if !metadata.is_file() {
+                return Err("Image path must be a regular file".into());
+            }
+            if metadata.len() > MAX_LOCAL_IMAGE_BYTES {
+                return Err("Image file exceeds 20 MiB".into());
+            }
+            let mut bytes = Vec::new();
+            file.take(MAX_LOCAL_IMAGE_BYTES + 1)
+                .read_to_end(&mut bytes)
+                .map_err(|e| e.to_string())?;
+            if bytes.len() as u64 > MAX_LOCAL_IMAGE_BYTES {
+                return Err("Image file exceeds 20 MiB".into());
+            }
+            bytes
+        };
+        Ok((self.item.path, bytes))
+    }
+
     fn added_diff(&self) -> Result<ParsedFileDiff, String> {
         let path = self.root.join(&self.item.path);
         // For a new symlink Git records the link text, not the target file.
@@ -286,6 +370,10 @@ impl LocalFile {
     }
 
     pub(crate) fn diff(self) -> Result<FileDiffResult, String> {
+        bounded(move || self.diff_inner())
+    }
+
+    fn diff_inner(self) -> Result<FileDiffResult, String> {
         let parsed = if is_untracked(&self.item) {
             self.added_diff()?
         } else {

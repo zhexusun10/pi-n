@@ -1,7 +1,8 @@
 import { randomUUID } from 'node:crypto';
-import { linkSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { linkSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import type { ExtensionAPI, SessionManager } from './pi-compat.ts';
+import { renameWithRetry } from './path-identity.mjs';
 
 type Config = typeof import('../node_modules/pi-simple-timeout/lib/config.ts');
 type Manager = Pick<SessionManager, 'getHeader' | 'getSessionId' | 'getSessionFile'>;
@@ -41,7 +42,7 @@ function saveTimeout(path: string, defaultTimeoutSeconds: Timeout, seed = false)
     writeFileSync(temp, JSON.stringify({ defaultTimeoutSeconds }), { flag: 'wx', mode: 0o600 });
     // A prewarmed process must never overwrite a concurrent /timeout command.
     if (seed) linkSync(temp, path);
-    else renameSync(temp, path);
+    else renameWithRetry(temp, path);
     return true;
   } catch {
     return false;

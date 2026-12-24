@@ -100,6 +100,48 @@ export function hostTargetMatches(target, platform = process.platform, arch = pr
   return target.platform === platform && target.arch === arch;
 }
 
+export function verifyStagedDesktopResources(
+  target,
+  version,
+  { resourcesDir = join(root, 'src-tauri', 'resources') } = {},
+) {
+  const runtimeDir = join(resourcesDir, 'runtime');
+  const metadataPath = join(runtimeDir, '.pi-n-desktop-stage.json');
+  if (!existsSync(metadataPath)) {
+    throw new Error(
+      `Desktop runtime is not staged for ${target.id} (missing ${metadataPath}). Run \`npm run desktop:stage -- --target ${target.id}\` before building.`,
+    );
+  }
+  let metadata;
+  try {
+    metadata = JSON.parse(readFileSync(metadataPath, 'utf8'));
+  } catch (error) {
+    throw new Error(`Desktop stage metadata is unreadable (${metadataPath}): ${error.message}`);
+  }
+  if (metadata?.version !== version) {
+    throw new Error(
+      `Staged desktop runtime version ${metadata?.version ?? 'unknown'} does not match package.json version ${version}. Re-run \`npm run desktop:stage -- --target ${target.id}\`.`,
+    );
+  }
+  if (metadata?.target !== target.id || metadata?.rustTriple !== target.rustTriple) {
+    throw new Error(
+      `Staged desktop runtime targets ${metadata?.target ?? 'unknown'} (${metadata?.rustTriple ?? 'unknown'}), expected ${target.id} (${target.rustTriple}). Re-run \`npm run desktop:stage -- --target ${target.id}\`.`,
+    );
+  }
+  for (const required of [
+    join(runtimeDir, 'engine', 'entrypoint.mjs'),
+    join(runtimeDir, target.backendBinary),
+    join(resourcesDir, target.nodeRelPath),
+  ]) {
+    if (!existsSync(required) || !statSync(required).isFile()) {
+      throw new Error(
+        `Staged desktop runtime is incomplete (missing ${required}). Re-run \`npm run desktop:stage -- --target ${target.id}\`.`,
+      );
+    }
+  }
+  return metadata;
+}
+
 export { sha256File };
 
 export function assertMinimumNodeVersion(versionText, minMajor = 22, minMinor = 19) {
@@ -149,7 +191,12 @@ export function dereferenceSymlinksInPlace(directory) {
           if (targetStat.isDirectory()) {
             const tempCopy = `${fullPath}.pi-n-deref-${process.pid}`;
             rmSync(tempCopy, { recursive: true, force: true });
-            cpSync(resolvedTarget, tempCopy, { recursive: true, dereference: true });
+            cpSync(resolvedTarget, tempCopy, {
+              recursive: true,
+              dereference: true,
+              // Node 22's native recursive cp mis-decodes Unicode Windows paths (EIO).
+              filter: process.platform === 'win32' ? () => true : undefined,
+            });
             rmSync(fullPath, { force: true });
             renameSync(tempCopy, fullPath);
             walk(fullPath);

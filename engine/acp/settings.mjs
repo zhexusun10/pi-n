@@ -1,10 +1,14 @@
 // Shared by the workbench's existing Provider/Auth host and the standalone
 // launcher. No ACP SDK, Pi session, T3 installation or daemon is needed here.
 import { randomUUID } from 'node:crypto';
-import { lstatSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { lstatSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { resolveAgentDir } from '../agent-dir.mjs';
+import { renameWithRetry } from '../path-identity.mjs';
+import { alive } from './process-liveness.mjs';
+
+export { alive };
 
 const defaults = { enabled: false, trustProject: false, idleMinutes: 5, maxWorkers: 3 };
 const settingsFile = () => join(resolveAgentDir(), 'acp.json');
@@ -35,7 +39,7 @@ export function writeJson(path, value) {
   const temporary = `${path}.${randomUUID()}.tmp`;
   try {
     writeFileSync(temporary, `${JSON.stringify(value)}\n`, { flag: 'wx', mode: 0o600 });
-    renameSync(temporary, path);
+    renameWithRetry(temporary, path);
   } finally { rmSync(temporary, { force: true }); }
 }
 
@@ -63,11 +67,7 @@ export function t3Config(trusted = false) {
   } } };
 }
 
-export function alive(pid) {
-  try { process.kill(pid, 0); return true; } catch (error) { return error.code !== 'ESRCH'; }
-}
-
-export function acpSettingsView(settings = readAcpSettings()) {
+export async function acpSettingsView(settings = readAcpSettings()) {
   const stats = { connections: 0, workers: 0, busy: 0, rss: 0 };
   const dir = runtimeDir();
   let entries = [];
@@ -77,7 +77,10 @@ export function acpSettingsView(settings = readAcpSettings()) {
     const file = join(dir, name);
     try {
       const sample = JSON.parse(readFileSync(file, 'utf8'));
-      if (!alive(Number.parseInt(name, 10))) { rmSync(file, { force: true }); continue; }
+      if (!await alive(Number.parseInt(name, 10), Number.isFinite(sample?.start) ? sample.start : undefined)) {
+        rmSync(file, { force: true });
+        continue;
+      }
       if (![sample.workers, sample.busy, sample.rss].every(Number.isSafeInteger)) continue;
       stats.connections++;
       stats.workers += sample.workers;

@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { createPortal } from "react-dom";
+import { motion, useReducedMotion } from "motion/react";
 import { ChevronLeft, ChevronRight, X } from "lucide-react";
 import { t } from "../../i18n";
 import { useDialogFocus } from "../../hooks/useDialogFocus";
@@ -11,6 +12,7 @@ import {
 import { imageApi } from "../../services/backend/images";
 import { ImageContextMenu } from "../ui/ImageContextMenu";
 import type { ContextMenuAnchor } from "../ui/context-menu";
+import { dialogVeilMotion } from "./dialogMotion";
 
 export interface PreviewImageItem {
   src: string;
@@ -81,6 +83,8 @@ export function ImagePreviewModal({
     ? resolvedOriginal.url : null;
   const displayedSrc = upgradedSrc ?? current?.src ?? "";
 
+  const reduceMotion = useReducedMotion();
+  const veilMotion = dialogVeilMotion(reduceMotion);
   const dialogRef = useDialogFocus<HTMLDivElement>({
     open,
     onClose,
@@ -110,6 +114,7 @@ export function ImagePreviewModal({
       className="image-preview-backdrop"
       onClick={onClose}
     >
+      <motion.div className="modal-backdrop-tint" aria-hidden="true" {...veilMotion} />
       <div
         ref={dialogRef}
         role="dialog"
@@ -149,10 +154,16 @@ export function ImagePreviewModal({
           </>
         )}
 
-        <img
+        <motion.img
           src={displayedSrc}
           alt={current.alt || current.name || t("图片预览")}
           className="image-preview-full-img"
+          initial={{ opacity: 0, scale: reduceMotion ? 1 : 0.94 }}
+          animate={{ opacity: 1, scale: 1 }}
+          transition={{
+            scale: { duration: reduceMotion ? 0 : 0.34, ease: [0.22, 1, 0.36, 1] as const },
+            opacity: { duration: reduceMotion ? 0 : 0.24, ease: [0.25, 0.1, 0.25, 1] as const },
+          }}
           onContextMenu={(event) => {
             if (!displayedSrc) return;
             event.preventDefault();

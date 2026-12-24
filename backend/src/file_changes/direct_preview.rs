@@ -121,8 +121,8 @@ pub(crate) fn lookup<'a>(
                 return Some((id.to_owned(), preview));
             }
             let known = frozen
-                .and_then(|rows| rows.get(id))
-                .is_some_and(|rows| rows.iter().any(matches))
+                .and_then(|frozen| frozen.get(id))
+                .is_some_and(|frozen| frozen.rows.iter().any(matches))
                 || logs
                     .and_then(|logs| logs.get(id))
                     .is_some_and(|log| log.files.iter().any(matches));

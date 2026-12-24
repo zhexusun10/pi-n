@@ -1,7 +1,5 @@
-import { existsSync, realpathSync } from 'node:fs';
+import { realpathSync } from 'node:fs';
 import { isAbsolute, join, resolve, sep } from 'node:path';
-import { tmpdir } from 'node:os';
-import { execFileSync } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import {
   actualPath,
@@ -10,13 +8,14 @@ import {
   isCaseInsensitive,
   macosPathVariants,
   mapPhysicalPath,
-  msysHostInput,
+  cygpathEnv,
+  createMsysHostResolver,
+  msysPath,
   pathStartsWith,
   pathWithin,
   projectRootSpellings,
   relativePreservingCase,
   resolveSourceCaseInsensitive,
-  setMsysHostAliases,
   toHostInput,
 } from './path-identity.mjs';
 
@@ -41,79 +40,6 @@ function parseDeniedPaths(raw, caseInsensitive) {
   }
 }
 
-let cygpath;
-const msysPaths = new Map();
-
-function trustedGit() {
-  return process.env.PI_N_TRUSTED_GIT || 'git';
-}
-
-function gitCygpath() {
-  // Prefer the protected trusted Git binding over a business PATH shim.
-  const candidates = [];
-  const trusted = process.env.PI_N_TRUSTED_GIT;
-  if (trusted) {
-    const install = resolve(trusted, '../..');
-    candidates.push(resolve(install, 'usr/bin/cygpath.exe'), resolve(install, '../../usr/bin/cygpath.exe'));
-  }
-  const known = candidates.find(candidate => existsSync(candidate));
-  if (known) return known;
-  try {
-    const execPath = execFileSync(trustedGit(), ['--exec-path'], { encoding: 'utf8', windowsHide: true, timeout: 15000 }).trim();
-    candidates.push(resolve(execPath, '../../../usr/bin/cygpath.exe'));
-  } catch (error) {
-    // Do not permanently poison the converter cache on transient load timeouts.
-    if (error?.code === 'ETIMEDOUT') return undefined;
-    // Fall through to the drive-letter spelling; no replacement shell starts.
-  }
-  return candidates.find(candidate => existsSync(candidate)) ?? null;
-}
-
-function driveFallback(value) {
-  return value.replace(/^([A-Za-z]):\//, (_, drive) => `/${drive.toLowerCase()}/`);
-}
-
-function prefetchMsysPaths(values) {
-  if (process.platform !== 'win32') return;
-  // A semicolon is Git's path-list separator; never put such a value in the
-  // one-shot batch, even if the output split count happens to look valid.
-  const pending = [...new Set(values)].filter(value =>
-    !msysPaths.has(value) && !value.includes(';'));
-  if (!pending.length) return;
-  if (cygpath === undefined) cygpath = gitCygpath();
-  if (!cygpath) return;
-  try {
-    const output = execFileSync(cygpath, ['-u', '-p', pending.join(';')],
-      { encoding: 'utf8', windowsHide: true, timeout: 15000 }).trim();
-    const converted = output.split(':');
-    if (converted.length === pending.length) {
-      pending.forEach((value, index) => msysPaths.set(value, converted[index]));
-    } else {
-      // Let the per-value converter retry rather than caching a partial batch.
-      for (const value of pending) msysPaths.delete(value);
-    }
-  } catch {
-    // Leave entries uncached so msysPath can convert or retry per value.
-  }
-}
-
-function msysPath(value) {
-  if (msysPaths.has(value)) return msysPaths.get(value);
-  // Git Bash may expose mounts such as /tmp, not just /c/.... Use its path
-  // converter without starting a replacement shell or changing Pi commands.
-  if (cygpath === undefined) cygpath = gitCygpath();
-  let result = driveFallback(value);
-  if (cygpath) {
-    try {
-      result = execFileSync(cygpath, ['-u', value], { encoding: 'utf8', windowsHide: true, timeout: 15000 }).trim();
-    } catch (error) {
-      if (error?.code === 'ETIMEDOUT') return result;
-      /* Keep the ordinary drive spelling when Git has no converter. */
-    }
-  }
-  msysPaths.set(value, result);
-  return result;
-}
 
 const ansiQuotedPattern = /\$'((?:[^'\\]|\\[\s\S])*)'/y;
 function ansiQuotedPart(text, start) {
@@ -503,6 +429,11 @@ export function createWorkspacePaths(
   );
   const anyCaseInsensitive = workspaceCaseInsensitive || sourceCaseInsensitive;
   const denied = parseDeniedPaths(process.env.PI_N_DENIED_PATHS, anyCaseInsensitive);
+  const workspaceSpellings = path => macosPathVariants(resolve(path), workspaceCaseInsensitive);
+  const activeRoots = [...new Set([directory, root].flatMap(workspaceSpellings))];
+  const allWorkspaces = [...new Set([...activeRoots, ...extraWorkspaces.flatMap(workspaceSpellings)])];
+  const projectRoots = projectRootSpellings(base, sourceAlias, sourceCaseInsensitive);
+  const msysEnv = process.platform === 'win32' ? cygpathEnv() : undefined;
   const variants = value => {
     const source = unicodeVariants(hostPath(value));
     if (process.platform !== 'win32') return source;
@@ -516,29 +447,13 @@ export function createWorkspacePaths(
       const doubled = native.replaceAll('\\', '\\\\');
       const doubledSlash = slash.replaceAll('/', '//');
       return [native, slash, extended, extended.replaceAll('\\', '/'), drive, cygdrive,
-        doubled, doubledSlash, msysPath(slash)];
+        doubled, doubledSlash, msysPath(slash, msysEnv)];
     });
   };
-  const workspaceSpellings = path => macosPathVariants(resolve(path), workspaceCaseInsensitive);
-  const activeRoots = [...new Set([directory, root].flatMap(workspaceSpellings))];
-  const allWorkspaces = [...new Set([...activeRoots, ...extraWorkspaces.flatMap(workspaceSpellings)])];
-  const projectRoots = projectRootSpellings(base, sourceAlias, sourceCaseInsensitive);
-  const tempHostSlash = process.platform === 'win32' ? hostPath(tmpdir()).replaceAll('\\', '/') : '';
-  const msysRoots = process.platform === 'win32'
-    ? [...new Set([...allWorkspaces, ...projectRoots, tempHostSlash]
-        .filter(Boolean)
-        .map(value => hostPath(value).replaceAll('\\', '/')))]
-    : [];
-  if (process.platform === 'win32') prefetchMsysPaths(msysRoots);
   // Map known Git Bash spellings back to their host roots before passing a path
-  // to the shared mapper. Treating /tmp as C:\tmp would risk a false match;
-  // only roots we actually converted through Git's cygpath are eligible. The
-  // same registry is used by workspace-tools for read/write/edit input.
-  const msysHostAliases = msysRoots
-    .map(slash => [msysPath(slash), slash])
-    .filter(([msys, host]) => msys && msys !== host)
-    .sort(([a], [b]) => b.length - a.length);
-  setMsysHostAliases(msysHostAliases);
+  // to the shared mapper. The resolver is local to this workspace so multiple
+  // workspaces/Runs cannot overwrite each other's mount table.
+  const msysResolve = createMsysHostResolver([...allWorkspaces, ...projectRoots], msysEnv);
   // Stable canonical spellings for the Windows alias fallback. Ordinary
   // project operands use their lexical suffix without probing the source tree.
   const actualProjectRoots = process.platform === 'win32' && sourceCaseInsensitive
@@ -665,7 +580,7 @@ export function createWorkspacePaths(
     // Git Bash mounts such as /tmp are not convertible by toHostInput() alone.
     // Convert only known roots, then use canonical roots so a real C:\tmp
     // path cannot be mistaken for the MSYS /tmp mount.
-    const host = msysHostInput(value);
+    const host = msysResolve(value);
     const mapped = mapPhysicalPath(
       host,
       root,
@@ -943,7 +858,7 @@ export function createWorkspacePaths(
         continue;
       }
       let match;
-      const host = toHostInput(msysHostInput(value));
+      const host = toHostInput(msysResolve(value));
       if (isAbsolute(host)) {
         const resolved = resolve(host);
         // Rebase the named project component (including junctions) before

@@ -21,6 +21,7 @@ import {
   assertVersionsSynced,
   desktopArtifactNames,
   exportDesktopArtifacts,
+  locateWindowsNsisInstaller,
   MACOS_DMG_FORMAT,
   runHdiutilCreateWithRetry,
 } from './desktop-build.mjs';
@@ -499,6 +500,21 @@ test('desktop exports preserve other targets and retire stale updater files', t 
   }
 });
 
+test('Windows NSIS installer locator uses the productName bundle and ignores stale versions', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'pi-n-nsis-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  // Tauri names the raw bundle after productName (Pi^n), not the export name (Pi-n).
+  const current = join(dir, 'Pi^n_2.8.9_x64-setup.exe');
+  writeFileSync(current, 'new');
+  for (const v of ['2.3.0', '2.6.2']) writeFileSync(join(dir, `Pi^n_${v}_x64-setup.exe`), 'old');
+  assert.equal(locateWindowsNsisInstaller(dir, 'Pi^n_2.8.9_x64-setup.exe', '2.8.9'), current);
+  // Without the exact raw name, the version suffix still narrows to one candidate.
+  assert.equal(locateWindowsNsisInstaller(dir, 'Pi-n_2.8.9_x64-setup.exe', '2.8.9'), current);
+  // Two same-version candidates remain ambiguous rather than guessing.
+  writeFileSync(join(dir, 'Other_2.8.9_x64-setup.exe'), 'other');
+  assert.throws(() => locateWindowsNsisInstaller(dir, 'missing.exe', '2.8.9'), /Could not uniquely locate/);
+});
+
 test('macOS nested signer identifies Mach-O binaries, excludes Java classes, and sorts deepest-first', t => {
   // Mach-O 64-bit little-endian (arm64/x86_64)
   assert.equal(isMachOBuffer(Buffer.from([0xcf, 0xfa, 0xed, 0xfe, 0, 0, 0, 0])), true);
@@ -828,7 +844,9 @@ test('macosDesktopToolchainEnv selects the highest macOS 26 SDK only when the ac
   writeFileSync(join(sdk260, 'SDKSettings.plist'), '<plist/>');
   writeFileSync(join(sdk265, 'SDKSettings.plist'), '<plist/>');
   writeFileSync(join(sdk272, 'SDKSettings.plist'), '<plist/>');
-  symlinkSync('MacOSX26.5.sdk', join(dir, 'MacOSX26.sdk'));
+  // Windows directory links need a junction and an absolute target unless the process is elevated.
+  const linkTarget = process.platform === 'win32' ? join(dir, 'MacOSX26.5.sdk') : 'MacOSX26.5.sdk';
+  symlinkSync(linkTarget, join(dir, 'MacOSX26.sdk'), process.platform === 'win32' ? 'junction' : 'dir');
 
   const resolved265 = findMacosCompatibilitySdk({ sdkDirs: [dir] });
   assert.ok(resolved265 && resolved265.endsWith('MacOSX26.5.sdk'));

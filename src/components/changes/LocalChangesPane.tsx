@@ -3,6 +3,7 @@ import { ChevronDown, ChevronRight, GitBranch, RefreshCw } from "lucide-react";
 import { useIsPresent } from "motion/react";
 import { localizeError, t } from "../../i18n";
 import { fileApi } from "../../services/backend/files";
+import { imageApi } from "../../services/backend/images";
 import { cachedLocalChanges, readLocalChanges } from "../../services/localChanges";
 import { LocalChangesLoading } from "./LocalChangesLoading";
 import { startVisibilityPolling } from "../../services/visibilityPolling";
@@ -32,9 +33,11 @@ function LocalGroup({ summary, staged, review, limit, loadingMore, onLoadMore, r
   const request = useCallback(({ path, oldPath }: FileChangeItem) => ({ repository, path, oldPath, staged }), [repository, staged]);
   const loadDiff = useCallback((item: FileChangeItem, signal: AbortSignal) =>
     fileApi.getLocalFileDiff(request(item), signal), [request]);
+  const loadImage = useCallback((item: FileChangeItem, signal: AbortSignal) =>
+    imageApi.getLocalFileImage(request(item), signal), [request]);
   const open = useCallback((item: FileChangeItem) => onOpenFile(request(item)), [request, onOpenFile]);
   const list = useFileChangeList({
-    viewScopeKey: scopeKey, scopeKey, summary, isLoaded: true, loadDiff, onOpenFile: open,
+    viewScopeKey: scopeKey, scopeKey, summary, isLoaded: true, loadDiff, loadImage, onOpenFile: open,
     refreshVersion, loadingMore, onLoadMore, remoteExhausted: summary.files.length < limit,
   });
   if (!summary.totalFiles) return null;

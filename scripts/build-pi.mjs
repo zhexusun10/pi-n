@@ -74,7 +74,11 @@ export function resolveBuildOrder(directory) {
 export function copyPiAssets(directory) {
   const ai = join(directory, 'packages/ai');
   rmSync(join(ai, 'dist/providers/data'), { recursive: true, force: true });
-  cpSync(join(ai, 'src/providers/data'), join(ai, 'dist/providers/data'), { recursive: true });
+  cpSync(join(ai, 'src/providers/data'), join(ai, 'dist/providers/data'), {
+    recursive: true,
+    // Node 22's native recursive cp mis-decodes Unicode Windows paths (EIO).
+    filter: process.platform === 'win32' ? () => true : undefined,
+  });
   const coding = join(directory, 'packages/coding-agent');
   const copyMatching = (folder, extension) => {
     const input = join(coding, 'src', folder);
@@ -109,7 +113,10 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
     for (const name of resolveBuildOrder(source)) {
       console.log(`Building Pi ${name}...`);
       run(join(source, 'packages', name), join(source, 'node_modules/typescript/bin/tsc'), '-p', 'tsconfig.build.json');
-      if (name === 'ai') cpSync(join(source, 'packages/ai/src/providers/data'), join(source, 'packages/ai/dist/providers/data'), { recursive: true });
+      if (name === 'ai') cpSync(join(source, 'packages/ai/src/providers/data'), join(source, 'packages/ai/dist/providers/data'), {
+        recursive: true,
+        filter: process.platform === 'win32' ? () => true : undefined,
+      });
     }
     copyPiAssets(source);
     run(source, join(source, 'scripts/build-coding-agent-bundle.mjs'));

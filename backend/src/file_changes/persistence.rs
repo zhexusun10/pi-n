@@ -31,7 +31,9 @@ impl CacheSnapshot {
             // Frozen bash rows describe the log part only; they replace its
             // unverified claims so a restart keeps the verified history.
             let durable = match frozen.and_then(|frozen| frozen.get(execution)) {
-                Some(rows) => super::bash_verify::apply_frozen(&durable, rows),
+                Some(frozen) => {
+                    super::bash_verify::apply_frozen(&durable, &frozen.rows, frozen.fold)
+                }
                 None => durable,
             };
             let durable = match snapshot {

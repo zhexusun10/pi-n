@@ -1850,7 +1850,9 @@ try {
     assert.ok(await hook.locator('button[type="submit"]').isEnabled());
     // Capture just the dialog, without its backdrop or a second shadow.
     await capture('ambient-hook', { target: hook });
+    // The filled draft asks for confirmation before discarding it.
     await page.keyboard.press('Escape');
+    await page.getByRole('alertdialog').locator('.danger-btn').click();
     await hook.waitFor({ state: 'hidden' });
     assert.deepEqual(errors, []);
     await context.close();

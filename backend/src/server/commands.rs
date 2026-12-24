@@ -489,6 +489,12 @@ static COMMANDS: &[Command] = &[
     json("get_local_file_diff", Primary, READ, |r| {
         value(local_change(&r.body)?.diff()?)
     }),
+    command(
+        "get_local_file_image",
+        Primary,
+        READ,
+        Handler::Image(workspace_images::get_local_file_image),
+    ),
     json("open_local_file", Primary, BOUNDED, |r| {
         launch_file(&local_change(&r.body)?.open_target()?)
     }),

@@ -1,6 +1,6 @@
 import { spawnSync } from 'node:child_process';
 import { existsSync } from 'node:fs';
-import { resolve } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { verifyPicomatchPatch, patchedAdvisoryUrl } from './patch-picomatch.mjs';
 
@@ -33,20 +33,32 @@ export function isPatchedPicomatchAuditException(report, level = 'high') {
   });
 }
 
+function resolveNpmInvocation(env = process.env) {
+  const explicit = typeof env.npm_execpath === 'string' ? env.npm_execpath.trim() : '';
+  if (explicit && /\.(?:c?js|mjs)$/i.test(explicit) && existsSync(explicit)) {
+    return { command: process.execPath, prefixArgs: [explicit] };
+  }
+  const execDir = dirname(process.execPath);
+  for (const candidate of [
+    join(execDir, 'node_modules', 'npm', 'bin', 'npm-cli.js'),
+    resolve(execDir, '..', 'lib', 'node_modules', 'npm', 'bin', 'npm-cli.js'),
+  ]) {
+    if (existsSync(candidate)) return { command: process.execPath, prefixArgs: [candidate] };
+  }
+  // Outside `npm run` on POSIX, npm may live in a separate installation.
+  if (process.platform !== 'win32') return { command: 'npm', prefixArgs: [] };
+  throw new Error('Could not locate npm-cli.js. Run this command through `npm run` or install npm next to Node.js.');
+}
+
 export async function auditNpmDependencies({ prefix, level = 'high', omit } = {}) {
   if (!Object.hasOwn(severityRank, level)) throw new Error(`Unsupported npm audit level: ${level}`);
   const npmArgs = ['audit', '--audit-level', level, '--json'];
   if (prefix) npmArgs.push('--prefix', prefix);
   if (omit) npmArgs.push('--omit', omit);
-  const npmCli = process.env.npm_execpath;
-  const executable = npmCli && existsSync(npmCli)
-    ? process.execPath
-    : process.platform === 'win32' ? 'npm.cmd' : 'npm';
-  const args = npmCli && existsSync(npmCli) ? [npmCli, ...npmArgs] : npmArgs;
-  const result = spawnSync(executable, args, {
+  const npm = resolveNpmInvocation();
+  const result = spawnSync(npm.command, [...npm.prefixArgs, ...npmArgs], {
     encoding: 'utf8',
     maxBuffer: 10 * 1024 * 1024,
-    shell: process.platform === 'win32' && /\.cmd$/i.test(executable),
   });
   const stdout = result.stdout ?? '';
   let report;

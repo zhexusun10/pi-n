@@ -472,6 +472,7 @@ pub(super) fn working_tree_baseline(root: &Path) -> Option<super::DirectBaseline
         },
         _ => (head_base(mode, root)?, Some(String::new())),
     };
+    let fold = crate::path_identity::case_insensitive_volume(root);
     let dirty = (|| {
         let prefix = prefix?;
         let status = run_working_tree_git_mode(
@@ -495,14 +496,14 @@ pub(super) fn working_tree_baseline(root: &Path) -> Option<super::DirectBaseline
             let Some(path) = record.get(3..)?.strip_prefix(&prefix) else {
                 continue;
             };
-            dirty.insert(path.to_owned());
+            dirty.insert(crate::path_identity::fold_relative_path(path, fold));
             if dirty.len() > 20_000 {
                 return None;
             }
         }
         Some(dirty)
     })();
-    Some(super::DirectBaseline::Captured { head, dirty })
+    Some(super::DirectBaseline::Captured { head, fold, dirty })
 }
 
 pub(super) fn direct_tree_diff(
@@ -594,14 +595,34 @@ fn path_baseline_inner(
     }
     let mut changes = std::collections::BTreeMap::new();
     let mut untracked = Vec::new();
-    for chunk in paths.chunks(BASELINE_PATH_CHUNK) {
+    // A bash lead may spell a path with different case than Git's index. On a
+    // case-insensitive volume the OS aliases them to one file, so the pathspec
+    // must match case-insensitively (`core.ignorecase` only governs worktree
+    // stat, not pathspecs). `--literal-pathspecs` disables `:(icase)` magic, so
+    // the two are mutually exclusive.
+    let icase = crate::path_identity::case_insensitive_volume(root);
+    let specs: Vec<String> = paths
+        .iter()
+        .map(|path| {
+            if icase {
+                format!(":(literal,icase){path}")
+            } else {
+                path.clone()
+            }
+        })
+        .collect();
+    for chunk in specs.chunks(BASELINE_PATH_CHUNK) {
         let mut args = vec![
             "-c",
             "core.quotePath=false",
             // A read-only probe must not start a user's fsmonitor daemon.
             "-c",
             "core.fsmonitor=false",
-            "--literal-pathspecs",
+        ];
+        if !icase {
+            args.push("--literal-pathspecs");
+        }
+        args.extend([
             "diff",
             "--raw",
             "--no-abbrev",
@@ -612,7 +633,7 @@ fn path_baseline_inner(
             "--no-textconv",
             "--relative",
             base.as_str(),
-        ];
+        ]);
         if let Some(after) = after {
             args.push(after);
         }
@@ -625,18 +646,11 @@ fn path_baseline_inner(
         }
         changes.extend(parsed);
         if after.is_none() {
-            let mut args = vec![
-                "-c",
-                "core.quotePath=false",
-                "-c",
-                "core.fsmonitor=false",
-                "--literal-pathspecs",
-                "ls-files",
-                "--others",
-                "--exclude-standard",
-                "-z",
-                "--",
-            ];
+            let mut args = vec!["-c", "core.quotePath=false", "-c", "core.fsmonitor=false"];
+            if !icase {
+                args.push("--literal-pathspecs");
+            }
+            args.extend(["ls-files", "--others", "--exclude-standard", "-z", "--"]);
             args.extend(chunk.iter().map(String::as_str));
             let output = run(&args).map_err(|_| ())?;
             untracked.extend(

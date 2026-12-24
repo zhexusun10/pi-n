@@ -7,6 +7,7 @@ import { tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { test } from 'node:test';
+import { gitFixture } from './fixtures/git-fixture.mjs';
 import {
   buildBundledPiManifest,
   installPiRuntimeResolver,
@@ -38,9 +39,7 @@ function fixture(t) {
   };
   const pi = join(root, 'pi');
   mkdirSync(pi);
-  const git = (...args) => execFileSync('git', ['-C', pi, ...args], {
-    encoding: 'utf8', env: Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith('GIT_'))),
-  }).trim();
+  const git = gitFixture(pi);
   git('init', '-q');
   git('config', 'core.autocrlf', 'false');
   write('pi/.gitignore', 'dist/\n');
@@ -48,7 +47,7 @@ function fixture(t) {
   write('pi/packages/coding-agent/package.json', '{"version":"1.5.0"}\n');
   write('pi/source.js', 'export {};\n');
   git('add', '.');
-  git('-c', 'user.name=Test', '-c', 'user.email=test@example.com', 'commit', '-qm', 'baseline');
+  git('commit', '-qm', 'baseline');
   const baseline = { forkCommit: git('rev-parse', 'HEAD'), packageVersion: '1.5.0',
     packageLockSha256: digest('{}\n'), modelData: { '.manifest.json': digest('{}\n') } };
   write('engine/model-data/.manifest.json', '{}\n');

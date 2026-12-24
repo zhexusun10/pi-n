@@ -33,17 +33,15 @@ export function workspaceImagePath(source: string): string | undefined {
   if (!clean || clean.startsWith("//") || clean.startsWith("\\")) return;
 
   let candidate = clean;
+  let fileUrl = false;
   if (/^file:\/\//i.test(candidate)) {
+    fileUrl = true;
     let afterScheme = candidate.slice("file://".length);
     if (/^localhost\//i.test(afterScheme)) {
       afterScheme = afterScheme.slice("localhost".length);
-    } else if (!afterScheme.startsWith("/")) {
+    } else if (!afterScheme.startsWith("/") && !/^[a-zA-Z]:[\\/]/.test(afterScheme)) {
       // Reject remote hosts such as file://evil.test/tmp/a.png.
       return;
-    }
-    // Windows file URI: file:///C:/Users/foo.png -> C:/Users/foo.png
-    if (/^\/[a-zA-Z]:[\\/]/.test(afterScheme)) {
-      afterScheme = afterScheme.slice(1);
     }
     candidate = afterScheme;
   } else if (URI_SCHEME_RE.test(candidate) && !WINDOWS_DRIVE_RE.test(candidate)) {
@@ -52,10 +50,13 @@ export function workspaceImagePath(source: string): string | undefined {
 
   let decoded: string;
   try {
-    decoded = decodeURIComponent(candidate).replace(/\\/g, "/");
+    decoded = decodeURIComponent(candidate);
   } catch {
     return;
   }
+  // Windows file URI: file:///C:/Users/foo.png (or file:///C%3A/...) -> C:/Users/foo.png
+  if (fileUrl && /^\/[a-zA-Z]:[\\/]/.test(decoded)) decoded = decoded.slice(1);
+  decoded = decoded.replace(/\\/g, "/");
   if (!decoded || /[\x00-\x1f\x7f]/.test(decoded)) return;
 
   // Windows absolute path: C:/Users/name/image.png
@@ -68,6 +69,9 @@ export function workspaceImagePath(source: string): string | undefined {
     return `${drive}:/${rest}`;
   }
 
+  // Git Bash / MSYS and WSL drive spellings stay ordinary paths here so
+  // macOS/Linux keep their real /c/... and /mnt/c/... files; Windows resolves
+  // them to drive paths in the backend according to the host platform.
   // Home-relative path: ~/Desktop/image.png
   if (decoded === "~") return;
   if (decoded.startsWith("~/")) {

@@ -3,8 +3,8 @@
 // not a frontend/user environment-selection surface.
 import { readFileSync, existsSync, statSync, mkdirSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
-import { delimiter, isAbsolute, dirname, resolve } from 'node:path';
-import { samePath, toHostInput } from './path-identity.mjs';
+import { basename, delimiter, isAbsolute, dirname, resolve } from 'node:path';
+import { hasDataPathComponent, modelShellScratch, samePath, toHostInput } from './path-identity.mjs';
 
 let active;
 let activePath;
@@ -56,6 +56,16 @@ function isWindowsSystemToolDir(entry) {
     windowsSystemDirs.some(dir => samePath(entry, dir))
     || /[\\/]appdata[\\/]local[\\/]microsoft[\\/]windowsapps[\\/]*$/i.test(entry)
   );
+}
+// WSL's System32/WindowsApps bash.exe has no MSYS /usr/bin/cygpath and is not
+// a usable managed shell for this launch contract.
+function isWindowsWslBash(shell) {
+  if (process.platform !== 'win32' || basename(shell).toLowerCase() !== 'bash.exe') return false;
+  const directory = dirname(shell);
+  if (isWindowsSystemToolDir(directory)) return true;
+  const normalized = directory.replaceAll('/', '\\');
+  return /^[a-z]:\\windows\\(?:system32|sysnative|syswow64)$/i.test(normalized)
+    || /\\windowsapps$/i.test(normalized);
 }
 // Git Bash disables its own /mingw64/bin:/usr/bin startup prepend here so
 // business PATH entries win, yet System32 / WindowsApps carry WSL bash.exe
@@ -191,7 +201,7 @@ export function applyLaunchBinding(file = process.env.PI_N_LAUNCH_BINDING) {
     || /^(PATH|NODE_OPTIONS|NODE_PATH|BASH_ENV|ENV|SHELLOPTS|BASHOPTS|CDPATH|OLDPWD|GLOBIGNORE)$/i.test(key);
   if (!launch || typeof launch !== 'object' || Array.isArray(launch) ||
       !isNativeAbsolute(launch.entry) ||
-      !isNativeAbsolute(launch.shell) || !existsSync(launch.shell) ||
+      !isNativeAbsolute(launch.shell) || !existsSync(launch.shell) || isWindowsWslBash(launch.shell) ||
       !Array.isArray(launch.path) || !launch.path.length || !launch.path.every(value => typeof value === 'string' && !value.includes('\0') && (launch.unboundPath != null || isNativeAbsolute(value))) ||
       launch.unboundPath != null && (!Array.isArray(launch.unboundPath) || !launch.unboundPath.length || !launch.unboundPath.every(value => typeof value === 'string' && !value.includes('\0'))) ||
       !launch.variables || typeof launch.variables !== 'object' || Array.isArray(launch.variables) ||
@@ -244,9 +254,16 @@ export function applyLaunchBinding(file = process.env.PI_N_LAUNCH_BINDING) {
     const capture = `process.stdout.write('\\0PI_N_ENV\\0'+JSON.stringify(process.env)+'\\0')`;
     const hookEntries = bashPathEntries(process.env.PATH, launch);
     // Do not use an env/python/node found on the business PATH for capture.
-    const output = spawnSync(launch.shell, ['--noprofile', '--norc', '-c',
-      `${restoreBashCwd(process.cwd())}${bindBashPath(process.env.PATH, { launch, entries: hookEntries })}${process.platform === 'win32' ? '__pi_n_hook_initial_path=$PATH\n' : ''}${launch.hook}\n__pi_n_status=$?\nif [ "$__pi_n_status" -ne 0 ]; then exit "$__pi_n_status"; fi\nwhile IFS= read -r __pi_n_key; do\ncase "$__pi_n_key" in\n[Nn][Oo][Dd][Ee]_[Oo][Pp][Tt][Ii][Oo][Nn][Ss]|[Nn][Oo][Dd][Ee]_[Pp][Aa][Tt][Hh]|[Bb][Aa][Ss][Hh]_[Ee][Nn][Vv]|[Ee][Nn][Vv]) unset "$__pi_n_key";;\nesac\ndone < <(compgen -e)\n${captureHookPath}${quote(node)} -e ${quote(capture)}`],
-    { cwd: process.cwd(), env: { ...process.env }, encoding: 'utf8', timeout: 30_000, maxBuffer: 4 * 1024 * 1024, windowsHide: true });
+    const script = `${restoreBashCwd(process.cwd())}${bindBashPath(process.env.PATH, { launch, entries: hookEntries })}${process.platform === 'win32' ? '__pi_n_hook_initial_path=$PATH\n' : ''}${launch.hook}\n__pi_n_status=$?\nif [ "$__pi_n_status" -ne 0 ]; then exit "$__pi_n_status"; fi\nwhile IFS= read -r __pi_n_key; do\ncase "$__pi_n_key" in\n[Nn][Oo][Dd][Ee]_[Oo][Pp][Tt][Ii][Oo][Nn][Ss]|[Nn][Oo][Dd][Ee]_[Pp][Aa][Tt][Hh]|[Bb][Aa][Ss][Hh]_[Ee][Nn][Vv]|[Ee][Nn][Vv]) unset "$__pi_n_key";;\nesac\ndone < <(compgen -e)\n${captureHookPath}${quote(node)} -e ${quote(capture)}`;
+    // MSYS/Git Bash silently truncates a `-c` argument past ~8 KB, so a long
+    // PATH plus activation hook can run only part of the script (or exit 0
+    // without finishing). Carry the script in an environment variable, which
+    // arrives whole or not at all, and eval it from a short bootstrap — the
+    // same transport Pi uses for Windows model commands. The `unset` runs
+    // first so hook children never inherit the script, and stdin stays free.
+    const runner = ': "${PI_N_HOOK_SCRIPT?pi: the activation hook script was not passed in PI_N_HOOK_SCRIPT}"; eval -- "unset PI_N_HOOK_SCRIPT; $PI_N_HOOK_SCRIPT"';
+    const output = spawnSync(launch.shell, ['--noprofile', '--norc', '-c', runner],
+    { cwd: process.cwd(), env: { ...process.env, PI_N_HOOK_SCRIPT: script }, encoding: 'utf8', timeout: 30_000, maxBuffer: 4 * 1024 * 1024, windowsHide: true });
     if (output.error || output.status !== 0) throw new Error('Declared native activation hook failed; no fallback');
     const marker = '\0PI_N_ENV\0';
     const start = output.stdout.lastIndexOf(marker);
@@ -259,9 +276,19 @@ export function applyLaunchBinding(file = process.env.PI_N_LAUNCH_BINDING) {
       if (path !== undefined) environment.PATH = path;
     }
     // A hook cannot change Runtime/Pi identity or install Node bootstrap code.
+    // MSYS/Git Bash also injects its own startup variables into every child
+    // shell; never merge those into the host environment used by MCP servers.
     const identityKey = key => protectedKeys(key) && key.toUpperCase() !== 'PATH';
-    for (const key of Object.keys(process.env)) if (!identityKey(key)) delete process.env[key];
-    for (const [key, value] of Object.entries(environment)) if (!identityKey(key)) process.env[key] = value;
+    const shellStartupKey = process.platform === 'win32'
+      ? /^(?:MSYSTEM(?:_|$)|MINGW_|EXEPATH$|PLINK_PROTOCOL$|ORIGINAL_PATH$|SHLVL$|TERM$|_$|PWD$)/i
+      : undefined;
+    const keepStartup = key => shellStartupKey?.test(key) === true;
+    for (const key of Object.keys(process.env)) {
+      if (!identityKey(key) && !keepStartup(key)) delete process.env[key];
+    }
+    for (const [key, value] of Object.entries(environment)) {
+      if (!identityKey(key) && !keepStartup(key)) process.env[key] = value;
+    }
   }
   // Resolve existing directories and filesystem identity so macOS /var aliases,
   // symlinked environments, case-insensitive volumes and Windows spellings
@@ -305,25 +332,6 @@ const hiddenModelKeys = new Set([
   'VSCODE_INJECTION', 'VSCODE_PYTHON_AUTOACTIVATE_GUARD',
   'TERM_PROGRAM', 'TERM_PROGRAM_VERSION', 'ANTIGRAVITY_CLI_ALIAS',
 ]);
-const dataPathComponent = /[\\/]data(?:[\\/]|$)/i;
-function hasDataPathComponent(value) {
-  if (typeof value !== 'string' || !value || value.includes('\0')) return false;
-  let normalized = value;
-  if (process.platform === 'darwin') {
-    normalized = normalized.replace(/^\/System\/Volumes\/Data(?=\/|$)/i, '')
-      .replace(/^\/Volumes\/[^/]+(?=\/|$)/i, '') || '/';
-  }
-  return dataPathComponent.test(normalized);
-}
-function modelShellScratch(env) {
-  for (const key of ['XDG_CACHE_HOME', 'PI_N_CACHE_DIR']) {
-    const value = env[key];
-    if (typeof value === 'string' && value && !value.includes('\0') && !hasDataPathComponent(value)) {
-      return `${value.replace(/[\\/]+$/, '')}/tmp`;
-    }
-  }
-  return undefined;
-}
 const tempEnvKeys = ['TMPDIR', 'TMP', 'TEMP', 'XDG_RUNTIME_DIR'];
 const tempEnvKeySet = new Set(tempEnvKeys);
 function assignEnv(target, ...sources) {

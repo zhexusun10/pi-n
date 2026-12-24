@@ -170,8 +170,9 @@ export class SteerLog {
     const linked = await this.linked;
     const { native } = this;
     const log = linked ?? this.reservation;
+    if (!log) return;
+    let fallback: string | undefined;
     try {
-      if (!log) return;
       if (replacement !== undefined) {
         await replaceLog(log, replacement);
       } else if (native) {
@@ -191,10 +192,27 @@ export class SteerLog {
       }
       return log.path;
     } catch {
-      await log?.remove();
+      // A transient handoff failure (e.g. a Windows lock on the public name)
+      // must not delete the only complete copy: fall back to a still-complete
+      // original. Only when no replacement was requested — a replacement (e.g.
+      // review-filtered text) must never expose the unfiltered original on
+      // failure. A genuinely failed or incomplete log is dropped.
+      if (replacement === undefined && !this.failed) {
+        if (native && await native.owns()) fallback = native.path;
+        else if (flushed && await log.owns()) {
+          const stats = await lstat(log.path).catch(() => undefined);
+          // Only a complete flushed log is valid evidence; a truncated spill
+          // or a short/aborted stream must stay dropped.
+          if (stats && stats.size > 0 && stats.size === this.bytes) fallback = log.path;
+        }
+      }
+      if (fallback === undefined) await log?.remove();
+      return fallback;
     } finally {
       this.chunks = [];
-      if (native && native.path !== log?.path) await native.remove();
+      // Reclaim the native spill once the public log was published, unless the
+      // spill itself became the fallback evidence (then it is the only copy).
+      if (native && native.path !== log.path && native.path !== fallback) await native.remove();
     }
   }
 }

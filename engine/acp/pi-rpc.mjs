@@ -1,6 +1,7 @@
 import { spawn } from 'node:child_process';
 import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
+import { childClosed, scheduleTermination } from '../process-tree.mjs';
 
 const entry = fileURLToPath(new URL('../entrypoint.mjs', import.meta.url));
 
@@ -41,10 +42,9 @@ export class PiRpc {
       onExit(error);
       child.stdin.end();
     };
-    this.closed = new Promise(resolve => child.once('close', (code, signal) => {
-      fail(new Error(`Piⁿ Direct worker exited (${signal ?? code}). Check the provider logs.`));
-      resolve();
-    }));
+    this.closed = childClosed(child).then(() => {
+      fail(new Error(`Piⁿ Direct worker exited (${child.signalCode ?? child.exitCode}). Check the provider logs.`));
+    });
     child.on('error', fail);
     child.stdin.on('error', fail);
     const lines = createInterface({ input: child.stdout, crlfDelay: Infinity });
@@ -78,9 +78,8 @@ export class PiRpc {
   }
 
   async close() {
-    this.child.stdin.end(); // Pi disposes extensions, MCP processes and running shells on EOF.
-    const kill = setTimeout(() => this.child.kill('SIGKILL'), 4000);
-    await this.closed;
-    clearTimeout(kill);
+    // Pi disposes extensions, MCP processes and running shells on EOF. Reap
+    // the whole tree if it lingers so inherited pipes cannot stall `close`.
+    await scheduleTermination(this.child, this.closed, { graceMs: 4000, hardMs: 9000 });
   }
 }

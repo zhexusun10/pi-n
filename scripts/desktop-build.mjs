@@ -20,6 +20,7 @@ import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { macosDesktopToolchainEnv, toolchainEnv } from './cargo.mjs';
 import { root } from './ensure-deps.mjs';
+import { resolveTauriCliEntry } from './tauri-cli.mjs';
 import { assertTagMatchesVersion, assertVersionsSynced } from './release-version.mjs';
 import { writeSha256File } from './sha256-file.mjs';
 import { signMacosAppBundle } from './desktop-sign-macos.mjs';
@@ -27,6 +28,7 @@ import {
   hostTargetMatches,
   resolveDesktopTarget,
   stageDesktopResources,
+  verifyStagedDesktopResources,
   verifyStagedRuntimeWithNode,
 } from './desktop-stage.mjs';
 import {
@@ -34,7 +36,9 @@ import {
 } from './desktop-updater-manifest.mjs';
 import {
   DEFAULT_WINDOWS_TIMESTAMP_URL,
+  importWindowsPfxCertificate,
   inspectWindowsSigningEnv,
+  parseWindowsSignCommand,
   validateUpdaterSigningEnvironment,
 } from './desktop-signing.mjs';
 
@@ -140,7 +144,7 @@ export function resolveWindowsSigningConfig(env = process.env) {
   if (inspected.mode === 'sign-command') {
     return {
       mode: 'sign-command',
-      signCommand: env.WINDOWS_SIGN_COMMAND.trim(),
+      signCommand: parseWindowsSignCommand(env.WINDOWS_SIGN_COMMAND),
       timestampUrl: inspected.timestampUrl,
     };
   }
@@ -155,6 +159,14 @@ export function resolveWindowsSigningConfig(env = process.env) {
       digestAlgorithm: 'sha256',
       timestampUrl: inspected.timestampUrl || DEFAULT_WINDOWS_TIMESTAMP_URL,
       tsp: true,
+    };
+  }
+  if (inspected.mode === 'pfx') {
+    return {
+      mode: 'pfx',
+      certificate: env.WINDOWS_CERTIFICATE.replace(/\s+/g, ''),
+      password: env.WINDOWS_CERTIFICATE_PASSWORD,
+      timestampUrl: inspected.timestampUrl,
     };
   }
   return null;
@@ -183,6 +195,9 @@ export function buildTauriConfigOverride({ pubkey = null, windowsSigning = null 
     };
   }
   if (windowsSigning) {
+    if (windowsSigning.mode === 'pfx') {
+      throw new Error('Windows PFX signing must be imported into a certificate thumbprint before building the Tauri config.');
+    }
     if (windowsSigning.mode === 'sign-command') {
       override.bundle.windows = {
         signCommand: windowsSigning.signCommand,
@@ -246,17 +261,7 @@ export function desktopArtifactNames(target, version) {
 }
 
 function tauriCliEntry(installationRoot = root) {
-  const jsEntry = join(installationRoot, 'node_modules', '@tauri-apps', 'cli', 'tauri.js');
-  if (existsSync(jsEntry)) {
-    return { command: process.execPath, prefixArgs: [jsEntry] };
-  }
-  const binEntry = join(
-    installationRoot,
-    'node_modules',
-    '.bin',
-    process.platform === 'win32' ? 'tauri.cmd' : 'tauri',
-  );
-  return { command: binEntry, prefixArgs: [] };
+  return resolveTauriCliEntry(installationRoot);
 }
 
 function runTauriCli(args, { env, cwd = root } = {}) {
@@ -265,7 +270,6 @@ function runTauriCli(args, { env, cwd = root } = {}) {
     cwd,
     env,
     stdio: 'inherit',
-    shell: process.platform === 'win32' && /\.cmd$/i.test(command),
   });
 }
 
@@ -498,13 +502,17 @@ function signUpdaterArtifact(artifactPath, version, baseEnv, pubkey) {
   return sigPath;
 }
 
-function locateWindowsNsisInstaller(nsisDir, expectedName) {
+export function locateWindowsNsisInstaller(nsisDir, expectedName, version) {
   const exact = join(nsisDir, expectedName);
   if (existsSync(exact)) return exact;
   if (!existsSync(nsisDir)) {
     throw new Error(`Windows NSIS bundle directory does not exist: ${nsisDir}`);
   }
-  const candidates = readdirSync(nsisDir).filter(name => name.toLowerCase().endsWith('.exe'));
+  // Tauri names the raw bundle after productName (e.g. Pi^n_2.8.9_x64-setup.exe).
+  // Narrow the fallback to this version's setup suffix so stale installers
+  // from earlier builds are never mistaken for this build's output.
+  const suffix = `_${version}_x64-setup.exe`.toLowerCase();
+  const candidates = readdirSync(nsisDir).filter(name => name.toLowerCase().endsWith(suffix));
   if (candidates.length === 1) {
     return join(nsisDir, candidates[0]);
   }
@@ -595,7 +603,7 @@ export async function buildDesktopBundle({
     // Tauri's `--config` override below.
     buildEnv.PI_N_UPDATER_PUBKEY = updaterSigning.pubkey;
   }
-  const windowsSigning = target.platform === 'win32' ? resolveWindowsSigningConfig(baseEnv) : null;
+  let windowsSigning = target.platform === 'win32' ? resolveWindowsSigningConfig(baseEnv) : null;
   const names = desktopArtifactNames(target, version);
 
   if (updaterSigningEnabled) {
@@ -615,19 +623,34 @@ export async function buildDesktopBundle({
       explicitNodeBinary,
       env: buildEnv,
     });
+  } else {
+    verifyStagedDesktopResources(target, version);
   }
 
-  const tauriConfigOverrideObj = buildTauriConfigOverride({
-    pubkey: updaterSigning.pubkey,
-    windowsSigning,
-  });
   const configTempDir = mkdtempSync(join(tmpdir(), 'pi-n-tauri-config-'));
   const tauriConfigOverridePath = join(configTempDir, 'tauri.override.json');
-  writeFileSync(tauriConfigOverridePath, `${JSON.stringify(tauriConfigOverrideObj, null, 2)}\n`, {
-    mode: 0o600,
-  });
+  let windowsSigningCleanup = () => {};
 
   try {
+    if (windowsSigning?.mode === 'pfx') {
+      const imported = importWindowsPfxCertificate(windowsSigning, baseEnv);
+      windowsSigningCleanup = imported.cleanup;
+      windowsSigning = {
+        mode: 'thumbprint',
+        certificateThumbprint: imported.thumbprint,
+        thumbprintPreview: `${imported.thumbprint.slice(0, 8)}...${imported.thumbprint.slice(-4)}`,
+        digestAlgorithm: 'sha256',
+        timestampUrl: windowsSigning.timestampUrl || DEFAULT_WINDOWS_TIMESTAMP_URL,
+        tsp: true,
+      };
+    }
+    const tauriConfigOverrideObj = buildTauriConfigOverride({
+      pubkey: updaterSigning.pubkey,
+      windowsSigning,
+    });
+    writeFileSync(tauriConfigOverridePath, `${JSON.stringify(tauriConfigOverrideObj, null, 2)}\n`, {
+      mode: 0o600,
+    });
     if (target.platform === 'darwin') {
       // Build Pi^n.app first without Tauri's raw codesign pass, then apply
       // inside-out nested Mach-O signing (Node, pi-n, native addons), optional
@@ -717,11 +740,20 @@ export async function buildDesktopBundle({
     if (!hostTargetMatches(target)) {
       args.push('--target', target.rustTriple);
     }
-    console.log(`[desktop:build] Building Windows NSIS installer for ${target.id}...`);
-    runTauriCli(args, { cwd: root, env: buildEnv });
     const bundleDir = tauriTargetBundleDir(target, buildEnv);
     const nsisDir = join(bundleDir, 'nsis');
-    const installerPath = locateWindowsNsisInstaller(nsisDir, names.installerName);
+    // Remove stale installers/signatures so a previous version's bundle cannot
+    // be mistaken for this build's output.
+    if (existsSync(nsisDir)) {
+      for (const name of readdirSync(nsisDir)) {
+        if (/\.(exe|sig)$/i.test(name)) rmSync(join(nsisDir, name), { force: true });
+      }
+    }
+    console.log(`[desktop:build] Building Windows NSIS installer for ${target.id}...`);
+    runTauriCli(args, { cwd: root, env: buildEnv });
+    const productName = JSON.parse(readFileSync(join(root, 'src-tauri', 'tauri.conf.json'), 'utf8')).productName || 'Pi^n';
+    const rawInstallerName = `${productName}_${version}_x64-setup.exe`;
+    const installerPath = locateWindowsNsisInstaller(nsisDir, rawInstallerName, version);
     console.log(`[desktop:build] Built Windows NSIS installer at ${installerPath} (${formatFileSizeMb(installerPath)})`);
 
     let updaterPath = null;
@@ -749,6 +781,7 @@ export async function buildDesktopBundle({
     };
   } finally {
     rmSync(configTempDir, { recursive: true, force: true });
+    windowsSigningCleanup();
   }
 }
 

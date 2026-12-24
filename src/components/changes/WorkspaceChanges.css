@@ -315,29 +315,27 @@
   color: var(--text-tertiary);
 }
 
-.changed-file-status {
+.changed-file-icon {
   display: inline-flex;
   align-items: center;
   justify-content: center;
   flex-shrink: 0;
-  width: 14px;
-  font-family: var(--font-mono);
-  font-size: 11px;
-  font-weight: 600;
+  width: 15px;
+  height: 15px;
+  color: var(--text-tertiary);
   line-height: 1;
 }
 
-.changed-file-item[data-status="modified"] .changed-file-status {
-  color: var(--status-warning-text);
+.changed-file-type-icon {
+  display: inline-flex;
+  width: 15px;
+  height: 15px;
 }
-.changed-file-item[data-status="added"] .changed-file-status {
-  color: var(--status-success-strong);
-}
-.changed-file-item[data-status="deleted"] .changed-file-status {
-  color: var(--status-danger-strong);
-}
-.changed-file-item[data-status="renamed"] .changed-file-status {
-  color: var(--graph-edge-feedback-text);
+
+.changed-file-type-icon > svg {
+  display: block;
+  width: 100%;
+  height: 100%;
 }
 
 .changed-file-path-group {
@@ -463,6 +461,55 @@
 
 .changed-file-diff-message.is-error {
   color: var(--status-danger-strong);
+}
+
+.changed-file-image-preview {
+  padding: 4px 8px 6px 24px;
+  min-width: 0;
+}
+
+.changed-file-image-preview.is-loading,
+.changed-file-image-preview.is-error {
+  display: flex;
+  align-items: center;
+  padding: 6px 12px 6px 24px;
+  font-size: 11.5px;
+  color: var(--text-tertiary);
+}
+
+.changed-file-image-preview-btn {
+  display: block;
+  max-width: 100%;
+  padding: 0;
+  border: var(--border-width) solid var(--border-default);
+  border-radius: var(--radius-compact);
+  background: var(--bg-canvas);
+  cursor: zoom-in;
+  overflow: hidden;
+}
+
+.changed-file-image-preview-btn:hover {
+  border-color: var(--border-hover);
+}
+
+.changed-file-image-preview-btn:focus-visible {
+  outline: 2px solid var(--border-hover);
+  outline-offset: 1px;
+}
+
+.changed-file-image-preview-btn > img {
+  display: block;
+  max-width: 100%;
+  max-height: 280px;
+  object-fit: contain;
+}
+
+.changes-pane-image-preview {
+  padding: 10px 12px 0;
+}
+
+.changes-pane-image-preview .changed-file-image-preview {
+  padding: 0;
 }
 
 .changed-file-diff-retry {

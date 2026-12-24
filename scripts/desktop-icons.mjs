@@ -15,6 +15,7 @@ import {
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { resolveTauriCliEntry } from './tauri-cli.mjs';
 
 export const root = fileURLToPath(new URL('../', import.meta.url));
 export const WEB_ICON_SOURCE = join(root, 'assets', 'icon-dots.svg');
@@ -85,23 +86,6 @@ export function buildDesktopIconSvg(webSvgSource) {
   ].join('\n');
 }
 
-function resolveTauriCliEntry(installationRoot = root) {
-  const jsEntry = join(installationRoot, 'node_modules', '@tauri-apps', 'cli', 'tauri.js');
-  if (existsSync(jsEntry)) {
-    return { command: process.execPath, prefixArgs: [jsEntry] };
-  }
-  const binEntry = join(
-    installationRoot,
-    'node_modules',
-    '.bin',
-    process.platform === 'win32' ? 'tauri.cmd' : 'tauri',
-  );
-  if (existsSync(binEntry)) {
-    return { command: binEntry, prefixArgs: [] };
-  }
-  throw new Error('Could not locate @tauri-apps/cli. Run `npm ci` before regenerating icons.');
-}
-
 export function generateDesktopIcons({
   sourceSvgPath = WEB_ICON_SOURCE,
   outputDir = TAURI_ICONS_DIR,
@@ -124,7 +108,6 @@ export function generateDesktopIcons({
       {
         cwd: installationRoot,
         encoding: 'utf8',
-        shell: process.platform === 'win32' && /\.cmd$/i.test(command),
       },
     );
 

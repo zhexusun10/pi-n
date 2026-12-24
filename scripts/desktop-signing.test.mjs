@@ -314,7 +314,7 @@ test('separates and reports optional macOS Developer ID/notarization and Windows
   assert.equal(cfgThumb.bundle.windows.tsp, true);
 
   const cfgCmd = buildTauriConfigOverride({ pubkey: 'PUBKEY_B64', windowsSigning: winCmd });
-  assert.equal(cfgCmd.bundle.windows.signCommand, 'trusted-signing-cli sign "%1"');
+  assert.deepEqual(cfgCmd.bundle.windows.signCommand, { cmd: 'trusted-signing-cli', args: ['sign', '%1'] });
 
   // Secret sanitization strips Windows certificate secrets alongside updater & Apple secrets.
   const clean = sanitizedBuildEnv({

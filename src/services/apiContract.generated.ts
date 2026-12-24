@@ -68,6 +68,7 @@ export const COMMAND_POLICIES = {
   "get_file_diff": {"":{"read":true,"bounded":true,"mutatesSnapshot":false}},
   "get_local_file_changes": {"":{"read":true,"bounded":true,"mutatesSnapshot":false}},
   "get_local_file_diff": {"":{"read":true,"bounded":true,"mutatesSnapshot":false}},
+  "get_local_file_image": {"":{"read":true,"bounded":true,"mutatesSnapshot":false}},
   "get_merger_prompt": {"":{"read":true,"bounded":true,"mutatesSnapshot":false}},
   "get_planning": {"":{"read":true,"bounded":true,"mutatesSnapshot":false}},
   "get_planning_output": {"":{"read":true,"bounded":true,"mutatesSnapshot":false}},

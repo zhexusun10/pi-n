@@ -6,6 +6,7 @@ import { root } from '../../scripts/pi-baseline.mjs';
 import { resolveAgentDir } from '../agent-dir.mjs';
 import { openAcpTranscriptWriter } from '../pi-history-compat.ts';
 import { cleanEnvironment } from './pi-rpc.mjs';
+import { childClosed, killProcessTree } from '../process-tree.mjs';
 
 function executable() {
   const name = process.platform === 'win32' ? 'pi-n.exe' : 'pi-n';
@@ -46,14 +47,26 @@ export async function runCompile(session, input, turn, trustProject) {
   }
   const child = spawn(binary, ['--acp-compile'], { cwd: root, windowsHide: true, stdio: ['pipe', 'pipe', 'inherit'],
     env: { ...env, PWD: root, PI_N_INSTALLATION_ROOT: root, PI_N_TRUSTED_NODE: process.execPath, PI_N_DATA_DIR: data } });
-  let failure, history, complete = false, deadline;
-  const closed = new Promise(resolve => child.once('close', resolve));
+  let failure, history, complete = false, deadline, hardDeadline, releaseClosed;
+  const closed = childClosed(child);
+  const boundedClosed = Promise.race([
+    closed,
+    new Promise(resolve => { releaseClosed = resolve; }),
+  ]);
   child.once('error', error => { failure = error; });
   child.stdin.on('error', error => { failure ??= error; });
   const cancel = () => {
     if (deadline) return;
     child.stdin.end(); // Rust stops this Run, including any active review and nodes.
-    deadline = setTimeout(() => child.kill('SIGKILL'), 12000);
+    deadline = setTimeout(() => killProcessTree(child.pid), 12000);
+    hardDeadline = setTimeout(() => {
+      killProcessTree(child.pid);
+      child.stdout?.destroy();
+      child.stderr?.destroy();
+      releaseClosed(null);
+    }, 17000);
+    deadline.unref?.();
+    hardDeadline.unref?.();
   };
   const signal = turn.cancellation.signal;
   signal.addEventListener('abort', cancel, { once: true });
@@ -75,13 +88,14 @@ export async function runCompile(session, input, turn, trustProject) {
       }
       for (const update of turn.updates(cwd, event)) await session.update(update);
     }
-    const code = await closed;
+    const code = await boundedClosed;
     if (failure) throw failure;
     if (code !== 0 || !complete || !history) throw new Error('Piⁿ Compile runtime exited before completion. Check the native runtime version.');
   } finally {
     signal.removeEventListener('abort', cancel);
     if (!complete) cancel();
-    await closed;
+    await boundedClosed;
     clearTimeout(deadline);
+    clearTimeout(hardDeadline);
   }
 }

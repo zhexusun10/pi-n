@@ -135,7 +135,7 @@ export function loadDevEnvironment(installationRoot, base = process.env) {
   const env = Object.create(null);
   const keys = new Set();
   const launcherKeys = new Set(['PI_N_PORT', 'PI_N_FRONTEND_PORT', 'PI_N_FORCE_BUILD', 'PI_N_BACKEND_BIN',
-    'PI_N_DEV_LAZY_PRIMARY', 'PI_N_DEV_HIDE_BACKEND_URL', 'PI_N_DESKTOP_DEV', 'USERPROFILE']);
+    'PI_N_INSTALLATION_ROOT', 'PI_N_DEV_LAZY_PRIMARY', 'PI_N_DEV_HIDE_BACKEND_URL', 'PI_N_DESKTOP_DEV', 'USERPROFILE']);
   const setIfMissing = (name, value) => {
     const windows = process.platform === 'win32';
     const key = windows ? name.toUpperCase() : name;
@@ -327,7 +327,11 @@ export async function runDev({
   return handle;
 }
 
-if (process.argv[1] === fileURLToPath(import.meta.url)) {
+const cliPath = value => {
+  const resolvedPath = resolve(value);
+  return process.platform === 'win32' ? resolvedPath.toLowerCase() : resolvedPath;
+};
+if (process.argv[1] && cliPath(process.argv[1]) === cliPath(fileURLToPath(import.meta.url))) {
   const dev = await runDev();
   process.exitCode = await dev.completed;
 }

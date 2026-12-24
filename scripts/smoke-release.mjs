@@ -37,17 +37,15 @@ const stopProcess = async process_ => {
   } else {
     try { process_.kill('SIGTERM'); }
     catch { return; }
-    // Keep a bounded escalation for a backend that ignores SIGTERM. The timer
-    // must survive until the process actually exits.
-    const timer = setTimeout(() => {
-      try { process_.kill('SIGKILL'); } catch {}
-    }, 5000);
-    timer.unref();
-    await exited;
-    clearTimeout(timer);
-    return;
   }
+  // Keep a bounded escalation for a process that ignores termination. The timer
+  // must survive until the process actually exits.
+  const timer = setTimeout(() => {
+    try { process_.kill('SIGKILL'); } catch {}
+  }, 5000);
+  timer.unref();
   await exited;
+  clearTimeout(timer);
 };
 const run = (script, args = [], options = {}) => execFileSync(process.execPath, [join(installation, script), ...args], {
   cwd: directory, env, encoding: 'utf8', timeout: 180000, maxBuffer: 8 * 1024 * 1024, ...options,

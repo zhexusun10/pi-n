@@ -1,9 +1,10 @@
 import { randomUUID } from "node:crypto";
-import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { readModelVisibility, saveModelVisibility } from './model-visibility.mjs';
 import { modelContextWindow } from './model-context.mjs';
 import { KNOWN_PROVIDER_ENV_VARS, resolveAgentDir } from './agent-dir.mjs';
+import { renameWithRetry } from './path-identity.mjs';
 
 // Credentials are emitted verbatim as HTTP header values. Non-ASCII input can
 // only fail inside the provider client, after Pi has already stored it.
@@ -29,8 +30,8 @@ function saveDisabledProviders(set) {
   try {
     mkdirSync(dirname(target), { recursive: true, mode: 0o700 });
     writeFileSync(temporary, JSON.stringify([...set], null, 2), { encoding: "utf8", mode: 0o600 });
-    renameSync(temporary, target);
-  } catch {} finally {
+    renameWithRetry(temporary, target);
+  } finally {
     try { rmSync(temporary, { force: true }); } catch {}
   }
 }

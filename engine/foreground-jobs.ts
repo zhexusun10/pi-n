@@ -1,6 +1,6 @@
 import { randomBytes } from 'node:crypto';
 import { addAbortListener } from 'node:events';
-import { open, unlink, writeFile, type FileHandle } from 'node:fs/promises';
+import { lstat, open, unlink, writeFile, type FileHandle } from 'node:fs/promises';
 import { stripVTControlCharacters } from 'node:util';
 import type { ScriptJob, ScriptResult } from './codemode-background.ts';
 import type { AgentToolResult } from './pi-compat.ts';
@@ -323,8 +323,22 @@ export class ForegroundJobs {
               } else if (!await reservation.owns()) log = undefined;
             }
           } catch {
-            await reservation?.remove();
-            log = undefined;
+            // A failed handoff (e.g. a Windows lock on the public name) must
+            // not delete the only complete copy. Prefer the native spill, then
+            // a reservation that still owns its content; release an empty
+            // placeholder otherwise. Never fall back to the unfiltered original
+            // when a replacement (review-filtered text) was requested.
+            if (!changed && spill && await spill.owns()) {
+              await reservation?.remove();
+              log = spill.path;
+              spill = undefined;
+            } else if (!changed && reservation && await reservation.owns()
+                && (await lstat(reservation.path).catch(() => undefined))?.size) {
+              log = reservation.path;
+            } else {
+              await reservation?.remove();
+              log = undefined;
+            }
           }
 
           deliver = await this.prepareDelivery(id, controller.signal, !!call.script, decision, display, log);

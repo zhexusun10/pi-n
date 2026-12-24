@@ -1,10 +1,11 @@
 // Explicit user action only. Never read T3's settings from discovery, ACP
 // startup or the resources poll. Only a status and instance ID cross IPC.
 import { randomUUID } from 'node:crypto';
-import { linkSync, lstatSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { linkSync, lstatSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, isAbsolute, join } from 'node:path';
 import { entrypoint, readAcpSettings, t3Config } from './settings.mjs';
+import { renameWithRetry, samePath } from '../path-identity.mjs';
 
 const object = value => value !== null && typeof value === 'object' && !Array.isArray(value);
 const stat = path => lstatSync(path, { throwIfNoEntry: false });
@@ -16,8 +17,9 @@ function sameProvider(instance, target) {
   const args = commandArgs.at(-1) === '--trust-project' ? commandArgs.slice(0, -1) : commandArgs;
   // Respect a manually chosen ID, environment, permissions, color and disabled
   // state. Older desktop builds used the bundled Node and two arguments.
-  if (!args.length) return !target.commandArgs.length && commandPath === target.commandPath;
-  return args.length === 2 && args[0] === entrypoint && args[1] === 'acp' && /^node(?:\.exe)?$/i.test(basename(commandPath));
+  if (!args.length) return !target.commandArgs.length && samePath(commandPath, target.commandPath);
+  return args.length === 2 && typeof args[0] === 'string' && samePath(args[0], entrypoint)
+    && args[1] === 'acp' && /^node(?:\.exe)?$/i.test(basename(commandPath));
 }
 
 function snapshot(path) {
@@ -83,7 +85,7 @@ export function addToT3() {
       writeFileSync(temporary, updated, { flag: 'wx', mode: 0o600, flush: true });
       if (original) {
         if (!snapshot(path)?.equals(original)) return { status: 'changed' };
-        renameSync(temporary, path);
+        renameWithRetry(temporary, path);
       } else {
         linkSync(temporary, path);
       }

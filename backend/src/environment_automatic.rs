@@ -4,11 +4,7 @@ use crate::{
     environment::{self, EnvironmentConfig, LaunchConfig},
     native, workspace,
 };
-use std::{
-    collections::BTreeMap,
-    path::{Path, PathBuf},
-    process::Command,
-};
+use std::{collections::BTreeMap, path::Path};
 fn text(path: &Path) -> String {
     native::host_path(path).to_string_lossy().replace('\\', "/")
 }
@@ -56,23 +52,7 @@ pub(crate) fn resolve(
     if workspace::scope_contains(&git, &source) {
         return Err("Trusted Git must be outside the business project".into());
     }
-    let shell = if cfg!(windows) {
-        let mut command = Command::new(&git);
-        command.arg("--exec-path").env_clear();
-        for key in ["SystemRoot", "WINDIR"] {
-            if let Some(value) = std::env::var_os(key) {
-                command.env(key, value);
-            }
-        }
-        let output = environment::controlled_output(command)?;
-        let path = PathBuf::from(String::from_utf8(output).map_err(|e| e.to_string())?.trim());
-        path.ancestors()
-            .nth(3)
-            .ok_or("Invalid native Git installation")?
-            .join("bin/bash.exe")
-    } else {
-        PathBuf::from("/bin/bash")
-    };
+    let shell = native::trusted_git_bash()?;
     if !shell.is_file() {
         return Err("Native bootstrap Bash is unavailable; no substitute".into());
     }
@@ -224,7 +204,7 @@ console.log(JSON.stringify({node:probe(process.execPath,['-p','JSON.stringify(pr
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::fs;
+    use std::{fs, path::PathBuf};
     fn project() -> tempfile::TempDir {
         let temp = tempfile::tempdir().unwrap();
         git2::Repository::init(temp.path()).unwrap();

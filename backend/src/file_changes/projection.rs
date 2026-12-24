@@ -68,6 +68,14 @@ pub fn filter_display_ignored(summary: FileChangeSummary, state: &Snapshot) -> F
 /// Match the sidebar before paging: pin the main README and CHANGELOG,
 /// then their nested or localized versions, then other Markdown files.
 pub(super) fn document_priority(path: &str) -> u8 {
+    // Dotfiles and dot-directories such as .gitignore or .github rank ahead
+    // of CHANGELOG.md because they usually configure the checkout itself.
+    if path
+        .split('/')
+        .any(|part| part.len() > 1 && part.starts_with('.'))
+    {
+        return 1;
+    }
     let name = path.rsplit('/').next().unwrap_or(path);
     let (stem, ext) = name.rsplit_once('.').unwrap_or((name, ""));
     if stem != name
@@ -75,18 +83,18 @@ pub(super) fn document_priority(path: &str) -> u8 {
             .iter()
             .any(|e| ext.eq_ignore_ascii_case(e))
     {
-        return 5;
+        return 6;
     }
     let base = stem.split('.').next().unwrap_or(stem);
-    let offset = if path != name || base != stem { 2 } else { 0 };
+    let variant = path != name || base != stem;
     if base.eq_ignore_ascii_case("readme") {
-        offset
+        if variant { 3 } else { 0 }
     } else if base.eq_ignore_ascii_case("changelog") {
-        offset + 1
+        if variant { 4 } else { 2 }
     } else if stem != name {
-        4
-    } else {
         5
+    } else {
+        6
     }
 }
 
@@ -194,6 +202,7 @@ fn run_reviews_prioritize_documents_before_the_page_cutoff() {
         "docs/guide.mdx",
         "z.markdown",
         "README.MD",
+        ".gitignore",
         "CHANGELOG.md",
     ]
     .map(|path| super::path_change_item(path.into(), None, "modified", "", ""));
@@ -204,6 +213,7 @@ fn run_reviews_prioritize_documents_before_the_page_cutoff() {
         files.map(|item| item.path),
         [
             "README.MD",
+            ".gitignore",
             "CHANGELOG.md",
             "docs/guide.mdx",
             "z.markdown",

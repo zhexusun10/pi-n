@@ -1,3 +1,4 @@
+import { isWindowsPlatform } from "./desktopPlatform";
 import type { FileChangeItem, FileChangeStatus, TranscriptItem } from "../types";
 
 type FileToolKind = "read" | "write" | "edit" | "bash";
@@ -79,12 +80,13 @@ export function observedFileActivityPath(item: TranscriptItem): string | undefin
 }
 
 export function fileActivityPathKey(item: TranscriptItem): string | undefined {
-  const observed = observedFileActivityPath(item);
-  if (observed !== undefined) return observed;
-  const path = item.args?.path;
-  // Legacy display arguments lack workspace identity. Use only a lexical key
-  // and leave backend-normalized paths exactly as supplied.
-  return typeof path === "string" ? path.replace(/\\/g, "/").replace(/^(?:\.\/)+/, "") || undefined : undefined;
+  const path = observedFileActivityPath(item) ?? item.args?.path;
+  // Grouping is a visual summary: fold separators everywhere and case only on
+  // Windows, where the filesystem aliases src\Foo.ts and src/foo.ts.
+  if (typeof path !== "string") return undefined;
+  const key = path.replace(/\\/g, "/").replace(/^(?:\.\/)+/, "");
+  if (!key) return undefined;
+  return isWindowsPlatform() ? key.toLowerCase() : key;
 }
 
 export function isConfirmedFileCreation(item: TranscriptItem): boolean {

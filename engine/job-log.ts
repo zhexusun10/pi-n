@@ -68,7 +68,22 @@ function stagingPath(path: string) {
 // write or cross-volume copy. Never reopen the public name for writing.
 async function publish(staged: string, target: TrackedLog) {
   if (!await target.owns()) throw new Error('Output log replaced');
-  await rename(staged, target.path);
+  await renameRetried(staged, target.path);
+}
+
+// Windows antivirus or an external reader (Get-Content -Wait, an editor without
+// FILE_SHARE_DELETE) can briefly lock the public name. Retry transient sharing
+// errors instead of failing the handoff and discarding complete evidence.
+const RETRYABLE_RENAME = new Set(['EPERM', 'EACCES', 'EBUSY']);
+async function renameRetried(from: string, to: string) {
+  for (let attempt = 0; ; attempt++) {
+    try { await rename(from, to); return; }
+    catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (!code || !RETRYABLE_RENAME.has(code) || attempt >= 5) throw error;
+      await new Promise(resolve => setTimeout(resolve, 20 * (attempt + 1)));
+    }
+  }
 }
 
 export async function replaceLog(target: TrackedLog, text: string | Buffer) {

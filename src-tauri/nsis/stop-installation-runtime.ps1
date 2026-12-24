@@ -12,11 +12,18 @@ function Stop-PiNInstallationRuntime {
     param(
         [Parameter(Mandatory = $true)]
         [string] $InstallDirectory,
-        [object[]] $Processes = @([System.Diagnostics.Process]::GetProcessesByName('pi-n'))
+        [object[]] $Processes = ([System.Diagnostics.Process]::GetProcessesByName('pi-n') +
+            [System.Diagnostics.Process]::GetProcessesByName('pi-n-acp') +
+            [System.Diagnostics.Process]::GetProcessesByName('node'))
     )
 
-    $expectedPath = [System.IO.Path]::GetFullPath(
-        [System.IO.Path]::Combine($InstallDirectory, 'runtime', 'pi-n.exe')
+    # Only this installation's bundled executables, matched by exact path: the
+    # backend, the ACP adapter and the bundled Node. Never touch another Pi^n
+    # installation, the desktop GUI, or a system/user Node on PATH.
+    $expectedPaths = @(
+        [System.IO.Path]::GetFullPath([System.IO.Path]::Combine($InstallDirectory, 'runtime', 'pi-n.exe')),
+        [System.IO.Path]::GetFullPath([System.IO.Path]::Combine($InstallDirectory, 'runtime', 'pi-n-acp.exe')),
+        [System.IO.Path]::GetFullPath([System.IO.Path]::Combine($InstallDirectory, 'node', 'node.exe'))
     )
     foreach ($process in $Processes) {
         try {
@@ -39,7 +46,14 @@ function Stop-PiNInstallationRuntime {
                 continue
             }
             $actualPath = [System.IO.Path]::GetFullPath($details.ExecutablePath)
-            if (-not [string]::Equals($actualPath, $expectedPath, [System.StringComparison]::OrdinalIgnoreCase)) {
+            $isOurs = $false
+            foreach ($expectedPath in $expectedPaths) {
+                if ([string]::Equals($actualPath, $expectedPath, [System.StringComparison]::OrdinalIgnoreCase)) {
+                    $isOurs = $true
+                    break
+                }
+            }
+            if (-not $isOurs) {
                 continue
             }
 

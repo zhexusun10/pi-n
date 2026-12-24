@@ -1,9 +1,9 @@
 // Discover resources without loading extension code or changing the user's Pi config.
-import { readFileSync, existsSync, mkdirSync, writeFileSync, renameSync, rmSync } from 'node:fs';
+import { readFileSync, existsSync, mkdirSync, writeFileSync, rmSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import { homedir } from 'node:os';
 import { basename, dirname, join, relative, resolve } from 'node:path';
-import { isCaseInsensitive, pathKey, toHostInput } from './path-identity.mjs';
+import { isCaseInsensitive, pathKey, renameWithRetry, toHostInput } from './path-identity.mjs';
 import { fileURLToPath } from 'node:url';
 import { discoveryExtensions, type CodeMode } from './codemode-discovery.ts';
 import { bundledGoalRail } from './goal.ts';
@@ -191,7 +191,7 @@ function writeExtensionState(directory: string, persisted: ExtensionState) {
   const temporary = `${target}.${randomUUID()}.tmp`;
   try {
     writeFileSync(temporary, JSON.stringify(persisted, null, 2), { mode: 0o600 });
-    renameSync(temporary, target);
+    renameWithRetry(temporary, target);
   } finally {
     try { rmSync(temporary, { force: true }); } catch {}
   }

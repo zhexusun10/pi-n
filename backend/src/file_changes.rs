@@ -247,7 +247,7 @@ struct FileChangesCache {
     /// Verified bash rows of settled executions, applied over their log rows on
     /// every read and save. A settled execution's bash claims are checked once;
     /// later commits or unrelated edits must not change its recorded history.
-    frozen: RunEntries<Vec<FileChangeItem>>,
+    frozen: RunEntries<bash_verify::FrozenRows>,
     /// Live incremental parse state for streaming execution logs.
     live: RunEntries<LiveEntry>,
     /// Same, for streaming Planner turns (writes before any node runs).
@@ -300,7 +300,7 @@ impl FileChangesCache {
             return Some(report.summary.clone());
         }
         let fallback = self.log_changes.get(key).map(|log| match self.frozen.get(key) {
-            Some(rows) => bash_verify::apply_frozen(log, rows),
+            Some(frozen) => bash_verify::apply_frozen(log, &frozen.rows, frozen.fold),
             None => log.clone(),
         });
         match (snapshot, fallback) {
@@ -1309,12 +1309,31 @@ fn merge_candidate_item(existing: &mut FileChangeItem, incoming: FileChangeItem)
 }
 
 fn merge_file_item_into(map: &mut BTreeMap<String, FileChangeItem>, incoming: FileChangeItem) {
+    merge_file_item_into_folded(map, incoming, false);
+}
+
+/// Merge `incoming` into `map`. When `fold` is set (case-insensitive volumes),
+/// path keys are case-folded so a bash lead spelling and Git's canonical
+/// spelling share one row; the stored item keeps its display spelling.
+pub(super) fn merge_file_item_into_folded(
+    map: &mut BTreeMap<String, FileChangeItem>,
+    incoming: FileChangeItem,
+    fold: bool,
+) {
+    let key = |path: &str| {
+        if fold {
+            crate::path_identity::fold_relative_path(path, true)
+        } else {
+            path.to_owned()
+        }
+    };
     if let Some(old_path) = &incoming.old_path {
         if incoming.status == "renamed" {
-            map.remove(old_path);
+            map.remove(&key(old_path));
         }
     }
-    if let Some(existing) = map.get_mut(&incoming.path) {
+    let incoming_key = key(&incoming.path);
+    if let Some(existing) = map.get_mut(&incoming_key) {
         if is_candidate(&incoming) || is_candidate(existing) {
             merge_candidate_item(existing, incoming);
             return;
@@ -1367,7 +1386,7 @@ fn merge_file_item_into(map: &mut BTreeMap<String, FileChangeItem>, incoming: Fi
             }
         }
     } else {
-        map.insert(incoming.path.clone(), incoming);
+        map.insert(incoming_key, incoming);
     }
 }
 
@@ -2587,11 +2606,17 @@ pub(crate) fn record_execution_start(run_id: &str, execution: &Execution, reposi
     }
 }
 
+fn default_direct_fold() -> bool {
+    cfg!(windows)
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(untagged)]
 enum DirectBaseline {
     Captured {
         head: String,
+        #[serde(default = "default_direct_fold")]
+        fold: bool,
         dirty: Option<HashSet<String>>,
     },
     Legacy(String),
@@ -2607,11 +2632,15 @@ impl DirectBaseline {
     fn can_verify(&self, path: &str) -> bool {
         match self {
             Self::Captured {
-                dirty: Some(dirty), ..
+                fold,
+                dirty: Some(dirty),
+                ..
             } => !Path::new(path)
                 .ancestors()
                 .filter_map(Path::to_str)
-                .any(|ancestor| dirty.contains(ancestor)),
+                .any(|ancestor| {
+                    dirty.contains(&crate::path_identity::fold_relative_path(ancestor, *fold))
+                }),
             Self::Captured { dirty: None, .. } => false,
             Self::Legacy(_) => true,
         }

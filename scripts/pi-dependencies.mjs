@@ -224,7 +224,15 @@ export function installPiDependencies(root, runNpm) {
   execFileSync(process.execPath, [join(root, 'scripts/npm-audit.mjs'), '--prefix', profile, '--audit-level', 'moderate'], { stdio: 'inherit' });
   const source = join(root, 'pi');
   const modules = join(source, 'node_modules');
-  rmSync(modules, { recursive: true, force: true });
+  try {
+    // Native .node DLLs are commonly held by Defender or a running agent.
+    rmSync(modules, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
+  } catch (error) {
+    if (['EBUSY', 'EPERM', 'EACCES'].includes(error.code)) {
+      throw new Error(`Cannot replace pi/node_modules because a file is in use (${error.code}). Close running Piⁿ agents or editors holding native modules, then retry. ${error.message}`);
+    }
+    throw error;
+  }
   cpSync(join(profile, 'node_modules'), modules, {
     recursive: true, dereference: process.platform === 'win32',
     verbatimSymlinks: process.platform !== 'win32',
@@ -232,7 +240,7 @@ export function installPiDependencies(root, runNpm) {
   });
   for (const directory of corePackages) {
     const workspace = join(source, 'packages', directory);
-    rmSync(join(workspace, 'node_modules'), { recursive: true, force: true });
+    rmSync(join(workspace, 'node_modules'), { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
     const target = join(modules, json(join(workspace, 'package.json')).name);
     mkdirSync(dirname(target), { recursive: true });
     symlinkSync(process.platform === 'win32' ? workspace : relative(dirname(target), workspace), target, process.platform === 'win32' ? 'junction' : 'dir');

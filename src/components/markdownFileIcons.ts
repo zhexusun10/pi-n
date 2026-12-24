@@ -5,8 +5,8 @@ function loadIcons() {
     "./{file,typescript,javascript,react_ts,react,vue,svelte,astro,html,css,sass,less}.svg",
     "./{rust,go,python,jupyter,ruby,php,java,kotlin,swift,c,h,cpp,hpp,csharp}.svg",
     "./{objective-c,objective-cpp,dart,scala,lua,r,console,powershell,json,yaml,toml_light}.svg",
-    "./{xml,database,graphql,proto,table,markdown,mdx,document,pdf,log,diff,settings,gradle,lock}.svg",
-    "./{nodejs,npm,tsconfig,git,tune,docker,makefile,license,changelog}.svg",
+    "./{xml,database,graphql,proto,table,markdown,mdx,document,pdf,log,diff,settings,gradle,lock,svg}.svg",
+    "./{nodejs,npm,tsconfig,git,tune,docker,makefile,license}.svg",
   ], {
     base: "/node_modules/material-icon-theme/icons",
     eager: true, import: "default", query: "?raw", exhaustive: true,
@@ -17,7 +17,7 @@ const byName = new Map(Object.entries({
   rakefile: "ruby", gemfile: "ruby", readme: "markdown", ".editorconfig": "settings",
   "package.json": "nodejs", "package-lock.json": "npm", "tsconfig.json": "tsconfig",
   ".gitignore": "git", ".gitattributes": "git", ".env": "tune", dockerfile: "docker",
-  makefile: "makefile", license: "license", changelog: "changelog", "changelog.md": "changelog",
+  makefile: "makefile", license: "license", changelog: "markdown",
 }));
 
 const byExtension = new Map(Object.entries({
@@ -32,26 +32,56 @@ const byExtension = new Map(Object.entries({
   xml: "xml", sql: "database", graphql: "graphql", proto: "proto", csv: "table", tsv: "table",
   md: "markdown", mdx: "mdx", txt: "document", rst: "document", pdf: "pdf", log: "log", diff: "diff",
   patch: "diff", ini: "settings", cfg: "settings", conf: "settings", gradle: "gradle", lock: "lock",
+  png: "image", jpg: "image", jpeg: "image", gif: "image", webp: "image", ico: "image",
+  bmp: "image", avif: "image", tif: "image", tiff: "image", heic: "image", heif: "image", svg: "svg",
 }));
+
+// A picture-frame glyph reads more clearly than the theme's document-style image icon.
+const CUSTOM_ICONS: Record<string, string> = {
+  image: '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><rect x="1.5" y="2.5" width="13" height="11" rx="2" fill="#ab47bc"/><circle cx="5.1" cy="6.1" r="1.35" fill="#fff"/><path fill="#fff" d="M3.2 12 6.4 8.5l1.9 1.9 2.3-2.6 2.2 4.2z"/></svg>',
+};
 
 let sources: Record<string, string> | undefined;
 const templates = new Map<string, HTMLElement>();
+const markup = new Map<string, string>();
+
+function iconKey(name: string): string {
+  const lower = name.toLowerCase();
+  const dot = lower.lastIndexOf(".");
+  return lower.startsWith(".env.") ? "tune" :
+    byName.get(lower) ?? (dot < 0 ? undefined : byExtension.get(lower.slice(dot + 1))) ?? "file";
+}
+
+export function isImageFileName(name: string): boolean {
+  const key = iconKey(name);
+  return key === "image" || key === "svg";
+}
+
+// Only bundled SVG markup, never the Markdown or destination. Drop gradient
+// definitions so copies don't introduce duplicate IDs into the document.
+export function fileTypeIconHtml(name: string): string {
+  const key = iconKey(name);
+  let html = markup.get(key);
+  if (html === undefined) {
+    sources ??= loadIcons();
+    const holder = document.createElement("span");
+    holder.innerHTML = CUSTOM_ICONS[key] ?? sources[`./${key}.svg`] ?? sources["./file.svg"];
+    holder.querySelector("defs")?.remove();
+    html = holder.innerHTML;
+    markup.set(key, html);
+  }
+  return html;
+}
 
 // Paint paths directly: WebKit can drop SVG image masks during unrelated repaints.
 export function fileLinkIcon(name: string): Node {
-  const dot = name.lastIndexOf(".");
-  const key = name.startsWith(".env.") ? "tune" :
-    byName.get(name) ?? (dot < 0 ? undefined : byExtension.get(name.slice(dot + 1))) ?? "file";
+  const key = iconKey(name);
   let icon = templates.get(key);
   if (!icon) {
-    sources ??= loadIcons();
     icon = document.createElement("span");
     icon.className = "markdown-file-icon";
     icon.setAttribute("aria-hidden", "true");
-    // Only bundled SVG markup, never the Markdown or destination. Drop gradient
-    // definitions so clones don't introduce duplicate IDs into the document.
-    icon.innerHTML = sources[`./${key}.svg`] ?? sources["./file.svg"];
-    icon.querySelector("defs")?.remove();
+    icon.innerHTML = fileTypeIconHtml(name);
     templates.set(key, icon);
   }
   return icon.cloneNode(true);

@@ -1,11 +1,15 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { ChevronDown, ChevronRight, ExternalLink, Loader2 } from "lucide-react";
+import { ChevronDown, ChevronRight, Copy, ExternalLink, Loader2 } from "lucide-react";
 import { t } from "../../i18n";
 import { highlightDiffLines, type SyntaxSpan } from "../../lib/diffSyntax";
+import { fileTypeIconHtml, isImageFileName } from "../markdownFileIcons";
 import { cacheFileDiff, getCachedFileDiff } from "../../services/fileChanges";
+import { copyTextToClipboard } from "../../services/externalLink";
 import { observeElementResize } from "../../services/sharedResizeObserver";
 import type { FileChangeItem, FileChangeStatus, FileDiffLine, FileDiffResult } from "../../types";
 import { ChangeDiffStats } from "./ChangeDiffStats";
+import { FileImagePreview } from "./FileImagePreview";
+import { ContextMenu, contextMenuAnchor, type ContextMenuAnchor } from "../ui/context-menu";
 
 const INITIAL_VISIBLE_DIFF_LINES = 300;
 const DIFF_LINE_PAGE_SIZE = 300;
@@ -20,14 +24,15 @@ interface ChangedFileRowProps {
   onToggle: (path: string) => void;
   onOpenFile?: (item: FileChangeItem) => void;
   loadDiff: (item: FileChangeItem, signal: AbortSignal) => Promise<FileDiffResult>;
+  loadImage?: (item: FileChangeItem, signal: AbortSignal) => Promise<Blob>;
   refreshVersion: number;
 }
 
-const STATUS_META: Record<FileChangeStatus, { letter: string; label: () => string }> = {
-  modified: { letter: "M", label: () => t("已修改") },
-  added: { letter: "A", label: () => t("新增") },
-  deleted: { letter: "D", label: () => t("已删除") },
-  renamed: { letter: "R", label: () => t("重命名") },
+const STATUS_META: Record<FileChangeStatus, { label: () => string }> = {
+  modified: { label: () => t("已修改") },
+  added: { label: () => t("新增") },
+  deleted: { label: () => t("已删除") },
+  renamed: { label: () => t("重命名") },
 };
 
 function renderHighlightedText(text: string, spans: SyntaxSpan[]): React.ReactNode {
@@ -185,7 +190,8 @@ function sameFileRowProps(prev: ChangedFileRowProps, next: ChangedFileRowProps):
     prev.refreshVersion !== next.refreshVersion ||
     prev.onToggle !== next.onToggle ||
     prev.onOpenFile !== next.onOpenFile ||
-    prev.loadDiff !== next.loadDiff
+    prev.loadDiff !== next.loadDiff ||
+    prev.loadImage !== next.loadImage
   ) {
     return false;
   }
@@ -214,18 +220,17 @@ export const ChangedFileRow = React.memo(function ChangedFileRow({
   onToggle,
   onOpenFile,
   loadDiff,
+  loadImage,
   refreshVersion,
 }: ChangedFileRowProps) {
   const meta = item.source === "untracked"
-    ? { letter: "U", label: () => t("未跟踪") }
+    ? { label: () => t("未跟踪") }
     : STATUS_META[item.status] ?? STATUS_META.modified;
   const slash = item.path.lastIndexOf("/");
   const directory = slash >= 0 ? item.path.slice(0, slash + 1) : "";
   const name = slash >= 0 ? item.path.slice(slash + 1) : item.path;
   const canOpen = item.status !== "deleted" && !!onOpenFile;
-  const tooltip = item.oldPath
-    ? t("重命名自 {0}", item.oldPath)
-    : `${meta.label()}: ${item.path}`;
+  const showImagePreview = isImageFileName(name) && item.status !== "deleted" && !!loadImage;
 
   const cacheKey = JSON.stringify([
     scopeKey, item.path, item.oldPath, item.status, item.additions, item.deletions,
@@ -246,6 +251,7 @@ export const ChangedFileRow = React.memo(function ChangedFileRow({
   const diffContentRef = useRef<HTMLDivElement>(null);
   const [diffHeight, setDiffHeight] = useState(0);
   const [renderBody, setRenderBody] = useState(expanded);
+  const [contextMenu, setContextMenu] = useState<ContextMenuAnchor | null>(null);
 
   useLayoutEffect(() => {
     if (expanded) {
@@ -317,10 +323,18 @@ export const ChangedFileRow = React.memo(function ChangedFileRow({
   }, [expanded, cacheKey, retryCount, loadDiff, runId, viewScopeKey]);
 
   const handleToggle = useCallback(() => onToggle(item.path), [onToggle, item.path]);
+  const handleContextMenu = useCallback((event: React.MouseEvent<HTMLElement> | React.KeyboardEvent<HTMLElement>) => {
+    const anchor = contextMenuAnchor(event);
+    if (anchor) setContextMenu(anchor);
+  }, []);
   const handleRetry = useCallback(() => {
     retryBypassKeyRef.current = cacheKey;
     setRetryCount((count) => count + 1);
   }, [cacheKey]);
+  const loadRowImage = useCallback((signal: AbortSignal) => {
+    if (!loadImage) return Promise.reject(new Error(t("无法加载图片")));
+    return loadImage(item, signal);
+  }, [loadImage, item]);
   const showContent = expanded || renderBody;
 
   return (
@@ -335,16 +349,18 @@ export const ChangedFileRow = React.memo(function ChangedFileRow({
           type="button"
           className="changed-file-row"
           aria-expanded={expanded}
-          title={tooltip}
           onClick={handleToggle}
+          onContextMenu={handleContextMenu}
+          onKeyDown={handleContextMenu}
         >
           <span className="changed-file-chevron" aria-hidden="true">
             {expanded ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
           </span>
-          <span className="changed-file-status" aria-label={meta.label()}>
+          <span className="changed-file-icon" role="img" aria-label={meta.label()}>
             {item.isRunning
-              ? <Loader2 size={11} className="spin" aria-hidden="true" />
-              : meta.letter}
+              ? <Loader2 size={12} className="spin" aria-hidden="true" />
+              : <span className="changed-file-type-icon" aria-hidden="true"
+                  dangerouslySetInnerHTML={{ __html: fileTypeIconHtml(name) }} />}
           </span>
           <span className="changed-file-path-group">
             <span className="changed-file-name">{name}</span>
@@ -358,7 +374,6 @@ export const ChangedFileRow = React.memo(function ChangedFileRow({
             className="changed-file-open-btn"
             onClick={() => onOpenFile?.(item)}
             aria-label={t("用默认应用打开 {0}", item.path)}
-            title={t("用默认应用打开 {0}", item.path)}
           >
             <ExternalLink size={12} aria-hidden="true" />
           </button>
@@ -404,27 +419,64 @@ export const ChangedFileRow = React.memo(function ChangedFileRow({
               {diffState.viewScopeKey === viewScopeKey && diffState.status === "loaded" && diffState.data && (
                 diffState.data.snapshotUnavailable ? (
                   <div className="changed-file-diff-message">{t("历史快照不可用")}</div>
-                ) : diffState.data.binary ? (
-                  <div className="changed-file-diff-message">{t("二进制文件")}</div>
-                ) : diffState.data.lines.length === 0 ? (
-                  <div className="changed-file-diff-message">
-                    {item.status === "deleted"
-                      ? t("文件已删除，无可显示内容")
-                      : t("无文本变更")}
-                  </div>
                 ) : (
-                  <DiffLinesView
-                    path={item.path}
-                    lines={diffState.data.lines}
-                    truncated={diffState.data.truncated}
-                    hiddenLines={diffState.data.hiddenLines}
-                  />
+                  <>
+                    {showImagePreview && (
+                      <FileImagePreview
+                        path={item.path}
+                        name={name}
+                        reloadKey={cacheKey}
+                        load={loadRowImage}
+                        runId={runId}
+                      />
+                    )}
+                    {diffState.data.binary ? (
+                      showImagePreview ? null : <div className="changed-file-diff-message">{t("二进制文件")}</div>
+                    ) : diffState.data.lines.length === 0 ? (
+                      <div className="changed-file-diff-message">
+                        {item.status === "deleted"
+                          ? t("文件已删除，无可显示内容")
+                          : t("无文本变更")}
+                      </div>
+                    ) : (
+                      <DiffLinesView
+                        path={item.path}
+                        lines={diffState.data.lines}
+                        truncated={diffState.data.truncated}
+                        hiddenLines={diffState.data.hiddenLines}
+                      />
+                    )}
+                  </>
                 )
               )}
             </div>
           )}
         </div>
       </div>
+      {contextMenu && (
+        <ContextMenu anchor={contextMenu} label={t("文件操作")} onClose={() => setContextMenu(null)}>
+          <button
+            type="button"
+            role="menuitem"
+            tabIndex={-1}
+            className="context-menu-item"
+            onClick={() => { void copyTextToClipboard(name); }}
+          >
+            <Copy size={14} />
+            <span>{t("复制文件名")}</span>
+          </button>
+          <button
+            type="button"
+            role="menuitem"
+            tabIndex={-1}
+            className="context-menu-item"
+            onClick={() => { void copyTextToClipboard(item.path); }}
+          >
+            <Copy size={14} />
+            <span>{t("复制文件路径")}</span>
+          </button>
+        </ContextMenu>
+      )}
     </div>
   );
 }, sameFileRowProps);

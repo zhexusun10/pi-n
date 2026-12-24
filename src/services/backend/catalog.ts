@@ -1,6 +1,7 @@
 import type { SkillItem } from "../../types";
 import { getApiTransportSignal } from "../apiBase";
 import { metadata } from "./metadata";
+import { workspaceKey } from "../workspaceConversations";
 
 // Replacing the entry revokes the previous request's right to publish. Keep
 // the last success on a failed refresh, but never across a backend restart.
@@ -8,7 +9,7 @@ function listing<T>(read: (repository?: string) => Promise<T[]>) {
   const entries = new Map<string, { owner: AbortSignal; value?: T[] }>();
   return {
     async list(repository?: string, forceRefresh = false) {
-      const key = repository || "";
+      const key = repository ? workspaceKey(repository) : "";
       const owner = getApiTransportSignal();
       const previous = entries.get(key);
       const cached = previous?.owner === owner ? previous.value : undefined;
@@ -19,7 +20,7 @@ function listing<T>(read: (repository?: string) => Promise<T[]>) {
       entry.value = await read(repository);
       return entry.value;
     },
-    forget(repository: string) { entries.delete(repository); },
+    forget(repository: string) { entries.delete(repository ? workspaceKey(repository) : ""); },
   };
 }
 

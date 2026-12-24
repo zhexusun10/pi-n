@@ -8,7 +8,7 @@ import { ask, connect, fixture, launcher, reply } from './fixtures/acp.mjs';
 test('ACP metadata, replay and forks leave the original unterminated transcript untouched', { timeout: 30000 }, async t => {
   const f = await fixture();
   let api = await connect(f, 2);
-  t.after(async () => { try { await api.close(); } finally { f.close(); } });
+  t.after(async () => { try { await api.close(); } finally { await f.close(); } });
   const sessionId = 'd66d9163-01e0-4989-8146-b74d041afd7c';
   const request = { cwd: f.project, sessionId };
   const dir = join(f.agent, 'acp-sessions');
@@ -51,7 +51,7 @@ test('ACP metadata, replay and forks leave the original unterminated transcript 
 test('ACP v2 discovers options, approves a tool, replays stable IDs and deduplicates retries across restarts', { timeout: 30000 }, async t => {
   const f = await fixture();
   let api = await connect(f, 2);
-  t.after(async () => { try { await api.close(); } finally { f.close(); } });
+  t.after(async () => { try { await api.close(); } finally { await f.close(); } });
   const project = { cwd: f.project };
   assert.ok(api.hello.capabilities.session.mcp.http);
   assert.ok(api.hello.authMethods.some(m => m.type === 'terminal' && m.methodId === 'openai'));
@@ -110,7 +110,7 @@ test('ACP v2 discovers options, approves a tool, replays stable IDs and deduplic
 test('ACP v2 acknowledges before completion, queues in order and cancels held prompts and approvals', { timeout: 30000 }, async t => {
   const f = await fixture();
   const api = await connect(f, 2);
-  t.after(async () => { try { await api.close(); } finally { f.close(); } });
+  t.after(async () => { try { await api.close(); } finally { await f.close(); } });
   const { sessionId } = await api.call('session/new', { cwd: f.project });
   const send = (text, idempotencyKey) => api.call('session/prompt', { sessionId, idempotencyKey, prompt: [{ type: 'text', text }] });
   const first = await send('hold-open', 'first');
@@ -148,7 +148,7 @@ test('ACP v2 reports execution errors after insertion and can continue v1 histor
   const f = await fixture();
   writeFileSync(join(f.agent, 'acp.json'), JSON.stringify({ enabled: true, maxWorkers: 1 }));
   const v1 = await connect(f), v2 = await connect(f, 2);
-  t.after(async () => { try { await Promise.all([v1.close(), v2.close()]); } finally { f.close(); } });
+  t.after(async () => { try { await Promise.all([v1.close(), v2.close()]); } finally { await f.close(); } });
   const project = { cwd: f.project, mcpServers: [] };
   const { sessionId } = await v1.call('session/new', project);
   await ask(v1, sessionId, 'hello from v1');
@@ -160,7 +160,7 @@ test('ACP v2 reports execution errors after insertion and can continue v1 histor
   const busy = ask(v1, other.sessionId, 'hold-open');
   await f.waiting;
   assert.ok((await ask(v2, sessionId, 'no capacity')).messageId);
-  await t.waitFor(() => assert.equal(v2.updates.at(-1)?.stopReason, 'error'));
+  await t.waitFor(() => assert.equal(v2.updates.at(-1)?.stopReason, 'error'), { timeout: 5000 });
   assert.match(v2.updates.at(-1).error.message, /worker limit/);
   await v1.cancel(other.sessionId);
   await busy;
@@ -177,7 +177,7 @@ test('ACP v2 reports execution errors after insertion and can continue v1 histor
 for (const version of [1, 2]) test(`ACP v${version} keeps /timeout and /bg local across Code Mode and plugin settings`, { timeout: 45000 }, async t => {
   const f = await fixture();
   const api = await connect(f, version);
-  t.after(async () => { try { await api.close(); } finally { f.close(); } });
+  t.after(async () => { try { await api.close(); } finally { await f.close(); } });
   const stub = join(f.home, 'docs.mjs');
   writeFileSync(stub, `
     import { createInterface } from 'node:readline';
@@ -248,7 +248,7 @@ test('ACP Direct holds the turn open until a background Bash job finishes', { ti
   const f = await fixture();
   writeFileSync(join(f.agent, 'extensions.json'), JSON.stringify({ codeMode: 'off', overrides: { 'npm:pi-simple-timeout': true } }));
   const api = await connect(f);
-  t.after(async () => { try { await api.close(); } finally { f.close(); } });
+  t.after(async () => { try { await api.close(); } finally { await f.close(); } });
   f.allow = true;
   const { sessionId } = await api.call('session/new', { cwd: f.project, mcpServers: [] });
   const pending = ask(api, sessionId, 'background-proof');
@@ -289,7 +289,7 @@ test('ACP Bash honors the session trust decision with the timeout plugin in and 
       assert.equal(command.content.trim(), trustProject ? 'project-prefixcommand-ready' : 'command-ready',
         `Code Mode ${codeMode}, trustProject=${trustProject}`);
     } finally {
-      try { await api?.close(); } finally { f.close(); }
+      try { await api?.close(); } finally { await f.close(); }
     }
   }
 });
@@ -297,7 +297,7 @@ test('ACP Bash honors the session trust decision with the timeout plugin in and 
 for (const version of [1, 2]) test(`ACP v${version} keeps repeated provider tool IDs distinct and stable for approvals, live events and replay`, { timeout: 30000 }, async t => {
   const f = await fixture();
   let api = await connect(f, version);
-  t.after(async () => { try { await api.close(); } finally { f.close(); } });
+  t.after(async () => { try { await api.close(); } finally { await f.close(); } });
   const project = { cwd: f.project, mcpServers: [] };
   const { sessionId } = await api.call('session/new', project);
   f.allow = true;
@@ -327,7 +327,7 @@ for (const version of [1, 2]) test(`ACP v${version} replays Code Mode children u
   writeFileSync(join(f.agent, 'extensions.json'), JSON.stringify({ codeMode: 'only', overrides: {} }));
   writeFileSync(join(f.project, 'activity.txt'), 'live output only');
   let api = await connect(f, version);
-  t.after(async () => { try { await api.close(); } finally { f.close(); } });
+  t.after(async () => { try { await api.close(); } finally { await f.close(); } });
   const project = { cwd: f.project, mcpServers: [] };
   const { sessionId } = await api.call('session/new', project);
   f.allow = true;
@@ -359,7 +359,7 @@ for (const version of [1, 2]) test(`ACP v${version} replays Code Mode children u
 test('ACP v1 switches models, streams, gates tools, reloads and cancels Direct turns', { timeout: 45000 }, async t => {
   const f = await fixture();
   let api;
-  t.after(async () => { try { await api?.close(); } finally { f.close(); } });
+  t.after(async () => { try { await api?.close(); } finally { await f.close(); } });
   api = await connect(f);
   const project = { cwd: f.project, mcpServers: [] };
   await assert.rejects(api.call('session/new', { ...project, cwd: 'relative' }), { code: -32602 });
@@ -425,7 +425,7 @@ test('ACP v1 switches models, streams, gates tools, reloads and cancels Direct t
 test('ACP announces a streaming tool before arguments, then closes it on cancellation without execution', { timeout: 20000 }, async t => {
   const f = await fixture();
   const api = await connect(f);
-  t.after(async () => { try { await api.close(); } finally { f.close(); } });
+  t.after(async () => { try { await api.close(); } finally { await f.close(); } });
   const project = { cwd: f.project, mcpServers: [] };
   const { sessionId } = await api.call('session/new', project);
   f.progress.start.resolve();
@@ -452,7 +452,7 @@ test('ACP announces a streaming tool before arguments, then closes it on cancell
 test('ACP carries attachments, cancels pending approvals and resumes without replay', { timeout: 30000 }, async t => {
   const f = await fixture();
   const api = await connect(f);
-  t.after(async () => { try { await api.close(); } finally { f.close(); } });
+  t.after(async () => { try { await api.close(); } finally { await f.close(); } });
   const project = { cwd: f.project, mcpServers: [] };
   const { sessionId } = await api.call('session/new', project);
   const select = value => api.call('session/set_config_option', { sessionId, configId: 'model', value });
@@ -497,7 +497,7 @@ test('ACP isolates concurrent projects and reports the same resolved path for ap
   config.providers.fixture.models.push({ id: longId, name: 'Long ID' });
   writeFileSync(modelFile, JSON.stringify(config));
   const api = await connect(f);
-  t.after(async () => { try { await api.close(); } finally { f.close(); } });
+  t.after(async () => { try { await api.close(); } finally { await f.close(); } });
   const other = join(f.home, 'other');
   mkdirSync(other);
   const [a, b] = await Promise.all([f.project, other].map(cwd => api.call('session/new', { cwd, mcpServers: [] })));
@@ -621,7 +621,7 @@ test('discovery and configuration are worker-free; idle eviction works across AC
     JSON.stringify({ enabled, idleMinutes, maxWorkers: 1 }));
   settings(true, 5);
   const a = await connect(f), b = await connect(f);
-  t.after(async () => { try { await Promise.all([a.close(), b.close()]); } finally { f.close(); } });
+  t.after(async () => { try { await Promise.all([a.close(), b.close()]); } finally { await f.close(); } });
   const open = api => api.call('session/new', { cwd: f.project, mcpServers: [] });
   const [one, two] = await Promise.all([open(a), open(b)]);
   const slots = () => readdirSync(join(f.agent, 'acp-runtime')).filter(name => name.startsWith('slot-'));
@@ -655,7 +655,7 @@ test('ACP discovery fails clearly without a usable credential and leaves no prob
   const f = await fixture();
   writeFileSync(join(f.agent, 'models.json'), '{"providers":{}}');
   const api = await connect(f);
-  t.after(async () => { try { await api.close(); } finally { f.close(); } });
+  t.after(async () => { try { await api.close(); } finally { await f.close(); } });
   await assert.rejects(api.call('session/new', { cwd: f.project, mcpServers: [] }), { code: -32000 });
   assert.deepEqual(readdirSync(join(f.agent, 'acp-sessions')), []);
 });

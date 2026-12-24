@@ -348,7 +348,8 @@ test('pi-trim transforms actual provider requests for every role without removin
         assert.ok(system.includes('You are a coding assistant.'), `${role}: trim Pi identity; provider roles=${body.messages.map(message => message.role)}\n${system}`);
         assert.ok(!system.includes(identity), `${role}: no Pi identity in provider system prompt`);
         assert.ok(!system.includes('Help users inspect files, run commands, and modify code.'), `${role}: aggressive mode strips Pi helper sentence`);
-        assert.match(system, /<model>[^]*?pi-trim-audit[^]*?<\/model>/, `${role}: retain Pi model identity`);
+        assert.match(system, /<model>\nYou are powered by the model local\.\n<\/model>/, `${role}: retain Pi model name only`);
+        assert.ok(!system.includes('provider: pi-trim-audit'), `${role}: omit model provider`);
         assert.ok(!system.includes('Pi documentation (read only'), `${role}: no Pi docs in provider system prompt`);
         assert.ok(!system.includes('<tools>') && !system.includes('Additional tools may be available.'), `${role}: default aggressive mode strips <tools> summary`);
         assert.ok(system.includes('<rules>'), `${role}: retain rule section`);

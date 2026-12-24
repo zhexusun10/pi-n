@@ -8,7 +8,7 @@ import { ask, connect, fixture, reply } from './fixtures/acp.mjs';
 test('ACP v2 Compile gates the entire turn and resumes the same Planner messages without rerunning them', { timeout: 45000 }, async t => {
   const f = await fixture();
   const api = await connect(f, 2);
-  t.after(async () => { try { await api.close(); } finally { f.close(); } });
+  t.after(async () => { try { await api.close(); } finally { await f.close(); } });
   const project = { cwd: f.project };
   const { sessionId, availableCommands } = await api.call('session/new', { ...project,
     configOptions: [{ configId: 'mode', type: 'id', value: 'compile' }] });
@@ -41,7 +41,7 @@ test('ACP v2 Compile gates the entire turn and resumes the same Planner messages
 test('ACP v2 forks the replayed Direct transcript even when Compile wrote last', { timeout: 45000 }, async t => {
   const f = await fixture();
   const api = await connect(f, 2);
-  t.after(async () => { try { await api.close(); } finally { f.close(); } });
+  t.after(async () => { try { await api.close(); } finally { await f.close(); } });
   f.allow = true;
   const { sessionId } = await api.call('session/new', { cwd: f.project });
   const session = { cwd: f.project, sessionId };
@@ -66,7 +66,7 @@ test('ACP v2 forks the replayed Direct transcript even when Compile wrote last',
 test('ACP Compile auto-approves real graphs and only streams Planner, including review across reload', { timeout: 120000 }, async t => {
   const f = await fixture();
   let api;
-  t.after(async () => { try { await api?.close(); } finally { f.close(); } });
+  t.after(async () => { try { await api?.close(); } finally { await f.close(); } });
   const git = (...args) => execFileSync('git', ['-c', 'user.name=ACP', '-c', 'user.email=acp@localhost', ...args],
     { env: f.env, cwd: f.project, stdio: 'pipe' });
   git('init', '-q');
@@ -137,7 +137,7 @@ test('ACP Compile allows background Code Mode through graph edits, Node Bash and
   const f = await fixture();
   writeFileSync(join(f.agent, 'extensions.json'), JSON.stringify({ codeMode: 'only', overrides: {} }));
   const api = await connect(f);
-  t.after(async () => { try { await api.close(); } finally { f.close(); } });
+  t.after(async () => { try { await api.close(); } finally { await f.close(); } });
   f.allow = true;
   const { sessionId } = await api.call('session/new', { cwd: f.project, mcpServers: [] });
   await api.call('session/set_mode', { modeId: 'compile', sessionId });
@@ -158,7 +158,7 @@ test('ACP Compile allows background Code Mode through graph edits, Node Bash and
 test('ACP cancellation stops an executing graph, and a new Planner revision can run', { timeout: 90000 }, async t => {
   const f = await fixture();
   const api = await connect(f);
-  t.after(async () => { try { await api.close(); } finally { f.close(); } });
+  t.after(async () => { try { await api.close(); } finally { await f.close(); } });
   f.allow = true;
   const { sessionId } = await api.call('session/new', { cwd: f.project, mcpServers: [] });
   await api.call('session/set_mode', { modeId: 'compile', sessionId });

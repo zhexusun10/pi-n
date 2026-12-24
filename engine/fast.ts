@@ -1,9 +1,10 @@
 // Pi^n speed controls adapted from @hk-vk/pi-openai-fast (see fast.LICENSE).
 import { randomUUID } from 'node:crypto';
-import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fastId, readExtensionPreferences } from './extension-preferences.mjs';
 import type { ExtensionAPI } from './pi-compat.ts';
+import { renameWithRetry } from './path-identity.mjs';
 
 type Mode = 'fast' | 'ultra';
 type Selection = Mode | 'off';
@@ -35,7 +36,7 @@ function writeSelection(path: string, mode: Selection, revision: string = random
   const temp = `${path}.${randomUUID()}.tmp`;
   try {
     writeFileSync(temp, JSON.stringify({ mode, revision }), { mode: 0o600, flag: 'wx' });
-    renameSync(temp, path);
+    renameWithRetry(temp, path);
   } finally {
     rmSync(temp, { force: true });
   }

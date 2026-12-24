@@ -406,6 +406,41 @@ test('execution path guidance directly follows existing prompts without a blank 
   }
 });
 
+test('model section names only the model display name', async () => {
+  const keys = ['PI_N_MODE', 'PI_N_EXECUTION_KIND', 'PI_N_ORIGINAL_ROOT', 'PI_N_SOURCE_ALIAS'];
+  const previous = Object.fromEntries(keys.map(key => [key, process.env[key]]));
+  try {
+    for (const key of keys) delete process.env[key];
+    const hooks: Array<(event: any, ctx?: any) => any> = [];
+    workspacePolicy({
+      registerTool() {},
+      on(name: string, handler: (event: any) => any) { if (name === 'before_agent_start') hooks.push(handler); },
+    } as any);
+    assert.ok(hooks.length > 0);
+    const run = async (options: any) => {
+      for (const hook of hooks) await hook({ systemPromptOptions: options }, { modelRegistry: {} });
+    };
+    const promptOptions = (model: { id: string; name: string; provider: string }, sections?: Record<string, string>) =>
+      normalizeBuildSystemPromptOptions({ cwd: '/workspace', selectedTools: [], sections, model });
+    let options = promptOptions({ id: 'claude-sonnet-4-6', name: 'Claude Sonnet 4.6', provider: 'anthropic' },
+      { custom: 'kept' });
+    await run(options);
+    assert.equal(buildSystemPromptState(options).sections?.model,
+      '<model>\nYou are powered by the model Claude Sonnet 4.6.\n</model>');
+    assert.equal(buildSystemPromptState(options).sections?.custom, '<custom>\nkept\n</custom>');
+    options = promptOptions({ id: 'openrouter/qwen4', name: '', provider: 'openrouter' });
+    await run(options);
+    assert.equal(buildSystemPromptState(options).sections?.model,
+      '<model>\nYou are powered by the model openrouter/qwen4.\n</model>');
+    options = promptOptions({ id: 'claude-sonnet-4-6', name: 'Claude Sonnet 4.6', provider: 'anthropic' },
+      { model: 'Custom model section.' });
+    await run(options);
+    assert.equal(buildSystemPromptState(options).sections?.model, '<model>\nCustom model section.\n</model>');
+  } finally {
+    for (const key of keys) { if (previous[key] === undefined) delete process.env[key]; else process.env[key] = previous[key]; }
+  }
+});
+
 test('graph node projects the handoff rule and replaces the path rule only with workspace isolation enabled', async () => {
   const keys = ['PI_N_MODE', 'PI_N_EXECUTION_KIND', 'PI_N_AGENT_KIND', 'PI_N_ISOLATE_PARALLEL_NODES', 'PI_N_ORIGINAL_ROOT', 'PI_N_SOURCE_ALIAS', 'PI_N_PREVIOUS_AGENT_ENVIRONMENT_HINTS'];
   const previous = Object.fromEntries(keys.map(key => [key, process.env[key]]));

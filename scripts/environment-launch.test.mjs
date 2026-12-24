@@ -29,6 +29,16 @@ test('declared hook runs before factories and cannot change Pi/Runtime identity 
   assert.deepEqual(JSON.parse(result.stdout), { value: 'hook', prefix: 'declared-prefix', role: 'node' });
 });
 
+test('a long activation hook past the MSYS 8 KB argv limit still runs to completion', () => {
+  const launch = base();
+  // Git Bash silently truncates a `-c` argument past ~8 KB; the tail export
+  // must survive, proving the script reached the shell whole.
+  launch.hook = `# ${'x'.repeat(9000)}\nexport LONG_HOOK_TAIL=done`;
+  const result = run(launch, "console.log(process.env.LONG_HOOK_TAIL)");
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout.trim(), 'done');
+});
+
 test('Pi PATH preprocessing cannot change an explicit managed Bash PATH and shell controls are preserved', () => {
   const result = run(base(), "console.log(JSON.stringify(managedBashOptions({env:{PATH:'old',Path:'old-too',bAsH_EnV:'startup',ENV:'startup-env',SHELLOPTS:'pipefail',BASHOPTS:'nullglob',CDPATH:'project-cd',OLDPWD:'previous-dir',GLOBIGNORE:'*.tmp',PYTHONDONTWRITEBYTECODE:'0',KEEP:'yes'}}).env))");
   assert.equal(result.status, 0, result.stderr);

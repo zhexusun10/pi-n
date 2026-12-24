@@ -22,7 +22,7 @@ jobs:
   planner-source:
     name: Planner source / ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 45
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
@@ -60,7 +60,7 @@ jobs:
       - uses: ./.github/actions/install-node-deps
       - run: npm run pi:setup
       - name: Verify development scripts and test inventory
-        if: runner.os == 'Linux'
+        if: runner.os == 'Linux' || runner.os == 'Windows'
         run: npm run test:scripts
       # The check is host-neutral, so Linux covers it.
       - name: Type-check the frontend
@@ -72,8 +72,11 @@ jobs:
       - name: Check the Pi SDK boundary and host session lifetimes
         if: runner.os == 'Linux'
         run: npm run test:pi:host
-      - name: Verify frontend state, i18n and transcript contracts
+      - name: Verify pinned Pi helpers, transports and SDK compatibility
         if: runner.os == 'Linux'
+        timeout-minutes: 15
+        run: npm run test:pi
+      - name: Verify frontend state, i18n and transcript contracts
         run: npm run test:frontend
       # Cwd and PATH behavior is host-specific; check these fast cases before
       # compiling Rust and running the full native environment acceptance.
@@ -102,9 +105,13 @@ jobs:
       - name: Verify Planner workspace choices and graph RPC contracts
         if: runner.os == 'Linux'
         run: npm run test:extensions
+      - name: Verify headless ACP Planner compilation
+        if: runner.os == 'Linux'
+        timeout-minutes: 10
+        run: npm run test:acp-compile
       - name: Verify private Graph path mapping through Planner switching and recovery
-        timeout-minutes: 6
-        run: node --test scripts/graph-workspace-acceptance.test.mjs
+        timeout-minutes: 10
+        run: npm run test:graph-workspace
       - name: Verify Linux sandbox boundary unit tests
         if: runner.os == 'Linux'
         timeout-minutes: 4
@@ -192,6 +199,28 @@ jobs:
       - run: npm run pi:setup
       - name: Verify Compile scheduling, snapshot inheritance, failed revisions and event replay
         run: npm run test:backend
+
+  windows-backend:
+    name: Windows backend file-change review
+    if: github.event_name == 'push' || github.event_name == 'pull_request'
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: '22.19.0'
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            backend
+            crates/host
+          save-if: ${{ github.event_name != 'pull_request' }}
+      - name: Verify local Git file-change review on Windows
+        env:
+          PI_N_TEST_LIBTEST_IDLE_MINUTES: '5'
+        run: node scripts/cargo.mjs test --manifest-path backend/Cargo.toml --no-default-features --features fixture --lib -- file_changes --test-threads=1
 
   windows-terminal:
     name: Windows PTY lifecycle

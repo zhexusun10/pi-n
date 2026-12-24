@@ -1,10 +1,11 @@
 import assert from 'node:assert/strict';
-import { execFileSync, spawnSync } from 'node:child_process';
+import { spawnSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { test } from 'node:test';
+import { gitFixture, gitFixtureEnv } from './fixtures/git-fixture.mjs';
 
 function fixture(t) {
   const root = mkdtempSync(join(tmpdir(), 'pi-n-runtime-安装 # %-'));
@@ -133,10 +134,10 @@ test('Windows linked runtime inputs hash copied bytes and stay independent after
   const changed = f.key();
   assert.notEqual(changed, first, 'same-length edits behind a junction must invalidate the key');
 
-  const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith('GIT_')));
-  const git = (...args) => execFileSync('git', ['-C', join(f.root, 'pi'), ...args], { env, stdio: 'pipe' });
+  const env = gitFixtureEnv();
+  const git = gitFixture(join(f.root, 'pi'), { env });
   git('init', '-q'); git('add', '.');
-  git('-c', 'user.name=Test', '-c', 'user.email=test@example.com', 'commit', '-qm', 'fixture');
+  git('commit', '-qm', 'fixture');
   const destination = f.child();
   mkdirSync(destination);
   writeFileSync(join(destination, 'runtime.lock'), '');
@@ -166,11 +167,11 @@ test('preparation uses the already leased directory, including extended Windows 
   const source = join(f.root, 'pi');
   mkdirSync(source);
   writeFileSync(join(source, 'package.json'), '{"type":"module"}');
-  const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith('GIT_')));
-  const git = (...args) => execFileSync('git', ['-C', source, ...args], { env, stdio: 'pipe' });
+  const env = gitFixtureEnv();
+  const git = gitFixture(source, { env });
   git('init', '-q');
   git('add', '.');
-  git('-c', 'user.name=Test', '-c', 'user.email=test@example.com', 'commit', '-qm', 'fixture');
+  git('commit', '-qm', 'fixture');
   mkdirSync(join(f.root, 'engine'));
   writeFileSync(join(f.root, 'engine/entrypoint.mjs'), 'export {};');
   const destination = f.child();
@@ -185,5 +186,5 @@ test('preparation uses the already leased directory, including extended Windows 
   assert.equal(readFileSync(join(destination, 'engine/entrypoint.mjs'), 'utf8'), 'export {};');
   assert.ok(existsSync(join(destination, '.pi-n-native-runtime.json')));
   assert.ok(existsSync(join(destination, 'runtime.lock')));
-  assert.equal(execFileSync('git', ['-C', join(destination, 'pi'), 'config', '--get', 'core.longpaths'], { encoding: 'utf8', env }).trim(), 'true');
+  assert.equal(gitFixture(join(destination, 'pi'), { env })('config', '--get', 'core.longpaths'), 'true');
 });

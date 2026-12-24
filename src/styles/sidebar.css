@@ -829,6 +829,12 @@
   flex-shrink: 0;
 }
 
+.context-menu-pin-swatch.is-color-accent,
+.run-pin-dot.is-color-accent {
+  background: var(--blue-accent-color);
+  --pin-glow: rgb(var(--blue-accent-rgb) / 55%);
+}
+
 .context-menu-pin-swatch.is-color-black,
 .run-pin-dot.is-color-black {
   background: var(--pin-neutral, #18181B);

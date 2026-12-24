@@ -307,6 +307,7 @@ function useTodayStart() {
 function PinColorLabel({ color }: { color: PinDotColor }) {
   const dark = useDarkMode();
   switch (color) {
+    case "accent": return t("宝蓝");
     case "black": return dark ? t("浅灰色") : t("黑色");
     case "coral": return t("珊瑚红");
     case "blue": return t("蓝色");

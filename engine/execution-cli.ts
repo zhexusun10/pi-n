@@ -6,7 +6,8 @@ import { flushRuntimeCompileCache } from '../scripts/pi-baseline.mjs';
 import { executionResourcePlan, type PreparedExtensions } from './global-extensions.ts';
 import { applyLaunchBinding, managedLaunch, managedBashOptions } from './launch-binding.mjs';
 import { resolveAgentDir } from './agent-dir.mjs';
-import { execFileSync, spawn } from 'node:child_process';
+import { spawn } from 'node:child_process';
+import { killProcessTree } from './process-tree.mjs';
 
 process.env.PYTHONDONTWRITEBYTECODE = '1';
 let args = process.argv.slice(2);
@@ -43,11 +44,8 @@ if (args[0] === '--pi-n-run-result') {
   const child = spawn(launch.entry, args.slice(1), { cwd: process.cwd(), env: managedBashOptions({ env: process.env }, true).env, stdio: 'inherit', windowsHide: true });
   for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP'] as const) {
     process.on(signal, () => {
-      if (process.platform === 'win32' && child.pid) {
-        try { execFileSync('taskkill', ['/PID', String(child.pid), '/T', '/F'], { stdio: 'ignore' }); } catch {}
-      } else {
-        try { child.kill(signal); } catch {}
-      }
+      if (process.platform === 'win32') killProcessTree(child.pid);
+      else { try { child.kill(signal); } catch {} }
     });
   }
   const code = await new Promise<number>((resolve, reject) => {

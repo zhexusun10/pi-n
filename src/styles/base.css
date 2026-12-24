@@ -408,6 +408,12 @@ h3 {
   color: var(--text-primary);
 }
 
+/* Mica drops the titlebar divider so the native backdrop shows through; keep a
+   hairline at the top of the workbench so it stays visually separated. */
+:where(html[data-windows-titlebar-mica][data-windows-theme-ready]) .app-shell.is-tauri-windows .workbench {
+  border-top: var(--border-width) solid var(--border-default);
+}
+
 .app-shell.is-tauri-macos {
   --window-radius: 11px;
   font-family: -apple-system, "PingFang SC", sans-serif;

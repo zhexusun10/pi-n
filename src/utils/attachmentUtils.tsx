@@ -1,6 +1,6 @@
 import { FileCode, FileText, File } from "lucide-react";
 import type { FileAttachment, ImageAttachment } from "../types";
-import { findManagedAttachmentMentions, stripManagedAttachmentMentions } from "./attachmentPath";
+import { findManagedAttachmentMentions, hasManagedAttachmentReference, stripManagedAttachmentMentions } from "./attachmentPath";
 
 export function formatFileSize(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
@@ -84,7 +84,7 @@ export function parseMessageAttachmentsAndText(
   const images: ImageAttachment[] = existingImages ? [...existingImages] : [];
 
   // Managed external attachment mentions (`@<data_root>/attachment-inputs/...`)
-  if (cleanText.includes("attachment-inputs/")) {
+  if (hasManagedAttachmentReference(cleanText)) {
     for (const mention of findManagedAttachmentMentions(cleanText)) {
       const fileName = mention.name;
       const isImage = IMAGE_FILE_EXT.test(fileName);

@@ -10,13 +10,24 @@ const MANAGED_ATTACHMENT_MENTION_RE = new RegExp(
   "g",
 );
 
+/** Text contains a reference to the external `attachment-inputs/` store,
+ * including historical Windows spellings with backslashes. */
+export function hasManagedAttachmentReference(text: string): boolean {
+  return typeof text === "string"
+    && (text.includes("attachment-inputs/") || text.includes("attachment-inputs\\"));
+}
+
+function normalizedAttachmentPath(path: string): string {
+  return path.replace(/\\/g, "/");
+}
+
 /** Verify that a backend-returned attachment path points strictly into
  * Pi^n's external `attachment-inputs/` store with no traversal segments. */
 export function isManagedAttachmentPath(path: unknown): path is string {
-  if (typeof path !== "string" || !MANAGED_ATTACHMENT_PATH_RE.test(path)) {
-    return false;
-  }
-  return !path.split("/").some((segment) => segment === "." || segment === "..");
+  if (typeof path !== "string") return false;
+  const normalized = normalizedAttachmentPath(path);
+  if (!MANAGED_ATTACHMENT_PATH_RE.test(normalized)) return false;
+  return !normalized.split("/").some((segment) => segment === "." || segment === "..");
 }
 
 function decodeMentionPath(quoted?: string, bare?: string): string | null {
@@ -41,7 +52,7 @@ export interface ManagedAttachmentMention {
 
 /** Find every `@<path>` or `@"<path>"` mention referencing an external managed attachment. */
 export function findManagedAttachmentMentions(text: string): ManagedAttachmentMention[] {
-  if (!text.includes("attachment-inputs/")) return [];
+  if (!hasManagedAttachmentReference(text)) return [];
   const results: ManagedAttachmentMention[] = [];
   const regex = new RegExp(MANAGED_ATTACHMENT_MENTION_RE.source, "g");
   let match: RegExpExecArray | null;
@@ -51,7 +62,7 @@ export function findManagedAttachmentMentions(text: string): ManagedAttachmentMe
     if (start > 0 && !/\s/.test(text[start - 1])) continue;
     const path = decodeMentionPath(match[1], match[2]);
     if (!isManagedAttachmentPath(path)) continue;
-    const name = path.split("/").pop() || path;
+    const name = normalizedAttachmentPath(path).split("/").pop() || path;
     results.push({
       raw: match[0],
       path,
@@ -146,7 +157,7 @@ export function truncateRunLabel(text: string, maxChars = 512): string {
 /** Format a goal/label string for compact UI surfaces (such as sidebar titles)
  * by hiding internal managed attachment paths and falling back to filenames. */
 export function formatManagedAttachmentDisplayLabel(text: string, maxChars = 240): string {
-  if (!text.includes("attachment-inputs/")) {
+  if (!hasManagedAttachmentReference(text)) {
     return truncateRunLabel(text, maxChars);
   }
   const mentions = findManagedAttachmentMentions(text);

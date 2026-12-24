@@ -138,7 +138,13 @@ for (const reducedMotion of ["reduce", "no-preference"]) test(`workspace card Lo
     await open("Beta");
     await expect(card("Alpha")).toHaveAttribute("aria-current", "true");
     await expect(pane.getByText("main")).toBeVisible();
-    await expect(pane.locator(".changed-file-status")).toHaveText(["M", "U", "M"]);
+    const fileIcons = pane.locator(".changed-file-icon");
+    assert.deepEqual(await fileIcons.evaluateAll(icons => icons.map(icon => icon.getAttribute("aria-label"))),
+      ["Modified", "Untracked", "Modified"]);
+    const iconShapes = await fileIcons.locator("svg").evaluateAll(svgs => svgs.map(svg => svg.innerHTML));
+    assert.equal(iconShapes.length, 3);
+    assert.equal(iconShapes[0], iconShapes[2], "the same file type shares an icon");
+    assert.notEqual(iconShapes[0], iconShapes[1], "Markdown and TypeScript use different icons");
     await expect(pane).toHaveCSS("animation-name", reducedMotion === "reduce" ? "none" : "local-changes-enter");
     await pane.evaluate(el => Promise.allSettled(el.getAnimations().map(animation => animation.finished)));
     // Incomplete totals omit the right-hand +/- stats, not the left alignment.

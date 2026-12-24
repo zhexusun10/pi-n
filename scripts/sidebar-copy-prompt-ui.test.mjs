@@ -3175,11 +3175,14 @@ test("pin menus name the neutral swatch according to the current theme", async (
   try {
     const card = page.locator('.run-item[data-run-id="a"]');
     const neutral = page.locator('.context-menu-color-item[data-pin-color="black"]');
+    const accent = page.locator('.context-menu-color-item[data-pin-color="accent"]');
     await card.click({ button: "right" });
     await page.getByRole("menuitem", { name: "置顶对话", exact: true }).hover();
     await expect(neutral).toHaveText("黑色");
+    await expect(accent.locator(".context-menu-pin-swatch")).toHaveCSS("background-color", "rgb(43, 102, 229)");
     await page.emulateMedia({ colorScheme: "dark" });
     await expect(neutral).toHaveText("浅灰色");
+    await expect(accent.locator(".context-menu-pin-swatch")).toHaveCSS("background-color", "rgb(133, 178, 255)");
     await neutral.click();
     await expect(card).toHaveAttribute("data-pin-color", "black");
 
@@ -3436,13 +3439,13 @@ test("conversations can be pinned with customizable dot colors, stay above new c
     const cardOrder = () => page.locator(".runs-list .run-item").evaluateAll(items => items.map(item => item.dataset.runId));
     assert.deepEqual(await cardOrder(), ["c3", "c2", "c1"]);
 
-    // 1. Direct click on "Pin conversation" pins with default black dot (animated entrance, no infinite breathing) and moves card to top.
+    // 1. Direct click on "Pin conversation" pins with default accent dot (animated entrance, no infinite breathing) and moves card to top.
     await page.locator('.run-item[data-run-id="c1"]').click({ button: "right" });
     await page.getByRole("menuitem", { name: "Pin conversation", exact: true }).click();
     await page.waitForFunction(() => [...document.querySelectorAll(".runs-list .run-item")].map(el => el.dataset.runId).join(",") === "c1,c3,c2");
     const c1Dot = page.locator('.run-item[data-run-id="c1"] .run-pin-dot');
     await c1Dot.waitFor();
-    assert.equal(await c1Dot.getAttribute("data-pin-color"), "black");
+    assert.equal(await c1Dot.getAttribute("data-pin-color"), "accent");
     await page.waitForTimeout(260);
     const dotMotion = await c1Dot.evaluate(el => ({
       animationName: getComputedStyle(el).animationName,
@@ -3453,7 +3456,7 @@ test("conversations can be pinned with customizable dot colors, stay above new c
     }));
     assert.equal(dotMotion.animationName, "none", "idle pin dot must not use breathing CSS animation");
     assert.equal(dotMotion.infiniteCount, 0, "idle pin dot must not run an infinite breathing animation");
-    assert.equal(dotMotion.bg, "rgb(24, 24, 27)");
+    assert.equal(dotMotion.bg, "rgb(43, 102, 229)");
     assert.equal(dotMotion.width, "7px");
     assert.equal(dotMotion.height, "7px");
 
@@ -3464,7 +3467,7 @@ test("conversations can be pinned with customizable dot colors, stay above new c
     const submenu = page.getByRole("menu", { name: "Pin color", exact: true });
     await submenu.waitFor();
     const colorLabels = await submenu.getByRole("menuitem").allTextContents();
-    assert.deepEqual(colorLabels, ["Black", "Coral", "Blue", "Yellow"]);
+    assert.deepEqual(colorLabels, ["Royal blue", "Black", "Coral", "Blue", "Yellow"]);
     await submenu.getByRole("menuitem", { name: "Coral", exact: true }).click();
     await page.waitForFunction(() => [...document.querySelectorAll(".runs-list .run-item")].map(el => el.dataset.runId).join(",") === "c2,c1,c3");
     assert.equal(await page.locator('.run-item[data-run-id="c2"] .run-pin-dot').getAttribute("data-pin-color"), "coral");

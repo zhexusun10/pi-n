@@ -12,6 +12,7 @@ struct Listener {
     stop: mpsc::Sender<()>,
     sink: Option<Arc<stream::Sink>>,
     observation: Arc<Observation>,
+    finished: mpsc::Receiver<()>,
     thread: thread::JoinHandle<()>,
 }
 
@@ -98,7 +99,12 @@ impl Listener {
 
     fn stop(self) {
         self.request_stop();
-        let _ = self.thread.join();
+        // A detached external process can keep the stdout pipe open after the
+        // listener tree is terminated. Never block shutdown on a reader that
+        // cannot observe the stop flag while blocked in read_until().
+        if self.finished.recv_timeout(Duration::from_secs(2)).is_ok() {
+            let _ = self.thread.join();
+        }
     }
 }
 
@@ -149,7 +155,12 @@ fn supervise(
         // pipe nor a program waiting indefinitely for input blocks supervision.
         let reader = child.stdout.take().zip(sink.clone()).map(|(pipe, sink)| {
             let observation = observation.clone();
-            thread::spawn(move || sink.read(pipe, &observation))
+            let (done, finished) = mpsc::channel();
+            let handle = thread::spawn(move || {
+                sink.read(pipe, &observation);
+                let _ = done.send(());
+            });
+            (handle, finished)
         });
         let stopping = loop {
             if !matches!(
@@ -168,10 +179,12 @@ fn supervise(
         };
         tree.terminate();
         let _ = child.wait();
-        if let Some(reader) = reader {
-            // Drain complete lines on natural exit. On replacement the sink is
-            // cancelled before termination, including retries under backpressure.
-            let _ = reader.join();
+        if let Some((handle, finished)) = reader {
+            // Drain complete lines on natural exit, but never wait forever for
+            // an external process that still holds the old stdout write end.
+            if finished.recv_timeout(Duration::from_secs(2)).is_ok() {
+                let _ = handle.join();
+            }
         }
         if stopping {
             return;
@@ -270,10 +283,10 @@ pub(super) fn start_group(
     {
         let command = match listener.program() {
             compact::Program::Script(path) => {
-                trigger_script::command(&crate::native::host_path(&script_path(directory, path)?))
+                trigger_script::command(&crate::native::host_path(&script_path(directory, path)?))?
             }
             compact::Program::Command { program, args } => {
-                trigger_script::program(directory, program, args)
+                trigger_script::program(directory, program, args)?
             }
         };
         let sink = matches!(listener, compact::Listener::Pipe { .. }).then(|| {
@@ -355,6 +368,7 @@ fn start(
         .map_err(|e| format!("hook.json saved, listener failed to start: {e}"))?;
     let cleanup = tree.clone();
     let (stop, rx) = mpsc::channel();
+    let (done, finished) = mpsc::channel();
     let name = directory.to_owned();
     let output = sink.clone();
     let observation = Arc::new(Observation::default());
@@ -371,7 +385,8 @@ fn start(
                 output,
                 monitor,
                 restart_delay,
-            )
+            );
+            let _ = done.send(());
         })
         .inspect_err(|_| cleanup.terminate())
         .map_err(|e| e.to_string())?;
@@ -379,6 +394,7 @@ fn start(
         stop,
         sink,
         observation,
+        finished,
         thread,
     })
 }

@@ -177,7 +177,7 @@ export function launcherScripts(platform, version) {
 }
 
 export function releaseExecutable(platform, env = process.env, rustTarget = '') {
-  const target = env.CARGO_TARGET_DIR ? resolve(env.CARGO_TARGET_DIR) : join(root, 'backend/target');
+  const target = env.CARGO_TARGET_DIR ? resolve(root, env.CARGO_TARGET_DIR) : join(root, 'backend/target');
   const binary = platform === 'windows' ? 'pi-n.exe' : 'pi-n';
   return rustTarget ? join(target, rustTarget, 'release', binary) : join(target, 'release', binary);
 }
@@ -219,7 +219,11 @@ export function packageRelease(platform, arch, artifact, options = {}) {
         throw new Error(`Packaged macOS binary does not match ${expectedArch}: ${lipo}`);
       }
     }
-    cpSync(join(root, 'dist'), join(destination, 'dist'), { recursive: true });
+    cpSync(join(root, 'dist'), join(destination, 'dist'), {
+      recursive: true,
+      // Node 22's native recursive cp mis-decodes Unicode Windows paths (EIO).
+      filter: process.platform === 'win32' ? () => true : undefined,
+    });
     for (const file of ['README.md', 'LICENSE', 'SECURITY.md']) cpSync(join(root, file), join(destination, file));
     const { files, executableScripts } = launcherScripts(platform, version);
     for (const [fileName, content] of Object.entries(files)) {

@@ -124,28 +124,47 @@ pub fn resolve_runtime_paths_with_path(
     let runtime_root = effective_resource_dir
         .map(|dir| dir.join("runtime"))
         .filter(|dir| dir.join("engine/entrypoint.mjs").is_file());
+    let explicit_root = non_empty_env_path("PI_N_INSTALLATION_ROOT")
+        .or_else(|| non_empty_env_path("PI_N_INSTALLATION_DIR"));
+    let dev_root = dev_repo_root.filter(|p| p.join("engine/entrypoint.mjs").is_file());
 
-    let installation_root = if let Some(root) = runtime_root {
-        canonical_host_dir(&root)?
-    } else if let Some(override_root) = non_empty_env_path("PI_N_INSTALLATION_ROOT")
-        .or_else(|| non_empty_env_path("PI_N_INSTALLATION_DIR"))
-    {
-        if !override_root.join("engine/entrypoint.mjs").is_file() {
+    let canonical_explicit = |root: &Path| -> Result<PathBuf, String> {
+        if !root.join("engine/entrypoint.mjs").is_file() {
             return Err(format!(
                 "Configured Pi^n installation root does not contain engine/entrypoint.mjs: {}",
-                override_root.display()
+                root.display()
             ));
         }
-        canonical_host_dir(&override_root)?
-    } else if let Some(repo) = dev_repo_root.filter(|p| p.join("engine/entrypoint.mjs").is_file()) {
-        canonical_host_dir(repo)?
+        canonical_host_dir(root)
+    };
+    let missing_runtime = || format!(
+        "Bundled Pi^n runtime resources are missing (expected `runtime/engine/entrypoint.mjs` under {}). Reinstall Pi^n or run `npm run desktop:stage`.",
+        effective_resource_dir
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| "<resource_dir>".into())
+    );
+    // Debug/dev runs prefer the live checkout (or explicit override) over a
+    // stale staged copy under target/debug/resources. Release builds keep the
+    // bundled runtime authoritative; an explicit override still applies when
+    // no bundled runtime is present.
+    let installation_root = if cfg!(debug_assertions) {
+        if let Some(root) = explicit_root.as_deref() {
+            canonical_explicit(root)?
+        } else if let Some(root) = dev_root.as_deref() {
+            canonical_host_dir(root)?
+        } else if let Some(root) = runtime_root.as_ref() {
+            canonical_host_dir(root)?
+        } else {
+            return Err(missing_runtime());
+        }
+    } else if let Some(root) = runtime_root.as_ref() {
+        canonical_host_dir(root)?
+    } else if let Some(root) = explicit_root.as_deref() {
+        canonical_explicit(root)?
+    } else if let Some(root) = dev_root.as_deref() {
+        canonical_host_dir(root)?
     } else {
-        return Err(format!(
-            "Bundled Pi^n runtime resources are missing (expected `runtime/engine/entrypoint.mjs` under {}). Reinstall Pi^n or run `npm run desktop:stage`.",
-            effective_resource_dir
-                .map(|p| p.display().to_string())
-                .unwrap_or_else(|| "<resource_dir>".into())
-        ));
+        return Err(missing_runtime());
     };
 
     let backend_executable = resolve_backend_executable(

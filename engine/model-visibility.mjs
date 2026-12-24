@@ -1,8 +1,9 @@
 // Global Pi^n model-picker scope, independent of Run model selections.
-import { mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { resolveAgentDir } from './agent-dir.mjs';
+import { renameWithRetry } from './path-identity.mjs';
 
 const directory = () => resolveAgentDir();
 const validId = id => typeof id === 'string' && id.includes('/') && id.trim() === id && id.length <= 2048;
@@ -85,7 +86,7 @@ export function saveModelVisibility(changes, reset = false, dir = directory(), c
   const temporary = `${target}.${randomUUID()}.tmp`;
   try {
     writeFileSync(temporary, JSON.stringify(result, null, 2), { mode: 0o600 });
-    renameSync(temporary, target);
+    renameWithRetry(temporary, target);
   } finally {
     try { rmSync(temporary, { force: true }); } catch {}
   }

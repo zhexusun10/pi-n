@@ -83,10 +83,9 @@ test("Markdown links use destination icons and hover underlines even with a blac
     }));
     const icons = await fileIcons();
     assert.equal(icons[0].shape, icons[1].shape, "Rust icon comes from the target, ignoring case and line number");
-    assert.deepEqual(icons.slice(3, 5), [icons[2], icons[2]], "README and README.md use the Markdown icon");
-    assert.equal(new Set(icons.map(icon => icon.shape)).size, 5, "CHANGELOG.md uses its own icon, not Markdown");
-    const changelog = page.getByRole("link", { name: "CHANGELOG.md", exact: true });
-    await expect(changelog.locator("svg path").first()).toHaveCSS("fill", "none", { timeout: 1000 });
+    assert.deepEqual([icons[3], icons[4], icons[7]], [icons[2], icons[2], icons[2]],
+      "README, README.md and CHANGELOG.md use the Markdown icon");
+    assert.equal(new Set(icons.map(icon => icon.shape)).size, 4, "file extensions still get distinct icons");
     assert.ok(icons.every(icon => icon.color === "rgb(114, 114, 114)"));
     const firstIcon = links.first().locator("svg");
     const before = await firstIcon.screenshot();
@@ -647,7 +646,12 @@ test("expanding a file row lazy-loads its unified diff, caches re-expansions, an
     assert.equal(diffRequests.length, 0);
 
     const buttonRow = panel.locator('[data-file-path="src/components/Button.tsx"] .changed-file-row');
-    await expect(buttonRow.locator(".changed-file-status")).toHaveText("M");
+    const fileIcon = buttonRow.locator(".changed-file-icon");
+    await expect(fileIcon).toHaveAttribute("aria-label", "Modified");
+    await expect(fileIcon.locator("svg")).toHaveCount(1);
+    const buttonIcon = await fileIcon.locator("svg").innerHTML();
+    const logoIcon = await panel.locator('[data-file-path="src/assets/logo.bin"] .changed-file-icon svg').innerHTML();
+    assert.notEqual(buttonIcon, logoIcon, "file-type icons follow the extension");
     await expect(buttonRow.locator(".changed-file-name")).toHaveText("Button.tsx");
     await expect(buttonRow.locator(".changed-file-dir")).toHaveText("src/components/");
     await expect(buttonRow.locator(".diff-stat-add")).toHaveText("+2");
@@ -682,6 +686,70 @@ test("expanding a file row lazy-loads its unified diff, caches re-expansions, an
     await expect.poll(() => changeRequests).toBeGreaterThan(beforeChangeReads);
     await panel.locator('[data-file-path="src/components/Button.tsx"] .changed-file-row').click();
     await expect.poll(() => diffRequests.length).toBeGreaterThan(beforeDiffReads);
+    assert.deepEqual(errors, []);
+  } finally { await context.close(); }
+});
+
+test("file rows show file-type icons and preview image files", { timeout: 30_000 }, async () => {
+  const paths = [
+    "src/components/Button.tsx",
+    "src/assets/logo.png",
+    "src/assets/icon.svg",
+    "src/assets/blob.bin",
+  ];
+  const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=", "base64");
+  const { page, context, errors } = await fixture("node&metadata=1", undefined, () => ({
+    runId: "changes-run",
+    executionId: null,
+    summary: {
+      files: paths.map(path => ({ path, status: "modified", additions: 1, deletions: 0, nodes: ["worker"] })),
+      totalFiles: paths.length, addedCount: 0, modifiedCount: paths.length, deletedCount: 0, renamedCount: 0,
+      totalAdditions: paths.length, totalDeletions: 0, isRunning: false,
+    },
+  }));
+  try {
+    await page.route("**/api/get_workspace_image", async route => {
+      const body = route.request().postDataJSON();
+      assert.equal(body.path, "src/assets/logo.png");
+      await route.fulfill({ status: 200, contentType: "image/png", body: png });
+    });
+    await page.getByTestId("workspace-changes-trigger").click();
+    const panel = page.getByTestId("workspace-changes-panel");
+    const iconHtml = (path) => panel.locator(`[data-file-path="${path}"] .changed-file-icon svg`).innerHTML();
+    const [typescript, image, svg, generic] = await Promise.all(paths.map(iconHtml));
+    assert.equal(new Set([typescript, image, svg, generic]).size, 4, "each file type has its own icon");
+    assert.match(image, /#ab47bc/i, "PNG uses the picture-frame image icon, not the generic fallback");
+    const row = panel.locator('[data-file-path="src/components/Button.tsx"]');
+    await expect(row.locator(".changed-file-row")).not.toHaveAttribute("title");
+    await expect(row.locator(".changed-file-open-btn")).not.toHaveAttribute("title");
+
+    await page.evaluate(() => {
+      Object.defineProperty(navigator, "clipboard", {
+        configurable: true,
+        value: { writeText: async text => { window.copiedText = text; } },
+      });
+    });
+    const fileRow = row.locator(".changed-file-row");
+    await fileRow.click({ button: "right" });
+    const menu = page.getByRole("menu", { name: "File actions" });
+    await menu.getByRole("menuitem", { name: "Copy file name" }).click();
+    await expect(menu).toHaveCount(0);
+    assert.equal(await page.evaluate(() => window.copiedText), "Button.tsx");
+    await fileRow.click({ button: "right" });
+    await page.getByRole("menuitem", { name: "Copy file path" }).click();
+    assert.equal(await page.evaluate(() => window.copiedText), "src/components/Button.tsx");
+
+    const imageRow = panel.locator('[data-file-path="src/assets/logo.png"]');
+    await imageRow.locator(".changed-file-row").click();
+    const thumbnail = imageRow.locator(".changed-file-image-preview img");
+    await expect(thumbnail).toBeVisible();
+    await thumbnail.evaluate(image => image.decode());
+    await expect(imageRow).not.toContainText("Binary file");
+    await imageRow.locator(".changed-file-image-preview-btn").click();
+    const dialog = page.getByRole("dialog", { name: "Image preview" });
+    await expect(dialog.locator(".image-preview-full-img")).toBeVisible();
+    await dialog.getByRole("button", { name: "Close preview" }).click();
+    await expect(dialog).toHaveCount(0);
     assert.deepEqual(errors, []);
   } finally { await context.close(); }
 });
@@ -879,7 +947,7 @@ test("serial node selection does not capture or restore the conversation scroll 
 
 for (const mode of ["serial", "planner", "node", "merger"]) test(`${mode}: README and CHANGELOG lead Markdown files before the visible row limit`, async () => {
   const code = Array.from({ length: 60 }, (_, i) => `a/${String(i).padStart(2, "0")}.ts`);
-  const docs = ["readme.MD", "CHANGELOG.md", "docs/README.zh-CN.md", "docs/Changelog", "b.md", "guides/z.MARKDOWN", "index.mdx"];
+  const docs = ["readme.MD", ".gitignore", "CHANGELOG.md", "docs/README.zh-CN.md", "docs/Changelog", "b.md", "guides/z.MARKDOWN", "index.mdx"];
   const paths = [...code, "changelog.ts", ...docs.toReversed()];
   const { page, context, errors } = await fixture(mode, undefined, () => changesResult(paths));
   try {

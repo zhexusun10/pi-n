@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import { ChevronRight, FileDiff, Loader2, X } from "lucide-react";
 import { t } from "../../i18n";
 import { fileApi } from "../../services/backend/files";
+import { imageApi } from "../../services/backend/images";
 import { FILE_CHANGES_PAGE_SIZE } from "../../services/fileChanges";
 import type { FileChangeItem, FileChangeSummary, FileDiffResult } from "../../types";
 import { edgeScrollbarProps } from "../ui/edgeScrollbar";
@@ -98,14 +99,17 @@ export const MAX_RENDERED_FILE_CHANGES = FILE_CHANGES_PAGE_SIZE;
 // Mirror file_changes::projection::document_priority before the render limit.
 // Keep root documents ahead of translations and per-package copies.
 function documentPriority(path: string) {
+  // Dotfiles and dot-directories (.gitignore, .github/...) rank ahead of
+  // CHANGELOG.md because they usually configure the checkout itself.
+  if (path.split("/").some(part => part.length > 1 && part.startsWith("."))) return 1;
   const name = path.slice(path.lastIndexOf("/") + 1).toLowerCase();
   const stem = name.replace(/\.(?:md|markdown|mdx)$/, "");
-  if (stem === name && name.includes(".")) return 5;
+  if (stem === name && name.includes(".")) return 6;
   const base = stem.split(".", 1)[0];
   const variant = path.includes("/") || base !== stem;
-  if (base === "readme") return variant ? 2 : 0;
-  if (base === "changelog") return variant ? 3 : 1;
-  return stem !== name ? 4 : 5;
+  if (base === "readme") return variant ? 3 : 0;
+  if (base === "changelog") return variant ? 4 : 2;
+  return stem !== name ? 5 : 6;
 }
 
 // Rust pages paths in UTF-8 byte order (Unicode scalar order). Locale
@@ -179,10 +183,15 @@ export const WorkspaceChangesPane = React.memo(function WorkspaceChangesPane({
       ),
     [runId, scopedExecutionIds],
   );
+  const loadImage = useCallback(
+    (item: FileChangeItem, signal: AbortSignal): Promise<Blob> =>
+      imageApi.getWorkspaceImage(runId, item.path, item.executionIds?.at(-1) ?? scopedExecutionIds?.at(-1), signal),
+    [runId, scopedExecutionIds],
+  );
 
   const list = useFileChangeList({
     runId, viewScopeKey: effectiveViewScopeKey, scopeKey, summary, isLoaded, loadingMore,
-    remoteExhausted, onLoadMore, onOpenFile, loadDiff, refreshVersion,
+    remoteExhausted, onLoadMore, onOpenFile, loadDiff, loadImage, refreshVersion,
   });
   if (preview) {
     return <WorkspaceFilePreview key={JSON.stringify(preview)} id={id} file={preview} onClose={onClose} onSelectChanges={onSelectChanges} />;
@@ -292,12 +301,13 @@ type ListProps = Pick<WorkspaceChangesPaneProps,
   viewScopeKey: string;
   scopeKey: string;
   loadDiff: (item: FileChangeItem, signal: AbortSignal) => Promise<FileDiffResult>;
+  loadImage?: (item: FileChangeItem, signal: AbortSignal) => Promise<Blob>;
 };
 
 // Keep disclosure and paging state in the owner so a temporary preview (or
 // folding a Git group) doesn't discard which files the reader expanded.
 export function useFileChangeList({ runId, viewScopeKey, scopeKey, summary, isLoaded, loadingMore,
-  remoteExhausted, onLoadMore, onOpenFile, loadDiff, refreshVersion }: ListProps) {
+  remoteExhausted, onLoadMore, onOpenFile, loadDiff, loadImage, refreshVersion }: ListProps) {
   const [expandedPaths, setExpandedPaths] = useState<Set<string>>(() => new Set());
   const [visibleLimit, setVisibleLimit] = useState(MAX_RENDERED_FILE_CHANGES);
 
@@ -358,6 +368,7 @@ export function useFileChangeList({ runId, viewScopeKey, scopeKey, summary, isLo
           onToggle={toggleFile}
           onOpenFile={onOpenFile}
           loadDiff={loadDiff}
+          loadImage={loadImage}
           refreshVersion={refreshVersion}
         />
       ))}

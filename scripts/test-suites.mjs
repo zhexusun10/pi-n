@@ -179,7 +179,8 @@ export const suites = {
   },
   'graph-workspace': {
     description: 'Private Graph path acceptance through native launch, source Planner inspection, recovery and background-job hold; scripted loopback responses.',
-    steps: [productionBuild, nodeTests('graph-workspace-acceptance.test.mjs', 'graph-background-acceptance.test.mjs')],
+    // Both files drive heavy native launches with fixed deadlines; serialize them.
+    steps: [productionBuild, ['--test', '--test-concurrency=1', ...files(['graph-workspace-acceptance.test.mjs', 'graph-background-acceptance.test.mjs'])]],
   },
   merger: {
     description: 'Production backend build and native Git composition/publication acceptance.',

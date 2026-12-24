@@ -54,9 +54,16 @@ export const ModalHost = memo(function ModalHost({
 }: Props) {
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
+      if (event.defaultPrevented || event.isComposing || event.keyCode === 229) return;
       if (event.metaKey === event.ctrlKey || event.altKey || event.shiftKey) return;
       if (event.key.toLowerCase() !== "g") return;
       if (confirmModal || (modal && modal !== "search")) return;
+      // Do not hijack Ctrl+G while typing in the composer, inline edits or
+      // other editable controls outside a dialog. The search input itself
+      // remains a dialog target so Ctrl+G can close/reopen search.
+      const target = event.target instanceof Element ? event.target : null;
+      if (target && !target.closest('[aria-modal="true"]') &&
+          target.closest('input, textarea, select, [contenteditable]:not([contenteditable="false"])')) return;
       if (modal !== "search" && document.querySelector('[aria-modal="true"]')) return;
       event.preventDefault();
       setModal(prev => prev === "search" ? null : "search");

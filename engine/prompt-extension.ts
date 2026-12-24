@@ -26,6 +26,16 @@ function findLastIndex<T>(items: readonly T[], predicate: (item: T) => boolean):
   return -1;
 }
 
+/** Pi's model section names the catalog ID and provider; render only the display name. */
+function registerModelNameSection(pi: ExtensionAPI) {
+  pi.on('before_agent_start', event => {
+    const options = event.systemPromptOptions;
+    if (!options.model || options.sections?.model) return;
+    const name = options.model.name || options.model.id;
+    if (name) options.sections = { ...options.sections, model: `You are powered by the model ${name}.` };
+  });
+}
+
 export function createWorkspacePolicy(bashTimeoutBridge?: BashTimeoutBridge) {
   return function workspacePolicy(pi: ExtensionAPI, phase?: 'bound') {
   // Pi resolves built-ins and replacements after loading the factories. An
@@ -50,6 +60,7 @@ export function createWorkspacePolicy(bashTimeoutBridge?: BashTimeoutBridge) {
   });
   const continuation = process.env.PI_N_CONTINUE_INTERRUPTED === 'true';
   const cwd = process.cwd();
+  registerModelNameSection(pi);
   registerToolFileEvidence(pi);
   // This is Pi^n's workspace policy: a Pi^n role always carries PI_N_MODE
   // (node/planner/merger/result) and/or PI_N_EXECUTION_KIND. Capture

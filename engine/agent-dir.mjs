@@ -1,7 +1,9 @@
+import { randomUUID } from 'node:crypto';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { samePath, toHostInput } from './path-identity.mjs';
-import { mkdirSync, symlinkSync, copyFileSync, accessSync, statSync, readFileSync, writeFileSync, constants } from 'node:fs';
+import { renameWithRetry, samePath, toHostInput } from './path-identity.mjs';
+import { mkdirSync, symlinkSync, copyFileSync, accessSync, statSync, readFileSync, writeFileSync, constants, rmSync, utimesSync } from 'node:fs';
+
 
 const EMPTY_MODELS_CONFIG = '{\n  "providers": {}\n}\n';
 
@@ -54,24 +56,93 @@ export function applyDisabledProviders(env = process.env) {
 
 // Reuse only Pi's known managed executables, not its configuration or plugins.
 // No downloads on the planning critical path and no replacement of local tools.
+function toolStatMatches(stat, size, mtimeMs) {
+  return Boolean(stat?.isFile()) && stat.size === size && Math.abs(stat.mtimeMs - mtimeMs) <= 2;
+}
+
+function readManagedToolMeta(metaPath) {
+  try {
+    const value = JSON.parse(readFileSync(metaPath, 'utf8'));
+    return value && typeof value === 'object' ? value : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function writeManagedToolMeta(metaPath, sourceStat, copiedStat) {
+  try {
+    writeFileSync(metaPath, JSON.stringify({
+      sourceSize: sourceStat.size,
+      sourceMtimeMs: sourceStat.mtimeMs,
+      copiedSize: copiedStat.size,
+      copiedMtimeMs: copiedStat.mtimeMs,
+    }), { mode: 0o600 });
+  } catch {}
+}
+
 export function reuseManagedTools(directory, upstreamDirectory) {
   if (samePath(directory, upstreamDirectory)) return;
   for (const tool of ['rg', 'fd']) {
     const name = process.platform === 'win32' ? `${tool}.exe` : tool;
     const source = join(upstreamDirectory, 'bin', name);
+    let sourceStat;
     try {
-      if (!statSync(source).isFile()) continue;
+      sourceStat = statSync(source);
+      if (!sourceStat.isFile()) continue;
       accessSync(source, constants.X_OK);
     } catch { continue; }
     const bin = join(directory, 'bin');
     mkdirSync(bin, { recursive: true, mode: 0o700 });
-    if (process.platform === 'win32') {
-      try { copyFileSync(source, join(bin, name), constants.COPYFILE_EXCL); } catch {}
+    if (process.platform !== 'win32') {
+      try { symlinkSync(source, join(bin, name)); }
+      catch (error) {
+        if (error.code !== 'EEXIST') throw error;
+      }
       continue;
     }
-    try { symlinkSync(source, join(bin, name)); }
-    catch (error) {
-      if (error.code !== 'EEXIST') throw error;
+    const destination = join(bin, name);
+    const metaPath = join(bin, `.${name}.pi-n-managed.json`);
+    const statDestination = () => {
+      try {
+        const stat = statSync(destination);
+        return stat.isFile() ? stat : undefined;
+      } catch {
+        return undefined;
+      }
+    };
+    let destinationStat = statDestination();
+    if (!destinationStat) {
+      try {
+        copyFileSync(source, destination, constants.COPYFILE_EXCL);
+        try { utimesSync(destination, sourceStat.atime, sourceStat.mtime); } catch {}
+        const copied = statSync(destination);
+        writeManagedToolMeta(metaPath, sourceStat, copied);
+      } catch {}
+      continue;
+    }
+    const meta = readManagedToolMeta(metaPath);
+    if (!meta) {
+      // Adopt an exact pre-existing copy for future updates, but never overwrite
+      // a user-supplied local tool that has no managed metadata.
+      if (toolStatMatches(destinationStat, sourceStat.size, sourceStat.mtimeMs)) {
+        writeManagedToolMeta(metaPath, sourceStat, destinationStat);
+      }
+      continue;
+    }
+    if (meta.sourceSize === sourceStat.size
+        && Math.abs(meta.sourceMtimeMs - sourceStat.mtimeMs) <= 2) continue;
+    if (!toolStatMatches(destinationStat, meta.copiedSize, meta.copiedMtimeMs)) continue;
+    const temporary = join(bin, `.${name}.${process.pid}.${randomUUID()}.tmp`);
+    try {
+      copyFileSync(source, temporary);
+      try { utimesSync(temporary, sourceStat.atime, sourceStat.mtime); } catch {}
+      renameWithRetry(temporary, destination);
+      const copied = statSync(destination);
+      writeManagedToolMeta(metaPath, sourceStat, copied);
+    } catch {
+      // A running managed tool may stay locked on Windows; retry next startup.
+    } finally {
+      try { rmSync(temporary, { force: true }); } catch {}
     }
   }
 }

@@ -363,7 +363,7 @@ jobs:
 
           ### Checksums & Changelog
 
-          - Verify any downloaded file with [SHA256SUMS.txt](${BASE_URL}/SHA256SUMS.txt) (\`shasum -a 256 --ignore-missing -c SHA256SUMS.txt\`).
+          - Verify any downloaded file with [SHA256SUMS.txt](${BASE_URL}/SHA256SUMS.txt) (\`shasum -a 256 --ignore-missing -c SHA256SUMS.txt\` on macOS/Linux, or \`Get-FileHash -Algorithm SHA256\` in PowerShell / \`certutil -hashfile FILE SHA256\` on Windows).
           - See [CHANGELOG.md](https://github.com/${GITHUB_REPOSITORY}/blob/${RELEASE_TAG}/CHANGELOG.md) for the full list of changes.
           EOF
       - name: Generate and verify Tauri updater manifest (latest.json) when signed artifacts exist

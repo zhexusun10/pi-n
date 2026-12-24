@@ -2,12 +2,32 @@
 // This module compares real paths, converts Node/Git Bash spellings and maps
 // source-project paths to the current private workspace. It is not a sandbox.
 import { execFileSync } from 'node:child_process';
-import { lstatSync, readdirSync, readlinkSync, realpathSync, statSync } from 'node:fs';
+import { existsSync, lstatSync, readdirSync, readlinkSync, realpathSync, renameSync, statSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { basename, dirname, join, parse, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const caseCache = new Map();
 const trailingSep = new RegExp(`\\${sep}+$`);
+
+const RETRYABLE_RENAME = new Set(['EPERM', 'EACCES', 'EBUSY']);
+const renamePause = new Int32Array(new SharedArrayBuffer(4));
+
+/** Atomically replace a file, retrying transient sharing/access errors. */
+export function renameWithRetry(from, to, { attempts = 6, delayMs = 20 } = {}) {
+  let lastError;
+  for (let attempt = 0; attempt < attempts; attempt++) {
+    try {
+      renameSync(from, to);
+      return;
+    } catch (error) {
+      lastError = error;
+      if (!RETRYABLE_RENAME.has(error?.code) || attempt === attempts - 1) throw error;
+      Atomics.wait(renamePause, 0, 0, delayMs * (attempt + 1));
+    }
+  }
+  throw lastError;
+}
 
 /** Strip Rust's extended Windows prefix for Node/Git Bash consumers. */
 export function hostPath(value) {
@@ -261,42 +281,192 @@ export function toHostInput(value) {
   return hostPath(text);
 }
 
+const dataPathComponent = /[\\/]data(?:[\\/]|$)/i;
+
+/** Whether a path lives inside a private Run's data directory. */
+export function hasDataPathComponent(value) {
+  if (typeof value !== 'string' || !value || value.includes('\0')) return false;
+  let normalized = value;
+  if (process.platform === 'darwin') {
+    normalized = normalized.replace(/^\/System\/Volumes\/Data(?=\/|$)/i, '')
+      .replace(/^\/Volumes\/[^/]+(?=\/|$)/i, '') || '/';
+  }
+  return dataPathComponent.test(normalized);
+}
+
+/** The private temp scratch used by managed Bash shells, when configured. */
+export function modelShellScratch(env = process.env) {
+  for (const key of ['XDG_CACHE_HOME', 'PI_N_CACHE_DIR']) {
+    const value = env?.[key];
+    if (typeof value === 'string' && value && !value.includes('\0') && !hasDataPathComponent(value)) {
+      return `${value.replace(/[\\/]+$/, '')}/tmp`;
+    }
+  }
+  return undefined;
+}
+
 // Git Bash mounts such as /tmp are not derivable from the drive spelling.
-// workspace-paths registers the exact aliases discovered through cygpath; the
-// mapper can then use the same conversion for file-tool read/write/edit input.
-const msysHostAliases = [];
-export function setMsysHostAliases(entries = []) {
-  msysHostAliases.length = 0;
+// Each workspace/mapper builds its own alias table from cygpath; keeping it
+// local prevents one workspace from overwriting another's mounts and keeps
+// concurrent Runs with private temp scratches independent.
+const aliasCache = new WeakMap();
+const EMPTY_ALIASES = Object.freeze([]);
+function sortedAliases(entries) {
+  if (!Array.isArray(entries)) return EMPTY_ALIASES;
+  const cached = aliasCache.get(entries);
+  if (cached) return cached;
   const seen = new Set();
+  const aliases = [];
   for (const [msys, host] of entries) {
     if (typeof msys !== 'string' || typeof host !== 'string') continue;
     const from = msys.replaceAll('\\', '/');
     const to = host.replaceAll('\\', '/');
     if (!from.startsWith('/') || from.startsWith('//') || from === to || seen.has(from)) continue;
     seen.add(from);
-    msysHostAliases.push([from, to]);
+    aliases.push([from, to]);
   }
-  msysHostAliases.sort(([a], [b]) => b.length - a.length);
+  aliases.sort(([a], [b]) => b.length - a.length);
+  aliasCache.set(entries, aliases);
+  return aliases;
 }
 
-/** Convert a registered Git Bash mount to the host path for tool input. */
-export function msysHostInput(value) {
+/** Convert a Git Bash mount to the host path for tool input. */
+export function msysHostInput(value, aliases = EMPTY_ALIASES) {
   if (process.platform !== 'win32' || typeof value !== 'string' || !value.startsWith('/') || value.startsWith('//')) {
     return value;
   }
-  for (const [msys, host] of msysHostAliases) {
+  for (const [msys, host] of sortedAliases(aliases)) {
     if (value === msys || value.startsWith(`${msys}/`)) {
       return `${host}${value.slice(msys.length)}`;
     }
   }
-  // Standalone file-tool mappers may not have created a workspace yet. Git
-  // Bash's conventional /tmp is the host TEMP mount; cygpath aliases above
-  // take precedence when a workspace has registered the exact spelling.
+  // Without cygpath aliases fall back to the managed shell's private scratch
+  // (or the host temp directory when no scratch is configured).
   if (value === '/tmp' || value.startsWith('/tmp/')) {
-    const temp = process.env.TEMP || process.env.TMP;
+    const temp = modelShellScratch(process.env) || process.env.TEMP || process.env.TMP;
     if (temp) return `${temp.replace(/[\\/]+$/, '').replaceAll('\\', '/')}${value.slice(4)}`;
   }
   return value;
+}
+
+let cygpath;
+const msysPaths = new Map();
+
+function trustedGit() {
+  return process.env.PI_N_TRUSTED_GIT || 'git';
+}
+
+function gitCygpath() {
+  // Prefer the protected trusted Git binding over a business PATH shim.
+  const candidates = [];
+  const trusted = process.env.PI_N_TRUSTED_GIT;
+  if (trusted) {
+    const install = resolve(trusted, '../..');
+    candidates.push(resolve(install, 'usr/bin/cygpath.exe'), resolve(install, '../../usr/bin/cygpath.exe'));
+  }
+  const known = candidates.find(candidate => existsSync(candidate));
+  if (known) return known;
+  try {
+    const execPath = execFileSync(trustedGit(), ['--exec-path'], { encoding: 'utf8', windowsHide: true, timeout: 15000 }).trim();
+    candidates.push(resolve(execPath, '../../../usr/bin/cygpath.exe'));
+  } catch (error) {
+    // Do not permanently poison the converter cache on transient load failures.
+    if (error?.code !== 'ENOENT') return undefined;
+    // Git is absent: fall through to the drive-letter spelling; no shell starts.
+  }
+  return candidates.find(candidate => existsSync(candidate)) ?? null;
+}
+
+function driveFallback(value) {
+  return value.replace(/^([A-Za-z]):\//, (_, drive) => `/${drive.toLowerCase()}/`);
+}
+
+// Convert paths under the same temp bindings the managed Bash shell receives,
+// so a Git Bash /tmp mount and the file tools agree on the same host directory.
+export function cygpathEnv() {
+  const env = { ...process.env };
+  const scratch = modelShellScratch(process.env);
+  if (!scratch) return env;
+  for (const key of Object.keys(env)) if (/^(?:TMPDIR|TMP|TEMP)$/i.test(key)) delete env[key];
+  env.TMPDIR = scratch;
+  env.TMP = scratch;
+  env.TEMP = scratch;
+  return env;
+}
+
+function tempEnvKey(env) {
+  return Object.entries(env)
+    .filter(([key]) => /^(?:TMPDIR|TMP|TEMP)$/i.test(key))
+    .sort(([left], [right]) => left.localeCompare(right))
+    .map(([key, value]) => `${key.toLowerCase()}=${value}`)
+    .join('\0');
+}
+
+function msysCacheKey(value, env) {
+  return `${tempEnvKey(env)}\0${value}`;
+}
+
+function prefetchMsysPaths(values, env) {
+  if (process.platform !== 'win32') return;
+  // A semicolon is Git's path-list separator; never put such a value in the
+  // one-shot batch, even if the output split count happens to look valid.
+  const pending = [...new Set(values)].filter(value =>
+    !msysPaths.has(msysCacheKey(value, env)) && !value.includes(';'));
+  if (!pending.length) return;
+  if (cygpath === undefined) cygpath = gitCygpath();
+  if (!cygpath) return;
+  try {
+    const output = execFileSync(cygpath, ['-u', '-p', pending.join(';')],
+      { encoding: 'utf8', windowsHide: true, timeout: 15000, env }).trim();
+    const converted = output.split(':');
+    if (converted.length === pending.length) {
+      pending.forEach((value, index) => msysPaths.set(msysCacheKey(value, env), converted[index]));
+    } else {
+      // Let the per-value converter retry rather than caching a partial batch.
+      for (const value of pending) msysPaths.delete(msysCacheKey(value, env));
+    }
+  } catch {
+    // Leave entries uncached so msysPath can convert or retry per value.
+  }
+}
+
+export function msysPath(value, env = cygpathEnv()) {
+  const cacheKey = msysCacheKey(value, env);
+  if (msysPaths.has(cacheKey)) return msysPaths.get(cacheKey);
+  // Git Bash may expose mounts such as /tmp, not just /c/.... Use its path
+  // converter without starting a replacement shell or changing Pi commands.
+  if (cygpath === undefined) cygpath = gitCygpath();
+  let result = driveFallback(value);
+  let converted = false;
+  if (cygpath) {
+    try {
+      result = execFileSync(cygpath, ['-u', value], { encoding: 'utf8', windowsHide: true, timeout: 15000, env }).trim();
+      converted = true;
+    } catch {
+      // Transient converter failures must not cache a wrong drive fallback.
+    }
+  } else {
+    converted = cygpath === null;
+  }
+  if (converted) msysPaths.set(cacheKey, result);
+  return result;
+}
+
+/** Per-workspace Git Bash mount conversion; never mutates global state. */
+export function createMsysHostResolver(extraRoots = [], env) {
+  if (process.platform !== 'win32') return value => value;
+  env ??= cygpathEnv();
+  const slashRoot = value => hostPath(value).replaceAll('\\', '/');
+  const tempRoots = [slashRoot(tmpdir())];
+  const scratch = modelShellScratch(process.env);
+  if (scratch) tempRoots.push(slashRoot(scratch));
+  const roots = [...new Set([...tempRoots, ...extraRoots.filter(Boolean).map(slashRoot)])];
+  prefetchMsysPaths(roots, env);
+  const aliases = roots
+    .map(slash => [msysPath(slash, env), slash])
+    .filter(([msys, host]) => msys && msys !== host)
+    .sort(([a], [b]) => b.length - a.length);
+  return value => msysHostInput(value, aliases);
 }
 
 /**

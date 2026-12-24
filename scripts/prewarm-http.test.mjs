@@ -10,6 +10,7 @@ import { join, resolve } from 'node:path';
 import { createServer } from 'node:http';
 import { root } from './pi-baseline.mjs';
 import { cargoTestEnv } from './cargo.mjs';
+import { gitFixture } from './fixtures/git-fixture.mjs';
 
 const delay = ms => new Promise(completed => setTimeout(completed, ms));
 
@@ -375,12 +376,12 @@ test('NodeAgent refills during execution and model changes retain the unbound re
         usage: { input: 1, cacheRead: 30, cacheWrite: 0, output: 1, totalTokens: 32, cost: { total: 0.001 } } }) + '\n');
       for (let i = 0; i < 3; i++) await sample('16 MiB history', runId);
       assert.equal((await api('snapshot', { runId })).runMetrics.totalUsage.warming?.requests, 1);
-      const git = (...args) => execFileSync('git', args, { cwd: repository, stdio: 'ignore' });
+      const git = gitFixture(repository);
       git('init', '-q');
       for (let i = 0; i < 3000; i += 50) await Promise.all(Array.from({ length: 50 }, (_, j) =>
         writeFile(join(repository, `${i + j}.txt`), `row ${i + j}`)));
       git('add', '.');
-      git('-c', 'user.name=probe', '-c', 'user.email=probe@example.invalid', '-c', 'commit.gpgSign=false', 'commit', '-qm', 'base');
+      git('commit', '-qm', 'base');
       for (let i = 0; i < 3; i++) await sample('3k tracked files');
     });
     await t.test('idle cache refreshes survive a parked shell, replay and follow-up exactly once', async () => {

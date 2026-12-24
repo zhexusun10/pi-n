@@ -1,10 +1,13 @@
 import { t } from "../../i18n";
+import type { LocalFileRequest } from "../../types";
 import { fetchApi } from "../apiBase";
 import { requestHeaders, retryLookupRead } from "../apiClient";
 import { responseError } from "../apiErrors";
 import { withRequestTimeout } from "../requestTimeout";
 
-function readImage(command: 'get_workspace_image' | 'get_attachment_image', body: Record<string, unknown>, allowed: RegExp, signal?: AbortSignal): Promise<Blob> {
+const WORKSPACE_IMAGE_MIME = /^image\/(?:png|jpeg|gif|webp|bmp|avif|x-icon|svg\+xml)$/i;
+
+function readImage(command: 'get_workspace_image' | 'get_local_file_image' | 'get_attachment_image', body: Record<string, unknown>, allowed: RegExp, signal?: AbortSignal): Promise<Blob> {
   return withRequestTimeout(deadline => retryLookupRead(async () => {
     const { headers, requestId } = requestHeaders(command, body);
     const response = await fetchApi(`/api/${command}`, {
@@ -21,8 +24,9 @@ function readImage(command: 'get_workspace_image' | 'get_attachment_image', body
 
 export const imageApi = {
   getWorkspaceImage: (runId: string, path: string, executionId?: string, signal?: AbortSignal): Promise<Blob> =>
-    readImage('get_workspace_image', { runId, path, ...(executionId ? { executionId } : {}) },
-      /^image\/(?:png|jpeg|gif|webp|bmp|avif|x-icon|svg\+xml)$/i, signal),
+    readImage('get_workspace_image', { runId, path, ...(executionId ? { executionId } : {}) }, WORKSPACE_IMAGE_MIME, signal),
+  getLocalFileImage: (input: LocalFileRequest, signal?: AbortSignal): Promise<Blob> =>
+    readImage('get_local_file_image', { ...input }, WORKSPACE_IMAGE_MIME, signal),
   getReadImage: (runId: string, readImageId: string, signal?: AbortSignal): Promise<Blob> =>
     readImage('get_attachment_image', { runId, readImageId }, /^image\/(?:png|jpeg|gif|webp)$/i, signal),
   getAttachmentImage: (path: string, runId?: string, signal?: AbortSignal): Promise<Blob> =>

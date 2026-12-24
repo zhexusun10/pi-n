@@ -1,9 +1,9 @@
 import { mkdir, open, writeFile } from 'node:fs/promises';
 import { isAbsolute, resolve } from 'node:path';
 import {
+  createMsysHostResolver,
   isCaseInsensitive,
   mapPhysicalPath,
-  msysHostInput,
   projectRootSpellings,
   resolveSourceCaseInsensitive,
   toHostInput,
@@ -38,11 +38,12 @@ export function workspacePathMapper(
   const workspaceCaseInsensitive = options.workspaceCaseInsensitive ?? isCaseInsensitive(mappedWorkspace);
   const sourceCaseInsensitive = resolveSourceCaseInsensitive(workspaceCaseInsensitive, options.sourceCaseInsensitive);
   const roots = projectRootSpellings(hostProject, hostAlias, sourceCaseInsensitive);
+  const msys = createMsysHostResolver([hostWorkspace, hostProject, hostAlias]);
   return (input: string) => {
     if (typeof input !== 'string' || !input || input.includes('\0')) throw new Error('Invalid file path');
     // Accept file URLs, /c/... and registered Git Bash mounts such as /tmp
     // before Pi resolves the value against the workspace.
-    const path = resolveToCwd(toHostInput(msysHostInput(input)), mappedWorkspace);
+    const path = resolveToCwd(toHostInput(msys(input)), mappedWorkspace);
     return mapPhysicalPath(path, mappedWorkspace, roots, workspaceCaseInsensitive, sourceCaseInsensitive);
   };
 }

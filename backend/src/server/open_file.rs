@@ -235,6 +235,44 @@ fn external_preview_target(path: &Path) -> ApiResult<(String, PathBuf)> {
     Ok((display.replace(std::path::MAIN_SEPARATOR, "/"), target))
 }
 
+#[cfg(windows)]
+fn preview_case_insensitive_relative(path: &Path, root: &Path) -> Option<PathBuf> {
+    // Compare components lexically so an external directory link below a root
+    // stays in the child path (and is rejected by real_child_path) rather than
+    // being resolved away. Windows drive/file-system paths fold ASCII case.
+    let path = crate::native::host_path(path);
+    let root = crate::native::host_path(root);
+    let path_parts: Vec<_> = path.components().collect();
+    let root_parts: Vec<_> = root.components().collect();
+    if root_parts.is_empty() || path_parts.len() < root_parts.len() {
+        return None;
+    }
+    let matches = root_parts.iter().zip(path_parts.iter()).all(|(left, right)| {
+        left.as_os_str()
+            .to_string_lossy()
+            .eq_ignore_ascii_case(&right.as_os_str().to_string_lossy())
+    });
+    matches.then(|| path_parts[root_parts.len()..].iter().collect())
+}
+
+fn preview_relative_path(path: &Path, root: &Path) -> Option<PathBuf> {
+    if let Ok(relative) = path.strip_prefix(root) {
+        return Some(relative.to_path_buf());
+    }
+    if let Ok(canonical_root) = root.canonicalize() {
+        if let Ok(relative) = path.strip_prefix(&canonical_root) {
+            return Some(relative.to_path_buf());
+        }
+    }
+    #[cfg(windows)]
+    if let Some(relative) = preview_case_insensitive_relative(path, root) {
+        return Some(relative);
+    }
+    // Never resolve the path's symlinks here: an external directory link into
+    // a root must stay external. Lexical matching above preserves that boundary.
+    None
+}
+
 fn preview_target(roots: &[PathBuf], raw: &str) -> ApiResult<(String, PathBuf)> {
     if raw.starts_with("//") || raw.starts_with('\\') {
         return Err("Invalid workspace path".into());
@@ -251,20 +289,16 @@ fn preview_target(roots: &[PathBuf], raw: &str) -> ApiResult<(String, PathBuf)> 
         // Keep execution precedence for absolute references inside the Run.
         let relative = roots
             .iter()
-            .filter_map(|root| {
-                path.strip_prefix(root)
-                    .ok()
-                    .or_else(|| path.strip_prefix(root.canonicalize().ok()?).ok())
-            })
+            .filter_map(|root| preview_relative_path(&path, root))
             .min_by_key(|rel| rel.as_os_str().len());
         let Some(relative) = relative else {
             return external_preview_target(&path);
         };
         relative
     } else {
-        path.strip_prefix(".").unwrap_or(&path)
+        path.strip_prefix(".").unwrap_or(&path).to_path_buf()
     };
-    let mut name = preview_name(relative)?;
+    let mut name = preview_name(&relative)?;
     let target = match resolve_open_file_target(roots, &name) {
         Ok(target) => target,
         Err(missing) if raw == name && !name.contains('/') => {
@@ -418,4 +452,30 @@ pub(super) fn launch_file(target: &Path) -> ApiResult<serde_json::Value> {
     open_path_with_system(target).map_err(ApiError::internal)?;
     let display = crate::native::host_path(target);
     Ok(serde_json::json!({ "path": display.to_string_lossy() }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn preview_paths_match_case_insensitive_lexical_roots() {
+        let root = Path::new(r"C:\Work\Project");
+        let path = Path::new(r"c:\work\project\src\main.rs");
+        assert_eq!(
+            preview_relative_path(path, root),
+            Some(PathBuf::from(r"src\main.rs"))
+        );
+        assert_eq!(
+            preview_case_insensitive_relative(Path::new(r"c:\work\other\x"), root),
+            None
+        );
+        // A symlinked child stays in the relative path and is still rejected by
+        // real_child_path; it is not resolved away here.
+        assert_eq!(
+            preview_case_insensitive_relative(Path::new(r"c:\WORK\project\link\file"), root),
+            Some(PathBuf::from(r"link\file"))
+        );
+    }
 }

@@ -1,19 +1,39 @@
 import { randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync, readdirSync, renameSync, rmSync, rmdirSync, statSync, watch, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, rmdirSync, statSync, watch, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { RequestError } from '@agentclientprotocol/sdk/unstable';
-import { alive, readAcpSettings, runtimeDir, writeJson } from './settings.mjs';
+import { alive, currentProcessStart } from './process-liveness.mjs';
+import { readAcpSettings, runtimeDir, writeJson } from './settings.mjs';
+import { renameWithRetry } from '../path-identity.mjs';
 
 // T3 can launch a separate stdio adapter for each thread. A process-local
 // counter alone would not bound the number of Pi workers. mkdir claims an
 // empty slot; rename is the race between waking and replacing an idle owner.
 // Never signal a foreign PID, or take a live, busy worker's slot.
 function move(from, to) {
-  try { renameSync(from, to); return true; }
-  catch (error) { if (error.code === 'ENOENT') return false; throw error; }
+  try { renameWithRetry(from, to); return true; }
+  catch (error) {
+    // A missing source or a transient Windows lock only means this candidate
+    // is unavailable; try the next slot instead of failing the whole claim.
+    if (['ENOENT', 'EPERM', 'EACCES', 'EBUSY'].includes(error.code)) return false;
+    throw error;
+  }
 }
 
-export function claimWorker(limit) {
+function markerStart(path) {
+  try {
+    const value = JSON.parse(readFileSync(path, 'utf8'));
+    return Number.isFinite(value?.start) ? value.start : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function writeLeaseIdentity(marker) {
+  writeFileSync(marker, JSON.stringify({ start: currentProcessStart() }));
+}
+
+export async function claimWorker(limit) {
   const owner = `${process.pid}-${randomUUID()}`;
   const candidates = [];
   for (let index = 0; index < limit; index++) {
@@ -21,27 +41,33 @@ export function claimWorker(limit) {
     const marker = join(dir, owner);
     try {
       mkdirSync(dir, { mode: 0o700 });
-      writeFileSync(marker, '', { flag: 'wx', mode: 0o600 });
+      writeFileSync(marker, JSON.stringify({ start: currentProcessStart() }), { flag: 'wx', mode: 0o600 });
       return new Lease(index, dir, marker);
     } catch (error) { if (error.code !== 'EEXIST') throw error; }
     try {
       const [entry] = readdirSync(dir);
       // An adapter killed between mkdir and creating its marker.
       if (!entry) {
-        if (Date.now() - statSync(dir).mtimeMs > 10000) { rmdirSync(dir); index--; }
+        if (Date.now() - statSync(dir).mtimeMs > 10000) {
+          try { rmdirSync(dir); index--; } catch { /* Raced or briefly locked; skip. */ }
+        }
         continue;
       }
       const match = /^(\d+)-[a-f0-9-]+(?:\.idle\.(\d+))?$/.exec(entry);
       if (!match) continue;
       const idle = Number(match[2]);
-      if (idle || !alive(Number(match[1]))) candidates.push({ index, dir, entry, idle: idle || 0 });
+      const start = markerStart(join(dir, entry));
+      if (idle || !await alive(Number(match[1]), start)) candidates.push({ index, dir, entry, idle: idle || 0 });
     } catch (error) {
       if (error.code !== 'ENOENT' && error.code !== 'ENOTEMPTY') throw error;
     }
   }
   for (const { index, dir, entry } of candidates.sort((a, b) => a.idle - b.idle)) {
     const marker = join(dir, owner);
-    if (move(join(dir, entry), marker)) return new Lease(index, dir, marker);
+    if (move(join(dir, entry), marker)) {
+      writeLeaseIdentity(marker);
+      return new Lease(index, dir, marker);
+    }
   }
   throw RequestError.internalError(undefined, 'Piⁿ ACP worker limit reached. Wait for a turn to finish or raise the limit in Settings → Integrations.');
 }
@@ -73,8 +99,11 @@ class Lease {
   held(limit) { return this.index < limit && existsSync(this.marker); }
   release() {
     this.watcher?.close();
-    try { rmSync(this.marker); rmdirSync(this.dir); }
-    catch (error) { if (error.code !== 'ENOENT' && error.code !== 'ENOTEMPTY') throw error; }
+    // Best-effort cleanup: antivirus or an open handle can briefly lock the
+    // marker or directory on Windows. Never throw into Session.release()'s
+    // finally — an unhandled rejection there would exit the whole ACP process.
+    try { rmSync(this.marker, { maxRetries: 10, retryDelay: 200 }); } catch {}
+    try { rmdirSync(this.dir); } catch {}
   }
 }
 
@@ -94,7 +123,7 @@ export function trackConnection(sessions, stop) {
   const tick = () => {
     let settings;
     try { settings = enabledSettings(); } catch { settings = null; }
-    const sample = { workers: 0, busy: 0, rss: process.memoryUsage.rss() };
+    const sample = { workers: 0, busy: 0, rss: process.memoryUsage.rss(), start: currentProcessStart() };
     for (const session of sessions.values()) {
       if (session.turn) sample.busy++;
       else session.releaseIfIdle(settings);
@@ -108,5 +137,5 @@ export function trackConnection(sessions, stop) {
   tick();
   const interval = setInterval(tick, 5000);
   interval.unref();
-  return () => { clearInterval(interval); rmSync(path, { force: true }); };
+  return () => { clearInterval(interval); try { rmSync(path, { force: true, maxRetries: 5, retryDelay: 100 }); } catch {} };
 }

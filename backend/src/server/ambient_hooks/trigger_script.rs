@@ -28,18 +28,43 @@ struct ScriptResult {
     error: Option<String>,
 }
 
-pub(super) fn program(cwd: &Path, name: &str, args: &[String]) -> Command {
+pub(super) fn program(cwd: &Path, name: &str, args: &[String]) -> Result<Command, String> {
     let path = Path::new(name);
-    let mut cmd = if path.components().count() > 1 {
+    let extension = path
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    // A configured program may name a script file (`scripts/run.py`). Run it
+    // through its interpreter; Windows cannot execute a script as a bare exe.
+    let is_script = matches!(
+        extension.as_str(),
+        "js" | "cjs" | "mjs" | "py" | "sh" | "bash" | "ps1"
+    );
+    let mut cmd = if is_script {
+        command(&crate::native::host_path(&cwd.join(path)))?
+    } else if path.components().count() > 1 {
         Command::new(crate::native::host_path(&cwd.join(path)))
     } else {
         Command::new(path)
     };
     cmd.args(args);
-    cmd
+    Ok(cmd)
 }
 
-pub(super) fn command(path: &Path) -> Command {
+#[cfg(windows)]
+fn windows_powershell() -> std::path::PathBuf {
+    let root = std::env::var_os("SystemRoot")
+        .or_else(|| std::env::var_os("WINDIR"))
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from(r"C:\Windows"));
+    root.join("System32")
+        .join("WindowsPowerShell")
+        .join("v1.0")
+        .join("powershell.exe")
+}
+
+pub(super) fn command(path: &Path) -> Result<Command, String> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -48,7 +73,7 @@ pub(super) fn command(path: &Path) -> Command {
             .metadata()
             .is_ok_and(|m| m.permissions().mode() & 0o111 != 0)
         {
-            return Command::new(path);
+            return Ok(Command::new(path));
         }
     }
     let extension = path
@@ -56,27 +81,45 @@ pub(super) fn command(path: &Path) -> Command {
         .and_then(|s| s.to_str())
         .unwrap_or_default()
         .to_ascii_lowercase();
-    let interpreter = match extension.as_str() {
-        "js" | "cjs" | "mjs" => "node",
-        "py" if cfg!(windows) => "python",
-        "py" => "python3",
-        "sh" => "sh",
-        "bash" => "bash",
-        "ps1" if cfg!(windows) => "powershell",
-        "ps1" => "pwsh",
-        _ => return Command::new(path),
+    let mut command = match extension.as_str() {
+        // Trusted Node, not a business-PATH `node`.
+        "js" | "cjs" | "mjs" => Command::new(crate::native::trusted_node()?),
+        "py" if cfg!(windows) => Command::new("python"),
+        "py" => Command::new("python3"),
+        // Git for Windows' own Bash, never the System32 WSL launcher.
+        "sh" | "bash" if cfg!(windows) => Command::new(crate::native::trusted_git_bash()?),
+        "sh" => Command::new("sh"),
+        "bash" => Command::new("bash"),
+        #[cfg(windows)]
+        "ps1" => {
+            let mut cmd = Command::new(windows_powershell());
+            // A fresh Windows default policy is Restricted; bypass it for this
+            // single invocation without changing machine policy.
+            cmd.args([
+                "-NoLogo",
+                "-NoProfile",
+                "-NonInteractive",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-File",
+            ]);
+            cmd
+        }
+        #[cfg(not(windows))]
+        "ps1" => {
+            let mut cmd = Command::new("pwsh");
+            cmd.args(["-NoProfile", "-NonInteractive", "-File"]);
+            cmd
+        }
+        _ => return Ok(Command::new(path)),
     };
-    let mut command = Command::new(interpreter);
     // A redirected Python stdin can default to the Windows system code page.
     // The event and any JSON reply on our pipes are always UTF-8.
     if extension == "py" {
         command.env("PYTHONIOENCODING", "utf-8");
     }
-    if extension == "ps1" {
-        command.args(["-NoProfile", "-NonInteractive", "-File"]);
-    }
     command.arg(path);
-    command
+    Ok(command)
 }
 
 // Drain both pipes concurrently. Large data is spooled while the process runs;
@@ -226,7 +269,7 @@ impl Context<'_> {
         timeout: Duration,
         kind: Kind,
     ) -> Result<String, String> {
-        let mut cmd = program(Path::new(self.project), name, args);
+        let mut cmd = program(Path::new(self.project), name, args)?;
         self.configure(&mut cmd);
         let mut result = ScriptResult::default();
         execute(cmd, self, timeout, kind, &mut result)?;
@@ -247,7 +290,16 @@ impl Context<'_> {
 
     fn invoke(&self, script: &str, kind: Kind) -> ScriptResult {
         let path = crate::native::host_path(&self.directory.join(script));
-        let mut command = command(&path);
+        let mut command = match command(&path) {
+            Ok(command) => command,
+            Err(error) => {
+                return ScriptResult {
+                    path: path.to_string_lossy().into_owned(),
+                    error: Some(error),
+                    ..ScriptResult::default()
+                };
+            }
+        };
         self.configure(&mut command);
         let mut result = ScriptResult {
             path: path.to_string_lossy().into_owned(),
@@ -274,10 +326,48 @@ mod tests {
 
     #[test]
     fn ambient_pipe_python_scripts_use_utf8_for_redirected_io() {
-        let python = command(Path::new("scripts/receive.py"));
+        let python = command(Path::new("scripts/receive.py")).unwrap();
         assert!(python.get_envs().any(|(key, value)| {
             key == "PYTHONIOENCODING" && value.is_some_and(|encoding| encoding == "utf-8")
         }));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_scripts_resolve_trusted_interpreters_and_powershell_bypass() {
+        let bash = command(Path::new("hook.sh")).unwrap();
+        let shell = bash.get_program().to_string_lossy().to_ascii_lowercase();
+        assert!(shell.contains("bash.exe"), "{shell}");
+        assert!(!shell.contains("system32"), "must not use the WSL launcher: {shell}");
+
+        let ps = command(Path::new("hook.ps1")).unwrap();
+        let args: Vec<String> = ps
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            args.windows(2)
+                .any(|pair| pair[0] == "-ExecutionPolicy" && pair[1] == "Bypass"),
+            "{args:?}"
+        );
+
+        let node = command(Path::new("hook.mjs")).unwrap();
+        assert!(node
+            .get_program()
+            .to_string_lossy()
+            .to_ascii_lowercase()
+            .ends_with("node.exe"));
+
+        // A configured script program runs through its interpreter, not as an exe.
+        let routed = program(Path::new("C:/project"), "scripts/run.py", &[]).unwrap();
+        assert!(routed
+            .get_program()
+            .to_string_lossy()
+            .to_ascii_lowercase()
+            .contains("python"));
+        assert!(routed
+            .get_args()
+            .any(|arg| arg.to_string_lossy().ends_with("run.py")));
     }
 
     #[test]

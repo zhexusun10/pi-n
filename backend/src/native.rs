@@ -1095,6 +1095,43 @@ pub(crate) fn trusted_git() -> Result<PathBuf, String> {
     Ok(resolved)
 }
 
+/// Absolute path to a trustworthy Bash. On Windows this is Git for Windows'
+/// own `bin/bash.exe`, derived from the trusted Git's `--exec-path` — never the
+/// System32 WSL launcher nor a business-PATH `bash`, which cannot run a native
+/// `C:\...` script path. On Unix, the system Bash.
+pub(crate) fn trusted_git_bash() -> Result<PathBuf, String> {
+    #[cfg(windows)]
+    {
+        static BASH: OnceLock<PathBuf> = OnceLock::new();
+        if let Some(path) = BASH.get() {
+            return Ok(path.clone());
+        }
+        let mut command = Command::new(trusted_git()?);
+        command.arg("--exec-path").env_clear();
+        for key in ["SystemRoot", "WINDIR"] {
+            if let Some(value) = std::env::var_os(key) {
+                command.env(key, value);
+            }
+        }
+        let output = crate::environment::controlled_output(command)?;
+        let exec_dir = PathBuf::from(String::from_utf8(output).map_err(|e| e.to_string())?.trim());
+        let shell = exec_dir
+            .ancestors()
+            .nth(3)
+            .ok_or("Invalid native Git installation")?
+            .join("bin/bash.exe");
+        if !shell.is_file() {
+            return Err("Native Git Bash is unavailable; no substitute".into());
+        }
+        let _ = BASH.set(shell.clone());
+        Ok(shell)
+    }
+    #[cfg(not(windows))]
+    {
+        Ok(PathBuf::from("/bin/bash"))
+    }
+}
+
 pub fn command(role: PiRole, repository: &Path, cwd: &Path) -> Result<Command, String> {
     let repository = crate::path_identity::actual_path(repository).map_err(|e| e.to_string())?;
     let cwd = crate::path_identity::actual_path(cwd).map_err(|e| e.to_string())?;

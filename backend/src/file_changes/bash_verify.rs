@@ -25,7 +25,7 @@
 
 use super::{
     file_diff::{path_baseline, BaselineOutcome, PathBaseline},
-    is_candidate, merge_file_item_into, operations, untracked_file_stats, FileChangeItem, FileChangeSummary,
+    is_candidate, merge_file_item_into_folded, operations, untracked_file_stats, FileChangeItem, FileChangeSummary,
 };
 use crate::model::{Execution, Snapshot};
 use std::{
@@ -113,11 +113,30 @@ pub(super) fn is_unverified(item: &FileChangeItem) -> bool {
             && item.old_path.is_none())
 }
 
-fn covers(target: &str, path: &str) -> bool {
+fn covers(target: &str, path: &str, icase: bool) -> bool {
+    if icase {
+        let target = crate::path_identity::fold_relative_path(target, true);
+        let path = crate::path_identity::fold_relative_path(path, true);
+        return path == target
+            || path
+                .strip_prefix(&target)
+                .is_some_and(|rest| rest.starts_with('/'));
+    }
     path == target
         || path
             .strip_prefix(target)
             .is_some_and(|rest| rest.starts_with('/'))
+}
+
+/// Merge key for bash rows. On Windows a lead spelling (`readme.md`) and Git's
+/// canonical spelling (`README.md`) name one file; fold the key so they share a
+/// row while the stored item keeps its display spelling.
+fn fold_key(path: &str, fold: bool) -> String {
+    if fold {
+        crate::path_identity::fold_relative_path(path, true)
+    } else {
+        path.to_owned()
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -229,9 +248,9 @@ fn baseline_for(target: &VerifyTarget, paths: &[String], mode: Mode) -> Baseline
 
 /// Unresolved Direct rows can use baseline totals when verified. Other precise
 /// rows keep their counts and gain provenance.
-fn overlay_rows(kept: &mut BTreeMap<String, FileChangeItem>, rows: Vec<FileChangeItem>) {
+fn overlay_rows(kept: &mut BTreeMap<String, FileChangeItem>, rows: Vec<FileChangeItem>, fold: bool) {
     for row in rows {
-        match kept.get_mut(&row.path) {
+        match kept.get_mut(&fold_key(&row.path, fold)) {
             Some(existing) if super::review_source(existing).is_some()
                 && existing.execution_ids == row.execution_ids => {
                 *existing = row;
@@ -253,7 +272,7 @@ fn overlay_rows(kept: &mut BTreeMap<String, FileChangeItem>, rows: Vec<FileChang
                 }
             }
             None => {
-                kept.insert(row.path.clone(), row);
+                kept.insert(fold_key(&row.path, fold), row);
             }
         }
     }
@@ -278,6 +297,7 @@ fn verify_inner(
         ..
     } = summary;
 
+    let fold = submission_fold(targets, fallback);
     let target_of = |item: &FileChangeItem| -> usize {
         item.execution_ids
             .iter()
@@ -327,14 +347,15 @@ fn verify_inner(
     let mut verified: Vec<FileChangeItem> = Vec::new();
     for item in files {
         if !is_unverified(&item) {
-            merge_file_item_into(&mut kept, item);
+            merge_file_item_into_folded(&mut kept, item, fold);
             continue;
         }
         if super::review_source(&item).is_some() {
-            kept.insert(item.path.clone(), item.clone());
+            kept.insert(fold_key(&item.path, fold), item.clone());
         }
         let index = target_of(&item);
         let target = target_at(index);
+        let icase = crate::path_identity::case_insensitive_volume(&target.root);
         let can_verify = |path: &str| target.can_verify(path);
         let eligible = target.can_verify_item(&item);
         let baseline = match baselines.get(&index) {
@@ -359,14 +380,14 @@ fn verify_inner(
                 } else if operations::is_partial(&item) {
                     item.source = Some(operations::SOURCE.into());
                 }
-                merge_file_item_into(&mut kept, item);
+                merge_file_item_into_folded(&mut kept, item, fold);
             }
             continue;
         };
         // A failed move can name a pre-existing untracked destination. Only
         // attribute that side when Git also confirms removal at the source.
         if item.source.as_deref() == Some("bash-move-target") && !item.old_path.as_ref().is_some_and(|old| {
-            baseline.changes.iter().any(|(path, change)| can_verify(path) && covers(old, path) && change.status == "deleted")
+            baseline.changes.iter().any(|(path, change)| can_verify(path) && covers(old, path, icase) && change.status == "deleted")
         }) {
             continue;
         }
@@ -374,7 +395,7 @@ fn verify_inner(
         for (path, change) in baseline
             .changes
             .iter()
-            .filter(|(path, change)| can_verify(path) && covers(&item.path, path) && match item.source.as_deref() {
+            .filter(|(path, change)| can_verify(path) && covers(&item.path, path, icase) && match item.source.as_deref() {
                 Some("bash-delete-candidate") => change.status == "deleted",
                 Some("bash-move-target") => change.status != "deleted",
                 _ => true,
@@ -394,7 +415,7 @@ fn verify_inner(
         for path in baseline
             .untracked
             .iter()
-            .filter(|path| can_verify(path) && covers(&item.path, path) && !baseline.changes.contains_key(*path))
+            .filter(|path| can_verify(path) && covers(&item.path, path, icase) && !baseline.changes.contains_key(*path))
         {
             let (additions, content_version) =
                 match untracked_file_stats(&target.root.join(path)) {
@@ -415,8 +436,8 @@ fn verify_inner(
             });
         }
     }
-    overlay_rows(&mut kept, verified);
-    let active = active_file_path.filter(|path| kept.contains_key(path));
+    overlay_rows(&mut kept, verified, fold);
+    let active = active_file_path.filter(|path| kept.contains_key(&fold_key(path, fold)));
     let running = (is_running && active.is_some()) || kept.values().any(|item| item.is_running);
     Some(
         FileChangeSummary::from_files(kept.into_values().collect(), running, active)
@@ -456,20 +477,36 @@ pub fn verify_snapshot_changes(summary: FileChangeSummary, state: &Snapshot) -> 
     verify_bash_changes(summary, &targets, &fallback_target(&repository))
 }
 
+/// Verified rows kept for a settled execution together with the path-folding
+/// policy of the volume they were captured on.
+pub(super) struct FrozenRows {
+    pub(super) fold: bool,
+    pub(super) rows: Vec<FileChangeItem>,
+}
+
+fn submission_fold(targets: &[VerifyTarget], fallback: &VerifyTarget) -> bool {
+    cfg!(windows)
+        || targets
+            .iter()
+            .chain(std::iter::once(fallback))
+            .any(|target| crate::path_identity::case_insensitive_volume(&target.root))
+}
+
 /// The log rows of a settled execution with its frozen verification applied.
 pub(super) fn apply_frozen(
     log: &FileChangeSummary,
     frozen: &[FileChangeItem],
+    fold: bool,
 ) -> FileChangeSummary {
     let mut kept = BTreeMap::new();
     for item in log.files.iter().filter(|item| !is_unverified(item) || super::review_source(item).is_some()) {
-        merge_file_item_into(&mut kept, item.clone());
+        merge_file_item_into_folded(&mut kept, item.clone(), fold);
     }
-    overlay_rows(&mut kept, frozen.to_vec());
+    overlay_rows(&mut kept, frozen.to_vec(), fold);
     let active = log
         .active_file_path
         .clone()
-        .filter(|path| kept.contains_key(path));
+        .filter(|path| kept.contains_key(&fold_key(path, fold)));
     FileChangeSummary::from_files(
         kept.into_values().collect(),
         log.is_running && active.is_some(),
@@ -504,10 +541,12 @@ pub(super) fn freeze_execution(run: &str, exec: &Execution, repository: &str) {
     };
     let repository = Path::new(repository);
     let target = target_for(run, exec, repository);
+    let fallback = fallback_target(repository);
+    let fold = submission_fold(std::slice::from_ref(&target), &fallback);
     let Some(frozen) = verify_inner(
         summary,
         std::slice::from_ref(&target),
-        &fallback_target(repository),
+        &fallback,
         Mode::Freeze,
     ) else {
         return;
@@ -524,7 +563,7 @@ pub(super) fn freeze_execution(run: &str, exec: &Execution, repository: &str) {
     if guard.log_token(&key) != token || guard.frozen.contains_key(&key) {
         return;
     }
-    guard.frozen.insert(key, rows);
+    guard.frozen.insert(key, FrozenRows { fold, rows });
     guard.note_mutation(run);
     guard.pending_frozen_saves.insert(run.to_owned());
 }
@@ -629,6 +668,30 @@ mod tests {
         assert_eq!(row.path, "src/removed.ts");
         assert_eq!((row.status.as_str(), row.deletions), ("deleted", 2));
         assert_eq!(verified.deleted_count, 1);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn case_mismatched_bash_lead_still_verifies_the_real_deletion() {
+        let temp = repo();
+        let root = temp.path();
+        // Git tracks an upper-case name; the bash lead spells it lower-case.
+        fs::write(root.join("README.md"), "one\ntwo\n").unwrap();
+        git(root, &["add", "README.md"]);
+        git(root, &["commit", "-q", "-m", "readme"]);
+        // On NTFS the lower-case removal really deletes the tracked file.
+        fs::remove_file(root.join("readme.md")).unwrap();
+        let summary = FileChangeSummary::from_files(
+            vec![lead("readme.md", "deleted", "bash")],
+            false,
+            None,
+        );
+        let verified = verify_bash_changes(summary, &[], &fallback(root));
+        assert_eq!(verified.total_files, 1, "{:?}", verified.files);
+        let row = &verified.files[0];
+        // Display keeps Git's canonical spelling, not the lead's.
+        assert_eq!(row.path, "README.md");
+        assert_eq!((row.status.as_str(), row.deletions), ("deleted", 2));
     }
 
     #[test]
@@ -836,7 +899,7 @@ mod tests {
                 let frozen = verify_inner(parsed.clone(), &[], &target, Mode::Freeze).unwrap();
                 let saved = frozen.files.iter().filter(|row| row.source.as_deref() == Some(VERIFIED_SOURCE))
                     .cloned().collect::<Vec<_>>();
-                let replay = apply_frozen(&parsed, &saved);
+                let replay = apply_frozen(&parsed, &saved, cfg!(windows));
                 for view in [live, frozen, replay] {
                     assert!(view.incomplete);
                     if git && !dirty {

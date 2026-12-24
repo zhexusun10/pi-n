@@ -2,12 +2,12 @@
 // intact while running Vite (without opening a browser tab) alongside the Tauri
 // v2 shell and debug backend binary.
 import { execFileSync, spawn } from 'node:child_process';
-import { existsSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { macosDesktopToolchainEnv } from './cargo.mjs';
 import { loadDevEnvironment, prepareDevBackend } from './dev.mjs';
 import { ensureDependencies, root } from './ensure-deps.mjs';
+import { resolveTauriCliEntry } from './tauri-cli.mjs';
 
 function spawnForwardingSignals(command, args, options) {
   const child = spawn(command, args, options);
@@ -35,7 +35,6 @@ function spawnInherited(command, args, env, cwd = root) {
       cwd,
       env,
       stdio: 'inherit',
-      shell: process.platform === 'win32' && /\.cmd$/i.test(command),
     });
     child.once('error', rejectPromise);
     child.once('close', (code, signal) => resolvePromise(code ?? (signal === 'SIGINT' ? 130 : 143)));
@@ -64,22 +63,17 @@ export async function runDesktopDev(extraArgs, {
     () => console.log('[desktop:dev] Building debug backend binary...'));
   // Tauri changes cwd and may also change its own Cargo target directory.
   // Use the backend artifact explicitly rather than its sidecar search fallback.
-  const tauriEnv = macosDesktopToolchainEnv({ ...env, PI_N_BACKEND_BIN: env.PI_N_BACKEND_BIN || binary });
+  const tauriEnv = macosDesktopToolchainEnv({
+    ...env,
+    PI_N_BACKEND_BIN: env.PI_N_BACKEND_BIN || binary,
+    PI_N_INSTALLATION_ROOT: env.PI_N_INSTALLATION_ROOT || installationRoot,
+  });
   if (process.platform === 'darwin' && tauriEnv.SDKROOT && tauriEnv.SDKROOT !== env.SDKROOT) {
     console.log(`[desktop:dev] Using macOS compatibility SDK (${tauriEnv.SDKROOT}).`);
   }
-  const tauriJs = join(installationRoot, 'node_modules', '@tauri-apps', 'cli', 'tauri.js');
   console.log('[desktop:dev] Starting Tauri v2 desktop shell...');
-  if (existsSync(tauriJs)) {
-    return spawnInherited(process.execPath, [tauriJs, 'dev', ...extraArgs], tauriEnv, installationRoot);
-  }
-  const tauriBin = join(
-    installationRoot,
-    'node_modules',
-    '.bin',
-    process.platform === 'win32' ? 'tauri.cmd' : 'tauri',
-  );
-  return spawnInherited(tauriBin, ['dev', ...extraArgs], tauriEnv, installationRoot);
+  const tauriCli = resolveTauriCliEntry(installationRoot);
+  return spawnInherited(tauriCli.command, [...tauriCli.prefixArgs, 'dev', ...extraArgs], tauriEnv, installationRoot);
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === resolve(fileURLToPath(import.meta.url))) {

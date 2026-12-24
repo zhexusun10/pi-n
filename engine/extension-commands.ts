@@ -8,6 +8,7 @@ import { resolve } from 'node:path';
 import { resolveAgentDir } from './agent-dir.mjs';
 import { globalAgentDir } from './global-extensions.ts';
 import { samePath } from './path-identity.mjs';
+import { childClosed, scheduleTermination } from './process-tree.mjs';
 import sessionEnvironment from './session-environment.json' with { type: 'json' };
 
 type Event = Record<string, any>;
@@ -38,6 +39,7 @@ class Worker {
   child: ChildProcessWithoutNullStreams;
   readonly done: Promise<void>;
   private closing = false;
+  private closingTask?: Promise<void>;
   private pending = new Map<string, { resolve: (value: any) => void; reject: (error: Error) => void }>();
   private closed = false;
   constructor(repository: string, model: string, event: (value: Event) => void, scope: CommandScope) {
@@ -51,11 +53,9 @@ class Worker {
         PI_N_TIMEOUT_RUN_ID: scope.timeoutRunId, PI_N_TIMEOUT_NODE_SESSION_ID: scope.timeoutNodeSessionId },
       stdio: ['pipe', 'pipe', 'pipe'],
     });
-    let resolveDone!: () => void;
-    this.done = new Promise(resolve => { resolveDone = resolve; });
     // Extension failures can echo UI input; diagnostics never enter durable logs.
     this.child.stderr.resume();
-    const lines = createInterface({ input: this.child.stdout });
+    const lines = createInterface({ input: this.child.stdout, crlfDelay: Infinity });
     lines.on('line', line => {
       if (line.length > 4 * 1024 * 1024) { this.close(); return; }
       let value: Event;
@@ -74,10 +74,8 @@ class Worker {
       lines.close();
       for (const pending of this.pending.values()) pending.reject(new Error('Extension command worker stopped'));
       this.pending.clear();
-      resolveDone();
     };
-    this.child.once('error', ended);
-    this.child.once('close', ended);
+    this.done = childClosed(this.child).then(ended);
     this.child.stdin.on('error', () => {
       for (const pending of this.pending.values()) pending.reject(new Error('Extension command worker disconnected'));
       this.pending.clear();
@@ -99,24 +97,14 @@ class Worker {
     try { this.child.stdin.write(`${JSON.stringify(response)}\n`, () => {}); } catch {}
   }
   close() {
-    if (this.closed || this.closing) return this.done;
+    if (this.closed || this.closing) return this.closingTask ?? this.done;
     this.closing = true;
-    try { this.child.stdin.end(); } catch {}
-    let killTimer: ReturnType<typeof setTimeout> | undefined;
-    const termTimer = setTimeout(() => {
-      if (this.closed) return;
-      try { this.child.kill(); } catch {}
-      killTimer = setTimeout(() => {
-        if (!this.closed) { try { this.child.kill('SIGKILL'); } catch {} }
-      }, 2_000);
-      killTimer.unref();
-    }, 2_000);
-    termTimer.unref();
-    void this.done.finally(() => {
-      clearTimeout(termTimer);
-      clearTimeout(killTimer);
-    });
-    return this.done;
+    // Reap the whole tree so a descendant holding stdout cannot stall `close`
+    // and leave the command pending forever. Return the bounded promise so the
+    // hard deadline also releases callers even if the child never exits.
+    this.closingTask = scheduleTermination(this.child, this.done, { graceMs: 2_000, hardMs: 7_000 })
+      .then(() => {}, () => {});
+    return this.closingTask;
   }
 }
 

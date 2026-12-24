@@ -5,10 +5,12 @@ import { Readable, Writable } from 'node:stream';
 import { client, ndJsonStream } from '@agentclientprotocol/sdk/unstable';
 import { client as clientV2 } from '@agentclientprotocol/sdk/experimental/v2/unstable';
 import { once } from 'node:events';
-import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, realpathSync, writeFileSync } from 'node:fs';
+import { rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { childClosed, scheduleTermination } from '../../engine/process-tree.mjs';
 
 export const launcher = fileURLToPath(new URL('../../engine/entrypoint.mjs', import.meta.url));
 
@@ -16,7 +18,7 @@ export async function connect(f, version = 1) {
   const path = join(f.agent, 'acp.json');
   if (!existsSync(path)) writeFileSync(path, JSON.stringify({ enabled: true }));
   const child = spawn(process.execPath, [launcher, 'acp'], { env: f.env, cwd: f.home });
-  const exit = once(child, 'close');
+  const closed = childClosed(child);
   let diagnostics = '';
   child.stderr.on('data', bytes => { diagnostics += bytes; });
   const updates = [], approvals = [];
@@ -33,20 +35,39 @@ export async function connect(f, version = 1) {
       return { outcome: { outcome: 'selected', optionId: choice.optionId } };
     }).connect(ndJsonStream(Writable.toWeb(child.stdin), Readable.toWeb(child.stdout)));
   const call = (method, params) => connection.agent.request(method, params);
-  const hello = await call('initialize', version === 2
-    ? { protocolVersion: 2, info: { name: 't3-code', version: 'test' }, capabilities: { auth: { terminal: {} } } }
-    : { protocolVersion: 1, clientCapabilities: {} });
-  assert.equal(hello.protocolVersion, version);
-  assert.equal((hello.info ?? hello.agentInfo).name, 'pi-n');
-  assert.ok(version === 2 ? hello.capabilities.session : hello.agentCapabilities.loadSession);
-  return { call, updates, approvals, hello, diagnostics: () => diagnostics,
+  let closing;
+  const api = { call, updates, approvals, hello: undefined, diagnostics: () => diagnostics,
     cancel: sessionId => connection.agent.notify('session/cancel', { sessionId }),
-    async close() {
-      child.stdin.end();
-      const [code] = await exit;
-      assert.equal(code, 0, diagnostics);
+    close() {
+      closing ??= (async () => {
+        // Release fixture gates so a failed test cannot leave the child waiting
+        // for a permission answer after stdin closes.
+        f.permission?.resolve();
+        f.decision?.resolve();
+        try {
+          const code = await scheduleTermination(child, closed);
+          assert.equal(code, 0, diagnostics);
+        } finally {
+          f.connections.delete(api);
+        }
+      })();
+      return closing;
     },
   };
+  f.connections.add(api);
+  try {
+    const hello = await call('initialize', version === 2
+      ? { protocolVersion: 2, info: { name: 't3-code', version: 'test' }, capabilities: { auth: { terminal: {} } } }
+      : { protocolVersion: 1, clientCapabilities: {} });
+    assert.equal(hello.protocolVersion, version);
+    assert.equal((hello.info ?? hello.agentInfo).name, 'pi-n');
+    assert.ok(version === 2 ? hello.capabilities.session : hello.agentCapabilities.loadSession);
+    api.hello = hello;
+    return api;
+  } catch (error) {
+    await f.close().catch(() => {});
+    throw error;
+  }
 }
 
 export const ask = (api, sessionId, text) => api.call('session/prompt', { sessionId, prompt: [{ type: 'text', text }] });
@@ -186,10 +207,20 @@ export async function fixture() {
     ],
   } } }));
   writeFileSync(join(agent, 'model-visibility.json'), JSON.stringify({ hiddenModels: ['fixture/hidden'] }));
-  return { home, env, project, agent, requests, progress, waiting: waiting.promise, close() {
+  const connections = new Set();
+  const state = { home, env, project, agent, requests, progress, waiting: waiting.promise, connections };
+  let closing;
+  state.close = () => closing ??= (async () => {
+    state.permission?.resolve();
+    state.decision?.resolve();
+    waiting.resolve();
     for (const gate of Object.values(progress)) gate.resolve();
+    const results = await Promise.allSettled([...connections].map(api => api.close()));
     server.closeAllConnections();
-    server.close();
-    rmSync(home, { recursive: true, force: true, maxRetries: 3 });
-  } };
+    await new Promise(resolve => server.close(() => resolve()));
+    await rm(home, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
+    const failure = results.find(result => result.status === 'rejected');
+    if (failure) throw failure.reason;
+  })();
+  return state;
 }

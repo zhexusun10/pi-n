@@ -556,6 +556,53 @@ fn run_git_bytes(
     run_git_bytes_allowing(cwd, args, index, input, project_view, &[]).map(|(bytes, _)| bytes)
 }
 
+/// A wedged Git (antivirus scan, indexer, SMB share) must not hold the slot
+/// guard forever. Generous enough for snapshot imports (auto-maintenance is
+/// disabled); interactive readers impose their own shorter deadline.
+const GIT_COMMAND_DEADLINE: std::time::Duration = std::time::Duration::from_secs(180);
+/// Bound retained Git output so a pathological repository cannot exhaust memory.
+const GIT_OUTPUT_LIMIT: usize = 64 * 1024 * 1024;
+
+/// Drain a pipe fully (so Git never blocks on backpressure) but retain at most
+/// `limit` bytes; report overflow rather than silently truncating parsed data.
+fn receive_git_channel<T>(
+    receiver: &std::sync::mpsc::Receiver<T>,
+    label: &str,
+) -> Result<T, String> {
+    match receiver.recv_timeout(std::time::Duration::from_secs(2)) {
+        Ok(value) => Ok(value),
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+            Err(format!("Git {label} pipe stayed open after the command exited"))
+        }
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+            Err(format!("Git {label} thread panicked"))
+        }
+    }
+}
+
+fn read_git_pipe(mut pipe: impl std::io::Read, limit: usize) -> Result<Vec<u8>, String> {
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 64 * 1024];
+    let mut overflow = false;
+    loop {
+        let read = pipe.read(&mut chunk).map_err(|e| e.to_string())?;
+        if read == 0 {
+            break;
+        }
+        if buf.len() < limit {
+            let take = (limit - buf.len()).min(read);
+            buf.extend_from_slice(&chunk[..take]);
+            overflow |= take < read;
+        } else {
+            overflow = true;
+        }
+    }
+    if overflow {
+        return Err("Git output exceeded the safety limit".into());
+    }
+    Ok(buf)
+}
+
 pub(super) fn run_git_bytes_allowing(
     cwd: &Path,
     args: &[&str],
@@ -678,8 +725,17 @@ pub(super) fn run_git_bytes_allowing(
     if input.is_some() {
         command.stdin(Stdio::piped());
     }
-    let mut child = command
-        .spawn()
+    // Track the child so an owner deadline (bash verification, local review)
+    // can actually terminate it and release the slot guard. Keep
+    // CREATE_NO_WINDOW while the suspended child is assigned to its Job before
+    // it can run or start descendants.
+    crate::process_control::configure_command(&mut command);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x0800_0000 | 0x0000_0200 | 0x0000_0004);
+    }
+    let (mut child, tree) = crate::process_control::spawn_tracked(&mut command, None)
         .map_err(|error| format!("Cannot run git {args:?} in {}: {error}", cwd.display()))?;
     #[cfg(test)]
     GIT_PROCESSES.with(|count| {
@@ -687,19 +743,91 @@ pub(super) fn run_git_bytes_allowing(
             count.set(Some(value + 1));
         }
     });
-    let (output, input_result) = std::thread::scope(|scope| {
-        let writer = input.map(|bytes| {
-            let mut stdin = child.stdin.take().expect("piped Git stdin");
-            scope.spawn(move || stdin.write_all(bytes))
-        });
-        let output = child.wait_with_output().map_err(|e| e.to_string())?;
-        let input_result = if let Some(writer) = writer {
-            writer.join().map_err(|_| "Git input writer panicked")?
-        } else {
-            Ok(())
-        };
-        Ok::<_, String>((output, input_result))
-    })?;
+    let mut stdin_pipe = child.stdin.take();
+    let stdout_pipe = child.stdout.take().expect("piped Git stdout");
+    let stderr_pipe = child.stderr.take().expect("piped Git stderr");
+    let (out_tx, out_rx) = std::sync::mpsc::channel();
+    let (err_tx, err_rx) = std::sync::mpsc::channel();
+    let (wait_tx, wait_rx) = std::sync::mpsc::channel();
+    // Drain pipes concurrently with the wait: a descendant must not hold
+    // them open after Git exits, and a huge output must not exhaust memory.
+    std::thread::Builder::new()
+        .name("git-stdout".into())
+        .spawn(move || {
+            let _ = out_tx.send(read_git_pipe(stdout_pipe, GIT_OUTPUT_LIMIT));
+        })
+        .map_err(|error| format!("Cannot start Git stdout reader: {error}"))?;
+    std::thread::Builder::new()
+        .name("git-stderr".into())
+        .spawn(move || {
+            let _ = err_tx.send(read_git_pipe(stderr_pipe, GIT_OUTPUT_LIMIT));
+        })
+        .map_err(|error| format!("Cannot start Git stderr reader: {error}"))?;
+    let input_result = if let Some(bytes) = input {
+        let (input_tx, input_rx) = std::sync::mpsc::channel();
+        let mut stdin = stdin_pipe.take().expect("piped Git stdin");
+        let payload = bytes.to_vec();
+        std::thread::Builder::new()
+            .name("git-stdin".into())
+            .spawn(move || {
+                let result = stdin
+                    .write_all(&payload)
+                    .map_err(|error| error.to_string());
+                let _ = input_tx.send(result);
+            })
+            .map_err(|error| format!("Cannot start Git input writer: {error}"))?;
+        Some(input_rx)
+    } else {
+        None
+    };
+    std::thread::Builder::new()
+        .name("git-wait".into())
+        .spawn(move || {
+            let _ = wait_tx.send(child.wait());
+        })
+        .map_err(|error| format!("Cannot start Git waiter: {error}"))?;
+    let wait_result = match wait_rx.recv_timeout(GIT_COMMAND_DEADLINE) {
+        Ok(result) => result,
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+            tree.terminate();
+            return Err(format!(
+                "Git command timed out after {}s in {}: {args:?}",
+                GIT_COMMAND_DEADLINE.as_secs(),
+                cwd.display()
+            ));
+        }
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+            tree.terminate();
+            return Err("Git waiter panicked".into());
+        }
+    };
+    let status = match wait_result {
+        Ok(status) => status,
+        Err(error) => {
+            tree.terminate();
+            return Err(error.to_string());
+        }
+    };
+    // Reclaim any descendant still holding a pipe after Git exited. Confirm
+    // emptiness first so an already-retired POSIX process group is never
+    // signalled again if its numeric PGID was recycled.
+    if tree.has_live_members() {
+        tree.terminate();
+    }
+    let stdout = receive_git_channel(&out_rx, "stdout")??;
+    let stderr = receive_git_channel(&err_rx, "stderr")??;
+    let input_result = match input_result {
+        Some(rx) => match receive_git_channel(&rx, "stdin") {
+            Ok(result) => result,
+            Err(error) => Err(error),
+        },
+        None => Ok(()),
+    };
+    let output = std::process::Output {
+        status,
+        stdout,
+        stderr,
+    };
     if !output.status.success()
         && !output
             .status

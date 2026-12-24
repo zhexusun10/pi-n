@@ -3,6 +3,7 @@ import { connectionApi } from "./backend/connection";
 import { fileApi } from "./backend/files";
 import { repositoryApi } from "./backend/repositories";
 import { FILE_CHANGES_PAGE_SIZE } from "./fileChanges";
+import { workspaceKey } from "./workspaceConversations";
 
 export type LocalCount = number | { staged: number; unstaged: number } | null;
 type Page = LocalFileChanges | null;
@@ -24,12 +25,14 @@ const HANDOFF_MS = 1_000;
 const MAX_CACHED_CHECKOUTS = 8;
 
 export function forgetLocalChanges(repository: string) {
-  cache.get(repository)?.controller.abort();
-  cache.delete(repository);
+  const key = workspaceKey(repository);
+  cache.get(key)?.controller.abort();
+  cache.delete(key);
 }
 
 function entryFor(repository: string) {
-  let entry = cache.get(repository);
+  const key = workspaceKey(repository);
+  let entry = cache.get(key);
   if (!entry || entry.signal.aborted) {
     const controller = new AbortController();
     entry = {
@@ -37,20 +40,20 @@ function entryFor(repository: string) {
       pageReadSeq: 0, fetchedAt: 0,
     };
   }
-  cache.delete(repository);
-  cache.set(repository, entry);
+  cache.delete(key);
+  cache.set(key, entry);
   if (cache.size > MAX_CACHED_CHECKOUTS) {
     // Prefer dropping branch-only entries so cached branch details for many
     // checkouts cannot evict the Local changes pane's first page or pending read.
     let victim: string | undefined;
-    for (const key of cache.keys()) {
-      if (key === repository) continue;
-      const candidate = cache.get(key)!;
+    for (const candidateKey of cache.keys()) {
+      if (candidateKey === key) continue;
+      const candidate = cache.get(candidateKey)!;
       if (candidate.page === undefined && !candidate.pending) {
-        victim = key;
+        victim = candidateKey;
         break;
       }
-      victim ??= key;
+      victim ??= candidateKey;
     }
     if (victim !== undefined) forgetLocalChanges(victim);
   }
@@ -63,7 +66,7 @@ export function cacheLocalBranch(repository: string, status: GitBranchStatus | n
 }
 
 export function cachedLocalChanges(repository: string): Readonly<Pick<Entry, "page" | "branch">> | undefined {
-  const entry = cache.get(repository);
+  const entry = cache.get(workspaceKey(repository));
   return entry && !entry.signal.aborted ? entry : undefined;
 }
 
@@ -135,7 +138,7 @@ export async function readLocalChangeCount(repository: string, signal: AbortSign
     ? countFiles(await fileApi.getLocalFileChanges(repository, FILE_CHANGES_PAGE_SIZE, scope))
     : count;
   scope.throwIfAborted();
-  const entry = cache.get(repository);
+  const entry = cache.get(workspaceKey(repository));
   if (entry && !entry.signal.aborted) {
     // Never let a response that finishes after a newer page read invalidate it.
     // Only cached pages and pending reads that predate this fresh observation

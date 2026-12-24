@@ -3854,14 +3854,34 @@ test('bundled pi-trim defaults to aggressive and honors branch modes on tree cha
     await setBranch([{ type: 'custom', customType: 'pi-trim-mode', data: { mode: 'default' } }]);
     const branchDefault = await hook({ type: 'context_with_system', messages: [{ role: 'system', ...state, timestamp: 1 }] } as any, {} as any) as any;
     assert.equal(branchDefault.messages[0].sections.tools, state.sections!.tools);
+  } finally {
+    if (previousAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = previousAgentDir;
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
 
-    // Symlinked pi-trim.json is ignored by pi-trim and must not suppress the aggressive default.
+test('bundled pi-trim ignores a symlinked pi-trim.json', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'pi-n-trim-symlink-'));
+  const previousAgentDir = process.env.PI_CODING_AGENT_DIR;
+  process.env.PI_CODING_AGENT_DIR = dir;
+  try {
     const targetFile = join(dir, 'target.json');
     writeFileSync(targetFile, JSON.stringify({ mode: 'default' }));
-    try { symlinkSync(targetFile, join(dir, 'pi-trim.json')); } catch { /* ignore on restricted Windows */ }
-    await setBranch([]);
+    try {
+      symlinkSync(targetFile, join(dir, 'pi-trim.json'));
+    } catch (error) {
+      t.skip(`File symlinks are unavailable on this host: ${(error as Error).message}`);
+      return;
+    }
+    const loaded = await loadExtensions([bundledTrim], process.cwd());
+    assert.deepEqual(loaded.errors, []);
+    const state = buildSystemPromptState({
+      cwd: '/workspace', selectedTools: ['read'], toolSnippets: { read: 'Read files' },
+    });
+    const hook = loaded.extensions[0].handlers.get('context_with_system')![0];
     const symlinkIgnored = await hook({ type: 'context_with_system', messages: [{ role: 'system', ...state, timestamp: 1 }] } as any, {} as any) as any;
-    assert.equal(symlinkIgnored.messages[0].sections.tools, null);
+    assert.equal(symlinkIgnored.messages[0].sections.tools, null, 'a symlinked config must not suppress the aggressive default');
   } finally {
     if (previousAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
     else process.env.PI_CODING_AGENT_DIR = previousAgentDir;

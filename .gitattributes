@@ -4,6 +4,8 @@
 # Pi baseline verifies the raw SHA-256 of these files. Windows must not
 # convert their line endings during checkout.
 engine/model-data/*.json text eol=lf
+engine/pi-dependencies/package.json text eol=lf
+engine/pi-dependencies/package-lock.json text eol=lf
 *.sh text eol=lf
 
 # The Rust API exporter compares the generated TypeScript byte for byte.

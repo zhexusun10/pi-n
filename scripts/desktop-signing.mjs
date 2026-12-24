@@ -9,12 +9,17 @@ import {
   chmodSync,
   existsSync,
   mkdirSync,
+  mkdtempSync,
   readFileSync,
+  rmSync,
   statSync,
+  writeFileSync,
 } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { basename, dirname, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { root } from './ensure-deps.mjs';
+import { resolveTauriCliEntry } from './tauri-cli.mjs';
 import {
   normalizeVersion,
   parseMinisignSignature,
@@ -36,17 +41,7 @@ const SHA1_HEX_RE = /^[0-9a-fA-F]{40}$/;
 export const DEFAULT_WINDOWS_TIMESTAMP_URL = 'http://timestamp.digicert.com';
 
 function tauriCliEntry(installationRoot = root) {
-  const jsEntry = join(installationRoot, 'node_modules', '@tauri-apps', 'cli', 'tauri.js');
-  if (existsSync(jsEntry)) {
-    return { command: process.execPath, prefixArgs: [jsEntry] };
-  }
-  const binEntry = join(
-    installationRoot,
-    'node_modules',
-    '.bin',
-    process.platform === 'win32' ? 'tauri.cmd' : 'tauri',
-  );
-  return { command: binEntry, prefixArgs: [] };
+  return resolveTauriCliEntry(installationRoot);
 }
 
 function isInsideDirectory(candidatePath, parentDir) {
@@ -538,6 +533,132 @@ export function inspectMacosSigningEnv(env = process.env) {
 }
 
 /**
+ * Parse WINDOWS_SIGN_COMMAND into Tauri's object-notation command. Tauri's
+ * string notation splits on single spaces and replaces only an argument that
+ * is exactly `%1`, which breaks quoted paths and quoted placeholders.
+ */
+export function parseWindowsSignCommand(raw) {
+  const text = typeof raw === 'string' ? raw.trim() : '';
+  if (!text) throw new Error('WINDOWS_SIGN_COMMAND is empty.');
+  const tokens = [];
+  let token = '';
+  let quote = null;
+  let started = false;
+  for (let index = 0; index < text.length; index++) {
+    const character = text[index];
+    if (quote) {
+      if (character === quote) {
+        quote = null;
+      } else if (quote === '"' && character === '\\') {
+        const next = text[index + 1];
+        if (next === '"') {
+          token += next;
+          index++;
+        } else {
+          // Preserve Windows path separators (including UNC prefixes).
+          token += character;
+        }
+      } else {
+        token += character;
+      }
+    } else if (character === '"' || (character === "'" && !started)) {
+      quote = character;
+      started = true;
+    } else if (/\s/.test(character)) {
+      if (started) {
+        tokens.push(token);
+        token = '';
+        started = false;
+      }
+    } else {
+      token += character;
+      started = true;
+    }
+  }
+  if (quote) throw new Error('WINDOWS_SIGN_COMMAND has an unterminated quote.');
+  if (started) tokens.push(token);
+  if (!tokens.length) throw new Error('WINDOWS_SIGN_COMMAND is empty.');
+  const [cmd, ...args] = tokens;
+  if (!cmd) throw new Error('WINDOWS_SIGN_COMMAND command is empty.');
+  if (!args.some(argument => argument === '%1')) {
+    throw new Error(
+      'WINDOWS_SIGN_COMMAND must include the "%1" placeholder as a standalone argument for the target binary path (per Tauri bundle.windows.signCommand).',
+    );
+  }
+  return { cmd, args };
+}
+
+/**
+ * Import a base64 .pfx into CurrentUser\My for this build and return its
+ * thumbprint plus a cleanup callback that removes the temporary certificate.
+ */
+const WINDOWS_POWERSHELL_ENV_KEYS = new Set([
+  'SYSTEMROOT', 'WINDIR', 'SYSTEMDRIVE', 'COMSPEC', 'PATHEXT', 'OS',
+  'USERPROFILE', 'APPDATA', 'LOCALAPPDATA', 'TEMP', 'TMP', 'PSMODULEPATH',
+  'PROCESSOR_ARCHITECTURE', 'NUMBER_OF_PROCESSORS', 'USERNAME',
+]);
+
+function windowsPowerShellExecutable(env = process.env) {
+  const rootDir = env.SystemRoot || env.WINDIR || 'C:\\Windows';
+  return join(rootDir, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+}
+
+function windowsPowerShellEnv(env = process.env, extra = {}) {
+  const selected = {};
+  for (const [key, value] of Object.entries(env)) {
+    if (WINDOWS_POWERSHELL_ENV_KEYS.has(key.toUpperCase())) selected[key] = value;
+  }
+  return { ...selected, ...extra };
+}
+
+export function importWindowsPfxCertificate(signingConfig, env = process.env) {
+  if (signingConfig?.mode !== 'pfx') {
+    throw new Error('importWindowsPfxCertificate requires a pfx signing configuration.');
+  }
+  const directory = mkdtempSync(join(tmpdir(), 'pi-n-signing-'));
+  const pfxFile = join(directory, 'certificate.pfx');
+  const executable = windowsPowerShellExecutable(env);
+  try {
+    writeFileSync(pfxFile, Buffer.from(signingConfig.certificate, 'base64'), { mode: 0o600 });
+    const thumbprint = execFileSync(executable, [
+      '-NoProfile',
+      '-NonInteractive',
+      '-Command',
+      "$ErrorActionPreference='Stop'; $pw=ConvertTo-SecureString -String $env:PI_N_SIGNING_PFX_PASSWORD -AsPlainText -Force; $certs=@(Import-PfxCertificate -FilePath $env:PI_N_SIGNING_PFX_FILE -CertStoreLocation Cert:\\CurrentUser\\My -Password $pw); $leaf=$certs | Where-Object { $_.HasPrivateKey } | Select-Object -First 1; if (-not $leaf) { throw 'No certificate with a private key in the PFX.' }; [Console]::Out.Write($leaf.Thumbprint.ToUpperInvariant())",
+    ], {
+      cwd: directory,
+      encoding: 'utf8',
+      env: windowsPowerShellEnv(env, {
+        PI_N_SIGNING_PFX_FILE: pfxFile,
+        PI_N_SIGNING_PFX_PASSWORD: signingConfig.password,
+      }),
+      timeout: 120000,
+      windowsHide: true,
+    }).trim().toUpperCase();
+    if (!SHA1_HEX_RE.test(thumbprint)) {
+      throw new Error('Windows PFX import did not return a certificate thumbprint.');
+    }
+    return {
+      thumbprint,
+      cleanup() {
+        try {
+          execFileSync(executable, [
+            '-NoProfile',
+            '-NonInteractive',
+            '-Command',
+            `$ErrorActionPreference='SilentlyContinue'; Remove-Item -Force 'Cert:\\CurrentUser\\My\\${thumbprint}'`,
+          ], { stdio: 'ignore', timeout: 30000, windowsHide: true, env: windowsPowerShellEnv(env) });
+        } catch {
+          // Best effort cleanup for a locally imported build certificate.
+        }
+      },
+    };
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+}
+
+/**
  * Inspect optional Windows Authenticode signing configuration without exposing secret values.
  */
 export function inspectWindowsSigningEnv(env = process.env) {
@@ -568,10 +689,10 @@ export function inspectWindowsSigningEnv(env = process.env) {
   }
 
   if (signCommand) {
-    if (!signCommand.includes('%1')) {
-      errors.push(
-        'WINDOWS_SIGN_COMMAND must include the "%1" placeholder for the target binary path (per Tauri bundle.windows.signCommand).',
-      );
+    try {
+      parseWindowsSignCommand(signCommand);
+    } catch (error) {
+      errors.push(error.message);
     }
     return {
       status: errors.length > 0 ? 'invalid' : 'configured-sign-command',

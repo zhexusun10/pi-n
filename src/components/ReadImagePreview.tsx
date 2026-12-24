@@ -37,9 +37,9 @@ function Preview({ image, file, scope }: {
 
   useEffect(() => {
     if (inline !== undefined || scope?.runId.startsWith("pending-")) return;
-    // Pi strips a leading @ from file mentions. Keep literal #, ? and %
-    // characters intact: read receives filesystem paths, not Markdown URLs.
-    const path = file.replace(/^@/, "");
+    // Pi read paths are filesystem paths (Pi does not strip a leading @), so
+    // keep literal @, #, ? and % characters intact.
+    const path = file;
     if (!scope?.runId || (!snapshot && !path)) {
       setLoaded(null);
       return;

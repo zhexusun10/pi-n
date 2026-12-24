@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.9.0] - 2026-12-24
+
 ### Changed
 
 - File rows in the File changes sidebar and Local changes pane now show a file-type icon instead of an M/A/D/R/U status letter. Images use a photo-frame icon, and CHANGELOG.md uses the regular Markdown icon in both the sidebar and rich-text file links. The status remains in the row's accessible label, native hover tooltips are gone from file rows, right-clicking a row offers Copy file name and Copy file path, and dotfiles such as `.gitignore` sort ahead of CHANGELOG.md (`src/components/changes/ChangedFileRow.tsx`, `src/components/changes/WorkspaceChangesPanel.tsx`, `src/components/changes/LocalChangesPane.tsx`, `src/components/changes/WorkspaceChanges.css`, `src/components/markdownFileIcons.ts`, `src/i18n/en.ts`, `backend/src/file_changes/projection.rs`).
@@ -2816,7 +2818,8 @@ Baseline release. The changelog is restarted from the current codebase at v1.1.0
   - **Configurable**: Can be toggled on/off in Settings (`postTaskReview`, enabled by default).
   - **Loop engineering**: When combined with Auto Approve, creates a robust, closed-loop engineering cycle that autonomously plans, executes, verifies, and iterates until the Planner concludes.
 
-[Unreleased]: https://github.com/zhexusun10/pi-n/compare/v2.8.9...HEAD
+[Unreleased]: https://github.com/zhexusun10/pi-n/compare/v2.9.0...HEAD
+[2.9.0]: https://github.com/zhexusun10/pi-n/compare/v2.8.9...v2.9.0
 [2.8.9]: https://github.com/zhexusun10/pi-n/compare/v2.8.8...v2.8.9
 [2.8.8]: https://github.com/zhexusun10/pi-n/compare/v2.8.7...v2.8.8
 [2.8.7]: https://github.com/zhexusun10/pi-n/compare/v2.8.6...v2.8.7

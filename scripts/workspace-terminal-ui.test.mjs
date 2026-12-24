@@ -86,12 +86,13 @@ after(async () => {
   await server?.close();
 });
 
-async function setupDesktopPage({ platform = "macos", tauriMode = true, reducedMotion = "reduce", earlyExit = false, createDelay = 0, earlyCursorQuery = false, failExitListener = false, ptyBackend } = {}) {
+async function setupDesktopPage({ platform = "macos", tauriMode = true, reducedMotion = "reduce", earlyExit = false, createDelay = 0, earlyCursorQuery = false, failExitListener = false, ptyBackend, deviceScaleFactor = 1 } = {}) {
   const hostPtyBackend = ptyBackend ?? (platform === "windows" ? "conpty" : "unix");
   const context = await browser.newContext({
     viewport: { width: 1280, height: 840 },
     locale: "en-US",
     reducedMotion,
+    deviceScaleFactor,
   });
 
   const platformConfig = platform === "windows"
@@ -405,7 +406,7 @@ test("browser terminal icon stays centered while the dock loads on first click",
       } while (performance.now() - started < 260);
       return samples;
     });
-    assert.ok(frames.every(f => f.same && f.width === 18 && f.height === 18 && f.opacity === "1"));
+    assert.ok(frames.every(f => f.same && Math.abs(f.width - 18) < 0.01 && Math.abs(f.height - 18) < 0.01 && f.opacity === "1"));
     const travel = frames.at(-1).x - frames[0].x;
     assert.ok(Math.abs(travel - 4) < 0.1, `expected 4px of travel, got ${travel}`);
     for (let i = 1; i < frames.length; i++) assert.ok(frames[i].x >= frames[i - 1].x - 0.1);
@@ -430,6 +431,82 @@ test("browser terminal icon stays centered while the dock loads on first click",
     assert.equal(await shortcut.getAttribute('data-fade-left'), pinnedLeft, 'shortcut must not jump before fading out');
   } finally {
     dock.resolve();
+    await context.close();
+  }
+});
+
+test("composer tool icons stay on fixed device pixels at fractional Windows scaling", { timeout: 30_000 }, async () => {
+  const { context, page, pageErrors } = await setupDesktopPage({ platform: "windows", tauriMode: false, reducedMotion: "no-preference", deviceScaleFactor: 1.25 });
+  try {
+    await page.getByTestId("composer-tools").waitFor();
+    const frames = await page.evaluate(async () => {
+      const trigger = document.querySelector('[data-testid="composer-tools"]');
+      const pill = document.querySelector(".composer-tools-pill");
+      const rect = element => {
+        const { x, y, width, height } = element.getBoundingClientRect();
+        return [x, y, width, height];
+      };
+      const sample = () => ({
+        pill: rect(pill),
+        trigger: rect(trigger.querySelector("svg")),
+        items: [...document.querySelectorAll(".composer-tool-items button")].map(button => ({
+          tool: button.dataset.tool,
+          left: getComputedStyle(button).left,
+          svg: rect(button.querySelector("svg")),
+          opacity: Number(getComputedStyle(button).opacity),
+        })),
+      });
+      const frames = [sample()];
+      trigger.click();
+      const started = performance.now();
+      do { await new Promise(requestAnimationFrame); frames.push(sample()); } while (performance.now() - started < 260);
+      return frames;
+    });
+    const settled = frames.at(-1);
+    assert.ok(settled.pill[2] > frames[0].pill[2], "the pill expands to reveal the tools");
+    for (const frame of frames) {
+      assert.deepEqual(frame.trigger, frames[0].trigger, "the plus icon fades without scaling or shifting");
+      for (const [index, item] of frame.items.entries()) {
+        const first = frames[0].items[index];
+        assert.equal(item.left, first.left, `${item.tool} keeps its layout slot`);
+        assert.deepEqual(item.svg, settled.items[index].svg, `${item.tool} must fade in at its final pixel position`);
+      }
+    }
+    assert.ok(frames.some(frame => frame.items.some(item => item.opacity > 0 && item.opacity < 1)),
+      "tools fade in during the expansion");
+
+    await page.keyboard.press("Escape");
+    await page.getByTestId("composer-tools").click();
+    await page.getByTestId("composer-terminal-action").click();
+    await waitForTerminalText(page, "welcome:");
+    // Let the dock's open animation finish and focus the terminal before
+    // opening the pill, otherwise that focus change closes the menu mid-sample.
+    await page.waitForTimeout(300);
+    const pinned = await page.evaluate(async () => {
+      const trigger = document.querySelector('[data-testid="composer-tools"]');
+      const button = document.querySelector(".composer-tool-items [data-terminal]");
+      const svg = button.querySelector("svg");
+      const sample = () => ({
+        left: getComputedStyle(button).left,
+        transform: getComputedStyle(button).transform,
+        opacity: Number(getComputedStyle(button).opacity),
+        x: svg.getBoundingClientRect().x,
+      });
+      const samples = [sample()];
+      trigger.click();
+      const started = performance.now();
+      do { await new Promise(requestAnimationFrame); samples.push(sample()); } while (performance.now() - started < 280);
+      return samples;
+    });
+    const first = pinned[0], last = pinned.at(-1);
+    assert.ok(pinned.every(sample => sample.left === first.left),
+      "the pinned terminal keeps its layout slot and moves with a composited transform");
+    assert.ok(pinned.every(sample => sample.opacity === 1), "the pinned terminal stays visible while the pill expands");
+    assert.ok(last.x <= first.x - 3.5, "the terminal icon travels from its pinned shortcut to its expanded slot");
+    assert.ok(pinned.every((sample, index) => index === 0 || sample.x <= pinned[index - 1].x + 0.1),
+      "the terminal icon moves monotonically");
+    assert.deepEqual(pageErrors, []);
+  } finally {
     await context.close();
   }
 });

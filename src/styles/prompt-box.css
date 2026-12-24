@@ -876,22 +876,27 @@
   inset: 0;
   color: var(--text-primary);
 }
-.composer-tools-pill[data-expanded] .composer-tools-trigger { opacity: 0; scale: 0.72; pointer-events: none; }
+.composer-tools-pill[data-expanded] .composer-tools-trigger { opacity: 0; pointer-events: none; }
 .prompt-box-left-actions[data-terminal-pinned] .composer-tools-pill { width: calc(2 * var(--tool-size) + var(--action-gap)); }
 .composer-tool-items { position: absolute; inset: 0; pointer-events: none; }
 .composer-tool-items button {
+  --tool-left: calc(2px + var(--tool-index) * var(--tool-size));
   width: var(--tool-size); height: var(--tool-size);
-  position: absolute; left: calc(2px + var(--tool-index) * var(--tool-size)); top: 0; pointer-events: auto;
+  position: absolute; left: var(--tool-left); top: 0; pointer-events: auto;
   display: grid; place-items: center; border: 0; padding: 0;
   background: transparent; color: var(--text-secondary); border-radius: 50%; cursor: pointer;
 }
-.composer-tool-items button[data-pinned] { left: calc(var(--tool-size) + var(--action-gap)); }
+/* Move the pinned shortcut with a composited transform: animating `left` snaps
+   the icon to whole device pixels on every frame at fractional Windows scaling
+   (125% / 150%), which makes the glyph visibly jitter. */
+.composer-tool-items button[data-pinned] {
+  transform: translateX(calc(var(--tool-size) + var(--action-gap) - var(--tool-left)));
+}
 .composer-tool-items button:not([data-pinned]) .prompt-box-terminal-dot { opacity: 0; }
 .composer-tool-items button[inert] {
   visibility: hidden;
   opacity: 0;
   pointer-events: none;
-  transform: translateX(-8px) scale(.84);
 }
 .composer-tool-items button:is(:hover, :focus-visible):enabled { background: rgb(var(--neutral-ink-rgb) / 6%); color: var(--text-primary); }
 .composer-tool-items button:disabled:not([inert]) { opacity: 0.4; cursor: default; }
@@ -915,23 +920,24 @@
     transition: width 200ms cubic-bezier(.22,1,.36,1), background-color 160ms, box-shadow 160ms;
   }
   .composer-tools-pill .composer-tools-trigger {
-    transition: opacity 150ms ease-out 110ms, scale 190ms cubic-bezier(.22,1,.36,1) 110ms;
+    transition: opacity 150ms ease-out 110ms;
   }
-  .composer-tools-pill[data-expanded] .composer-tools-trigger { transition: opacity 110ms, scale 160ms; }
+  .composer-tools-pill[data-expanded] .composer-tools-trigger { transition: opacity 110ms; }
   .composer-tool-items button {
     --reveal-delay: calc(var(--tool-index) * 24ms);
-    transition: left 200ms cubic-bezier(.22,1,.36,1), background-color 160ms,
+    transition: background-color 160ms,
       opacity 140ms ease-out var(--reveal-delay),
-      transform 180ms cubic-bezier(.22,1,.36,1) var(--reveal-delay);
+      transform 200ms cubic-bezier(.22,1,.36,1);
   }
-  /* Show items immediately for keyboard focus. Only delay hiding on exit. */
+  /* Show items immediately for keyboard focus. Only delay hiding on exit.
+     Icons fade in place so their SVG stays on the same subpixel phase. */
   .composer-tool-items button[inert] {
-    transition: opacity 180ms var(--collapse-ease), transform 220ms var(--collapse-ease), visibility 0s 180ms;
+    transition: opacity 180ms var(--collapse-ease), visibility 0s 180ms;
   }
   /* Keep the pinned terminal at its shortcut position until the fade finishes. */
   .composer-tool-items button[data-terminal][inert] {
-    transition: opacity 180ms var(--collapse-ease), transform 220ms var(--collapse-ease), visibility 0s 180ms,
-      left 0s 180ms, background-color 180ms var(--collapse-ease), color 180ms var(--collapse-ease);
+    transition: opacity 180ms var(--collapse-ease), visibility 0s 180ms,
+      transform 0s 180ms, background-color 180ms var(--collapse-ease), color 180ms var(--collapse-ease);
   }
   .composer-tool-items button[inert] .prompt-box-terminal-dot { transition: opacity 180ms var(--collapse-ease); }
   .composer-tool-tip { transition: opacity 100ms; }

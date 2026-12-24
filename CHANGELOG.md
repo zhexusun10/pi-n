@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Clicking the composer's plus button no longer makes the revealed tool icons jitter on Windows at fractional display scaling (125% / 150%): the icons fade into their final device-pixel positions instead of animating `transform`/`scale`, the plus icon fades without scaling, and a pinned terminal shortcut moves with a composited transform rather than animating `left` (`src/styles/prompt-box.css`, `scripts/workspace-terminal-ui.test.mjs`).
+
 ## [2.8.9] - 2026-12-24
 
 ### Added

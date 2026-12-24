@@ -273,13 +273,15 @@ function runTauriCli(args, { env, cwd = root } = {}) {
   });
 }
 
-function tauriTargetBundleDir(target, env = process.env) {
+export function tauriTargetBundleDir(target, env = process.env) {
   const base = env.CARGO_TARGET_DIR
     ? resolve(root, env.CARGO_TARGET_DIR)
     : join(root, 'src-tauri', 'target');
-  const tripleDir = join(base, target.rustTriple, 'release', 'bundle');
-  const hostDir = join(base, 'release', 'bundle');
-  return hostTargetMatches(target) && existsSync(hostDir) ? hostDir : tripleDir;
+  // Match the `--target` argument we pass to Tauri. Do not probe the folder:
+  // callers need this path before starting the build to clear stale bundles.
+  return hostTargetMatches(target)
+    ? join(base, 'release', 'bundle')
+    : join(base, target.rustTriple, 'release', 'bundle');
 }
 
 export const MACOS_DMG_FORMAT = 'ULMO';

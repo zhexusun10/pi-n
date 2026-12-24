@@ -24,6 +24,7 @@ import {
   locateWindowsNsisInstaller,
   MACOS_DMG_FORMAT,
   runHdiutilCreateWithRetry,
+  tauriTargetBundleDir,
 } from './desktop-build.mjs';
 import {
   entitlementsForBinary,
@@ -37,6 +38,7 @@ import {
   DESKTOP_TARGETS,
   ensureBundleableGitMetadata,
   findRemainingSymlinks,
+  hostTargetMatches,
   PINNED_NODE_VERSION,
   pruneNodeModulesBloat,
   resolveDesktopTarget,
@@ -498,6 +500,16 @@ test('desktop exports preserve other targets and retire stale updater files', t 
   for (const name of [arm.updaterName, `${arm.updaterName}.sha256`, arm.signatureName]) {
     assert.equal(lstatSync(join(out, name), { throwIfNoEntry: false }), undefined);
   }
+});
+
+test('Tauri bundle directory matches host vs cross-target before the bundle exists', t => {
+  const dir = tempDir(t);
+  const hostTarget = resolveDesktopTarget(null);
+  assert.equal(tauriTargetBundleDir(hostTarget, { CARGO_TARGET_DIR: dir }), join(dir, 'release', 'bundle'));
+  const crossTarget = Object.values(DESKTOP_TARGETS).find(target => !hostTargetMatches(target));
+  assert.ok(crossTarget);
+  assert.equal(tauriTargetBundleDir(crossTarget, { CARGO_TARGET_DIR: dir }),
+    join(dir, crossTarget.rustTriple, 'release', 'bundle'));
 });
 
 test('Windows NSIS installer locator uses the productName bundle and ignores stale versions', t => {

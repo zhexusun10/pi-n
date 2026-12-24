@@ -41,10 +41,12 @@ pub(super) fn program(cwd: &Path, name: &str, args: &[String]) -> Result<Command
         extension.as_str(),
         "js" | "cjs" | "mjs" | "py" | "sh" | "bash" | "ps1"
     );
-    let mut cmd = if is_script {
-        command(&crate::native::host_path(&cwd.join(path)))?
-    } else if path.components().count() > 1 {
-        Command::new(crate::native::host_path(&cwd.join(path)))
+    let joined = crate::native::host_path(&cwd.join(path));
+    let project_path = path.is_absolute() || path.components().count() > 1;
+    let mut cmd = if is_script && (project_path || joined.is_file()) {
+        command(&joined)?
+    } else if project_path {
+        Command::new(joined)
     } else {
         Command::new(path)
     };

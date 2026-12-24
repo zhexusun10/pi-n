@@ -1,5 +1,21 @@
 use super::*;
 
+#[test]
+fn legacy_direct_baselines_keep_raw_path_semantics() {
+    let baseline: DirectBaseline = serde_json::from_str(
+        r#"{"head":"0123456789abcdef0123456789abcdef01234567","dirty":["README.md"]}"#,
+    )
+    .unwrap();
+    let DirectBaseline::Captured { fold, .. } = &baseline else {
+        panic!("expected a captured baseline");
+    };
+    // Older caches stored Git's spelling without volume folding; folding them on
+    // load would stop matching every mixed-case path after an upgrade.
+    assert!(!fold);
+    assert!(baseline.can_verify("readme.md"));
+    assert!(!baseline.can_verify("README.md"));
+}
+
 #[cfg(target_os = "macos")]
 #[test]
 fn normalizes_workspace_paths_through_macos_root_aliases() {

@@ -1320,13 +1320,9 @@ pub(super) fn merge_file_item_into_folded(
     incoming: FileChangeItem,
     fold: bool,
 ) {
-    let key = |path: &str| {
-        if fold {
-            crate::path_identity::fold_relative_path(path, true)
-        } else {
-            path.to_owned()
-        }
-    };
+    // Normalize even when case folding is off: macOS volumes still equate
+    // Unicode NFD/NFC spellings, and fold_relative_path is a no-op elsewhere.
+    let key = |path: &str| crate::path_identity::fold_relative_path(path, fold);
     if let Some(old_path) = &incoming.old_path {
         if incoming.status == "renamed" {
             map.remove(&key(old_path));
@@ -2606,16 +2602,14 @@ pub(crate) fn record_execution_start(run_id: &str, execution: &Execution, reposi
     }
 }
 
-fn default_direct_fold() -> bool {
-    cfg!(windows)
-}
-
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(untagged)]
 enum DirectBaseline {
     Captured {
         head: String,
-        #[serde(default = "default_direct_fold")]
+        // Older caches stored the Git-reported spellings unfolded; new captures
+        // persist the volume policy explicitly below.
+        #[serde(default)]
         fold: bool,
         dirty: Option<HashSet<String>>,
     },

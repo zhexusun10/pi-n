@@ -456,6 +456,7 @@ pub(super) fn launch_file(target: &Path) -> ApiResult<serde_json::Value> {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(windows)]
     use super::*;
 
     #[cfg(windows)]

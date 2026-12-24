@@ -6,7 +6,7 @@ import { fileApi } from "../../services/backend/files";
 import { imageApi } from "../../services/backend/images";
 import type { FileDiffLine } from "../../types";
 import type { FilePreviewRequest } from "../markdownFileLinks";
-import { isImageFileName } from "../markdownFileIcons";
+import { isPreviewableImageFileName } from "../markdownFileIcons";
 import { DiffLinesView } from "./ChangedFileRow";
 import { FileImagePreview } from "./FileImagePreview";
 
@@ -40,7 +40,7 @@ export function WorkspaceFilePreview({ id, file, onSelectChanges, onClose }: {
 
   const path = result && "path" in result ? result.path : file.path;
   const location = file.line ? `${path}:${file.line}` : path;
-  const showImagePreview = result !== null && !("error" in result) && isImageFileName(path);
+  const showImagePreview = result !== null && !("error" in result) && isPreviewableImageFileName(path);
   const loadImage = useCallback(
     (signal: AbortSignal) => imageApi.getWorkspaceImage(file.runId, path, file.executionId, signal),
     [file.runId, path, file.executionId],

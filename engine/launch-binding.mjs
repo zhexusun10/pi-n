@@ -261,7 +261,7 @@ export function applyLaunchBinding(file = process.env.PI_N_LAUNCH_BINDING) {
     // arrives whole or not at all, and eval it from a short bootstrap — the
     // same transport Pi uses for Windows model commands. The `unset` runs
     // first so hook children never inherit the script, and stdin stays free.
-    const runner = ': "${PI_N_HOOK_SCRIPT?pi: the activation hook script was not passed in PI_N_HOOK_SCRIPT}"; eval -- "unset PI_N_HOOK_SCRIPT; $PI_N_HOOK_SCRIPT"';
+    const runner = ': "${PI_N_HOOK_SCRIPT?pi: the activation hook script was not passed in PI_N_HOOK_SCRIPT}"; eval "unset PI_N_HOOK_SCRIPT; $PI_N_HOOK_SCRIPT"';
     const output = spawnSync(launch.shell, ['--noprofile', '--norc', '-c', runner],
     { cwd: process.cwd(), env: { ...process.env, PI_N_HOOK_SCRIPT: script }, encoding: 'utf8', timeout: 30_000, maxBuffer: 4 * 1024 * 1024, windowsHide: true });
     if (output.error || output.status !== 0) throw new Error('Declared native activation hook failed; no fallback');

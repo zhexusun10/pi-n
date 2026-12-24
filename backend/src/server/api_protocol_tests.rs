@@ -1290,7 +1290,10 @@ process.exitCode = event.payload.exitCode || 0;"#,
         crate::native::host_path(&script)
     );
     assert_eq!(report["args"], json!([report["path"]]));
-    assert_eq!(report["program"], "node");
+    assert_eq!(
+        std::path::Path::new(report["program"].as_str().unwrap()),
+        crate::native::trusted_node().unwrap()
+    );
     let mut failing = event.clone();
     failing["id"] = json!("two");
     failing["payload"]["exitCode"] = json!(7);

@@ -57,6 +57,19 @@ export function isImageFileName(name: string): boolean {
   return key === "image" || key === "svg";
 }
 
+// Only formats the backend can sniff and the webview can decode get an inline
+// thumbnail; other image formats (for example HEIC/TIFF on macOS) keep their
+// picture icon and normal binary-file message instead of an error preview.
+const PREVIEWABLE_IMAGE_EXTENSIONS = new Set([
+  "png", "jpg", "jpeg", "gif", "webp", "bmp", "avif", "ico", "svg",
+]);
+export function isPreviewableImageFileName(name: string): boolean {
+  if (!isImageFileName(name)) return false;
+  const lower = name.toLowerCase();
+  const dot = lower.lastIndexOf(".");
+  return dot >= 0 && PREVIEWABLE_IMAGE_EXTENSIONS.has(lower.slice(dot + 1));
+}
+
 // Only bundled SVG markup, never the Markdown or destination. Drop gradient
 // definitions so copies don't introduce duplicate IDs into the document.
 export function fileTypeIconHtml(name: string): string {

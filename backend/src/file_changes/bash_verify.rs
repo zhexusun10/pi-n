@@ -132,11 +132,8 @@ fn covers(target: &str, path: &str, icase: bool) -> bool {
 /// canonical spelling (`README.md`) name one file; fold the key so they share a
 /// row while the stored item keeps its display spelling.
 fn fold_key(path: &str, fold: bool) -> String {
-    if fold {
-        crate::path_identity::fold_relative_path(path, true)
-    } else {
-        path.to_owned()
-    }
+    // Always normalize Unicode on macOS; `fold` only controls case folding.
+    crate::path_identity::fold_relative_path(path, fold)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -485,11 +482,10 @@ pub(super) struct FrozenRows {
 }
 
 fn submission_fold(targets: &[VerifyTarget], fallback: &VerifyTarget) -> bool {
-    cfg!(windows)
-        || targets
-            .iter()
-            .chain(std::iter::once(fallback))
-            .any(|target| crate::path_identity::case_insensitive_volume(&target.root))
+    targets
+        .iter()
+        .chain(std::iter::once(fallback))
+        .any(|target| crate::path_identity::case_insensitive_volume(&target.root))
 }
 
 /// The log rows of a settled execution with its frozen verification applied.
@@ -670,11 +666,14 @@ mod tests {
         assert_eq!(verified.deleted_count, 1);
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     #[test]
     fn case_mismatched_bash_lead_still_verifies_the_real_deletion() {
         let temp = repo();
         let root = temp.path();
+        if !crate::path_identity::case_insensitive_volume(root) {
+            return;
+        }
         // Git tracks an upper-case name; the bash lead spells it lower-case.
         fs::write(root.join("README.md"), "one\ntwo\n").unwrap();
         git(root, &["add", "README.md"]);
@@ -899,7 +898,7 @@ mod tests {
                 let frozen = verify_inner(parsed.clone(), &[], &target, Mode::Freeze).unwrap();
                 let saved = frozen.files.iter().filter(|row| row.source.as_deref() == Some(VERIFIED_SOURCE))
                     .cloned().collect::<Vec<_>>();
-                let replay = apply_frozen(&parsed, &saved, cfg!(windows));
+                let replay = apply_frozen(&parsed, &saved, crate::path_identity::case_insensitive_volume(root));
                 for view in [live, frozen, replay] {
                     assert!(view.incomplete);
                     if git && !dirty {

@@ -2,7 +2,7 @@ import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useSta
 import { ChevronDown, ChevronRight, Copy, ExternalLink, Loader2 } from "lucide-react";
 import { t } from "../../i18n";
 import { highlightDiffLines, type SyntaxSpan } from "../../lib/diffSyntax";
-import { fileTypeIconHtml, isImageFileName } from "../markdownFileIcons";
+import { fileTypeIconHtml, isPreviewableImageFileName } from "../markdownFileIcons";
 import { cacheFileDiff, getCachedFileDiff } from "../../services/fileChanges";
 import { copyTextToClipboard } from "../../services/externalLink";
 import { observeElementResize } from "../../services/sharedResizeObserver";
@@ -230,7 +230,7 @@ export const ChangedFileRow = React.memo(function ChangedFileRow({
   const directory = slash >= 0 ? item.path.slice(0, slash + 1) : "";
   const name = slash >= 0 ? item.path.slice(slash + 1) : item.path;
   const canOpen = item.status !== "deleted" && !!onOpenFile;
-  const showImagePreview = isImageFileName(name) && item.status !== "deleted" && !!loadImage;
+  const showImagePreview = isPreviewableImageFileName(name) && item.status !== "deleted" && !!loadImage;
 
   const cacheKey = JSON.stringify([
     scopeKey, item.path, item.oldPath, item.status, item.additions, item.deletions,

@@ -170,9 +170,9 @@ export class SteerLog {
     const linked = await this.linked;
     const { native } = this;
     const log = linked ?? this.reservation;
-    if (!log) return;
     let fallback: string | undefined;
     try {
+      if (!log) return;
       if (replacement !== undefined) {
         await replaceLog(log, replacement);
       } else if (native) {
@@ -199,7 +199,7 @@ export class SteerLog {
       // failure. A genuinely failed or incomplete log is dropped.
       if (replacement === undefined && !this.failed) {
         if (native && await native.owns()) fallback = native.path;
-        else if (flushed && await log.owns()) {
+        else if (log && flushed && await log.owns()) {
           const stats = await lstat(log.path).catch(() => undefined);
           // Only a complete flushed log is valid evidence; a truncated spill
           // or a short/aborted stream must stay dropped.
@@ -212,7 +212,7 @@ export class SteerLog {
       this.chunks = [];
       // Reclaim the native spill once the public log was published, unless the
       // spill itself became the fallback evidence (then it is the only copy).
-      if (native && native.path !== log.path && native.path !== fallback) await native.remove();
+      if (native && native.path !== log?.path && native.path !== fallback) await native.remove();
     }
   }
 }

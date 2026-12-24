@@ -27,13 +27,10 @@ function findLastIndex<T>(items: readonly T[], predicate: (item: T) => boolean):
 }
 
 /** Pi's model section names the catalog ID and provider; render only the display name. */
-function registerModelNameSection(pi: ExtensionAPI) {
-  pi.on('before_agent_start', event => {
-    const options = event.systemPromptOptions;
-    if (!options.model || options.sections?.model) return;
-    const name = options.model.name || options.model.id;
-    if (name) options.sections = { ...options.sections, model: `You are powered by the model ${name}.` };
-  });
+function applyModelNameSection(options: any) {
+  if (!options.model || options.sections?.model) return;
+  const name = options.model.name || options.model.id;
+  if (name) options.sections = { ...options.sections, model: `You are powered by the model ${name}.` };
 }
 
 export function createWorkspacePolicy(bashTimeoutBridge?: BashTimeoutBridge) {
@@ -60,7 +57,6 @@ export function createWorkspacePolicy(bashTimeoutBridge?: BashTimeoutBridge) {
   });
   const continuation = process.env.PI_N_CONTINUE_INTERRUPTED === 'true';
   const cwd = process.cwd();
-  registerModelNameSection(pi);
   registerToolFileEvidence(pi);
   // This is Pi^n's workspace policy: a Pi^n role always carries PI_N_MODE
   // (node/planner/merger/result) and/or PI_N_EXECUTION_KIND. Capture
@@ -193,6 +189,7 @@ export function createWorkspacePolicy(bashTimeoutBridge?: BashTimeoutBridge) {
       // Returning systemPrompt here would overwrite pi-trim's request-time edits.
       // Keep ordinary prompts structured so the upstream extension can trim them.
       const options = event.systemPromptOptions;
+      applyModelNameSection(options);
       if (activePaths) Object.assign(options, activePaths.view(options));
       // Normalize existing prompt paths only. Planner gets no extra addendum,
       // cwd announcement, environment hint or instruction to re-read files.
@@ -247,6 +244,9 @@ export function createWorkspacePolicy(bashTimeoutBridge?: BashTimeoutBridge) {
         options.appendSystemPrompt = `${preceding}${preceding ? '\n' : ''}${guidance}`;
       }
     });
+  } else {
+    // A home Planner has no workspace adapter hook; still shorten its model section.
+    pi.on('before_agent_start', event => applyModelNameSection(event.systemPromptOptions));
   }
   // Pi filters the adapters and builtins together, including the Planner's
   // --exclude-tools write,edit. Path mapping never grants a tool.

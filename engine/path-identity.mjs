@@ -2,32 +2,13 @@
 // This module compares real paths, converts Node/Git Bash spellings and maps
 // source-project paths to the current private workspace. It is not a sandbox.
 import { execFileSync } from 'node:child_process';
-import { existsSync, lstatSync, readdirSync, readlinkSync, realpathSync, renameSync, statSync } from 'node:fs';
+import { existsSync, lstatSync, readdirSync, readlinkSync, realpathSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join, parse, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const caseCache = new Map();
 const trailingSep = new RegExp(`\\${sep}+$`);
-
-const RETRYABLE_RENAME = new Set(['EPERM', 'EACCES', 'EBUSY']);
-const renamePause = new Int32Array(new SharedArrayBuffer(4));
-
-/** Atomically replace a file, retrying transient sharing/access errors. */
-export function renameWithRetry(from, to, { attempts = 6, delayMs = 20 } = {}) {
-  let lastError;
-  for (let attempt = 0; attempt < attempts; attempt++) {
-    try {
-      renameSync(from, to);
-      return;
-    } catch (error) {
-      lastError = error;
-      if (!RETRYABLE_RENAME.has(error?.code) || attempt === attempts - 1) throw error;
-      Atomics.wait(renamePause, 0, 0, delayMs * (attempt + 1));
-    }
-  }
-  throw lastError;
-}
 
 /** Strip Rust's extended Windows prefix for Node/Git Bash consumers. */
 export function hostPath(value) {
@@ -288,8 +269,10 @@ export function hasDataPathComponent(value) {
   if (typeof value !== 'string' || !value || value.includes('\0')) return false;
   let normalized = value;
   if (process.platform === 'darwin') {
+    // Strip only the macOS Data volume root so its own name is not mistaken
+    // for a private data directory; other path components still use the check.
     normalized = normalized.replace(/^\/System\/Volumes\/Data(?=\/|$)/i, '')
-      .replace(/^\/Volumes\/[^/]+(?=\/|$)/i, '') || '/';
+      .replace(/^\/Volumes\/Data(?=\/|$)/i, '') || '/';
   }
   return dataPathComponent.test(normalized);
 }

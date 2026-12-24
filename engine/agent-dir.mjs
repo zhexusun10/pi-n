@@ -1,7 +1,8 @@
 import { randomUUID } from 'node:crypto';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { renameWithRetry, samePath, toHostInput } from './path-identity.mjs';
+import { renameWithRetry } from './atomic-file.mjs';
+import { samePath, toHostInput } from './path-identity.mjs';
 import { mkdirSync, symlinkSync, copyFileSync, accessSync, statSync, readFileSync, writeFileSync, constants, rmSync, utimesSync } from 'node:fs';
 
 

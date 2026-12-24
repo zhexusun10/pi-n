@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { linkSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import type { ExtensionAPI, SessionManager } from './pi-compat.ts';
-import { renameWithRetry } from './path-identity.mjs';
+import { renameWithRetry } from './atomic-file.mjs';
 
 type Config = typeof import('../node_modules/pi-simple-timeout/lib/config.ts');
 type Manager = Pick<SessionManager, 'getHeader' | 'getSessionId' | 'getSessionFile'>;

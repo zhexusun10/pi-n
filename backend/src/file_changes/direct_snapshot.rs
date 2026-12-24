@@ -1,5 +1,5 @@
 //! Best-effort snapshots of file contents for source-direct review.
-use super::{bash_verify, cache, direct_preview, file_diff, operations, FileChangeSummary};
+use super::{cache, direct_preview, file_diff, operations, within_deadline, FileChangeSummary};
 use crate::model::Execution;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -332,7 +332,7 @@ pub(super) fn start(run: &str, exec: &Execution, repository: &str, data_root: Op
     let root = PathBuf::from(repository);
     let data_root = data_root.map(Path::to_path_buf);
     let deadline = Instant::now() + CAPTURE_TIMEOUT;
-    let Some(Some(start)) = bash_verify::within_deadline(CAPTURE_TIMEOUT, move || {
+    let Some(Some(start)) = within_deadline(CAPTURE_TIMEOUT, move || {
         let root = root.canonicalize().ok()?;
         // list_paths uses the physical checkout only, never the shadow index.
         if !file_diff::may_discover_git(&root) {
@@ -395,7 +395,7 @@ pub(super) fn settle(run: &str, exec: &Execution) -> bool {
     let exec_id = exec.id.clone();
     let node = exec.node.clone();
     let deadline = Instant::now() + CAPTURE_TIMEOUT;
-    let Some(Some(report)) = bash_verify::within_deadline(CAPTURE_TIMEOUT, move || {
+    let Some(Some(report)) = within_deadline(CAPTURE_TIMEOUT, move || {
         let after = capture(
             &start.objects,
             &start.root,

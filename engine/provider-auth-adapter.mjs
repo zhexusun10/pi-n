@@ -4,7 +4,7 @@ import { dirname, join } from "node:path";
 import { readModelVisibility, saveModelVisibility } from './model-visibility.mjs';
 import { modelContextWindow } from './model-context.mjs';
 import { KNOWN_PROVIDER_ENV_VARS, resolveAgentDir } from './agent-dir.mjs';
-import { renameWithRetry } from './path-identity.mjs';
+import { renameWithRetry } from './atomic-file.mjs';
 
 // Credentials are emitted verbatim as HTTP header values. Non-ASCII input can
 // only fail inside the provider client, after Pi has already stored it.
@@ -31,7 +31,7 @@ function saveDisabledProviders(set) {
     mkdirSync(dirname(target), { recursive: true, mode: 0o700 });
     writeFileSync(temporary, JSON.stringify([...set], null, 2), { encoding: "utf8", mode: 0o600 });
     renameWithRetry(temporary, target);
-  } finally {
+  } catch {} finally {
     try { rmSync(temporary, { force: true }); } catch {}
   }
 }

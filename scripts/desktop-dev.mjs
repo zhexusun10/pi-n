@@ -1,22 +1,20 @@
 // Desktop development launcher. Keeps existing browser `npm run dev` completely
 // intact while running Vite (without opening a browser tab) alongside the Tauri
 // v2 shell and debug backend binary.
-import { execFileSync, spawn } from 'node:child_process';
+import { spawn } from 'node:child_process';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { macosDesktopToolchainEnv } from './cargo.mjs';
 import { loadDevEnvironment, prepareDevBackend } from './dev.mjs';
 import { ensureDependencies, root } from './ensure-deps.mjs';
 import { resolveTauriCliEntry } from './tauri-cli.mjs';
+import { killProcessTree } from '../engine/process-tree.mjs';
 
 function spawnForwardingSignals(command, args, options) {
   const child = spawn(command, args, options);
   const forward = signal => {
-    if (process.platform === 'win32' && child.pid) {
-      try { execFileSync('taskkill', ['/PID', String(child.pid), '/T', '/F'], { stdio: 'ignore' }); } catch {}
-    } else {
-      child.kill(signal);
-    }
+    if (process.platform === 'win32' && child.pid) killProcessTree(child.pid);
+    else child.kill(signal);
   };
   const onSigint = () => forward('SIGINT');
   const onSigterm = () => forward('SIGTERM');

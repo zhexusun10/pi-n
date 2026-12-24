@@ -5,7 +5,8 @@ import { linkSync, lstatSync, readFileSync, rmSync, writeFileSync } from 'node:f
 import { homedir } from 'node:os';
 import { basename, isAbsolute, join } from 'node:path';
 import { entrypoint, readAcpSettings, t3Config } from './settings.mjs';
-import { renameWithRetry, samePath } from '../path-identity.mjs';
+import { renameWithRetry } from '../atomic-file.mjs';
+import { samePath } from '../path-identity.mjs';
 
 const object = value => value !== null && typeof value === 'object' && !Array.isArray(value);
 const stat = path => lstatSync(path, { throwIfNoEntry: false });

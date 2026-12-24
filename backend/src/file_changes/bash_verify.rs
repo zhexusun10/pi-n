@@ -25,13 +25,14 @@
 
 use super::{
     file_diff::{path_baseline, BaselineOutcome, PathBaseline},
-    is_candidate, merge_file_item_into_folded, operations, untracked_file_stats, FileChangeItem, FileChangeSummary,
+    is_candidate, merge_file_item_into_folded, operations, untracked_file_stats, within_deadline,
+    FileChangeItem, FileChangeSummary,
 };
 use crate::model::{Execution, Snapshot};
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     path::{Path, PathBuf},
-    sync::{mpsc, Mutex, OnceLock},
+    sync::{Mutex, OnceLock},
     time::{Duration, Instant},
 };
 
@@ -114,17 +115,13 @@ pub(super) fn is_unverified(item: &FileChangeItem) -> bool {
 }
 
 fn covers(target: &str, path: &str, icase: bool) -> bool {
-    if icase {
-        let target = crate::path_identity::fold_relative_path(target, true);
-        let path = crate::path_identity::fold_relative_path(path, true);
-        return path == target
-            || path
-                .strip_prefix(&target)
-                .is_some_and(|rest| rest.starts_with('/'));
-    }
+    // Fold Unicode on macOS even on case-sensitive volumes; `icase` only adds
+    // case folding, while the helper is a no-op on case-sensitive POSIX hosts.
+    let target = crate::path_identity::fold_relative_path(target, icase);
+    let path = crate::path_identity::fold_relative_path(path, icase);
     path == target
         || path
-            .strip_prefix(target)
+            .strip_prefix(&target)
             .is_some_and(|rest| rest.starts_with('/'))
 }
 
@@ -147,32 +144,6 @@ enum Mode {
 /// Backoff window after a baseline Git probe times out, avoiding piling up
 /// threads and Git subprocesses on a slow or wedged repository.
 const TIMEOUT_BACKOFF: Duration = Duration::from_secs(15);
-
-/// Run `work` on a helper thread with a dedicated `process_control` owner so
-/// any child Git subprocess is terminated if `deadline` elapses.
-pub(super) fn within_deadline<T: Send + 'static>(
-    deadline: Duration,
-    work: impl FnOnce() -> T + Send + 'static,
-) -> Option<T> {
-    let owner = format!("bash-verify:{}", uuid::Uuid::new_v4());
-    let worker_owner = owner.clone();
-    let (sender, receiver) = mpsc::channel();
-    std::thread::Builder::new()
-        .name("file-change-baseline".into())
-        .spawn(move || {
-            let result = crate::process_control::with_owner(&worker_owner, work);
-            crate::process_control::clear_owner_stop(&worker_owner);
-            let _ = sender.send(result);
-        })
-        .ok()?;
-    match receiver.recv_timeout(deadline) {
-        Ok(value) => Some(value),
-        Err(_) => {
-            let _ = crate::process_control::stop_owner(&owner);
-            None
-        }
-    }
-}
 
 type LiveKey = (PathBuf, String, Option<String>, Vec<String>, Option<String>);
 type LiveEntries = Vec<(Instant, LiveKey, PathBaseline)>;
@@ -664,6 +635,14 @@ mod tests {
         assert_eq!(row.path, "src/removed.ts");
         assert_eq!((row.status.as_str(), row.deletions), ("deleted", 2));
         assert_eq!(verified.deleted_count, 1);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn covers_equates_macos_unicode_spellings_without_case_folding() {
+        assert!(covers("café.txt", "cafe\u{301}.txt", false));
+        assert!(covers("cafe\u{301}.txt/child", "café.txt/child", false));
+        assert!(covers("Café.txt", "cafe\u{301}.txt", true));
     }
 
     #[cfg(any(windows, target_os = "macos"))]

@@ -3,7 +3,8 @@ import { readFileSync, existsSync, mkdirSync, writeFileSync, rmSync } from 'node
 import { randomUUID } from 'node:crypto';
 import { homedir } from 'node:os';
 import { basename, dirname, join, relative, resolve } from 'node:path';
-import { isCaseInsensitive, pathKey, renameWithRetry, toHostInput } from './path-identity.mjs';
+import { renameWithRetry } from './atomic-file.mjs';
+import { isCaseInsensitive, pathKey, toHostInput } from './path-identity.mjs';
 import { fileURLToPath } from 'node:url';
 import { discoveryExtensions, type CodeMode } from './codemode-discovery.ts';
 import { bundledGoalRail } from './goal.ts';

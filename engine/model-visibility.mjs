@@ -3,7 +3,7 @@ import { mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:f
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { resolveAgentDir } from './agent-dir.mjs';
-import { renameWithRetry } from './path-identity.mjs';
+import { renameWithRetry } from './atomic-file.mjs';
 
 const directory = () => resolveAgentDir();
 const validId = id => typeof id === 'string' && id.includes('/') && id.trim() === id && id.length <= 2048;

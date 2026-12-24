@@ -5,7 +5,7 @@ import { lstatSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync 
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { resolveAgentDir } from '../agent-dir.mjs';
-import { renameWithRetry } from '../path-identity.mjs';
+import { renameWithRetry } from '../atomic-file.mjs';
 import { alive } from './process-liveness.mjs';
 
 export { alive };

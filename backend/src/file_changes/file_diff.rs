@@ -601,16 +601,30 @@ fn path_baseline_inner(
     // stat, not pathspecs). `--literal-pathspecs` disables `:(icase)` magic, so
     // the two are mutually exclusive.
     let icase = crate::path_identity::case_insensitive_volume(root);
-    let specs: Vec<String> = paths
-        .iter()
-        .map(|path| {
-            if icase {
-                format!(":(literal,icase){path}")
-            } else {
-                path.clone()
+    let mut specs: Vec<String> = Vec::with_capacity(paths.len());
+    for path in paths {
+        // macOS volumes also equate Unicode normalization forms. Git pathspecs
+        // match bytes, so probe the other spelling when the model used one.
+        let mut variants = vec![path.clone()];
+        #[cfg(target_os = "macos")]
+        if !path.is_ascii() {
+            for variant in [
+                crate::path_identity::macos_nfc(path),
+                crate::path_identity::macos_nfd(path),
+            ] {
+                if !variants.contains(&variant) {
+                    variants.push(variant);
+                }
             }
-        })
-        .collect();
+        }
+        for variant in variants {
+            specs.push(if icase {
+                format!(":(literal,icase){variant}")
+            } else {
+                variant
+            });
+        }
+    }
     for chunk in specs.chunks(BASELINE_PATH_CHUNK) {
         let mut args = vec![
             "-c",
@@ -653,13 +667,16 @@ fn path_baseline_inner(
             args.extend(["ls-files", "--others", "--exclude-standard", "-z", "--"]);
             args.extend(chunk.iter().map(String::as_str));
             let output = run(&args).map_err(|_| ())?;
-            untracked.extend(
-                output
-                    .split('\0')
-                    .filter(|path| !path.is_empty())
-                    .take(BASELINE_UNTRACKED_LIMIT.saturating_sub(untracked.len()))
-                    .map(str::to_string),
-            );
+            let remaining = BASELINE_UNTRACKED_LIMIT.saturating_sub(untracked.len());
+            let mut found: Vec<String> = output
+                .split('\0')
+                .filter(|path| !path.is_empty())
+                .map(str::to_string)
+                .collect();
+            // Unicode spelling variants can make Git list one name twice.
+            found.sort_unstable();
+            found.dedup();
+            untracked.extend(found.into_iter().take(remaining));
         }
     }
     Ok(Some(PathBaseline { changes, untracked }))

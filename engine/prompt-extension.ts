@@ -246,7 +246,9 @@ export function createWorkspacePolicy(bashTimeoutBridge?: BashTimeoutBridge) {
     });
   } else {
     // A home Planner has no workspace adapter hook; still shorten its model section.
-    pi.on('before_agent_start', event => applyModelNameSection(event.systemPromptOptions));
+    pi.on('before_agent_start', event => {
+      if (event.systemPromptOptions) applyModelNameSection(event.systemPromptOptions);
+    });
   }
   // Pi filters the adapters and builtins together, including the Planner's
   // --exclude-tools write,edit. Path mapping never grants a tool.

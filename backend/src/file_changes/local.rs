@@ -32,7 +32,7 @@ const LOCAL_GIT_DEADLINE: std::time::Duration = std::time::Duration::from_secs(5
 fn bounded<T: Send + 'static>(
     work: impl FnOnce() -> Result<T, String> + Send + 'static,
 ) -> Result<T, String> {
-    match super::bash_verify::within_deadline(LOCAL_GIT_DEADLINE, work) {
+    match super::within_deadline(LOCAL_GIT_DEADLINE, work) {
         Some(result) => result,
         None => Err("Local Git review timed out".into()),
     }

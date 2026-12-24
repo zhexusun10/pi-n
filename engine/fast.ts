@@ -4,7 +4,7 @@ import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fastId, readExtensionPreferences } from './extension-preferences.mjs';
 import type { ExtensionAPI } from './pi-compat.ts';
-import { renameWithRetry } from './path-identity.mjs';
+import { renameWithRetry } from './atomic-file.mjs';
 
 type Mode = 'fast' | 'ultra';
 type Selection = Mode | 'off';

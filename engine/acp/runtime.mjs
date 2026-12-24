@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { RequestError } from '@agentclientprotocol/sdk/unstable';
 import { alive, currentProcessStart } from './process-liveness.mjs';
 import { readAcpSettings, runtimeDir, writeJson } from './settings.mjs';
-import { renameWithRetry } from '../path-identity.mjs';
+import { renameWithRetry } from '../atomic-file.mjs';
 
 // T3 can launch a separate stdio adapter for each thread. A process-local
 // counter alone would not bound the number of Pi workers. mkdir claims an

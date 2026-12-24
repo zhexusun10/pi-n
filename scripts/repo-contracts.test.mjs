@@ -389,7 +389,8 @@ function assertRuntimeBoundaries({ edges, cycles }) {
         'Transcript queries must not load writable sessions or other host policies');
       if (file === 'engine/pi-compat.ts') assert.equal(name, 'engine/pi-session-compat.ts', name + ' reaches the SDK barrel');
       if (!bindings.includes(file)) assert.match(file,
-        /^engine\/(?:contracts\/|(?:agent-dir|path-identity|model-config-overlay|model-visibility|model-context)\.mjs$)/,
+        // Pure fs/path helpers reachable from Pi bindings must stay host-policy free.
+        /^engine\/(?:contracts\/|atomic-file\.mjs$|(?:agent-dir|path-identity|model-config-overlay|model-visibility|model-context)\.mjs$)/,
         'Pi binding reaches ' + file);
     }
   }

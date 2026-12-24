@@ -1,5 +1,5 @@
 //! Immutable previews for Direct executions without Git before/after snapshots.
-use super::{bash_verify, cache, direct_baseline, file_diff, FileChangeItem};
+use super::{bash_verify, cache, direct_baseline, file_diff, within_deadline, FileChangeItem};
 use crate::model::Execution;
 use std::{collections::BTreeMap, path::Path, sync::Arc};
 
@@ -45,7 +45,7 @@ pub(super) fn record(run: &str, exec: &Execution) {
         return;
     }
     let root = std::path::PathBuf::from(&exec.worktree);
-    let Some(previews) = bash_verify::within_deadline(bash_verify::BASELINE_DEADLINE, move || {
+    let Some(previews) = within_deadline(bash_verify::BASELINE_DEADLINE, move || {
         let mut previews = BTreeMap::new();
         let mut remaining = MAX_BYTES;
         for row in rows {

@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- Hovering the Ambient Hook button in the composer tools now shows its label like the attachment and terminal tools, while keyboard focus keeps it visible (`src/styles/prompt-box.css`).
+
 ## [2.9.0] - 2026-12-24
 
 ### Changed

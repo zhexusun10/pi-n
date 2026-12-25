@@ -4102,7 +4102,7 @@ test("ambienthook tools menu starts Direct and lists only generated artifacts", 
     await tools.click();
     const hook = page.getByRole("menuitem", { name: "New Ambient Hook" });
     await hook.hover();
-    await expect(hook.locator(".composer-tool-tip")).toHaveCSS("opacity", "0");
+    await expect(hook.locator(".composer-tool-tip")).toHaveCSS("opacity", "1");
     await page.keyboard.press("End");
     await expect(hook.locator(".composer-tool-tip")).toHaveCSS("opacity", "1");
     await hook.click();

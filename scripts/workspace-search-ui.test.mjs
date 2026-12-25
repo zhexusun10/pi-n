@@ -140,8 +140,8 @@ after(async () => {
   await server?.close();
 });
 
-async function openSearchHarness({ failureGate, bootstrapGate, dataPath = bootstrap.dataPath } = {}) {
-  const context = await browser.newContext({
+async function openSearchHarness({ failureGate, bootstrapGate, dataPath = bootstrap.dataPath, browserInstance = browser } = {}) {
+  const context = await browserInstance.newContext({
     viewport: { width: 1280, height: 900 },
     locale: "en-US",
     reducedMotion: "reduce",
@@ -182,6 +182,18 @@ async function openSearchHarness({ failureGate, bootstrapGate, dataPath = bootst
       const matches =
         query === "nomatch"
           ? []
+          : query === "many"
+            ? Array.from({ length: 24 }, (_, index) => ({
+                runId: `run-many-${index}`,
+                conversationTitle: `Long result ${index}`,
+                planType: "serial",
+                role: "user",
+                sourceKind: "serial",
+                snippetBefore: "Match ",
+                snippetMatch: query,
+                snippetAfter: ` in conversation ${index}`,
+                timestamp: 1000 + index,
+              }))
           : query === "archived"
             ? [
                 {
@@ -510,6 +522,61 @@ test("Enter activates the tabbable clear button and the focused search result", 
     await page.keyboard.press("Enter");
     await page.locator('[data-run-id="run-search-1"].chosen').waitFor();
   } finally { await context.close(); }
+});
+
+test("conversation search results reveal their scrollbar only over the right-side hover region", { timeout: 30_000 }, async (t) => {
+  const withScrollbars = await connectOrLaunchBrowser({ shared: false, ignoreDefaultArgs: ["--hide-scrollbars"] });
+  t.after(() => withScrollbars.close());
+  const { context, page, errors } = await openSearchHarness({ browserInstance: withScrollbars });
+  try {
+    await page.keyboard.press("Control+g");
+    const modal = page.locator(".workspace-search-modal");
+    await modal.waitFor();
+    await modal.locator(".workspace-search-input").fill("many");
+    const results = modal.locator(".workspace-search-results");
+    await results.locator('[role="option"]').nth(12).waitFor();
+    const geometry = await results.evaluate(el => {
+      const rect = el.getBoundingClientRect();
+      const gutter = el.offsetWidth - el.clientWidth - el.clientLeft;
+      const thumb = getComputedStyle(el, "::-webkit-scrollbar-thumb");
+      return {
+        left: rect.left, right: rect.right, y: rect.top + rect.height / 2, gutter,
+        thumbWidth: gutter - parseFloat(thumb.borderLeftWidth) - parseFloat(thumb.borderRightWidth),
+        overflow: el.scrollHeight - el.clientHeight,
+      };
+    });
+    assert.ok(geometry.overflow > 0, "the mock query overflows the result list");
+    assert.equal(geometry.gutter, 6, "the results reserve the sidebar-width scrollbar gutter");
+    assert.equal(geometry.thumbWidth, 4, "the revealed thumb keeps the sidebar thumb width");
+    const hidden = "rgba(0, 0, 0, 0)";
+    const paint = () => results.evaluate(el => getComputedStyle(el).getPropertyValue("--edge-scrollbar-color"));
+    const track = async () => {
+      const box = await results.boundingBox();
+      return page.screenshot({ clip: { x: geometry.right - geometry.gutter, y: box.y, width: geometry.gutter, height: box.height } });
+    };
+    const beforeHover = await track();
+    assert.equal(await paint(), hidden, "the thumb starts hidden");
+    await page.mouse.move(geometry.left + 40, geometry.y);
+    await page.waitForTimeout(50);
+    assert.ok(beforeHover.equals(await track()), "content hover leaves the thumb hidden");
+    await page.mouse.move(geometry.right - 12, geometry.y);
+    await page.waitForTimeout(50);
+    assert.notEqual(await paint(), hidden, "right-side hover reveals the thumb");
+    assert.ok(!beforeHover.equals(await track()), "right-side hover paints the thumb");
+    await page.mouse.move(geometry.right - 40, geometry.y);
+    await page.waitForTimeout(50);
+    assert.equal(await paint(), hidden, "leaving the right edge hides the thumb");
+    assert.ok(beforeHover.equals(await track()), "the thumb hides again over content");
+    await page.mouse.move(geometry.right - geometry.gutter / 2, geometry.y);
+    await page.waitForTimeout(50);
+    assert.ok(!beforeHover.equals(await track()), "hovering the track itself reveals the thumb");
+    await results.hover();
+    await page.mouse.wheel(0, 240);
+    await page.waitForFunction(() => document.querySelector(".workspace-search-results").scrollTop > 0);
+    assert.deepEqual(errors, []);
+  } finally {
+    await context.close();
+  }
 });
 
 test("workspace search surfaces backend failures cleanly as an alert", { timeout: 30_000 }, async () => {

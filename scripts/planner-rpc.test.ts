@@ -52,7 +52,7 @@ const server = http.createServer((req, res) => {
         if (body.node_id === "ok") {
           res.end(JSON.stringify({ ok: true, status: "completed", task: "Do work", isolatedWorkspace: false }));
         } else if (committedWithoutAck && body.node_id === committedWithoutAck.id) {
-          res.end(JSON.stringify({ ok: true, status: "waiting", task: committedWithoutAck.task }));
+          res.end(JSON.stringify({ ok: true, status: "waiting", task: committedWithoutAck.task, isolatedWorkspace: false }));
         } else {
           res.statusCode = 404;
           res.end(JSON.stringify({ ok: false, error: "Node does not exist in the current planning candidate." }));
@@ -60,7 +60,7 @@ const server = http.createServer((req, res) => {
       } else {
         const nodes = returnEmptyGraph ? [] : [
           { id: "ok", status: "awaiting_integration", isolatedWorkspace: false },
-          ...(committedWithoutAck ? [{ id: committedWithoutAck.id, status: "waiting" }] : []),
+          ...(committedWithoutAck ? [{ id: committedWithoutAck.id, status: "waiting", isolatedWorkspace: false }] : []),
         ];
         res.end(JSON.stringify({ ok: true, nodes, edges: [] }));
       }
@@ -123,12 +123,12 @@ try {
 
   const readRes = await readTool.execute("call-read", {}, undefined, undefined, {} as any);
   assert.deepEqual(JSON.parse(getMessageText(readRes)), {
-    nodes: [{ id: "ok", status: "awaiting_integration", isolatedWorkspace: false }, { id: "lost-ack", status: "waiting" }], edges: [],
+    nodes: [{ id: "ok", status: "awaiting_integration", isolatedWorkspace: false }, { id: "lost-ack", status: "waiting", isolatedWorkspace: false }], edges: [],
   });
   const delivered = await readTool.execute("read-delivered", { node_id: "ok" }, undefined, undefined, {} as any);
   assert.deepEqual(JSON.parse(getMessageText(delivered)), { status: "completed", task: "Do work", isolatedWorkspace: false });
   const detail = await readTool.execute("read-detail", { node_id: "lost-ack" }, undefined, undefined, {} as any);
-  assert.deepEqual(JSON.parse(getMessageText(detail)), { status: "waiting", task: "Saved" });
+  assert.deepEqual(JSON.parse(getMessageText(detail)), { status: "waiting", task: "Saved", isolatedWorkspace: false });
   await assert.rejects(readTool.execute("read-missing", { node_id: "missing" }, undefined, undefined, {} as any), /does not exist/);
   returnEmptyGraph = true;
   const emptyRead = await readTool.execute("empty-read", {}, undefined, undefined, {} as any);

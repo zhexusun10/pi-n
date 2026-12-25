@@ -605,6 +605,7 @@ fn path_baseline_inner(
     for path in paths {
         // macOS volumes also equate Unicode normalization forms. Git pathspecs
         // match bytes, so probe the other spelling when the model used one.
+        #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
         let mut variants = vec![path.clone()];
         #[cfg(target_os = "macos")]
         if !path.is_ascii() {

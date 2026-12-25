@@ -290,9 +290,7 @@ fn execute_read_graph(
     let status_of = |id: &str| statuses.get(id).map(String::as_str).unwrap_or("waiting");
     let project = |node: &Node, mut value: serde_json::Value| {
         value["status"] = status_of(&node.id).into();
-        if let Some(isolated) = node.isolated_workspace {
-            value["isolatedWorkspace"] = isolated.into();
-        }
+        value["isolatedWorkspace"] = node.isolated_workspace.unwrap_or(false).into();
         value
     };
     if let Some(node) = selected_node {
@@ -659,12 +657,12 @@ mod tests {
 
         let overview = execute_read_graph(&session, ReadGraphRequest::default()).unwrap();
         assert_eq!(overview["nodes"], serde_json::json!([
-            { "id": "a", "status": "completed" },
-            { "id": "b", "status": "awaiting_integration" },
-            { "id": "independent", "status": "paused" },
+            { "id": "a", "status": "completed", "isolatedWorkspace": false },
+            { "id": "b", "status": "awaiting_integration", "isolatedWorkspace": false },
+            { "id": "independent", "status": "paused", "isolatedWorkspace": false },
         ]));
         let detail = execute_read_graph(&session, ReadGraphRequest { node_id: Some("b".into()) }).unwrap();
-        assert_eq!(detail, serde_json::json!({ "ok": true, "status": "awaiting_integration", "task": "B" }));
+        assert_eq!(detail, serde_json::json!({ "ok": true, "status": "awaiting_integration", "task": "B", "isolatedWorkspace": false }));
         assert_eq!(service.runtime.lock().unwrap().state.nodes["b"].status, "completed");
 
         // The same RPC session sees a newly pinned publication immediately.
@@ -758,8 +756,8 @@ mod tests {
         let read_out = execute_read_graph(&session, ReadGraphRequest::default()).unwrap();
         assert_eq!(read_out["nodes"], serde_json::json!([
             { "id": "a", "status": "waiting", "isolatedWorkspace": false },
-            { "id": "b", "status": "waiting" },
-            { "id": "independent", "status": "paused" },
+            { "id": "b", "status": "waiting", "isolatedWorkspace": false },
+            { "id": "independent", "status": "paused", "isolatedWorkspace": false },
             { "id": "mid", "status": "waiting", "isolatedWorkspace": true },
         ]));
         assert_eq!(read_out["edges"].as_array().unwrap().len(), 2);
@@ -925,7 +923,7 @@ mod tests {
         );
         assert_eq!(status, 200);
         let parsed: serde_json::Value = serde_json::from_str(&body).unwrap();
-        assert_eq!(parsed["nodes"], serde_json::json!([{ "id": "alpha", "status": "waiting" }]));
+        assert_eq!(parsed["nodes"], serde_json::json!([{ "id": "alpha", "status": "waiting", "isolatedWorkspace": false }]));
         let (status, body) = send(
             &[("Authorization", &auth_header)],
             r#"{"node_id":"alpha"}"#,
@@ -933,7 +931,7 @@ mod tests {
         );
         assert_eq!(status, 200);
         let parsed: serde_json::Value = serde_json::from_str(&body).unwrap();
-        assert_eq!(parsed, serde_json::json!({ "ok": true, "status": "waiting", "task": "Build alpha" }));
+        assert_eq!(parsed, serde_json::json!({ "ok": true, "status": "waiting", "task": "Build alpha", "isolatedWorkspace": false }));
         let (status, _) = send(
             &[("Authorization", &auth_header)],
             r#"{"node_id":"missing"}"#,

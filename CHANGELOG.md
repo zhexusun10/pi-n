@@ -9,7 +9,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- read_graph now always returns isolatedWorkspace for each node, defaulting to false when the graph leaves the choice unset.
+- Planner node edits that change only workspace isolation now preserve the existing task in both local and RPC graph editing, and the task field description marks it as required for new nodes.
+- Polished Planner tool-copy wording: the rerun warning now uses "The current draft" and "because it changes", and model-facing descriptions use lowercase `id` consistently.
+- Clarified the Planner prompt's workspace lifecycle: isolated workspaces include completed upstream results, downstream work need not wait for unrelated private branches to write back, and the harness resolves write-back conflicts without requiring a Planner integration node (backend/resources/prompts/planner.md).
 - Hovering the Ambient Hook button in the composer tools now shows its label like the attachment and terminal tools, while keyboard focus keeps it visible (`src/styles/prompt-box.css`).
+- Workspace conversation search results now reserve a slim 6px scrollbar gutter and reveal its thumb only when the pointer enters the right side of the results list, matching the sidebar lists (`src/components/modals/SearchModal.tsx`, `src/components/modals/search-modal.css`).
 
 ## [2.9.0] - 2026-12-24
 

@@ -44,7 +44,7 @@ function readGraph() {
 
 function graphReadView(graph: any, feedbackEnabled = process.env.PI_N_FEEDBACK_ENABLED === "true") {
   return {
-    nodes: graph.nodes.map(({ id }: any) => ({ id, status: "waiting" })),
+    nodes: graph.nodes.map(({ id, isolatedWorkspace }: any) => ({ id, status: "waiting", isolatedWorkspace: isolatedWorkspace ?? false })),
     edges: feedbackEnabled
       ? graph.edges
       : graph.edges.filter((edge: any) => !edge.feedback).map(({ from, to }: any) => ({ from, to })),
@@ -328,10 +328,10 @@ try {
   assert.doesNotMatch(edgeDescription, /workspace state/);
   assert.match(edgeDescription, /Replacements overwrite the full task or existing edge/);
   assert.match(edgeDescription, /Deleting a node removes its incident edges/);
-  assert.match(edgeDescription, /List each node ID and ordered pair once/);
+  assert.match(edgeDescription, /List each node id and ordered pair once/);
   assert.match(edgeDescription, /Edges may reference nodes created in the same batch/);
   assert.doesNotMatch(edgeDescription, /missing node or edge|published node|cycles are rejected|redundant direct dependencies|batch is committed/i);
-  assert.match(nodeDescription("task"), /Complete non-empty task.*required unless deleting/);
+  assert.match(nodeDescription("task"), /Complete non-empty task.*required for new nodes/);
   assert.equal(editTool.executionMode, "sequential");
   assert.equal(extension.handlers.has("tool_result"), false, "Rejections use the result's own isError, not a result hook");
   // Graph tools describe their contract without prescribing an editing workflow.
@@ -394,19 +394,18 @@ try {
   assert.doesNotMatch(readWire.description, /truncat|full snapshot|full output/i,
     "Overflow guidance belongs to truncated results, not the standing tool description");
   assert.doesNotMatch(bundledPrompt, /read_graph|in_source/, "Graph inspection belongs to the tool description, not the system prompt");
-  assert.ok(bundledPrompt.includes("Dependency edges make completed upstream nodes' workspace results available to downstream nodes, not their IDs, tasks, or conversations."));
-  assert.match(bundledPrompt, /Prefer shared workspaces.*ongoing changes\. Use isolated workspaces.*independent execution is desirable\./);
+  assert.ok(bundledPrompt.includes("An isolated workspace is initialized from a source snapshot and includes the workspace results of its completed upstream dependencies; dependency edges pass those results, not node tasks or conversations."));
+  assert.match(bundledPrompt, /Choose shared or isolated workspaces per node based on the trade-off between live visibility and isolation from concurrent changes\./);
   assert.doesNotMatch(bundledPrompt, /isolatedWorkspace|forces shared|forces private/);
   assert.match(nodeDescription("isolatedWorkspace"), /true for an isolated workspace, false to share the source workspace\./);
-  assert.match(bundledPrompt, /results of nodes marked completed are integrated into the source workspace/);
-  assert.match(readWire.description, /Returns edges and each node's ID and status by default/);
-  assert.match(readWire.description, /Use node_id to read one node's full task and status instead/);
-  assert.match(readWire.description, /Includes isolatedWorkspace when set/);
+  assert.match(bundledPrompt, /The harness writes completed node results back to the source workspace and resolves write-back conflicts as part of that process\./);
+  assert.match(readWire.description, /Returns edges and each node's id, status and isolatedWorkspace by default/);
+  assert.match(readWire.description, /Use node_id to read one node with its full task instead/);
   assert.match(readWire.description, /waiting \(for dispatch or dependencies\)/);
   assert.match(readWire.description, /awaiting_integration \(finished, not yet integrated into the source workspace\)/);
   assert.match(readWire.description, /completed \(integrated\), paused \(interrupted\), or failed\./);
   assert.doesNotMatch(readWire.description, /in_source|user stopped/);
-  assert.match(editTool.description, /may rerun completed or awaiting_integration nodes/);
+  assert.match(editTool.description, /Changing tasks, isolatedWorkspace or inputs reruns affected nodes/);
 
   // Reads bind to this planning attempt, not cwd or another loaded Planner.
   // They inspect invalid topology without invoking the compiler.
@@ -428,12 +427,12 @@ try {
     const inspected = JSON.parse(inspectedResult.content[0].text);
     assert.deepEqual(inspectedResult.structuredContent, inspected);
     assert.deepEqual(inspected, {
-      nodes: [{ id: "new", status: "waiting" }], edges: candidate.edges },
+      nodes: [{ id: "new", status: "waiting", isolatedWorkspace: false }], edges: candidate.edges },
       "Overview omits task text and does not validate or rewrite the candidate");
     assert.deepEqual(inspectedResult.details, {}, "Reading topology must not create a snapshot file");
     assert.deepEqual(await snapshot({ node_id: null }), inspected, "Pi's nullable optional ID is omitted");
     assert.deepEqual(await snapshot({ node_id: "new" }), {
-      status: "waiting", task: candidate.nodes[0].task,
+      status: "waiting", task: candidate.nodes[0].task, isolatedWorkspace: false,
     }, "node_id returns the selected task and status without validating topology");
     await assert.rejects(call("read_graph", { node_id: "absent" }), /does not exist in the current planning candidate/);
     assert.equal(readFileSync(process.env.PI_N_GRAPH_PATH!, "utf8"), candidateBytes, "Read leaves the stored graph untouched");
@@ -442,9 +441,9 @@ try {
     for (const status of ["running", "awaiting_integration", "completed"]) {
       const context = JSON.stringify({ toolCallId: "test", nodeStatuses: { new: status } });
       writeFileSync(readStatusContext, context);
-      assert.deepEqual((await snapshot()).nodes, [{ id: "new", status }]);
+      assert.deepEqual((await snapshot()).nodes, [{ id: "new", status, isolatedWorkspace: false }]);
       writeFileSync(readStatusContext, context);
-      assert.deepEqual(await snapshot({ node_id: "new" }), { status, task: candidate.nodes[0].task });
+      assert.deepEqual(await snapshot({ node_id: "new" }), { status, task: candidate.nodes[0].task, isolatedWorkspace: false });
       assert.equal(fs.existsSync(readStatusContext), false, "Read consumes its per-call runtime snapshot");
     }
     delete process.env.PI_N_PLANNER_RUN_ID;
@@ -512,7 +511,7 @@ try {
     const fullSnapshot = JSON.parse(readFileSync(outputPath, "utf8"));
     assert.deepEqual(fullSnapshot, nodeId === undefined
       ? graphReadView(candidate)
-      : { status: "waiting", task: nodes[0].task });
+      : { status: "waiting", task: nodes[0].task, isolatedWorkspace: false });
     assert.equal(readFileSync(process.env.PI_N_GRAPH_PATH!, "utf8"), bytes);
     const fileRead = await call("read", { path: outputPath, offset: 1, limit: 4 });
     assert.match(fileRead.content[0].text, nodeId === undefined ? /"id"/ : /"status"/);
@@ -642,7 +641,7 @@ try {
     assert.equal(risky.details.truncation.firstLineExceedsLimit, true);
     assert.equal(objectFields(risky.structuredContent).rerun_count, 2);
     assert.ok(JSON.stringify(risky.structuredContent).length < 2048, "Large IDs and warnings stay in the file");
-    assert.match(risky.content[0].text, /^The edit succeeded\.\nWarning: Current draft will invalidate and rerun 2 finished nodes since /);
+    assert.match(risky.content[0].text, /^The edit succeeded\.\nWarning: The current draft will invalidate and rerun 2 finished nodes because it changes their tasks or execution inputs\./);
     assert.ok(risky.content[0].text.includes("Nodes with changed tasks use the new tasks; other affected nodes use their original tasks and the latest workspace after dependencies complete."), "Overflow retains the new-task versus original-task distinction");
     const riskReport = readFileSync(risky.details.fullOutputPath, "utf8");
     assert.ok(riskReport.includes(longId));
@@ -834,7 +833,7 @@ try {
   assert.match(dependent.content[0].text, /bad-create/);
   assert.doesNotMatch(dependent.content[0].text, /unrelated-error|elsewhere/);
   assert.match(dependent.content[0].text, /Earlier successful edits remain/);
-  assert.deepEqual((await snapshot()).nodes, [{ id: "survivor", status: "waiting" }]);
+  assert.deepEqual((await snapshot()).nodes, [{ id: "survivor", status: "waiting", isolatedWorkspace: false }]);
   const unrelatedMissing = await lifecycleCall("edge", "unrelated-missing", { from: "survivor", to: "never-created" });
   assert.equal(unrelatedMissing.details.relatedFailures, undefined);
   const invalidArgs = await lifecycleCall("node", "schema-error", { id: "bad-schema", task: {} });
@@ -1652,7 +1651,7 @@ fn main() {
   assert.equal(readSettled, false, "read_graph must wait behind an earlier pending mutation");
   ready("queue-first");
   const queuedResults = (await Promise.all([firstQueued, secondQueued, edgeQueued])).map(graphResult);
-  assert.deepEqual((await intermediateRead).nodes, [{ id: "a", status: "waiting" }]);
+  assert.deepEqual((await intermediateRead).nodes, [{ id: "a", status: "waiting", isolatedWorkspace: false }]);
   assert.deepEqual(await finalRead, graphReadView(readGraph()));
   assert.ok(queuedResults.every(result => result.applied));
   assert.match(queuedResults[0].text, /node "a"/);

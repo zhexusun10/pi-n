@@ -90,18 +90,20 @@
 }
 
 .workspace-search-results {
+  /* Match the sidebar lists: a slim 6px gutter that keeps cards aligned on
+     both sides and reveals its thumb only near the right edge. */
+  --scrollbar-size: 6px;
   border-top: var(--border-width) solid var(--border-subtle);
   overflow-x: hidden;
   overflow-y: auto;
   overscroll-behavior: contain;
-  scrollbar-width: none;
-  -ms-overflow-style: none;
-  padding: 6px;
+  scrollbar-gutter: stable;
+  padding: 6px 0 6px 6px;
   background: var(--bg-canvas);
 }
 
-.workspace-search-results::-webkit-scrollbar {
-  display: none;
+.workspace-search-results::-webkit-scrollbar-thumb {
+  border-width: 1px;
 }
 
 .workspace-search-empty {

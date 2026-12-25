@@ -9,6 +9,7 @@ import { historyApi } from "../../services/backend/history";
 import type { ConversationSearchMatch } from "../../services/apiContract.generated";
 import { useDialogFocus } from "../../hooks/useDialogFocus";
 import { formatManagedAttachmentDisplayLabel } from "../../utils/attachmentPath";
+import { sidebarScrollbarProps } from "../ui/edgeScrollbar";
 import { dialogVeilMotion, largeDialogMotion } from "./dialogMotion";
 
 export interface SearchModalProps {
@@ -269,6 +270,7 @@ export function SearchModal({
 
         {showPanel && (
           <div
+            {...sidebarScrollbarProps}
             id={listboxId}
             className="workspace-search-results"
             role="listbox"

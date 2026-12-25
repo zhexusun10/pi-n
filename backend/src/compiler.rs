@@ -660,7 +660,9 @@ pub fn apply_graph_patch(
             let task = edit.task.clone().unwrap_or_default();
             if let Some(index) = existing {
                 let node = &mut graph.nodes[index];
-                node.task = task;
+                if let Some(task) = &edit.task {
+                    node.task = task.clone();
+                }
                 if edit.isolated_workspace.is_some() {
                     node.isolated_workspace = edit.isolated_workspace;
                 }
@@ -1248,6 +1250,15 @@ mod node_id_tests {
             edges: vec![],
         }, true).unwrap();
         assert_eq!(graph, before);
+
+        // Workspace-only edits preserve the existing task.
+        apply_graph_patch(&mut graph, &GraphPatch {
+            nodes: vec![NodeEdit { isolated_workspace: Some(true), id: "a".into(), task: None, delete: false }],
+            edges: vec![],
+        }, true).unwrap();
+        assert_eq!(graph.nodes[0].task, "A");
+        assert_eq!(graph.nodes[0].isolated_workspace, Some(true));
+
         // With feedback disabled, deleting or overwriting hidden feedback fails.
         let err = apply_graph_patch(
             &mut graph,

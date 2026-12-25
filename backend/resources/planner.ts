@@ -9,7 +9,7 @@ type Graph = { nodes: { id: string; task: string; isolatedWorkspace?: boolean }[
 
 // Keep script results separate from the text and UI details. Only complete
 // snapshots have nodes/edges or a task; a partial JSON preview is not a graph.
-const nodeState = { status: Type.String(), isolatedWorkspace: Type.Optional(Type.Boolean()) };
+const nodeState = { status: Type.String(), isolatedWorkspace: Type.Boolean() };
 const nodeSummary = Type.Object({ id: Type.String(), ...nodeState });
 const nodeDetail = Type.Object({ task: Type.String(), ...nodeState });
 const edgeEndpoints = { from: Type.String(), to: Type.String() };
@@ -24,7 +24,7 @@ const editOutputSchema = Type.Object({
 });
 
 function workspaceField(isolatedWorkspace?: boolean) {
-  return isolatedWorkspace === undefined ? {} : { isolatedWorkspace };
+  return { isolatedWorkspace: isolatedWorkspace ?? false };
 }
 
 type NodeEdit = { id: string; task?: string; isolatedWorkspace?: boolean; delete?: boolean };
@@ -137,7 +137,7 @@ function applyNode(graph: Graph, edit: NodeEdit): Graph["edges"] {
     node = { id: edit.id, task: "" };
     graph.nodes.push(node);
   }
-  node.task = edit.task ?? "";
+  if (edit.task !== undefined) node.task = edit.task;
   if (edit.isolatedWorkspace !== undefined) node.isolatedWorkspace = edit.isolatedWorkspace;
   return [];
 }
@@ -281,7 +281,7 @@ export default function piNPlanner(pi: ExtensionAPI) {
   if (rpcUrl) delete process.env.PI_N_PLANNER_RPC_URL;
   if (rpcToken) delete process.env.PI_N_PLANNER_RPC_TOKEN;
   const hasBackendRpc = Boolean(rpcUrl && rpcToken);
-  // Runtime-owned constraint: node IDs this run may not remove because their
+  // Runtime-owned constraint: node ids this run may not remove because their
   // results are already published. Graph structure cannot express it, so the
   // server passes it beside the graph and the edit is rejected where the
   // Planner can still react instead of failing the commit afterwards.
@@ -363,7 +363,7 @@ export default function piNPlanner(pi: ExtensionAPI) {
       ? "Edit rejected. The graph is unchanged. Earlier successful edits remain."
       : "The edit succeeded.";
     const risk = rerunRisk === undefined ? ""
-      : `\nWarning: Current draft will invalidate and rerun ${rerunRisk} finished ${rerunRisk === 1 ? "node" : "nodes"} since this draft changes their tasks or execution inputs. Nodes with changed tasks use the new tasks; other affected nodes use their original tasks and the latest workspace after dependencies complete. See the full output for grouped node lists.`;
+      : `\nWarning: The current draft will invalidate and rerun ${rerunRisk} finished ${rerunRisk === 1 ? "node" : "nodes"} because it changes their tasks or execution inputs. Nodes with changed tasks use the new tasks; other affected nodes use their original tasks and the latest workspace after dependencies complete. See the full output for grouped node lists.`;
     const preview = truncation.content || truncateLine(text.split("\n", 1)[0], 512).text;
     return {
       content: [{ type: "text" as const, text: `${status}${risk}\n\n${preview}\n\n${outputNotice(fullOutputPath, truncation, text)}` }],
@@ -482,8 +482,8 @@ export default function piNPlanner(pi: ExtensionAPI) {
     }
   });
   // Runtime publishes one live committed-graph snapshot per tool start. The
-  // filename is bounded even for provider IDs containing separators or very
-  // long strings; the response also carries the full ID to detect collisions.
+  // filename is bounded even for provider ids containing separators or very
+  // long strings; the response also carries the full id to detect collisions.
   function revisionContextPath(id: string): string {
     let hash = 0xcbf29ce484222325n;
     for (const byte of Buffer.from(id, "utf8")) {
@@ -559,12 +559,12 @@ export default function piNPlanner(pi: ExtensionAPI) {
     ]),
     constrainedSampling: { type: "json_schema", strict: "prefer" },
     description:
-      "Read the graph you have planned as JSON. Returns edges and each node's ID and status by default."
-      + " Use node_id to read one node's full task and status instead. Includes isolatedWorkspace when set."
+      "Read the graph you have planned as JSON. Returns edges and each node's id, status and isolatedWorkspace by default."
+      + " Use node_id to read one node with its full task instead."
       + " Status is read-only: waiting (for dispatch or dependencies), running (execution in progress),"
       + " awaiting_integration (finished, not yet integrated into the source workspace), completed (integrated), paused (interrupted), or failed.",
     parameters: Type.Object({
-      node_id: Type.Optional(Type.String({ description: "ID of the node to inspect (omit for the graph overview)" })),
+      node_id: Type.Optional(Type.String({ description: "id of the node to inspect (omit for the graph overview)" })),
     }, { additionalProperties: false }),
     async execute(id, { node_id }, signal): Promise<AgentToolResult<GraphToolDetails>> {
       return withFileMutationQueue(graphPath, async () => {
@@ -578,7 +578,7 @@ export default function piNPlanner(pi: ExtensionAPI) {
           }
           if (node_id !== undefined) {
             const { status, task, isolatedWorkspace } = rpc.body;
-            if (typeof status !== "string" || typeof task !== "string" || (isolatedWorkspace !== undefined && typeof isolatedWorkspace !== "boolean")) {
+            if (typeof status !== "string" || typeof task !== "string" || typeof isolatedWorkspace !== "boolean") {
               throw new Error("Backend planner RPC returned an invalid node.");
             }
             projected = { status, task, ...workspaceField(isolatedWorkspace) };
@@ -586,7 +586,7 @@ export default function piNPlanner(pi: ExtensionAPI) {
             const { nodes, edges } = rpc.body;
             if (!Array.isArray(nodes) || !Array.isArray(edges)
               || !nodes.every((node): node is Static<typeof nodeSummary> => isRecord(node) && typeof node.id === "string" && typeof node.status === "string"
-                && (node.isolatedWorkspace === undefined || typeof node.isolatedWorkspace === "boolean"))) {
+                && typeof node.isolatedWorkspace === "boolean")) {
               throw new Error("Backend planner RPC returned an invalid graph overview.");
             }
             projected = {
@@ -772,7 +772,7 @@ export default function piNPlanner(pi: ExtensionAPI) {
   }
   const nodeSchema = Type.Object({
     id: Type.String(),
-    task: Type.Optional(Type.String({ description: "Complete non-empty task (required unless deleting)" })),
+    task: Type.Optional(Type.String({ description: "Complete non-empty task (required for new nodes)" })),
     isolatedWorkspace: Type.Optional(Type.Boolean({ description: "Set for each new node: true for an isolated workspace, false to share the source workspace." })),
     delete: Type.Optional(Type.Boolean()),
   }, { additionalProperties: false });
@@ -789,8 +789,8 @@ export default function piNPlanner(pi: ExtensionAPI) {
     description:
       "Create, replace, or delete nodes and edges. Only one edge per ordered pair. For dependencies, `to` waits for `from` to finish."
       + (feedbackEnabled ? " With feedback: true, the `from` node can optionally send a feedback message to the `to` node, which must be an ancestor of the `from` node. Each feedback source has at most one target. When feedback is sent, the target resumes its own context with the source's completed workspace and feedback. Once their dependencies finish, the source and other previously run descendants recheck their tasks in their own contexts using the updated workspace." : "")
-      + " Changing tasks, isolatedWorkspace or inputs may rerun completed or awaiting_integration nodes."
-      + " Replacements overwrite the full task or existing edge. Deleting a node removes its incident edges. List each node ID and ordered pair once. Edges may reference nodes created in the same batch.",
+      + " Changing tasks, isolatedWorkspace or inputs reruns affected nodes."
+      + " Replacements overwrite the full task or existing edge. Deleting a node removes its incident edges. List each node id and ordered pair once. Edges may reference nodes created in the same batch.",
     parameters: Type.Object({
       nodes: Type.Optional(Type.Array(nodeSchema)),
       edges: Type.Optional(Type.Array(feedbackEnabled ? edgeSchema : Type.Omit(edgeSchema, ["feedback"], { additionalProperties: false }))),

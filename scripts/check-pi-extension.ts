@@ -394,11 +394,11 @@ try {
   assert.doesNotMatch(readWire.description, /truncat|full snapshot|full output/i,
     "Overflow guidance belongs to truncated results, not the standing tool description");
   assert.doesNotMatch(bundledPrompt, /read_graph|in_source/, "Graph inspection belongs to the tool description, not the system prompt");
-  assert.ok(bundledPrompt.includes("An isolated workspace is initialized from a source snapshot and includes the workspace results of its completed upstream dependencies; dependency edges pass those results, not node tasks or conversations."));
+  assert.ok(bundledPrompt.includes("An isolated workspace is initialized from a source snapshot and merges the workspaces of its completed upstream dependencies; dependency edges only pass workspaces, not node ids, tasks, or conversations."));
   assert.match(bundledPrompt, /Choose shared or isolated workspaces per node based on the trade-off between live visibility and isolation from concurrent changes\./);
   assert.doesNotMatch(bundledPrompt, /isolatedWorkspace|forces shared|forces private/);
   assert.match(nodeDescription("isolatedWorkspace"), /true for an isolated workspace, false to share the source workspace\./);
-  assert.match(bundledPrompt, /The harness writes completed node results back to the source workspace and resolves write-back conflicts as part of that process\./);
+  assert.match(bundledPrompt, /The harness integrates completed isolated workspaces back into the source workspace and resolves conflicts across nodes\./);
   assert.match(readWire.description, /Returns edges and each node's id, status and isolatedWorkspace by default/);
   assert.match(readWire.description, /Use node_id to read one node with its full task instead/);
   assert.match(readWire.description, /waiting \(for dispatch or dependencies\)/);

@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- Clarified the Planner prompt's workspace handoff wording: isolated workspace dependencies merge completed upstream workspaces rather than passing node ids, tasks or conversations, and the harness integrates isolated workspaces back into the source workspace while resolving cross-node conflicts (backend/resources/prompts/planner.md).
+- Clarified the Planner prompt's workspace handoff wording: isolated workspace dependencies merge completed upstream workspaces rather than passing node ids, tasks or conversations, and the harness integrates isolated workspaces back into the source workspace while resolving cross-node conflicts, and the Pi extension contract now asserts this bundled prompt wording (backend/resources/prompts/planner.md, scripts/check-pi-extension.ts).
 
 ## [2.9.1] - 2026-12-25
 

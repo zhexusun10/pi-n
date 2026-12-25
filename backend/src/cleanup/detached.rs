@@ -133,7 +133,7 @@ pub(crate) fn retire(
     );
     store.save_detached_workspace(&record)?;
     let result = (|| {
-        fs::rename(&original, &destination)
+        crate::path_identity::replace_file(&original, &destination)
             .map_err(|e| format!("Cannot retire owned workspace {}: {e}", original.display()))?;
         record.detached = true;
         store.save_detached_workspace(&record)

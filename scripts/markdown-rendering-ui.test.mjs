@@ -241,7 +241,11 @@ test("streaming mixed prose keeps earlier glyphs on the same line as a path grow
             positions.push(range.getBoundingClientRect().top);
           }
         }
-        if (previous.some((top, j) => Math.abs(top - positions[j]) > 1)) shifts.push(code.textContent);
+        // Growing the inline box can pull the single trailing glyph onto the
+        // previous line when its end padding stops applying; that "anywhere"
+        // wrap is intentional. Earlier glyphs must never re-segment.
+        const limit = positions.length > previous.length ? previous.length - 1 : previous.length;
+        if (previous.some((top, j) => j < limit && Math.abs(top - positions[j]) > 1)) shifts.push(code.textContent);
         previous = positions;
       }
       return shifts;

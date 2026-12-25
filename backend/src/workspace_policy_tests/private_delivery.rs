@@ -1107,7 +1107,11 @@ fn resolved_private_workspace_respects_managed_environment_exclusions() {
             "layout": "fixed",
             "launch": {
                 "entry": node_bin.to_string_lossy(),
-                "shell": if cfg!(windows) { "cmd.exe" } else { "/bin/sh" },
+                "shell": if cfg!(windows) {
+                    crate::native::trusted_git_bash().unwrap().to_string_lossy().into_owned()
+                } else {
+                    "/bin/sh".into()
+                },
                 "path": [node_bin.parent().unwrap().to_string_lossy()],
                 "variables": {}
             },

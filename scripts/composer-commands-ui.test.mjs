@@ -1870,7 +1870,8 @@ test("inline composer model selector uses white rounded cards with a thinking-le
     await menu.waitFor();
     const plainItem = menu.locator('[data-model-key="test/plain"]');
     await plainItem.hover();
-    assert.equal(await submenu.count(), 0, "model with only off thinking level has no submenu");
+    // The previous row's submenu can still be closing when the reopened menu paints.
+    await expect(submenu).toHaveCount(0, { timeout: 2000 });
     await plainItem.click();
     await page.waitForFunction(() => JSON.parse(document.querySelector("output").textContent).calls.length === 5);
     assert.deepEqual((await output()).calls[4], {

@@ -107,7 +107,8 @@ fn continue_with(
 }
 
 fn wait_for_worker(service: &Arc<Service>) {
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    // Windows Git/Node fixtures can take >10s to settle under the full parallel suite.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
     loop {
         let active = service.runtime.lock().unwrap().active();
         // The terminal event precedes the scheduler wake. Wait for both worker

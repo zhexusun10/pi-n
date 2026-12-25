@@ -503,7 +503,7 @@ export default function(pi) {
         assert.match(rejected, /The graph is unchanged/);
         const results = requests[before + 2].messages.filter(message => message.role === 'tool');
         assert.deepEqual(JSON.parse(results[1].content), {
-          nodes: [{ id: 'published', status: 'waiting' }], edges: [] }, 'the graph overview observes the earlier rejection');
+          nodes: [{ id: 'published', status: 'waiting', isolatedWorkspace: false }], edges: [] }, 'the graph overview observes the earlier rejection');
         assert.match(results[2].content, /created node "A"/, 'a rejected deletion must not prevent later edits');
         assert.match(results[3].content, /task/, 'Pi validates the malformed node call before execute');
         assert.match(results[4].content, /Missing: missing/, 'a dependent failure must still be reported');
@@ -536,7 +536,7 @@ export default function(pi) {
         assert.deepEqual(Object.keys(savedGraph).sort(), ['edges', 'nodes']);
         assert.deepEqual(JSON.parse(results[7].content), {
           nodes: [
-            { id: 'published', status: 'waiting' },
+            { id: 'published', status: 'waiting', isolatedWorkspace: false },
             { id: 'A', status: 'waiting', isolatedWorkspace: true },
             { id: 'B', status: 'waiting', isolatedWorkspace: false },
           ], edges: [{ from: 'A', to: 'B' }],

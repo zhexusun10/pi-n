@@ -223,7 +223,7 @@ fn save_atomic_replace(path: &Path, value: &[u8]) -> Result<(), String> {
         let _ = fs::remove_file(&temporary);
         return Err(error.to_string());
     }
-    fs::rename(&temporary, path).map_err(|e| {
+    crate::path_identity::replace_file(&temporary, path).map_err(|e| {
         let _ = fs::remove_file(&temporary);
         e.to_string()
     })
@@ -551,12 +551,12 @@ fn ensure_parent(repository: &Path, journal: &Path, relative: &Path) -> Result<P
                                         serde_json::to_vec(&record).map_err(|e| e.to_string())?;
                                     save_atomic_replace(&pending_dir, &bytes)?;
                                 }
-                                if let Err(error) = fs::rename(&actual, &hop) {
+                                if let Err(error) = crate::path_identity::replace_file(&actual, &hop) {
                                     let _ = fs::remove_file(&pending_dir);
                                     return Err(error.to_string());
                                 }
-                                if let Err(error) = fs::rename(&hop, &parent) {
-                                    let _ = fs::rename(&hop, &actual);
+                                if let Err(error) = crate::path_identity::replace_file(&hop, &parent) {
+                                    let _ = crate::path_identity::replace_file(&hop, &actual);
                                     let _ = fs::remove_file(&pending_dir);
                                     return Err(error.to_string());
                                 }
@@ -738,7 +738,7 @@ fn install_file_with_tracked(
                     .map_err(|e| e.to_string())?;
             }
         }
-        fs::rename(&temporary, &target)
+        crate::path_identity::replace_file(&temporary, &target)
             .map_err(|e| format!("Cannot atomically install '{relative}': {e}"))?;
         if preserve_temporary_for_recovery {
             let _ = fs::remove_file(&replacing_marker);
@@ -802,7 +802,7 @@ pub(super) fn cleanup_temporaries(
             && fs::symlink_metadata(&hop).is_ok()
             && fs::symlink_metadata(&target).is_err()
         {
-            fs::rename(&hop, &target).map_err(|e| e.to_string())?;
+            crate::path_identity::replace_file(&hop, &target).map_err(|e| e.to_string())?;
             if let Some(parent) = target.parent() {
                 sync_directory(parent)?;
             }
@@ -848,7 +848,8 @@ pub(super) fn cleanup_temporaries(
                 };
                 if let Some(entry) = expected.get(&pending.relative) {
                     if matches_entries(repository, &temp_rel, &[Some(entry)])? {
-                        fs::rename(&temporary, &target).map_err(|e| e.to_string())?;
+                        crate::path_identity::replace_file(&temporary, &target)
+                            .map_err(|e| e.to_string())?;
                         sync_directory(parent)?;
                     }
                 }

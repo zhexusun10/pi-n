@@ -408,11 +408,11 @@ fn reconcile_tree_aliases(
         }
         // Two-step rename forces APFS (especially case-sensitive APFS on NFD<->NFC)
         // and HFS+/Windows filesystems to update the stored directory entry spelling.
-        fs::rename(&from, &hop).map_err(|e| {
+        crate::path_identity::replace_file(&from, &hop).map_err(|e| {
             format!("Cannot normalize project path spelling from {alias_key} to {wanted}: {e}")
         })?;
-        if let Err(e) = fs::rename(&hop, &to) {
-            let _ = fs::rename(&hop, &from);
+        if let Err(e) = crate::path_identity::replace_file(&hop, &to) {
+            let _ = crate::path_identity::replace_file(&hop, &from);
             return Err(format!(
                 "Cannot normalize project path spelling from {alias_key} to {wanted}: {e}"
             ));

@@ -1805,7 +1805,7 @@ fn mark_ready_at(path: &Path, head: &str) -> Result<(), String> {
             .map_err(|e| e.to_string())?;
         output.sync_all().map_err(|e| e.to_string())?;
         drop(output);
-        fs::rename(&pending, &file).map_err(|e| e.to_string())
+        crate::path_identity::replace_file(&pending, &file).map_err(|e| e.to_string())
     })();
     if result.is_err() {
         let _ = fs::remove_file(&pending);
@@ -1839,7 +1839,7 @@ fn save_ready_exclusions(path: &Path, exclusions: &[String]) -> Result<(), Strin
     let bytes = serde_json::to_vec(exclusions).map_err(|e| e.to_string())?;
     let pending = file.with_extension(format!("pending-{}", uuid::Uuid::new_v4()));
     let result = fs::write(&pending, &bytes)
-        .and_then(|()| fs::rename(&pending, &file))
+        .and_then(|()| crate::path_identity::replace_file(&pending, &file))
         .map_err(|e| e.to_string());
     if result.is_err() {
         let _ = fs::remove_file(&pending);
@@ -2579,15 +2579,30 @@ fn validate_merge_input(
         // Removing conflict stages (e.g. git reset -- <path>) does not prove
         // that unchanged working bytes were resolved. Include untracked files
         // so an index-only removal cannot masquerade as a matching deletion.
-        let mut args = vec![
-            "--literal-pathspecs", "ls-files", "--modified", "--deleted", "--others", "-z", "--",
-        ];
-        args.extend_from_slice(&unchanged_staged);
-        let unstaged = workspace::git(path, &args)?;
-        if let Some(name) = unstaged.split_terminator('\0').next() {
-            return Err(ResolutionError::Repair(format!(
-                "Project conflict {name} does not match its staged resolution; resolve the working file or stage unchanged content"
-            )));
+        // Bound pathspec arguments for Windows command-line limits.
+        let mut start = 0;
+        while start < unchanged_staged.len() {
+            let mut end = start;
+            let mut bytes = 0;
+            while end < unchanged_staged.len() {
+                let len = 2 * unchanged_staged[end].len() + 3;
+                if end > start && bytes + len > 16 * 1024 {
+                    break;
+                }
+                bytes += len;
+                end += 1;
+            }
+            let mut args = vec![
+                "--literal-pathspecs", "ls-files", "--modified", "--deleted", "--others", "-z", "--",
+            ];
+            args.extend_from_slice(&unchanged_staged[start..end]);
+            let unstaged = workspace::git(path, &args)?;
+            if let Some(name) = unstaged.split_terminator('\0').next() {
+                return Err(ResolutionError::Repair(format!(
+                    "Project conflict {name} does not match its staged resolution; resolve the working file or stage unchanged content"
+                )));
+            }
+            start = end;
         }
     }
     Ok(before.into_keys().collect())

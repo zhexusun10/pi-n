@@ -504,7 +504,7 @@ fn persist(path: &Path, bytes: &[u8]) -> Result<(), String> {
             .and_then(|()| file.sync_all())
             .map_err(|e| e.to_string())?;
         drop(file);
-        fs::rename(&temporary, path).map_err(|e| e.to_string())?;
+        crate::path_identity::replace_file(&temporary, path).map_err(|e| e.to_string())?;
         #[cfg(unix)]
         fs::File::open(parent)
             .and_then(|file| file.sync_all())

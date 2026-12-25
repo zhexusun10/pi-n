@@ -2,7 +2,30 @@ import assert from "node:assert/strict";
 import { fixtureSummaries, fixtureFileChanges } from "./fixtures/current-api.mjs";
 import test, { before, after } from "node:test";
 import { connectOrLaunchBrowser } from "./fixtures/ui-browser.mjs";
+import { createRequire } from "node:module";
 import { createServer } from "vite";
+
+const require = createRequire(import.meta.url);
+let PNG;
+// Chromium can vary a few antialiased pixels at raster edges; ignore that noise
+// while still detecting the painted scrollbar thumb.
+function pixelsEqual(left, right) {
+  if (left.equals(right)) return true;
+  PNG ??= require("playwright-core/lib/utilsBundle").PNG;
+  const a = PNG.sync.read(left), b = PNG.sync.read(right);
+  if (a.width !== b.width || a.height !== b.height) return false;
+  let differing = 0, maxDelta = 0;
+  for (let i = 0; i < a.data.length; i += 4) {
+    const delta = Math.max(
+      Math.abs(a.data[i] - b.data[i]), Math.abs(a.data[i + 1] - b.data[i + 1]),
+      Math.abs(a.data[i + 2] - b.data[i + 2]), Math.abs(a.data[i + 3] - b.data[i + 3]),
+    );
+    if (delta === 0) continue;
+    differing += 1;
+    maxDelta = Math.max(maxDelta, delta);
+  }
+  return differing <= 24 && maxDelta <= 8;
+}
 
 let server, browser, origin;
 const repository = "/search-workspace";
@@ -281,7 +304,8 @@ async function openSearchHarness({ failureGate, bootstrapGate, dataPath = bootst
   const page = await context.newPage();
   page.setDefaultTimeout(10_000);
   page.on("pageerror", (error) => errors.push(String(error)));
-  await page.goto(origin, { waitUntil: "domcontentloaded" });
+  // A cold Vite transform of the full app can exceed the default 10s timeout on Windows.
+  await page.goto(origin, { waitUntil: "domcontentloaded", timeout: 30_000 });
   await page.locator(".sidebar").waitFor();
   return { context, page, searchRequests, errors };
 }
@@ -532,6 +556,12 @@ test("conversation search results reveal their scrollbar only over the right-sid
     await page.keyboard.press("Control+g");
     const modal = page.locator(".workspace-search-modal");
     await modal.waitFor();
+    // The dialog's initial 0.985 scale can still be on screen when the
+    // debounced results arrive; measure only after its entrance has settled.
+    await page.waitForFunction(() => {
+      const transform = getComputedStyle(document.querySelector(".workspace-search-modal")).transform;
+      return transform === "none" || transform === "matrix(1, 0, 0, 1, 0, 0)";
+    });
     await modal.locator(".workspace-search-input").fill("many");
     const results = modal.locator(".workspace-search-results");
     await results.locator('[role="option"]').nth(12).waitFor();
@@ -558,18 +588,18 @@ test("conversation search results reveal their scrollbar only over the right-sid
     assert.equal(await paint(), hidden, "the thumb starts hidden");
     await page.mouse.move(geometry.left + 40, geometry.y);
     await page.waitForTimeout(50);
-    assert.ok(beforeHover.equals(await track()), "content hover leaves the thumb hidden");
+    assert.ok(pixelsEqual(beforeHover, await track()), "content hover leaves the thumb hidden");
     await page.mouse.move(geometry.right - 12, geometry.y);
     await page.waitForTimeout(50);
     assert.notEqual(await paint(), hidden, "right-side hover reveals the thumb");
-    assert.ok(!beforeHover.equals(await track()), "right-side hover paints the thumb");
+    assert.ok(!pixelsEqual(beforeHover, await track()), "right-side hover paints the thumb");
     await page.mouse.move(geometry.right - 40, geometry.y);
     await page.waitForTimeout(50);
     assert.equal(await paint(), hidden, "leaving the right edge hides the thumb");
-    assert.ok(beforeHover.equals(await track()), "the thumb hides again over content");
+    assert.ok(pixelsEqual(beforeHover, await track()), "the thumb hides again over content");
     await page.mouse.move(geometry.right - geometry.gutter / 2, geometry.y);
     await page.waitForTimeout(50);
-    assert.ok(!beforeHover.equals(await track()), "hovering the track itself reveals the thumb");
+    assert.ok(!pixelsEqual(beforeHover, await track()), "hovering the track itself reveals the thumb");
     await results.hover();
     await page.mouse.wheel(0, 240);
     await page.waitForFunction(() => document.querySelector(".workspace-search-results").scrollTop > 0);

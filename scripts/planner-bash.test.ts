@@ -485,10 +485,19 @@ test('Planner preserves native Bash semantics and immediate source writes on eve
       const nonzero = await tool.execute('nonzero', { command: 'exit 7' }, undefined, undefined, context);
       assert.equal(nonzero.isError, true);
       assert.match(text(nonzero), /exited with code 7/);
-      await assert.rejects(() => tool.execute('timeout', { command: 'sleep 2', timeout: 0.1 }, undefined, undefined, context), /timed out/i);
+      await assert.rejects(() => tool.execute('timeout', { command: 'sleep 1', timeout: 0.1 }, undefined, undefined, context), /timed out/i);
     }
   } finally {
-    await rm(directory, { recursive: true, force: true, maxRetries: 5, retryDelay: 250 });
+    // A timed-out Windows shell can leave a short-lived grandchild holding the
+    // directory as its cwd; wait for it to exit before removing the fixture.
+    const deadline = Date.now() + 5000;
+    while (true) {
+      try { await rm(directory, { recursive: true, force: true }); break; }
+      catch (error) {
+        if (Date.now() >= deadline) throw error;
+        await new Promise(resolve => setTimeout(resolve, 100));
+      }
+    }
   }
 });
 

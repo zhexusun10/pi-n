@@ -760,8 +760,12 @@ fn parent_target_gitignore_preserves_submodule_target_files_and_reuses_base_view
         head, base,
         "fresh prepared slot must match recorded submodule view without creating a spurious commit"
     );
+    // A submodule clone does not inherit the seed's local core.autocrlf=false,
+    // so a Windows host may check the tracked file out with CRLF line endings.
     assert_eq!(
-        bytes(&slot_dir.join("modules/dependency/target/keep.txt")),
-        b"tracked in submodule\n"
+        String::from_utf8(bytes(&slot_dir.join("modules/dependency/target/keep.txt")))
+            .unwrap()
+            .replace("\r\n", "\n"),
+        "tracked in submodule\n"
     );
 }

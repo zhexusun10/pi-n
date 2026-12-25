@@ -3470,9 +3470,20 @@ for (const timing of ['before output', 'after native spill']) test(`a promoted B
   const dir = mkdtempSync(join(tmpdir(), 'pi-n-promoted-timeout-'));
   const prior = process.env.PI_TIMEOUT_SETTINGS;
   process.env.PI_TIMEOUT_SETTINGS = join(dir, 'timeout.json');
-  t.after(() => {
+  let jobs: ForegroundJobs | undefined;
+  t.after(async () => {
+    await jobs?.shutdown();
     if (prior === undefined) delete process.env.PI_TIMEOUT_SETTINGS; else process.env.PI_TIMEOUT_SETTINGS = prior;
-    rmSync(dir, { recursive: true, force: true });
+    // Windows taskkill finishes asynchronously; wait for the orphaned command to
+    // release its cwd before removing the temporary directory.
+    const deadline = Date.now() + 10_000;
+    while (true) {
+      try { rmSync(dir, { recursive: true, force: true }); break; }
+      catch (error) {
+        if (Date.now() >= deadline) throw error;
+        await new Promise(resolve => setTimeout(resolve, 100));
+      }
+    }
   });
   const { createHarness } = await import('./fixtures/pi-session.ts');
   const factory = await loadBundledSimpleTimeout(createBashTimeoutBridge('direct'));
@@ -3482,9 +3493,9 @@ for (const timing of ['before output', 'after native spill']) test(`a promoted B
   const tool = h.session.getToolDefinition('bash') as TimeoutTool;
   assert.ok(tool);
   const finished = Promise.withResolvers<import('../engine/foreground-jobs.ts').CompletedOutput>();
-  const jobs = new ForegroundJobs(() => {}, (_id, _text, result) => finished.resolve(result));
+  jobs = new ForegroundJobs(() => {}, (_id, _text, result) => finished.resolve(result));
   let native: string | undefined;
-  const receipt = jobs.runBash(tool.execute, 'call', { command: "printf '%s\\n' {1..3000}; sleep 5", timeout: 0.5 },
+  const receipt = jobs.runBash(tool.execute, 'call', { command: "printf '%s\\n' {1..3000}; sleep 2", timeout: 0.5 },
     undefined, progress => {
       if (progress.details?.fullOutputPath) {
         native = progress.details.fullOutputPath;

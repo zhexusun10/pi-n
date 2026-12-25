@@ -325,6 +325,29 @@ pub(super) fn configure_host_git(command: &mut Command) {
     }
 }
 
+#[cfg(test)]
+#[test]
+fn patch_checks_bound_path_arguments_for_windows_command_lines() {
+    let temp = tempfile::tempdir().unwrap();
+    let repository = temp.path();
+    git(repository, &["init", "-q"]).unwrap();
+    git(repository, &["commit", "--allow-empty", "-qm", "base"]).unwrap();
+    let base = git(repository, &["rev-parse", "HEAD"]).unwrap();
+    let paths: Vec<String> = (0..300)
+        .map(|index| format!("path-{index:04}-{}", "x".repeat(60)))
+        .collect();
+    assert_eq!(check_staged_patch(repository, &paths).unwrap(), None);
+    let borrowed: Vec<_> = paths.iter().map(String::as_str).collect();
+    assert_eq!(
+        check_staged_patch_against(repository, &base, &borrowed).unwrap(),
+        None
+    );
+    assert_eq!(
+        check_committed_patch(repository, &base, "HEAD", &paths).unwrap(),
+        None
+    );
+}
+
 #[cfg(all(test, windows))]
 #[test]
 fn host_git_restores_msys_path_conversion() {
@@ -466,8 +489,38 @@ fn run_patch_check(cwd: &Path, args: &[&str]) -> Result<Option<String>, String> 
 const CONFLICT_MARKER_ONLY_WHITESPACE: &str =
     "core.whitespace=-blank-at-eol,-blank-at-eof,-space-before-tab,-indent-with-non-tab,-tab-in-indent,-cr-at-eol";
 
+/// Bound pathspec arguments so a large merge or repair does not exceed the
+/// Windows CreateProcess command-line limit. Count conservatively for Windows
+/// quoting and leave space for the Git prefix; empty paths keep the whole-index
+/// or whole-range behavior by running once.
+fn check_patch_paths(
+    cwd: &Path,
+    prefix: &[&str],
+    paths: &[&str],
+) -> Result<Option<String>, String> {
+    if paths.is_empty() {
+        return run_patch_check(cwd, prefix);
+    }
+    let mut args = prefix.to_vec();
+    let base = args.len();
+    let mut bytes = 0;
+    for &path in paths {
+        let len = 2 * path.len() + 3;
+        if bytes != 0 && bytes + len > 16 * 1024 {
+            if let Some(diagnostic) = run_patch_check(cwd, &args)? {
+                return Ok(Some(diagnostic));
+            }
+            args.truncate(base);
+            bytes = 0;
+        }
+        args.push(path);
+        bytes += len;
+    }
+    run_patch_check(cwd, &args)
+}
+
 pub(crate) fn check_staged_patch(cwd: &Path, paths: &[String]) -> Result<Option<String>, String> {
-    let mut args = vec![
+    let prefix = [
         "-c",
         CONFLICT_MARKER_ONLY_WHITESPACE,
         "--literal-pathspecs",
@@ -478,8 +531,8 @@ pub(crate) fn check_staged_patch(cwd: &Path, paths: &[String]) -> Result<Option<
         "--no-textconv",
         "--",
     ];
-    args.extend(paths.iter().map(String::as_str));
-    run_patch_check(cwd, &args)
+    let paths: Vec<_> = paths.iter().map(String::as_str).collect();
+    check_patch_paths(cwd, &prefix, &paths)
 }
 
 pub(crate) fn check_staged_patch_against(
@@ -487,7 +540,7 @@ pub(crate) fn check_staged_patch_against(
     base: &str,
     paths: &[&str],
 ) -> Result<Option<String>, String> {
-    let mut args = vec![
+    let prefix = [
         "-c",
         CONFLICT_MARKER_ONLY_WHITESPACE,
         "--literal-pathspecs",
@@ -500,23 +553,7 @@ pub(crate) fn check_staged_patch_against(
         base,
         "--",
     ];
-    // Bound pathspec arguments even when a repair changes many paths. Count
-    // conservatively for Windows quoting and leave space for the Git prefix.
-    let prefix = args.len();
-    let mut bytes = 0;
-    for &path in paths {
-        let len = 2 * path.len() + 3;
-        if bytes != 0 && bytes + len > 16 * 1024 {
-            if let Some(diagnostic) = run_patch_check(cwd, &args)? {
-                return Ok(Some(diagnostic));
-            }
-            args.truncate(prefix);
-            bytes = 0;
-        }
-        args.push(path);
-        bytes += len;
-    }
-    run_patch_check(cwd, &args)
+    check_patch_paths(cwd, &prefix, paths)
 }
 
 pub(crate) fn check_committed_patch(
@@ -525,7 +562,7 @@ pub(crate) fn check_committed_patch(
     head: &str,
     paths: &[String],
 ) -> Result<Option<String>, String> {
-    let mut args = vec![
+    let prefix = [
         "-c",
         CONFLICT_MARKER_ONLY_WHITESPACE,
         "--literal-pathspecs",
@@ -537,8 +574,8 @@ pub(crate) fn check_committed_patch(
         head,
         "--",
     ];
-    args.extend(paths.iter().map(String::as_str));
-    run_patch_check(cwd, &args)
+    let paths: Vec<_> = paths.iter().map(String::as_str).collect();
+    check_patch_paths(cwd, &prefix, &paths)
 }
 
 #[cfg(test)]

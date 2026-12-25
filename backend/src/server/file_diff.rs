@@ -593,7 +593,7 @@ fn resolve_file_diff(
             if let Some(diff) = compare(preferred_root) {
                 return Ok(diff);
             }
-            if preferred_root != context.repository {
+            if !crate::path_identity::same_path(preferred_root, &context.repository) {
                 if let Some(diff) = compare(&context.repository) {
                     return Ok(diff);
                 }

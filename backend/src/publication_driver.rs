@@ -210,7 +210,12 @@ pub(super) fn publish_batch(
         state.run_id == run_id
             && matches!(state.phase.as_str(), "publishing" | "merging")
             && state.publication.as_ref().is_some_and(|current| {
-                current.heads == publication.heads && current.repository == publication.repository
+                current.heads == publication.heads
+                    && (current.repository == publication.repository
+                        || crate::path_identity::same_repository_binding(
+                            &current.repository,
+                            &publication.repository,
+                        ))
             })
     };
     let (preflight, base_commit, fallback_base, source_binding) = {

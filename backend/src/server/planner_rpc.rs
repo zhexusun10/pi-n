@@ -229,7 +229,7 @@ fn write_candidate_graph_atomic(graph_path: &std::path::Path, graph: &Graph) -> 
         file.write_all(&bytes)?;
         file.flush()?;
         drop(file);
-        fs::rename(&temp_path, graph_path)?;
+        crate::path_identity::replace_file(&temp_path, graph_path)?;
         Ok(())
     })();
     if let Err(error) = write_res {

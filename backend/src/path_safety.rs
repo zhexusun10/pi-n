@@ -160,7 +160,7 @@ pub(crate) fn write_file_no_follow(path: &Path, bytes: &[u8]) -> Result<(), Stri
                     .map_err(|e| e.to_string())?;
             }
         }
-        fs::rename(&temp, path).map_err(|e| e.to_string())
+        crate::path_identity::replace_file(&temp, path).map_err(|e| e.to_string())
     })();
     if write_res.is_err() {
         let _ = fs::remove_file(&temp);

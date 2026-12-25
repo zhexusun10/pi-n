@@ -73,7 +73,7 @@ async function app(handler, projects = [{ id: repository, path: repository, name
     if (!Object.hasOwn(defaults, command)) errors.push(`Unexpected API: ${command}`);
     await route.fulfill({ headers: connectedEvents ? { "x-pi-n-events": "1" } : {}, json: { result: defaults[command] ?? null } });
   });
-  const page = await context.newPage(); page.setDefaultTimeout(8_000);
+  const page = await context.newPage(); page.setDefaultTimeout(20_000);
   // Cold Vite transforms can be slower than an individual UI action when
   // several browser suites run in parallel; this is not an app latency check.
   page.setDefaultNavigationTimeout(20_000);
@@ -107,7 +107,7 @@ async function openSettings(page) {
   await page.waitForFunction(() => document.querySelector(".save-config-btn")?.disabled === false);
 }
 async function until(check) {
-  const end = Date.now() + 8_000;
+  const end = Date.now() + 20_000;
   while (!await check()) { assert.ok(Date.now() < end, "expected request/state did not arrive"); await new Promise(completed => setTimeout(completed, 20)); }
 }
 
@@ -1412,6 +1412,7 @@ test("sidebar shows the pulse immediately on submit, clears it on detached compl
     return false;
   });
   try {
+    await page.locator(".runs-list .run-item").first().waitFor();
     // Overflowing the conversation list must not create horizontal overflow or shift cards left.
     const scrollMetrics = await page.locator(".runs-list").evaluate(list => {
       list.scrollLeft = 20;

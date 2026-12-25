@@ -374,8 +374,9 @@ for (const [name, selector] of [["SettingsModal", ".settings-modal"], ["SearchMo
       await page.route("**/*.css", route => route.fulfill({ status: 503, body: "offline" }));
       const input = page.locator(".landing-screen textarea");
       await input.fill("Keep this draft");
-      if (name === "SearchModal") await page.keyboard.press("Control+g");
-      else await page.locator(".sidebar-bottom-btn").click();
+      const opener = page.locator(".sidebar-bottom-btn");
+      if (name === "SearchModal") { await opener.focus(); await page.keyboard.press("Control+g"); }
+      else await opener.click();
       const warning = page.getByRole("alertdialog", { name: /Could not load the dialog/ });
       await warning.waitFor({ timeout: 5000 });
       assert.equal(await input.inputValue(), "Keep this draft");
@@ -384,7 +385,7 @@ for (const [name, selector] of [["SettingsModal", ".settings-modal"], ["SearchMo
       await page.locator(selector).waitFor({ timeout: 5000 });
       await page.keyboard.press("Escape");
       await page.locator(selector).waitFor({ state: "detached" });
-      if (name === "SearchModal") assert.equal(await input.evaluate(el => el === document.activeElement), true,
+      if (name === "SearchModal") assert.equal(await opener.evaluate(el => el === document.activeElement), true,
         "the retried dialog restores focus to the original keyboard opener");
       assert.equal(await input.inputValue(), "Keep this draft");
       assert.deepEqual(errors, []);

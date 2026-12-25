@@ -457,13 +457,13 @@ prompt = json.loads(sys.stdin.readline())
 emit(type='response', id=prompt['id'], success=True)
 args = {'command':'echo new >> file.txt'}
 observe('begin')
-Path('file.txt').write_text('old\nnew\n', encoding='utf-8')
+Path('file.txt').write_bytes(b'old\nnew\n')
 observe('finish')
 emit(type='tool_execution_end', toolCallId='tool', toolName='bash')
 args = {'command':'cat input > late.txt', 'background':False}
 emit(type='tool_execution_start', toolCallId='later', toolName='bash', args=args)
 observe('begin', 'later')
-Path('late.txt').write_text('first\n', encoding='utf-8')
+Path('late.txt').write_bytes(b'first\n')
 for _ in range(2): emit(type='pi_n_bash_jobs', pending=1, waking=False, toolCallId='later', toolName='bash', jobId='job')
 # A third-party hook can replace the receipt and request an early finish.
 observe('finish', 'later')
@@ -473,7 +473,7 @@ emit(type='message_end', message=dict(role='toolResult', toolName='bash', toolCa
 emit(type='agent_settled')
 # Force the host to process the receipt before the late write.
 observe('discard', 'barrier')
-Path('late.txt').write_text('first\nsecond\n', encoding='utf-8')
+Path('late.txt').write_bytes(b'first\nsecond\n')
 if prompt['message'] == 'crash': sys.exit(1)
 emit(type='pi_n_bash_result', toolCallId='later', toolName='bash', jobId='job', isError=True, durationMs=900,
      result={'content':[{'type':'text','text':'failed'}],

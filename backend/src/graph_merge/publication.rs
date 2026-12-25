@@ -234,7 +234,7 @@ fn save_once(path: &Path, value: &[u8]) -> Result<(), String> {
         let _ = fs::remove_file(&temporary);
         return Err(error.to_string());
     }
-    fs::rename(&temporary, path).map_err(|e| {
+    crate::path_identity::replace_file(&temporary, path).map_err(|e| {
         let _ = fs::remove_file(&temporary);
         e.to_string()
     })

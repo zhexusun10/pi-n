@@ -4360,16 +4360,26 @@ test("ambienthook status, activity and edits stay with the selected Hook", async
         do {
           await new Promise(requestAnimationFrame);
           sizes.add(card.offsetHeight);
-        } while (performance.now() - start < 350);
+        } while (performance.now() - start < 450);
         return [...sizes];
       });
       assert.ok(heights.length > 2, `${name} should animate through intermediate heights: ${heights}`);
+    };
+    const composer = page.locator(".pane-bottom-chat");
+    const waitAboveComposer = async locator => {
+      const deadline = Date.now() + 2000;
+      while (Date.now() < deadline) {
+        const box = await locator.boundingBox();
+        const composerBox = await composer.boundingBox();
+        if (box && composerBox && box.y + box.height <= composerBox.y + 1) return;
+        await page.waitForTimeout(25);
+      }
     };
     await toggleAnimated("Recent activity");
     await expect(card).toContainText("Skipped without waking an agent");
     await expect(card).toContainText("Script timed out");
     await expect(card.locator("[title]")).toHaveCount(0);
-    const composer = page.locator(".pane-bottom-chat");
+    await waitAboveComposer(card);
     const expanded = await card.boundingBox();
     assert.ok(expanded.y + expanded.height <= (await composer.boundingBox()).y + 1);
     await toggleAnimated("Recent activity");
@@ -4380,7 +4390,9 @@ test("ambienthook status, activity and edits stay with the selected Hook", async
     await expect(card).toContainText("Paused");
     await expect(card).not.toContainText("Listener 2");
     await toggleAnimated("Edit rule");
-    const editor = await card.getByRole("textbox").boundingBox();
+    const editorField = card.getByRole("textbox");
+    await waitAboveComposer(editorField);
+    const editor = await editorField.boundingBox();
     assert.ok(editor.y + editor.height <= (await composer.boundingBox()).y + 1);
     await page.setViewportSize({ width: 1280, height: 720 });
     await card.getByRole("textbox").fill("Keep it paused");

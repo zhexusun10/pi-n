@@ -115,8 +115,6 @@ fn bind_run(runtime: &Runtime, request: &mut TurnRequest) -> ApiResult<(TurnKind
     }
     if runtime.state.run_id != *run_id
         || runtime.state.plan_type.as_deref() != Some("graph")
-        || runtime.state.config.as_ref().map(|c| c.repository.as_str())
-            != Some(config.repository.as_str())
         || matches!(
             runtime.state.phase.as_str(),
             "publishing" | "merging" | "publication_failed"
@@ -126,6 +124,19 @@ fn bind_run(runtime: &Runtime, request: &mut TurnRequest) -> ApiResult<(TurnKind
             "Graph is no longer available for revision",
         ));
     }
+    let Some(bound_repository) = runtime.state.config.as_ref().and_then(|current| {
+        (current.repository == config.repository
+            || crate::path_identity::same_repository_binding(
+                &current.repository,
+                &config.repository,
+            ))
+        .then(|| current.repository.clone())
+    }) else {
+        return Err(ApiError::conflict(
+            "Graph is no longer available for revision",
+        ));
+    };
+    request.config.repository = bound_repository;
     let review = if let Some(id) = &request.continue_planning_id {
         // A failed review's draft has not been approved. Retrying it as an
         // ordinary revision would dispatch its changes on the old approval.

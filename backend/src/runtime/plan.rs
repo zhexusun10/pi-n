@@ -98,16 +98,19 @@ impl<Previous> WorkspacePlan<Previous> {
         retained: Option<Previous>,
         inherit: bool,
     ) -> Result<Self, String> {
-        let workspace = if path == repository {
+        let exact_source = path == repository;
+        let workspace = if exact_source || crate::path_identity::same_path(path, repository) {
             if !source {
-                return Err("Private Graph job cannot execute in the source directory".into());
+                return Err(if exact_source {
+                    "Private Graph job cannot execute in the source directory".into()
+                } else {
+                    "Graph workspace resolves to the source directory; an isolated workspace is required".into()
+                });
             }
             if retained.is_some() {
                 return Err("Cannot reassign a preserved private workspace to source".into());
             }
             WorkspacePlan::Source
-        } else if crate::path_identity::same_path(path, repository) {
-            return Err("Graph workspace resolves to the source directory; an isolated workspace is required".into());
         } else if source {
             return Err("Source execution requires the bound project directory".into());
         } else if let Some(previous) = retained {
@@ -118,5 +121,31 @@ impl<Previous> WorkspacePlan<Previous> {
             WorkspacePlan::Compose
         };
         Ok(workspace)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::WorkspacePlan;
+
+    #[test]
+    fn source_alias_is_accepted_and_private_alias_is_rejected() {
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("source");
+        std::fs::create_dir(&source).unwrap();
+        let alias = temp.path().join("alias");
+        crate::path_safety::directory_link(&source, &alias);
+        assert!(matches!(
+            WorkspacePlan::<()>::resolve(&alias, &source, true, None, false),
+            Ok(WorkspacePlan::Source)
+        ));
+        let error = WorkspacePlan::<()>::resolve(&alias, &source, false, None, false)
+            .err()
+            .unwrap();
+        assert!(error.contains("resolves to the source directory"), "{error}");
+        assert!(WorkspacePlan::<()>::resolve(&alias, &source, true, Some(()), false)
+            .err()
+            .unwrap()
+            .contains("preserved private workspace"));
     }
 }

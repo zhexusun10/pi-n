@@ -390,6 +390,14 @@ const sectionGaps = page => page.locator(".sidebar").evaluate(sidebar => {
     rect(".runs-label").top - rect(".projects-list").bottom];
 });
 
+async function waitForRequestCommands(requests, names, timeout = 5000) {
+  const deadline = Date.now() + timeout;
+  while (!names.every(name => requests.some(request => request.command === name))) {
+    if (Date.now() >= deadline) return;
+    await new Promise(resolve => setTimeout(resolve, 25));
+  }
+}
+
 test("browser mode keeps relative /api URLs, SSE path, localStorage settings, and zero desktop status UI", async () => {
   const { context, page, requests, pageErrors } = await setupContext({ tauriMode: false });
   try {
@@ -411,6 +419,7 @@ test("browser mode keeps relative /api URLs, SSE path, localStorage settings, an
     await page.getByRole("button", { name: "Settings" }).click();
     await page.waitForFunction(() => true);
     await page.waitForSelector(".modal-content, [role='dialog']");
+    await waitForRequestCommands(requests, ["bootstrap", "provider_auth", "pi_extensions"]);
     await page.waitForTimeout(150);
 
     // Confirm browser-mode Settings surfaces unavailable notices for both desktop-only cards
@@ -489,6 +498,7 @@ for (const platformOverride of [
       // Open Settings to verify provider_auth and pi_extensions also hit the dynamic backend.
       await page.getByRole("button", { name: "Settings" }).click();
       await page.waitForSelector(".modal-content, [role='dialog']");
+      await waitForRequestCommands(requests, ["bootstrap", "provider_auth", "pi_extensions"]);
       await page.waitForTimeout(150);
 
       const commands = new Set(requests.map(r => r.command));

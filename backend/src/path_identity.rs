@@ -362,6 +362,33 @@ pub(crate) fn actual_path(path: &Path) -> Result<PathBuf, String> {
     Err(format!("Cannot resolve path identity: {}", path.display()))
 }
 
+/// Atomically replace a destination path, retrying transient Windows sharing
+/// or lock violations (antivirus, indexers, or an editor briefly closing a
+/// handle). Other errors and non-Windows hosts return immediately.
+pub(crate) fn replace_file(source: &Path, destination: &Path) -> std::io::Result<()> {
+    #[cfg(not(windows))]
+    {
+        fs::rename(source, destination)
+    }
+    #[cfg(windows)]
+    {
+        const ATTEMPTS: u64 = 6;
+        for attempt in 0..ATTEMPTS {
+            match fs::rename(source, destination) {
+                Ok(()) => return Ok(()),
+                Err(error)
+                    if attempt + 1 < ATTEMPTS
+                        && matches!(error.raw_os_error(), Some(5 | 32 | 33)) =>
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(20 * (attempt + 1)));
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        unreachable!("replace_file always returns after its final attempt")
+    }
+}
+
 /// Drop trailing separators so `/a/b/` and `/a/b` share one key; `/` stays root.
 #[cfg(not(windows))]
 fn trim_posix_trailing_slashes(text: String) -> String {
@@ -829,6 +856,34 @@ mod tests {
         let existing = temp.path().canonicalize().unwrap();
         let missing = existing.join("not-created-yet");
         assert_eq!(actual_path(&missing).unwrap(), missing);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn replace_file_retries_transient_sharing_violations() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("source");
+        let destination = temp.path().join("destination");
+        fs::write(&source, b"new").unwrap();
+        fs::write(&destination, b"old").unwrap();
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+        let held = destination.clone();
+        let holder = std::thread::spawn(move || {
+            let file = fs::OpenOptions::new()
+                .read(true)
+                .share_mode(0)
+                .open(&held)
+                .unwrap();
+            locked_tx.send(()).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(40));
+            drop(file);
+        });
+        locked_rx.recv().unwrap();
+        replace_file(&source, &destination).unwrap();
+        holder.join().unwrap();
+        assert_eq!(fs::read(&destination).unwrap(), b"new");
+        assert!(!source.exists());
     }
 
     #[cfg(windows)]

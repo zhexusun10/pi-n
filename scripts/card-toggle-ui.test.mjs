@@ -1,7 +1,30 @@
 import assert from "node:assert/strict";
+import { createRequire } from "node:module";
 import test, { after, before } from "node:test";
 import { createServer } from "vite";
 import { connectOrLaunchBrowser } from "./fixtures/ui-browser.mjs";
+
+const require = createRequire(import.meta.url);
+let PNG;
+// Chromium varies edge antialiasing slightly across raster tiles and platforms.
+// Allow a few edge pixels while still rejecting a glyph or icon that moved.
+function visuallyEqual(left, right) {
+  if (left.equals(right)) return true;
+  PNG ??= require("playwright-core/lib/utilsBundle").PNG;
+  const a = PNG.sync.read(left), b = PNG.sync.read(right);
+  if (a.width !== b.width || a.height !== b.height) return false;
+  let differing = 0, maxDelta = 0;
+  for (let i = 0; i < a.data.length; i += 4) {
+    const delta = Math.max(
+      Math.abs(a.data[i] - b.data[i]), Math.abs(a.data[i + 1] - b.data[i + 1]),
+      Math.abs(a.data[i + 2] - b.data[i + 2]), Math.abs(a.data[i + 3] - b.data[i + 3]),
+    );
+    if (delta === 0) continue;
+    differing += 1;
+    maxDelta = Math.max(maxDelta, delta);
+  }
+  return differing <= 16 && maxDelta <= 16;
+}
 
 let server, defaultBrowser, rasterBrowser, origin;
 
@@ -450,7 +473,7 @@ test("card header icons paint in place when a summary finishes expanding or the 
       if (footer) await page.getByTestId("collapse-cards-trigger").evaluate(button => button.click());
       await page.clock.runFor(400);
       const settled = await capture((await chevron.boundingBox()).y);
-      assert.ok(during.equals(settled), `chevron and tool icon shifted on ${footer ? "footer takeover" : "summary completion"}`);
+      assert.ok(visuallyEqual(during, settled), `chevron and tool icon shifted on ${footer ? "footer takeover" : "summary completion"}`);
       if (!footer) {
         await toggle();
         await page.clock.runFor(400);

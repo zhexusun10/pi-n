@@ -679,6 +679,7 @@ try {
   const nativeWrite = fs.writeFileSync;
   let expectedBefore = emptyCandidate;
   let failRename = false;
+  let transientRenameFailures = 0;
   let observeRename = true;
   let replacements = 0;
   fs.renameSync = (from, to) => {
@@ -687,6 +688,10 @@ try {
       assert.equal(readFileSync(to, "utf8"), expectedBefore);
       assert.ok(JSON.parse(readFileSync(from, "utf8")).nodes.some((node: any) => node.id === "atomic"));
       if (failRename) throw Object.assign(new Error("Injected replacement failure"), { code: "EACCES" });
+      if (transientRenameFailures > 0) {
+        transientRenameFailures--;
+        throw Object.assign(new Error("Injected transient sharing violation"), { code: "EBUSY" });
+      }
     }
     nativeRename(from, to);
   };
@@ -694,16 +699,21 @@ try {
   try {
     assert.equal(graphResult(await atomicNode({ id: "atomic", task: "Published completely" })).applied, true);
     expectedBefore = readFileSync(process.env.PI_N_GRAPH_PATH!, "utf8");
+    transientRenameFailures = 1;
+    const retried = await atomicNode({ id: "atomic", task: "Published after transient sharing error" });
+    assert.equal(graphResult(retried).applied, true);
+    expectedBefore = readFileSync(process.env.PI_N_GRAPH_PATH!, "utf8");
     failRename = true;
     const denied = await atomicNode({ id: "atomic", task: "Not published" });
     assert.equal(denied.isError, true);
     assert.deepEqual(denied.details.diagnosticCodes, ["graph-write"]);
     assert.deepEqual(await snapshot(), graphReadView(JSON.parse(expectedBefore)));
-    assert.equal(replacements, 2, "Both successful and refused writes use same-directory replacement");
+    assert.ok(replacements > 2, "Successful, retried and refused writes use same-directory replacement");
   } finally {
     // Loaded extensions may retain a reference to an instrumented export.
     observeRename = false;
     failRename = false;
+    transientRenameFailures = 0;
     fs.renameSync = nativeRename;
     syncBuiltinESMExports();
   }

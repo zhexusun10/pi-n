@@ -1,6 +1,55 @@
 use super::*;
 
 #[test]
+fn draft_edit_accepts_equivalent_repository_alias() {
+    let graph = Graph {
+        nodes: vec![Node {
+            isolated_workspace: None,
+            id: "task".into(),
+            task: "business".into(),
+        }],
+        edges: vec![],
+    };
+    let (temp, source, mut runtime, mut config) = runtime_fixture(true, &graph);
+    runtime.create(graph.clone(), config.clone()).unwrap();
+    let original = source.to_string_lossy().into_owned();
+    let alias = temp.path().join("source alias");
+    crate::path_safety::directory_link(&source, &alias);
+    config.repository = alias.to_string_lossy().into_owned();
+    runtime.edit_draft_graph(graph, config.clone()).unwrap();
+    assert_eq!(runtime.state.config.as_ref().unwrap().repository, original);
+    assert!(crate::path_identity::same_repository_binding(&original, &config.repository));
+}
+
+#[test]
+fn source_execution_alias_is_recognized() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("source");
+    fs::create_dir(&source).unwrap();
+    let alias = temp.path().join("source alias");
+    crate::path_safety::directory_link(&source, &alias);
+    let mut state = Snapshot {
+        run_id: "run".into(),
+        ..Default::default()
+    };
+    state.plan_type = Some("graph".into());
+    state.config = Some(
+        serde_json::from_value(serde_json::json!({
+            "repository": source.to_string_lossy(), "model": "test/model"
+        }))
+        .unwrap(),
+    );
+    let execution: crate::model::Execution = serde_json::from_value(serde_json::json!({
+        "id": "execution", "node": "task", "revision": 0, "attempt": 0,
+        "sessionId": "session", "worktree": alias.to_string_lossy(),
+        "before": "", "after": null, "status": "running",
+        "startedAt": 0, "completedAt": null
+    }))
+    .unwrap();
+    assert!(state.execution_in_source(&execution));
+}
+
+#[test]
 fn planner_revision_keeps_held_inputs_and_running_workspaces_stable() {
     for standard_git in [true, false] {
         let graph = Graph {

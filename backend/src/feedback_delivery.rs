@@ -84,7 +84,8 @@ pub(in crate::runtime) fn record_feedback_input(root: &Path, job: &Job) -> Resul
         output.write_all(b"\n").map_err(|error| error.to_string())?;
         output.sync_all().map_err(|error| error.to_string())?;
         drop(output);
-        fs::rename(&temporary, &path).map_err(|error| error.to_string())
+        crate::path_identity::replace_file(&temporary, &path)
+            .map_err(|error| error.to_string())
     })();
     if result.is_err() {
         let _ = fs::remove_file(&temporary);

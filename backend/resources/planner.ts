@@ -7,6 +7,23 @@ import { dirname, join } from "node:path";
 
 type Graph = { nodes: { id: string; task: string; isolatedWorkspace?: boolean }[]; edges: { from: string; to: string; feedback: boolean }[] };
 
+// Windows can transiently deny replacement while antivirus, an indexer or an
+// editor briefly holds the old candidate. Retry only sharing-style errors.
+const RETRYABLE_RENAME = new Set(["EPERM", "EACCES", "EBUSY"]);
+const renamePause = new Int32Array(new SharedArrayBuffer(4));
+function replaceCandidate(from: string, to: string) {
+  for (let attempt = 0; attempt < 6; attempt++) {
+    try {
+      renameSync(from, to);
+      return;
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (attempt === 5 || !code || !RETRYABLE_RENAME.has(code)) throw error;
+      Atomics.wait(renamePause, 0, 0, 20 * (attempt + 1));
+    }
+  }
+}
+
 // Keep script results separate from the text and UI details. Only complete
 // snapshots have nodes/edges or a task; a partial JSON preview is not a graph.
 const nodeState = { status: Type.String(), isolatedWorkspace: Type.Boolean() };
@@ -540,7 +557,7 @@ export default function piNPlanner(pi: ExtensionAPI) {
     const temporary = `${graphPath}.${randomUUID()}.tmp`;
     try {
       writeFileSync(temporary, JSON.stringify(graph), { flag: "wx", mode: 0o600 });
-      renameSync(temporary, graphPath);
+      replaceCandidate(temporary, graphPath);
     } finally {
       try { unlinkSync(temporary); } catch { /* Renamed or best-effort cleanup after failure. */ }
     }

@@ -1599,8 +1599,12 @@ impl Snapshot {
     /// the workspace recorded at admission, not a possibly revised graph.
     pub(crate) fn execution_in_source(&self, execution: &Execution) -> bool {
         self.plan_type.as_deref() != Some("serial")
-            && (self.config.as_ref().is_some_and(|config| execution.worktree == config.repository)
-                || (self.isolated_workspaces == Some(false) && !self.planner_workspaces()))
+            && (self.config.as_ref().is_some_and(|config| {
+                crate::path_identity::same_path(
+                    std::path::Path::new(&execution.worktree),
+                    std::path::Path::new(&config.repository),
+                )
+            }) || (self.isolated_workspaces == Some(false) && !self.planner_workspaces()))
     }
 
     pub(crate) fn is_standalone(&self, execution: &Execution) -> bool {

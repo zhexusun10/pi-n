@@ -98,7 +98,7 @@ test("read images from legacy logs label the current file and retry when reopene
     await summary.click();
     await expect(preview.locator("img")).toHaveJSProperty("naturalWidth", 1);
     await expect(preview).toContainText("Preview of current file");
-    for (const request of requests) assert.deepEqual(request, { runId: "changes-run", executionId: "execution", path });
+    for (const request of requests) assert.deepEqual(request, { runId: "changes-run", executionId: "execution", path: "@" + path });
     assert.deepEqual(errors, []);
   } finally { await context.close(); }
 });

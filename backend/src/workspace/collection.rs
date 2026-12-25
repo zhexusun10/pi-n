@@ -1099,18 +1099,20 @@ fn restore_tracked_generated(
         }
         .map(|_| ())
     };
-    if !present.is_empty() {
+    // Bound command-line length on Windows when a repository tracks many
+    // generated artifacts.
+    for chunk in present.chunks(100) {
         let mut args = vec!["add".to_string(), "-f".to_string(), "--".to_string()];
-        args.extend(present);
+        args.extend(chunk.iter().cloned());
         run(args)?;
     }
-    if !missing.is_empty() {
+    for chunk in missing.chunks(100) {
         let mut args = vec![
             "update-index".to_string(),
             "--force-remove".to_string(),
             "--".to_string(),
         ];
-        args.extend(missing.iter().map(|name| (*name).to_string()));
+        args.extend(chunk.iter().map(|name| (*name).to_string()));
         run(args)?;
     }
     Ok(())

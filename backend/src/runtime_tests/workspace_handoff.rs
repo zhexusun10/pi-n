@@ -330,7 +330,10 @@ fn graph_followup_on_missing_terminal_forks_its_own_history_from_the_sealed_resu
     let path = Path::new(&previous.worktree);
     // Leave the recorded owner, Git and state metadata in place. None of
     // these can substitute for the missing checkout when binding a writer.
-    assert!(path.starts_with(runtime.run_workspace_root()));
+    assert!(crate::path_identity::same_path(
+        path.parent().unwrap(),
+        &runtime.run_workspace_root()
+    ));
     fs::rename(path, temp.path().join("retired")).unwrap();
     assert!(!path.exists());
     assert!(workspace::private_git_dir(path).is_some());

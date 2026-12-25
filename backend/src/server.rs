@@ -545,7 +545,9 @@ fn bootstrap_projection(
     }
     let repository_info = if discover_repository && !config.repository.is_empty() {
         if let Some(ref repo) = detected_repo {
-            if repo.path == config.repository {
+            if repo.path == config.repository
+                || crate::path_identity::same_repository_binding(&repo.path, &config.repository)
+            {
                 Some(repo.clone())
             } else {
                 crate::workspace::inspect_directory(Some(std::path::Path::new(&config.repository)))

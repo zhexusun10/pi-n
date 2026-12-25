@@ -370,7 +370,7 @@ impl Runtime {
             };
             if !keep.contains(&crate::path_identity::path_key(&path)) {
                 let parked = canonical_root.join(format!(".reclaim-{}", Uuid::new_v4()));
-                match fs::rename(&path, &parked) {
+                match crate::path_identity::replace_file(&path, &parked) {
                     Ok(()) => retired.push((path, parked)),
                     Err(_) => retired.push((path.clone(), path)),
                 }

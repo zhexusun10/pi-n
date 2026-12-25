@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.9.1] - 2026-12-25
+
 ### Changed
 
 - read_graph now always returns isolatedWorkspace for each node, defaulting to false when the graph leaves the choice unset.
@@ -15,6 +17,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Clarified the Planner prompt's workspace lifecycle: isolated workspaces include completed upstream results, downstream work need not wait for unrelated private branches to write back, and the harness resolves write-back conflicts without requiring a Planner integration node (backend/resources/prompts/planner.md).
 - Hovering the Ambient Hook button in the composer tools now shows its label like the attachment and terminal tools, while keyboard focus keeps it visible (`src/styles/prompt-box.css`).
 - Workspace conversation search results now reserve a slim 6px scrollbar gutter and reveal its thumb only when the pointer enters the right side of the results list, matching the sidebar lists (`src/components/modals/SearchModal.tsx`, `src/components/modals/search-modal.css`).
+
+### Fixed
+
+- Windows Compile/Graph paths now match equivalent drive, case, separator and extended-path spellings when revising a draft, replaying ACP Compile, approving a source execution or publishing a receipt; Planner candidate replacements retry transient Windows sharing violations in both fallback and backend RPC modes; Graph merge patch checks, conflict-path validation and tracked generated-artifact staging batch their Git pathspec arguments to stay below the Windows command-line limit (`backend/src/path_identity.rs`, `backend/src/path_safety.rs`, `backend/src/server/planner_rpc.rs`, `backend/src/server/planning_turn/admission.rs`, `backend/src/server/acp_compile.rs`, `backend/src/runtime/plan.rs`, `backend/src/runtime/planning.rs`, `backend/src/runtime/slots.rs`, `backend/src/model.rs`, `backend/src/workspace/git_command.rs`, `backend/src/workspace/collection.rs`, `backend/src/workspace_view*.rs`, `backend/src/graph_merge/publication*.rs`, `backend/src/cleanup/detached.rs`, `backend/src/feedback_delivery.rs`, `backend/src/environment.rs`, `backend/resources/planner.ts`).
+- Windows full-suite compatibility and test cleanup: Vite dev/test servers skip crawling node_modules, .git, .tmp and dist (cold fixture startup drops from seconds to under 1s) and discover dependencies only from index.html; the eager updater service stays in the existing UI vendor chunk so the production entry remains under Vite's 500 kB warning limit without adding a request; the Pi session fixture retries transient Windows EPERM/EBUSY temp-directory removal, timed-out Bash fixtures wait for orphaned processes to release the cwd, the workspace-handoff test compares normalized Windows paths, the environment-exclusion fixture uses the native Git Bash shell, and the LF-sensitive file-evidence fixture writes LF files. UI and Pi tests no longer rely on Ctrl+G firing from a composer, modal entrance or collapse animation settling, exact raster edge pixels, legacy leading-`@` read paths, or immediate sidebar/model-menu DOM state (`vite.config.ts`, `scripts/fixtures/pi-session.ts`, `scripts/pi-compat.test.ts`, `scripts/planner-bash.test.ts`, `scripts/prepared-host.test.mjs`, `scripts/frontend-bundle.test.mjs`, `scripts/card-toggle-ui.test.mjs`, `scripts/composer-commands-ui.test.mjs`, `scripts/sidebar-copy-prompt-ui.test.mjs`, `scripts/bootstrap-settings-ui.test.mjs`, `scripts/desktop-transport-ui.test.mjs`, `scripts/workspace-search-ui.test.mjs`, `scripts/transcript-summary-loading-ui.test.mjs`, `scripts/markdown-rendering-ui.test.mjs`, `backend/src/engine/tests.rs`, `backend/src/runtime_tests/workspace_handoff.rs`, `backend/src/workspace_policy_tests/private_delivery.rs`, `backend/src/merger_continuation_tests.rs`, `backend/src/workspace_view_tests/git_metadata.rs`).
 
 ## [2.9.0] - 2026-12-24
 
@@ -2828,7 +2835,8 @@ Baseline release. The changelog is restarted from the current codebase at v1.1.0
   - **Configurable**: Can be toggled on/off in Settings (`postTaskReview`, enabled by default).
   - **Loop engineering**: When combined with Auto Approve, creates a robust, closed-loop engineering cycle that autonomously plans, executes, verifies, and iterates until the Planner concludes.
 
-[Unreleased]: https://github.com/zhexusun10/pi-n/compare/v2.9.0...HEAD
+[Unreleased]: https://github.com/zhexusun10/pi-n/compare/v2.9.1...HEAD
+[2.9.1]: https://github.com/zhexusun10/pi-n/compare/v2.9.0...v2.9.1
 [2.9.0]: https://github.com/zhexusun10/pi-n/compare/v2.8.9...v2.9.0
 [2.8.9]: https://github.com/zhexusun10/pi-n/compare/v2.8.8...v2.8.9
 [2.8.8]: https://github.com/zhexusun10/pi-n/compare/v2.8.7...v2.8.8

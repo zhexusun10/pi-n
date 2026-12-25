@@ -55,7 +55,11 @@ fn open_service(trust_project: bool) -> Result<Arc<Service>, String> {
     let root =
         PathBuf::from(std::env::var_os("PI_N_DATA_DIR").ok_or("Missing ACP data directory")?);
     let agent = PathBuf::from(std::env::var_os("PI_CODING_AGENT_DIR").ok_or("Missing agent dir")?);
-    if !root.is_absolute() || root.parent() != Some(&agent.join("acp-compile")) {
+    if !root.is_absolute()
+        || root.parent().is_none_or(|parent| {
+            !crate::path_identity::same_path(parent, &agent.join("acp-compile"))
+        })
+    {
         return Err("Expected a private ACP Compile directory".into());
     }
     crate::engine::set_compile_prewarm_enabled(false);
@@ -139,9 +143,18 @@ fn execute() -> Result<(), String> {
         let selected = runtime.store.selected_run()?;
         if let Some(id) = &selected {
             if *id != runtime.state.run_id
-                || runtime.state.config.as_ref().map(|c| &c.repository) != Some(&config.repository)
+                || !runtime.state.config.as_ref().is_some_and(|current| {
+                    current.repository == config.repository
+                        || crate::path_identity::same_repository_binding(
+                            &current.repository,
+                            &config.repository,
+                        )
+                })
             {
                 return Err("ACP Compile conversation does not match this project".into());
+            }
+            if let Some(current) = runtime.state.config.as_ref() {
+                config.repository.clone_from(&current.repository);
             }
             runtime.update_node_models(&config)?;
         }

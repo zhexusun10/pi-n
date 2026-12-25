@@ -54,9 +54,16 @@ impl Runtime {
             Some(&self.state.graph),
             config.feedback_enabled,
         )?;
-        if config.repository != previous.repository {
+        if config.repository != previous.repository
+            && !crate::path_identity::same_repository_binding(
+                &config.repository,
+                &previous.repository,
+            )
+        {
             return Err("Cannot move a draft to another repository".into());
         }
+        // Keep the persisted binding spelling when an equivalent alias is used.
+        config.repository.clone_from(&previous.repository);
         if self.state.environment_policy.is_some() {
             if config.environment.is_some() && config.environment != previous.environment {
                 return Err("Environment policy is Runtime-owned; draft edits cannot select or override an environment".into());

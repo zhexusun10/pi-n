@@ -300,7 +300,7 @@ fn capture_source_view(
         }));
     }
     save(&pending, &view)?;
-    if let Err(error) = fs::rename(&pending, &target) {
+    if let Err(error) = crate::path_identity::replace_file(&pending, &target) {
         // A concurrent writer may have published the same immutable record first.
         if target.exists() && load(&target).ok().as_ref() == Some(&view) {
             return Ok(());
@@ -379,7 +379,7 @@ pub(super) fn capture_node_view(
         super::checkout::save_hints(path, &pending, view, large_files);
     }
     record.save(&pending)?;
-    if let Err(error) = fs::rename(&pending, &target) {
+    if let Err(error) = crate::path_identity::replace_file(&pending, &target) {
         // A concurrent writer may have published the same immutable record first.
         if target.exists() && load(&target).ok().as_ref() == Some(view) {
             drop(pending_guard);

@@ -10,6 +10,9 @@ const isDesktopDev = Boolean(
 export default defineConfig({
   plugins: [react(), tailwindcss()],
   envPrefix: ["VITE_", "TAURI_ENV_"],
+  // Keep dev/fixture dependency discovery inside the app entry instead of
+  // crawling unrelated HTML in the Pi checkout and Cargo target trees.
+  optimizeDeps: { entries: ["index.html"] },
   resolve: {
     alias: {
       "@": fileURLToPath(new URL("./src", import.meta.url)),
@@ -33,11 +36,14 @@ export default defineConfig({
           // Only English sessions load this dictionary.
           if (path.endsWith("/src/i18n/en.ts")) return "i18n-en";
           if (/\/node_modules\/(?:react|react-dom|scheduler)\//.test(path)) return "react";
-          // Settings, the shell and the transcript share these UI primitives.
-          // Keep them in the existing startup chunk so dialogs can retry independently.
+          // Settings, the shell and the transcript share these UI primitives
+          // and the eager updater service. Keep them in the existing startup
+          // chunk so dialogs can retry independently and the production entry
+          // stays under Vite's chunk warning limit without a new request.
           if (path.endsWith("/src/components/CollapsibleCardBody.tsx") ||
               path.endsWith("/src/components/ui/GlslShaderCanvas.tsx") ||
               path.endsWith("/src/services/customBackground.ts") ||
+              path.endsWith("/src/services/updater.ts") ||
               path.endsWith("/src/services/displayPreferences.ts")) return "ui-vendor";
           if (/\/node_modules\/(?:tailwind-merge|clsx|lucide-react)\//.test(path)) return "ui-vendor";
           // Keep React Flow and xterm inside their respective lazy components.
@@ -69,6 +75,11 @@ export default defineConfig({
         "**/engine/**",
         "**/pi/**",
         "**/.agents/**",
+        // Keep dev and test servers from crawling dependency and scratch trees.
+        "**/node_modules/**",
+        "**/.git/**",
+        "**/.tmp/**",
+        "**/dist/**",
       ],
     },
     proxy: {

@@ -432,6 +432,7 @@ export const en: Record<string, string> = {
   "正在加载之前的记录…": "Loading earlier records…",
   "没有可用的规划输出。": "No planning output is available.",
   "{0}分{1}秒": "{0}m {1}s",
+  "重新验收": "Review again",
   "已交付，等待验收": "Delivered, awaiting review",
   "正在验收": "Review in progress",
   "验收通过": "Review passed",

@@ -1,5 +1,4 @@
-//! Crash boundaries for saved edits. Do not launch a Pi process: preparation
-//! must claim exactly once before the first callback or provider request.
+//! Crash boundaries for saved edits, from SQLite admission through Pi input.
 use super::*;
 use serde_json::json;
 
@@ -19,6 +18,7 @@ fn planner_replacement_survives_unclaimed_and_claimed_restarts() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("runtime");
         let repo = crate::fixture::repository(temp.path()).unwrap();
+        let cwd = crate::session_branch::session_cwd(&repo).unwrap();
         let config: Config = serde_json::from_value(json!({
             "repository": repo, "model": "mock/model", "engine": "pi", "piCommand": "node"
         }))
@@ -57,7 +57,7 @@ fn planner_replacement_survives_unclaimed_and_claimed_restarts() {
         fs::create_dir_all(&session).unwrap();
         let path = session.join(format!("session_{run}.jsonl"));
         let original = [
-            json!({"type":"session", "version":3, "piNFormat":1, "piNRunId":run, "id":run, "cwd":repo}),
+            json!({"type":"session", "version":3, "piNFormat":1, "piNRunId":run, "id":run, "cwd":cwd}),
             json!({"type":"message","id":"input","parentId":null,"message":{"role":"user","content":"old","timestamp":1}}),
             json!({"type":"message","id":"answer","parentId":"input","message":{"role":"assistant","content":[]}}),
         ].iter().map(|entry| format!("{entry}\n")).collect::<String>();
@@ -203,5 +203,266 @@ fn planner_replacement_survives_unclaimed_and_claimed_restarts() {
             meta["plannerHistory"]["replacements"],
             json!([{"sequence":seq,"planningId":reserved}])
         );
+        drop(rt);
+        // This crash was after the claim but before session() or Pi. An
+        // abandoned user before the marker is not a delivery of this edit.
+        let retry = |id: &str| TurnRequest {
+            goal: "untrusted retry text".into(),
+            target: TurnTarget::Continue {
+                run: run.clone(),
+                planning: id.into(),
+            },
+            ..revision(None)
+        };
+        let admit = || admission::admit(&turn, retry(&reserved));
+        let marker_row: serde_json::Value =
+            serde_json::from_slice(marker.strip_prefix(original.as_bytes()).unwrap()).unwrap();
+        let leaf = &marker_row["id"];
+        let after = |rows: &[serde_json::Value]| {
+            let mut bytes = marker.clone();
+            for row in rows {
+                bytes.extend(format!("{row}\n").as_bytes());
+            }
+            fs::write(&path, bytes).unwrap();
+        };
+        let startup = json!({"type":"thinking_level_change","id":"metadata","parentId":leaf});
+        let changed = json!({"type":"message","id":"mistake","parentId":leaf,
+            "message":{"role":"user","content":"different turn"}});
+        let sibling = json!({"type":"message","id":"wrong","parentId":"answer",
+            "message":{"role":"user","content":"old"}});
+        let answer = json!({"type":"message","id":"assistant","parentId":leaf,
+            "message":{"role":"assistant","content":[]}});
+        let different_picture = json!({"type":"message","id":"different","parentId":leaf,
+            "message":{"role":"user","content":[{"type":"text","text":goal},
+                {"type":"image","data":"BBBB","mimeType":"image/png"}]}});
+        for bad in [changed, sibling, answer, different_picture] {
+            after(&[bad]);
+            assert!(admit()
+                .err()
+                .unwrap()
+                .message
+                .contains("send a new Planner message"));
+        }
+        let mut rewrite = marker.clone();
+        let at = original.find("old").unwrap();
+        rewrite[at] = b'X';
+        fs::write(&path, rewrite).unwrap();
+        assert!(admit().is_err());
+        after(std::slice::from_ref(&startup));
+        let log = root.join("planning").join(&reserved).join("planner.jsonl");
+        fs::write(&log, "{\"type\":\"tool_execution_start\"}\n").unwrap();
+        assert!(
+            admit().is_err(),
+            "session alone cannot disprove a tool call"
+        );
+        fs::write(&log, "{\"type\":\"pi_n_process_started\"}\n").unwrap();
+        let input = admit().unwrap();
+        assert!(!input.continues_context());
+        assert_eq!(input.request.goal, goal);
+        assert_eq!(input.request.images.as_ref().unwrap()[0].data, data);
+        assert_eq!(input.request.literal_slash, compiled);
+        let replay = preparation::prepare(&turn, input).unwrap();
+        let task = replay.task(&turn).unwrap();
+        assert!(task.contains("attachment-inputs") && task.ends_with(goal));
+        assert!(!task.contains("untrusted"));
+        let retried = replay.running.planning_id.clone();
+        assert_eq!(replay.running.continued_from.as_ref(), Some(&reserved));
+        let delivered = json!({"type":"message","id":"sent","parentId":"metadata",
+            "message":{"role":"user","content":[{"type":"text","text":task},
+                {"type":"image","data":data,"mimeType":"image/png"}]}});
+        after(&[startup.clone(), delivered.clone()]);
+        assert!(replay.session(&turn).is_err(), "recheck before dispatch");
+        after(std::slice::from_ref(&startup));
+        replay.session(&turn).unwrap();
+        // This retry stops after Pi persisted its user. A second retry must
+        // continue that turn rather than sending its text/images twice.
+        after(&[startup, delivered]);
+        let mut turn = turn;
+        recovery::record_failure(&mut turn, &replay, &ApiError::internal("interrupted"));
+        drop(turn);
+        drop(owner);
+        let owner = reopen();
+        let turn = Lifecycle::acquire(&owner, true).unwrap();
+        let resumed = admission::admit(&turn, retry(&retried)).unwrap();
+        assert!(resumed.continues_context());
+        assert!(resumed.request.images.is_none());
+        let resumed = preparation::prepare(&turn, resumed).unwrap();
+        assert_eq!(
+            resumed.task(&turn).unwrap(),
+            "__pi_n_continue_interrupted__"
+        );
+        resumed.session(&turn).unwrap();
+    }
+}
+
+#[test]
+fn planner_replacement_retries_send_input_until_the_first_delivery_and_only_then_continue() {
+    for opening in [true, false] {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("runtime");
+        let repo = crate::fixture::repository(temp.path()).unwrap();
+        let cwd = crate::session_branch::session_cwd(&repo).unwrap();
+        let script = temp.path().join("planner.mjs");
+        fs::write(&script, r#"
+import fs from 'node:fs'; import path from 'node:path';
+let input=''; for await (const chunk of process.stdin) input += chunk;
+const arg = name => process.argv[process.argv.indexOf(name)+1];
+const dir=arg('--session-dir'), id=arg('--session-id');
+const session=path.join(dir, 'test_'+id+'.jsonl');
+const records=path.join(dir,'calls');
+fs.appendFileSync(records, JSON.stringify({input,continuing:process.env.PI_N_CONTINUE_INTERRUPTED})+'\n');
+const n=fs.readFileSync(records,'utf8').trim().split('\n').length;
+if (n < 3) process.exit(1);
+if (n === 3) {
+  const opening = !fs.existsSync(session);
+  if (opening) fs.writeFileSync(session, JSON.stringify({type:'session',version:3,piNFormat:1,
+    piNRunId:id,id,cwd:process.cwd()})+'\n');
+  const parentId = opening ? null : JSON.parse(fs.readFileSync(session,'utf8').trim().split('\n').at(-1)).id;
+  const content = opening ? [{type:'text',text:input},{type:'image',data:'AAAA',mimeType:'image/png'}] : input;
+  const row = {type:'message',id:'delivered',parentId,message:{role:'user',content,timestamp:Date.now()}};
+  fs.appendFileSync(session,JSON.stringify(row)+'\n');
+  console.log(JSON.stringify(row));
+  process.exit(1);
+}
+console.log(JSON.stringify({type:'message_end',message:{role:'assistant',content:[{type:'text',text:'done'}]}}));
+"#).unwrap();
+        let config: Config = serde_json::from_value(json!({
+            "repository": repo, "model": "mock/model", "engine": "pi", "piCommand": "node",
+            "piArgs":[script], "postTaskReview":false, "autoApprove":false,
+        }))
+        .unwrap();
+        let run = Uuid::new_v4().to_string();
+        let mut rt = Runtime::open(&root).unwrap();
+        rt.state.run_id = run.clone();
+        let first = if opening { "old" } else { "first" };
+        let plan = PlanningSummary {
+            planning_id: Uuid::new_v4().to_string(),
+            run_id: Some(run.clone()),
+            goal: Some(first.into()),
+            plan_type: Some("graph".into()),
+            status: Some(if opening { "failed" } else { "success" }.into()),
+            ..Default::default()
+        };
+        rt.emit(EventKind::PlanningStarted {
+            goal: first.into(),
+            config: config.clone(),
+            planning: plan.clone(),
+            plan_type: Some("graph".into()),
+        })
+        .unwrap();
+        let session = root.join("planner-sessions").join(&run);
+        let path = session.join(format!("test_{run}.jsonl"));
+        if opening {
+            rt.emit(EventKind::PlanningFailed { planning: plan })
+                .unwrap();
+        } else {
+            rt.emit(EventKind::Created {
+                goal: first.into(),
+                graph: Graph::default(),
+                config: config.clone(),
+                planning_id: Some(plan.planning_id.clone()),
+                planning: Some(plan.clone()),
+            })
+            .unwrap();
+            rt.emit(EventKind::PlannerTurnAborted {
+                planning: PlanningSummary {
+                    planning_id: Uuid::new_v4().to_string(),
+                    goal: Some("old".into()),
+                    status: Some("failed".into()),
+                    ..plan
+                },
+            })
+            .unwrap();
+            fs::create_dir_all(&session).unwrap();
+            fs::write(&path, [
+                json!({"type":"session","version":3,"piNFormat":1,"piNRunId":run,"id":run,"cwd":cwd}),
+                json!({"type":"message","id":"first","parentId":null,"message":{"role":"user","content":first}}),
+                json!({"type":"message","id":"old","parentId":"first","message":{"role":"user","content":"old"}}),
+            ].iter().map(|row| format!("{row}\n")).collect::<String>()).unwrap();
+        }
+        let branch = rt.state.event_cursor();
+        let owner = service(rt);
+        let goal = if opening { "" } else { "replacement" };
+        let mut edit = json!({
+            "runId":run,"branchSequence":branch,"requestId":Uuid::new_v4().to_string(),
+            "oldText":"old","instruction":goal,"detail":"metadata","compact":true,
+        });
+        if opening {
+            edit["images"] = json!([{"type":"image","mimeType":"image/png","data":"AAAA"}]);
+        }
+        let saved = dispatch(&owner, "edit_planner", edit).unwrap();
+        let sequence = saved["plannerHistory"]["pendingEditSequence"]
+            .as_i64()
+            .unwrap();
+        let request = TurnRequest::decode(&json!({
+            "mode":"graph","config":config,"revisionRunId":run,"editSequence":sequence,"goal":goal
+        }))
+        .unwrap();
+        let failed = request
+            .submit(
+                &owner,
+                Callbacks {
+                    started: &mut |_, _| {},
+                    route: &mut |_| {},
+                    preview: None,
+                    line: &mut |_| {},
+                },
+            )
+            .err()
+            .unwrap()
+            .1
+            .unwrap();
+        let retry = |id: &str| {
+            fixture_graph("wrong".into(), config.clone())
+                .revision(Some(run.clone()))
+                .continuation(Some(id))
+                .run(&owner)
+        };
+        let second = retry(&failed.planning_id).err().unwrap().1.unwrap();
+        let third = retry(&second.planning_id).err().unwrap().1.unwrap();
+        if opening {
+            let sent = fs::read_to_string(&path).unwrap();
+            assert!(sent.contains("AAAA"));
+            fs::write(&path, sent.replace("AAAA", "BBBB")).unwrap();
+            assert!(retry(&third.planning_id).err().unwrap().1.is_none());
+            fs::write(&path, sent).unwrap();
+        }
+        retry(&third.planning_id).unwrap();
+        let calls: Vec<serde_json::Value> = fs::read_to_string(session.join("calls"))
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(calls.len(), 4, "{calls:?}");
+        for call in &calls[..3] {
+            assert_eq!(call["continuing"], "false");
+            let task = call["input"].as_str().unwrap();
+            assert!(
+                if opening {
+                    task.contains("attachment-inputs")
+                } else {
+                    task.ends_with(goal)
+                },
+                "{task}"
+            );
+        }
+        assert_eq!(
+            calls[3],
+            json!({"input":"__pi_n_continue_interrupted__","continuing":"true"})
+        );
+        if !opening {
+            // The actual user belongs to attempt three, while its requirement
+            // belongs to the original edit. Preserve the distinct first turn.
+            let seen = owner.runtime.lock().unwrap().state.event_cursor();
+            let result = dispatch(&owner, "edit_planner", json!({
+                "runId":run,"branchSequence":seen,"requestId":Uuid::new_v4().to_string(),
+                "oldText":goal,"instruction":"new replacement","detail":"metadata","compact":true,
+            })).unwrap();
+            assert_eq!(result["plannerHistory"]["removedInputSequences"], json!([sequence]));
+            let rt = owner.runtime.lock().unwrap();
+            let requirements = Acceptance::for_delivery(&rt.state, "fake");
+            assert_eq!(requirements.items.iter().map(|item| item.text.as_str()).collect::<Vec<_>>(),
+                ["first", "new replacement"]);
+        }
     }
 }

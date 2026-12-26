@@ -169,6 +169,9 @@ to see which requirements passed and what the Planner checked. Put separate
 requirements on separate lines so each receives its own verdict. A request for
 changes can lead to another graph revision. If the review could not start or
 finish, resolve the reported issue and choose **Continue** to retry the review.
+If you have since asked another question and the same work is still unverified,
+choose **Review again** in the graph pane. This checks the updated conversation
+without running completed nodes again.
 
 If an edit was saved but its replacement turn never started, reopen the
 conversation and choose **Retry starting the replacement turn**. The saved input

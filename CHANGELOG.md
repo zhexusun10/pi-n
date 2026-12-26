@@ -17,6 +17,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- After a failed first plan, newly submitted text and images now receive their own checks. Continuing an interrupted turn does not duplicate its requirements.
+- An ordinary follow-up answer no longer clears an incomplete review of the same delivery. Choose **Review again** to check the current requirements without rerunning completed nodes.
+- Continuing an interrupted Planner edit checks whether its message reached the active session. Undelivered edits retain their text and images. If the evidence conflicts, the app asks you to check the conversation before sending anything.
+- Recovering a lost Settings reply refreshes the latest defaults while keeping the original conversation selected. Recovering a reset no longer reopens another conversation.
 - Switching conversations while a Direct plan finishes loading can no longer approve the conversation you just left. Returning to its original draft can resume automatic approval. A refused approval still requires a manual retry.
 - The workbench and ACP/A2A use the same review and retry decisions. A superseded failure no longer hides the current retry, and an old review claim without a recorded start can be resumed.
 - Planner requests reject conflicting or misspelled targets before a new conversation can start. Both HTTP entry points use the same request contract.

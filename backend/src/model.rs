@@ -974,6 +974,10 @@ pub enum EventKind {
     SharedWorkspaceReviewRequested {
         execution_id: String,
     },
+    /// Explicit consent to check the same delivery against a newer conversation.
+    PlannerReviewRetryRequested {
+        execution_id: String,
+    },
     /// The first private Git input fixes the checkout for all of this Run's
     /// publications, including retries. A detached checkout uses its commit.
     SourceBranchBound {
@@ -2071,7 +2075,7 @@ impl Snapshot {
 
     /// Backend-owned recovery hint; neither a retry nor a completion claim.
     pub fn can_resume(&self) -> bool {
-        self.planner_projection().pending().is_some() || self.recovery_is_idle()
+        self.planner_projection().can_resume_review() || self.recovery_is_idle()
             && (self.paused_direct_task()
                 || !self.failed_retry_nodes().is_empty()
                 || !self.preparation_failed_nodes().is_empty())

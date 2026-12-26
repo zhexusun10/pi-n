@@ -242,7 +242,7 @@ impl PlannerTools<'_> {
             ("PI_N_MODE", "planner".into()),
             (
                 "PI_N_CONTINUE_INTERRUPTED",
-                request.target.continuation().is_some().to_string(),
+                self.input.continues_context().to_string(),
             ),
             (
                 "PI_N_PLANNER_RUN_ID",

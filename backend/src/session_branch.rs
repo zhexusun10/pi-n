@@ -11,6 +11,7 @@ use uuid::Uuid;
 
 pub(crate) mod conversation;
 mod edit_tree;
+pub(crate) use edit_tree::PlannerEditDelivery;
 pub(crate) mod files;
 mod lineage;
 
@@ -1043,6 +1044,7 @@ pub struct UserBranch {
     pub(crate) active: bool,
     /// Nearest editable user ancestor, excluding an inherited Direct prefix.
     pub(crate) previous_user: Option<PlannerUser>,
+    previous_user_index: Option<usize>,
     parent: Option<String>,
     pub first_user_turn: bool,
     pub first_in_execution: bool,
@@ -1080,6 +1082,7 @@ pub(crate) fn prepare_followup_branch(
         retained_requests: HashSet::new(),
         active: true,
         previous_user: None,
+        previous_user_index: None,
         parent: Some(leaf),
         first_user_turn: false,
         first_in_execution: true,
@@ -1291,10 +1294,12 @@ fn prepare_user_branch(
     // Only a turn with no user ancestor may replace the node's original task.
     let mut retained_requests = HashSet::new();
     let mut previous_user = None;
+    let mut previous_user_index = None;
     let mut first_user_turn = true;
     for index in std::iter::successors(parent, |&index| entries[index].parent) {
         if let Some(user) = users.remove(&index).filter(|user| user.has_content) {
             first_user_turn = false;
+            previous_user_index.get_or_insert(index);
             if !planner {
                 break;
             }
@@ -1319,6 +1324,7 @@ fn prepare_user_branch(
         retained_requests,
         active: selected.active,
         previous_user,
+        previous_user_index,
         parent: parent.map(|index| entries[index].id.to_string()),
         first_user_turn,
         first_in_execution: first == Some(candidate),
@@ -1327,6 +1333,18 @@ fn prepare_user_branch(
 }
 
 impl UserBranch {
+    /// A retry may own the first actual user after a reserved edit. A later
+    /// user with equal text has its own parent and must not inherit that cut.
+    pub(crate) fn follows_planner_marker(&self, marker: &str) -> bool {
+        let Ok(marker) = serde_json::from_str::<Value>(marker) else { return false };
+        let Some(id) = marker["id"].as_str() else { return false };
+        let entries = &self.writer_index.topology.entries;
+        let parent = self.selected_index.and_then(|index| entries[index].parent);
+        std::iter::successors(parent, |&index| entries[index].parent)
+            .take_while(|&index| Some(index) != self.previous_user_index)
+            .any(|index| entries[index].id.as_ref() == id)
+    }
+
     pub fn commit(self) -> Result<PreparedBranch, String> {
         self.stage()?.append()
     }

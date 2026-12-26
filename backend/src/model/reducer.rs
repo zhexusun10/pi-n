@@ -604,6 +604,7 @@ fn reduce_event(state: &mut Snapshot, event: &Event) -> bool {
         }
         EventKind::WorkspaceIsolationRequested
         | EventKind::SharedWorkspaceReviewRequested { .. }
+        | EventKind::PlannerReviewRetryRequested { .. }
         | EventKind::NodeInputBound { .. }
         | EventKind::SteersWithdrawn { .. }
         | EventKind::MergerContinued { .. }

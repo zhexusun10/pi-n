@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { emptySnapshot, type PlanStreamEvent } from '../src/types.ts';
+import { defaultConfig, emptySnapshot, type PlanStreamEvent } from '../src/types.ts';
 import { planningFailureDisposition } from '../src/services/planningErrors.ts';
 import { plannerSteerReceipt } from '../src/services/executionIndex.ts';
 import { createRunControl } from '../src/services/runControls.ts';
@@ -20,6 +20,8 @@ import { historyApi } from '../src/services/backend/history.ts';
 import { imageApi } from '../src/services/backend/images.ts';
 import { plannerApi } from '../src/services/backend/planner.ts';
 import { runQueries } from '../src/services/backend/runs.ts';
+import { settingsApi } from '../src/services/backend/settings.ts';
+import { retentionApi } from '../src/services/backend/retention.ts';
 import { piExtensions } from '../src/services/piExtensions.ts';
 import { RequestTimeoutError } from '../src/services/requestTimeout.ts';
 import type { SnapshotDelta } from '../src/services/apiContract.generated.ts';
@@ -815,6 +817,98 @@ test('a truncated write response recovers from the receipt and revalidates the r
     assert.equal((await conversationApi.control('pause', { runId })).phase, 'completed');
     assert.deepEqual(calls, ['snapshot', 'control', 'operation_status', 'snapshot']);
   } finally { globalThis.fetch = original; resetApiBaseForTest(); }
+});
+
+test('Settings receipts refresh defaults without selecting an unrelated Run or repeating the save', async context => {
+  resetApiBaseForTest();
+  const epoch = '33333333-3333-4333-8333-333333333333';
+  const sent = { ...defaultConfig, model: 'test/first' };
+  const newer = { ...defaultConfig, model: 'test/other-window' };
+  const unrelated = { ...emptySnapshot, runId: 'unrelated' };
+  const bootstrap = { config: newer, hideCompileMode: true, snapshot: unrelated, dataPath: '/data', conversations: [], runs: [] };
+  const fresh = { ...emptySnapshot, runId: 'original', originalGoal: 'Refreshed' };
+  const calls: string[] = [];
+  let compact = false;
+  let target: string | null = null;
+  context.mock.method(globalThis, 'fetch', async (url: string, init: RequestInit) => {
+    const command = url.split('/').at(-1)!;
+    const body = JSON.parse(String(init.body));
+    calls.push(command);
+    if (command === 'save_config') throw new TypeError('lost response after save');
+    if (command === 'operation_status') {
+      // save_config deliberately omits conversations, even for full receipts.
+      const saved = { config: sent, hideCompileMode: false, snapshot: target === null ? null : { ...emptySnapshot, runId: target },
+        dataPath: '/data', runs: [] };
+      return response({ operationId: body.operationId, state: 'completed', ...(compact
+        ? { response: null, outcome: { status: 200, runId: target || null, projection: 'bootstrap' } }
+        : { response: { status: 200, body: { result: saved } } }) });
+    }
+    assert.equal(new Headers(init.headers).has('X-Pi-N-Operation'), false);
+    if (command === 'bootstrap') return response(bootstrap, { 'x-pi-n-instance': epoch });
+    assert.equal(command, 'snapshot');
+    assert.equal(body.runId, fresh.runId);
+    return response(fresh);
+  });
+  try {
+    await settingsApi.bootstrap();
+    calls.length = 0;
+    for (compact of [false, true]) {
+      for (target of ['original', '', null]) {
+        const result = await settingsApi.saveConfig(sent, target || undefined);
+        assert.deepEqual(result.config, newer);
+        assert.equal(result.hideCompileMode, true);
+        assert.deepEqual(result.snapshot, target ? fresh : target === null && !compact ? null : emptySnapshot);
+        assert.deepEqual(calls.splice(0), ['save_config', 'operation_status', 'bootstrap', ...(target ? ['snapshot'] : [])]);
+        assert.equal(sent.model, 'test/first');
+      }
+      target = 'wrong-run';
+      await assert.rejects(settingsApi.saveConfig(sent, 'original'), CompletedWithoutResultError);
+      assert.deepEqual(calls.splice(0), ['save_config', 'operation_status']);
+    }
+  } finally { resetApiBaseForTest(); }
+});
+
+test('full and compact receipts pin fork destinations and never recover a reset from the latest Run', async context => {
+  resetApiBaseForTest();
+  let compact = false;
+  let target = 'fork';
+  const calls: string[] = [];
+  context.mock.method(globalThis, 'fetch', async (url: string, init: RequestInit) => {
+    const command = url.split('/').at(-1)!;
+    const body = JSON.parse(String(init.body));
+    calls.push(command);
+    if (command === 'bootstrap') return response({ config: defaultConfig, snapshot: emptySnapshot, conversations: [] },
+      { 'x-pi-n-instance': '33333333-3333-4333-8333-333333333333' });
+    if (command === 'operation_status') return response({ operationId: body.operationId, state: 'completed', ...(compact
+      ? { response: null, outcome: { status: 200, runId: target || null, projection: target ? 'snapshot' : null } }
+      : { response: { status: 200, body: { result: { ...emptySnapshot, runId: target } } } }) });
+    if (command === 'snapshot') {
+      assert.equal(body.runId, 'fork');
+      return response({ ...emptySnapshot, runId: 'fork', originalGoal: 'Latest fork' });
+    }
+    throw new TypeError('write response lost');
+  });
+  try {
+    await settingsApi.bootstrap();
+    calls.length = 0;
+    for (compact of [false, true]) {
+      target = 'fork';
+      const fork = await conversationApi.branchConversation('source');
+      assert.equal(fork.originalGoal, 'Latest fork');
+      assert.deepEqual(calls.splice(0), ['branch_conversation', 'operation_status', 'snapshot']);
+      await assert.rejects(conversationApi.control('pause', { runId: 'source' }), CompletedWithoutResultError);
+      assert.deepEqual(calls.splice(0), ['control', 'operation_status']);
+      target = 'source';
+      await assert.rejects(conversationApi.branchConversation('source'), CompletedWithoutResultError);
+      assert.deepEqual(calls.splice(0), ['branch_conversation', 'operation_status']);
+      await assert.rejects(retentionApi.resetWorkspace(), CompletedWithoutResultError);
+      assert.deepEqual(calls.splice(0), ['reset_workspace', 'operation_status']);
+      target = '';
+      if (compact) await assert.rejects(retentionApi.resetWorkspace(), CompletedWithoutResultError);
+      else assert.deepEqual(await retentionApi.resetWorkspace(), emptySnapshot);
+      assert.deepEqual(calls.splice(0), ['reset_workspace', 'operation_status']);
+    }
+  } finally { resetApiBaseForTest(); }
 });
 
 test('compact write receipts re-read only their own Run and preserve failures', async context => {

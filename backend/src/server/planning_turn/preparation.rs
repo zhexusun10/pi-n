@@ -36,6 +36,10 @@ pub(super) fn prepare(lifecycle: &Lifecycle, input: Admitted) -> ApiResult<Turn>
     fs::create_dir_all(&directory).map_err(ApiError::internal)?;
     // A crash after PlanningStarted must still leave a retryable draft.
     if let Some(draft) = &input.continuation {
+        if !input.continues_context() {
+            // Preflight may have failed before Pi created its first session.
+            fs::create_dir_all(&draft.session_dir).map_err(ApiError::internal)?;
+        }
         fs::write(
             draft.session_dir.join(format!("graph-{planning_id}.json")),
             &draft.graph,
@@ -210,7 +214,7 @@ impl Turn {
 
     pub fn task(&self, lifecycle: &Lifecycle) -> ApiResult<String> {
         let request = &self.input.request;
-        if request.target.continuation().is_some() {
+        if self.input.continues_context() {
             return Ok("__pi_n_continue_interrupted__".into());
         }
         let owner = &lifecycle.owner;
@@ -267,13 +271,17 @@ impl Turn {
         };
         // Admission and launch straddle a published attempt. Do not reuse
         // an earlier path check, or silently replace a lost continuation.
+        let edit = self.input.continuation.as_ref().and_then(|draft| draft.edit.as_ref());
+        if let Some(edit) = edit {
+            edit.recheck(&directory, &id, repository).map_err(admission::uncertain_edit)?;
+        }
         if let Some(mut session) = session {
-            if self.input.kind == TurnKind::Review || self.input.continuation.is_some() {
+            if self.input.kind == TurnKind::Review || (self.input.continues_context() && edit.is_none()) {
                 validate_planner_continuation_history(&mut session)
                     .map_err(|error| format!("Cannot resume Planner session: {error}"))?;
             }
             crate::session_branch::rebind_header(session, repository)?;
-        } else if self.input.continuation.is_some() {
+        } else if self.input.continues_context() {
             return Err("Cannot continue: the Planner session is missing".into());
         }
         fs::create_dir_all(&directory).map_err(ApiError::internal)?;

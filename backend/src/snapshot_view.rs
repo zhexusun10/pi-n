@@ -82,50 +82,59 @@ fn execution_metadata(execution: &Execution) -> ExecutionMetadata<'_> {
     execution_metadata_with_status(execution, &execution.status)
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, TS)]
 #[serde(rename_all = "camelCase")]
-struct PlanningSummaryView<'a> {
+#[ts(rename = "PlanningSummary")]
+pub(crate) struct PlanningSummaryView<'a> {
     planning_id: &'a str,
+    #[ts(type = "Record<string, PlanningRoleMetrics>")]
     roles: &'a std::collections::BTreeMap<String, crate::model::PlanningRoleMetrics>,
     total_planning_duration: f64,
     model_duration: f64,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
     status: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
     error: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(type = "number", optional)]
     created_at: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
     repository: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
     worktree: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
     workspace_execution_id: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(type = "PlanRouteType", optional)]
     plan_type: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
     goal: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
     run_id: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
     continued_from: Option<&'a str>,
-}
-
-/// The root includes the applicable assessment only. Borrow everything,
-/// including the goal and metrics, so retiring a large report is constant-space.
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct CurrentPlanning<'a> {
-    #[serde(flatten)]
-    summary: PlanningSummaryView<'a>,
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
-    workspace_explicit: bool,
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
-    literal_slash: bool,
+    // Only the current summary carries these fields. Borrow the applicable
+    // report instead of cloning it for every historical event.
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    workspace_explicit: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    literal_slash: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
     acceptance: Option<&'a crate::model::Acceptance>,
-    #[serde(skip_serializing_if = "<[String]>::is_empty")]
-    goal_images: &'a [String],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    goal_images: Option<&'a [String]>,
 }
 
 fn planning_summary_view<'a>(
@@ -147,6 +156,10 @@ fn planning_summary_view<'a>(
         goal: include_goal.then(|| summary.goal.as_deref()).flatten(),
         run_id: summary.run_id.as_deref(),
         continued_from: summary.continued_from.as_deref(),
+        workspace_explicit: None,
+        literal_slash: None,
+        acceptance: None,
+        goal_images: None,
     }
 }
 
@@ -597,7 +610,7 @@ pub(crate) struct SnapshotProjection<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     planning_id: Option<&'a str>,
     #[ts(type = "PlanningSummary | null", optional)]
-    planning: Option<CurrentPlanning<'a>>,
+    planning: Option<PlanningSummaryView<'a>>,
     #[ts(type = "Graph")]
     graph: &'a crate::model::Graph,
     #[ts(type = "Config | null")]
@@ -839,12 +852,12 @@ pub fn snapshot_metadata(state: &Snapshot) -> Result<Value, String> {
     } else {
         (&state.graph, state.plan.as_ref())
     };
-    let planning = state.planning.as_ref().map(|summary| CurrentPlanning {
-        summary: planning_summary_view(summary, true),
-        workspace_explicit: summary.workspace_explicit,
-        literal_slash: summary.literal_slash,
+    let planning = state.planning.as_ref().map(|summary| PlanningSummaryView {
+        workspace_explicit: summary.workspace_explicit.then_some(true),
+        literal_slash: summary.literal_slash.then_some(true),
         acceptance: planner.acceptance,
-        goal_images: &summary.goal_images,
+        goal_images: (!summary.goal_images.is_empty()).then_some(summary.goal_images.as_slice()),
+        ..planning_summary_view(summary, true)
     });
     serde_json::to_value(SnapshotProjection {
         run_id: &state.run_id,
@@ -1598,6 +1611,38 @@ mod tests {
         state.mergers[0].completed_at = Some(3);
         let settled = snapshot_metadata(&state).unwrap();
         assert_eq!(settled["nodes"]["join"]["status"], json!("running"));
+    }
+
+    #[test]
+    fn browser_planning_summary_preserves_current_fields_without_copying_them_to_history() {
+        let mut planning = PlanningSummary {
+            run_id: Some("owner".into()),
+            planning_id: "turn".into(),
+            plan_type: Some("graph".into()),
+            status: Some("running".into()),
+            goal: Some("/inspect".into()),
+            worktree: Some("project".into()),
+            continued_from: Some("interrupted".into()),
+            ..Default::default()
+        };
+        for enabled in [false, true] {
+            planning.literal_slash = enabled;
+            planning.workspace_explicit = enabled;
+            planning.goal_images = if enabled { vec!["input.png".into()] } else { vec![] };
+            let state = Snapshot {
+                run_id: "owner".into(),
+                planning_id: Some("turn".into()),
+                planning: Some(planning.clone()),
+                ..Default::default()
+            };
+            let current = snapshot_metadata(&state).unwrap();
+            assert_eq!(current["planning"], serde_json::to_value(&planning).unwrap());
+            let historical = serde_json::to_value(planning_summary_view(&planning, false)).unwrap();
+            for key in ["workspaceExplicit", "literalSlash", "goalImages", "goal", "acceptance"] {
+                assert!(historical.get(key).is_none(), "redundant {key}");
+            }
+            assert_eq!(historical["continuedFrom"], "interrupted");
+        }
     }
 
     #[test]

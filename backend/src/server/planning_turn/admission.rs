@@ -19,6 +19,17 @@ impl TurnKind {
 pub(super) struct RetainedDraft {
     pub session_dir: PathBuf,
     pub graph: Vec<u8>,
+    pub edit: Option<crate::session_branch::PlannerEditDelivery>,
+}
+
+impl Admitted {
+    /// Only a turn already in the Pi session can use the private continuation
+    /// prompt. The graph still belongs to the same draft in either case.
+    pub(super) fn continues_context(&self) -> bool {
+        self.continuation.as_ref().is_some_and(|draft| {
+            draft.edit.as_ref().is_none_or(|edit| edit.delivered)
+        })
+    }
 }
 
 pub(super) struct Admitted {
@@ -71,13 +82,13 @@ pub(super) fn admit(lifecycle: &Lifecycle, mut request: TurnRequest) -> ApiResul
     }
     lifecycle.check_cancelled()?;
     validate_planning_preflight(config, Some(request.target.mode()))?;
-    let continuation = if let Some(id) = request.target.continuation() {
+    let continuation = if let Some(id) = request.target.continuation().map(str::to_owned) {
         let runtime = lifecycle.service.runtime.lock()?;
         if runtime.state.run_id != lifecycle.owner {
             return Err(ApiError::conflict("Run changed during graph revision"));
         }
-        validate_continuation(&runtime.state, &request, id)?;
-        Some(retained_draft(&runtime, &repository, id)?)
+        validate_continuation(&runtime.state, &request, &id)?;
+        Some(retained_draft(&runtime, &repository, &id, &mut request)?)
     } else {
         None
     };
@@ -211,6 +222,7 @@ fn retained_draft(
     runtime: &Runtime,
     repository: &std::path::Path,
     previous_id: &str,
+    request: &mut TurnRequest,
 ) -> ApiResult<RetainedDraft> {
     let root = &runtime.root;
     let previous = runtime
@@ -236,11 +248,36 @@ fn retained_draft(
     }
     // Admission must be read-only: even a valid session may have a missing
     // or invalid draft. Rebind only after the new attempt is admitted.
+    let saved = runtime.state.planner_edit_for_attempt(previous_id);
     let (session_dir, session) =
-        planner_session_for_workspace(root, repository, &workspace, &runtime.state)?;
-    let mut session = session.ok_or("Cannot continue: the Planner session is missing")?;
-    validate_planner_continuation_history(&mut session)
-        .map_err(|error| ApiError::internal(format!("Cannot continue Planner session: {error}")))?;
+        planner_session_for_workspace(root, repository, &workspace, &runtime.state).map_err(|e| {
+            if saved.is_some() { uncertain_edit(e) } else { ApiError::from(e) }
+        })?;
+    let edit = if let Some((edit, attempts)) = saved {
+        let proof = crate::session_branch::PlannerEditDelivery::inspect(
+            &session_dir, &runtime.state.run_id, &workspace,
+            edit.input.marker.as_ref().map(|(cut, _)| cut), edit.instruction,
+            edit.input.images.as_deref().unwrap_or_default(),
+        ).map_err(uncertain_edit)?;
+        request.goal = edit.instruction.to_owned();
+        request.literal_slash = !proof.delivered && edit.literal_slash;
+        if !proof.delivered {
+            for attempt in attempts {
+                require_no_planner_activity(root, attempt).map_err(uncertain_edit)?;
+            }
+            request.images.clone_from(&edit.input.images);
+            // A crash immediately after the claim can predate even creation
+            // of the draft. No Pi input means the admitted graph is untouched.
+            let graph = serde_json::to_vec(&runtime.state.graph).map_err(ApiError::internal)?;
+            return Ok(RetainedDraft { session_dir, graph, edit: Some(proof) });
+        }
+        Some(proof)
+    } else {
+        let mut session = session.ok_or("Cannot continue: the Planner session is missing")?;
+        validate_planner_continuation_history(&mut session)
+            .map_err(|error| ApiError::internal(format!("Cannot continue Planner session: {error}")))?;
+        None
+    };
     let graph =
         fs::read(session_dir.join(format!("graph-{previous_id}.json"))).map_err(|error| {
             ApiError::internal(format!("Cannot read retained Planner draft: {error}"))
@@ -254,7 +291,45 @@ fn retained_draft(
     let graph: Graph = serde_json::from_value(value)
         .map_err(|error| ApiError::internal(format!("Invalid retained Planner draft: {error}")))?;
     let graph = serde_json::to_vec(&graph).map_err(ApiError::internal)?;
-    Ok(RetainedDraft { session_dir, graph })
+    Ok(RetainedDraft { session_dir, graph, edit })
+}
+
+pub(super) fn uncertain_edit(error: String) -> ApiError {
+    ApiError::conflict(format!(
+        "Cannot verify delivery of the saved Planner edit ({error}). Check the conversation and send a new Planner message if needed."
+    ))
+}
+
+/// A missing session user is not enough if Pi already reported progress to
+/// the attempt log. Replaying a tool call in that case could repeat a write.
+fn require_no_planner_activity(root: &std::path::Path, attempt: &str) -> Result<(), String> {
+    if !is_valid_planning_id(attempt) {
+        return Err("Invalid Planner attempt".into());
+    }
+    let log = root.join("planning").join(attempt).join("planner.jsonl");
+    let Some(path) = crate::path_safety::real_child_path(root, &log, true)? else {
+        return Ok(());
+    };
+    let file = crate::session_branch::files::find_private_file(&path)?
+        .ok_or("Planner log disappeared")?;
+    let mut reader = std::io::BufReader::new(file);
+    let mut line = String::new();
+    loop {
+        line.clear();
+        if std::io::BufRead::read_line(&mut reader, &mut line).map_err(|e| e.to_string())? == 0 {
+            return Ok(());
+        }
+        if !line.ends_with('\n') {
+            return Err("Incomplete Planner output".into());
+        }
+        if line.trim().is_empty() || line.starts_with("[stderr] ") {
+            continue;
+        }
+        let row: serde_json::Value = serde_json::from_str(&line).map_err(|_| "Unexpected Planner output")?;
+        if !matches!(row["type"].as_str(), Some("pi_n_process_started" | "pi_n_session_resumed" | "pi_n_process_exited")) {
+            return Err("Planner output contains activity after the edit".into());
+        }
+    }
 }
 
 #[test]

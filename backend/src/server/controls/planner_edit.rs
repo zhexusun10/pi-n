@@ -355,6 +355,17 @@ fn resolve<'a>(
         },
         Some(_) => return Err(ApiError::conflict("Planner inline user has no opening")),
         None if branch.first_user_turn => PlannerEditTarget::Opening,
-        None => PlannerEditTarget::Attempt(plan),
+        None => {
+            // A failed replacement may first reach Pi in a later Continue.
+            // Retire its original submission only for the user immediately
+            // following that edit's marker, never for a later equal prompt.
+            state.planner_edit_for_attempt(plan)
+                .filter(|(edit, _)| prior.input_active(edit.sequence)
+                    && edit.input.marker.as_ref().is_some_and(|(_, marker)|
+                        branch.follows_planner_marker(marker)))
+                .map_or(PlannerEditTarget::Attempt(plan), |(edit, _)| {
+                    PlannerEditTarget::Replacement(edit.sequence)
+                })
+        }
     })
 }

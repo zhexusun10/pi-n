@@ -355,3 +355,55 @@ fn legacy_claim_without_admission_keeps_the_delivery_recoverable() {
         "do not charge for a second review"
     );
 }
+
+#[test]
+fn answering_a_question_does_not_certify_an_unverified_delivery_or_reopen_a_passed_review() {
+    for scenario in ["failed", "missing", "passed", "legacy"] {
+        let mut state = terminal(scenario);
+        for id in ["answer", "later"] {
+            let planning = PlanningSummary {
+                planning_id: id.into(),
+                status: Some("success".into()),
+                goal: Some("Explain the result".into()),
+                ..plan()
+            };
+            append(
+                &mut state,
+                EventKind::GraphRevised {
+                    graph: None,
+                    planning_id: id.into(),
+                    planning,
+                    invalidated: Vec::new(),
+                    source_head: None,
+                },
+            );
+            let model = state.planner_projection();
+            let owed = matches!(scenario, "failed" | "missing");
+            assert_eq!(model.completion_error().is_some(), owed, "{scenario}");
+            assert_eq!(model.recheck_request().is_some(), owed, "{scenario}");
+            assert_eq!(state.can_resume(), owed, "{scenario}");
+            assert!(
+                state.review_target().is_none(),
+                "an answer cannot launch a new model"
+            );
+            let browser = snapshot_metadata(&state).unwrap();
+            assert_eq!(browser["planning"]["planningId"], id);
+            assert!(browser["planning"].get("acceptance").is_none());
+            if owed {
+                assert_eq!(browser["reviewState"]["status"], "unverified");
+                assert_eq!(browser["reviewState"]["planningId"], "audit");
+                assert_eq!(browser["reviewState"]["retry"], "resume");
+            }
+        }
+        if let Some(request) = state.planner_projection().recheck_request() {
+            let click = state.event_cursor();
+            append(&mut state, request);
+            assert!(
+                !RunDecision::Recovery(crate::model::RecoveryAction::Run).is_current(&state, click)
+            );
+            assert_eq!(state.planner_projection().pending(), Some("first"));
+            assert!(state.planner_projection().recheck_request().is_none());
+            assert!(state.review_target().is_some());
+        }
+    }
+}

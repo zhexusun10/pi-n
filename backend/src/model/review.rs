@@ -99,6 +99,23 @@ impl<'a> PlannerProjection<'a> {
             .execution_id
     }
 
+    pub(crate) fn can_resume_review(&self) -> bool {
+        self.review
+            .is_some_and(|review| review.retry == Some(ReviewRetry::Resume))
+    }
+
+    /// A new question has superseded the failed draft. Only an explicit
+    /// Continue can request a fresh review, never a passive read or driver wake.
+    pub(crate) fn recheck_request(&self) -> Option<EventKind> {
+        let review = self.review?;
+        if !self.can_resume_review() || self.pending().is_some() {
+            return None;
+        }
+        Some(EventKind::PlannerReviewRetryRequested {
+            execution_id: review.execution_id?.to_owned(),
+        })
+    }
+
     fn allows_start(&self, planning: &PlanningSummary) -> bool {
         self.delivery.is_some_and(|id| {
             planning
@@ -152,6 +169,24 @@ impl PlanningSummary {
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
     }
+}
+
+fn changes_delivery(kind: &EventKind) -> bool {
+    matches!(
+        kind,
+        EventKind::Started { .. }
+            | EventKind::MergerStarted { .. }
+            | EventKind::PublicationCompleted { .. }
+            | EventKind::ExecutionBatchStarted { .. }
+            | EventKind::NodeMessaged { .. }
+            | EventKind::Invalidated { .. }
+            | EventKind::ConversationEdited { .. }
+            | EventKind::PlannerConversationEdited { .. }
+            | EventKind::DraftEdited { .. }
+            | EventKind::NodeTaskUpdated { .. }
+            | EventKind::GraphRevised { .. }
+            | EventKind::ManualGraphRevised { .. }
+    )
 }
 
 impl Snapshot {
@@ -234,6 +269,17 @@ impl Snapshot {
             .config
             .as_ref()
             .is_some_and(|config| config.post_task_review);
+        // A successful answer can replace the visible Planner turn without
+        // delivering anything new. Keep the prior verdict separate from the
+        // new answer and never lend the next turn the old review's evidence.
+        if automatic && owner.is_none() && report.is_none() && failed.is_none() {
+            if let Some(id) = result.delivery {
+                if let Some(review) = self.unverified_after_followup(id) {
+                    result.review = Some(review);
+                    return result;
+                }
+            }
+        }
         let mut execution_id = report.map(|a| a.execution_id.as_str());
         let mut planning_id = plan.map(|p| p.planning_id.as_str());
         let pending = automatic
@@ -312,6 +358,59 @@ impl Snapshot {
             blocks_completion,
         });
         result
+    }
+
+    fn unverified_after_followup<'a>(&'a self, delivery: &'a str) -> Option<ReviewState<'a>> {
+        let current = self.planning.as_ref()?;
+        if current.status.as_deref() != Some("success")
+            || self.planning_id.as_deref() != Some(current.planning_id.as_str())
+        {
+            return None;
+        }
+        let mut answered = false;
+        let mut requested = false;
+        for event in self.events.iter().rev() {
+            match &event.kind {
+                EventKind::PlannerReviewRetryRequested { execution_id } if !answered => {
+                    requested = execution_id == delivery;
+                }
+                EventKind::GraphRevised {
+                    graph: None,
+                    invalidated,
+                    planning_id,
+                    ..
+                } if invalidated.is_empty() => {
+                    if !answered && planning_id != &current.planning_id {
+                        return None;
+                    }
+                    answered = true;
+                }
+                EventKind::PlannerReviewFinished { planning, .. } if answered => {
+                    if planning.review_outcome()
+                        != ReviewStatus::Report(AcceptanceStatus::Unverified)
+                        || planning.acceptance.as_ref()?.execution_id != delivery
+                    {
+                        return None;
+                    }
+                    return Some(ReviewState {
+                        status: ReviewStatus::Report(if requested {
+                            AcceptanceStatus::Pending
+                        } else {
+                            AcceptanceStatus::Unverified
+                        }),
+                        execution_id: Some(delivery),
+                        planning_id: (!requested).then_some(&planning.planning_id),
+                        retry: Some(ReviewRetry::Resume),
+                        blocks_completion: true,
+                    });
+                }
+                EventKind::PlannerReviewStarted { .. }
+                | EventKind::PlannerReviewFinished { .. } => return None,
+                kind if changes_delivery(kind) => return None,
+                _ => {}
+            }
+        }
+        None
     }
 
     /// Determine which delivery a new or admitted review may refer to.
@@ -394,18 +493,7 @@ impl Snapshot {
                     }
                     return Some(event);
                 }
-                EventKind::Started { .. }
-                | EventKind::MergerStarted { .. }
-                | EventKind::PublicationCompleted { .. }
-                | EventKind::ExecutionBatchStarted { .. }
-                | EventKind::NodeMessaged { .. }
-                | EventKind::Invalidated { .. }
-                | EventKind::ConversationEdited { .. }
-                | EventKind::PlannerConversationEdited { .. }
-                | EventKind::DraftEdited { .. }
-                | EventKind::NodeTaskUpdated { .. }
-                | EventKind::GraphRevised { .. }
-                | EventKind::ManualGraphRevised { .. } => return None,
+                kind if changes_delivery(kind) => return None,
                 _ => {}
             }
         }

@@ -49,7 +49,7 @@ const say = text => emit({type:'message_end',message:{role:'assistant',content:[
 if (process.env.PI_N_MODE === 'planner') {
   fs.appendFileSync(new URL('./feedback-enabled.jsonl', import.meta.url), JSON.stringify(process.env.PI_N_FEEDBACK_ENABLED)+'\n');
   fs.appendFileSync(new URL('./planner-tasks.jsonl', import.meta.url), JSON.stringify(task)+'\n');
-  if (task.endsWith('\nFollow up')) { say('Follow-up reply'); process.exit(0); }
+  if (task === 'Follow up' || task.endsWith('\nFollow up')) { say('Follow-up reply'); process.exit(0); }
   if (!fs.existsSync('first.txt')) throw Error('review ran before publication');
   emit({type:'message_start',message:{role:'user',content:[{type:'text',text:task}]}});
   emit({type:'message_end',message:{role:'user',content:[{type:'text',text:task}]}});
@@ -1483,4 +1483,66 @@ emit({ type: 'message_end', message: { role: 'assistant', content: [{ type: 'tex
     fs::write(temp.path().join("release-failed-preview"), "go").unwrap();
     let committed = worker.join().unwrap().unwrap();
     assert_eq!(committed.graph.nodes.len(), 1);
+}
+
+#[test]
+fn an_unverified_delivery_after_a_followup_needs_explicit_review_against_the_new_branch() {
+    let (temp, repo, service) = setup(true, true);
+    fs::write(repo.join("omit-evidence"), "").unwrap();
+    fs::write(repo.join("second.txt"), "continued").unwrap();
+    drive(service.clone());
+    wait_for_driver_exit(&service);
+    let (run, config, first) = {
+        let rt = service.runtime.lock().unwrap();
+        assert_eq!(
+            rt.state.planning.as_ref().unwrap().status.as_deref(),
+            Some("failed")
+        );
+        (
+            rt.state.run_id.clone(),
+            rt.state.effective_config().unwrap(),
+            rt.state.event_cursor(),
+        )
+    };
+    fs::remove_file(repo.join("omit-evidence")).unwrap();
+    fixture_graph("Follow up".into(), config)
+        .revision(Some(run.clone()))
+        .run(&service)
+        .unwrap();
+    wait_for_driver_exit(&service);
+    assert_eq!(planner_tasks(&temp).len(), 2, "no implicit model retry");
+    let seen = {
+        let mut rt = service.runtime.lock().unwrap();
+        *rt = rt.open_run(&run).unwrap();
+        assert!(rt.pending_review().is_none());
+        assert!(rt.state.can_resume());
+        assert!(rt.state.planner_projection().completion_error().is_some());
+        rt.state.event_cursor()
+    };
+    let resume = |sequence| {
+        dispatch(
+            &service,
+            "control",
+            serde_json::json!({
+                "runId": run, "action":"resume", "recoverySequence": sequence,
+            }),
+        )
+    };
+    assert_eq!(resume(first).unwrap_err().code, ErrorCode::Conflict);
+    resume(seen).unwrap();
+    wait_for_driver_exit(&service);
+    assert_eq!(resume(seen).unwrap_err().code, ErrorCode::Conflict);
+    let stored = service.runtime.lock().unwrap().store.load(&run).unwrap();
+    let review = stored
+        .planning
+        .as_ref()
+        .unwrap()
+        .acceptance
+        .as_ref()
+        .unwrap();
+    assert_eq!(review.status, AcceptanceStatus::Passed);
+    assert!(review.items.iter().any(|item| item.text == "Follow up"));
+    assert_eq!(stored.executions.len(), 1);
+    assert_eq!(planner_tasks(&temp).len(), 3);
+    assert!(stored.planner_projection().completion_error().is_none());
 }

@@ -12,7 +12,7 @@ export type PlannerEvent = {
   first_turn?: boolean;
   from_message_timestamp?: number;
   from_occurrence?: number;
-  planning?: { planningId?: string; createdAt?: number; goal?: string; roles?: Record<string, unknown> | null } | null;
+  planning?: { planningId?: string; createdAt?: number; goal?: string; continuedFrom?: string; roles?: Record<string, unknown> | null } | null;
 };
 
 /** Planner attempts whose durable output belongs to the Run conversation.
@@ -34,7 +34,7 @@ function plannerAttemptId(event: PlannerEvent) {
 
 type Attempt = {
   id: string; index: number; sequence?: number; timestamp?: number; createdAt?: number;
-  goal?: string; review?: boolean; opening?: boolean; committed?: boolean; hasLog?: boolean;
+  goal?: string; review?: boolean; opening?: boolean; continuation?: boolean; committed?: boolean; hasLog?: boolean;
   replacementIndex?: number; legacyEnd?: number;
 };
 
@@ -222,7 +222,7 @@ function legacyEdit(events: readonly PlannerEvent[], index: number, edit: Planne
     for (let i = 0; i < index; i++) {
       const event = events[i];
       const attempt = owners.get(i);
-      if (attempt && (attempt.opening || attempt.review || branch.removedPlanningIds.has(attempt.id))) continue;
+      if (attempt && (attempt.opening || attempt.review || attempt.continuation || branch.removedPlanningIds.has(attempt.id))) continue;
       const replacement = event.type === "planner_conversation_edited";
       if (replacement && (event.first_turn || !plannerInputActive(branch, event))) continue;
       const goal = replacement ? event.instruction : attempt?.goal;
@@ -270,10 +270,14 @@ export function plannerBranch(source: readonly PlannerEvent[] | Pick<Snapshot, "
     });
   }
   let pending: number | undefined;
+  let opening: number | undefined;
   for (const [index, event] of events.entries()) {
     if (event.type === "planner_conversation_edited") {
       const edit: PlannerEdit = { old_instruction: event.old_instruction };
-      if (event.first_turn) edit.firstTurn = true;
+      if (event.first_turn) {
+        edit.firstTurn = true;
+        opening = index;
+      }
       if (event.from_message_timestamp !== undefined) edit.fromMessageTimestamp = event.from_message_timestamp;
       if (event.from_occurrence !== undefined) edit.fromOccurrence = event.from_occurrence;
       if (facts) {
@@ -296,6 +300,9 @@ export function plannerBranch(source: readonly PlannerEvent[] | Pick<Snapshot, "
       if (!facts) pending = index;
       continue;
     }
+    // A new message after a failed initial attempt also starts with
+    // planning_started. It cannot take ownership of the original prompt.
+    if (event.type === "planning_started" || event.type === "created") opening ??= index;
     const id = plannerAttemptId(event);
     if (!id) continue;
     const { type, planning } = event;
@@ -317,11 +324,12 @@ export function plannerBranch(source: readonly PlannerEvent[] | Pick<Snapshot, "
       if (!branch.removedPlanningIds.has(id)) pending = undefined;
     }
     if (review) attempt.review = true;
-    if (type === "created" || type === "planning_started") attempt.opening = true;
+    if ((attempt.replacementIndex ?? index) === opening) attempt.opening = true;
     if (type && PLANNER_TURN_EVENTS.has(type) &&
         !(type === "planning_failed" && planning?.roles && !planning.roles.planner)) attempt.committed = true;
     if (planning && (!planning.planningId || planning.planningId === id)) {
       attempt.goal ??= planning.goal;
+      if (planning.continuedFrom !== undefined) attempt.continuation = true;
       attempt.createdAt ??= planning.createdAt;
       if (planning.roles?.planner) attempt.hasLog = true;
     }

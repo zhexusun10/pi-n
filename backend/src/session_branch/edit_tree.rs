@@ -10,6 +10,9 @@ use std::{
     sync::Arc,
 };
 
+mod planner_retry;
+pub(crate) use planner_retry::PlannerEditDelivery;
+
 const CHANGED: &str = "Pi session history changed after edit validation";
 
 fn digest(hash: Sha1) -> Result<[u8; 20], String> {

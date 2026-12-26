@@ -265,6 +265,8 @@ export function GraphRightPane({
                                 {controlPending ? <Loader2 size={13} className="spin" /> : canContinue ? <Play size={13} /> : <Pause size={13} />}
                                 {controlPending === "pause" || graphPhase === "pausing" ? t("正在暂停")
                                   : controlPending === "resume" ? t("正在继续")
+                                    : canContinue && state.reviewState?.status === "unverified" &&
+                                      state.reviewState.retry === "resume" ? t("重新验收")
                                     : canContinue ? t("继续") : t("暂停")}
                               </button>
                             ) : null}

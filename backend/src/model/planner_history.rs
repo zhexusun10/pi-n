@@ -122,6 +122,32 @@ impl Snapshot {
         Some(PendingPlannerEdit { sequence: event.sequence, instruction, literal_slash: *literal_slash, input })
     }
 
+    /// Continue can itself fail before delivery. Trace that exact chain back
+    /// to its reservation, never a matching prompt from a different branch.
+    /// A later edit can target that delivered row even after a successful retry.
+    pub(crate) fn planner_edit_for_attempt<'a>(
+        &'a self, mut attempt: &'a str,
+    ) -> Option<(PendingPlannerEdit<'a>, Vec<&'a str>)> {
+        let mut attempts = vec![attempt];
+        for event in self.events.iter().rev() {
+            if let Some(summary) = event.planning_summary().filter(|p| p.planning_id == attempt) {
+                if let Some(previous) = summary.continued_from.as_deref() {
+                    attempt = previous;
+                    attempts.push(previous);
+                }
+            }
+            let EventKind::PlannerConversationEdited {
+                instruction, literal_slash, planner_cut: Some(cut), ..
+            } = &event.kind else { continue };
+            if let Some(input) = cut.replacement.as_ref().filter(|input| input.planning_id == attempt) {
+                return Some((PendingPlannerEdit {
+                    sequence: event.sequence, instruction, literal_slash: *literal_slash, input,
+                }, attempts));
+            }
+        }
+        None
+    }
+
     pub(crate) fn planner_edit_claimed(&self, sequence: i64, id: &str) -> bool {
         let Some(index) = self.events.iter().position(|e| e.sequence == sequence) else { return false };
         matches!(&self.events[index].kind, EventKind::PlannerConversationEdited { planner_cut: Some(cut), .. }
@@ -217,6 +243,7 @@ struct PlannerAttempt {
     timestamp: u64,
     created_at: Option<u64>,
     review: bool,
+    continuation: bool,
     submissions: Vec<i64>,
 }
 
@@ -227,6 +254,7 @@ pub(crate) struct PlannerBranch {
     removed_planning_ids: BTreeSet<String>,
     removed_input_sequences: BTreeSet<i64>,
     prefixes: HashMap<String, PlannerPrefix>,
+    opening: Option<i64>,
     legacy_opening: Option<i64>,
 }
 
@@ -262,11 +290,17 @@ impl PlannerBranch {
         })
     }
 
+    pub(crate) fn opening_sequence(&self) -> Option<i64> {
+        self.opening
+    }
+
     fn followup(&self, turn: &PlannerTurn) -> bool {
         // A first sighting can itself be a subsequently removed Steer.
         // It orders the attempt but does not own that attempt's goal.
         !turn.opening && (!turn.replacement || self.input_active(turn.sequence))
-            && turn.attempt.as_ref().is_none_or(|a| !a.review && self.planning_active(&a.id))
+            && turn.attempt.as_ref().is_none_or(|a| {
+                !a.review && !a.continuation && self.planning_active(&a.id)
+            })
     }
 
     pub(crate) fn followups(&self) -> impl Iterator<Item = (i64, u64, &str)> {
@@ -280,6 +314,9 @@ impl PlannerBranch {
         if let EventKind::PlannerConversationEdited {
             first_turn, instruction, planner_cut, old_instruction, from_message_timestamp, ..
         } = kind {
+            if *first_turn {
+                self.opening = Some(*sequence);
+            }
             let mut unresolved = false;
             if let Some(cut) = planner_cut {
                 // Even an empty recorded delta is authoritative.
@@ -302,6 +339,11 @@ impl PlannerBranch {
             return;
         }
 
+        // Before the graph exists even a new user follow-up emits PlanningStarted
+        // and eventually Created. Only the first attempt owns the opening goal.
+        if matches!(kind, EventKind::PlanningStarted { .. } | EventKind::Created { .. }) {
+            self.opening.get_or_insert(*sequence);
+        }
         let Some(id) = event.planner_id().filter(|id| !id.is_empty()) else { return };
         if self.removed_planning_ids.contains(id) {
             if matches!(kind, EventKind::PlannerSteerSubmitted { .. }) {
@@ -324,19 +366,20 @@ impl PlannerBranch {
             self.by_id.insert(id.to_owned(), index);
             self.turns[index].attempt = Some(PlannerAttempt {
                 id: id.to_owned(), first: *sequence, timestamp: *timestamp, created_at: None,
-                review, submissions: Vec::new(),
+                review, continuation: false, submissions: Vec::new(),
             });
             index
         };
         let turn = &mut self.turns[index];
         let attempt = turn.attempt.as_mut().unwrap();
         attempt.review |= review;
-        turn.opening |= matches!(kind, EventKind::PlanningStarted { .. } | EventKind::Created { .. });
+        turn.opening |= !turn.replacement && self.opening == Some(*sequence);
         if matches!(kind, EventKind::PlannerSteerSubmitted { .. }) {
             attempt.submissions.push(*sequence);
         }
         if let Some(summary) = event.planning_summary().filter(|summary| summary.planning_id == id) {
             attempt.created_at = attempt.created_at.or(summary.created_at);
+            attempt.continuation |= summary.continued_from.is_some();
             if !turn.opening && !attempt.review && turn.prompt.is_none() {
                 turn.prompt.clone_from(&summary.goal);
                 turn.timestamp = *timestamp;

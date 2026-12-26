@@ -409,6 +409,32 @@ test('aborted revision turns stay in the replayed Planner conversation', () => {
   ]), ['a', 'b', 'c']);
 });
 
+test('pre-graph follow-ups retain their own prompt and legacy edit boundary', () => {
+  const events = [
+    { sequence: 1, type: 'planning_started', planning: { planningId: 'first', goal: 'same' } },
+    { sequence: 2, type: 'planning_failed', planning: { planningId: 'first' } },
+    { sequence: 3, type: 'planning_started', planning: { planningId: 'retry', goal: 'same' } },
+    { sequence: 4, type: 'planning_failed', planning: { planningId: 'retry' } },
+    { sequence: 5, type: 'planning_started', planning: { planningId: 'continued', goal: 'same', continuedFrom: 'retry' } },
+    { sequence: 6, type: 'created', planning_id: 'continued' },
+  ];
+  const original = plannerBranch(events);
+  assert.equal(original.attempts.get('first')?.opening, true);
+  assert.ok(!original.attempts.get('retry')?.opening);
+  assert.ok(!original.attempts.get('continued')?.opening);
+  for (const first_turn of [false, true]) {
+    const branch = plannerBranch([...events,
+      { sequence: 7, type: 'planner_conversation_edited', first_turn, old_instruction: 'same', instruction: 'new' },
+      { sequence: 8, type: 'planning_started', planning: { planningId: 'replacement', goal: 'new' } },
+      { sequence: 9, type: 'created', planning_id: 'replacement' },
+    ]);
+    assert.deepEqual([...branch.removedPlanningIds], first_turn ? ['first', 'retry', 'continued'] : ['retry', 'continued']);
+    assert.equal(!!branch.attempts.get('replacement')?.opening, first_turn);
+    assert.deepEqual(branch.replacements.get('replacement'), { instruction: 'new', sequence: 7 });
+    assert.deepEqual(plannerReplayEdits(branch), []);
+  }
+});
+
 test('failed initial planning turns with Planner output stay in history across follow-ups', () => {
   const events = [
     { type: 'planning_started', planning: { planningId: 'p0', createdAt: 10 } },

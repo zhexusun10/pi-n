@@ -99,7 +99,17 @@ impl RecoveryAction<'_> {
             ));
         }
         match self {
-            Self::Run => runtime.pause(false)?,
+            Self::Run => {
+                if let Some(request) = runtime.state.planner_projection().recheck_request() {
+                    if service.planning.load(Ordering::SeqCst)
+                        || !RunDecision::PlannerContinuation.is_current(&runtime.state, seen) {
+                        return Err(ApiError::conflict("Review target changed. Reload before continuing."));
+                    }
+                    runtime.emit(request)?;
+                } else {
+                    runtime.pause(false)?;
+                }
+            }
             Self::AfterIntervention => runtime.resume_after_intervention()?,
             Self::ResumeNode(node) => runtime.resume_node(node)?,
             Self::Resolve(node) => runtime.resolved(node)?,

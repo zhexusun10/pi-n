@@ -98,6 +98,7 @@ fn event_kind_name(kind: &EventKind) -> &'static str {
         EventKind::ExecutionBatchStarted { .. } => "execution_batch_started",
         EventKind::BatchHandoffRequested { .. } => "batch_handoff_requested",
         EventKind::SharedWorkspaceReviewRequested { .. } => "shared_workspace_review_requested",
+        EventKind::PlannerReviewRetryRequested { .. } => "planner_review_retry_requested",
         EventKind::SourceBranchBound { .. } => "source_branch_bound",
         EventKind::SourceSnapshotted { .. } => "source_snapshotted",
         EventKind::EnvironmentPolicyRequested => "environment_policy_requested",

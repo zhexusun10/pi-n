@@ -149,8 +149,8 @@ export interface FileDiffRequest {
   nodes?: string[];
 }
 
-export type { Execution, Snapshot, RuntimeActivity, PlannerPrefix } from "./services/apiContract.generated";
-import type { Execution, Snapshot, PlannerPrefix } from "./services/apiContract.generated";
+export type { Execution, Snapshot, RuntimeActivity, PlannerPrefix, PlanningSummary } from "./services/apiContract.generated";
+import type { Execution, Snapshot, PlannerPrefix, PlannerRequest, PlanningSummary } from "./services/apiContract.generated";
 export interface ReplyCheckpoint {
   executionId?: string;
   entryId?: string;
@@ -199,26 +199,6 @@ export interface PlanningRoleMetrics {
   contextTokens?: number;
   contextPeak?: number;
   contextUsage?: SessionContext;
-}
-
-export interface PlanningSummary {
-  acceptance?: import("./services/apiContract.generated").Acceptance;
-  goalImages?: string[];
-  planningId: string;
-  roles: Record<string, PlanningRoleMetrics>;
-  totalPlanningDuration: number;
-  modelDuration: number;
-  status?: string;
-  error?: string;
-  createdAt?: number;
-  repository?: string;
-  worktree?: string;
-  workspaceExecutionId?: string;
-  planType?: PlanRouteType;
-  goal?: string;
-  runId?: string;
-  /** Failed Planner attempt this turn continues after an interruption. */
-  continuedFrom?: string;
 }
 
 export interface SkillItem {
@@ -340,8 +320,8 @@ export const example: Graph = {
   ],
 };
 
-export type PlanRouteType = "undecided" | "serial" | "graph";
-export type PlanMode = "serial" | "graph";
+export type PlanMode = NonNullable<PlannerRequest["mode"]>;
+export type PlanRouteType = "undecided" | PlanMode;
 
 export interface ImageAttachment {
   type: "image";

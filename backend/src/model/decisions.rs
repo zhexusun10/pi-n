@@ -48,6 +48,7 @@ impl Event {
         match &self.kind {
             EventKind::Paused { .. }
             | EventKind::StopRequested
+            | EventKind::PlannerReviewRetryRequested { .. }
             | EventKind::DispatchPaused { .. }
             | EventKind::WorkspaceDiskPaused { .. }
             | EventKind::PublicationFailed { .. }

@@ -89,48 +89,23 @@ impl Acceptance {
             status: AcceptanceStatus::Pending,
             items: Vec::new(),
         };
-        let opening = state
-            .events
-            .iter()
-            .rev()
-            .find(|event| {
-                matches!(
-                    event.kind,
-                    EventKind::PlannerConversationEdited {
-                        first_turn: true,
-                        ..
-                    }
-                )
-            })
-            .or_else(|| {
-                state.events.iter().find(|event| {
-                    matches!(
-                        event.kind,
-                        EventKind::PlanningStarted { .. } | EventKind::Created { .. }
-                    )
-                })
-            });
+        let branch = state.planner_branch();
+        let event_at = |sequence| {
+            state
+                .events
+                .binary_search_by_key(&sequence, |event| event.sequence)
+                .ok()
+                .map(|index| &state.events[index])
+        };
+        let opening = branch.opening_sequence().and_then(event_at);
         review.include(
             RequirementSource::Goal,
             opening.map_or(0, |event| event.sequence),
             &state.original_goal,
             opening.map_or_else(Vec::new, |event| Self::images_for(state, event)),
         );
-        let branch = state.planner_branch();
         for (sequence, _, prompt) in branch.followups() {
-            // Continuing an interrupted attempt is not a new user instruction.
-            let Some(event) = state
-                .events
-                .binary_search_by_key(&sequence, |event| event.sequence)
-                .ok()
-                .map(|index| &state.events[index])
-            else {
-                continue;
-            };
-            if !event
-                .planning_summary()
-                .is_some_and(|summary| summary.continued_from.is_some())
-            {
+            if let Some(event) = event_at(sequence) {
                 review.include(
                     RequirementSource::Followup,
                     sequence,
@@ -385,6 +360,185 @@ mod tests {
         let visible = serde_json::to_string(&review).unwrap();
         assert!(!visible.contains("/private") && !visible.contains("base64-image"));
         assert!(review.record(vec![]).is_err());
+    }
+
+    fn initial_history(turns: &[PlanningSummary], commit: bool) -> Snapshot {
+        let mut state = Snapshot::default();
+        let config: crate::model::Config =
+            serde_json::from_value(serde_json::json!({"repository":"/tmp/project","model":"test"}))
+                .unwrap();
+        let goal = turns[0].goal.clone().unwrap();
+        for (position, turn) in turns.iter().enumerate() {
+            let start = EventKind::PlanningStarted {
+                goal: goal.clone(),
+                config: config.clone(),
+                planning: turn.clone(),
+                plan_type: Some("graph".into()),
+            };
+            let end = if commit && position + 1 == turns.len() {
+                EventKind::Created {
+                    goal: goal.clone(),
+                    graph: Default::default(),
+                    config: config.clone(),
+                    planning_id: Some(turn.planning_id.clone()),
+                    planning: Some(turn.clone()),
+                }
+            } else {
+                EventKind::PlanningFailed {
+                    planning: turn.clone(),
+                }
+            };
+            for kind in [start, end] {
+                let sequence = state.event_cursor() + 1;
+                crate::model::apply(
+                    &mut state,
+                    &Event {
+                        sequence,
+                        timestamp: 1,
+                        kind,
+                    },
+                );
+            }
+        }
+        state
+    }
+
+    fn input(id: &str, goal: &str) -> PlanningSummary {
+        PlanningSummary {
+            planning_id: id.into(),
+            goal: Some(goal.into()),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_new_message_before_the_first_graph_requires_its_own_evidence() {
+        for (text, image) in [
+            ("new request", false),
+            ("same", false),
+            ("", true),
+            ("same", true),
+        ] {
+            let mut next = input("next", text);
+            if image {
+                next.goal_images = vec!["example.png".into()];
+            }
+            let continued = PlanningSummary {
+                continued_from: Some("next".into()),
+                ..input("continue", text)
+            };
+            for resume in [false, true] {
+                let mut turns = vec![input("first", "same"), next.clone()];
+                if resume {
+                    turns.push(continued.clone());
+                }
+                let state = initial_history(&turns, true);
+                let mut review = Acceptance::for_delivery(&state, "delivery");
+                let mut expected = vec![("goal-1-0", "same")];
+                if !text.is_empty() {
+                    expected.push(("followup-3-0", text));
+                }
+                if image {
+                    expected.push(("followup-3-image-0", "example.png"));
+                }
+                assert_eq!(
+                    review
+                        .items
+                        .iter()
+                        .map(|r| (r.id.as_str(), r.text.as_str()))
+                        .collect::<Vec<_>>(),
+                    expected
+                );
+                assert!(review
+                    .record(vec![Observation {
+                        id: "goal-1-0".into(),
+                        verdict: Verdict::Passed,
+                        evidence: "original only".into(),
+                    }])
+                    .is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn editing_a_pre_graph_input_keeps_one_replacement_and_retires_the_suffix() {
+        use crate::model::{apply, PlannerEditTarget};
+        for opening in [false, true] {
+            let mut state = initial_history(
+                &[
+                    input("initial", "A"),
+                    input("retry", "B"),
+                    input("later", "C"),
+                ],
+                false,
+            );
+            let target = if opening {
+                PlannerEditTarget::Opening
+            } else {
+                PlannerEditTarget::Attempt("retry")
+            };
+            let mut cut = state.planner_branch().cut(&state.events, target).unwrap();
+            let image = ImageAttachment {
+                r#type: "image".into(),
+                mime_type: "image/png".into(),
+                name: Some("new.png".into()),
+                original_path: None,
+                data: "not in review".into(),
+            };
+            cut.reserve_replacement("request".into(), Some(vec![image]), None);
+            let mut replacement = input(&cut.replacement.as_ref().unwrap().planning_id, "new");
+            replacement.goal_images = vec!["new.png".into()];
+            let edit = EventKind::PlannerConversationEdited {
+                first_turn: opening,
+                old_instruction: if opening { "A" } else { "B" }.into(),
+                instruction: "new".into(),
+                literal_slash: false,
+                selected_version: None,
+                from_message_timestamp: None,
+                from_occurrence: None,
+                planner_cut: Some(cut),
+            };
+            apply(
+                &mut state,
+                &Event {
+                    sequence: 7,
+                    timestamp: 1,
+                    kind: edit,
+                },
+            );
+            let start = EventKind::PlanningStarted {
+                goal: state.original_goal.clone(),
+                config: state.config.clone().unwrap(),
+                planning: replacement,
+                plan_type: Some("graph".into()),
+            };
+            apply(
+                &mut state,
+                &Event {
+                    sequence: 8,
+                    timestamp: 1,
+                    kind: start,
+                },
+            );
+            let review = Acceptance::for_delivery(&state, "delivery");
+            let items = review
+                .items
+                .iter()
+                .map(|r| (r.id.as_str(), r.text.as_str()))
+                .collect::<Vec<_>>();
+            if opening {
+                assert_eq!(items, [("goal-7-0", "new"), ("goal-7-image-0", "new.png")]);
+            } else {
+                assert_eq!(
+                    items,
+                    [
+                        ("goal-1-0", "A"),
+                        ("followup-7-0", "new"),
+                        ("followup-7-image-0", "new.png")
+                    ]
+                );
+            }
+        }
     }
 
     #[test]

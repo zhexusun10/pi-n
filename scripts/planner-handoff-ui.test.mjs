@@ -404,7 +404,9 @@ test("follow-up in a planning_failed compile conversation stays in the same Run 
   } finally { onPlanStream = undefined; await context.close(); }
 });
 
-test("post-task review output starts after a divider instead of continuing the planned turn", { timeout: 45_000 }, async () => {
+for (const recheck of [false, true]) test(`post-task review output ${recheck
+  ? "stays unverified after an ordinary answer until an explicit recheck"
+  : "starts after a divider instead of continuing the planned turn"}`, { timeout: 45_000 }, async () => {
   const config = { repository: "/mock/review-divider", model: "test/model", thinkingLevel: "medium", maxParallel: 2, maxFeedback: 3,
     autoApprove: false, postTaskReview: true };
   const initial = { planningId: "plan-initial", status: "completed", createdAt: 1, runId: "review-divider-run", totalPlanningDuration: 156.3,
@@ -426,10 +428,23 @@ test("post-task review output starts after a divider instead of continuing the p
       { type: "planner_review_finished", sequence: 3, timestamp: 3, planning: review, approval_required: false },
     ] };
   const outputs = { "plan-initial": assistant("PLANNED WORK ANSWER"), "plan-review": assistant("POST TASK REVIEW ANSWER") };
+  const controls = [];
+  if (recheck) {
+    review.status = "failed";
+    completed.planningId = "answer";
+    completed.planning = { ...initial, planningId: "answer", status: "success", createdAt: 4, goal: "Explain the result" };
+    completed.events.push({ type: "graph_revised", sequence: 4, timestamp: 4, planning: completed.planning, planning_id: "answer" });
+    completed.reviewState = { status: "unverified", executionId: "delivery", planningId: "plan-review",
+      retry: "resume", blocksCompletion: true };
+    completed.canContinuePlanner = false;
+    completed.canResume = true;
+    outputs.answer = assistant("FOLLOW UP ANSWER");
+  }
   const { context, page, errors } = await newPage(route => {
     const command = new URL(route.request().url()).pathname.slice(5), body = route.request().postDataJSON();
     let result;
     switch (command) {
+      case "control": controls.push(body); result = completed; break;
       case "bootstrap": result = { config, snapshot: completed, runs: [completed.runId], conversations: fixtureSummaries([completed]),
         repositoryInfo: { path: config.repository, name: "Review divider", branch: "main", head: "", clean: true }, dataPath: "/mock" }; break;
       case "get_file_changes": result = fixtureFileChanges(body); break;
@@ -457,6 +472,18 @@ test("post-task review output starts after a divider instead of continuing the p
   try {
     await page.goto(origin, { waitUntil: "networkidle" });
     await page.locator('[data-run-id="review-divider-run"]').click();
+    if (recheck) {
+      await page.getByText("FOLLOW UP ANSWER", { exact: true }).waitFor();
+      assert.equal(await page.locator(".planner-acceptance").count(), 0);
+      assert.equal(controls.length, 0);
+      const received = page.waitForResponse(response => response.url().endsWith("/api/control"));
+      await page.getByRole("button", { name: "Review again", exact: true }).click();
+      await received;
+      assert.deepEqual(controls.map(({ runId, action, recoverySequence }) => [runId, action, recoverySequence]),
+        [[completed.runId, "resume", 4]]);
+      assert.deepEqual(errors, []);
+      return;
+    }
     await page.getByText("POST TASK REVIEW ANSWER", { exact: true }).waitFor();
     await page.getByText("PLANNED WORK ANSWER", { exact: true }).waitFor();
     const rows = await page.evaluate(() => [...document.querySelectorAll(".planning-activity [data-transcript-id]")]

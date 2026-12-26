@@ -110,7 +110,7 @@ jobs:
       - name: Verify Planner workspace choices and graph RPC contracts
         if: runner.os == 'Linux'
         run: npm run test:extensions
-      - name: Verify headless ACP Planner compilation
+      - name: Verify headless ACP and A2A Planner compilation
         if: runner.os == 'Linux'
         timeout-minutes: 10
         run: npm run test:acp-compile

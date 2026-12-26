@@ -18,6 +18,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- ACP v2 acknowledges queued Compile messages before reporting Direct-only command errors. A2A keeps those commands as literal user text.
 - A2A Compile checks the submitted text without counting the transport label as an extra requirement.
 - After an ordinary follow-up, a later Compile review can use the goal checklist again. A previous failed review stays visible for older conversations when the recorded attempt and delivery match.
 - An interrupted HTTP conflict response can no longer turn an earlier write under the same operation ID into a success for a different request.

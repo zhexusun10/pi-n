@@ -49,6 +49,18 @@ test('production acceptance suites share one Cargo build without fixture feature
   }
   assert.ok(suiteSteps('bindings').some(([entry]) => entry === 'scripts/check-project-binding.mjs'),
     'the bindings gate must exercise the production HTTP decoder');
+  const [native, ...transports] = suiteSteps('acp-compile');
+  assert.deepEqual(native, build);
+  for (const [file, title] of [
+    ['scripts/acp-compile.test.mjs', 'ACP Compile refuses a textual success'],
+    ['scripts/a2a.test.mjs', 'A2A Compile retries only the outstanding review'],
+  ]) {
+    const args = transports.find(step => step.includes(file));
+    assert.ok(args, file);
+    const filter = args.find(arg => arg.startsWith('--test-name-pattern='));
+    if (filter) assert.match(title, new RegExp(filter.slice('--test-name-pattern='.length)));
+    assert.ok(readFileSync(join(root, file), 'utf8').includes(title), title);
+  }
 });
 
 test('libtest progress survives a slow build and a suite longer than ten minutes', t => {

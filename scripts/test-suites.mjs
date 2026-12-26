@@ -208,8 +208,14 @@ export const suites = {
     steps: [verifyPi, ['scripts/environment-build.mjs'], sourceTests('environment-chain.test.ts')],
   },
   'acp-compile': {
-    description: 'Headless ACP Planner streaming, automatic graph execution and review with loopback inference.',
-    steps: [productionBuild, nodeTests('acp-compile.test.mjs')],
+    description: 'Headless ACP and A2A Planner streaming, automatic graph execution and review with loopback inference.',
+    // test:pi runs before the native binary exists on a clean Linux runner.
+    // Exercise the same transport contracts again with a production runtime.
+    steps: [
+      productionBuild,
+      nodeTests('acp-compile.test.mjs'),
+      ['--test', '--test-name-pattern=^A2A Compile ', 'scripts/a2a.test.mjs'],
+    ],
   },
   'graph-workspace': {
     description: 'Private Graph path acceptance through native launch, source Planner inspection, recovery and background-job hold; scripted loopback responses.',

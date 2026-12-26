@@ -602,7 +602,8 @@ test('A2A Compile retries only the outstanding review after a follow-up in its o
   const calls = f.requests.length;
   assert.equal((await send(retry, 'unknown')).status.state, 'TASK_STATE_FAILED');
   assert.equal(f.requests.length, calls);
-  const followup = await send('follow-up', contextId);
+  // ACP-only commands are ordinary peer text, even in an incomplete review.
+  const followup = await send('/timeout 60s', contextId);
   assert.equal(followup.status.state, 'TASK_STATE_FAILED');
   assert.match(followup.status.message.parts[0].text, /\/retry-review/);
   const { origin } = new URL((await call('card')).supportedInterfaces[0].url);
@@ -616,7 +617,7 @@ test('A2A Compile retries only the outstanding review after a follow-up in its o
   assert.match(answer(reviewed), /Planner:reviewed/);
   assert.equal(f.requests.length, before + 4);
   const requirements = JSON.parse(f.requests[before + 1].messages.at(-1).content).items;
-  assert.deepEqual(requirements.map(item => item.text), ['compile-proof', 'follow-up', retry],
+  assert.deepEqual(requirements.map(item => item.text), ['compile-proof', '/timeout 60s', retry],
     'only submitted text becomes a goal, including the literal multipart message');
   assert.equal(starts, 1);
   assert.equal((await send(retry, contextId)).status.state, 'TASK_STATE_FAILED');

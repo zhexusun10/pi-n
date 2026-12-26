@@ -255,13 +255,11 @@ export class Session {
   prepare(prompt) {
     const input = promptContent(prompt, this.skills);
     if (input.images.length && !this.model.input?.includes('image')) throw invalid('Select a vision model for images');
-    if (this.mode === 'compile') {
-      const local = directCommand(input.message);
-      if (local) throw invalid(`/${local} is only available in ACP Direct mode.`);
-      // A resource URI or embedded file can flatten to the same message.
-      if (prompt.length === 1 && prompt[0].type === 'text') input.control = compileControl(prompt[0].text);
-    }
-    return input;
+    // Capture command identity before queuing, without running policy checks.
+    // A resource URI or embedded file can flatten to the same message.
+    const control = prompt.length === 1 && prompt[0].type === 'text'
+      ? compileControl(prompt[0].text) : undefined;
+    return { ...input, localCommand: directCommand(input.message), control };
   }
 
   async prompt(prompt, signal) {
@@ -269,7 +267,7 @@ export class Session {
     return this.run(prompt, this.prepare(prompt), { signal });
   }
 
-  async run(prompt, input, { signal, userMessageId }) {
+  async run(prompt, { localCommand, control, ...input }, { signal, userMessageId }) {
     const turn = this.turn = new Turn();
     turn.userMessageId = userMessageId;
     // A child can exit during startup, before the prompt receipt exists.
@@ -277,8 +275,11 @@ export class Session {
     const cancel = () => this.cancel();
     signal?.addEventListener('abort', cancel, { once: true });
     try {
-      if (this.mode === 'compile') return await this.compile(input, turn);
-      const localCommand = directCommand(input.message);
+      if (this.mode === 'compile') {
+        // ACP v2 acknowledges insertion before reporting an execution error.
+        if (localCommand) throw invalid(`/${localCommand} is only available in ACP Direct mode.`);
+        return await this.compile({ ...input, control }, turn);
+      }
       const rpc = await this.acquire(turn, localCommand);
       turn.cancellation.signal.throwIfAborted();
       // Pi separates extension commands from arguments at the first ASCII space.

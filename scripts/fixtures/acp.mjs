@@ -11,6 +11,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { childClosed, scheduleTermination } from '../../engine/process-tree.mjs';
+import { removeSandboxMasks } from './sandbox-masks.mjs';
 
 export const launcher = fileURLToPath(new URL('../../engine/entrypoint.mjs', import.meta.url));
 
@@ -228,6 +229,9 @@ export async function fixture() {
     const results = await Promise.allSettled([...connections].map(api => api.close()));
     server.closeAllConnections();
     await new Promise(resolve => server.close(() => resolve()));
+    // Compile strips PI_N_* cache overrides. The fixture HOME owns the default
+    // Linux runtime cache; reclaim its masks only after the workers have exited.
+    removeSandboxMasks(join(home, '.cache/pi-n/workspaces/.pi-n-workspaces'));
     await rm(home, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
     const failure = results.find(result => result.status === 'rejected');
     if (failure) throw failure.reason;

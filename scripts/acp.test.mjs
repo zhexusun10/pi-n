@@ -1,9 +1,23 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { existsSync, linkSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, linkSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import test from 'node:test';
 import { ask, connect, fixture, launcher, reply } from './fixtures/acp.mjs';
+
+test('ACP and A2A fixture cleanup removes unreadable Linux sandbox masks', { skip: process.platform === 'win32' }, async () => {
+  const f = await fixture();
+  const masks = join(f.home, '.cache/pi-n/workspaces/.pi-n-workspaces/pi-n-native-engine-test/.pi-n-masks-test');
+  try {
+    // An exception leaves a mount point inside an execute-only mask.
+    mkdirSync(join(masks, '1/allowed'), { recursive: true });
+    mkdirSync(join(masks, '0'), { mode: 0o000 });
+    chmodSync(join(masks, '1'), 0o111);
+  } finally {
+    await f.close();
+  }
+  assert.ok(!existsSync(f.home));
+});
 
 test('ACP metadata, replay and forks leave the original unterminated transcript untouched', { timeout: 30000 }, async t => {
   const f = await fixture();

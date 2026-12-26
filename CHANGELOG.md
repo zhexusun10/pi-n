@@ -13,6 +13,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- ACP and A2A acceptance tests now clean up Linux sandbox masks after private Compile runs without weakening isolation during execution.
 - Desktop packaging tests now use production staging and verify that the private Graph runtime can load A2A. Direct startup tests check that Web Search activates alongside Bash.
 - Double-clicking the sidebar divider to restore its default width now tolerates slight pointer movement. The center grip is also easier to hit.
 - A2A respects Agent Card interface order without forwarding credentials to another origin, preserves empty task pages, and reports incomplete streams and mismatched contexts, including single-message replies. The listener validates both Protobuf and JSON field names before starting a turn. Direct can still call configured agents when both Code Mode and MCP are disabled.

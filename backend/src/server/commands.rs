@@ -130,11 +130,13 @@ impl Command {
             NewRun => return new_run(),
             _ => {}
         }
-        // Planner input never participates in the legacy Stop fallback.
+        // Planner input and versioned controls cannot use an implicit Run.
         // Reject malformed owners before opening or selecting any Run.
         if self.route == Control
             && body["runId"].as_str().is_none_or(|id| id.trim().is_empty())
-            && ControlAction::deserialize(&body["action"]).is_ok_and(ControlAction::is_planner_input)
+            && (!body["draftSequence"].is_null()
+                || !body["recoverySequence"].is_null()
+                || ControlAction::deserialize(&body["action"]).is_ok_and(ControlAction::is_planner_input))
         {
             return Err(ApiError::invalid("Missing Run identity"));
         }
@@ -294,11 +296,16 @@ static COMMANDS: &[Command] = &[
         )
     }),
     json("save_graph", RunOrNew, MUTATE, |r| {
+        let draft = match (r.arg("runId")?, r.arg("draftSequence")?) {
+            (Some(id), Some(sequence)) => Some((id, sequence)),
+            (None, None) => None,
+            _ => return Err(ApiError::conflict("Reload the graph before saving this draft")),
+        };
         r.snapshot(save_graph(
             r.arg("originalGoal")?,
             r.arg("graph")?,
             r.arg("config")?,
-            r.arg("runId")?,
+            draft,
             r.service,
         )?)
     }),
@@ -432,6 +439,7 @@ static COMMANDS: &[Command] = &[
         ("send_queued", MUTATE),
     ]),
     json("provider_auth", Primary, BOUNDED, provider_auth).operations(&[
+        ("a2a_settings", READ),
         ("acp_settings", READ),
         ("catalog", READ),
         ("poll", READ),

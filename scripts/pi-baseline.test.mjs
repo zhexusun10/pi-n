@@ -99,13 +99,47 @@ test('a prepared Pi runtime routes only Bash and Code Mode text logs after the s
   const dir = mkdtempSync(join(tmpdir(), 'pi-n-bound-logs-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   installPiRuntimeResolver();
-  const { createBashTool, DEFAULT_MAX_BYTES } = await import('../pi/packages/coding-agent/src/index.ts');
+  const { createBashTool, DEFAULT_MAX_BYTES, SessionManager } = await import('../pi/packages/coding-agent/src/index.ts');
   const { writeOutputFile } = await import('../pi/packages/coding-agent/src/utils/output-files.ts');
   const { bindBashOutputDirectory } = await import('../engine/bash-output-path.mjs');
   const originalTemp = tmpdir();
-  // The bundled plugin uses synchronous require through Jiti, while Pi uses ESM.
+  // Load the actual foreground policy before admission. A normal require
+  // from the very same plugin directory must still resolve Node's path API.
   const pluginPath = file => createRequire(join(realRoot, 'node_modules/pi-simple-timeout/lib', file))('node:path');
   const log = 'pi-bash-0123456789abcdef.log';
+  const { createBashTimeoutBridge, loadBundledSimpleTimeout } = await import('../engine/bash-timeout.ts');
+  const bridge = createBashTimeoutBridge('planner');
+  const plugin = await loadBundledSimpleTimeout(bridge);
+  const settings = process.env.PI_TIMEOUT_SETTINGS;
+  process.env.PI_TIMEOUT_SETTINGS = join(dir, 'timeout.json');
+  t.after(() => {
+    if (settings === undefined) delete process.env.PI_TIMEOUT_SETTINGS;
+    else process.env.PI_TIMEOUT_SETTINGS = settings;
+  });
+  const starts = [];
+  plugin({
+    on(name, handler) { if (name === 'session_start') starts.push(handler); },
+    getAllTools: () => [{ name: 'bash', sourceInfo: { source: 'builtin' } }],
+    registerCommand() {}, appendEntry() {},
+  });
+  const ctx = { cwd: dir, sessionManager: SessionManager.inMemory(dir) };
+  for (const start of starts) await start({}, ctx);
+  const output = 'x'.repeat(30 * 1024);
+  const foreground = bridge.getPolicy()({ operations: {
+    async exec(command, _cwd, { onData }) {
+      onData(Buffer.from(output));
+      if (command === 'deadline') throw new Error('timeout:1');
+      return { exitCode: 0 };
+    },
+  } });
+  const foregroundDirectory = async () => {
+    const result = await foreground.execute('fixture', { command: 'fixture' }, undefined, undefined, ctx);
+    const path = result.details.fullOutputPath;
+    assert.ok(path, result.details.fullOutputError);
+    t.after(() => rmSync(path, { force: true }));
+    assert.equal(readFileSync(path, 'utf8'), output);
+    return dirname(path);
+  };
   // Exercise the real writer, including Pi's choice of prefix and extension.
   const bash = createBashTool(dir, { operations: {
     async exec(_command, _cwd, { onData }) {
@@ -129,22 +163,32 @@ test('a prepared Pi runtime routes only Bash and Code Mode text logs after the s
   t.after(() => bindBashOutputDirectory({ noSession: true }));
   bindBashOutputDirectory({ mode: 'rpc', sessionDir: dir, noSession: true });
   assert.equal(await bashDirectory(), originalTemp);
+  assert.equal(await foregroundDirectory(), originalTemp);
   const unbound = await scriptOutput('.txt');
   assert.equal(dirname(unbound), originalTemp);
   assert.match(basename(unbound), /^pi-codemode-[a-f0-9]{16}\.txt$/);
   assert.equal(pluginPath('background.ts').join(originalTemp, log), join(originalTemp, log));
   bindBashOutputDirectory({ mode: 'rpc', sessionDir: dir });
   assert.equal(await bashDirectory(), dir);
+  assert.equal(await foregroundDirectory(), dir);
+  // On rejection Pi gives the foreground writer only the last progress
+  // update. It must still use the bound directory and save exactly once.
+  const before = new Set(readdirSync(dir));
+  await assert.rejects(foreground.execute('deadline', { command: 'deadline', timeout: 1 }, undefined, undefined, ctx),
+    /Command timed out after 1 seconds/);
+  const created = readdirSync(dir).filter(name => !before.has(name));
+  assert.equal(created.length, 1);
+  assert.equal(readFileSync(join(dir, created[0]), 'utf8'), output);
   const script = await scriptOutput('.txt');
   assert.equal(dirname(script), dir);
   assert.match(basename(script), /^pi-codemode-[a-f0-9]{16}\.log$/);
   const image = await scriptOutput('.png');
   assert.equal(dirname(image), originalTemp);
   assert.ok(image.endsWith('.png'));
-  for (const file of ['background.ts', 'bash-output.ts']) {
-    assert.equal(pluginPath(file).join(originalTemp, log), join(dir, log));
-    assert.equal(pluginPath(file).join(originalTemp, 'other.log'), join(originalTemp, 'other.log'));
-  }
+  assert.equal(pluginPath('bash-output.ts').join(originalTemp, log), join(originalTemp, log));
+  assert.equal(pluginPath('bash-output.ts').join(originalTemp, 'other.log'), join(originalTemp, 'other.log'));
+  // Piⁿ owns background logs; the plugin's separate controller is not part of its runtime.
+  assert.equal(pluginPath('background.ts').join(originalTemp, log), join(originalTemp, log));
   assert.equal(createRequire(import.meta.url)('node:path').join(originalTemp, log), join(originalTemp, log));
   const other = await writeOutputFile('pi-output', '.log', 'output');
   t.after(() => rmSync(other, { force: true }));

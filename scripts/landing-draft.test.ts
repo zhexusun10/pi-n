@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import test from "node:test";
+import test, { type TestContext } from "node:test";
+import { claimPlannerDraft } from "../src/features/planner/application/plannerDraft";
 import { ComposerDrafts } from "../src/services/composerDrafts";
 import {
   LandingGoal,
@@ -22,6 +23,17 @@ class MemoryStorage implements Storage {
   key(index: number): string | null { return Array.from(this.data.keys())[index] ?? null; }
   removeItem(key: string): void { this.data.delete(key); }
   setItem(key: string, value: string): void { this.data.set(key, String(value)); }
+}
+
+function useDraftStorage(t: TestContext) {
+  const store = new MemoryStorage();
+  const original = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
+  Object.defineProperty(globalThis, "localStorage", { configurable: true, value: store });
+  t.after(() => {
+    if (original) Object.defineProperty(globalThis, "localStorage", original);
+    else Reflect.deleteProperty(globalThis, "localStorage");
+  });
+  return store;
 }
 
 test("landingDraftKey handles paths, aliases and unbound repos", () => {
@@ -157,6 +169,194 @@ test("browser batches do not overwrite newer edits and desktop changes always wr
     if (original) Object.defineProperty(globalThis, "localStorage", original);
     else Reflect.deleteProperty(globalThis, "localStorage");
   }
+});
+
+test("a rejected Home claim belongs to its repository and cannot resurrect an abandoned draft", t => {
+  useDraftStorage(t);
+  const drafts = new ComposerDrafts();
+  const goal = new LandingGoal("/a");
+  goal.edit("/a", "first", false);
+  const first = goal.claim("/a");
+  goal.open("/b", drafts);
+  saveLandingDraft("", "unrelated unbound draft");
+  goal.edit("/b", "unrelated", false);
+  assert.equal(first.restore(""), true);
+  assert.equal(loadLandingDraft(""), "unrelated unbound draft");
+  clearLandingDraft("");
+  assert.equal(goal.getSnapshot(), "unrelated");
+  goal.open("/a", drafts);
+  assert.equal(goal.getSnapshot(), "first");
+  const second = goal.claim("/a");
+  goal.edit("/a", "new", false);
+  goal.edit("/a", "", false);
+  assert.equal(second.restore(""), false);
+  assert.equal(loadLandingDraft("/a"), "");
+  goal.edit("/a", "discard", false);
+  const removed = goal.claim("/a");
+  goal.clear("/a");
+  assert.equal(removed.restore(""), false);
+  assert.equal(goal.getSnapshot(), "");
+  goal.edit("/a", "original", false);
+  const overwritten = goal.claim("/a");
+  saveLandingDraft("/a", "other window");
+  assert.equal(overwritten.restore(""), false);
+  assert.equal(loadLandingDraft("/a"), "other window");
+});
+
+test("returning Home during submission cannot replace a claimed draft with unbound text or files", t => {
+  useDraftStorage(t);
+  const drafts = new ComposerDrafts();
+  const goal = new LandingGoal("/a");
+  const unbound = landingDraftKey();
+  for (const withFile of [false, true]) {
+    goal.edit("/a", "submitted", true);
+    drafts.setAttachment("/a", { file: new File(["a"], "sent.txt"), imagePreview: null, attachmentId: "a" });
+    saveLandingDraft("", "other draft");
+    if (withFile) drafts.setAttachment(unbound, { file: new File(["b"], "other.txt"), imagePreview: null, attachmentId: "b" });
+    const claim = claimPlannerDraft(drafts, "/a", "serial", goal);
+    goal.open("/a", drafts);
+    assert.equal(goal.getSnapshot(), "");
+    assert.equal(drafts.attachment("/a"), null);
+    claim.restore(false);
+    claim.release();
+    assert.equal(goal.getSnapshot(), "submitted");
+    assert.equal(drafts.attachment("/a")?.file.name, "sent.txt");
+    assert.equal(loadLandingDraft(""), "other draft");
+    assert.equal(drafts.attachment(unbound)?.file.name, withFile ? "other.txt" : undefined);
+  }
+});
+
+test("quota rollback restores the submitted text and attachments together across workspace changes", t => {
+  const store = useDraftStorage(t);
+  const drafts = new ComposerDrafts();
+  const goal = new LandingGoal("/a");
+  const write = store.setItem.bind(store);
+  store.setItem = (key, value) => {
+    if (value.length > 5) throw new DOMException("full", "QuotaExceededError");
+    write(key, value);
+  };
+  for (const saved of ["old", ""]) {
+    goal.clear("/a");
+    goal.edit("/a", saved, true);
+    goal.edit("/a", "newer unsaved text", false);
+    drafts.setAttachment("/a", { file: new File(["a"], "note.txt"), imagePreview: null, attachmentId: "a" });
+    const claim = claimPlannerDraft(drafts, "/a", "serial", goal);
+    assert.equal(loadLandingDraft("/a"), "");
+    goal.open("/b", drafts);
+    goal.edit("/b", "other", true);
+    claim.restore(false);
+    claim.release();
+    assert.equal(goal.getSnapshot(), "other");
+    goal.open("/a", drafts);
+    assert.equal(goal.getSnapshot(), "newer unsaved text");
+    assert.equal(drafts.attachment("/a")?.file.name, "note.txt");
+    assert.equal(loadLandingDraft("/a"), saved);
+    const retry = claimPlannerDraft(drafts, "/a", "serial", goal);
+    retry.release();
+    goal.open("/a", drafts);
+    assert.equal(goal.getSnapshot(), "", "a successful retry retires both copies");
+    assert.equal(drafts.attachment("/a"), null);
+  }
+});
+
+test("Home claims the observed storage slot, not a newer project with identical text", t => {
+  useDraftStorage(t);
+  saveLandingDraft("", "same");
+  const goal = new LandingGoal("/a");
+  saveLandingDraft("/a", "same", undefined, "other window");
+  const pending = goal.claim("/a");
+  assert.equal(loadLandingDraft(""), "");
+  assert.equal(loadLandingDraft("/a"), "same");
+  assert.equal(pending.restore(""), false);
+  goal.open("/b", new ComposerDrafts());
+  goal.edit("/b", "current", true);
+  goal.edit("/a", "late callback", true);
+  assert.equal(goal.getSnapshot(), "current");
+  assert.equal(loadLandingDraft("/a"), "same");
+});
+
+test("attaching a file after project selection binds the inherited text too", t => {
+  const store = useDraftStorage(t);
+  const drafts = new ComposerDrafts();
+  const goal = new LandingGoal("");
+  goal.edit("", "inherited", true);
+  goal.open("/a", drafts);
+  drafts.setAttachment("/a", { file: new File(["a"], "note.txt"), imagePreview: null, attachmentId: "a" });
+  store.setItem = () => { throw new DOMException("full", "QuotaExceededError"); };
+  goal.open("/b", drafts);
+  assert.equal(goal.getSnapshot(), "");
+  goal.open("/a", drafts);
+  assert.equal(goal.getSnapshot(), "inherited");
+  assert.equal(drafts.attachment("/a")?.file.name, "note.txt");
+});
+
+for (const mode of ["edited", "attached", "memory-only"]) test(
+  `inherited drafts keep their project and files when storage cannot bind them (${mode})`, t => {
+    const store = useDraftStorage(t);
+    if (mode !== "memory-only") saveLandingDraft("", "inherited");
+    store.setItem = () => { throw new DOMException("full", "QuotaExceededError"); };
+    const drafts = new ComposerDrafts();
+    const goal = new LandingGoal("");
+    if (mode === "memory-only") goal.edit("", "inherited", true);
+    const attachment = { file: new File(["a"], "note.txt"), imagePreview: null, attachmentId: mode };
+    if (mode !== "edited") drafts.setAttachment(landingDraftKey(), attachment);
+    goal.open("/a", drafts);
+    assert.equal(goal.getSnapshot(), "inherited", mode);
+    if (mode === "edited") {
+      goal.edit("/a", "updated", false);
+      drafts.setAttachment("/a", attachment);
+    }
+    goal.open("/b", drafts);
+    assert.equal(goal.getSnapshot(), "", mode);
+    assert.equal(drafts.attachment("/b"), null);
+    goal.open("/a", drafts);
+    const expected = mode === "edited" ? "updated" : "inherited";
+    assert.equal(goal.getSnapshot(), expected, mode);
+    assert.equal(drafts.attachment("/a"), attachment);
+    const sent = claimPlannerDraft(drafts, "/a", "serial", goal);
+    sent.restore(false);
+    sent.release();
+    assert.equal(goal.getSnapshot(), expected, mode);
+    assert.equal(drafts.attachment("/a"), attachment);
+    claimPlannerDraft(drafts, "/a", "serial", goal).release();
+    goal.open("/a", drafts);
+    assert.equal(goal.getSnapshot(), "", mode);
+    assert.equal(loadLandingDraft(""), "");
+  });
+
+test("a newer edit retires rollback but not the pending submission's delivery notice", t => {
+  useDraftStorage(t);
+  const goal = new LandingGoal("/a");
+  const pending = goal.claim("/a");
+  goal.edit("/a", "new draft", true);
+  pending.uncertain();
+  assert.equal(goal.getSnapshot(), "new draft");
+  assert.equal(goal.deliveryUnknown(), true);
+  assert.equal(pending.restore("old"), false);
+  const removed = goal.claim("/a");
+  goal.clear("/a");
+  removed.uncertain();
+  assert.equal(goal.deliveryUnknown(), false);
+});
+
+test("uncertain Home sends remain notices in their own workspace, never editable retries", t => {
+  useDraftStorage(t);
+  const drafts = new ComposerDrafts();
+  const goal = new LandingGoal("/a");
+  const pending = goal.claim("/a");
+  goal.open("/b", drafts);
+  pending.uncertain();
+  assert.equal(goal.deliveryUnknown(), false);
+  goal.open("/a", drafts);
+  assert.equal(goal.deliveryUnknown(), true);
+  assert.equal(pending.restore("do not resend"), false);
+  assert.equal(goal.getSnapshot(), "");
+  const notices: boolean[] = [];
+  goal.subscribe(() => notices.push(goal.deliveryUnknown()));
+  goal.dismissUnknown();
+  goal.claim("/a").uncertain();
+  goal.clear("/a");
+  assert.deepEqual(notices, [false, true, false], "attachment-only drafts still publish notice changes");
 });
 
 test("save and load drafts per repository", () => {

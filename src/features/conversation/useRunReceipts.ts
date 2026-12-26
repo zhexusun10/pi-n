@@ -3,6 +3,7 @@ import type { RunForeground } from "../../hooks/useRunForeground";
 import { localizeError, t } from "../../i18n";
 import type { ConversationPort } from "../../services/conversationCommands";
 import type { Snapshot } from "../../types";
+import { snapshotEventSequence } from "../../services/snapshotOrdering";
 import { createRunPublication, type RunContext } from "./application/runPublication";
 
 export function useRunReceipts(
@@ -22,13 +23,15 @@ export function useRunReceipts(
   // only an explicit retry_publication may release that barrier.
   const canAutoResume = (snapshot: Snapshot) =>
     snapshot.paused && !["publishing", "merging", "publication_failed"].includes(snapshot.phase);
-  const resumeAcceptedConversation = async (receipt: Snapshot, generation: number) => {
+  // The message may be accepted after a new Pause. Its receipt cannot
+  // authorize releasing a barrier that the sender did not see.
+  const resumeAcceptedConversation = async (receipt: Snapshot, generation: number, recoverySequence: number) => {
     const runId = receipt.runId;
     const stillPaused = () => generation === foregroundGeneration.current &&
       snapshots.getView().runId === runId && canAutoResume(snapshots.getView());
     if (!canAutoResume(receipt) || !stillPaused()) return receipt;
     try {
-      const resumed = await conversation.control("resume_after_intervention", { runId });
+      const resumed = await conversation.control("resume_after_intervention", { runId, recoverySequence });
       if (acceptConversationSnapshot(resumed, runId, generation)) setPendingResume(null);
       return resumed;
     } catch (error) {
@@ -46,7 +49,7 @@ export function useRunReceipts(
     ? () => pendingResume.generation === foregroundGeneration.current && run(async () => {
       const receipt = snapshots.getView();
       if (receipt.runId !== pendingResume.runId) return false;
-      await resumeAcceptedConversation(receipt, pendingResume.generation);
+      await resumeAcceptedConversation(receipt, pendingResume.generation, snapshotEventSequence(receipt));
     })
     : null;
 

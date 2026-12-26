@@ -1,26 +1,22 @@
 import { randomBytes } from 'node:crypto';
 import { addAbortListener } from 'node:events';
-import { lstat, open, unlink, writeFile, type FileHandle } from 'node:fs/promises';
+import { lstat, open, unlink, type FileHandle } from 'node:fs/promises';
 import { stripVTControlCharacters } from 'node:util';
-import type { ScriptJob, ScriptResult } from './codemode-background.ts';
 import type { AgentToolResult } from './pi-compat.ts';
-import type { TimeoutTool } from './bash-timeout.ts';
 import type { Handoff } from './steer-tools.ts';
-import { captureBash, SteerLog, type BashArguments } from './bash-capture.ts';
-import { adoptSpill, jobLogPath, replaceLog, reserveLog, scriptSpill, trackLog, type TrackedLog } from './job-log.ts';
+import { adoptSpill, jobLogPath, replaceLog, reserveLog, saveJobLog, scriptSpill, trackLog, type TrackedLog } from './job-log.ts';
 import { ToolLifecycle, type LaunchPolicy } from './tool-lifecycle.ts';
-import { launchDetails, launchText, type JobProgress } from './job-events.ts';
-import { bashFailure, decide, executionFacts, type ToolDecision } from './tool-outcome.ts';
+import { truncatedMarker as marker, type JobProgress, type ScriptJob, type ScriptResult } from './job-events.ts';
+import { bashFailure, decide, executionFacts, type ExecutionFacts, type ToolDecision } from './tool-outcome.ts';
 import { ResultCharge, type ToolUsageSink } from './tool-usage.ts';
-
-type Execute = TimeoutTool['execute'];
-type Result = Awaited<ReturnType<Execute>>;
 
 type Launch = { toolCallId: string; view?: (text: string) => string; script?: ScriptJob; handoff?: Handoff };
 type Launched = (id: string, call: Launch & { progress: JobProgress }, started: number) => void;
 // The formatter may choose a body, never an exit code or a verdict.
 type Output = {
   text: string;
+  /** Native body without presentation-only file links, before review. */
+  reviewText?: string;
   truncated?: boolean;
   output?: string;
   label?: string;
@@ -37,31 +33,24 @@ function resultText(result: AgentToolResult<unknown>) {
   return result.content.flatMap(block => block.type === 'text' ? [block.text] : []).join('\n');
 }
 
-function withoutBashFooter(text: string) {
-  const footer = text.lastIndexOf('\n\n[Output truncated; showing tail. ');
-  if (footer < 0) return text;
-  const end = text.indexOf('\n\n', footer + 2);
-  return text.slice(0, footer) + (end < 0 ? '' : text.slice(end));
-}
-
-function bashReceipt(id: string, started: number, path: string | undefined, steered: boolean) {
-  const output = launchText('bash', id, path, steered);
-  return {
-    content: [{ type: 'text' as const, text: output }],
-    details: { ...launchDetails(id), fullOutputPath: path },
-    structuredContent: { job_id: id, output, exit_code: null, truncated: false,
-      ...(path ? { full_output_path: path } : {}), wall_time_seconds: (performance.now() - started) / 1000 },
-  };
+// A tool may supply a live stream. Scheduling sees only its log lifecycle,
+// not how the executor captures bytes or when it spills to disk.
+interface LiveOutput {
+  promote(path: string): void;
+  currentPath(): string | undefined;
+  close(replacement?: string): Promise<string | undefined>;
+  discard(): Promise<void>;
 }
 
 interface ForegroundCall<T> extends Launch {
   command: string;
   signal?: AbortSignal;
   policy?: LaunchPolicy;
-  execute(signal: AbortSignal, log?: { file: FileHandle; path: string }, capture?: SteerLog): Promise<T>;
+  capture?: LiveOutput;
+  execute(signal: AbortSignal, log?: { file: FileHandle; path: string }): Promise<T>;
   drain?(): Promise<void>;
   receipt(id: string, started: number, path?: string): T;
-  result(value: T): Output;
+  result(value: T, execution: ExecutionFacts): Output;
   failure?(message: string): Output;
 }
 
@@ -74,9 +63,8 @@ interface Running {
   stop(source: 'job' | 'shutdown'): Promise<boolean>;
 }
 
-// Leave room within the plugin's 20 KiB notification limit for the envelope.
+// Leave room within the 20 KiB notification limit for the envelope.
 const notificationBytes = 20000;
-const marker = '[Output truncated; showing tail]\n';
 const entities: Record<string, string> = { '&': '&amp;', '<': '&lt;', '>': '&gt;' };
 const escapeXml = (text: string) => text.replace(/[&<>]/g, char => entities[char]);
 function notificationTail(clean: string, header = '', clipped = false) {
@@ -166,7 +154,7 @@ export class ForegroundJobs {
     const publicPath = jobLogPath(kind, id);
     const path = explicit && guarded ? jobLogPath(kind) : publicPath;
     const controller = new AbortController();
-    let capture = explicit || call.script ? undefined : new SteerLog(path, !guarded);
+    let capture = call.capture;
     let reservation: TrackedLog | undefined;
     const response = Promise.withResolvers<T>();
     let timer: NodeJS.Timeout | undefined;
@@ -198,7 +186,7 @@ export class ForegroundJobs {
         finalize = call.handoff?.promote();
         if (capture) {
           const log = capture;
-          log.promote();
+          log.promote(publicPath);
           progress.outputPath = () => log.currentPath();
         } else {
           reservation ??= reserveLog(publicPath);
@@ -220,8 +208,7 @@ export class ForegroundJobs {
     const run = async () => {
       let file: FileHandle | undefined;
       // Guarded Bash and truncated scripts both hand off a private file.
-      // Only the script preview carries a footer that must be removed.
-      let spill: (TrackedLog & { footer?: string }) | undefined;
+      let spill: TrackedLog | undefined;
       let inline: T | undefined;
       let deliver: (() => void) | undefined;
       let reviewing = false;
@@ -250,14 +237,13 @@ export class ForegroundJobs {
         }
         let value: T | undefined;
         try {
-          value = await call.execute(controller.signal, file && { file, path }, capture);
+          value = await call.execute(controller.signal, file && { file, path });
         } catch (error) { failed = { error }; }
         const route = life.settle();
         // After handoff the caller owns only a receipt. Reclaim Pi's raw
         // spill even if shutdown wins during child cleanup or result review.
-        if (life.transferred && call.script && value) {
-          spill = scriptSpill(value.details, resultText(value), publicPath);
-        }
+        const scriptOutput = life.transferred && call.script && value ? scriptSpill(value, publicPath) : undefined;
+        if (scriptOutput) spill = scriptOutput.log;
         clearTimeout(timer);
         listener?.[Symbol.dispose]();
         charge.observe(value?.usage);
@@ -276,22 +262,13 @@ export class ForegroundJobs {
           progress.execution = execution;
           // Snapshot the native presentation before filters can mutate it.
           // Never restore original bytes after a replacement or rejection.
-          const bash = !call.script && (value ? call.result(value) : call.failure!(message!));
-          // A foreground path is temporary. Remove its footer before review:
-          // Planner maps paths to relative names, which is not a body edit.
-          if (bash && !explicit && bash.truncated) {
-            raw.content = raw.content.map(block => block.type === 'text'
-              ? { ...block, text: withoutBashFooter(block.text) } : block);
-            bash.text = withoutBashFooter(bash.text);
-          }
-          if (spill?.footer) {
-            const { footer } = spill;
-            raw.content = raw.content.map(block => block.type === 'text'
-              ? { ...block, text: block.text.replace(footer, '') } : block);
-          }
-          const original = resultText(raw);
-          const { result, decision } = finalize ? await finalize(raw, controller.signal, execution) : {
-            result: raw, decision: decide(execution, { result: raw, failed: false }),
+          const bash = !call.script && (value ? call.result(value, execution) : call.failure!(message!));
+          const preview = bash && bash.reviewText !== undefined
+            ? [{ type: 'text' as const, text: bash.reviewText }] : scriptOutput?.preview;
+          const review = preview ? { ...raw, content: preview } : raw;
+          const original = resultText(review);
+          const { result, decision } = finalize ? await finalize(review, controller.signal, execution) : {
+            result: review, decision: decide(execution, { result: review, failed: false }),
           };
           committed = decision;
           charge.observe(result.usage);
@@ -299,7 +276,7 @@ export class ForegroundJobs {
           if (controller.signal.aborted) return;
           const text = resultText(result);
           const changed = decision.processing === 'failed' || text !== original;
-          const display: Output = changed ? { text } : bash || call.result(result as T);
+          const display: Output = changed ? { text } : bash || call.result(result as T, execution);
 
           let log = reservation?.path;
           try {
@@ -415,11 +392,7 @@ export class ForegroundJobs {
     if (tail.truncated && !truncated && !log) {
       // The script's native budget or XML escaping can exceed the notification
       // limit. Save the original before publishing completion if Pi hasn't.
-      const path = jobLogPath(script ? 'codemode' : 'bash');
-      try {
-        await writeFile(path, output, { flag: 'wx', mode: 0o600 });
-        fullOutputPath = path;
-      } catch { /* Report only the final log outcome below. */ }
+      fullOutputPath = (await saveJobLog(script ? 'codemode' : 'bash', output)).fullOutputPath;
     }
     if (!log) {
       display += fullOutputPath ? `\n\nFull output: ${fullOutputPath}` : '\n\nCould not save the full output.';
@@ -436,66 +409,6 @@ export class ForegroundJobs {
     return () => this.completed(id, `<background-result id="${id}" status="${status}"${code}>\n${prefix}${tail.escaped}\n</background-result>`, {
       text: preview, fullOutputPath,
       decision, truncated: truncated || tail.truncated,
-    });
-  }
-
-  async startBash(call: Launch, [input, signal, execute]: BashArguments) {
-    type Capture = Awaited<ReturnType<typeof captureBash>>;
-    let capture: Capture | undefined;
-    const result = await this.run<Capture['result'] | ReturnType<typeof bashReceipt>>({
-      ...call, command: input.command, signal, policy: 'window',
-      async execute(jobSignal, log) {
-        capture = await captureBash(log!, execute, jobSignal);
-        return capture.result;
-      },
-      receipt: (id, started, path) => bashReceipt(id, started, path, false),
-      result(value) {
-        const { details } = value;
-        if ('jobId' in details || !capture) throw new Error('A receipt cannot settle a job');
-        return { truncated: details.truncation.truncated, text: value.content[0].text, label: capture.label, output: capture.body };
-      },
-      failure: message => ({ text: message }),
-    });
-    // Inline results bypass the delivery envelope. Decorate them only here.
-    if (capture && result === capture.result && capture.result.details.truncation.truncated) {
-      result.content[0].text = `${capture.label}\n\n${marker}${capture.body}\nFull output: ${result.details.fullOutputPath}`;
-    }
-    return result;
-  }
-
-  runBash(execute: Execute, ...[toolCallId, params, signal, update, ctx, view, handoff]:
-    [...Parameters<Execute>, view?: (text: string) => string, handoff?: Handoff]) {
-    // Pi throws on timeout. Its last progress snapshot still has the raw
-    // output and the truncation flag, including a line-limited short tail.
-    let last: Result | undefined;
-    return this.run<Result>({
-      toolCallId, command: params.command, signal, view, handoff,
-      execute(jobSignal, _log, capture) {
-        capture?.track(jobSignal);
-        return execute(toolCallId, params, jobSignal, value => {
-          last = value;
-          update?.(value);
-        }, ctx);
-      },
-      receipt(id, started, path) {
-        update = undefined;
-        return bashReceipt(id, started, path, true);
-      },
-      result(result) {
-        const value = result.structuredContent;
-        return {
-          text: result.content.map(block => block.type === 'text' ? block.text : '').join('\n'),
-          truncated: result.details?.truncation?.truncated,
-          output: value && typeof value === 'object' && 'output' in value && typeof value.output === 'string' ? value.output : undefined,
-        };
-      },
-      failure(message) {
-        const block = last?.content[0];
-        return {
-          text: `failed: ${message}`,
-          truncated: last?.details?.truncation?.truncated, output: block?.type === 'text' ? block.text : undefined,
-        };
-      },
     });
   }
 }

@@ -50,11 +50,11 @@ export function useAmbientHookAuthor(state: Snapshot, setError: (message: string
         return accepted;
       });
     }
-    if (!sourceRunId) return startPlanGoal(prompt, { preserveLandingDraft, onRunStarted: notifyHookRunChanges }, "serial", undefined, true).accepted;
+    if (!sourceRunId) return startPlanGoal(prompt, { fromHome: !preserveLandingDraft, onRunStarted: notifyHookRunChanges }, "serial", undefined, true).accepted;
     // Keep the original binding until the separate writer has a durable Run ID.
     return new Promise<boolean>(resolve => {
       const { completion } = startPlanGoal(prompt, {
-        preserveLandingDraft: true, onRunStarted: () => { notifyHookRunChanges(); resolve(true); },
+        onRunStarted: () => { notifyHookRunChanges(); resolve(true); },
       }, "serial", undefined, true);
       void completion.then(() => resolve(false));
     });

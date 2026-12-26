@@ -6,8 +6,8 @@ import { executionResourcePlan } from '../global-extensions.ts';
 import { controlLine } from '../prepared-host.ts';
 import { createBashTimeoutBridge } from '../bash-timeout.ts';
 import { toolObservation } from '../tool-scope.ts';
-import { runPiCli } from '../pi-cli-services.ts';
-import { validateMcpServerConfig, type InlineExtension } from '../pi-compat.ts';
+import { runPiCli, runPiCommandCli } from '../pi-cli-services.ts';
+import { validateMcpServerConfig, writeRawStdout, type ExtensionAPI, type InlineExtension } from '../pi-compat.ts';
 
 function literalValues(entries: { name: string; value: string }[]) {
   // Pi's mcp.json syntax can execute !commands or expand ${VAR}. ACP sends literals.
@@ -25,16 +25,41 @@ function clientServer(server: McpServer) {
   return { name: server.name, config };
 }
 
+// Match Pi's declared tools plus tools reached through Code Mode / tool
+// search. Never export schemas, instructions, server addresses or credentials.
+async function publishTools(pi: ExtensionAPI) {
+  // A short turn can finish before indirect MCP tools have registered.
+  // Don't make a stuck server hold the catalog or a turn indefinitely.
+  const pending = pi.getPendingNamespaces().map(({ ready }) => ready);
+  if (pending.length) {
+    let deadline: ReturnType<typeof setTimeout> | undefined;
+    await Promise.race([Promise.allSettled(pending), new Promise(resolve => { deadline = setTimeout(resolve, 3000); })]);
+    clearTimeout(deadline);
+  }
+  const active = new Set(pi.getActiveTools());
+  const names = pi.getAllTools().filter(({ name, exposure }) =>
+    exposure !== 'hidden' && (active.has(name) || exposure === 'codemode' || exposure === 'deferred')
+  ).map(tool => tool.name);
+  writeRawStdout(`${JSON.stringify({ type: 'pi_n_a2a_tools', names })}\n`);
+}
+
 export async function runAcpWorker(args: string[]) {
   // Consume only the bootstrap frame; Pi owns every subsequent byte. In particular,
   // never put a T3 MCP session bearer in argv, settings.json or mcp.json.
   const line = await controlLine();
   if (line === null) return;
-  const { mcpServers, v2 } = JSON.parse(line) as { mcpServers: McpServer[]; v2: boolean };
+  const { mcpServers, v2, a2a } = JSON.parse(line) as {
+    mcpServers: McpServer[]; v2: boolean; a2a?: 'catalog' | 'turn';
+  };
   const servers = mcpServers.map(clientServer);
   const policy: InlineExtension = {
     name: 'pi-n-acp',
     factory(pi) {
+      if (a2a === 'catalog') {
+        pi.registerCommand('pi-n-a2a-tools', { handler: () => publishTools(pi) });
+      } else if (a2a === 'turn') {
+        pi.on('agent_settled', ({ aborted }) => aborted ? undefined : publishTools(pi));
+      }
       pi.on('session_start', (_event, ctx) => {
         ctx.ui.setStatus('pi-n:acp:policy', 'ready');
         ctx.ui.setStatus('pi-n:acp:rss', String(process.memoryUsage.rss()));
@@ -65,9 +90,11 @@ export async function runAcpWorker(args: string[]) {
   if (servers.length) extensions.push({ name: 'pi-n-acp-mcp', factory(pi) {
     for (const { name, config } of servers) pi.registerMcpServer(name, config);
   } });
-  await runPiCli(args, { async discover(context) {
+  const load: typeof discover = async context => {
     const resources = await discover(context);
     resources.extensionFactories.push(...extensions);
     return resources;
-  } });
+  };
+  if (a2a === 'catalog') return runPiCommandCli(args, load);
+  await runPiCli(args, { discover: load });
 }

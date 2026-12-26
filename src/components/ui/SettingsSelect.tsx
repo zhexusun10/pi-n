@@ -8,6 +8,8 @@ interface Option<T extends string> {
   value: T;
   label: string;
   description?: string;
+  /** Compact secondary text for the closed trigger; the list retains the full description. */
+  valueDetail?: string;
   disabled?: boolean;
 }
 
@@ -30,6 +32,7 @@ export function SettingsSelect<T extends string>({ id, menuClassName, label, val
   const search = useRef({ text: "", time: 0 });
   const pointerMove = useRef(false);
   const selected = options.find(option => option.value === value);
+  const selectedText = selected?.description ? `${selected.label} (${selected.description})` : selected?.label;
   const enabled = options.filter(option => !option.disabled);
   const initial = selected && !selected.disabled ? selected : enabled[0];
   const highlighted = enabled.find(option => option.value === active) ?? initial;
@@ -125,7 +128,9 @@ export function SettingsSelect<T extends string>({ id, menuClassName, label, val
 
   return <>
     <button ref={trigger} type="button" id={id} className="settings-select" role="combobox" value={value}
-      disabled={disabled || !initial} aria-label={label} aria-describedby={`${listId}-value`}
+      disabled={disabled || !initial} aria-label={label}
+      aria-describedby={selected?.valueDetail ? undefined : `${listId}-value`}
+      aria-description={selected?.valueDetail ? selectedText : undefined}
       aria-haspopup="listbox" aria-expanded={open} aria-controls={open ? listId : undefined}
       aria-activedescendant={open ? `${listId}-${activeIndex}` : undefined}
       onKeyDown={onKeyDown} onBlur={() => setActive(null)}
@@ -137,7 +142,8 @@ export function SettingsSelect<T extends string>({ id, menuClassName, label, val
         event.currentTarget.focus({ preventScroll: true });
         setActive(open ? null : initial.value);
       }}>
-      <span id={`${listId}-value`}>{selected?.label}{selected?.description && ` (${selected.description})`}</span>
+      <span id={`${listId}-value`}>{selected?.valueDetail ? selected.label : selectedText}</span>
+      {selected?.valueDetail && <small>{selected.valueDetail}</small>}
       <ChevronDown size={14} aria-hidden="true" />
     </button>
     {open && createPortal(<div ref={list} id={listId} className={`settings-select-menu${menuClassName ? ` ${menuClassName}` : ""}`} role="listbox"

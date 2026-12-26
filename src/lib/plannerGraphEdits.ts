@@ -3,7 +3,7 @@
 
 export interface PlannerNodeEdit {
   id: string;
-  task: string;
+  task?: string;
   isolatedWorkspace?: boolean;
   delete: boolean;
 }
@@ -110,7 +110,8 @@ export function plannerNodeEdits(raw: unknown): PlannerNodeEdit[] {
     const id = asId(item.id);
     if (!id) continue;
     const isolatedWorkspace = asBoolean(item.isolatedWorkspace);
-    edits.push({ id, task: asText(item.task) ?? "", delete: asBoolean(item.delete) ?? false,
+    const task = asText(item.task);
+    edits.push({ id, ...(task !== undefined && { task }), delete: asBoolean(item.delete) ?? false,
       ...(isolatedWorkspace !== undefined && { isolatedWorkspace }) });
   }
   return edits;

@@ -30,7 +30,7 @@ import { TranscriptItem } from "../types";
 import { codeModeActivity, hasCallIssue } from "../services/codeModeGroups";
 import { formatToolDuration } from "../utils/toolTiming";
 import { copyTextToClipboard } from "../services/externalLink";
-import { toolResultTruncated, truncateToolText } from "../services/toolOutput";
+import { toolOutputForCopy, toolResultTruncated, truncateToolText } from "../services/toolOutput";
 import { isExecutingBackgroundBash } from "../services/transcriptSettle";
 import { syncOverscrollContainment } from "../services/transcriptScroll";
 import { observeElementResize } from "../services/sharedResizeObserver";
@@ -142,6 +142,32 @@ function CodeModeSteps({ id, calls, total, ...controls }:
       <ChevronDown size={13} aria-hidden="true" />{t("显示更多调用（剩余 {0} 次）", remaining)}
     </button>}
   </section>;
+}
+
+// Replacing a text node's entire value clears the browser's selection. Tool
+// deltas can also rewrite the closing quotes/braces of partially generated JSON.
+function ToolCode({ className, children: text }: { className: string; children: string }) {
+  const ref = useRef<HTMLPreElement>(null);
+  useLayoutEffect(() => {
+    const pre = ref.current!;
+    const node = pre.firstChild;
+    if (!(node instanceof Text)) {
+      pre.textContent = text;
+      return;
+    }
+    const before = node.data;
+    if (before === text) return;
+    const selection = pre.ownerDocument.getSelection();
+    if (selection?.anchorNode !== node && selection?.focusNode !== node) {
+      node.data = text;
+      return;
+    }
+    let start = 0;
+    const limit = Math.min(before.length, text.length);
+    while (start < limit && before[start] === text[start]) start++;
+    node.replaceData(start, before.length - start, text.slice(start));
+  }, [text]);
+  return <pre ref={ref} className={className}>{typeof document === "undefined" ? text : null}</pre>;
 }
 
 function scriptPurpose(script?: string) {
@@ -351,7 +377,8 @@ export const ToolCallCard: React.FC<ToolCallCardProps> = React.memo(
 
     const handleCopy = (e: React.MouseEvent) => {
       e.stopPropagation();
-      const textToCopy = resultText || (argsText.text || truncateToolText(script ?? JSON.stringify(args, null, 2)).text);
+      const textToCopy = toolOutputForCopy(toolName, resultText) || argsText.text ||
+        truncateToolText(script ?? JSON.stringify(args, null, 2)).text;
       if (!textToCopy) return;
       void copyTextToClipboard(textToCopy).then((ok) => {
         if (!ok || !mountedRef.current) return;
@@ -456,7 +483,7 @@ export const ToolCallCard: React.FC<ToolCallCardProps> = React.memo(
               {status === "success" && !isError && hasWarning && (
                 <span className="tool-status warning">
                   <AlertTriangle size={13} />
-                  <span>{t("包含警告/错误")}</span>
+                  <span>{toolName === "codemode" ? t("包含错误") : t("包含警告/错误")}</span>
                 </span>
               )}
               {isError && (
@@ -498,16 +525,14 @@ export const ToolCallCard: React.FC<ToolCallCardProps> = React.memo(
               {command && (
                 <div className="tool-command-section">
                   <div className="section-label">{t("命令 (Command)")}</div>
-                  <pre className="tool-command-code">{command}</pre>
+                  <ToolCode className="tool-command-code">{command}</ToolCode>
                 </div>
               )}
 
               {Object.keys(args).length > 0 && (
                 <div className="tool-args-section">
                   <div className="section-label">{script !== undefined ? "JavaScript" : t("参数 (Arguments)")}</div>
-                  <pre className="tool-args-code">
-                    {argsText.text}
-                  </pre>
+                  <ToolCode className="tool-args-code">{argsText.text}</ToolCode>
                 </div>
               )}
 
@@ -534,9 +559,9 @@ export const ToolCallCard: React.FC<ToolCallCardProps> = React.memo(
                   </div>
                   {item.readImage && <ReadImagePreview image={item.readImage} path={path} />}
                   {(!item.readImage || resultText.trim()) && (
-                    <pre className={`tool-result-code ${isError ? "error" : ""}`}>
+                    <ToolCode className={`tool-result-code ${isError ? "error" : ""}`}>
                       {resultText.trim() || t("(无文本输出)")}
-                    </pre>
+                    </ToolCode>
                   )}
                 </div>
               )}

@@ -1,31 +1,33 @@
 // Per-session RPC job ownership, detached deliveries and quiet stops.
 import { bindRpcJobs } from './session-owner.ts';
-import { AsyncLocalStorage } from 'node:async_hooks';
-import { writeRawStdout, type AgentSession, type ExtensionAPI, type ExtensionContext } from './pi-compat.ts';
+import type { AgentSession, ExtensionAPI, ExtensionContext } from './pi-compat.ts';
 import { appendToolUsage } from './tool-usage.ts';
 import { ForegroundJobs } from './foreground-jobs.ts';
-import type { BashArguments } from './bash-capture.ts';
-import { bindSteerTools, type Handoff, type SteerExecution } from './steer-tools.ts';
+import { bindSteerTools, type SteerExecution } from './steer-tools.ts';
 import { jobResult, type Job, type JobEnd, type JobIdentity } from './job-events.ts';
 
-type SessionJobRegistry = Readonly<Pick<SessionJobs, 'bind' | 'rpc' | 'claim' | 'foreground' | 'launchBash' | 'isCodemode' | 'list' | 'stop' | 'shutdown'>>;
+type SessionJobRegistry = Readonly<Pick<SessionJobs, 'bind' | 'rpc' | 'admit' | 'foreground' | 'isCodemode' | 'list' | 'stop' | 'shutdown'>>;
 
 export interface SessionJobBridge {
   readonly allowBackground: boolean;
   jobs?: SessionJobRegistry;
+  setCodeMode?: (active: boolean) => void;
   reset(): void;
 }
 
 type Command = Parameters<ExtensionAPI['registerCommand']>[1];
 
-export function startScriptJobs(pi: ExtensionAPI, bridge: SessionJobBridge, ctx: ExtensionContext) {
-  // A host can bind the same session again without shutting it down. Retain
-  // live stop handles and the original admission hook.
-  if (bridge.jobs) return bridge.jobs.bind(ctx);
-  const jobs = new SessionJobs(pi, writeRawStdout);
+// Both adapters use the same lifetime. Rebinding the UI must retain the
+// original admission hook and all stop handles until this runner shuts down.
+export function mountSessionJobs(pi: ExtensionAPI, bridge: SessionJobBridge, write: (frame: string) => void) {
+  if (bridge.jobs) return bridge.jobs;
+  const jobs = new SessionJobs(pi, write);
   bridge.jobs = jobs;
-  jobs.bind(ctx);
-  pi.on('session_shutdown', () => jobs.shutdown());
+  pi.on('session_shutdown', async () => {
+    try { await jobs.shutdown(); }
+    finally { if (bridge.jobs === jobs) bridge.reset(); }
+  });
+  return jobs;
 }
 
 export function backgroundCommand(bridge: SessionJobBridge, bash?: {
@@ -50,12 +52,12 @@ export function backgroundCommand(bridge: SessionJobBridge, bash?: {
       const input = args.trim().toLowerCase();
       const current = bash?.current();
       if (!input) {
-        const list = jobs?.list();
+        const list = jobs?.foreground.list().join('\n');
         if (bash && current !== undefined) {
           const status = `Background jobs: ${current ? 'on' : 'off'} (this session), ${bash.next() ? 'on' : 'off'} (new sessions)`;
-          return ctx.ui.notify(`${status}\n${list ?? 'No running background bash jobs.'}`, 'info');
+          return ctx.ui.notify(`${status}\n${list || 'No running background bash jobs.'}`, 'info');
         }
-        return ctx.ui.notify(!list || list.startsWith('No running') ? 'No running background jobs.' : list, 'info');
+        return ctx.ui.notify(list || 'No running background jobs.', 'info');
       }
       if (bash && current !== undefined && (input === 'on' || input === 'off')) return bash.set(input === 'on', ctx);
       const id = /^stop\s+(\S+)$/.exec(input)?.[1];
@@ -69,13 +71,11 @@ export function backgroundCommand(bridge: SessionJobBridge, bash?: {
 
 type Registry = ExtensionContext['modelRegistry'];
 type JobExecution = SteerExecution & { readonly accepting: boolean; applies(): boolean; retain(): () => void };
-type Call = { toolCallId: string; view?: (text: string) => string; handoff?: Handoff };
 
-// Pi owns launch receipts and agent notifications. Emit just one final
+// The scheduler issues receipts; Pi delivers agent notifications. Emit just one final
 // display result per background call, before releasing the RPC lease.
 export class SessionJobs {
   private readonly write: (frame: string) => void;
-  private readonly validTimeout?: (seconds: number) => boolean;
   private readonly api: ExtensionAPI;
   private settled?: PromiseWithResolvers<void>;
   // The bridge is a real JS object, not just its TypeScript Pick. Keep
@@ -91,7 +91,6 @@ export class SessionJobs {
     unsubscribe(): void;
   };
   private readonly pending = new Map<string, Job>();
-  private readonly launches = new AsyncLocalStorage<Call>();
   private deliveries = 0;
   private disposed = false;
   private rpcMode = false;
@@ -104,9 +103,8 @@ export class SessionJobs {
     return this.#binding?.applies() ?? this.rpcMode;
   }
 
-  constructor(pi: ExtensionAPI, write: (frame: string) => void, validTimeout?: (seconds: number) => boolean) {
+  constructor(pi: ExtensionAPI, write: (frame: string) => void) {
     this.write = write;
-    this.validTimeout = validTimeout;
     this.api = pi;
     this.foreground = new ForegroundJobs((id, { toolCallId, view, script, handoff, progress }, started) => {
       // Only a prepared RPC dispatch has an alias. Never look it up again
@@ -216,13 +214,16 @@ export class SessionJobs {
     if (this.rpcMode && !this.#binding) bindRpcJobs(ctx, this);
   }
 
-  private owns(registry: Registry) {
-    return !!this.#binding && this.#binding.registry === registry && this.#binding.applies();
-  }
-
-  // Only the admitting runner's top-level executor may claim this slot.
-  claim(registry: Registry, name: 'bash' | 'codemode', id: string) {
-    if (this.owns(registry)) return this.#binding?.tools.claim(name, id);
+  // An RPC wait belongs to a prepared model dispatch, never just to a tool
+  // name or provider ID. Only an explicit non-RPC launch can skip that slot.
+  admit(ctx: ExtensionContext, name: 'bash' | 'codemode', id: string, explicit: boolean) {
+    const rpc = this.rpc;
+    const owner = rpc && this.#binding?.registry === ctx?.modelRegistry ? this.#binding : undefined;
+    const handoff = owner?.tools.claim(name, id);
+    if (handoff || (explicit && !rpc && ctx?.mode !== 'rpc')) {
+      return { kind: 'job' as const, foreground: this.foreground, handoff };
+    }
+    return { kind: 'inline' as const, foreign: !owner && (rpc || ctx?.mode === 'rpc') };
   }
 
   private async stopRpcJobs() {
@@ -302,7 +303,6 @@ export class SessionJobs {
     const release = this.#binding && (this.rpcJobs > 0 || this.deliveries > 0);
     this.detach();
     await this.foreground.shutdown();
-    this.launches.disable();
     // The execution owner suppresses delivery on shutdown. Close display calls
     // after child cleanup and before releasing the RPC lease.
     for (const id of this.pending.keys()) this.finish(id, { kind: 'stopped' });
@@ -311,27 +311,8 @@ export class SessionJobs {
     this.releaseJobs();
   }
 
-  // The plugin omits the tool call ID when it calls start. Carry a launch
-  // only through this registry's own invocation of the plugin.
-  launchBash<T>(registry: Registry, call: Call, execute: () => T): T {
-    if (this.rpc) {
-      if (!this.owns(registry)) throw new Error('Background Bash requires the owning RPC session.');
-      if (!call.handoff) throw new Error('Background Bash requires a pending model call.');
-    }
-    return this.launches.run(call, execute);
-  }
-
-  async start(...args: BashArguments) {
-    if (!this.validTimeout) throw new Error('Background Bash is disabled for this session.');
-    if (args[0].timeout !== undefined && !this.validTimeout(args[0].timeout)) throw new Error('Invalid timeout');
-    const call = this.launches.getStore();
-    if (!call) throw new Error('Background Bash requires its original tool call.');
-    return this.foreground.startBash(call, args);
-  }
-
   list() {
-    const jobs = this.foreground.list();
-    return jobs.length ? jobs.join('\n') : this.validTimeout ? 'No running background bash jobs.' : 'No running background jobs.';
+    return this.foreground.list().join('\n') || 'No running background jobs.';
   }
 
   // Stop (including shutdown/reload) and completion are mutually

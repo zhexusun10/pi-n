@@ -84,6 +84,7 @@ We deeply respect Pi's discipline in keeping its core minimal—**and that is ex
 - **Five plugins enabled by default** — `pi-trim` trims the system prompt, `pi-simple-timeout` and `pi-continuity` handle command timeouts and interrupted turns, and `pi-better-web-search` adds web search. Use `/goal` to engage the completion loop in `pi-goal-rail`.
 - **Native workbench out of the box** — macOS and Windows installers include the Rust backend, Pi, private Node.js `22.19.0`, and on-demand portable Git. Builds from the current source pin Pi `1.11.0`; published installers use the Pi version pinned for their release. Keep using Pi's OAuth/API keys, `models.json`, MCP, Skills, and extensions. Linux has a prebuilt browser bundle.
 - **[Remote coding with T3 Code](docs/t3-code.md)** — Set up Piⁿ as an **ACP v1 / v2 Preview** provider on your T3 Code server to use **Direct** and **Compile** from another device, even with the Piⁿ workbench closed.
+- **[A2A in both directions](docs/a2a.md)** — Delegate to configured agents from Direct, Planner or graph nodes, or start an authenticated A2A 1.0 server backed by Piⁿ Direct or Compile. Direct publishes available tool names and lets bearer holders use those tools. Off by default; turn on **Settings → Integrations → Enable A2A access** for setup.
 - **Calm when reading, surgical when inspecting** — Toggle between full tool/reasoning/diff inspection and a quiet one-line minimalist summary in one click, paired with a docked native terminal, swipeable chart decks, and mid-flight steering.
 - **Scale cleanly to `n` Pis (`Compile` mode)** — When work splits into independent tracks (schema, API, UI, workers, tests), compile your goal into a **deterministic** Rust execution graph—**no more lost in translation**, **no Supervisor in the execution loop**, just real Git workspace handoffs.
 - **[Ambient Hook (experimental)](#ambient-hook-experimental)** — Pi can work as an **ambient agent**, not just a coding agent. **It listens in the background and responds to events.** Connect your everyday tools through listener scripts, and Pi can decide what to do when something changes and whether it’s worth interrupting you.
@@ -120,7 +121,15 @@ Designed for all-day engineering, Pi<sup>n</sup> lets **deep execution inspectio
 
 ### Code Mode
 
-The model can [chain tool calls](docs/user-guide.md#code-mode) using JavaScript. In Direct and Planner, steering moves a running script to the background only if it runs longer than 500 ms. Use `/bg` to list jobs or `/bg stop <id>` to stop one.
+The model can [chain tool calls](docs/user-guide.md#code-mode) using JavaScript.
+
+In model execution traces, we saw the model spend several turns calling `api()` to look up a tool even when the prompt already included its full definition. We traced this behavior to an ambiguity in Pi’s prompt: `Before first use` made the lookup sound mandatory. Pi<sup>n</sup> replaces it with `To discover tools` to clarify that the model can skip the lookup for tools it already knows.
+
+Pi<sup>n</sup> adds support for running Code Mode scripts in the background, which Pi doesn’t offer by default.
+
+When you use Steer to add instructions, scripts that run for more than 500 ms move to the background. As in Codex, the model can act on your new instructions while the script keeps running.
+
+Use `/bg` to list jobs or `/bg stop <id>` to stop one.
 
 <p align="center">
   <picture>
@@ -205,7 +214,7 @@ Outside Code Mode, when `pi-simple-timeout` is enabled, foreground and backgroun
 | **[`pi-continuity`](https://github.com/zhexusun10/pi-continuity)** | On | Output-limit truncations, dropped streams, and transient errors fail turns with no clean recovery | Resumes output-cap truncations, dropped streams, retry cooldowns, quota polling, empty replies, and dangling tool tails cleanly via Pi's public session boundaries—zero synthetic `"Continue"` prompts. |
 | **[`pi-goal-rail`](https://github.com/zhexusun10/pi-goal-rail)** | On | The agent can stop before verifying the result | `/goal <task>` rechecks the original requirements after the first completion claim. The loop stops after two consecutive confirmations or six rounds by default. Available in Direct and the Compile Planner. |
 | **[`pi-simple-timeout`](https://github.com/zhexusun10/pi-timeout)** | On | Models that omit timeouts can hang test suites or shell commands indefinitely | Foreground `bash` commands default to **120s**. Use `/timeout` to change the current session and the default for new sessions. Outside Code Mode, Direct and Planner support background Bash jobs. Use `/bg` to list them, `/bg stop <id>` to stop one, or `/bg on` and `/bg off` to change the default for new sessions. |
-| **[`pi-better-web-search`](https://github.com/zhexusun10/pi-better-web-search)** | On | Ships with no `web_search` tool for live docs, RFCs, or API lookups | Unified `web_search` + URL fetching across **Parallel, Octen, Keenable, Exa, Perplexity, and DeepSeek**. Parallel and Octen use dedicated schemas without cross-provider fallback; other routes fall back automatically. Open **Settings → Extensions → Configure** to manage keys, choose one preferred provider for search and fetch, or enable the free public endpoint in the Keenable row. |
+| **[`pi-better-web-search`](https://github.com/zhexusun10/pi-better-web-search)** | On | Ships with no `web_search` tool for live docs, RFCs, or API lookups | Unified `web_search` + URL fetching across **Parallel, Octen, Keenable, Exa, Perplexity, and DeepSeek**. Parallel and Octen use dedicated schemas without cross-provider fallback; other routes fall back automatically. Keenable’s free public endpoint is on by default. Queries and URLs sent there may be public. Open **Settings → Extensions → Configure** to turn it off in the Keenable row, manage keys, or choose a preferred provider for search and fetch. |
 | **`pi-n-fast`** | Off | Switch OpenAI service tiers per conversation | For supported OpenAI models, including those accessed through Codex, click the lightning bolt beside the model name or use `/fast` and `/ultra` to switch tiers. **Global** starts new sessions in Fast. |
 
 > **100% Pi ecosystem compatible:** Auto-discovers `~/.pi/agent` extensions (opt-in in Settings), supports Pi's built-in **MCP** client (`mcp.json` / `.pi/mcp.json`, managed via `/mcp`), loads workspace and global **Skills** (`/skill:...`), and stays synced with `~/.pi/agent/models.json`.

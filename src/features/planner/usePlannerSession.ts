@@ -4,6 +4,7 @@ import { useStartupPlannerRecovery } from "../../hooks/useStartupPlannerRecovery
 import { graphWorkState } from "../../lib/runPhase";
 import { deduceRouteType } from "../../services/executionRoute";
 import { useCompileModeHidden } from "../../services/displayPreferences";
+import { directStopTarget } from "../../services/runControls";
 import { initialPlannerStream, stopPlannerStream } from "../../services/plannerStream";
 import { createPlanningRecovery, resolvePlannerQueue } from "../../services/planningRecovery";
 import type { PlanMode, PlanRouteType, PlanningSummary, Snapshot } from "../../types";
@@ -137,6 +138,7 @@ export function usePlannerSession(state: Snapshot, inputs: PlannerInputs, isInit
       ? pendingStarts.current.get(runId) : undefined;
     const direct = (start?.mode ?? routeType) === "serial";
     const stoppingPlanner = !targetNode && !direct;
+    const stopTarget = targetNode ? { node: targetNode, executionId } : directStopTarget(state);
     let planningId: string | undefined;
     if (start) {
       if (start.stopping) return;
@@ -160,8 +162,7 @@ export function usePlannerSession(state: Snapshot, inputs: PlannerInputs, isInit
         }
         stoppedSnapshot = await conversation.control("stop_planner", { runId, planningId });
       } else {
-        stoppedSnapshot = await conversation.control("stop", { runId, node: targetNode,
-          executionId: targetNode ? executionId : state.executions.find(e => e.status === "running")?.id });
+        stoppedSnapshot = await conversation.control("stop", { runId, ...stopTarget });
       }
       // Keep the stream attached if the service rejects a stale Stop.
       if (turn && controller && attached.current === controller && planningRecovery.current(turn)) {

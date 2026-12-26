@@ -59,6 +59,7 @@ interface GraphWorkbenchProps extends MessageActions, SteerActions, WorkbenchCon
   streamingPlanner?: boolean;
   recoveredPlanning?: PlanningSummary | null;
   onContinuePlanner?: () => boolean | void | Promise<boolean | void>;
+  retryDirectApproval?: () => Promise<boolean>;
   revertedPlannerSteerIds?: ReadonlySet<string>;
   onRequestConfirmation: (config: ConfirmModalState) => void;
   followUpQueue?: Array<{ id: string; text: string; node?: string; timestamp: number }>;
@@ -126,7 +127,8 @@ export const GraphWorkbench: React.FC<GraphWorkbenchProps> = React.memo(function
   });
   const { selectedNode, selectedMerger, attempts, isUnrunNode } = node;
   const selectGraphNode = useStableCallback((id: string) => editor.select(id, cardIds));
-  const serial = useSerialConversation({ ...projection, routeType, cardsCollapsed, allExecutions, isPlanning });
+  const serial = useSerialConversation({ ...projection, routeType, cardsCollapsed, allExecutions, isPlanning,
+    retryDirectApproval: props.retryDirectApproval });
   const deferOlderNodeAttempts = useMemo(() => shouldDeferOlderExecutions(attempts, cardsCollapsed), [attempts, cardsCollapsed]);
   const showExecutionRecords = attempts.length > 1 || (node.waitingForNodeExecution && attempts.length > 0);
 

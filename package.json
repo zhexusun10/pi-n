@@ -19,6 +19,8 @@
     "pi:adopt": "node scripts/adopt-pi.mjs",
     "pi": "node engine/entrypoint.mjs",
     "acp": "node engine/entrypoint.mjs acp",
+    "a2a": "node engine/entrypoint.mjs a2a",
+    "test:a2a": "node --test scripts/a2a.test.mjs",
     "t3:config": "node engine/entrypoint.mjs acp --t3-config",
     "test:acp": "node --test scripts/acp.test.mjs",
     "test:acp-compile": "node scripts/test.mjs acp-compile",
@@ -73,6 +75,7 @@
     "api:check": "node scripts/cargo.mjs run --manifest-path backend/Cargo.toml --example export_api -- --check"
   },
   "dependencies": {
+    "@a2a-js/sdk": "1.3.0",
     "@agentclientprotocol/sdk": "2.15.0",
     "@earendil-works/pi-ai": "1.11.0",
     "@earendil-works/pi-coding-agent": "1.11.0",

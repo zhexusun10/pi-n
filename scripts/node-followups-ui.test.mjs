@@ -498,6 +498,11 @@ async function holdImageRead(page) {
   });
   const preview = page.locator('.prompt-box-preview-img[alt="proof.gif"]');
   await preview.waitFor();
+  await holdConversion(page);
+  return preview;
+}
+
+async function holdConversion(page) {
   // Pause real conversion before onSubmit, not a mock of the send handler.
   await page.evaluate(() => {
     const read = FileReader.prototype.readAsDataURL, uuid = crypto.randomUUID.bind(crypto);
@@ -514,13 +519,57 @@ async function holdImageRead(page) {
       });
     };
   });
-  return preview;
 }
 
 function watchAttempts(page, current) {
   return page.route("**/api/snapshot_if_changed", route =>
     route.fulfill({ json: { result: { version: String(current.events.length), snapshot: current } } }));
 }
+
+test("an image edit cannot resume a later pause observed during conversion", { timeout: 35_000 }, async t => {
+  const { current, page, open, event, controls, errors } = await stopFixture(t, { direct: true });
+  const [first] = current.executions;
+  Object.assign(first, { status: "completed", completedAt: 2, after: "" });
+  current.nodes.task.status = "completed";
+  current.phase = "completed";
+  event("finished", { execution_id: first.id, head: "" });
+  const seen = event("settled").sequence;
+  await watchAttempts(page, current);
+  await page.route("**/api/edit_node", async route => {
+    const edit = route.request().postDataJSON();
+    event("conversation_edited", { target: "task", nodes: ["task"], first_turn: true,
+      instruction: edit.instruction, from_execution_id: first.id, images: edit.images });
+    await route.fulfill({ json: { result: current } });
+  });
+  await open();
+  await page.locator(".chat-user-message-card-wrapper").first().hover();
+  await page.locator(".chat-message-edit-btn").first().click();
+  const editor = page.locator(".chat-bubble-edit-textarea");
+  await editor.fill("Edit with an image");
+  await editor.evaluate((element, image) => {
+    const clipboardData = new DataTransfer();
+    clipboardData.items.add(new File([Uint8Array.from(atob(image.data), c => c.charCodeAt(0))],
+      image.name, { type: image.mimeType }));
+    element.dispatchEvent(new ClipboardEvent("paste", { clipboardData, bubbles: true, cancelable: true }));
+  }, proof);
+  await holdConversion(page);
+  await editor.press("Enter");
+  await page.waitForFunction(() => !!window.convert);
+
+  // Another turn was queued and then paused before the edit reached the server.
+  Object.assign(current, { paused: true, phase: "paused", canResume: true });
+  Object.assign(current.nodes.task, { status: "dirty", canResume: true });
+  event("invalidated", { nodes: ["task"], target: "task", human: true, instruction: "Another turn" });
+  event("paused", { paused: true });
+  await page.getByRole("button", { name: "Continue this agent (without adding a message)" }).waitFor();
+  await page.evaluate(() => window.convert());
+  await waitFor(() => controls.length === 1);
+  assert.equal(controls[0].body.action, "resume_after_intervention");
+  assert.equal(controls[0].body.recoverySequence, seen);
+  await controls[0].route.fulfill({ status: 409, json: { error: "Recovery target changed" } });
+  await page.getByRole("button", { name: "Retry resuming execution" }).waitFor();
+  assert.deepEqual(errors, []);
+});
 
 test("navigation retires conversion before the retained Home composer can launch a turn", { timeout: 30_000 }, async t => {
   const { current, page, open, composer, controls, errors } = await stopFixture(t, { direct: true });

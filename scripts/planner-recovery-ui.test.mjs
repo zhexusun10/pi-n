@@ -17,7 +17,7 @@ for (const approved of [false, true]) {
       originalGoal: "", graph: { nodes: [], edges: [] }, nodes: {} };
     const info = { path: "/a", name: "Alpha", branch: "main", head: "", clean: true };
     const gate = deferred();
-    let requested = false, polls = 0, saved, approval;
+    let requested = false, polls = 0, saved, approval, rejection;
     const errors = [];
     const context = await ui.browser.newContext({ viewport: { width: 1280, height: 900 }, locale: "en-US", reducedMotion: "reduce" });
     await context.addInitScript(() => {
@@ -51,14 +51,28 @@ for (const approved of [false, true]) {
         case "pi_extensions": result = { globalDirectory: "mock", extensions: [] }; break;
         case "save_graph":
           saved = body;
+          if (body.draftSequence !== (draft.events.at(-1)?.sequence ?? 0)) {
+            const message = "Graph changed while editing; reopen the editor and review the current draft";
+            await route.fulfill({ status: 409, json: { error: message, errorInfo: { code: "CONFLICT", message, retryable: false, requestId: "stale-editor" } } });
+            return;
+          }
           draft.graph = body.graph;
           draft.events = [{ type: "draft_edited", sequence: 42, timestamp: 12 }];
           result = draft;
           break;
         case "control":
+          if (body.action === "reject") {
+            rejection = body;
+            // Another editor wins the race after Reject was clicked.
+            draft.graph = { ...draft.graph, nodes: [{ ...draft.graph.nodes[0], task: "Newer proposal" }] };
+            draft.events.push({ type: "draft_edited", sequence: 44, timestamp: 14 });
+            const message = "The plan changed; reload and review the current draft";
+            await route.fulfill({ status: 409, json: { error: message, errorInfo: { code: "CONFLICT", message, retryable: false, requestId: "stale-reject" } } });
+            return;
+          }
           approval = body;
           if (body.draftSequence !== draft.events.at(-1).sequence) {
-            const message = "The plan changed; reload and review it before approving";
+            const message = "The plan changed; reload and review the current draft";
             await route.fulfill({ status: 409, json: { error: message, errorInfo: { code: "CONFLICT", message, retryable: false, requestId: "stale" } } });
             return;
           }
@@ -112,11 +126,25 @@ for (const approved of [false, true]) {
         await bottom.getByRole("button", { name: "Approve", exact: true }).click();
         await page.getByRole("button", { name: "Adjust plan" }).click();
         const editor = page.getByRole("textbox", { name: "Graph JSON" });
-        await editor.fill((await editor.inputValue()).replace("Draft task", "Adjusted task"));
+        await editor.fill((await editor.inputValue()).replace("Draft task", "My unsaved text"));
         const save = page.getByRole("button", { name: "Validate and apply" });
         assert.equal(await save.isEnabled(), true);
+        // A different client publishes a new revision while this editor is open.
+        draft.graph = { ...draft.graph, nodes: [{ ...draft.graph.nodes[0], task: "Other editor" }] };
+        draft.events = [{ type: "draft_edited", sequence: 41, timestamp: 11 }];
+        await page.locator('[data-node-id="task"] p').filter({ hasText: "Other editor" }).waitFor();
         await save.click();
         await waitFor(() => !!saved);
+        assert.equal(saved.draftSequence, 0);
+        await page.locator(".floating-error-text").filter({ hasText: "Graph changed while editing" }).waitFor();
+        assert.match(await editor.inputValue(), /My unsaved text/);
+        await page.keyboard.press("Escape");
+        await editor.waitFor({ state: "hidden" });
+        await page.getByRole("button", { name: "Edit Graph IR" }).click();
+        assert.match(await editor.inputValue(), /Other editor/);
+        await editor.fill((await editor.inputValue()).replace("Other editor", "Adjusted task"));
+        await save.click();
+        await waitFor(() => saved?.draftSequence === 41);
         assert.equal(saved.runId, draft.runId);
         assert.equal(saved.graph.nodes[0].task, "Adjusted task");
         await page.locator('[data-node-id="task"]').click();
@@ -136,9 +164,14 @@ for (const approved of [false, true]) {
         assert.equal(approval.runId, draft.runId);
         assert.equal(approval.draftSequence, 42);
         await confirm.waitFor({ state: "hidden" });
+        await bottom.getByRole("button", { name: "Reject", exact: true }).click();
+        await waitFor(() => !!rejection);
+        assert.equal(rejection.runId, draft.runId);
+        assert.equal(rejection.draftSequence, 43);
+        await page.locator(".node-task-content").getByText("Newer proposal", { exact: true }).waitFor();
         await bottom.getByRole("button", { name: "Approve", exact: true }).click();
         await confirm.click();
-        await waitFor(() => approval.draftSequence === 43);
+        await waitFor(() => approval.draftSequence === 44);
       } else await page.locator(".workbench.historical-settled").waitFor();
       assert.deepEqual(errors, []);
     } finally { gate.resolve(); await context.close(); }

@@ -12,8 +12,9 @@ export function roleModelFields(config: Config, catalog?: ProviderCatalog) {
   const isHidden = (key: string) => catalog?.hiddenModels?.includes(key) || catalog?.models.some(model => `${model.provider}/${model.id}` === key && model.hidden);
   const available = availableCatalogModels(catalog).map(item => {
     const value = `${item.provider}/${item.id}`;
-    return { value, label: item.name || item.id, description: value };
+    return { value, label: item.name || item.id, description: value, valueDetail: item.provider };
   });
+  const nodeDefault = available.find(item => item.value === draft.model);
   const fields = modelRoles.map(role => {
     const model = draft.roleModels?.[role.id]?.model ?? (role.id === "nodeAgent" ? draft.model : "");
     const missing = model && !available.some(item => item.value === model);
@@ -27,7 +28,9 @@ export function roleModelFields(config: Config, catalog?: ProviderCatalog) {
         value: model,
         disabled: !available.length,
         options: [
-          { value: "", label: role.id === "nodeAgent" ? t("请选择可用模型") : t("使用 Node 默认模型") },
+          role.id === "nodeAgent"
+            ? { value: "", label: t("请选择可用模型") }
+            : { value: "", label: t("使用 Node 默认模型"), valueDetail: nodeDefault?.label, description: nodeDefault?.label },
           ...(missing ? [{ value: model, disabled: true, label: isHidden(model) ? t("当前已选模型已隐藏")
             : `${catalog ? t("已选模型不可用：") : t("当前模型：")}${model}` }] : []),
           ...available,
@@ -58,7 +61,7 @@ export function RoleModelSettings({ config, setConfig, catalog, envOverrides = {
   const displayModel = (key: string) => isHidden(key) ? t("当前已选模型已隐藏") : key;
 
   return (
-    <div className="role-model-settings" aria-busy={!catalog && busy}>
+    <div className="role-model-settings settings-group-surface" aria-busy={!catalog && busy}>
       <AnimatePresence>
         {scopedModelsOpen && <LazyScopedModelsModal key="scoped-models-modal" onClose={() => setScopedModelsOpen(false)} />}
       </AnimatePresence>
@@ -73,8 +76,10 @@ export function RoleModelSettings({ config, setConfig, catalog, envOverrides = {
         const unavailable = !!catalog && !!effective.model && !hidden && !available.some(item => item.value === effective.model);
         return (
           <section className="role-model-group" key={role.id} aria-label={t("{0} 模型配置", role.label)}>
-            <h5>{role.label}</h5>
-            <p>{role.description}</p>
+            <div className="role-model-heading">
+              <h5>{role.label}</h5>
+              <p>{role.description}</p>
+            </div>
             <div className="form-grid">
               <label className="form-field">
                 <span>{t("模型")}</span>
@@ -106,7 +111,12 @@ export function RoleModelSettings({ config, setConfig, catalog, envOverrides = {
           </section>
         );
       })}
-      <button type="button" className="secondary scoped-models-button" disabled={busy} onClick={() => setScopedModelsOpen(true)}>{t("管理可见模型")}</button>
+      <div className="role-model-footer">
+        {catalog && <span>{t("已显示 {0} 个模型", available.length)}</span>}
+        <button type="button" className="secondary scoped-models-button" disabled={busy} onClick={() => setScopedModelsOpen(true)}>
+          {t("管理可见模型")}
+        </button>
+      </div>
     </div>
   );
 }

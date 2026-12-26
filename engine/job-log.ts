@@ -1,12 +1,25 @@
 import { randomBytes } from 'node:crypto';
 import { closeSync, constants, fstatSync, lstatSync, openSync, type BigIntStats } from 'node:fs';
-import { copyFile, link, lstat, open, rename, unlink } from 'node:fs/promises';
+import { copyFile, link, lstat, open, rename, unlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
-import { join as outputPath } from './bash-output-path.mjs';
+import { jobLogDirectory } from './bash-output-path.mjs';
+import type { AgentToolResult } from './pi-compat.ts';
 
 export function jobLogPath(tool: 'bash' | 'codemode', id = randomBytes(8).toString('hex')) {
-  return outputPath(tmpdir(), `pi-${tool}-${id}.log`);
+  return join(jobLogDirectory(), `pi-${tool}-${id}.log`);
+}
+
+// Use the same location and permissions for a foreground preview overflow
+// and for a notification that needs a log only after XML escaping.
+export async function saveJobLog(tool: 'bash' | 'codemode', text: string) {
+  const path = jobLogPath(tool);
+  try {
+    await writeFile(path, text, { flag: 'wx', mode: 0o600 });
+    return { fullOutputPath: path };
+  } catch (error) {
+    return { fullOutputError: error instanceof Error ? error.message : String(error) };
+  }
 }
 
 type LogIdentity = Pick<BigIntStats, 'dev' | 'ino'>;
@@ -102,7 +115,7 @@ export async function replaceLog(target: TrackedLog, text: string | Buffer) {
 
 // Only the original Code Mode result can nominate Pi's temporary spill.
 // Neither the filtered details nor a path parsed from script output suffices.
-export function scriptSpill(details: unknown, text: string, jobPath: string) {
+export function scriptSpill({ details, content }: AgentToolResult<unknown>, jobPath: string) {
   const path = (details as { fullOutputPath?: unknown } | undefined)?.fullOutputPath;
   if (typeof path !== 'string' || path === jobPath) return;
   const name = basename(path);
@@ -112,7 +125,13 @@ export function scriptSpill(details: unknown, text: string, jobPath: string) {
     if (path !== join(dirname(jobPath), name)) return;
   } else if (!/^pi-codemode-[a-f0-9]{16}\.txt$/.test(name) || path !== join(tmpdir(), name)) return;
   const footer = `\n\n[Full output: ${path} (read with offset/limit)]`;
-  if (text.includes(footer)) return { ...trackLog(path), footer };
+  const index = content.findIndex(block => block.type === 'text' && block.text.includes(footer));
+  if (index < 0) return;
+  // Keep Pi's native spill convention and its presentation together. Never
+  // strip a similar-looking line, a different path or a later filter's text.
+  const preview = content.map((block, i) => i === index && block.type === 'text'
+    ? { ...block, text: block.text.replace(footer, '') } : block);
+  return { log: trackLog(path), preview };
 }
 
 // Keep an unfiltered live log readable when Pi takes over streaming. Pi

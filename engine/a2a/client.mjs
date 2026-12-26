@@ -1,0 +1,129 @@
+import { randomUUID } from 'node:crypto';
+import { configuredAgents, endpoint, requireA2aAccess } from './settings.mjs';
+import {
+  A2A_PROTOCOL_VERSION, AGENT_CARD_PATH, AgentCard, CancelTaskRequest, GetTaskRequest, ListTasksRequest, ListTasksResponse,
+  Message, SendMessageRequest, StreamResponse, SubscribeToTaskRequest, Task,
+} from '@a2a-js/sdk';
+import { ClientFactory, JsonRpcTransportFactory, RestTransportFactory } from '@a2a-js/sdk/client';
+
+// Never send a configured credential or prompt to a second origin chosen by
+// a remote card, redirect, or model. This also covers REST method URLs.
+function scopedFetch(directory, origin, token, signal) {
+  return async (url, init) => {
+    // A peer may have kept card discovery pending while access was revoked.
+    requireA2aAccess(directory);
+    if (endpoint(url, true).origin !== origin) throw new Error('Cross-origin A2A interface denied');
+    const headers = new Headers(init?.headers);
+    if (token) headers.set('Authorization', `Bearer ${token}`);
+    const response = await fetch(url, { ...init, headers, signal, redirect: 'error' });
+    if (!response.ok || !response.body) {
+      await response.body?.cancel();
+      throw new Error(`A2A HTTP ${response.status}`);
+    }
+    let bytes = 0;
+    const limited = response.body.pipeThrough(new TransformStream({
+      transform(chunk, controller) {
+        bytes += chunk.byteLength;
+        if (bytes > 4 * 1024 * 1024) throw new Error('A2A response too large');
+        controller.enqueue(chunk);
+      },
+    }));
+    return new Response(limited, { headers: response.headers, status: response.status });
+  };
+}
+
+const terminal = new Set(['TASK_STATE_COMPLETED', 'TASK_STATE_FAILED', 'TASK_STATE_CANCELED', 'TASK_STATE_REJECTED']);
+
+// SDK parsers validate frames individually. A clean HTTP EOF alone does
+// not establish that we received a complete A2A lifecycle.
+async function consumeStream(events, request, onEvent) {
+  let task, state, message = false;
+  for await (const frame of events) {
+    const event = StreamResponse.toJSON(frame);
+    if (message || terminal.has(state)) throw new Error('Unexpected event after A2A stream completion');
+    if (!task) {
+      if (event.message && request.action === 'send') message = true;
+      else {
+        task = event.task;
+        if (!task?.id || !task.contextId) throw new Error('Expected an A2A task as the first event');
+        if ((request.taskId && request.taskId !== task.id) || (request.contextId && request.contextId !== task.contextId)) {
+          throw new Error('A2A stream task or context mismatch');
+        }
+        state = task.status?.state;
+      }
+    } else {
+      const update = event.statusUpdate ?? event.artifactUpdate;
+      if (update?.taskId !== task.id || update.contextId !== task.contextId) throw new Error('A2A stream update mismatch');
+      if (event.statusUpdate) state = update.status?.state;
+    }
+    await onEvent(event);
+  }
+  if (!message && !terminal.has(state) && state !== 'TASK_STATE_INPUT_REQUIRED' && state !== 'TASK_STATE_AUTH_REQUIRED') {
+    throw new Error('Incomplete A2A stream; check task status before resending');
+  }
+}
+
+export async function callAgent(directory, request, { signal, onEvent } = {}) {
+  const { agent, action, taskId, contextId, text, pageToken, returnImmediately } = request;
+  requireA2aAccess(directory);
+  const agents = await configuredAgents(directory);
+  if (action === 'list') return Object.keys(agents);
+  if (!agent || !Object.hasOwn(agents, agent)) throw new Error('Unknown A2A agent; use list to see configured names');
+  const config = agents[agent];
+  const url = endpoint(config.url);
+  const token = config.tokenEnv && process.env[config.tokenEnv];
+  if (config.tokenEnv && !token) throw new Error(`Missing A2A credential: ${config.tokenEnv}`);
+  if (token && !/^[A-Za-z0-9._~+/-]+=*$/.test(token)) throw new Error('Invalid A2A bearer token');
+  if (['get', 'cancel', 'subscribe'].includes(action) && !taskId) throw new Error('taskId is required');
+  if (action === 'send' && !text?.trim()) throw new Error('text is required');
+  const timeout = AbortSignal.timeout(15 * 60_000);
+  const fetchImpl = scopedFetch(directory, url.origin, token, signal ? AbortSignal.any([signal, timeout]) : timeout);
+  const cardUrl = url.pathname === '/' ? new URL(AGENT_CARD_PATH, url) : url;
+  const response = await fetchImpl(cardUrl, { headers: { 'A2A-Version': A2A_PROTOCOL_VERSION } });
+  const raw = await response.json();
+  const card = AgentCard.fromJSON(raw);
+  if (!card.supportedInterfaces.length) throw new Error('Missing A2A interfaces');
+  if (action === 'card') return raw;
+  // Preserve the original card (including signatures) for discovery. The
+  // SDK otherwise picks the last 1.0 URL per binding, ignoring preference.
+  const compatible = card.supportedInterfaces.filter(iface =>
+    iface.protocolVersion === A2A_PROTOCOL_VERSION && ['JSONRPC', 'HTTP+JSON'].includes(iface.protocolBinding));
+  if (!compatible.length) throw new Error('No supported A2A 1.0 JSONRPC or HTTP+JSON interface');
+  const selected = compatible.find(iface => URL.parse(iface.url)?.origin === url.origin);
+  if (!selected) throw new Error('Cross-origin A2A interface denied');
+  if (card.capabilities?.extensions?.some(extension => extension.required)) {
+    throw new Error('Agent requires unsupported A2A extensions');
+  }
+  const factory = new ClientFactory({
+    transports: [new JsonRpcTransportFactory({ fetchImpl }), new RestTransportFactory({ fetchImpl })],
+  });
+  const client = await factory.createFromAgentCard({ ...card, supportedInterfaces: [selected] });
+  const options = { signal };
+  switch (action) {
+    case 'get':
+      return Task.toJSON(await client.getTask(GetTaskRequest.fromJSON({ id: taskId }), options));
+    case 'cancel':
+      return Task.toJSON(await client.cancelTask(CancelTaskRequest.fromJSON({ id: taskId }), options));
+    case 'tasks': {
+      const page = await client.listTasks(ListTasksRequest.fromJSON({ contextId, pageToken, historyLength: 0 }), options);
+      // Protobuf JSON omits default values, but these fields are required even on the last/empty page.
+      return { tasks: [], nextPageToken: '', pageSize: 0, totalSize: 0, ...ListTasksResponse.toJSON(page) };
+    }
+    case 'send':
+    case 'subscribe': {
+      const params = action === 'send' && SendMessageRequest.fromJSON({
+        message: { messageId: randomUUID(), role: 'ROLE_USER', parts: [{ text }], taskId, contextId },
+        configuration: { acceptedOutputModes: ['text/plain'], returnImmediately, historyLength: 0 },
+      });
+      if (action === 'send' && !onEvent) {
+        const result = await client.sendMessage(params, options);
+        return 'messageId' in result ? { message: Message.toJSON(result) } : { task: Task.toJSON(result) };
+      }
+      if (!card.capabilities?.streaming || !onEvent) throw new Error('A2A streaming unavailable');
+      const events = action === 'send' ? client.sendMessageStream(params, options)
+        : client.resubscribeTask(SubscribeToTaskRequest.fromJSON({ id: taskId }), options);
+      return consumeStream(events, request, onEvent);
+    }
+    default: throw new Error('Unknown A2A action');
+  }
+}

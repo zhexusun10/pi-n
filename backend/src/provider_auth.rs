@@ -323,6 +323,8 @@ impl Transport {
             || !matches!(
                 operation,
                 "catalog"
+                    | "a2a_settings"
+                    | "configure_a2a"
                     | "acp_settings"
                     | "configure_acp"
                     | "add_to_t3"
@@ -508,6 +510,23 @@ mod tests {
             .unwrap();
         assert_eq!(view["settings"]["enabled"], false);
         assert_eq!(view["stats"]["connections"], 0);
+        let a2a = || {
+            transport
+                .request(serde_json::json!({"version": 1, "operation": "a2a_settings"}))
+                .unwrap()
+        };
+        assert_eq!(a2a()["enabled"], false);
+        transport
+            .request(
+                serde_json::json!({"version": 1, "operation": "configure_a2a", "enabled": true}),
+            )
+            .unwrap();
+        assert_eq!(a2a()["enabled"], true);
+        assert_eq!(
+            transport.request(request()).unwrap()["settings"]["enabled"],
+            false
+        );
+        assert!(!directory.path().join("a2a.json").exists());
         let add = || {
             transport
                 .request(serde_json::json!({"version": 1, "operation": "add_to_t3"}))

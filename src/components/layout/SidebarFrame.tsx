@@ -4,6 +4,9 @@ import { readStorageString, STORAGE_KEYS, writeStorageString } from "../../servi
 
 const MIN_WIDTH = 240;
 const COLLAPSE_AT = 80;
+const DRAG_THRESHOLD_PX = 5;
+const DOUBLE_TAP_MS = 500;
+const TAP_RADIUS_PX = 12;
 
 function readWidth() {
   const width = Number(readStorageString(STORAGE_KEYS.sidebarWidth));
@@ -35,8 +38,9 @@ export function SidebarFrame({ collapse, onToggle, onKeyDown, children }: Props)
   const [preferredWidth, setPreferredWidth] = useState(readWidth);
   const [preview, setPreview] = useState<number | null>(null);
   const [snapWidth, setSnapWidth] = useState<number | null>(null);
-  const drag = useRef<{ id: number; x: number; width: number; max: number } | null>(null);
+  const drag = useRef<{ id: number; x: number; y: number; width: number; max: number } | null>(null);
   const dragged = useRef(false);
+  const lastTap = useRef<{ x: number; y: number; time: number } | null>(null);
   const closed = preview === null ? collapsed : preview === 0;
   // A fast drag can skip the minimum. Keep the last rendered content width
   // while the frame slides shut, including after pointer release.
@@ -51,6 +55,7 @@ export function SidebarFrame({ collapse, onToggle, onKeyDown, children }: Props)
   };
   const cancelDrag = useCallback(() => {
     drag.current = null;
+    lastTap.current = null;
     setPreview(null);
   }, []);
 
@@ -67,7 +72,8 @@ export function SidebarFrame({ collapse, onToggle, onKeyDown, children }: Props)
       const panel = event.currentTarget.parentElement!;
       dragged.current = false;
       drag.current = {
-        id: event.pointerId, x: event.clientX, width: collapsed ? 0 : panel.getBoundingClientRect().width,
+        id: event.pointerId, x: event.clientX, y: event.clientY,
+        width: collapsed ? 0 : panel.getBoundingClientRect().width,
         max: parseFloat(getComputedStyle(panel).maxWidth),
       };
     },
@@ -75,7 +81,7 @@ export function SidebarFrame({ collapse, onToggle, onKeyDown, children }: Props)
       const start = drag.current;
       if (start?.id !== event.pointerId) return;
       const delta = event.clientX - start.x;
-      if (collapsed && !dragged.current && Math.abs(delta) < 5) return;
+      if (!dragged.current && Math.abs(delta) < DRAG_THRESHOLD_PX) return;
       dragged.current = true;
       const next = start.width + delta;
       const size = Math.min(start.max, next <= (collapsed ? 0 : COLLAPSE_AT) ? 0 : Math.round(next));
@@ -85,8 +91,22 @@ export function SidebarFrame({ collapse, onToggle, onKeyDown, children }: Props)
     onPointerUp(event) {
       const start = drag.current;
       if (start?.id !== event.pointerId) return;
-      const next = start.width + event.clientX - start.x;
+      const { clientX: x, clientY: y, timeStamp: time } = event;
+      const delta = x - start.x;
+      const previous = lastTap.current;
       cancelDrag();
+      // Small movements can suppress native dblclick, especially on a trackpad.
+      if (!collapsed && !dragged.current && Math.abs(delta) < DRAG_THRESHOLD_PX) {
+        if (Math.abs(y - start.y) > TAP_RADIUS_PX) return;
+        if (previous && time - previous.time <= DOUBLE_TAP_MS &&
+            Math.hypot(x - previous.x, y - previous.y) <= TAP_RADIUS_PX) {
+          save(null);
+        } else {
+          lastTap.current = { x, y, time };
+        }
+        return;
+      }
+      const next = start.width + delta;
       if (next <= COLLAPSE_AT) {
         captureSnapWidth();
         if (!collapsed) onToggle();
@@ -121,7 +141,12 @@ export function SidebarFrame({ collapse, onToggle, onKeyDown, children }: Props)
       ) : (
         <div ref={preventResizeFling} className="sidebar-edge sidebar-resizer" role="separator" aria-orientation="vertical"
           aria-label={t("调整侧边栏宽度")} aria-controls={id}
-          {...resize} onDoubleClick={() => save(null)} />
+          {...resize} onDoubleClick={() => {
+            // Honor longer system double-click intervals without resetting twice.
+            if (!lastTap.current) return;
+            lastTap.current = null;
+            save(null);
+          }} />
       )}
       <div className="sidebar-content" id={id} inert={collapsed} onKeyDown={onKeyDown}>{children}</div>
     </aside>

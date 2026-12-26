@@ -180,7 +180,7 @@ printf '%s\n' '{"type":"message_end","message":{"role":"assistant","content":[{"
             None,
             edited.clone(),
             config.clone(),
-            Some(run_id.clone()),
+            Some((run_id.clone(), snapshot.events.last().unwrap().sequence)),
             &service,
         )
         .unwrap();
@@ -243,6 +243,7 @@ fn manual_graph_edits_after_reject_create_approvable_graph_drafts() {
         .emit(EventKind::Rejected)
         .unwrap();
 
+    let mut sequence = initial.events.last().unwrap().sequence;
     // Saving Graph IR or editing a node prompt must update the same Run.
     for task in ["edited IR", "edited node prompt"] {
         let mut edited = graph.clone();
@@ -251,10 +252,11 @@ fn manual_graph_edits_after_reject_create_approvable_graph_drafts() {
             None,
             edited.clone(),
             config.clone(),
-            Some(run_id.clone()),
+            Some((run_id.clone(), sequence)),
             &service,
         )
         .unwrap();
+        sequence = snapshot.events.last().unwrap().sequence;
         assert_eq!(snapshot.run_id, run_id);
         assert_eq!(snapshot.graph, edited);
         assert_eq!(snapshot.plan_type.as_deref(), Some("graph"));
@@ -280,7 +282,7 @@ fn manual_graph_edits_after_reject_create_approvable_graph_drafts() {
         None,
         graph.clone(),
         config.clone(),
-        Some("wrong-run".into()),
+        Some(("wrong-run".into(), sequence)),
         &service
     )
     .is_err());
@@ -289,10 +291,10 @@ fn manual_graph_edits_after_reject_create_approvable_graph_drafts() {
         1
     );
     service.runtime.lock().unwrap().approve().unwrap_err(); // Still rejected until edited again.
-    let restored = save_graph(None, graph, config.clone(), Some(run_id.clone()), &service).unwrap();
+    let restored = save_graph(None, graph, config.clone(), Some((run_id.clone(), sequence)), &service).unwrap();
     assert_eq!(restored.run_id, run_id);
     service.runtime.lock().unwrap().approve().unwrap();
-    assert!(save_graph(None, restored.graph, config, Some(run_id.clone()), &service).is_err());
+    assert!(save_graph(None, restored.graph, config, Some((run_id.clone(), sequence)), &service).is_err());
     assert_eq!(
         service.runtime.lock().unwrap().store.runs().unwrap().len(),
         1

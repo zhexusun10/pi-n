@@ -284,6 +284,151 @@ test("Storage measures usage on demand and refreshes without changing settings",
   } finally { first.resolve(); second.resolve(); await context.close(); }
 });
 
+const a2aView = {
+  configFile: '/agent/a2a.json', agents: ['reviewer', 'qa'],
+  serve: "'/Test App/node' '/Test App/engine/entrypoint.mjs' a2a serve --cwd .",
+  cardUrl: 'http://127.0.0.1:8790/.well-known/agent-card.json',
+};
+
+async function integrationsPage(handleA2a, reducedMotion = 'reduce') {
+  const ui = await app(async (route, command, body) => {
+    if (command !== 'provider_auth') return false;
+    if (body.operation === 'a2a_settings' || body.operation === 'configure_a2a') {
+      await handleA2a(route, body);
+      return true;
+    }
+    if (body.operation !== 'acp_settings') return false;
+    await route.fulfill({ json: { result: { settings: { enabled: false } } } });
+    return true;
+  }, undefined, undefined, false, reducedMotion);
+  const { page } = ui;
+  await openSettings(page);
+  await page.getByRole('navigation').getByRole('button', { name: 'Integrations', exact: true }).click();
+  const card = page.getByRole('region', { name: 'Integrations' });
+  const setup = card.getByRole('checkbox', { name: 'Enable A2A access' });
+  await setup.waitFor();
+  await until(() => setup.isEnabled());
+  return { ...ui, card, setup };
+}
+
+test("A2A setup separates directions, copies setup values and stays independent of ACP", async () => {
+  let enabled = false;
+  const { context, page, errors, calls, card, setup } = await integrationsPage((route, body) => {
+    if (body.operation === 'configure_a2a') enabled = body.enabled;
+    return route.fulfill({ json: { result: { ...a2aView, enabled } } });
+  });
+  try {
+    await page.evaluate(() => Object.defineProperty(navigator, 'clipboard', {
+      value: { writeText: async text => { window.copied = text; } },
+    }));
+    const copy = async name => {
+      await card.getByRole('button', { name, exact: true }).click();
+      return page.evaluate(() => window.copied);
+    };
+    assert.equal(await setup.isChecked(), false);
+    assert.ok(!calls.some(c => c.body.operation === 'configure_a2a'));
+    assert.doesNotMatch(await card.innerText(), /Disabling access lets running tasks finish/);
+    const rows = await card.locator('.settings-toggle-row').evaluateAll(items => items.map(row => {
+      const title = row.querySelector('strong');
+      return [row.offsetHeight, title.getBoundingClientRect().left, getComputedStyle(title).fontSize];
+    }));
+    assert.equal(rows.length, 2);
+    assert.deepEqual(rows[1], rows[0], 'A2A and ACP use the same compact row and title alignment');
+    await setup.click();
+    await card.getByText('reviewer', { exact: true }).waitFor();
+    assert.equal(await card.getByRole('radio', { name: 'Call agents' }).isChecked(), true);
+    assert.equal(await card.getByText(a2aView.serve).count(), 0);
+    assert.equal(await copy('Copy path'), a2aView.configFile);
+    await card.getByRole('button', { name: 'Copied', exact: true }).waitFor();
+    await card.getByText('Example config', { exact: true }).waitFor();
+    assert.equal(await card.getByRole('button', { name: 'Example config' }).count(), 0);
+    assert.ok(await card.locator('.a2a-panel pre').isVisible());
+    assert.deepEqual(JSON.parse(await copy('Copy example')), {
+      agents: { reviewer: { url: 'https://agent.example.org', tokenEnv: 'REVIEWER_TOKEN' } },
+    });
+    await card.getByRole('radio', { name: 'Call agents' }).press('ArrowRight');
+    await card.getByText(a2aView.serve).waitFor();
+    assert.equal(await card.getByRole('radio', { name: 'Receive tasks' }).isChecked(), true);
+    assert.equal(await card.getByText(a2aView.configFile).count(), 0);
+    assert.deepEqual(await card.locator('.a2a-panel .section-desc').allTextContents(), [
+      'In a terminal in the target directory, set the token variable to a random value of at least 32 characters, then run the command.',
+    ]);
+    assert.equal(await copy('Copy variable'), 'PI_N_A2A_TOKEN');
+    assert.equal(await copy('Copy command'), a2aView.serve);
+    assert.equal(await copy('Copy URL'), a2aView.cardUrl);
+    assert.equal(await card.getByRole('checkbox', { name: 'Enable ACP access' }).isChecked(), false);
+    assert.deepEqual(calls.filter(c => c.body.operation === 'configure_a2a').map(c => c.body),
+      [{ version: 1, operation: 'configure_a2a', enabled: true }]);
+    await page.locator('.settings-cancel-btn').click();
+    await page.locator('.settings-modal').waitFor({ state: 'detached' });
+    await openSettings(page);
+    await page.getByRole('navigation').getByRole('button', { name: 'Integrations', exact: true }).click();
+    await card.getByText('reviewer', { exact: true }).waitFor();
+    assert.equal(await setup.isChecked(), true);
+    assert.deepEqual(errors, []);
+  } finally { await context.close(); }
+});
+
+test("A2A setup refreshes empty and invalid config without clipping long paths in narrow windows", async () => {
+  const responses = [[], null, ['reviewer', 'x'.repeat(64)]];
+  const { context, page, errors, card, setup } = await integrationsPage((route, body) =>
+    route.fulfill({ json: { result: { ...a2aView, enabled: body.enabled ?? true,
+      agents: responses.length ? responses.shift() : [], configFile: '/' + 'long'.repeat(45) + '/a2a.json' } } }));
+  try {
+    await page.setViewportSize({ width: 350, height: 780 });
+    await page.emulateMedia({ colorScheme: 'dark' });
+    await card.getByText(/No agents configured/).waitFor();
+    assert.ok(await card.locator('.a2a-panel pre').isVisible());
+    const refresh = card.getByRole('button', { name: 'Refresh A2A configuration' });
+    await refresh.click();
+    await card.getByRole('alert').filter({ hasText: 'Cannot read a2a.json' }).waitFor();
+    await refresh.click();
+    await card.getByText('reviewer', { exact: true }).waitFor();
+    assert.equal(await card.getByRole('alert').count(), 0);
+    const checkWidth = async () => assert.ok(await card.locator('.a2a-settings').evaluate(el =>
+      [el, ...el.querySelectorAll('code, pre, ul, button, .a2a-panel')].every(node => node.scrollWidth <= node.clientWidth + 1)));
+    await checkWidth();
+    await card.getByRole('radio', { name: 'Receive tasks' }).check();
+    await card.getByText(a2aView.cardUrl).waitFor();
+    await checkWidth();
+    await setup.uncheck();
+    await card.getByText(a2aView.cardUrl).waitFor({ state: 'hidden' });
+    assert.equal(await setup.isChecked(), false);
+    assert.deepEqual(errors, []);
+  } finally { await context.close(); }
+});
+
+test("A2A access animates both directions and restores the saved value on write failure", async () => {
+  let fail = false;
+  const { context, page, errors, card, setup } = await integrationsPage((route, body) => {
+    if (fail && body.operation === 'configure_a2a') return route.fulfill({ status: 400, json: { error: 'A2A save failed' } });
+    return route.fulfill({ json: { result: { ...a2aView, enabled: body.enabled ?? false } } });
+  }, 'no-preference');
+  try {
+    for (const enabled of [true, false]) {
+      await until(() => setup.isEnabled());
+      const animated = await setup.evaluate(async input => {
+        const box = input.closest('.a2a-settings');
+        const heights = [box.offsetHeight];
+        input.click();
+        for (let frame = 0; frame < 24; frame++) {
+          await new Promise(requestAnimationFrame);
+          heights.push(box.offsetHeight);
+        }
+        return new Set(heights).size > 2;
+      });
+      assert.ok(animated, enabled ? 'expand' : 'collapse');
+      assert.equal(await setup.isChecked(), enabled);
+    }
+    fail = true;
+    await setup.click();
+    await card.getByText(/A2A save failed/).waitFor();
+    assert.equal(await setup.isChecked(), false);
+    await card.getByRole('radio', { name: 'Call agents' }).waitFor({ state: 'hidden' });
+    assert.deepEqual(errors, []);
+  } finally { await context.close(); }
+});
+
 test("ACP manual refresh reports read failure after a failed write", async () => {
   let failRead = false;
   const { context, page, errors } = await app(async (route, command, body) => {
@@ -427,7 +572,7 @@ test('Integrations adds T3 only on click and offers a single executable in deskt
     await add.waitFor();
     await page.clock.fastForward(6000);
     assert.equal(statuses.length, 3, 'polling must not touch T3');
-    assert.equal(await card.getByRole('checkbox').count(), 1, 'trust is an advanced setting');
+    assert.equal(await card.getByRole('checkbox').count(), 2, 'only ACP and A2A access are visible; trust is advanced');
     await add.click();
     await card.getByText(/Open T3 Code once/).waitFor();
     await add.click();
@@ -2222,6 +2367,258 @@ for (const phase of ["planning", "draft"]) test(
   } finally { await context.close(); }
 });
 
+for (const [newer, quota, storageFailure = false] of [["", false], ["Another draft", false], ["", true], ["", false, true]]) test(
+  `Direct rejection after leaving restores only its own Home draft (newer=${!!newer}, quota=${quota}, storageFailure=${storageFailure})`, { timeout: 30_000 }, async () => {
+  const gate = Promise.withResolvers();
+  const { context, page, errors, calls } = await app(async (route, command) => {
+    if (command === "write_workspace_attachment") {
+      await route.fulfill({ json: { result: { name: "notes.txt",
+        path: "/mock/attachment-inputs/00000000-0000-4000-8000-000000000001/notes.txt" } } });
+    } else if (command === "plan_goal_stream") {
+      await gate.promise;
+      if (storageFailure) {
+        const error = "Cannot create planning directory";
+        const data = { error, errorInfo: { code: "PLANNING_NOT_ADMITTED", status: 500, message: error } };
+        await route.fulfill({ contentType: "text/event-stream", body: `event: error\ndata: ${JSON.stringify(data)}\n\n` });
+      } else await route.fulfill({ status: 400, json: { error: "Rejected before admission" } });
+    } else return false;
+    return true;
+  });
+  try {
+    const home = page.locator(".landing-screen textarea");
+    const file = page.locator(".landing-screen .prompt-box-file-badge");
+    const goal = "Keep my rejected question";
+    if (storageFailure) await page.evaluate(() => localStorage.setItem("pi_n_landing_goal_drafts:__unbound__", "unrelated"));
+    if (quota) {
+      await home.fill("old");
+      await page.evaluate(() => {
+        const write = Storage.prototype.setItem;
+        Storage.prototype.setItem = function(key, value) {
+          if (key.includes("pi_n_landing_goal_drafts:") && value.length > 5) throw new DOMException("full", "QuotaExceededError");
+          return write.call(this, key, value);
+        };
+      });
+    }
+    await home.fill(goal);
+    await page.locator(".landing-screen input[type=file]").setInputFiles({
+      name: "notes.txt", mimeType: "text/plain", buffer: Buffer.from("notes"),
+    });
+    await file.waitFor();
+    await home.press("Enter");
+    await until(() => calls.some(c => c.command === "plan_goal_stream"));
+    const pending = page.locator('[data-run-id^="pending-"]');
+    await pending.waitFor();
+    await page.getByRole("button", { name: "New conversation", exact: true }).click();
+    await home.waitFor();
+    if (newer) await home.fill(newer);
+    gate.resolve();
+    await pending.waitFor({ state: "detached" });
+    assert.equal(await home.inputValue(), newer || goal);
+    assert.equal(await page.evaluate(() => localStorage.getItem("pi_n_landing_goal_drafts:/responsiveness")), quota ? "old" : newer || goal);
+    assert.equal(await file.count(), newer ? 0 : 1);
+    assert.deepEqual(errors, []);
+  } finally { gate.resolve(); await context.close(); }
+});
+
+for (const outcome of ["unknown", "deleted", "malformed", "gateway", "empty-error"]) test(
+  `Direct ${outcome} receipt after navigation cannot re-arm a submitted draft`, { timeout: 30_000 }, async () => {
+  const gate = Promise.withResolvers();
+  const { context, page, errors, calls } = await app(async (route, command, body) => {
+    if (command === "bootstrap") {
+      await route.fulfill({ headers: { "x-pi-n-instance": "eeeeeeee-3333-4333-8333-333333333333" }, json: { result: bootstrap } });
+    } else if (command === "write_workspace_attachment") {
+      await route.fulfill({ json: { result: { name: "notes.txt",
+        path: "/mock/attachment-inputs/00000000-0000-4000-8000-000000000001/notes.txt" } } });
+    } else if (command === "plan_goal_stream") {
+      await gate.promise;
+      if (outcome === "malformed") await route.fulfill({ contentType: "text/event-stream",
+        body: 'event: complete\ndata: {"snapshot":null}\n\n' });
+      else if (outcome === "gateway") await route.fulfill({ status: 502, json: { error: "Bad Gateway" } });
+      else if (outcome === "empty-error") await route.fulfill({ contentType: "text/event-stream", body: 'event: error\ndata: {}\n\n' });
+      else await route.abort();
+    } else if (command === "operation_status") {
+      const result = { operationId: body.operationId, response: null, ...(outcome === "unknown"
+        ? { state: "unknown" }
+        : { state: "completed", outcome: { status: 200, runId: "gone", planningId: "turn", projection: "planner" } }) };
+      await route.fulfill({ json: { result } });
+    } else if (command === "snapshot" && body.runId === "gone") {
+      await route.fulfill({ status: 404, json: { error: "Run not found" } });
+    } else return false;
+    return true;
+  });
+  try {
+    const home = page.locator(".landing-screen textarea");
+    await home.fill("Never repeat without checking");
+    await page.locator(".landing-screen input[type=file]").setInputFiles({
+      name: "notes.txt", mimeType: "text/plain", buffer: Buffer.from("notes"),
+    });
+    await page.locator(".landing-screen .prompt-box-file-badge").waitFor();
+    await home.press("Enter");
+    await until(() => calls.some(c => c.command === "plan_goal_stream"));
+    const pending = page.locator('[data-run-id^="pending-"]');
+    await pending.waitFor();
+    await page.getByRole("button", { name: "New conversation", exact: true }).click();
+    await home.waitFor();
+    const newer = outcome === "gateway" ? "Another question" : "";
+    if (newer) await home.fill(newer);
+    gate.resolve();
+    await pending.waitFor({ state: "detached" });
+    assert.equal(calls.filter(c => c.command === "plan_goal_stream").length, 1);
+    assert.equal(calls.some(c => c.command === "snapshot" && c.body.runId === "gone"), outcome === "deleted");
+    assert.equal(await home.inputValue(), newer);
+    assert.equal(await page.locator(".landing-screen .prompt-box-file-badge").count(), 0);
+    assert.equal(await page.evaluate(() => localStorage.getItem("pi_n_landing_goal_drafts:/responsiveness")), newer || null);
+    const notice = page.locator(".landing-delivery-warning");
+    const uncertain = ["unknown", "gateway", "empty-error"].includes(outcome);
+    assert.equal(await notice.count(), uncertain ? 1 : 0);
+    if (uncertain) {
+      assert.match(await notice.innerText(), /Delivery unknown/);
+      await notice.getByRole("button").click();
+      await notice.waitFor({ state: "detached" });
+    }
+    assert.deepEqual(errors, []);
+  } finally { gate.resolve(); await context.close(); }
+});
+
+for (const delayed of [false, true]) test(`Direct failed approval remains manual across another draft's approval (delayed=${delayed})`, { timeout: 30_000 }, async () => {
+  const gate = Promise.withResolvers();
+  const runs = ["first", "second"].map(runId => ({ ...fast, runId, originalGoal: runId, planType: "serial",
+    phase: "awaiting_approval", approvalSequence: 7, graph: { nodes: [{ id: "task", task: runId }], edges: [] },
+    nodes: { task: { status: "waiting", revision: 1 } }, events: [{ type: "created", sequence: 7, timestamp: 1 }] }));
+  const approvals = [];
+  const { context, page, errors } = await app(async (route, command, body) => {
+    const current = runs.find(run => run.runId === body.runId);
+    if (command === "bootstrap") await route.fulfill({ json: { result: { ...bootstrap, snapshot: empty,
+      runs: runs.map(run => run.runId), conversations: runs.map(summary) } } });
+    else if (current && ["snapshot", "history", "load_run"].includes(command)) await route.fulfill({ json: { result: current } });
+    else if (current && command === "control" && body.action === "approve") {
+      approvals.push(body.runId);
+      if (approvals.length === 1) {
+        if (delayed) await gate.promise;
+        await route.fulfill({ status: 400, json: { error: "Approval rejected" } });
+      } else {
+        current.phase = "running";
+        current.approved = true;
+        current.events.push({ type: "approved", sequence: 8, timestamp: 2 });
+        await route.fulfill({ json: { result: current } });
+      }
+    } else return false;
+    return true;
+  });
+  try {
+    const manual = page.getByRole("button", { name: "Continue this agent (without adding a message)", exact: true });
+    await page.locator('[data-run-id="first"]').click();
+    await until(() => approvals.length === 1);
+    if (!delayed) await manual.waitFor();
+    await page.locator('[data-run-id="second"]').click();
+    await until(() => approvals.length === 2);
+    await page.locator('.run-item.chosen[data-run-id="second"]').waitFor();
+    await page.locator('[data-run-id="first"]').click();
+    await page.locator('.run-item.chosen[data-run-id="first"]').waitFor();
+    gate.resolve();
+    await manual.waitFor();
+    assert.deepEqual(approvals, ["first", "second"]);
+    await manual.click();
+    await until(() => approvals.length === 3);
+    assert.deepEqual(approvals, ["first", "second", "first"]);
+    assert.deepEqual(errors, []);
+  } finally { gate.resolve(); await context.close(); }
+});
+
+test("Direct approval rejection becomes a manual Continue, not an automatic retry loop", { timeout: 30_000 }, async () => {
+  let current = { ...fast, planType: "serial", phase: "awaiting_approval",
+    graph: { nodes: [{ id: "task", task: fast.originalGoal }], edges: [] },
+    nodes: { task: { status: "waiting", revision: 1 } }, approvalSequence: 7,
+    events: [{ type: "created", sequence: 7, timestamp: 1 }, { type: "conversation_renamed", sequence: 8, timestamp: 2 }] };
+  const approvals = [];
+  let retry = false;
+  const { context, page, errors } = await app(async (route, command, body) => {
+    if (["snapshot", "history", "load_run"].includes(command)) await route.fulfill({ json: { result: current } });
+    else if (command === "control" && body.action === "approve") {
+      approvals.push(body.draftSequence);
+      if (!retry) await route.fulfill({ status: 400, json: { error: "Approval rejected" } });
+      else {
+        current = { ...current, phase: "running", approved: true,
+          approvalSequence: undefined, events: [...current.events, { type: "approved", sequence: 9, timestamp: 3 }] };
+        await route.fulfill({ json: { result: current } });
+      }
+    } else return false;
+    return true;
+  });
+  try {
+    await page.locator('[data-run-id="fast"]').click();
+    await page.locator(".floating-error-text").filter({ hasText: "Approval rejected" }).waitFor();
+    const button = page.getByRole("button", { name: "Continue this agent (without adding a message)", exact: true });
+    await button.waitFor();
+    assert.deepEqual(approvals, [7]);
+    retry = true;
+    await button.click();
+    await page.getByRole("button", { name: "Click to interrupt execution", exact: true }).waitFor();
+    assert.deepEqual(approvals, [7, 7]);
+    assert.deepEqual(errors, []);
+  } finally { await context.close(); }
+});
+
+test("Direct editing into a fresh Run does not consume the Home composer", { timeout: 30_000 }, async () => {
+  const current = { ...fast, planType: "serial", approved: false,
+    graph: { nodes: [{ id: "task", task: fast.originalGoal }], edges: [] }, nodes: { task: { status: "waiting", revision: 1 } } };
+  const { context, page, errors, calls } = await app(async (route, command, body) => {
+    if (command === "plan_goal_stream") {
+      const snapshot = { ...current, runId: "edited", originalGoal: body.goal };
+      await route.fulfill({ contentType: "text/event-stream", body: `event: complete\ndata: ${JSON.stringify({ snapshot })}\n\n` });
+    } else if (["snapshot", "history", "load_run"].includes(command)) await route.fulfill({ json: { result: current } });
+    else return false;
+    return true;
+  });
+  try {
+    const home = page.locator(".landing-screen textarea");
+    await home.fill("Unrelated draft");
+    await page.locator(".landing-screen input[type=file]").setInputFiles({
+      name: "later.txt", mimeType: "text/plain", buffer: Buffer.from("later"),
+    });
+    const attachment = page.locator(".landing-screen .prompt-box-file-badge");
+    await attachment.waitFor();
+    await page.locator('[data-run-id="fast"]').click();
+    await page.locator(".chat-user-message-card-wrapper").first().hover();
+    await page.locator(".chat-message-edit-btn").first().click();
+    const editor = page.locator(".chat-bubble-edit-textarea");
+    await editor.fill("Launch edited request");
+    await editor.press("Enter");
+    await until(() => calls.some(c => c.command === "plan_goal_stream" && c.body.goal === "Launch edited request"));
+    await page.locator('[data-run-id="edited"]').waitFor();
+    await page.getByRole("button", { name: "New conversation", exact: true }).click();
+    assert.equal(await home.inputValue(), "Unrelated draft");
+    assert.equal(await attachment.count(), 1);
+    assert.deepEqual(errors, []);
+  } finally { await context.close(); }
+});
+
+test("Direct opening editor preserves literal addresses and Markdown when resending unchanged", { timeout: 30_000 }, async () => {
+  const goal = "[@scope/pkg] Read [README.md](./README.md) first";
+  const current = { ...fast, planType: "serial", originalGoal: goal, approved: true,
+    graph: { nodes: [{ id: "task", task: goal }], edges: [] }, nodes: { task: { status: "completed", revision: 1 } },
+    executions: [{ id: "first", node: "task", attempt: 1, revision: 1, sessionId: "s", worktree: repository,
+      startedAt: 1, completedAt: 2, output: "", status: "completed", before: "", after: "" }] };
+  let sent;
+  const { context, page, errors } = await app(async (route, command, body) => {
+    if (command === "edit_node") sent = body;
+    else if (!["snapshot", "history", "load_run"].includes(command)) return false;
+    await route.fulfill({ json: { result: current } });
+    return true;
+  });
+  try {
+    await page.locator('[data-run-id="fast"]').click();
+    await page.locator(".chat-user-message-card-wrapper").first().hover();
+    await page.locator(".chat-message-edit-btn").first().click();
+    const editor = page.locator(".chat-bubble-edit-textarea");
+    assert.equal(await editor.inputValue(), goal);
+    await editor.press("Enter");
+    await until(() => sent);
+    assert.deepEqual([sent.oldText, sent.instruction], [goal, goal]);
+    assert.deepEqual(errors, []);
+  } finally { await context.close(); }
+});
+
 for (const detach of [false, true]) test(detach
   ? "Direct startup Stop stays with its submission after navigating home"
   : "Direct startup Stop waits for its own Run identity and retains the queued turn", { timeout: 30_000 }, async () => {
@@ -2242,7 +2639,7 @@ for (const detach of [false, true]) test(detach
         body: (detach ? "" : 'event: run_started\ndata: {"runId":"direct-start"}\n\n') +
           `event: complete\ndata: ${JSON.stringify({ snapshot: started })}\n\n` });
     } else if (command === "control") {
-      actions.push([body.action, body.runId, body.node]);
+      actions.push([body.action, body.runId, body.node, body.directStartIndex, body.directStartSequence]);
       await route.fulfill({ json: { result: body.action === "stop" ? paused : { ...started, events: [...paused.events,
         { type: "paused", paused: false, sequence: 3, timestamp: 3 }] } } });
     } else return false;
@@ -2261,14 +2658,14 @@ for (const detach of [false, true]) test(detach
     }
     gate.resolve();
     await until(() => actions.length > 0);
-    assert.deepEqual(actions, [["stop", started.runId, undefined]]);
+    assert.deepEqual(actions, [["stop", started.runId, undefined, 0, 0]]);
     if (detach) {
       await page.locator('[data-run-id="direct-start"]').waitFor();
       assert.equal(await home.inputValue(), "Unrelated draft");
     } else {
       await page.getByRole("button", { name: "Continue this agent (without adding a message)", exact: true }).click();
       await until(() => actions.length === 2);
-      assert.deepEqual(actions[1], ["resume_node", started.runId, "task"]);
+      assert.deepEqual(actions[1], ["resume_node", started.runId, "task", undefined, undefined]);
     }
     assert.deepEqual(errors, []);
   } finally { gate.resolve(); await context.close(); }
@@ -2399,24 +2796,33 @@ test("serial continuation waits for writer drain and targets only its agent", { 
   } finally { await context.close(); }
 });
 
-for (const rejectResume of [false, true]) test(
+for (const rejectResume of [false, "draining", "upload"]) test(
+  rejectResume === "upload" ? "a paused node intervention keeps the original pause across an attachment upload" :
   rejectResume ? "a paused node intervention stays submitted when automatic resume fails" :
     "a paused node intervention does not automatically retry an unrelated unknown failure",
   { timeout: 30_000 }, async () => {
   const execution = (id, node, status) => ({ id, node, revision: 1, attempt: 1, sessionId: id,
     worktree: "/workspace", before: "base", after: null, status, output: "", outputBytes: 0, startedAt: 1, completedAt: 2 });
   let current = { ...empty, runId: "fast", config, planType: "graph", approved: true, paused: true, phase: "paused", canResume: true,
+    events: [{ type: "paused", paused: true, sequence: 1, timestamp: 1 }],
     originalGoal: "Recover one node", graph: { nodes: [{ id: "task", task: "Work" }, { id: "other", task: "Other" }], edges: [] },
     plan: { executionBatches: [["task", "other"]], terminals: ["task", "other"], warnings: [] },
     nodes: { task: { status: "paused", revision: 1, head: null, instruction: "", error: "Execution paused by the user" },
       other: { status: "failed", revision: 1, head: null, instruction: "", error: "Unrecognized failure" } },
     executions: [execution("stopped", "task", "paused"), execution("failed", "other", "failed")] };
-  const actions = [];
+  const actions = [], resumeVersions = [];
+  const upload = Promise.withResolvers();
+  let uploading = false;
   const { context, page, errors } = await app(async (route, command, body) => {
     let result;
     if (command === "bootstrap") result = { ...bootstrap, snapshot: current };
     else if (command === "history" || command === "snapshot" || command === "load_run") result = current;
-    else if (command === "control") {
+    else if (command === "snapshot_if_changed") result = { version: JSON.stringify(current), snapshot: current };
+    else if (command === "write_workspace_attachment") {
+      uploading = true;
+      await upload.promise;
+      result = { name: "notes.txt", path: "/data/attachment-inputs/00000000-0000-4000-8000-000000000003/notes.txt" };
+    } else if (command === "control") {
       actions.push(body.action);
       if (body.action === "intervene") {
         assert.equal(body.node, "task");
@@ -2428,8 +2834,12 @@ for (const rejectResume of [false, true]) test(
             nodes: ["task"], target: "task", human: true, instruction: body.instruction, request_id: body.requestId }] };
       } else {
         assert.equal(body.action, "resume_after_intervention");
+        resumeVersions.push(body.recoverySequence);
         if (rejectResume && actions.length === 2) {
-          await route.fulfill({ status: 400, json: { error: "Wait for paused executions to stop before continuing" } });
+          if (rejectResume === "upload") {
+            const message = "Recovery target changed; reload and review before continuing";
+            await route.fulfill({ status: 409, json: { error: message, errorInfo: { code: "CONFLICT", message, retryable: false } } });
+          } else await route.fulfill({ status: 400, json: { error: "Wait for paused executions to stop before continuing" } });
           return true;
         }
         current = { ...current, paused: false, canResume: false, phase: "running",
@@ -2447,7 +2857,22 @@ for (const rejectResume of [false, true]) test(
     await page.locator('[data-run-id="fast"]').click();
     await page.locator('.task-node[data-node-id="task"]').click();
     const composer = page.locator('.pane-bottom-chat textarea');
+    if (rejectResume === "upload") {
+      await page.locator('.pane-bottom-chat input[type="file"]').setInputFiles({
+        name: "notes.txt", mimeType: "text/plain", buffer: Buffer.from("notes"),
+      });
+      await page.locator(".prompt-box-file-badge").waitFor();
+    }
     await composer.fill("Continue this node"); await composer.press("Enter");
+    if (rejectResume === "upload") {
+      await until(() => uploading);
+      // Hold the upload until the replacement pause is visibly committed.
+      current = { ...current, events: [...current.events,
+        { type: "dispatch_paused", sequence: 2, timestamp: 2, error: "New pause during upload" }] };
+      await page.clock.runFor(5_000);
+      await page.locator(".graph-bottom").getByRole("alert").filter({ hasText: "New pause during upload" }).waitFor();
+      upload.resolve();
+    }
     await until(() => actions.length === 2);
     assert.deepEqual(actions, ["intervene", "resume_after_intervention"]);
     if (rejectResume) {
@@ -2460,9 +2885,11 @@ for (const rejectResume of [false, true]) test(
       await until(() => !current.paused);
       assert.deepEqual(actions, ["intervene", "resume_after_intervention", "resume_after_intervention"]);
     }
+    assert.deepEqual(resumeVersions, rejectResume === "upload" ? [1, 3] : rejectResume ? [1, 2] : [1],
+      "automatic resume belongs to the send gesture; an explicit retry uses the new view");
     assert.equal(current.nodes.other.status, "failed");
     assert.deepEqual(errors, []);
-  } finally { await context.close(); }
+  } finally { upload.resolve(); await context.close(); }
 });
 
 test("queued input for waiting or feedback-dirty nodes never resumes the Run or steers the Planner", { timeout: 45_000 }, async () => {

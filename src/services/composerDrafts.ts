@@ -2,6 +2,7 @@ import type { Execution, ImageAttachment, Snapshot } from "../types";
 import { createUuid } from "../lib/uuid";
 import { unregisterImageBlobUrl } from "./originalImagePreview";
 import { runStorageKey } from "./appStorage";
+import { snapshotEventSequence } from "./snapshotOrdering";
 import { loadDraftTexts, updateDraftTexts } from "./draftStorage";
 import { ambientHookSummary } from "./ambientHookMessage";
 
@@ -18,9 +19,9 @@ export type ComposerDestination =
   | { kind: "starting"; target: { runId: string } }
   | { kind: "revision"; target: { runId: string } }
   | { kind: "planner"; target: PlannerQueue }
-  | { kind: "intervene"; target: { runId: string; node: string } }
-  | { kind: "steer"; target: ExecutionQueue; role: "task" | "merger" }
-  | { kind: "continue"; target: ExecutionQueue };
+  | { kind: "intervene"; target: { runId: string; node: string }; recoverySequence: number }
+  | { kind: "steer"; target: ExecutionQueue; role: "task" | "merger"; recoverySequence: number }
+  | { kind: "continue"; target: ExecutionQueue; recoverySequence: number };
 
 /** null blocks an unresolved live target; undefined means idle or new. */
 export function liveQueue(destination?: ComposerDestination | null): QueueOwner | null | undefined {
@@ -42,14 +43,17 @@ export function executionDestination(state: Snapshot, stopped: ReadonlySet<strin
   // startup rejection distinct from a new conversation or a revision.
   if (!node && role === "task") return { kind: "starting", target: { runId } };
   if (!node || !runId || runId.startsWith("pending-") || (attempt && attempt.node !== node)) return null;
+  // Capture the authorization with the destination, before an upload or
+  // image conversion can yield to a newer Pause. It is not a queue field.
+  const recoverySequence = snapshotEventSequence(state);
   if (role === "task" && attempt?.status !== "running") {
-    return state.nodes[node]?.status === "running" ? null : { kind: "intervene", target: { runId, node } };
+    return state.nodes[node]?.status === "running" ? null : { kind: "intervene", target: { runId, node }, recoverySequence };
   }
   if (!attempt?.id || state.supersededExecutionIds?.includes(attempt.id)) return null;
   const target = { runId, node, executionId: attempt.id };
-  if (role === "merger" && attempt.status === "failed") return { kind: "continue", target };
+  if (role === "merger" && attempt.status === "failed") return { kind: "continue", target, recoverySequence };
   if (attempt.status !== "running" || attempt.completedAt != null || stopped.has(attempt.id)) return null;
-  return { kind: "steer", role, target };
+  return { kind: "steer", role, target, recoverySequence };
 }
 
 export interface ComposerSubmission {

@@ -9,23 +9,35 @@ pub(super) fn save_graph(
     original_goal: Option<String>,
     graph: Graph,
     config: Config,
-    run_id: Option<String>,
+    draft: Option<(String, i64)>,
     service: &Arc<Service>,
 ) -> ApiResult<Snapshot> {
     if service.driving.load(Ordering::SeqCst) || service.planning.load(Ordering::SeqCst) {
-        return Err(ApiError::conflict("Wait for the current operation to finish"));
+        return Err(ApiError::conflict(
+            "Wait for the current operation to finish",
+        ));
     }
     // Draft edits validate their existing binding in Runtime::edit_draft_graph.
-    if run_id.is_none() {
+    if draft.is_none() {
         crate::workspace::validate_binding(std::path::Path::new(&config.repository))?;
     }
     let mut runtime = service.runtime.lock()?;
     if service.driving.load(Ordering::SeqCst) || service.planning.load(Ordering::SeqCst) {
-        return Err(ApiError::conflict("Wait for the current operation to finish"));
+        return Err(ApiError::conflict(
+            "Wait for the current operation to finish",
+        ));
     }
-    if let Some(expected) = run_id {
-        if runtime.state.run_id != expected {
-            return Err(ApiError::conflict("Run changed while editing the graph"));
+    if let Some((expected, seen)) = draft {
+        // Check the editor's original cursor under the write lock. Renames
+        // and other unrelated events must not invalidate a draft.
+        let state = &runtime.state;
+        if state.run_id != expected
+            || state.approved
+            || !state.unchanged_since(seen, Event::changes_graph)
+        {
+            return Err(ApiError::conflict(
+                "Graph changed while editing; reopen the editor and review the current draft",
+            ));
         }
         runtime.edit_draft_graph(graph, config)?;
     } else {

@@ -63,28 +63,52 @@ function draftStore(storage?: Storage, migrate = true) {
   };
 }
 
+// A project can own text whose last durable copy is still in the unbound
+// slot. Keep that source until a write succeeds or a submission claims it.
+type DraftText = { text: string; saved: string; inherited?: boolean };
+type LocalDrafts = Map<string, DraftText>;
+
+function projectText(key: string, storage?: Storage): string {
+  try { return draftStore(storage, false).get(key) ?? ""; }
+  catch { return ""; }
+}
+
+function readSlot(key: string, storage?: Storage, local?: LocalDrafts): DraftText {
+  const saved = projectText(key, storage);
+  const pending = local?.get(key);
+  if (pending && saved === (pending.inherited ? "" : pending.saved)) return pending;
+  local?.delete(key);
+  if (key === unbound && saved && local) {
+    // A failed bind must not offer the backup to a second project.
+    for (const draft of local.values()) {
+      if (draft.inherited && draft.saved === saved) return { text: "", saved: "" };
+    }
+  }
+  return { text: saved, saved };
+}
+
+function openDraft(repository?: string, composer?: ComposerDrafts, storage?: Storage, local?: LocalDrafts): DraftText {
+  const key = landingDraftKey(repository);
+  const own = readSlot(key, storage, local);
+  if (own.text.trim() || !repository || composer?.attachment(key)) return own;
+  const source = readSlot(unbound, storage, local);
+  const inherited = source.text ? { ...source, inherited: true } : own;
+  // An untouched suggestion stays unbound. Files and in-memory edits must
+  // move together, even when there isn't space for a second durable copy.
+  if (!composer?.attachment(unbound) && !local?.has(unbound)) return inherited;
+  local?.delete(unbound);
+  const bound = !source.text || saveLandingDraft(repository, source.text, storage, source.saved);
+  if (!bound) local?.set(key, inherited);
+  composer?.moveAttachments(unbound, key);
+  return bound ? { text: source.text, saved: source.text } : inherited;
+}
+
 export function loadLandingDraft(repository?: string, storage?: Storage): string {
-  return openLandingDraft(repository, undefined, storage);
+  return openDraft(repository, undefined, storage).text;
 }
 
 export function openLandingDraft(repository: string | undefined, composer?: ComposerDrafts, storage?: Storage): string {
-  const key = landingDraftKey(repository);
-  let text: string | null, inherited: string | null;
-  try {
-    const store = draftStore(storage, false);
-    text = store.get(key);
-    inherited = store.get(unbound);
-  } catch { text = inherited = null; } // In-memory files can still be moved.
-  if (text?.trim()) return text;
-  if (!repository || composer?.attachment(key)) return "";
-
-  // Files can move only once. Bind their text at the same time so switching
-  // projects before the first edit cannot split the draft across composers.
-  if (composer?.attachment(unbound)) {
-    if (inherited?.trim()) saveLandingDraft(repository, inherited, storage);
-    composer.moveAttachments(unbound, key);
-  }
-  return inherited?.trim() ? inherited : "";
+  return openDraft(repository, composer, storage).text;
 }
 
 export function saveLandingDraft(repository: string | undefined, text: string, storage?: Storage, previousText = text): boolean {
@@ -104,12 +128,16 @@ export function clearLandingDraft(repository?: string, storage?: Storage): void 
 
 /** Claim only the text displayed in this window, including an inherited draft.
  * A rejected submission can restore it until another window starts typing. */
-export function takeLandingDraft(repository: string | undefined, text: string, storage?: Storage) {
+export function takeLandingDraft(repository: string | undefined, draft: string | DraftText, storage?: Storage) {
   const key = landingDraftKey(repository);
+  const text = typeof draft === "string" ? draft : draft.saved;
   let claimed = false;
   try {
     const store = draftStore(storage);
-    const source = store.get(key) ? key : unbound;
+    // A mounted composer knows the slot it read. Never infer that slot
+    // again from equal text written by another window after the read.
+    const inherited = typeof draft === "string" ? !store.get(key) : draft.inherited;
+    const source = inherited ? unbound : key;
     if (text && store.get(source) === text) {
       store.write(source, null);
       claimed = true;
@@ -130,29 +158,116 @@ export function takeLandingDraft(repository: string | undefined, text: string, s
  * then coalesce browser input in bounded windows. Native shutdown need not
  * deliver pagehide, so desktop edits always write through synchronously. */
 export class LandingGoal {
-  private text: string;
-  private saved: string;
+  private current: DraftText;
   private listeners = new Set<() => void>();
   private pending?: { repository: string; baseline: string; timer: ReturnType<typeof setTimeout> };
 
-  constructor(repository: string) { this.saved = this.text = loadLandingDraft(repository); }
-  getSnapshot = () => this.text;
+  private key: string;
+  private claims = new Map<string, { restorable: boolean }>();
+  private unknown = new Set<string>();
+  // A quota failure leaves an older durable value. Retain the current text
+  // separately, but only while that durable baseline is still ours.
+  private unsaved: LocalDrafts = new Map();
+
+  constructor(repository: string) {
+    this.key = landingDraftKey(repository);
+    this.current = openDraft(repository);
+  }
+  getSnapshot = () => this.current.text;
+  deliveryUnknown = () => this.unknown.has(this.key);
+  dismissUnknown = () => {
+    if (this.unknown.delete(this.key)) this.notify();
+  };
   subscribe = (listener: () => void) => {
     this.listeners.add(listener);
     return () => { this.listeners.delete(listener); };
   };
-  set = (text: string) => {
+  open(repository: string, drafts: ComposerDrafts) {
     this.flush();
-    this.saved = text;
-    this.publish(text);
-  };
-  private publish(text: string) {
-    if (text === this.text) return;
-    this.text = text;
+    // Files can be added after an untouched suggestion was inherited.
+    // Bind it before switching away, just as for files picked before opening.
+    if (this.current.inherited && drafts.attachment(this.key) && !this.unsaved.has(this.key)
+        && !projectText(this.key) && projectText(unbound) === this.current.saved) {
+      this.save(this.key, this.current.text);
+    }
+    const key = landingDraftKey(repository);
+    const changed = this.deliveryUnknown() !== this.unknown.has(key);
+    this.key = key;
+    // A return to Home is not a new edit. Leave the unbound suggestion and
+    // its files alone until the pending submission no longer owns this slot.
+    const draft = this.claims.get(key)?.restorable
+      ? readSlot(key, undefined, this.unsaved)
+      : openDraft(repository, drafts, undefined, this.unsaved);
+    this.publish(draft, changed);
+  }
+  clear(repository: string) {
+    this.flush();
+    const key = landingDraftKey(repository);
+    this.claims.delete(key);
+    const local = this.unsaved.get(key);
+    if (local?.inherited) takeLandingDraft("", local.saved);
+    clearLandingDraft(repository);
+    this.resetSlot(key);
+  }
+  private resetSlot(key: string) {
+    this.unsaved.delete(key);
+    const changed = this.unknown.delete(key);
+    if (this.key !== key) return;
+    this.publish({ text: "", saved: "" }, changed);
+  }
+
+  /** Navigation changes the visible slot, not ownership of a submitted draft.
+   * Editing retires rollback, not notice of a lost receipt. Clearing the
+   * project or submitting again retires both. */
+  claim(repository: string) {
+    this.flush();
+    const key = landingDraftKey(repository);
+    const token = { restorable: true };
+    this.claims.set(key, token);
+    const draft = this.key === key ? this.current : readSlot(key, undefined, this.unsaved);
+    const restore = takeLandingDraft(repository, draft);
+    this.resetSlot(key);
+    const release = () => this.claims.get(key) === token && this.claims.delete(key);
+    return {
+      release,
+      uncertain: () => {
+        if (!release()) return;
+        this.unknown.add(key);
+        if (this.key === key) this.notify();
+      },
+      restore: (fallback: string) => {
+        if (!release() || !token.restorable || (this.key === key && this.current.text) || projectText(key)) return false;
+        restore();
+        const value = draft.text || fallback;
+        let baseline = projectText(key);
+        if (baseline && baseline !== draft.saved) return false;
+        if (value !== baseline) {
+          if (saveLandingDraft(repository, value, undefined, baseline)) baseline = value;
+          else this.unsaved.set(key, { text: value, saved: baseline });
+        }
+        if (this.key === key) this.publish({ text: value, saved: baseline });
+        return true;
+      },
+    };
+  }
+  private publish(draft: DraftText, noticeChanged = false) {
+    const changed = draft.text !== this.current.text;
+    this.current = draft;
+    if (changed || noticeChanged) this.notify();
+  }
+  private notify() {
     for (const listener of this.listeners) listener();
   }
   private save(repository: string, text: string) {
-    if (saveLandingDraft(repository, text, undefined, this.saved)) this.saved = text;
+    const key = landingDraftKey(repository);
+    if (saveLandingDraft(repository, text, undefined, this.current.inherited ? this.current.saved : "")) {
+      this.unsaved.delete(key);
+      this.publish({ text, saved: text });
+    } else {
+      const pending = { ...this.current, text };
+      this.unsaved.set(key, pending);
+      this.publish(pending);
+    }
   }
   private cancelPending() {
     clearTimeout(this.pending?.timer);
@@ -164,23 +279,27 @@ export class LandingGoal {
     this.cancelPending();
     // A delayed write must not resurrect text claimed or replaced elsewhere.
     if (loadLandingDraft(pending.repository) === pending.baseline) {
-      this.save(pending.repository, this.text);
+      this.save(pending.repository, this.current.text);
     }
   };
   edit(repository: string, value: string, desktop: boolean) {
-    if (this.pending && this.pending.repository !== repository) this.flush();
-    const previous = this.text;
+    const key = landingDraftKey(repository);
+    if (key !== this.key) return; // A retiring composer cannot edit the new workspace.
+    const previous = this.current.text;
     if (previous === value) return;
+    const claim = this.claims.get(key);
+    if (claim) claim.restorable = false;
     if (!value.trim()) {
       // A pending or quota-rejected edit never replaced the durable text.
       this.cancelPending();
-      takeLandingDraft(repository, this.saved);
-      this.saved = "";
+      this.unsaved.delete(key);
+      takeLandingDraft(repository, this.current);
+      this.publish({ text: value, saved: "" });
     } else if (desktop || !previous.trim()) {
       this.save(repository, value);
-    } else if (!this.pending) {
-      this.pending = { repository, baseline: loadLandingDraft(repository), timer: setTimeout(this.flush, 150) };
+    } else {
+      this.pending ??= { repository, baseline: loadLandingDraft(repository), timer: setTimeout(this.flush, 150) };
+      this.publish({ ...this.current, text: value });
     }
-    this.publish(value);
   }
 }

@@ -12,9 +12,9 @@
   color: var(--text-primary);
   font-weight: var(--font-weight-medium);
   --sidebar-default-width: calc(
-    280px
-    + clamp(0px, (100vw - 1080px) * 70 / 840, 70px)
-    + clamp(0px, (100vw - 1920px) * 150 / 1920, 150px)
+    266px
+    + clamp(0px, (100vw - 1080px) * 66.5 / 840, 66.5px)
+    + clamp(0px, (100vw - 1920px) * 142.5 / 1920, 142.5px)
   );
   --sidebar-max-width: min(100vw, var(--sidebar-default-width) * 1.2);
   --sidebar-width: min(var(--sidebar-max-width), var(--sidebar-preferred-width, var(--sidebar-default-width)));
@@ -182,6 +182,15 @@
   width: 8px;
   cursor: col-resize;
   touch-action: none;
+}
+
+/* Widen only the center grip, stopping short of the scrollbar track. */
+@media (pointer: fine) {
+  .sidebar-resizer::after {
+    content: "";
+    position: absolute;
+    inset: calc(50% - 32px) -6px calc(50% - 32px) -2px;
+  }
 }
 
 .sidebar-resizer::before {
@@ -576,6 +585,8 @@
 }
 .workspace-branch-skeleton > :first-child { width: 62%; }
 .workspace-branch-skeleton > :last-child { width: 80%; justify-self: end; }
+.workspace-branch-status > span + span { flex-shrink: 0; min-width: 48px; }
+.workspace-branch-status .sidebar-skeleton-line { align-self: center; }
 .workspace-branch-changes .sidebar-skeleton-line { width: 56%; }
 .workspace-branch-summary .sidebar-skeleton-line {
   position: relative;

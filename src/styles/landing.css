@@ -372,6 +372,22 @@
   color: var(--text-primary);
 }
 
+.landing-delivery-warning {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 8px;
+  font-size: 13px;
+  color: var(--status-danger-text);
+}
+
+.landing-delivery-warning button {
+  padding: 2px 8px;
+  font-size: 18px;
+  color: inherit;
+}
+
 .prompt-box-attachment-error {
   color: var(--status-danger-text);
   font-size: 12px;

@@ -1,4 +1,4 @@
-import { useEffect, useRef } from "react";
+import { useEffect, useRef, useState } from "react";
 import { ApiRequestError } from "../../services/apiErrors";
 import { useStableCallback } from "../../hooks/useStableCallback";
 import { executionQueueKind } from "../../lib/steerDelivery";
@@ -7,7 +7,7 @@ import { ComposerDrafts } from "../../services/composerDrafts";
 import { deduceRouteType } from "../../services/executionRoute";
 import type { graphApi } from "../../services/backend/graph";
 import { dispatchTiming } from "../../services/turnTiming";
-import { snapshotEventSequence } from "../../services/snapshotOrdering";
+import { editableGraphDraft, snapshotEventSequence, type GraphDraft } from "../../services/snapshotOrdering";
 import type { GraphAction } from "../../services/runControls";
 import type { Graph, ManualNodeRequest, Snapshot } from "../../types";
 import type { RunForeground } from "../../hooks/useRunForeground";
@@ -66,17 +66,21 @@ export function useGraphActions(state: Snapshot, planner: PlannerSession, drafts
 
   // Polls can replace the draft behind an open dialog. Confirm only the
   // version the user opened, not the latest render of the same Run.
+  const approvalSequence = state.approvalSequence ?? snapshotEventSequence(state);
   const review = useRef<{ runId: string; sequence: number } | null>(null);
   const openApproval = useStableCallback(() => {
-    review.current = { runId: state.runId, sequence: snapshotEventSequence(state) };
+    review.current = { runId: state.runId, sequence: approvalSequence };
     setModal("approval");
   });
 
   const control = (action: GraphAction, extra: { node?: string } = {}) => run(async () => {
     const sentAt = performance.now();
     const generation = foregroundGeneration.current;
-    const draft = action === "approve" && routeType === "graph" ? review.current : null;
-    if (action === "approve" && routeType === "graph" && draft?.runId !== state.runId) {
+    // Approve confirms the open dialog; Reject acts on the visible graph
+    // directly. Both must carry the version the user actually saw.
+    const confirming = action === "approve" && routeType === "graph";
+    const dialog = confirming ? review.current : null;
+    if (confirming && dialog?.runId !== state.runId) {
       setModal(null);
       throw new Error("The plan changed; reload and review it before approving");
     }
@@ -93,10 +97,14 @@ export function useGraphActions(state: Snapshot, planner: PlannerSession, drafts
       let snapshot: Snapshot;
       if (action === "resume_node" || action === "resolve") {
         if (!node) return false;
-        snapshot = await conversation.control(action, { runId, node });
+        snapshot = await conversation.control(action, { runId, node, recoverySequence: snapshotEventSequence(state) });
+      } else if (action === "resume" || action === "retry_publication") {
+        snapshot = await conversation.control(action, { runId, recoverySequence: snapshotEventSequence(state) });
+      } else if (action === "approve" || action === "reject") {
+        if (action === "approve") dispatchTiming("node", sentAt)(runId);
+        snapshot = await conversation.control(action, { runId, draftSequence: dialog?.sequence ?? approvalSequence });
       } else {
-        if (action === 'approve') dispatchTiming('node', sentAt)(runId);
-        snapshot = await conversation.control(action, { runId, draftSequence: draft?.sequence });
+        snapshot = await conversation.control(action, { runId });
       }
       if (action === "pause") {
         if (snapshot.runId !== runId || snapshots.isDeleted(runId)) return false;
@@ -105,7 +113,7 @@ export function useGraphActions(state: Snapshot, planner: PlannerSession, drafts
       if (!applyForegroundSnapshot(snapshot, generation)) return false;
       setModal(null);
     } catch (error) {
-      if (draft && generation === foregroundGeneration.current && error instanceof ApiRequestError && error.status === 409) {
+      if (confirming && generation === foregroundGeneration.current && error instanceof ApiRequestError && error.status === 409) {
         setModal(null);
       }
       throw error;
@@ -114,15 +122,12 @@ export function useGraphActions(state: Snapshot, planner: PlannerSession, drafts
     }
   });
 
-  const save = (graph: Graph) => run(async () => {
+  const save = (graph: Graph, draft?: GraphDraft) => run(async () => {
     const generation = foregroundGeneration.current;
-    // An unapproved/rejected graph is still the same conversation. Pass its
-    // identity so the backend edits that draft rather than creating a Run.
-    const draftRunId = state.runId && !state.approved &&
-      (state.phase === "rejected" || state.phase === "awaiting_approval"
-        || (state.phase === "completed" && state.graph.nodes.length === 0)) && routeType === "graph"
-      ? state.runId : undefined;
-    const snapshot = await commands.saveGraph(graph, config, draftRunId, draftRunId ? undefined : state.originalGoal);
+    if (draft?.runId !== editableGraphDraft(state)?.runId) {
+      throw new Error("Graph changed while editing; reopen the editor and review the current draft");
+    }
+    const snapshot = await commands.saveGraph(graph, config, draft, draft ? undefined : state.originalGoal);
     if (!applyForegroundSnapshot(snapshot, generation)) return false;
     const deduced = deduceRouteType(snapshot);
     setRouteType(deduced);
@@ -150,15 +155,37 @@ export function useGraphActions(state: Snapshot, planner: PlannerSession, drafts
     return applyForegroundSnapshot(snapshot, generation);
   });
 
+  // Direct drafts outlive the selected view. In-flight claims are synchronous
+  // (including Strict Mode's second effect); a refusal retires automatic
+  // dispatch for that Run and version until the user explicitly retries.
+  const directDraft = state.planType === "serial" && routeType === "serial" &&
+    !state.approved && state.phase === "awaiting_approval" ? state.runId : "";
+  const pendingApprovals = useRef(new Map<string, number>());
+  const [refused, setRefused] = useState<ReadonlyMap<string, number>>(() => new Map());
+  const needsRetry = !!directDraft && refused.get(directDraft) === approvalSequence;
+  const approveDirect = useStableCallback(async (runId: string, sequence: number) => {
+    if (!runId || runId !== directDraft || sequence !== approvalSequence || busy || repositoryBlocked ||
+        pendingApprovals.current.get(runId) === sequence || snapshots.isDeleted(runId)) return false;
+    pendingApprovals.current.set(runId, sequence);
+    const ok = await control("approve");
+    if (pendingApprovals.current.get(runId) !== sequence) return ok;
+    pendingApprovals.current.delete(runId);
+    const settled = ok || snapshots.isDeleted(runId) || snapshots.latest(runId)?.approved;
+    setRefused(previous => {
+      if (settled && !previous.has(runId)) return previous;
+      const next = new Map(previous);
+      if (settled) next.delete(runId);
+      else next.set(runId, sequence);
+      return next;
+    });
+    return ok;
+  });
   useEffect(() => {
-    // Only an actual serial route may auto-start. A manually edited Graph IR
-    // with a single node named "task" must still wait for explicit approval.
-    if (state.planType === "serial" && routeType === "serial" && state.phase === "awaiting_approval" && !busy && !repositoryBlocked) {
-      control("approve");
-    }
-  }, [routeType, state.planType, state.phase, busy, repositoryBlocked]);
+    if (directDraft && !needsRetry && !busy && !repositoryBlocked) void approveDirect(directDraft, approvalSequence);
+  }, [directDraft, approvalSequence, needsRetry, busy, repositoryBlocked, approveDirect]);
 
   return {
+    retryDirectApproval: needsRetry ? () => approveDirect(directDraft, approvalSequence) : undefined,
     openApproval, save, interrupt: useStableCallback(interrupt), control: useStableCallback(control), addManualNode: useStableCallback(addManualNode),
     updateUnstartedNodeTask: useStableCallback(updateUnstartedNodeTask),
   };

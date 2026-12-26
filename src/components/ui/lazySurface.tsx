@@ -56,7 +56,7 @@ export function lazySurface<P extends object>(
 // the download is still pending. A late import cannot reopen a closed dialog.
 function DialogStatus({ close, retry }: { close: () => void; retry?: () => void }) {
   const ref = useDialogFocus<HTMLDivElement>({ open: true, onClose: close, handoff: true });
-  const message = retry ? t("无法加载弹窗，请重试。") : t("正在加载弹窗…");
+  const message = retry ? t("无法加载弹窗，请重试。") : t("正在加载…");
   return createPortal(
     <div className={`modal-backdrop confirm-backdrop${retry ? "" : " is-loading-dialog"}`}>
       <div ref={ref} role={retry ? "alertdialog" : "dialog"} aria-modal="true" aria-label={message} className="confirm-dialog" tabIndex={-1}>

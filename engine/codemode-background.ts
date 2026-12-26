@@ -1,22 +1,12 @@
 import {
-  CODEMODE_OPTIONS_PREFIX, NestedCallRecorder, contentText, type AgentToolResult, type CodemodeToolDetails, type ExtensionAPI,
+  CODEMODE_OPTIONS_PREFIX, NestedCallRecorder, contentText, writeRawStdout, type CodemodeToolDetails, type ExtensionAPI,
   type ExtensionContext, type ToolDefinition,
 } from './pi-compat.ts';
-import { backgroundCommand, startScriptJobs, type SessionJobBridge } from './session-jobs.ts';
+import { backgroundCommand, mountSessionJobs, type SessionJobBridge } from './session-jobs.ts';
 import { removeScriptJobCommand, scriptToolOwner } from './tool-registry.ts';
 import { scriptContext } from './tool-context.ts';
-import type { Handoff } from './steer-tools.ts';
-import { launchDetails, launchText } from './job-events.ts';
+import { launchDetails, launchText, type ScriptJob, type ScriptResult } from './job-events.ts';
 import { markWorkspaceTool } from './tool-outcome.ts';
-
-export type ScriptResult = AgentToolResult<CodemodeToolDetails>;
-
-export interface ScriptJob {
-  toolCallId: string;
-  background: boolean;
-  result?: ScriptResult;
-  snapshot?: Handoff['snapshot'];
-}
 
 // Keep the single raw-source parameter required by grammar providers. Remove
 // only our option, leaving Pi to validate its own options and run the script.
@@ -73,18 +63,16 @@ function withScriptExecution(tool: ScriptTool, bridge: SessionJobBridge, pi: Ext
       const input = options ? { ...source, code: options.code } : params;
       const jobs = allowBackground ? bridge.jobs : undefined;
       if (!jobs && options?.background) throw new Error('Background jobs are disabled for this session.');
-      const handoff = jobs?.claim(ctx?.modelRegistry, 'codemode', id);
-      // Without an owning model call, RPC must stay in Pi's normal result
-      // pipeline. Never detach an unfiltered result, even on an explicit launch.
-      const standalone = options?.background && !jobs?.rpc && ctx?.mode !== 'rpc';
-      const owner = (handoff || standalone) ? jobs : undefined;
+      // Unclaimed RPC calls stay inline and pass through Pi's normal result filters.
+      const admission = jobs?.admit(ctx, 'codemode', id, !!options?.background);
+      const owner = admission?.kind === 'job' ? admission : undefined;
       if (!owner && ctx?.mode !== 'rpc') return tool.execute(id, input, signal, onUpdate, ctx);
 
       // Capture the nested call scope before the first child, not when the
       // steer arrives: the very same sandbox and calls must survive the turn.
       const script: ScriptJob = {
         toolCallId: id, background: !!owner && !!options?.background,
-        snapshot: handoff?.snapshot,
+        snapshot: owner?.handoff?.snapshot,
       };
       const command = `codemode ${id}`;
       const context = scriptContext(ctx, script, pi, new NestedCallRecorder());
@@ -99,7 +87,7 @@ function withScriptExecution(tool: ScriptTool, bridge: SessionJobBridge, pi: Ext
       // Node and ACP need the same bounded cleanup even without a job registry.
       if (!owner) return execute(signal).finally(context.drain);
       return owner.foreground.run<ScriptResult>({
-        toolCallId: id, command, signal, script, handoff, execute, drain: context.drain,
+        toolCallId: id, command, signal, script, handoff: owner.handoff, execute, drain: context.drain,
         policy: script.background ? 'window' : 'steer',
         receipt(jobId, _started, path) {
           script.background = true;
@@ -146,7 +134,7 @@ export function withBackgroundCodemode(pi: ExtensionAPI, bridge: SessionJobBridg
           if (scriptToolOwner(ctx.modelRegistry) === 'extension') return;
           if (!pi.getActiveTools().includes('codemode') &&
               !pi.getAllTools().some(tool => tool.name === 'codemode' && tool.exposure !== 'hidden')) return;
-          startScriptJobs(pi, bridge, ctx);
+          mountSessionJobs(pi, bridge, writeRawStdout).bind(ctx);
           syncScriptJobCommand(pi, bridge, ctx);
         };
         pi.on('session_start', (_, ctx) => bindJobs(ctx));
@@ -154,7 +142,6 @@ export function withBackgroundCodemode(pi: ExtensionAPI, bridge: SessionJobBridg
         pi.on('model_select', (_, ctx) => { if (!bridge.jobs) bindJobs(ctx); });
         // A standalone script extension also needs the initial command sync.
         pi.on('agent_start', (_, ctx) => syncScriptJobCommand(pi, bridge, ctx));
-        pi.on('session_shutdown', () => bridge.reset());
       }
       pi.registerTool(markWorkspaceTool(withScriptExecution(tool, bridge, pi)));
     },

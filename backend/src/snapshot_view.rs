@@ -583,6 +583,9 @@ pub(crate) struct SnapshotProjection<'a> {
     #[ts(optional)]
     delivery_facts: Option<crate::model::DeliveryFacts>,
     approved: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(type = "number", optional)]
+    approval_sequence: Option<i64>,
     paused: bool,
     #[ts(optional)]
     can_resume: Option<bool>,
@@ -813,6 +816,7 @@ pub fn snapshot_metadata(state: &Snapshot) -> Result<Value, String> {
         execution_history: Some(branch.executions.facts(state)),
         delivery_facts: Some(deliveries.facts()),
         approved: state.approved,
+        approval_sequence: state.approval_sequence(),
         paused: state.paused,
         can_resume: Some(can_resume),
         phase: &state.phase,

@@ -15,6 +15,7 @@ import { closeThinkingItems } from "../services/thinkingTranscript";
 import { useStableCallback } from "./useStableCallback";
 import { deduceRouteType } from "../services/executionRoute";
 import type { ProviderCatalog } from "../services/providerAuth";
+import { planningFailureDisposition } from "../services/planningErrors";
 import type { PlanGoalStream } from "../services/planningStream";
 import { dispatchTiming } from "../services/turnTiming";
 import { indexOriginalImagePath } from "../services/originalImagePreview";
@@ -27,7 +28,7 @@ import { canContinuePlanner, isPlannerStop } from "../services/planningRecovery"
 
 type PlannerStartOptions = {
   sentAt?: number;
-  preserveLandingDraft?: boolean;
+  fromHome?: boolean;
   onRunStarted?: () => void;
   requestId?: string;
   extensionDraftId?: string;
@@ -85,9 +86,7 @@ export function usePlannerLifecycle({
       if (message) setError(message);
       return { accepted: false, completion: Promise.resolve(false) };
     };
-    landing.flush();
-    const landingGoal = landing.getSnapshot();
-    const targetGoal = (inputGoal ?? (landingGoal || goal)).trim();
+    const targetGoal = (inputGoal ?? (options?.fromHome ? landing.getSnapshot() : goal)).trim();
     if (!continuePlanningId && !targetGoal && !options?.images?.length) return reject();
     if (!isBootstrapReady) return reject(t("正在加载后端设置，请稍后重试；若加载失败，请在侧边栏重试。"));
     if (isPlanning && !allowWhilePlanning) return reject(t("另一个对话仍在规划中；请等待规划完成后再提交新对话，旧会话不会被中断。"));
@@ -114,8 +113,10 @@ export function usePlannerLifecycle({
     const admission = planner.beginRun(effectiveMode, revisionId);
     const provisionalId = admission.provisionalId;
     const extensionId = isContinuing ? undefined : options?.extensionDraftId;
-    const draft = provisionalId ? claimPlannerDraft(landingComposerDraftsRef.current, targetRepo, effectiveMode,
-      landingGoal, options?.preserveLandingDraft, extensionId) : undefined;
+    // A fresh Run is not necessarily a Home send: an edit or separate Hook
+    // writer can also allocate one without owning anything in that composer.
+    const draft = provisionalId && options?.fromHome
+      ? claimPlannerDraft(landingComposerDraftsRef.current, targetRepo, effectiveMode, landing, extensionId) : undefined;
     const message: ChatMessage = {
       ...editedMessage, id: editedMessage?.id || `msg-${options?.requestId ?? Date.now()}`,
       parentId: isContinuing ? sessionEntries.at(-1)?.id ?? null : null,
@@ -127,14 +128,12 @@ export function usePlannerLifecycle({
     setIsPlanning(true);
     if (provisionalId) {
       setGoal("");
-      if (!options?.preserveLandingDraft) landing.set("");
       beginLocalWork(scope, provisionalId);
       setRouteType(effectiveMode);
       setSelected("");
       recordRunToWorkspace(provisionalId, targetRepo, targetGoal, effectiveMode);
-      setSessionEntries(previous => !editedMessage && previous[0]?.versions
-        ? [{ ...previous[0], text: message.text, images: message.images, files: message.files,
-          timestamp: message.timestamp, runId: message.runId }] : [message]);
+      // Only an explicit opening edit carries versions into a fresh Run.
+      setSessionEntries([message]);
       setPlannerStream({ ...initialPlannerStream, runId: provisionalId,
         stage: effectiveMode === "graph" ? "planning" : "idle", startedAt: Date.now() });
       snapshots.updateView({ ...emptySnapshot, runId: provisionalId, planType: effectiveMode,
@@ -240,17 +239,20 @@ export function usePlannerLifecycle({
         setPlannerStream(previous => ({ ...previous, runId: snapshot.runId, items: closeThinkingItems(previous.items),
           stage: "completed", startedAt: undefined }));
       } catch (cause) {
-        if (!current()) return;
         const error = cause as { message?: string; name?: string; info?: { message?: string }; summary?: PlanningSummary; planningId?: string } | null;
-        const errorMessage = String(error?.message || cause);
-        if (provisionalId && !confirmed) {
-          if (!options?.preserveLandingDraft) landing.set(landingGoal || (options?.rawText ?? stripManagedAttachmentMentions(targetGoal)));
-          draft?.restore(!!error?.info?.message?.startsWith("Extension draft not found"));
-        }
+        // Settle the workspace claim independently of visible error handling.
+        const disposition = planningFailureDisposition(cause, confirmed);
+        if (disposition === "rejected") draft?.restore(!!error?.info?.message?.startsWith("Extension draft not found"),
+          options?.rawText ?? stripManagedAttachmentMentions(targetGoal));
+        if (disposition === "unknown") draft?.uncertain();
+        if (!current()) return;
+        const detail = String(error?.message || cause);
+        const errorMessage = draft && disposition === "unknown"
+          ? t("送达状态未知，请检查对话后再重试：{0}", detail) : detail;
         void restoreCommittedGraph();
         if (error?.name === "AbortError" || errorMessage.includes("AbortError") || errorMessage.includes("The user aborted a request") || isPlannerStop(errorMessage)) {
           setPlannerStream(stopPlannerStream);
-          return;
+          return disposition !== "rejected";
         }
         setError(errorMessage);
         if (provisionalId && !confirmed) failureSummary = error?.summary ?? {
@@ -259,6 +261,7 @@ export function usePlannerLifecycle({
         };
         if (!reportedFailure) void planningRecovery.finish(scope, error?.summary, error?.planningId);
         setPlannerStream(previous => appendPlannerError(previous, errorMessage, true));
+        return disposition !== "rejected";
       } finally {
         admission.finish();
         draft?.release();
@@ -278,6 +281,7 @@ export function usePlannerLifecycle({
     if (!canContinuePlanner(previous, state.runId)) return false;
     return startPlanGoal(previous.goal ?? (state.originalGoal || goal), undefined, "graph", state.runId, false, undefined, false, previous.planningId).accepted;
   });
-  const handlePlanGoal = (...args: Parameters<typeof startPlanGoal>): Promise<boolean> => startPlanGoal(...args).completion;
+  const handlePlanGoal = (input: string, options?: PlannerStartOptions) =>
+    startPlanGoal(input, { ...options, fromHome: true }).completion;
   return { startPlanGoal, handlePlanGoal, continuePlanner };
 }

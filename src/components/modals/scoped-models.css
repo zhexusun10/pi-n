@@ -1,5 +1,4 @@
 .modal-backdrop.scoped-models-backdrop { z-index: 1500; padding-inline: 16px; }
-.role-model-settings > .scoped-models-button { justify-self: start; margin-top: 8px; }
 
 .modal.scoped-models-modal {
   width: 600px;

@@ -504,6 +504,38 @@ fn planner_workspace_writes_stay_in_source_on_success_and_failure() {
 }
 
 #[test]
+fn fresh_dag_children_see_source_writes_even_after_a_failed_planner_revision() {
+    for action in ["success", "fail"] {
+        let (temp, repo, service, config) = setup(false);
+        let root = {
+            let mut runtime = service.runtime.lock().unwrap();
+            let mut graph = runtime.state.graph.clone();
+            for node in &mut graph.nodes {
+                node.isolated_workspace = Some(true);
+            }
+            runtime.create(graph, config.clone()).unwrap();
+            runtime.set_route("graph").unwrap();
+            runtime.approve().unwrap();
+            let job = runtime.jobs().unwrap().remove(0);
+            complete(&mut runtime, job)
+        };
+        assert_eq!(root.status, "completed");
+        let result = turn_with_action(&temp, &service, &config, action);
+        assert_eq!(result.is_err(), action == "fail", "{result:?}");
+        assert!(repo.join("planner.txt").exists());
+        let mut rt = service.runtime.lock().unwrap();
+        let next = rt.jobs().unwrap().remove(0);
+        let child = complete(&mut rt, next);
+        assert_eq!(child.status, "completed");
+        assert!(Path::new(&child.worktree).join("root.txt").exists());
+        assert!(
+            Path::new(&child.worktree).join("planner.txt").exists(),
+            "missing Planner writes in fresh {} after {action}", child.node
+        );
+    }
+}
+
+#[test]
 fn planner_source_turn_does_not_touch_an_unready_private_slot() {
     let (_temp, repo, service, config) = setup(false);
     let right = {

@@ -119,7 +119,6 @@ export function useMessageActions(state: Snapshot, inputs: MessageInputs, planne
       message.node = target.node;
       message.conversationKind = kind === "steer" ? destination.role : kind === "continue" ? "merger" : "task";
       message.steerRequestId = id;
-      if (routeType === "graph") message.text = `[@${target.node}] ${text}`;
       // A failed attempt identifies a continuation, not its new opening.
       if (kind === "steer") {
         message.delivery = "steered";
@@ -226,7 +225,7 @@ export function useMessageActions(state: Snapshot, inputs: MessageInputs, planne
           if (accepted && accepted.execution_id !== latest?.id) return true;
         }
         const resume = kind === "continue" || (accepted && !(accepted.type === "node_messaged" && accepted.queued));
-        const snapshot = resume ? await resumeAcceptedConversation(receipt, generation) : receipt;
+        const snapshot = resume ? await resumeAcceptedConversation(receipt, generation, destination.recoverySequence) : receipt;
         if (kind === "continue" && isCurrent() && ownsView(destination)) {
           const next = snapshot.mergers?.filter(item => item.node === node).at(-1);
           if (next && next.id !== target.executionId && (!accepted || next.id === accepted.execution_id)) {
@@ -307,7 +306,7 @@ export function useMessageActions(state: Snapshot, inputs: MessageInputs, planne
 
   return {
     withdrawMessages: useStableCallback(withdrawMessages),
-    send: useStableCallback(handleSendMessage), edit: useStableCallback(handleEditMessageSubmit),
+    send: useStableCallback(handleSendMessage), edit: handleEditMessageSubmit,
     switchVersion: useStableCallback(handleSwitchMessageVersion), retryPlannerReplacement,
   };
 }

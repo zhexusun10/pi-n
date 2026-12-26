@@ -94,6 +94,25 @@ pub(super) fn input_gate(run: &str, planner: bool, request: &str) -> ApiResult<A
 }
 
 impl ControlRequest {
+    pub(super) fn new(action: ControlAction, run_id: Option<String>) -> Self {
+        Self {
+            action,
+            run_id,
+            node: None,
+            instruction: None,
+            execution_id: None,
+            images: None,
+            request_id: None,
+            planning_id: None,
+            streaming_behavior: None,
+            literal_slash: None,
+            draft_sequence: None,
+            recovery_sequence: None,
+            direct_start_index: None,
+            direct_start_sequence: None,
+        }
+    }
+
     fn send_input(mut self, service: &Arc<Service>) -> ApiResult<Snapshot> {
         let planner = self.action.is_planner_input();
         let execution = self.execution_id.take();
@@ -227,8 +246,8 @@ pub(super) fn control_with_request_id(
     let action = serde_json::from_value(serde_json::Value::String(action))
         .map_err(|_| ApiError::invalid("Unknown action"))?;
     dispatch_control(ControlRequest {
-        action, node, instruction, run_id, execution_id, images, request_id,
-        planning_id: None, streaming_behavior: None, literal_slash: None, draft_sequence: None,
+        node, instruction, execution_id, images, request_id,
+        ..ControlRequest::new(action, run_id)
     }, service)
 }
 
@@ -237,6 +256,14 @@ pub(super) fn dispatch_control(
     service: &Arc<Service>,
 ) -> ApiResult<Snapshot> {
     use ControlAction::*;
+    let recovery = request.checked_versions()?;
+    if (request.direct_start_index.is_some() || request.direct_start_sequence.is_some())
+        && (request.direct_start_index.is_none() || request.action != Stop
+            || request.run_id.as_deref().is_none_or(str::is_empty) || request.node.is_some()
+            || request.execution_id.is_some() || request.planning_id.is_some())
+    {
+        return Err(ApiError::invalid("Inconsistent Direct startup stop owner"));
+    }
     match request.action {
         SteerPlanner | InterruptSteerPlanner | Steer | InterruptSteer | Intervene => {
             request.send_input(service)
@@ -252,7 +279,7 @@ pub(super) fn dispatch_control(
         ContinueMerger => request.continue_merger(service),
         StopPlanner | StopMerger | Stop | Cancel => request.stop(service),
         Approve | Reject | Resume | ResumeNode | ResumeAfterIntervention | Resolve
-        | RetryPublication | Pause => request.transition(service),
+        | RetryPublication | Pause => request.transition(service, recovery),
     }
 }
 
@@ -262,7 +289,9 @@ impl ControlRequest {
             action,
             node,
             run_id,
-            execution_id,
+            mut execution_id,
+            direct_start_index,
+            direct_start_sequence,
             planning_id,
             ..
         } = self;
@@ -314,6 +343,29 @@ impl ControlRequest {
                 execution_ids: vec![id.to_owned()],
             })?;
             return Ok(runtime.state.clone());
+        }
+        // Resolve the slot and stop under the same Run lock. It can still
+        // be queued, or have become an exact writer since the click. Never
+        // let it become an unscoped Stop once that slot has been consumed.
+        if let Some(index) = direct_start_index {
+            if !runtime.is_serial() {
+                return Err(ApiError::invalid("Startup stop requires a Direct Run"));
+            }
+            // An index-only client can prove only the original launch.
+            if !runtime.state.owns_direct_dispatch(direct_start_sequence.unwrap_or(0)) {
+                return Err(ApiError::conflict("Direct dispatch changed before stopping"));
+            }
+            let attempts = &runtime.state.executions;
+            if let Some(attempt) = attempts.get(index) {
+                execution_id = Some(attempt.id.clone());
+            } else if index != attempts.len()
+                || !(index == 0 && runtime.state.phase == "planning"
+                    || runtime.state.nodes.get("task").is_some_and(|node| {
+                        matches!(node.status.as_str(), "waiting" | "dirty")
+                    }))
+            {
+                return Err(ApiError::conflict("Direct execution is not awaiting dispatch"));
+            }
         }
         // Graph IDs are literal. Trimming a valid all-space ID would turn a
         // node-scoped Stop into a Run-wide Stop.
@@ -367,23 +419,66 @@ impl ControlRequest {
         Ok(runtime.state.clone())
     }
 
-    fn transition(self, service: &Arc<Service>) -> ApiResult<Snapshot> {
+    /// A sequence is local to one Run and one kind of decision. Never
+    /// downgrade an inconsistent versioned request to a legacy command.
+    fn checked_versions(&self) -> ApiResult<Option<(RecoveryTarget<'_>, i64)>> {
         use ControlAction::*;
-        let Self { action, node, run_id, draft_sequence, .. } = self;
+        if self.draft_sequence.is_none() && self.recovery_sequence.is_none() {
+            return Ok(None);
+        }
+        if self.run_id.as_deref().is_none_or(|id| id.trim().is_empty()) {
+            return Err(ApiError::invalid("Missing Run identity"));
+        }
+        if self.execution_id.is_some() || self.planning_id.is_some() {
+            return Err(ApiError::invalid("Inconsistent control owner"));
+        }
+        let target = match (
+            self.action,
+            self.draft_sequence,
+            self.recovery_sequence,
+            self.node.as_deref(),
+        ) {
+            (Approve | Reject, Some(_), None, None) => return Ok(None),
+            (Resume, None, Some(seen), None) => (RecoveryTarget::Run, seen),
+            (ResumeAfterIntervention, None, Some(seen), None) => {
+                (RecoveryTarget::AfterIntervention, seen)
+            }
+            (RetryPublication, None, Some(seen), None) => (RecoveryTarget::Publication, seen),
+            (ResumeNode | Resolve, None, Some(seen), Some(node)) if !node.is_empty() => {
+                (RecoveryTarget::Node(node), seen)
+            }
+            _ => return Err(ApiError::invalid("Inconsistent control version")),
+        };
+        Ok(Some(target))
+    }
+
+    fn transition(
+        &self,
+        service: &Arc<Service>,
+        recovery: Option<(RecoveryTarget<'_>, i64)>,
+    ) -> ApiResult<Snapshot> {
+        use ControlAction::*;
+        let action = self.action;
+        let node = self.node.as_deref();
+        let run_id = self.run_id.as_deref();
         check_transition(service, action)?;
         if action == Approve {
-            return approve_manually(service, run_id.as_deref(), draft_sequence);
+            return approve_manually(service, run_id, self.draft_sequence);
         }
         let mut runtime = service.runtime.lock()?;
-        if run_id
-            .as_deref()
-            .is_some_and(|expected| runtime.state.run_id != expected)
-        {
+        if run_id.is_some_and(|expected| runtime.state.run_id != expected) {
             return Err(ApiError::conflict(
                 "Run changed; reload this conversation before controlling it",
             ));
         }
         check_transition(service, action)?;
+        if let Some((target, seen)) = recovery {
+            if !target.unchanged_since(&runtime.state, seen) {
+                return Err(ApiError::conflict(
+                    "Recovery target changed; reload and review before continuing",
+                ));
+            }
+        }
         if action == RetryPublication
             && service.driving.load(Ordering::SeqCst)
             && !runtime.can_overlap_publication_retry()
@@ -401,18 +496,15 @@ impl ControlRequest {
             }
             Resume => runtime.pause(false)?,
             ResumeNode => runtime.resume_node(
-                node.as_deref()
-                    .filter(|name| !name.is_empty())
+                node.filter(|name| !name.is_empty())
                     .ok_or("Select a node to continue")?,
             )?,
             ResumeAfterIntervention => runtime.resume_after_intervention()?,
             Reject => {
-                if runtime.state.phase != "awaiting_approval" {
-                    return Err("Only an unapproved plan can be rejected".into());
-                }
+                PendingDraft::reviewed(&runtime.state, self.draft_sequence)?;
                 runtime.emit(EventKind::Rejected)?;
             }
-            Resolve => runtime.resolved(node.as_deref().unwrap_or_default())?,
+            Resolve => runtime.resolved(node.unwrap_or_default())?,
             _ => return Err("Unknown action".into()),
         }
         let snapshot = runtime.state.clone();

@@ -133,6 +133,47 @@ test('ACP Compile auto-approves real graphs and only streams Planner, including 
   }
 });
 
+test('ACP retries a failed write-back only on explicit authorization, without repeating the node', { timeout: 120000 }, async t => {
+  const f = await fixture();
+  const api = await connect(f);
+  t.after(async () => { try { await api.close(); } finally { await f.close(); } });
+  const git = (...args) => execFileSync('git', ['-c', 'user.name=ACP', '-c', 'user.email=acp@localhost', ...args],
+    { env: f.env, cwd: f.project, stdio: 'pipe' });
+  git('init', '-q', '-b', 'main');
+  git('commit', '--allow-empty', '-qm', 'initial');
+  f.allow = true;
+  const { sessionId } = await api.call('session/new', { cwd: f.project, mcpServers: [] });
+  await api.call('session/set_mode', { modeId: 'compile', sessionId });
+  const send = text => ask(api, sessionId, text);
+  const delivered = join(f.project, 'compiled.txt');
+  f.onNodeStart = () => git('switch', '-qc', 'other');
+  await assert.rejects(send('compile-proof private-proof'), /publication_failed.*\/retry-publication/s);
+  git('switch', '-q', 'main');
+  const calls = f.requests.length;
+  await assert.rejects(send('what happened?'), /\/retry-publication/);
+  // ACP v1 permits relative resource URIs. Flattening an attachment must
+  // never turn its contents into a control, even with Compile permission.
+  for (const prompt of [
+    [{ type: 'resource_link', name: 'notes', uri: '/retry-publication' }],
+    [{ type: 'text', text: '/retry-publication' }, { type: 'text', text: ' ' }],
+  ]) {
+    await assert.rejects(api.call('session/prompt', { sessionId, prompt }), /publication_failed/);
+    assert.ok(!existsSync(delivered));
+    assert.equal(f.requests.length, calls);
+  }
+  f.allow = false;
+  assert.equal((await send('/retry-publication')).stopReason, 'cancelled');
+  assert.equal(f.requests.length, calls);
+  assert.ok(!existsSync(delivered));
+  f.allow = true;
+  assert.equal((await send('/retry-publication')).stopReason, 'end_turn');
+  assert.equal(readFileSync(delivered, 'utf8'), 'Executed by Runtime\n');
+  assert.equal(f.requests.length, calls + 1, 'only post-task review should run');
+  assert.match(reply(api), /Planner:reviewed$/);
+  await assert.rejects(send('/retry-publication'), /Only failed publication/);
+  assert.equal((await send('follow-up')).stopReason, 'end_turn');
+});
+
 test('ACP Compile allows background Code Mode through graph edits, Node Bash and review', { timeout: 90000 }, async t => {
   const f = await fixture();
   writeFileSync(join(f.agent, 'extensions.json'), JSON.stringify({ codeMode: 'only', overrides: {} }));

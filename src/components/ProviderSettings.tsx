@@ -30,6 +30,9 @@ import {
   type ProviderInfo,
 } from "../services/providerAuth";
 
+const AUTH_SUCCESS_MS = 3000;
+type LoginAnchor = "providers" | "credentials";
+
 // Only the supported-provider list remembers its expansion for this page.
 // Bound credentials always start collapsed when Settings is reopened.
 let providersExpanded = false;
@@ -90,9 +93,8 @@ export function ProviderSettings({ onCatalogChange, onBusyChange }: {
 }) {
   const settingsPresent = useIsPresent();
   const [catalog, setCatalog] = useState<ProviderCatalog | undefined>(() => providerAuth.getCachedCatalog() ?? undefined);
-  useEffect(() => providerAuth.subscribeCatalog(() => setCatalog(providerAuth.getCachedCatalog() ?? undefined)), []);
   const [activeProvider, setActiveProvider] = useState<ProviderInfo | null>(null);
-  const [loginAnchor, setLoginAnchor] = useState<"providers" | "credentials">("providers");
+  const [loginAnchor, setLoginAnchor] = useState<LoginAnchor>("providers");
   const openedAuthUrls = useRef(new Set<string>());
   const [selectedMethod, setSelectedMethod] = useState<"api_key" | "oauth">("api_key");
   const [login, setLogin] = useState<LoginState>();
@@ -103,6 +105,8 @@ export function ProviderSettings({ onCatalogChange, onBusyChange }: {
   const [error, setError] = useState("");
   const [actionSuccess, setActionSuccess] = useState("");
   const [confirmDeleteProvider, setConfirmDeleteProvider] = useState<ProviderInfo | null>(null);
+  const successNotice = useRef<HTMLDivElement>(null);
+  const searchInput = useRef<HTMLInputElement>(null);
   const [searchQuery, setSearchQuery] = useState("");
   const [showProviders, setShowProviders] = useState(() => providersExpanded);
   const [showConfigured, setShowConfigured] = useState(false);
@@ -118,6 +122,13 @@ export function ProviderSettings({ onCatalogChange, onBusyChange }: {
   const credentialInputError = login?.prompt?.type === "secret" && hasUnsupportedCredentialCharacters(answer)
     ? t("API Key 只能包含 ASCII 可见字符，不能包含中文、全角符号或换行。")
     : "";
+
+  useEffect(() => providerAuth.subscribeCatalog(() => {
+    const next = providerAuth.getCachedCatalog();
+    // poll/respond invalidate the cache before returning success. Keep the
+    // current rows mounted while the refreshed catalog is on its way.
+    if (next || !activeId.current) setCatalog(next ?? undefined);
+  }), []);
 
   async function load(refresh = false) {
     const generation = ++catalogGeneration.current;
@@ -173,14 +184,35 @@ export function ProviderSettings({ onCatalogChange, onBusyChange }: {
     }
   }, [login, selectedMethod, settingsPresent]);
 
+  // User navigation dismisses the confirmation and disarms its timer without
+  // cancelling a completed login or disturbing a pending one.
+  function dismissSuccess() {
+    if (login?.status !== "complete") return;
+    setLogin(undefined);
+    setActiveProvider(null);
+  }
+
   useEffect(() => {
     if (!settingsPresent || login?.status !== "complete") return;
     activeId.current = undefined;
     void load(true);
     const generation = authGeneration.current;
     const timer = setTimeout(() => {
-      if (generation === authGeneration.current) setProvidersExpanded(false);
-    }, 3000);
+      if (generation !== authGeneration.current) return;
+      // Collapsing a long catalog must not strand someone looking at the
+      // confirmation several settings sections below Provider.
+      const notice = successNotice.current;
+      const pane = notice?.closest<HTMLElement>(".settings-sections");
+      if (notice && pane?.scrollTop) {
+        const { top, bottom } = notice.getBoundingClientRect();
+        const viewport = pane.getBoundingClientRect();
+        if (top < viewport.bottom && bottom > viewport.top) pane.scrollTop = 0;
+      }
+      dismissSuccess();
+      setShowConfigured(false);
+      setProvidersExpanded(false);
+      setSearchQuery("");
+    }, AUTH_SUCCESS_MS);
     return () => clearTimeout(timer);
   }, [login?.id, login?.status, settingsPresent]);
 
@@ -373,12 +405,13 @@ export function ProviderSettings({ onCatalogChange, onBusyChange }: {
   useEffect(() => { onBusyChange(busy || pending); }, [busy, pending, onBusyChange]);
 
   const providers = catalog?.providers ?? [];
+  const query = searchQuery.trim().toLowerCase();
   const filteredProviders = providers.filter(
     (p) =>
       // Keep the selected card and its interactive flow reachable while searching.
       (loginAnchor === "providers" && p.id === activeProvider?.id) ||
-      p.name.toLowerCase().includes(searchQuery.toLowerCase()) ||
-      p.id.toLowerCase().includes(searchQuery.toLowerCase())
+      p.name.toLowerCase().includes(query) ||
+      p.id.toLowerCase().includes(query)
   );
 
   const configuredProviders = providers.filter(
@@ -388,135 +421,92 @@ export function ProviderSettings({ onCatalogChange, onBusyChange }: {
     ? showConfigured && configuredProviders.some(p => p.id === activeProvider?.id)
     : showProviders && filteredProviders.some(p => p.id === activeProvider?.id);
 
-  const providerOverview = (
-    <>
-      {/* Pi Auth Center Header */}
-      <div className="pi-auth-header-card">
-        <div className="pi-auth-title-group">
-          <div className="pi-auth-main-title">
-            <Key size={16} className="pi-auth-title-icon" aria-hidden="true" />
-            <h5 id="provider-settings-title">{t("Provider 认证")}</h5>
-          </div>
-        </div>
+  function renderProvider(p: ProviderInfo, anchor: LoginAnchor) {
+    const selected = loginAnchor === anchor && activeProvider?.id === p.id;
+    const isOAuth = p.authType === "oauth";
+    const method = isOAuth
+      ? "oauth"
+      : p.methods.find(m => m.id === "api_key")?.id ?? p.methods[0]?.id ?? "api_key";
+    const updateLabel = isOAuth ? t("重新授权") : t("修改 Key");
+    const deleteLabel = isOAuth ? t("解除授权") : t("删除 API Key");
+    const identity = (
+      <span className="provider-brand-info">
+        <span className="provider-name">{p.name}</span>
+        <code className="provider-id">{p.id}</code>
+      </span>
+    );
 
-        <div className="pi-auth-actions-row">
-          <div className="provider-search-box">
-            <Search size={13} className="search-icon" />
-            <input
-              type="text"
-              placeholder={t("搜索 Provider...")}
-              value={searchQuery}
-              onChange={(e) => {
-                setSearchQuery(e.target.value);
-                if (e.target.value.trim() !== "") {
-                  setProvidersExpanded(true);
-                }
-              }}
-            />
-          </div>
-        </div>
-      </div>
-
-      {actionSuccess && (
-        <div className="login-status-alert success" style={{ marginBottom: "12px" }}>
-          <CheckCircle2 size={15} />
-          <span>{actionSuccess}</span>
-        </div>
-      )}
-
-      {/* Keep this compact header mounted while the catalog loads. The count can
-          change without inserting/removing a block above the provider list. */}
-      <div className="configured-credentials-card">
-          <div
-            className="configured-card-header"
-            onClick={() => { if (configuredProviders.length > 0) setShowConfigured(!showConfigured); }}
-            role="button"
-            tabIndex={configuredProviders.length > 0 ? 0 : -1}
-            aria-disabled={configuredProviders.length === 0 || undefined}
-            aria-expanded={showConfigured && configuredProviders.length > 0}
-            onKeyDown={(e) => {
-              if (configuredProviders.length > 0 && (e.key === "Enter" || e.key === " ")) {
-                e.preventDefault();
-                setShowConfigured(!showConfigured);
-              }
-            }}
-            style={{ cursor: configuredProviders.length > 0 ? "pointer" : "default", userSelect: "none" }}
-          >
-            <div className="configured-title-group">
-              <strong>{t("已绑定的 Provider 凭据 (")}{catalog ? configuredProviders.length : "…"})</strong>
-            </div>
-            <ChevronDown
-              size={16}
-              className="configured-chevron"
-              style={{
-                transition: mounted.current ? "transform 0.2s ease" : "none",
-                transform: showConfigured && configuredProviders.length > 0 ? "rotate(180deg)" : "rotate(0deg)",
-                visibility: configuredProviders.length > 0 ? "visible" : "hidden",
-              }}
-            />
-          </div>
-
-          <CollapsibleCardBody expanded={showConfigured && configuredProviders.length > 0}>
-            {() => (
-              <div className="configured-list">
-                {configuredProviders.map((p) => (
-                  <Fragment key={p.id}>
-                  <div className="configured-row">
-                    <div className="configured-info">
-                      <div className="configured-name-wrap">
-                        <span className="configured-name">{p.name}</span>
-                        <code className="configured-id">{p.id}</code>
-                      </div>
-                    </div>
-
-                    <div className="configured-actions">
-                      <button
-                        type="button"
-                        className="card-action-btn reauth-btn"
-                        disabled={busy || pending}
-                        onClick={() => {
-                          const defaultMethod =
-                            p.authType === "oauth"
-                              ? "oauth"
-                              : (p.methods.find((m) => m.id === "api_key")?.id ?? p.methods[0]?.id ?? "api_key");
-                          void startLogin(p, defaultMethod as "api_key" | "oauth", "credentials");
-                        }}
-                      >
-                        {p.authType === "oauth" ? (
-                          <>
-                            <RefreshCw size={12} />{t(" 重新授权")}
-                          </>
-                        ) : (
-                          <>
-                            <Key size={12} />{t(" 修改 Key")}
-                          </>
-                        )}
-                      </button>
-                      <button
-                        type="button"
-                        className="card-action-btn logout-btn"
-                        disabled={busy || pending}
-                        onClick={() => setConfirmDeleteProvider(p)}
-                      >
-                        <Trash2 size={12} />{p.authType === "oauth" ? t(" 解除授权") : t(" 删除 API Key")}</button>
-                    </div>
-                  </div>
-                  <AnimatePresence>
-                    {activeProvider?.id === p.id && loginAnchor === "credentials" && renderLoginPanel()}
-                  </AnimatePresence>
-                  </Fragment>
-                ))}
+    return (
+      <Fragment key={p.id}>
+        <div className={`${anchor === "credentials" ? "configured-row" : "provider-card"}${selected ? " selected" : ""}`}>
+          {p.configured ? (
+            <>
+              {identity}
+              <span className="provider-badge" title={t("已配置")}>
+                <CheckCircle2 size={13} />
+                {isOAuth ? "OAuth" : p.authType === "api_key" ? "API Key" : t("已配置")}
+              </span>
+              <div className="provider-card-actions">
+                <button
+                  type="button"
+                  className="card-action-btn reauth-btn"
+                  disabled={busy || pending}
+                  aria-label={`${p.name} ${updateLabel}`}
+                  title={updateLabel}
+                  onClick={() => void startLogin(p, method, anchor)}
+                >
+                  {isOAuth ? <RefreshCw size={14} /> : <Key size={14} />}
+                  {anchor === "credentials" && <span>{updateLabel}</span>}
+                </button>
+                <button
+                  type="button"
+                  className="card-action-btn logout-btn"
+                  disabled={busy || pending}
+                  aria-label={`${p.name} ${deleteLabel}`}
+                  title={deleteLabel}
+                  onClick={() => { dismissSuccess(); setConfirmDeleteProvider(p); }}
+                >
+                  <Trash2 size={14} />
+                </button>
               </div>
-            )}
-          </CollapsibleCardBody>
-      </div>
-    </>
-  );
+            </>
+          ) : p.methods.length > 0 ? (
+            <button
+              type="button"
+              className="login-btn"
+              disabled={busy || pending}
+              onClick={() => void startLogin(p, method, anchor)}
+            >
+              {identity}
+              <span className="provider-login-action"><LogIn size={13} aria-hidden="true" />{t("登录")}</span>
+            </button>
+          ) : (
+            <>
+              {identity}
+              <span className="env-only-hint">{t("由环境变量或系统配置")}</span>
+            </>
+          )}
+        </div>
+        <AnimatePresence>{selected && renderLoginPanel()}</AnimatePresence>
+      </Fragment>
+    );
+  }
 
   function renderLoginPanel() {
-    return (
-      <LoginPanelReveal key={activeProvider?.id}>
-        <div className="active-login-panel" aria-live="polite">
+    let content: ReactNode;
+    if (login?.status === "complete") {
+      content = (
+        <div ref={successNotice} className="login-status-alert success" role="status">
+          <CheckCircle2 size={16} />
+          <span>{t("{0} 认证成功，凭据已保存到本机。", activeProvider?.name || login.provider)}</span>
+          <button type="button" className="icon-button-close" onClick={dismissSuccess} aria-label={t("关闭提示")}>
+            <X size={15} />
+          </button>
+        </div>
+      );
+    } else {
+      content = (
+        <div className="active-login-form">
           <div className="active-login-header">
             <div className="active-login-title">
               <LogIn size={16} />
@@ -542,6 +532,7 @@ export function ProviderSettings({ onCatalogChange, onBusyChange }: {
                   key={m.id}
                   type="button"
                   className={`auth-method-tab ${selectedMethod === m.id ? "active" : ""}`}
+                  aria-pressed={selectedMethod === m.id}
                   disabled={busy}
                   onClick={() => {
                     if (selectedMethod !== m.id) {
@@ -653,24 +644,24 @@ export function ProviderSettings({ onCatalogChange, onBusyChange }: {
               )}
 
               {(!login?.prompt || login.prompt.type === "manual_code") && (
-              <div className="prompt-action-row" style={{ marginTop: "4px" }}>
-                {activeProvider?.configured && (
+                <div className="prompt-action-row">
+                  {activeProvider?.configured && (
+                    <button
+                      type="button"
+                      className="danger-outline-btn"
+                      disabled={busy}
+                      onClick={() => setConfirmDeleteProvider(activeProvider)}
+                    >
+                      <Trash2 size={13} />{t(" 解除当前授权")}</button>
+                  )}
                   <button
                     type="button"
-                    className="danger-outline-btn"
+                    className="secondary"
                     disabled={busy}
-                    onClick={() => setConfirmDeleteProvider(activeProvider)}
+                    onClick={handleCancelLogin}
                   >
-                    <Trash2 size={13} />{t(" 解除当前授权")}</button>
-                )}
-                <button
-                  type="button"
-                  className="secondary"
-                  disabled={busy}
-                  onClick={handleCancelLogin}
-                >
-                  {t("取消")}</button>
-              </div>
+                    {t("取消")}</button>
+                </div>
               )}
             </>
           )}
@@ -733,13 +724,6 @@ export function ProviderSettings({ onCatalogChange, onBusyChange }: {
               )}
 
               <div className="prompt-action-row">
-                <button
-                  type="button"
-                  className="primary submit-key-btn"
-                  disabled={busy || !answer.trim() || !!credentialInputError}
-                  onClick={() => void respond()}
-                >
-                  <Check size={14} />{selectedMethod === "oauth" ? t("继续登录") : t(" 保存并绑定到 Pi")}</button>
                 {activeProvider?.configured && (
                   <button
                     type="button"
@@ -756,19 +740,24 @@ export function ProviderSettings({ onCatalogChange, onBusyChange }: {
                   onClick={handleCancelLogin}
                 >
                   {t("取消")}</button>
+                <button
+                  type="button"
+                  className="primary submit-key-btn"
+                  disabled={busy || !answer.trim() || !!credentialInputError}
+                  onClick={() => void respond()}
+                >
+                  <Check size={14} />{selectedMethod === "oauth" ? t("继续登录") : t(" 保存并绑定到 Pi")}</button>
               </div>
             </div>
           )}
+        </div>
+      );
+    }
 
-          {/* Success Notification */}
-          {login?.status === "complete" && (
-            <div className="login-status-alert success">
-              <CheckCircle2 size={16} />
-              <span>{t("✓ 认证成功！凭据已成功写入 Pi 本地认证库。")}</span>
-            </div>
-          )}
-
-          {/* Error Notification */}
+    return (
+      <LoginPanelReveal key={activeProvider?.id}>
+        <div className="active-login-panel" aria-live="polite">
+          {content}
           {login?.error && (
             <div className="login-status-alert error">
               <AlertCircle size={16} />
@@ -786,130 +775,94 @@ export function ProviderSettings({ onCatalogChange, onBusyChange }: {
     );
   }
 
+  const credentialsExpanded = showConfigured && configuredProviders.length > 0;
+
   return (
     <div className="provider-settings-container">
-      {providerOverview}
-      {/* Provider List Grid */}
-      <div
-        className="providers-grid-title"
-        onClick={() => setProvidersExpanded(!showProviders)}
-        role="button"
-        tabIndex={0}
-        aria-expanded={showProviders}
-        onKeyDown={(e) => {
-          if (e.key === "Enter" || e.key === " ") {
-            e.preventDefault();
-            setProvidersExpanded(!showProviders);
-          }
-        }}
-        style={{ cursor: "pointer", display: "flex", alignItems: "center", justifyContent: "space-between", userSelect: "none" }}
-      >
-        <div style={{ display: "flex", flexDirection: "column" }}>
-          <span>{t("支持的 Provider 列表")}</span>
-          <small>{t("点击任意 Provider 快速登录或配置 API Key。")}</small>
+      <div className="pi-auth-header-card">
+        <div className="settings-card-title">
+          <Key size={16} aria-hidden="true" />
+          <h4 id="provider-settings-title">{t("Provider 认证")}</h4>
         </div>
-        <ChevronDown
-          size={16}
-          style={{
-            transition: mounted.current ? "transform 0.2s ease" : "none",
-            transform: showProviders ? "rotate(180deg)" : "rotate(0deg)",
-          }}
-        />
+        <div className="provider-search-box">
+          <Search size={14} className="search-icon" aria-hidden="true" />
+          <input
+            ref={searchInput}
+            type="text"
+            aria-label={t("搜索 Provider...")}
+            placeholder={t("搜索 Provider...")}
+            value={searchQuery}
+            onChange={e => {
+              dismissSuccess();
+              setSearchQuery(e.target.value);
+              if (e.target.value.trim()) setProvidersExpanded(true);
+            }}
+          />
+          {searchQuery && (
+            <button
+              type="button"
+              className="icon-button-close"
+              aria-label={t("清空搜索")}
+              onClick={() => {
+                dismissSuccess();
+                setSearchQuery("");
+                searchInput.current?.focus();
+              }}
+            >
+              <X size={13} />
+            </button>
+          )}
+        </div>
       </div>
 
-      <CollapsibleCardBody expanded={showProviders} collapseGap={12}>
-        {() => (
-          <div className="providers-card-grid">
-            {filteredProviders.map((p) => {
-              const isSelected = activeProvider?.id === p.id;
-              return (
-                <Fragment key={p.id}>
-                <div
-                  className={`provider-card ${p.configured ? "configured" : ""} ${isSelected ? "selected" : ""}`}
-                >
-                  <div className="provider-card-header">
-                    <div className="provider-brand-info">
-                      <span className="provider-name">{p.name}</span>
-                      <code className="provider-id">{p.id}</code>
-                    </div>
-                    <div
-                      className={`provider-badge ${p.configured ? "badge-configured" : "badge-unconfigured"}`}
-                    >
-                      {p.configured ? (
-                        <>
-                          <CheckCircle2 size={12} />{t(" 已配置")}{p.authType ? ` (${p.authType})` : ""}
-                        </>
-                      ) : (
-                        t("未配置")
-                      )}
-                    </div>
-                  </div>
+      {actionSuccess && (
+        <div className="login-status-alert success" role="status">
+          <CheckCircle2 size={15} />
+          <span>{actionSuccess}</span>
+        </div>
+      )}
 
-                  <div className="provider-card-footer">
-                    {p.configured ? (
-                      <div className="provider-card-actions">
-                        <button
-                          type="button"
-                          className="card-action-btn reauth-btn"
-                          disabled={busy || pending}
-                          onClick={() => {
-                            const defaultMethod =
-                              p.authType === "oauth"
-                                ? "oauth"
-                                : (p.methods.find((m) => m.id === "api_key")?.id ?? p.methods[0]?.id ?? "api_key");
-                            void startLogin(p, defaultMethod as "api_key" | "oauth", "providers");
-                          }}
-                        >
-                          {p.authType === "oauth" ? (
-                            <>
-                              <RefreshCw size={12} />{t(" 重新授权")}
-                            </>
-                          ) : (
-                            <>
-                              <Key size={12} />{t(" 修改 Key")}
-                            </>
-                          )}
-                        </button>
-                        <button
-                          type="button"
-                          className="card-action-btn logout-btn"
-                          disabled={busy || pending}
-                          onClick={() => setConfirmDeleteProvider(p)}
-                        >
-                          <Trash2 size={12} />{p.authType === "oauth" ? t(" 解除授权") : t(" 删除 Key")}</button>
-                      </div>
-                    ) : (
-                      <div className="provider-card-actions">
-                        {p.methods.length > 0 ? (
-                          <button
-                            type="button"
-                            className="card-action-btn login-btn"
-                            disabled={busy || pending}
-                            onClick={() => {
-                              const defaultMethod =
-                                p.authType === "oauth"
-                                  ? "oauth"
-                                  : (p.methods.find((m) => m.id === "api_key")?.id ?? p.methods[0]?.id ?? "api_key");
-                              void startLogin(p, defaultMethod as "api_key" | "oauth", "providers");
-                            }}
-                          >
-                            <LogIn size={13} />{t(" 登陆")}</button>
-                        ) : (
-                          <span className="env-only-hint">{t("由环境变量或系统配置")}</span>
-                        )}
-                      </div>
-                    )}
-                  </div>
-                </div>
-                <AnimatePresence>
-                  {isSelected && loginAnchor === "providers" && renderLoginPanel()}
-                </AnimatePresence>
-                </Fragment>
-              );
-            })}
-          </div>
-        )}
-      </CollapsibleCardBody>
+      <div className="provider-sections">
+        <div className="configured-credentials-card">
+          <button
+            type="button"
+            className="configured-card-header"
+            disabled={!configuredProviders.length}
+            aria-expanded={credentialsExpanded}
+            onClick={() => { dismissSuccess(); setShowConfigured(!showConfigured); }}
+          >
+            <span className="configured-title-group">{t("已绑定的 Provider 凭据 (")}{catalog ? configuredProviders.length : "…"})</span>
+            <ChevronDown size={16} className="provider-chevron" aria-hidden="true" />
+          </button>
+          <CollapsibleCardBody expanded={credentialsExpanded}>
+            {() => (
+              <div className="configured-list">
+                {configuredProviders.map(p => renderProvider(p, "credentials"))}
+              </div>
+            )}
+          </CollapsibleCardBody>
+        </div>
+        <button
+          type="button"
+          className="providers-grid-title"
+          aria-expanded={showProviders}
+          aria-description={t("点击任意 Provider 快速登录或配置 API Key。")}
+          onClick={() => { dismissSuccess(); setProvidersExpanded(!showProviders); }}
+        >
+          <span>{t("支持的 Provider 列表")} ({catalog ? filteredProviders.length : "…"})</span>
+          <ChevronDown size={16} className="provider-chevron" aria-hidden="true" />
+        </button>
+        <CollapsibleCardBody expanded={showProviders}>
+          {() => (
+            <div className="providers-card-grid">
+              {filteredProviders.map(p => renderProvider(p, "providers"))}
+              {catalog && filteredProviders.length === 0 && (
+                <div className="provider-empty" role="status">{t("没有匹配的 Provider")}</div>
+              )}
+            </div>
+          )}
+        </CollapsibleCardBody>
+      </div>
 
       {catalog?.warning && (
         <div className="login-status-alert warning">

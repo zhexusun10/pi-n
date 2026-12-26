@@ -3,6 +3,7 @@ import React, { useState, useLayoutEffect, useRef, useId } from "react";
 import { createPortal } from "react-dom";
 import { motion, useReducedMotion } from "motion/react";
 import { Check, X } from "lucide-react";
+import type { GraphDraft } from "../../services/snapshotOrdering";
 import { Graph, emptyGraph } from "../../types";
 import { dialogVeilMotion, largeDialogMotion } from "./dialogMotion";
 import { useDialogFocus } from "../../hooks/useDialogFocus";
@@ -13,7 +14,8 @@ interface EditorModalProps {
   initialGraph: Graph;
   busy: boolean;
   active: boolean;
-  onSave: (graph: Graph) => void;
+  draft?: GraphDraft;
+  onSave: (graph: Graph, draft?: GraphDraft) => void;
   onError: (err: string) => void;
 }
 
@@ -21,6 +23,7 @@ export const EditorModal: React.FC<EditorModalProps> = React.memo(({
   isOpen,
   onClose,
   initialGraph,
+  draft,
   busy,
   active,
   onSave,
@@ -29,14 +32,18 @@ export const EditorModal: React.FC<EditorModalProps> = React.memo(({
   const reduceMotion = useReducedMotion();
   const titleId = useId();
   const [editorText, setEditorText] = useState(() => JSON.stringify(initialGraph, null, 2));
+  const originalDraft = useRef(draft);
   const wasOpen = useRef(isOpen);
 
   useLayoutEffect(() => {
     // Polling may deliver a new graph object while the user is typing.
     // Only opening a new editor session initializes its draft.
-    if (isOpen && !wasOpen.current) setEditorText(JSON.stringify(initialGraph, null, 2));
+    if (isOpen && !wasOpen.current) {
+      originalDraft.current = draft;
+      setEditorText(JSON.stringify(initialGraph, null, 2));
+    }
     wasOpen.current = isOpen;
-  }, [isOpen, initialGraph]);
+  }, [isOpen, initialGraph, draft]);
 
   const dialogRef = useDialogFocus<HTMLElement>({
     open: isOpen,
@@ -102,7 +109,7 @@ export const EditorModal: React.FC<EditorModalProps> = React.memo(({
             onClick={() => {
               try {
                 const parsed = JSON.parse(editorText) as Graph;
-                onSave(parsed);
+                onSave(parsed, originalDraft.current);
               } catch (err) {
                 onError(String(err));
               }

@@ -2,7 +2,7 @@ import type { ChatMessage, GraphNode, Snapshot } from "../../../types";
 import { numberSteers } from "../../../lib/steerPositions";
 import {
   activeLocalNodeMessages, buildConversationTurns, claimRecordedTurns, indexConversationBranch, type ConversationBranch,
-  versionIndexForEdit, versionsForEdit, type ConversationExecution, type ConversationTurnShape,
+  openingVersions, versionIndexForEdit, versionsForEdit, type ConversationExecution, type ConversationTurnShape,
 } from "../../../services/conversationBranch";
 import type { ExecutionEventIndex } from "../../../services/executionIndex";
 
@@ -121,12 +121,15 @@ export function projectSerialTurns(input: ProjectionInput, node: GraphNode | und
     opening = { ...opening, text: node.task };
   }
   const { recorded, remaining } = recordedTurns(input, branch, node.id, "serial", rest);
-  if (initialEdit && !opening.versions) {
-    const versions = versionsForEdit(state, initialEdit, index);
+  if (initialEdit) {
+    // A local edit receipt precedes Started, so its cached versions cannot
+    // own execution identities. Project the same chain as cold replay.
+    const versions = openingVersions(state, initialEdit, index, opening.versions);
+    const currentVersionIndex = versionIndexForEdit(state, initialEdit, versions);
     // An edit replaces all attachments. Missing images mean the user removed
     // them; the original routed images must not reappear on replay or retry.
     opening = { ...opening, timestamp: initialEdit.timestamp, images: initialEdit.images,
-      versions, currentVersionIndex: versionIndexForEdit(state, initialEdit, versions) };
+      files: versions[currentVersionIndex]?.files, versions, currentVersionIndex };
   } else if (!initialEdit && !opening.images?.length && goal.images?.length) {
     opening = { ...opening, images: goal.images };
   }

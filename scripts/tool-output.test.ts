@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { TOOL_OUTPUT_PREVIEW_BYTES, toolOutputPreview, truncateToolArgs, truncateToolText } from "../src/services/toolOutput.ts";
+import { TOOL_OUTPUT_PREVIEW_BYTES, toolOutputForCopy, toolOutputPreview, truncateToolArgs, truncateToolText } from "../src/services/toolOutput.ts";
 
 const bytes = (text: string) => new TextEncoder().encode(text).byteLength;
 
@@ -38,6 +38,17 @@ test("tool output bounds a joined content array rather than allowing one budget 
   assert.ok(!result.text.includes("NEVER_RETAIN_THIS_TAIL"));
   assert.deepEqual(toolOutputPreview([{ type: "text", text: "" }, { type: "text", text: "ok" }]), { text: "\nok", truncated: false });
   assert.deepEqual(toolOutputPreview(null), { text: "", truncated: false });
+});
+
+test("copy strips only Code Mode's execution header and preserves script output verbatim", () => {
+  const header = "Script completed\nWall time 0.1 seconds\nOutput:\n";
+  const output = "\n  Script completed\n";
+  const preview = toolOutputPreview([{ type: "text", text: header }, { type: "text", text: output }]);
+  assert.equal(toolOutputForCopy("codemode", preview.text), output);
+  assert.equal(toolOutputForCopy("codemode", header), "");
+  assert.equal(toolOutputForCopy("codemode", "Script failed\nWall time 1.2 seconds\nOutput:\nScript error:\noops"), "Script error:\noops");
+  assert.equal(toolOutputForCopy("codemode", "Script completed\nhello"), "Script completed\nhello");
+  assert.equal(toolOutputForCopy("bash", preview.text), preview.text);
 });
 
 test("tool arguments bound each large value while preserving keys, shape and identity", () => {

@@ -2,13 +2,86 @@
 //! Dispatch rechecks physical ownership when claiming the slot.
 use super::*;
 
+/// A recovery command addresses a particular pause or failure, not the
+/// latest one that happens to exist by the time the command acquires the lock.
+#[derive(Clone, Copy)]
+pub(crate) enum RecoveryTarget<'a> {
+    Run,
+    AfterIntervention,
+    Node(&'a str),
+    Publication,
+}
+
+impl RecoveryTarget<'_> {
+    fn includes(self, name: &str) -> bool {
+        match self {
+            Self::Run => true,
+            Self::Node(node) => node == name,
+            Self::AfterIntervention | Self::Publication => false,
+        }
+    }
+
+    pub(crate) fn unchanged_since(self, state: &Snapshot, seen: i64) -> bool {
+        state.unchanged_since(seen, |event| match &event.kind {
+            EventKind::StopRequested | EventKind::PublicationFailed { .. } => true,
+            // A write-back retry owns only its failed receipt. Independent
+            // private workers can make progress without replacing it.
+            _ if matches!(self, Self::Publication) => false,
+            EventKind::Paused { .. }
+            | EventKind::DispatchPaused { .. }
+            | EventKind::WorkspaceDiskPaused { .. } => true,
+            EventKind::ExecutionStopRequested { .. } => {
+                matches!(self, Self::Run | Self::AfterIntervention)
+            }
+            // An accepted edit or message *is* a replacement turn. Its implicit
+            // resume only releases the pause and recovers interrupted work;
+            // it never retries ordinary failures or needs the old turn intact.
+            EventKind::Failed { error, .. } if matches!(self, Self::AfterIntervention) => {
+                error.kind().interrupted()
+            }
+            _ if matches!(self, Self::AfterIntervention) => false,
+            // Explicit Continue chooses interrupted work before other failures.
+            // Consuming the original interruption can change that choice even
+            // without a new failure or a second click on Continue.
+            EventKind::RecoveryQueued { nodes, .. }
+            | EventKind::Invalidated { nodes, .. }
+            | EventKind::ConversationEdited { nodes, .. }
+            | EventKind::WorkspaceResolved { nodes, .. }
+            | EventKind::PlannerWorkspaceSnapshotted {
+                invalidated: nodes,
+                detached: false,
+                ..
+            } => nodes.iter().any(|name| self.includes(name)),
+            EventKind::GraphRevised {
+                graph: Some(_),
+                invalidated,
+                ..
+            }
+            | EventKind::ManualGraphRevised { invalidated, .. } => {
+                matches!(self, Self::Run) || invalidated.iter().any(|name| self.includes(name))
+            }
+            EventKind::NodeTaskUpdated { node, .. }
+            | EventKind::Failed { node, .. }
+            | EventKind::Blocked { node, .. } => self.includes(node),
+            EventKind::MergerFinished { execution_id, .. }
+            | EventKind::MergerFailed { execution_id, .. } => state
+                .mergers
+                .iter()
+                .rev()
+                .find(|merger| merger.id == *execution_id)
+                .and_then(|merger| merger.node.strip_prefix("merge:"))
+                .is_some_and(|node| self.includes(node)),
+            _ => false,
+        })
+    }
+}
+
 /// Recovery belongs to the latest attempt, not to the text projected on a
 /// card. Index once for a whole graph, including after checkpoint replay.
 struct RecoveryIndex<'a> {
     latest: BTreeMap<&'a str, &'a Execution>,
     active: BTreeMap<&'a str, &'a Execution>,
     running: BTreeSet<&'a str>,
-    blocked_dependencies: BTreeSet<&'a str>,
     own_blocks: BTreeSet<&'a str>,
     managed_preparation: BTreeSet<&'a str>,
 }
@@ -130,13 +203,9 @@ impl<'a> RecoveryIndex<'a> {
                 running.insert(execution.node.as_str());
             }
         }
-        let mut blocked_dependencies = BTreeSet::new();
         let mut failed_dependencies = BTreeSet::new();
         for edge in state.graph.edges.iter().filter(|edge| !edge.feedback) {
             let parent = state.nodes.get(&edge.from).map(|node| node.status.as_str());
-            if parent != Some("completed") {
-                blocked_dependencies.insert(edge.to.as_str());
-            }
             if matches!(parent, Some("failed" | "blocked")) {
                 failed_dependencies.insert(edge.to.as_str());
             }
@@ -191,7 +260,6 @@ impl<'a> RecoveryIndex<'a> {
             latest,
             active,
             running,
-            blocked_dependencies,
             own_blocks,
             managed_preparation,
         }
@@ -247,7 +315,10 @@ pub(super) fn project(state: &Snapshot) -> (bool, BTreeSet<String>) {
         .filter_map(|(name, node)| {
             (node.admission_blocked()
                 || (node.status == "failed"
-                    && index.active.get(name.as_str()).is_some_and(|e| e.status == "failed"))
+                    && index
+                        .active
+                        .get(name.as_str())
+                        .is_some_and(|e| e.status == "failed"))
                 || index.own_blocks.contains(name.as_str()))
             .then(|| name.clone())
         })
@@ -256,6 +327,8 @@ pub(super) fn project(state: &Snapshot) -> (bool, BTreeSet<String>) {
     if candidates.is_empty() || (state.paused && state.graph.nodes.len() != 1) {
         return (can_resume, BTreeSet::new());
     }
+    let children = crate::compiler::DependencyIndex::children(&state.graph);
+    let unready = state.unready_graph_inputs(&children);
     let mergers: Vec<_> = state
         .mergers
         .iter()
@@ -265,9 +338,12 @@ pub(super) fn project(state: &Snapshot) -> (bool, BTreeSet<String>) {
         .into_iter()
         .filter(|name| {
             let node = &state.nodes[name];
-            let previous = index.active.get(name.as_str()).filter(|_| !node.admission_blocked());
+            let previous = index
+                .active
+                .get(name.as_str())
+                .filter(|_| !node.admission_blocked());
             !index.running.contains(name.as_str())
-                && (!index.blocked_dependencies.contains(name.as_str())
+                && (!unready.contains(name.as_str())
                     || previous.map_or_else(
                         || node.pending_intent() == TurnIntent::Standalone,
                         |e| state.is_standalone(e),

@@ -410,6 +410,44 @@ fn stale_background_capture_cannot_start_a_revised_task() {
 }
 
 #[test]
+fn aborted_revision_fences_a_source_probe_even_when_the_graph_is_unchanged() {
+    let plan = planned(&["worker"], &["worker"], &[]);
+    let (_tmp, source, mut rt) = adaptive(false, plan, true, 1);
+    let mut probes = BatchPreflight::default();
+    // The same attempt owns both sides of the capture; changing the planning
+    // ID alone must not be the reason this stale probe is discarded.
+    let planning = PlanningSummary {
+        planning_id: "revision".into(),
+        status: Some("running".into()),
+        ..Default::default()
+    };
+    rt.emit(EventKind::PlannerWorkspaceSelected {
+        planning: planning.clone(),
+    })
+    .unwrap();
+    assert!(dispatch(&mut rt, &mut probes).is_empty());
+    let stale = probes.take_background().unwrap().run_background();
+    fs::write(source.join("planner.txt"), "new").unwrap();
+    rt.emit(EventKind::PlannerTurnAborted {
+        planning: PlanningSummary {
+            status: Some("failed".into()),
+            ..planning
+        },
+    })
+    .unwrap();
+    probes.receive(stale);
+    assert!(dispatch(&mut rt, &mut probes).is_empty());
+    assert!(rt.state.executions.is_empty());
+    let current = probes.take_background().unwrap().run_background();
+    probes.receive(current);
+    let mut job = dispatch(&mut rt, &mut probes).remove(0);
+    prepare_private(&mut rt, &mut job);
+    assert!(Path::new(&job.execution.worktree)
+        .join("planner.txt")
+        .is_file());
+}
+
+#[test]
 fn sealed_branch_can_finish_preflight_while_another_probe_is_outstanding() {
     // In one case the first probe owns source capture. In the other both
     // workers can reuse sealed inputs. The second child can start either way.

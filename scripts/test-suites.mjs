@@ -108,7 +108,7 @@ export const suites = {
       { suite: 'pi:host' },
       nodeTests('adopt-pi.test.mjs', 'pi-baseline.test.mjs', 'agent-dir.test.mjs',
         'model-visibility.test.mjs', 'ensure-deps.test.mjs', 'dev.test.mjs',
-        'planning-trajectory.test.mjs', 'pi-process-contract.test.mjs', 'acp.test.mjs'),
+        'planning-trajectory.test.mjs', 'pi-process-contract.test.mjs', 'acp.test.mjs', 'a2a.test.mjs'),
       sourceTests('pi-compat.test.ts', 'tool-dispatch.test.ts', 'tool-lifecycle.test.ts', 'tool-result-policy.test.ts',
         'global-extensions.test.ts', 'extension-commands.test.ts', 'search-credentials.test.ts', 'continuation-context.test.ts'),
       tsxTests('continuity-boundary.test.ts'),

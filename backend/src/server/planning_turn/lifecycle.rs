@@ -292,17 +292,30 @@ impl PendingDraft {
             run_id: state.run_id.clone(),
             repository: PathBuf::from(&state.config.as_ref()?.repository),
             planning_id: state.planning_id.clone(),
-            // Neither manual edits nor a Stop while waiting for the source
-            // lock may be overridden by an earlier approval request.
-            approval_sequence: state
-                .events
-                .iter()
-                .rev()
-                .find(|event| {
-                    admission::changes_graph(event) || matches!(event.kind, EventKind::StopRequested)
-                })
-                .map(|event| event.sequence),
+            approval_sequence: state.approval_sequence(),
         })
+    }
+
+    // Approve and Reject decide the same displayed proposal. Accept an
+    // older event cursor after unrelated updates, but never a later graph
+    // edit, a Stop, or a cursor beyond this Run's committed history.
+    pub(in crate::server) fn reviewed(state: &Snapshot, seen: Option<i64>) -> ApiResult<Self> {
+        let draft = Self::capture(state)
+            .ok_or_else(|| ApiError::conflict("This plan is no longer awaiting approval"))?;
+        if seen.is_some_and(|cursor| {
+            draft
+                .approval_sequence
+                .is_none_or(|version| cursor < version)
+                || state
+                    .events
+                    .last()
+                    .is_none_or(|last| cursor > last.sequence)
+        }) {
+            return Err(ApiError::conflict(
+                "The plan changed; reload and review the current draft",
+            ));
+        }
+        Ok(draft)
     }
 
     pub(in crate::server) fn approve_if_enabled(
@@ -369,14 +382,7 @@ pub(in crate::server) fn approve_manually(
         if expected.is_some_and(|id| id != runtime.state.run_id) {
             return Err(changed());
         }
-        let draft = PendingDraft::capture(&runtime.state)
-            .ok_or("Only a compiled, unapproved graph can be approved")?;
-        // Ignore unrelated events (e.g. renames), but never approve an edit
-        // that landed between the user's click and this request.
-        if draft_sequence.is_some_and(|seen| draft.approval_sequence.is_some_and(|seq| seq > seen)) {
-            return Err(ApiError::conflict("The plan changed; reload and review it before approving"));
-        }
-        draft
+        PendingDraft::reviewed(&runtime.state, draft_sequence)?
     };
     let snapshot = draft
         .approve(service, Approval::Manual)?

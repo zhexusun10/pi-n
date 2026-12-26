@@ -30,10 +30,14 @@ export interface ToolDecision {
   readonly verdict: 'completed' | 'failed';
 }
 
+// Pi throws a single trailing deadline status, not a structured error.
+// Only examine a native rejection, never stdout or a delivery notice.
+export function bashTimeoutStatus(message: string) {
+  return /(?:^|\n)((?:Default timeout: )?Command timed out after [^\n]+)$/.exec(message)?.[1];
+}
+
 export function bashFailure(message: string) {
-  // Pinned Pi throws on timeout rather than returning a structured error.
-  // Only examine the native rejection, never stdout or a delivery notice.
-  return /(?:^|\n)(?:Default timeout: )?Command timed out after [^\n]+$/.test(message) ? 'timed_out' : 'failed';
+  return bashTimeoutStatus(message) ? 'timed_out' : 'failed';
 }
 
 export function executionFacts(name: string, result: Result, isError: boolean,

@@ -48,6 +48,34 @@ test('ACP metadata, replay and forks leave the original unterminated transcript 
   assert.equal(f.requests.length, 0);
 });
 
+for (const version of [1, 2]) test(`ACP v${version} validates session instructions, roots and MCP before opening`, async t => {
+  const f = await fixture();
+  t.after(() => f.close());
+  writeFileSync(join(f.agent, 'model-visibility.json'), JSON.stringify({ hiddenModels: ['fixture/vision/test'] }));
+  const api = await connect(f, version);
+  const project = { cwd: f.project, mcpServers: [] };
+  const stdio = { ...(version === 2 && { type: 'stdio' }), name: 'docs', command: process.execPath, args: [], env: [] };
+  const http = { type: 'http', name: 'search', url: 'https://example.test/mcp', headers: [] };
+  for (const options of [
+    { systemPrompt: { mode: 'append', content: [{ type: 'text', text: 'required instructions' }] } },
+    { additionalDirectories: [f.home] },
+    { mcpServers: [{ ...stdio, command: 'relative' }] },
+    { mcpServers: [{ ...http, type: 'sse' }] },
+    { mcpServers: [stdio, { ...http, name: stdio.name }] },
+  ]) {
+    await assert.rejects(api.call('session/new', { ...project, ...options }), { code: -32602 });
+  }
+  await assert.rejects(api.call('session/list', { cwd: '' }), { code: -32602 });
+  assert.deepEqual(api.updates, []);
+  const { sessionId, configOptions } = await api.call('session/new', { ...project, mcpServers: [stdio, http] });
+  assert.ok(!configOptions.some(o => o.category === 'thought_level'));
+  await assert.rejects(api.call('session/set_config_option', {
+    sessionId, configId: 'thinking', value: 'off', ...(version === 2 && { type: 'id' }),
+  }), { code: -32602 });
+  await api.call('session/close', { sessionId });
+  assert.deepEqual((await api.call('session/list', {})).sessions, []);
+});
+
 test('ACP v2 discovers options, approves a tool, replays stable IDs and deduplicates retries across restarts', { timeout: 30000 }, async t => {
   const f = await fixture();
   let api = await connect(f, 2);
@@ -137,11 +165,50 @@ test('ACP v2 acknowledges before completion, queues in order and cancels held pr
   assert.deepEqual(stops(), ['cancelled', 'cancelled', 'end_turn', 'end_turn', 'end_turn']);
   assert.deepEqual(api.updates.filter(u => u.sessionUpdate === 'user_message').map(u => u.content[0].text),
     ['hold-open', 'write-proof', 'one', 'two', 'three']);
-  await send('hold-open');
+  api.updates.length = 0;
+  f.progress.start.resolve();
+  await send('progress-proof');
+  await t.waitFor(() => assert.ok(api.updates.some(u => u.status === 'pending')), { timeout: 5000 });
   const held = assert.rejects(send('closed'), { code: -32800 });
-  await api.call('session/close', { sessionId });
+  const close = async () => {
+    await api.call('session/close', { sessionId });
+    assert.deepEqual(stops(), ['cancelled']);
+    assert.equal(api.updates.at(-1).state, 'idle');
+  };
+  await Promise.all([close(), close()]);
+  const calls = api.updates.filter(u => u.sessionUpdate === 'tool_call_update');
+  assert.deepEqual(calls.map(u => [u.toolCallId, u.status]), [[calls[0].toolCallId, 'pending'], [calls[0].toolCallId, 'cancelled']]);
   await held;
+  await api.call('session/close', { sessionId });
   await assert.rejects(send('closed'), { code: -32002 });
+  assert.deepEqual(stops(), ['cancelled']);
+});
+
+test('ACP v2 cancels a held request and its retries without stopping unrelated work', { timeout: 30000 }, async t => {
+  const f = await fixture();
+  t.after(() => f.close());
+  const api = await connect(f, 2);
+  const { sessionId } = await api.call('session/new', { cwd: f.project });
+  f.permission = Promise.withResolvers();
+  f.decision = Promise.withResolvers();
+  await ask(api, sessionId, 'write-proof');
+  await f.permission.promise;
+  const controller = new AbortController();
+  const send = cancellationSignal => api.call('session/prompt', {
+    sessionId, idempotencyKey: 'held', prompt: [{ type: 'text', text: 'withdraw' }],
+  }, { cancellationSignal });
+  const pending = Promise.allSettled([send(), send(controller.signal)]);
+  const other = ask(api, sessionId, 'unrelated');
+  controller.abort();
+  // Neither request should have to wait for the foreground approval.
+  assert.deepEqual((await pending).map(r => r.reason?.code), [-32800, -32800]);
+  f.decision.resolve();
+  assert.ok((await other).messageId);
+  assert.ok((await send()).messageId, 'the withdrawn key can be reused');
+  await t.waitFor(() => assert.equal(api.updates.filter(u => u.state === 'idle').length, 3), { timeout: 10000 });
+  assert.deepEqual(api.updates.filter(u => u.sessionUpdate === 'user_message').map(u => u.content[0].text),
+    ['write-proof', 'unrelated', 'withdraw']);
+  assert.ok(api.updates.filter(u => u.state === 'idle').every(u => u.stopReason === 'end_turn'));
 });
 
 test('ACP v2 reports execution errors after insertion and can continue v1 history in both directions', { timeout: 30000 }, async t => {
@@ -193,7 +260,7 @@ for (const version of [1, 2]) test(`ACP v${version} keeps /timeout and /bg local
   const mcpServers = { docs: { command: process.execPath, args: [stub] } };
   writeFileSync(join(f.agent, 'mcp.json'), JSON.stringify({ mcpServers }));
   mkdirSync(join(f.agent, 'prompts'));
-  for (const name of ['bg', 'timeout']) writeFileSync(join(f.agent, 'prompts', `${name}.md`), 'Unexpected prompt');
+  for (const name of ['bg', 'timeout', 'goal', 'two words']) writeFileSync(join(f.agent, 'prompts', `${name}.md`), 'Unexpected prompt');
   const project = { cwd: f.project, mcpServers: [] };
   const open = async (codeMode, enabled) => {
     writeFileSync(join(f.agent, 'extensions.json'), JSON.stringify({ codeMode, overrides: { 'npm:pi-simple-timeout': enabled } }));
@@ -201,6 +268,9 @@ for (const version of [1, 2]) test(`ACP v${version} keeps /timeout and /bg local
     const opened = await api.call('session/new', project);
     const initial = opened.availableCommands ?? api.updates.find(update => update.availableCommands).availableCommands;
     assert.equal(initial.some(command => command.name === 'timeout'), enabled);
+    if (enabled) assert.ok(initial.some(command => command.name === 'bg'));
+    assert.equal(initial.filter(command => command.name === 'goal').length, 1);
+    assert.ok(initial.every(command => !/\s/.test(command.name)));
     return opened.sessionId;
   };
   const send = async (sessionId, message, error) => {

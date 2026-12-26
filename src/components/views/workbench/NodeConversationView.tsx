@@ -302,7 +302,7 @@ export const NodeConversationView: React.FC<NodeConversationViewProps> = ({
                 <AnimatedUserTurn id={turn.userMessage.id} animateAppear={turn.userMessage.animateAppear}
                   className={`chat-message-row user${turn.isInitial ? "" : " planner-follow-up"}`}>
                   <EditableUserBubble
-                    text={turn.userMessage.text.replace(/^\[@[^\]]+\]\s*/, "").trim()}
+                    text={turn.userMessage.text.trim()}
                     timestamp={turn.userMessage.timestamp}
                     images={turn.userMessage.images}
                     files={turn.userMessage.files}

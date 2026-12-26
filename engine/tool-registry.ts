@@ -70,13 +70,13 @@ interface Discovery {
   render(options: LoadoutOptions, managed: boolean): boolean;
 }
 
-function withTool(names: string[], name: Route, enabled?: boolean) {
+function withTool(names: string[], name: Route | 'a2a', enabled?: boolean) {
   if (enabled === undefined || names.includes(name) === enabled) return names;
   return enabled ? [...names, name] : names.filter(item => item !== name);
 }
 
 // Pi resolves selectedTools after before_agent_start and again on each
-// continuation. Only the Harness preference and MCP handoff can amend it.
+// continuation. Apply the Harness preference and discovery routes here.
 // Everything else, including new registrations, comes from Pi.
 export function bindDiscoveryLoadout(pi: ExtensionAPI, ctx: ExtensionContext, discovery: Discovery) {
   const { runtime, definition, dispose } = bindLoadout(ctx, project, () => {
@@ -178,6 +178,12 @@ export function bindDiscoveryLoadout(pi: ExtensionAPI, ctx: ExtensionContext, di
       }
     }
     removed.clear();
+    // Keep A2A out of the ordinary Code Mode declarations and inline catalog.
+    // With no discovery route, declare our own tool so it remains usable.
+    if (isWorkspaceTool(definition('a2a'))) {
+      if (names.includes('codemode')) names = withTool(names, 'a2a', false);
+      else if (!names.includes('tool_search')) names = withTool(names, 'a2a', true);
+    }
     if (names !== options.selectedTools) options.selectedTools = names;
     const ours = managed();
     const listed = discovery.render(options, ours);

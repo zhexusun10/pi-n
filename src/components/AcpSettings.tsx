@@ -3,8 +3,10 @@ import { Check, Copy, Plug } from 'lucide-react';
 import { SettingsRefreshButton } from './ui/SettingsRefreshButton';
 import { localizeError, t } from '../i18n';
 import { addToT3, changeAcpSettings, readAcpSettings, type AcpSettings, type AcpView, type T3SetupResult } from '../services/acpSettings';
+import { A2aSettings } from './A2aSettings';
 import { copyTextToClipboard } from '../services/externalLink';
 import { SettingsSelect } from './ui/SettingsSelect';
+import { SettingsReveal } from './ui/SettingsReveal';
 
 function setupMessage(result: T3SetupResult) {
   switch (result.status) {
@@ -144,7 +146,7 @@ export function AcpIntegrationSettings({ disabled }: { disabled: boolean }) {
         <input type="checkbox" aria-label={t('启用 ACP 接入')} checked={enabled ?? false} disabled={locked}
           onChange={e => void change({ enabled: e.target.checked })} />
       </label>
-      {enabled && view && <>
+      <SettingsReveal>{enabled && view && <>
         <T3Setup disabled={disabled} />
         <div className="settings-toggle-row settings-select-row">
           <span><strong>{t('空闲后释放进程')}</strong><small>{t('Direct 越早释放进程越省内存，但下次发消息时可能稍慢。对话记录会保留。Compile 固定在每轮结束后释放。')}</small></span>
@@ -158,9 +160,9 @@ export function AcpIntegrationSettings({ disabled }: { disabled: boolean }) {
             options={[1, 2, 3, 4, 5, 6, 7, 8].map(n => ({ value: String(n), label: String(n) }))}
             onChange={value => void change({ maxWorkers: Number(value) })} />
         </div>
-      </>}
+      </>}</SettingsReveal>
     </div>
-    {enabled && provider && view && <>
+    <SettingsReveal>{enabled && provider && view && <>
       <p className="section-desc acp-usage">{t('{0} 个连接 · {1} 个执行进程 · {2} 个运行中 · 约 {3} MiB RSS',
         view.stats.connections, view.stats.workers, view.stats.busy, Math.round(view.stats.rss / 1048576))}</p>
       <details className="acp-details">
@@ -193,9 +195,9 @@ export function AcpIntegrationSettings({ disabled }: { disabled: boolean }) {
           {copied === 'config' ? <Check size={14} /> : <Copy size={14} />}{copied === 'config' ? t('已复制') : t('复制 settings.json 片段')}
         </button>
       </details>
-    </>}
-    <p className="section-desc acp-note">{t('修改立即生效。关闭接入后，正在运行的任务可正常结束。')}</p>
+    </>}</SettingsReveal>
     {error && <p role="alert" className="settings-language-error">{localizeError(error)}</p>}
     {readError && <p role="alert" className="settings-language-error">{localizeError(readError)}</p>}
+    <A2aSettings disabled={disabled} visible={visible} />
   </section>;
 }

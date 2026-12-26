@@ -9,7 +9,7 @@ export {
   createCodemodeExtension,
   createBashToolDefinition,
   createLocalBashOperations,
-  truncateTail,
+  DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, truncateTail,
   createReadToolDefinition,
   createFindToolDefinition,
   createGrepToolDefinition,
@@ -19,7 +19,7 @@ export {
 } from '../pi/packages/coding-agent/src/index.ts';
 export type {
   AgentSession, ExtensionFactory, SessionManager,
-  AgentSessionEvent, AgentSessionServices, AgentToolResult, BashToolOptions, CodemodeToolDetails,
+  AgentSessionEvent, AgentSessionServices, AgentToolResult, BashToolDetails, BashToolInput, BashToolOptions, CodemodeToolDetails,
   CreateAgentSessionFromServicesOptions, CreateAgentSessionServicesOptions, ExtensionAPI, ExtensionContext,
   ExtensionToolContext, InlineExtension, LoadedMcpConfig, MainOptions, McpServerEntry, ToolDefinition,
 } from '../pi/packages/coding-agent/src/index.ts';

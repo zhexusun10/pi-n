@@ -9,8 +9,10 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { join, relative, isAbsolute } from 'node:path';
 import { Agent } from '../pi/packages/agent/src/index.ts';
 import { InMemoryCredentialStore } from '../pi/packages/ai/src/index.ts';
-import { withBackgroundCodemode, type ScriptResult } from '../engine/codemode-background.ts';
+import { withBackgroundCodemode } from '../engine/codemode-background.ts';
+import type { ScriptResult } from '../engine/job-events.ts';
 import { ForegroundJobs } from '../engine/foreground-jobs.ts';
+import { runBash } from '../engine/bash-jobs.ts';
 import { configureAgentDir } from '../engine/agent-dir.mjs';
 import { assertCurrentPiSettings, resolveToCwd } from '../engine/pi-storage-compat.ts';
 import { createPiNModelRuntime, createProviderRuntime, getModelThinkingCapabilities, getProviderDeviceId } from '../engine/pi-provider-compat.ts';
@@ -27,7 +29,7 @@ import {
 } from '../engine/pi-compat.ts';
 import { composerCommandsExtension, rpcQueueExtension } from '../engine/rpc-extensions.ts';
 import { someUnreadSteer } from '../engine/queue-access.ts';
-import { createBashTimeoutBridge, loadBundledSimpleTimeout, type TimeoutTool } from '../engine/bash-timeout.ts';
+import { createBashTimeoutBridge, loadBundledSimpleTimeout } from '../engine/bash-timeout.ts';
 import { type HostBinding } from '../engine/host-session.ts';
 import { preparePiCli, runPiCli } from '../engine/pi-cli-services.ts';
 import { scriptContext } from '../engine/tool-context.ts';
@@ -3466,13 +3468,13 @@ test('RPC steer never gives a nested extension Bash caller a launch receipt', { 
   assert.equal(wakes, 0);
 });
 
-for (const timing of ['before output', 'after native spill']) test(`a promoted Bash timeout retains the line limit and the original log (${timing})`, { timeout: 5000 }, async t => {
+for (const timing of ['before output', 'after native spill']) test(`a promoted Bash timeout retains the line limit and the original log (${timing})`, { timeout: 10000 }, async t => {
   const dir = mkdtempSync(join(tmpdir(), 'pi-n-promoted-timeout-'));
   const prior = process.env.PI_TIMEOUT_SETTINGS;
   process.env.PI_TIMEOUT_SETTINGS = join(dir, 'timeout.json');
-  let jobs: ForegroundJobs | undefined;
+  const bridge = createBashTimeoutBridge('direct');
   t.after(async () => {
-    await jobs?.shutdown();
+    await bridge.jobs?.shutdown();
     if (prior === undefined) delete process.env.PI_TIMEOUT_SETTINGS; else process.env.PI_TIMEOUT_SETTINGS = prior;
     // Windows taskkill finishes asynchronously; wait for the orphaned command to
     // release its cwd before removing the temporary directory.
@@ -3485,39 +3487,45 @@ for (const timing of ['before output', 'after native spill']) test(`a promoted B
       }
     }
   });
-  const { createHarness } = await import('./fixtures/pi-session.ts');
-  const factory = await loadBundledSimpleTimeout(createBashTimeoutBridge('direct'));
-  const h = await createHarness({ extensionFactories: [factory] });
+  const { createHarness, getToolResult, getMessageText } = await import('./fixtures/pi-session.ts');
+  const { fauxAssistantMessage, fauxToolCall } = await import('../pi/packages/ai/src/index.ts');
+  const h = await createHarness({ initialActiveToolNames: ['bash'], extensionFactories: [await loadBundledSimpleTimeout(bridge)] });
   t.after(h.cleanup);
-  await h.session.bindExtensions({ mode: 'print' });
-  const tool = h.session.getToolDefinition('bash') as TimeoutTool;
-  assert.ok(tool);
-  const finished = Promise.withResolvers<import('../engine/foreground-jobs.ts').CompletedOutput>();
-  jobs = new ForegroundJobs(() => {}, (_id, _text, result) => finished.resolve(result));
+  await h.session.bindExtensions({ mode: 'rpc' });
+  const finished = Promise.withResolvers<string>();
+  h.session.sendCustomMessage = async message => { finished.resolve((message.details as { fullOutputPath: string }).fullOutputPath); };
   let native: string | undefined;
-  const receipt = jobs.runBash(tool.execute, 'call', { command: "printf '%s\\n' {1..3000}; sleep 2", timeout: 0.5 },
-    undefined, progress => {
-      if (progress.details?.fullOutputPath) {
-        native = progress.details.fullOutputPath;
-        t.after(() => rmSync(native!, { force: true }));
-        jobs.steer();
-      }
-    }, { cwd: dir, sessionManager: SessionManager.inMemory(dir) } as any);
-  if (timing === 'before output') jobs.steer();
-  const { details } = await receipt;
-  assert.ok(details?.jobId);
-  const log = details.fullOutputPath;
-  assert.ok(log);
+  h.session.subscribe(event => {
+    if (event.type !== 'tool_execution_update' || event.toolName !== 'bash') return;
+    const path = (event.partialResult.details as { fullOutputPath?: string } | undefined)?.fullOutputPath;
+    if (path) {
+      native = path;
+      t.after(() => rmSync(path, { force: true }));
+    }
+    if (timing === 'before output' || path) bridge.jobs!.foreground.steer();
+  });
+  // Gate the first byte on the actual RPC receipt. The other case waits
+  // for the native spill before steering the very same process.
+  const gate = timing === 'before output' ? 'until test -f released; do sleep 0.05; done; ' : '';
+  const command = gate + "printf '%s\\n' {1..3000}; exec sleep 10";
+  h.setResponses([fauxAssistantMessage(fauxToolCall('bash', { command, timeout: 2 }), { stopReason: 'toolUse' }),
+    fauxAssistantMessage('waiting')]);
+  await h.session.prompt('run', { source: 'rpc' });
+  const { jobId, fullOutputPath: log } = getToolResult(h, 'bash').details as { jobId: string; fullOutputPath: string };
+  assert.ok(jobId && log);
   t.after(() => rmSync(log, { force: true }));
   if (timing === 'after native spill') assert.equal(log, native);
-  assert.ok(jobs.list()[0].includes(log));
-  const result = await finished.promise;
-  assert.equal(result.fullOutputPath, log);
-  assert.equal(result.text.split('Full output: ').length - 1, 1);
-  assert.equal(result.decision.execution.status, 'timed_out');
-  assert.equal(result.decision.verdict, 'failed');
-  assert.equal(result.truncated, true);
-  assert.match(result.text, /3000\n/);
+  else writeFileSync(join(h.tempDir, 'released'), '');
+  assert.ok(bridge.jobs!.list().includes(log));
+  assert.equal(await finished.promise, log);
+  const { result, isError } = savedJobResult(h.sessionManager, jobId);
+  const text = getMessageText(result);
+  assert.equal(text.split('Full output: ').length - 1, 1);
+  assert.equal(result.details.bashStatus, 'timed_out');
+  assert.equal(result.details.backgroundStatus, 'failed');
+  assert.equal(isError, true);
+  assert.equal(result.details.truncation.truncated, true);
+  assert.match(text, /3000\n/);
   assert.equal(readFileSync(log, 'utf8'), Array.from({ length: 3000 }, (_, i) => `${i + 1}\n`).join(''));
 });
 
@@ -3535,7 +3543,7 @@ test('foreground Bash chooses one delivery path when two steers race with exit',
       });
       const exit = Promise.withResolvers<typeof final>();
       let runs = 0;
-      const result = jobs.runBash(() => { runs++; return exit.promise; }, 'call', { command: 'fixture' }, undefined, undefined, undefined!);
+      const result = runBash(jobs, { toolCallId: 'call', command: 'fixture', execute() { runs++; return exit.promise; } });
       await new Promise(resolve => setImmediate(resolve));
       if (failed) exit.reject(failure); else exit.resolve(final);
       // Move the steer across the execution promise's adoption, result and cleanup callbacks.
@@ -3572,10 +3580,13 @@ test('foreground Bash hands cancellation to the background job only when steer w
   async function start() {
     const caller = new AbortController();
     const started = Promise.withResolvers<AbortSignal>();
-    const result = jobs.runBash((_id, _params, signal) => {
-      started.resolve(signal!);
-      return new Promise((_resolve, reject) => signal!.addEventListener('abort', () => reject(new Error('stopped')), { once: true }));
-    }, 'call', { command: 'fixture' }, caller.signal, undefined, undefined!);
+    const result = runBash(jobs, {
+      toolCallId: 'call', command: 'fixture', signal: caller.signal,
+      execute(signal) {
+        started.resolve(signal);
+        return new Promise((_resolve, reject) => signal.addEventListener('abort', () => reject(new Error('stopped')), { once: true }));
+      },
+    });
     return { caller, result, signal: await started.promise };
   }
   const first = await start();

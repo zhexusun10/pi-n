@@ -734,15 +734,26 @@ fn assert_dag_handoff_while_private_node_runs(fail_once: bool) {
         {
             fs::remove_dir(&obstruction).unwrap();
             crate::file_changes::invalidate_run(&run);
-            retry = Some(control(
-                "retry_publication".into(),
-                None,
-                None,
-                Some(run.clone()),
-                None,
-                None,
-                &service,
-            ));
+            let failed = service
+                .runtime
+                .lock()
+                .unwrap()
+                .state
+                .events
+                .iter()
+                .rev()
+                .find(|event| matches!(event.kind, EventKind::PublicationFailed { .. }))
+                .unwrap()
+                .sequence;
+            let recover = |seen| {
+                let request = serde_json::from_value(serde_json::json!({
+                    "action": "retry_publication", "runId": run, "recoverySequence": seen,
+                }))
+                .unwrap();
+                dispatch_control(request, &service)
+            };
+            assert_eq!(recover(failed - 1).unwrap_err().code, ErrorCode::Conflict);
+            retry = Some(recover(failed));
             if retry.as_ref().is_some_and(Result::is_err) {
                 break;
             }

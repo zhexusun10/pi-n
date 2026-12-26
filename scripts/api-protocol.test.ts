@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { emptySnapshot, type PlanStreamEvent } from '../src/types.ts';
+import { planningFailureDisposition } from '../src/services/planningErrors.ts';
 import { plannerSteerReceipt } from '../src/services/executionIndex.ts';
 import { RunSnapshotStore } from '../src/services/runSnapshotStore.ts';
 import { applySnapshotDelta, validateSnapshot } from '../src/services/snapshotDelta.ts';
@@ -1083,7 +1084,8 @@ test('a failed Planner receipt restores the admitted Run even if run_started nev
       { response: { status: 409, body: { error: errorInfo.message, errorInfo, planningId, summary: { runId, planningId } } } },
       { response: null, outcome: { status: 409, runId, planningId, projection: null, errorInfo } },
     ]) {
-      await assert.rejects(send(), conflict);
+      // A deleted Run can suppress UI confirmation without undoing admission.
+      await assert.rejects(send(), e => conflict(e) && planningFailureDisposition(e, false) === 'accepted');
       assert.deepEqual(events.splice(0), [runId, 'planning_recovery', 'error:' + planningId]);
       await assert.rejects(send('different'), /Invalid planning receipt Run/);
       assert.deepEqual(events, []);
@@ -1092,9 +1094,14 @@ test('a failed Planner receipt restores the admitted Run even if run_started nev
     await assert.rejects(send(runId), /Invalid planning receipt Run/);
     assert.deepEqual(events, [], 'a revision constraint cannot supply a missing half of the receipt');
     receipt = { response: null, outcome: { status: 409, runId: null, planningId: null, projection: null, errorInfo } };
-    await assert.rejects(send(), conflict);
+    await assert.rejects(send(), e => conflict(e) && planningFailureDisposition(e, false) === 'rejected');
     assert.deepEqual(events, ['error:null'], 'a pre-admission rejection has no Run to restore');
-    assert.equal(submissions, 6);
+    for (const [code, expected] of [['PLANNING_NOT_ADMITTED', 'rejected'], ['INTERNAL_ERROR', 'unknown']]) {
+      receipt = { response: null, outcome: { status: 500, runId: null, planningId: null, projection: null,
+        errorInfo: { ...errorInfo, code, message: 'storage failure' } } };
+      await assert.rejects(send(), e => planningFailureDisposition(e, false) === expected);
+    }
+    assert.equal(submissions, 8);
   } finally { resetApiBaseForTest(); }
 });
 

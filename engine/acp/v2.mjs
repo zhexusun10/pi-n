@@ -27,8 +27,8 @@ function* history(cwd, transcript) {
 }
 
 export class Session extends BaseSession {
-  queue = [];
-  submissions = new Map();
+  queue = new Map();
+  inserted = new Set();
   state = { state: 'idle' };
   approvals = 0;
 
@@ -68,9 +68,7 @@ export class Session extends BaseSession {
 
   remember(transcript) {
     for (const messageId of transcript.userMessageIds) {
-      if (messageId.startsWith('key-')) {
-        this.submissions.set(messageId, Promise.resolve({ messageId }));
-      }
+      if (messageId.startsWith('key-')) this.inserted.add(messageId);
     }
   }
 
@@ -122,10 +120,12 @@ export class Session extends BaseSession {
   }
 
   async update(update) {
-    if (this.closed) return;
+    // close() waits for the foreground work's terminal updates, including idle.
+    if (this.closed && !this.active) return;
     if (update.sessionUpdate === 'tool_call' || update.sessionUpdate === 'tool_call_update') {
       // V2 uses upserts for the entire lifecycle, including the first frame.
       update = { ...update, sessionUpdate: 'tool_call_update' };
+      if (update.status === 'failed' && this.turn?.cancellation.signal.aborted) update.status = 'cancelled';
       if (update.content) update.content = update.content.map(item => item.type === 'diff'
         ? { type: 'diff', changes: [{ operation: 'add', fileType: 'text', path: item.path }] } : item);
       this.anchor = { type: 'tool_call', toolCallId: update.toolCallId, position: 'after' };
@@ -169,37 +169,53 @@ export class Session extends BaseSession {
     }
   }
 
-  submit({ prompt, idempotencyKey }) {
+  submit({ prompt, idempotencyKey }, signal) {
     enabledSettings();
     if (this.closed || !this.availableCommands) throw invalid('Session is not ready');
     // Scope the digest to the session: a fork copies the transcript but not
     // its retry keys. A held retry shares the original pending receipt.
     const messageId = idempotencyKey == null ? randomUUID() : 'key-' + createHash('sha256')
       .update(JSON.stringify([this.id, idempotencyKey])).digest('base64url');
-    if (this.submissions.has(messageId)) return this.submissions.get(messageId);
-    const input = this.prepare(prompt);
-    const receipt = Promise.withResolvers();
-    if (idempotencyKey != null) this.submissions.set(messageId, receipt.promise);
-    this.queue.push({ messageId, prompt, input, receipt });
+    if (this.inserted.has(messageId)) return { messageId };
+    let held = this.queue.get(messageId);
+    if (!held) {
+      held = { prompt, input: this.prepare(prompt), receipt: Promise.withResolvers() };
+      this.queue.set(messageId, held);
+    }
+    // Cancelling any pending retry withdraws the one shared submission. Once
+    // inserted, only session/cancel can stop its work.
+    const withdraw = () => this.withdraw(messageId);
+    if (signal.aborted) withdraw();
+    else signal.addEventListener('abort', withdraw, { once: true });
     this.startNext();
-    return receipt.promise;
+    return held.receipt.promise.finally(() => signal.removeEventListener('abort', withdraw));
+  }
+
+  withdraw(messageId) {
+    const held = this.queue.get(messageId);
+    if (!held) return;
+    this.queue.delete(messageId);
+    held.receipt.reject(RequestError.requestCancelled());
   }
 
   startNext() {
-    if (this.active || this.syncing || this.closed || !this.queue.length) return;
-    void this.drain().catch(() => {
+    if (this.active || this.syncing || this.closed || !this.queue.size) return;
+    this.active = this.drain().catch(() => {
       // A failed state notification means we can no longer deliver results.
-      this.active = false;
       this.cancel();
+    }).finally(() => {
+      this.active = undefined;
+      this.startNext();
     });
   }
 
   // The receipt belongs to insertion, not completion. Hold subsequent prompts
   // outside Pi so cancellation can withdraw them without executing any hooks.
   async drain() {
-    while (this.queue.length && !this.closed && !this.syncing) {
-      const { messageId, prompt, input, receipt } = this.queue.shift();
-      this.active = true;
+    while (this.queue.size && !this.closed && !this.syncing) {
+      const [messageId, { prompt, input, receipt }] = this.queue.entries().next().value;
+      this.queue.delete(messageId);
+      if (messageId.startsWith('key-')) this.inserted.add(messageId);
       this.cancelled = false;
       receipt.resolve({ messageId });
       let result;
@@ -215,18 +231,19 @@ export class Session extends BaseSession {
         const code = error instanceof RequestError ? error.code : -32603;
         result = { stopReason: 'error', error: { code, message: error.message } };
       }
-      await this.endCursor();
+      if (!this.closed) await this.endCursor();
+      if (this.cancelled) result = { stopReason: 'cancelled' };
       await this.report({ state: 'idle', ...result });
-      this.active = false;
     }
   }
 
   cancel() {
-    for (const { messageId, receipt } of this.queue.splice(0)) {
-      this.submissions.delete(messageId);
-      receipt.reject(RequestError.requestCancelled());
-    }
+    for (const id of this.queue.keys()) this.withdraw(id);
     this.cancelled = true;
     super.cancel();
+  }
+
+  async close() {
+    await Promise.all([super.close(), this.active]);
   }
 }

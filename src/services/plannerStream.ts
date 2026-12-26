@@ -451,9 +451,11 @@ export function applyPlannerGraphEditsToState(
       nextEdges = nextEdges.filter(e => e.from !== edit.id && e.to !== edit.id);
     } else {
       const index = nextNodes.findIndex(item => item.id === edit.id);
-      const isolatedWorkspace = edit.isolatedWorkspace ?? nextNodes[index]?.isolatedWorkspace;
+      const previous = nextNodes[index];
+      const isolatedWorkspace = edit.isolatedWorkspace ?? previous?.isolatedWorkspace;
       nextNodes[index < 0 ? nextNodes.length : index] = {
-        id: edit.id, task: edit.task, ...(isolatedWorkspace !== undefined && { isolatedWorkspace }),
+        id: edit.id, task: edit.task ?? previous?.task ?? "",
+        ...(isolatedWorkspace !== undefined && { isolatedWorkspace }),
       };
     }
   }
@@ -469,15 +471,12 @@ export function applyPlannerGraphEditsToState(
       });
     }
   }
-  if (edgeEdits.length > 0) {
-    nextEdges = pruneRedundantPreviewEdges(nextNodes, nextEdges);
-  }
   return {
     ...prev,
     graph: {
       ...prev.graph,
       nodes: nextNodes,
-      edges: nextEdges,
+      edges: pruneRedundantPreviewEdges(nextNodes, nextEdges),
     },
     plan: null,
   };

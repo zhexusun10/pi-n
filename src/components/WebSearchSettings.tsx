@@ -98,8 +98,8 @@ export function SearchSettingsDialog({ onClose, extensionEnabled }: { onClose: (
             <label><input type="checkbox" checked={pending?.action === 'public' ? pending.value : settings.publicAllowed}
               onChange={e => void save({ action: 'public', value: e.target.checked })} aria-describedby="keenable-public-note"/>
               {t('允许使用公共端点')}</label>
-            <p id="keenable-public-note">{t('免 Key 搜索和抓取。搜索词和网址可能公开，请勿提交敏感内容。')}</p>
-            {settings.publicAllowed && !p.public && <p>{t('已授权公共端点。当前配置优先使用带 Key 的 API。')}</p>}
+            <p id="keenable-public-note">{t('默认开启，免 Key 搜索和抓取。搜索词和网址可能公开，请勿提交敏感内容。')}</p>
+            {settings.publicAllowed && !p.public && <p>{t('当前优先使用带 Key 的 API，不使用公共端点。')}</p>}
           </div>}
           {editing === p.id && <form className="web-search-editor" onSubmit={e => { e.preventDefault(); if (key.trim()) void save({ action: 'save_key', provider: p.id, value: key }); }}>
             <input type="password" aria-label={p.name + ' API Key'} placeholder={p.name + ' API Key'} value={key} onChange={e => setKey(e.target.value)}

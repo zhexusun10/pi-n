@@ -430,6 +430,246 @@ fn file_changes_api_unions_scoped_paths_before_capping_and_preserves_empty_scope
     .is_err());
 }
 
+#[test]
+fn planner_changes_and_diffs_follow_the_active_branch_across_review_and_reload() {
+    use crate::file_changes as changes;
+    use serde_json::json;
+
+    let temp = tempfile::tempdir().unwrap();
+    let repo = temp.path().join("source");
+    fs::create_dir(&repo).unwrap();
+    let run = Uuid::new_v4().to_string();
+    let id = Uuid::new_v4().to_string();
+    let mut runtime = Runtime::open(temp.path()).unwrap();
+    runtime.state.run_id = run.clone();
+    let planning = PlanningSummary {
+        planning_id: id.clone(),
+        plan_type: Some("graph".into()),
+        run_id: Some(run.clone()),
+        status: Some("success".into()),
+        ..Default::default()
+    };
+    runtime
+        .emit(EventKind::Created {
+            goal: "write a plan".into(),
+            graph: Graph::default(),
+            config: serde_json::from_value(json!({"repository": repo, "model": "test/model"}))
+                .unwrap(),
+            planning_id: Some(id.clone()),
+            planning: Some(planning.clone()),
+        })
+        .unwrap();
+    runtime.set_route("graph").unwrap();
+    let write = |name: &str| {
+        format!(
+            "{}\n{}\n",
+            json!({"type":"tool_execution_start","toolCallId":name,"toolName":"write",
+            "args":{"path":name,"content":"recorded"}}),
+            json!({"type":"tool_execution_end","toolCallId":name,"toolName":"write","isError":false})
+        )
+    };
+    let first = write("plan.md");
+    let log = format!("{first}{}", write("later.md"));
+    let directory = temp.path().join("planning").join(&id);
+    fs::create_dir_all(&directory).unwrap();
+    fs::write(directory.join("planner.jsonl"), &log).unwrap();
+    let path = repo.to_str().unwrap();
+    changes::update_planning_from_log_chunk(&run, &id, path, path, &log);
+    changes::settle_planning(&run, &id);
+    let review = PlanningSummary {
+        planning_id: Uuid::new_v4().to_string(),
+        ..planning
+    };
+    runtime
+        .emit(EventKind::PlannerReviewStarted {
+            planning: review.clone(),
+        })
+        .unwrap();
+    runtime
+        .emit(EventKind::PlannerReviewFinished {
+            planning: review,
+            approval_required: false,
+        })
+        .unwrap();
+    let service = Arc::new(Service {
+        runtime: Mutex::new(runtime),
+        driving: AtomicBool::new(false),
+        drive_signal: (Mutex::new(0), Condvar::new()),
+        planning: AtomicBool::new(false),
+        extension: PathBuf::new(),
+    });
+    let list = || read_changes(|| get_file_changes(&json!({"runId":run}), &service));
+    let diff = |name: &str| {
+        get_file_diff(
+            &json!({"runId":run,"path":name,"nodes":["planner"]}),
+            &service,
+        )
+        .unwrap()
+    };
+    assert_eq!(list()["summary"]["totalFiles"], 2);
+    // Recover just from the branch and its original logs, without live rows.
+    changes::invalidate_run(&run);
+    {
+        let mut runtime = service.runtime.lock().unwrap();
+        runtime.load_run(&run).unwrap();
+    }
+    assert_eq!(list()["summary"]["totalFiles"], 2);
+    assert!(diff("plan.md")["lines"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|line| line["text"] == "recorded"));
+
+    service
+        .runtime
+        .lock()
+        .unwrap()
+        .emit(EventKind::PlannerConversationEdited {
+            first_turn: false,
+            instruction: "replacement".into(),
+            old_instruction: "old".into(),
+            literal_slash: false,
+            selected_version: None,
+            from_message_timestamp: None,
+            from_occurrence: None,
+            planner_cut: Some(PlannerCut {
+                prefix: Some(PlannerPrefix {
+                    planning_id: id,
+                    request_id: None,
+                    end_offset: Some(first.len() as u64),
+                }),
+                ..Default::default()
+            }),
+        })
+        .unwrap();
+    let cut = list();
+    assert_eq!(cut["summary"]["totalFiles"], 1);
+    assert_eq!(cut["summary"]["files"][0]["path"], "plan.md");
+    assert!(diff("later.md")["lines"].as_array().unwrap().is_empty());
+    changes::invalidate_run(&run);
+}
+
+#[test]
+fn mixed_planner_writes_follow_dispatch_order_in_the_list_and_diff() {
+    use crate::file_changes as changes;
+    use serde_json::json;
+    let temp = tempfile::tempdir().unwrap();
+    let repo = temp.path().join("source");
+    fs::create_dir(&repo).unwrap();
+    let mut runtime = Runtime::open(temp.path()).unwrap();
+    let run = Uuid::new_v4().to_string();
+    runtime.state.run_id = run.clone();
+    let write = |file: &str, content: &str| {
+        format!(
+            "{}\n{}\n",
+            json!({"type":"tool_execution_start","toolCallId":file,"toolName":"write",
+                "args":{"path":file,"content":content}}),
+            json!({"type":"tool_execution_end","toolCallId":file,"toolName":"write","isError":false})
+        )
+    };
+    let planner = |log: String| {
+        let id = Uuid::new_v4().to_string();
+        let directory = temp.path().join("planning").join(&id);
+        fs::create_dir_all(&directory).unwrap();
+        fs::write(directory.join("planner.jsonl"), log).unwrap();
+        PlanningSummary {
+            planning_id: id,
+            run_id: Some(run.clone()),
+            plan_type: Some("graph".into()),
+            ..Default::default()
+        }
+    };
+    let opening = planner(write("first.txt", "obsolete\ntext"));
+    runtime
+        .emit(EventKind::Created {
+            goal: "plan".into(),
+            graph: Graph {
+                nodes: vec![Node {
+                    id: "task".into(),
+                    task: "write".into(),
+                    isolated_workspace: Some(false),
+                }],
+                edges: vec![],
+            },
+            config: open_file_state(&repo).config.unwrap(),
+            planning_id: Some(opening.planning_id.clone()),
+            planning: Some(opening),
+        })
+        .unwrap();
+    runtime.set_route("graph").unwrap();
+    let mut execution = open_file_execution("worker", &repo, 100);
+    execution.status = "running".into();
+    execution.completed_at = None;
+    runtime
+        .emit(EventKind::Started {
+            execution,
+            message_sequences: None,
+            fresh_restart: false,
+        })
+        .unwrap();
+    runtime
+        .emit(EventKind::Output {
+            execution_id: "worker".into(),
+            text: write("first.txt", "worker") + &write("last.txt", "old"),
+        })
+        .unwrap();
+    runtime
+        .emit(EventKind::Finished {
+            execution_id: "worker".into(),
+            head: String::new(),
+            output: String::new(),
+            output_bytes: 0,
+            metrics: None,
+        })
+        .unwrap();
+    let follow = planner(write("last.txt", "one\ntwo\nthree"));
+    runtime
+        .emit(EventKind::PlannerWorkspaceSelected {
+            planning: follow.clone(),
+        })
+        .unwrap();
+    runtime
+        .emit(EventKind::PlannerTurnAborted { planning: follow })
+        .unwrap();
+    changes::invalidate_run(&run);
+    runtime.load_run(&run).unwrap();
+    let service = Arc::new(Service {
+        runtime: Mutex::new(runtime),
+        driving: AtomicBool::new(false),
+        drive_signal: (Mutex::new(0), Condvar::new()),
+        planning: AtomicBool::new(false),
+        extension: PathBuf::new(),
+    });
+    let list = read_changes(|| get_file_changes(&json!({"runId":run}), &service));
+    let rows = list["summary"]["files"].as_array().unwrap();
+    assert_eq!(rows.len(), 2, "{list}");
+    let lines = |query| {
+        get_file_diff(&query, &service).unwrap()["lines"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|line| line["kind"] == "added")
+            .map(|line| line["text"].as_str().unwrap().to_owned())
+            .collect::<Vec<_>>()
+    };
+    for (path, expected) in [
+        ("first.txt", vec!["worker"]),
+        ("last.txt", vec!["one", "two", "three"]),
+    ] {
+        let row = rows.iter().find(|row| row["path"] == path).unwrap();
+        assert_eq!(row["additions"], expected.len());
+        assert_eq!(
+            lines(json!({"runId":run,"path":path,"nodes":row["nodes"]})),
+            expected
+        );
+    }
+    assert_eq!(
+        lines(json!({"runId":run,"path":"last.txt","executionId":"worker"})),
+        ["old"]
+    );
+    changes::invalidate_run(&run);
+}
+
 /// An empty runId is the active Run's aggregate, not a Run lookup failure.
 #[test]
 fn empty_run_id_file_changes_reads_the_active_run() {
@@ -1954,6 +2194,24 @@ fn lazy_snapshot_run_hydrates_publication_file_changes_when_state_base_is_empty(
     let reclaimed = get_file_diff(&query, &service).unwrap();
     assert_eq!(reclaimed["snapshotUnavailable"], true);
     assert!(reclaimed["lines"].as_array().unwrap().is_empty());
+
+    // A subsequent Planner rewrite supersedes the previous publication,
+    // even after its Git objects are gone. Never substitute the live file.
+    let id = Uuid::new_v4().to_string();
+    let directory = temp.path().join("planning").join(&id);
+    fs::create_dir_all(&directory).unwrap();
+    fs::write(directory.join("planner.jsonl"), concat!(
+        "{\"type\":\"tool_execution_start\",\"toolCallId\":\"p\",\"toolName\":\"write\",",
+        "\"args\":{\"path\":\"src/lib.rs\",\"content\":\"first\\nsecond\\nthird\"}}\n",
+        "{\"type\":\"tool_execution_end\",\"toolCallId\":\"p\",\"toolName\":\"write\",\"isError\":false}\n"
+    )).unwrap();
+    service.runtime.lock().unwrap().emit(EventKind::PlannerTurnAborted {
+        planning: PlanningSummary { planning_id: id, ..Default::default() },
+    }).unwrap();
+    let updated = read_changes(|| get_file_changes(&serde_json::json!({ "runId": run }), &service));
+    assert_eq!(updated["summary"]["files"][0]["additions"], 3);
+    let diff = get_file_diff(&query, &service).unwrap();
+    assert_eq!(diff["lines"].as_array().unwrap().last().unwrap()["text"], "third");
     crate::file_changes::invalidate_run(&run);
 }
 

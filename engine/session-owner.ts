@@ -11,7 +11,7 @@ type Actions = {
 type Runtime = ReturnType<AgentSession['resourceLoader']['getExtensions']>['runtime'];
 type Command = Parameters<ExtensionAPI['registerCommand']>[1];
 type Project = (options: LoadoutOptions) => void;
-type ManagedTool = 'bash' | 'codemode';
+type ManagedTool = 'bash' | 'codemode' | 'a2a';
 
 function registration(session: AgentSession, actions: Actions) {
   const definition = (name: ManagedTool): Readonly<ToolDefinition> | undefined => session.getToolDefinition(name);

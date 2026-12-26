@@ -115,6 +115,9 @@ struct LogCacheState {
     scanned: Option<(usize, bool)>,
 }
 
+mod planner;
+pub(crate) use planner::{PlannerLog, WriterOrder};
+
 type CacheToken = (u64, u64, u64);
 
 /// Captured together with the authoritative Snapshot while its Run is locked.
@@ -122,7 +125,8 @@ type CacheToken = (u64, u64, u64);
 pub(crate) struct WarmFence {
     run_id: String,
     logs: HashMap<String, CacheToken>,
-    planning: Option<(String, CacheToken)>,
+    planning: Vec<(PlannerLog, CacheToken)>,
+    order: WriterOrder,
 }
 
 type RunEntryKey = (String, String);
@@ -1353,7 +1357,12 @@ pub(super) fn merge_file_item_into_folded(
             if incoming.content_version.is_some() {
                 existing.content_version = incoming.content_version;
             }
-        } else if !is_absolute_source(existing.source.as_deref()) {
+        } else if !is_absolute_source(existing.source.as_deref())
+            // A snapshot is authoritative for its writer, not a subsequent
+            // full replacement by another attempt (e.g. post-delivery review).
+            || (incoming.source.as_deref() == Some("write")
+                && incoming.execution_ids.iter().any(|id| !existing.execution_ids.contains(id)))
+        {
             if incoming.source.as_deref() == Some("write") {
                 existing.additions = incoming.additions;
                 existing.deletions = incoming.deletions;
@@ -2941,33 +2950,54 @@ pub fn get_cached_execution_changes(
 }
 
 pub fn get_cached_run_changes(state: &Snapshot) -> Option<FileChangeSummary> {
+    run_changes(state, PlannerLog::for_run(state).iter(), &WriterOrder::for_run(state), None)
+}
+
+impl WarmFence {
+    pub(crate) fn run_changes(&self, state: &Snapshot, root: &Path) -> Option<FileChangeSummary> {
+        if state.run_id != self.run_id {
+            return None;
+        }
+        run_changes(state, self.planning.iter().map(|(log, _)| log), &self.order, Some(root))
+    }
+}
+
+fn run_changes<'a>(
+    state: &Snapshot,
+    logs: impl Iterator<Item = &'a PlannerLog>,
+    order: &WriterOrder,
+    root: Option<&Path>,
+) -> Option<FileChangeSummary> {
     if state.run_id.is_empty() {
         return None;
     }
+    let repo = state.config.as_ref().map_or("", |config| config.repository.as_str());
+    // Resolve cut prefixes before locking the shared cache.
+    let planner: Vec<_> = logs.map(|log| (log, log.prefix_summary(root, repo))).collect();
     let guard = cache().lock().ok()?;
-    let mut parts = Vec::new();
-
-    let planner = state.planning_id.as_ref().and_then(|id| {
-        guard.planning_changes.get(&(state.run_id.clone(), id.clone()))
-    });
-    let planner_tool_running = planner.is_some_and(|summary| summary.is_running);
-    parts.extend(planner.cloned());
+    let cached = guard.planning_changes.for_run(&state.run_id);
+    let mut parts: Vec<_> = planner.into_iter().filter_map(|(log, prefix)| {
+        let summary = if log.end.is_some() { prefix } else { cached?.get(&log.id).cloned() }?;
+        Some((order.planner(log), summary))
+    }).collect();
+    let planner_tool_running = parts.iter().any(|(_, summary)| summary.is_running);
 
     for exec in state.executions.iter().chain(state.mergers.iter()) {
         if state.superseded_execution_ids.contains(&exec.id) {
             continue;
         }
         let key = (state.run_id.clone(), exec.id.clone());
+        let position = order.execution(&exec.id, exec.started_at);
         if let Some(l) = guard.execution_log_view(&key) {
-            parts.push(l);
+            parts.push((position, l));
         }
         if let Some(g) = guard.git_changes.get(&key) {
-            parts.push(g.clone());
+            parts.push((position, g.clone()));
         }
     }
 
     if let Some(pub_changes) = guard.publication_changes.get(&state.run_id) {
-        parts.push(pub_changes.clone());
+        parts.push((order.publication(), pub_changes.clone()));
     }
     // Everything below operates on one owned snapshot. Large Run unions must
     // not keep other Runs' streaming writers behind the global display cache.
@@ -2981,7 +3011,9 @@ pub fn get_cached_run_changes(state: &Snapshot) -> Option<FileChangeSummary> {
         .iter()
         .chain(state.mergers.iter())
         .any(|e| e.status == "running" && !state.superseded_execution_ids.contains(&e.id));
-    let merged = merge_summaries(parts, any_running);
+    // Stable ties preserve log-before-Git for each writer.
+    parts.sort_by_key(|(position, _)| *position);
+    let merged = merge_summaries(parts.into_iter().map(|(_, summary)| summary), any_running);
     if !any_running {
         let mut settled = merged;
         settled.is_running = false;
@@ -3145,6 +3177,11 @@ pub(crate) fn capture_warm_fence(
     state: &Snapshot,
     scope: Option<&[String]>,
 ) -> Result<WarmFence, String> {
+    let (planner, order) = if scope.is_none() {
+        (PlannerLog::for_run(state), WriterOrder::for_run(state))
+    } else {
+        Default::default()
+    };
     let mut guard = cache()
         .try_lock()
         .map_err(|_| "File-change cache is busy; retry the read".to_string())?;
@@ -3164,20 +3201,15 @@ pub(crate) fn capture_warm_fence(
             )
         })
         .collect();
-    let planning = state
-        .planning_id
-        .as_ref()
-        .filter(|_| scope.is_none())
-        .map(|id| {
-            (
-                id.clone(),
-                guard.planning_token(&(state.run_id.clone(), id.clone())),
-            )
-        });
+    let planning = planner.into_iter().map(|log| {
+        let token = guard.planning_token(&(state.run_id.clone(), log.id.clone()));
+        (log, token)
+    }).collect();
     Ok(WarmFence {
         run_id: state.run_id.clone(),
         logs,
         planning,
+        order,
     })
 }
 
@@ -3286,57 +3318,9 @@ pub(crate) fn warm_scoped_changes(
         .unwrap_or_default();
     let repo_path = Path::new(repo_str);
 
-    // Planner writes precede every node snapshot, so a reloaded run re-reads
-    // its persisted planner log once (bounded) instead of losing those files.
-    if let (None, Some(root), Some(planning_id)) = (scope, root, state.planning_id.as_deref()) {
-        let key = (state.run_id.clone(), planning_id.to_string());
-        let token = fence
-            .planning
-            .as_ref()
-            .filter(|(id, _)| id == planning_id)
-            .map(|(_, token)| *token);
-        let token = token.filter(|token| {
-            cache().lock().ok().is_some_and(|guard| {
-                *token == guard.planning_token(&key)
-                    && !guard.planning_changes.contains_key(&key)
-                    && !guard.planning_live.contains_key(&key)
-            })
-        });
-        let log = root
-            .join("planning")
-            .join(planning_id)
-            .join("planner.jsonl");
-        if token.is_some()
-            && std::fs::metadata(&log)
-                .ok()
-                .is_some_and(|meta| meta.len() <= 4 * 1024 * 1024)
-        {
-            if let Ok(text) = std::fs::read_to_string(&log) {
-                let worktree = state
-                    .planning
-                    .as_ref()
-                    .and_then(|planning| planning.worktree.as_deref())
-                    .unwrap_or(repo_str);
-                let summary = parse_jsonl_file_changes(
-                    &text,
-                    "planner",
-                    planning_id,
-                    worktree,
-                    repo_str,
-                    false,
-                );
-                if let Ok(mut guard) = cache().lock() {
-                    if token == Some(guard.planning_token(&key))
-                        && !guard.planning_live.contains_key(&key)
-                        && !guard.planning_changes.contains_key(&key)
-                    {
-                        // Retain empty Planner results as well. This immutable
-                        // planning ID's live parser supersedes them on writes.
-                        guard.note_rebuild(&key.0);
-                        guard.planning_changes.insert(key, summary);
-                    }
-                }
-            }
+    if let (None, Some(root)) = (scope, root) {
+        for (log, token) in &fence.planning {
+            log.warm(&state.run_id, *token, root, repo_str);
         }
     }
 

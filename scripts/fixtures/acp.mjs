@@ -34,7 +34,7 @@ export async function connect(f, version = 1) {
       const choice = params.options.find(option => option.kind === (f.allow ? 'allow_once' : 'reject_once'));
       return { outcome: { outcome: 'selected', optionId: choice.optionId } };
     }).connect(ndJsonStream(Writable.toWeb(child.stdin), Readable.toWeb(child.stdout)));
-  const call = (method, params) => connection.agent.request(method, params);
+  const call = (method, params, options) => connection.agent.request(method, params, options);
   let closing;
   const api = { call, updates, approvals, hello: undefined, diagnostics: () => diagnostics,
     cancel: sessionId => connection.agent.notify('session/cancel', { sessionId }),
@@ -146,10 +146,20 @@ export async function fixture() {
     const planning = planner && user.includes('compile-proof');
     const reviewing = planner && user.includes('All nodes are completed');
     const node = !planner && user.includes('NODE_ACTION');
+    if (node && result.role !== 'tool') state.onNodeStart?.();
     const writing = user.includes('write-proof');
     const mcp = user.includes('mcp-proof');
     const script = code => ({ name: 'codemode', arguments: JSON.stringify({ code }) });
-    if (scripted && user.includes('nested-proof') && result.role !== 'tool') {
+    if (scripted && user.includes('a2a-discovery-proof') && result.role !== 'tool') {
+      emit({ tool_calls: [{ id: 'a2a-list-' + requests.length, index: 0, type: 'function',
+        function: script('return [await api("a2a"), await tools.a2a({ action: "list" })]') }] });
+      emit({}, 'tool_calls');
+    } else if (user.includes('delegate-proof') && result.role !== 'tool') {
+      const args = { action: 'send', agent: 'reviewer', text: 'Check this change' };
+      emit({ tool_calls: [{ id: 'delegate', index: 0, type: 'function',
+        function: { name: 'a2a', arguments: JSON.stringify(args) } }] });
+      emit({}, 'tool_calls');
+    } else if (scripted && user.includes('nested-proof') && result.role !== 'tool') {
       const code = 'await tools.read({path:"activity.txt"}); try { await tools.read({path:"missing.txt"}) } catch {}';
       emit({ tool_calls: [{ id: 'script', index: 0, type: 'function', function: script(code) }] });
       emit({}, 'tool_calls');
@@ -162,7 +172,7 @@ export async function fixture() {
       emit({ tool_calls: [{ id: reviewing ? 'graph' : 'probe', index: 0, type: 'function', function: script(code) }] });
       emit({}, 'tool_calls');
     } else if (planning && result.role !== 'tool') {
-      const nodes = [{ id: 'proof', task: user.includes('hold-node') ? 'NODE_ACTION hold-open' : 'NODE_ACTION' }];
+      const nodes = [{ id: 'proof', ...(user.includes('private-proof') && { isolatedWorkspace: true }), task: user.includes('hold-node') ? 'NODE_ACTION hold-open' : 'NODE_ACTION' }];
       // Providers can start a tool block before streaming visible text. The
       // original content index must survive redaction until message_end.
       emit({ tool_calls: [{ id: scripted ? 'graph' : `graph-${requests.length}`, index: 0, type: 'function',

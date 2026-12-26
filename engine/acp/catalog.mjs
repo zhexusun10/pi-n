@@ -23,7 +23,7 @@ function commands(skills, templates) {
   const { overrides } = readExtensionPreferences(resolveAgentDir());
   const names = ['compact', 'reload', 'pi-trim'];
   if (overrides['npm:pi-goal-rail'] !== false) names.push('goal');
-  if (overrides['npm:pi-simple-timeout'] !== false) names.push('timeout');
+  if (overrides['npm:pi-simple-timeout'] !== false) names.push('timeout', 'bg');
   if (overrides['npm:pi-continuity'] !== false) names.push('pi-continuity');
   if (overrides['npm:pi-better-web-search'] !== false) names.push('pi-better-web-search', 'web-search-provider', 'web-search-api');
   if (overrides[fastId]) names.push('fast', 'ultra');

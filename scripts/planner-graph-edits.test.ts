@@ -14,6 +14,20 @@ test("reasserting an existing node and edge preserves the candidate order", () =
   assert.deepEqual(next.graph, graph);
 });
 
+test("a node-only Planner patch reduces legacy dependencies just like edit_graph", () => {
+  const nodes = ["a", "b", "c"].map(id => ({ id, task: id }));
+  const edges = [
+    { from: "a", to: "b", feedback: false }, { from: "b", to: "c", feedback: false },
+    { from: "c", to: "a", feedback: true },
+  ];
+  const graph = { nodes, edges: [...edges, { from: "a", to: "c", feedback: false }] };
+  const next = applyPlannerGraphEditsToState({ ...emptySnapshot, graph },
+    plannerNodeEdits({ nodes: [{ id: "b", task: "updated" }] }), []);
+  assert.deepEqual(next.graph.edges, edges);
+  assert.equal(next.graph.nodes[1].task, "updated");
+  assert.equal(graph.edges.length, 4);
+});
+
 test("Planner previews preserve, replace and clear isolation via explicit false", () => {
   const update = (state: typeof emptySnapshot, node: Record<string, unknown>) =>
     applyPlannerGraphEditsToState(state, plannerNodeEdits({ nodes: [{ id: "a", task: "A", ...node }] }), []);
@@ -21,6 +35,11 @@ test("Planner previews preserve, replace and clear isolation via explicit false"
   const edited = update(initial, { task: "A2" });
   assert.deepEqual(edited.graph.nodes, [{ id: "a", task: "A2", isolatedWorkspace: true }]);
   assert.deepEqual(update(edited, { isolatedWorkspace: "false" }).graph.nodes, [{ id: "a", task: "A", isolatedWorkspace: false }]);
+  for (const patch of [{ isolatedWorkspace: "false" }, { task: null, isolatedWorkspace: false }]) {
+    const edits = plannerNodeEdits({ nodes: [{ id: "a", ...patch }] });
+    assert.deepEqual(applyPlannerGraphEditsToState(edited, edits, []).graph.nodes,
+      [{ id: "a", task: "A2", isolatedWorkspace: false }]);
+  }
 });
 
 test("Planner previews match edit_graph collection preparation", () => {
@@ -56,7 +75,7 @@ test("edit_graph previews retain both collections and every edit", () => {
   const batch = { nodes: [{ id: "new", task: "New work" }, { id: "old", delete: true }],
     edges: [{ from: "new", to: "check" }, { from: "check", to: "new", feedback: true }] };
   assert.deepEqual(plannerNodeEdits(batch), [
-    { id: "new", task: "New work", delete: false }, { id: "old", task: "", delete: true },
+    { id: "new", task: "New work", delete: false }, { id: "old", delete: true },
   ]);
   assert.deepEqual(plannerEdgeEdits(batch), [
     { from: "new", to: "check", feedback: false, delete: false },
@@ -68,14 +87,14 @@ test("edit_graph previews retain both collections and every edit", () => {
 
 test("Planner graph previews mirror Pi primitive coercion", () => {
   assert.deepEqual(plannerNodeEdits({ nodes: [{ id: 7, task: 42, delete: "true" }, { id: "x", delete: 0 }] }), [
-    { id: "7", task: "42", delete: true }, { id: "x", task: "", delete: false },
+    { id: "7", task: "42", delete: true }, { id: "x", delete: false },
   ]);
   assert.deepEqual(plannerEdgeEdits({ edges: [{ from: "a", to: "b", feedback: 1 }, { from: "b", to: "c", delete: "true" }] }), [
     { from: "a", to: "b", feedback: true, delete: false }, { from: "b", to: "c", feedback: false, delete: true },
   ]);
   for (const value of ["TRUE", "True", "1"]) {
     assert.deepEqual(plannerNodeEdits({ nodes: [{ id: "remove", delete: value }] }), [
-      { id: "remove", task: "", delete: true },
+      { id: "remove", delete: true },
     ]);
     assert.deepEqual(plannerEdgeEdits({ edges: [{ from: "check", to: "build", feedback: value }] }), [
       { from: "check", to: "build", feedback: true, delete: false },

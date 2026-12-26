@@ -19,6 +19,7 @@ mod prompt;
 mod stream;
 mod trigger_script;
 mod wake;
+use crate::api_contract::{ControlAction, ControlRequest};
 use diagnostic::Problem;
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 use serde::{Deserialize, Serialize};
@@ -1174,6 +1175,23 @@ printf '%s\n' '{"type":"message_end","message":{"role":"assistant","content":[{"
                     fs::read_to_string(directory.join("scripts/called")).unwrap(),
                     "ok"
                 );
+
+                // Hold the driver at the admission boundary. A Pause during
+                // sidebar persistence must not undo delivery or wake the task.
+                direct.driving.store(true, Ordering::SeqCst);
+                let seen = {
+                    let mut runtime = direct.runtime.lock().unwrap();
+                    runtime.pause(true).unwrap();
+                    runtime.state.events.last().unwrap().sequence
+                };
+                submit_direct_wake(&direct, &id, seen, "Next wake".into(), || {
+                    direct.runtime.lock().unwrap().pause(true).unwrap();
+                })
+                .unwrap();
+                let runtime = direct.runtime.lock().unwrap();
+                assert!(runtime.state.paused, "a newer Pause must win the Hook wake");
+                assert_eq!(runtime.state.nodes["task"].pending_messages.len(), 1);
+                direct.driving.store(false, Ordering::SeqCst);
             }
         }
     }
@@ -1195,6 +1213,44 @@ impl Drop for WorkerSlot {
     fn drop(&mut self) {
         WORKERS.fetch_sub(1, Ordering::AcqRel);
     }
+}
+
+fn submit_direct_wake(
+    target: &Arc<Service>,
+    run: &str,
+    seen: i64,
+    prompt: String,
+    note_wake: impl FnOnce(),
+) -> Result<(), String> {
+    // The normal intervention endpoint resolves a live task to steer under the Run lock.
+    let receipt = dispatch_control(
+        ControlRequest {
+            node: Some("task".into()),
+            instruction: Some(prompt),
+            request_id: Some(Uuid::new_v4().to_string()),
+            ..ControlRequest::new(ControlAction::Intervene, Some(run.into()))
+        },
+        target,
+    )?;
+    note_wake();
+    let queued = receipt
+        .events
+        .last()
+        .is_some_and(|event| matches!(event.kind, EventKind::NodeMessaged { queued: true, .. }));
+    if receipt.paused && !queued {
+        let resume = ControlRequest {
+            recovery_sequence: Some(seen),
+            ..ControlRequest::new(ControlAction::ResumeAfterIntervention, Some(run.into()))
+        };
+        // Delivery already committed. A later Pause wins, but never makes
+        // this Hook message eligible for another submission.
+        if let Err(error) = dispatch_control(resume, target) {
+            if error.code != ErrorCode::Conflict {
+                return Err(error.into());
+            }
+        }
+    }
+    Ok(())
 }
 
 fn deliver(
@@ -1232,7 +1288,7 @@ fn deliver(
         }
         (mode, config)
     } else {
-        let (mode, config, planning_id) = {
+        let (mode, config, planning_id, seen) = {
             let mut rt = target.runtime.lock().map_err(|e| e.to_string())?;
             if rt.state.run_id != run {
                 return Err("Target conversation changed".into());
@@ -1255,56 +1311,19 @@ fn deliver(
                 definition.apply_models(&mut config, mode, catalog)?;
                 rt.update_node_models(&config)?;
             }
-            (mode, config, planning_id)
+            let seen = rt.state.events.last().map_or(0, |event| event.sequence);
+            (mode, config, planning_id, seen)
         };
         match (mode, planning_id) {
-            (Mode::Direct, _) => {
-                // The normal intervention endpoint resolves a live task to steer under the Run lock.
-                let receipt = control_with_request_id(
-                    "intervene".into(),
-                    Some("task".into()),
-                    Some(prompt),
-                    Some(run.into()),
-                    None,
-                    None,
-                    Some(Uuid::new_v4().to_string()),
-                    &target,
-                )?;
-                note_wake();
-                let queued = receipt.events.last().is_some_and(|event| {
-                    matches!(event.kind, EventKind::NodeMessaged { queued: true, .. })
-                });
-                if receipt.paused && !queued {
-                    control_with_request_id(
-                        "resume_after_intervention".into(),
-                        None,
-                        None,
-                        Some(run.into()),
-                        None,
-                        None,
-                        None,
-                        &target,
-                    )?;
-                }
-                return Ok(());
-            }
+            (Mode::Direct, _) => return submit_direct_wake(&target, run, seen, prompt, note_wake),
             (Mode::Compile, Some(planning_id)) => {
-                use crate::api_contract::{ControlAction, ControlRequest};
-
                 let request_id = Uuid::new_v4().to_string();
                 let receipt = dispatch_control(
                     ControlRequest {
-                        action: ControlAction::SteerPlanner,
-                        draft_sequence: None,
-                        run_id: Some(run.into()),
                         planning_id: Some(planning_id.clone()),
                         request_id: Some(request_id.clone()),
                         instruction: Some(prompt),
-                        images: None,
-                        node: None,
-                        execution_id: None,
-                        literal_slash: None,
-                        streaming_behavior: None,
+                        ..ControlRequest::new(ControlAction::SteerPlanner, Some(run.into()))
                     },
                     &target,
                 )?;

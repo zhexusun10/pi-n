@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { formatFileSize, parseMessageAttachmentsAndText } from "../src/utils/attachmentUtils.tsx";
 import {
+  editedMessageText,
   extractLeadingAttachmentPrefix,
   formatManagedAttachmentDisplayLabel,
   prependAttachmentPrefix,
@@ -77,6 +78,17 @@ test("parseMessageAttachmentsAndText strips legacy bracket labels and preserves 
   assert.equal(parsed.attachments[0].size, 2048);
 });
 
+test("literal filenames, Markdown and file tag examples are not an attachment envelope", () => {
+  for (const raw of ["[README.md]", "See [README.md](./README.md)", "[Attachment: example.txt]",
+    'Explain <file name="example.txt">sample</file> syntax']) {
+    assert.deepEqual(parseMessageAttachmentsAndText(raw), { cleanText: raw, attachments: [], images: [] });
+  }
+  const body = "Read [notes.txt](./notes.txt)";
+  const parsed = parseMessageAttachmentsAndText('<file name="notes.txt">data</file> ' + body);
+  assert.equal(parsed.cleanText, body);
+  assert.deepEqual(parsed.attachments.map(item => item.name), ["notes.txt"]);
+});
+
 test("retired markdown attachment syntax stays ordinary message text", () => {
   const raw = `请检查附件
 ---
@@ -116,6 +128,28 @@ test("parseMessageAttachmentsAndText extracts and strips external managed attach
   const parsedQuoted = parseMessageAttachmentsAndText(`@${JSON.stringify(quotedPath)} check totals`);
   assert.equal(parsedQuoted.cleanText, "check totals");
   assert.deepEqual(parsedQuoted.attachments, [{ name: "quarterly data.csv", type: "file" }]);
+});
+
+test("managed mentions inside the body and queued messages render as cards, not storage paths", () => {
+  const path = "/data/attachment-inputs/22222222-2222-4222-8222-222222222222/quarterly data.csv";
+  const mention = "@" + JSON.stringify(path);
+  const raw = `[User message 1]\nSee ${mention} before editing\n\n[User message 2]\nRead [notes.txt](./notes.txt)`;
+  const parsed = parseMessageAttachmentsAndText(raw);
+  assert.deepEqual(parsed.attachments.map(item => item.name), ["quarterly data.csv"]);
+  assert.equal(parsed.cleanText, raw.replace(mention + " ", ""));
+  assert.ok(!parsed.cleanText.includes("attachment-inputs"));
+});
+
+test("a mixed attachment edit preserves quoted paths once and never rewrites an unchanged payload", () => {
+  const dir = "/data/attachment-inputs/22222222-2222-4222-8222-222222222222/";
+  const prefix = "@" + dir + "start.pdf";
+  const inline = "@" + JSON.stringify(dir + 'a "quoted" file.csv');
+  const raw = `${prefix} Read ${inline} before reviewing`;
+  const { cleanText } = parseMessageAttachmentsAndText(raw);
+  assert.equal(cleanText, "Read before reviewing");
+  assert.equal(editedMessageText(raw, cleanText, cleanText), raw);
+  assert.equal(editedMessageText(raw, cleanText, raw), raw);
+  assert.equal(editedMessageText(raw, cleanText, "Recheck"), `${prefix} ${inline} Recheck`);
 });
 
 test("extractLeadingAttachmentPrefix returns empty string for plain indented text without attachments", () => {

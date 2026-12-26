@@ -89,9 +89,8 @@ pub(super) fn get_file_changes(
                     if runtime.state.run_id != scope.run {
                         return Err(ApiError::conflict("Run changed while reading file changes"));
                     }
-                    let state = summary_state(&runtime.state);
-                    let fence = changes::capture_warm_fence(&state, scope.executions.as_deref())?;
-                    Ok((state, fence))
+                    let fence = changes::capture_warm_fence(&runtime.state, scope.executions.as_deref())?;
+                    Ok((summary_state(&runtime.state), fence))
                 })?
             };
             let reader = match &reader {
@@ -134,8 +133,6 @@ fn summary_state(state: &Snapshot) -> Snapshot {
     Snapshot {
         run_id: state.run_id.clone(),
         config: state.config.clone(),
-        planning_id: state.planning_id.clone(),
-        planning: state.planning.clone(),
         base: state.base.clone(),
         latest_source_base: state.latest_source_base.clone(),
         publication: state.publication.clone(),
@@ -193,7 +190,7 @@ fn build_projection(
         });
         changes::merge_summaries(parts, selected.iter().any(|exec| exec.status == "running"))
     } else {
-        changes::get_cached_run_changes(&state).unwrap_or_default()
+        fence.run_changes(&state, &scope.root).unwrap_or_default()
     };
     let verified = changes::verify_snapshot_changes(summary, &state);
     Projection::new(changes::filter_display_ignored(verified, &state), state)

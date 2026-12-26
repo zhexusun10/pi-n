@@ -1,7 +1,7 @@
 // Isolate the bundled search plugin's credential and TUI adapters from the SDK.
 import { extensionLoaderModules, getAgentDir, type ExtensionFactory } from './pi-compat.ts';
 import { fileURLToPath } from 'node:url';
-import { withPiNSearchPreferences, withInheritedSearchCredentials } from './search-credentials.mjs';
+import { readSearchPreferences, withPiNSearchPreferences, withInheritedSearchCredentials } from './search-credentials.mjs';
 
 export async function loadBundledSearchModules() {
   // Reuse Pi's loader and SDK modules for the one bundled compatibility shim.
@@ -11,7 +11,8 @@ export async function loadBundledSearchModules() {
   const loader = createJiti(import.meta.url, { moduleCache: false, virtualModules: VIRTUAL_MODULES, tsconfigPaths: true });
   const local = await loader.import<typeof import('../node_modules/pi-better-web-search/lib/credentials.ts')>(credentialPath);
   const credentials = withInheritedSearchCredentials(local);
-  const raw = await loader.import<typeof import('../node_modules/pi-better-web-search/lib/preferences.ts')>(preferencesPath);
+  const stored = await loader.import<typeof import('../node_modules/pi-better-web-search/lib/preferences.ts')>(preferencesPath);
+  const raw = { ...stored, readProviderPreferences: () => readSearchPreferences(getAgentDir()) };
   const preferences = withPiNSearchPreferences(raw, credentials, getAgentDir);
   const virtualModules = { ...VIRTUAL_MODULES, './credentials.ts': credentials,
     './preferences.ts': preferences, '../preferences.ts': preferences };

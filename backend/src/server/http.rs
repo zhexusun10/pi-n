@@ -512,7 +512,7 @@ pub(super) fn handle_http_request_with_options(
                 Ok(service) => service,
                 Err(error) => {
                     let busy = error.code == ErrorCode::RunLookupBusy;
-                    let (status, body) = api_transport::error_response(error, &request_id);
+                    let (status, body) = api_transport::error_response(error.before_planning_admission(), &request_id);
                     if let Some(receipt) = stream_receipt {
                         if busy {
                             receipt.not_dispatched();

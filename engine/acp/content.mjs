@@ -137,6 +137,11 @@ export class Turn {
     if (this.agentSettled && !this.holdsBackground()) this.settled.resolve(this.settledAborted);
   }
 
+  *finishCalls() {
+    for (const id of this.calls.keys()) yield toolResult(id, undefined, 'failed');
+    this.calls.clear();
+  }
+
   *updates(cwd, event) {
     const { type, message, assistantMessageEvent: delta, toolCallId } = event;
     if (type === 'pi_n_bash_jobs') {
@@ -188,8 +193,7 @@ export class Turn {
       yield messageChunk('agent_message', randomUUID(), text(event.message));
     } else if (type === 'turn_end' || type === 'agent_settled') {
       // Aborted or retried streams need not reach tool_execution_start/end.
-      for (const id of this.calls.keys()) yield toolResult(id, undefined, 'failed');
-      this.calls.clear();
+      yield* this.finishCalls();
       if (type === 'agent_settled') {
         this.agentSettled = true;
         this.settledAborted = event.aborted;

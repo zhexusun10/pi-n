@@ -3,7 +3,7 @@ import { useConversationTranscriptCache } from "../../hooks/useConversationTrans
 import { resetPresentedCardIds } from "../../services/cardAnimations";
 import { ambientHookSummary } from "../../services/ambientHookMessage";
 import { ComposerDrafts, RunComposerDrafts } from "../../services/composerDrafts";
-import { clearLandingDraft, LandingGoal, landingDraftKey, openLandingDraft } from "../../services/landingDraft";
+import { LandingGoal, landingDraftKey } from "../../services/landingDraft";
 import { isTauriDesktop } from "../../services/desktopPlatform";
 import { initialPlannerStream } from "../../services/plannerStream";
 import { conversationApi } from "../../services/backend/conversation";
@@ -31,7 +31,7 @@ export function useConversationSession(state: Snapshot, inputs: SessionInputs, p
   const runDrafts = useMemo(() => new RunComposerDrafts(dataPath), [dataPath]);
   const [landingGoal] = useState(() => new LandingGoal(config.repository));
   useEffect(() => {
-    landingGoal.set(openLandingDraft(config.repository, landingComposerDraftsRef.current));
+    landingGoal.open(config.repository, landingComposerDraftsRef.current);
     window.addEventListener("pagehide", landingGoal.flush);
     window.addEventListener("blur", landingGoal.flush);
     document.addEventListener("visibilitychange", landingGoal.flush);
@@ -99,9 +99,7 @@ export function useConversationSession(state: Snapshot, inputs: SessionInputs, p
   // 开始编辑消息
   const handleStartEditMessage = useCallback((msg: ChatMessage) => {
     setEditingMessage(msg);
-    // 剥离可能存在的 [@node] 格式前缀与附件块以便用户编辑纯指令
-    const parsed = parseMessageAttachmentsAndText(msg.text, msg.files, msg.images);
-    const cleanText = parsed.cleanText.replace(/^\[@[^\]]+\]\s*/, "");
+    const { cleanText } = parseMessageAttachmentsAndText(msg.text, msg.files, msg.images);
     setEditPrefillText(ambientHookSummary(cleanText));
   }, []);
 
@@ -169,8 +167,7 @@ export function useConversationSession(state: Snapshot, inputs: SessionInputs, p
     setPlannerStream(initialPlannerStream);
     setRouteType("undecided");
     setPlanMode("serial");
-    landingGoal.flush();
-    landingGoal.set(openLandingDraft(repository, landingComposerDraftsRef.current));
+    landingGoal.open(repository, landingComposerDraftsRef.current);
     setGoal("");
     setSelected("");
     if (!preserveError) setError("");
@@ -197,8 +194,7 @@ export function useConversationSession(state: Snapshot, inputs: SessionInputs, p
   const clearWorkspaceDraft = (repository: string) => {
     const key = landingDraftKey(repository);
     const drafts = landingComposerDraftsRef.current;
-    landingGoal.flush();
-    clearLandingDraft(repository);
+    landingGoal.clear(repository);
     drafts.clearAttachments(key);
     for (const mode of ["serial", "graph"]) {
       const draftKey = ComposerDrafts.extensionKey(key, mode);

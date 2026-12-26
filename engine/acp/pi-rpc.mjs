@@ -28,10 +28,12 @@ export class PiRpc {
   pending = new Map();
   sequence = 0;
 
-  constructor({ cwd, directory, file, id, trusted, mcpServers, v2 }, onEvent, onExit) {
-    const session = file ? ['--session', file] : ['--session-id', id];
+  constructor({ cwd, directory, file, id, trusted, mcpServers, v2, a2a, model }, onEvent, onExit) {
+    const session = a2a === 'catalog'
+      ? ['--no-session', ...(model ? ['--model', model] : [])]
+      : ['--session-dir', directory, ...(file ? ['--session', file] : ['--session-id', id])];
     const child = this.child = spawn(process.execPath, [entry, '--pi-n-acp-worker', '--mode', 'rpc',
-      '--session-dir', directory, ...session, trusted ? '--approve' : '--no-approve', '--no-themes'], {
+      ...session, trusted ? '--approve' : '--no-approve', '--no-themes'], {
       cwd, env: workerEnvironment(cwd), stdio: ['pipe', 'pipe', 'inherit'], windowsHide: true,
     });
     const fail = error => {
@@ -61,7 +63,7 @@ export class PiRpc {
         else request.reject(new Error(event.error || `Pi ${event.command} failed`));
       } catch (error) { fail(error); }
     });
-    this.send({ mcpServers, v2 });
+    this.send({ mcpServers, v2, a2a });
   }
 
   send(frame) {

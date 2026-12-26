@@ -433,7 +433,7 @@ test("open Local changes pane backs off a stable worktree poll and speeds up on 
   } finally { await context.close(); }
 });
 
-test("new workspace refreshes Git locally and throttles upstream fetches on switch", { timeout: 30_000 }, async () => {
+test("new workspace refreshes Git locally and throttles upstream fetches on switch and hover", { timeout: 30_000 }, async () => {
   const alpha = { path: "/mock/alpha", name: "Alpha" };
   const beta = { path: "/mock/beta", name: "Beta" };
   const config = { repository: alpha.path, model: "test/model" };
@@ -443,6 +443,7 @@ test("new workspace refreshes Git locally and throttles upstream fetches on swit
   let localCount = 83;
   const countReads = [];
   const remoteOps = [];
+  let fetchGate;
   const status = branch => branch === null ? null : { branch, commit: "1234abcd",
     upstream: branch.startsWith("tracked") ? `origin/${branch}` : null, ahead: null, behind: null };
   try {
@@ -472,6 +473,7 @@ test("new workspace refreshes Git locally and throttles upstream fetches on swit
         case "provider_auth": result = { providers: [], models: [] }; break;
         case "sync_workspace_branch":
           remoteOps.push(body.operation);
+          if (fetchGate) await fetchGate.promise;
           result = { ...status(body.branch), behind: body.branch === "tracked-other" ? 4 : 3 };
           break;
       }
@@ -526,15 +528,19 @@ test("new workspace refreshes Git locally and throttles upstream fetches on swit
     await branchChip("reopened").waitFor({ timeout: 5_000 });
 
     assert.deepEqual(countReads, [], "opening a workspace does not scan the worktree");
+    const tooltip = page.getByRole("tooltip");
     const hover = async target => {
       await target.hover();
       await page.clock.runFor(370);
+      await expect(tooltip).toBeVisible();
+      await page.clock.runFor(10); // Fire the active workspace's zero-delay poll.
     };
-    const tooltip = page.getByRole("tooltip");
     const count = tooltip.locator(".workspace-branch-changes");
+    betaBranch = "hovered";
     await hover(card);
     await expect(count).toHaveText("83 files changed");
-    await expect(tooltip).toContainText("reopened");
+    await expect(tooltip).toContainText("hovered");
+    await expect(card.locator(".proj-branch-name")).toHaveText("hovered");
     assert.deepEqual(countReads, [beta.path], "the first hover loads the count");
     await expect(tooltip).toContainText("1234abcd");
     const menu = page.getByRole("menu", { name: "Beta" });
@@ -601,6 +607,47 @@ test("new workspace refreshes Git locally and throttles upstream fetches on swit
     await switchTo("Beta");
     await incoming.waitFor();
     assert.deepEqual(remoteOps, ["fetch", "fetch", "fetch"], "expired status fetches again without pulling");
+
+    await page.mouse.move(600, 300);
+    await hover(card);
+    await expect(incoming).toHaveCount(0); // Fresh local refs, no second fetch.
+    const summary = tooltip.locator(".workspace-branch-summary");
+    const divergenceSkeleton = tooltip.locator(".workspace-branch-status .sidebar-skeleton-line");
+    await expect(divergenceSkeleton).toHaveCount(0);
+    assert.equal(remoteOps.length, 3, "the preview shares the workspace's fetch window");
+    const hoverDuringFetch = async target => {
+      fetchGate = Promise.withResolvers();
+      try {
+        await hover(target);
+        await expect(divergenceSkeleton).toBeVisible();
+        await expect(tooltip.locator(".workspace-branch-title strong")).toHaveText(betaBranch);
+        await expect(tooltip.locator(".workspace-branch-title code")).toHaveText("1234abcd");
+        await expect(tooltip.locator(".workspace-branch-upstream")).toHaveText(`origin/${betaBranch}`);
+        await expect(count).toHaveText("0 files changed");
+        await expect(summary).toHaveAttribute("aria-busy", "true");
+        await expect(summary.locator(".sidebar-skeleton-line")).toHaveCount(1);
+      } finally {
+        fetchGate.resolve();
+        fetchGate = undefined;
+      }
+      await expect(summary).toHaveAttribute("aria-busy", "false");
+      await expect(divergenceSkeleton).toHaveCount(0);
+    };
+    await page.mouse.move(600, 300);
+    await page.clock.fastForward(300_001);
+    await hoverDuringFetch(card);
+    await expect(tooltip).toContainText("3↓");
+    await expect(incoming).toBeVisible();
+    assert.equal(remoteOps.length, 4, "hover checks a stale upstream before the next poll");
+
+    await switchTo("Alpha");
+    betaBranch = "tracked-other";
+    await hoverDuringFetch(page.locator(".project-workspace-item", { hasText: "Beta" }));
+    await expect(tooltip).toContainText("4↓");
+    await expect(card.locator(".proj-branch-name")).toHaveText("main");
+    await Promise.all([nextBetaStatus(), switchTo("Beta")]);
+    await expect(card.locator(".proj-branch-detail")).toHaveCount(0);
+    assert.deepEqual(remoteOps, Array(5).fill("fetch"), "opening a previewed workspace reuses its upstream check");
   } finally {
     await context.close();
   }

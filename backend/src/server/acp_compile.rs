@@ -11,6 +11,8 @@ struct Request {
     config: Config,
     images: Option<Vec<ImageAttachment>>,
     trust_project: bool,
+    #[serde(default)]
+    retry_publication: bool,
 }
 
 fn send(frame: Value) {
@@ -122,6 +124,17 @@ fn watch_cancellation(service: &Arc<Service>) -> Arc<AtomicBool> {
     cancelled
 }
 
+const RETRY_PUBLICATION: &str = "/retry-publication";
+
+fn publication_error(state: &Snapshot) -> String {
+    let reason = state
+        .publication
+        .as_ref()
+        .and_then(|publication| publication.error.as_deref())
+        .unwrap_or("Write-back failed");
+    format!("Piⁿ Compile publication_failed: {reason}. Resolve the cause and send {RETRY_PUBLICATION} in this thread.")
+}
+
 fn execute() -> Result<(), String> {
     let mut line = String::new();
     std::io::stdin()
@@ -132,12 +145,17 @@ fn execute() -> Result<(), String> {
         mut config,
         images,
         trust_project,
+        retry_publication: retry,
     } = serde_json::from_str(&line).map_err(|e| format!("Invalid ACP Compile request: {e}"))?;
     drop(line);
     let service = open_service(trust_project)?;
     // Only the normal commit path may approve a validated, nonempty graph.
     config.auto_approve = true;
     config.post_task_review = true;
+    // Only the adapter can distinguish a text command from a flattened resource.
+    if retry && (goal.trim() != RETRY_PUBLICATION || images.as_ref().is_some_and(|v| !v.is_empty())) {
+        return Err("Invalid publication retry request".into());
+    }
     let (revision, stopped_graph) = {
         let mut runtime = service.runtime.lock().map_err(|e| e.to_string())?;
         let selected = runtime.store.selected_run()?;
@@ -156,11 +174,17 @@ fn execute() -> Result<(), String> {
             if let Some(current) = runtime.state.config.as_ref() {
                 config.repository.clone_from(&current.repository);
             }
+            if retry && runtime.state.phase != "publication_failed" {
+                return Err("Only failed publication can be retried".into());
+            }
+            if runtime.state.phase == "publication_failed" && !retry {
+                return Err(publication_error(&runtime.state));
+            }
             runtime.update_node_models(&config)?;
         }
         // A no-op Planner reply clears stop_requested, but it does not end
         // the pause. Don't mistake a disk or failure pause for a user Stop.
-        let stopped = (runtime.state.paused
+        let stopped = (!retry && runtime.state.paused
             && runtime
                 .state
                 .events
@@ -177,6 +201,19 @@ fn execute() -> Result<(), String> {
         (selected, stopped)
     };
     let cancelled = watch_cancellation(&service);
+    if retry {
+        let owner = revision.ok_or("No Compile publication to retry")?;
+        let mut runtime = service.runtime.lock().map_err(|e| e.to_string())?;
+        if cancelled.load(Ordering::SeqCst) {
+            return Err("ACP Compile stopped".into());
+        }
+        // Announce the authorized control before the driver can stream review.
+        // Runtime owns the pinned receipt and all checks for retry eligibility.
+        runtime.retry_publication()?;
+        send(json!({"type":"started"}));
+        drive_locked(&service, runtime);
+        return finish_run(&service, &owner, &cancelled);
+    }
     let state = plan_goal_internal_with_preview(
         goal,
         true,
@@ -213,8 +250,13 @@ fn execute() -> Result<(), String> {
     }
     let owner = state.run_id.clone();
     drop(state);
-    wait_for_run(&service, &owner, &cancelled)?;
-    if let Err(error) = retry_cleanup_tasks_with_gc(&service, false) {
+    finish_run(&service, &owner, &cancelled)
+}
+
+// Both entry points wait for execution, delivery and review on this Run.
+fn finish_run(service: &Arc<Service>, owner: &str, cancelled: &AtomicBool) -> Result<(), String> {
+    wait_for_run(service, owner, cancelled)?;
+    if let Err(error) = retry_cleanup_tasks_with_gc(service, false) {
         eprintln!("ACP Compile cleanup deferred: {error}");
     }
     Ok(())
@@ -229,6 +271,9 @@ fn wait_for_run(service: &Service, owner: &str, cancelled: &AtomicBool) -> Resul
             let final_state = &runtime.state;
             if final_state.run_id != owner || cancelled.load(Ordering::SeqCst) {
                 return Err("ACP Compile stopped".into());
+            }
+            if final_state.phase == "publication_failed" {
+                return Err(publication_error(final_state));
             }
             if let Some(plan) = &final_state.planning {
                 if plan.status.as_deref() == Some("failed") {

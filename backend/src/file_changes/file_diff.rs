@@ -1206,6 +1206,11 @@ impl TranscriptDiffAccumulator {
             .or_else(|| (!missing).then(ParsedFileDiff::default))
     }
 
+    /// Only a complete rewrite can replace the entire preceding snapshot.
+    pub(crate) fn contains_write(&self) -> bool {
+        self.committed.iter().any(|op| matches!(op, TranscriptOp::Write(_)))
+    }
+
     pub fn finish(self, max_lines: usize) -> Option<ParsedFileDiff> {
         if self.committed.is_empty() {
             return None;

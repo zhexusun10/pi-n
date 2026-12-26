@@ -1,5 +1,6 @@
 // Atomic file replacement shared by engine config and runtime state writers.
-import { renameSync } from 'node:fs';
+import { randomUUID } from 'node:crypto';
+import { renameSync, rmSync, writeFileSync } from 'node:fs';
 
 const RETRYABLE_RENAME = new Set(['EPERM', 'EACCES', 'EBUSY']);
 const renamePause = new Int32Array(new SharedArrayBuffer(4));
@@ -18,4 +19,12 @@ export function renameWithRetry(from, to, { attempts = 6, delayMs = 20 } = {}) {
     }
   }
   throw lastError;
+}
+
+export function writeJson(path, value) {
+  const temporary = `${path}.${randomUUID()}.tmp`;
+  try {
+    writeFileSync(temporary, `${JSON.stringify(value)}\n`, { flag: 'wx', mode: 0o600 });
+    renameWithRetry(temporary, path);
+  } finally { rmSync(temporary, { force: true }); }
 }

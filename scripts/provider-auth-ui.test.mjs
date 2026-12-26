@@ -196,6 +196,74 @@ for (const status of ["complete", "failed", "cancelled"]) {
   });
 }
 
+test("OAuth re-authorization shows success during refresh, then closes both groups without leaving a stale panel", { timeout: 30_000 }, async () => {
+  const provider = { id: "test", name: "Test", configured: true, authType: "oauth",
+    methods: [{ id: "oauth", name: "OAuth" }] };
+  const pending = { id: "reauth", provider: "test", status: "pending", prompt: null, error: null,
+    events: [{ type: "device_code", userCode: "FIXTURE" }] };
+  const refresh = deferred();
+  const { context, page, errors } = await fixture("settings", async (route, command, body) => {
+    if (command !== "provider_auth") return false;
+    if (body.operation === "catalog" && body.refresh) await refresh.promise;
+    const result = body.operation === "catalog" ? { ...catalog, providers: [provider] }
+      : body.operation === "poll" ? { ...pending, status: "complete" } : pending;
+    await route.fulfill({ json: { result } });
+    return true;
+  }, "reduce", undefined, new Date("2026-10-17T08:00:00Z"));
+  try {
+    await page.clock.pauseAt(new Date(await page.evaluate(() => Date.now()) + 1000));
+    const search = page.locator(".provider-search-box input");
+    const credentials = page.locator(".configured-card-header");
+    const list = page.locator(".providers-grid-title");
+    await search.fill("test");
+    await credentials.click();
+    await page.locator(".configured-row .reauth-btn").click();
+    await page.locator(".device-code-value").waitFor();
+    await page.clock.runFor(300);
+    const success = page.locator(".configured-list .login-status-alert.success");
+    await success.waitFor();
+    assert.equal(await page.locator(".device-code-value").count(), 0, "no stale device code on success");
+    assert.equal(await page.locator(".provider-card.selected").count(), 0, "only the original row is selected");
+    await page.clock.runFor(1000);
+    refresh.resolve();
+    await page.waitForFunction(() => !document.querySelector(".save-config-btn")?.disabled);
+    await page.clock.runFor(1999);
+    assert.equal(await success.isVisible(), true);
+    await page.clock.runFor(1);
+    await page.locator(".active-login-panel").waitFor({ state: "detached" });
+    assert.equal(await credentials.getAttribute("aria-expanded"), "false");
+    assert.equal(await list.getAttribute("aria-expanded"), "false");
+    assert.equal(await search.inputValue(), "");
+    await credentials.click();
+    await page.locator(".configured-row").waitFor();
+    assert.equal(await page.locator(".active-login-panel, .configured-row.selected").count(), 0);
+    assert.deepEqual(errors, []);
+  } finally { refresh.resolve(); await context.close(); }
+});
+
+test("searching again during the success notice keeps the new results open", { timeout: 30_000 }, async () => {
+  const providers = ["First", "Second"].map(name => ({ id: name.toLowerCase(), name,
+    configured: false, methods: [{ id: "api_key", name: "API Key" }] }));
+  const complete = { id: "first-login", provider: "first", status: "complete", events: [], error: null, prompt: null };
+  const { context, page, errors } = await fixture("settings", async (route, command, body) => {
+    if (command !== "provider_auth") return false;
+    await route.fulfill({ json: { result: body.operation === "catalog" ? { ...catalog, providers } : complete } });
+    return true;
+  }, "reduce", undefined, new Date("2026-10-17T08:00:00Z"));
+  try {
+    await page.clock.pauseAt(new Date(await page.evaluate(() => Date.now()) + 1000));
+    const search = page.locator(".provider-search-box input");
+    await search.fill("first");
+    await page.locator(".login-btn").click();
+    await page.locator(".active-login-panel .login-status-alert.success").waitFor();
+    await search.fill("second");
+    await page.clock.runFor(3500);
+    assert.equal(await page.locator(".provider-name").innerText(), "Second");
+    assert.equal(await search.inputValue(), "second");
+    assert.deepEqual(errors, []);
+  } finally { await context.close(); }
+});
+
 test("a completed authentication cannot collapse a newer login", { timeout: 30_000 }, async () => {
   const provider = { id: "test", name: "Test", configured: false, methods: [{ id: "api_key", name: "API Key" }] };
   let logins = 0;
@@ -250,6 +318,10 @@ test("changing the provider search cannot hide an active authentication prompt",
     await page.locator(".active-login-header .icon-button-close").click();
     await page.locator(".active-login-panel").waitFor({ state: "detached" });
     assert.equal(await page.locator(".provider-card").count(), 0, "closing the flow restores normal filtering");
+    await page.getByText("No matching providers").waitFor();
+    await page.getByRole("button", { name: "Clear search", exact: true }).click();
+    assert.equal(await page.locator(".provider-card").count(), 1);
+    assert.equal(await page.locator(".provider-search-box input").evaluate(input => input === document.activeElement), true);
     assert.deepEqual(errors, []);
   } finally { await context.close(); }
 });

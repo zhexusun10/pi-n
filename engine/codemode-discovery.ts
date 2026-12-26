@@ -6,7 +6,7 @@ import {
   createCodemodeExtension, createMcpExtension, MCP_SERVERS_SECTION, mcpNamespace, renderServersSection,
   type ExtensionAPI, type ExtensionContext, type LoadoutOptions, type McpServerEntry,
 } from './pi-compat.ts';
-import type { BashTimeoutBridge } from './bash-timeout.ts';
+import type { SessionJobBridge } from './session-jobs.ts';
 
 export type { CodeMode } from './tool-registry.ts';
 
@@ -46,7 +46,7 @@ function discoverySection(name: string) {
 }
 
 export function discoveryExtensions(preference: CodeMode, directory: string, globalAgentDir: () => string,
-  bridge: BashTimeoutBridge, shared: boolean, openaiCodeModeOnly = true) {
+  bridge: SessionJobBridge, shared: boolean, openaiCodeModeOnly = true) {
   // Either inline factory may be replaced. Bind once, from a live extension,
   // and retain the request, listing ownership and MCP client on UI rebind.
   let selection: ReturnType<typeof bindDiscoveryLoadout> | undefined;

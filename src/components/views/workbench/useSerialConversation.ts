@@ -15,6 +15,7 @@ interface SerialConversationOptions extends ProjectionInput {
   envOverrides?: Record<string, string>;
   pendingRequest: boolean;
   isPlanning: boolean;
+  retryDirectApproval?: () => Promise<boolean>;
 }
 
 export function useSerialConversation(options: SerialConversationOptions) {
@@ -50,13 +51,13 @@ export function useSerialConversation(options: SerialConversationOptions) {
   const isSerialWorking = isNodeWorking(serialNodeState?.status, serialExecution, submitting, waiting,
     state.paused, dependenciesReady, hasPendingNodeInput(serialNodeState));
   // Continue can also be waiting for dispatch, with an older attempt visible.
-  const awaitingStart = !state.paused && ((!serialExecution && state.phase === "awaiting_approval") ||
+  const awaitingStart = !state.paused && ((!serialExecution && state.phase === "awaiting_approval" && !options.retryDirectApproval) ||
     (state.approved && state.phase === "running" &&
       (serialNodeState?.status === "waiting" || serialNodeState?.status === "dirty")));
   return {
     serialNode, serialNodeState, serialExecutions, serialExecution, serialTurns, deferOlderSerialExecutions,
     serialSession, serialUsage, serialContext, showSerialTokenUsage, serialModelInfo, serialRetryModelInfo,
-    isSerialExecution: !!serialNode,
+    isSerialExecution: !!serialNode, retryDirectApproval: options.retryDirectApproval,
     isMainViewWorking: isPlanning || (routeType === "serial" && (awaitingStart || isSerialWorking)),
   };
 }

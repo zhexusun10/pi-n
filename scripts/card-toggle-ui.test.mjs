@@ -154,6 +154,72 @@ test("opening details in expanded error and Code Mode cards leaves the draft foc
   } finally { await context.close(); }
 });
 
+async function openLiveTool(page, cards, grouped = false) {
+  await page.evaluate(cards => window.changesAudit.setPlannerItems([
+    ...Array.from({ length: 48 }, (_, i) => ({
+      id: `reply_${i}`, type: "text", role: "assistant", content: `Progress ${i}`, status: "success",
+    })),
+    ...cards,
+  ]), cards);
+  await page.getByTestId(grouped ? "activity-summary-trigger" : "collapse-cards-trigger").click();
+  await page.locator(".tool-call-header").click();
+  // Let the disclosure release its own scroll anchor before reading the card.
+  await page.waitForTimeout(450);
+  await page.locator(".initial-query-scroll").evaluate(el => { el.scrollTop = el.scrollHeight; });
+}
+
+for (const grouped of [false, true]) {
+  test(`live card status updates preserve the reading target in ${grouped ? "an open summary" : "separate rows"}`, async () => {
+    const { page, context } = await fixture(840, 1, { settled: false, reducedMotion: grouped });
+    try {
+      await openLiveTool(page, [
+        { id: "read", type: "tool_call", toolName: "read", args: { path: "notes.md" }, status: "running" },
+        { id: "thought", type: "thinking", content: "Still reading this.", status: "running" },
+      ], grouped);
+      await page.locator(".tool-copy-btn").focus();
+      await page.keyboard.press("Tab");
+      const thought = page.locator(".thinking-card-header");
+      const position = () => thought.evaluate(el => ({ focused: el === document.activeElement, top: el.getBoundingClientRect().top }));
+      const before = await position();
+      assert.ok(before.focused && before.top > 0 && before.top < (await page.locator(".pane-bottom-chat").boundingBox()).y);
+      await page.evaluate(() => window.changesAudit.setPlannerItems(rows => [
+        ...rows.map(row => row.id === "read" ? { ...row, result: "Tool result\n".repeat(12), status: "success" }
+          : row.id === "thought" ? { ...row, status: "success" } : row),
+        { id: "next", type: "tool_call", toolName: "bash", args: { command: "pwd" }, status: "running" },
+      ]));
+      await page.locator(".tool-result-code").waitFor();
+      await page.locator(".card-reveal.entering").waitFor({ state: "detached" });
+      assert.deepEqual(await position(), before);
+    } finally { await context.close(); }
+  });
+}
+
+test("finishing a thought and completing a generated command keeps the tool selection in place", async () => {
+  const { page, context } = await fixture(840, 1, { settled: false, reducedMotion: true });
+  try {
+    await openLiveTool(page, [
+      { id: "thought", type: "thinking", content: "First line.", status: "running" },
+      { id: "cmd", type: "tool_call", toolName: "bash", args: { command: "ls notes" }, toolPhase: "generating", status: "running" },
+    ]);
+    const args = page.locator(".tool-args-code");
+    const top = await args.evaluate(el => {
+      const start = el.textContent.indexOf("notes");
+      getSelection().setBaseAndExtent(el.firstChild, start, el.firstChild, start + 5);
+      return getSelection().getRangeAt(0).getBoundingClientRect().top;
+    });
+    await page.waitForFunction(() => !document.querySelector(".initial-query-scroll").dataset.transcriptFollowing);
+    await page.evaluate(() => window.changesAudit.setPlannerItems(rows => [
+      ...rows.map(row => row.id === "thought" ? { ...row, content: row.content + "\n\nMore reasoning.".repeat(8), status: "success" }
+        : row.id === "cmd" ? { ...row, args: { command: "ls notes.md\npwd" }, toolPhase: "executing" } : row),
+      { id: "next", type: "thinking", content: "Next thought.", status: "running" },
+    ]));
+    await page.locator(".thinking-card.settled").waitFor();
+    assert.match(await args.textContent(), /notes\.md/);
+    assert.deepEqual(await page.evaluate(() => [getSelection().toString(), getSelection().getRangeAt(0).getBoundingClientRect().top]),
+      ["notes", top]);
+  } finally { await context.close(); }
+});
+
 test("expanding cards above and below selected text keeps the reading row in view through virtualization", async () => {
   const { page, context } = await fixture(600, 1.5);
   try {
@@ -1982,7 +2048,7 @@ test("Code Mode renders failed calls even if the script supplied non-string comm
       };
     });
     // A script can handle a failed child and still return successfully.
-    assert.equal(await script.locator("> .tool-call-header .tool-status.warning").innerText(), "Contains warnings/errors");
+    assert.equal(await script.locator("> .tool-call-header .tool-status.warning").innerText(), "Contains errors");
     await page.evaluate(() => window.changesAudit.setPlannerItems(items => items.map(item =>
       item.id === "script" ? { ...item, status: "error" } : item)));
     await script.locator("> .tool-call-header .tool-status.error").waitFor();

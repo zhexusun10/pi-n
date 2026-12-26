@@ -5,75 +5,33 @@
 .provider-settings-container {
   display: flex;
   flex-direction: column;
-  /* Keep in sync with `collapseGap` on the supported-provider body: the collapsed
-     body still owns this gap while its exit animation runs. */
-  gap: 12px;
+  gap: 14px;
 }
 
 .pi-auth-header-card {
-  background: transparent;
-  border: 0;
-  border-radius: 0;
-  padding: 0 0 2px;
   display: flex;
-  flex-direction: row;
   align-items: center;
   justify-content: space-between;
   flex-wrap: wrap;
   gap: 8px 12px;
 }
 
-.pi-auth-title-group {
-  display: flex;
-  gap: 10px;
-  align-items: center;
-  flex: 0 0 auto;
-}
-
-.pi-auth-main-title {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-}
-
-.pi-auth-title-icon {
-  width: 26px;
-  height: 26px;
-  padding: 5px;
-  border-radius: 8px;
-  background: var(--bg-canvas);
-  border: var(--border-width) solid var(--border-default);
-  box-shadow: 0 1px 2px rgb(var(--shadow-rgb) / 0.04);
-  color: var(--text-primary);
-  flex-shrink: 0;
-  box-sizing: border-box;
-}
-
-.pi-auth-main-title h5 {
+.pi-auth-header-card .settings-card-title {
   margin: 0;
-  font-size: 14px;
-  font-weight: 600;
-  letter-spacing: -0.015em;
-  color: var(--text-primary);
 }
 
-.pi-auth-actions-row {
-  display: flex;
-  gap: 8px;
-  align-items: center;
-  flex: 0 1 auto;
-  min-width: 0;
-  flex-wrap: wrap;
-  margin-left: auto;
-}
-
-/* Short search field: it shares the row cleanly without stretching across the
-   section header, while still flexing gracefully on narrow windows. */
 .provider-search-box {
   position: relative;
   flex: 1 1 150px;
   max-width: 210px;
-  min-width: 130px;
+  min-width: 0;
+}
+
+.provider-search-box .icon-button-close {
+  position: absolute;
+  right: 5px;
+  top: 50%;
+  transform: translateY(-50%);
 }
 
 .provider-search-box .search-icon {
@@ -89,7 +47,7 @@
   width: 100%;
   box-sizing: border-box;
   height: 31px;
-  padding: 0 10px 0 30px;
+  padding: 0 30px;
   background: var(--bg-surface);
   border: var(--border-width) solid var(--border-default);
   border-radius: 9px;
@@ -107,12 +65,11 @@
 }
 
 .provider-search-box input:focus,
-.provider-search-box input:focus-visible,
-.provider-search-box input:active {
-  outline: none !important;
-  box-shadow: none !important;
+.secret-input-wrap .auth-input-field:focus,
+.oauth-fallback-input-row .auth-input-field:focus {
   background: var(--bg-canvas);
-  border-color: var(--border-hover);
+  border-color: var(--border-focus);
+  box-shadow: 0 0 0 3px var(--brand-ring);
 }
 
 .compact-btn {
@@ -123,180 +80,229 @@
   gap: 5px;
 }
 
-.providers-grid-title {
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-  gap: 10px;
-  padding: 11px 14px;
-  margin: 0;
-  border-radius: 13px;
+.provider-sections {
   border: var(--border-width) solid var(--border-default);
+  border-radius: var(--radius-surface);
   background: var(--bg-surface);
-  font-size: 13px;
-  font-weight: var(--font-weight-semibold);
-  color: var(--text-primary);
 }
 
-.providers-grid-title small {
-  margin-top: 2px;
-  font-size: 12px;
-  font-weight: 400;
+.configured-credentials-card {
+  border-bottom: var(--border-width) solid var(--border-default);
+}
+
+.configured-card-header,
+.providers-grid-title {
+  width: 100%;
+  min-height: 46px;
+  padding: 10px 15px;
+  border-radius: var(--radius-surface);
+  justify-content: flex-start;
+  gap: 10px;
+  color: var(--text-primary);
+  font-size: 13px;
+  font-weight: var(--font-weight-semibold);
+  text-align: left;
+}
+
+.configured-card-header:disabled {
+  cursor: default;
+  opacity: 1;
   color: var(--text-secondary);
 }
 
-.providers-card-grid {
-  display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
-  gap: 10px;
-  /* The provider list grows with the catalogue and the Settings pane scrolls.
-     A second scroll container here meant a floating scrollbar track could sit
-     over the right-hand cards (and its appearance/narrowing reflowed the grid),
-     so the grid never scrolls on its own. */
-  padding: 1px;
-  box-sizing: border-box;
-  margin-top: 2px;
+.provider-chevron {
+  margin-left: auto;
+  color: var(--text-secondary);
 }
 
+.configured-card-header:disabled .provider-chevron {
+  visibility: hidden;
+}
+
+.provider-sections button:not(:disabled):hover .provider-chevron {
+  color: var(--text-primary);
+}
+
+.provider-sections [aria-expanded="true"] .provider-chevron {
+  transform: rotate(180deg);
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .provider-chevron {
+    transition: transform 0.2s ease;
+  }
+}
+
+/* Scroll with Settings, not inside a second, nested scroller. */
+.configured-list,
+.providers-card-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 8px;
+  padding: 0 12px 12px;
+}
+
+.providers-card-grid {
+  /* The full-width login panel follows its card in the DOM. Keep the
+     remaining cards in their original columns when it opens mid-row. */
+  grid-auto-flow: row dense;
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 240px), 1fr));
+}
+
+.provider-empty {
+  grid-column: 1 / -1;
+  text-align: center;
+  padding: 16px;
+  color: var(--text-secondary);
+  font-size: 12px;
+}
+
+.configured-row,
 .provider-card {
-  background: var(--bg-surface);
-  border: var(--border-width) solid var(--border-default);
-  border-radius: 12px;
-  padding: 12px 13px;
   display: flex;
-  flex-direction: column;
-  justify-content: space-between;
-  gap: 11px;
-  box-sizing: border-box;
-  position: relative;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+  background: var(--bg-canvas);
+  border: var(--border-width) solid var(--border-default);
+  border-radius: var(--radius-compact);
+  padding: 10px 12px;
   transition: border-color 0.15s ease, box-shadow 0.15s ease;
 }
 
-/* The cards themselves are not clickable (only the buttons inside them are), so
- * hovering a card has no effect: a hover border made the whole grid look
- * interactive while nothing happened. */
-.provider-card.configured {
-  border-color: color-mix(in srgb, var(--status-success-border) 72%, var(--border-default));
-  background: color-mix(in srgb, var(--status-success-subtle) 45%, var(--bg-canvas));
+.configured-row {
+  container-type: inline-size;
 }
 
+.configured-row.selected,
 .provider-card.selected {
-  border-color: color-mix(in srgb, var(--brand-default) 55%, var(--border-default));
-  box-shadow: 0 0 0 2px color-mix(in srgb, var(--brand-default) 12%, transparent);
-}
-
-.provider-card-header {
-  display: flex;
-  justify-content: space-between;
-  align-items: flex-start;
-  gap: 6px;
+  border-color: var(--border-focus);
+  box-shadow: 0 0 0 2px var(--brand-ring);
 }
 
 .provider-brand-info {
+  flex: 1;
   display: flex;
   flex-direction: column;
   gap: 2px;
   min-width: 0;
+  text-align: left;
+  color: var(--text-primary);
 }
 
 .provider-name {
   font-size: 12.5px;
-  font-weight: 600;
-  letter-spacing: -0.005em;
-  color: var(--text-primary);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
+  font-weight: var(--font-weight-semibold);
+  overflow-wrap: anywhere;
 }
 
 .provider-id {
   font-size: 11.5px;
   color: var(--text-secondary);
-  font-family: var(--font-mono, monospace);
+  font-family: var(--font-mono);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .provider-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex-shrink: 0;
+  font-weight: var(--font-weight-medium);
+  color: var(--status-success-strong);
+  background: var(--status-success-subtle);
   font-size: 11px;
-  padding: 2px 7px;
+  padding: 3px 6px;
   border-radius: 6px;
-  display: flex;
+}
+
+.provider-card:has(.login-btn) {
+  padding: 0;
+}
+
+.provider-card .login-btn {
+  flex: 1;
+  align-self: stretch;
+  min-width: 0;
+  padding: 10px 12px;
+  border-radius: inherit;
+}
+
+.provider-card .login-btn:disabled {
+  opacity: 1;
+}
+
+.login-btn:disabled .provider-login-action {
+  opacity: 0.45;
+}
+
+.provider-login-action {
+  display: inline-flex;
   align-items: center;
   gap: 4px;
-  font-weight: 500;
   flex-shrink: 0;
+  height: 28px;
+  padding: 0 10px;
+  border-radius: 8px;
+  background: var(--brand-default);
+  color: var(--text-inverse);
+  font-size: 12px;
+  font-weight: var(--font-weight-medium);
+  transition: background-color 0.15s;
 }
 
-.badge-configured {
-  background: var(--bg-canvas);
-  color: var(--status-success-strong);
-  border: var(--border-width) solid var(--status-success-border);
-}
-
-.badge-unconfigured {
-  background: var(--bg-surface);
-  color: var(--text-secondary);
-  border: var(--border-width) solid var(--border-default);
-}
-
-.provider-card-footer {
-  display: flex;
-  justify-content: flex-end;
+.login-btn:not(:disabled):hover .provider-login-action,
+.login-btn:focus-visible .provider-login-action {
+  background: var(--brand-hover);
 }
 
 .provider-card-actions {
   display: flex;
-  gap: 6px;
-  width: 100%;
-  justify-content: flex-end;
+  align-items: center;
+  gap: 4px;
+  margin-left: auto;
 }
 
 .card-action-btn {
   font-size: 12px;
   height: 28px;
-  padding: 0 10px;
-  border-radius: 8px;
-  display: flex;
-  align-items: center;
-  gap: 4px;
-  cursor: pointer;
-  transition: background 0.15s, border-color 0.15s, color 0.15s;
-  border: var(--border-width) solid transparent;
+  min-width: 28px;
+  border-radius: 7px;
+  gap: 5px;
+  color: var(--text-secondary);
 }
 
-.card-action-btn.login-btn {
-  background: var(--brand-default);
-  color: var(--text-inverse);
-  font-weight: var(--font-weight-medium);
-  width: 100%;
-  justify-content: center;
+@container (min-width: 340px) {
+  .configured-row .reauth-btn {
+    padding: 0 9px;
+    border: var(--border-width) solid var(--border-default);
+    color: var(--text-primary);
+  }
 }
 
-.card-action-btn.login-btn:hover {
-  /* Hovering must not switch the label to grayscale rasterization; darken the
-     surface instead of filtering the whole button. */
-  background: var(--brand-hover);
+@container (width < 340px) {
+  .configured-row .reauth-btn span {
+    display: none;
+  }
 }
 
-.card-action-btn.reauth-btn {
-  background: var(--bg-canvas);
-  border-color: var(--border-default);
+.card-action-btn.reauth-btn:hover:not(:disabled) {
+  background: var(--bg-surface-hover);
   color: var(--text-primary);
 }
 
-.card-action-btn.logout-btn {
-  background: var(--bg-canvas);
-  color: var(--status-danger-strong);
-  border-color: var(--status-danger-border);
-}
-
-.card-action-btn.reauth-btn:hover {
-  background: var(--bg-surface-hover);
-  border-color: var(--border-hover);
-}
-
-.card-action-btn.logout-btn:hover {
+.card-action-btn.logout-btn:hover:not(:disabled) {
   background: var(--status-danger-subtle);
-  border-color: var(--status-danger);
+  color: var(--status-danger-strong);
+}
+
+.env-only-hint {
+  flex: 1;
+  font-size: 11.5px;
+  color: var(--text-secondary);
+  text-align: right;
 }
 
 .danger-outline-btn {
@@ -316,94 +322,6 @@
 .danger-outline-btn:hover {
   background: var(--status-danger-subtle);
   border-color: var(--status-danger);
-}
-
-/* Configured Credentials Panel */
-.configured-credentials-card {
-  background: var(--bg-surface);
-  border: var(--border-width) solid var(--border-default);
-  border-radius: 13px;
-  padding: 11px 14px;
-  display: flex;
-  flex-direction: column;
-}
-
-.configured-card-header {
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-  cursor: pointer;
-  user-select: none;
-}
-
-/* Hover feedback must stay crisp: fading the whole row with `opacity` switched
-   the label to grayscale rasterization, which made the text look like it
-   jittered while the pointer was on it. Only the chevron reacts instead. */
-.configured-card-header:hover .configured-chevron {
-  color: var(--text-primary);
-}
-
-.configured-chevron {
-  color: var(--text-secondary);
-  flex-shrink: 0;
-}
-
-.configured-title-group {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  font-size: 12.5px;
-  color: var(--text-primary);
-}
-
-.configured-title-group strong {
-  font-weight: var(--font-weight-semibold);
-}
-
-.configured-list {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-  margin-top: 10px;
-}
-
-.configured-row {
-  background: var(--bg-canvas);
-  border: var(--border-width) solid var(--border-default);
-  border-radius: var(--radius-compact);
-  padding: 9px 12px;
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px 12px;
-}
-
-.configured-info {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 6px 10px;
-  min-width: 0;
-}
-
-.configured-name-wrap {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: baseline;
-  gap: 6px;
-}
-
-.configured-name {
-  font-size: 13px;
-  font-weight: 600;
-  color: var(--text-primary);
-}
-
-.configured-id {
-  font-size: 12px;
-  color: var(--text-secondary);
-  font-family: var(--font-mono, monospace);
 }
 
 /* Custom In-App Deletion Confirmation Modal */
@@ -594,19 +512,6 @@
   box-shadow: 0 2px 8px rgb(var(--shadow-rgb) / 0.25);
 }
 
-.configured-actions {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  flex-shrink: 0;
-}
-
-.env-only-hint {
-  font-size: 12px;
-  color: var(--text-secondary);
-  font-style: italic;
-}
-
 /* Full-width details occupy the next grid row below the selected provider. */
 .active-login-reveal {
   display: grid;
@@ -621,23 +526,26 @@
 }
 
 /* Active Login Wizard Panel */
-.active-login-panel {
-  color: var(--text-primary);
-  background: var(--bg-surface);
-  border: var(--border-width) solid var(--border-default);
-  border-radius: 13px;
-  padding: 15px 16px;
+.active-login-panel,
+.active-login-form {
   display: flex;
   flex-direction: column;
   gap: 12px;
+}
+
+.active-login-form {
+  color: var(--text-primary);
+  background: var(--bg-canvas);
+  border: var(--border-width) solid var(--border-default);
+  border-radius: var(--radius-compact);
+  padding: 12px 14px;
 }
 
 .active-login-header {
   display: flex;
   justify-content: space-between;
   align-items: center;
-  border-bottom: var(--border-width) solid var(--border-subtle);
-  padding-bottom: 10px;
+  gap: 8px;
 }
 
 .active-login-title {
@@ -705,6 +613,9 @@
 }
 
 .login-events-container {
+  overflow-wrap: anywhere;
+  font-size: 12px;
+  line-height: 1.5;
   display: flex;
   flex-direction: column;
   gap: 10px;
@@ -737,7 +648,7 @@
   font-weight: var(--font-weight-semibold);
   letter-spacing: 2px;
   color: var(--text-primary);
-  background: rgba(6, 182, 212, 0.1);
+  background: var(--brand-subtle);
   padding: 4px 10px;
   border-radius: 4px;
   border: var(--border-width) dashed var(--brand-default);
@@ -765,28 +676,22 @@
   margin-top: 6px;
 }
 
-.provider-auth-link-row .provider-oauth-btn {
-  margin-top: 0;
-}
-
 .provider-oauth-copy-btn {
-  margin-top: 0;
-  align-self: flex-start;
+  border-radius: 8px;
+  padding: 7px 10px;
 }
 
 .provider-oauth-btn {
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  padding: 8px 16px;
+  padding: 7px 12px;
   background: var(--brand-default);
   color: var(--text-inverse);
-  border-radius: var(--radius-compact);
+  border-radius: 8px;
   font-size: 12px;
   font-weight: var(--font-weight-medium);
   text-decoration: none;
-  margin-top: 6px;
-  align-self: flex-start;
   transition: background-color 0.15s ease;
 }
 
@@ -845,6 +750,7 @@
 
 .oauth-fallback-input-row .auth-input-field {
   flex: 1;
+  min-width: 0;
   padding: 6px 10px;
 }
 
@@ -880,11 +786,9 @@
   font-family: var(--font-mono, monospace);
 }
 
-.secret-input-wrap .auth-input-field:focus,
-.secret-input-wrap .auth-input-field:focus-visible {
-  outline: none;
+.secret-input-wrap .auth-input-field[aria-invalid="true"] {
+  border-color: var(--status-danger);
   box-shadow: none;
-  border-color: var(--border-default);
 }
 
 .eye-toggle-btn {
@@ -916,7 +820,12 @@
 .prompt-action-row {
   display: flex;
   flex-wrap: wrap;
+  justify-content: flex-end;
   gap: 8px;
+}
+
+.prompt-action-row .danger-outline-btn {
+  margin-right: auto;
 }
 
 .submit-key-btn {
@@ -938,10 +847,14 @@
 }
 
 .login-status-alert.success {
-  background: var(--bg-canvas);
+  background: var(--status-success-subtle);
   border: var(--border-width) solid var(--provider-credentials-border);
   color: var(--provider-credentials-text);
-  box-shadow: 0 1px 4px rgb(var(--shadow-rgb) / 0.08);
+}
+
+.login-status-alert.success .icon-button-close {
+  margin-left: auto;
+  color: inherit;
 }
 
 .login-status-alert.error {

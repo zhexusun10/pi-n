@@ -18,6 +18,7 @@ pub enum ErrorCode {
     Conflict,
     InvalidRequest,
     InternalError,
+    PlanningNotAdmitted,
     UnknownCommand,
     OperationInProgress,
     OperationOutcomeUnknown,
@@ -316,9 +317,19 @@ pub enum StreamingBehavior {
 #[serde(rename_all = "camelCase")]
 pub struct ControlRequest {
     pub action: ControlAction,
-    // Last Run event seen by the client approving a draft. Older clients omit it.
+    // Draft version or last Run event seen when approving or rejecting a plan. Older clients omit it.
     #[ts(type = "number", optional)]
     pub draft_sequence: Option<i64>,
+    // View that authorized a retry or release of a pause, before any
+    // repository checks or message delivery. Older clients omit it.
+    #[ts(type = "number", optional)]
+    pub recovery_sequence: Option<i64>,
+    // The slot locates the writer; the event cursor fences a replacement
+    // scheduling intent (e.g. Continue) before that slot has been consumed.
+    #[ts(optional)]
+    pub direct_start_index: Option<usize>,
+    #[ts(type = "number", optional)]
+    pub direct_start_sequence: Option<i64>,
     #[ts(optional)]
     pub streaming_behavior: Option<StreamingBehavior>,
     #[ts(optional)]

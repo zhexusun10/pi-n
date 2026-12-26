@@ -4,6 +4,7 @@ import { applyDisabledProviders, configureAgentDir } from "./agent-dir.mjs";
 
 if (process.argv[2] === "--mode" && process.argv[3] === "acp") process.argv.splice(2, 1);
 const acp = ["acp", "--acp"].includes(process.argv[2]);
+const a2a = process.argv[2] === "a2a";
 if (acp) {
   const { readAcpSettings, saveAcpSettings, t3Config } = await import("./acp/settings.mjs");
   const args = process.argv.slice(3);
@@ -34,7 +35,7 @@ try {
   // Pi removes --agent-dir before parsing any other flags. Do it before
   // initializing models, filtering providers or discovering extensions too.
   // Host control messages and result-program arguments are not Pi CLI flags.
-  if (!acp && !process.argv[2]?.startsWith("--pi-n-") && process.argv.includes("--agent-dir", 2)) {
+  if (!acp && !a2a && !process.argv[2]?.startsWith("--pi-n-") && process.argv.includes("--agent-dir", 2)) {
     const { resolvePiCliInput } = await import("./pi-cli-compat.ts");
     const { args, agentDir } = resolvePiCliInput(process.argv.slice(2));
     if (agentDir) {
@@ -63,6 +64,14 @@ if (verified) {
     }
     const jsonl = exportPiSessionBranch(path, id, runId);
     await new Promise((resolve, reject) => process.stdout.write(jsonl, error => error ? reject(error) : resolve()));
+  } else if (a2a) {
+    const { main } = await import("./a2a/cli.mjs");
+    try {
+      await main(process.argv.slice(3));
+    } catch (error) {
+      console.error(`Piⁿ A2A: ${error.message}`);
+      process.exitCode = 1;
+    }
   } else if (acp && process.argv[loginIndex] !== "login") {
     await import("./acp/agent.mjs");
   } else {

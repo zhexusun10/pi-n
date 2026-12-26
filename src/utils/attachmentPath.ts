@@ -138,6 +138,17 @@ export function prependAttachmentPrefix(prefix: string, body: string): string {
   return /\s$/.test(prefix) ? `${prefix}${body}` : `${prefix} ${body}`;
 }
 
+/** Rebuild a user edit from the original wire payload, never from badges.
+ * An unchanged edit keeps even the position and quoting of inline mentions.
+ * A rewritten body uses the composer's leading attachment convention. */
+export function editedMessageText(original: string, displayedBody: string, replacement: string): string {
+  if (replacement === displayedBody || replacement === original) return original;
+  const prefix = extractLeadingAttachmentPrefix(original);
+  const inline = findManagedAttachmentMentions(original.slice(prefix.length));
+  const mentions = inline.map(mention => mention.raw).join(" ");
+  return prependAttachmentPrefix(prefix, prependAttachmentPrefix(mentions, replacement));
+}
+
 /** Bound a sidebar conversation label so huge pasted prompts never bloat
  * `localStorage` or trigger pathological WebKit line-clamp layout. */
 export function truncateRunLabel(text: string, maxChars = 512): string {

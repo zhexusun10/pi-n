@@ -45,7 +45,8 @@ export function sameImages(first: ChatMessage["images"], second: ChatMessage["im
     image.data === second[i].data && image.mimeType === second[i].mimeType);
 }
 
-/** A node instruction without the `[@node]` addressing prefix the bubble adds. */
+/** Legacy anonymous copies included a synthetic [@node] prefix. For matching only;
+ * never transform displayed text, edit payloads or identified messages with this. */
 export function nodeInstructionText(text: string): string {
   return text.replace(/^\[@[^\]]+\]\s*/, "").trim();
 }

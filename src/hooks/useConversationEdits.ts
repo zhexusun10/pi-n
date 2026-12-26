@@ -1,17 +1,20 @@
 import { localizeError, t } from "../i18n";
-import { useCallback, useState, type Dispatch, type SetStateAction } from "react";
+import { useCallback, useMemo, useState, type Dispatch, type SetStateAction } from "react";
+import { useStableCallback } from "./useStableCallback";
 import type { Snapshot, PlanRouteType, PlanMode, ChatMessage, ImageAttachment, FileAttachment, ChatMessageVersion } from "../types";
+import { snapshotEventSequence } from "../services/snapshotOrdering";
 import { parseMessageAttachmentsAndText } from "../utils/attachmentUtils";
-import { extractLeadingAttachmentPrefix, prependAttachmentPrefix } from "../utils/attachmentPath";
+import { editedMessageText } from "../utils/attachmentPath";
 import { CompletedWithoutResultError, hasUnknownOutcome } from "../services/apiErrors";
 import { indexExecutionEvents, mergerContinuationReceipt } from "../services/executionIndex";
 import type { ConversationPort } from "../services/conversationCommands";
 import {
   branchEditedMessageEntries, executionIdForMessage,
-  executionIdForVersion, nodeConversationExecutions, openingEditTime,
+  editVersionId, executionIdForVersion, nodeConversationExecutions, openingEdit,
   sessionEntriesAfterNodeEdit,
 } from "../services/conversationBranch";
-import { newExecutionSteer, nodeInstructionText, withoutSteerIdentity } from "../lib/steerDelivery";
+import { directStopTarget } from "../services/runControls";
+import { newExecutionSteer, withoutSteerIdentity } from "../lib/steerDelivery";
 import { selectedMergerNode } from "../lib/graphNodeIdentity";
 import { createUuid } from "../lib/uuid";
 
@@ -52,7 +55,7 @@ interface ConversationEditsOptions {
   active: boolean;
   foregroundGeneration: { readonly current: number };
   acceptConversationSnapshot: (snapshot: Snapshot, runId: string, generation: number) => boolean;
-  resumeAcceptedConversation: (receipt: Snapshot, generation: number) => Promise<Snapshot>;
+  resumeAcceptedConversation: (receipt: Snapshot, generation: number, recoverySequence: number) => Promise<Snapshot>;
 }
 
 /** Branch a durable turn and project the selected version into its owning conversation. */
@@ -81,12 +84,15 @@ export function useConversationEdits({
     !state.events.some(event => event.sequence > pendingReplacement.editSequence && event.type === "planner_conversation_edited")
     ? () => startReplacement(pendingReplacement) : undefined;
 
-  const handleEditMessageSubmit = useCallback(async (
+  const submitEdit = useStableCallback(async (
+    runId: string,
+    recoverySequence: number,
     targetMsg: ChatMessage,
     newText: string,
     selectedVersion?: number,
     editedImages?: ImageAttachment[],
   ) => {
+    if (runId !== state.runId) return false;
     // Editing branches a durable Pi session before starting the replacement
     // turn. Never branch before settings/bootstrap are ready, or the edited
     // turn can be cut without a replacement ever being sent.
@@ -104,7 +110,7 @@ export function useConversationEdits({
     const finishAcceptedEdit = async (receipt: Snapshot, merger?: { id: string; node: string }) => {
       // The accepted branch is durable even if resuming it later fails.
       cancelEdit();
-      const snapshot = await resumeAcceptedConversation(receipt, generation);
+      const snapshot = await resumeAcceptedConversation(receipt, generation, recoverySequence);
       if (!isCurrent()) return false;
       if (merger) {
         const next = snapshot.mergers?.filter(item => item.node === merger.node).at(-1);
@@ -155,11 +161,10 @@ export function useConversationEdits({
     }
 
     const parsedExisting = parseMessageAttachmentsAndText(targetMsg.text, targetMsg.files, targetMsg.images);
-    const cleanExisting = nodeInstructionText(parsedExisting.cleanText);
-
-    const attachmentPrefix = extractLeadingAttachmentPrefix(targetMsg.text);
-    const oldBackendText = prependAttachmentPrefix(attachmentPrefix, cleanExisting);
-    const backendGoal = prependAttachmentPrefix(attachmentPrefix, cleanText);
+    // The persisted selector must be the actual user input, not a
+    // reconstruction from the bubble's display text.
+    const oldBackendText = targetMsg.text.trim();
+    const backendGoal = editedMessageText(oldBackendText, parsedExisting.cleanText, cleanText);
 
     const isInitialGoal = targetMsg.id === "msg-initial-goal" || (!targetMsg.node && (
       (sessionEntries.length > 0 && sessionEntries[0].id === targetMsg.id) ||
@@ -232,7 +237,7 @@ export function useConversationEdits({
         setError(t("无法定位要切换的对话版本，请重新加载对话后重试。"));
         return false;
       }
-      const selectedText = nodeInstructionText(selectedVersionData.text);
+      const selectedText = selectedVersionData.text.trim();
       if (!selectedText && !selectedVersionData.images?.length) return false;
 
       if (isMergerMessage) {
@@ -252,6 +257,7 @@ export function useConversationEdits({
       const selectedMessage = withoutSteerIdentity({
         ...targetMsg,
         text: selectedText,
+        files: selectedVersionData.files,
         images: selectedVersionData.images,
         currentVersionIndex: selectedVersion,
       });
@@ -302,14 +308,16 @@ export function useConversationEdits({
       }
     }
 
-    const editedOpening = (receipt: Snapshot): ChatMessage => {
+    const editedOpening = (receipt: Snapshot, sourceExecutionId?: string): ChatMessage => {
       const type = routeType === "graph" ? "planner_conversation_edited" : "conversation_edited";
-      const timestamp = openingEditTime(receipt.events, type) ?? Date.now();
-      const versions = targetMsg.versions ?? [{ id: "v1", text: targetMsg.text, files: targetMsg.files,
+      const edit = openingEdit(receipt.events, type);
+      const timestamp = edit?.timestamp ?? Date.now();
+      const id = sourceExecutionId && edit ? editVersionId(edit) : `v${timestamp}`;
+      const versions = targetMsg.versions ?? [{ id: "v1", executionId: sourceExecutionId, text: targetMsg.text, files: targetMsg.files,
         images: targetMsg.images, timestamp: targetMsg.timestamp ?? timestamp }];
       const replacement = { text: backendGoal, files: parsedExisting.attachments, images: nextImages, timestamp };
       return { ...targetMsg, ...replacement, runId: state.runId,
-        versions: [...versions, { id: `v${timestamp}`, ...replacement }], currentVersionIndex: versions.length };
+        versions: [...versions, { id, ...replacement }], currentVersionIndex: versions.length };
     };
 
     if (routeType === "graph" && state.runId && (state.planningId || targetMsg.plannerSource) && (isInitialGoal || !targetMsg.node)) {
@@ -360,13 +368,13 @@ export function useConversationEdits({
           });
           if (!acceptReceipt(snap)) return false;
           setGoal(cleanText);
-          setSessionEntries([{ ...editedOpening(snap), id: "msg-initial-goal", node: undefined }]);
+          setSessionEntries([{ ...editedOpening(snap, first.id), id: "msg-initial-goal", node: undefined }]);
           return finishAcceptedEdit(snap);
         });
       }
       if (state.runId && active) {
         try {
-          await conversation.control("stop", { runId: state.runId });
+          await conversation.control("stop", { runId: state.runId, ...(routeType === "serial" && directStopTarget(state)) });
         } catch (error) { return reportEditError(error); }
         if (!isCurrent()) return false;
       }
@@ -462,13 +470,13 @@ export function useConversationEdits({
         : undefined;
       let resolvedExecutionId = sourceEvent
         ? executionIdForMessage(state, sourceEvent) ?? targetMsg.executionId
-        : targetMsg.executionId ?? executionIdForVersion(state, targetNodeName, cleanExisting);
+        : targetMsg.executionId ?? executionIdForVersion(state, targetNodeName, oldBackendText);
       if (
         targetMsg.userTurnOffset === undefined &&
         resolvedExecutionId &&
         state.supersededExecutionIds?.includes(resolvedExecutionId)
       ) {
-        const activeReplacementId = executionIdForVersion(state, targetNodeName, cleanExisting);
+        const activeReplacementId = executionIdForVersion(state, targetNodeName, oldBackendText);
         if (activeReplacementId && !state.supersededExecutionIds.includes(activeReplacementId)) {
           resolvedExecutionId = activeReplacementId;
         }
@@ -507,11 +515,13 @@ export function useConversationEdits({
         return finishAcceptedEdit(snap);
       });
     }
-  }, [
-    conversation, repositoryBlocked, repositoryError, state, sessionEntries, effectiveMessages, routeType, selected,
-    selectedMergerId, plannerRunning, isBootstrapReady, active, repository, startPlanGoal, startReplacement, requireRepository,
-    acceptConversationSnapshot, resumeAcceptedConversation, run, foregroundGeneration, cancelEdit, setGoal, setError, setSessionEntries, setSelectedMergerId,
-  ]);
+  });
+
+  // An editor may convert pasted images before calling us. Pin its rendered
+  // Run and cursor while still checking the current writer at dispatch.
+  const sequence = snapshotEventSequence(state);
+  const handleEditMessageSubmit = useMemo(() => submitEdit.bind(null, state.runId, sequence),
+    [submitEdit, state.runId, sequence]);
 
   const handleSwitchMessageVersion = useCallback((message: ChatMessage, index: number) => {
     const version = message.versions?.[index];

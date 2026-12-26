@@ -1,0 +1,37 @@
+.a2a-settings {
+  container-type: inline-size;
+  margin-top: 10px;
+  overflow-wrap: anywhere;
+}
+
+.a2a-error { display: flex; align-items: center; justify-content: space-between; margin: 8px 16px; }
+
+.a2a-body, .a2a-panel { border-top: var(--border-width) solid var(--border-subtle); }
+.a2a-toolbar { gap: 8px; padding-block: 8px; }
+.a2a-toolbar > span { flex: 1 1 auto; }
+.a2a-panel .acp-command { padding-inline: 16px; }
+.a2a-body p { margin: 10px 16px; }
+
+.a2a-agents {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 6px;
+  max-height: 120px;
+  overflow: auto;
+  min-width: 0;
+  list-style: none;
+  padding: 0;
+  margin: 0;
+}
+
+.a2a-agents li:not(:last-child)::after { content: ","; }
+
+.a2a-panel .a2a-example { justify-content: space-between; }
+.a2a-panel .a2a-example > span { flex-basis: auto; }
+.a2a-panel pre { margin: 0 16px; white-space: pre-wrap; user-select: text; font: 12px/1.5 var(--font-mono); }
+
+@container (max-width: 360px) {
+  .a2a-toolbar > span { flex-basis: 100%; }
+  .a2a-panel .acp-command:not(.a2a-example) { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 4px 8px; }
+  .a2a-panel .acp-command > span { grid-column: 1 / -1; }
+}

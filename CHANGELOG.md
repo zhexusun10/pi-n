@@ -7,8 +7,40 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Bidirectional A2A 1.0: Direct, Planner and graph nodes can delegate to configured agents. An opt-in, bearer-protected JSON-RPC listener serves Direct or Compile with discovery, streaming, task lookup and cancellation. Starting the server grants tool execution to bearer holders. The public Direct Agent Card refreshes its “with available tools:” list at startup and after each turn, showing `codemode`, `bash`, `read`, `edit`, `write` and `web_search` first when available. The Compile Agent Card describes Piⁿ as a multi-agent system. Settings → Integrations has independent, animated ACP and A2A switches. A2A is off by default; its tool requires a configured agent and is deferred when Code Mode is active. See [docs/a2a.md](docs/a2a.md).
+
+### Fixed
+
+- Double-clicking the sidebar divider to restore its default width now tolerates slight pointer movement. The center grip is also easier to hit.
+- A2A respects Agent Card interface order without forwarding credentials to another origin, preserves empty task pages, and reports incomplete or mismatched streams. The listener validates both Protobuf and JSON field names before starting a turn.
+- Tool and reasoning updates keep the focused card or selected text in view, even inside an expanded activity summary. Appending to a command or its arguments preserves text selected earlier in the block.
+- ACP v2 now finishes tool updates and reports `idle` with `stopReason: "cancelled"` before closing an active turn. Cancelling a queued request withdraws its retries without interrupting other turns. ACP v1 and v2 validate session roots and MCP transports up front and list unique commands, including `/bg` when the timeout plugin is enabled.
+- Copying Code Mode output now omits the script status, wall time and `Output:` header.
+- Web Search honors Keenable opt-outs in UTF-8 BOM settings and keeps public access off when preferences cannot be read. Choosing Automatic in `/web-search-api keenable` requires a key, even after a key is removed.
+- Compile refreshes source snapshots for new private nodes after an aborted Planner revision, without resetting retained retries. Workspace-only Planner edits also preserve the task in local previews.
+- Graph IR saves check the draft version from when the editor opened, so a stale editor cannot overwrite another client's changes.
+- Compile now checks the displayed plan for both Approve and Reject. Planner previews remove redundant dependencies even when only node tasks change.
+- A delayed Continue or write-back retry can no longer act on a newer failure. If another client finishes a paused task, the old Continue won't retry an unrelated failed branch. Node retries wait for upstream results to settle, including through completed intermediate nodes.
+- Sending a message or editing a turn respects a later Pause even if the pause arrives during an attachment upload or image conversion. A Direct Hook also keeps its delivered message without undoing a newer Pause.
+- Run file changes and transcript diffs retain earlier Planner writes across follow-ups, review and reload, respecting branch cuts and the recorded order of Planner, node and Merger writes.
+- ACP Compile reports write-back failures with their cause. After fixing the cause, send `/retry-publication` as a single text block in the same thread to retry the saved delivery and resume scheduling and review. Attachments cannot trigger a retry.
+- A delayed Direct startup Stop no longer interrupts a later turn or a resumed launch. Failed approvals stay manual for that draft even across conversation switches.
+- A rejected first send restores Home text and attachments in the original project, including storage failures before admission and returns to Home with a separate unbound draft. Drafts typed before selecting a project stay with their files even when storage is full. Uncertain delivery warns without overwriting newer typing or offering an accidental resend.
+- Edits preserve Markdown, literal `[@...]` text and inline managed attachments. Direct opening versions retain verified local timestamps and file details while using durable execution identities, even for identical prompts.
+- Direct file diffs follow execution order even when the system clock moves backwards.
+
 ### Changed
 
+- Code Mode cards now say “Contains errors” when a script succeeds despite failed tool calls.
+- Bash and Code Mode now share session-owned background job admission and cleanup without relying on the timeout plugin's job controller. Bash keeps its native execution settings, and moving a command to the background no longer relies on parsing log notices from its output.
+- Web Search now enables Keenable’s free public endpoint by default when no dedicated retrieval key is available. Existing opt-outs are preserved. Queries and URLs sent there may be public; turn it off in **Settings → Extensions → pi-better-web-search → Configure → Keenable**.
+- Reduced the default sidebar width by 5% at all window sizes.
+- Refreshed the macOS and Windows screenshots in the English and Chinese READMEs and galleries for both light and dark themes.
+- Model settings group Node and Planner together, show provider names and the model inherited by Planner, and report the visible model count next to the visibility controls.
+- Settings shows a compact, searchable Provider list and a brief confirmation after sign-in or re-authorization. Open Provider sections collapse after three seconds unless you start another action.
+- Hovering over a workspace card refreshes its Git branch and commit immediately and checks the upstream without pulling. While fetching, only the ahead/behind counts are replaced with a skeleton; branch details stay visible. Previews and workspace switches share a five-minute fetch window per branch and upstream, even after the local changes page is evicted.
 - Clarified the Planner prompt's workspace handoff wording: isolated workspace dependencies merge completed upstream workspaces rather than passing node ids, tasks or conversations, and the harness integrates isolated workspaces back into the source workspace while resolving cross-node conflicts, and the Pi extension contract now asserts this bundled prompt wording (backend/resources/prompts/planner.md, scripts/check-pi-extension.ts).
 
 ## [2.9.1] - 2026-12-25

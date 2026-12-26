@@ -2,10 +2,11 @@ import { t } from "../i18n";
 import { admitPlanner, plannerIdentity, type PlannerAdmission } from "../lib/plannerAdmission";
 import type { Config, ImageAttachment, PlanMode, PlanStreamEvent, PlanningSummary, Snapshot } from "../types";
 import type { postPlanningStream } from "./planningTransport";
-import { CompletedWithoutResultError, responseError, RunNotFoundError } from "./apiErrors";
+import { CompletedWithoutResultError, RunNotFoundError } from "./apiErrors";
+import { PlanningRequestError } from "./planningErrors";
 import { validateSnapshot } from "./snapshotDelta";
 
-type Failure = { runId?: string; planningId?: string; summary?: PlanningSummary; error?: string };
+type Failure = { runId?: string; planningId?: string; summary?: PlanningSummary; error?: string; errorInfo?: { message?: string } };
 
 export type PlanGoalStream = ReturnType<typeof createPlanningStream>;
 
@@ -44,7 +45,8 @@ export function createPlanningStream(
     const fail = (body: Failure, status?: number, replayed = true): never => {
       settle();
       const failed = admitPlanner(owner, "error", body);
-      const error = responseError(body, status, requestId, operationId);
+      const admitted = !!owner.started || (replayed && !!failed.runId && (!revisionRunId || !!failed.planningId));
+      const error = new PlanningRequestError(body, status, requestId, operationId, admitted);
       if (!replayed) throw error; // An HTTP rejection before the stream is not admission.
       // A failed receipt can be the first evidence of an admitted turn.
       if ((status || owner.started !== "attempt") && failed.runId && failed.planningId) follow(failed.runId, failed.planningId);

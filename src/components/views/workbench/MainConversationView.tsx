@@ -7,7 +7,7 @@ import type {
   RuntimeActivity, SessionContext, Snapshot, TokenUsage, TranscriptItem, WorkspaceDirectory,
 } from "../../../types";
 import type { PlanningTranscript } from "../../../services/planningTranscript";
-import { openingEditTime } from "../../../services/conversationBranch";
+import { openingEdit } from "../../../services/conversationBranch";
 import type { ViewScrollState } from "../../../services/conversationScroll";
 import type { PlannerStreamState } from "../../../services/plannerStream";
 import { PromptBox, type PromptBoxSubmitOptions } from "../../ui/chatgpt-prompt-input";
@@ -67,6 +67,7 @@ export interface MainConversationViewProps {
   serialRetryModelInfo: { model: string; thinkingLevel: string } | null;
   deferOlderSerialExecutions: boolean;
   isSerialExecution: boolean;
+  retryDirectApproval?: () => Promise<boolean>;
   isMainViewWorking: boolean;
   isMainViewCompacting: boolean;
   compactingAttempts: Record<string, boolean>;
@@ -194,6 +195,7 @@ export const MainConversationView: React.FC<MainConversationViewProps> = ({
   serialRetryModelInfo,
   deferOlderSerialExecutions,
   isSerialExecution,
+  retryDirectApproval,
   isMainViewWorking,
   isMainViewCompacting,
   compactingAttempts,
@@ -283,7 +285,7 @@ export const MainConversationView: React.FC<MainConversationViewProps> = ({
   const hasPlannerHeader = !header?.plannerSteerId && Boolean(header?.text || header?.images?.length || header?.files?.length);
   const { planningIds: savedPlannerIds, key: savedPlannerKey } = plannerTranscript;
   const plannerEditTime = React.useMemo(() => plannerTranscript.edits.length
-    ? openingEditTime(state.events, "planner_conversation_edited") : undefined, [plannerTranscript, state.events]);
+    ? openingEdit(state.events, "planner_conversation_edited")?.timestamp : undefined, [plannerTranscript, state.events]);
   const openingTime = inherited?.opening_timestamp ?? firstEvent?.planning?.createdAt ??
     (firstEvent && ["planning_started", "created", "routed"].includes(firstEvent.type)
       ? firstEvent.timestamp : plannerTurnHistory[0]?.createdAt);
@@ -666,10 +668,10 @@ export const MainConversationView: React.FC<MainConversationViewProps> = ({
         onInterrupt={onInterrupt}
         onWithdraw={withdrawMessages}
         onSendQueued={sendQueuedMessage}
-        onContinue={isSerialExecution && serialNode && canContinueNode(serialNodeState) ? () => continueNode(serialNode.id)
+        onContinue={retryDirectApproval ?? (isSerialExecution && serialNode && canContinueNode(serialNodeState) ? () => continueNode(serialNode.id)
           : routeType === "graph" && canRetryPublication ? retryPublication
             : routeType === "graph" && !isMainViewWorking && canContinuePlanner(failedPlanning ?? state.planning, state.runId)
-            ? onContinuePlanner : undefined}
+            ? onContinuePlanner : undefined)}
         disabled={mainComposerDisabled}
       />
     </motion.div>

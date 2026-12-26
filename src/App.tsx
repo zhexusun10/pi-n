@@ -470,6 +470,7 @@ export default function App() {
                     recoveredPlanning={recoveredPlanning}
                     onSendMessage={messages.send}
                     onContinuePlanner={continuePlanner}
+                    retryDirectApproval={graph.retryDirectApproval}
                     onRequestConfirmation={setConfirmModal}
                     onControl={graph.control}
                     onUpdateUnstartedNodeTask={graph.updateUnstartedNodeTask}

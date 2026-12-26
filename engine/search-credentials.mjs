@@ -3,6 +3,7 @@
 import { readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
+import { readExtensionPreferences } from './extension-preferences.mjs';
 import { samePath, toHostInput } from './path-identity.mjs';
 
 export const TOP_DEDICATED_SEARCH_PROVIDERS = [
@@ -34,36 +35,59 @@ function readSavedKeyStore(path) {
   }
 }
 
-function readSavedApisSettings(agentDir) {
+// The pinned reader treats any parse error (including a UTF-8 BOM) as
+// "never configured". That is not evidence of consent to public routing.
+// Use one decoder for discovery, Settings and execution, and retain the
+// extension's atomic writer and key-driven fallback for private providers.
+/** @returns {import("../node_modules/pi-better-web-search/lib/preferences.ts").ProviderPreferences} */
+export function readSearchPreferences(agentDir) {
+  const keyOnly = { version: 1, apis: { keenableKeyRequired: true } };
   try {
     const path = process.env.PI_BETTER_WEB_SEARCH_SETTINGS || join(agentDir, 'better-web-search-settings.json');
     const parsed = JSON.parse(readFileSync(path, 'utf8').replace(/^\uFEFF/, ''));
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed) || parsed.version !== 1) return undefined;
-    if (!parsed.apis || typeof parsed.apis !== 'object' || Array.isArray(parsed.apis)) return undefined;
-    for (const name of ALL_DEDICATED_PROVIDERS) {
-      if (parsed.apis[name] !== undefined && typeof parsed.apis[name] !== 'boolean') return undefined;
+    if (parsed?.version !== 1) return keyOnly;
+    const preferences = { version: 1 };
+    for (const phase of ['search', 'fetch']) {
+      if (parsed[phase] === undefined) continue;
+      if (typeof parsed[phase] !== 'string' || !parsed[phase].trim()) return keyOnly;
+      preferences[phase] = parsed[phase];
     }
-    if (parsed.apis.keenableKeyRequired !== undefined && typeof parsed.apis.keenableKeyRequired !== 'boolean') return undefined;
-    return parsed.apis;
-  } catch {
-    return undefined;
+    if (parsed.apis !== undefined) {
+      if (!parsed.apis || typeof parsed.apis !== 'object' || Array.isArray(parsed.apis)) return keyOnly;
+      const apis = {};
+      for (const name of [...ALL_DEDICATED_PROVIDERS, 'keenableKeyRequired']) {
+        if (parsed.apis[name] === undefined) continue;
+        if (typeof parsed.apis[name] !== 'boolean') return keyOnly;
+        apis[name] = parsed.apis[name];
+      }
+      if (Object.keys(apis).length) preferences.apis = apis;
+    }
+    return preferences;
+  } catch (error) {
+    return error.code === 'ENOENT' ? { version: 1 } : keyOnly;
   }
 }
 
-export function publicConsent(apis, legacyConsent) {
+// Apply the default only to an unset preference. Explicit CLI choices take precedence.
+export function publicConsent(apis, keenablePublic = true) {
   if (apis?.keenable === false || apis?.keenableKeyRequired === true) return false;
-  return apis?.keenable === true || legacyConsent === true;
+  return apis?.keenable === true || keenablePublic === true;
 }
 
-export function publicConsentInDir(agentDir, legacyConsent) {
-  return publicConsent(readSavedApisSettings(agentDir), legacyConsent);
+export function publicConsentInDir(agentDir, keenablePublic) {
+  return publicConsent(readSearchPreferences(agentDir).apis, keenablePublic);
 }
 
 export function readPiNKeenablePublic(agentDir) {
   try {
-    const parsed = JSON.parse(readFileSync(join(agentDir, 'extensions.json'), 'utf8').replace(/^\uFEFF/, ''));
-    return parsed?.webSearch?.keenablePublic === true;
+    const settings = readExtensionPreferences(agentDir);
+    if (!settings || typeof settings !== 'object' || Array.isArray(settings)) return false;
+    const search = settings.webSearch;
+    if (search === undefined) return undefined;
+    if (!search || typeof search !== 'object' || Array.isArray(search)) return false;
+    return search.keenablePublic;
   } catch {
+    // Unlike a missing file, an unreadable one may contain an opt-out.
     return false;
   }
 }
@@ -75,7 +99,7 @@ export function hasConfiguredDedicatedSearchApi(credentials, apis) {
 }
 
 export function hasConfiguredDedicatedSearchApiInDir(agentDir, globalDir) {
-  const apis = readSavedApisSettings(agentDir);
+  const { apis } = readSearchPreferences(agentDir);
   const explicitAuth = process.env.PI_BETTER_WEB_SEARCH_AUTH?.trim();
   const ownAuth = explicitAuth || join(agentDir, 'better-web-search-auth.json');
   const globalAuth = !explicitAuth && process.env.PI_N_ISOLATED_PI_SEARCH !== '1'
@@ -116,22 +140,33 @@ export function withInheritedSearchCredentials(upstream) {
   };
 }
 
-// Pi^n's explicit public opt-in yields to a configured top-tier retrieval API.
-// Keep upstream CLI choices and the older extensions.json opt-in readable.
+// Pi^n's public default yields to a configured top-tier retrieval API.
+// Never persist the synthetic flag as an explicit CLI choice.
 export function withPiNSearchPreferences(upstream, credentials, getAgentDir) {
   const syntheticApis = new WeakSet();
   return {
     ...upstream,
     readProviderPreferences() {
       const base = upstream.readProviderPreferences();
-      if (base.apis?.keenable !== undefined) return base;
-      if (!publicConsent(base.apis, readPiNKeenablePublic(getAgentDir()))) return base;
-      if (hasConfiguredDedicatedSearchApi(credentials, base.apis)) return base;
-      const apis = { ...base.apis, keenable: true };
-      syntheticApis.add(apis);
+      // The CLI copies this object, then deletes the chosen provider for
+      // Automatic. Keep an own undefined slot even when a key suppresses the
+      // public default, so that deletion is distinct from an unrelated edit.
+      const apis = { keenable: undefined, ...base.apis };
+      if (apis.keenable === undefined && publicConsent(apis, readPiNKeenablePublic(getAgentDir()))
+          && !hasConfiguredDedicatedSearchApi(credentials, apis)) {
+        apis.keenable = true;
+        syntheticApis.add(apis);
+      }
       return { ...base, apis };
     },
     writeProviderPreferences(preferences) {
+      if (preferences?.apis && !Object.hasOwn(preferences.apis, 'keenable')) {
+        // /web-search-api keenable → Automatic means key-only, even after
+        // removing a private key. Persist that choice, not a public default.
+        return upstream.writeProviderPreferences({
+          ...preferences, apis: { ...preferences.apis, keenableKeyRequired: true },
+        });
+      }
       if (preferences?.apis?.keenable === true && !preferences.apis.keenableKeyRequired) {
         const base = upstream.readProviderPreferences();
         const wasSynthetic = base.apis?.keenable === undefined

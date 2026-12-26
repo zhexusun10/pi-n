@@ -272,7 +272,7 @@ export function VirtualizedList<T extends { id: string; type?: string; role?: st
   // Preserve the row the reader actually scrolled over, not necessarily the
   // row at the viewport's top. A still-draining CoT above the answer can grow
   // while both are visible and otherwise push the answer out of the pane.
-  const gestureRowAnchor = useRef<{ id: string; visualTop: number; scrollTop: number; awaitingScroll: boolean } | null>(null);
+  const gestureRowAnchor = useRef<{ element: HTMLElement; visualTop: number; scrollTop: number; awaitingScroll: boolean } | null>(null);
   const pendingGestureMeasurementRef = useRef(false);
   const restoredScrollTop = useRef<number | null>(null);
   const stabilizingAnchorRef = useRef(false);
@@ -474,12 +474,16 @@ export function VirtualizedList<T extends { id: string; type?: string; role?: st
       pendingGestureMeasurementRef.current = false;
       releaseAnchor();
     };
-    const captureGestureAnchor = (row: HTMLElement | null | undefined, awaitingScroll = false) => {
+    // One virtual row can hold an entire open summary or Code Mode script.
+    // Anchor the card's layout box, not its animated contents or the whole group.
+    // An expanding command can also move the arguments below it within a card.
+    const gestureElement = (target: Element | null) =>
+      target?.closest<HTMLElement>(".tool-call-body pre, .card-reveal, [data-transcript-id]");
+    const captureGestureAnchor = (element: HTMLElement | null | undefined, awaitingScroll = false) => {
       cancelGestureTimer();
       pendingGestureMeasurementRef.current = false;
-      const id = row?.dataset.transcriptId;
-      const anchor = parent && id && ref.current?.contains(row)
-        ? { id, visualTop: row.getBoundingClientRect().top, scrollTop: parent.scrollTop, awaitingScroll } : null;
+      const anchor = parent && element && ref.current?.contains(element)
+        ? { element, visualTop: element.getBoundingClientRect().top, scrollTop: parent.scrollTop, awaitingScroll } : null;
       gestureRowAnchor.current = anchor;
       if (anchor?.awaitingScroll) {
         // Do not write scrollTop before the browser has applied a wheel/touch
@@ -498,7 +502,7 @@ export function VirtualizedList<T extends { id: string; type?: string; role?: st
       if (!ref.current?.contains(target)) return;
       cancelRestore();
       releaseAnchor();
-      captureGestureAnchor(target.closest<HTMLElement>("[data-transcript-id]"));
+      captureGestureAnchor(gestureElement(target));
     };
     const visibleBounds = () => {
       if (!parent) return null;
@@ -517,7 +521,7 @@ export function VirtualizedList<T extends { id: string; type?: string; role?: st
     const onUserScrollGesture = (e: WheelEvent | TouchEvent) => {
       cancelRestore();
       const target = e.target instanceof Element ? e.target : null;
-      let row = target?.closest<HTMLElement>("[data-transcript-id]");
+      let row = gestureElement(target);
       if (!row) {
         const y = e.type === "wheel" ? (e as WheelEvent).clientY : (e as TouchEvent).touches[0]?.clientY;
         const visible = visibleRowsInConversation();
@@ -579,7 +583,7 @@ export function VirtualizedList<T extends { id: string; type?: string; role?: st
         return;
       }
       cancelRestore();
-      captureGestureAnchor(target?.closest<HTMLElement>("[data-transcript-id]") ?? visibleRowsInConversation().at(-1), true);
+      captureGestureAnchor(gestureElement(target) ?? visibleRowsInConversation().at(-1), true);
       releaseAnchor();
     };
     const schedule = () => {
@@ -598,8 +602,7 @@ export function VirtualizedList<T extends { id: string; type?: string; role?: st
       const gesture = gestureRowAnchor.current;
       const bounds = gesture && visibleBounds();
       if (gesture && parent && bounds) {
-        const row = rowElements.current.get(gesture.id)
-          ?? ref.current?.querySelector<HTMLElement>(`[data-transcript-id="${gesture.id.replace(/["\\]/g, "\\$&")}"]`);
+        const row = gesture.element;
         if (gesture.awaitingScroll && Math.abs(parent.scrollTop - gesture.scrollTop) > 0.5) {
           gesture.awaitingScroll = false;
           cancelGestureTimer();
@@ -609,7 +612,7 @@ export function VirtualizedList<T extends { id: string; type?: string; role?: st
           if (pendingGestureMeasurementRef.current) {
             pendingGestureMeasurementRef.current = false;
             pendingResizeDeltasRef.current.clear();
-            if (row && row.isConnected) {
+            if (row.isConnected) {
               const delta = row.getBoundingClientRect().top - gestureAnchorTop(gesture, parent.scrollTop);
               if (Math.abs(delta) > 1) {
                 parent.scrollTop += Math.round(delta);
@@ -623,7 +626,7 @@ export function VirtualizedList<T extends { id: string; type?: string; role?: st
             }
           }
         }
-        if (!row || !row.isConnected) {
+        if (!row.isConnected) {
           cancelGestureTimer();
           gestureRowAnchor.current = null;
           pendingGestureMeasurementRef.current = false;
@@ -727,8 +730,8 @@ export function VirtualizedList<T extends { id: string; type?: string; role?: st
       }
       const gesture = gestureRowAnchor.current;
       if (gesture) {
-        const row = rowElements.current.get(gesture.id);
-        if (row && row.isConnected) {
+        const row = gesture.element;
+        if (row.isConnected) {
           gesture.visualTop = row.getBoundingClientRect().top;
           gesture.scrollTop = parent.scrollTop;
         } else {
@@ -991,6 +994,10 @@ export function VirtualizedList<T extends { id: string; type?: string; role?: st
   useLayoutEffect(() => {
     const before = previousOffsets.current;
     const parent = parentRef.current;
+    if (gestureRowAnchor.current && !gestureRowAnchor.current.element.isConnected) {
+      gestureRowAnchor.current = null;
+      pendingGestureMeasurementRef.current = false;
+    }
     const prevRangeStart = previousRangeStartRef.current;
     previousRangeStartRef.current = rangeStart;
     previousRangeEndRef.current = rangeEnd;
@@ -1003,8 +1010,8 @@ export function VirtualizedList<T extends { id: string; type?: string; role?: st
     const rebaseGestureAnchor = (scroller: HTMLElement) => {
       const gesture = gestureRowAnchor.current;
       if (!gesture) return;
-      const gestureRow = rowElements.current.get(gesture.id);
-      if (gestureRow && gestureRow.isConnected) {
+      const gestureRow = gesture.element;
+      if (gestureRow.isConnected) {
         gesture.visualTop = gestureRow.getBoundingClientRect().top;
         gesture.scrollTop = scroller.scrollTop;
       } else {
@@ -1203,19 +1210,17 @@ export function VirtualizedList<T extends { id: string; type?: string; role?: st
       else if (!followingLatestNow && parent && before !== offsets && before.length > 1 &&
           previousOffsetIds.current[0] === ids[0]) {
         const gesture = gestureRowAnchor.current;
-        const row = gesture && (rowElements.current.get(gesture.id) ?? ref.current?.querySelector<HTMLElement>(
-          `[data-transcript-id="${gesture.id.replace(/["\\]/g, "\\$&")}"]`));
-        if (gesture && row && row.isConnected) {
+        if (gesture) {
+          const row = gesture.element;
           if (gesture.awaitingScroll && Math.abs(parent.scrollTop - gesture.scrollTop) > 0.5) {
             gesture.awaitingScroll = false;
           }
+          // An append can also settle a card above the reader. Don't rebase
+          // away that shift before ResizeObserver has measured the changed row.
+          const contentChanged = isTailAppendOnly || hasMeasurementChange;
           if (!gesture.awaitingScroll) {
             pendingResizeDeltasRef.current.clear();
-            // Only a measured row change justifies moving scrollTop here. A route,
-            // pane or animation re-render can momentarily report different
-            // geometry while the commit settles; compensating that transient
-            // would move a reader whose conversation did not actually change.
-            if (hasMeasurementChange || pendingGestureMeasurementRef.current) {
+            if (contentChanged || pendingGestureMeasurementRef.current) {
               // The snapshot is taken before the gesture moves scrollTop. Compare
               // actual geometry rather than cached heights so a measurement already
               // pending at that moment is not compensated twice.
@@ -1232,7 +1237,7 @@ export function VirtualizedList<T extends { id: string; type?: string; role?: st
             // gesture's stale measurement to a settled viewport.
             gesture.visualTop = row.getBoundingClientRect().top;
             gesture.scrollTop = parent.scrollTop;
-          } else if (hasMeasurementChange) {
+          } else if (contentChanged) {
             pendingGestureMeasurementRef.current = true;
           }
         } else if (hasMeasuredResize && ref.current) {
@@ -1286,11 +1291,6 @@ export function VirtualizedList<T extends { id: string; type?: string; role?: st
       rangePrependSyncCountRef.current = 0;
     }
     const idsChanged = previousOffsetIds.current !== ids;
-    const isTailAppendOnly =
-      idsChanged &&
-      previousOffsetIds.current.length > 0 &&
-      ids.length > previousOffsetIds.current.length &&
-      previousOffsetIds.current[0] === ids[0];
     previousOffsets.current = offsets;
     previousOffsetIds.current = ids;
     if (idsChanged && transitionPhase === "idle") {

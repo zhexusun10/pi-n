@@ -30,14 +30,15 @@ let notices = false;
 let loggedOut = false;
 function session(id) {
   const current = sessions.get(id);
-  if (!current) throw RequestError.sessionNotFound(id);
+  if (!current || current.closed) throw RequestError.sessionNotFound(id);
   return current;
 }
 async function close(id) {
   const current = sessions.get(id);
   if (!current) return {};
-  sessions.delete(id);
-  await current.close();
+  // Concurrent closes must all wait for the final updates before replying.
+  try { await current.close(); }
+  finally { if (sessions.get(id) === current) sessions.delete(id); }
   return {};
 }
 
@@ -51,33 +52,38 @@ function requireAccess() {
   enabledSettings();
 }
 
-function openV2(ctx) {
-  const { params } = ctx;
-  assertSupportedMcpServers(params.mcpServers, mcp);
-  // Normalize v2's optional arrays and explicit transport to the worker's
-  // existing MCP shape. Do not pass unrelated fields to the launcher.
-  const mcpServers = (params.mcpServers ?? []).map(server => {
+function sessionServers(servers = []) {
+  // V1 stdio is untagged. Validate both versions before opening a session
+  // or replacing a live worker, then forward only the worker's MCP fields.
+  const typed = servers.map(server => server.type === undefined ? { ...server, type: 'stdio' } : server);
+  assertSupportedMcpServers(typed, mcp);
+  return typed.map(server => {
     const { type, name } = server;
     if (type === 'http') return { type, name, url: server.url, headers: server.headers ?? [] };
     if (!isAbsolute(server.command)) throw invalid('Expected absolute MCP command');
     return { name, command: server.command, args: server.args ?? [], env: server.env ?? [] };
   });
-  if (params.systemPrompt || params.additionalDirectories?.length) throw invalid('Unsupported session instructions or roots');
+}
+
+function openV2(ctx) {
+  const { params } = ctx;
   if (params.replayFrom && params.replayFrom.type !== 'start') throw invalid('Only replay from start is supported');
   const ids = params.configOptions?.map(o => o.configId) ?? [];
   if (new Set(ids).size !== ids.length) throw invalid('Duplicate initial config option');
-  return open({ ...ctx, params: { ...params, mcpServers } }, true);
+  return open(ctx, true);
 }
 
 async function open({ params, client, method, signal }, v2 = false) {
   requireAccess();
+  if (params.systemPrompt || params.additionalDirectories?.length) throw invalid('Unsupported session instructions or roots');
+  params = { ...params, mcpServers: sessionServers(params.mcpServers) };
   const cwd = project(params.cwd);
   const fork = method === 'session/fork';
   const probe = method === 'session/options';
   const create = method === 'session/new' || (probe && params.sessionId == null);
   const { Session } = v2 ? await import('./v2.mjs') : await import('./session.mjs');
   const previous = !create && sessions.get(params.sessionId);
-  if (previous && previous.cwd !== cwd) throw RequestError.sessionNotFound(params.sessionId);
+  if (previous && (previous.closed || previous.cwd !== cwd)) throw RequestError.sessionNotFound(params.sessionId);
   if (v2 && previous && !fork) {
     if (!previous.availableCommands) throw invalid('Session is opening');
     if (probe) return previous.selection();
@@ -115,7 +121,7 @@ async function open({ params, client, method, signal }, v2 = false) {
   if (signal.aborted || loggedOut) throw RequestError.requestCancelled();
   if (sessions.has(id)) throw RequestError.invalidParams(undefined, 'Session already opening');
   const current = new Session({ id, directory, cwd, mode, file, plannerDirectory, plannerFile, v2, notices: v2 || notices,
-    trusted, mcpServers: params.mcpServers ?? [] }, client);
+    trusted, mcpServers: params.mcpServers }, client);
   if (probe) return current.open(transcript, params);
   sessions.set(id, current);
   try {
@@ -183,7 +189,7 @@ const v2 = agentV2({ name: 'pi-n' })
   .onRequest('session/new', openV2)
   .onRequest('session/resume', openV2)
   .onRequest('session/fork', openV2)
-  .onRequest('session/prompt', ({ params }) => session(params.sessionId).submit(params));
+  .onRequest('session/prompt', ({ params, signal }) => session(params.sessionId).submit(params, signal));
 
 for (const app of [v1, v2]) {
   app.onRequest('session/close', ({ params }) => close(params.sessionId))
@@ -192,7 +198,7 @@ for (const app of [v1, v2]) {
     .onRequest('session/list', async ({ params }) => {
       requireAccess();
       const { listAcpTranscripts } = await import('../pi-transcript-compat.ts');
-      const cwd = params.cwd ? project(params.cwd) : undefined;
+      const cwd = params.cwd == null ? undefined : project(params.cwd);
       const history = await listAcpTranscripts(directory, cwd);
       if (statSync(plannerDirectory, { throwIfNoEntry: false })) history.push(...await listAcpTranscripts(plannerDirectory, cwd));
       const latest = new Map();

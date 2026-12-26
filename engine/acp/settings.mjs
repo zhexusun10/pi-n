@@ -1,14 +1,13 @@
 // Shared by the workbench's existing Provider/Auth host and the standalone
 // launcher. No ACP SDK, Pi session, T3 installation or daemon is needed here.
-import { randomUUID } from 'node:crypto';
-import { lstatSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { lstatSync, mkdirSync, readFileSync, readdirSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { resolveAgentDir } from '../agent-dir.mjs';
-import { renameWithRetry } from '../atomic-file.mjs';
+import { writeJson } from '../atomic-file.mjs';
 import { alive } from './process-liveness.mjs';
 
-export { alive };
+export { alive, writeJson };
 
 const defaults = { enabled: false, trustProject: false, idleMinutes: 5, maxWorkers: 3 };
 const settingsFile = () => join(resolveAgentDir(), 'acp.json');
@@ -33,14 +32,6 @@ export function readAcpSettings() {
     if (error.code === 'ENOENT') return { ...defaults };
     throw error;
   }
-}
-
-export function writeJson(path, value) {
-  const temporary = `${path}.${randomUUID()}.tmp`;
-  try {
-    writeFileSync(temporary, `${JSON.stringify(value)}\n`, { flag: 'wx', mode: 0o600 });
-    renameWithRetry(temporary, path);
-  } finally { rmSync(temporary, { force: true }); }
 }
 
 export function saveAcpSettings(change) {

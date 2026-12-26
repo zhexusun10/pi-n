@@ -1119,6 +1119,31 @@ test("hovering a sidebar conversation shows its first prompt and local update ti
   } finally { await context.close(); }
 });
 
+test("sidebar divider accepts two slightly offset clicks without mistaking a drag for a click", async () => {
+  const { context, page, errors } = await openApp(async () => false);
+  try {
+    const sidebar = page.locator(".sidebar");
+    const width = () => sidebar.evaluate(el => el.getBoundingClientRect().width);
+    const initial = await width();
+    await page.mouse.move(initial, 360);
+    await page.mouse.down();
+    await page.mouse.move(310, 360);
+    await page.mouse.up();
+    assert.equal(await width(), 310);
+
+    // Two separate presses, without the browser synthesizing a dblclick.
+    await page.mouse.down();
+    await page.mouse.move(313, 361);
+    assert.equal(await width(), 310, "slight movement does not start a resize");
+    await page.mouse.up();
+    assert.equal(await width(), 310, "the preceding drag was not the first click");
+    await page.mouse.click(319, 363);
+    assert.equal(await width(), initial, "the second click near the center grip resets the width");
+    assert.equal(await page.evaluate(() => localStorage.getItem("pi_n_sidebar_width_v1")), "");
+    assert.deepEqual(errors, []);
+  } finally { await context.close(); }
+});
+
 test("the sidebar edge resizes live and remembers its width across collapse and restart", { timeout: 30_000 }, async () => {
   const { context, page, errors } = await openApp(async () => false);
   try {
@@ -1127,7 +1152,7 @@ test("the sidebar edge resizes live and remembers its width across collapse and 
     const expand = page.getByRole("button", { name: "Expand sidebar" });
     const width = () => sidebar.evaluate(el => el.getBoundingClientRect().width);
     const initial = await width();
-    assert.equal(Math.round(initial), 297);
+    assert.equal(Math.round(initial), 282);
     assert.equal(await sidebar.locator(".sidebar-brand-row button").count(), 0);
     assert.equal(await edge.getAttribute("title"), null);
     assert.equal(await edge.evaluate(el => el.tabIndex), -1);
@@ -1137,15 +1162,15 @@ test("the sidebar edge resizes live and remembers its width across collapse and 
     };
     await startDrag();
     await page.mouse.move(450, 200, { steps: 4 });
-    await expect.poll(width, { message: "the limit is 20% above the responsive default" }).toBe(356);
+    await expect.poll(width, { message: "the limit is 20% above the responsive default" }).toBeCloseTo(338.2, 1);
     await page.mouse.move(90, 240, { steps: 3 });
     await expect.poll(width).toBe(90);
     await page.mouse.move(80, 240);
     await expect.poll(width, { message: "the sidebar snaps shut before the pointer reaches the left edge" }).toBe(0);
-    await page.mouse.move(265, 200);
-    await expect.poll(width).toBe(265);
+    await page.mouse.move(255, 200);
+    await expect.poll(width).toBe(255);
     await page.mouse.up();
-    assert.equal(await width(), 265, "reversing the drag before release keeps the sidebar open");
+    assert.equal(await width(), 255, "reversing the drag before release keeps the sidebar open");
     await startDrag();
     await page.mouse.move(80, 220, { steps: 5 });
     await page.mouse.up();
@@ -1173,7 +1198,7 @@ test("the sidebar edge resizes live and remembers its width across collapse and 
     await expand.hover();
     assert.deepEqual(await expand.evaluate(finish, "::before"), composerFinish, "hover only changes the bar's size");
     await expand.click();
-    await expect.poll(width, { message: "clicking the handle restores the custom width" }).toBe(265);
+    await expect.poll(width, { message: "clicking the handle restores the custom width" }).toBe(255);
     await startDrag();
     await page.mouse.move(0, 200);
     await page.mouse.up();
@@ -1183,7 +1208,7 @@ test("the sidebar edge resizes live and remembers its width across collapse and 
     await page.locator('.run-item[data-run-id="a"]').waitFor();
     assert.equal(await sidebar.evaluate(element => element.classList.contains("is-collapsed")), false,
       "a new launch starts expanded");
-    assert.equal(await width(), 265, "the width, not the collapsed state, persists");
+    assert.equal(await width(), 255, "the width, not the collapsed state, persists");
     await startDrag();
     await page.mouse.move(120, 200);
     await page.mouse.up();
@@ -1191,26 +1216,26 @@ test("the sidebar edge resizes live and remembers its width across collapse and 
     await edge.dblclick();
     assert.equal(await width(), initial, "double-click restores automatic sizing");
     await page.setViewportSize({ width: 1920, height: 720 });
-    assert.equal(await width(), 350);
+    assert.equal(await width(), 332.5);
     await startDrag();
-    await page.mouse.move(380, 200);
+    await page.mouse.move(350, 200);
     await page.mouse.up();
-    assert.equal(await width(), 380);
+    assert.equal(await width(), 350);
     await page.setViewportSize({ width: 900, height: 720 });
-    assert.equal(await width(), 336, "a saved width never overrides a smaller system maximum");
+    assert.ok(Math.abs(await width() - 319.2) < 0.02, "a saved width never overrides a smaller system maximum");
     await page.setViewportSize({ width: 1920, height: 720 });
-    assert.equal(await width(), 380, "the narrower window does not overwrite the user's width");
+    assert.equal(await width(), 350, "the narrower window does not overwrite the user's width");
     await startDrag();
     await page.mouse.move(500, 200);
     await page.mouse.up();
-    assert.equal(await width(), 420);
+    assert.equal(await width(), 399);
     await page.reload({ waitUntil: "domcontentloaded" });
     await edge.waitFor();
-    assert.equal(await width(), 420, "the maximum width also persists across restarts");
+    assert.equal(await width(), 399, "the maximum width also persists across restarts");
     await page.setViewportSize({ width: 3840, height: 720 });
-    assert.equal(await width(), 420, "dragging past the limit saves only the visible width");
+    assert.equal(await width(), 399, "dragging past the limit saves only the visible width");
     await edge.dblclick();
-    assert.equal(await width(), 500, "double-click restores the responsive default");
+    assert.equal(await width(), 475, "double-click restores the responsive default");
     assert.deepEqual(errors, []);
   } finally { await context.close(); }
 });
@@ -2199,7 +2224,7 @@ test("an empty Compile draft has no Graph IR editor in the conversation footer",
 });
 
 test("saving a Compile draft keeps node workspace choices without copying retired settings", { timeout: 30_000 }, async () => {
-  const draft = { ...snapshot("b", "Compile draft"), planType: "graph", phase: "awaiting_approval",
+  const draft = { ...snapshot("b", "Compile draft"), planType: "graph", phase: "awaiting_approval", approvalSequence: 17,
     config: { ...config, isolateParallelNodes: true, strictWorkspaceIsolation: true },
     originalGoal: "Compile draft", graph: { nodes: [{ id: "worker", task: "Task", isolatedWorkspace: false }], edges: [] },
     nodes: { worker: { status: "waiting", revision: 0 } } };
@@ -2216,6 +2241,7 @@ test("saving a Compile draft keeps node workspace choices without copying retire
     await page.locator(".json-editor").waitFor({ state: "detached" });
     const saved = calls.find(call => call.command === "save_graph").body;
     assert.equal(saved.runId, "b");
+    assert.equal(saved.draftSequence, 17);
     assert.equal(saved.graph.nodes[0].isolatedWorkspace, false);
     assert.ok(!("originalGoal" in saved.graph) && !("originalGoal" in saved));
     assert.ok(!("strictWorkspaceIsolation" in saved.config) && !("isolateParallelNodes" in saved.config));

@@ -20,7 +20,7 @@ impl ErrorCode {
             | Self::OperationInProgress
             | Self::OperationOutcomeUnknown
             | Self::IdempotencyConflict => 409,
-            Self::InternalError => 500,
+            Self::InternalError | Self::PlanningNotAdmitted => 500,
             Self::RunLookupBusy => 503,
             Self::CapacityExceeded => 429,
             Self::UnknownCommand | Self::InvalidRequest => 400,
@@ -53,6 +53,14 @@ impl ApiError {
     }
     pub fn internal(error: impl fmt::Display) -> Self {
         Self::new(ErrorCode::InternalError, error.to_string())
+    }
+    /// Only the admission boundary can certify that a server failure
+    /// preceded dispatch. Preserve this evidence even in compact receipts.
+    pub(crate) fn before_planning_admission(mut self) -> Self {
+        if self.code == ErrorCode::InternalError {
+            self.code = ErrorCode::PlanningNotAdmitted;
+        }
+        self
     }
     pub fn run_not_found() -> Self {
         Self::new(ErrorCode::RunNotFound, "Run not found")

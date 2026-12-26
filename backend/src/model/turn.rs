@@ -1,6 +1,8 @@
 //! A turn's intent governs its incoming edges and review protocol. A retry
 //! keeps the intent of its own attempt, even across workspace changes.
 use super::{Event, EventKind, FailureKind, NodeState, PendingNodeMessage, Snapshot};
+use crate::compiler::DependencyIndex;
+use std::collections::BTreeSet;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum TurnIntent {
@@ -77,6 +79,39 @@ impl Event {
 }
 
 impl Snapshot {
+    /// A completed intermediate result is provisional while an upstream turn
+    /// may still change it. Dispatch and targeted retries must agree on which
+    /// graph inputs are usable. Standalone turns don't consume graph inputs.
+    pub(crate) fn unready_graph_inputs<'a>(
+        &'a self,
+        children: &DependencyIndex<'a>,
+    ) -> BTreeSet<&'a str> {
+        let completed = |id: &str| {
+            self.nodes
+                .get(id)
+                .is_some_and(|node| node.status == "completed")
+        };
+        let mut unready = BTreeSet::new();
+        // The graph owns membership. A missing projection cannot prove
+        // completion or make a dependency disappear from a recovery hint.
+        let mut pending: Vec<_> = self
+            .graph
+            .nodes
+            .iter()
+            .filter(|node| !completed(&node.id))
+            .map(|node| node.id.as_str())
+            .collect();
+        while let Some(parent) = pending.pop() {
+            for &child in children.neighbors(parent) {
+                // Unfinished children are already roots of this walk.
+                if unready.insert(child) && completed(child) {
+                    pending.push(child);
+                }
+            }
+        }
+        unready
+    }
+
     /// Only passive messages claimed by this exact opening can accompany a
     /// task edit. Never pick up subsequent steers or other turns by text.
     pub(crate) fn claimed_task_messages(&self, start: i64, id: &str) -> Vec<PendingNodeMessage> {

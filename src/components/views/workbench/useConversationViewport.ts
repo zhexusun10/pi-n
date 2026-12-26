@@ -554,6 +554,9 @@ export function useConversationViewport({
       }
       if (!readingTarget) pausedFollow = shouldFollowOutput();
       readingTarget = target;
+      // A scroll that put this control or selection in view can still have a
+      // queued event. Only movement after this point can resume following.
+      lastScrollTopRef.current = el.scrollTop;
       stopLatestForReader();
       userScrolledAwayRef.current = true;
       userGestureUpRef.current = true;

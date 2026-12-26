@@ -33,11 +33,11 @@ function writeLeaseIdentity(marker) {
   writeFileSync(marker, JSON.stringify({ start: currentProcessStart() }));
 }
 
-export async function claimWorker(limit) {
+export async function claimWorker(limit, directory = runtimeDir()) {
   const owner = `${process.pid}-${randomUUID()}`;
   const candidates = [];
   for (let index = 0; index < limit; index++) {
-    const dir = join(runtimeDir(), `slot-${index}`);
+    const dir = join(directory, `slot-${index}`);
     const marker = join(dir, owner);
     try {
       mkdirSync(dir, { mode: 0o700 });

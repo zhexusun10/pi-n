@@ -1055,14 +1055,14 @@ test('bundled web search defaults on for Planner/Node only, persists disable/ena
   } finally { f.close(); }
 });
 
-test('web search preserves explicit public opt-in and reports dedicated API presence', async () => {
+test('web search defaults to public access, preserves opt-outs and reports dedicated API presence', async () => {
   const f = fixture();
-  const envKeys = ['KEENABLE_API_KEY', 'EXA_API_KEY', 'PARALLEL_API_KEY', 'PERPLEXITY_API_KEY', 'PI_BETTER_WEB_SEARCH_AUTH', 'PI_BETTER_WEB_SEARCH_SETTINGS', 'PI_N_ISOLATED_PI_SEARCH'];
+  const envKeys = ['KEENABLE_API_KEY', 'EXA_API_KEY', 'PARALLEL_API_KEY', 'OCTEN_API_KEY', 'PERPLEXITY_API_KEY', 'PI_BETTER_WEB_SEARCH_AUTH', 'PI_BETTER_WEB_SEARCH_SETTINGS', 'PI_N_ISOLATED_PI_SEARCH'];
   const before = Object.fromEntries(envKeys.map(key => [key, process.env[key]]));
   for (const key of envKeys) delete process.env[key];
   try {
     const initial = await extensionCatalog(f.own);
-    assert.deepEqual(initial.webSearch, { keenablePublic: false, hasDedicatedApi: false });
+    assert.deepEqual(initial.webSearch, { keenablePublic: true, hasDedicatedApi: false });
 
     const withPublic = await setExtensionEnabled(f.own, webSearchId, true, { keenablePublic: true });
     assert.deepEqual(withPublic.webSearch, { keenablePublic: true, hasDedicatedApi: false });
@@ -1108,10 +1108,35 @@ test('web search preserves explicit public opt-in and reports dedicated API pres
     const enableOnly = await setExtensionEnabled(f.own, webSearchId, true, { keenablePublic: false });
     assert.equal(enableOnly.webSearch.keenablePublic, false);
     assert.equal(JSON.parse(readFileSync(join(f.own, 'extensions.json'), 'utf8')).webSearch?.keenablePublic, false);
+    await setExtensionEnabled(f.own, webSearchId, false);
+    assert.equal((await setExtensionEnabled(f.own, webSearchId, true)).webSearch.keenablePublic, false);
   } finally {
     for (const [key, value] of Object.entries(before)) { if (value === undefined) delete process.env[key]; else process.env[key] = value; }
     f.close();
   }
+});
+
+test('A2A registration requires enabled access and at least one valid remote agent', async () => {
+  const f = fixture();
+  try {
+    const file = join(f.own, 'a2a.json');
+    const peers = JSON.stringify({ agents: { reviewer: { url: 'https://example.invalid' } } });
+    const registered = async (role = 'node', args: string[] = []) =>
+      (await executionResources(args, f.own, role)).extensionFactories.some(item =>
+        typeof item === 'object' && item.name === 'pi-n-a2a');
+    writeFileSync(file, peers);
+    assert.equal(await registered(), false);
+    writeFileSync(join(f.own, 'a2a-access.json'), JSON.stringify({ enabled: true }));
+    for (const content of ['{', '{"agents":{}}', '{"agents":{"bad":{"url":"file:///invalid"}}}']) {
+      writeFileSync(file, content);
+      assert.equal(await registered(), false);
+    }
+    writeFileSync(file, peers);
+    assert.equal(await registered(), true);
+    assert.equal(await registered('planner'), true);
+    assert.equal(await registered('merger'), false);
+    assert.equal(await registered('node', ['--no-extensions']), false);
+  } finally { f.close(); }
 });
 
 test('MCP is available only to allowed roles and respects global/dedicated builtin exclusions', async () => {

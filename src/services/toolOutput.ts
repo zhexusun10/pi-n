@@ -34,6 +34,12 @@ export function toolResultTruncated(details: ResultDetails | undefined, text: st
       (text.includes("[Line 1 is ") && text.includes("Full output:")));
 }
 
+export function toolOutputForCopy(toolName: string, text: string): string {
+  if (toolName !== "codemode") return text;
+  // Pi ends the header block with a newline; toolOutputPreview adds one between blocks.
+  return text.replace(/^Script (?:completed|failed)\r?\nWall time \d+(?:\.\d+)? seconds\r?\nOutput:(?:\r?\n(?:\r?\n)?|$)/, "");
+}
+
 /** Scan only the bounded prefix, without encoding/copying a giant whole string. */
 export function truncateToolText(text: string): { text: string; truncated: boolean } {
   let bytes = 0, end = 0, previewEnd = 0;

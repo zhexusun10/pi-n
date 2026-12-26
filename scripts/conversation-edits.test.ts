@@ -3,6 +3,7 @@ import test from "node:test";
 import { createElement, useState } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { useSelectedNodeState } from "../src/components/views/workbench/useSelectedNodeState.ts";
+import { projectSerialTurns } from "../src/features/workbench/selectors/conversationProjection.ts";
 import { indexExecutionEvents } from "../src/services/executionIndex.ts";
 import { applySnapshotDelta, validateSnapshot } from "../src/services/snapshotDelta.ts";
 import { CompletedWithoutResultError } from "../src/services/apiErrors.ts";
@@ -255,6 +256,76 @@ test("retrying the opening Direct message uses the accepted edit time and preser
   assert.equal(await actions.handleEditMessageSubmit(original, original.text), true);
   assert.equal(entries[0].timestamp, 2000);
   assert.deepEqual(entries[0].versions?.map(version => version.timestamp), [1000, 2000]);
+});
+
+test("Direct same-text opening versions use the same executions before and after reload", async t => {
+  const first = executionFixture({ id: "first" });
+  const next = executionFixture({ id: "replacement", revision: 2, startedAt: 5, completedAt: 6 });
+  const before: Options["state"] = { ...state, planType: "serial", executions: [first], events: [
+    { sequence: 1, timestamp: 1, type: "started", execution: first },
+  ] };
+  // The edit commits before its replacement has an execution ID.
+  const receipt: Options["state"] = { ...before, supersededExecutionIds: [first.id], events: [...before.events,
+    { sequence: 2, timestamp: 3, type: "conversation_edited", target: "task", nodes: ["task"], first_turn: true,
+      from_execution_id: first.id, from_event_sequence: 1, old_instruction: message.text, instruction: message.text },
+  ] };
+  const after: Options["state"] = { ...receipt, executions: [first, next], events: [...receipt.events,
+    { sequence: 3, timestamp: 5, type: "started", execution: next },
+  ] };
+  const edit = t.mock.method(conversationApi, "editNode", async (_input: Parameters<typeof conversationApi.editNode>[0]) => receipt);
+  const files = [{ name: "notes.txt", type: "text/plain", size: 42 }];
+  const original = { ...message, timestamp: 1000, files };
+  let entries: Options["sessionEntries"] = [original];
+  const { actions } = fixture({ state: before, sessionEntries: entries, setSessionEntries: update => {
+    entries = typeof update === "function" ? update(entries) : update;
+  } });
+  assert.equal(await actions.handleEditMessageSubmit(original, original.text), true);
+  const pending = projectSerialTurns({ state: receipt, index: indexExecutionEvents(receipt), effectiveMessages: entries },
+    state.graph.nodes[0], [])[0].userMessage;
+  assert.deepEqual(pending.versions?.map(v => v.executionId), ["first", undefined]);
+  assert.deepEqual(pending.files, files, "the edit receipt owns metadata even before Started");
+  const index = indexExecutionEvents(after);
+  const unrelated = { ...entries[0], versions: entries[0].versions?.map((version, i) => i
+    ? { ...version, images: [{ type: "image" as const, mimeType: "image/png", data: "AAAA" }] }
+    : { ...version, executionId: "foreign" }) };
+  const stale = projectSerialTurns({ state: after, index, effectiveMessages: [unrelated] }, state.graph.nodes[0], [next]);
+  assert.deepEqual(stale[0].userMessage.versions?.map(v => v.files), [undefined, undefined]);
+  for (const effectiveMessages of [entries, []]) {
+    const [turn] = projectSerialTurns({ state: after, index, effectiveMessages }, state.graph.nodes[0], [next]);
+    assert.deepEqual(turn.userMessage.versions?.map(v => v.executionId), ["first", "replacement"]);
+    assert.deepEqual(turn.userMessage.versions?.map(v => v.timestamp), effectiveMessages.length ? [1000, 3] : [1, 3]);
+    assert.deepEqual(turn.userMessage.versions?.map(v => v.files), effectiveMessages.length ? [files, files] : [undefined, undefined]);
+    const again = fixture({ state: after, sessionEntries: effectiveMessages, effectiveMessages });
+    assert.equal(await again.actions.handleEditMessageSubmit(turn.userMessage, message.text, 0), true);
+    assert.equal(edit.mock.calls.at(-1)?.arguments[0].executionId, "first");
+  }
+});
+
+test("Direct inline managed mentions stay hidden but survive unchanged and rewritten follow-ups", async t => {
+  const path = "@/data/attachment-inputs/00000000-0000-4000-8000-000000000001/notes.txt";
+  const text = `Read ${path} before [README.md](./README.md)`;
+  const input = { ...message, id: "user", node: "task", executionId: "follow", text };
+  const receipt = { ...state, executions: [executionFixture({ id: "follow" })] };
+  const edit = t.mock.method(conversationApi, "editNode", async (_input: Parameters<typeof conversationApi.editNode>[0]) => receipt);
+  const { actions } = fixture({ state: receipt, sessionEntries: [message, input] });
+  const body = "Read before [README.md](./README.md)";
+  assert.equal(await actions.handleEditMessageSubmit(input, body), true);
+  assert.equal(await actions.handleEditMessageSubmit(input, body + " now"), true);
+  assert.deepEqual(edit.mock.calls.map(call => [call.arguments[0].oldText, call.arguments[0].instruction]),
+    [[text, text], [text, `${path} ${body} now`]]);
+});
+
+test("Direct follow-up edits keep the exact original payload and reattach only the file prefix", async t => {
+  const prefix = "@/data/attachment-inputs/00000000-0000-4000-8000-000000000001/notes.txt ";
+  const body = "[@scope/pkg] Read [notes.txt](./notes.txt)";
+  const input = { ...message, id: "user", node: "task", executionId: "follow", text: prefix + body };
+  const receipt = { ...state, executions: [executionFixture({ id: "follow" })] };
+  const edit = t.mock.method(conversationApi, "editNode", async (_input: Parameters<typeof conversationApi.editNode>[0]) => receipt);
+  const { actions } = fixture({ state: receipt, sessionEntries: [message, input] });
+  assert.equal(await actions.handleEditMessageSubmit(input, body + " now"), true);
+  const { instruction, oldText } = edit.mock.calls[0].arguments[0];
+  assert.equal(oldText, input.text);
+  assert.equal(instruction, input.text + " now");
 });
 
 test("an unchanged message retries from its original turn even when later turns have the same text", async t => {

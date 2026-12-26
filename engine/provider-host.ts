@@ -13,6 +13,11 @@ flushRuntimeCompileCache();
 let commandHost: ExtensionCommands | undefined;
 let commandHostLoading: Promise<ExtensionCommands> | undefined;
 async function dispatch(request: Record<string, any>) {
+  if (request.version === 1 && ['a2a_settings', 'configure_a2a'].includes(request.operation)) {
+    const { a2aSettingsView, saveA2aAccess } = await import('./a2a/settings.mjs');
+    if (request.operation === 'configure_a2a') saveA2aAccess(request.enabled);
+    return a2aSettingsView();
+  }
   if (request.version === 1 && request.operation === 'add_to_t3') {
     const { addToT3 } = await import('./acp/t3.mjs');
     return addToT3();

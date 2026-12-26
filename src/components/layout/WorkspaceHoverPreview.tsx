@@ -2,30 +2,38 @@ import { useEffect, useState } from "react";
 import { t } from "../../i18n";
 import type { WorkspaceBranchState } from "../../hooks/useWorkspaceBranchStatus";
 import { repositoryApi } from "../../services/backend/repositories";
-import { cachedLocalChanges, cacheLocalBranch, readLocalChangeCount, type LocalCount } from "../../services/localChanges";
+import { cachedLocalChanges, cacheLocalBranch, fetchBranchUpstream, readLocalChangeCount, type LocalCount } from "../../services/localChanges";
 import { SidebarPreview, type PreviewAnchor } from "./SidebarPreview";
 
 export function WorkspaceHoverPreview({ repository, activeBranch, ...anchor }: PreviewAnchor & {
   repository: string;
   activeBranch: WorkspaceBranchState | null;
 }) {
-  const inactive = !activeBranch;
+  const refreshActive = activeBranch?.refreshForPreview;
   const [localStatus, setLocalStatus] = useState(() => cachedLocalChanges(repository)?.branch);
+  const [inactiveFetching, setInactiveFetching] = useState(false);
   useEffect(() => {
-    // The active card already has a live git poll. Read inactive refs once on
-    // hover; cached values paint immediately while the read is in flight.
-    if (!inactive) return;
+    // Keep the active card and tooltip on the same serial poll. Other cards
+    // read once per preview and show local refs before waiting on the network.
+    if (refreshActive) return refreshActive();
     const controller = new AbortController();
-    repositoryApi.repositoryStatus(repository, controller.signal, true).then(result => {
+    repositoryApi.repositoryStatus(repository, controller.signal, true).then(async result => {
       if (controller.signal.aborted) return;
-      const next = result.branchStatus ?? null;
+      const local = result.branchStatus ?? null;
+      cacheLocalBranch(repository, local);
+      setLocalStatus(local);
+      if (!local?.upstream) return;
+      const next = await fetchBranchUpstream(repository, local, "if-stale", () => setInactiveFetching(true));
+      if (controller.signal.aborted || next === local) return;
       cacheLocalBranch(repository, next);
       setLocalStatus(next);
     }).catch(() => {
       if (!controller.signal.aborted) setLocalStatus(previous => previous ?? null);
+    }).finally(() => {
+      if (!controller.signal.aborted) setInactiveFetching(false);
     });
     return () => controller.abort();
-  }, [inactive, repository]);
+  }, [refreshActive, repository]);
 
   // The count is read fresh for each hover and never painted from the cache.
   const [count, setCount] = useState<LocalCount | undefined>(undefined);
@@ -46,10 +54,11 @@ export function WorkspaceHoverPreview({ repository, activeBranch, ...anchor }: P
   const status = activeBranch ? activeBranch.status : localStatus;
   if (status === null && count === null) return null;
   const pending = count === undefined && !failed;
+  const fetching = activeBranch?.fetching ?? inactiveFetching;
   const { branch, commit, upstream, ahead, behind } = status ?? {};
   return (
     <SidebarPreview {...anchor}>
-      <div className="workspace-branch-summary" aria-busy={status === undefined || pending}>
+      <div className="workspace-branch-summary" aria-busy={status === undefined || pending || fetching}>
         {status === undefined ? (
           <div className="workspace-branch-skeleton" aria-hidden="true">
             <span className="sidebar-skeleton-line" />
@@ -65,9 +74,11 @@ export function WorkspaceHoverPreview({ repository, activeBranch, ...anchor }: P
           <div className="workspace-branch-status">
             {upstream ? <>
               <span className="workspace-branch-upstream">{upstream}</span>
-              <span aria-label={t("上游 {0} · 领先 {1} · 落后 {2}", upstream, ahead ?? "—", behind ?? "—")}>
-                ↑{ahead ?? "—"} · {behind ?? "—"}↓
-              </span>
+              {fetching ? <span className="sidebar-skeleton-line" aria-hidden="true" /> : (
+                <span aria-label={t("上游 {0} · 领先 {1} · 落后 {2}", upstream, ahead ?? "—", behind ?? "—")}>
+                  ↑{ahead ?? "—"} · {behind ?? "—"}↓
+                </span>
+              )}
             </> : branch && (commit ? t("无上游分支") : t("尚无提交"))}
           </div>
         </>}

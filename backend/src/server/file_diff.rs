@@ -1,5 +1,6 @@
 use super::{argument, open_file_context, open_file_roots, ApiError, ApiResult, OpenFileContext, Service};
 use crate::{
+    file_changes::{PlannerLog, WriterOrder},
     file_changes::file_diff::{
         commit_file_diff, compute_git_file_diff, compute_head_file_diff, has_working_tree_git,
         path_exists_in_working_tree_head, read_added_file_diff, validate_relative_diff_path,
@@ -9,8 +10,6 @@ use crate::{
     model::Snapshot,
 };
 use std::{
-    fs,
-    io::Read,
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -35,6 +34,7 @@ struct DiffExecution {
 
 struct FileDiffContext {
     run_id: String,
+    order: WriterOrder,
     base: String,
     repository: PathBuf,
     publication: Option<(PathBuf, String)>,
@@ -42,11 +42,21 @@ struct FileDiffContext {
     /// order for multi-batch adaptive Graph runs, excluding the latest span in
     /// `publication`.
     prior_publications: Vec<(PathBuf, String, String)>,
-    planning_id: Option<String>,
-    planning_worktree: Option<PathBuf>,
+    planner: Vec<PlannerLog>,
     executions: Vec<DiffExecution>,
     open_file: OpenFileContext,
     store_root: PathBuf,
+}
+
+impl FileDiffContext {
+    /// Keep the same dispatch order as the Changes panel, including Mergers.
+    fn select(&self, scope: Option<&[String]>) -> Vec<&DiffExecution> {
+        let mut rows: Vec<_> = self.executions.iter()
+            .filter(|exec| scope.map_or(!exec.superseded, |ids| ids.contains(&exec.id)))
+            .collect();
+        rows.sort_by_key(|exec| self.order.execution(&exec.id, exec.started_at));
+        rows
+    }
 }
 
 fn build_diff_context(state: &Snapshot, store_root: PathBuf) -> FileDiffContext {
@@ -119,21 +129,15 @@ fn build_diff_context(state: &Snapshot, store_root: PathBuf) -> FileDiffContext 
             prior_publications.pop();
         }
     }
-    let planning_worktree = state
-        .planning
-        .as_ref()
-        .and_then(|planning| planning.worktree.as_ref())
-        .filter(|path| !path.is_empty())
-        .map(PathBuf::from);
     let has_store_db = store_root.join("events.sqlite").is_file();
     FileDiffContext {
         run_id: state.run_id.clone(),
+        order: WriterOrder::for_run(state),
         base: state.publication_base().to_string(),
         repository,
         publication,
         prior_publications,
-        planning_id: state.planning_id.clone(),
-        planning_worktree,
+        planner: PlannerLog::for_run(state),
         executions: state
             .executions
             .iter()
@@ -240,40 +244,19 @@ fn read_execution_transcript(
     }
 }
 
-fn read_planner_transcript(context: &FileDiffContext) -> Option<String> {
-    let planning_id = context.planning_id.as_deref()?;
-    if planning_id.is_empty()
-        || !planning_id
-            .chars()
-            .all(|ch| ch.is_ascii_alphanumeric() || ch == '-' || ch == '_')
-    {
-        return None;
+// Both inputs follow durable event order. A later full write replaces
+// earlier writes, so never replay all Planner attempts as a preamble.
+fn planner_feed(context: &FileDiffContext, enabled: bool) -> impl FnMut(&mut TranscriptDiffAccumulator, (i64, u64)) + '_ {
+    let repo = context.repository.to_string_lossy();
+    let logs = if enabled { context.planner.as_slice() } else { &[] };
+    let mut planner = logs.iter().peekable();
+    move |acc, position| {
+        while let Some(log) = planner.next_if(|log| context.order.planner(log) < position) {
+            if let Some(jsonl) = log.read(&context.store_root, MAX_TRANSCRIPT_DIFF_LOG_BYTES) {
+                acc.feed_jsonl(&jsonl, log.worktree(&repo), &repo, false);
+            }
+        }
     }
-    let planning_root = context.store_root.join("planning").canonicalize().ok()?;
-    let candidate = planning_root.join(planning_id).join("planner.jsonl");
-    let log = crate::path_safety::real_child_path(&planning_root, &candidate, true)
-        .ok()
-        .flatten()?;
-    let mut options = fs::OpenOptions::new();
-    options.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
-    }
-    let file = options.open(&log).ok()?;
-    let meta = file.metadata().ok()?;
-    if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_TRANSCRIPT_DIFF_LOG_BYTES as u64 {
-        return None;
-    }
-    let mut bytes = Vec::new();
-    file.take((MAX_TRANSCRIPT_DIFF_LOG_BYTES + 1) as u64)
-        .read_to_end(&mut bytes)
-        .ok()?;
-    if bytes.is_empty() || bytes.len() > MAX_TRANSCRIPT_DIFF_LOG_BYTES {
-        return None;
-    }
-    String::from_utf8(bytes).ok()
 }
 
 fn extract_transcript_diff_for_target(
@@ -291,18 +274,9 @@ fn extract_transcript_diff_for_target(
         TranscriptDiffAccumulator::new(target_path)
     };
 
-    if include_planner {
-        if let Some(jsonl) = read_planner_transcript(context) {
-            let worktree = context
-                .planning_worktree
-                .as_deref()
-                .unwrap_or(context.repository.as_path())
-                .to_string_lossy();
-            acc.feed_jsonl(&jsonl, &worktree, &repo_str, false);
-        }
-    }
-
+    let mut feed_until = planner_feed(context, include_planner);
     for exec in executions {
+        feed_until(&mut acc, context.order.execution(&exec.id, exec.started_at));
         let Some(jsonl) = read_execution_transcript(reader, &context.run_id, exec) else {
             continue;
         };
@@ -311,6 +285,7 @@ fn extract_transcript_diff_for_target(
         acc.feed_jsonl(&jsonl, &worktree, &repo_str, include_pending);
     }
 
+    feed_until(&mut acc, (i64::MAX, u64::MAX));
     if measured_only {
         acc.finish_measured(MAX_DIFF_LINES_PER_FILE)
     } else {
@@ -334,14 +309,9 @@ fn resolve_transcript_diff(
 ) -> Option<ParsedFileDiff> {
     let reader = transcript_reader(context);
 
+    let selected = context.select(scope);
     let try_target = |target: &str| -> Option<ParsedFileDiff> {
-        if let Some(ids) = scope {
-            let mut selected: Vec<&DiffExecution> = context
-                .executions
-                .iter()
-                .filter(|exec| ids.contains(&exec.id))
-                .collect();
-            selected.sort_by_key(|exec| exec.started_at);
+        if scope.is_some() {
             return extract_transcript_diff_for_target(
                 context,
                 reader.as_deref(),
@@ -352,12 +322,7 @@ fn resolve_transcript_diff(
             );
         }
 
-        let mut active: Vec<&DiffExecution> = context
-            .executions
-            .iter()
-            .filter(|exec| !exec.superseded)
-            .collect();
-        active.sort_by_key(|exec| exec.started_at);
+        let active = &selected;
 
         if !nodes.is_empty() {
             let include_planner = nodes.iter().any(|node| node == "planner");
@@ -378,7 +343,7 @@ fn resolve_transcript_diff(
             }
         }
 
-        extract_transcript_diff_for_target(context, reader.as_deref(), &active, true, target, false)
+        extract_transcript_diff_for_target(context, reader.as_deref(), active, true, target, false)
     };
 
     try_target(path).or_else(|| {
@@ -478,6 +443,7 @@ fn read_long_direct_diff(
 fn recorded_direct_diff(
     context: &FileDiffContext,
     executions: &[&DiffExecution],
+    include_planner: bool,
     path: &str,
     old_path: Option<&str>,
 ) -> Option<ParsedFileDiff> {
@@ -498,9 +464,33 @@ fn recorded_direct_diff(
     let reader = needs_log.then(|| transcript_reader(context)).flatten();
     let mut previews = PreviewAccumulator::default();
     let mut all_unchanged = !executions.is_empty();
+    // Shared Graph workers also use Direct previews. Fold adjacent raw
+    // transcripts together, but keep each measured/saved patch authoritative
+    // for its execution. A scoped read must never admit a Planner log.
+    let mixed = include_planner && !context.planner.is_empty();
+    let mut feed_until = planner_feed(context, mixed);
+    let mut raw = TranscriptDiffAccumulator::new(path);
+    let flush = |raw: &mut TranscriptDiffAccumulator, previews: &mut PreviewAccumulator| {
+        let segment = std::mem::replace(raw, TranscriptDiffAccumulator::new(path));
+        if let Some(diff) = segment.finish(MAX_DIFF_LINES_PER_FILE) {
+            previews.push(diff, MAX_DIFF_LINES_PER_FILE);
+        }
+    };
     for exec in executions {
         let saved_preview = saved.remove(&exec.id);
         all_unchanged &= matches!(saved_preview, Some(SavedPreview::Unchanged));
+        if mixed {
+            feed_until(&mut raw, context.order.execution(&exec.id, exec.started_at));
+            if saved_preview.is_none() && exec.before.is_empty() && exec.status != "running"
+                && exec.output_bytes <= MAX_TRANSCRIPT_DIFF_LOG_BYTES && old_path.is_none()
+            {
+                if let Some(jsonl) = read_execution_transcript(reader.as_deref(), &context.run_id, exec) {
+                    raw.feed_jsonl(&jsonl, &exec.worktree.to_string_lossy(), &context.repository.to_string_lossy(), false);
+                }
+                continue;
+            }
+            flush(&mut raw, &mut previews);
+        }
         match saved_preview {
             Some(SavedPreview::Patch(patch)) => {
                 previews.push(patch, MAX_DIFF_LINES_PER_FILE);
@@ -532,6 +522,10 @@ fn recorded_direct_diff(
             previews.push(preview, MAX_DIFF_LINES_PER_FILE);
         }
     }
+    if mixed {
+        feed_until(&mut raw, (i64::MAX, u64::MAX));
+        flush(&mut raw, &mut previews);
+    }
     previews
         .finish()
         .or_else(|| all_unchanged.then(ParsedFileDiff::default))
@@ -547,13 +541,8 @@ fn resolve_file_diff(
     status: Option<&str>,
 ) -> Result<ParsedFileDiff, String> {
     let unavailable = ParsedFileDiff::unavailable;
-    if let Some(ids) = scope {
-        let mut selected: Vec<&DiffExecution> = context
-            .executions
-            .iter()
-            .filter(|exec| ids.contains(&exec.id))
-            .collect();
-        selected.sort_by_key(|exec| exec.started_at);
+    if scope.is_some() {
+        let selected = context.select(scope);
         // Prefer live working-tree diff on a running attempt, then the full
         // before..after span across attempts, then individual attempts newest-first.
         if let Some(running) = selected.iter().rev().find(|exec| exec.status == "running") {
@@ -561,7 +550,7 @@ fn resolve_file_diff(
                 return Ok(diff);
             }
         }
-        if let Some(diff) = recorded_direct_diff(context, &selected, path, old_path) {
+        if let Some(diff) = recorded_direct_diff(context, &selected, false, path, old_path) {
             return Ok(diff);
         }
         let earliest_before = selected
@@ -608,12 +597,33 @@ fn resolve_file_diff(
             }
         }
     } else {
-        let mut active: Vec<&DiffExecution> = context
-            .executions
-            .iter()
-            .filter(|exec| !exec.superseded)
-            .collect();
-        active.sort_by_key(|exec| exec.started_at);
+        let active = context.select(None);
+        let include_planner = nodes.is_empty() || nodes.iter().any(|node| node == "planner");
+
+        // A Planner follow-up can replace a file after the last immutable
+        // snapshot. A partial edit alone cannot displace that snapshot.
+        if include_planner && !context.planner.is_empty() {
+            let snapshot = if context.publication.is_some() {
+                Some(context.order.publication())
+            } else {
+                active.iter().rev()
+                    .find(|exec| nodes.is_empty() || nodes.contains(&exec.node))
+                    .filter(|exec| !exec.before.is_empty())
+                    .map(|exec| context.order.execution(&exec.id, exec.started_at))
+            };
+            if let Some(position) = snapshot {
+                let repo = context.repository.to_string_lossy();
+                let mut later = TranscriptDiffAccumulator::new(path);
+                for log in context.planner.iter().filter(|log| context.order.planner(log) > position) {
+                    if let Some(jsonl) = log.read(&context.store_root, MAX_TRANSCRIPT_DIFF_LOG_BYTES) {
+                        later.feed_jsonl(&jsonl, log.worktree(&repo), &repo, false);
+                    }
+                }
+                if later.contains_write() {
+                    return Ok(later.finish(MAX_DIFF_LINES_PER_FILE).unwrap_or_default());
+                }
+            }
+        }
 
         // Published runs compare the authoritative base..publication.head span first.
         // Adaptive batch runs leave `state.base` empty, so fall back to the
@@ -657,13 +667,20 @@ fn resolve_file_diff(
                 })
                 .collect();
             if !direct_owners.is_empty() {
-                if let Some(diff) = recorded_direct_diff(context, &direct_owners, path, old_path) {
+                if let Some(diff) = recorded_direct_diff(context, &direct_owners, include_planner, path, old_path) {
                     if has_diff(&diff) {
                         return Ok(diff);
                     }
                     if diff.snapshot_unavailable {
                         any_prior_unavailable = true;
                     }
+                }
+            }
+            // Planner edits can already be in the first source snapshot.
+            // They have no publication delta; use recorded evidence, never live files.
+            if nodes.iter().any(|node| node == "planner") {
+                if let Some(diff) = resolve_transcript_diff(context, None, nodes, path, old_path) {
+                    return Ok(diff);
                 }
             }
             if any_prior_unavailable {
@@ -679,7 +696,7 @@ fn resolve_file_diff(
         } else {
             owners.as_slice()
         };
-        if let Some(diff) = recorded_direct_diff(context, selected, path, old_path) {
+        if let Some(diff) = recorded_direct_diff(context, selected, include_planner, path, old_path) {
             return Ok(diff);
         }
         // Try executions belonging to the file's owning nodes first, then any active execution.
@@ -833,7 +850,7 @@ mod tests {
         file_diff::{self, DiffLineKind},
         operations::{ToolEvidence, FIELD},
     };
-    use std::process::Command;
+    use std::{fs, process::Command};
     use tempfile::TempDir;
 
     fn git_commit(repo: &Path, file: &str, content: &str, msg: &str) -> String {
@@ -992,11 +1009,15 @@ mod tests {
             crate::file_changes::update_from_log_chunk(&run, &id, "task", work, work, &exec.output, true);
             exec.status = "completed".into();
             crate::file_changes::settle_execution(&run, &exec, work);
-            executions.insert(0, exec);
+            // Every turn starts after its predecessor, but the clock goes backwards.
+            exec.started_at = 4 - exec.started_at;
+            executions.push(exec);
         }
         crate::file_changes::persist_run(temp.path(), &run).unwrap();
         crate::file_changes::invalidate_run(&run);
-        let context = build_diff_context(&Snapshot { run_id: run.clone(), executions, ..Default::default() }, temp.path().into());
+        let context = build_diff_context(&Snapshot {
+            run_id: run.clone(), plan_type: Some("serial".into()), executions, ..Default::default()
+        }, temp.path().into());
         let selected = ["exec-3".into(), "exec-1".into()];
         for (scope, expected) in [(None, vec!["first", "second", "third"]), (Some(selected.as_slice()), vec!["first", "third"])] {
             let diff = resolve_file_diff(&context, scope, &[], "notes.txt", None, Some("modified")).unwrap();
@@ -1665,12 +1686,12 @@ mod tests {
         // Deliberately provide executions in reverse chronological order.
         let context = FileDiffContext {
             run_id: "run-1".into(),
+            order: WriterOrder::default(),
             repository: repo.to_path_buf(),
             base: c0.clone(),
             publication: None,
             prior_publications: Vec::new(),
-            planning_id: None,
-            planning_worktree: None,
+            planner: Vec::new(),
             open_file: open_file_context(&Snapshot::default()),
             store_root: repo.to_path_buf(),
             executions: vec![
@@ -1722,23 +1743,27 @@ mod tests {
 
         let context = FileDiffContext {
             run_id: "run-1".into(),
+            order: WriterOrder::default(),
             base: String::new(),
             repository: dir.path().to_path_buf(),
             publication: None,
             prior_publications: Vec::new(),
-            planning_id: Some("plan-1".into()),
-            planning_worktree: None,
+            planner: PlannerLog::for_run(&Snapshot {
+                planning_id: Some("plan-1".into()),
+                ..Default::default()
+            }),
             executions: Vec::new(),
             open_file: open_file_context(&Snapshot::default()),
             store_root: dir.path().to_path_buf(),
         };
-        assert!(read_planner_transcript(&context).is_some());
+        let read = || context.planner[0].read(&context.store_root, MAX_TRANSCRIPT_DIFF_LOG_BYTES);
+        assert!(read().is_some());
 
         // Oversized file is rejected without allocating it into memory.
         let file = fs::File::create(&log).unwrap();
         file.set_len((MAX_TRANSCRIPT_DIFF_LOG_BYTES + 1) as u64)
             .unwrap();
-        assert!(read_planner_transcript(&context).is_none());
+        assert!(read().is_none());
 
         // Symlinked planner transcript is rejected.
         fs::remove_file(&log).unwrap();
@@ -1747,7 +1772,7 @@ mod tests {
         #[cfg(unix)]
         {
             std::os::unix::fs::symlink(&outside, &log).unwrap();
-            assert!(read_planner_transcript(&context).is_none());
+            assert!(read().is_none());
         }
     }
 }

@@ -206,11 +206,11 @@ fn private_checkout_space_does_not_gate_graph_creation_or_draft_isolation() {
     assert_eq!(created.phase, "awaiting_approval");
     let mut shared = isolated_config.clone();
     shared.isolate_parallel_nodes = false;
-    save_graph(
+    let shared_draft = save_graph(
         None,
         draft_graph.clone(),
         shared,
-        Some(created.run_id.clone()),
+        Some((created.run_id.clone(), created.events.last().unwrap().sequence)),
         &draft_service,
     )
     .unwrap();
@@ -218,7 +218,7 @@ fn private_checkout_space_does_not_gate_graph_creation_or_draft_isolation() {
         None,
         draft_graph.clone(),
         isolated_config.clone(),
-        Some(created.run_id),
+        Some((created.run_id, shared_draft.events.last().unwrap().sequence)),
         &draft_service,
     )
     .unwrap();

@@ -1,4 +1,5 @@
 import React, { useState } from "react";
+import { t } from "../../i18n";
 import { motion, useIsPresent, useReducedMotion } from "motion/react";
 import { PromptBox, type PromptBoxSubmitOptions } from "../ui/chatgpt-prompt-input";
 import { MODE_OPTIONS } from "../ui/prompt-input/shared";
@@ -10,6 +11,7 @@ import type { PlanMode } from "../../types";
 
 interface LandingViewProps {
   goal: string;
+  onDismissUnknown?: () => void;
   setGoal: (val: string) => void;
   onPlanGoal: (val: string, options?: PromptBoxSubmitOptions) => boolean | void | Promise<boolean>;
   isBusy: boolean;
@@ -24,8 +26,9 @@ interface LandingViewProps {
 
 export function SessionLandingView({ goal, ...props }: Omit<LandingViewProps, "goal"> & { goal: LandingGoal }) {
   const text = React.useSyncExternalStore(goal.subscribe, goal.getSnapshot, goal.getSnapshot);
+  const unknown = React.useSyncExternalStore(goal.subscribe, goal.deliveryUnknown, goal.deliveryUnknown);
   React.useLayoutEffect(() => goal.flush, [goal]);
-  return <LandingView {...props} goal={text} />;
+  return <LandingView {...props} goal={text} onDismissUnknown={unknown ? goal.dismissUnknown : undefined} />;
 }
 
 const TITLE_EXIT_DURATION = 0.2;
@@ -34,6 +37,7 @@ const TITLE_ENTER_DURATION = 0.42;
 
 export const LandingView: React.FC<LandingViewProps> = React.memo(({
   goal,
+  onDismissUnknown,
   setGoal,
   onPlanGoal,
   isBusy,
@@ -154,6 +158,10 @@ export const LandingView: React.FC<LandingViewProps> = React.memo(({
           <div className="landing-mode-measure" aria-hidden="true">
             {MODE_OPTIONS.map(({ id, label }) => <span key={id} data-label={label} />)}
           </div>
+          {onDismissUnknown && <div role="alert" className="landing-delivery-warning">
+            {t("送达状态未知；请检查对话后再重试")}
+            <button type="button" aria-label={t("关闭错误提示")} onClick={onDismissUnknown}>×</button>
+          </div>}
           <PromptBox
             layoutId="conversation-composer"
             expandDelay={TITLE_EXIT_DURATION}

@@ -14,7 +14,57 @@ import { translate } from "../src/i18n/index.ts";
 import { fixtureFileChangeSummary } from "./fixtures/current-api.mjs";
 import { fileApi } from "../src/services/backend/files.ts";
 import { repositoryApi } from "../src/services/backend/repositories.ts";
-import { cachedLocalChanges, forgetLocalChanges, readLocalChangeCount, readLocalChanges } from "../src/services/localChanges.ts";
+import { cachedLocalChanges, cacheLocalBranch, fetchBranchUpstream, forgetLocalChanges, readLocalChangeCount, readLocalChanges } from "../src/services/localChanges.ts";
+
+test("workspace previews and activation share a pending fetch, but a failed fetch stays retryable", async t => {
+  const repository = "/mock/upstream";
+  t.after(() => forgetLocalChanges(repository));
+  const local = { branch: "main", commit: "12345678", upstream: "origin/main", ahead: 0, behind: 0, defaultBranch: "main" };
+  const pending = Promise.withResolvers<typeof local>();
+  let fetches = 0;
+  t.mock.method(repositoryApi, "syncWorkspaceBranch", () => ++fetches === 1 ? pending.promise : Promise.resolve(local));
+
+  const onPending = t.mock.fn();
+  const preview = fetchBranchUpstream(repository, local, "if-stale", onPending);
+  const activation = fetchBranchUpstream(repository, local, "if-stale", onPending);
+  assert.equal(fetches, 1);
+  assert.equal(onPending.mock.callCount(), 2, "both observers see the pending fetch");
+  pending.reject(new Error("offline"));
+  await Promise.all([assert.rejects(preview, /offline/), assert.rejects(activation, /offline/)]);
+  await fetchBranchUpstream(repository, local, "if-stale");
+  assert.equal(fetches, 2);
+  const updated = { ...local, commit: "87654321", ahead: 1 };
+  assert.equal(await fetchBranchUpstream(repository, updated, "if-stale", onPending), updated, "fresh upstream never replaces a new local commit");
+  assert.equal(onPending.mock.callCount(), 2, "a cache hit does not flash the skeleton");
+  assert.equal(fetches, 2);
+});
+
+test("evicting change pages does not reset a checkout's upstream fetch window", async t => {
+  const repositories = Array.from({ length: 10 }, (_, n) => `/mock/preview-${n}`);
+  t.after(() => repositories.forEach(forgetLocalChanges));
+  const local = { branch: "main", commit: "abc", upstream: "origin/main", ahead: 0, behind: 0, defaultBranch: "main" };
+  const [first, ...others] = repositories;
+  const held = Promise.withResolvers<typeof local>();
+  const sync = t.mock.method(repositoryApi, "syncWorkspaceBranch",
+    async (repository: string) => repository === first ? held.promise : local);
+  cacheLocalBranch(first, local);
+  const original = fetchBranchUpstream(first, local, "if-stale");
+  for (const repository of others) {
+    cacheLocalBranch(repository, local);
+    await fetchBranchUpstream(repository, local, "if-stale");
+  }
+  assert.equal(cachedLocalChanges(first), undefined);
+  const joined = fetchBranchUpstream(first, local, "if-stale");
+  held.resolve(local);
+  assert.deepEqual(await Promise.all([original, joined]), [local, local]);
+  assert.equal(sync.mock.callCount(), repositories.length, "an evicted page can still join the remote check");
+  const updated = { ...local, commit: "def" };
+  assert.equal(await fetchBranchUpstream(first, updated, "if-stale"), updated);
+  assert.equal(sync.mock.callCount(), repositories.length);
+  forgetLocalChanges(first);
+  await fetchBranchUpstream(first, local, "if-stale");
+  assert.equal(sync.mock.callCount(), repositories.length + 1, "explicit removal forgets both caches");
+});
 
 test("an older backend's fresh hover count reads its own list without touching the pane cache", async t => {
   const repository = "/mock/legacy";

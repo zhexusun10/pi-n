@@ -32,7 +32,7 @@ impl SourceEpoch {
                 } if head.is_empty() => {
                     finished.insert(execution_id);
                 }
-                EventKind::GraphRevised { .. } | EventKind::ManualGraphRevised { .. } => {
+                kind if preflight::invalidates_source_snapshot(kind) => {
                     revised = true;
                 }
                 _ => {}

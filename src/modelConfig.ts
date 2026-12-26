@@ -38,8 +38,8 @@ export function availableCatalogModels(catalog: ProviderCatalog | null | undefin
 }
 
 export const modelRoles: Array<{ id: ModelRole; label: string; description: string }> = [
-  { id: "nodeAgent", label: "Node", description: t("负责任务的具体执行，同时作为其他角色的默认模型。") },
-  { id: "planner", label: "Planner", description: t("负责拆解需求与规划执行蓝图，推荐使用能力更强的模型。") },
+  { id: "nodeAgent", label: "Node", description: t("执行任务，并为其他角色提供默认模型。") },
+  { id: "planner", label: "Planner", description: t("拆解需求、规划步骤，建议使用更强的模型。") },
 ];
 
 export const THINKING_LEVEL_SCALE: readonly ThinkingLevel[] = [

@@ -95,7 +95,7 @@ try {
     if (locale === "en") assert.doesNotMatch(html, /\p{Script=Han}/u, `${name} has untranslated UI copy`);
     if (name === "SettingsModal") {
       assert.ok(html.includes("Settings"));
-      assert.ok(html.includes(`>${locale === "en" ? "Provider authentication" : "Provider 认证"}</h5>`));
+      assert.ok(html.includes(`>${locale === "en" ? "Provider authentication" : "Provider 认证"}</h4>`));
       assert.ok(!html.includes("Provider配置") && !html.includes("Provider configuration"));
       assert.ok(html.includes(`>${locale === "en" ? "Model configuration" : "模型配置"}</h4>`));
       assert.ok(html.includes(`>${locale === "en" ? "Compile mode settings" : "Compile模式设置"}</h4>`));

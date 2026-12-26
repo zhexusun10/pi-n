@@ -9,7 +9,9 @@ export const bundledExtensions = [
   { name: 'pi-simple-timeout', entry: 'extensions/index.ts' },
   { name: 'pi-better-web-search', entry: 'extensions/index.ts' },
 ];
-export const bundledExtensionNames = bundledExtensions.map(extension => extension.name);
+// The A2A tool also runs in private Graph copies. Stage the SDK and its
+// sole runtime dependency alongside extensions, without loading either at startup.
+export const bundledExtensionNames = [...bundledExtensions.map(extension => extension.name), '@a2a-js/sdk', 'jose'];
 // Only the public ACP launcher needs these, not private Graph workspace copies.
 export const acpPackages = ['@agentclientprotocol/sdk', 'zod'];
 

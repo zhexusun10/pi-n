@@ -1,5 +1,6 @@
-// Pi's output-file helper and the timeout plugin resolve node:path here.
+// Pi's native output-file helper resolves node:path here. Host jobs use the directory directly.
 // Route only Bash and Code Mode text logs, never images or other files.
+import { tmpdir } from 'node:os';
 import { isAbsolute, join as joinPath } from 'node:path';
 export * from 'node:path';
 
@@ -14,9 +15,13 @@ export function bindBashOutputDirectory({ mode, sessionDir, noSession }) {
     ? sessionDir : undefined;
 }
 
+export function jobLogDirectory() {
+  return sessionDirectory ?? tmpdir();
+}
+
 /** @param {string[]} parts */
 export function join(...parts) {
-  // Both libraries create these names themselves with exclusive creation.
+  // Pi creates these names itself with exclusive creation.
   // Deletion can reclaim the owning directory without trusting transcript paths.
   if (sessionDirectory && parts.length === 2) {
     const name = parts[1];

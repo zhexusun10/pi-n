@@ -25,7 +25,7 @@ function Fixture() {
   const [publication, setPublication] = useState(false);
   const { runId } = snapshot;
   const destination: ComposerDestination | null | undefined = !working ? undefined : params.has("unresolved") ? null
-    : node ? { kind: "steer", role: publication ? "merger" : "task",
+    : node ? { kind: "steer", role: publication ? "merger" : "task", recoverySequence: 0,
       target: { runId, node, executionId: publication ? "publication" : `exec-${node}-${attempt}` } }
     : { kind: "planner", target: { runId, planningId: `plan-${attempt}` } };
   const [calls, setCalls] = useState<unknown[]>([]);

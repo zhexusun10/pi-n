@@ -390,7 +390,8 @@ fn failed_save_keeps_prior_sidecar_and_dirty_rows_through_warming_and_eviction()
         let fence = WarmFence {
             run_id: run.into(),
             logs: HashMap::new(),
-            planning: None,
+            planning: Vec::new(),
+            order: WriterOrder::default(),
         };
         warm_scoped_changes(&state, &store, Some(temp.path()), Some(&[]), &fence);
     };

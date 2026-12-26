@@ -1,12 +1,12 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createCodemodeExtension } from '../engine/pi-compat.ts';
 import { loadBundledWebSearch } from '../engine/web-search.ts';
 import { webSearchSettings } from '../engine/web-search-settings.ts';
-import { withPiNSearchPreferences } from '../engine/search-credentials.mjs';
+import { publicConsentInDir, withPiNSearchPreferences } from '../engine/search-credentials.mjs';
 
 async function fixture(run: (paths: { own: string; global: string; key: (directory: string, value: string) => void; execute: () => Promise<any>; sent: string[] }) => Promise<void>) {
   const directory = mkdtempSync(join(tmpdir(), 'pi-n-search-credentials-'));
@@ -278,7 +278,7 @@ test('bundled Parallel inherits keys, switches schema, locks routing and restore
   }
 });
 
-test('Pi^n requires public opt-in and prefers configured dedicated search keys', async () => {
+test('Pi^n defaults to Keenable public until disabled and prefers configured dedicated search keys', async () => {
   const directory = mkdtempSync(join(tmpdir(), 'pi-n-keenable-public-'));
   const own = join(directory, 'own');
   const global = join(directory, 'global');
@@ -311,9 +311,11 @@ test('Pi^n requires public opt-in and prefers configured dedicated search keys',
   try {
     const tools = new Map();
     const hooks = new Map();
+    const commands = new Map();
     let active: string[] = [];
     await (await loadBundledWebSearch())({
-      registerTool: (tool: any) => tools.set(tool.name, tool), registerCommand() {},
+      registerTool: (tool: any) => tools.set(tool.name, tool),
+      registerCommand: (name: string, command: any) => commands.set(name, command),
       on: (event: string, handler: any) => hooks.set(event, handler),
       getActiveTools: () => active, setActiveTools: (next: string[]) => { active = next; },
     } as any);
@@ -324,15 +326,49 @@ test('Pi^n requires public opt-in and prefers configured dedicated search keys',
       return tools.get('web_search').execute('search-call', { query: 'pi-n test' }, undefined, undefined, ctx);
     };
 
-    await hooks.get('session_start')({}, ctx);
-    assert.ok(!active.includes('web_search'));
+    // 1. The default applies without writing an explicit choice to either settings file.
+    const initial = await webSearchSettings(own);
+    assert.equal(initial.publicAllowed, true);
+    assert.equal(initial.providers.find(p => p.id === 'keenable')?.public, true);
     assert.equal(requests.length, 0);
-    writeFileSync(join(own, 'extensions.json'), JSON.stringify({ overrides: {}, webSearch: { keenablePublic: true } }));
-
-    // With consent and no dedicated key, use the public endpoint.
     assert.notEqual((await run()).isError, true);
-    assert.equal(requests.at(-1)?.url, 'https://api.keenable.ai/v1/search/public');
-    assert.equal(requests.at(-1)?.apiKey, null);
+    assert.deepEqual(requests.at(-1), { url: 'https://api.keenable.ai/v1/search/public', apiKey: null, auth: null });
+    assert.equal(existsSync(join(own, 'extensions.json')), false);
+    assert.equal(existsSync(join(own, 'better-web-search-settings.json')), false);
+
+    const path = join(own, 'better-web-search-settings.json');
+    const assertNoPublic = async () => {
+      const count = requests.length;
+      assert.equal(publicConsentInDir(own, undefined), false);
+      const settings = await webSearchSettings(own);
+      assert.equal(settings.publicAllowed, false);
+      assert.equal(settings.providers.find(p => p.id === 'keenable')?.public, false);
+      await hooks.get('session_start')({}, ctx);
+      assert.ok(!active.includes('web_search'));
+      const stale = await tools.get('web_search').execute('stale', { query: 'must stay private' }, undefined, undefined, ctx);
+      assert.equal(stale.isError, true);
+      assert.equal(requests.length, count);
+    };
+    for (const raw of ['\uFEFF{"version":1,"apis":{"keenable":false}}', '{broken', '{"version":1,"apis":[]}', '{"version":2}']) {
+      writeFileSync(path, raw);
+      await assertNoPublic();
+    }
+    rmSync(path);
+    for (const keyed of [false, true]) {
+      if (keyed) process.env.KEENABLE_API_KEY = 'fake-private-key';
+      await commands.get('web-search-api').handler('keenable', { ...ctx, hasUI: true, ui: {
+        select: async (_label: string, options: string[]) => options.find(s => s.startsWith('Automatic')),
+        notify() {},
+      } });
+      assert.equal(JSON.parse(readFileSync(path, 'utf8')).apis.keenableKeyRequired, true);
+      if (keyed) {
+        await run();
+        assert.equal(requests.at(-1)?.url, 'https://api.keenable.ai/v1/search');
+        delete process.env.KEENABLE_API_KEY;
+      }
+      await assertNoPublic();
+      rmSync(path);
+    }
 
     // 2. Exa key configured -> stops using Keenable public endpoint and uses Exa.
     process.env.EXA_API_KEY = 'fake-exa-key';
@@ -366,14 +402,35 @@ test('Pi^n requires public opt-in and prefers configured dedicated search keys',
     await hooks.get('session_start')({}, ctx);
     assert.ok(!active.includes('web_search'));
 
-    // 7. Explicit keenablePublic: false in Pi^n extensions.json disables the public default.
+    // Removing the CLI override restores the default. A Settings opt-out survives
+    // a fresh settings read and adding/removing a private key.
     rmSync(join(own, 'better-web-search-settings.json'));
-    writeFileSync(join(own, 'extensions.json'), JSON.stringify({
-      overrides: { 'npm:pi-better-web-search': true },
-      webSearch: { keenablePublic: false },
-    }));
+    assert.notEqual((await run()).isError, true);
+    assert.equal(requests.at(-1)?.url, 'https://api.keenable.ai/v1/search/public');
+    await webSearchSettings(own, { action: 'public', value: false });
+    assert.equal((await webSearchSettings(own)).publicAllowed, false);
+    const beforeStaleCall = requests.length;
+    const stale = await tools.get('web_search').execute('stale', { query: 'another search' }, undefined, undefined, ctx);
+    assert.equal(stale.isError, true);
+    assert.equal(requests.length, beforeStaleCall, 'an already registered tool must respect the opt-out');
     await hooks.get('session_start')({}, ctx);
     assert.ok(!active.includes('web_search'));
+    process.env.KEENABLE_API_KEY = 'fake-private-key';
+    assert.notEqual((await run()).isError, true);
+    assert.equal(requests.at(-1)?.url, 'https://api.keenable.ai/v1/search');
+    delete process.env.KEENABLE_API_KEY;
+    await hooks.get('session_start')({}, ctx);
+    assert.ok(!active.includes('web_search'));
+
+    await webSearchSettings(own, { action: 'public', value: true });
+    assert.notEqual((await run()).isError, true);
+    assert.equal(requests.at(-1)?.url, 'https://api.keenable.ai/v1/search/public');
+
+    for (const invalid of ['{broken', '[]', '{"overrides":{},"webSearch":null}']) {
+      writeFileSync(join(own, 'extensions.json'), invalid);
+      await hooks.get('session_start')({}, ctx);
+      assert.ok(!active.includes('web_search'), 'an unreadable opt-out must not restore public access');
+    }
   } finally {
     globalThis.fetch = fetch;
     for (const [key, value] of Object.entries(before)) { if (value === undefined) delete process.env[key]; else process.env[key] = value; }
@@ -389,7 +446,6 @@ test('withPiNSearchPreferences does not leak synthetic keenable:true when unrela
   try {
     writeFileSync(join(directory, 'extensions.json'), JSON.stringify({
       overrides: { 'npm:pi-better-web-search': true },
-      webSearch: { keenablePublic: true },
     }));
     let persisted: any = { version: 1 };
     const upstream = {

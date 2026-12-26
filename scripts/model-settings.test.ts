@@ -117,6 +117,25 @@ test("model selectors order version numbers descending within alphabetical famil
   assert.deepEqual(versions.models.map(model => model.name), names, "sorting must not mutate the catalog");
 });
 
+test("role selectors show the provider and preview only a visible inherited Node model", () => {
+  const render = (config: Config, models = catalog) => renderToStaticMarkup(React.createElement(RoleModelSettings, {
+    config, setConfig: () => {}, catalog: models, busy: false,
+  }));
+  const markup = render(legacy);
+  assert.ok(markup.includes("<small>example</small>"));
+  assert.ok(markup.includes("<small>Ready Model</small>"));
+  assert.ok(markup.includes(t("已显示 {0} 个模型", 3)));
+
+  const changed = updateRoleModelConfig(legacy, "nodeAgent", { model: "example/plain" });
+  assert.ok(render(changed).includes("<small>Plain Model</small>"));
+  const explicit = updateRoleModelConfig(changed, "planner", { model: "example/default" });
+  assert.ok(!render(explicit).includes("<small>Plain Model</small>"));
+
+  const hidden = render(legacy, { ...catalog, hiddenModels: ["example/default"] });
+  assert.ok(!hidden.includes("Ready Model"));
+  assert.ok(hidden.includes(t("已显示 {0} 个模型", 2)));
+});
+
 test("role sections do not repeat agent names in field labels", () => {
   const markup = renderToStaticMarkup(React.createElement(RoleModelSettings, { config: legacy, setConfig: () => {}, catalog, busy: false }));
   assert.ok(markup.includes(`<span>${t("模型")}</span>`));

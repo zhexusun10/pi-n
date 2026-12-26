@@ -84,6 +84,7 @@
 - **五款插件默认启用** — `pi-trim` 精简系统提示词，`pi-simple-timeout` 和 `pi-continuity` 负责命令超时与中断续跑，`pi-better-web-search` 提供联网检索。使用 `/goal` 时，`pi-goal-rail` 会在模型首次声明完成后，驱动它按原始目标逐项复查。
 - **原生桌面端，开箱即用** — macOS / Windows 安装包内置 Rust 后端、Pi 和私有 Node.js `22.19.0`，并按需提供便携 Git。当前源码锁定 Pi `1.11.0`，已发布的安装包仍使用各自发布时的 Pi 版本。沿用 Pi 的 OAuth / API Key、`models.json`、MCP、Skills 与外部扩展。Linux 提供免编译浏览器发布包。
 - **[用 T3 Code 远程编程](docs/t3-code.md)** — Piⁿ 支持 **ACP v1 和 v2 预览版**，在运行 T3 Code 服务的电脑上接入 Piⁿ 后，就能从其他设备远程使用 **Direct** 和 **Compile**，无需保持 Piⁿ 工作台打开。
+- **[A2A 双向接入](docs/a2a.md#中文)** — 在 Direct、Planner 和图节点中用 `a2a` 工具调用已配置的 Agent，或单独启动带身份验证的 A2A 1.0 服务，让其他 Agent 调用 Piⁿ。Direct 会公开可用工具名并允许令牌持有人使用工具。默认关闭，在 **设置 → 集成** 打开「启用 A2A 接入」查看配置路径和启动命令。
 - **阅读时极度克制，审查时纤毫毕现** — 一键在“完整思维链 + 工具卡片 + 语法高亮内联 Diff”与“单行简约摘要”之间切换，配合停靠式原生终端、可翻阅图表堆叠与执行中随时打断引导。
 - **按需无摩擦扩展至 `n` 个 Pi（`Compile` 模式）** — 当任务能拆分为数据库、API、前端、Worker 与测试等独立工作流时，将其编译为 **确定性（Deterministic）Rust 执行图**——**No more lost in translation**，**No Supervisor in the Execution Loop**，以真实 Git 工作区交接状态。
 - **[Ambient Hook（实验性）](#ambient-hook-experimental)** — 让 Pi 这个 Coding Agent 也能像 **Ambient Agent** 一样工作：**在后台监听，由事件驱动。** 通过监听脚本接入你日常使用的工具，Pi 就能根据发生的变化，判断该做什么、值不值得打扰你。
@@ -120,7 +121,15 @@
 
 ### Code Mode
 
-模型可以用一段 JavaScript [串联多次工具调用](docs/user-guide.md#code-mode)。在 Direct 和 Planner 中，用 Steer 追加指令时，只有运行超过 500 毫秒的脚本才会转到后台。用 `/bg` 查看任务，或用 `/bg stop <id>` 停止指定任务。
+模型可以用一段 JavaScript [串联多次工具调用](docs/user-guide.md#code-mode)。
+
+我们在模型的执行轨迹中发现，即使提示词已经给出了某个工具的完整定义，模型有时仍会花好几轮调用 `api()` 搜索这个工具。原因在于 Pi 原生提示词中的 `Before first use`（首次使用前）有歧义，容易让模型误以为必须先搜索才能调用工具。Pi<sup>n</sup> 将其改为 `To discover tools`（需要查找工具时），明确已知工具可以直接调用。
+
+Pi 默认不支持在后台运行 Code Mode 脚本，Pi<sup>n</sup> 增加了这项功能。
+
+用 Steer 追加指令时，运行超过 500 毫秒还没结束的脚本会转到后台。模型无需等脚本结束就能处理新指令，带来类似 Codex 的实时插入体验。
+
+用 `/bg` 查看任务，或用 `/bg stop <id>` 停止指定任务。
 
 <p align="center">
   <picture>
@@ -205,7 +214,7 @@
 | **[`pi-continuity`](https://github.com/zhexusun10/pi-continuity)** | 默认启用 | 触及 output limit、流式中断或瞬时失败时直接报错，无法优雅断点续跑 | 通过 Pi 公共会话边界自动恢复输出截断、流式断连、冷却等待、额度轮询、空回复与工具调用尾挂，绝不注入伪造的 `"Continue"` 提示词。 |
 | **[`pi-goal-rail`](https://github.com/zhexusun10/pi-goal-rail)** | 默认启用 | 模型可能在验证结果之前就停下 | `/goal <任务>` 让模型在首次声明完成后，对照原始目标复查。默认连续确认两次或达到 6 轮时结束。作用于 Direct 和 Compile Planner。 |
 | **[`pi-simple-timeout`](https://github.com/zhexusun10/pi-timeout)** | 默认启用 | 模型漏写超时参数时，测试或命令行可能无限挂起卡死整个任务 | 前台 `bash` 命令默认 **120 秒**超时。`/timeout` 修改当前会话的超时和新会话的默认值，其他已有会话保持不变。未激活 Code Mode 时，Direct 和 Planner 支持后台 Bash 任务。用 `/bg` 查看、`/bg stop <id>` 停止，`/bg on` 和 `/bg off` 设置新会话的默认值。 |
-| **[`pi-better-web-search`](https://github.com/zhexusun10/pi-better-web-search)** | 默认启用 | 出厂不带 `web_search`，无法检索最新文档、规范与报错信息 | 统一的 `web_search` 与网页抓取工具，支持 **Parallel、Octen、Keenable、Exa、Perplexity、DeepSeek**；Parallel 和 Octen 使用独立 schema 且不跨源回退，其他路由支持自动回退。在**设置 → 扩展 → pi-better-web-search → 配置**中管理 Key、为搜索与抓取选择同一个首选服务商，或在 Keenable 行授权使用免费公共端点。 |
+| **[`pi-better-web-search`](https://github.com/zhexusun10/pi-better-web-search)** | 默认启用 | 出厂不带 `web_search`，无法检索最新文档、规范与报错信息 | 统一的 `web_search` 与网页抓取工具，支持 **Parallel、Octen、Keenable、Exa、Perplexity、DeepSeek**；Parallel 和 Octen 使用独立 schema 且不跨源回退，其他路由支持自动回退。Keenable 免费公共端点默认开启，发送到该端点的搜索词和网址可能公开。可在**设置 → 扩展 → pi-better-web-search → 配置**的 Keenable 行关闭，也可在此管理 Key、为搜索与抓取选择同一个首选服务商。 |
 | **`pi-n-fast`** | 默认不挂载 | 按会话切换 OpenAI 加速档位 | 对支持加速的 OpenAI 模型（含 Codex 接入），点击模型名左侧的闪电切换 Fast，或用 `/fast`、`/ultra` 切换服务档位。选择「全局」后，新会话默认开启 Fast。 |
 
 > **完整兼容 Pi 生态：** 自动发现 `~/.pi/agent` 外部扩展（Settings 中按需启用），支持 Pi 内置 **MCP** 客户端（在 `mcp.json` 或 `.pi/mcp.json` 配置后通过 `/mcp` 管理），加载工作区与全局 **Skills**（`/skill:...`），并与 `~/.pi/agent/models.json` 保持同步。

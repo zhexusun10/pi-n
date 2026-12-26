@@ -204,26 +204,12 @@ fn validate_continuation<'a>(
             _ => false,
         })
         .ok_or("The failed Planner turn is not recorded")?;
-    if state.events[failure + 1..].iter().any(changes_graph) {
+    if state.events[failure + 1..].iter().any(Event::changes_graph) {
         return Err(ApiError::conflict(
             "The graph changed after this Planner turn; its draft can no longer be resumed safely",
         ));
     }
     Ok(&state.events[failure].kind)
-}
-
-pub(super) fn changes_graph(event: &Event) -> bool {
-    matches!(
-        event.kind,
-        EventKind::Created { .. }
-            | EventKind::GraphRevised { .. }
-            | EventKind::ManualGraphRevised { .. }
-            | EventKind::NodeTaskUpdated { .. }
-            // Editing the opening turn rewrites the node task or original goal.
-            | EventKind::ConversationEdited { first_turn: true, .. }
-            | EventKind::PlannerConversationEdited { first_turn: true, .. }
-            | EventKind::DraftEdited { .. }
-    )
 }
 
 fn retained_draft(

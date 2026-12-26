@@ -1501,6 +1501,10 @@
   overflow: hidden;
 }
 
+.settings-reveal { display: grid; grid-template-columns: minmax(0, 1fr); }
+.settings-reveal-clip { min-height: 0; overflow: hidden; }
+.settings-reveal-clip > .settings-toggle-row:first-child { border-top: var(--border-width) solid var(--border-subtle); }
+
 .acp-settings .settings-card-title > button { margin-left: auto; }
 .acp-settings .acp-note,
 .acp-settings .acp-usage { margin-top: 10px; }
@@ -1533,64 +1537,68 @@
 }
 
 .role-model-settings {
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
+  container-type: inline-size;
+}
+
+.role-model-note,
+.role-model-footer {
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--text-secondary);
+  padding: 10px 16px;
 }
 
 .role-model-note {
   margin: 0;
-  padding: 10px 14px;
-  border-radius: 11px;
-  border: var(--border-width) solid var(--border-default);
-  background: var(--bg-surface);
-  font-size: 12px;
-  line-height: 1.5;
-  color: var(--text-secondary);
+  border-bottom: var(--border-width) solid var(--border-default);
 }
 
 .role-model-group {
   min-width: 0;
-  background: var(--bg-surface);
-  border: var(--border-width) solid var(--border-default);
-  border-radius: 13px;
-  padding: 14px 16px;
+  padding: 14px 16px 16px;
 }
 
-.role-model-group + .role-model-group {
-  padding-top: 14px;
+.role-model-group + .role-model-group,
+.role-model-footer {
   border-top: var(--border-width) solid var(--border-default);
 }
 
-.role-model-group h5 {
-  margin: 0 0 3px;
+.role-model-heading {
+  display: flex;
+  align-items: baseline;
+  gap: 3px 10px;
+  margin-bottom: 10px;
+}
+
+.role-model-heading h5 {
+  margin: 0;
   font-size: 13px;
-  font-weight: 600;
-  letter-spacing: -0.01em;
+  font-weight: var(--font-weight-semibold);
   line-height: 1.4;
   color: var(--text-primary);
 }
 
-.role-model-group p {
-  margin: 0 0 12px;
+.role-model-heading p {
+  margin: 0;
   font-size: 12px;
   line-height: 1.5;
   color: var(--text-secondary);
 }
 
 .role-model-group .form-grid {
-  grid-template-columns: minmax(0, 2fr) minmax(130px, 1fr);
-  gap: 10px;
+  grid-template-columns: minmax(0, 1fr) minmax(138px, 29%);
+  gap: 12px;
   margin-bottom: 0;
 }
 
 .role-model-group .form-field {
   min-width: 0;
+  gap: 5px;
 }
 
 .role-model-settings .form-field > span {
   font-size: 11.5px;
-  font-weight: 500;
+  font-weight: var(--font-weight-medium);
   color: var(--text-secondary);
 }
 
@@ -1598,36 +1606,68 @@
   height: 36px;
 }
 
-.role-model-effective,
-.role-model-warning {
-  display: block;
-  margin-top: 8px;
-  font-size: 12px;
-  overflow-wrap: anywhere;
-}
-
-.role-model-effective {
+.role-model-settings .settings-select small {
+  max-width: 44%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 11.5px;
+  font-weight: var(--font-weight-regular);
   color: var(--text-secondary);
 }
 
 .role-model-warning {
+  display: block;
+  margin-top: 8px;
+  font-size: 12px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
   color: var(--status-warning-text);
 }
 
-.role-model-settings > .scoped-models-button {
-  align-self: flex-start;
-  margin-top: 2px;
-  height: 32px;
-  min-height: 32px;
-  padding: 0 13px;
-  border-radius: 9px;
-  font-size: 12px;
-  background: var(--bg-canvas);
+.role-model-footer {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 12px;
+  font-variant-numeric: tabular-nums;
 }
 
-@media (max-width: 600px) {
+.role-model-footer .scoped-models-button {
+  margin-left: auto;
+  min-height: 30px;
+  padding: 5px 11px;
+  border-radius: 8px;
+  font-size: 12px;
+}
+
+@container (max-width: 480px) {
+  .role-model-heading {
+    flex-direction: column;
+  }
+
   .role-model-group .form-grid {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
+    gap: 10px;
+  }
+}
+
+@container (max-width: 360px) {
+  .role-model-settings .settings-select:has(> small) {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    row-gap: 2px;
+    height: auto;
+    padding-block: 7px;
+  }
+
+  .role-model-settings .settings-select small {
+    max-width: none;
+  }
+
+  .role-model-settings .settings-select:has(> small) > svg {
+    grid-column: 2;
+    grid-row: 1 / 3;
   }
 }
 

@@ -232,30 +232,17 @@ export function installPiRuntimeResolver({ installationRoot = root } = {}) {
     piRoot,
     aliases,
     aliasCache: new Map(),
-    bashLogWriters: new Set([
-      "pi/packages/coding-agent/src/utils/output-files.ts",
-      "node_modules/pi-simple-timeout/lib/background.ts",
-      "node_modules/pi-simple-timeout/lib/bash-output.ts",
-    ].map(path => pathToFileURL(join(installationRoot, path)).href)),
+    piOutputWriter: pathToFileURL(join(piRoot, "packages/coding-agent/src/utils/output-files.ts")).href,
     bashOutputPath: pathToFileURL(join(installationRoot, "engine/bash-output-path.mjs")).href,
   };
   const shouldRegister = !activeResolverState;
   activeResolverState = state;
   if (!shouldRegister) return;
   registerHooks({
-    // Node 22 treats require("node:path") as a builtin even after a redirect
-    // unless a load hook returns the adapter's module format. Jiti uses require
-    // for the bundled Bash log writers.
-    load(url, context, nextLoad) {
-      if (context.format === "builtin" && url === activeResolverState?.bashOutputPath) {
-        return nextLoad(url, { ...context, format: "module" });
-      }
-      return nextLoad(url, context);
-    },
     resolve(specifier, context, nextResolve) {
       const current = activeResolverState;
       if (!current) return nextResolve(specifier, context);
-      if (specifier === "node:path" && current.bashLogWriters.has(context.parentURL)) {
+      if (specifier === "node:path" && context.parentURL === current.piOutputWriter) {
         return { url: current.bashOutputPath, shortCircuit: true };
       }
       if (specifier.startsWith("@earendil-works/")) {

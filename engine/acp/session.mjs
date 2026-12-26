@@ -27,6 +27,12 @@ export class Session {
     this.client = client;
   }
 
+  // A different transport can reuse the turn lifecycle without enabling ACP
+  // or inheriting ACP's project trust, idle pool or tool permissions.
+  settings() {
+    return enabledSettings();
+  }
+
   update(update) {
     return this.client.notify('session/update', { sessionId: this.id, update });
   }
@@ -84,16 +90,19 @@ export class Session {
 
   commands(commands) {
     this.skills.clear();
-    // Reserved commands must never resolve to a prompt template when the
-    // corresponding extension is missing.
-    const available = commands.filter(({ name, source }) => !((name === 'timeout' || name === 'bg') && source === 'prompt'));
-    return available.map(({ name, description, source }) => {
+    const available = new Map();
+    for (let { name, description, source } of commands) {
+      // Pi can discover templates with spaces or names already taken by
+      // extensions. ACP command names must be unique, single tokens.
+      if (!name || /\s/.test(name)) continue;
+      if (source === 'prompt' && (name === 'timeout' || name === 'bg')) continue;
       if (source === 'skill' && name.startsWith('skill:')) {
         this.skills.add(name.slice(6));
         name = `$${name.slice(6)}`;
       }
-      return { name, description: description || name };
-    });
+      if (!available.has(name)) available.set(name, { name, description: description || name });
+    }
+    return [...available.values()];
   }
 
   async publishCommands(commands) {
@@ -103,7 +112,7 @@ export class Session {
 
   // Opening a picker or replaying a thread is metadata work, not a turn.
   async setup(transcript) {
-    const trusted = this.options.trusted || enabledSettings().trustProject;
+    const trusted = this.options.trusted || this.settings().trustProject;
     const { models, availableModels, commands, initial, thinking } = await discover(this.cwd, trusted);
     this.models = models;
     this.modelOptions = availableModels.map(({ modelId, name }) => ({ value: modelId, name }));
@@ -152,21 +161,21 @@ export class Session {
         if (value === 'compile') void this.release()?.catch(() => {});
         if (!initial) void this.publishCommands(value === 'compile' ? [] : this.directCommands).catch(() => {});
       }
-    } else if (configId === 'thinking' && this.model.levels.includes(value)) this.thinking = value;
+    } else if (configId === 'thinking' && this.hasThinking && this.model.levels.includes(value)) this.thinking = value;
     else throw invalid('Unknown Piⁿ configuration option or value');
     return { configOptions: this.config() };
   }
 
   async acquire(turn, localCommand) {
     await this.closing;
-    const settings = enabledSettings();
+    const settings = this.settings();
     const trusted = this.options.trusted || settings.trustProject;
     if (this.rpc && (this.rpc.error || this.trusted !== trusted || !this.lease.wake(settings.maxWorkers))) await this.release();
     turn.cancellation.signal.throwIfAborted();
     const starting = !this.rpc;
     if (starting) {
       if (this.options.file && !existsSync(this.options.file)) throw RequestError.sessionNotFound(this.id);
-      this.lease = await claimWorker(settings.maxWorkers);
+      this.lease = await claimWorker(settings.maxWorkers, settings.workerDirectory);
       this.trusted = trusted;
       this.policyReady = false;
       if (turn.cancellation.signal.aborted) {
@@ -213,7 +222,7 @@ export class Session {
     await this.closing;
     const signal = turn.cancellation.signal;
     signal.throwIfAborted();
-    enabledSettings();
+    this.settings();
     // The client grants one turn, not individual node tools. Supervised can
     // decline before Planner starts; graph approval itself belongs to Runtime.
     const allowed = await this.permission({ toolCallId: randomUUID(), kind: 'execute', name: 'compile',
@@ -222,8 +231,8 @@ export class Session {
     if (!allowed) return { stopReason: 'cancelled' };
     const { runCompile } = await import('./compile.mjs');
     signal.throwIfAborted();
-    const settings = enabledSettings();
-    const lease = await claimWorker(settings.maxWorkers);
+    const settings = this.settings();
+    const lease = await claimWorker(settings.maxWorkers, settings.workerDirectory);
     if (signal.aborted) {
       lease.release();
       signal.throwIfAborted();
@@ -258,7 +267,11 @@ export class Session {
       const localCommand = /^\/(timeout|bg)(?:\s|$)/.exec(input.message)?.[1];
       if (this.mode === 'compile') {
         if (localCommand) throw invalid(`/${localCommand} is only available in ACP Direct mode.`);
-        return await this.compile(input, turn);
+        // A resource URI or embedded file can flatten to the same message.
+        // Only an explicit, standalone text command authorizes write-back.
+        const retryPublication = prompt.length === 1 && prompt[0].type === 'text'
+          && prompt[0].text.trim() === '/retry-publication';
+        return await this.compile({ ...input, retryPublication }, turn);
       }
       const rpc = await this.acquire(turn, localCommand);
       turn.cancellation.signal.throwIfAborted();
@@ -282,11 +295,13 @@ export class Session {
     } finally {
       clearTimeout(turn.waitNotice);
       signal?.removeEventListener('abort', cancel);
+      // A worker can exit on close without sending turn_end or agent_settled.
+      for (const update of turn.finishCalls()) await this.update(update).catch(() => {});
       if (this.sessionFile && existsSync(this.sessionFile)) this.options.file = this.sessionFile;
       this.turn = undefined;
       this.idleSince = Date.now();
       let settings;
-      try { settings = enabledSettings(); } catch { /* Disabled mid-turn. */ }
+      try { settings = this.settings(); } catch { /* Disabled mid-turn. */ }
       if (this.rpc && !this.rpc.error && this.policyReady && settings?.idleMinutes && !this.closed) {
         const lease = this.lease;
         lease.park(() => { if (this.lease === lease && !this.turn) void this.release()?.catch(() => {}); });

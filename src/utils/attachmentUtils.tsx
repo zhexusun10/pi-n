@@ -1,6 +1,6 @@
 import { FileCode, FileText, File } from "lucide-react";
 import type { FileAttachment, ImageAttachment } from "../types";
-import { findManagedAttachmentMentions, hasManagedAttachmentReference, stripManagedAttachmentMentions } from "./attachmentPath";
+import { extractLeadingAttachmentPrefix, findManagedAttachmentMentions, hasManagedAttachmentReference, stripManagedAttachmentMentions } from "./attachmentPath";
 
 export function formatFileSize(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
@@ -69,23 +69,22 @@ export interface ParsedMessageAttachments {
   images: ImageAttachment[];
 }
 
-/**
- * Parses out <file name="...">...</file> XML tags
- * and bracketed file references so the chat bubble never dumps raw file contents,
- * while extracting attachment metadata to render an attachment badge card.
- */
+/** Display projection only. Recognize managed paths anywhere (including
+ * batched user messages), but legacy XML only in the attachment envelope.
+ * Neither Markdown filenames nor ordinary paths establish attachment identity. */
 export function parseMessageAttachmentsAndText(
   rawText: string,
   existingFiles?: FileAttachment[],
   existingImages?: ImageAttachment[]
 ): ParsedMessageAttachments {
-  let cleanText = rawText || "";
+  const prefix = extractLeadingAttachmentPrefix(rawText);
+  let cleanText = stripManagedAttachmentMentions(rawText.slice(prefix.length));
   const attachments: FileAttachment[] = existingFiles ? [...existingFiles] : [];
   const images: ImageAttachment[] = existingImages ? [...existingImages] : [];
 
   // Managed external attachment mentions (`@<data_root>/attachment-inputs/...`)
-  if (hasManagedAttachmentReference(cleanText)) {
-    for (const mention of findManagedAttachmentMentions(cleanText)) {
+  if (hasManagedAttachmentReference(rawText)) {
+    for (const mention of findManagedAttachmentMentions(rawText)) {
       const fileName = mention.name;
       const isImage = IMAGE_FILE_EXT.test(fileName);
       if (!attachments.some((a) => a.name === fileName || a.name === mention.path)) {
@@ -95,14 +94,13 @@ export function parseMessageAttachmentsAndText(
         });
       }
     }
-    cleanText = stripManagedAttachmentMentions(cleanText);
   }
 
   let match: RegExpExecArray | null;
   // XML tags: <file name="...">content</file> or <file name="..."></file>
-  if (cleanText.includes("<file name=")) {
+  if (prefix.includes("<file name=")) {
     const fileTagRegex = /<file name="([^"]+)">([\s\S]*?)<\/file>\s*/g;
-    while ((match = fileTagRegex.exec(cleanText)) !== null) {
+    while ((match = fileTagRegex.exec(prefix)) !== null) {
       const fullName = match[1].trim();
       const fileName = fullName.split(/[/\\]/).pop() || fullName;
       const content = match[2];
@@ -116,31 +114,14 @@ export function parseMessageAttachmentsAndText(
         });
       }
     }
-    cleanText = cleanText.replace(fileTagRegex, "");
   }
 
-  if (cleanText.includes("[")) {
-    // Bracketed labels: [附件: filename] or [Attachment: filename]
-    const bracketRegex = /\s*\[(?:附件|图片|Attachment):\s*([^\]]+)\]/gi;
-    while ((match = bracketRegex.exec(cleanText)) !== null) {
-      const fullName = match[1].trim();
-      const fileName = fullName.split(/[/\\]/).pop() || fullName;
-      if (!attachments.some((a) => a.name === fileName || a.name === fullName)) {
-        attachments.push({ name: fileName, type: "file" });
-      }
-    }
-    cleanText = cleanText.replace(bracketRegex, "");
-
-    // Filename brackets like [name.ext] at the end or inline
-    const filenameBracketRegex = /\s*\[([a-zA-Z0-9_\-. ]+\.(?:docx\.md|md|py|txt|json|ts|tsx|js|jsx|pdf|csv|log|png|jpe?g|gif|webp))\]/gi;
-    while ((match = filenameBracketRegex.exec(cleanText)) !== null) {
-      const fullName = match[1].trim();
-      const fileName = fullName.split(/[/\\]/).pop() || fullName;
-      if (!attachments.some((a) => a.name === fileName || a.name === fullName)) {
-        attachments.push({ name: fileName, type: "file" });
-      }
-    }
-    cleanText = cleanText.replace(filenameBracketRegex, "");
+  // Old clients appended explicit labels to messages carrying metadata.
+  // A bracketed filename alone is not evidence of an attachment.
+  if (existingFiles?.length || existingImages?.length) {
+    const names = new Set([...attachments, ...images].map(item => item.name));
+    cleanText = cleanText.replace(/\[(?:附件|图片|Attachment):\s*([^\]]+)\]$/i,
+      (label, name: string) => names.has(name.trim()) ? "" : label);
   }
 
   const filteredAttachments = images.length > 0

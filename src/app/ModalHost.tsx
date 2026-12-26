@@ -6,6 +6,7 @@ import type { ConversationIndex } from "../features/conversation/conversationInd
 import type { RunSnapshotStore } from "../services/runSnapshotStore";
 import type { ConfirmModalState } from "../components/modals/ConfirmModal";
 import type { Config } from "../types";
+import { editableGraphDraft } from "../services/snapshotOrdering";
 import { graphWorkState } from "../lib/runPhase";
 import { workspaceKey } from "../services/workspaceConversations";
 
@@ -87,7 +88,7 @@ export const ModalHost = memo(function ModalHost({
         )}
         {modal === "editor" && state && (
           <EditorModal key={`editor-modal-${state.runId || currentRepoPath}`} isOpen onClose={close}
-            initialGraph={state.graph} busy={busy} active={graphWorkState(state).active}
+            initialGraph={state.graph} draft={editableGraphDraft(state)} busy={busy} active={graphWorkState(state).active}
             onSave={onSaveGraph} onError={setError} />
         )}
         {modal === "approval" && state && (

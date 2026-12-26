@@ -238,13 +238,324 @@ mod turn_lifecycle {
     }
 
     #[test]
+    fn graph_editor_rejects_a_stale_or_unversioned_save_but_ignores_renames() {
+        let (_temp, service, run, draft) = private_draft();
+        let mut request = serde_json::json!({
+            "runId": run, "graph": draft.graph, "config": draft.config,
+        });
+        let save = |body: &serde_json::Value| dispatch(&service, "save_graph", body.clone());
+        assert!(save(&request).is_err());
+        request["draftSequence"] = draft.events.last().unwrap().sequence.into();
+        service
+            .runtime
+            .lock()
+            .unwrap()
+            .emit(EventKind::ConversationRenamed {
+                title: "renamed".into(),
+            })
+            .unwrap();
+        let saved = save(&request).unwrap();
+        request["draftSequence"] =
+            saved["events"].as_array().unwrap().last().unwrap()["sequence"].clone();
+        let node = &draft.graph.nodes[0];
+        let current = update_unstarted_node_task(
+            run.clone(),
+            node.id.clone(),
+            node.task.clone(),
+            "new task".into(),
+            &service,
+        )
+        .unwrap();
+        assert_eq!(save(&request).unwrap_err().code, ErrorCode::Conflict);
+        let replay = service.runtime.lock().unwrap().store.load(&run).unwrap();
+        assert_eq!(replay.graph, current.graph);
+    }
+
+    #[test]
+    fn graph_decisions_check_the_displayed_draft_before_approve_or_reject() {
+        let (_temp, service, run, first) = private_draft();
+        let decide = |action: &str, cursor: i64| {
+            let request = serde_json::from_value(serde_json::json!({
+                "runId": run, "action": action, "draftSequence": cursor,
+            }))
+            .unwrap();
+            dispatch_control(request, &service)
+        };
+        let edited = update_unstarted_node_task(
+            run.clone(),
+            "task".into(),
+            "original task".into(),
+            "edited task".into(),
+            &service,
+        )
+        .unwrap();
+        let seen = edited.approval_sequence().unwrap();
+        let mut runtime = service.runtime.lock().unwrap();
+        runtime
+            .emit(EventKind::ConversationRenamed {
+                title: "renamed".into(),
+            })
+            .unwrap();
+        let last = runtime.state.events.last().unwrap().sequence;
+        drop(runtime);
+        for action in ["reject", "approve"] {
+            for stale in [first.approval_sequence().unwrap(), last + 1] {
+                let error =
+                    decide(action, stale).expect_err("a different draft must not be decided");
+                assert_eq!(error.code, ErrorCode::Conflict);
+                let state = service.runtime.lock().unwrap().store.load(&run).unwrap();
+                assert_eq!(state.phase, "awaiting_approval");
+                assert_eq!(state.events.last().unwrap().sequence, last);
+            }
+        }
+        // A rename after the click does not replace the plan.
+        assert_eq!(decide("reject", seen).unwrap().phase, "rejected");
+        // A concurrent decision closes the proposal just like an edit replaces it.
+        for action in ["approve", "reject"] {
+            assert_eq!(decide(action, seen).unwrap_err().code, ErrorCode::Conflict);
+        }
+    }
+
+    #[test]
+    fn versioned_controls_must_address_their_own_run_and_action() {
+        let (_temp, service, run) = draft();
+        service.driving.store(true, Ordering::SeqCst);
+        let seen = service
+            .runtime
+            .lock()
+            .unwrap()
+            .state
+            .approval_sequence()
+            .unwrap();
+        for body in [
+            serde_json::json!({"action":"reject", "draftSequence":seen}),
+            serde_json::json!({"action":"approve", "runId":run, "recoverySequence":seen}),
+            serde_json::json!({"action":"resume", "runId":run, "draftSequence":seen}),
+            serde_json::json!({"action":"stop", "runId":run, "recoverySequence":seen}),
+            serde_json::json!({"action":"reject", "runId":run, "draftSequence":seen, "recoverySequence":seen}),
+        ] {
+            if body["runId"].is_null() {
+                let routed = api_service(&service, "control", &body);
+                assert_eq!(
+                    routed.err().map(|e| e.code),
+                    Some(ErrorCode::InvalidRequest)
+                );
+            }
+            let result = dispatch(&service, "control", body.clone());
+            assert_eq!(
+                result.err().map(|e| e.code),
+                Some(ErrorCode::InvalidRequest),
+                "{body}"
+            );
+        }
+        assert_eq!(
+            service.runtime.lock().unwrap().state.phase,
+            "awaiting_approval"
+        );
+    }
+
+    fn recovery_command(
+        service: &Arc<Service>,
+        run: &str,
+        action: &str,
+        seen: i64,
+    ) -> ApiResult<Snapshot> {
+        let request = serde_json::from_value(serde_json::json!({
+            "runId": run, "action": action, "recoverySequence": seen,
+            "node": (action == "resume_node").then_some("task"),
+        }))
+        .unwrap();
+        dispatch_control(request, service)
+    }
+
+    fn recovery_pair() -> (tempfile::TempDir, Arc<Service>, String) {
+        let (temp, service, run) = approved();
+        // Keep ownership of dispatch in the test while issuing real commands.
+        service.driving.store(true, Ordering::SeqCst);
+        let mut runtime = service.runtime.lock().unwrap();
+        let mut graph = runtime.state.graph.clone();
+        graph.nodes.push(Node {
+            id: "peer".into(),
+            task: "independent work".into(),
+            isolated_workspace: Some(false),
+        });
+        runtime
+            .revise_graph(graph, PlanningSummary::default())
+            .unwrap();
+        drop(runtime);
+        (temp, service, run)
+    }
+
+    #[test]
+    fn graph_recovery_cannot_retry_a_different_failure() {
+        let (_temp, service, run) = recovery_pair();
+        let mut runtime = service.runtime.lock().unwrap();
+        let first = runtime.jobs().unwrap().remove(0);
+        assert_eq!(first.execution.node, "task");
+        runtime
+            .finish(&first.execution, Err("first failure".into()))
+            .unwrap();
+        let first_seen = runtime.state.events.last().unwrap().sequence;
+        runtime.resume_node("task").unwrap();
+        let second = runtime.jobs().unwrap().remove(0);
+        runtime
+            .finish(&second.execution, Err("second failure".into()))
+            .unwrap();
+        let second_seen = runtime.state.events.last().unwrap().sequence;
+        drop(runtime);
+        for action in ["resume_node", "resume"] {
+            let error = recovery_command(&service, &run, action, first_seen)
+                .expect_err("retry belongs to the first failure");
+            assert_eq!(error.code, ErrorCode::Conflict);
+        }
+        let mut runtime = service.runtime.lock().unwrap();
+        assert_eq!(runtime.state.events.last().unwrap().sequence, second_seen);
+        let peer = runtime.jobs().unwrap().remove(0);
+        assert_eq!(peer.execution.node, "peer");
+        runtime
+            .finish(&peer.execution, Err("peer failed".into()))
+            .unwrap();
+        drop(runtime);
+        // Another branch's failure changes the Run-wide retry, not this node's.
+        let error = recovery_command(&service, &run, "resume", second_seen).unwrap_err();
+        assert_eq!(error.code, ErrorCode::Conflict);
+        // Never silently turn an explicitly addressed recovery into a Run-wide one.
+        let latest = service
+            .runtime
+            .lock()
+            .unwrap()
+            .state
+            .events
+            .last()
+            .unwrap()
+            .sequence;
+        let malformed = dispatch(
+            &service,
+            "control",
+            serde_json::json!({
+                "action": "resume", "runId": run, "node": "task", "recoverySequence": latest,
+            }),
+        );
+        assert_eq!(
+            malformed.err().map(|e| e.code),
+            Some(ErrorCode::InvalidRequest)
+        );
+        let snapshot = recovery_command(&service, &run, "resume_node", second_seen).unwrap();
+        assert_eq!(snapshot.nodes["peer"].status, "failed");
+    }
+
+    #[test]
+    fn graph_resume_cannot_expand_to_other_failures_after_the_interrupted_turn_is_replaced() {
+        let (_temp, service, run) = recovery_pair();
+        let mut runtime = service.runtime.lock().unwrap();
+        let task = runtime.jobs().unwrap().remove(0);
+        runtime.request_execution_stop(Some("task")).unwrap();
+        runtime
+            .finish(&task.execution, Err("paused".into()))
+            .unwrap();
+        let peer = runtime.jobs().unwrap().remove(0);
+        assert_eq!(peer.execution.node, "peer");
+        runtime
+            .finish(&peer.execution, Err("provider failure".into()))
+            .unwrap();
+        assert!(runtime.jobs().unwrap().is_empty());
+        assert!(runtime.state.can_resume_interrupted());
+        let seen = runtime.state.events.last().unwrap().sequence;
+
+        // Another client finishes the interrupted branch by sending a message,
+        // not by issuing a Resume. Both snapshots offer the same Continue button.
+        runtime.intervene("task", "finish this instead").unwrap();
+        let replacement = runtime.jobs().unwrap().remove(0);
+        assert_eq!(replacement.execution.node, "task");
+        runtime
+            .finish(&replacement.execution, Ok((String::new(), "done".into())))
+            .unwrap();
+        assert!(runtime.jobs().unwrap().is_empty());
+        assert!(runtime.state.can_resume());
+        assert!(!runtime.state.can_resume_interrupted());
+        let now = runtime.state.events.last().unwrap().sequence;
+        drop(runtime);
+
+        let stale = recovery_command(&service, &run, "resume", seen);
+        assert_eq!(stale.err().map(|e| e.code), Some(ErrorCode::Conflict));
+        let replay = service.runtime.lock().unwrap().store.load(&run).unwrap();
+        assert_eq!(replay.nodes["peer"].status, "failed");
+        assert_eq!(replay.events.last().unwrap().sequence, now);
+        recovery_command(&service, &run, "resume", now).unwrap();
+    }
+
+    #[test]
+    fn direct_retry_cannot_unpause_a_replacement_message() {
+        let (_temp, service, run) = draft();
+        service.driving.store(true, Ordering::SeqCst);
+        let mut runtime = service.runtime.lock().unwrap();
+        runtime.set_route("serial").unwrap();
+        runtime.approve().unwrap();
+        let task = runtime.jobs().unwrap().remove(0);
+        runtime.pause(true).unwrap();
+        runtime.request_execution_stop(None).unwrap();
+        runtime
+            .finish(&task.execution, Err("paused".into()))
+            .unwrap();
+        assert!(runtime.state.can_resume_node("task"));
+        let seen = runtime.state.events.last().unwrap().sequence;
+        runtime.intervene("task", "new instruction").unwrap();
+        assert!(runtime.state.paused_direct_task());
+        drop(runtime);
+
+        let stale = recovery_command(&service, &run, "resume_node", seen);
+        assert_eq!(stale.err().map(|e| e.code), Some(ErrorCode::Conflict));
+        // The message's own resume has different authority from the old retry.
+        let resumed = recovery_command(&service, &run, "resume_after_intervention", seen).unwrap();
+        assert!(!resumed.paused);
+        assert_eq!(resumed.nodes["task"].pending_messages.len(), 1);
+    }
+
+    #[test]
+    fn graph_recovery_cannot_release_a_newer_pause_after_an_intervention() {
+        let (_temp, service, run) = approved();
+        service.driving.store(true, Ordering::SeqCst);
+        let mut runtime = service.runtime.lock().unwrap();
+        let job = runtime.jobs().unwrap().remove(0);
+        runtime
+            .finish(&job.execution, Err("provider failure".into()))
+            .unwrap();
+        runtime.pause(true).unwrap();
+        let sent = runtime.state.events.last().unwrap().sequence;
+        runtime.intervene("task", "keep this instruction").unwrap();
+        runtime.pause(true).unwrap();
+        let paused = runtime.state.events.last().unwrap().sequence;
+        drop(runtime);
+        for action in ["resume_after_intervention", "resume"] {
+            let error = recovery_command(&service, &run, action, sent)
+                .expect_err("a later Pause belongs to the user");
+            assert_eq!(error.code, ErrorCode::Conflict);
+        }
+        let mut runtime = service.runtime.lock().unwrap();
+        let saved = runtime.store.load(&run).unwrap();
+        assert!(saved.paused);
+        assert_eq!(saved.nodes["task"].pending_messages.len(), 1);
+        runtime
+            .emit(EventKind::ConversationRenamed {
+                title: "renamed".into(),
+            })
+            .unwrap();
+        drop(runtime);
+        assert!(
+            !recovery_command(&service, &run, "resume_after_intervention", paused)
+                .unwrap()
+                .paused
+        );
+    }
+
+    #[test]
     fn compile_audit_approve_edits_before_admission() {
         let (_temp, service, run, reviewed) = private_draft();
         // A second client can edit the draft while the browser checks the repository.
         let approve = |snapshot: &Snapshot| {
             let request = serde_json::from_value(serde_json::json!({
                 "runId": run, "action": "approve",
-                "draftSequence": snapshot.events.last().unwrap().sequence,
+                "draftSequence": crate::snapshot_view::snapshot_metadata(snapshot).unwrap()["approvalSequence"],
             }))
             .unwrap();
             dispatch_control(request, &service)
@@ -256,7 +567,7 @@ mod turn_lifecycle {
             None,
             replacement,
             reviewed.config.clone().unwrap(),
-            Some(run.clone()),
+            Some((run.clone(), reviewed.events.last().unwrap().sequence)),
             &service,
         )
         .unwrap();
@@ -424,6 +735,28 @@ mod turn_lifecycle {
     }
 
     #[test]
+    fn planning_storage_failure_before_admission_reports_a_definite_refusal() {
+        let temp = tempfile::tempdir().unwrap();
+        let repository = crate::fixture::repository(temp.path()).unwrap();
+        let root = temp.path().join("runtime");
+        let service = service(&root);
+        // A file in place of the planning directory reliably fails create_dir_all
+        // on every platform, even with elevated permissions.
+        let planning = root.join("planning");
+        if planning.is_dir() {
+            std::fs::remove_dir(&planning).unwrap();
+        }
+        std::fs::write(planning, "not a directory").unwrap();
+        let (error, summary) = plan_goal_internal_with_started(
+            "Keep this draft".into(), config(&repository), Some("serial"), None, None,
+            &service, false, |_| panic!("should not admit"), |_| {}, |_| {},
+        ).unwrap_err();
+        assert_eq!(error.code, ErrorCode::PlanningNotAdmitted);
+        assert_eq!(error.code.status(), 500);
+        assert!(summary.is_none());
+    }
+
+    #[test]
     fn direct_stop_at_run_started_keeps_the_undispatched_opening() {
         let temp = tempfile::tempdir().unwrap();
         let repository = crate::fixture::repository(temp.path()).unwrap();
@@ -444,7 +777,10 @@ mod turn_lifecycle {
             &service,
             false,
             |id| {
-                command(&service, id, "stop");
+                let request = serde_json::from_value(serde_json::json!({
+                    "action": "stop", "runId": id, "directStartIndex": 0,
+                })).unwrap();
+                dispatch_control(request, &service).unwrap();
                 command(&service, id, "stop");
             },
             |_| {},
@@ -500,6 +836,68 @@ mod turn_lifecycle {
         let settled = command(&service, &run, "stop");
         assert_eq!(settled.phase, "completed");
         assert!(!settled.paused && !settled.stop_requested);
+    }
+
+    #[test]
+    fn direct_stop_before_dispatch_can_only_claim_the_observed_slot() {
+        let (_temp, service, run) = draft();
+        let stop = |index: usize, seen: i64| {
+            let request = serde_json::from_value(serde_json::json!({
+                "action": "stop", "runId": run, "directStartIndex": index, "directStartSequence": seen,
+            })).unwrap();
+            dispatch_control(request, &service)
+        };
+        assert!(stop(0, 0).is_err(), "a Graph draft has no Direct slots");
+        let seen = {
+            let mut runtime = service.runtime.lock().unwrap();
+            runtime.set_route("serial").unwrap();
+            runtime.approve().unwrap();
+            let first = runtime.jobs().unwrap().remove(0).execution;
+            runtime.finish(&first, Ok((String::new(), "done".into()))).unwrap();
+            assert!(runtime.jobs().unwrap().is_empty());
+            runtime.intervene("task", "next").unwrap();
+            runtime.state.events.last().unwrap().sequence
+        };
+        assert!(stop(0, 0).is_err(), "the next pending turn must survive");
+        let next = service.runtime.lock().unwrap().jobs().unwrap().remove(0).execution;
+        assert!(stop(0, 0).is_err(), "late startup stop must not reach the new writer");
+        assert!(stop(2, seen).is_err(), "an unqueued slot cannot stop a running writer");
+        assert!(stop(3, seen).is_err(), "future slots cannot stop a writer either");
+        assert!(!service.runtime.lock().unwrap().state.paused);
+        let stopped = stop(1, seen).unwrap();
+        assert!(stopped.paused && stopped.execution_stop_requests.contains(&next.id));
+    }
+
+    #[test]
+    fn direct_stop_cannot_cross_resume_of_an_undispatched_turn() {
+        let (_temp, service, run) = draft();
+        let stop = |sequence: Option<i64>| {
+            let request = serde_json::from_value(serde_json::json!({
+                "action": "stop", "runId": run, "directStartIndex": 0, "directStartSequence": sequence,
+            })).unwrap();
+            dispatch_control(request, &service)
+        };
+        let opening = {
+            let mut runtime = service.runtime.lock().unwrap();
+            runtime.set_route("serial").unwrap();
+            runtime.approve().unwrap();
+            runtime.state.events.last().unwrap().sequence
+        };
+        assert!(stop(Some(opening)).unwrap().can_resume_node("task"));
+        let resumed = {
+            let mut runtime = service.runtime.lock().unwrap();
+            runtime.intervene("task", "additional instruction").unwrap();
+            runtime.resume_node("task").unwrap();
+            runtime.state.events.last().unwrap().sequence
+        };
+        assert!(stop(Some(opening)).is_err(), "old click before Started");
+        let job = service.runtime.lock().unwrap().jobs().unwrap().remove(0);
+        assert!(job.task.contains("additional instruction"));
+        assert!(stop(None).is_err(), "an index alone cannot prove a resume");
+        assert!(stop(Some(opening)).is_err(), "old click after Started");
+        assert!(!service.runtime.lock().unwrap().state.paused);
+        let stopped = stop(Some(resumed)).unwrap();
+        assert!(stopped.execution_stop_requests.contains(&job.execution.id));
     }
 
     #[test]

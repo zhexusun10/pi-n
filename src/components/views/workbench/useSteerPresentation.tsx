@@ -1,6 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ChangeEvent } from "react";
 import { localizeError, t } from "../../../i18n";
-import { useStableCallback } from "../../../hooks/useStableCallback";
 import type { ChatMessage, Execution, ImageAttachment, Snapshot } from "../../../types";
 import type { PromptBoxSubmitOptions } from "../../ui/chatgpt-prompt-input";
 import type { PlannerSteerRow } from "../../../services/plannerSteers";
@@ -9,7 +8,7 @@ import type { ConversationTurnShape } from "../../../services/conversationBranch
 import type { ExecutionEventIndex } from "../../../services/executionIndex";
 import { indexTranscriptSteers, type SteersForExecution } from "../../../features/workbench/selectors/transcriptSteers";
 import { AnimatedUserTurn } from "../../AnimatedUserTurn";
-import { nodeInstructionText, requestKey } from "../../../lib/steerDelivery";
+import { requestKey } from "../../../lib/steerDelivery";
 import {
   type ExecutionWithdrawals, projectLiveSteerWithdrawals, isPendingSteer, liveSteerConsumed,
   type InlineUserTurnWindow, type LiveSteerMarker,
@@ -97,12 +96,13 @@ export function useSteerPresentation({ state, withdrawals, index, turns,
     previousWithdrawals.current = { runId: state.runId, removed };
   }, [state.runId, withdrawals]);
 
-  const handleEditInlineSteer = useStableCallback((executionId: string, node: string, text: string, replacement: string,
+  // Keep the edit handler that owns the cursor at the time of submission.
+  const handleEditInlineSteer = useCallback((executionId: string, node: string, text: string, replacement: string,
     userTurnOffset?: number, images?: ImageAttachment[], editedImages?: ImageAttachment[]) => {
     if (locked || readOnly || !onEditMessageSubmit || userTurnOffset === undefined) return false;
     return onEditMessageSubmit({ id: `execution-user-${executionId}-${userTurnOffset}`, role: "user", text,
       images, node, runId: state.runId, executionId, userTurnOffset }, replacement, undefined, editedImages);
-  });
+  }, [locked, readOnly, onEditMessageSubmit, state.runId]);
   const transcriptFor = useMemo(() => indexTranscriptSteers(index, turns, liveSteers), [index, turns, liveSteers]);
   const steersForExecution: SteersForExecution = (exec, expanded) => transcriptFor(exec, expanded, windows, loadingExecutionIds);
   function steerPresentation(steer: ChatMessage) {
@@ -138,7 +138,7 @@ export function useSteerPresentation({ state, withdrawals, index, turns,
       : status === "accepted" ? t("Agent 已接收，等待处理") : undefined;
     return <AnimatedUserTurn key={steer.id} id={steer.steerRequestId ? `msg-${steer.steerRequestId}` : steer.id}
       animateAppear={steer.animateAppear} className="chat-message-row user planner-follow-up queued-steer-message">
-      <EditableUserBubble text={nodeInstructionText(steer.text)} timestamp={steer.timestamp} images={steer.images} files={steer.files}
+      <EditableUserBubble text={steer.text.trim()} timestamp={steer.timestamp} images={steer.images} files={steer.files}
         editing={editingMessage?.id === steer.id} draft={editPrefillText ?? ""} onDraftChange={onEditPrefillTextChange ?? (() => {})}
         onEdit={onEditMessage && !label && !readOnly && (selectedMerger || !steer.steerRequestId && steer.delivery !== "node_messaged") && !queued
           ? () => { setEditingTaskNode(""); onEditMessage(steer); } : undefined}
@@ -156,7 +156,7 @@ export function useSteerPresentation({ state, withdrawals, index, turns,
     const { requestId, destination } = options;
     if (!requestId || !destination) return false;
     followSubmittedMessage();
-    const text = nodeInstructionText(val);
+    const text = val.trim();
     let marker: LiveSteerMarker | undefined;
     if (destination.kind === "steer" && (text || options.images?.length)) {
       const { executionId } = destination.target;

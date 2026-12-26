@@ -1,5 +1,5 @@
 // Calls to models.* bypass the nested tool ledger and need their own subtotal.
-import type { ScriptJob } from './codemode-background.ts';
+import type { ScriptJob } from './job-events.ts';
 import type { ExtensionToolContext } from './pi-compat.ts';
 import { appendToolUsage, type Usage, type UsageAPI } from './tool-usage.ts';
 

@@ -5,10 +5,10 @@ import { indexExecutionEvents, type ExecutionEventIndex } from "./executionIndex
 import { inactiveConversationExecutions } from "../lib/runPhase";
 import { outputRows, verifiedEventPrefix } from "./snapshotDelta";
 
-export function openingEditTime(events: readonly GraphEvent[], type: "conversation_edited" | "planner_conversation_edited") {
+export function openingEdit(events: readonly GraphEvent[], type: "conversation_edited" | "planner_conversation_edited") {
   for (let i = events.length - 1; i >= 0; i--) {
     const event = events[i];
-    if (event.type === type && event.first_turn) return event.timestamp;
+    if (event.type === type && event.first_turn) return event;
   }
 }
 
@@ -199,7 +199,7 @@ export function executionIdForMessage(state: Snapshot, event: GraphEvent): strin
 
 export function executionIdForVersion(state: Snapshot, node: string, text: string): string | undefined {
   // A legacy version without an execution cannot select between equal turns.
-  const clean = nodeInstructionText(text);
+  const clean = text.trim();
   const index = indexExecutionEvents(state);
   const matches = new Set<string>();
   for (const event of index.byNode.get(node) ?? []) {
@@ -218,6 +218,26 @@ export function versionIndexForEdit(state: Snapshot, edit: GraphEvent, versions 
   return edit.selected_version ?? versions.length - 1;
 }
 
+export function editVersionId(edit: GraphEvent) {
+  return `edit:${edit.sequence}`;
+}
+
+/** A version owns display metadata through its writer or its durable edit
+ * receipt (available before Started). Neither text nor array position alone
+ * can transfer metadata from another branch. Never override durable input. */
+export function openingVersions(state: Snapshot, edit: GraphEvent, index: ExecutionEventIndex, local?: ChatMessageVersion[]) {
+  const versions = versionsForEdit(state, edit, index);
+  if (!local?.length) return versions;
+  const byWriter = new Map(local.filter(v => v.executionId).map(v => [v.executionId, v]));
+  const byEdit = new Map(local.map(v => [v.id, v]));
+  return versions.map(version => {
+    const metadata = (version.executionId && byWriter.get(version.executionId)) || byEdit.get(version.id);
+    if (!metadata || (metadata.executionId && metadata.executionId !== version.executionId)
+        || metadata.text !== version.text || !sameImages(metadata.images, version.images)) return version;
+    return { ...version, files: metadata.files, timestamp: metadata.timestamp };
+  });
+}
+
 export function versionsForEdit(state: Snapshot, edit: GraphEvent, index = indexExecutionEvents(state)): ChatMessageVersion[] {
   const versions: ChatMessageVersion[] = [];
   let cursor: GraphEvent | undefined = edit;
@@ -231,7 +251,7 @@ export function versionsForEdit(state: Snapshot, edit: GraphEvent, index = index
       return [...base.slice(0, branchEnd), ...versions];
     }
     const nextExecution = index.executionId(state.nodes, cursor);
-    versions.unshift({ id: `v${cursor.sequence}`, text: cursor.instruction ?? "", images: cursor.images,
+    versions.unshift({ id: editVersionId(cursor), text: cursor.instruction ?? "", images: cursor.images,
       timestamp: cursor.timestamp, executionId: nextExecution });
     const source: GraphEvent | undefined = cursor.from_event_sequence === undefined ? undefined : index.bySequence.get(cursor.from_event_sequence);
     const parent: GraphEvent | undefined = source && (source.node ?? source.target ?? source.execution?.node) === cursor.target &&

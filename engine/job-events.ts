@@ -1,11 +1,21 @@
 // The job contract shared by execution, evidence, delivery and context.
 // Human-readable notices are never inputs to lifecycle decisions.
-import type { AgentSessionEvent, ExtensionContext } from './pi-compat.ts';
-import type { ScriptJob } from './codemode-background.ts';
+import type { AgentSessionEvent, AgentToolResult, CodemodeToolDetails, ExtensionContext, NestedToolCalls } from './pi-compat.ts';
 import type { CompletedOutput } from './foreground-jobs.ts';
 import type { ResultCharge } from './tool-usage.ts';
 import type { ExecutionFacts } from './tool-outcome.ts';
 import { projectCalls, type CallBinding } from './tool-call-identity.ts';
+
+export type ScriptResult = AgentToolResult<CodemodeToolDetails>;
+
+export interface ScriptJob {
+  toolCallId: string;
+  background: boolean;
+  result?: ScriptResult;
+  snapshot?: () => NestedToolCalls | undefined;
+}
+
+export const truncatedMarker = '[Output truncated; showing tail]\n';
 
 export type JobIdentity = { toolName: string; toolCallId: string };
 // Stopping during review suppresses the body, not an already observed exit.

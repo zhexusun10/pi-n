@@ -37,23 +37,7 @@ pub(super) fn decide(
     // A post-delivery conversation is not a new evaluation of the graph.
     // Cut its incoming edges for readiness, failure propagation and binding.
     let standalone = |id: &str| state.nodes[id].pending_intent() == TurnIntent::Standalone;
-    // A follow-up keeps completed descendants intact until we know whether
-    // the result changed. Their old heads cannot feed new work in the meantime.
-    // Only walk from completed nodes with a pending parent. Ordinary graphs
-    // have no such gaps, so they need no transitive set of waiting nodes.
-    let inputs_ready = |id: &str| {
-        inputs
-            .neighbors(id)
-            .iter()
-            .all(|&p| state.nodes[p].status == "completed")
-    };
-    let provisional = children.reachable(
-        state
-            .nodes
-            .iter()
-            .filter(|(id, node)| node.status == "completed" && !inputs_ready(id))
-            .map(|(id, _)| id.as_str()),
-    );
+    let unready = state.unready_graph_inputs(children);
     // Propagate failures once per edge. Preserve the old graph order within
     // each propagation wave, including a busy feedback node acting as a gate.
     let mut frontier = Vec::new();
@@ -93,8 +77,7 @@ pub(super) fn decide(
         .filter(|node| {
             candidates.contains_key(node.id.as_str())
                 && !live.contains(node.id.as_str())
-                && (standalone(&node.id)
-                    || (inputs_ready(&node.id) && !provisional.contains(&node.id)))
+                && (standalone(&node.id) || !unready.contains(node.id.as_str()))
         })
         .cloned()
         .collect();

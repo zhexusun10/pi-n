@@ -40,7 +40,7 @@ export function indexTranscriptSteers(index: ExecutionEventIndex, turns: Convers
     const data: TranscriptSteers = { inlineUserTurnTexts: [], inlineUserTurnRequestIds: [], inlineSteerAttachments: [], liveSteers: [] };
     for (const message of messages) {
       const { steerRequestId: requestId, images, files, inlineSteerOrdinal } = message;
-      const text = nodeInstructionText(message.text);
+      const text = message.steerRequestId ? message.text.trim() : nodeInstructionText(message.text);
       if (requestId) data.inlineUserTurnRequestIds.push(requestId);
       else if (text || images?.length) data.inlineUserTurnTexts.push(text);
       if (requestId || images?.length || (text && files?.length)) {

@@ -22,12 +22,31 @@ type Entry = {
 const cache = new Map<string, Entry>();
 let nextRead = 0;
 const HANDOFF_MS = 1_000;
+const FETCH_TTL_MS = 5 * 60_000;
 const MAX_CACHED_CHECKOUTS = 8;
+
+// A page eviction must not cancel a remote operation or reset the per-ref
+// fetch window. Keep only in-flight requests and unexpired deadlines here.
+const upstreamFetches = new Map<string, {
+  workspace: string;
+  controller: AbortController;
+  signal: AbortSignal;
+  result: number | Promise<GitBranchStatus | null>;
+}>();
+
+function dropPage(key: string) {
+  cache.get(key)?.controller.abort();
+  cache.delete(key);
+}
 
 export function forgetLocalChanges(repository: string) {
   const key = workspaceKey(repository);
-  cache.get(key)?.controller.abort();
-  cache.delete(key);
+  dropPage(key);
+  for (const [ref, entry] of upstreamFetches) {
+    if (entry.workspace !== key) continue;
+    upstreamFetches.delete(ref);
+    entry.controller.abort();
+  }
 }
 
 function entryFor(repository: string) {
@@ -55,7 +74,7 @@ function entryFor(repository: string) {
       }
       victim ??= candidateKey;
     }
-    if (victim !== undefined) forgetLocalChanges(victim);
+    if (victim !== undefined) dropPage(victim);
   }
   return entry;
 }
@@ -68,6 +87,43 @@ export function cacheLocalBranch(repository: string, status: GitBranchStatus | n
 export function cachedLocalChanges(repository: string): Readonly<Pick<Entry, "page" | "branch">> | undefined {
   const entry = cache.get(workspaceKey(repository));
   return entry && !entry.signal.aborted ? entry : undefined;
+}
+
+/** A preview can close or become the active workspace while Git is fetching.
+ * Share that work per checkout, but always display the caller's fresh local refs
+ * when the upstream was already checked recently. */
+export async function fetchBranchUpstream(
+  repository: string, local: GitBranchStatus, mode: "if-stale" | "force", onPending?: () => void,
+): Promise<GitBranchStatus | null> {
+  const { branch, upstream } = local;
+  if (!branch || !upstream) return local;
+  const now = performance.now();
+  for (const [ref, { signal, result }] of upstreamFetches) {
+    if (signal.aborted || (typeof result === "number" && result <= now)) upstreamFetches.delete(ref);
+  }
+  const workspace = workspaceKey(repository);
+  const key = JSON.stringify([workspace, branch, upstream]);
+  const cached = upstreamFetches.get(key)?.result;
+  if (mode === "if-stale" && typeof cached === "number") return local;
+
+  // Both new and shared fetches are pending; a fresh cache hit never is.
+  onPending?.();
+  if (cached instanceof Promise) return cached;
+
+  const controller = new AbortController();
+  const signal = connectionApi.untilBackendChange(controller.signal);
+  const task = repositoryApi.syncWorkspaceBranch(repository, branch, upstream, "fetch", signal);
+  upstreamFetches.set(key, { workspace, controller, signal, result: task });
+  try {
+    const next = await task;
+    const entry = upstreamFetches.get(key);
+    if (entry?.result === task && !signal.aborted && next?.branch === branch && next.upstream === upstream) {
+      entry.result = performance.now() + FETCH_TTL_MS;
+    }
+    return next;
+  } finally {
+    if (upstreamFetches.get(key)?.result === task) upstreamFetches.delete(key);
+  }
 }
 
 function countFiles(changes: Page): LocalCount {

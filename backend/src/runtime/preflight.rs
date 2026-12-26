@@ -3,6 +3,18 @@
 use super::*;
 use crate::environment::{EnvironmentConfig, Environments};
 
+/// Planner runs in source. Rejecting its candidate does not roll back its
+/// writes. Both pending probes and future private checkouts need a new base;
+/// an already prepared retry keeps its original inputs.
+pub(super) fn invalidates_source_snapshot(kind: &EventKind) -> bool {
+    matches!(
+        kind,
+        EventKind::GraphRevised { .. }
+            | EventKind::ManualGraphRevised { .. }
+            | EventKind::PlannerTurnAborted { .. }
+    )
+}
+
 /// Recompute placement, pinned heads, ownership and free slots at admission.
 /// A pause/resume or graph edit must fence the old probe even if the new
 /// inputs look identical. Unrelated worker progress must not restart it.
@@ -18,6 +30,9 @@ fn preflight_generation(state: &Snapshot, dag: bool) -> Option<i64> {
                     EventKind::PlannerTurnProgress { .. } | EventKind::ConversationRenamed { .. }
                 );
             }
+            if invalidates_source_snapshot(&event.kind) {
+                return true;
+            }
             matches!(
                 event.kind,
                 EventKind::Created { .. }
@@ -26,8 +41,6 @@ fn preflight_generation(state: &Snapshot, dag: bool) -> Option<i64> {
                     | EventKind::StopRequested
                     | EventKind::WorkspaceDiskPaused { .. }
                     | EventKind::DispatchPaused { .. }
-                    | EventKind::GraphRevised { .. }
-                    | EventKind::ManualGraphRevised { .. }
                     | EventKind::DraftEdited { .. }
                     | EventKind::NodeTaskUpdated { .. }
                     | EventKind::ConversationEdited { .. }

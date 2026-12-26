@@ -26,6 +26,8 @@ test('NodeAgent refills during execution and model changes retain the unbound re
   const turnRelease = new Promise(completed => { releaseTurn = completed; });
   let enteredTurn;
   const turnEntered = new Promise(completed => { enteredTurn = completed; });
+  const followUp = Promise.withResolvers();
+  const heldPrompt = 'Hold this Direct follow-up for the startup Stop test';
   const errors = [];
   const requests = [];
   const homeRequests = [];
@@ -41,6 +43,7 @@ test('NodeAgent refills during execution and model changes retain the unbound re
       const value = JSON.parse(body);
       requests.push(value.model);
       if (value.model === 'metered') metered.push(value);
+      if (origin && JSON.stringify(value.messages.at(-1)).includes(heldPrompt)) await followUp.promise;
       if (value.model === 'probe') probeTimes.push(Date.now());
       if (!value.homeProbe && (value.model === 'planner' || (plannerReceivedAt && value.model === 'node-next'))) graphRequests.push(value);
       if (value.model === 'node-next') {
@@ -431,7 +434,7 @@ test('NodeAgent refills during execution and model changes retain the unbound re
       assert.equal(metered[3].prompt_cache_key, undefined);
       assert.equal((await snapshot()).runMetrics.totalUsage.warming.requests, 1);
     });
-    if (origin) await t.test('browser submit through first Markdown paint with a local provider', async () => {
+    if (origin) await t.test('browser submit through first Markdown paint with a local provider', async t => {
       const { connectOrLaunchBrowser } = await import('./fixtures/ui-browser.mjs');
       const browser = await connectOrLaunchBrowser({ shared: false });
       try {
@@ -462,6 +465,39 @@ test('NodeAgent refills during execution and model changes retain the unbound re
           assert.doesNotMatch(JSON.stringify(sample), /synthetic|Completed|prewarm-test/);
           t.diagnostic(`${mode} (${sample.stage}) submit → dispatch ${sample.dispatchMs}ms → engine ${sample.engineMs}ms → provider hook ${sample.requestMs}ms → backend text ${sample.textMs}ms → DOM ${sample.domMs}ms → estimated paint ${sample.paintEstimateMs}ms`);
         }
+        await t.test('a delayed Direct startup Stop cannot interrupt the next turn', async () => {
+          const plan = Promise.withResolvers(), stop = Promise.withResolvers();
+          await page.route('**/api/plan_goal_stream', async route => { await plan.promise; await route.continue(); });
+          await page.route('**/api/control', async route => {
+            if (route.request().postDataJSON().action === 'stop') await stop.promise;
+            await route.continue();
+          });
+          try {
+            await page.getByRole('button', { name: 'New conversation', exact: true }).click();
+            await page.getByRole('button', { name: 'Direct', exact: true }).click();
+            const input = page.locator('.landing-screen textarea');
+            await input.fill('Finish before Stop arrives');
+            await input.press('Enter');
+            const stopped = page.waitForRequest(req => req.url().endsWith('/api/control') && req.postDataJSON().action === 'stop');
+            await page.getByRole('button', { name: 'Click to interrupt execution', exact: true }).click();
+            plan.resolve();
+            const request = await stopped;
+            const { runId, directStartIndex, directStartSequence } = request.postDataJSON();
+            assert.deepEqual([directStartIndex, directStartSequence], [0, 0]);
+            const snapshot = () => api('snapshot', { runId });
+            await page.locator('.chat-bubble-assistant', { hasText: 'Completed' }).first().waitFor();
+            await until(async () => (await snapshot()).phase === 'completed', 'First Direct turn did not finish');
+            const composer = page.locator('.pane-bottom-chat textarea');
+            await composer.fill(heldPrompt);
+            await composer.press('Enter');
+            await until(async () => (await snapshot()).executions[1]?.status === 'running', 'Direct follow-up did not start');
+            stop.resolve();
+            assert.equal((await request.response()).status(), 409);
+            assert.equal((await snapshot()).paused, false);
+            followUp.resolve();
+            await until(async () => (await snapshot()).executions[1]?.status === 'completed', 'Late Stop interrupted follow-up');
+          } finally { plan.resolve(); stop.resolve(); followUp.resolve(); }
+        });
       } finally { await browser.close(); }
     });
     await t.test('changing Fast scope preserves a home draft with Fast manually turned off', async () => {
@@ -498,6 +534,9 @@ test('NodeAgent refills during execution and model changes retain the unbound re
     assert.equal(await readFile(join(source, 'base.txt'), 'utf8'), 'keep');
   } finally {
     releaseTurn();
+    // Retire the browser proxy before its backend, including late polls.
+    vite?.httpServer?.closeAllConnections();
+    await vite?.close();
     if (backend?.pid && backend.exitCode === null && backend.signalCode === null) {
       const exited = once(backend, 'exit');
       if (process.platform === 'win32') {
@@ -505,8 +544,6 @@ test('NodeAgent refills during execution and model changes retain the unbound re
       } else backend.kill('SIGTERM');
       await exited;
     }
-    vite?.httpServer?.closeAllConnections();
-    await vite?.close();
     modelServer.closeAllConnections();
     await new Promise(completed => modelServer.close(completed));
     await rm(directory, { recursive: true, force: true, maxRetries: 5, retryDelay: 250 });

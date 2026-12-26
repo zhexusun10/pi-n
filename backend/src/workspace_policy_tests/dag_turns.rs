@@ -1003,6 +1003,55 @@ fn dag_turn_recovery_restart_between_retry_request_and_dispatch() {
 }
 
 #[test]
+fn dag_turn_retry_waits_for_provisional_inputs_through_completed_nodes() {
+    let plan = planned(
+        &["owner", "middle", "child"],
+        &["owner", "middle", "child"],
+        &[("owner", "middle"), ("middle", "child")],
+    );
+    let (_temp, _source, mut rt) = adaptive(false, plan, true, 1);
+    for name in ["owner", "middle"] {
+        let mut job = rt.jobs().unwrap().remove(0);
+        assert_eq!(job.execution.node, name);
+        prepare_private(&mut rt, &mut job);
+        finish_private(&mut rt, &job, &format!("{name}.txt"), "");
+    }
+    let head = rt.state.nodes["owner"].head.clone().unwrap();
+    let mut child = rt.jobs().unwrap().remove(0);
+    prepare_private(&mut rt, &mut child);
+    rt.finish(&child.execution, Err("child failure".into()))
+        .unwrap();
+    assert!(rt.jobs().unwrap().is_empty());
+    assert!(rt.state.can_resume_node("child"));
+
+    // A partial projection is not evidence that an input finished. Never
+    // advertise a retry when the immediate or transitive producer is missing.
+    for name in ["middle", "owner"] {
+        let mut partial = rt.state.clone();
+        partial.nodes.remove(name);
+        assert!(!partial.can_resume_node("child"), "missing input: {name}");
+    }
+    rt.intervene("owner", "recheck the input").unwrap();
+    let mut question = rt.jobs().unwrap().remove(0);
+    assert_eq!(rt.state.nodes["middle"].status, "completed");
+    for state in [&rt.state, &rt.store.load(&rt.state.run_id).unwrap()] {
+        assert!(
+            !state.can_resume_node("child"),
+            "the middle result is provisional"
+        );
+    }
+    assert!(rt.resume_node("child").is_err());
+    prepare_private(&mut rt, &mut question);
+    rt.finish(&question.execution, Ok((head, "unchanged".into())))
+        .unwrap();
+    assert!(rt.jobs().unwrap().is_empty());
+    assert_eq!(rt.state.nodes["child"].status, "failed");
+    rt.resume_node("child").unwrap();
+    let next = rt.jobs().unwrap().remove(0);
+    assert_eq!(next.execution.worktree, child.execution.worktree);
+}
+
+#[test]
 fn dag_turn_recovery_of_paused_parent_preserves_child_failure() {
     let plan = planned(
         &["owner", "child"],

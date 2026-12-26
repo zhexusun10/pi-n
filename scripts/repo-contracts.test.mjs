@@ -449,8 +449,21 @@ test('tool observers and extension adapters cannot load the host tool pipeline',
       assert.ok(!dependencies.has('engine/' + policy + '.ts'), name + ' reaches ' + policy);
     }
   }
-  for (const name of ['global-extensions', 'session-jobs', 'bash-timeout', 'codemode-background']) exclude(name, hooks);
-  exclude('tool-execution', bindings.map(path => path.slice('engine/'.length, -3)));
+  for (const name of ['global-extensions', 'session-jobs', 'bash-timeout', 'bash-jobs', 'codemode-background']) exclude(name, hooks);
+  const sdk = bindings.map(path => path.slice('engine/'.length, -3));
+  exclude('tool-execution', sdk);
+  // Job ownership must not bootstrap the SDK, a tool adapter or the timeout
+  // plugin. Even a type-only import of its registry couples dispatch to its ABI.
+  exclude('session-jobs', [...sdk, 'bash-timeout', 'bash-jobs', 'bash-capture', 'codemode-background']);
+  for (const [file, imports] of allModules()) {
+    if (!file.startsWith('engine/') || file === 'engine/bash-timeout.ts' || file === 'engine/bash-timeout-session.ts') continue;
+    for (const { target } of imports) {
+      assert.doesNotMatch(target, /(?:^|\/)pi-simple-timeout\//, file + ' takes a timeout plugin dependency');
+      if (file.startsWith('engine/codemode-') || ['engine/session-jobs.ts', 'engine/foreground-jobs.ts', 'engine/job-events.ts'].includes(file)) {
+        assert.doesNotMatch(target, /^engine\/bash-(?:timeout|jobs)(?:\.|$)/, file + ' depends on the Bash adapter');
+      }
+    }
+  }
   for (const name of ['prompt-extension', 'tool-registry', 'session-owner', 'rpc-extensions', 'nested-execution']) {
     exclude(name, [...hooks, 'session-jobs', 'foreground-jobs']);
   }

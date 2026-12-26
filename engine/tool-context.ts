@@ -1,5 +1,5 @@
 import type { ExtensionToolContext } from './pi-compat.ts';
-import type { ScriptJob } from './codemode-background.ts';
+import type { ScriptJob } from './job-events.ts';
 import { bindScriptTool } from './tool-scope.ts';
 import { meteredScriptContext, type UsageRecorder } from './codemode-usage.ts';
 import type { UsageAPI } from './tool-usage.ts';

@@ -253,6 +253,7 @@ test("topology Pause/Continue controls running nodes and distinguishes paused at
     await restartContinue.click();
     await waitFor(() => actions.length === 4);
     assert.deepEqual(actions.map(action => action.action), ["pause", "resume", "resume", "resume"]);
+    assert.equal(actions[1].recoverySequence, 2, "Resume addresses the disk pause shown on the graph");
     assert.deepEqual(errors, []);
   } finally { await context.close(); }
 });
@@ -367,6 +368,9 @@ for (const nodeId of ["merger", "merge:join"]) {
       await page.locator(".node-task-tool-btn.edit").click();
       await page.locator(".node-task-edit-textarea").fill("UPDATED_TASK");
       await page.locator(".node-task-tool-btn.save").click();
+      // Saving shows the new text optimistically. Wait for the card to
+      // leave its saving state before asserting the committed task and RPC.
+      await page.locator(".node-task-tool-btn.edit").waitFor();
       await page.locator(".node-task-content").getByText("UPDATED_TASK", { exact: true }).waitFor();
       assert.equal(edits.length, 1);
       assert.equal(edits[0].node, nodeId);

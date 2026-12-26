@@ -1561,7 +1561,7 @@ try {
           const scroller = message.closest('.initial-query-scroll').getBoundingClientRect();
           return message.getBoundingClientRect().top - Math.max(titlebar.bottom, scroller.top);
         });
-        assert.equal(gap, macos ? 14 : 24, `preserve the ${platform} resting gap above the first message in ${name}`);
+        assert.equal(gap, macos ? 12 : 24, `preserve the ${platform} resting gap above the first message in ${name}`);
       }
       await capture(name, options);
     };

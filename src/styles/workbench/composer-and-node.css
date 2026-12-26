@@ -336,7 +336,7 @@
 
 .has-desktop-titlebar .is-tauri-macos .initial-query-scroll:first-child {
   /* The transparent titlebar leaves more visible space above the message than above the logo. */
-  padding-top: calc(14px + var(--conversation-titlebar-overlap));
+  padding-top: calc(12px + var(--conversation-titlebar-overlap));
   scroll-padding-top: var(--conversation-titlebar-overlap);
 }
 

@@ -1043,13 +1043,13 @@ test("macOS sidebar clears traffic lights and preserves typing focus and full wi
       const logo = document.querySelector(".sidebar .brand-mark");
       return [logo, bubble].map(el => el.getBoundingClientRect().top - barBottom);
     });
-    assert.deepEqual(await firstRowInsets(), [20, 14], "the first message starts 6px above the logo below the native titlebar");
+    assert.deepEqual(await firstRowInsets(), [20, 12], "the first message starts 8px above the logo below the native titlebar");
     await page.evaluate(() => window.__TEST_WINDOW__.setFullscreen(true));
     await bar.waitFor({ state: "hidden" });
     assert.deepEqual(await firstRowInsets(), [24, 24], "fullscreen measures from the window edge");
     await page.evaluate(() => window.__TEST_WINDOW__.setFullscreen(false));
     await bar.waitFor();
-    assert.deepEqual(await firstRowInsets(), [20, 14], "leaving fullscreen restores both top edges");
+    assert.deepEqual(await firstRowInsets(), [20, 12], "leaving fullscreen restores both top edges");
     const edge = await page.locator(".initial-query-scroll").evaluate(scroll => {
       const fade = getComputedStyle(scroll.parentElement, "::after");
       const bar = document.querySelector(".macos-titlebar-drag-region");

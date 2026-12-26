@@ -90,7 +90,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Pull requests and pushes to `main` now run the browser concurrency checks and production HTTP checks. Broader browser tests run weekly and on request.
 - The workbench and scripted clients share the same control targets. File lists and diffs share branch history, and editing, sending and steering share submission and attachment handling.
 - On Windows, the divider below the titlebar now appears only above the workbench, not across the sidebar or Home.
-- In windowed macOS, the first message starts 14px below the titlebar and the sidebar logo stays at 20px. In macOS fullscreen, on Windows and in browsers, both start 24px from the top of the content area.
+- In windowed macOS, the first message starts 12px below the titlebar and the sidebar logo stays at 20px. In macOS fullscreen, on Windows and in browsers, both start 24px from the top of the content area.
 - Execution graphs use rounded connectors and shared paths for matching dependencies. Straight runs take less vertical space than wide branches. Node cards keep their width and four-line preview at a 1.4:1 base aspect ratio.
 - Softened borders and dividers in dark mode, including the outline of blue user messages.
 - Feedback is now on by default in Compile mode. Saved opt-outs and existing Runs keep their settings.

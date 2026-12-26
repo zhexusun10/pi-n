@@ -278,6 +278,34 @@ for (const gesture of ["touch", "keyboard"]) {
   });
 }
 
+test("Ctrl+wheel zoom keeps both the conversation and its streaming reasoning card following", async () => {
+  const { context, page, errors } = await fixture("latestScroll&layout=live-tool&view=node");
+  try {
+    const scroller = page.locator(".initial-query-scroll.conversation-ready");
+    await scroller.getByText("Virtualized message 79", { exact: true }).waitFor();
+    const zoom = el => el.dispatchEvent(new WheelEvent("wheel", { ctrlKey: true, deltaY: -120, bubbles: true }));
+    assert.ok(await scroller.evaluate(el => el.scrollTop > 200));
+    await scroller.evaluate(zoom);
+    assert.equal(await scroller.getAttribute("data-transcript-following"), "true");
+    const append = () => page.evaluate(() => window.audit.appendToolEvents([{
+      type: "message_update", assistantMessageEvent: { type: "thinking_delta", contentIndex: 0,
+        delta: "Zoom while reading\n\n".repeat(40) },
+    }]));
+    await page.evaluate(() => window.audit.appendToolEvents([
+      { type: "message_update", assistantMessageEvent: { type: "thinking_start", contentIndex: 0 } },
+    ]));
+    await append();
+    const body = page.locator(".thinking-card-body");
+    await page.waitForFunction(() => document.querySelector(".thinking-card-body")?.scrollTop > 200);
+    const height = await body.evaluate(el => el.scrollHeight);
+    await body.evaluate(zoom);
+    await append();
+    await page.waitForFunction(previous => document.querySelector(".thinking-card-body").scrollHeight > previous + 200, height);
+    assert.ok(await body.evaluate(el => el.scrollHeight - el.scrollTop - el.clientHeight <= 2));
+    assert.deepEqual(errors, []);
+  } finally { await context.close(); }
+});
+
 test("an upward gesture with no conversation scroll range keeps following", { timeout: 30_000 }, async () => {
   for (const gesture of ["wheel", "keyboard", "touch"]) {
     const { context, page, errors } = await fixture("latestScroll&layout=live-empty&view=node");

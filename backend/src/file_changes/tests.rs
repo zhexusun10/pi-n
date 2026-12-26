@@ -113,6 +113,55 @@ fn normalizes_paths_and_strips_worktrees() {
 
 #[cfg(windows)]
 #[test]
+fn windows_tool_drive_aliases_keep_one_history_row_and_preview() {
+    let root = r"\\?\C:\项目 folder";
+    let mut log = String::new();
+    for (index, path) in [
+        "/c/项目 folder/doc.md",
+        "/cygdrive/C/项目 folder/doc.md",
+        "/mnt/c/项目 folder/doc.md",
+        "file:///C:/项目%20folder/doc.md",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let end = serde_json::json!({
+            "type": "tool_execution_end", "toolCallId": index.to_string(), "toolName": "write",
+            "args": { "path": path, "content": format!("version {index}\n") },
+        });
+        log.push_str(&format!("{end}\n"));
+        let summary = parse_jsonl_file_changes(&log, "worker", "exec", root, root, false);
+        assert_eq!(summary.total_files, 1, "{path}");
+        assert_eq!(summary.files[0].path, "doc.md");
+        let diff =
+            file_diff::compute_transcript_file_diff(&log, "doc.md", root, root, false, 10).unwrap();
+        let added: Vec<_> = diff.lines.iter()
+            .filter(|line| line.kind == file_diff::DiffLineKind::Added)
+            .map(|line| &line.text)
+            .collect();
+        assert_eq!(added, [&format!("version {index}")]);
+    }
+    for path in ["/c/项目 folder/doc.md", "C:/项目 folder/doc.md"] {
+        assert_eq!(
+            normalize_workspace_path(path, "/c/项目 folder", "").as_deref(),
+            Some("doc.md")
+        );
+    }
+    for path in [
+        "/mnt/d/项目 folder/doc.md",
+        "/c/项目 folder/../doc.md",
+        "file://server/项目%20folder/doc.md",
+        "file:///C:/项目%20folder/%00",
+        "file:///C:/项目%20folder/sub%2Fdoc.md",
+        "file:///C:/项目%20folder/sub%5cdoc.md",
+        "file:///C:/项目%20folder/.git/config",
+    ] {
+        assert_eq!(normalize_workspace_path(path, root, root), None, "{path}");
+    }
+}
+
+#[cfg(windows)]
+#[test]
 fn normalizes_unicode_root_without_using_case_folded_byte_offsets() {
     for (path, root, expected) in [
         ("/repo/İ/文件.txt", "/repo/İ", "文件.txt"),

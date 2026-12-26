@@ -277,6 +277,10 @@ fn preview_target(roots: &[PathBuf], raw: &str) -> ApiResult<(String, PathBuf)> 
     if raw.starts_with("//") || raw.starts_with('\\') {
         return Err("Invalid workspace path".into());
     }
+    #[cfg(windows)]
+    let drive_path = crate::path_identity::file_input::windows_shell_path(raw);
+    #[cfg(windows)]
+    let raw = drive_path.as_deref().unwrap_or(raw);
     let path = if let Some(rest) = raw.strip_prefix("~/") {
         let home = crate::native::home_dir()
             .filter(|home| home.is_absolute())

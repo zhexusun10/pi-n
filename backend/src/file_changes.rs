@@ -595,6 +595,10 @@ fn strip_root_prefix(path: &str, root: &str) -> Option<String> {
     if root.is_empty() {
         return None;
     }
+    #[cfg(windows)]
+    let drive_root = crate::path_identity::file_input::windows_shell_path(root);
+    #[cfg(windows)]
+    let root = drive_root.as_deref().unwrap_or(root);
     let root = normalize_slashes(root, windows_workspace(root));
     let norm_root = root.trim_end_matches('/');
     if norm_root.is_empty() {
@@ -679,6 +683,12 @@ pub fn normalize_workspace_path(raw: &str, worktree: &str, repository: &str) -> 
     } else {
         raw
     };
+    // Pi executes these paths in drive form, but its stored tool arguments
+    // retain the original spelling. Match them before checking the Run roots.
+    #[cfg(windows)]
+    let mapped = crate::path_identity::file_input::windows_tool_path(raw)?;
+    #[cfg(windows)]
+    let raw = mapped.as_ref();
     let mut cleaned = normalize_slashes(raw, windows);
     if cleaned.is_empty() {
         return None;

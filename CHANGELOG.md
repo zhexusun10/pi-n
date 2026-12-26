@@ -21,6 +21,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- On Windows, ACP and A2A Compile can prepare private workspaces even when a long project metadata path with non-ASCII characters exceeds Git’s argument limit.
+- Windows file history and diffs now recognize Git Bash, Cygwin and WSL drive paths and local file URLs used by Pi tools. Markdown previews resolve the same drive aliases within the selected workspace.
+- Dropping a Windows directory junction into the composer now creates a folder reference without reading its contents.
+- Pinch zoom and Ctrl+wheel no longer interrupt automatic scrolling in streaming conversations or reasoning cards.
 - On Windows, dropping a project file from a network share or a workspace with an extended path now inserts an editable `@` reference. The sidebar also displays network paths with Windows separators.
 - On Windows, Planner images with reserved, invalid or overlong filenames get a usable fallback name in storage and in the review checklist. The image bytes stay unchanged.
 - Windows checkouts keep LF line endings in the generated Run phase definitions so `npm run api:check` can compare them byte for byte.

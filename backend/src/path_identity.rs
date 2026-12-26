@@ -5,6 +5,8 @@
 //! equality is therefore not a reliable workspace/identity check.
 use std::{ffi::OsStr, fs, path::Path, path::PathBuf};
 
+pub(crate) mod file_input;
+
 #[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
 

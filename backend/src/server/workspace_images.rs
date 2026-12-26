@@ -3,6 +3,9 @@
 //! header/structure rather than trusting model-supplied extensions.
 use super::{argument, open_regular_file_limited, preview_roots, resolve_open_file_target, ApiError, ApiResult, Service};
 use crate::attachment_inputs::{detect_raster_attachment_mime, MAX_ATTACHMENT_IMAGE_BYTES};
+use crate::path_identity::file_input::{decode_file_url, is_windows_drive_path};
+#[cfg(windows)]
+use crate::path_identity::file_input::windows_shell_path;
 use std::{
     fs,
     io::Read,
@@ -67,96 +70,6 @@ fn validate_segments(path: &str, allow_parent: bool) -> Result<String, String> {
     Ok(path.to_string())
 }
 
-fn is_windows_drive_path(path: &str) -> bool {
-    let bytes = path.as_bytes();
-    bytes.len() >= 3
-        && bytes[0].is_ascii_alphabetic()
-        && bytes[1] == b':'
-        && (bytes[2] == b'/' || bytes[2] == b'\\')
-}
-
-#[cfg(windows)]
-fn msys_windows_drive_path(path: &str) -> Option<String> {
-    let rest = path
-        .strip_prefix("/cygdrive/")
-        .or_else(|| path.strip_prefix("/mnt/"))
-        .or_else(|| path.strip_prefix('/'))?;
-    let bytes = rest.as_bytes();
-    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b'/' {
-        return Some(format!(
-            "{}:/{}",
-            (bytes[0] as char).to_ascii_uppercase(),
-            &rest[2..]
-        ));
-    }
-    (bytes.len() == 1 && bytes[0].is_ascii_alphabetic())
-        .then(|| format!("{}:/", (bytes[0] as char).to_ascii_uppercase()))
-}
-
-fn percent_decode(value: &str) -> Result<String, String> {
-    let bytes = value.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut index = 0;
-    while index < bytes.len() {
-        if bytes[index] == b'%' {
-            if index + 2 >= bytes.len() {
-                return Err("Invalid workspace image path".into());
-            }
-            let hex = |byte: u8| match byte {
-                b'0'..=b'9' => Some(byte - b'0'),
-                b'a'..=b'f' => Some(byte - b'a' + 10),
-                b'A'..=b'F' => Some(byte - b'A' + 10),
-                _ => None,
-            };
-            let (Some(high), Some(low)) = (hex(bytes[index + 1]), hex(bytes[index + 2])) else {
-                return Err("Invalid workspace image path".into());
-            };
-            out.push((high << 4) | low);
-            index += 3;
-        } else {
-            out.push(bytes[index]);
-            index += 1;
-        }
-    }
-    String::from_utf8(out).map_err(|_| "Invalid workspace image path".into())
-}
-
-fn decode_file_url(raw: &str) -> Result<Option<String>, String> {
-    if !raw
-        .get(..7)
-        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("file://"))
-    {
-        return Ok(None);
-    }
-    let rest = &raw[7..];
-    let path = if rest
-        .get(..10)
-        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("localhost/"))
-    {
-        &rest[9..]
-    } else if rest.starts_with('/')
-        || (rest.len() >= 2 && rest.as_bytes()[0].is_ascii_alphabetic() && rest.as_bytes()[1] == b':')
-    {
-        rest
-    } else {
-        // Reject remote hosts such as file://evil.test/tmp/a.png.
-        return Err("Invalid workspace image path".into());
-    };
-    let path = path
-        .split(|character| character == '?' || character == '#')
-        .next()
-        .unwrap_or_default();
-    let mut decoded = percent_decode(path)?;
-    if decoded.len() >= 3
-        && decoded.starts_with('/')
-        && decoded.as_bytes()[1].is_ascii_alphabetic()
-        && decoded.as_bytes()[2] == b':'
-    {
-        decoded.remove(0);
-    }
-    Ok(Some(decoded))
-}
-
 fn canonicalize_allowed_path(candidate: &Path) -> Result<PathBuf, String> {
     let canonical = fs::canonicalize(candidate).map_err(|error| error.to_string())?;
     if has_forbidden_segment(&canonical) {
@@ -185,13 +98,15 @@ fn resolve_image_target(
     if raw_path.is_empty() || raw_path.starts_with('\\') || raw_path.chars().any(char::is_control) {
         return Err("Invalid workspace image path".into());
     }
-    let path_text = decode_file_url(raw_path)?.unwrap_or_else(|| raw_path.to_string());
+    let path_text = decode_file_url(raw_path)
+        .map_err(|_| "Invalid workspace image path")?
+        .unwrap_or_else(|| raw_path.to_string());
     if path_text.is_empty() || path_text.chars().any(char::is_control) {
         return Err("Invalid workspace image path".into());
     }
     let normalized = path_text.replace('\\', "/");
     #[cfg(windows)]
-    let normalized = msys_windows_drive_path(&normalized).unwrap_or(normalized);
+    let normalized = windows_shell_path(&normalized).unwrap_or(normalized);
 
     // 1. /tmp and /private/tmp paths resolve against temp_roots first (for deterministic
     //    cross-platform temp handling and test isolation).
@@ -617,7 +532,7 @@ mod tests {
             ("/mnt/c/Users/demo/shot.png", Some("C:/Users/demo/shot.png")),
             ("/tmp/shot.png", None),
         ] {
-            assert_eq!(msys_windows_drive_path(input).as_deref(), expected, "{input}");
+            assert_eq!(windows_shell_path(input).as_deref(), expected, "{input}");
         }
     }
 

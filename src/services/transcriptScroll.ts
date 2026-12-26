@@ -140,6 +140,12 @@ export function isNestedScrollGesture(event: Event, scroller: HTMLElement | null
 
 type GestureListener = (input: { event: WheelEvent | TouchEvent; deltaY: number; entered: boolean }) => void;
 
+// WebView2 reports trackpad pinch zoom as Ctrl+wheel. Neither zoom nor a
+// gesture consumed by a child should interrupt following or request history.
+export function isScrollWheel(event: Pick<WheelEvent, "ctrlKey" | "defaultPrevented">) {
+  return !event.ctrlKey && !event.defaultPrevented;
+}
+
 function trackGestures(scroller: HTMLElement) {
   const listeners = new Set<GestureListener>();
   let lastY = 0;
@@ -150,7 +156,7 @@ function trackGestures(scroller: HTMLElement) {
     for (const listener of [...listeners]) if (listeners.has(listener)) listener(input);
   };
   const wheel = (event: WheelEvent) => {
-    if (!isNestedScrollGesture(event, scroller)) emit(event, event.deltaY, true);
+    if (isScrollWheel(event) && !isNestedScrollGesture(event, scroller)) emit(event, event.deltaY, true);
   };
   const touch = (event: TouchEvent) => {
     const point = event.touches[0];

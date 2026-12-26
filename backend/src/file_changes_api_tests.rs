@@ -1386,6 +1386,13 @@ fn workspace_file_preview_keeps_relative_paths_scoped_and_reads_external_absolut
             serde_json::json!({"path":"src/lib.rs", "content":"first\nsecond\n"})
         );
     }
+    #[cfg(windows)]
+    if let Some((drive, tail)) = absolute.to_string_lossy().replace('\\', "/").split_once(":/") {
+        for prefix in ["/", "/cygdrive/", "/mnt/"] {
+            let alias = format!("{prefix}{drive}/{tail}");
+            assert_eq!(read(&alias).unwrap(), read("src/lib.rs").unwrap(), "{alias}");
+        }
+    }
     write_open_file(&source, "README.md", "source readme");
     write_open_file(&worktree, "README.zh-CN.md", "translation");
     write_open_file(&worktree, "docs/README.md", "nested");

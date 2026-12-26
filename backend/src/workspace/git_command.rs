@@ -217,6 +217,24 @@ fn git_cli_path(value: &str) -> String {
 
 #[cfg(all(test, windows))]
 #[test]
+fn long_windows_project_git_directory_can_read_its_own_index() {
+    let temp = tempfile::tempdir().unwrap();
+    // A deep ACP project view can exceed Git's byte limit well before MAX_PATH.
+    let git_dir = temp.path().join("项目".repeat(38)).join("git");
+    std::fs::create_dir_all(&git_dir).unwrap();
+    let git_dir = git_dir.canonicalize().unwrap();
+    git(&git_dir, &["init", "--bare", "-q"]).unwrap();
+    let dir = git_dir.to_str().unwrap();
+    let index = project_git(
+        &git_dir,
+        &["--git-dir", dir, "--work-tree", dir, "ls-files", "--stage", "--debug", "-z"],
+    )
+    .unwrap();
+    assert!(index.is_empty());
+}
+
+#[cfg(all(test, windows))]
+#[test]
 fn git_cli_path_handles_windows_extended_paths() {
     assert_eq!(
         git_cli_path(r"\\?\D:\project\shadow.git"),
@@ -729,7 +747,12 @@ fn run_git_process(
         .iter()
         .enumerate()
         .map(|(i, arg)| {
-            if i > 0 && matches!(args[i - 1], "--git-dir" | "--work-tree") {
+            // Git for Windows caps the UTF-8 length of an explicit GIT_DIR even
+            // with core.longpaths. Recorded project views run inside that same
+            // directory, so name it directly without enabling Git discovery.
+            if i == 1 && args[0] == "--git-dir" && cwd.is_absolute() && Path::new(arg) == cwd {
+                ".".to_string()
+            } else if i > 0 && matches!(args[i - 1], "--git-dir" | "--work-tree") {
                 git_cli_path(arg)
             } else {
                 (*arg).to_string()

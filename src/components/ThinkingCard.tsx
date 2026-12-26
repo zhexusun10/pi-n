@@ -10,7 +10,7 @@ import { CollapsibleCardBody } from "./CollapsibleCardBody";
 import { CardReveal } from "./CardReveal";
 import { useCardAppear } from "../services/cardAnimations";
 import { useAutoExpandCot } from "../services/displayPreferences";
-import { notifyTranscriptContentGrowth, syncOverscrollContainment, transcriptReadingTarget } from "../services/transcriptScroll";
+import { isScrollWheel, notifyTranscriptContentGrowth, syncOverscrollContainment, transcriptReadingTarget } from "../services/transcriptScroll";
 import { observeElementResize } from "../services/sharedResizeObserver";
 import { copyTextToClipboard } from "../services/externalLink";
 
@@ -195,7 +195,7 @@ export const ThinkingCard: React.FC<ThinkingCardProps> = React.memo(
     };
 
     const handleWheel = (event: React.WheelEvent) => {
-      if (event.deltaY < 0 && cardBodyCanScroll()) stopFollowingInsideCard();
+      if (isScrollWheel(event) && event.deltaY < 0 && cardBodyCanScroll()) stopFollowingInsideCard();
     };
 
     const handleTouchStart = (event: React.TouchEvent) => {

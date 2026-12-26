@@ -21,6 +21,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Leaving a note on a completed Compile node keeps the review verdict and retry action for the same delivery. An interrupted review can restart without a draft when the saved attempt proves the Planner never received it.
+- Restarting after graph delivery no longer queues a premature completion Hook while review is pending. Review outcomes and explicit Planner stops survive replay.
+- Retrying a queue recall after a lost response or a database error can no longer remove messages added later. If Pi confirmed the recall, the app can recover the original messages. An uncertain recall prompts you to check the queue.
+- An approval, edit or new node stays accepted if polling already displayed a newer version. Delayed receipts cannot close another conversation’s editor.
+- After reconnecting, the first save or Planner request can recover a lost response even when the replacement backend uses the same port. Heavy terminal traffic no longer hides a saved receipt that is still in the database.
+- The external Rust integration tests now compare typed Run phases. The production frontend keeps the shared Run client in its own bundle.
 - On Windows, ACP and A2A Compile can prepare private workspaces even when a long project metadata path with non-ASCII characters exceeds Git’s argument limit.
 - Windows file history and diffs now recognize Git Bash, Cygwin and WSL drive paths and local file URLs used by Pi tools. Markdown previews resolve the same drive aliases within the selected workspace.
 - Dropping a Windows directory junction into the composer now creates a folder reference without reading its contents.
@@ -95,7 +101,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- Compile separates scheduling decisions from workspace checks, publication and worker launches. The browser, desktop host and backend now use protocol revision 4. Upgrade them together. The backend reports which Run controls are available, the reason for each restriction and the version to check before acting.
+- Compile separates scheduling decisions from workspace checks, publication and worker launches. The browser, desktop host and backend now use protocol revision 5. Upgrade them together. The backend reports which Run controls are available, the reason for each restriction and the version to check before acting.
 - Run controls, graph changes, conversation edits and forks now save their successful operation receipts in the same transaction as the Run events. A lost reply can be reconciled after a restart. If an external action may have started, the app leaves its outcome unknown and never repeats it automatically.
 - Run replay validates phase and scheduling flags together. Repeated reads of Planner review and pending edit status reuse an index updated as events arrive.
 - The desktop can now be selected as a workspace. Sending in Compile at the desktop root shows an error and keeps the draft. Direct and project folders on the desktop work as usual.

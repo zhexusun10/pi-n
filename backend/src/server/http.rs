@@ -258,6 +258,9 @@ pub(super) fn handle_http_request_with_options(
         .filter(|id| Uuid::parse_str(id).is_ok())
         .map(str::to_owned)
         .unwrap_or_else(|| Uuid::new_v4().to_string());
+    // A UI command must never silently opt out of write recovery. Local
+    // script clients without a UI request ID may still dispatch directly.
+    let ui_request = request_header.is_some();
     let operation_id = request
         .headers()
         .iter()
@@ -394,6 +397,9 @@ pub(super) fn handle_http_request_with_options(
                 read_json_request_body(request.as_reader(), MAX_JSON_REQUEST_BYTES);
 
             let (receipt_body, turn) = match body_res.and_then(|body| {
+                if ui_request && operation_id.is_none() {
+                    return Err("Missing operation identity for planning".into());
+                }
                 let turn = TurnRequest::decode(&body)?;
                 Ok((body, turn))
             }) {
@@ -662,6 +668,9 @@ pub(super) fn handle_http_request_with_options(
         let mut replay = None;
         let result = parsed.and_then(|body| {
             if endpoint.needs_receipt(&body) {
+                if ui_request && operation_id.is_none() {
+                    return Err(ApiError::invalid("Missing operation identity for write"));
+                }
                 if let Some(token) = &operation_id {
                     match receipts.begin(token, endpoint, &body, port, &request_id) {
                         api_transport::Begin::New(guard) => receipt = Some(guard),

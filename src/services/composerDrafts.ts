@@ -6,6 +6,8 @@ import { loadDraftTexts, updateDraftTexts } from "./draftStorage";
 import { ambientHookSummary } from "./ambientHookMessage";
 
 export interface RecalledMessage { text: string; images?: ImageAttachment[] }
+/** The backend has fenced this withdrawal without a recoverable result. */
+export class WithdrawalUnconfirmed extends Error {}
 export type QueuedMessageAction = "send" | "withdraw";
 export interface QueuedMessageSelection { id: string; action: QueuedMessageAction }
 export type ExecutionQueue = { runId: string; node: string; executionId: string; planningId?: never };
@@ -262,9 +264,11 @@ export class ComposerDrafts {
       if (action === "send" || !messages.length) this.update(key, done);
       else this.appendRecall(key, messages, done);
     }, error => {
-      // An unconfirmed send may already have interrupted Pi. Keep the
-      // operation ID on retry, just as for a lost withdrawal receipt.
-      request.promise = undefined;
+      // Keep the original ID after a lost reply. Only an explicit unknown
+      // withdrawal result ends this attempt. A new click, never a retry
+      // timer, may then start a new withdrawal against the current queue.
+      if (action === "withdraw" && error instanceof WithdrawalUnconfirmed) this.requests.delete(scope);
+      else request.promise = undefined;
       this.update(key, done);
       throw error;
     });

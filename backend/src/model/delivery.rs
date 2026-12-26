@@ -93,12 +93,10 @@ pub enum WithdrawalScope {
 
 /// Single-item confirmations carry only an identity. A queue drain can
 /// additionally return user input owned by Pi or an extension.
+#[derive(Serialize, Deserialize)]
 pub(crate) enum RemovedInput {
     Request(String),
-    Reported {
-        request_id: Option<String>,
-        message: RecalledMessage,
-    },
+    Anonymous(RecalledMessage),
 }
 
 /// Borrow IDs while folding the log. Only timers and pending RPC calls need
@@ -686,16 +684,12 @@ impl<'a> Deliveries<'a> {
         let mut sequences = BTreeSet::new();
         let history = self.for_target(target);
         for input in cleared {
-            let (id, fallback) = match input {
-                RemovedInput::Request(id) => (Some(id), None),
-                RemovedInput::Reported {
-                    request_id,
-                    message,
-                } => (request_id, Some(message)),
-            };
-            let Some(id) = id else {
-                messages.extend(fallback);
-                continue;
+            let id = match input {
+                RemovedInput::Request(id) => id,
+                RemovedInput::Anonymous(message) => {
+                    messages.push(message);
+                    continue;
+                }
             };
             // Only genuinely anonymous Pi input may use the returned body.
             // An unknown ID might belong to a different attempt.

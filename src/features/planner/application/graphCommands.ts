@@ -1,4 +1,3 @@
-import { t } from "../../../i18n";
 import { canDispatchFrom, permissionSource, runCapabilities, type PermissionSource } from "../../../lib/runCapabilities";
 import { publicationRetry } from "../../../lib/runPhase";
 import { ApiRequestError } from "../../../services/apiErrors";
@@ -7,6 +6,7 @@ import type { GraphAction, RunControl } from "../../../services/runControls";
 import { dispatchTiming } from "../../../services/turnTiming";
 import type { PlanRouteType, Snapshot } from "../../../types";
 
+import { reconcileMissingReceipt, type PublishRunReceipt, type RunReceipt } from "../../conversation/application/runPublication";
 import { ownsForegroundRun, type ForegroundOwner } from "../../conversation/application/foreground";
 
 type Owner = ForegroundOwner & { source: PermissionSource };
@@ -27,7 +27,8 @@ type Mutation = {
 };
 export type GraphCommand = Control | Mutation;
 export type Approval = Control & { action: "approve"; draftSequence: number };
-export type GraphOutcome = "accepted" | "skipped" | "refused";
+type GraphResult = RunReceipt | { status: "skipped" | "refused" | "unknown" };
+export type GraphOutcome = GraphResult["status"];
 
 // Check eligibility independently of identity. The server still decides
 // whether an intervening event replaced the version this command captured.
@@ -98,6 +99,8 @@ interface Ports {
   runNavigation: { readonly pendingId: string | null };
   run(work: () => Promise<boolean>): Promise<boolean>;
   snapshots: {
+    capture(): number;
+    push(runId: string): void;
     getView(): Snapshot;
     isDeleted(runId: string): boolean;
     indicators: { beginLocalWork(token: symbol, runId: string): void; endLocalWork(token: symbol): void };
@@ -105,7 +108,7 @@ interface Ports {
   requireRepository(repository: string): Promise<void>;
   control: RunControl;
   recoverStopped(snapshot: Snapshot): void;
-  applyForegroundSnapshot(snapshot: Snapshot, generation: number): boolean;
+  publishRunReceipt: PublishRunReceipt;
 }
 
 /** Recheck ownership at dispatch without refreshing the captured version.
@@ -115,10 +118,7 @@ export function createGraphExecutor(ports: Ports) {
   const { snapshots, run } = ports;
   const current = (owner: Owner) => ownsForegroundRun(ports, owner);
 
-  async function execute(command: GraphCommand, hooks: {
-    applied?: (snapshot: Snapshot) => void;
-    conflict?: () => void;
-  } = {}): Promise<GraphOutcome> {
+  async function execute(command: GraphCommand, onConflict?: () => void): Promise<GraphResult> {
     const { owner, action } = command;
     const eligible = () => {
       if (!current(owner)) return false;
@@ -127,11 +127,13 @@ export function createGraphExecutor(ports: Ports) {
       if (!canDispatchFrom(owner.source, view)) return false;
       return allowed(view, action, "node" in command ? command.node : undefined);
     };
-    if (!eligible()) return "skipped";
-    const { runId, generation } = owner;
+    if (!eligible()) return { status: "skipped" };
+    const { runId } = owner;
     const sentAt = performance.now();
-    let skipped = false;
-    const accepted = await run(async () => {
+    // The busy/error scope can retire while HTTP is in flight. Its boolean
+    // reflects foreground ownership, never the backend acceptance decision.
+    let result: GraphResult = { status: "refused" };
+    await run(async () => {
       const token = "startsWork" in command && command.startsWork ? Symbol(action) : null;
       if (token) snapshots.indicators.beginLocalWork(token, runId);
       try {
@@ -140,28 +142,28 @@ export function createGraphExecutor(ports: Ports) {
           catch (error) { if (current(owner)) throw error; }
         }
         if (!eligible()) {
-          skipped = true;
+          result = { status: "skipped" };
           return false;
         }
         if (action === "approve") dispatchTiming("node", sentAt)(runId);
-        const snapshot = await command.send(ports.control);
-        if (!snapshot?.runId || (action !== "create_graph" && snapshot.runId !== runId)) {
-          throw new Error(t("执行记录与请求不匹配"));
-        }
-        if (snapshots.isDeleted(snapshot.runId)) return false;
-        if (action === "pause") ports.recoverStopped(snapshot);
-        if (!ports.applyForegroundSnapshot(snapshot, generation)) return false;
-        hooks.applied?.(snapshot);
+        const since = snapshots.capture();
+        const snapshot = await command.send(ports.control).catch(error => {
+          const missing = reconcileMissingReceipt(error, snapshots, action === "create_graph" ? undefined : runId);
+          if (missing) result = missing;
+          else if (error instanceof ApiRequestError && error.status === 409 && current(owner)) {
+            onConflict?.();
+          }
+          throw error;
+        });
+        result = ports.publishRunReceipt(snapshot, owner, { mode: action === "create_graph" ? "create" : "run", since });
+        // Queue recovery reads the original stop evidence, not a later execution.
+        if (action === "pause" && !snapshots.isDeleted(runId)) ports.recoverStopped(snapshot);
         return true;
-      } catch (error) {
-        if (error instanceof ApiRequestError && error.status === 409 && current(owner)) hooks.conflict?.();
-        throw error;
       } finally {
         if (token) snapshots.indicators.endLocalWork(token);
       }
     });
-    if (skipped) return "skipped";
-    return accepted ? "accepted" : "refused";
+    return result;
   }
   return { current, execute };
 }

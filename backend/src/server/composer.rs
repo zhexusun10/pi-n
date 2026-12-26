@@ -182,6 +182,7 @@ pub(super) fn command(body: &Value, service: &Arc<Service>) -> ApiResult<Value> 
     };
     let execute = match operation {
         "withdraw" => return queue_action(body, service, scope, QueueAction::Withdraw),
+        "recover_withdrawal" => return queue_action(body, service, scope, QueueAction::RecoverWithdrawal),
         "send_queued" => return queue_action(body, service, scope, QueueAction::Send),
         "recover_stopped" => return queue_action(body, service, scope, QueueAction::RecoverStopped),
         "poll" | "respond" => {
@@ -268,6 +269,7 @@ fn withdrawal_reply(
 #[derive(PartialEq, Eq)]
 enum QueueAction {
     Withdraw,
+    RecoverWithdrawal,
     Send,
     RecoverStopped,
 }
@@ -310,8 +312,13 @@ fn queue_action(
     static LOCKS: KeyedGates<String> = KeyedGates::new();
     let lock = LOCKS.get(run.to_owned()).map_err(ApiError::internal)?;
     let _guard = lock.lock()?;
-    let (owner, through_sequence, pending) = {
-        let runtime = service.runtime.lock()?;
+    let same_withdrawal = |id: &str, selection: Option<&str>| {
+        matches!(action, QueueAction::Withdraw | QueueAction::RecoverWithdrawal)
+            && requested_owner == Some(id)
+            && selected.as_deref() == selection
+    };
+    let (through_sequence, pending) = {
+        let mut runtime = service.runtime.lock()?;
         if runtime.state.run_id != run {
             return Err(ApiError::conflict("Run changed while withdrawing messages"));
         }
@@ -332,9 +339,7 @@ fn queue_action(
                     stopped == Some(execution_id.as_str())
                 }
                 Some(WithdrawalScope::Withdraw { owner_id, queued_message_id }) => {
-                    action == QueueAction::Withdraw
-                        && selected == *queued_message_id
-                        && requested_owner == Some(owner_id.as_str())
+                    same_withdrawal(owner_id, queued_message_id.as_deref())
                 }
                 // Pre-scope receipts cannot prove a selected message or attempt.
                 None => matches!(request.owner, CommandOwner::LegacyBatch(_)),
@@ -352,6 +357,21 @@ fn queue_action(
             }
             return withdrawal_reply(body, &runtime.state, messages, request.owner, action);
         }
+        // A failed event transaction may have left a confirmed removal.
+        // Recover only that response, even if this Pi process has exited.
+        if let Some(saved) = runtime.store.pending_withdrawal(run, &request_id).map_err(ApiError::internal)? {
+            if saved.node.as_deref() != node || !same_withdrawal(&saved.owner_id, saved.selected.as_deref()) {
+                return Err(ApiError::conflict(
+                    "Withdrawal request ID belongs to another conversation or action",
+                ));
+            }
+            let removed = saved.removed.ok_or_else(|| unconfirmed_withdrawal(
+                "Pi may have cleared this queue. Check the conversation before starting a new withdrawal.",
+            ))?;
+            return finish_withdrawal(
+                body, &mut runtime, request.owner, request_id, selected, saved.through_sequence, removed,
+            );
+        }
         if stopped.is_some() {
             drop(runtime);
             return recover_stopped(body, service, request, request_id);
@@ -359,59 +379,96 @@ fn queue_action(
         // Only live actions reach Pi. A receipt can outlive the attempt and
         // a sealed stop belongs to a process that has already exited.
         let LiveAddress { owner, rpc_id, instance } = request.live(service, &runtime)?;
-        let command = if let Some(id) = selected.as_deref() {
-            if !owner
-                .request(id)
-                .status(&runtime.state)
-                .is_some_and(DeliveryStatus::pending)
-            {
+        if let Some(id) = selected.as_deref() {
+            if !owner.request(id).status(&runtime.state).is_some_and(DeliveryStatus::pending) {
                 return Err(ApiError::conflict("This message is no longer queued"));
             }
-            crate::engine::mailbox::queue_action(id, send_now)
-        } else {
-            json!({"type":"clear_queue"})
+        }
+        // Do not admit another input between the original queue boundary
+        // and the write to Pi. Never hold the Run mutex while awaiting Pi.
+        let through = runtime.state.event_cursor();
+        if !send_now {
+            runtime.store.reserve_withdrawal(
+                run, &request_id, node, owner.id(), selected.as_deref(), through,
+            ).map_err(ApiError::internal)?;
+            if action == QueueAction::RecoverWithdrawal {
+                // The lookup may overtake a delayed HTTP request. Fence that
+                // ID only after validating the live owner and selection. The
+                // original must never clear inputs queued after this lookup.
+                return Err(unconfirmed_withdrawal("No saved withdrawal result for this request"));
+            }
+        }
+        let command = match selected.as_deref() {
+            Some(id) => crate::engine::mailbox::queue_action(id, send_now),
+            None => json!({"type":"clear_queue"}),
         };
-        let pending = rpc::start_request(&rpc_id, &instance, command).map_err(ApiError::conflict)?;
-        // The log is append-only. Retain its boundary without copying the
-        // conversation, attachments or tool output across the RPC wait.
-        (
-            owner,
-            runtime.state.events.last().map_or(0, |e| e.sequence),
-            pending,
-        )
+        let pending = match rpc::start_request(&rpc_id, &instance, command) {
+            Ok(pending) => pending,
+            Err(error) => {
+                if !send_now {
+                    runtime.store.cancel_unsent_withdrawal(run, &request_id).map_err(ApiError::internal)?;
+                }
+                return Err(ApiError::conflict(error));
+            }
+        };
+        (through, pending)
     };
-    let result = pending.wait()?;
-    let mut runtime = service.runtime.lock()?;
-    if runtime.state.run_id != run {
-        return Err(ApiError::conflict("Run changed while handling a queued message"));
-    }
     if send_now {
+        let result = pending.wait()?;
+        let runtime = service.runtime.lock()?;
+        if runtime.state.run_id != run {
+            return Err(ApiError::conflict("Run changed while handling a queued message"));
+        }
         if result["disposition"] != "started" {
             return Err("Pi did not start the queued message".into());
         }
         return withdrawal_reply(body, &runtime.state, &[], request.owner, action);
     }
+    let result = pending.wait().map_err(unconfirmed_withdrawal)?;
     let cleared = if let Some(id) = &selected {
         if result["disposition"] != "handled" {
-            return Err("Pi did not withdraw the queued message".into());
+            return Err(unconfirmed_withdrawal("Pi did not confirm the withdrawal"));
         }
-        // This action returns no content. Restore only the original admission.
         vec![RemovedInput::Request(id.clone())]
     } else {
-        cleared_messages(result)?
+        cleared_messages(result).map_err(unconfirmed_withdrawal)?
+    };
+    let mut runtime = service.runtime.lock()?;
+    // Save Pi's exact evidence before trying to update the projection. If
+    // another Run was selected in the meantime, the original owner can retry.
+    runtime.store.confirm_withdrawal(run, &request_id, &cleared).map_err(unconfirmed_withdrawal)?;
+    if runtime.state.run_id != run {
+        return Err(ApiError::conflict("Run changed while handling a queued message"));
+    }
+    finish_withdrawal(body, &mut runtime, request.owner, request_id, selected, through_sequence, cleared)
+}
+
+fn unconfirmed_withdrawal(message: impl Into<String>) -> ApiError {
+    ApiError::new(ErrorCode::OperationOutcomeUnknown, message)
+}
+
+fn finish_withdrawal(
+    body: &Value,
+    runtime: &mut Runtime,
+    owner: CommandOwner<'_>,
+    request_id: String,
+    selected: Option<String>,
+    through_sequence: i64,
+    cleared: Vec<RemovedInput>,
+) -> ApiResult<Value> {
+    let (node, target) = match owner {
+        CommandOwner::Execution { node, id } => (Some(node.to_owned()), DeliveryTarget::Execution(id)),
+        CommandOwner::Planner(id) => (None, DeliveryTarget::Planner(id)),
+        CommandOwner::LegacyBatch(_) => return Err(ApiError::invalid("Missing queue owner")),
     };
     let scope = WithdrawalScope::Withdraw {
-        owner_id: owner.id().to_owned(),
+        owner_id: target.id().to_owned(),
         queued_message_id: selected,
     };
     let messages = record_withdrawal(
-        &mut runtime,
-        owner,
-        through_sequence,
-        cleared,
-        Some((request_id, node.map(str::to_owned), scope)),
-    )?;
-    withdrawal_reply(body, &runtime.state, &messages, request.owner, action)
+        runtime, target, through_sequence, cleared, Some((request_id, node, scope)),
+    ).map_err(ApiError::internal)?;
+    withdrawal_reply(body, &runtime.state, &messages, owner, QueueAction::Withdraw)
 }
 
 // The Run's queue-action guard serializes this claim with live recalls, but
@@ -486,9 +543,11 @@ fn cleared_messages(mut result: Value) -> Result<Vec<RemovedInput>, String> {
         .map_err(|e| format!("Invalid queue withdrawal receipt: {e}"))?;
     Ok(entries
         .into_iter()
-        .map(|entry| RemovedInput::Reported {
-            request_id: entry.request_id,
-            message: entry.message,
+        // Tagged messages already have durable text and images. Pi may
+        // have rewritten their contents, so retain only the admission ID.
+        .map(|entry| match entry.request_id {
+            Some(id) => RemovedInput::Request(id),
+            None => RemovedInput::Anonymous(entry.message),
         })
         .collect())
 }
@@ -525,6 +584,16 @@ pub(super) mod tests {
 
     #[cfg(feature = "fixture")]
     mod live;
+
+    #[cfg(feature = "fixture")]
+    #[test]
+    fn live_withdrawal_retry_after_receipt_failure_must_not_clear_later_input() {
+        for selected in [false, true] {
+            for (save_proof, reopen) in [(true, false), (true, true), (false, true)] {
+                live::exercise_withdrawal_fault(selected, save_proof, reopen);
+            }
+        }
+    }
 
     #[test]
     fn withdrawal_records_only_cleared_occurrences_and_survives_replay() {

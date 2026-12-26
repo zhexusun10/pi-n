@@ -111,9 +111,25 @@ impl ReceiptOwner {
     pub(in crate::server) fn status(&self, token: &str) -> Value {
         let _publication = self.publication.read().unwrap_or_else(|e| e.into_inner());
         let now = now_ms();
-        if parse_token(token).is_some_and(|(epoch, _)| epoch != self.epoch) {
-            if let Some(status) = journal::lookup(&self.root, token, now) {
-                return status;
+        if let Some((epoch, created)) = parse_token(token) {
+            if epoch != self.epoch {
+                if let Some(status) = journal::lookup(&self.root, token, now) {
+                    return status;
+                }
+            } else {
+                let cache = self.cache();
+                // The cache includes terminal keystrokes and may turn over much
+                // faster than the journal. A live reservation, a tombstone or
+                // a known refusal always wins. Never lock the cache during I/O.
+                if cache.entries.contains_key(token)
+                    || cache.retired_through.is_none_or(|limit| created > limit)
+                {
+                    return operation_status_at(&cache, token, now);
+                }
+                drop(cache);
+                if let Some(status) = journal::evicted_outcome(&self.root, token, now) {
+                    return status;
+                }
             }
         }
         operation_status_at(&self.cache(), token, now)
@@ -373,5 +389,67 @@ impl Drop for ReceiptGuard {
                 self.invalidate(&owner);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn eviction_recovers_a_sealed_result_but_never_authorizes_another_dispatch() {
+        let root = tempfile::tempdir().unwrap();
+        let db = crate::store::Store::open(&root.path().join("events.sqlite")).unwrap();
+        let owner = ReceiptOwner::new(root.path().to_owned());
+        let run = Uuid::new_v4().to_string();
+        let created = now_ms().saturating_sub(30_000);
+        let token = format!("{}:{created}:{}", owner.epoch(), Uuid::new_v4());
+        let command = crate::server::commands::lookup("composer_rename").unwrap();
+        let body = json!({"runId":run, "title":"not in the receipt"});
+        let Begin::New(mut guard) = owner.begin(&token, command, &body, 1, "one") else {
+            panic!("first attempt must be admitted");
+        };
+        let mut state = crate::model::Snapshot {
+            run_id: run.clone(),
+            ..Default::default()
+        };
+        guard
+            .commit_snapshot(root.path(), &run, &run, |receipt| {
+                db.commit_command(
+                    &mut state,
+                    vec![crate::model::EventKind::ConversationRenamed {
+                        title: "changed".into(),
+                    }],
+                    |_| {},
+                    crate::store::CommitOptions {
+                        receipt: Some(receipt),
+                        ..Default::default()
+                    },
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(owner.status(&token)["state"], "pending");
+        drop(guard);
+        let first = owner.status(&token);
+        assert_eq!(first["state"], "completed");
+        {
+            let mut cache = owner.cache();
+            let start = now_ms() + 1;
+            for n in 0..MAX_RECEIPTS {
+                let id = format!("terminal-{n}");
+                let tick = start + n as u64;
+                cache.reserve(&id, &[1], tick, tick, "write").unwrap();
+                cache.finish(&id, 200, &json!({"result":null}), 16, tick);
+            }
+            assert!(!cache.entries.contains_key(&token));
+        }
+        assert_eq!(owner.status(&token), first);
+        assert!(matches!(
+            owner.begin(&token, command, &body, 1, "two"),
+            Begin::Reply(409, _)
+        ));
+        owner.forget_runs(None, || db.clear()).unwrap();
+        assert_eq!(owner.status(&token)["state"], "unknown");
     }
 }

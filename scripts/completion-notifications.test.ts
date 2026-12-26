@@ -16,6 +16,8 @@ import {
 } from '../src/services/completionNotifications.ts';
 import { RunSnapshotStore } from '../src/services/runSnapshotStore.ts';
 import { runCompletionEvidence } from '../src/services/runCompletion.ts';
+import { applySnapshotDelta, validateSnapshot } from '../src/services/snapshotDelta.ts';
+import { optimisticProjection } from '../src/lib/runCapabilities.ts';
 import { executionFixture } from './fixtures/execution.ts';
 import { emptySnapshot, type Execution, type Snapshot } from '../src/types.ts';
 
@@ -303,6 +305,61 @@ test('Compile waits for acceptance even when a full review fits between two poll
       assert.equal(runCompletionEvidence(reviewed), undefined);
     }
   }
+});
+
+test('notifications follow the committed turn outcome across review, replay and passive input', () => {
+  const delivered = makeSnapshot({
+    planType: 'graph', phase: 'completed', approved: true,
+    turnOutcome: { status: 'pending' },
+    reviewState: { status: 'pending', retry: 'resume', blocksCompletion: true, executionId: 'work' },
+    events: [
+      { type: 'finished', execution_id: 'work', sequence: 1, timestamp: 10 },
+      { type: 'settled', sequence: 2, timestamp: 11 },
+    ],
+  });
+  assert.equal(runCompletionEvidence(delivered), undefined);
+  const store = new RunSnapshotStore(delivered);
+  const indicator = () => store.indicators.get()[delivered.runId];
+  const planning = { planningId: 'review', status: 'success', roles: {}, totalPlanningDuration: 0, modelDuration: 0 };
+  const passed = makeSnapshot({ ...delivered, planning,
+    turnOutcome: { status: 'completed', sequence: 5 },
+    reviewState: { status: 'passed', blocksCompletion: false, executionId: 'work' },
+    events: [...delivered.events, { type: 'planner_review_finished', planning, sequence: 5, timestamp: 12 }],
+  });
+  for (const status of ['failed', 'stopped'] as const) {
+    assert.equal(runCompletionEvidence({ ...passed, turnOutcome: { status, sequence: 5 } }), undefined);
+  }
+  assert.equal(runCompletionEvidence({ ...passed, turnOutcome: { status: 'pending' } }), undefined);
+  assert.equal(runCompletionEvidence(optimisticProjection(passed, { ...passed, paused: true }, true)), undefined);
+  store.commit(passed);
+  assert.equal(indicator().completion, 'event:5');
+  const note = { type: 'node_messaged', node: 'work', queued: false, sequence: 6, timestamp: 13 };
+  const after = { ...passed, events: [...passed.events, note] };
+  store.commit(after);
+  assert.equal(indicator().completion, 'event:5');
+  assert.equal(runCompletionEvidence(after)?.key, 'event:5');
+  assert.deepEqual(runCompletionEvidence(after)?.source, { kind: 'planning', planningId: 'review' });
+  const disabled = makeSnapshot({ ...delivered, turnOutcome: { status: 'completed', sequence: 2 },
+    reviewState: { status: 'disabled', blocksCompletion: false } });
+  assert.deepEqual(runCompletionEvidence(disabled), {
+    key: 'event:2', sequence: 2, source: { kind: 'execution', executionId: 'work' },
+  });
+});
+
+test('a snapshot delta cannot drop, forge or backdate a pending turn outcome', () => {
+  const base = validateSnapshot(makeSnapshot({ turnOutcome: { status: 'pending' },
+    events: [{ type: 'settled', sequence: 2, timestamp: 1 }] }));
+  const update = (turnOutcome?: unknown) => applySnapshotDelta(base, 'base', 'new', {
+    baseVersion: 'base', version: 'new', afterSequence: 2, events: [],
+    removed: turnOutcome ? [] : ['turnOutcome'], set: turnOutcome ? { turnOutcome } : {},
+  });
+  for (const invalid of [undefined, { status: 'other' }, { status: ['failed'] },
+    { status: 'completed', sequence: 3 }, { status: 'pending', sequence: 1 }]) {
+    assert.throws(() => update(invalid), /Invalid turn outcome/);
+  }
+  assert.throws(() => validateSnapshot({ ...base, turnOutcome: { status: 'completed', sequence: 2 },
+    reviewState: { status: 'pending', blocksCompletion: true } }), /Invalid turn outcome/);
+  assert.equal(update({ status: 'failed', sequence: 2 }).turnOutcome?.status, 'failed');
 });
 
 test('completion notifications use the Planner review that committed after a worker even if their clocks disagree', async () => {

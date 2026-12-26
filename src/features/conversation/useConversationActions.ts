@@ -28,7 +28,7 @@ interface Options extends Pick<RunContext, "index" | "snapshots"> {
   foreground: Pick<RunForeground, "runNavigation" | "foregroundGeneration" | "run" | "setError" | "loadingRunId">;
   setConfirmModal: (confirmation: ConfirmModalState) => void;
   setModal: (modal: null) => void;
-  setComposerSnapshot: RunReceipts["setComposerSnapshot"];
+  publishRunReceipt: RunReceipts["publishRunReceipt"];
   session: ConversationSession;
   planner: PlannerSession;
   settings: Settings;
@@ -38,7 +38,7 @@ interface Options extends Pick<RunContext, "index" | "snapshots"> {
 
 export function useConversationActions({
   state, snapshots, index, foreground, session, planner, settings, workspace, workbench,
-  setConfirmModal, setModal, setComposerSnapshot,
+  setConfirmModal, setModal, publishRunReceipt,
 }: Options) {
   const { runNavigation, foregroundGeneration, run, setError, loadingRunId } = foreground;
   const { config, displayedRunIdRef, isBootstrapReady, selectConversation } = settings;
@@ -143,8 +143,7 @@ export function useConversationActions({
     const generation = foregroundGeneration.current;
     if (!runId || runId !== state.runId || displayedRunIdRef.current !== state.runId) throw new Error(t("会话已切换，请重试。"));
     const snapshot = await conversationApi.composerRename({ runId, title });
-    if (generation !== foregroundGeneration.current || displayedRunIdRef.current !== runId) return;
-    setComposerSnapshot(snapshot);
+    publishRunReceipt(snapshot, { runId, generation }, { mode: "metadata" });
   };
 
   const handleLoadRun = useStableCallback((id: string, source: "sidebar" | "search" | "notification" = "sidebar") => {

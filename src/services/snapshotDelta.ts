@@ -1,12 +1,15 @@
 import { isRunPhase } from '../lib/runPhases.generated';
 import type { GraphEvent, Snapshot } from '../types';
-import type { SnapshotDelta } from './apiContract.generated';
+import type { SnapshotDelta, TurnStatus } from './apiContract.generated';
 import { shareJson } from './structuralSharing';
 import { capabilityActions, validRunAction } from '../lib/runCapabilities';
 
 const record = (value: unknown): value is Record<string, unknown> =>
   value !== null && typeof value === 'object' && !Array.isArray(value);
 const statuses = new Set(['waiting', 'running', 'completed', 'failed', 'blocked', 'dirty', 'paused']);
+const turnStatuses = {
+  pending: true, awaiting_approval: true, completed: true, failed: true, stopped: true,
+} satisfies Record<TurnStatus, true>;
 
 // Store projections are immutable. A structurally shared but previously unseen
 // event array is validated once before it can become a trusted prefix.
@@ -152,6 +155,14 @@ function checkFields(value: unknown, base?: Snapshot): asserts value is Snapshot
       !isRunPhase(value.phase)) throw new Error('Invalid browser snapshot');
   checkHistory(value, base);
   checkCapabilities(value, base);
+  const outcome = value.turnOutcome;
+  if ((outcome !== undefined || base?.turnOutcome !== undefined) &&
+      (!record(outcome) || typeof outcome.status !== 'string' || !Object.hasOwn(turnStatuses, outcome.status) ||
+        (outcome.status === 'completed' && record(value.reviewState) && value.reviewState.blocksCompletion === true) ||
+        (outcome.sequence !== undefined && (outcome.status === 'pending' || !sequence(outcome.sequence) ||
+          Number(outcome.sequence) > ((value.events as GraphEvent[]).at(-1)?.sequence ?? 0))))) {
+    throw new Error('Invalid turn outcome');
+  }
   const review = value.reviewState;
   if (value.canContinuePlanner !== undefined && typeof value.canContinuePlanner !== 'boolean') throw new Error('Invalid Planner retry eligibility');
   if (review !== undefined && (!record(review) || typeof review.blocksCompletion !== 'boolean' ||

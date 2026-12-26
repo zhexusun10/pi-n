@@ -109,7 +109,9 @@ impl Evidence {
                         code,
                         status: Some(status),
                         retryable: code.retryable(),
-                        message: "Operation failed before the backend restarted".into(),
+                        message:
+                            "Operation failed. The original diagnostic is no longer available."
+                                .into(),
                         request_id: String::new(),
                     }),
                 });
@@ -198,11 +200,23 @@ pub(super) fn finish(
     persist(root, token, Evidence::finished(outcome.clone()), target)
 }
 
-pub(super) fn lookup(root: &Path, token: &str, now: u64) -> Option<Value> {
+fn evidence(root: &Path, token: &str, now: u64) -> Option<Evidence> {
     let reader = crate::server::history_reader(root).ok()?;
     let data = reader.read_receipt(token, now).ok()??;
-    let evidence = serde_json::from_str::<Evidence>(&data).ok()?;
+    serde_json::from_str(&data).ok()
+}
+
+/// Only a previous process can be reported as interrupted. Cache pressure
+/// in a live registry says nothing about the completion of a Planner attempt.
+pub(super) fn evicted_outcome(root: &Path, token: &str, now: u64) -> Option<Value> {
+    let evidence @ Evidence::Finished { .. } = evidence(root, token, now)? else {
+        return None;
+    };
     serde_json::to_value(evidence.status(token)).ok()
+}
+
+pub(super) fn lookup(root: &Path, token: &str, now: u64) -> Option<Value> {
+    serde_json::to_value(evidence(root, token, now)?.status(token)).ok()
 }
 
 #[cfg(test)]

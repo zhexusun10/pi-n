@@ -1,15 +1,17 @@
 import type { PlannerRequest } from './apiContract.generated';
 import { t } from '../i18n';
-import { fetchApi, isCurrentApiResponse, probeDesktopBackendError } from './apiBase';
-import { observeApiResponse, recoverOperationResponse, requestHeaders, type PendingAdmission } from './apiClient';
+import { isCurrentApiResponse, probeDesktopBackendError } from './apiBase';
+import { apiOperation, recoverOperationResponse, type PendingAdmission } from './apiClient';
 import { isTauriDesktop } from './desktopPlatform';
 import { withRequestTimeout } from './requestTimeout';
+import { PlanningNotDispatchedError } from './planningErrors';
 import { sseFrames } from './sseFrames';
 
 /** One streaming write. Only a lost transport can switch to receipt reads;
  * a consumer returning or throwing closes the iterator, never retries the POST. */
 export function postPlanningStream(body: PlannerRequest, signal: AbortSignal | undefined, pending: PendingAdmission) {
-  const { headers, requestId, operationId } = requestHeaders('plan_goal_stream', body);
+  const operation = apiOperation('plan_goal_stream', body);
+  const { requestId } = operation;
   const idleMs = 45_000;
   const idleMessage = t('规划连接长时间未收到心跳，请刷新检查规划记录。');
 
@@ -24,10 +26,7 @@ export function postPlanningStream(body: PlannerRequest, signal: AbortSignal | u
       // Keep JSON replays under the header deadline, including their body.
       // For SSE the reader takes over cancellation and the per-packet deadline.
       const opened = await withRequestTimeout(async deadline => {
-        const result = await fetchApi('/api/plan_goal_stream', {
-          method: 'POST', headers, body: JSON.stringify(body), signal: deadline,
-        });
-        observeApiResponse(result, deadline);
+        const result = await operation.send(deadline);
         return !result.ok || result.headers.get('content-type')?.includes('application/json') ? reply(result) : result;
       }, idleMs, idleMessage, signal);
       if (!(opened instanceof Response)) {
@@ -41,6 +40,8 @@ export function postPlanningStream(body: PlannerRequest, signal: AbortSignal | u
     } catch (cause) { error = cause; }
 
     signal?.throwIfAborted();
+    if (!operation.dispatched) throw new PlanningNotDispatchedError(error);
+    const { operationId } = operation;
     const receipt = operationId && await recoverOperationResponse(operationId, signal, pending);
     signal?.throwIfAborted();
     if (receipt) {
@@ -54,5 +55,5 @@ export function postPlanningStream(body: PlannerRequest, signal: AbortSignal | u
     if (error instanceof Error && Object.isExtensible(error)) Object.assign(error, { requestId, operationId, outcomeUnknown: true });
     throw error;
   }
-  return { requestId, operationId, events: receive() };
+  return { requestId, get operationId() { return operation.operationId; }, events: receive() };
 }

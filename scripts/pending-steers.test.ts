@@ -4,7 +4,9 @@ import { executionWithdrawals, inlineSteerRows, projectLiveSteerWithdrawals, pro
 import { nextSteerPosition, numberSteers } from "../src/lib/steerPositions.ts";
 import { matchRequestedUserTurn, stripPiImageDimensionHints } from "../src/services/plannerText.ts";
 import { parseTranscriptChunkLines } from "../src/services/transcriptParser.ts";
-import { ComposerDrafts, RunComposerDrafts } from "../src/services/composerDrafts.ts";
+import { ComposerDrafts, RunComposerDrafts, WithdrawalUnconfirmed } from "../src/services/composerDrafts.ts";
+import { resetApiBaseForTest } from "../src/services/apiBase.ts";
+import { jsonRequest, requestPolicy } from "../src/services/apiClient.ts";
 import { conversationApi } from "../src/services/backend/conversation.ts";
 import { RequestTimeoutError } from "../src/services/requestTimeout.ts";
 import { ambientHookSummary } from "../src/services/ambientHookMessage.ts";
@@ -484,6 +486,107 @@ test("a failed recall retries its request identity and restores its receipt only
   await drafts.queueAction("view", executionOwner, async id => { ids.push(id); return []; });
   assert.notEqual(ids[1], ids[2], "only a successful receipt permits a new recall");
   assert.equal(drafts.get("view"), "draft\n\nqueued");
+});
+
+test("a lost live withdrawal restores the exact message once without another Pi action", async context => {
+  resetApiBaseForTest();
+  context.after(resetApiBaseForTest);
+  assert.deepEqual(requestPolicy("composer_command", { operation: "recover_withdrawal" }),
+    { read: false, bounded: false, mutatesSnapshot: true });
+  const snapshot = { ...emptySnapshot, runId: "run" };
+  const image = { type: "image", mimeType: "image/png", data: "AA==" };
+  const requests: Record<string, unknown>[] = [];
+  let attempts = 0;
+  context.mock.method(globalThis, "fetch", async (url: string, init: RequestInit) => {
+    if (url.endsWith("/snapshot")) return Response.json({ result: snapshot },
+      { headers: { "x-pi-n-instance": crypto.randomUUID() } });
+    if (url.endsWith("/operation_status")) return Response.json({ result: { state: "unknown" } });
+    const body = JSON.parse(String(init.body));
+    requests.push(body);
+    if (body.operation === "withdraw" || ++attempts === 1) throw new TypeError("lost response");
+    return Response.json({ result: { snapshot, messages: [{ text: "A", images: [image] }], executionId: "exec" } });
+  });
+  await jsonRequest("snapshot");
+  const drafts = new ComposerDrafts();
+  const selection = { id: crypto.randomUUID(), action: "withdraw" as const };
+  const work = async (requestId: string) =>
+    (await conversationApi.withdrawMessages(executionOwner, requestId, selection)).messages;
+  const first = drafts.queueAction("view", executionOwner, work, selection);
+  const duplicate = drafts.queueAction("view", executionOwner, work, selection);
+  assert.equal(first, duplicate);
+  await first;
+  assert.deepEqual(requests.map(r => r.operation), ["withdraw", "recover_withdrawal", "recover_withdrawal"]);
+  for (const retry of requests.slice(1)) assert.deepEqual(retry, { ...requests[0], operation: "recover_withdrawal" });
+  assert.equal(drafts.get("view"), "A");
+  assert.deepEqual(drafts.recall("view").images, [image]);
+});
+
+test("a withdrawal timeout probes its receipt and ignores late delivery of the original reply", async context => {
+  context.mock.timers.enable({ apis: ["setTimeout"] });
+  const first = Promise.withResolvers<Response>();
+  const calls: Record<string, unknown>[] = [];
+  const reply = () => Response.json({ result: { snapshot: { ...emptySnapshot, runId: "run" },
+    executionId: "exec", messages: [{ text: "once" }] } });
+  context.mock.method(globalThis, "fetch", async (_url: string, init: RequestInit) => {
+    calls.push(JSON.parse(String(init.body)));
+    return calls.length === 1 ? first.promise : reply();
+  });
+  const drafts = new ComposerDrafts();
+  const work = drafts.queueAction("view", executionOwner, async id =>
+    (await conversationApi.withdrawMessages(executionOwner, id)).messages);
+  context.mock.timers.tick(15_000);
+  await work;
+  assert.equal(calls[0].operation, "withdraw");
+  assert.deepEqual(calls[1], { ...calls[0], operation: "recover_withdrawal" });
+  first.resolve(reply());
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(calls.length, 2);
+  assert.equal(drafts.get("view"), "once");
+});
+
+test("an unknown withdrawal releases the scope only for a new explicit click", async context => {
+  const owner = { runId: "run", planningId: "planner" };
+  const snapshot = { ...emptySnapshot, runId: "run" };
+  const requests: Record<string, unknown>[] = [];
+  context.mock.method(globalThis, "fetch", async (_url: string, init: RequestInit) => {
+    const body = JSON.parse(String(init.body));
+    requests.push(body);
+    if (requests.length === 1) return Response.json({ errorInfo: { code: "INTERNAL_ERROR" } }, { status: 500 });
+    if (requests.length === 2) return Response.json({ errorInfo: { code: "OPERATION_OUTCOME_UNKNOWN" } }, { status: 409 });
+    return Response.json({ result: { snapshot, messages: [{ text: "B" }], planningId: "planner" } });
+  });
+  const drafts = new ComposerDrafts();
+  const click = () => drafts.queueAction("view", owner, async id =>
+    (await conversationApi.withdrawMessages(owner, id)).messages);
+  await assert.rejects(click(), WithdrawalUnconfirmed);
+  assert.equal(drafts.recall("view").pending, false);
+  assert.equal(drafts.get("view"), undefined);
+  assert.deepEqual(requests.map(r => r.operation), ["withdraw", "recover_withdrawal"]);
+  assert.deepEqual(requests[1], { ...requests[0], operation: "recover_withdrawal" });
+  await click();
+  assert.equal(requests.length, 3);
+  assert.equal(requests[2].operation, "withdraw");
+  assert.notEqual(requests[2].requestId, requests[0].requestId);
+  assert.equal(drafts.get("view"), "B");
+});
+
+test("send, definite refusals and mismatched replies never restore a draft", async context => {
+  const requests: string[] = [];
+  context.mock.method(globalThis, "fetch", async (_url: string, init: RequestInit) => {
+    const { operation } = JSON.parse(String(init.body));
+    requests.push(operation);
+    if (requests.length === 2) return Response.json({ errorInfo: { code: "CONFLICT" } }, { status: 409 });
+    if (operation !== "recover_withdrawal") return Response.json({ errorInfo: { code: "INTERNAL_ERROR" } }, { status: 500 });
+    return Response.json({ result: { snapshot: { ...emptySnapshot, runId: "run" },
+      messages: [{ text: "wrong" }], executionId: "other" } });
+  });
+  const drafts = new ComposerDrafts();
+  for (const selection of [{ id: crypto.randomUUID(), action: "send" as const }, undefined, undefined]) {
+    await assert.rejects(drafts.queueAction("view", executionOwner, async id =>
+      (await conversationApi.withdrawMessages(executionOwner, id, selection)).messages, selection));
+    assert.equal(drafts.get("view"), undefined);
+  }
+  assert.deepEqual(requests, ["send_queued", "withdraw", "withdraw", "recover_withdrawal"]);
 });
 
 test("stopped recovery rejects foreign and invalid receipts without retrying", async context => {

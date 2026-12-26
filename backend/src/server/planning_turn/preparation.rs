@@ -6,6 +6,7 @@ pub(super) struct Turn {
     pub directory: PathBuf,
     pub running: PlanningSummary,
     pub workspace_selected: bool,
+    pub dispatched: bool,
 }
 
 pub(super) fn prepare(lifecycle: &Lifecycle, input: Admitted) -> ApiResult<Turn> {
@@ -113,6 +114,7 @@ pub(super) fn prepare(lifecycle: &Lifecycle, input: Admitted) -> ApiResult<Turn>
         directory,
         running,
         workspace_selected: false,
+        dispatched: false,
     })
 }
 

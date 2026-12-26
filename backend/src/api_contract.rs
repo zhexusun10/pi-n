@@ -414,6 +414,8 @@ pub(crate) fn render_typescript(policies: BTreeMap<&str, BTreeMap<&str, RequestP
         crate::model::ReviewStatus::decl(),
         crate::model::ReviewRetry::decl(),
         crate::model::ReviewState::<'static>::decl(),
+        crate::model::TurnStatus::decl(),
+        crate::model::TurnOutcome::decl(),
         crate::model::Acceptance::decl(),
         crate::snapshot_view::PlanningSummaryView::<'static>::decl(),
         crate::model::PlannerPrefix::decl(),

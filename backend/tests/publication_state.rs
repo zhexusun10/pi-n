@@ -86,11 +86,11 @@ fn publication_is_durable_before_completed_and_merger_does_not_mutate_a_node_nam
             .unwrap();
     }
     assert!(runtime.jobs().unwrap().is_empty());
-    assert_eq!(runtime.state.phase, "publishing");
+    assert_eq!(runtime.state.phase, RunPhase::Publishing);
     assert!(runtime.active());
     assert!(runtime.pause(true).is_err());
     let id = runtime.state.run_id.clone();
-    assert_eq!(runtime.store.load(&id).unwrap().phase, "publishing");
+    assert_eq!(runtime.store.load(&id).unwrap().phase, RunPhase::Publishing);
     let execution = Execution {
         id: "merger-execution".into(),
         node: "merger".into(),
@@ -120,7 +120,7 @@ fn publication_is_durable_before_completed_and_merger_does_not_mutate_a_node_nam
             text: "live output".into(),
         })
         .unwrap();
-    assert_eq!(runtime.state.phase, "merging");
+    assert_eq!(runtime.state.phase, RunPhase::Merging);
     assert_eq!(runtime.state.nodes["merger"].status, "completed");
     assert_eq!(runtime.state.executions.len(), 2);
     assert_eq!(runtime.state.mergers[0].output, "live output");
@@ -128,7 +128,7 @@ fn publication_is_durable_before_completed_and_merger_does_not_mutate_a_node_nam
 
     // Restart never reports success or automatically re-enters the old session.
     let mut runtime = Runtime::open(&root).unwrap();
-    assert_eq!(runtime.state.phase, "publication_failed");
+    assert_eq!(runtime.state.phase, RunPhase::PublicationFailed);
     assert_eq!(runtime.state.mergers[0].status, "failed");
     assert!(!runtime.active());
     assert!(runtime
@@ -147,20 +147,20 @@ fn publication_is_durable_before_completed_and_merger_does_not_mutate_a_node_nam
         runtime.state.publication.as_ref().unwrap().heads,
         original_heads
     );
-    assert_eq!(runtime.state.phase, "publishing");
+    assert_eq!(runtime.state.phase, RunPhase::Publishing);
     runtime
         .emit(EventKind::PublicationCompleted { head: head.clone() })
         .unwrap();
-    assert_eq!(runtime.state.phase, "running");
+    assert_eq!(runtime.state.phase, RunPhase::Running);
     assert!(runtime.jobs().unwrap().is_empty());
-    assert_eq!(runtime.state.phase, "completed");
+    assert_eq!(runtime.state.phase, RunPhase::Completed);
     assert_eq!(
         runtime.state.publication.as_ref().unwrap().head.as_ref(),
         Some(&head)
     );
-    assert_eq!(runtime.store.load(&id).unwrap().phase, "completed");
+    assert_eq!(runtime.store.load(&id).unwrap().phase, RunPhase::Completed);
     drop(runtime);
-    assert_eq!(Runtime::open(&root).unwrap().state.phase, "completed");
+    assert_eq!(Runtime::open(&root).unwrap().state.phase, RunPhase::Completed);
 }
 
 #[test]
@@ -189,7 +189,7 @@ fn load_run_recovers_publication_and_serial_has_no_publication_step() {
         .finish(&job.execution, Ok((head.clone(), "completed".into())))
         .unwrap();
     runtime.jobs().unwrap();
-    assert_eq!(runtime.state.phase, "completed");
+    assert_eq!(runtime.state.phase, RunPhase::Completed);
     assert!(runtime.state.publication.is_none());
     runtime
         .emit(EventKind::PublicationStarted {
@@ -201,6 +201,6 @@ fn load_run_recovers_publication_and_serial_has_no_publication_step() {
     // Loading an interrupted stored run takes the same recovery path as startup.
     *runtime.unbound_state_mut().unwrap() = Snapshot::default();
     runtime.load_run(&run).unwrap();
-    assert_eq!(runtime.state.phase, "publication_failed");
+    assert_eq!(runtime.state.phase, RunPhase::PublicationFailed);
     assert!(runtime.state.publication.as_ref().unwrap().error.is_some());
 }

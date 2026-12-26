@@ -6,7 +6,8 @@ pub(super) fn record_failure(
     turn: &Turn,
     error: &ApiError,
 ) -> PlanningSummary {
-    let summary = failure_summary(turn, error);
+    let mut summary = failure_summary(turn, error);
+    summary.stopped_by_user = lifecycle.stop_requested();
     if let Err(error) = write_planning_summary(&turn.directory, &summary) {
         eprintln!("Cannot persist planning failure: {error}");
     }
@@ -18,7 +19,7 @@ pub(super) fn record_failure(
             eprintln!("Cannot resume Run after failed revision: {error}");
         }
     }
-    if let Err(error) = record_terminal_event(lifecycle, turn.input.kind, &summary) {
+    if let Err(error) = record_terminal_event(lifecycle, turn.input.kind, &mut summary) {
         eprintln!("Cannot persist failed planning Run: {error}");
     }
     summary
@@ -32,6 +33,10 @@ fn failure_summary(turn: &Turn, error: &ApiError) -> PlanningSummary {
         ..turn.running.clone()
     };
     summary.fail(error.message.clone());
+    // A failed attempt to continue a real draft still owns that draft.
+    // Only a fresh review rejected before dispatch can start from scratch.
+    summary.review_unstarted = turn.input.kind == TurnKind::Review
+        && !turn.dispatched && !turn.input.continues_context();
     if let Ok(log) = fs::read_to_string(turn.directory.join("planner.jsonl")) {
         let model = PiModelConfig::resolve(PiRole::Planner, config).effective_config(config);
         summary.roles.insert(
@@ -72,13 +77,16 @@ fn validate_retained_run(lifecycle: &Lifecycle) -> ApiResult<()> {
 fn record_terminal_event(
     lifecycle: &Lifecycle,
     kind: TurnKind,
-    summary: &PlanningSummary,
+    summary: &mut PlanningSummary,
 ) -> ApiResult<()> {
     let mut runtime = lifecycle.service.runtime.lock()?;
     // A switched-away Run is recovered from the attempt directory at startup.
     if runtime.state.run_id != lifecycle.owner {
         return Ok(());
     }
+    // Cancellation takes this same Run lock. Include any Stop admitted
+    // while writing the diagnostic sidecar, before releasing the owner.
+    summary.stopped_by_user = lifecycle.stop_requested();
     let planning = summary.clone();
     runtime.emit(match kind {
         TurnKind::New | TurnKind::InitialRetry => EventKind::PlanningFailed { planning },

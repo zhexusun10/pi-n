@@ -104,7 +104,7 @@ export function useSettings(workspace: WorkspaceStore, stateRunId: string) {
 
 export type Settings = ReturnType<typeof useSettings>;
 
-type SettingsInputs = Pick<UseConfigPersistenceOptions, "setModal" | "setError" | "setComposerSnapshot" |
+type SettingsInputs = Pick<UseConfigPersistenceOptions, "setModal" | "setError" | "publishRunReceipt" |
   "foregroundGeneration" | "detachForeground" | "navigationPending">;
 
 export function useSettingsActions(settings: Settings, inputs: SettingsInputs) {

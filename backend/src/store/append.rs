@@ -136,6 +136,14 @@ impl Store {
                 insert.execute(
                     params![state.run_id, timestamp, payload, direct, nested, event_kind_name(&kind), event_execution_id(&kind)],
                 ).map_err(|e| e.to_string())?;
+                // The durable receipt replaces the external handoff atomically.
+                // A failed event batch must retain the original Pi evidence.
+                if let EventKind::QueueWithdrawalRecorded { request_id, .. } = &kind {
+                    tx.execute(
+                        "DELETE FROM pending_queue_withdrawals WHERE run_id=?1 AND request_id=?2",
+                        params![state.run_id, request_id],
+                    ).map_err(|e| e.to_string())?;
+                }
                 changes.push(PendingChange {
                     event: Event {
                         sequence: tx.last_insert_rowid(),

@@ -1,6 +1,5 @@
 //! Project-scoped turn notifications. Observe the settled Run, not individual Pi
 //! processes, browser refreshes, tool calls, or a Compile node finishing.
-use crate::model::RunPhase;
 use super::*;
 use std::cell::RefCell;
 
@@ -63,60 +62,15 @@ pub(super) fn dispatch<T>(run: &str, path: Vec<String>, send: impl FnOnce() -> T
     send()
 }
 
-fn evidence(kind: &EventKind) -> bool {
-    matches!(
-        kind,
-        EventKind::Settled
-            | EventKind::PublicationCompleted { .. }
-            | EventKind::PublicationFailed { .. }
-            | EventKind::Finished { .. }
-            | EventKind::Failed { .. }
-            | EventKind::PlanningFailed { .. }
-            | EventKind::PlannerTurnAborted { .. }
-            | EventKind::StopRequested
-            | EventKind::ExecutionStopRequested { .. }
-            | EventKind::Created { .. }
-            | EventKind::GraphRevised { .. }
-            | EventKind::PlannerReviewFinished { .. }
-            | EventKind::ResultExecutionFinished { .. }
-            | EventKind::ResultExecutionFailed { .. }
-    )
-}
-
 fn terminal(state: &Snapshot, planner_stop: bool) -> Option<(i64, &'static str)> {
-    // Ignore renames, accounting and teardown when identifying the very same turn.
-    let event = state.events.iter().rev().find(|e| evidence(&e.kind))?;
-    let stopped_direct = state.plan_type.as_deref() == Some("serial")
-        && state
-            .executions
-            .last()
-            .is_some_and(|e| e.status == "failed" && state.execution_stop_requests.contains(&e.id));
-    let status = if state.stop_requested || planner_stop || stopped_direct {
-        "stopped"
-    } else if matches!(
-        event.kind,
-        EventKind::PlanningFailed { .. }
-            | EventKind::PlannerTurnAborted { .. }
-            | EventKind::ResultExecutionFailed { .. }
-    ) || matches!(&event.kind, EventKind::PlannerReviewFinished { planning, .. } if planning.status.as_deref() == Some("failed"))
-    {
-        "failed"
-    } else {
-        match state.phase {
-            RunPhase::Completed => "completed",
-            RunPhase::NeedsAttention | RunPhase::PublicationFailed | RunPhase::PlanningFailed => "failed",
-            RunPhase::Paused
-                if matches!(
-                    event.kind,
-                    EventKind::Failed { .. } | EventKind::PublicationFailed { .. }
-                ) =>
-            {
-                "failed"
-            }
-            _ => return None,
-        }
+    let outcome = state.turn_outcome(&state.planner_projection(), state.activity_facts(), planner_stop);
+    let status = match outcome.status {
+        TurnStatus::Pending | TurnStatus::AwaitingApproval => return None,
+        TurnStatus::Completed => "completed",
+        TurnStatus::Failed => "failed",
+        TurnStatus::Stopped => "stopped",
     };
-    Some((event.sequence, status))
+    Some((outcome.sequence?, status))
 }
 
 pub(in crate::server) fn seal_turn(rt: &Runtime, planner_stop: bool) -> Result<(), String> {

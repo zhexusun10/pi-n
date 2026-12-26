@@ -71,7 +71,18 @@ fn browser_protocol_checks_each_request_before_dispatch() {
         assert_eq!(body["errorInfo"]["retryable"], false);
         assert_eq!(count(), before);
     }
-    assert!(post("composer_rename", browser_api_media_type(), desktop).starts_with("HTTP/1.1 200"));
+    // Both POST paths reject an unbound UI write before service selection.
+    for command in ["composer_rename", "plan_goal_stream"] {
+        let response = post(command, browser_api_media_type(), &proxy);
+        assert!(response.starts_with("HTTP/1.1 400"), "{response}");
+        assert!(response.contains("Missing operation identity"), "{response}");
+        assert_eq!(count(), before);
+    }
+    let handshake = post("operation_epoch", browser_api_media_type(), &proxy);
+    assert!(handshake.starts_with("HTTP/1.1 200"), "{handshake}");
+    let epoch = handshake.lines().find_map(|h| h.strip_prefix("X-Pi-N-Instance: ")).unwrap();
+    let admitted = format!("{desktop}{proxy}X-Pi-N-Operation: {epoch}:{}:{}\r\n", crate::model::now(), Uuid::new_v4());
+    assert!(post("composer_rename", browser_api_media_type(), &admitted).starts_with("HTTP/1.1 200"));
     assert_eq!(count(), before + 1);
     assert!(post("snapshot", "application/json", "").starts_with("HTTP/1.1 200"));
     server.unblock();

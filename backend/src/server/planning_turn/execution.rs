@@ -138,6 +138,8 @@ fn run_planner(
         .unwrap_or_default();
     let planning_id = turn.running.planning_id.clone();
     let start = std::time::Instant::now();
+    // From here on even an error cannot prove that Pi did not receive input.
+    turn.dispatched = true;
     let result = crate::engine::run_planner_turn(
         PiRequest {
             role: PiRole::Planner,

@@ -164,9 +164,17 @@ export class RunSnapshotStore {
   /** An accepted operation/open supersedes outstanding polls, even at equal sequence. */
   commit = (snapshot: Snapshot, options: CommitOptions = {}) => {
     if (!this.publish(snapshot, options)) return false;
-    this.invalidate(snapshot.runId);
+    if (!this.isDeleted(snapshot.runId)) this.invalidate(snapshot.runId);
     return true;
   };
+  /** A superseded receipt or read may still select the newest durable
+   * projection. Leave that projection's version and poll ownership intact. */
+  selectLatest(id: string, belongs: (snapshot: Snapshot) => boolean, holdDraft = false) {
+    const latest = this.durable(id);
+    if (this.isDeleted(id) || !latest || !belongs(latest.snapshot)) return null;
+    this.display(latest, { view: "select", holdDraft });
+    return latest;
+  }
   /** A slow navigation may select a newer projection already observed by a poll. */
   selectRead(read: Snapshot | NavigationRead, since: number, belongs: (snapshot: Snapshot) => boolean) {
     const snapshot = "snapshot" in read ? read.snapshot : read;
@@ -189,9 +197,8 @@ export class RunSnapshotStore {
         return snapshot;
       }
     } else if (this.commit(snapshot, { since, view: "select" })) return snapshot;
-    const latest = this.durable(snapshot.runId);
-    if (!latest || !belongs(latest.snapshot)) return null;
-    this.display(latest, { view: "select" });
+    const latest = this.selectLatest(snapshot.runId, belongs);
+    if (!latest) return null;
     // A poll that finished during navigation may have started earlier.
     // Output can advance without a new event, and opaque versions have no order.
     if ("snapshot" in read && latest.version && latest.version !== read.version &&

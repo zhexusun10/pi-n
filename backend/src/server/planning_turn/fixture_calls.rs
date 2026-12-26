@@ -4,7 +4,6 @@ use crate::api_contract::PlannerRequest;
 
 pub(in crate::server) struct FixturePlan {
     request: PlannerRequest,
-    review: bool,
 }
 
 pub(in crate::server) fn fixture_graph(goal: String, config: Config) -> FixturePlan {
@@ -20,7 +19,6 @@ pub(in crate::server) fn fixture_graph(goal: String, config: Config) -> FixtureP
             edit_sequence: None,
             extension_draft_id: None,
         },
-        review: false,
     }
 }
 
@@ -38,11 +36,6 @@ impl FixturePlan {
 
     pub(in crate::server) fn continuation(mut self, planning: Option<&str>) -> Self {
         self.request.continue_planning_id = planning.map(str::to_owned);
-        self
-    }
-
-    pub(in crate::server) fn review(mut self) -> Self {
-        self.review = true;
         self
     }
 
@@ -68,14 +61,8 @@ impl FixturePlan {
         service: &Arc<Service>,
         callbacks: Callbacks<'_>,
     ) -> PlanningResult {
-        let mut turn = TurnRequest::try_from(self.request)
+        let turn = TurnRequest::try_from(self.request)
             .map_err(|error| (ApiError::invalid(error), None))?;
-        if self.review {
-            let TurnTarget::Revision(run) = turn.target else {
-                panic!("missing review owner")
-            };
-            turn.target = TurnTarget::Review(run);
-        }
         turn.submit(service, callbacks)
     }
 }

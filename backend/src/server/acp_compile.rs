@@ -358,24 +358,159 @@ fn wait_for_run(
             if final_state.run_id != owner || cancelled.load(Ordering::SeqCst) {
                 return Err("ACP Compile stopped".into());
             }
-            if final_state.phase == RunPhase::PublicationFailed {
-                return Err(publication_error(final_state));
-            }
-            let planner = final_state.planner_projection();
-            if let Some(error) = planner.completion_error() {
-                if planner.review.is_some_and(|r| r.retry.is_some()) {
-                    return Err(review_error(error));
-                }
-                return Err(error.into());
-            }
-            if !final_state.graph.nodes.is_empty() && final_state.phase != RunPhase::Completed {
-                return Err(format!("Piⁿ Compile stopped in phase: {}", final_state.phase).into());
-            }
-            return Ok(());
+            return settled_result(final_state);
         }
         drop(runtime);
         thread::sleep(Duration::from_millis(50));
     }
+}
+
+fn settled_result(state: &Snapshot) -> Result<(), CompileError> {
+    if state.phase == RunPhase::PublicationFailed {
+        return Err(publication_error(state));
+    }
+    let planner = state.planner_projection();
+    let outcome = state.turn_outcome(&planner, state.activity_facts(), false);
+    match outcome.status {
+        TurnStatus::Completed => return Ok(()),
+        TurnStatus::Stopped => return Err("ACP Compile stopped".into()),
+        TurnStatus::Failed | TurnStatus::Pending | TurnStatus::AwaitingApproval => {}
+    }
+    if let Some(error) = planner.completion_error() {
+        if planner.review.is_some_and(|r| r.retry.is_some()) {
+            return Err(review_error(error));
+        }
+        return Err(error.into());
+    }
+    Err(format!("Piⁿ Compile stopped in phase: {}", state.phase).into())
+}
+
+#[cfg(test)]
+#[test]
+fn headless_compile_uses_the_browser_turn_outcome_and_the_same_review_retry() {
+    let mut state = Snapshot {
+        run_id: "run".into(),
+        lifecycle: RunState::fixture("completed", true),
+        plan_type: Some("graph".into()),
+        original_goal: "Check the result".into(),
+        config: Some(
+            serde_json::from_value(json!({"repository":"project","model":"test"})).unwrap(),
+        ),
+        ..Default::default()
+    };
+    // An answer without a graph is a valid Compile turn.
+    assert!(settled_result(&state).is_ok());
+    state.graph = serde_json::from_value(json!({
+        "nodes":[{"id":"task","task":"Check the result"}],"edges":[]
+    }))
+    .unwrap();
+    state.nodes.insert(
+        "task".into(),
+        NodeState {
+            status: "completed".into(),
+            ..Default::default()
+        },
+    );
+    state.executions.push(
+        serde_json::from_value(json!({
+            "id":"worker","node":"task","sessionId":"worker","attempt":1,"revision":1,
+            "worktree":"project","before":"","status":"completed","startedAt":1,"completedAt":2
+        }))
+        .unwrap(),
+    );
+    let emit = |state: &mut Snapshot, kind| {
+        let sequence = state.event_cursor() + 1;
+        apply(
+            state,
+            &Event {
+                sequence,
+                timestamp: 1,
+                kind,
+            },
+        );
+    };
+    emit(&mut state, EventKind::Settled);
+    let check = |state: &Snapshot, expected| {
+        assert_eq!(
+            snapshot_metadata(state).unwrap()["turnOutcome"]["status"],
+            expected
+        );
+        assert!(matches!(
+            settled_result(state),
+            Err(CompileError::ReviewIncomplete(_))
+        ));
+    };
+    check(&state, "pending");
+    assert!(matches!(
+        select_turn(&state, Some(RETRY_REVIEW)),
+        Ok(CompileTurn::Recover(RecoveryAction::Run))
+    ));
+    let mut disabled = state.clone();
+    disabled.config.as_mut().unwrap().post_task_review = false;
+    assert!(settled_result(&disabled).is_ok());
+    emit(&mut disabled, EventKind::StopRequested);
+    assert!(settled_result(&disabled).is_err());
+
+    let mut review = PlanningSummary {
+        planning_id: "audit".into(),
+        plan_type: Some("graph".into()),
+        run_id: Some(state.run_id.clone()),
+        worktree: Some("project".into()),
+        status: Some("running".into()),
+        acceptance: Some(Acceptance::for_delivery(&state, "worker")),
+        ..Default::default()
+    };
+    emit(
+        &mut state,
+        EventKind::SharedWorkspaceReviewRequested {
+            execution_id: "worker".into(),
+        },
+    );
+    emit(
+        &mut state,
+        EventKind::PlannerReviewStarted {
+            planning: review.clone(),
+        },
+    );
+    let mut failed = state.clone();
+    let mut interruption = review.clone();
+    interruption.fail("unfinished");
+    emit(
+        &mut failed,
+        EventKind::PlannerReviewFinished {
+            planning: interruption,
+            approval_required: false,
+        },
+    );
+    check(&failed, "failed");
+    assert!(matches!(select_turn(&failed, Some(RETRY_REVIEW)),
+        Ok(CompileTurn::ContinueReview(id)) if id == "audit"));
+
+    review.status = Some("success".into());
+    let report = review.acceptance.as_mut().unwrap();
+    let id = &report.items[0].id;
+    report
+        .record(
+            serde_json::from_value(json!([{
+                "id":id, "verdict":"passed", "evidence":"Verified the output"
+            }]))
+            .unwrap(),
+        )
+        .unwrap();
+    report.finish(&state, false).unwrap();
+    emit(
+        &mut state,
+        EventKind::PlannerReviewFinished {
+            planning: review,
+            approval_required: false,
+        },
+    );
+    assert_eq!(
+        snapshot_metadata(&state).unwrap()["turnOutcome"]["status"],
+        "completed"
+    );
+    assert!(settled_result(&state).is_ok());
+    assert!(select_turn(&state, Some(RETRY_REVIEW)).is_err());
 }
 
 pub fn run_acp_compile() {

@@ -36,6 +36,11 @@ export default defineConfig({
           // Only English sessions load this dictionary.
           if (path.endsWith("/src/i18n/en.ts")) return "i18n-en";
           if (/\/node_modules\/(?:react|react-dom|scheduler)\//.test(path)) return "react";
+          // The shell and lazy views share one transport and ordered Run store.
+          // Keep the wire contract and its validation in that same static chunk.
+          if (/\/src\/services\/(?:apiBase|apiClient|apiContract\.generated|runtimeEvents|snapshotDelta|runSnapshotStore|backend\/(?:metadata|request))\.ts$/.test(path)) {
+            return "run-client";
+          }
           // Settings, the shell and the transcript share these UI primitives
           // and the eager updater service. Keep them in the existing startup
           // chunk so dialogs can retry independently and the production entry

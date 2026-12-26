@@ -1,11 +1,11 @@
 import { t } from '../i18n';
 import { createUuid } from '../lib/uuid';
-import { fetchApi, getApiTransportSignal, isCurrentApiResponse } from './apiBase';
+import { fetchApi, getOperationSession, isCurrentApiResponse, observeOperationEpoch, type OperationSession } from './apiBase';
 import { BROWSER_API_MEDIA_TYPE, COMMAND_POLICIES, type ApiCommand, type OperationOutcome, type OperationStatus, type RequestPolicy } from './apiContract.generated';
 import { ApiRequestError, CompletedWithoutResultError, DesktopBackendError, isTransientReadError, ReadTransportError, responseError } from './apiErrors';
 import { isTauriDesktop } from './desktopPlatform';
 import { enableRuntimeEvents } from './runtimeEvents';
-import { withRequestTimeout } from './requestTimeout';
+import { awaitWithSignal, withRequestTimeout } from './requestTimeout';
 
 // The empty key is the command default. Only literal string operations can
 // override it, matching serde_json::Value::as_str (never coerce arrays).
@@ -23,8 +23,6 @@ export function isReadRequest(command: string, body: Record<string, unknown> = {
   return requestPolicy(command, body).read;
 }
 
-let backendInstance: { value: string; owner: AbortSignal } | null = null;
-const operationKeys = new Map<string, string>();
 export interface ApiRequestOptions<T> {
   signal?: AbortSignal;
   /** null explicitly permits an interactive or long-running operation. */
@@ -38,35 +36,112 @@ export interface ApiRequestOptions<T> {
   recoverProjection?: (outcome: OperationOutcome, signal?: AbortSignal) => Promise<T>;
 }
 
-export function observeApiResponse(response: Response, signal?: AbortSignal): void {
+// Receipts are issued by the live registry, never by a URL. In particular,
+// resolving desktop IPC (even to the same port) does not supply an epoch.
+function responseEpoch(response: Response) {
+  const value = response.headers.get('x-pi-n-instance');
+  return value && /^[a-f\d]{8}-(?:[a-f\d]{4}-){3}[a-f\d]{12}$/i.test(value) ? value : undefined;
+}
+
+function observeApiResponse(response: Response, signal?: AbortSignal): void {
   signal?.throwIfAborted();
   if (response.status === 415 || !isCurrentApiResponse(response)) return;
-  const instance = response.headers.get('x-pi-n-instance');
-  if (instance && /^[0-9a-f-]{36}$/i.test(instance)) {
-    // Keep issued tokens across URL invalidation; their backend epoch remains authoritative.
-    backendInstance = { value: instance, owner: getApiTransportSignal() };
-  }
+  const instance = responseEpoch(response);
+  if (instance) observeOperationEpoch(response, instance);
   if (response.headers.get('x-pi-n-events') === '1') enableRuntimeEvents();
 }
 
-export function requestHeaders(command: ApiCommand, body: Record<string, unknown>, options: Pick<ApiRequestOptions<unknown>, 'operationId' | 'operationKey'> = {}) {
+export function requestHeaders() {
   const requestId = createUuid();
   const headers: Record<string, string> = { 'Content-Type': BROWSER_API_MEDIA_TYPE, 'X-Pi-N-Request-Id': requestId };
-  let operationId = options.operationId ?? (options.operationKey ? operationKeys.get(options.operationKey) : undefined);
-  if (!isReadRequest(command, body)) {
-    const instance = backendInstance?.owner === getApiTransportSignal() ? backendInstance.value : null;
-    if (!operationId && instance) {
-      operationId = options.operationKey ? operationKeys.get(options.operationKey) : undefined;
-      operationId ??= `${instance}:${Date.now()}:${createUuid()}`;
-      if (options.operationKey) {
-        // Eviction drops only automatic identity reuse; explicit operationId remains available.
-        if (operationKeys.size >= 256) operationKeys.delete(operationKeys.keys().next().value!);
-        operationKeys.set(options.operationKey, operationId);
+  return { headers, requestId };
+}
+
+function requireEpoch(session: OperationSession, signal?: AbortSignal) {
+  if (!session.pending) {
+    // Reserve before invoking fetch or desktop IPC. Each waiter owns its
+    // cancellation, while only retirement or the shared deadline ends the read.
+    const task = Promise.resolve().then(() => withRequestTimeout(async deadline => {
+      const { headers, requestId } = requestHeaders();
+      const result = await fetchApi('/api/operation_epoch', {
+        method: 'POST', headers, cache: 'no-store', body: '{}', signal: deadline,
+      });
+      deadline.throwIfAborted();
+      if (!result.ok) throw responseError(await result.json().catch(() => null), result.status, requestId);
+      if (!isCurrentApiResponse(result) || !responseEpoch(result)) {
+        throw new Error(t('后端未返回操作标识，未发送请求。请重新连接。'));
       }
-    }
-    if (operationId) headers['X-Pi-N-Operation'] = operationId;
+      await result.body?.cancel();
+      observeApiResponse(result, deadline);
+    }, 15_000, t('后端响应超时，请稍后重试。'), session.lifetime));
+    session.pending = task;
+    const release = () => { if (session.pending === task) session.pending = undefined; };
+    task.then(release, release);
   }
-  return { headers, requestId, operationId };
+  return awaitWithSignal(session.pending, signal);
+}
+
+// A readiness failure can be shared by many waiting commands. Keep each
+// caller's correlation and admission result off the shared exception.
+function preparationError(cause: unknown, requestId: string) {
+  if (cause instanceof ApiRequestError) {
+    return new ApiRequestError({ ...cause.info, requestId }, cause.status, undefined, cause.message);
+  }
+  if (cause instanceof DesktopBackendError) {
+    return new DesktopBackendError(cause.kind, cause.message, cause.detail);
+  }
+  if (cause instanceof DOMException) return new DOMException(cause.message, cause.name);
+  return new Error(cause instanceof Error ? cause.message : String(cause), { cause });
+}
+
+/** JSON commands and streaming Planner starts have one dispatch boundary.
+ * Bind the ID after readiness and recheck ownership immediately before fetch. */
+export function apiOperation(command: ApiCommand, body: Record<string, unknown>,
+  options: Pick<ApiRequestOptions<unknown>, 'operationId' | 'operationKey'> = {}) {
+  const read = isReadRequest(command, body);
+  const { headers, requestId } = requestHeaders();
+  const session = getOperationSession();
+  const key = options.operationKey;
+  let operationId = options.operationId ?? (key ? session.keys.get(key) : undefined);
+  let dispatched = false;
+  const payload = JSON.stringify(body);
+
+  async function send(signal?: AbortSignal) {
+    signal?.throwIfAborted();
+    if (!read && !operationId && !session.epoch && (session.reconnect || isTauriDesktop())) {
+      try { await requireEpoch(session, signal); }
+      catch (cause) {
+        signal?.throwIfAborted();
+        throw preparationError(cause, requestId);
+      }
+      signal?.throwIfAborted();
+    }
+    const response = await fetchApi(`/api/${command}`, {
+      method: 'POST', headers, cache: 'no-store', body: payload, signal,
+    }, {
+      retrySafe: read && command !== 'operation_status',
+      beforeSend(current) {
+        if (!read) {
+          session.lifetime.throwIfAborted();
+          if (session !== current || dispatched) throw new Error('Operation owner changed before dispatch');
+          operationId ??= key ? session.keys.get(key) : undefined;
+          if (!operationId && session.epoch) {
+            operationId = `${session.epoch}:${Date.now()}:${createUuid()}`;
+            if (key) {
+              if (session.keys.size >= 256) session.keys.delete(session.keys.keys().next().value!);
+              session.keys.set(key, operationId);
+            }
+          }
+          if (operationId) headers['X-Pi-N-Operation'] = operationId;
+        }
+        dispatched = true;
+      },
+    });
+    observeApiResponse(response, signal);
+    return response;
+  }
+
+  return { requestId, send, get operationId() { return operationId; }, get dispatched() { return dispatched; } };
 }
 
 export function waitForRetry(delay: number, signal?: AbortSignal): Promise<void> {
@@ -94,16 +169,18 @@ export async function jsonRequest<T>(command: ApiCommand, body: Record<string, u
   const { read, bounded } = requestPolicy(command, body);
   // Receipt reads have one retry budget across port rotation and backoff.
   const retryLookup = read && command !== 'operation_status';
-  const { headers, requestId, operationId } = requestHeaders(command, body, options);
+  const operation = apiOperation(command, body, options);
+  const { requestId } = operation;
   let confirmedWrite = false;
   const send = async (signal?: AbortSignal): Promise<T> => {
     let response: Response | undefined;
     let data: unknown;
     try {
-      response = await fetchApi(`/api/${command}`, { method: 'POST', headers, cache: 'no-store', body: JSON.stringify(body), signal }, { retrySafe: retryLookup });
-      observeApiResponse(response, signal);
+      response = await operation.send(signal);
       data = await response.json();
     } catch (error) {
+      if (!operation.dispatched) throw error;
+      const { operationId } = operation;
       if (signal?.aborted) throw signal.reason ?? error;
       // Older servers return a plain-text 415 before admitting any command.
       if (response?.status === 415) throw responseError(null, response.status, requestId, operationId);
@@ -135,7 +212,7 @@ export async function jsonRequest<T>(command: ApiCommand, body: Record<string, u
     }
     if (!data || typeof data !== 'object' || Array.isArray(data)) throw new Error('Invalid API response envelope');
     const envelope = data as Record<string, unknown>;
-    if (!response.ok || envelope.error) throw responseError(data, response.status, requestId, operationId);
+    if (!response.ok || envelope.error) throw responseError(data, response.status, requestId, operation.operationId);
     if (!Object.hasOwn(envelope, 'result')) throw new Error('Invalid API response envelope');
     confirmedWrite = !read;
     const result = options.validate ? options.validate(envelope.result) : envelope.result as T;
@@ -156,8 +233,8 @@ export async function jsonRequest<T>(command: ApiCommand, body: Record<string, u
     const error = confirmedWrite && !options.signal?.aborted && !(cause instanceof CompletedWithoutResultError)
       ? new CompletedWithoutResultError(cause) : cause;
     if (error instanceof Error && Object.isExtensible(error)) Object.assign(error, {
-      ...(error instanceof ApiRequestError ? {} : { requestId, operationId }),
-      outcomeUnknown: !read && !confirmedWrite && (!(error instanceof ApiRequestError) ||
+      ...(error instanceof ApiRequestError ? {} : { requestId, operationId: operation.operationId }),
+      outcomeUnknown: operation.dispatched && !read && !confirmedWrite && (!(error instanceof ApiRequestError) ||
         ["OPERATION_OUTCOME_UNKNOWN", "OPERATION_IN_PROGRESS"].includes(error.code)),
     });
     throw error;

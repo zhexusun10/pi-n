@@ -19,7 +19,7 @@ import { hasCurrentPlanningRun } from "../src/services/planningRecovery.ts";
 import { emptySnapshot, defaultConfig, type Snapshot } from "../src/types.ts";
 
 const response = (result: unknown) => new Response(JSON.stringify({ result }), {
-  headers: { "Content-Type": "application/json" },
+  headers: { "Content-Type": "application/json", "X-Pi-N-Instance": "11111111-1111-4111-8111-111111111111" },
 });
 
 test("repository status only validates the requested binding, with or without branch data", async t => {

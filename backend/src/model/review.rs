@@ -59,6 +59,7 @@ pub(crate) enum ContinuationError {
 pub(crate) struct ReviewTarget {
     run: String,
     pub(crate) execution: String,
+    generation: i64,
     seen: i64,
 }
 
@@ -66,6 +67,7 @@ impl ReviewTarget {
     fn matches(&self, state: &Snapshot, projection: &PlannerProjection<'_>) -> bool {
         self.run == state.run_id
             && projection.pending() == Some(self.execution.as_str())
+            && projection.delivery.is_some_and(|d| d.generation == self.generation)
             && RunDecision::Scheduling.is_current(state, self.seen)
     }
 
@@ -74,13 +76,23 @@ impl ReviewTarget {
     }
 }
 
+/// The execution identifies the delivered work. The generation also pins
+/// the graph and inputs seen by a reservation: re-publication or a new
+/// Planner question can keep the same execution ID.
+#[derive(Clone, Copy)]
+struct Delivery<'a> {
+    execution: &'a str,
+    generation: i64,
+    claimed: bool,
+}
+
 /// A continuation belongs to the failed attempt. A scheduling Resume instead
 /// releases a delivery for which no Planner has yet been admitted.
 pub(crate) struct PlannerProjection<'a> {
     pub review: Option<ReviewState<'a>>,
     pub acceptance: Option<&'a Acceptance>,
     pub continuation: Result<&'a EventKind, ContinuationError>,
-    pub delivery: Option<&'a str>,
+    delivery: Option<Delivery<'a>>,
     can_commit: bool,
     failure: Option<&'a str>,
 }
@@ -88,7 +100,6 @@ pub(crate) struct PlannerProjection<'a> {
 impl<'a> PlannerProjection<'a> {
     /// ACP/A2A wait for review as well as delivery. A blocked verdict
     /// must never fall through to success on the strength of Run phase.
-    #[cfg(any(not(feature = "fixture"), test))]
     pub(crate) fn completion_error(&self) -> Option<&'a str> {
         self.failure.or_else(|| {
             self.review
@@ -120,16 +131,8 @@ impl<'a> PlannerProjection<'a> {
         })
     }
 
-    fn allows_start(&self, planning: &PlanningSummary) -> bool {
-        self.delivery.is_some_and(|id| {
-            planning
-                .acceptance
-                .as_ref()
-                .is_some_and(|a| a.status == AcceptanceStatus::Pending && a.execution_id == id)
-        }) && planning.continued_from.as_ref().is_none_or(|id| {
-            matches!(self.continuation, Ok(EventKind::PlannerReviewFinished { planning, .. })
-                    if planning.planning_id == *id)
-        })
+    pub(crate) fn delivery_id(&self) -> Option<&'a str> {
+        self.delivery.map(|delivery| delivery.execution)
     }
 
     pub(crate) fn allows_commit(&self, planning: &PlanningSummary) -> bool {
@@ -175,24 +178,6 @@ impl PlanningSummary {
     }
 }
 
-fn changes_delivery(kind: &EventKind) -> bool {
-    matches!(
-        kind,
-        EventKind::Started { .. }
-            | EventKind::MergerStarted { .. }
-            | EventKind::PublicationCompleted { .. }
-            | EventKind::ExecutionBatchStarted { .. }
-            | EventKind::NodeMessaged { .. }
-            | EventKind::Invalidated { .. }
-            | EventKind::ConversationEdited { .. }
-            | EventKind::PlannerConversationEdited { .. }
-            | EventKind::DraftEdited { .. }
-            | EventKind::NodeTaskUpdated { .. }
-            | EventKind::GraphRevised { .. }
-            | EventKind::ManualGraphRevised { .. }
-    )
-}
-
 impl Snapshot {
     pub(crate) fn result_writer_active(&self) -> bool {
         self.phase == RunPhase::LaunchingResult
@@ -216,10 +201,12 @@ impl Snapshot {
     }
 
     pub(crate) fn review_target(&self) -> Option<ReviewTarget> {
-        let execution = self.planner_projection().pending()?;
+        let projection = self.planner_projection();
+        let execution = projection.pending()?;
         Some(ReviewTarget {
             run: self.run_id.clone(),
             execution: execution.to_owned(),
+            generation: projection.delivery?.generation,
             seen: self.event_cursor(),
         })
     }
@@ -230,9 +217,22 @@ impl Snapshot {
         automatic: Option<&ReviewTarget>,
     ) -> bool {
         let projection = self.planner_projection();
-        planning.run_id.as_deref() == Some(self.run_id.as_str())
-            && projection.allows_start(planning)
-            && automatic.is_none_or(|target| target.matches(self, &projection))
+        if planning.run_id.as_deref() != Some(self.run_id.as_str())
+            || !planning.acceptance.as_ref().is_some_and(|a| {
+                a.status == AcceptanceStatus::Pending
+                    && projection.delivery_id() == Some(a.execution_id.as_str())
+            })
+        {
+            return false;
+        }
+        // There are only two authorities to open a review. An omitted
+        // reservation is not permission to re-review a settled delivery.
+        match (automatic, planning.continued_from.as_deref()) {
+            (Some(target), None) => target.matches(self, &projection),
+            (None, Some(id)) => matches!(projection.continuation,
+                Ok(EventKind::PlannerReviewFinished { planning, .. }) if planning.planning_id == id),
+            _ => false,
+        }
     }
 
     pub(crate) fn planner_projection(&self) -> PlannerProjection<'_> {
@@ -263,7 +263,7 @@ impl Snapshot {
 
         let latest = self.review_delivery();
         if completed {
-            result.delivery = latest.map(|(_, id)| id);
+            result.delivery = latest;
         }
         let owner = plan.and_then(|p| Some((p, self.review_owner(p)?)));
         let automatic = self
@@ -274,7 +274,7 @@ impl Snapshot {
         // delivering anything new. Keep the prior verdict separate from the
         // new answer and never lend the next turn the old review's evidence.
         if automatic && owner.is_none() && report.is_none() && failed.is_none() {
-            if let Some(id) = result.delivery {
+            if let Some(id) = result.delivery_id() {
                 if let Some(review) = self.unverified_after_followup(id) {
                     result.review = Some(review);
                     return result;
@@ -285,13 +285,13 @@ impl Snapshot {
         let mut planning_id = plan.map(|p| p.planning_id.as_str());
         let pending = automatic
             && completed
-            && latest.is_some_and(|(index, id)| {
+            && latest.is_some_and(|delivery| {
                 // Historical review events may predate the separate claim.
-                let covered = owner.is_some() && execution_id.is_none_or(|claimed| claimed == id);
-                !covered && !self.review_claimed(index)
+                let covered = owner.is_some() && execution_id.is_none_or(|claimed| claimed == delivery.execution);
+                !covered && !delivery.claimed
             });
         let status = if pending {
-            execution_id = result.delivery;
+            execution_id = result.delivery_id();
             planning_id = None;
             result.failure = None;
             result.continuation = Err(ContinuationError::Replaced);
@@ -301,7 +301,9 @@ impl Snapshot {
                 EventKind::PlannerReviewStarted { .. } if reviewing => {
                     result.acceptance = report.filter(|a| a.status == Pending);
                     result.can_commit = result.acceptance.is_some()
-                        && latest.is_some_and(|(_, id)| execution_id == Some(id))
+                        && latest.is_some_and(|delivery| {
+                            execution_id == Some(delivery.execution) && delivery.generation <= event.sequence
+                        })
                         && RunDecision::Scheduling.is_current(self, event.sequence)
                         && RunDecision::PlannerContinuation.is_current(self, event.sequence);
                     Running
@@ -337,7 +339,7 @@ impl Snapshot {
             Report(Unverified)
                 if review_retry
                     && result.delivery.is_some()
-                    && execution_id.is_none_or(|id| result.delivery == Some(id)) =>
+                    && execution_id.is_none_or(|id| result.delivery_id() == Some(id)) =>
             {
                 Some(ReviewRetry::ContinuePlanner)
             }
@@ -435,7 +437,7 @@ impl Snapshot {
 
     /// Determine which delivery a new or admitted review may refer to.
     /// A standalone follow-up has no automatic graph review of its own.
-    fn review_delivery(&self) -> Option<(usize, &str)> {
+    fn review_delivery(&self) -> Option<Delivery<'_>> {
         if (self.phase != RunPhase::Completed && self.review_graph.is_none())
             || !self.approved
             || self.paused
@@ -447,26 +449,23 @@ impl Snapshot {
         {
             return None;
         }
-        self.executions
+        let (index, execution) = self.executions
             .iter()
             .enumerate()
             .rev()
-            .find_map(|(index, execution)| {
-                (execution.status == "completed"
+            .find(|(_, execution)| {
+                execution.status == "completed"
                     && !self.is_standalone(execution)
-                    && !self.superseded_execution_ids.contains(&execution.id))
-                .then_some((index, execution.id.as_str()))
-            })
-    }
-
-    /// Old writers recorded a claim before admitting the Planner. A crash
-    /// between those writes left no attempt to continue. Treat that claim
-    /// as provisional, without reopening a review that actually started.
-    fn review_claimed(&self, delivery: usize) -> bool {
-        self.review_history.read(&self.events).admitted_claim.is_some_and(|index| {
-            matches!(&self.events[index].kind, EventKind::SharedWorkspaceReviewRequested { execution_id }
-                if self.executions[delivery..].iter().any(|e| e.id == *execution_id))
-        })
+                    && !self.superseded_execution_ids.contains(&execution.id)
+            })?;
+        let history = self.review_history.read(&self.events);
+        // A legacy reservation without an admitted Planner is provisional.
+        // Removing a later dispatch must not re-charge a retained predecessor.
+        let claimed = history.admitted_claim.is_some_and(|position| {
+            matches!(&self.events[position].kind, EventKind::SharedWorkspaceReviewRequested { execution_id }
+                if self.executions[index..].iter().any(|e| e.id == *execution_id))
+        });
+        Some(Delivery { execution: &execution.id, generation: history.generation, claimed })
     }
 
     /// A later dispatch, edit or write-back retires only the projection.

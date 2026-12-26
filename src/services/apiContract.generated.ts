@@ -15,6 +15,8 @@ export type AcceptanceStatus = "pending" | "passed" | "changes_requested" | "unv
 export type ReviewStatus = "disabled" | "legacy" | "stale" | "running" | AcceptanceStatus;
 export type ReviewRetry = "resume" | "continue_planner";
 export type ReviewState = { status: ReviewStatus, executionId?: string, planningId?: string, retry?: ReviewRetry, blocksCompletion: boolean, };
+export type TurnStatus = "pending" | "awaiting_approval" | "completed" | "failed" | "stopped";
+export type TurnOutcome = { status: TurnStatus, sequence?: number, };
 export type Acceptance = { executionId: string, status: AcceptanceStatus, items: Array<Requirement>, };
 export type PlanningSummary = { planningId: string, roles: Record<string, PlanningRoleMetrics>, totalPlanningDuration: number, modelDuration: number, status?: string, error?: string, createdAt?: number, repository?: string, worktree?: string, workspaceExecutionId?: string, planType?: PlanRouteType, goal?: string, runId?: string, continuedFrom?: string, workspaceExplicit?: boolean, literalSlash?: boolean, acceptance?: Acceptance, goalImages?: Array<string>, };
 export type PlannerPrefix = { planning_id: string, request_id?: string, end_offset?: number, };
@@ -24,7 +26,7 @@ export type ExecutionWindow = { executionId: string, editSequence: number, endOf
 export type ExecutionHistoryFacts = { retiredIds: Array<string>, editSequences: number[], removedInputSequences: number[], prefixes: Array<ExecutionWindow>, };
 export type DeliveryFacts = { withdrawnSequences: number[], queueOwners: Array<string>, };
 export type ConversationSummary = { runId: string, repository: string, title: string, updatedAt: number, lastSequence: number, planType: string | null, phase: RunPhase, hasActiveExecutions: boolean, plannerRunning: boolean, };
-export type Snapshot = { runId: string, originalGoal: string, activityFacts?: RunActivityFacts, capabilities?: RunCapabilities, title?: string, isolatedWorkspaces?: boolean | null, privateBatch?: Array<string>, batchHandoff?: { recoveryExecutionIds: string[]; consumers?: string[] } | null, planningId?: string, planning?: PlanningSummary | null, graph: Graph, config: Config | null, modelConfig?: ConversationModelConfig | null, plan: Plan | null, nodes: Record<string, NodeState>, executions: Array<Execution>, mergers?: Array<Execution>, supersededExecutionIds?: Array<string>, publication?: Publication | null, events: GraphEvent[], plannerHistory?: PlannerHistoryFacts, executionHistory?: ExecutionHistoryFacts, deliveryFacts?: DeliveryFacts, approved: boolean, approvalSequence?: number, paused: boolean, canResume?: boolean, reviewState?: ReviewState, canContinuePlanner?: boolean, phase: RunPhase, base: string, feedbackCounts: Record<string, number>, resultExecution?: { status: string } | null, runMetrics?: RunMetrics | null, planType?: 'serial' | 'graph', fileChangesOmitted?: boolean, fileChanges?: FileChangeSummary, stopRequested?: boolean, };
+export type Snapshot = { runId: string, originalGoal: string, activityFacts?: RunActivityFacts, capabilities?: RunCapabilities, title?: string, isolatedWorkspaces?: boolean | null, privateBatch?: Array<string>, batchHandoff?: { recoveryExecutionIds: string[]; consumers?: string[] } | null, planningId?: string, planning?: PlanningSummary | null, graph: Graph, config: Config | null, modelConfig?: ConversationModelConfig | null, plan: Plan | null, nodes: Record<string, NodeState>, executions: Array<Execution>, mergers?: Array<Execution>, supersededExecutionIds?: Array<string>, publication?: Publication | null, events: GraphEvent[], plannerHistory?: PlannerHistoryFacts, executionHistory?: ExecutionHistoryFacts, deliveryFacts?: DeliveryFacts, approved: boolean, approvalSequence?: number, paused: boolean, canResume?: boolean, reviewState?: ReviewState, turnOutcome?: TurnOutcome, canContinuePlanner?: boolean, phase: RunPhase, base: string, feedbackCounts: Record<string, number>, resultExecution?: { status: string } | null, runMetrics?: RunMetrics | null, planType?: 'serial' | 'graph', fileChangesOmitted?: boolean, fileChanges?: FileChangeSummary, stopRequested?: boolean, };
 export type ControlAction = "approve" | "reject" | "pause" | "resume" | "resume_node" | "resume_after_intervention" | "resolve" | "retry_publication" | "stop" | "stop_planner" | "stop_merger" | "cancel" | "steer" | "steer_planner" | "interrupt_steer" | "interrupt_steer_planner" | "message_node" | "intervene" | "continue_merger";
 export type StreamingBehavior = "steer" | "followUp";
 export type ControlRequest = { action: ControlAction, draftSequence?: number, recoverySequence?: number, directStartIndex?: number, directStartSequence?: number, streamingBehavior?: StreamingBehavior, literalSlash?: boolean, runId?: string, node?: string, executionId?: string, planningId?: string, instruction?: string, requestId?: string, images?: ImageAttachment[], };
@@ -51,7 +53,7 @@ export type OperationStatus = { operationId: string, state: OperationState, pend
 export type PlannerOutputFrame = { raw?: string, event?: JsonValue, };
 export type RequestPolicy = { read: boolean, bounded: boolean, mutatesSnapshot: boolean, };
 
-export const BROWSER_API_MEDIA_TYPE = "application/vnd.pi-n.v4.2.9.1+json";
+export const BROWSER_API_MEDIA_TYPE = "application/vnd.pi-n.v5.2.9.1+json";
 
 export const COMMAND_POLICIES = {
   "add_manual_node": {"":{"read":false,"bounded":false,"mutatesSnapshot":true}},
@@ -66,7 +68,7 @@ export const COMMAND_POLICIES = {
   "cancel_result": {"":{"read":false,"bounded":false,"mutatesSnapshot":false}},
   "clear_history": {"":{"read":false,"bounded":false,"mutatesSnapshot":true}},
   "compile_graph": {"":{"read":true,"bounded":true,"mutatesSnapshot":false}},
-  "composer_command": {"":{"read":false,"bounded":false,"mutatesSnapshot":false},"catalog":{"read":true,"bounded":true,"mutatesSnapshot":false},"poll":{"read":true,"bounded":true,"mutatesSnapshot":false},"recover_stopped":{"read":false,"bounded":false,"mutatesSnapshot":true},"send_queued":{"read":false,"bounded":false,"mutatesSnapshot":true},"withdraw":{"read":false,"bounded":false,"mutatesSnapshot":true}},
+  "composer_command": {"":{"read":false,"bounded":false,"mutatesSnapshot":false},"catalog":{"read":true,"bounded":true,"mutatesSnapshot":false},"poll":{"read":true,"bounded":true,"mutatesSnapshot":false},"recover_stopped":{"read":false,"bounded":false,"mutatesSnapshot":true},"recover_withdrawal":{"read":false,"bounded":false,"mutatesSnapshot":true},"send_queued":{"read":false,"bounded":false,"mutatesSnapshot":true},"withdraw":{"read":false,"bounded":false,"mutatesSnapshot":true}},
   "composer_models": {"":{"read":false,"bounded":true,"mutatesSnapshot":true}},
   "composer_rename": {"":{"read":false,"bounded":true,"mutatesSnapshot":true}},
   "control": {"":{"read":false,"bounded":false,"mutatesSnapshot":true}},
@@ -103,6 +105,7 @@ export const COMMAND_POLICIES = {
   "load_run": {"":{"read":false,"bounded":false,"mutatesSnapshot":true}},
   "open_local_file": {"":{"read":false,"bounded":true,"mutatesSnapshot":false}},
   "open_workspace_file": {"":{"read":false,"bounded":true,"mutatesSnapshot":false}},
+  "operation_epoch": {"":{"read":true,"bounded":true,"mutatesSnapshot":false}},
   "operation_status": {"":{"read":true,"bounded":true,"mutatesSnapshot":false}},
   "pi_extensions": {"":{"read":false,"bounded":true,"mutatesSnapshot":false},"catalog":{"read":true,"bounded":true,"mutatesSnapshot":false},"fast_status":{"read":true,"bounded":true,"mutatesSnapshot":false},"mcp_catalog":{"read":true,"bounded":true,"mutatesSnapshot":false},"web_search_settings":{"read":true,"bounded":true,"mutatesSnapshot":false}},
   "pick_repository": {"":{"read":false,"bounded":false,"mutatesSnapshot":false}},

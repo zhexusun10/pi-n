@@ -7,7 +7,7 @@ impl Runtime {
         let execution = self
             .state
             .planner_projection()
-            .delivery
+            .delivery_id()
             .ok_or("No graph delivery to review")?;
         Ok(Acceptance::for_delivery(&self.state, execution))
     }

@@ -216,8 +216,8 @@ test("browser protocol stays attached across Tauri port rotation and opaque CORS
   assert.deepEqual(requests, [
     [first + "/api/bootstrap", BROWSER_API_MEDIA_TYPE],
     [next + "/api/bootstrap", BROWSER_API_MEDIA_TYPE],
-    [next + "/api/edit_node", BROWSER_API_MEDIA_TYPE],
-    [next + "/api/edit_node", BROWSER_API_MEDIA_TYPE],
+    [next + "/api/operation_epoch", BROWSER_API_MEDIA_TYPE],
+    [next + "/api/operation_epoch", BROWSER_API_MEDIA_TYPE],
   ]);
 });
 
@@ -329,7 +329,7 @@ test("Tauri mode waits for narrow backend_url IPC once and routes every service 
     if (url.endsWith("/api/provider_auth")) {
       return jsonResponse(validProviderCatalog);
     }
-    return jsonResponse(emptySnapshot);
+    return jsonResponse(emptySnapshot, { "X-Pi-N-Instance": crypto.randomUUID() });
   }) as typeof fetch;
 
   try {
@@ -461,7 +461,7 @@ test("desktop readiness failure keeps concurrent read and write diagnostics inde
     assert.equal(reason.message, getDesktopBackendState().error);
   }
   assert.notEqual(write.reason.requestId, read.reason.requestId);
-  assert.equal(write.reason.outcomeUnknown, true);
+  assert.equal(write.reason.outcomeUnknown, false, "readiness failed before the write could be sent");
   assert.equal(read.reason.outcomeUnknown, false);
 });
 
@@ -690,6 +690,8 @@ test("Tauri fetch failure probes backend_url to report closed sidecar or transpa
       throw "Pi^n backend exited unexpectedly after startup (exit status: 9).";
     });
     globalThis.fetch = (async (input: RequestInfo | URL) => {
+      if (String(input).endsWith("/api/operation_epoch")) return jsonResponse(null, { "X-Pi-N-Instance": crypto.randomUUID() });
+      if (String(input).endsWith("/api/operation_status")) return jsonResponse({state:"unknown"});
       assert.equal(String(input), "http://127.0.0.1:42004/api/plan_goal_stream");
       const stream = new ReadableStream<Uint8Array>({
         start(streamController) {

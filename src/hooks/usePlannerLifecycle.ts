@@ -34,7 +34,7 @@ export interface PlannerLifecycleOptions extends RunContext {
   foreground: Pick<RunForeground, "run" | "setError" | "foregroundGeneration" | "runNavigation">;
   repositoryStatus: RepositoryAccess["repositoryStatus"];
   compileError?: string;
-  applyForegroundSnapshot: RunReceipts["applyForegroundSnapshot"];
+  publishRunReceipt: RunReceipts["publishRunReceipt"];
   snapshotForRun: PlannerQueries["snapshotForRun"];
   setModal: (modal: "settings") => void;
   session: ConversationSession;
@@ -49,7 +49,7 @@ export interface PlannerLifecycleOptions extends RunContext {
 // still confirm its identity and publish a durable snapshot, never a preview.
 export function usePlannerLifecycle({
   state, foreground, session, planner, planning, getCatalog, isBootstrapReady, envOverrides,
-  config, repositoryStatus, compileError, snapshots, setModal, index, applyForegroundSnapshot, snapshotForRun,
+  config, repositoryStatus, compileError, snapshots, setModal, index, publishRunReceipt, snapshotForRun,
 }: PlannerLifecycleOptions) {
   const { foregroundGeneration, setError, run, runNavigation } = foreground;
   const {
@@ -216,9 +216,10 @@ export function usePlannerLifecycle({
               snapshots.commit(snapshot, { view: "background" });
               return;
             }
-            const applied = applyForegroundSnapshot(snapshot, planningGeneration);
+            // Admission has already promoted a provisional view to its durable id.
+            const latest = publishRunReceipt(snapshot, { runId: snapshot.runId, generation: planningGeneration }).current();
             setIsPlanning(false);
-            if (applied) setRouteType(deduceRouteType(snapshot));
+            if (latest) setRouteType(deduceRouteType(latest));
             if (id) setPlannerStream(previous => previous.representedPlanningIds.includes(id)
               ? previous : { ...previous, representedPlanningIds: [...previous.representedPlanningIds, id] });
             void planningRecovery.finish(scope);

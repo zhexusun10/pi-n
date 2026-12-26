@@ -65,7 +65,10 @@ function fixture(overrides: Partial<Options>) {
       cancelEdit: () => { effects.push("cancel"); }, setError: error => { errors.push(error); },
       startPlanGoal: () => { effects.push("plan"); return { accepted: true, completion: Promise.resolve(true) }; },
       requireRepository: async () => { effects.push("repository"); },
-      acceptConversationSnapshot: () => { effects.push("snapshot"); return true; },
+      publishRunReceipt: snapshot => {
+        effects.push("snapshot");
+        return { status: "accepted", published: true, current: () => snapshot };
+      },
       resumeAcceptedConversation: async receipt => { effects.push("resume"); return receipt; },
       run: async work => { effects.push("run"); return (await work()) !== false; },
       ...overrides,
@@ -245,6 +248,22 @@ test("a missing or stale Planner edit receipt cannot roll back the conversation 
   const { actions, effects } = fixture({ state: graph, routeType: "graph" });
   assert.equal(await actions.handleEditMessageSubmit(message, "Replacement", bodyEdit()), false);
   assert.ok(!effects.some(step => ["messages", "goal", "plan", "cancel"].includes(step)));
+});
+
+test("a newer poll claiming the accepted Planner edit wins over its delayed receipt", async t => {
+  const graph = { ...state, planType: "graph" as const, planningId: "plan" };
+  t.mock.method(conversationApi, "editPlanner", async ({ requestId }: { requestId: string }) => ({
+    ...graph, plannerHistory: pendingHistory(3), events: [
+      { type: "planner_conversation_edited", sequence: 3, timestamp: 10, first_turn: true, instruction: "Replacement", request_id: requestId },
+    ],
+  }));
+  const { actions, effects, errors } = fixture({ state: graph, routeType: "graph",
+    publishRunReceipt: snapshot => ({ status: "accepted", published: false,
+      current: () => ({ ...snapshot, planningId: "replacement", plannerHistory: pendingHistory() }) }),
+  });
+  assert.equal(await actions.handleEditMessageSubmit(message, "Replacement", bodyEdit()), true);
+  assert.deepEqual(effects, ["repository", "cancel"]);
+  assert.deepEqual(errors, []);
 });
 
 test("an accepted branch updates its turn without waiting for a paused Run to resume", async t => {

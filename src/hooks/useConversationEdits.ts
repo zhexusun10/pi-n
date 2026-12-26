@@ -28,7 +28,7 @@ function pendingPlannerEdit(state: Snapshot) {
   return state.events.find(event => event.sequence === pending && event.type === "planner_conversation_edited");
 }
 
-interface ConversationEditsOptions extends Pick<RunReceipts, "acceptConversationSnapshot" | "resumeAcceptedConversation"> {
+interface ConversationEditsOptions extends Pick<RunReceipts, "publishRunReceipt" | "resumeAcceptedConversation"> {
   conversation: Pick<ConversationPort, "editNode" | "editPlanner" | "control" | "snapshotForRun">;
   state: Snapshot;
   routeType: PlanRouteType;
@@ -57,7 +57,7 @@ export function useConversationEdits({
   conversation, state, routeType, ownsEdit, setSelectedMergerId, sessionEntries, effectiveMessages,
   setSessionEntries, setGoal, setError, cancelEdit, startPlanGoal, run, requireRepository, repository,
   repositoryBlocked, repositoryError, isBootstrapReady, plannerRunning, active, foregroundGeneration,
-  acceptConversationSnapshot, resumeAcceptedConversation,
+  publishRunReceipt, resumeAcceptedConversation,
 }: ConversationEditsOptions) {
   const stillOwns = useStableCallback(ownsEdit);
   // A poll can revoke editing while the repository is being checked.
@@ -104,7 +104,7 @@ export function useConversationEdits({
       await requireRepository(state.config?.repository || repository);
       return isCurrent() && stillOwns(session) && edit.isCurrent?.() !== false;
     };
-    const acceptReceipt = (snapshot: Snapshot) => acceptConversationSnapshot(snapshot, state.runId, generation);
+    const acceptReceipt = (snapshot: Snapshot) => publishRunReceipt(snapshot, { runId, generation }).current();
     const finishAcceptedEdit = async (receipt: Snapshot, merger?: { id: string; node: string }) => {
       // The accepted branch is durable even if resuming it later fails.
       closeEditor();
@@ -222,12 +222,20 @@ export function useConversationEdits({
             : { messageTimestamp: targetMsg.piMessageTimestamp, plannerSteerId: targetMsg.plannerSteerId }) };
         const source = !selectedVersion && targetMsg.plannerSource;
         const snapshot = await conversation.editPlanner(source ? { ...input, ...source } : input);
-        if (!acceptReceipt(snapshot)) return false;
+        const latest = acceptReceipt(snapshot);
+        if (!latest) return false;
         const receipt = pendingPlannerEdit(snapshot);
         // A later projection can already refer to another client's same-text edit.
         if (!receipt || receipt.request_id !== edit.requestId || receipt.sequence <= branchSequence ||
             receipt.instruction !== instruction.trim()) {
           throw new Error(t("执行记录与请求不匹配"));
+        }
+
+        // The cut was accepted, but another client may have already claimed
+        // or replaced it. Do not reinstall that old input or launch it again.
+        if (pendingPlannerEdit(latest)?.sequence !== receipt.sequence) {
+          closeEditor();
+          return true;
         }
 
         // The durable selector belongs to the cut only. Install it once so

@@ -146,6 +146,14 @@ impl Lifecycle {
         check_planning_cancelled(&self.owner).map_err(ApiError::conflict)
     }
 
+    pub(super) fn stop_requested(&self) -> bool {
+        active_turns()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .get(&self.owner)
+            .is_some_and(|turn| turn.stop.is_some())
+    }
+
     pub fn pause_for_revision(&mut self, runtime: &mut Runtime) -> ApiResult<()> {
         if !runtime.state.paused {
             runtime.pause(true)?;

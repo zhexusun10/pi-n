@@ -59,7 +59,7 @@ export function optimisticProjection(previous: Snapshot, next: Snapshot, project
       [id, node.canResume ? { ...node, canResume: false } : node]))
     : next.nodes;
   return { ...next, nodes, capabilities: undefined, activityFacts: undefined, approvalSequence: undefined,
-    canResume: false, canContinuePlanner: false, reviewState: undefined };
+    canResume: false, canContinuePlanner: false, reviewState: undefined, turnOutcome: undefined };
 }
 
 const explanations = {

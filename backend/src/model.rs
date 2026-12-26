@@ -13,6 +13,8 @@ mod decisions;
 mod lifecycle;
 pub use lifecycle::{RunPhase, RunState, RunView};
 use lifecycle::Transition;
+mod outcome;
+pub(crate) use outcome::{TurnOutcome, TurnStatus};
 mod delivery;
 mod failure;
 mod feedback;
@@ -114,6 +116,14 @@ pub struct PlanningSummary {
     /// Only a review turn has a checklist. Historical completion alone has no verdict.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub acceptance: Option<Acceptance>,
+    /// A failed review that never reached Pi can be retried from its
+    /// original checklist even when preparation never wrote a draft.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub review_unstarted: bool,
+    /// Stopping just the Planner deliberately leaves the Run's scheduling
+    /// flags alone. Preserve the explicit cancellation with its failed turn.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub stopped_by_user: bool,
     /// Captions only. Image bytes stay in the original Planner session.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub goal_images: Vec<String>,

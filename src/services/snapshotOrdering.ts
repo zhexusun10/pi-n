@@ -1,7 +1,7 @@
 import type { Snapshot } from "../types";
 import { deduceRouteType } from "./executionRoute";
 import { graphDraft, type GraphDraft } from "../../engine/contracts/run-decision";
-export { graphDraft, recoveryTarget, snapshotEventSequence, type GraphDraft, type RecoveryTarget, type RunView } from "../../engine/contracts/run-decision";
+export { decisionVersion, graphDraft, recoveryTarget, snapshotEventSequence, type GraphDraft, type RecoveryTarget, type RunView } from "../../engine/contracts/run-decision";
 
 /** Bind the editor to the snapshot used to initialize its JSON, not the
  * snapshot current when Save is clicked. Approved graphs are templates. */

@@ -1,7 +1,7 @@
 //! Positions in Snapshot.events. Store no duplicated goals, images,
 //! checklists or identifiers. Append under the same projection ownership as
 //! the event itself. Rebuild once from history on checkpoint restore.
-use super::{changes_delivery, Event, EventKind};
+use super::{Event, EventKind};
 use std::sync::OnceLock;
 
 #[cfg(test)]
@@ -23,6 +23,8 @@ pub(in crate::model) struct Positions {
     pub(super) owner: Owner,
     pub failure: Option<usize>,
     pub pending_edit: Option<usize>,
+    pub turn_event: Option<usize>,
+    pub(super) generation: i64,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -63,6 +65,9 @@ impl Positions {
         let index = events.len();
         self.count = index + 1;
         self.last = Some(event.sequence);
+        if event.kind.turn_evidence() {
+            self.turn_event = Some(index);
+        }
         if let Some(planning) = event.planning_summary() {
             if self.pending_edit.is_some_and(|i| matches!(&events[i].kind,
                 PlannerConversationEdited { planner_cut: Some(cut), .. }
@@ -123,6 +128,9 @@ impl Positions {
                 invalidated,
                 ..
             } if invalidated.is_empty() => {
+                // A question can change the next checklist without changing
+                // the delivery or forgiving its outstanding verdict.
+                self.generation = event.sequence;
                 self.legacy = Legacy::None;
                 self.owner = match self.owner {
                     Owner::Finished(finish) | Owner::Answered { finish, .. } => Owner::Answered {
@@ -133,7 +141,23 @@ impl Positions {
                     _ => Owner::None,
                 };
             }
-            kind if changes_delivery(kind) => {
+            // A passive note on a completed node never dispatches work.
+            // It must neither revoke a failed review nor invalidate a
+            // reservation or a running reviewer of the same delivery.
+            NodeMessaged { queued: false, .. } => {}
+            Started { .. }
+            | MergerStarted { .. }
+            | PublicationCompleted { .. }
+            | ExecutionBatchStarted { .. }
+            | NodeMessaged { queued: true, .. }
+            | Invalidated { .. }
+            | ConversationEdited { .. }
+            | PlannerConversationEdited { .. }
+            | DraftEdited { .. }
+            | NodeTaskUpdated { .. }
+            | GraphRevised { .. }
+            | ManualGraphRevised { .. } => {
+                self.generation = event.sequence;
                 self.legacy = Legacy::None;
                 self.owner = Owner::None;
             }

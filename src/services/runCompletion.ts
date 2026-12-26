@@ -13,20 +13,27 @@ export interface RunCompletionEvidence { key: string; sequence: number; source?:
 /** A settled phase alone is not a new result. Use the terminal event identity,
  * not sidebar activity, output bytes, or unrelated edits such as renames. */
 export function runCompletionEvidence(snapshot: Snapshot, branch?: PlannerBranch): RunCompletionEvidence | undefined {
-  if (!isCompletionNotificationPhase(snapshot.phase, snapshot) || runHasLiveWork(snapshot.phase, snapshot)) return;
-  const approval = snapshot.phase === "awaiting_approval";
-  // A complete graph can still owe a review. A review proposing changes
-  // can request approval, but cannot announce a successful delivery.
-  if (snapshot.reviewState?.blocksCompletion) return;
+  const outcome = snapshot.turnOutcome;
+  if (Object.hasOwn(snapshot, "turnOutcome")) {
+    // An optimistic transition revokes the decision until the next read.
+    if (!outcome?.sequence || (outcome.status !== "completed" && outcome.status !== "awaiting_approval")) return;
+  } else if (!isCompletionNotificationPhase(snapshot.phase, snapshot) ||
+      runHasLiveWork(snapshot.phase, snapshot) || snapshot.reviewState?.blocksCompletion) return;
+  const approval = outcome ? outcome.status === "awaiting_approval" : snapshot.phase === "awaiting_approval";
   const superseded = inactiveConversationExecutions(snapshot);
   // Write-back can close a turn after the answer was committed. It owns the
   // notification key, while the preceding successful agent owns its text.
   let settlement: RunCompletionEvidence | undefined;
   for (let i = snapshot.events.length - 1; i >= 0; i--) {
     const event = snapshot.events[i];
-    const evidence = (source?: CompletionSource): RunCompletionEvidence => ({
-      key: settlement?.key ?? `event:${event.sequence}`, sequence: settlement?.sequence ?? event.sequence, source,
-    });
+    if (outcome?.sequence && event.sequence > outcome.sequence) {
+      if (event.type === "planner_conversation_edited") return;
+      continue;
+    }
+    const evidence = (source?: CompletionSource): RunCompletionEvidence => {
+      const sequence = outcome?.sequence ?? settlement?.sequence ?? event.sequence;
+      return { key: `event:${sequence}`, sequence, source };
+    };
     switch (event.type) {
       case "created":
       case "graph_revised":
@@ -65,6 +72,7 @@ export function runCompletionEvidence(snapshot: Snapshot, branch?: PlannerBranch
     }
   }
   if (settlement) return settlement;
+  if (outcome) return;
   // A lightweight projection may describe an execution without its terminal
   // event. Its durable identity/status still provides a stable watermark.
   const sequence = snapshot.events.at(-1)?.sequence ?? 0;

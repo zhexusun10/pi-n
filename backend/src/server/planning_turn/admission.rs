@@ -87,8 +87,10 @@ pub(super) fn admit(lifecycle: &Lifecycle, mut request: TurnRequest) -> ApiResul
         if runtime.state.run_id != lifecycle.owner {
             return Err(ApiError::conflict("Run changed during graph revision"));
         }
-        validate_continuation(&runtime.state, &request, &id)?;
-        Some(retained_draft(&runtime, &repository, &id, &mut request)?)
+        let unstarted = matches!(validate_continuation(&runtime.state, &request, &id)?,
+            EventKind::PlannerReviewFinished { planning, .. }
+                if planning.review_unstarted && planning.acceptance.is_some());
+        retained_draft(&runtime, &repository, &id, &mut request, unstarted)?
     } else {
         None
     };
@@ -223,7 +225,8 @@ fn retained_draft(
     repository: &std::path::Path,
     previous_id: &str,
     request: &mut TurnRequest,
-) -> ApiResult<RetainedDraft> {
+    unstarted_review: bool,
+) -> ApiResult<Option<RetainedDraft>> {
     let root = &runtime.root;
     let previous = runtime
         .state
@@ -253,6 +256,16 @@ fn retained_draft(
         planner_session_for_workspace(root, repository, &workspace, &runtime.state).map_err(|e| {
             if saved.is_some() { uncertain_edit(e) } else { ApiError::from(e) }
         })?;
+    // The durable failure proves this review never reached Pi. Validate
+    // the original binding before allowing it to start without a draft.
+    // A missing file alone never authorizes resending a prompt.
+    if unstarted_review {
+        if let Some(mut session) = session {
+            validate_planner_continuation_history(&mut session)
+                .map_err(|error| ApiError::internal(format!("Cannot continue Planner session: {error}")))?;
+        }
+        return Ok(None);
+    }
     let edit = if let Some((edit, attempts)) = saved {
         let proof = crate::session_branch::PlannerEditDelivery::inspect(
             &session_dir, &runtime.state.run_id, &workspace,
@@ -269,7 +282,7 @@ fn retained_draft(
             // A crash immediately after the claim can predate even creation
             // of the draft. No Pi input means the admitted graph is untouched.
             let graph = serde_json::to_vec(&runtime.state.graph).map_err(ApiError::internal)?;
-            return Ok(RetainedDraft { session_dir, graph, edit: Some(proof) });
+            return Ok(Some(RetainedDraft { session_dir, graph, edit: Some(proof) }));
         }
         Some(proof)
     } else {
@@ -291,7 +304,7 @@ fn retained_draft(
     let graph: Graph = serde_json::from_value(value)
         .map_err(|error| ApiError::internal(format!("Invalid retained Planner draft: {error}")))?;
     let graph = serde_json::to_vec(&graph).map_err(ApiError::internal)?;
-    Ok(RetainedDraft { session_dir, graph, edit })
+    Ok(Some(RetainedDraft { session_dir, graph, edit }))
 }
 
 pub(super) fn uncertain_edit(error: String) -> ApiError {

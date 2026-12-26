@@ -2,6 +2,7 @@ import { t } from "../../i18n";
 import { emptySnapshot, type Bootstrap, type Snapshot } from "../../types";
 import type { ApiCommand, OperationOutcome } from "../apiContract.generated";
 import { requestPolicy } from "../apiClient";
+import { CompletedWithoutResultError } from "../apiErrors";
 import { validateSnapshot } from "../snapshotDelta";
 import { sendMetadata } from "./metadata";
 
@@ -66,7 +67,14 @@ function receiptReads<T>(command: ApiCommand, requestedRun: unknown) {
       return { ...bootstrap, snapshot: detached?.runId ? emptySnapshot : detached };
     }
     if (projection !== "snapshot" || !runId || command === "reset_workspace") throw new Error("Invalid operation projection");
-    return readSnapshot(runId, signal);
+    if (command !== "save_graph" || requestedRun) return readSnapshot(runId, signal);
+    // A new graph has no request Run. A validated compact or full receipt
+    // identifies it even if the following read fails. Preserve only that ID.
+    try { return await readSnapshot(runId, signal); }
+    catch (error) {
+      signal?.throwIfAborted();
+      throw new CompletedWithoutResultError(error, runId);
+    }
   }
 
   return {

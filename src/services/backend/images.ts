@@ -9,7 +9,7 @@ const WORKSPACE_IMAGE_MIME = /^image\/(?:png|jpeg|gif|webp|bmp|avif|x-icon|svg\+
 
 function readImage(command: 'get_workspace_image' | 'get_local_file_image' | 'get_attachment_image', body: Record<string, unknown>, allowed: RegExp, signal?: AbortSignal): Promise<Blob> {
   return withRequestTimeout(deadline => retryLookupRead(async () => {
-    const { headers, requestId } = requestHeaders(command, body);
+    const { headers, requestId } = requestHeaders();
     const response = await fetchApi(`/api/${command}`, {
       method: 'POST', headers, body: JSON.stringify(body), signal: deadline,
     }, { retrySafe: true });

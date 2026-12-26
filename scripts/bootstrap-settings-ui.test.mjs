@@ -2692,6 +2692,108 @@ for (const delayed of [false, true]) test(`Direct failed approval remains manual
   } finally { gate.resolve(); await context.close(); }
 });
 
+for (const action of ["create", "edit", "approve", "reopened"]) {
+  test(action === "reopened" ? "a confirmed graph write cannot close another Run's editor" :
+    `a confirmed graph ${action} closes its dialog when the receipt snapshot cannot be read`, { timeout: 30_000 }, async () => {
+    const epoch = "12345678-1234-4234-8234-123456789abc";
+    const switching = action === "reopened";
+    const creating = action === "create" || switching;
+    const target = creating ? "created" : fast.runId;
+    const source = { ...fast, planType: "graph", approved: creating, phase: creating ? "completed" : "awaiting_approval",
+      approvalSequence: creating ? undefined : 1, graph: { nodes: [{ id: "task", task: "Work" }], edges: [] },
+      nodes: { task: { status: creating ? "completed" : "waiting", revision: 1 } },
+      events: [{ type: "created", sequence: 1, timestamp: 1 }] };
+    const other = { ...source, runId: "other", originalGoal: "Other graph" };
+    const gate = Promise.withResolvers();
+    const writes = [], reads = [], refreshes = [];
+    const { context, page, errors } = await app(async (route, command, body) => {
+      const reply = result => route.fulfill({ json: { result }, headers: { "x-pi-n-instance": epoch } });
+      if (command === "bootstrap") await reply({ ...bootstrap, snapshot: empty, runs: [source.runId, other.runId], conversations: [summary(source), summary(other)] });
+      else if (command === "save_graph" || command === "control") {
+        writes.push([command, route.request().headers()["x-pi-n-operation"], body.runId, body.action]);
+        await route.abort("failed");
+      } else if (command === "operation_status") {
+        await reply({ operationId: body.operationId, state: "completed",
+          outcome: { status: 200, runId: target, projection: "snapshot" } });
+      } else if (command === "snapshot" && writes.length && body.runId === target) {
+        reads.push(body.runId);
+        if (switching) await gate.promise;
+        await route.fulfill({ status: 503, json: { error: "Projection temporarily unavailable" } });
+      } else if (command === "snapshot_if_changed") {
+        if (reads.length) refreshes.push(body.runId);
+        await reply({ version: "pending", snapshot: null, activity: [] });
+      } else if (["history", "snapshot", "load_run"].includes(command)) await reply({ ...source, runId: body.runId });
+      else return false;
+      return true;
+    });
+    try {
+      await page.locator('[data-run-id="fast"]').click();
+      const button = name => page.getByRole("button", { name, exact: true });
+      await button(action === "approve" ? "Approve" : "Edit Graph IR").click();
+      const dialog = page.getByRole("dialog");
+      await dialog.waitFor();
+      await button(action === "approve" ? "Approve and start" : "Validate and apply")
+        .evaluate(element => { element.click(); element.click(); });
+      if (switching) {
+        await until(() => reads.length === 1);
+        // Simulate navigation while the modal is busy (e.g. a notification).
+        await page.locator('[data-run-id="other"]').evaluate(item => item.click());
+        await page.locator('[data-run-id="other"][aria-current="true"]').waitFor();
+        await dialog.waitFor({ state: "detached" });
+        await button("Edit Graph IR").click();
+        await page.locator(".json-editor").fill("Unsaved in B");
+        gate.resolve();
+      } else {
+        await page.locator(".floating-error-text").filter({ hasText: "operation completed" }).waitFor();
+        await dialog.waitFor({ state: "detached" });
+      }
+      await until(() => refreshes.includes(target));
+      assert.equal(writes.length, 1);
+      const [command, token, runId, control] = writes[0];
+      assert.equal(command, action === "approve" ? "control" : "save_graph");
+      assert.ok(token.startsWith(epoch + ":"));
+      assert.equal(runId, creating ? undefined : target);
+      assert.equal(control, action === "approve" ? "approve" : undefined);
+      assert.deepEqual(reads, [target]);
+      const visible = switching ? "other" : "fast";
+      assert.equal(await page.locator(`[data-run-id="${visible}"][aria-current="true"]`).count(), 1);
+      if (switching) assert.equal(await page.locator(".json-editor").inputValue(), "Unsaved in B");
+      if (creating) assert.equal(await page.locator('[data-run-id="created"]').count(), 1);
+      assert.deepEqual(errors, []);
+    } finally { gate.resolve(); await context.close(); }
+  });
+}
+
+test("Direct approval confirmed without its projection only requests a fresh read", { timeout: 30_000 }, async () => {
+  const draft = { ...fast, planType: "serial", phase: "awaiting_approval",
+    graph: { nodes: [{ id: "task", task: fast.originalGoal }], edges: [] },
+    nodes: { task: { status: "waiting", revision: 1 } }, approvalSequence: 7,
+    events: [{ type: "created", sequence: 7, timestamp: 1 }] };
+  const approvals = [];
+  let reads = 0;
+  const { context, page, errors } = await app(async (route, command, body) => {
+    if (["snapshot", "history", "load_run"].includes(command)) await route.fulfill({ json: { result: draft } });
+    else if (command === "control" && body.action === "approve") {
+      approvals.push(body.draftSequence);
+      // HTTP confirmed the write but this snapshot cannot pass validation.
+      await route.fulfill({ json: { result: { ...draft, phase: "invalid" } } });
+    } else if (command === "snapshot_if_changed" && body.runId === draft.runId && approvals.length) {
+      reads++;
+      await route.fulfill({ json: { result: { version: "old", snapshot: draft, activity: [] } } });
+    } else return false;
+    return true;
+  });
+  try {
+    await page.locator('[data-run-id="fast"]').click();
+    await page.locator(".floating-error-text").filter({ hasText: "operation completed" }).waitFor();
+    await until(() => reads > 0);
+    await page.clock.runFor(1_000);
+    assert.equal(await page.getByRole("button", { name: "Continue this agent (without adding a message)", exact: true }).count(), 0);
+    assert.deepEqual(approvals, [7]);
+    assert.deepEqual(errors, []);
+  } finally { await context.close(); }
+});
+
 test("Direct approval rejection becomes a manual Continue, not an automatic retry loop", { timeout: 30_000 }, async () => {
   let current = { ...fast, planType: "serial", phase: "awaiting_approval",
     graph: { nodes: [{ id: "task", task: fast.originalGoal }], edges: [] },
@@ -2963,7 +3065,8 @@ test("serial continuation waits for writer drain and targets only its agent", { 
   } finally { await context.close(); }
 });
 
-for (const rejectResume of [false, "draining", "upload"]) test(
+for (const rejectResume of [false, "draining", "upload", "confirmed"]) test(
+  rejectResume === "confirmed" ? "a paused node intervention never offers to retry a confirmed resume without its projection" :
   rejectResume === "upload" ? "a paused node intervention keeps the original pause across an attachment upload" :
   rejectResume ? "a paused node intervention stays submitted when automatic resume fails" :
     "a paused node intervention does not automatically retry an unrelated unknown failure",
@@ -3003,7 +3106,9 @@ for (const rejectResume of [false, "draining", "upload"]) test(
         assert.equal(body.action, "resume_after_intervention");
         resumeVersions.push(body.recoverySequence);
         if (rejectResume && actions.length === 2) {
-          if (rejectResume === "upload") {
+          if (rejectResume === "confirmed") {
+            await route.fulfill({ json: { result: { ...current, phase: "invalid" } } });
+          } else if (rejectResume === "upload") {
             const message = "Recovery target changed; reload and review before continuing";
             await route.fulfill({ status: 409, json: { error: message, errorInfo: { code: "CONFLICT", message, retryable: false } } });
           } else await route.fulfill({ status: 400, json: { error: "Wait for paused executions to stop before continuing" } });
@@ -3042,6 +3147,14 @@ for (const rejectResume of [false, "draining", "upload"]) test(
     }
     await until(() => actions.length === 2);
     assert.deepEqual(actions, ["intervene", "resume_after_intervention"]);
+    if (rejectResume === "confirmed") {
+      await page.locator(".floating-error-text").filter({ hasText: "operation completed" }).waitFor();
+      assert.equal(await page.getByRole("button", { name: "Retry resuming execution" }).count(), 0);
+      assert.equal(await composer.inputValue(), "");
+      assert.deepEqual(resumeVersions, [1]);
+      assert.deepEqual(errors, []);
+      return;
+    }
     if (rejectResume) {
       const retry = page.getByRole("button", { name: "Retry resuming execution" });
       await retry.waitFor();

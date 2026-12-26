@@ -3,7 +3,7 @@ import type { Approval, GraphOutcome } from "./graphCommands";
 /** Claims outlive navigation. A cancelled preflight did not submit anything,
  * while a refused write may only be retried by an explicit user action. */
 export function createDirectApprovals() {
-  const claims = new Map<string, { sequence: number; status: "pending" | "manual" }>();
+  const claims = new Map<string, { sequence: number; status: "pending" | "manual" | "confirmed" }>();
   const listeners = new Set<() => void>();
   const notify = () => listeners.forEach(listener => listener());
   const status = (command?: Approval) => {
@@ -30,9 +30,10 @@ export function createDirectApprovals() {
         return outcome === "accepted";
       } finally {
         if (claims.get(runId) === claim) {
-          const manual = outcome === "refused" || (retry && outcome === "skipped");
-          if (manual && !settled()) claims.set(runId, { ...claim, status: "manual" });
-          else claims.delete(runId);
+          // A confirmed command can be missing its projection. Keep this
+          // sequence consumed until a different proposal replaces it.
+          if ((outcome === "skipped" && !retry) || settled()) claims.delete(runId);
+          else claims.set(runId, { ...claim, status: outcome === "accepted" ? "confirmed" : "manual" });
           notify();
         }
       }

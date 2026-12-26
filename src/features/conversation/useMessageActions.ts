@@ -26,7 +26,7 @@ interface MessageInputs extends RunContext {
   foreground: Pick<RunForeground, "run" | "foregroundGeneration" | "runNavigation" | "setError">;
   repository: Pick<RepositoryAccess, "repositoryBlocked" | "repositoryStatus" | "requireRepository">;
   conversation: Omit<ConversationPort, "recoverStopped">;
-  receipts: Pick<RunReceipts, "acceptConversationSnapshot" | "resumeAcceptedConversation" | "applyForegroundSnapshot">;
+  receipts: Pick<RunReceipts, "resumeAcceptedConversation" | "publishRunReceipt">;
 }
 
 export function useMessageActions(state: Snapshot, inputs: MessageInputs, planner: PlannerSession,
@@ -34,7 +34,7 @@ export function useMessageActions(state: Snapshot, inputs: MessageInputs, planne
   const { config, snapshots, conversation, index } = inputs;
   const { run, setError, foregroundGeneration, runNavigation } = inputs.foreground;
   const { repositoryBlocked, repositoryStatus, requireRepository } = inputs.repository;
-  const { acceptConversationSnapshot, resumeAcceptedConversation, applyForegroundSnapshot } = inputs.receipts;
+  const { resumeAcceptedConversation, publishRunReceipt } = inputs.receipts;
   const { beginLocalWork, endLocalWork } = snapshots.indicators;
   const { noteRunMessage } = index;
   const { goal, setGoal, routeType, selected, selectedMergerId, setSelectedMergerId, publishing, publicationFailed,
@@ -140,7 +140,7 @@ export function useMessageActions(state: Snapshot, inputs: MessageInputs, planne
       try {
         const snapshot = await conversation.snapshotForRun(runId);
         if (snapshot.runId !== runId) return;
-        applyForegroundSnapshot(snapshot, generation, true);
+        publishRunReceipt(snapshot, { runId, generation }, { mode: "composer" });
         return snapshot;
       } catch { return; }
     };
@@ -178,7 +178,7 @@ export function useMessageActions(state: Snapshot, inputs: MessageInputs, planne
           else if (routeType === 'serial') bindTiming(receipt.runId);
         }
         noteRunMessage(receipt.runId, receipt.config?.repository || state.config?.repository || config.repository);
-        if (!acceptConversationSnapshot(receipt, runId, generation)) {
+        if (!publishRunReceipt(receipt, { runId, generation }).current()) {
           // The old composer may clear its accepted draft, but only the new
           // foreground owns view callbacks and automatic resume.
           updateBridge("remove");
@@ -225,7 +225,7 @@ export function useMessageActions(state: Snapshot, inputs: MessageInputs, planne
         snapshot = await conversation.control(interrupt ? "interrupt_steer_planner" : "steer_planner",
           { ...target, ...fields });
         if (snapshot.runId !== runId) throw new Error(t("执行记录与请求不匹配"));
-        applyForegroundSnapshot(snapshot, generation, true);
+        publishRunReceipt(snapshot, { runId, generation }, { mode: "composer" });
       } catch (error) {
         // Routing can reject a deleted Run before admission. In contrast,
         // failure to project a committed send cannot give the draft back.
@@ -272,7 +272,7 @@ export function useMessageActions(state: Snapshot, inputs: MessageInputs, planne
     setSessionEntries, setGoal, setError, cancelEdit: handleCancelEditMessage, startPlanGoal, run,
     requireRepository, repository: config.repository, repositoryBlocked, repositoryError: repositoryStatus?.error,
     isBootstrapReady, plannerRunning,
-    active: active || isPlanning || backendPlanning, foregroundGeneration, acceptConversationSnapshot, resumeAcceptedConversation,
+    active: active || isPlanning || backendPlanning, foregroundGeneration, publishRunReceipt, resumeAcceptedConversation,
   });
 
   const withdrawMessages = async (owner: QueueOwner, requestId: string, queued?: QueuedMessageSelection) => {
@@ -282,7 +282,7 @@ export function useMessageActions(state: Snapshot, inputs: MessageInputs, planne
     }
     const generation = foregroundGeneration.current;
     const result = await conversation.withdrawMessages(owner, requestId, queued);
-    applyForegroundSnapshot(result.snapshot, generation, true);
+    publishRunReceipt(result.snapshot, { runId: owner.runId, generation }, { mode: "composer" });
     return result.messages;
   };
 

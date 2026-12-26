@@ -171,7 +171,7 @@ changes can lead to another graph revision. If the review could not start or
 finish, resolve the reported issue and choose **Continue** to retry the review.
 If you have since asked another question and the same work is still unverified,
 choose **Review again** in the graph pane. This checks the updated conversation
-without running completed nodes again.
+without running completed nodes again. Leaving a note on a completed node keeps the review and any outstanding retry for the same delivery.
 
 If an edit was saved but its replacement turn never started, reopen the
 conversation and choose **Retry starting the replacement turn**. The saved input
@@ -275,6 +275,8 @@ Accepted text clears from the input. Planner steers appear in a separate pending
 With the message input focused, **Option + Q** (macOS) / **Alt + Q** (Windows/Linux) withdraws unread messages from the current agent's live queue and returns them to the input, keeping any existing draft. **Option + S** (macOS) / **Alt + S** (Windows/Linux) interrupts its current tool execution and immediately sends your draft. If the input is empty, it sends the oldest unread queued message for that agent instead; if neither exists, it does nothing. On macOS and Windows the same shortcut also works after you move focus to the transcript. Already-read messages are not withdrawn, and other agents keep running.
 
 Hover over an unread queued message to use **↑** (interrupt and send just that message) or **↓** (recall just that message to the input). Both actions keep your current draft.
+
+If the connection drops during recall, the app checks the original request. It does not clear the queue again. If the app cannot confirm what was removed, check the conversation and the current queue before recalling again. A new recall applies to the messages currently waiting.
 
 After a node reads a steer, you can edit it, even after reload. The node continues from just before that message without changing its task goal. Earlier replies and tool records stay visible, and earlier steers remain editable even when repeated.
 

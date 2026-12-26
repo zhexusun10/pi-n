@@ -652,6 +652,8 @@ pub(crate) struct SnapshotProjection<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     review_state: Option<crate::model::ReviewState<'a>>,
     #[ts(optional)]
+    turn_outcome: Option<crate::model::TurnOutcome>,
+    #[ts(optional)]
     can_continue_planner: Option<bool>,
     phase: crate::model::RunPhase,
     base: &'a str,
@@ -896,6 +898,7 @@ pub fn snapshot_metadata(state: &Snapshot) -> Result<Value, String> {
         paused: state.paused,
         can_resume: Some(can_resume),
         review_state: planner.review,
+        turn_outcome: Some(state.turn_outcome(&planner, activity, false)),
         can_continue_planner: Some(planner.continuation.is_ok()),
         phase: state.phase,
         base: &state.base,

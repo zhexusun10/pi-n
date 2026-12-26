@@ -115,7 +115,7 @@ export default function App() {
   }, isInitialViewReady);
   const { isPlanning, backendPlanning, recoveredPlanning, failedPlanning, routeType, isAgentWorking } = planner;
   const receipts = useRunReceipts(runs, foreground, conversationApi, planner.hasAttachedRequest);
-  const { retryResume, setComposerSnapshot, applyForegroundSnapshot } = receipts;
+  const { retryResume, publishRunReceipt } = receipts;
   const session = useConversationSession(state, { ...runs, foreground, closeDialogs }, planner, dataPath);
   const { isSidebarReady, supportsAmbientHooks, desktopBackend, retryDesktopBackend, hostPreflight,
     recheckingHostPreflight, gitBootstrap, handleRetryGitBootstrap, recheckHostPreflight } = useWorkspaceBootstrap(
@@ -127,7 +127,7 @@ export default function App() {
   const { workspaceTerminals, localProject, closeLocalChanges } = workspace;
   const stageRef = useRef<HTMLDivElement>(null);
   const settingsActions = useSettingsActions(settings, {
-    setModal, setError, setComposerSnapshot, foregroundGeneration,
+    setModal, setError, publishRunReceipt, foregroundGeneration,
     detachForeground: session.detachForeground, navigationPending: loadingRunId !== null,
   });
 
@@ -147,7 +147,7 @@ export default function App() {
   const { Workbench, workbenchLoadFailed, waitingForConversation, showLandingView, showWorkbenchLoadStatus } = workbench;
   const conversation = useConversationActions({
     state, snapshots, index, foreground, session, planner, settings, workspace, workbench,
-    setConfirmModal, setModal, setComposerSnapshot,
+    setConfirmModal, setModal, publishRunReceipt,
   });
   const inherited = useMemo(() => state.events.find(event => event.type === "conversation_branched"), [state.events]);
   const hideCompileMode = useCompileModeHidden();
@@ -156,14 +156,15 @@ export default function App() {
     : inherited ? { runId: state.runId, inherited } : null,
     [state.planType, state.runId, inherited, conversation.branchRun, hideCompileMode]);
   const graph = useGraphActions(state, planner, session.composerDrafts, {
-    config, snapshots, foreground, repository, receipts, setModal, commands: graphApi, conversation: conversationApi,
+    config, snapshots, index, foreground, repository, receipts, setModal, commands: graphApi, conversation: conversationApi,
+    dialog: modal === "editor" || modal === "approval" ? modal : null,
   });
   // The picker already knows the restriction before the first status poll.
   const directOnly = repositoryStatus?.directOnly ?? workspaceStore.findProject(config.repository)?.directOnly;
   const compileError = directOnly ? t("系统桌面仅支持 Direct 模式。要使用 Compile，请选择具体的项目文件夹。") : undefined;
   const { startPlanGoal, handlePlanGoal, continuePlanner } = usePlannerLifecycle({
     ...runs, state, foreground, planner, session, isBootstrapReady, envOverrides, repositoryStatus,
-    compileError, setModal, applyForegroundSnapshot, snapshotForRun: runQueries.snapshotForRun,
+    compileError, setModal, publishRunReceipt, snapshotForRun: runQueries.snapshotForRun,
     planning: plannerApi, getCatalog: providerAuth.getCachedCatalog,
   });
   const messages = useMessageActions(state, {

@@ -19,10 +19,12 @@ import type { PlannerSession } from "./usePlannerSession";
 
 type StopScope = Parameters<PlannerSession["handleInterrupt"]>;
 
-interface GraphInputs extends Pick<RunContext, "config" | "snapshots"> {
+type GraphDialog = "approval" | "editor";
+interface GraphInputs extends Pick<RunContext, "config" | "snapshots" | "index"> {
+  dialog: GraphDialog | null;
   foreground: Pick<RunForeground, "run" | "foregroundGeneration" | "busy" | "runNavigation" | "setError">;
   repository: Pick<RepositoryAccess, "requireRepository" | "repositoryBlocked">;
-  receipts: Pick<RunReceipts, "applyForegroundSnapshot" | "setComposerSnapshot">;
+  receipts: Pick<RunReceipts, "publishRunReceipt">;
   conversation: Pick<ConversationPort, "control" | "recoverStopped">;
   commands: Pick<typeof graphApi, "saveGraph" | "updateUnstartedNodeTask" | "addManualNode">;
   setModal: (modal: "approval" | null) => void;
@@ -32,7 +34,7 @@ export function useGraphActions(state: Snapshot, planner: PlannerSession, drafts
   const { config, snapshots, conversation, commands, receipts, setModal } = inputs;
   const { run, foregroundGeneration, busy, runNavigation, setError } = inputs.foreground;
   const { requireRepository, repositoryBlocked } = inputs.repository;
-  const { applyForegroundSnapshot } = receipts;
+  const { publishRunReceipt } = receipts;
   const { routeType, selected, setSelected, setGoal, setRouteType } = planner;
   // Capture attempts and draft addresses from the click's render. The Stop
   // reply can already be terminal, or a new attempt can own the same node.
@@ -49,7 +51,7 @@ export function useGraphActions(state: Snapshot, planner: PlannerSession, drafts
       void drafts.recoverStopped(key, { runId, node, executionId: id }, async (signal, requestId) => {
         const result = await conversation.recoverStopped(runId, node, id, signal, requestId);
         if (signal.aborted || snapshots.isDeleted(runId)) return [];
-        receipts.setComposerSnapshot(result.snapshot);
+        publishRunReceipt(result.snapshot, { runId, generation }, { mode: "metadata" });
         // A newer commit can beat this HTTP reply. Don't add the old
         // execution's draft to its replacement, even on the same Run.
         const latest = snapshots.latest(runId) ?? result.snapshot;
@@ -62,9 +64,24 @@ export function useGraphActions(state: Snapshot, planner: PlannerSession, drafts
   const decisions = useMemo(() => captureGraphCommands(state, routeType, selected, generation, config.repository),
     [state, routeType, selected, generation, config.repository]);
   const { owner, direct } = decisions;
+  // A second click can arrive before busy renders, or while a confirmed
+  // dialog is animating out. A new opening gets its own claim.
+  const dialog = useMemo(() => ({ kind: inputs.dialog, claimed: false }), [inputs.dialog, generation]);
+  const ownsDialog = useStableCallback((ticket: typeof dialog) => ticket === dialog);
+  const submitDialog = async (kind: GraphDialog, work: () => Promise<boolean>) => {
+    if (dialog.kind !== kind || dialog.claimed) return false;
+    dialog.claimed = true;
+    let consumed = false;
+    try {
+      consumed = await work();
+      return consumed;
+    } finally {
+      if (!consumed) dialog.claimed = false;
+    }
+  };
   const { current, execute } = createGraphExecutor({
     foregroundGeneration, runNavigation, run, snapshots, requireRepository, control: conversation.control,
-    recoverStopped, applyForegroundSnapshot,
+    recoverStopped, publishRunReceipt,
   });
 
   const interruptOwned = useStableCallback(async (source: typeof owner, stop: PlannerSession["handleInterrupt"], scope: StopScope) => {
@@ -84,13 +101,16 @@ export function useGraphActions(state: Snapshot, planner: PlannerSession, drafts
     setModal("approval");
   });
   const openApproval = useCallback(() => open(decisions.review), [open, decisions]);
-  const dispatch = useStableCallback(async (command: GraphCommand | undefined) =>
-    !!command && await execute(command) === "accepted");
-  const confirm = useStableCallback(async () => {
+  const dispatch = useStableCallback(async (command: GraphCommand | undefined) => {
+    if (!command) return false;
+    const result = await execute(command);
+    return result.status === "accepted" && (!!result.current() || (!!result.missingProjection && current(command.owner)));
+  });
+  const confirm = useStableCallback(() => submitDialog("approval", async () => {
     const command = review.current;
     if (!command || !current(command.owner)) return false;
     const close = () => {
-      if (review.current !== command) return;
+      if (review.current !== command || !ownsDialog(dialog)) return;
       review.current = undefined;
       setModal(null);
     };
@@ -99,26 +119,40 @@ export function useGraphActions(state: Snapshot, planner: PlannerSession, drafts
       setError("The plan changed. Reload and review it before approving.");
       return false;
     }
-    return await execute(command, { applied: close, conflict: close }) === "accepted";
-  });
+    const result = await execute(command, close);
+    if (result.status !== "accepted" || !current(command.owner)) return false;
+    close();
+    return true;
+  }));
   const control = useCallback((action: GraphAction, extra?: { node?: string }) =>
     action === "approve" ? confirm() : dispatch(decisions.prepare(action, extra?.node)), [confirm, decisions, dispatch]);
 
-  const save = async (graph: Graph, draft?: GraphDraft) => {
+  const save = (graph: Graph, draft?: GraphDraft) => submitDialog("editor", async () => {
     if (draft?.runId !== editableGraphDraft(state)?.runId) {
       setError("Graph changed while editing; reopen the editor and review the current draft");
       return false;
     }
-    return await execute({
+    const result = await execute({
       owner, action: draft ? "save_graph" : "create_graph",
       send: () => commands.saveGraph(graph, config, draft, draft ? undefined : state.originalGoal),
-    }, { applied(snapshot) {
-      setRouteType(deduceRouteType(snapshot));
-      setGoal(snapshot.originalGoal);
-      setModal(null);
+    });
+    if (result.status !== "accepted") return false;
+    const createdId = result.missingProjection?.runId;
+    if (!draft && createdId && createdId !== owner.runId && !snapshots.isDeleted(createdId)) {
+      // The acknowledgement authorizes a read of the new Run, never
+      // selection of a guessed projection or a second creation.
+      inputs.index.recordRunToWorkspace(createdId, config.repository, state.originalGoal, "graph");
+      snapshots.push(createdId);
+    }
+    const latest = result.current();
+    if (latest) {
+      setRouteType(deduceRouteType(latest));
+      setGoal(latest.originalGoal);
       setSelected("");
-    } }) === "accepted";
-  };
+    } else if (!result.missingProjection || !current(owner)) return false;
+    if (ownsDialog(dialog)) setModal(null);
+    return true;
+  });
 
   const updateUnstartedNodeTask = async (
     runId: string,
@@ -143,7 +177,11 @@ export function useGraphActions(state: Snapshot, planner: PlannerSession, drafts
   const approveDirect = useStableCallback((command: Approval, retry: boolean) => {
     if (!direct || direct.owner.runId !== command.owner.runId || direct.draftSequence !== command.draftSequence ||
         busy || repositoryBlocked || pending || !current(command.owner)) return Promise.resolve(false);
-    return approvals.submit(command, retry, () => execute(command), () => {
+    // A detached approval may have committed while this Run was reopened.
+    // Its old draft can still be on screen until the next poll.
+    const latest = snapshots.latest(command.owner.runId);
+    if (latest?.approved) return Promise.resolve(false);
+    return approvals.submit(command, retry, async () => (await execute(command)).status, () => {
       const { runId } = command.owner;
       return snapshots.isDeleted(runId) || !!snapshots.latest(runId)?.approved;
     });

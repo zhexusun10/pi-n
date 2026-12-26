@@ -5,19 +5,18 @@ import type { ConversationPort } from "../../services/conversationCommands";
 import type { Snapshot } from "../../types";
 import { permissionSource } from "../../lib/runCapabilities";
 import { recoveryTarget, type RecoveryTarget } from "../../services/snapshotOrdering";
-import { createRunPublication, type RunContext } from "./application/runPublication";
+import { createRunPublication, reconcileMissingReceipt, type RunContext } from "./application/runPublication";
 
 export function useRunReceipts(
   context: RunContext,
-  { foregroundGeneration, run, error, setError }: Pick<RunForeground, "foregroundGeneration" | "run" | "error" | "setError">,
+  { foregroundGeneration, runNavigation, run, error, setError }: Pick<RunForeground, "foregroundGeneration" | "runNavigation" | "run" | "error" | "setError">,
   conversation: Pick<ConversationPort, "control">,
   hasPreview: () => boolean,
 ) {
   const { snapshots, config, index } = context;
-  const publication = createRunPublication({
+  const publishRunReceipt = createRunPublication({
     snapshots, repository: config.repository, recordRunToWorkspace: index.recordRunToWorkspace,
-  }, foregroundGeneration, hasPreview);
-  const { acceptConversationSnapshot } = publication;
+  }, foregroundGeneration, hasPreview, runNavigation);
   const [pendingResume, setPendingResume] = useState<{ runId: string; generation: number; error: string } | null>(null);
 
   // Failed write-back also sets paused. Its Merger can run independently;
@@ -29,16 +28,25 @@ export function useRunReceipts(
   const resumeAcceptedConversation = async (receipt: Snapshot, generation: number, target: RecoveryTarget) => {
     const { runId, recoverySequence } = target;
     if (receipt.runId !== runId) return receipt;
-    const stillPaused = () => generation === foregroundGeneration.current &&
+    const stillPaused = () => generation === foregroundGeneration.current && runNavigation.pendingId === null &&
       snapshots.getView().runId === runId && canAutoResume(snapshots.getView());
     if (!canAutoResume(receipt) || !stillPaused()) return receipt;
     try {
       const resumed = await conversation.control("resume_after_intervention", { runId, recoverySequence });
-      if (acceptConversationSnapshot(resumed, runId, generation)) setPendingResume(null);
-      return resumed;
+      const latest = publishRunReceipt(resumed, { runId, generation }).current();
+      if (latest) setPendingResume(null);
+      return latest ?? resumed;
     } catch (error) {
+      const missing = reconcileMissingReceipt(error, snapshots, runId);
       if (stillPaused()) {
-        const message = t("消息已保存，但尚未恢复执行：{0}", localizeError(error instanceof Error ? error.message : String(error)));
+        const detail = localizeError(error instanceof Error ? error.message : String(error));
+        if (missing) {
+          // Never offer to replay a possibly completed resume on a later pause.
+          setPendingResume(null);
+          setError(detail);
+          return receipt;
+        }
+        const message = t("消息已保存，但尚未恢复执行：{0}", detail);
         setPendingResume({ runId, generation, error: message });
         setError(message);
       }
@@ -55,7 +63,7 @@ export function useRunReceipts(
     })
     : null;
 
-  return { ...publication, resumeAcceptedConversation, retryResume };
+  return { publishRunReceipt, resumeAcceptedConversation, retryResume };
 }
 
 export type RunReceipts = ReturnType<typeof useRunReceipts>;

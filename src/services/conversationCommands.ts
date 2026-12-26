@@ -2,9 +2,9 @@ import { t } from "../i18n";
 import { executionQueueKind } from "../lib/steerDelivery";
 import { createUuid } from "../lib/uuid";
 import type { ImageAttachment, PlanMode, PlannerTurnSource, ReplyCheckpoint, Snapshot } from "../types";
-import type { QueueOwner, QueuedMessageSelection, RecalledMessage } from "./composerDrafts";
+import { WithdrawalUnconfirmed, type QueueOwner, type QueuedMessageSelection, type RecalledMessage } from "./composerDrafts";
 import type { LiveComposerCommand } from "./composerCommands";
-import { hasUnknownOutcome, isTransientReadError } from "./apiErrors";
+import { ApiRequestError, CompletedWithoutResultError, hasUnknownOutcome, isTransientReadError } from "./apiErrors";
 import { RequestTimeoutError, withRequestTimeout } from "./requestTimeout";
 import { createRunControl } from "./runControls";
 import type { BranchEdit } from "./apiContract.generated";
@@ -18,6 +18,7 @@ type Send = <T>(command: Command, body: Record<string, unknown>, signal?: AbortS
 export type ConversationPort = Pick<ReturnType<typeof createConversationCommands>,
   "control" | "editNode" | "editPlanner" | "withdrawMessages" | "recoverStopped"> & Pick<RunQueries, "snapshotForRun">;
 
+type QueueReply = { snapshot: Snapshot; messages: RecalledMessage[]; planningId?: string; executionId?: string };
 type StoppedQueue = { pending: true } |
   { pending: false; executionId: string; messages: RecalledMessage[]; snapshot: Snapshot };
 
@@ -35,13 +36,37 @@ export function createConversationCommands(request: Send) {
       request<Snapshot>("edit_node", input),
     async withdrawMessages(owner: QueueOwner, requestId: string, queued?: QueuedMessageSelection) {
       const send = queued?.action === "send";
-      const result = await withRequestTimeout(
-        signal => request<{ snapshot: Snapshot; messages: RecalledMessage[]; planningId?: string; executionId?: string }>(
-          "composer_command", { ...owner, requestId, operation: send ? "send_queued" : "withdraw",
-            queuedMessageId: queued?.id }, signal), send ? 310_000 : metadataTimeoutMs,
-        send ? t("Pi 指令请求超时，请确认执行结果后再重试。") : t("撤回请求超时，请重试以恢复已撤回的消息。"));
-      if (result.snapshot?.runId !== owner.runId || result.executionId !== owner.executionId ||
-          result.planningId !== owner.planningId || !Array.isArray(result.messages)) throw new Error(t("执行记录与请求不匹配"));
+      const target = { ...owner, requestId, queuedMessageId: queued?.id };
+      const call = (operation: "send_queued" | "withdraw" | "recover_withdrawal", timeoutMs: number) =>
+        withRequestTimeout(signal => request<QueueReply>("composer_command", { ...target, operation }, signal),
+          timeoutMs, send ? t("Pi 指令请求超时，请确认执行结果后再重试。") : t("撤回请求超时，请重试以恢复已撤回的消息。"));
+      let result: QueueReply;
+      try {
+        result = await call(send ? "send_queued" : "withdraw", send ? 310_000 : metadataTimeoutMs);
+      } catch (error) {
+        // A queue withdrawal has its own receipt. Once the bubble disappears
+        // the user may have no way to choose this exact item again.
+        if (send || !(hasUnknownOutcome(error) || error instanceof RequestTimeoutError ||
+            error instanceof CompletedWithoutResultError || (error instanceof ApiRequestError && error.status >= 500))) {
+          throw error;
+        }
+        for (let attempt = 0; ; attempt++) {
+          try {
+            // This operation can finish a proven removal or read its result.
+            // It cannot issue a new Pi command, even if the original never arrived.
+            result = await call("recover_withdrawal", 3_000);
+            break;
+          } catch (failure) {
+            if (failure instanceof ApiRequestError && failure.code === "OPERATION_OUTCOME_UNKNOWN") {
+              throw new WithdrawalUnconfirmed(t("撤回结果未确认。请先检查对话，下一次撤回将针对当前队列。"), { cause: failure });
+            }
+            if (attempt >= 2 || !(hasUnknownOutcome(failure) || isTransientReadError(failure))) throw failure;
+            await new Promise(resolve => setTimeout(resolve, 200 * (attempt + 1)));
+          }
+        }
+      }
+      if (result.snapshot?.runId !== target.runId || result.executionId !== target.executionId ||
+          result.planningId !== target.planningId || !Array.isArray(result.messages)) throw new Error(t("执行记录与请求不匹配"));
       return result;
     },
     async recoverStopped(runId: string, node: string, executionId: string, signal: AbortSignal, requestId = createUuid()) {

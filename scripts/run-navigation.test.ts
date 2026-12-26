@@ -291,28 +291,34 @@ test("Run receipts separate acceptance, publication and view ownership", () => {
   let preview = true;
   const publish = createRunPublication({
     snapshots: store, repository: "/here", recordRunToWorkspace: id => indexed.push(id),
-  }, foreground.foregroundGeneration, () => preview);
+  }, foreground.foregroundGeneration, () => preview, navigation);
   const generation = foreground.foregroundGeneration.current;
+  const owner = { runId: "initial", generation };
   const graph = { nodes: [{ id: "preview", task: "preview" }], edges: [] };
   store.updateView({ ...snapshot("initial"), graph });
   const fresh = { ...snapshot("initial"), events: [{ sequence: 2, timestamp: 1, type: "status" }] };
-  assert.ok(publish.applyForegroundSnapshot(fresh, generation, true));
-  assert.deepEqual(store.getView().graph, graph, "a composer write preserves a Planner preview");
-  assert.equal(publish.applyForegroundSnapshot(snapshot("initial"), generation), false);
-  assert.equal(publish.acceptConversationSnapshot(snapshot("initial"), "initial", generation), true);
-  assert.equal(store.getView().events.at(-1)?.sequence, 2);
-  assert.throws(() => publish.acceptConversationSnapshot(snapshot("other"), "initial", generation));
+  const receipt = publish(fresh, owner, { mode: "composer" });
+  assert.ok(receipt.published);
+  assert.deepEqual(receipt.current()?.graph, graph, "a composer write preserves a Planner preview");
+  const stale = publish(snapshot("initial"), owner, { mode: "composer" });
+  assert.equal(stale.published, false);
+  assert.equal(stale.current()?.events.at(-1)?.sequence, 2);
+  assert.deepEqual(stale.current()?.graph, graph);
+  assert.throws(() => publish(snapshot("other"), owner));
   assert.equal(store.latest("other"), undefined);
 
   preview = false;
-  assert.ok(publish.setComposerSnapshot(fresh));
+  assert.ok(publish(fresh, owner, { mode: "metadata" }).published);
   assert.deepEqual(store.getView().graph, fresh.graph);
-  assert.equal(publish.applyForegroundSnapshot(snapshot("foreign", "/other"), generation), false);
+  assert.equal(publish(snapshot("foreign", "/other"), owner, { mode: "create" }).current(), undefined);
   foreground.retire();
-  assert.equal(publish.acceptConversationSnapshot(snapshot("old"), "old", generation), false);
+  assert.equal(receipt.current(), undefined, "a previously accepted receipt cannot retain UI ownership");
+  assert.equal(publish(snapshot("old"), { runId: "old", generation }).current(), undefined);
   assert.equal(store.latest("old")?.runId, "old", "detached work still publishes to its own Run");
   store.remove("gone");
-  assert.equal(publish.applyForegroundSnapshot(snapshot("gone"), foreground.foregroundGeneration.current), false);
+  assert.equal(publish(snapshot("gone"), {
+    runId: "gone", generation: foreground.foregroundGeneration.current,
+  }).current(), undefined);
   assert.deepEqual(indexed, ["initial", "foreign", "old"]);
   assert.equal(store.getView().runId, "initial");
 });

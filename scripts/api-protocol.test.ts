@@ -8,6 +8,7 @@ import { runCapabilitiesFixture } from './fixtures/run-capabilities.ts';
 import { RUN_PHASES, isRunPhase } from '../src/lib/runPhases.generated.ts';
 import { conversationCursor } from '../src/features/conversation/domain/composerTarget.ts';
 import { captureGraphCommands, createGraphExecutor, type GraphCommand } from '../src/features/planner/application/graphCommands.ts';
+import { createRunPublication } from '../src/features/conversation/application/runPublication.ts';
 import { createDirectApprovals } from '../src/features/planner/application/directApprovals.ts';
 import { RunSnapshotStore } from '../src/services/runSnapshotStore.ts';
 import { applySnapshotDelta, validateSnapshot } from '../src/services/snapshotDelta.ts';
@@ -497,18 +498,27 @@ function commandFixture(action = '') {
   const foregroundGeneration = { current: 1 }, runNavigation = { pendingId: null as string | null };
   const events: string[] = [], bodies: unknown[] = [], tokens = new Set<symbol>();
   const state = { deleted: false, response: 'owner', preflight: () => {} };
-  const executor = createGraphExecutor({
-    foregroundGeneration, runNavigation,
-    snapshots: { getView: () => view, isDeleted: () => state.deleted, indicators: {
-      beginLocalWork(token, id) { assert.equal(id, 'owner'); tokens.add(token); },
-      endLocalWork(token) { assert.ok(tokens.delete(token)); },
-    } },
+  const snapshots = {
+    getView: () => view, capture: () => 0, push() {}, isDeleted: () => state.deleted, selectLatest: () => null,
+    commit(snapshot: typeof emptySnapshot) {
+      events.push(`apply:${snapshot.runId}:${foregroundGeneration.current}`);
+      return true;
+    },
+    indicators: {
+      beginLocalWork(token: symbol, id: string) { assert.equal(id, 'owner'); tokens.add(token); },
+      endLocalWork(token: symbol) { assert.ok(tokens.delete(token)); },
+    },
+  };
+  const publishRunReceipt = createRunPublication({ snapshots, repository: '/bound', recordRunToWorkspace() {} },
+    foregroundGeneration, () => false, runNavigation);
+  const { execute } = createGraphExecutor({
+    foregroundGeneration, runNavigation, snapshots, publishRunReceipt,
     async run(work) { events.push('run'); return work(); },
     async requireRepository(repository) { events.push(repository); state.preflight(); },
     control: createRunControl(async body => { bodies.push(body); return { ...emptySnapshot, runId: state.response }; }),
     recoverStopped() { events.push('recover'); },
-    applyForegroundSnapshot(snapshot, generation) { events.push(`apply:${snapshot.runId}:${generation}`); return true; },
   });
+  const executor = { execute: async (command: GraphCommand) => (await execute(command)).status };
   return { executor, decisions, direct, foregroundGeneration, runNavigation, view, state, events, bodies, tokens };
 }
 
@@ -659,7 +669,11 @@ test('Direct approvals distinguish a cancelled preflight, refusal, retry and a r
   await previous;
   assert.equal(claims.status(latest), 'manual');
   assert.equal(await claims.submit(latest, true, async () => 'accepted', unsettled), true);
-  assert.equal(claims.status(latest), 'ready');
+  assert.equal(claims.status(latest), 'confirmed');
+  for (const retry of [false, true]) {
+    assert.equal(await claims.submit(latest, retry, async () => assert.fail("already approved"), unsettled), false);
+  }
+  assert.equal(claims.status({ ...latest, draftSequence: 27 }), 'ready');
 });
 
 test('Planner steer controls keep the exact attempt and UUID in the JSON and operation key, including old receipt replay', async t => {
@@ -722,7 +736,9 @@ test('a rotated desktop backend may retry reads but never replays a mutation or 
   const calls: string[] = [];
   globalThis.fetch = async input => {
     const url = String(input); calls.push(url);
-    if (url.endsWith('/snapshot')) return response(emptySnapshot);
+    const epoch = port === 1421 ? '11111111-1111-4111-8111-111111111111' : '22222222-2222-4222-8222-222222222222';
+    if (url.endsWith('/snapshot')) return response(emptySnapshot, { 'x-pi-n-instance': epoch });
+    if (url.endsWith('/operation_status')) return response({ state: 'unknown' }, { 'x-pi-n-instance': epoch });
     port = 1422;
     throw new TypeError('response lost');
   };
@@ -732,7 +748,7 @@ test('a rotated desktop backend may retry reads but never replays a mutation or 
     assert.deepEqual(calls.filter(url => url.endsWith('/control')), ['http://127.0.0.1:1421/api/control']);
     calls.length = 0;
     await assert.rejects(plannerApi.planGoalStream({ goal: 'goal', config: {} as never }, () => {}));
-    assert.equal(calls.length, 1);
+    assert.deepEqual(calls, ['http://127.0.0.1:1422/api/plan_goal_stream', 'http://127.0.0.1:1422/api/operation_status']);
   } finally { globalThis.fetch = original; host.__TAURI_INTERNALS__ = oldTauri; resetApiBaseForTest(); }
 });
 

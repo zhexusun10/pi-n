@@ -1,6 +1,7 @@
 import { useCallback, useRef } from "react";
 import { t } from "../i18n";
 import { applyModelConfig, updateRoleModelConfig } from "../modelConfig";
+import type { PublishRunReceipt } from "../features/conversation/application/runPublication";
 import { type ComposerScope } from "../services/composerCommands";
 import { conversationApi } from "../services/backend/conversation";
 import { runQueries } from "../services/backend/runs";
@@ -30,7 +31,7 @@ export interface UseConfigPersistenceOptions {
   foregroundGeneration: { readonly current: number };
   navigationPending: boolean;
   detachForeground: (repository: string) => void;
-  setComposerSnapshot: (snapshot: Snapshot) => boolean;
+  publishRunReceipt: PublishRunReceipt;
   snapshotModelConfig: (snapshot: Snapshot | null | undefined, repository: string) => ConversationModelConfig | null;
   setDataPath: React.Dispatch<React.SetStateAction<string>>;
   setEnvOverrides: React.Dispatch<React.SetStateAction<Record<string, string>>>;
@@ -56,7 +57,7 @@ export function useConfigPersistence({
   foregroundGeneration,
   navigationPending,
   detachForeground,
-  setComposerSnapshot,
+  publishRunReceipt,
   snapshotModelConfig,
   setDataPath,
   setEnvOverrides,
@@ -146,7 +147,7 @@ export function useConfigPersistence({
       if (generation !== foregroundGeneration.current || saveGeneration !== defaultSaveGeneration.current) return false;
       if (boot.snapshot?.runId === stateRunId && stateRunId) {
         if (snapshotBelongsToWorkspace(boot.snapshot, config.repository)) {
-          setComposerSnapshot(boot.snapshot);
+          publishRunReceipt(boot.snapshot, { runId: stateRunId, generation }, { mode: "metadata" });
         }
       }
       if (boot.dataPath) {
@@ -186,7 +187,7 @@ export function useConfigPersistence({
     setError,
     setIsBootstrapReady,
     setModal,
-    setComposerSnapshot,
+    publishRunReceipt,
     stateRunId,
   ]);
 
@@ -245,10 +246,9 @@ export function useConfigPersistence({
       return;
     }
     const snapshot = await conversationApi.composerModels({ ...scope, settings });
-    if (generation !== foregroundGeneration.current || displayedRunIdRef.current !== scope.runId) return;
-    if (!setComposerSnapshot(snapshot)) return;
-    if (!scope.node) {
-      setConfig((previous) => applyModelConfig(previous, snapshotModelConfig(snapshot, config.repository)));
+    const latest = publishRunReceipt(snapshot, { runId: scope.runId, generation }, { mode: "metadata" }).current();
+    if (!scope.node && latest && displayedRunIdRef.current === scope.runId) {
+      setConfig((previous) => applyModelConfig(previous, snapshotModelConfig(latest, config.repository)));
     }
   }, [
     acceptedSettingsRef,
@@ -258,7 +258,7 @@ export function useConfigPersistence({
     foregroundGeneration,
     isBootstrapReady,
     saveConfigInOrder,
-    setComposerSnapshot,
+    publishRunReceipt,
     setConfig,
     setDefaultSettings,
     snapshotModelConfig,

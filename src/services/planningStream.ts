@@ -38,13 +38,14 @@ export function createPlanningStream(
       following = true;
       onEvent({ type: "planning_recovery", runId: owner.runId, planningId: owner.planningId });
     };
-    const { requestId, operationId, events } = post(request, signal, follow);
+    const transport = post(request, signal, follow);
+    const { requestId, events } = transport;
 
     const fail = (body: Failure, status?: number, replayed = true): never => {
       settle();
       const failed = admitPlanner(owner, "error", body);
       const admitted = !!owner.started || (replayed && !!failed.runId && (!revisionRunId || !!failed.planningId));
-      const error = new PlanningRequestError(body, status, requestId, operationId, admitted);
+      const error = new PlanningRequestError(body, status, requestId, transport.operationId, admitted);
       if (!replayed) throw error; // An HTTP rejection before the stream is not admission.
       // A failed receipt can be the first evidence of an admitted turn.
       if ((status || owner.started !== "attempt") && failed.runId && failed.planningId) follow(failed.runId, failed.planningId);
@@ -96,7 +97,7 @@ export function createPlanningStream(
         signal?.throwIfAborted();
         if (error instanceof RunNotFoundError) throw error;
         if (completed) follow(completed.runId, completed.planningId);
-        throw Object.assign(new CompletedWithoutResultError(error), { requestId, operationId, outcomeUnknown: false });
+        throw Object.assign(new CompletedWithoutResultError(error), { requestId, operationId: transport.operationId, outcomeUnknown: false });
       } finally {
         settle();
       }

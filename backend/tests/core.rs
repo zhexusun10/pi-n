@@ -765,7 +765,7 @@ fn feedback_reexecutes_only_affected_branch_in_place() {
     finish_wave(&mut runtime, "<ACCEPT>");
     finish_wave(&mut runtime, "<ACCEPT>");
     assert!(runtime.jobs().unwrap().is_empty());
-    assert_eq!(runtime.state.phase, "completed");
+    assert_eq!(runtime.state.phase, RunPhase::Completed);
     let frontend: Vec<_> = runtime
         .state
         .executions
@@ -936,7 +936,7 @@ fn exhausted_feedback_continues_downstream_without_rework_or_text_injection() {
             limit + 1
         );
         assert!(runtime.jobs().unwrap().is_empty());
-        assert_eq!(runtime.state.phase, "completed");
+        assert_eq!(runtime.state.phase, RunPhase::Completed);
     }
 }
 
@@ -1040,7 +1040,7 @@ fn exhausted_budget_does_not_mask_execution_or_protocol_failures() {
             .any(|event| matches!(event.kind, EventKind::FeedbackExhausted { .. })));
         assert!(runtime.jobs().unwrap().is_empty());
         assert_eq!(runtime.state.nodes["consumer"].status, "blocked");
-        assert_eq!(runtime.state.phase, "needs_attention");
+        assert_eq!(runtime.state.phase, RunPhase::NeedsAttention);
     }
 }
 
@@ -1347,7 +1347,7 @@ fn actual_shared_source_parallel_and_feedback_fixture_complete() {
         }
     }
     assert_eq!(
-        runtime.state.phase, "completed",
+        runtime.state.phase, RunPhase::Completed,
         "{:?}",
         runtime.state.nodes
     );

@@ -20,6 +20,9 @@ struct Candidate {
     // provisional turn. Only crash recovery needs this early boundary.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     recovery_log: Option<(String, u64)>,
+    // Older candidates captured cancellation separately. New terminal
+    // events already carry this fact for every reader, including recovery.
+    #[serde(default, skip_serializing)]
     planner_stop: bool,
 }
 
@@ -56,7 +59,7 @@ impl Producer for Turns {
                 }
             }
         });
-        if let Some(index) = kinds.iter().rposition(evidence) {
+        if let Some(index) = kinds.iter().rposition(EventKind::turn_evidence) {
             let repo = kinds[..=index]
                 .iter()
                 .rev()
@@ -74,11 +77,7 @@ impl Producer for Turns {
                     needs_log,
                     recovery_log: capture_log(&self.0, state, needs_log)
                         .and_then(|(file, end)| Some((file.to_str()?.to_owned(), end))),
-                    // The planner-only stop flag is normally cleared at teardown.
-                    planner_stop: matches!(
-                        kinds[index],
-                        EventKind::PlanningFailed { .. } | EventKind::PlannerTurnAborted { .. }
-                    ) && check_planning_cancelled(&state.run_id).is_err(),
+                    planner_stop: false,
                 };
                 messages.push(Message {
                     index,
@@ -204,7 +203,7 @@ fn seal_candidate(
         planner_stop || candidate.as_ref().is_some_and(|c| c.planner_stop),
     );
     let encoded = match (outcome, &state.config) {
-        (Some((id, status)), Some(config)) if seq == id && !Runtime::active_state(state) => {
+        (Some((id, status)), Some(config)) if seq == id => {
             let mut seal = Seal::capture(
                 root,
                 &config.repository,

@@ -70,12 +70,27 @@ try {
   const graph = { nodes: [{ id: 'worker', task: 'unused' }], edges: [] };
   const config = { repository: source, model: 'unused', maxParallel: 2, maxFeedback: 1 };
   const getEpoch = async () => {
-    const res = await post('snapshot', {}, BROWSER_API_MEDIA_TYPE);
-    await res.arrayBuffer();
+    const res = await post('operation_epoch', {}, BROWSER_API_MEDIA_TYPE, { 'X-Pi-N-Request-Id': randomUUID() });
+    assert.equal(res.status, 200);
+    assert.equal((await res.json()).result, null);
     return res.headers.get('X-Pi-N-Instance');
   };
   const epoch = await getEpoch();
   assert.ok(epoch);
+  // Use the actual client for the first write after a same-port restart.
+  // Only desktop IPC and the lost HTTP response are simulated.
+  await import('./ts-resolver-enhanced.ts');
+  const { graphApi } = await import('../src/services/backend/graph.ts');
+  const { connectionApi } = await import('../src/services/backend/connection.ts');
+  const { jsonRequest } = await import('../src/services/apiClient.ts');
+  globalThis.__TAURI_INTERNALS__ = { invoke: async () => origin };
+  await jsonRequest('operation_epoch');
+  for (const command of ['save_graph', 'plan_goal_stream']) {
+    const unbound = await post(command, { graph, config, goal: 'unbound' }, BROWSER_API_MEDIA_TYPE,
+      { 'X-Pi-N-Request-Id': randomUUID() });
+    assert.equal(unbound.status, 400);
+    assert.match((await unbound.json()).error, /Missing operation identity/);
+  }
   const operationId = `${epoch}:${Date.now()}:${randomUUID()}`;
   const create = () => post('save_graph', { originalGoal: 'binding regression', graph, config },
     BROWSER_API_MEDIA_TYPE, { 'X-Pi-N-Operation': operationId });
@@ -96,6 +111,7 @@ try {
     return snapshot;
   };
   const preview = await view(draft.runId);
+  assert.equal(preview.turnOutcome.status, 'awaiting_approval');
   // A graph draft belongs to Created. Isolation and routing advance the
   // Run cursor without changing the proposal the user just reviewed.
   assert.equal(graphDraft(preview).draftSequence, draft.events.find(e => e.type === 'created').sequence);
@@ -109,7 +125,9 @@ try {
   child.kill('SIGKILL');
   await exited;
   await startBackend();
-  assert.notEqual(await getEpoch(), epoch);
+  const nextEpoch = await getEpoch();
+  assert.notEqual(nextEpoch, epoch);
+  await connectionApi.retryDesktopBackend();
   assert.deepEqual((await view(draft.runId)).capabilities, preview.capabilities);
   const receipt = await api('operation_status', { operationId });
   assert.equal(receipt.state, 'completed');
@@ -166,7 +184,7 @@ try {
   const saveTask = body => api('update_unstarted_node_task', body);
   const branchSequence = snapshotEventSequence(draft);
   const originalEdit = { ...opening, branchSequence };
-  for (const incompatible of ['application/json', BROWSER_API_MEDIA_TYPE.replace(/\.v\d+\./, '.v3.'), 'application/vnd.pi-n.v999+json']) {
+  for (const incompatible of ['application/json', BROWSER_API_MEDIA_TYPE.replace(/\.v\d+\./, '.v4.'), 'application/vnd.pi-n.v999+json']) {
     const rejected = await post('update_unstarted_node_task', originalEdit, incompatible);
     assert.equal(rejected.status, 415);
     await rejected.arrayBuffer();
@@ -193,7 +211,30 @@ try {
   assert.deepEqual(rejectedView.capabilities.approve, { allowed: false, reason: 'not_draft' });
   assert.deepEqual(rejectedView.capabilities, (await view(runId)).capabilities);
   assert.equal(await readFile(join(source, 'planner.txt'), 'utf8'), 'planner must survive reject');
-  const before = await api('save_graph', { originalGoal: 'binding regression', graph, config });
+  const realFetch = globalThis.fetch;
+  const commands = [];
+  let savedToken, savedRun, before;
+  globalThis.fetch = async (input, init) => {
+    const command = new URL(String(input)).pathname.split('/').at(-1);
+    commands.push(command);
+    const response = await realFetch(input, init);
+    if (command === 'save_graph') {
+      savedToken = new Headers(init.headers).get('X-Pi-N-Operation');
+      savedRun = (await response.json()).result.runId;
+      throw new TypeError('simulate a lost response after commit');
+    }
+    if (command === 'operation_status') assert.equal(JSON.parse(init.body).operationId, savedToken);
+    return response;
+  };
+  try {
+    before = await graphApi.saveGraph(graph, config, undefined, 'binding regression');
+  } finally {
+    globalThis.fetch = realFetch;
+    delete globalThis.__TAURI_INTERNALS__;
+  }
+  assert.ok(savedToken?.startsWith(nextEpoch + ':'));
+  assert.equal(before.runId, savedRun);
+  assert.deepEqual(commands, ['operation_epoch', 'save_graph', 'operation_status', 'snapshot']);
   assert.notEqual(before.runId, runId);
   await api('delete_run', { runId });
   assert.equal((await api('operation_status', { operationId })).state, 'unknown');

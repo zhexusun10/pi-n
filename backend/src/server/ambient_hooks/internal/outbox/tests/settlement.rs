@@ -486,3 +486,128 @@ fn ambient_outbox_startup_retry_freezes_direct_state_before_accepting_followups(
         assert!(pending(&db).contains(&(format!("turn:{run}:{next_seq}"), "inspect".into())));
     }
 }
+
+#[cfg(feature = "fixture")]
+#[test]
+fn ambient_outbox_compile_settles_once_after_review_live_or_recovered() {
+    for restart in [false, true] {
+        for (enabled, verified) in [(true, true), (true, false), (false, false)] {
+            check_compile_turn(restart, enabled, verified);
+        }
+    }
+}
+
+#[cfg(feature = "fixture")]
+fn check_compile_turn(restart: bool, enabled: bool, verified: bool) {
+    use crate::server::planner_review_tests::{setup as graph, wait_for_driver_exit};
+
+    let (_temp, repo, service) = graph(enabled, true);
+    let root = service.runtime.lock().unwrap().root.clone();
+    let run = service.runtime.lock().unwrap().state.run_id.clone();
+    let db = initialize_database(&root).unwrap();
+    let _inbox = changes::Inbox::register(&root);
+    let manifest = json!({"on":"pi:conversation.turn.ended","prompt":"inspect","target":run});
+    let active = ActiveHook {
+        repository: repo.to_str().unwrap().into(),
+        definition: compact::parse(&serde_json::to_vec(&manifest).unwrap(), None).unwrap(),
+    };
+    let encoded = serde_json::to_string(&active).unwrap();
+    db.execute("INSERT INTO file_hooks VALUES('review',?1)", [&encoded])
+        .unwrap();
+    changes::subscription(
+        &root,
+        "review",
+        Some((repo.to_str().unwrap(), &encoded, false)),
+    );
+    {
+        let mut rt = service.runtime.lock().unwrap();
+        rt.store.producer = Some(Box::new(Turns(root.clone())));
+        let job = rt.jobs().unwrap().remove(0);
+        fs::write(repo.join("first.txt"), "published").unwrap();
+        fs::write(repo.join("second.txt"), "continued").unwrap();
+        if !verified {
+            fs::write(repo.join("omit-evidence"), "").unwrap();
+        }
+        rt.finish(&job.execution, Ok((String::new(), "done".into())))
+            .unwrap();
+        assert!(rt.jobs().unwrap().is_empty());
+        assert_eq!(rt.state.phase, "completed");
+        assert_eq!(rt.pending_review().is_some(), enabled);
+        assert!(rt.store.provisional(&run, TURN).unwrap().is_some());
+        assert!(rt.store.deliveries(TURN, 1).unwrap().is_empty());
+    }
+    // Interrupt after delivery but before the driver can request a review.
+    let service = if restart {
+        drop(service);
+        let mut rt = Runtime::open(&root).unwrap();
+        rt.store.producer = Some(Box::new(Turns(root.clone())));
+        Arc::new(Service {
+            runtime: Mutex::new(rt),
+            driving: AtomicBool::new(false),
+            drive_signal: (Mutex::new(0), Condvar::new()),
+            planning: AtomicBool::new(false),
+            extension: root.join("unused.ts"),
+        })
+    } else {
+        service
+    };
+    let view = || snapshot_metadata(&service.runtime.lock().unwrap().state).unwrap();
+    let before = view();
+    assert_eq!(
+        before["reviewState"]["status"],
+        if enabled { "pending" } else { "disabled" }
+    );
+    assert_eq!(before["reviewState"]["blocksCompletion"], enabled);
+    let store = Store::open_outbox(&root.join("events.sqlite")).unwrap();
+    if restart {
+        recover(&store, &root).unwrap();
+    }
+    forward(&store, &db, 32).unwrap();
+    if enabled {
+        assert_eq!(before["turnOutcome"]["status"], "pending");
+        assert!(pending(&db).is_empty(), "delivered before review");
+    }
+    if !restart {
+        crate::server::drive(service.clone());
+    } else if enabled {
+        let seen = service.runtime.lock().unwrap().state.event_cursor();
+        crate::server::dispatch(
+            &service,
+            "control",
+            json!({
+                "action":"resume", "runId":run, "recoverySequence":seen
+            }),
+        )
+        .unwrap();
+    }
+    wait_for_driver_exit(&service);
+    let after = view();
+    forward(&store, &db, 32).unwrap();
+    let expected = if !enabled {
+        "disabled"
+    } else if verified {
+        "passed"
+    } else {
+        "unverified"
+    };
+    assert_eq!(after["reviewState"]["status"], expected);
+    let sequence = after["turnOutcome"]["sequence"].as_i64().unwrap();
+    let status = if !enabled || verified {
+        "completed"
+    } else {
+        "failed"
+    };
+    assert_eq!(after["turnOutcome"]["status"], status);
+    assert_eq!(
+        pending(&db),
+        [(format!("pi:turn:{run}:{sequence}"), "review".into())]
+    );
+    let delivered: String = db
+        .query_row(
+            "SELECT json_extract(body,'$.payload.status') FROM internal_pending",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(delivered, status);
+}

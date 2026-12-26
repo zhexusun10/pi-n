@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { runCapabilitiesFixture } from "./fixtures/run-capabilities.ts";
 import { fixtureSummaries, fixtureFileChanges, fixtureExecutionPage } from "./fixtures/current-api.mjs";
-import { registerFrontendAudit, waitFor, catalog } from "./fixtures/frontend-audit-ui.mjs";
+import { registerFrontendAudit, waitFor, catalog, deferred } from "./fixtures/frontend-audit-ui.mjs";
 
 const { fixture, ui } = registerFrontendAudit(import.meta.url);
 
@@ -194,6 +194,110 @@ test("server permissions bind topology controls, editor locks and publication re
       [[runId, "retry_publication", 17]]);
     assert.deepEqual(errors, []);
   } finally { await context.close(); }
+});
+
+test("newer polls preserve graph editing, node creation and approval acknowledgements", { timeout: 55_000 }, async () => {
+  const runId = "poll-first";
+  const config = { repository: "/project", model: "test/old", maxParallel: 2, maxFeedback: 0, autoApprove: false };
+  const empty = { runId: "", config: null, phase: "draft", originalGoal: "", graph: { nodes: [], edges: [] },
+    plan: null, nodes: {}, executions: [], events: [], approved: false, paused: false, base: "", feedbackCounts: {} };
+  const allow = { allowed: true };
+  const draft = version => runCapabilitiesFixture(runId, version, {
+    approve: allow, reject: allow, editGraph: allow, addManualNode: allow, editPlanner: allow,
+  });
+  const waiting = { status: "waiting", revision: 1, error: null, instruction: "" };
+  let state = { ...empty, runId, config, planType: "graph", phase: "awaiting_approval", originalGoal: "A graph",
+    graph: { nodes: [{ id: "task", task: "Initial task" }], edges: [] }, nodes: { task: waiting },
+    capabilities: draft(1), approvalSequence: 1, events: [{ type: "created", sequence: 1, timestamp: 1 }] };
+  const errors = [], writes = [];
+  const replies = { save_graph: deferred(), add_manual_node: deferred(), control: deferred() };
+  const context = await ui.browser.newContext({ viewport: { width: 1360, height: 960 }, locale: "en-US", reducedMotion: "reduce" });
+  await context.addInitScript(() => localStorage.setItem("pi_n_language_v1", "en"));
+  await context.route("**/api/*", async route => {
+    const command = new URL(route.request().url()).pathname.slice(5), body = route.request().postDataJSON();
+    let result;
+    if (Object.hasOwn(replies, command)) {
+      writes.push([command, body.runId, body.action, body.draftSequence]);
+      const approval = command === "control", adding = command === "add_manual_node";
+      const sequence = state.capabilities.version + 1;
+      const progress = version => runCapabilitiesFixture(runId, version, { live: true, active: true, scheduling: true, pause: allow });
+      const graph = body.graph ?? (adding ? { ...state.graph, nodes: [...state.graph.nodes, body.request.node] } : state.graph);
+      const events = [...state.events, { type: approval ? "approved" : "draft_edited", sequence, timestamp: sequence }];
+      result = { ...state, graph, events, nodes: adding ? { ...state.nodes, added: waiting } : state.nodes,
+        phase: approval ? "running" : state.phase, approved: approval, approvalSequence: approval ? undefined : sequence,
+        capabilities: approval ? progress(sequence) : draft(sequence) };
+      // Poll a later graph or the newly started worker before releasing the write.
+      const next = sequence + 1;
+      const execution = { id: "worker", node: "task", status: "running", output: "", outputBytes: 0,
+        startedAt: 10, completedAt: null, revision: 1, attempt: 1, worktree: "/project", sessionId: "one" };
+      state = { ...result,
+        graph: approval ? graph : { ...graph, nodes: graph.nodes.map(node =>
+          node.id === "task" ? { ...node, task: "Updated in another window " + next } : node) },
+        events: [...events, { sequence: next, timestamp: next,
+          ...(approval ? { type: "started", execution } : { type: "draft_edited" }) }],
+        executions: approval ? [execution] : [],
+        nodes: approval ? { ...state.nodes, task: { ...waiting, status: "running" } } : result.nodes,
+        approvalSequence: approval ? undefined : next, capabilities: approval ? progress(next) : draft(next) };
+      await replies[command].promise;
+    } else {
+      switch (command) {
+        case "bootstrap": result = { config, snapshot: empty, runs: [runId], conversations: fixtureSummaries([state]),
+          repositoryInfo: { path: config.repository, name: "Project", branch: "main", head: "", clean: true }, dataPath: "/mock" }; break;
+        case "get_file_changes": result = fixtureFileChanges(body); break;
+        case "extension_command": result = { instance: "standalone", commands: [] }; break;
+        case "load_run": case "history": case "snapshot": result = state; break;
+        case "snapshot_if_changed": result = { version: String(state.capabilities.version), snapshot: state, activity: [] }; break;
+        case "repository_status": result = { repository: body.repository, valid: true, error: null }; break;
+        case "get_execution_output": result = fixtureExecutionPage(body, [state]); break;
+        case "list_plannings": result = []; break;
+        case "list_files": result = { files: [] }; break;
+        case "list_skills": result = { skills: [] }; break;
+        case "provider_auth": result = catalog; break;
+        case "pi_extensions": result = { globalDirectory: "mock", extensions: [] }; break;
+        default: errors.push(command); result = null;
+      }
+    }
+    await route.fulfill({ json: { result } });
+  });
+  const page = await context.newPage();
+  page.setDefaultTimeout(12_000);
+  page.on("pageerror", error => errors.push(String(error)));
+  try {
+    await page.goto(ui.origin, { waitUntil: "networkidle", timeout: 20_000 });
+    await page.locator('[data-run-id="poll-first"]').click();
+    const button = name => page.getByRole("button", { name, exact: true });
+    const task = page.locator('[data-node-id="task"]');
+    await button("Edit Graph IR").click();
+    await page.locator(".json-editor").fill(JSON.stringify({ nodes: [{ id: "task", task: "Applied" }], edges: [] }));
+    await button("Validate and apply").click();
+    await task.getByText("Updated in another window 3").waitFor();
+    replies.save_graph.resolve();
+    await page.locator(".json-editor").waitFor({ state: "detached" });
+
+    await page.locator(".react-flow__pane").click({ button: "right", position: { x: 12, y: 12 } });
+    await page.getByRole("menuitem", { name: "New node" }).click();
+    const form = page.locator(".create-node-form");
+    await form.getByLabel("Identifier (id)").fill("added");
+    await form.getByLabel("Task (task)").fill("Additional task");
+    await form.getByRole("button", { name: "Save" }).click();
+    await task.getByText("Updated in another window 5").waitFor();
+    replies.add_manual_node.resolve();
+    await form.waitFor({ state: "detached" });
+    await page.getByRole("heading", { name: "added", exact: true }).waitFor();
+
+    await button("Approve").click();
+    await button("Approve and start").click();
+    await task.getByText("Running", { exact: true }).waitFor();
+    replies.control.resolve();
+    await page.getByRole("dialog").waitFor({ state: "detached" });
+    assert.equal(await button("Pause").isEnabled(), true);
+    assert.deepEqual(writes, [["save_graph", runId, undefined, 1],
+      ["add_manual_node", runId, undefined, undefined], ["control", runId, "approve", 5]]);
+    assert.deepEqual(errors, []);
+  } finally {
+    for (const reply of Object.values(replies)) reply.resolve();
+    await context.close();
+  }
 });
 
 test("topology Pause/Continue controls running nodes and distinguishes paused attempts from failures", { timeout: 30_000 }, async () => {

@@ -69,7 +69,12 @@ export class ReadTransportError extends Error {}
 
 /** A successful write stays confirmed even if its result cannot be reloaded. */
 export class CompletedWithoutResultError extends Error {
-  constructor(cause?: unknown) { super(t('操作已完成，但无法恢复返回内容。请刷新查看结果，不要重复提交。'), { cause }); }
+  /** Only a checked receipt projection can supply the target of a new Run. */
+  readonly confirmedRunId?: string;
+  constructor(cause?: unknown, confirmedRunId?: string) {
+    super(t('操作已完成，但无法恢复返回内容。请刷新查看结果，不要重复提交。'), { cause });
+    this.confirmedRunId = confirmedRunId;
+  }
 }
 
 export class ApiRequestError extends Error {

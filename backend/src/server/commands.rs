@@ -305,6 +305,9 @@ fn compact(snapshot: &mut Value) {
 }
 
 static COMMANDS: &[Command] = &[
+    // The response header carries the registry epoch. No Run lookup or
+    // workspace hydration is needed to recover a transport identity.
+    json("operation_epoch", Primary, READ, |_| Ok(Value::Null)),
     json("operation_status", Primary, READ, |r| {
         Ok(receipt_owner(r.service)?.status(&r.arg::<String>("operationId")?))
     }),
@@ -461,6 +464,7 @@ static COMMANDS: &[Command] = &[
         ("catalog", READ),
         ("poll", READ),
         ("withdraw", WITHDRAWAL),
+        ("recover_withdrawal", WITHDRAWAL),
         ("recover_stopped", WITHDRAWAL),
         ("send_queued", MUTATE),
     ]),

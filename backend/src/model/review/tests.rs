@@ -213,6 +213,113 @@ fn a_recovered_or_replaced_attempt_cannot_commit_an_old_review() {
     }
 }
 
+fn passive_message() -> EventKind {
+    EventKind::NodeMessaged {
+        node: "task".into(),
+        instruction: "note for later".into(),
+        queued: false,
+        request_id: None,
+        images: None,
+        literal_slash: false,
+    }
+}
+
+#[test]
+fn review_admission_pins_the_delivery_generation_even_when_the_execution_is_unchanged() {
+    let mut state = delivery();
+    let original = state.review_target().unwrap();
+    let mut planning = plan();
+    planning.acceptance = Some(Acceptance::for_delivery(&state, "first"));
+    append(&mut state, passive_message());
+    assert!(state.may_start_review(&planning, Some(&original)));
+    assert!(!state.may_start_review(&planning, None));
+    for replace in ["publication", "question"] {
+        let mut newer = state.clone();
+        match replace {
+            "publication" => append(
+                &mut newer,
+                EventKind::PublicationCompleted { head: "new".into() },
+            ),
+            _ => answer(&mut newer, "response"),
+        }
+        let fresh = newer.review_target().unwrap();
+        assert_eq!(fresh.execution, original.execution);
+        assert!(!original.is_current(&newer));
+        assert!(!newer.may_start_review(&planning, Some(&original)));
+        let mut next = plan();
+        next.acceptance = Some(Acceptance::for_delivery(&newer, &fresh.execution));
+        assert!(newer.may_start_review(&next, Some(&fresh)));
+    }
+    let mut active = started();
+    let admitted = active.planning.clone().unwrap();
+    append(&mut active, passive_message());
+    assert!(active.planner_projection().allows_commit(&admitted));
+    append(
+        &mut active,
+        EventKind::PublicationCompleted { head: "new".into() },
+    );
+    assert!(!active.planner_projection().allows_commit(&admitted));
+
+    let failed = terminal("failed");
+    planning.planning_id = "retry".into();
+    assert!(!failed.may_start_review(&planning, None));
+    planning.continued_from = Some("wrong".into());
+    assert!(!failed.may_start_review(&planning, None));
+    planning.continued_from = Some("audit".into());
+    assert!(failed.may_start_review(&planning, None));
+    assert!(!failed.may_start_review(&planning, Some(&original)));
+    assert!(!terminal("passed").may_start_review(&planning, None));
+}
+
+#[test]
+fn turn_outcome_matches_review_recovery_and_never_reuses_a_previous_success() {
+    let mut pending = delivery();
+    append(&mut pending, EventKind::Settled);
+    let mut disabled = pending.clone();
+    disabled.config.as_mut().unwrap().post_task_review = false;
+    let mut stopped = pending.clone();
+    append(&mut stopped, EventKind::StopRequested);
+    let mut retry = terminal("failed");
+    answer(&mut retry, "answer");
+    let mut later = retry.clone();
+    let request = later.planner_projection().recheck_request().unwrap();
+    append(&mut later, request);
+    let mut replacement = terminal("passed");
+    replacement.executions.push(execution("another"));
+    append(
+        &mut replacement,
+        EventKind::PublicationCompleted { head: "new".into() },
+    );
+
+    for (mut state, expected) in [
+        (pending, "pending"),
+        (disabled, "completed"),
+        (stopped, "stopped"),
+        (started(), "pending"),
+        (terminal("rework"), "pending"),
+        (terminal("approval"), "awaiting_approval"),
+        (terminal("passed"), "completed"),
+        (terminal("failed"), "failed"),
+        (terminal("missing"), "failed"),
+        (terminal("legacy"), "completed"),
+        (retry, "failed"),
+        (later, "pending"),
+        (replacement, "pending"),
+    ] {
+        let original = snapshot_metadata(&state).unwrap()["turnOutcome"].clone();
+        assert_eq!(original["status"], expected);
+        assert_eq!(original.get("sequence").is_none(), expected == "pending");
+        append(&mut state, passive_message());
+        assert_eq!(snapshot_metadata(&state).unwrap()["turnOutcome"], original);
+        let restored: Snapshot =
+            serde_json::from_value(serde_json::to_value(&state).unwrap()).unwrap();
+        assert_eq!(
+            snapshot_metadata(&restored).unwrap()["turnOutcome"],
+            original
+        );
+    }
+}
+
 #[test]
 fn ordinary_failed_planner_continuation_is_independent_of_graph_review() {
     for (scenario, expected) in [

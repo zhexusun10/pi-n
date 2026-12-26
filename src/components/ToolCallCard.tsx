@@ -482,7 +482,7 @@ export const ToolCallCard: React.FC<ToolCallCardProps> = React.memo(
               )}
               {status === "success" && !isError && hasWarning && (
                 <span className="tool-status warning">
-                  <AlertTriangle size={13} />
+                  {toolName === "codemode" ? <AlertCircle size={13} /> : <AlertTriangle size={13} />}
                   <span>{toolName === "codemode" ? t("包含错误") : t("包含警告/错误")}</span>
                 </span>
               )}

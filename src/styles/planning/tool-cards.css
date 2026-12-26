@@ -569,6 +569,7 @@ button.transcript-error-toggle {
 /* Code Mode groups standard tool cards inside the script. */
 .tool-call-card.codemode { container-type: inline-size; }
 .codemode > .tool-call-header .tool-badge { font-family: inherit; }
+.codemode > .tool-call-header .tool-status.warning { opacity: 0.85; }
 .codemode .section-label { font-size: 11px; color: var(--text-secondary); }
 .codemode-steps-heading,
 .codemode-filter,

@@ -107,6 +107,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Code Mode’s “Contains errors” label now uses the same icon as “Failed”, with a softer color for both the icon and text.
 - Upgraded the bundled Pi runtime and extension SDK from 1.11.0 to 1.12.0. Bash timeout messages now account for time spent setting up the shell after launch. The model catalog is unchanged.
 - Compile separates scheduling decisions from workspace checks, publication and worker launches. The browser, desktop host and backend now use protocol revision 5. Upgrade them together. The backend reports which Run controls are available, the reason for each restriction and the version to check before acting.
 - Run controls, graph changes, conversation edits and forks now save their successful operation receipts in the same transaction as the Run events. A lost reply can be reconciled after a restart. If an external action may have started, the app leaves its outcome unknown and never repeats it automatically.

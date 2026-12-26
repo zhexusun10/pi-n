@@ -2073,10 +2073,14 @@ test("Code Mode renders failed calls even if the script supplied non-string comm
       };
     });
     // A script can handle a failed child and still return successfully.
-    assert.equal(await script.locator("> .tool-call-header .tool-status.warning").innerText(), "Contains errors");
+    const warning = script.locator("> .tool-call-header .tool-status.warning");
+    assert.equal(await warning.innerText(), "Contains errors");
+    const warningIcon = await warning.locator("svg").getAttribute("class");
     await page.evaluate(() => window.changesAudit.setPlannerItems(items => items.map(item =>
       item.id === "script" ? { ...item, status: "error" } : item)));
-    await script.locator("> .tool-call-header .tool-status.error").waitFor();
+    const failure = script.locator("> .tool-call-header .tool-status.error");
+    await failure.waitFor();
+    assert.equal(await failure.locator("svg").getAttribute("class"), warningIcon);
     await script.evaluate(card => Promise.all(card.getAnimations().map(animation => animation.finished)));
     const parentStyle = await failureStyle(script);
     assert.equal(parentStyle.visibleLabel, "Failed");

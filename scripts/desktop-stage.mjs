@@ -345,6 +345,10 @@ const RUNTIME_SCRIPTS = [
   'prepare-native-runtime.mjs',
 ];
 
+// Use Node's portable walker for Unicode paths on Windows.
+const portableCopyOptions = { recursive: true, dereference: true, filter: () => true };
+
+// Stage the engine with everything it needs to prepare a private Graph runtime.
 export function stageDesktopEngine(sourceRoot, stagedRuntime) {
   const excludedEngineDirs = new Set([
     resolve(sourceRoot, 'engine', 'pi-dependencies', 'node_modules'),
@@ -355,6 +359,21 @@ export function stageDesktopEngine(sourceRoot, stagedRuntime) {
     dereference: true,
     filter: candidate => !excludedEngineDirs.has(resolve(candidate)),
   });
+
+  for (const name of [...bundledExtensionNames, ...acpPackages]) {
+    const destPackage = join(stagedRuntime, 'node_modules', name);
+    mkdirSync(dirname(destPackage), { recursive: true });
+    cpSync(join(sourceRoot, 'node_modules', name), destPackage, portableCopyOptions);
+  }
+  pruneNodeModulesBloat(join(stagedRuntime, 'node_modules'));
+
+  for (const name of ['package.json', 'package-lock.json']) {
+    cpSync(join(sourceRoot, name), join(stagedRuntime, name));
+  }
+  mkdirSync(join(stagedRuntime, 'scripts'), { recursive: true });
+  for (const script of RUNTIME_SCRIPTS) {
+    cpSync(join(sourceRoot, 'scripts', script), join(stagedRuntime, 'scripts', script));
+  }
 }
 
 /**
@@ -373,11 +392,6 @@ export function stageLeanPiRuntime({
   baseline = piBaselineLock,
 } = {}) {
   const sourcePi = join(sourceRoot, 'pi');
-  const portableCopyOptions = {
-    recursive: true,
-    dereference: true,
-    filter: () => true,
-  };
   mkdirSync(destinationPiDir, { recursive: true });
 
   for (const requiredFile of ['package.json', 'package-lock.json', 'tsconfig.json', 'tsconfig.base.json']) {
@@ -795,28 +809,7 @@ export async function stageDesktopResources({
     const stagedRuntime = join(stagedRoot, 'runtime');
     mkdirSync(stagedRuntime, { recursive: true });
 
-    const portableCopyOptions = {
-      recursive: true,
-      dereference: true,
-      filter: () => true,
-    };
-
     stageDesktopEngine(root, stagedRuntime);
-
-    for (const name of [...bundledExtensionNames, ...acpPackages]) {
-      const destExt = join(stagedRuntime, 'node_modules', name);
-      mkdirSync(dirname(destExt), { recursive: true });
-      cpSync(join(root, 'node_modules', name), destExt, portableCopyOptions);
-    }
-    pruneNodeModulesBloat(join(stagedRuntime, 'node_modules'));
-
-    for (const name of ['package.json', 'package-lock.json']) {
-      cpSync(join(root, name), join(stagedRuntime, name));
-    }
-    mkdirSync(join(stagedRuntime, 'scripts'), { recursive: true });
-    for (const script of RUNTIME_SCRIPTS) {
-      cpSync(join(root, 'scripts', script), join(stagedRuntime, 'scripts', script));
-    }
 
     stageLeanPiRuntime({
       sourceRoot: root,

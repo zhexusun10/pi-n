@@ -710,12 +710,15 @@ test('bundled Fast requires explicit opt-in even with an enabled standalone copy
 
 test('Direct preloads only bundled code and binds current preferences and timeout settings', async () => {
   const f = fixture();
-  const keys = ['PI_CODING_AGENT_DIR', 'PI_TIMEOUT_SETTINGS', 'PI_N_AGENT_KIND', 'PI_N_ACTIVE_RUN_ID'];
+  const keys = ['PI_CODING_AGENT_DIR', 'PI_TIMEOUT_SETTINGS', 'PI_N_AGENT_KIND', 'PI_N_ACTIVE_RUN_ID',
+    'PI_BETTER_WEB_SEARCH_SETTINGS', 'PI_BETTER_WEB_SEARCH_AUTH'];
   const previous = new Map(keys.map(key => [key, process.env[key]]));
   try {
     process.env.PI_CODING_AGENT_DIR = f.own;
     process.env.PI_N_AGENT_KIND = 'serial';
     delete process.env.PI_N_ACTIVE_RUN_ID; // each load here is a fresh, unbound session
+    delete process.env.PI_BETTER_WEB_SEARCH_SETTINGS;
+    delete process.env.PI_BETTER_WEB_SEARCH_AUTH;
     const prepared = await prepareHostExtensions(f.own, 'direct');
     assert.ok(prepared?.search && prepared.timeout);
     const preferences = join(f.own, 'extensions.json');
@@ -738,19 +741,21 @@ test('Direct preloads only bundled code and binds current preferences and timeou
       writeFileSync(timeoutFile, JSON.stringify({ version: 1, defaultTimeoutSeconds: seconds }));
       const tools = new Map(), commands = new Map();
       const starts: Function[] = [];
+      let active = ['bash'];
       const pi = {
         registerTool(tool: any) { tools.set(tool.name, tool); },
         registerCommand(name: string, command: any) { commands.set(name, command); },
         on(name: string, fn: Function) { if (name === 'session_start') starts.push(fn); },
-        getAllTools: builtinBash, getActiveTools: () => ['bash'], appendEntry() {},
+        getAllTools: builtinBash, appendEntry() {},
+        getActiveTools: () => active,
+        setActiveTools(next: string[]) { active = next; },
       };
       for (const item of [prepared.search, prepared.timeout]) {
         assert.ok(item && typeof item === 'object');
         await item.factory(pi as any);
-        if (item === prepared.timeout) {
-          for (const start of starts) await start({}, { cwd: f.workspace, sessionManager: { getBranch: () => [] } });
-        }
       }
+      for (const start of starts) await start({}, { cwd: f.workspace, sessionManager: { getBranch: () => [] } });
+      assert.deepEqual(pi.getActiveTools(), ['bash', 'web_search']);
       let title = '';
       await commands.get('timeout').handler('', {
         hasUI: true, ui: { select(value: string) { title = value; } },

@@ -2,7 +2,6 @@ import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import {
-  cpSync,
   lstatSync,
   mkdirSync,
   mkdtempSync,
@@ -716,24 +715,6 @@ test('stageLeanPiRuntime retains the Code Mode reference but omits development f
   assert.equal(verifyPiDependencies(outRoot), piBaselineLock.packageVersion);
 
   // Also verify prepare-native-runtime.mjs can copy a .git-less bundled runtime and admit it via --cache-key-session.
-  for (const name of ['package.json', 'package-lock.json']) {
-    cpSync(join(root, name), join(outRoot, name));
-  }
-  mkdirSync(join(outRoot, 'scripts'), { recursive: true });
-  for (const script of [
-    'pi-baseline.mjs',
-    'pi-dependencies.mjs',
-    'bundled-extensions.mjs',
-    'cargo.mjs',
-    'model-data-manifest.mjs',
-    'prepare-native-runtime.mjs',
-  ]) {
-    cpSync(join(root, 'scripts', script), join(outRoot, 'scripts', script));
-  }
-  for (const ext of ['pi-trim', 'pi-continuity', 'pi-goal-rail', 'pi-simple-timeout', 'pi-better-web-search']) {
-    cpSync(join(root, 'node_modules', ext), join(outRoot, 'node_modules', ext), { recursive: true });
-  }
-
   const runtimeParent = tempDir(t);
   const prepared = execFileSync(process.execPath, [join(outRoot, 'scripts', 'prepare-native-runtime.mjs')], {
     cwd: outRoot,
@@ -747,6 +728,10 @@ test('stageLeanPiRuntime retains the Code Mode reference but omits development f
   }).trim();
 
   assert.throws(() => lstatSync(join(prepared, 'pi', '.git')));
+  // Resolve the lazy A2A client and its SDK dependencies from the private copy.
+  execFileSync(process.execPath, ['--input-type=module', '-e', "import { callAgent } from './engine/a2a/client.mjs'"], {
+    cwd: prepared, env: { ...process.env, NODE_PATH: '', NODE_OPTIONS: '' },
+  });
   const sessionReplies = execFileSync(
     process.execPath,
     [join(outRoot, 'scripts', 'prepare-native-runtime.mjs'), '--cache-key-session'],

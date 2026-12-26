@@ -13,6 +13,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Desktop packaging tests now use production staging and verify that the private Graph runtime can load A2A. Direct startup tests check that Web Search activates alongside Bash.
 - Double-clicking the sidebar divider to restore its default width now tolerates slight pointer movement. The center grip is also easier to hit.
 - A2A respects Agent Card interface order without forwarding credentials to another origin, preserves empty task pages, and reports incomplete or mismatched streams. The listener validates both Protobuf and JSON field names before starting a turn.
 - Tool and reasoning updates keep the focused card or selected text in view, even inside an expanded activity summary. Appending to a command or its arguments preserves text selected earlier in the block.

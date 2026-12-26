@@ -187,7 +187,7 @@ test("Planner edits and version switches keep the selected turn's slash intent o
     for (literal of [true, false, undefined]) {
       const launches: Array<boolean | undefined> = [];
       const { actions } = fixture({ state: graph, routeType: 'graph', sessionEntries: [original], effectiveMessages: [original],
-        startPlanGoal: (_, options) => { launches.push(options.literalSlash); return { accepted: true, completion: Promise.resolve(true) }; } });
+        startPlanGoal: ({ options }) => { launches.push(options.literalSlash); return { accepted: true, completion: Promise.resolve(true) }; } });
       assert.equal(await actions.handleEditMessageSubmit(original, `${text} again`, version === undefined ? bodyEdit() : versionEdit(version)), true);
       assert.deepEqual(launches, [literal ?? true]);
     }
@@ -415,7 +415,7 @@ test("unchanged text retries with original, added or removed images", async () =
     state: unapprovedState,
     sessionEntries: [messageWithImage],
     effectiveMessages: [messageWithImage],
-    startPlanGoal: (_goal, options) => {
+    startPlanGoal: ({ options }) => {
       submitted.push(options.images);
       effects.push("plan");
       return { accepted: true, completion: Promise.resolve(true) };
@@ -509,7 +509,7 @@ for (const route of ["direct", "node", "planner", "merger"] as const) {
         sequence: 1, timestamp: 1, instruction: request.instruction }] };
     });
     const { actions } = fixture({ state: snapshot, routeType: route === "direct" ? "serial" : "graph",
-      sessionEntries: [message, row], startPlanGoal: (text, options) => {
+      sessionEntries: [message, row], startPlanGoal: ({ goal: text, options }) => {
         calls.push({ text, images: options.images });
         return { accepted: true, completion: Promise.resolve(true) };
       } });
@@ -624,7 +624,7 @@ for (const route of ["Direct", "Planner", "Node", "Merger"] as const) {
         recoveries.push(target.recoverySequence);
         return receipt;
       },
-      startPlanGoal: (_goal, options) => {
+      startPlanGoal: ({ options }) => {
         plans.push(options.images);
         return { accepted: true, completion: Promise.resolve(true) };
       },
@@ -689,11 +689,9 @@ for (const text of ["", "/goal edited"]) {
       instruction: text, first_turn: true, literal_slash: true };
     const graph = { ...state, planType: "graph" as const, planningId: "old", events: [receipt] };
     const { actions, effects } = fixture({ routeType: "graph", state: { ...graph, plannerHistory: pendingHistory(3) },
-      startPlanGoal: (goal, options, mode, runId) => {
+      startPlanGoal: ({ goal, options, target }) => {
         assert.equal(goal, text);
-        assert.equal(mode, "graph");
-        assert.equal(runId, graph.runId);
-        assert.equal(options.editSequence, receipt.sequence);
+        assert.deepEqual(target, { kind: "replacement", runId: graph.runId, editSequence: receipt.sequence });
         assert.equal(options.literalSlash, true);
         assert.equal(options.images, undefined);
         effects.push("launch");

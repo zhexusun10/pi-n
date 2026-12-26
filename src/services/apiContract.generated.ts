@@ -7,6 +7,9 @@ export type RequirementSource = "goal" | "followup" | "steer";
 export type Verdict = "passed" | "failed" | "unverified";
 export type Requirement = { id: string, source: RequirementSource, sequence: number, offset: number, imageIndex?: number, text: string, verdict?: Verdict, evidence?: string, };
 export type AcceptanceStatus = "pending" | "passed" | "changes_requested" | "unverified";
+export type ReviewStatus = "disabled" | "legacy" | "stale" | "running" | AcceptanceStatus;
+export type ReviewRetry = "resume" | "continue_planner";
+export type ReviewState = { status: ReviewStatus, executionId?: string, planningId?: string, retry?: ReviewRetry, blocksCompletion: boolean, };
 export type Acceptance = { executionId: string, status: AcceptanceStatus, items: Array<Requirement>, };
 export type PlannerPrefix = { planning_id: string, request_id?: string, end_offset?: number, };
 export type PlannerReplacement = { sequence: number, planningId: string, };
@@ -15,11 +18,12 @@ export type ExecutionWindow = { executionId: string, editSequence: number, endOf
 export type ExecutionHistoryFacts = { retiredIds: Array<string>, editSequences: number[], removedInputSequences: number[], prefixes: Array<ExecutionWindow>, };
 export type DeliveryFacts = { withdrawnSequences: number[], queueOwners: Array<string>, };
 export type ConversationSummary = { runId: string, repository: string, title: string, updatedAt: number, lastSequence: number, planType: string | null, phase: string, hasActiveExecutions: boolean, plannerRunning: boolean, };
-export type Snapshot = { runId: string, originalGoal: string, activityFacts?: RunActivityFacts, title?: string, isolatedWorkspaces?: boolean | null, privateBatch?: Array<string>, batchHandoff?: { recoveryExecutionIds: string[]; consumers?: string[] } | null, planningId?: string, planning?: PlanningSummary | null, graph: Graph, config: Config | null, modelConfig?: ConversationModelConfig | null, plan: Plan | null, nodes: Record<string, NodeState>, executions: Array<Execution>, mergers?: Array<Execution>, supersededExecutionIds?: Array<string>, publication?: Publication | null, events: GraphEvent[], plannerHistory?: PlannerHistoryFacts, executionHistory?: ExecutionHistoryFacts, deliveryFacts?: DeliveryFacts, approved: boolean, approvalSequence?: number, paused: boolean, canResume?: boolean, reviewPending?: boolean, phase: string, base: string, feedbackCounts: Record<string, number>, resultExecution?: { status: string } | null, runMetrics?: RunMetrics | null, planType?: 'serial' | 'graph', fileChangesOmitted?: boolean, fileChanges?: FileChangeSummary, stopRequested?: boolean, };
+export type Snapshot = { runId: string, originalGoal: string, activityFacts?: RunActivityFacts, title?: string, isolatedWorkspaces?: boolean | null, privateBatch?: Array<string>, batchHandoff?: { recoveryExecutionIds: string[]; consumers?: string[] } | null, planningId?: string, planning?: PlanningSummary | null, graph: Graph, config: Config | null, modelConfig?: ConversationModelConfig | null, plan: Plan | null, nodes: Record<string, NodeState>, executions: Array<Execution>, mergers?: Array<Execution>, supersededExecutionIds?: Array<string>, publication?: Publication | null, events: GraphEvent[], plannerHistory?: PlannerHistoryFacts, executionHistory?: ExecutionHistoryFacts, deliveryFacts?: DeliveryFacts, approved: boolean, approvalSequence?: number, paused: boolean, canResume?: boolean, reviewState?: ReviewState, canContinuePlanner?: boolean, phase: string, base: string, feedbackCounts: Record<string, number>, resultExecution?: { status: string } | null, runMetrics?: RunMetrics | null, planType?: 'serial' | 'graph', fileChangesOmitted?: boolean, fileChanges?: FileChangeSummary, stopRequested?: boolean, };
 export type ControlAction = "approve" | "reject" | "pause" | "resume" | "resume_node" | "resume_after_intervention" | "resolve" | "retry_publication" | "stop" | "stop_planner" | "stop_merger" | "cancel" | "steer" | "steer_planner" | "interrupt_steer" | "interrupt_steer_planner" | "message_node" | "intervene" | "continue_merger";
 export type StreamingBehavior = "steer" | "followUp";
 export type ControlRequest = { action: ControlAction, draftSequence?: number, recoverySequence?: number, directStartIndex?: number, directStartSequence?: number, streamingBehavior?: StreamingBehavior, literalSlash?: boolean, runId?: string, node?: string, executionId?: string, planningId?: string, instruction?: string, requestId?: string, images?: ImageAttachment[], };
 export type BranchEdit = { runId: string, branchSequence: number, oldText: string, instruction: string, versionIndex?: number, };
+export type PlannerRequest = { goal: string, config: Config, mode?: "serial" | "graph", images?: ImageAttachment[], literalSlash?: boolean, revisionRunId?: string, continuePlanningId?: string, editSequence?: number, extensionDraftId?: string, };
 export type JsonValue = number | string | boolean | Array<JsonValue> | { [key in string]?: JsonValue } | null;
 export type ErrorCode = "RUN_NOT_FOUND" | "RUN_LOOKUP_BUSY" | "PLANNER_INACTIVE" | "NOT_FOUND" | "CONFLICT" | "INVALID_REQUEST" | "PROTOCOL_MISMATCH" | "INTERNAL_ERROR" | "PLANNING_NOT_ADMITTED" | "UNKNOWN_COMMAND" | "OPERATION_IN_PROGRESS" | "OPERATION_OUTCOME_UNKNOWN" | "IDEMPOTENCY_CONFLICT" | "CAPACITY_EXCEEDED";
 export type ApiErrorInfo = { code: ErrorCode, status?: number, message: string, retryable: boolean, requestId: string, };
@@ -41,7 +45,7 @@ export type OperationStatus = { operationId: string, state: OperationState, pend
 export type PlannerOutputFrame = { raw?: string, event?: JsonValue, };
 export type RequestPolicy = { read: boolean, bounded: boolean, mutatesSnapshot: boolean, };
 
-export const BROWSER_API_MEDIA_TYPE = "application/vnd.pi-n.v2.2.9.1+json";
+export const BROWSER_API_MEDIA_TYPE = "application/vnd.pi-n.v3.2.9.1+json";
 
 export const COMMAND_POLICIES = {
   "add_manual_node": {"":{"read":false,"bounded":false,"mutatesSnapshot":true}},

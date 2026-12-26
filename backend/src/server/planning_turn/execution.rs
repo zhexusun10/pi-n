@@ -39,7 +39,7 @@ pub(super) fn execute(
     (callbacks.started)(&lifecycle.owner, &turn.running.planning_id);
     lifecycle.check_cancelled()?;
     let route = Route {
-        plan_type: turn.input.request.mode.into(),
+        plan_type: turn.input.request.target.mode().into(),
     };
     fs::write(
         turn.directory.join("route.json"),
@@ -106,7 +106,7 @@ fn run_planner(
     let mut output = PlannerOutput::new(turn, &planner_config.model)?;
     let rpc = register_rpc(
         lifecycle,
-        &turn.input.request,
+        &turn.input,
         &session.graph_path,
         callbacks.preview.take(),
     )?;
@@ -158,8 +158,7 @@ fn run_planner(
         },
         &planning_id,
         |text| {
-            if let Some(text) = review_transcript_line(&text, turn.input.request.background_review)
-            {
+            if let Some(text) = review_transcript_line(&text, turn.input.kind == TurnKind::Review) {
                 if let Some(event) =
                     output.line(lifecycle, &mut turn.running, &text, callbacks.line)
                 {
@@ -190,10 +189,11 @@ fn run_planner(
 
 fn register_rpc(
     lifecycle: &Lifecycle,
-    request: &TurnRequest,
+    input: &Admitted,
     graph_path: &Path,
     preview: Option<GraphPreviewCallback>,
 ) -> ApiResult<Option<PlannerRpcGuard>> {
+    let request = &input.request;
     lifecycle.check_cancelled()?;
     #[cfg(all(test, feature = "fixture"))]
     let port = planner_test_server::port(&lifecycle.service)?;
@@ -205,10 +205,10 @@ fn register_rpc(
                 port,
                 lifecycle.service.clone(),
                 lifecycle.owner.clone(),
-                request.revision_run_id.clone(),
+                request.target.run_id().map(str::to_owned),
                 graph_path.to_owned(),
                 request.config.feedback_enabled,
-                request.background_review,
+                input.kind == TurnKind::Review,
                 preview,
             )
         })
@@ -231,8 +231,8 @@ impl PlannerTools<'_> {
         let request = &self.input.request;
         // Use the same live protections as read_graph and edit_graph.
         let unremovable_nodes = request
-            .revision_run_id
-            .as_ref()
+            .target
+            .run_id()
             .and_then(|run_id| {
                 let runtime = service.runtime.lock().ok()?;
                 (runtime.state.run_id == *run_id).then(|| runtime.planner_unremovable_nodes())
@@ -242,11 +242,15 @@ impl PlannerTools<'_> {
             ("PI_N_MODE", "planner".into()),
             (
                 "PI_N_CONTINUE_INTERRUPTED",
-                request.continue_planning_id.is_some().to_string(),
+                request.target.continuation().is_some().to_string(),
             ),
             (
                 "PI_N_PLANNER_RUN_ID",
-                request.revision_run_id.clone().unwrap_or_default(),
+                request
+                    .target
+                    .run_id()
+                    .map(str::to_owned)
+                    .unwrap_or_default(),
             ),
             ("PI_N_ACTIVE_RUN_ID", self.lifecycle.owner.clone()),
             ("PI_N_GRAPH_PATH", self.graph_path.to_string_lossy().into()),
@@ -298,13 +302,13 @@ impl PlannerTools<'_> {
 
     fn observe(&mut self, event: &serde_json::Value) {
         #[cfg(not(feature = "fixture"))]
-        if event["type"] == "pi_n_process_started" && !self.input.request.background_review {
+        if event["type"] == "pi_n_process_started" && self.input.kind != TurnKind::Review {
             crate::engine::warm_source_graph_node(&self.input.request.config);
         }
         let service = &self.lifecycle.service;
         let owner = &self.lifecycle.owner;
         if self.rpc.is_none()
-            && self.input.request.revision_run_id.is_some()
+            && self.input.request.target.run_id().is_some()
             && event["type"] == "tool_execution_start"
         {
             // File snapshots are consumed by the native extension. Its provider
@@ -340,7 +344,7 @@ impl PlannerTools<'_> {
                     service,
                     owner,
                     self.graph_path,
-                    self.input.request.background_review,
+                    self.input.kind == TurnKind::Review,
                 );
             }
             self.fallback_edit.take();

@@ -475,7 +475,7 @@ test("current completion statuses and literal user content pass through snapshot
       () => runQueries.getPlanningSnapshot("planning", "/mock"),
       () => conversationApi.control("pause", { runId: wire.runId }),
       () => graphApi.saveGraph(wire.graph, defaultConfig),
-      () => plannerApi.planGoal("goal", defaultConfig),
+      () => plannerApi.planGoal({ goal: "goal", config: defaultConfig }),
       () => conversationApi.editPlanner({ runId: wire.runId, branchSequence: 0, oldText: "old", instruction: "new" }),
       () => conversationApi.editNode({ runId: wire.runId, branchSequence: 0, node: "done", executionId: "exec", oldText: "old", instruction: "new" }),
     ];
@@ -523,7 +523,7 @@ test("Planner completion streams retain current rootNodes and node status", asyn
         `event: complete\ndata: ${JSON.stringify(wrapped ? { snapshot: wire } : wire)}\n\n`,
         { headers: { "Content-Type": "text/event-stream" } },
       );
-      const result = await plannerApi.planGoalStream("goal", defaultConfig, event => {
+      const result = await plannerApi.planGoalStream({ goal: "goal", config: defaultConfig }, event => {
         if (event.type === "complete") notified = event.snapshot;
       });
       assert.equal(result.nodes.task.status, "completed");
@@ -554,7 +554,7 @@ for (const newline of ["\n", "\r\n", "\r"]) {
         },
         cancel() { cancelled = true; },
       }));
-      const result = await plannerApi.planGoalStream("goal", defaultConfig, event => events.push(event.type));
+      const result = await plannerApi.planGoalStream({ goal: "goal", config: defaultConfig }, event => events.push(event.type));
       assert.deepEqual(result, snapshot);
       assert.deepEqual(events, ["run_started", "complete"]);
       assert.equal(cancelled, true, "terminal events release unread stream bytes");
@@ -592,8 +592,7 @@ test("a terminal Planner revision completes without waiting for SSE EOF", { time
       },
       cancel() { cancelled = true; },
     }), { headers: { "Content-Type": "text/event-stream" } });
-    const result = await plannerApi.planGoalStream("Append a planning instruction", {} as import("../src/types.ts").Config,
-      event => events.push(event.type), "graph", undefined, undefined, snapshot.runId);
+    const result = await plannerApi.planGoalStream({ goal: "Append a planning instruction", config: {} as import("../src/types.ts").Config, mode: "graph", revisionRunId: snapshot.runId }, event => events.push(event.type));
     assert.deepEqual(result, snapshot);
     assert.deepEqual(events, ["complete"]);
     assert.equal(cancelled, true, "release a terminal stream rather than leaking an open reader");
@@ -609,8 +608,7 @@ test("planning stream preserves the persisted Run identity through completion", 
       `event: run_started\ndata: {"runId":"saved-run"}\n\nevent: complete\ndata: ${JSON.stringify({ snapshot })}\n\n`,
       { headers: { "Content-Type": "text/event-stream" } },
     );
-    const result = await plannerApi.planGoalStream("Goal", {} as import("../src/types.ts").Config,
-      event => { if (event.type === "run_started") events.push(event.runId!); });
+    const result = await plannerApi.planGoalStream({ goal: "Goal", config: {} as import("../src/types.ts").Config }, event => { if (event.type === "run_started") events.push(event.runId!); });
     assert.deepEqual(events, [result.runId]);
   } finally { globalThis.fetch = original; }
 });

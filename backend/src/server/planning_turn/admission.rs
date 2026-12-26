@@ -70,8 +70,8 @@ pub(super) fn admit(lifecycle: &Lifecycle, mut request: TurnRequest) -> ApiResul
         crate::workspace::validate_binding(&repository)?;
     }
     lifecycle.check_cancelled()?;
-    validate_planning_preflight(config, Some(request.mode))?;
-    let continuation = if let Some(id) = &request.continue_planning_id {
+    validate_planning_preflight(config, Some(request.target.mode()))?;
+    let continuation = if let Some(id) = request.target.continuation() {
         let runtime = lifecycle.service.runtime.lock()?;
         if runtime.state.run_id != lifecycle.owner {
             return Err(ApiError::conflict("Run changed during graph revision"));
@@ -81,9 +81,6 @@ pub(super) fn admit(lifecycle: &Lifecycle, mut request: TurnRequest) -> ApiResul
     } else {
         None
     };
-    // A user-initiated continuation is still the same kind of turn. Set this
-    // only after validating the foreground request against the retained draft.
-    request.background_review = kind == TurnKind::Review;
     Ok(Admitted {
         request,
         replacement_id,
@@ -103,12 +100,16 @@ pub(super) fn admit(lifecycle: &Lifecycle, mut request: TurnRequest) -> ApiResul
 /// Only the matching request can consume an edit. Unrelated revisions and
 /// automatic reviews cannot occupy its position in the shared Pi session.
 fn bind_replacement(state: &Snapshot, request: &mut TurnRequest) -> ApiResult<Option<String>> {
-    let pending = request.revision_run_id.as_ref().and_then(|_| state.pending_planner_edit());
-    match (pending, request.edit_sequence) {
+    let pending = request
+        .target
+        .run_id()
+        .and_then(|_| state.pending_planner_edit());
+    match (pending, request.target.edit_sequence()) {
         (None, None) => Ok(None),
-        (Some(edit), Some(sequence)) if edit.sequence == sequence
-            && !request.background_review && request.continue_planning_id.is_none()
-            && request.goal.trim() == edit.instruction && request.images.is_none() =>
+        (Some(edit), Some(sequence))
+            if edit.sequence == sequence
+                && request.goal.trim() == edit.instruction
+                && request.images.is_none() =>
         {
             request.goal = edit.instruction.to_owned();
             request.literal_slash = edit.literal_slash;
@@ -122,33 +123,14 @@ fn bind_replacement(state: &Snapshot, request: &mut TurnRequest) -> ApiResult<Op
 
 fn bind_run(runtime: &Runtime, request: &mut TurnRequest) -> ApiResult<(TurnKind, Option<Graph>)> {
     request.config.clear_legacy_workspace_settings();
-    let Some(run_id) = &request.revision_run_id else {
-        if request.continue_planning_id.is_some() {
-            return Err("Select the original Run to continue the Planner".into());
-        }
+    let Some(run_id) = request.target.run_id() else {
         request.config.feedback_enabled =
             runtime.feedback_enabled(request.config.feedback_enabled)?;
         return Ok((TurnKind::New, None));
     };
-    if request.mode != "graph" {
-        return Err("Graph revisions require graph mode".into());
-    }
     let config = &request.config;
-    if runtime.result_writer_active() {
-        return Err(ApiError::conflict(
-            "Wait for the published result to finish before revising the graph",
-        ));
-    }
-    if runtime.state.run_id != *run_id
-        || runtime.state.plan_type.as_deref() != Some("graph")
-        || matches!(
-            runtime.state.phase.as_str(),
-            "publishing" | "merging" | "publication_failed"
-        )
-    {
-        return Err(ApiError::conflict(
-            "Graph is no longer available for revision",
-        ));
+    if let Some(reason) = runtime.state.planner_revision_blocker(run_id) {
+        return Err(ApiError::conflict(reason));
     }
     let Some(bound_repository) = runtime.state.config.as_ref().and_then(|current| {
         (current.repository == config.repository
@@ -163,7 +145,7 @@ fn bind_run(runtime: &Runtime, request: &mut TurnRequest) -> ApiResult<(TurnKind
         ));
     };
     request.config.repository = bound_repository;
-    let review = if let Some(id) = &request.continue_planning_id {
+    let review = if let Some(id) = request.target.continuation() {
         // A failed review's draft has not been approved. Retrying it as an
         // ordinary revision would dispatch its changes on the old approval.
         matches!(
@@ -171,7 +153,7 @@ fn bind_run(runtime: &Runtime, request: &mut TurnRequest) -> ApiResult<(TurnKind
             EventKind::PlannerReviewFinished { .. }
         )
     } else {
-        request.background_review
+        request.target.is_review()
     };
     let config = &mut request.config;
     let initial = !runtime.state.events.iter().any(|event| {
@@ -202,41 +184,27 @@ fn validate_continuation<'a>(
     request: &TurnRequest,
     id: &str,
 ) -> ApiResult<&'a EventKind> {
-    let latest = state
-        .planning
-        .as_ref()
-        .ok_or("No Planner turn to continue")?;
-    if request.background_review
-        || !is_valid_planning_id(id)
+    if request.target.is_review()
         || request
             .images
             .as_ref()
             .is_some_and(|items| !items.is_empty())
-        || latest.planning_id != id
-        || latest.status.as_deref() != Some("failed")
-        || latest.plan_type.as_deref() != Some("graph")
+        || !state
+            .planning
+            .as_ref()
+            .is_some_and(|latest| latest.planning_id == id)
     {
         return Err("The selected Planner turn is no longer eligible for continuation".into());
     }
-    let failure = state
-        .events
-        .iter()
-        .rev()
-        .find(|event| match &event.kind {
-            EventKind::PlanningFailed { planning }
-            | EventKind::PlannerTurnAborted { planning }
-            | EventKind::PlannerReviewFinished { planning, .. } => {
-                planning.planning_id == id && planning.status.as_deref() == Some("failed")
-            }
-            _ => false,
-        })
-        .ok_or("The failed Planner turn is not recorded")?;
-    if !RunDecision::PlannerContinuation.is_current(state, failure.sequence) {
-        return Err(ApiError::conflict(
+    state.planner_projection().continuation.map_err(|reason| match reason {
+        ContinuationError::Ineligible => "The selected Planner turn is no longer eligible for continuation".into(),
+        ContinuationError::MissingFailure => "The failed Planner turn is not recorded".into(),
+        ContinuationError::Replaced => ApiError::conflict(
             "The graph changed after this Planner turn; its draft can no longer be resumed safely",
-        ));
-    }
-    Ok(&failure.kind)
+        ),
+        ContinuationError::PrivateWorkspace => "Cannot continue this Planner turn: the workspace policy now uses source. Its private workspace and history are retained; send a new Planner message to work in source.".into(),
+        ContinuationError::MissingWorkspace => "Missing Planner workspace".into(),
+    })
 }
 
 fn retained_draft(
@@ -293,6 +261,8 @@ fn retained_draft(
 fn planner_continuation_detects_graph_changes_from_opening_message_edits() {
     let planning = PlanningSummary {
         planning_id: "interrupted".into(),
+        run_id: Some("run".into()),
+        worktree: Some("project".into()),
         status: Some("failed".into()),
         plan_type: Some("graph".into()),
         ..Default::default()
@@ -304,14 +274,17 @@ fn planner_continuation_detects_graph_changes_from_opening_message_edits() {
             "repository": "project", "model": "mock/model"
         }))
         .unwrap(),
-        mode: "graph",
         images: None,
-        revision_run_id: Some("run".into()),
-        background_review: false,
-        continue_planning_id: Some(planning.planning_id.clone()),
-        edit_sequence: None,
+        target: TurnTarget::Continue {
+            run: "run".into(),
+            planning: planning.planning_id.clone(),
+        },
     };
     let mut state = Snapshot {
+        run_id: "run".into(),
+        plan_type: Some("graph".into()),
+        config: Some(request.config.clone()),
+        planning_id: Some(planning.planning_id.clone()),
         planning: Some(planning.clone()),
         events: vec![Event {
             sequence: 1,

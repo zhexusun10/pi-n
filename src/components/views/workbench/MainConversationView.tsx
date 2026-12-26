@@ -27,7 +27,7 @@ import { PlanningActivity } from "../../PlanningActivity";
 import { PlannerAcceptance } from "../../PlannerAcceptance";
 import { PlannerTranscript } from "../../PlannerTranscript";
 import { AnimatedUserTurn } from "../../AnimatedUserTurn";
-import { canContinuePlanner } from "../../../services/planningRecovery";
+import { plannerContinuation } from "../../../services/planningRecovery";
 import type { ComposerDestination } from "../../../features/conversation/domain/composerTarget";
 import type { ComposerDrafts } from "../../../services/composerDrafts";
 import type { SerialTurn } from "../../../features/workbench/selectors/conversationProjection";
@@ -663,7 +663,7 @@ export const MainConversationView: React.FC<MainConversationViewProps> = ({
         onSendQueued={sendQueuedMessage}
         onContinue={retryDirectApproval ?? (isSerialExecution && serialNode && canContinueNode(serialNodeState) ? () => continueNode(serialNode.id)
           : routeType === "graph" && canRetryPublication ? retryPublication
-            : routeType === "graph" && !isMainViewWorking && canContinuePlanner(failedPlanning ?? state.planning, state.runId)
+            : routeType === "graph" && !isMainViewWorking && plannerContinuation(state, failedPlanning)
             ? onContinuePlanner : undefined)}
         disabled={mainComposerDisabled}
       />

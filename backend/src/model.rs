@@ -3,6 +3,8 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
 mod acceptance;
+mod review;
+pub(crate) use review::{ContinuationError, PlannerProjection, ReviewRetry, ReviewState, ReviewStatus, ReviewTarget};
 pub use acceptance::{Acceptance, AcceptanceStatus, Requirement, RequirementSource, Verdict};
 pub(crate) use acceptance::Observation;
 mod decisions;
@@ -248,7 +250,33 @@ pub(crate) fn node_agent_settings(
     }
 }
 
+// Unannotated graphs predate per-node selection. Keep their original dispatch
+// contract, including the replenishment bound, when replaying or resuming.
+const SHARED_SOURCE_BATCH_LIMIT: usize = 3;
+
 impl Config {
+    pub(crate) fn strict_isolation_enabled(&self) -> bool {
+        self.isolate_parallel_nodes && self.strict_workspace_isolation
+    }
+
+    pub(crate) fn isolates_batch(&self, count: usize) -> bool {
+        self.isolate_parallel_nodes
+            && count > 0
+            && (self.strict_workspace_isolation || count > SHARED_SOURCE_BATCH_LIMIT)
+    }
+
+    /// Size the ready group against the full worker limit. Occupied slots
+    /// must not make a large group look small just before the last writer exits.
+    pub(crate) fn shared_refill_limit(&self, ready: usize, limit: usize) -> usize {
+        if !self.isolate_parallel_nodes {
+            limit
+        } else if self.isolates_batch(ready.min(limit)) {
+            0
+        } else {
+            limit.min(SHARED_SOURCE_BATCH_LIMIT)
+        }
+    }
+
     /// A historical Run can retain its binding, but never transfer it to a
     /// new plan via saved settings, a bootstrap fallback or an old client.
     pub(crate) fn clear_legacy_workspace_settings(&mut self) {
@@ -2011,7 +2039,11 @@ impl Snapshot {
 
     /// Run-wide and per-node browser hints share one indexed recovery pass.
     pub(crate) fn recovery_hints(&self) -> (bool, BTreeSet<String>) {
-        recovery_hints::project(self)
+        self.recovery_hints_for(&self.planner_projection())
+    }
+
+    pub(crate) fn recovery_hints_for(&self, planner: &PlannerProjection<'_>) -> (bool, BTreeSet<String>) {
+        recovery_hints::project(self, planner)
     }
 
     pub fn resumable_nodes(&self) -> BTreeSet<String> {
@@ -2039,7 +2071,7 @@ impl Snapshot {
 
     /// Backend-owned recovery hint; neither a retry nor a completion claim.
     pub fn can_resume(&self) -> bool {
-        self.review_candidate().is_some() || self.recovery_is_idle()
+        self.planner_projection().pending().is_some() || self.recovery_is_idle()
             && (self.paused_direct_task()
                 || !self.failed_retry_nodes().is_empty()
                 || !self.preparation_failed_nodes().is_empty())

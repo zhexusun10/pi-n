@@ -28,14 +28,10 @@ fn failure_summary(turn: &Turn, error: &ApiError) -> PlanningSummary {
     let config = &turn.input.request.config;
     let mut summary = PlanningSummary {
         total_planning_duration: turn.input.started.elapsed().as_secs_f64(),
-        status: Some("failed".into()),
-        error: Some(error.message.clone()),
         roles: Default::default(),
         ..turn.running.clone()
     };
-    if let Some(review) = &mut summary.acceptance {
-        review.status = AcceptanceStatus::Unverified;
-    }
+    summary.fail(error.message.clone());
     if let Ok(log) = fs::read_to_string(turn.directory.join("planner.jsonl")) {
         let model = PiModelConfig::resolve(PiRole::Planner, config).effective_config(config);
         summary.roles.insert(

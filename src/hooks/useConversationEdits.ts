@@ -1,7 +1,7 @@
 import { t } from "../i18n";
 import { useCallback, type Dispatch, type SetStateAction } from "react";
 import { useStableCallback } from "./useStableCallback";
-import type { Snapshot, PlanRouteType, PlanMode, ChatMessage, ImageAttachment, FileAttachment } from "../types";
+import type { Snapshot, PlanRouteType, ChatMessage, ImageAttachment } from "../types";
 import { conversationCursor } from "../features/conversation/domain/composerTarget";
 import { openEditSession, type EditSession } from "../features/conversation/application/editSession";
 import { assertOpeningUnchanged, mergerEditTarget } from "../features/conversation/application/editTarget";
@@ -17,9 +17,7 @@ import {
 import { directStopTarget } from "../services/runControls";
 import { withoutSteerIdentity } from "../lib/steerDelivery";
 
-type PlannerInput = {
-  displayText?: string; files?: FileAttachment[]; images?: ImageAttachment[]; literalSlash?: boolean; editSequence?: number;
-};
+import type { PlannerStartOptions, StartPlanner } from "../features/planner/application/launch";
 
 // Only the server knows whether the reserved writer has claimed this cut.
 // Old edits without a reservation must never be replayed after an upgrade.
@@ -41,8 +39,7 @@ interface ConversationEditsOptions extends Pick<RunReceipts, "acceptConversation
   setGoal: (goal: string) => void;
   setError: (error: string) => void;
   cancelEdit: (session?: EditSession) => void;
-  startPlanGoal: (goal: string, options: PlannerInput, mode: PlanMode, runId?: string, fresh?: boolean, edited?: ChatMessage) =>
-    { accepted: boolean; completion: Promise<boolean> };
+  startPlanGoal: StartPlanner;
   run: (work: () => Promise<boolean | void>) => Promise<boolean>;
   requireRepository: (repository: string) => Promise<void>;
   repository: string;
@@ -67,11 +64,12 @@ export function useConversationEdits({
   // reconstructing images from an optimistic row in this window.
   const retryPlannerReplacement = pending && typeof pending.instruction === "string" ? () => {
     const text = pending.instruction!;
-    startPlanGoal(text, { displayText: text, editSequence: pending.sequence, literalSlash: pending.literal_slash },
-      "graph", state.runId, false, {
+    startPlanGoal({ goal: text, options: { displayText: text, literalSlash: pending.literal_slash },
+      target: { kind: "replacement", runId: state.runId, editSequence: pending.sequence },
+      editedMessage: {
         id: pending.first_turn ? "msg-initial-goal" : `planner-edit-${pending.sequence}`,
         role: "user", text, runId: state.runId, timestamp: pending.timestamp,
-      });
+      } });
   } : undefined;
 
   const handleEditMessageSubmit = useStableCallback(async (
@@ -196,12 +194,12 @@ export function useConversationEdits({
           if (!isCurrent() || !stillOwns(session) || edit.isCurrent?.() === false) return false;
         }
         const entry = editedMessage(targetMsg, replacement);
-        const launch = startPlanGoal(instruction, { displayText: instruction, files, images,
+        const launch = startPlanGoal({ goal: instruction, options: { displayText: instruction, files, images,
           literalSlash: instruction.startsWith("/") || undefined },
-          routeType === "graph" ? "graph" : "serial", undefined, true, {
+          target: { kind: "new", mode: routeType === "graph" ? "graph" : "serial" }, editedMessage: {
             id: "msg-initial-goal", parentId: null, role: "user", ...replacement, timestamp: entry.timestamp,
             versions: entry.versions, currentVersionIndex: entry.currentVersionIndex,
-          });
+          } });
         if (!launch.accepted) return false;
         closeEditor();
         return true;
@@ -241,9 +239,10 @@ export function useConversationEdits({
           edited = updatedMsg;
           setSessionEntries(bound.durable ? previousEntries : [...previousEntries, edited]);
         }
-        const options: PlannerInput = { displayText: instruction, files, images, editSequence: receipt.sequence };
+        const options: PlannerStartOptions = { displayText: instruction, files, images };
         if (instruction.trimStart().startsWith("/")) options.literalSlash = receipt.literal_slash !== false;
-        if (isCurrent()) startPlanGoal(instruction, options, "graph", runId, false, edited);
+        if (isCurrent()) startPlanGoal({ goal: instruction, options, editedMessage: edited,
+          target: { kind: "replacement", runId, editSequence: receipt.sequence } });
         closeEditor();
         return true;
       }

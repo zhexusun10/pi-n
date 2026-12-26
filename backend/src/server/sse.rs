@@ -424,6 +424,7 @@ pub(super) fn respond_sse(
     mut stream: impl Read,
     origin: Option<&str>,
     advertise_events: bool,
+    epoch: &str,
 ) -> std::io::Result<()> {
     let chunked = *request.http_version() >= tiny_http::HTTPVersion(1, 1);
     let close = !chunked
@@ -445,11 +446,7 @@ pub(super) fn respond_sse(
     if chunked {
         writer.write_all(b"Transfer-Encoding: chunked\r\n")?;
     }
-    write!(
-        writer,
-        "X-Pi-N-Instance: {}\r\n",
-        super::api_transport::instance()
-    )?;
+    write!(writer, "X-Pi-N-Instance: {epoch}\r\n")?;
     if advertise_events {
         writer.write_all(b"X-Pi-N-Events: 1\r\n")?;
     }

@@ -553,11 +553,12 @@ fn http_receipts_prevent_repeated_writes_before_service_creation_and_expose_mach
         .duration_since(UNIX_EPOCH)
         .unwrap()
         .as_millis();
-    let token = format!("{}:{time}:{}", api_transport::instance(), Uuid::new_v4());
+    let receipts = receipt_owner(&service).unwrap();
+    let token = format!("{}:{time}:{}", receipts.epoch(), Uuid::new_v4());
     let body = json!({"runId":run,"title":"First title","detail":"metadata"});
     let (headers, first) = post("composer_rename", body.clone(), Some(&token));
     assert!(headers.starts_with("HTTP/1.1 200"), "{first}");
-    assert!(headers.contains("X-Pi-N-Instance:"));
+    assert!(headers.contains(&format!("X-Pi-N-Instance: {}", receipts.epoch())));
     let count = service.runtime.lock().unwrap().state.events.len();
     let (headers, second) = post("composer_rename", body, Some(&token));
     assert!(headers.contains("X-Pi-N-Replayed: 1"));
@@ -621,7 +622,7 @@ fn http_receipts_prevent_repeated_writes_before_service_creation_and_expose_mach
     let cold = Uuid::new_v4().to_string();
     let mut stored = Snapshot { run_id: cold.clone(), ..Default::default() };
     service.runtime.lock().unwrap().store.append(&mut stored, EventKind::ConversationRenamed { title: "before".into() }).unwrap();
-    let token = format!("{}:{time}:{}", api_transport::instance(), Uuid::new_v4());
+    let token = format!("{}:{time}:{}", receipts.epoch(), Uuid::new_v4());
     let gate = construction_gate(&service).unwrap();
     let clear = gate.write().unwrap();
     let rename = json!({"runId":cold,"title":"after"});
@@ -1802,18 +1803,43 @@ if (n > 1) setInterval(()=>{},1000);"#,
 }
 
 #[test]
+fn operation_receipts_follow_registered_command_retention() {
+    use api_transport::Begin;
+    let temp = tempfile::tempdir().unwrap();
+    let primary = service(temp.path());
+    let owner = receipt_owner(&primary).unwrap();
+    let reader = history_reader(temp.path()).unwrap();
+    for (name, durable, cleanup) in [
+        ("terminal_write", false, false), ("terminal_resize", false, false),
+        ("terminal_kill", true, false), ("delete_run", true, true),
+        ("clear_history", true, true), ("delete_workspace", true, true),
+    ] {
+        let token = format!("{}:{}:{}", owner.epoch(), crate::model::now(), Uuid::new_v4());
+        let command = commands::lookup(name).unwrap();
+        let Begin::New(guard) = owner.begin(&token, command, &json!({}), 1421, "test") else { panic!() };
+        if cleanup {
+            owner.forget_runs(None, || Ok(())).unwrap();
+        }
+        guard.finish(200, &json!({"result":true}));
+        assert_eq!(owner.status(&token)["state"], "completed", "{name}");
+        let evidence = reader.read_receipt(&token, crate::model::now()).unwrap();
+        assert_eq!(evidence.is_some(), durable, "{name}");
+    }
+}
+
+#[test]
 fn operation_receipts_forget_deleted_responses_and_keep_admitted_failure_identity() {
-    use api_transport::{begin, forget_runs, instance, operation_status, Begin};
+    use api_transport::Begin;
     let temp = tempfile::tempdir().unwrap();
     let primary = service(temp.path());
     let root = primary.runtime.lock().unwrap().root.clone();
     let run = Uuid::new_v4().to_string();
     let plan = Uuid::new_v4().to_string();
-    let next = || format!("{}:{}:{}", instance(), crate::model::now(), Uuid::new_v4());
-    let open = |token: &str| begin(token, "plan_goal_stream", &json!({}), 1421, "test");
+    let receipts = receipt_owner(&primary).unwrap();
+    let next = || format!("{}:{}:{}", receipts.epoch(), crate::model::now(), Uuid::new_v4());
+    let open = |token: &str| receipts.begin(token, commands::lookup("plan_goal_stream").unwrap(), &json!({}), 1421, "test");
     let start = |token: &str| {
-        let Begin::New(guard) = open(token) else { panic!("token not admitted") };
-        let guard = guard.for_service(&primary, "plan_goal_stream");
+        let Begin::New(mut guard) = open(token) else { panic!("token not admitted") };
         guard.planner_started(&run, &plan);
         guard
     };
@@ -1824,22 +1850,128 @@ fn operation_receipts_forget_deleted_responses_and_keep_admitted_failure_identit
     start(&saved).finish(200, &result);
     start(&failure).finish(500, &json!({"error":"response projection failed"}));
     let interrupted = start(&pending);
-    assert_eq!(operation_status(&failure)["response"]["body"]["planningId"], plan);
+    assert_eq!(receipts.status(&failure)["response"]["body"]["planningId"], plan);
     let reader = history_reader(&root).unwrap();
     let data = reader.read_receipt(&failure, crate::model::now()).unwrap().unwrap();
     assert!(data.contains(&run) && data.contains(&plan) && !data.contains("projection failed"));
-    forget_runs(&root, Some(&[Uuid::new_v4().to_string()]));
-    assert_eq!(operation_status(&saved)["state"], "completed");
-    forget_runs(&root, Some(std::slice::from_ref(&run)));
+    receipts.forget_runs(Some(&[Uuid::new_v4().to_string()]), || Ok(())).unwrap();
+    assert_eq!(receipts.status(&saved)["state"], "completed");
+    receipts.forget_runs(Some(std::slice::from_ref(&run)), || Ok(())).unwrap();
     interrupted.finish(200, &result);
     for token in [&saved, &pending, &failure] {
-        assert_eq!(operation_status(token)["state"], "unknown");
+        assert_eq!(receipts.status(token)["state"], "unknown");
         let Begin::Reply(_, error) = open(token) else { panic!("retired token re-executed") };
         assert_eq!(error["errorInfo"]["code"], "OPERATION_OUTCOME_UNKNOWN");
     }
     let cleared = next();
     start(&cleared).finish(200, &result);
     clear_history(&primary).unwrap();
-    assert_eq!(operation_status(&cleared)["state"], "unknown");
+    assert_eq!(receipts.status(&cleared)["state"], "unknown");
     assert_eq!(reader.read_receipt(&cleared, crate::model::now()).unwrap(), None);
+}
+
+#[test]
+fn operation_receipts_are_private_to_a_registry_and_reopen_as_redacted_evidence_only() {
+    use api_transport::Begin;
+    use service_responsiveness_tests::{primary, stored_run};
+    let first = tempfile::tempdir().unwrap();
+    let other = tempfile::tempdir().unwrap();
+    let service = primary(first.path());
+    let second = primary(other.path());
+    let run = Uuid::new_v4().to_string();
+    stored_run(&service, &run);
+    let child = service_for_run(&service, &run, false).unwrap();
+    let owner = receipt_owner(&service).unwrap();
+    let foreign = receipt_owner(&second).unwrap();
+    assert_ne!(owner.epoch(), foreign.epoch());
+    let epoch = owner.epoch().to_owned();
+    let token = format!("{epoch}:{}:{}", crate::model::now(), Uuid::new_v4());
+    let late = format!("{epoch}:{}:{}", crate::model::now(), Uuid::new_v4());
+    let request = json!({"runId":run});
+    let response = json!({"result":{"runId":run, "graph":{}, "nodes":{}, "goal":"private"}});
+    let reject_duplicate = |scope: &api_transport::ReceiptOwner, result: Begin| {
+        let Begin::Reply(409, error) = result else { panic!("admitted or replayed foreign token") };
+        assert_eq!(error["errorInfo"]["code"], "OPERATION_OUTCOME_UNKNOWN");
+        assert!(!scope.status(&token).to_string().contains("private"));
+    };
+    {
+        // Both the primary and its child are busy. No receipt path may
+        // acquire either Runtime to discover its root, including admission.
+        let _primary = service.runtime.lock().unwrap();
+        let _child = child.runtime.lock().unwrap();
+        let child_owner = receipt_owner(&child).unwrap();
+        assert!(Arc::ptr_eq(&owner, &child_owner));
+        let Begin::New(guard) = child_owner.begin(&token, commands::lookup("control").unwrap(), &request, 1421, "test") else { panic!() };
+        assert_eq!(receipt_owner(&service).unwrap().status(&token)["state"], "pending");
+        assert_eq!(foreign.status(&token)["state"], "unknown");
+        guard.finish(200, &response);
+    }
+    assert_eq!(foreign.status(&token)["state"], "unknown");
+    reject_duplicate(&foreign, foreign.begin(&token, commands::lookup("control").unwrap(), &request, 1421, "test"));
+    clear_history(&second).unwrap();
+    assert_eq!(owner.status(&token)["response"]["body"], response);
+    let Begin::New(guard) = owner.begin(&late, commands::lookup("control").unwrap(), &request, 1421, "late") else { panic!() };
+    let weak = Arc::downgrade(&owner);
+    drop((owner, child, service));
+    assert!(weak.upgrade().is_none(), "a pending guard pinned the retired registry");
+
+    let reopened = primary(first.path());
+    let fresh = receipt_owner(&reopened).unwrap();
+    assert_ne!(epoch, fresh.epoch());
+    guard.finish(200, &response);
+    assert_eq!(fresh.status(&late)["state"], "unknown");
+    let evidence = fresh.status(&token);
+    assert_eq!(evidence["state"], "completed");
+    assert_eq!(evidence["outcome"]["runId"], run);
+    assert!(evidence["response"].is_null());
+    reject_duplicate(&fresh, fresh.begin(&token, commands::lookup("control").unwrap(), &request, 1421, "test"));
+}
+
+#[test]
+fn operation_receipts_fence_late_run_binding_after_delete_and_clear() {
+    use api_transport::Begin;
+    use service_responsiveness_tests::{primary, stored_run};
+    for cleanup in ["delete_run", "clear_history"] {
+        let temp = tempfile::tempdir().unwrap();
+        let service = primary(temp.path());
+        let owner = receipt_owner(&service).unwrap();
+        let run = Uuid::new_v4().to_string();
+        stored_run(&service, &run);
+        let child = service_for_run(&service, &run, false).unwrap();
+        let start = |command: &str, body: serde_json::Value| {
+            let token = format!("{}:{}:{}", owner.epoch(), crate::model::now(), Uuid::new_v4());
+            let Begin::New(guard) = owner.begin(&token, commands::lookup(command).unwrap(), &body, 1421, "test") else { panic!() };
+            (token, guard)
+        };
+        let (old, saved) = start("save_graph", json!({}));
+        let (pending, late) = start("save_graph", json!({}));
+        let (attempt, mut planner) = start("plan_goal_stream", json!({}));
+        let (failed, error) = start("control", json!({"runId":run}));
+        let (deletion, ack) = start(cleanup, json!({"runId":run}));
+        let result = json!({"result":{"runId":run, "goal":"private"}});
+        saved.finish(200, &result);
+        error.finish(500, &json!({"error":"private failure"}));
+        assert!(owner.forget_runs(None, || Err("rollback".into())).is_err());
+        assert_eq!(owner.status(&old)["state"], "completed");
+        if cleanup == "delete_run" {
+            delete_run(run.clone(), &child).unwrap();
+        } else {
+            clear_history(&service).unwrap();
+        }
+        ack.finish(200, &json!({"result":null}));
+        assert_eq!(owner.status(&deletion)["state"], "completed");
+        late.finish(200, &result);
+        planner.planner_started(&run, &Uuid::new_v4().to_string());
+        assert_eq!(owner.status(&attempt)["state"], "unknown");
+        planner.finish(200, &result);
+        let reader = history_reader(temp.path()).unwrap();
+        assert_eq!(owner.status(&failed)["state"], "unknown");
+        assert_eq!(reader.read_receipt(&failed, crate::model::now()).unwrap(), None);
+        for (token, command) in [(old, "save_graph"), (pending, "save_graph"), (attempt, "plan_goal_stream")] {
+            assert_eq!(owner.status(&token)["state"], "unknown");
+            assert_eq!(reader.read_receipt(&token, crate::model::now()).unwrap(), None);
+            let Begin::Reply(409, error) = owner.begin(&token, commands::lookup(command).unwrap(), &json!({}), 1421, "retry") else { panic!() };
+            assert_eq!(error["errorInfo"]["code"], "OPERATION_OUTCOME_UNKNOWN");
+        }
+    }
 }

@@ -1,3 +1,4 @@
+import type { PlannerRequest } from './apiContract.generated';
 import { t } from '../i18n';
 import { fetchApi, isCurrentApiResponse, probeDesktopBackendError } from './apiBase';
 import { observeApiResponse, recoverOperationResponse, requestHeaders, type PendingAdmission } from './apiClient';
@@ -7,7 +8,7 @@ import { sseFrames } from './sseFrames';
 
 /** One streaming write. Only a lost transport can switch to receipt reads;
  * a consumer returning or throwing closes the iterator, never retries the POST. */
-export function postPlanningStream(body: Record<string, unknown>, signal: AbortSignal | undefined, pending: PendingAdmission) {
+export function postPlanningStream(body: PlannerRequest, signal: AbortSignal | undefined, pending: PendingAdmission) {
   const { headers, requestId, operationId } = requestHeaders('plan_goal_stream', body);
   const idleMs = 45_000;
   const idleMessage = t('规划连接长时间未收到心跳，请刷新检查规划记录。');

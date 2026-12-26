@@ -10,7 +10,7 @@ type Ids = BTreeSet<String>;
 /// A running probe holds physical resources even after an edit. Only a
 /// matching observation can claim rank, a sealed input, or a backfill quote.
 #[derive(Default)]
-pub(in crate::runtime) struct Probes {
+pub(crate) struct Probes {
     pub busy: bool,
     pub capturing: bool,
     pub initializing: bool,
@@ -22,7 +22,7 @@ pub(in crate::runtime) struct Probes {
 }
 
 #[derive(Default)]
-pub(in crate::runtime) struct Quote {
+pub(crate) struct Quote {
     pub selected: Ids,
     pub alternatives: Ids,
     pub sealed_fallback: bool,
@@ -55,7 +55,7 @@ impl Quote {
 /// Planner runs in source. Rejecting its candidate does not roll back its
 /// writes. Both pending probes and future private checkouts need a new base;
 /// an already prepared retry keeps its original inputs.
-pub(in crate::runtime) fn invalidates_source_snapshot(kind: &EventKind) -> bool {
+pub(crate) fn invalidates_source_snapshot(kind: &EventKind) -> bool {
     matches!(
         kind,
         EventKind::GraphRevised { .. }
@@ -101,20 +101,20 @@ impl SourceEpoch {
     }
 }
 
-pub(in crate::runtime) struct Demand {
+pub(crate) struct Demand {
     pub scope: Ids,
     pub consumers: Vec<String>,
 }
 
 /// A live Planner can approve unaffected deliveries without launching nodes.
 #[derive(Debug, PartialEq, Eq)]
-pub(in crate::runtime) enum Terminals {
+pub(crate) enum Terminals {
     Wait,
     All,
     Unaffected(Ids),
 }
 
-pub(in crate::runtime) fn terminals(
+pub(crate) fn terminals(
     state: &Snapshot,
     mode: DispatchMode,
     active: bool,
@@ -151,13 +151,13 @@ pub(in crate::runtime) fn terminals(
 }
 
 #[derive(Debug, PartialEq, Eq)]
-pub(in crate::runtime) enum Delivery {
+pub(crate) enum Delivery {
     Wait,
     Publish,
     Settle,
 }
 
-pub(in crate::runtime) fn delivery(
+pub(crate) fn delivery(
     state: &Snapshot,
     mode: DispatchMode,
     pending_heads: bool,
@@ -180,13 +180,13 @@ pub(in crate::runtime) fn delivery(
     }
 }
 
-pub(in crate::runtime) struct Ranked {
+pub(crate) struct Ranked {
     decision: Decision,
     private: Ids,
     probes: Probes,
 }
 
-pub(in crate::runtime) fn rank(
+pub(crate) fn rank(
     state: &Snapshot,
     mut decision: Decision,
     private: Ids,
@@ -210,20 +210,20 @@ pub(in crate::runtime) fn rank(
     }
 }
 
-pub(in crate::runtime) struct WorkspaceFacts {
+pub(crate) struct WorkspaceFacts {
     pub source_running: bool,
     pub missing_base: bool,
     pub retained: Ids,
     pub retry_clear: Ids,
 }
 
-pub(in crate::runtime) enum Selection {
+pub(crate) enum Selection {
     Wait,
     CheckTerminals,
     Batch(Batch),
 }
 
-pub(in crate::runtime) struct Batch {
+pub(crate) struct Batch {
     pub window: batch::Window,
     pub private: Ids,
     pub capture: bool,
@@ -513,19 +513,19 @@ impl Ranked {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(in crate::runtime) enum Fallback {
+pub(crate) enum Fallback {
     RetrySealed,
     SharedOnly,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(in crate::runtime) enum ProbeResult {
+pub(crate) enum ProbeResult {
     Ready { limited: bool },
     Pending { shared: bool, capture: bool },
     Fallback(Fallback),
 }
 
-pub(in crate::runtime) enum Action {
+pub(crate) enum Action {
     Wait,
     Refill,
     RetrySealed,

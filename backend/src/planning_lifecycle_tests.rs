@@ -833,10 +833,17 @@ mod turn_lifecycle {
             std::fs::remove_dir(&planning).unwrap();
         }
         std::fs::write(planning, "not a directory").unwrap();
-        let (error, summary) = plan_goal_internal_with_started(
-            "Keep this draft".into(), config(&repository), Some("serial"), None, None,
-            &service, false, |_| panic!("should not admit"), |_| {}, |_| {},
-        ).unwrap_err();
+        let (error, summary) = fixture_direct("Keep this draft".into(), config(&repository))
+            .observe(
+                &service,
+                PlannerCallbacks {
+                    started: &mut |_, _| panic!("should not admit"),
+                    route: &mut |_| {},
+                    line: &mut |_| {},
+                    preview: None,
+                },
+            )
+            .unwrap_err();
         assert_eq!(error.code, ErrorCode::PlanningNotAdmitted);
         assert_eq!(error.code.status(), 500);
         assert!(summary.is_none());
@@ -854,25 +861,24 @@ mod turn_lifecycle {
             name: None,
             original_path: None,
         }];
-        let result = plan_goal_internal_with_started(
-            "Review the screenshot".into(),
-            config(&repository),
-            Some("serial"),
-            Some(images.clone()),
-            None,
-            &service,
-            false,
-            |id| {
-                let request = serde_json::from_value(serde_json::json!({
+        let result = fixture_direct("Review the screenshot".into(), config(&repository))
+            .images(Some(images.clone()))
+            .observe(
+                &service,
+                PlannerCallbacks {
+                    started: &mut |id, _| {
+                        let request = serde_json::from_value(serde_json::json!({
                     "action": "stop", "runId": id, "directStartIndex": 0, "directStartSequence": 0,
                 })).unwrap();
-                dispatch_control(request, &service).unwrap();
-                command(&service, id, "stop");
-            },
-            |_| {},
-            |_| {},
-        )
-        .unwrap();
+                        dispatch_control(request, &service).unwrap();
+                        command(&service, id, "stop");
+                    },
+                    route: &mut |_| {},
+                    line: &mut |_| {},
+                    preview: None,
+                },
+            )
+            .unwrap();
         assert_eq!(result.phase, "paused");
         assert!(result.stop_requested && result.can_resume_node("task"));
         assert_eq!(
@@ -1026,20 +1032,26 @@ mod turn_lifecycle {
         };
         let mut previous = String::new();
         for _ in 0..2 {
-            let failure = service.plan_goal_with_admission(
-                "revise".into(), false, cfg.clone(), Some("graph"), None,
-                Some(run.clone()), false, None, None, None,
-                |owner, attempt| {
-                    assert_eq!(owner, run);
-                    assert_ne!(attempt, previous);
-                    assert!(stop(&previous).is_err());
-                    check_planning_cancelled(owner).unwrap();
-                    stop(attempt).unwrap();
-                    assert!(planner_conversation_stopped(owner).unwrap());
-                    previous = attempt.to_owned();
-                },
-                |_| {}, |_| {},
-            ).unwrap_err();
+            let failure = fixture_graph("revise".into(), cfg.clone())
+                .revision(Some(run.clone()))
+                .observe(
+                    &service,
+                    PlannerCallbacks {
+                        started: &mut |owner, attempt| {
+                            assert_eq!(owner, run);
+                            assert_ne!(attempt, previous);
+                            assert!(stop(&previous).is_err());
+                            check_planning_cancelled(owner).unwrap();
+                            stop(attempt).unwrap();
+                            assert!(planner_conversation_stopped(owner).unwrap());
+                            previous = attempt.to_owned();
+                        },
+                        route: &mut |_| {},
+                        line: &mut |_| {},
+                        preview: None,
+                    },
+                )
+                .unwrap_err();
             assert_eq!(failure.1.unwrap().planning_id, previous);
             assert!(stop(&previous).is_err(), "no live owner after release");
         }
@@ -1071,15 +1083,21 @@ console.log(JSON.stringify({type:'message_end',message:{role:'assistant',content
 
         let mut announced = Vec::new();
         let mut revise = |previous: Option<&str>| {
-            service.plan_goal_with_admission(
-                "revise".into(), false, cfg.clone(), Some("graph"), None,
-                Some(run.clone()), false, previous, None, None,
-                |owner, attempt| {
-                    assert_eq!(owner, run);
-                    announced.push(attempt.to_owned());
-                },
-                |_| {}, |_| {},
-            )
+            fixture_graph("revise".into(), cfg.clone())
+                .revision(Some(run.clone()))
+                .continuation(previous)
+                .observe(
+                    &service,
+                    PlannerCallbacks {
+                        started: &mut |owner, attempt| {
+                            assert_eq!(owner, run);
+                            announced.push(attempt.to_owned());
+                        },
+                        route: &mut |_| {},
+                        line: &mut |_| {},
+                        preview: None,
+                    },
+                )
         };
         let failed = revise(None).unwrap_err().1.unwrap();
         let resumed = revise(Some(&failed.planning_id)).unwrap();
@@ -1107,20 +1125,31 @@ console.log(JSON.stringify({type:'message_end',message:{role:'assistant',content
         cfg.pi_command = "node".into();
         cfg.pi_args = vec![script.to_string_lossy().into()];
         cfg.auto_approve = true;
-        let failed = plan_goal_internal_with_started(
-            "Goal".into(), cfg.clone(), Some("graph"), None, None, &service, false,
-            |id| { command(&service, id, "stop"); }, |_| {}, |_| {},
-        ).unwrap_err().1.unwrap();
+        let failed = fixture_graph("Goal".into(), cfg.clone())
+            .observe(
+                &service,
+                PlannerCallbacks {
+                    started: &mut |id, _| {
+                        command(&service, id, "stop");
+                    },
+                    route: &mut |_| {},
+                    line: &mut |_| {},
+                    preview: None,
+                },
+            )
+            .unwrap_err()
+            .1
+            .unwrap();
         let run = failed.run_id.unwrap();
         assert!(service.runtime.lock().unwrap().state.stop_requested);
         assert!(!service.driving.load(Ordering::SeqCst));
 
         // Park the driver so its wakeup is observable without starting a worker.
         service.driving.store(true, Ordering::SeqCst);
-        let retried = plan_goal_internal(
-            "Try again".into(), cfg, Some("graph"), None, Some(run.clone()), &service,
-            |_| {}, |_| {},
-        ).unwrap();
+        let retried = fixture_graph("Try again".into(), cfg)
+            .revision(Some(run.clone()))
+            .run(&service)
+            .unwrap();
         assert_eq!(retried.run_id, run);
         assert!(retried.approved);
         assert_eq!(*service.drive_signal.0.lock().unwrap(), 1);
@@ -1697,25 +1726,23 @@ fn run_started_is_published_after_persistence_and_commit_reuses_its_id() {
     cfg.pi_command = "/bin/sh".into();
     cfg.pi_args = vec![script.to_string_lossy().into()];
     let mut published = None;
-    let result = plan_goal_internal_with_started(
-        "Goal".into(),
-        cfg,
-        Some("graph"),
-        None,
-        None,
-        &child,
-        false,
-        |run_id| {
-            published = Some(run_id.to_owned());
-            let saved = history(run_id.to_owned(), &primary).unwrap();
-            assert_eq!(saved.phase, "planning");
-            assert_eq!(saved.original_goal, "Goal");
-            assert!(saved.config.is_some());
-        },
-        |_| {},
-        |_| {},
-    )
-    .unwrap();
+    let result = fixture_graph("Goal".into(), cfg)
+        .observe(
+            &child,
+            PlannerCallbacks {
+                started: &mut |run_id, _| {
+                    published = Some(run_id.to_owned());
+                    let saved = history(run_id.to_owned(), &primary).unwrap();
+                    assert_eq!(saved.phase, "planning");
+                    assert_eq!(saved.original_goal, "Goal");
+                    assert!(saved.config.is_some());
+                },
+                route: &mut |_| {},
+                line: &mut |_| {},
+                preview: None,
+            },
+        )
+        .unwrap();
     assert_eq!(published.as_deref(), Some(id.as_str()));
     assert_eq!(result.run_id, id);
     assert_eq!(result.phase, "awaiting_approval");

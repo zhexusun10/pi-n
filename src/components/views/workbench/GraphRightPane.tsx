@@ -40,7 +40,7 @@ type GraphRightPaneProps = {
     changesOverlaySettled: boolean;
   };
   graph: {
-    state: Pick<Snapshot, "graph" | "config" | "approved" | "phase" | "runMetrics" | "paused" | "events" | "nodes" | "planning" | "reviewPending">;
+    state: Pick<Snapshot, "graph" | "config" | "approved" | "phase" | "runMetrics" | "paused" | "events" | "nodes" | "reviewState">;
     draftFeedbackEnabled: boolean;
     paneRef: RefObject<HTMLDivElement | null>;
     canvasRef: RefObject<HTMLDivElement | null>;
@@ -213,9 +213,9 @@ export function GraphRightPane({
                               <><AlertCircle size={12} aria-hidden="true" />{t("回写失败，需要处理")}</>
                             ) : publicationWorking ? (
                               <><Loader2 size={12} className="spin" aria-hidden="true" />{publicationMerging ? t("merger 正在修复冲突") : t("正在写回工作文件夹")}</>
-                            ) : state.reviewPending ? t("已交付，等待验收")
-                              : state.planning?.acceptance?.status === "pending" ? t("正在验收")
-                              : state.planning?.acceptance?.status === "unverified" ? t("验收未完成")
+                            ) : state.reviewState?.status === "pending" ? t("已交付，等待验收")
+                              : state.reviewState?.status === "running" ? t("正在验收")
+                              : state.reviewState?.status === "unverified" ? t("验收未完成")
                               : graphPhase === "planning" ? t("规划中")
                               : graphPhase === "running" ? t("确定性运行时正在推进")
                                 : graphPhase === "followup" && !usesDependencyScheduling(state.graph) ? t("源目录直改中（无快照）")

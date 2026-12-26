@@ -47,15 +47,15 @@ pub(super) fn prepare(lifecycle: &Lifecycle, input: Admitted) -> ApiResult<Turn>
         // A copied review draft is provisional until PlannerReviewStarted.
         // Recovery must not expose a rejected start as a foreground revision.
         "requiresPlanningStarted": input.replacement_id.is_some() || matches!(input.kind, TurnKind::New | TurnKind::Review),
-        "editSequence": request.edit_sequence,
+        "editSequence": request.target.edit_sequence(),
         "goal": request.goal,
         "literalSlash": request.literal_slash,
         "config": request.config,
-        "mode": request.mode,
-        "revisionRunId": request.revision_run_id,
+        "mode": request.target.mode(),
+        "revisionRunId": request.target.run_id(),
         "runId": owner,
-        "backgroundReview": request.background_review,
-        "continuePlanningId": request.continue_planning_id,
+        "backgroundReview": input.kind == TurnKind::Review,
+        "continuePlanningId": request.target.continuation(),
         "continuationInitial": input.kind == TurnKind::InitialRetry
     });
     // Only previous versions wrote queue envelopes into Pi's user text.
@@ -76,17 +76,17 @@ pub(super) fn prepare(lifecycle: &Lifecycle, input: Admitted) -> ApiResult<Turn>
         status: Some("running".into()),
         created_at: Some(input.created_at),
         repository: Some(request.config.repository.clone()),
-        plan_type: Some(request.mode.to_string()),
-        goal: Some(if request.background_review {
+        plan_type: Some(request.target.mode().to_string()),
+        goal: Some(if input.kind == TurnKind::Review {
             input.original_goal.clone()
         } else {
             request.goal.clone()
         }),
         run_id: Some(owner.clone()),
-        continued_from: request.continue_planning_id.clone(),
+        continued_from: request.target.continuation().map(str::to_owned),
         ..Default::default()
     };
-    if request.mode == "graph" {
+    if request.target.mode() == "graph" {
         running.worktree = Some(
             crate::native::host_path(&input.repository)
                 .to_string_lossy()
@@ -98,7 +98,7 @@ pub(super) fn prepare(lifecycle: &Lifecycle, input: Admitted) -> ApiResult<Turn>
     }
     if input.kind == TurnKind::Review {
         running.acceptance = Some(lifecycle.service.runtime.lock()?.review_requirements()?);
-    } else if request.mode == "graph" {
+    } else if request.target.mode() == "graph" {
         running.goal_images = Acceptance::image_names(request.images.as_deref());
     }
     write_planning_summary(&directory, &running).map_err(ApiError::internal)?;
@@ -147,10 +147,13 @@ fn publish(lifecycle: &Lifecycle, input: &Admitted, running: &PlanningSummary) -
         // The claim and the last ownership check share the Run lock. The
         // running summary and request sidecar are still provisional here.
         lifecycle.check_cancelled()?;
-        if !runtime.state.pending_planner_edit().is_some_and(|edit|
-            Some(edit.sequence) == input.request.edit_sequence && edit.input.planning_id == *id)
-        {
-            return Err(ApiError::conflict("Planner edit has changed or already started"));
+        if !runtime.state.pending_planner_edit().is_some_and(|edit| {
+            Some(edit.sequence) == input.request.target.edit_sequence()
+                && edit.input.planning_id == *id
+        }) {
+            return Err(ApiError::conflict(
+                "Planner edit has changed or already started",
+            ));
         }
         if !input.kind.initial() {
             runtime.emit(EventKind::PlannerTurnProgress { planning: running.clone() })?;
@@ -161,7 +164,7 @@ fn publish(lifecycle: &Lifecycle, input: &Admitted, running: &PlanningSummary) -
             goal: input.original_goal.clone(),
             config: input.request.config.clone(),
             planning: running.clone(),
-            plan_type: Some(input.request.mode.into()),
+            plan_type: Some(input.request.target.mode().into()),
         })?;
         if input.kind == TurnKind::New {
             runtime.store.select_run(Some(&lifecycle.owner))?;
@@ -207,7 +210,7 @@ impl Turn {
 
     pub fn task(&self, lifecycle: &Lifecycle) -> ApiResult<String> {
         let request = &self.input.request;
-        if request.continue_planning_id.is_some() {
+        if request.target.continuation().is_some() {
             return Ok("__pi_n_continue_interrupted__".into());
         }
         let owner = &lifecycle.owner;
@@ -215,7 +218,7 @@ impl Turn {
         if let Some(images) = request
             .images
             .as_deref()
-            .filter(|images| !images.is_empty() && !request.background_review)
+            .filter(|images| !images.is_empty() && self.input.kind != TurnKind::Review)
         {
             if Uuid::parse_str(owner).is_ok() {
                 lifecycle
@@ -237,8 +240,8 @@ impl Turn {
         }
         let mut runtime = lifecycle.service.runtime.lock()?;
         let include_rework_note =
-            planner_rework_note_pending(&runtime.state, request.revision_run_id.as_deref());
-        let task = if request.background_review {
+            planner_rework_note_pending(&runtime.state, request.target.run_id());
+        let task = if self.input.kind == TurnKind::Review {
             post_task_review_task(include_rework_note)
         } else if include_rework_note {
             planner_followup_prompt_text(&goal, &runtime.state, true)
@@ -265,7 +268,7 @@ impl Turn {
         // Admission and launch straddle a published attempt. Do not reuse
         // an earlier path check, or silently replace a lost continuation.
         if let Some(mut session) = session {
-            if self.input.request.background_review || self.input.continuation.is_some() {
+            if self.input.kind == TurnKind::Review || self.input.continuation.is_some() {
                 validate_planner_continuation_history(&mut session)
                     .map_err(|error| format!("Cannot resume Planner session: {error}"))?;
             }

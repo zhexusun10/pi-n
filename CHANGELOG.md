@@ -17,6 +17,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Switching conversations while a Direct plan finishes loading can no longer approve the conversation you just left. Returning to its original draft can resume automatic approval. A refused approval still requires a manual retry.
+- The workbench and ACP/A2A use the same review and retry decisions. A superseded failure no longer hides the current retry, and an old review claim without a recorded start can be resumed.
+- Planner requests reject conflicting or misspelled targets before a new conversation can start. Both HTTP entry points use the same request contract.
 - Compile keeps delivered work eligible for Planner review when review startup fails. After resolving the startup error, use **Continue** to start the missing review without rerunning completed nodes. A newer Pause or Stop still takes precedence.
 - Reopening a conversation after an interrupted Planner edit offers the saved replacement turn, including its images. Retrying starts that turn once and preserves the existing history cut.
 - Old workspace preflight results can no longer narrow a newer schedule or grant an outdated fallback after a revision.
@@ -68,7 +71,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- Compile separates scheduling decisions from workspace checks, publication and worker launches. The browser, desktop host and backend now use protocol revision 2 for saved edits, restart recovery and review evidence.
+- Compile separates scheduling decisions from workspace checks, publication and worker launches. The browser, desktop host and backend now use protocol revision 3 for saved edits, restart recovery and review evidence.
 - **Control API compatibility** — Clients must send `runId` for graph controls and history edits, `draftSequence` for Approve and Reject, and `recoverySequence` for recovery or write-back retry. Direct startup Stop requires both `directStartIndex` and `directStartSequence`. Capture `branchSequence` when opening the editor for `edit_planner`, `edit_node` and `update_unstarted_node_task`. A later Save captures its own recovery cursor. Existing saved Runs need no migration.
 - Browser and desktop requests now carry the application version and protocol revision. An incompatible backend refuses the request before any changes. After upgrading, restart the backend and reload the workbench together. The desktop sidecar check verifies both matching and mismatched WebView versions.
 - Pull requests and pushes to `main` now run the browser concurrency checks and production HTTP checks. Broader browser tests run weekly and on request.

@@ -111,6 +111,23 @@ struct PlanningSummaryView<'a> {
     continued_from: Option<&'a str>,
 }
 
+/// The root includes the applicable assessment only. Borrow everything,
+/// including the goal and metrics, so retiring a large report is constant-space.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CurrentPlanning<'a> {
+    #[serde(flatten)]
+    summary: PlanningSummaryView<'a>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    workspace_explicit: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    literal_slash: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    acceptance: Option<&'a crate::model::Acceptance>,
+    #[serde(skip_serializing_if = "<[String]>::is_empty")]
+    goal_images: &'a [String],
+}
+
 fn planning_summary_view<'a>(
     summary: &'a crate::model::PlanningSummary,
     include_goal: bool,
@@ -580,7 +597,7 @@ pub(crate) struct SnapshotProjection<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     planning_id: Option<&'a str>,
     #[ts(type = "PlanningSummary | null", optional)]
-    planning: Option<&'a crate::model::PlanningSummary>,
+    planning: Option<CurrentPlanning<'a>>,
     #[ts(type = "Graph")]
     graph: &'a crate::model::Graph,
     #[ts(type = "Config | null")]
@@ -615,7 +632,9 @@ pub(crate) struct SnapshotProjection<'a> {
     can_resume: Option<bool>,
     #[ts(optional)]
     #[serde(skip_serializing_if = "Option::is_none")]
-    review_pending: Option<bool>,
+    review_state: Option<crate::model::ReviewState<'a>>,
+    #[ts(optional)]
+    can_continue_planner: Option<bool>,
     phase: &'a str,
     base: &'a str,
     #[ts(type = "Record<string, number>")]
@@ -709,7 +728,8 @@ pub fn snapshot_metadata(state: &Snapshot) -> Result<Value, String> {
             }
         });
     }
-    let (can_resume, resumable) = state.recovery_hints();
+    let planner = state.planner_projection();
+    let (can_resume, resumable) = state.recovery_hints_for(&planner);
     // Persist failure events as recorded; expose user interruptions as a
     // distinct UI state. Ordinary provider errors stay failed.
     let running_merge_targets: std::collections::BTreeSet<&str> = state
@@ -819,17 +839,13 @@ pub fn snapshot_metadata(state: &Snapshot) -> Result<Value, String> {
     } else {
         (&state.graph, state.plan.as_ref())
     };
-    // The durable attempt still owns its evidence. An edit or a fresh
-    // dispatch may outlive the latest Planner summary in a browser poll.
-    let mut retired;
-    let planning = match state.planning.as_ref() {
-        Some(summary) if summary.acceptance.as_ref().is_some_and(|review| !review.current(state, &summary.planning_id)) => {
-            retired = summary.clone();
-            retired.acceptance = None;
-            Some(&retired)
-        }
-        current => current,
-    };
+    let planning = state.planning.as_ref().map(|summary| CurrentPlanning {
+        summary: planning_summary_view(summary, true),
+        workspace_explicit: summary.workspace_explicit,
+        literal_slash: summary.literal_slash,
+        acceptance: planner.acceptance,
+        goal_images: &summary.goal_images,
+    });
     serde_json::to_value(SnapshotProjection {
         run_id: &state.run_id,
         original_goal: &state.original_goal,
@@ -857,7 +873,8 @@ pub fn snapshot_metadata(state: &Snapshot) -> Result<Value, String> {
         approval_sequence: state.approval_sequence(),
         paused: state.paused,
         can_resume: Some(can_resume),
-        review_pending: (state.phase == "completed" && can_resume).then_some(true),
+        review_state: planner.review,
+        can_continue_planner: Some(planner.continuation.is_ok()),
         phase: &state.phase,
         base: &state.base,
         feedback_counts: &state.feedback_counts,

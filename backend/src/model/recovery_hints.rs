@@ -222,9 +222,9 @@ impl Snapshot {
     }
 }
 
-pub(super) fn project(state: &Snapshot) -> (bool, BTreeSet<String>) {
+pub(super) fn project(state: &Snapshot, planner: &super::PlannerProjection<'_>) -> (bool, BTreeSet<String>) {
     if state.phase == "completed" {
-        return (state.review_candidate().is_some(), BTreeSet::new());
+        return (planner.pending().is_some(), BTreeSet::new());
     }
     if state.paused_direct_task() {
         return (true, BTreeSet::from(["task".into()]));

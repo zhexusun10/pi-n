@@ -134,7 +134,15 @@ function checkFields(value: unknown, base?: Snapshot): asserts value is Snapshot
       !record(value.nodes) || !Array.isArray(value.executions) || !Array.isArray(value.events) ||
       typeof value.phase !== 'string') throw new Error('Invalid browser snapshot');
   checkHistory(value, base);
-  if (value.reviewPending !== undefined && typeof value.reviewPending !== 'boolean') throw new Error('Invalid pending review');
+  const review = value.reviewState;
+  if (value.canContinuePlanner !== undefined && typeof value.canContinuePlanner !== 'boolean') throw new Error('Invalid Planner retry eligibility');
+  if (review !== undefined && (!record(review) || typeof review.blocksCompletion !== 'boolean' ||
+      !['disabled', 'stale', 'legacy', 'pending', 'running', 'passed', 'changes_requested', 'unverified'].some(status => review.status === status) ||
+      (review.planningId !== undefined && !identifier(review.planningId)) ||
+      (review.executionId !== undefined && !identifier(review.executionId)) ||
+      (review.retry !== undefined && review.retry !== 'resume' && review.retry !== 'continue_planner'))) {
+    throw new Error('Invalid Planner review state');
+  }
   if (value.planning !== base?.planning && record(value.planning)) checkAcceptance(value.planning.acceptance);
   if (!base || !verifiedGraphs.has(value.graph)) {
     if (value.graph.nodes.some(node => !record(node) || typeof node.id !== 'string' || typeof node.task !== 'string' ||

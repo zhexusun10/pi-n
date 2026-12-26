@@ -75,6 +75,16 @@ test('Run replay depends on data contracts and graph/path rules, not storage, ho
   assert.deepEqual(replayImports(example).model, ['model_window', 'native', 'store']);
 });
 
+test('scheduling decisions depend only on replayable inputs and graph rules', () => {
+  const allowed = new Set(['model', 'compiler']);
+  const violations = snapshot => replayImports(snapshot).scheduler.filter(name => !allowed.has(name));
+  assert.deepEqual(violations(), []);
+  assert.deepEqual(violations(new Map([['backend/src/scheduler/policy.rs', `
+    use crate::{compiler::Index, model::Snapshot, store::Store};
+    fn select() { crate::runtime::start(); }
+  `]])), ['runtime', 'store']);
+});
+
 function assertBrowserBoundaries(files) {
   assert.deepEqual(browserPortViolations(files), []);
 }

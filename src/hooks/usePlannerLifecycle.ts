@@ -1,5 +1,5 @@
 import { t } from "../i18n";
-import { emptySnapshot, type ChatMessage, type FileAttachment, type ImageAttachment, type PlanMode, type PlanningSummary, type Snapshot } from "../types";
+import { emptySnapshot, type ChatMessage, type PlanningSummary, type Snapshot } from "../types";
 import type { ConversationSession } from "../features/conversation/useConversationSession";
 import type { RunContext } from "../features/conversation/application/runPublication";
 import type { RunReceipts } from "../features/conversation/useRunReceipts";
@@ -24,21 +24,9 @@ import { completionNotificationsEnabled } from "../services/displayPreferences";
 import { stripManagedAttachmentMentions, truncateRunLabel } from "../utils/attachmentPath";
 import { resetPresentedCardIds } from "../services/cardAnimations";
 import { snapshotBelongsToWorkspace } from "../services/workspaceConversations";
-import { canContinuePlanner, isPlannerStop } from "../services/planningRecovery";
-
-type PlannerStartOptions = {
-  sentAt?: number;
-  fromHome?: boolean;
-  onRunStarted?: () => void;
-  requestId?: string;
-  extensionDraftId?: string;
-  editSequence?: number;
-  literalSlash?: boolean;
-  displayText?: string;
-  rawText?: string;
-  files?: Array<File | FileAttachment>;
-  images?: ImageAttachment[];
-};
+import { plannerContinuation, isPlannerStop } from "../services/planningRecovery";
+import { ownsForegroundRun } from "../features/conversation/application/foreground";
+import { plannerRequest, type PlannerStartOptions, type StartPlanner } from "../features/planner/application/launch";
 
 export interface PlannerLifecycleOptions extends RunContext {
   state: Snapshot;
@@ -63,7 +51,7 @@ export function usePlannerLifecycle({
 }: PlannerLifecycleOptions) {
   const { foregroundGeneration, setError, run, runNavigation } = foreground;
   const {
-    routeType, planMode, goal, isPlanning, active, failedPlanning, planningRecovery,
+    planMode, goal, isPlanning, active, failedPlanning, planningRecovery,
     liveWorkRef, setPlannerStream, queuePlannerStream, setIsPlanning, setGoal, setRouteType, setSelected,
   } = planner;
   const {
@@ -73,32 +61,36 @@ export function usePlannerLifecycle({
   const { beginLocalWork, endLocalWork } = snapshots.indicators;
   const { recordRunToWorkspace, noteRunMessage, rememberMode } = index;
 
-  const startPlanGoal = (
-    inputGoal?: string,
-    options?: PlannerStartOptions,
-    mode?: PlanMode,
-    revisionRunId?: string,
-    forceFresh?: boolean,
-    editedMessage?: ChatMessage,
-    allowWhilePlanning = false,
-    continuePlanningId?: string,
-  ): { accepted: boolean; completion: Promise<boolean> } => {
+  const startPlanGoal: StartPlanner = launch => {
+    const { options, target, editedMessage } = launch;
+    const request = plannerRequest(launch, config);
+    const { goal: targetGoal, revisionRunId: revisionId, continuePlanningId, mode: effectiveMode,
+      extensionDraftId: extensionId } = request;
     const reject = (message?: string) => {
       if (message) setError(message);
       return { accepted: false, completion: Promise.resolve(false) };
     };
-    const targetGoal = (inputGoal ?? (options?.fromHome ? landing.getSnapshot() : goal)).trim();
-    if (!continuePlanningId && options?.editSequence === undefined && !targetGoal && !options?.images?.length) return reject();
+    if (target.kind !== "new") {
+      const owner = { runId: target.runId, generation: foregroundGeneration.current };
+      if (!revisionId || revisionId !== state.runId || !ownsForegroundRun({ foregroundGeneration, runNavigation, snapshots }, owner)) {
+        return reject(t("执行记录与请求不匹配"));
+      }
+      const view = snapshots.getView();
+      if (target.kind === "replacement" && view.plannerHistory?.pendingEditSequence !== target.editSequence) {
+        return reject(t("执行记录与请求不匹配"));
+      }
+      if (target.kind === "continue" && plannerContinuation(view, failedPlanning)?.planningId !== target.planningId) {
+        return reject(t("执行记录与请求不匹配"));
+      }
+    }
+    if (target.kind !== "continue" && target.kind !== "replacement" && !targetGoal && !request.images?.length) return reject();
     if (!isBootstrapReady) return reject(t("正在加载后端设置，请稍后重试；若加载失败，请在侧边栏重试。"));
-    if (isPlanning && !allowWhilePlanning) return reject(t("另一个对话仍在规划中；请等待规划完成后再提交新对话，旧会话不会被中断。"));
+    if (isPlanning) return reject(t("另一个对话仍在规划中；请等待规划完成后再提交新对话，旧会话不会被中断。"));
 
-    const sentAt = options?.sentAt ?? performance.now();
+    const sentAt = options.sentAt ?? performance.now();
     const planningGeneration = foregroundGeneration.current;
-    const revisionId = forceFresh ? undefined : revisionRunId ||
-      (routeType === "graph" && state.graph.nodes.length && state.runId ? state.runId : undefined);
     const isContinuing = !!revisionId;
     const liveRevision = isContinuing && state.approved && (active || state.phase === "running");
-    const effectiveMode = mode || (isContinuing ? "graph" : planMode);
     const targetRepo = config.repository;
     const problem = plannerPreflight(config, effectiveMode, envOverrides, repositoryStatus, getCatalog());
     if (problem) {
@@ -106,23 +98,22 @@ export function usePlannerLifecycle({
       return reject(problem.error);
     }
 
-    if (!revisionRunId || forceFresh) resetPresentedCardIds();
+    if (target.kind === "new") resetPresentedCardIds();
     runNavigation.cancel();
     const scope = planningRecovery.begin(targetRepo);
     const current = () => planningGeneration === foregroundGeneration.current && planningRecovery.current(scope);
     if (completionNotificationsEnabled()) void requestBrowserNotificationPermission();
     const admission = planner.beginRun(effectiveMode, revisionId);
     const provisionalId = admission.provisionalId;
-    const extensionId = isContinuing ? undefined : options?.extensionDraftId;
     // A fresh Run is not necessarily a Home send: an edit or separate Hook
     // writer can also allocate one without owning anything in that composer.
-    const draft = provisionalId && options?.fromHome
+    const draft = provisionalId && options.fromHome
       ? claimPlannerDraft(landingComposerDraftsRef.current, targetRepo, effectiveMode, landing, extensionId) : undefined;
     const message: ChatMessage = {
-      ...editedMessage, id: editedMessage?.id || `msg-${options?.requestId ?? Date.now()}`,
+      ...editedMessage, id: editedMessage?.id || `msg-${options.requestId ?? Date.now()}`,
       parentId: isContinuing ? sessionEntries.at(-1)?.id ?? null : null,
-      role: "user", text: options?.displayText ?? targetGoal, images: options?.images,
-      files: options?.files?.length ? options.files.map(({ name, size, type }) => ({ name, size, type })) : editedMessage?.files,
+      role: "user", text: options.displayText ?? targetGoal, images: options.images,
+      files: options.files?.length ? options.files.map(({ name, size, type }) => ({ name, size, type })) : editedMessage?.files,
       timestamp: Date.now(), runId: provisionalId ?? revisionId,
       ...(isContinuing ? { animateAppear: !editedMessage } : {}),
     };
@@ -146,7 +137,7 @@ export function usePlannerLifecycle({
         planningId: undefined, recoveringPlanningId: undefined,
         plannerMessageStart: continuePlanningId ? 0 : 1, startedAt: Date.now(),
         items: continuePlanningId ? [] : [{ id: message.id, type: "text", role: "user",
-          content: options?.displayText ?? targetGoal, images: message.images, timestamp: Date.now(), animateAppear: !editedMessage }],
+          content: options.displayText ?? targetGoal, images: message.images, timestamp: Date.now(), animateAppear: !editedMessage }],
         plannerThinking: "", plannerThinkingActive: false, plannerText: "" }));
     }
     // An edit receipt closes only its own editor, even if a newer draft
@@ -193,8 +184,8 @@ export function usePlannerLifecycle({
             // A graph submission still waits for its own live attempt.
             admission.confirm(runId);
             bindTiming(runId);
-            if (provisionalId) options?.images?.forEach(image => indexOriginalImagePath(image, runId));
-            options?.onRunStarted?.();
+            if (provisionalId) options.images?.forEach(image => indexOriginalImagePath(image, runId));
+            options.onRunStarted?.();
             if (!continuePlanningId && (!isContinuing || !editedMessage)) noteRunMessage(runId, targetRepo, isContinuing);
             if (provisionalId) replaceProvisionalRunId(provisionalId, runId, targetGoal, repository || targetRepo);
           },
@@ -234,8 +225,7 @@ export function usePlannerLifecycle({
           },
         }, revisionId);
         const bindTiming = dispatchTiming(effectiveMode === 'serial' ? 'direct' : 'planner', sentAt);
-        const snapshot = await planning.planGoalStream(targetGoal, config, onEvent, effectiveMode, signal,
-          options?.images, revisionId, continuePlanningId, extensionId, options?.literalSlash, options?.editSequence);
+        const snapshot = await planning.planGoalStream(request, onEvent, signal);
         if (!current() || snapshots.isDeleted(snapshot.runId)) return;
         rememberMode(snapshot.runId, effectiveMode);
         setPlannerStream(previous => ({ ...previous, runId: snapshot.runId, items: closeThinkingItems(previous.items),
@@ -245,7 +235,7 @@ export function usePlannerLifecycle({
         // Settle the workspace claim independently of visible error handling.
         const disposition = planningFailureDisposition(cause, confirmed);
         if (disposition === "rejected") draft?.restore(!!error?.info?.message?.startsWith("Extension draft not found"),
-          options?.rawText ?? stripManagedAttachmentMentions(targetGoal));
+          options.rawText ?? stripManagedAttachmentMentions(targetGoal));
         if (disposition === "unknown") draft?.uncertain();
         if (!current()) return;
         const detail = String(error?.message || cause);
@@ -279,11 +269,12 @@ export function usePlannerLifecycle({
   };
 
   const continuePlanner = useStableCallback(() => {
-    const previous = failedPlanning ?? state.planning;
-    if (!canContinuePlanner(previous, state.runId)) return false;
-    return startPlanGoal(previous.goal ?? (state.originalGoal || goal), undefined, "graph", state.runId, false, undefined, false, previous.planningId).accepted;
+    const previous = plannerContinuation(state, failedPlanning);
+    if (!previous) return false;
+    return startPlanGoal({ goal: previous.goal ?? (state.originalGoal || goal), options: {},
+      target: { kind: "continue", runId: state.runId, planningId: previous.planningId } }).accepted;
   });
   const handlePlanGoal = (input: string, options?: PlannerStartOptions) =>
-    startPlanGoal(input, { ...options, fromHome: true }).completion;
+    startPlanGoal({ goal: input, options: { ...options, fromHome: true }, target: { kind: "new", mode: planMode } }).completion;
   return { startPlanGoal, handlePlanGoal, continuePlanner };
 }

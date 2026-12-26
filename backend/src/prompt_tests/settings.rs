@@ -694,17 +694,7 @@ printf '{"type":"message_end","message":{"role":"assistant","content":[{"type":"
         planning: AtomicBool::new(false),
         extension: temp.path().join("unused.ts"),
     });
-    let snapshot = plan_goal_internal(
-        "test".into(),
-        config,
-        Some("graph"),
-        None,
-        None,
-        &service,
-        |_| {},
-        |_| {},
-    )
-    .unwrap();
+    let snapshot = fixture_graph("test".into(), config).run(&service).unwrap();
     assert_eq!(snapshot.plan_type.as_deref(), Some("graph"));
     assert_eq!(snapshot.phase, "awaiting_approval");
     service.runtime.lock().unwrap().approve().unwrap();

@@ -1587,7 +1587,9 @@ console.log(JSON.stringify({type:'message_end',message:{role:'assistant',content
         thread::sleep(Duration::from_millis(20));
     };
     config.pi_args = vec![script.to_string_lossy().into_owned()];
-    let result = plan_goal_internal("poll".into(), config, Some("graph"), None, Some(run), &service, |_| {}, |_| {});
+    let result = fixture_graph("poll".into(), config)
+        .revision(Some(run))
+        .run(&service);
     fs::write(temp.path().join("release-b"), "release").unwrap();
     let settled = wait_for_idle(&service);
     let during = result.unwrap();
@@ -1646,7 +1648,9 @@ console.log(JSON.stringify({type:'message_end',message:{role:'assistant',content
         let mut config = runtime.state.config.clone().unwrap();
         drop(runtime);
         config.pi_args = vec![script.to_string_lossy().into_owned()];
-        plan_goal_internal("revise".into(), config, Some("graph"), None, Some(run), &planning_service, |_| {}, |_| {})
+        fixture_graph("revise".into(), config)
+            .revision(Some(run))
+            .run(&planning_service)
     });
     let waiting = loop {
         let runtime = service.runtime.lock().unwrap();

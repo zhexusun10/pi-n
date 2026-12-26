@@ -165,16 +165,9 @@ fn complete(runtime: &mut Runtime, mut job: Job) -> Execution {
 
 fn turn(service: &Arc<Service>, config: &Config) -> PlanningResult {
     let run = service.runtime.lock().unwrap().state.run_id.clone();
-    plan_goal_internal(
-        "additional information".into(),
-        config.clone(),
-        Some("graph"),
-        None,
-        Some(run),
-        service,
-        |_| {},
-        |_| {},
-    )
+    fixture_graph("additional information".into(), config.clone())
+        .revision(Some(run))
+        .run(service)
 }
 
 fn turn_with_action(
@@ -1507,16 +1500,9 @@ console.log(JSON.stringify({ type: 'message_end', message: {
     let planning_run = run_id.clone();
     let (result_tx, result_rx) = std::sync::mpsc::channel();
     let planner = std::thread::spawn(move || {
-        let result = plan_goal_internal(
-            "revise root".into(),
-            config,
-            Some("graph"),
-            None,
-            Some(planning_run),
-            &planning_service,
-            |_| {},
-            |_| {},
-        );
+        let result = fixture_graph("revise root".into(), config)
+            .revision(Some(planning_run))
+            .run(&planning_service);
         let _ = result_tx.send(result.err().map(|error| error.0));
     });
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);

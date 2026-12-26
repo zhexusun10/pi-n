@@ -17,9 +17,7 @@ export function runCompletionEvidence(snapshot: Snapshot, branch?: PlannerBranch
   const approval = snapshot.phase === "awaiting_approval";
   // A complete graph can still owe a review. A review proposing changes
   // can request approval, but cannot announce a successful delivery.
-  const review = snapshot.planning?.acceptance;
-  if (snapshot.reviewPending || (review && review.status !== "passed" &&
-      !(approval && review.status === "changes_requested"))) return;
+  if (snapshot.reviewState?.blocksCompletion) return;
   const superseded = inactiveConversationExecutions(snapshot);
   // Write-back can close a turn after the answer was committed. It owns the
   // notification key, while the preceding successful agent owns its text.

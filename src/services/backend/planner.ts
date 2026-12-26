@@ -1,11 +1,13 @@
-import type { Config, Snapshot } from "../../types";
+import type { Snapshot } from "../../types";
+import type { PlannerRequest } from "../apiContract.generated";
 import { createPlanningStream, type PlanGoalStream } from "../planningStream";
 import { postPlanningStream } from "../planningTransport";
 import { beginSnapshotWrite, request } from "./request";
 import { runQueries } from "./runs";
 
 export const plannerApi = {
-  planGoal: (goal: string, config: Config, mode?: string) => request<Snapshot>("plan_goal", { goal, config, mode }),
+  planGoal: (input: Pick<PlannerRequest, "goal" | "config" | "mode" | "images" | "literalSlash">) =>
+    request<Snapshot>("plan_goal", input),
   async planGoalStream(...args: Parameters<PlanGoalStream>) {
     const settle = beginSnapshotWrite();
     try {

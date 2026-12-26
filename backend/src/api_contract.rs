@@ -363,6 +363,30 @@ pub struct ControlRequest {
     pub images: Option<Vec<crate::model::ImageAttachment>>,
 }
 
+/// The two Planner entry points share this payload. The server converts
+/// selectors into one exclusive destination before looking up any Run.
+#[derive(Deserialize, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct PlannerRequest {
+    pub goal: String,
+    #[ts(type = "Config")]
+    pub config: crate::model::Config,
+    #[ts(optional, type = "\"serial\" | \"graph\"")]
+    pub mode: Option<String>,
+    #[ts(optional, type = "ImageAttachment[]")]
+    pub images: Option<Vec<crate::model::ImageAttachment>>,
+    #[ts(optional)]
+    pub literal_slash: Option<bool>,
+    #[ts(optional)]
+    pub revision_run_id: Option<String>,
+    #[ts(optional)]
+    pub continue_planning_id: Option<String>,
+    #[ts(optional, type = "number")]
+    pub edit_sequence: Option<i64>,
+    #[ts(optional)]
+    pub extension_draft_id: Option<String>,
+}
+
 /// Both edit endpoints interpret selectors against this observed branch.
 #[derive(Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
@@ -384,6 +408,9 @@ pub(crate) fn render_typescript(policies: BTreeMap<&str, BTreeMap<&str, RequestP
         crate::model::Verdict::decl(),
         crate::model::Requirement::decl(),
         crate::model::AcceptanceStatus::decl(),
+        crate::model::ReviewStatus::decl(),
+        crate::model::ReviewRetry::decl(),
+        crate::model::ReviewState::<'static>::decl(),
         crate::model::Acceptance::decl(),
         crate::model::PlannerPrefix::decl(),
         crate::model::PlannerReplacement::decl(),
@@ -397,6 +424,7 @@ pub(crate) fn render_typescript(policies: BTreeMap<&str, BTreeMap<&str, RequestP
         StreamingBehavior::decl(),
         ControlRequest::decl(),
         BranchEdit::decl(),
+        PlannerRequest::decl(),
         Value::decl(),
         ErrorCode::decl(),
         ApiErrorInfo::decl(),

@@ -1,5 +1,6 @@
 //! Runtime feedback operations.
 use super::*;
+use crate::scheduler::feedback as policy;
 
 impl Runtime {
     pub fn apply_feedback(&mut self, from: &str, output: &str) -> Result<(), String> {
@@ -157,7 +158,7 @@ impl Runtime {
             // Only a <FEEDBACK> verdict invalidates its scope; an <ACCEPT>
             // leaves every running result valid and must not stop anything.
             if !member.accepted {
-                doomed.extend(scheduler::feedback::scope(&self.state, &member.from));
+                doomed.extend(policy::scope(&self.state, &member.from));
             }
         }
         // An in-flight handoff must keep its producers until its exact
@@ -245,7 +246,7 @@ impl Runtime {
                     && other.to != pending.to
                     && self.feedback_request_is_current(other)
                 {
-                    rework.extend(scheduler::feedback::scope(&self.state, &other.from));
+                    rework.extend(policy::scope(&self.state, &other.from));
                 }
             }
             if self.state.private_batch.iter().any(|id| {
@@ -272,7 +273,7 @@ impl Runtime {
                 .find(|edge| edge.feedback && edge.from == member.from && edge.to == member.to)
                 .ok_or("No feedback edge")?;
             let disposition;
-            if !member.accepted && !scheduler::feedback::budget_available(&self.state, edge) {
+            if !member.accepted && !policy::budget_available(&self.state, edge) {
                 disposition = "exhausted";
                 events.push(EventKind::FeedbackExhausted {
                     from: member.from.clone(),
@@ -420,12 +421,12 @@ impl Runtime {
         self.state.pending_feedback.iter().any(|pending| {
             !pending.accepted
                 && self.feedback_request_is_current(pending)
-                && scheduler::feedback::scope(&self.state, &pending.from).contains(node)
+                && policy::scope(&self.state, &pending.from).contains(node)
         })
     }
 
     pub fn feedback_source_busy(&self, source: &str) -> bool {
-        let scope = scheduler::feedback::scope(&self.state, source);
-        scheduler::feedback::scope_has_running(&self.state, &scope)
+        let scope = policy::scope(&self.state, source);
+        policy::scope_has_running(&self.state, &scope)
     }
 }

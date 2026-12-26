@@ -149,7 +149,7 @@ export class RunIndicators {
       : evidence && evidence.sequence > prev.observedSequence);
     // Preserve a sampled handoff across a review that can start and finish
     // between polls. An unclaimed review has no live writer after a restart.
-    const awaitingReview = snapshot.reviewPending === true;
+    const awaitingReview = snapshot.reviewState?.status === "pending";
     const completion = advanced && (prev?.durableWorking || prev?.awaitingReview || priorCompletion || fastLocalTurn)
       ? evidence.key : prev?.completion;
     const completed = completion !== prev?.completion ? evidence?.source : undefined;

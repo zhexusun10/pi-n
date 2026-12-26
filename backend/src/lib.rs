@@ -58,6 +58,7 @@ pub mod provider_auth;
 pub mod runtime;
 pub use pi_n_host::runtime_lock;
 pub mod sandbox;
+mod scheduler;
 pub mod server;
 pub mod session_branch;
 pub mod snapshot_view;

@@ -123,11 +123,27 @@ try {
     await assert.rejects(api(command, edit), { code: 'INVALID_REQUEST' });
     await assert.rejects(api(command, { ...edit, branchSequence: recoverySequence + 1 }), { code: 'CONFLICT' });
   }
+  // Both transports must reject contradictory selectors before dispatch.
+  const planner = { goal: 'must not create a Run', mode: 'graph', config };
+  for (const selection of [
+    { runId }, { revision_run_id: runId }, { revisionRunId: [runId] }, { continuePlanningId: 'p' }, { editSequence: 1 },
+    { revisionRunId: runId, extensionDraftId: 'draft' }, { revisionRunId: runId, mode: 'serial' },
+    { revisionRunId: runId, editSequence: 5, continuePlanningId: 'p' },
+    { revisionRunId: runId, editSequence: 5, images: [] },
+  ]) {
+    for (const command of ['plan_goal', 'plan_goal_stream']) {
+      await assert.rejects(api(command, { ...planner, ...selection }), { code: 'INVALID_REQUEST' });
+    }
+  }
+  for (const selection of [{ revisionRunId: runId }, { extensionDraftId: 'draft' }]) {
+    await assert.rejects(api('plan_goal', { ...planner, ...selection }), { code: 'INVALID_REQUEST' });
+  }
+  assert.equal((await api('snapshot')).runId, runId);
   const opening = { runId, node: 'worker', oldTask: 'unused', task: 'revised' };
   const saveTask = body => api('update_unstarted_node_task', body);
   const branchSequence = snapshotEventSequence(draft);
   const originalEdit = { ...opening, branchSequence };
-  for (const incompatible of ['application/json', BROWSER_API_MEDIA_TYPE.replace(/\.v\d+\./, '.v1.'), 'application/vnd.pi-n.v999+json']) {
+  for (const incompatible of ['application/json', BROWSER_API_MEDIA_TYPE.replace(/\.v\d+\./, '.v2.'), 'application/vnd.pi-n.v999+json']) {
     const rejected = await post('update_unstarted_node_task', originalEdit, incompatible);
     assert.equal(rejected.status, 415);
     await rejected.arrayBuffer();

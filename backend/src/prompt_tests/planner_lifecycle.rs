@@ -37,23 +37,31 @@ printf '%s\n' '{"type":"message_end","message":{"role":"assistant","content":[{"
     });
     let plan = |config: Config, revision: Option<String>| {
         let inject_summary_failure = revision.is_some();
-        plan_goal_internal(
-            "test".into(),
-            config,
-            Some("graph"),
-            None,
-            revision,
-            &service,
-            |_| {},
-            |_| {
-                if inject_summary_failure {
-                    let runtime = service.runtime.lock().unwrap();
-                    let id = runtime.state.planning_id.as_ref().unwrap();
-                    fs::create_dir_all(runtime.root.join("planning").join(id).join("summary.pending")).unwrap();
-                }
-            },
-        )
-        .unwrap()
+        fixture_graph("test".into(), config)
+            .revision(revision)
+            .observe(
+                &service,
+                PlannerCallbacks {
+                    started: &mut |_, _| {},
+                    route: &mut |_| {},
+                    line: &mut |_| {
+                        if inject_summary_failure {
+                            let runtime = service.runtime.lock().unwrap();
+                            let id = runtime.state.planning_id.as_ref().unwrap();
+                            fs::create_dir_all(
+                                runtime
+                                    .root
+                                    .join("planning")
+                                    .join(id)
+                                    .join("summary.pending"),
+                            )
+                            .unwrap();
+                        }
+                    },
+                    preview: None,
+                },
+            )
+            .unwrap()
     };
     let draft = plan(config.clone(), None);
     assert_eq!(draft.phase, "awaiting_approval");
@@ -151,17 +159,10 @@ printf '%s\n' '{"type":"message_end","message":{"role":"assistant","content":[{"
                 .emit(EventKind::Rejected)
                 .unwrap();
         }
-        let snapshot = plan_goal_internal(
-            "Update the draft".into(),
-            config.clone(),
-            Some("graph"),
-            None,
-            Some(run_id.clone()),
-            &service,
-            |_| {},
-            |_| {},
-        )
-        .unwrap();
+        let snapshot = fixture_graph("Update the draft".into(), config.clone())
+            .revision(Some(run_id.clone()))
+            .run(&service)
+            .unwrap();
         assert_eq!(snapshot.phase, "awaiting_approval");
         assert!(!snapshot.approved);
         assert!(snapshot.executions.is_empty());
@@ -355,17 +356,7 @@ esac
         post_task_review: false,
         planner_write_tools: true,
     };
-    let snapshot = plan_goal_internal(
-        "test".into(),
-        config,
-        Some("graph"),
-        None,
-        None,
-        &service,
-        |_| {},
-        |_| {},
-    )
-    .unwrap();
+    let snapshot = fixture_graph("test".into(), config).run(&service).unwrap();
     assert_eq!(snapshot.phase, "awaiting_approval");
     assert!(snapshot.executions.is_empty());
     let canonical = repo.canonicalize().unwrap();
@@ -410,7 +401,7 @@ fn planner_failure_persists_history_without_compiling_or_approving_a_run() {
         extension: temp.path().join("unused.ts"),
     });
     let before = service.runtime.lock().unwrap().state.run_id.clone();
-    let result = plan_goal_internal(
+    let result = fixture_graph(
         "Build two modules".into(),
         Config {
             feedback_enabled: false,
@@ -430,14 +421,13 @@ fn planner_failure_persists_history_without_compiling_or_approving_a_run() {
             auto_approve: false,
             role_models: Default::default(),
         },
-        Some("graph"),
-        None,
-        None,
-        &service,
-        |_| {},
-        |_| {},
-    );
-    assert!(result.unwrap_err().0.message.contains("provider unavailable"));
+    )
+    .run(&service);
+    assert!(result
+        .unwrap_err()
+        .0
+        .message
+        .contains("provider unavailable"));
     let runtime = service.runtime.lock().unwrap();
     assert_ne!(runtime.state.run_id, before);
     assert_eq!(runtime.state.phase, "planning_failed");
@@ -517,17 +507,10 @@ fn failed_planner_revision_keeps_graph_and_refreshes_source_for_later_nodes() {
             planning: AtomicBool::new(false),
             extension: temp.path().join("unused.ts"),
         });
-        assert!(plan_goal_internal(
-            "revision".into(),
-            config,
-            Some("graph"),
-            None,
-            Some(run_id.clone()),
-            &service,
-            |_| {},
-            |_| {}
-        )
-        .is_err());
+        assert!(fixture_graph("revision".into(), config)
+            .revision(Some(run_id.clone()))
+            .run(&service)
+            .is_err());
         let mut runtime = service.runtime.lock().unwrap();
         assert_eq!(runtime.state.graph, graph);
         assert_eq!(runtime.state.base, approval);

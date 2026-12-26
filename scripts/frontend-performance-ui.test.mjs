@@ -362,7 +362,7 @@ async function withRenderProbe(check) {
     await page.evaluate(async () => {
       const { plannerApi } = await import("/src/services/backend/planner.ts");
       let attempt = 0;
-      plannerApi.planGoalStream = (_goal, _config, emit, _mode, signal, _images, runId) => {
+      plannerApi.planGoalStream = ({ revisionRunId: runId }, emit, signal) => {
         if (!runId) return new Promise((_, reject) => {
           window.settlePending = failed => failed ? reject(new Error("Request rejected"))
             : emit({ type: "run_started", runId: "accepted" });
@@ -434,7 +434,7 @@ for (const delayed of [false, true]) test(`the first live graph preview still en
     });
     await page.evaluate(async () => {
       const { plannerApi } = await import("/src/services/backend/planner.ts");
-      plannerApi.planGoalStream = (goal, _config, emit) => {
+      plannerApi.planGoalStream = ({ goal }, emit) => {
         emit({ type: "run_started", runId: "new-graph" });
         emit({ type: "graph_preview", graph: { nodes: [{ id: "early", task: "early" }], edges: [] } });
         return new Promise(() => {});

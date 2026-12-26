@@ -68,98 +68,19 @@ pub(crate) struct Observation {
     evidence: String,
 }
 
-impl Snapshot {
-    pub(crate) fn ready_for_review(&self) -> bool {
-        self.phase == "completed"
-            && self.plan_type.as_deref() != Some("serial")
-            && self.approved
-            && !self.paused
-            && !self.stop_requested
-            && !self.activity_facts().has_active_executions()
-            && self.pending_feedback.is_empty()
-            && self.nodes.values().all(|node| node.status == "completed")
-            && self.pending_planner_edit().is_none()
-    }
-
-    // Keep the driver, browser and cold recovery on the same selection.
-    // Never start a model simply because history was opened.
-    pub(crate) fn review_candidate(&self) -> Option<&str> {
-        if !self.ready_for_review() || !self.config.as_ref()?.post_task_review {
-            return None;
-        }
-        let claimed = self
-            .events
-            .iter()
-            .rev()
-            .find_map(|event| match &event.kind {
-                EventKind::SharedWorkspaceReviewRequested { execution_id } => self
-                    .executions
-                    .iter()
-                    .position(|execution| execution.id == *execution_id),
-                _ => None,
-            });
-        self.review_execution(claimed.map_or(0, |index| index + 1))
-    }
-
-    // Use dispatch order, including for parallel workers finishing out of order.
-    pub(crate) fn review_execution(&self, start: usize) -> Option<&str> {
-        self.executions[start..]
-            .iter()
-            .rev()
-            .find(|execution| {
-                execution.status == "completed"
-                    && !self.superseded_execution_ids.contains(&execution.id)
-                    && !self.is_standalone(execution)
-            })
-            .map(|execution| execution.id.as_str())
-    }
-}
-
 impl Acceptance {
-    /// A completed check is a fact about an earlier delivery. Preserve it
-    /// for replay, but never attach it to a later turn on the same Run.
-    pub(crate) fn current(&self, state: &Snapshot, planning_id: &str) -> bool {
-        if state.planning_id.as_deref() != Some(planning_id)
-            || !state
-                .executions
-                .iter()
-                .any(|exec| exec.id == self.execution_id && exec.status == "completed")
-            || (self.status == AcceptanceStatus::Passed
-                && (state.superseded_execution_ids.contains(&self.execution_id)
-                    || self.items.is_empty()
-                    || !self.items.iter().all(|item| {
-                        item.verdict == Some(Verdict::Passed)
-                            && item
-                                .evidence
-                                .as_deref()
-                                .is_some_and(|s| !s.trim().is_empty())
-                    })))
-        {
-            return false;
-        }
-        for event in state.events.iter().rev() {
-            match &event.kind {
-                EventKind::PlannerReviewStarted { planning }
-                | EventKind::PlannerReviewFinished { planning, .. } => {
-                    return planning.planning_id == planning_id
-                        && planning.acceptance.as_ref() == Some(self);
-                }
-                EventKind::Started { .. }
-                | EventKind::MergerStarted { .. }
-                | EventKind::PublicationCompleted { .. }
-                | EventKind::ExecutionBatchStarted { .. }
-                | EventKind::NodeMessaged { .. }
-                | EventKind::Invalidated { .. }
-                | EventKind::ConversationEdited { .. }
-                | EventKind::PlannerConversationEdited { .. }
-                | EventKind::DraftEdited { .. }
-                | EventKind::NodeTaskUpdated { .. }
-                | EventKind::GraphRevised { .. }
-                | EventKind::ManualGraphRevised { .. } => return false,
-                _ => {}
-            }
-        }
-        false
+    /// Never expose an inconsistent historical pass as current evidence.
+    pub(crate) fn complete(&self) -> bool {
+        !self.items.is_empty()
+            && self.items.iter().all(|item| {
+                item.verdict.is_some()
+                    && (self.status != AcceptanceStatus::Passed
+                        || item.verdict == Some(Verdict::Passed))
+                    && item
+                        .evidence
+                        .as_ref()
+                        .is_some_and(|e| !e.trim().is_empty() && e.len() <= 4096)
+            })
     }
 
     pub(crate) fn for_delivery(state: &Snapshot, execution_id: &str) -> Self {
@@ -356,12 +277,7 @@ impl Acceptance {
                     .into(),
             );
         }
-        if self.items.is_empty()
-            || self
-                .items
-                .iter()
-                .any(|item| item.verdict.is_none() || item.evidence.is_none())
-        {
+        if !self.complete() {
             return Err("Planner review did not return evidence for every requirement.".into());
         }
         self.status = if rework {

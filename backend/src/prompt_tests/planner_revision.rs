@@ -66,17 +66,10 @@ printf '%s\n' '{"type":"message_end","message":{"role":"assistant","content":[{"
         planning: AtomicBool::new(false),
         extension: temp.path().join("unused.ts"),
     });
-    let snapshot = plan_goal_internal(
-        "Add a node".into(),
-        config,
-        Some("graph"),
-        None,
-        Some(run_id.clone()),
-        &service,
-        |_| {},
-        |_| {},
-    )
-    .unwrap();
+    let snapshot = fixture_graph("Add a node".into(), config)
+        .revision(Some(run_id.clone()))
+        .run(&service)
+        .unwrap();
     assert_eq!(snapshot.run_id, run_id);
     assert_eq!(snapshot.base, base);
     assert!(snapshot.approved);
@@ -181,17 +174,9 @@ printf '%s\n' '{"type":"message_end","message":{"role":"assistant","content":[{"
         }
     };
 
-    let first = plan_goal_internal(
-        "initial".into(),
-        config.clone(),
-        Some("graph"),
-        None,
-        None,
-        &service,
-        |_| {},
-        |_| {},
-    )
-    .unwrap();
+    let first = fixture_graph("initial".into(), config.clone())
+        .run(&service)
+        .unwrap();
     let run_id = first.run_id.clone();
     let first_planning_id = first.planning_id.clone().unwrap();
     service.runtime.lock().unwrap().approve().unwrap();
@@ -211,17 +196,10 @@ printf '%s\n' '{"type":"message_end","message":{"role":"assistant","content":[{"
 
     // The shared-source turn is complete and its files are visible; a new message
     // must still continue the same conversation and revise the same Run.
-    let revised = plan_goal_internal(
-        "add another workstream".into(),
-        config,
-        Some("graph"),
-        None,
-        Some(run_id.clone()),
-        &service,
-        |_| {},
-        |_| {},
-    )
-    .unwrap();
+    let revised = fixture_graph("add another workstream".into(), config)
+        .revision(Some(run_id.clone()))
+        .run(&service)
+        .unwrap();
     assert_eq!(revised.run_id, run_id);
     assert!(revised.approved);
     assert_eq!(revised.phase, "running");
@@ -345,30 +323,15 @@ printf '%s\n' '{"type":"message_end","message":{"role":"assistant","content":[{"
         planning: AtomicBool::new(false),
         extension: temp.path().join("unused.ts"),
     });
-    let first = plan_goal_internal(
-        "test".into(),
-        config("prov/first"),
-        Some("graph"),
-        None,
-        None,
-        &service,
-        |_| {},
-        |_| {},
-    )
-    .unwrap();
+    let first = fixture_graph("test".into(), config("prov/first"))
+        .run(&service)
+        .unwrap();
     // The user saved a different Planner model in settings after the first
     // plan; the follow-up revision turn must honor the newly saved model.
-    let revised = plan_goal_internal(
-        "add another workstream".into(),
-        config("prov/second"),
-        Some("graph"),
-        None,
-        Some(first.run_id.clone()),
-        &service,
-        |_| {},
-        |_| {},
-    )
-    .unwrap();
+    let revised = fixture_graph("add another workstream".into(), config("prov/second"))
+        .revision(Some(first.run_id.clone()))
+        .run(&service)
+        .unwrap();
     assert_eq!(revised.run_id, first.run_id);
     assert_eq!(
         revised.planning.as_ref().unwrap().roles["planner"].model,
@@ -746,33 +709,18 @@ printf '%s\n' '{"type":"message_end","message":{"role":"assistant","content":[{"
         })
     };
     let first_service = make_service();
-    let first = plan_goal_internal(
-        "initial".into(),
-        config.clone(),
-        Some("graph"),
-        None,
-        None,
-        &first_service,
-        |_| {},
-        |_| {},
-    )
-    .unwrap();
+    let first = fixture_graph("initial".into(), config.clone())
+        .run(&first_service)
+        .unwrap();
     let first_id = first.planning_id.clone().unwrap();
     drop(first_service);
     // Reload from the event store, not a process-local session pointer.
     let service = make_service();
     assert_eq!(service.runtime.lock().unwrap().state.run_id, first.run_id);
-    let second = plan_goal_internal(
-        "revision".into(),
-        config,
-        Some("graph"),
-        None,
-        Some(first.run_id.clone()),
-        &service,
-        |_| {},
-        |_| {},
-    )
-    .unwrap();
+    let second = fixture_graph("revision".into(), config)
+        .revision(Some(first.run_id.clone()))
+        .run(&service)
+        .unwrap();
     assert_ne!(first_id, second.planning_id.clone().unwrap());
     assert_eq!(second.graph.nodes.len(), 2);
     let trace = fs::read_to_string(temp.path().join("session-trace.txt")).unwrap();
@@ -890,17 +838,10 @@ printf '%s\n' '{"type":"message_end","message":{"role":"assistant","content":[{"
         planning: AtomicBool::new(false),
         extension: temp.path().join("unused.ts"),
     });
-    let snapshot = plan_goal_internal(
-        "Update pending".into(),
-        config,
-        Some("graph"),
-        None,
-        Some(run_id.clone()),
-        &service,
-        |_| {},
-        |_| {},
-    )
-    .unwrap();
+    let snapshot = fixture_graph("Update pending".into(), config)
+        .revision(Some(run_id.clone()))
+        .run(&service)
+        .unwrap();
     assert_eq!(snapshot.run_id, run_id);
     assert!(snapshot.approved);
     assert!(!snapshot.paused);

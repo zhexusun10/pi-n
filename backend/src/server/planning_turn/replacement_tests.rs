@@ -121,12 +121,14 @@ fn planner_replacement_survives_unclaimed_and_claimed_restarts() {
             goal: goal.into(),
             literal_slash: false,
             config: config.clone(),
-            mode: "graph",
             images: None,
-            revision_run_id: Some(run.clone()),
-            background_review: false,
-            continue_planning_id: None,
-            edit_sequence: sequence,
+            target: match sequence {
+                Some(sequence) => TurnTarget::Replacement {
+                    run: run.clone(),
+                    sequence,
+                },
+                None => TurnTarget::Revision(run.clone()),
+            },
         };
         let owner = reopen();
         let turn = Lifecycle::acquire(&owner, true).unwrap();

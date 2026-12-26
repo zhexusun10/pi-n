@@ -33,6 +33,7 @@ fn exercise_sse(http10: bool, advertise_events: bool) {
             },
             Some("http://127.0.0.1:1420"),
             advertise_events,
+            "test-epoch",
         )
     });
     let mut socket = TcpStream::connect(address).unwrap();
@@ -64,6 +65,7 @@ fn exercise_sse(http10: bool, advertise_events: bool) {
         "HTTP/1.1 200"
     }));
     assert!(headers.contains("Content-Type: text/event-stream\r\n"));
+    assert!(headers.contains("X-Pi-N-Instance: test-epoch\r\n"));
     assert!(headers.contains("Access-Control-Allow-Origin: http://127.0.0.1:1420\r\n"));
     assert_eq!(headers.contains("Transfer-Encoding: chunked\r\n"), !http10);
     assert_eq!(
@@ -150,6 +152,7 @@ fn completed_sse_allows_http11_connection_reuse() {
             },
             None,
             false,
+            "test-epoch",
         )
         .unwrap();
         server
@@ -243,7 +246,8 @@ cat >/dev/null
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_millis();
-    let token = format!("{}:{time}:{}", api_transport::instance(), Uuid::new_v4());
+    let receipts = receipt_owner(&primary).unwrap();
+    let token = format!("{}:{time}:{}", receipts.epoch(), Uuid::new_v4());
     write!(socket, "POST /api/plan_goal_stream HTTP/1.1\r\nHost: {address}\r\nContent-Type: application/json\r\nX-Pi-N-Operation: {token}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
     let mut reader = BufReader::new(socket);
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -258,6 +262,7 @@ cat >/dev/null
         }
         assert!(headers.starts_with("HTTP/1.1 200"), "{headers}");
         assert!(headers.contains("X-Pi-N-Events: 1\r\n"));
+        assert!(headers.contains(&format!("X-Pi-N-Instance: {}\r\n", receipts.epoch())));
         let mut output = String::new();
         while !output.contains("LIVE_PROBE") {
             let frame = String::from_utf8(read_chunk(&mut reader)).unwrap();
@@ -276,7 +281,7 @@ cat >/dev/null
         assert_eq!(saved.status.as_deref(), Some("running"));
         assert_eq!(started["runId"], saved.run_id.unwrap());
 
-        let pending = api_transport::operation_status(&token);
+        let pending = receipts.status(&token);
         assert_eq!(pending["state"], "pending");
         assert_eq!(pending["pendingRunId"], started["runId"]);
         assert_eq!(pending["pendingPlanningId"], planning_id);

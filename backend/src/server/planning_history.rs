@@ -127,18 +127,11 @@ pub(super) fn recover_plannings(service: &Arc<Service>) -> Result<(), String> {
                     continue;
                 }
             }
-            summary.status = Some("failed".into());
-            if let Some(review) = &mut summary.acceptance {
-                review.status = AcceptanceStatus::Unverified;
-            }
-            summary.error = Some(
-                if request["backgroundReview"].as_bool() == Some(true) {
-                    BACKEND_STOPPED_REVIEW_ERROR
-                } else {
-                    BACKEND_STOPPED_PLANNING_ERROR
-                }
-                .into(),
-            );
+            summary.fail(if request["backgroundReview"].as_bool() == Some(true) {
+                BACKEND_STOPPED_REVIEW_ERROR
+            } else {
+                BACKEND_STOPPED_PLANNING_ERROR
+            });
             // Recover metrics only for an attempt interrupted before its terminal summary.
             if let Ok(config) = argument::<Config>(&request, "config") {
                 summary.roles.clear();
@@ -247,13 +240,7 @@ pub(super) fn recover_plannings(service: &Arc<Service>) -> Result<(), String> {
 }
 
 pub(super) fn is_valid_planning_id(id: &str) -> bool {
-    if id.is_empty() || id.len() > 128 {
-        return false;
-    }
-    id.chars()
-        .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
-        && !id.starts_with('.')
-        && id != ".."
+    PlanningSummary::valid_id(id)
 }
 
 pub(super) fn get_planning(planning_id: String, service: &Arc<Service>) -> ApiResult<PlanningSummary> {

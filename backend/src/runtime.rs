@@ -32,8 +32,6 @@ pub(crate) use preflight::BatchPreflight;
 mod publication;
 mod result;
 mod review;
-pub(crate) use review::ReviewTarget;
-mod scheduler;
 mod slots;
 mod workspaces;
 mod worker;
@@ -44,13 +42,6 @@ pub(crate) use result::perform_result;
 mod feedback_continuation;
 #[path = "workspace_policy.rs"]
 mod workspace_policy;
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum DispatchMode {
-    Normal,
-    DeferPublication,
-    CurrentPrivateBatch,
-}
 
 /// Confirmation is tied to the completed result the user actually reviewed.
 #[derive(Clone, Debug, serde::Deserialize)]
@@ -809,12 +800,7 @@ impl Runtime {
     }
 
     pub(crate) fn result_writer_active(&self) -> bool {
-        Self::result_active(&self.state)
-    }
-
-    fn result_active(state: &Snapshot) -> bool {
-        state.phase == "launching_result"
-            || state.result_execution.as_ref().is_some_and(|e| e.status == "running")
+        self.state.result_writer_active()
     }
 
     pub fn active(&self) -> bool {

@@ -407,17 +407,10 @@ fn continuation(auto: bool, followup_first: bool) {
                 runtime.state.effective_config().unwrap(),
             )
         };
-        plan_goal_internal(
-            "Follow up".into(),
-            config,
-            Some("graph"),
-            None,
-            Some(run_id.clone()),
-            &service,
-            |_| {},
-            |_| {},
-        )
-        .unwrap();
+        fixture_graph("Follow up".into(), config)
+            .revision(Some(run_id.clone()))
+            .run(&service)
+            .unwrap();
         let mut runtime = service.runtime.lock().unwrap();
         let mut reopened = runtime.open_run(&run_id).unwrap();
         assert!(!planner_rework_note_pending(&reopened.state, Some(&run_id)));
@@ -619,17 +612,10 @@ console.log(JSON.stringify({type:'message_end', message:{role:'assistant',conten
                 .config
                 .clone()
                 .unwrap();
-            let revised = plan_goal_internal(
-                "Check".into(),
-                config,
-                Some("graph"),
-                None,
-                Some(completed.run_id.clone()),
-                &service,
-                |_| {},
-                |_| {},
-            )
-            .unwrap();
+            let revised = fixture_graph("Check".into(), config)
+                .revision(Some(completed.run_id.clone()))
+                .run(&service)
+                .unwrap();
             assert_eq!(revised.nodes["first"].status, "completed");
         }
         let observed: serde_json::Value =
@@ -679,7 +665,7 @@ fn post_task_review_waits_for_the_planner_and_respects_a_newer_pause() {
     wait(&service, |_| service.planning.load(Ordering::SeqCst));
     {
         let mut runtime = service.runtime.lock().unwrap();
-        assert!(target.is_current(&runtime));
+        assert!(target.is_current(&runtime.state));
         runtime.pause(true).unwrap();
     }
     drop(guard);
@@ -694,7 +680,10 @@ fn post_task_review_waits_for_the_planner_and_respects_a_newer_pause() {
     )));
     runtime.pause(false).unwrap();
     assert!(runtime.jobs().unwrap().is_empty());
-    assert!(!target.is_current(&runtime), "resuming must replace the old reservation");
+    assert!(
+        !target.is_current(&runtime.state),
+        "resuming must replace the old reservation"
+    );
     assert!(runtime.pending_review().is_some());
 }
 
@@ -713,9 +702,15 @@ fn post_task_review_can_resume_the_gap_between_delivery_and_claim_after_restart(
     };
     let mut runtime = service.runtime.lock().unwrap();
     *runtime = runtime.open_run(&run).unwrap();
-    assert_eq!(runtime.state.event_cursor(), before, "opening must be read-only");
+    assert_eq!(
+        runtime.state.event_cursor(),
+        before,
+        "opening must be read-only"
+    );
     let browser = snapshot_metadata(&runtime.state).unwrap();
-    assert_eq!(browser["reviewPending"], true);
+    assert_eq!(browser["reviewState"]["status"], "pending");
+    assert_eq!(browser["reviewState"]["retry"], "resume");
+    assert_eq!(browser["reviewState"]["blocksCompletion"], true);
     assert_eq!(browser["canResume"], true);
     assert!(runtime.state.can_resume());
     assert!(!temp.path().join("planner-tasks.jsonl").exists());
@@ -730,7 +725,8 @@ fn post_task_review_can_resume_the_gap_between_delivery_and_claim_after_restart(
     assert_eq!(replay.executions[0].id, finished);
     assert_eq!(planner_tasks(&temp).len(), 1);
     let browser = snapshot_metadata(&replay).unwrap();
-    assert!(browser.get("reviewPending").is_none());
+    assert_eq!(browser["reviewState"]["status"], "passed");
+    assert_eq!(browser["reviewState"]["blocksCompletion"], false);
     assert_eq!(browser["canResume"], false);
     assert_eq!(browser["planning"]["acceptance"]["status"], "passed");
     assert!(!RunDecision::Recovery(RecoveryAction::Run).is_current(&replay, before));
@@ -762,7 +758,8 @@ fn post_task_review_interrupted_after_claim_stays_unverified_and_never_auto_retr
     let browser = snapshot_metadata(&stored).unwrap();
     assert_eq!(browser["planning"]["status"], "failed");
     assert_eq!(browser["planning"]["acceptance"]["status"], "unverified");
-    assert!(browser.get("reviewPending").is_none());
+    assert_eq!(browser["reviewState"]["status"], "unverified");
+    assert_eq!(browser["reviewState"]["blocksCompletion"], true);
     assert!(!temp.path().join("planner-tasks.jsonl").exists());
 }
 
@@ -838,18 +835,9 @@ fn aborted_follow_up_revision_is_recorded_in_the_run_conversation() {
         "model": "mock/review", "thinkingLevel": "off", "maxParallel": 2,
         "postTaskReview": false, "autoApprove": true
     })).unwrap();
-    let outcome = plan_goal_internal_with_started(
-        "continue".into(),
-        config,
-        Some("graph"),
-        None,
-        Some(run_id.clone()),
-        &service,
-        false,
-        |_| {},
-        |_| {},
-        |_| {},
-    );
+    let outcome = fixture_graph("continue".into(), config)
+        .revision(Some(run_id.clone()))
+        .run(&service);
     assert!(outcome.is_err(), "the follow-up revision must fail");
     let state = service.runtime.lock().unwrap().state.clone();
     assert_eq!(
@@ -982,12 +970,19 @@ fn post_task_review_approval_survives_repeated_continuation() {
     drive(service.clone());
     wait_for_driver_exit(&service);
     let retry = || {
-        let failed = service.runtime.lock().unwrap().state.planning.clone().unwrap();
+        let failed = service
+            .runtime
+            .lock()
+            .unwrap()
+            .state
+            .planning
+            .clone()
+            .unwrap();
         assert_eq!(failed.status.as_deref(), Some("failed"));
-        plan_goal_internal_with_options(
-            failed.goal.unwrap(), config.clone(), Some("graph"), None, Some(run.clone()),
-            &service, false, Some(&failed.planning_id), |_| {}, |_| {}, |_| {},
-        )
+        fixture_graph(failed.goal.unwrap(), config.clone())
+            .revision(Some(run.clone()))
+            .continuation(Some(&failed.planning_id))
+            .run(&service)
     };
     let failed_id = retry().unwrap_err().1.unwrap().planning_id;
     // A retained draft is copied before PlannerReviewStarted. Recovery must
@@ -1177,19 +1172,11 @@ fn post_task_review_rejects_header_only_history_and_preserves_failure_after_rest
 
     // A real retained user turn still permits an explicit review of this Run.
     fs::write(&session_file, &history).unwrap();
-    let reviewed = plan_goal_internal_with_started(
-        POST_TASK_REVIEW_PROMPT.into(),
-        config,
-        Some("graph"),
-        None,
-        Some(run_id),
-        &service,
-        true,
-        |_| {},
-        |_| {},
-        |_| {},
-    )
-    .unwrap();
+    let reviewed = fixture_graph(POST_TASK_REVIEW_PROMPT.into(), config)
+        .revision(Some(run_id))
+        .review()
+        .run(&service)
+        .unwrap();
     wait_for_driver_exit(&service);
     assert_eq!(
         reviewed.planning.as_ref().unwrap().status.as_deref(),
@@ -1376,16 +1363,7 @@ emit({ type: 'message_end', message: { role: 'assistant', content: [{ type: 'tex
     .unwrap();
     let worker_service = service.clone();
     let worker = thread::spawn(move || {
-        plan_goal_internal(
-            "Draft a topology".into(),
-            config,
-            Some("graph"),
-            None,
-            None,
-            &worker_service,
-            |_| {},
-            |_| {},
-        )
+        fixture_graph("Draft a topology".into(), config).run(&worker_service)
     });
     // The accepted node edit previews while the Planner is still writing.
     let live = wait(&service, |state| {
@@ -1484,16 +1462,7 @@ emit({ type: 'message_end', message: { role: 'assistant', content: [{ type: 'tex
     .unwrap();
     let worker_service = service.clone();
     let worker = thread::spawn(move || {
-        plan_goal_internal(
-            "Draft a topology".into(),
-            config,
-            Some("graph"),
-            None,
-            None,
-            &worker_service,
-            |_| {},
-            |_| {},
-        )
+        fixture_graph("Draft a topology".into(), config).run(&worker_service)
     });
     // Wait for the failed edit_graph turn to start and record planning state.
     let live = wait(&service, |state| state.phase == "planning");

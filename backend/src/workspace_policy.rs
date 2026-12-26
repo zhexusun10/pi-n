@@ -1,33 +1,6 @@
 //! Planner-directed workspace selection and legacy batch isolation.
 use super::*;
-
-// Unannotated graphs predate per-node selection. Keep their original dispatch
-// contract, including the replenishment bound, when replaying or resuming.
-const SHARED_SOURCE_BATCH_LIMIT: usize = 3;
-
-impl Config {
-    pub(crate) fn strict_isolation_enabled(&self) -> bool {
-        self.isolate_parallel_nodes && self.strict_workspace_isolation
-    }
-
-    pub(super) fn isolates_batch(&self, count: usize) -> bool {
-        self.isolate_parallel_nodes
-            && count > 0
-            && (self.strict_workspace_isolation || count > SHARED_SOURCE_BATCH_LIMIT)
-    }
-
-    /// Size the ready group against the full worker limit. Occupied slots
-    /// must not make a large group look small just before the last writer exits.
-    pub(super) fn shared_refill_limit(&self, ready: usize, limit: usize) -> usize {
-        if !self.isolate_parallel_nodes {
-            limit
-        } else if self.isolates_batch(ready.min(limit)) {
-            0
-        } else {
-            limit.min(SHARED_SOURCE_BATCH_LIMIT)
-        }
-    }
-}
+use crate::scheduler::DispatchMode;
 
 impl Runtime {
     pub(crate) fn batch_workspaces(&self) -> bool {

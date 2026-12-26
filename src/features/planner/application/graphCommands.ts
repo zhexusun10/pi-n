@@ -1,0 +1,132 @@
+import { t } from "../../../i18n";
+import { ApiRequestError } from "../../../services/apiErrors";
+import { graphDraft, recoveryTarget } from "../../../services/snapshotOrdering";
+import type { GraphAction, RunControl } from "../../../services/runControls";
+import { dispatchTiming } from "../../../services/turnTiming";
+import type { PlanRouteType, Snapshot } from "../../../types";
+
+import { ownsForegroundRun, type ForegroundOwner as Owner } from "../../conversation/application/foreground";
+
+type Send = (control: RunControl) => Promise<Snapshot>;
+type Control = {
+  owner: Owner;
+  action: GraphAction;
+  repository?: string;
+  startsWork: boolean;
+  send: Send;
+};
+type Mutation = {
+  owner: Owner;
+  action: "save_graph" | "create_graph" | "add_manual_node" | "update_unstarted_node_task";
+  send: Send;
+};
+export type GraphCommand = Control | Mutation;
+export type Approval = Control & { action: "approve"; draftSequence: number };
+export type GraphOutcome = "accepted" | "skipped" | "refused";
+
+/** Each rendered control owns its decision, even when a later render supplies
+ * the dispatcher. Capture only scalars, not the snapshot or its execution log.
+ * An approval dialog retains this very command until confirmation. */
+export function captureGraphCommands(view: Snapshot, route: PlanRouteType, selected: string,
+  generation: number, fallbackRepository: string) {
+  const { runId } = view;
+  const owner = { runId, generation };
+  const repository = view.config?.repository || fallbackRepository;
+  const draft = graphDraft(view);
+  const recovery = recoveryTarget(view);
+  const defaultNode = selected || (route === "serial" ? view.graph.nodes[0]?.id : undefined);
+  const bind = <A extends GraphAction>(action: A, mode: "local" | "check" | "start", send: Send) => ({
+    owner, action, repository: mode === "local" ? undefined : repository, startsWork: mode === "start", send,
+  });
+  const approval: Approval = {
+    ...bind("approve", "start", control => control("approve", draft)), draftSequence: draft.draftSequence,
+  };
+  function prepare(action: Exclude<GraphAction, "approve">, node = defaultNode): Control | undefined {
+    if (!runId) return;
+    switch (action) {
+      case "pause":
+        return bind(action, "local", control => control(action, { runId }));
+      case "reject":
+        return bind(action, "local", control => control(action, draft));
+      case "resume":
+      case "retry_publication":
+        return bind(action, "start", control => control(action, recovery));
+      case "resume_node":
+      case "resolve":
+        if (!node) return;
+        return bind(action, action === "resolve" ? "check" : "start", control => control(action, { ...recovery, node }));
+    }
+  }
+  const pending = !!runId && !view.approved && view.phase === "awaiting_approval";
+  return {
+    owner, prepare,
+    review: pending && route === "graph" && view.planType !== "serial" ? approval : undefined,
+    direct: pending && route === "serial" && view.planType === "serial" ? approval : undefined,
+  };
+}
+
+interface Ports {
+  foregroundGeneration: { readonly current: number };
+  runNavigation: { readonly pendingId: string | null };
+  run(work: () => Promise<boolean>): Promise<boolean>;
+  snapshots: {
+    getView(): Pick<Snapshot, "runId">;
+    isDeleted(runId: string): boolean;
+    indicators: { beginLocalWork(token: symbol, runId: string): void; endLocalWork(token: symbol): void };
+  };
+  requireRepository(repository: string): Promise<void>;
+  control: RunControl;
+  recoverStopped(snapshot: Snapshot): void;
+  applyForegroundSnapshot(snapshot: Snapshot, generation: number): boolean;
+}
+
+/** Recheck ownership at dispatch without refreshing the captured version.
+ * Only the server can tell whether an intervening event supersedes a decision.
+ * Once dispatched, the original generation still owns its durable response. */
+export function createGraphExecutor(ports: Ports) {
+  const { snapshots, run } = ports;
+  const current = (owner: Owner) => ownsForegroundRun(ports, owner);
+
+  async function execute(command: GraphCommand, hooks: {
+    applied?: (snapshot: Snapshot) => void;
+    conflict?: () => void;
+  } = {}): Promise<GraphOutcome> {
+    const { owner, action } = command;
+    if (!current(owner)) return "skipped";
+    const { runId, generation } = owner;
+    const sentAt = performance.now();
+    let skipped = false;
+    const accepted = await run(async () => {
+      const token = "startsWork" in command && command.startsWork ? Symbol(action) : null;
+      if (token) snapshots.indicators.beginLocalWork(token, runId);
+      try {
+        if ("repository" in command && command.repository !== undefined) {
+          try { await ports.requireRepository(command.repository); }
+          catch (error) { if (current(owner)) throw error; }
+        }
+        if (!current(owner)) {
+          skipped = true;
+          return false;
+        }
+        if (action === "approve") dispatchTiming("node", sentAt)(runId);
+        const snapshot = await command.send(ports.control);
+        if (!snapshot?.runId || (action !== "create_graph" && snapshot.runId !== runId)) {
+          throw new Error(t("执行记录与请求不匹配"));
+        }
+        if (snapshots.isDeleted(snapshot.runId)) return false;
+        if (action === "pause") ports.recoverStopped(snapshot);
+        if (!ports.applyForegroundSnapshot(snapshot, generation)) return false;
+        hooks.applied?.(snapshot);
+        return true;
+      } catch (error) {
+        if (error instanceof ApiRequestError && error.status === 409 && current(owner)) hooks.conflict?.();
+        throw error;
+      } finally {
+        if (token) snapshots.indicators.endLocalWork(token);
+      }
+    });
+    if (skipped) return "skipped";
+    return accepted ? "accepted" : "refused";
+  }
+  return { current, execute };
+}

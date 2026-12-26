@@ -42,3 +42,22 @@ export function createForeground(
 
   return { foregroundGeneration, run, retire };
 }
+
+export type ForegroundOwner = Readonly<{ runId: string; generation: number }>;
+
+interface ForegroundView {
+  foregroundGeneration: { readonly current: number };
+  runNavigation: { readonly pendingId: string | null };
+  snapshots: {
+    getView(): { runId: string };
+    isDeleted(runId: string): boolean;
+  };
+}
+
+/** For dispatch only. Once a write has started its receipt still belongs
+ * to its original Run even after navigation selects another conversation. */
+export function ownsForegroundRun(view: ForegroundView, { runId, generation }: ForegroundOwner) {
+  const pending = view.runNavigation.pendingId;
+  return generation === view.foregroundGeneration.current && (pending === null || pending === runId) &&
+    view.snapshots.getView().runId === runId && !view.snapshots.isDeleted(runId);
+}

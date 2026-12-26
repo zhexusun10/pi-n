@@ -5,11 +5,7 @@ impl Runtime {
     pub(super) fn recover_publication(&mut self) -> Result<(), String> {
         if self.state.review_graph.is_some() {
             if let Some(mut planning) = self.state.planning.clone() {
-                planning.status = Some("failed".into());
-                if let Some(review) = &mut planning.acceptance {
-                    review.status = AcceptanceStatus::Unverified;
-                }
-                planning.error = Some("Backend stopped during post-task Planner review. Saved output is preserved; send a follow-up to continue.".into());
+                planning.fail("Backend stopped during post-task Planner review. Saved output is preserved; send a follow-up to continue.");
                 let approval_required = self
                     .state
                     .nodes

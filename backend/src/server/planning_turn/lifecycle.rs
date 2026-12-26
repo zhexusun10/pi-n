@@ -79,7 +79,7 @@ pub(in crate::server) struct Lifecycle {
     pub(super) service: Arc<Service>,
     pub(super) owner: String,
     revision: bool,
-    pub(super) review: Option<crate::runtime::ReviewTarget>,
+    pub(super) review: Option<ReviewTarget>,
     pause_sequence: Option<i64>,
     released: bool,
 }
@@ -205,7 +205,7 @@ impl Lifecycle {
             // Keep the delivery eligible and make Continue the retry boundary.
             // Never overwrite a newer pause or retry a model that already ran.
             if let (Some(target), None, Err((error, None))) = (&self.review, stop, &result) {
-                if target.is_current(&runtime) {
+                if target.is_current(&runtime.state) {
                     if let Err(save) = runtime.emit(EventKind::DispatchPaused {
                         error: format!("Could not start post-task review. {}", error.message),
                     }) {

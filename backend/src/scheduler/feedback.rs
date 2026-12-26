@@ -4,7 +4,7 @@ use crate::compiler::downstream;
 use crate::model::{Edge, Snapshot, MAX_FEEDBACK};
 use std::collections::BTreeSet;
 
-pub(in crate::runtime) fn budget_available(state: &Snapshot, edge: &Edge) -> bool {
+pub(crate) fn budget_available(state: &Snapshot, edge: &Edge) -> bool {
     let limit = state
         .config
         .as_ref()
@@ -21,7 +21,7 @@ pub(in crate::runtime) fn budget_available(state: &Snapshot, edge: &Edge) -> boo
 /// A feedback verdict can only invalidate the target and its dependency
 /// descendants while budget remains. A shared ancestor's other branches
 /// are safe to schedule, and an exhausted edge cannot invalidate anything.
-pub(in crate::runtime) fn scope(state: &Snapshot, source: &str) -> BTreeSet<String> {
+pub(crate) fn scope(state: &Snapshot, source: &str) -> BTreeSet<String> {
     state
         .graph
         .edges
@@ -31,7 +31,7 @@ pub(in crate::runtime) fn scope(state: &Snapshot, source: &str) -> BTreeSet<Stri
         .collect()
 }
 
-pub(in crate::runtime) fn scope_has_running(state: &Snapshot, scope: &BTreeSet<String>) -> bool {
+pub(crate) fn scope_has_running(state: &Snapshot, scope: &BTreeSet<String>) -> bool {
     scope.iter().any(|name| {
         state
             .nodes

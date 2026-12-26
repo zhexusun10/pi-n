@@ -333,17 +333,10 @@ console.log(JSON.stringify({type:'message_end',message:{role:'assistant',content
         auto_approve: false,
         ..fork.config.unwrap()
     };
-    let next = plan_goal_internal(
-        "Plan it".into(),
-        config,
-        Some("graph"),
-        None,
-        Some(fork.run_id.clone()),
-        &service,
-        |_| {},
-        |_| {},
-    )
-    .unwrap();
+    let next = fixture_graph("Plan it".into(), config)
+        .revision(Some(fork.run_id.clone()))
+        .run(&service)
+        .unwrap();
     assert_eq!(next.run_id, fork.run_id);
     assert_eq!(next.phase, "awaiting_approval");
     assert_eq!(next.graph.nodes[0].id, "next");

@@ -2,8 +2,8 @@
 //! workers check disk, capture source and initialize native environments.
 use super::*;
 use crate::environment::{EnvironmentConfig, Environments};
-
-use super::scheduler::dag::{self, invalidates_source_snapshot, Probes, Quote};
+use crate::scheduler::dag::{self, invalidates_source_snapshot, Probes, Quote};
+use crate::scheduler::DispatchMode;
 
 /// Recompute placement, pinned heads, ownership and free slots at admission.
 /// A pause/resume or graph edit must fence the old probe even if the new

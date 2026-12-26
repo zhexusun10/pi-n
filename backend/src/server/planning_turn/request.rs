@@ -1,140 +1,78 @@
-//! Adapt the server entry points to a single normalized Planner request.
+//! Parse transport data once. Routing, preflight and admission use the same
+//! target. Only the driver can construct an automatic review.
 use super::*;
+use crate::api_contract::PlannerRequest;
+use serde_json::Value;
 
-pub(super) struct TurnRequest {
+pub(in crate::server) enum TurnTarget {
+    New {
+        mode: &'static str,
+        draft: Option<String>,
+    },
+    Revision(String),
+    Continue {
+        run: String,
+        planning: String,
+    },
+    Replacement {
+        run: String,
+        sequence: i64,
+    },
+    Review(String),
+}
+
+impl TurnTarget {
+    pub(in crate::server) fn run_id(&self) -> Option<&str> {
+        match self {
+            Self::New { .. } => None,
+            Self::Revision(run)
+            | Self::Review(run)
+            | Self::Continue { run, .. }
+            | Self::Replacement { run, .. } => Some(run),
+        }
+    }
+
+    pub(in crate::server) fn mode(&self) -> &'static str {
+        match self {
+            Self::New { mode, .. } => mode,
+            _ => "graph",
+        }
+    }
+
+    pub(super) fn continuation(&self) -> Option<&str> {
+        if let Self::Continue { planning, .. } = self {
+            Some(planning)
+        } else {
+            None
+        }
+    }
+
+    pub(super) fn edit_sequence(&self) -> Option<i64> {
+        if let Self::Replacement { sequence, .. } = self {
+            Some(*sequence)
+        } else {
+            None
+        }
+    }
+
+    pub(super) fn is_review(&self) -> bool {
+        matches!(self, Self::Review(_))
+    }
+}
+
+pub(in crate::server) struct TurnRequest {
     pub goal: String,
     pub literal_slash: bool,
     pub config: Config,
-    pub mode: &'static str,
     pub images: Option<Vec<ImageAttachment>>,
-    pub revision_run_id: Option<String>,
-    pub background_review: bool,
-    pub continue_planning_id: Option<String>,
-    pub edit_sequence: Option<i64>,
+    pub target: TurnTarget,
 }
 
-pub(super) struct Callbacks<'a> {
+pub(in crate::server) struct Callbacks<'a> {
     pub started: &'a mut dyn FnMut(&str, &str),
     pub route: &'a mut dyn FnMut(&Route),
     pub line: &'a mut dyn FnMut(&str),
     pub preview: Option<GraphPreviewCallback>,
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(in crate::server) fn plan_goal_internal(
-    goal: String,
-    config: Config,
-    mode: Option<&str>,
-    images: Option<Vec<ImageAttachment>>,
-    revision_run_id: Option<String>,
-    service: &Arc<Service>,
-    on_route: impl FnMut(&Route),
-    on_planner_line: impl FnMut(&str),
-) -> PlanningResult {
-    plan_goal_internal_with_started(
-        goal,
-        config,
-        mode,
-        images,
-        revision_run_id,
-        service,
-        false,
-        |_| {},
-        on_route,
-        on_planner_line,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(in crate::server) fn plan_goal_internal_with_started(
-    goal: String,
-    config: Config,
-    mode: Option<&str>,
-    images: Option<Vec<ImageAttachment>>,
-    revision_run_id: Option<String>,
-    service: &Arc<Service>,
-    background_review: bool,
-    on_started: impl FnMut(&str),
-    on_route: impl FnMut(&Route),
-    on_planner_line: impl FnMut(&str),
-) -> PlanningResult {
-    plan_goal_internal_with_options(
-        goal,
-        config,
-        mode,
-        images,
-        revision_run_id,
-        service,
-        background_review,
-        None,
-        on_started,
-        on_route,
-        on_planner_line,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(in crate::server) fn plan_goal_internal_with_options(
-    goal: String,
-    config: Config,
-    mode: Option<&str>,
-    images: Option<Vec<ImageAttachment>>,
-    revision_run_id: Option<String>,
-    service: &Arc<Service>,
-    background_review: bool,
-    continue_planning_id: Option<&str>,
-    on_started: impl FnMut(&str),
-    on_route: impl FnMut(&Route),
-    on_planner_line: impl FnMut(&str),
-) -> PlanningResult {
-    plan_goal_internal_with_preview(
-        goal,
-        false,
-        config,
-        mode,
-        images,
-        revision_run_id,
-        service,
-        background_review,
-        continue_planning_id,
-        None,
-        on_started,
-        on_route,
-        on_planner_line,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(in crate::server) fn plan_goal_internal_with_preview(
-    goal: String,
-    literal_slash: bool,
-    config: Config,
-    mode: Option<&str>,
-    images: Option<Vec<ImageAttachment>>,
-    revision_run_id: Option<String>,
-    service: &Arc<Service>,
-    background_review: bool,
-    continue_planning_id: Option<&str>,
-    on_graph_preview: Option<GraphPreviewCallback>,
-    mut on_started: impl FnMut(&str),
-    on_route: impl FnMut(&Route),
-    on_planner_line: impl FnMut(&str),
-) -> PlanningResult {
-    service.plan_goal_with_admission(
-        goal,
-        literal_slash,
-        config,
-        mode,
-        images,
-        revision_run_id,
-        background_review,
-        continue_planning_id,
-        None,
-        on_graph_preview,
-        |run_id, _| on_started(run_id),
-        on_route,
-        on_planner_line,
-    )
 }
 
 pub(super) fn bounded_config(mut config: Config) -> Config {
@@ -143,82 +81,198 @@ pub(super) fn bounded_config(mut config: Config) -> Config {
     config
 }
 
-impl Service {
-    /// Report the admitted (Run, attempt) before routing or Pi output. During a
-    /// revision the Run snapshot can still describe the preceding attempt.
-    #[allow(clippy::too_many_arguments)]
-    pub(in crate::server) fn plan_goal_with_admission(
-        self: &Arc<Self>,
-        goal: String,
-        literal_slash: bool,
-        config: Config,
-        mode: Option<&str>,
-        images: Option<Vec<ImageAttachment>>,
-        revision_run_id: Option<String>,
-        background_review: bool,
-        continue_planning_id: Option<&str>,
-        edit_sequence: Option<i64>,
-        on_graph_preview: Option<GraphPreviewCallback>,
-        mut on_started: impl FnMut(&str, &str),
-        mut on_route: impl FnMut(&Route),
-        mut on_planner_line: impl FnMut(&str),
-    ) -> PlanningResult {
-        // A continuation resumes the validated retained turn, not a new prompt.
-        if edit_sequence.is_none() && continue_planning_id.is_none()
+impl TryFrom<PlannerRequest> for TurnRequest {
+    type Error = String;
+
+    fn try_from(input: PlannerRequest) -> Result<Self, String> {
+        let PlannerRequest {
+            goal,
+            config,
+            images,
+            mode,
+            revision_run_id,
+            continue_planning_id,
+            extension_draft_id,
+            edit_sequence,
+            literal_slash,
+        } = input;
+        let mode = resolve_plan_mode(mode.as_deref())?;
+        let target = match (
+            revision_run_id,
+            continue_planning_id,
+            edit_sequence,
+            extension_draft_id,
+        ) {
+            (None, None, None, draft) => TurnTarget::New { mode, draft },
+            (Some(run), continuation, edit, None)
+                if mode == "graph" && is_valid_planning_id(&run) =>
+            {
+                match (continuation, edit) {
+                    (Some(planning), None)
+                        if is_valid_planning_id(&planning)
+                            && images.as_ref().is_none_or(Vec::is_empty) =>
+                    {
+                        TurnTarget::Continue { run, planning }
+                    }
+                    (None, Some(sequence)) if sequence > 0 && images.is_none() => {
+                        TurnTarget::Replacement { run, sequence }
+                    }
+                    (None, None) => TurnTarget::Revision(run),
+                    _ => {
+                        return Err(
+                            "Invalid or conflicting Planner continuation, edit or images".into(),
+                        )
+                    }
+                }
+            }
+            _ => {
+                return Err(
+                    "Select exactly one Planner target and use graph mode for revisions".into(),
+                )
+            }
+        };
+        if matches!(target, TurnTarget::New { .. } | TurnTarget::Revision(_))
             && !crate::model::has_message_content(&goal, images.as_deref())
         {
-            return Err(("Enter a goal".into(), None));
+            return Err("Enter a goal".into());
         }
-        let resolved_mode =
-            resolve_plan_mode(mode).map_err(|error| (ApiError::invalid(error), None))?;
-        let config = bounded_config(config);
+        Ok(Self {
+            literal_slash: literal_slash.unwrap_or_default() && goal.starts_with('/'),
+            goal,
+            config: bounded_config(config),
+            images,
+            target,
+        })
+    }
+}
+
+impl TurnRequest {
+    pub(in crate::server) fn decode(body: &Value) -> Result<Self, String> {
+        use serde::{de::value::MapDeserializer, Deserialize};
+        // Projection options belong to the envelope. Deserialize the same
+        // strict DTO that generates the client, without copying image data.
+        let fields = body
+            .as_object()
+            .ok_or("Expected a Planner request")?
+            .iter()
+            .filter(|(key, _)| !matches!(key.as_str(), "compact" | "detail"))
+            .map(|(key, value)| (key.as_str(), value));
+        PlannerRequest::deserialize(MapDeserializer::new(fields))
+            .map_err(|err: serde_json::Error| {
+                // Keep the name of a malformed selector in the diagnostic.
+                for key in ["revisionRunId", "continuePlanningId", "extensionDraftId"] {
+                    if !body[key].is_null() && !body[key].is_string() {
+                        return format!("Invalid {key}: expected a string");
+                    }
+                }
+                format!("Invalid Planner request: {err}")
+            })?
+            .try_into()
+    }
+
+    pub(in crate::server) fn submit(
+        self,
+        service: &Arc<Service>,
+        callbacks: Callbacks<'_>,
+    ) -> PlanningResult {
         #[cfg(feature = "fixture")]
-        if config.engine != "pi" {
+        if self.config.engine != "pi" {
             return Err((
                 "Automatic planning requires the Execution Instance Engine".into(),
                 None,
             ));
         }
-        let request = TurnRequest {
-            literal_slash: literal_slash && goal.starts_with('/'),
-            goal,
-            config,
-            mode: resolved_mode,
-            images,
-            revision_run_id,
-            background_review,
-            continue_planning_id: continue_planning_id.map(str::to_owned),
-            edit_sequence,
-        };
-        run(
-            self,
-            request,
-            Callbacks {
-                started: &mut on_started,
-                route: &mut on_route,
-                line: &mut on_planner_line,
-                preview: on_graph_preview,
-            },
-        )
+        run(service, self, callbacks)
     }
 }
 
-pub(in crate::server) fn plan_goal(
-    goal: String,
-    config: Config,
-    mode: Option<String>,
-    images: Option<Vec<ImageAttachment>>,
-    service: &Arc<Service>,
-) -> ApiResult<Snapshot> {
-    plan_goal_internal(
-        goal,
-        config,
-        mode.as_deref(),
-        images,
-        None,
-        service,
-        |_| {},
-        |_| {},
-    )
-    .map_err(|(error, _)| error)
+pub(in crate::server) fn plan_opening(body: &Value, service: &Arc<Service>) -> ApiResult<Snapshot> {
+    let input = TurnRequest::decode(body).map_err(ApiError::invalid)?;
+    if !matches!(input.target, TurnTarget::New { draft: None, .. }) {
+        return Err(ApiError::invalid(
+            "Use plan_goal_stream for a targeted Planner turn",
+        ));
+    }
+    input
+        .submit(
+            service,
+            Callbacks {
+                started: &mut |_, _| {},
+                route: &mut |_| {},
+                line: &mut |_| {},
+                preview: None,
+            },
+        )
+        .map_err(|(error, _)| error)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn input(selectors: Value) -> Value {
+        let mut wire = json!({
+            "goal":"review", "mode":"graph",
+            "config":{"repository":"project", "model":"mock/model"}
+        });
+        wire.as_object_mut()
+            .unwrap()
+            .extend(selectors.as_object().unwrap().clone());
+        wire
+    }
+
+    #[test]
+    fn planner_target_is_decided_before_routing_or_fallible_preflight() {
+        for (selectors, run, attempt, sequence) in [
+            (json!({}), None, None, None),
+            (json!({"extensionDraftId":"home"}), None, None, None),
+            (json!({"revisionRunId":"r"}), Some("r"), None, None),
+            (
+                json!({"revisionRunId":"r","goal":"","continuePlanningId":"p"}),
+                Some("r"),
+                Some("p"),
+                None,
+            ),
+            (
+                json!({"revisionRunId":"r","goal":"","editSequence":5}),
+                Some("r"),
+                None,
+                Some(5),
+            ),
+        ] {
+            let target = TurnRequest::decode(&input(selectors)).unwrap().target;
+            assert_eq!(target.run_id(), run);
+            assert_eq!(target.continuation(), attempt);
+            assert_eq!(target.edit_sequence(), sequence);
+            assert!(!target.is_review());
+        }
+    }
+
+    #[test]
+    fn planner_targets_can_never_fall_back_to_an_opening_or_conflict() {
+        for selectors in [
+            json!({"mode":"other"}),
+            json!({"revision_run_id":"r"}),
+            json!({"editSequnce":4}),
+            json!({"revisionRunId":""}),
+            json!({"revisionRunId":[]}),
+            json!({"runId":"r"}),
+            json!({"revisionRunId":"r","mode":"serial"}),
+            json!({"continuePlanningId":"p"}),
+            json!({"editSequence":4}),
+            json!({"revisionRunId":"r","editSequence":4,"continuePlanningId":"p"}),
+            json!({"revisionRunId":"r","editSequence":4,"images":[]}),
+            json!({"revisionRunId":"r","editSequence":0}),
+            json!({"revisionRunId":"r","extensionDraftId":"draft"}),
+            json!({"revisionRunId":"r","continuePlanningId":"../p"}),
+            json!({"revisionRunId":"r","backgroundReview":true}),
+            json!({"revisionRunId":"r","continuePlanningId":"p","images":[{"mimeType":"image/png","data":"x"}]}),
+        ] {
+            assert!(
+                TurnRequest::decode(&input(selectors.clone())).is_err(),
+                "{selectors}"
+            );
+        }
+    }
 }

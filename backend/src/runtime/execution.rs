@@ -1,9 +1,10 @@
 //! Runtime execution operations.
 use super::input::InputSource;
 use super::plan::{InputPlan, WorkspacePlan};
-use super::scheduler::batch::{self, DispatchTarget, Placement};
 use super::*;
 use crate::compiler::DependencyIndex;
+use crate::scheduler::batch::{self, DispatchTarget, Placement};
+use crate::scheduler::{self, DispatchMode};
 
 mod admission;
 mod dag;

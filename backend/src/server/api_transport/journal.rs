@@ -35,11 +35,18 @@ impl Evidence {
         }
     }
 
-    fn save(&self, root: &Path, token: &str, now: u64) -> Result<bool, String> {
+    fn save(
+        &self,
+        root: &Path,
+        token: &str,
+        now: u64,
+        target: Option<&str>,
+    ) -> Result<bool, String> {
         let run = match self {
             Self::Admitted { run, .. } => Some(*run),
             Self::Finished { run, .. } => *run,
         }
+        .or_else(|| target.and_then(|id| Uuid::parse_str(id).ok()))
         .map(|id| id.to_string());
         let data = serde_json::to_string(self).map_err(|e| e.to_string())?;
         Store::open_writer(&root.join("events.sqlite"))?.record_receipt(
@@ -93,52 +100,33 @@ impl Evidence {
     }
 }
 
-impl ReceiptGuard {
-    pub(in crate::server) fn for_service(
-        mut self,
-        service: &std::sync::Arc<crate::server::Service>,
-        command: &str,
-    ) -> Self {
-        let root = crate::server::known_service_root(service)
-            .or_else(|| service.runtime.try_lock().ok().map(|rt| rt.root.clone()));
-        // The cleanup operation's own acknowledgement must survive its purge.
-        if !matches!(command, "delete_run" | "delete_workspace" | "clear_history") {
-            if let Ok(mut receipts) = RECEIPTS.get_or_init(Default::default).lock() {
-                if let Some(receipt) = receipts.entries.get_mut(&self.token) {
-                    receipt.root = root.clone();
-                }
-            }
+fn persist(root: &Path, token: &str, evidence: Evidence, target: Option<&str>) -> bool {
+    match evidence.save(root, token, now_ms(), target) {
+        // A Run tombstone also invalidates a response whose Run ID
+        // first became known after the deletion (e.g. save_graph).
+        Ok(retained) => retained,
+        Err(err) => {
+            // A journal failure cannot undo an already dispatched write.
+            eprintln!("Could not save operation receipt: {err}");
+            true
         }
-        // Keystrokes and terminal dimensions have no surviving consumer.
-        if !matches!(command, "terminal_write" | "terminal_resize") {
-            self.root = root;
-        }
-        self
     }
+}
 
-    fn persist(&self, evidence: Evidence) -> bool {
-        let Some(root) = &self.root else { return true };
-        match evidence.save(root, &self.token, now_ms()) {
-            // A Run tombstone also invalidates a response whose Run ID
-            // first became known after the deletion (e.g. save_graph).
-            Ok(retained) => retained,
-            Err(err) => {
-                // A journal failure cannot undo an already dispatched write.
-                eprintln!("Could not save operation receipt: {err}");
-                true
-            }
-        }
-    }
+pub(super) fn admit(root: &Path, token: &str, run: &str, planning: &str) -> bool {
+    let (Ok(run), Ok(planning)) = (Uuid::parse_str(run), Uuid::parse_str(planning)) else {
+        return true;
+    };
+    persist(root, token, Evidence::Admitted { run, planning }, None)
+}
 
-    pub(super) fn persist_admission(&self, run: &str, planning: &str) {
-        if let (Ok(run), Ok(planning)) = (Uuid::parse_str(run), Uuid::parse_str(planning)) {
-            self.persist(Evidence::Admitted { run, planning });
-        }
-    }
-
-    pub(super) fn persist_result(&self, outcome: &OperationOutcome) -> bool {
-        self.root.is_none() || self.persist(Evidence::finished(outcome.clone()))
-    }
+pub(super) fn finish(
+    root: &Path,
+    token: &str,
+    outcome: &OperationOutcome,
+    target: Option<&str>,
+) -> bool {
+    persist(root, token, Evidence::finished(outcome.clone()), target)
 }
 
 pub(super) fn lookup(root: &Path, token: &str, now: u64) -> Option<Value> {
@@ -164,7 +152,7 @@ mod tests {
         let planning = Uuid::new_v4();
         let now = now_ms();
         Evidence::Admitted { run, planning }
-            .save(root, &token, now)
+            .save(root, &token, now, None)
             .unwrap();
         let status = lookup(root, &token, now).unwrap();
         assert_eq!(status["state"], "interrupted");
@@ -175,7 +163,7 @@ mod tests {
             error_response(ApiError::conflict("secret diagnostic"), "secret request");
         error["summary"] = json!({"runId": run, "planningId": planning, "prompt": "secret"});
         Evidence::finished(compact_outcome(status, &error))
-            .save(root, &token, now + 10)
+            .save(root, &token, now + 10, None)
             .unwrap();
         assert!(!store
             .read_receipt(&token, now + 11)
@@ -188,7 +176,13 @@ mod tests {
         assert_eq!(completed["outcome"]["planningId"], planning.to_string());
         assert_eq!(lookup(root, &token, now + RETENTION_MS + 10), None);
         assert!(matches!(
-            begin(&token, "save_graph", &json!({}), 1, "again"),
+            ReceiptOwner::new(root.to_owned()).begin(
+                &token,
+                crate::server::commands::lookup("save_graph").unwrap(),
+                &json!({}),
+                1,
+                "again"
+            ),
             Begin::Reply(_, _)
         ));
     }

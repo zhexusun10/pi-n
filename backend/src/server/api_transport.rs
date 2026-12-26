@@ -1,6 +1,9 @@
 //! Full HTTP responses live in memory. Only compact evidence survives a restart.
 //! Tokens include this backend's epoch: a restart can never re-execute an old token.
 mod journal;
+mod owner;
+pub(super) use owner::{Begin, ReceiptOwner};
+use super::commands::ReceiptPolicy;
 use crate::api_contract::{
     ApiError, ApiErrorInfo, ErrorCode, OperationOutcome, OperationProjection, OperationResponse,
     OperationState, OperationStatus,
@@ -9,7 +12,7 @@ use serde_json::{json, Value};
 use sha1_checked::{Digest, Sha1};
 use std::{
     collections::HashMap,
-    sync::{Mutex, OnceLock},
+    sync::OnceLock,
     time::{SystemTime, UNIX_EPOCH},
 };
 use uuid::Uuid;
@@ -17,8 +20,8 @@ use uuid::Uuid;
 const RETENTION_MS: u64 = 15 * 60 * 1000;
 const MAX_RECEIPTS: usize = 4096;
 const MAX_RESULT_BYTES: usize = 8 * 1024 * 1024;
+// Ambient hook leases belong to the process. HTTP epochs belong to a Run registry.
 static INSTANCE: OnceLock<String> = OnceLock::new();
-static RECEIPTS: OnceLock<Mutex<Receipts>> = OnceLock::new();
 pub(super) fn instance() -> &'static str {
     INSTANCE.get_or_init(|| Uuid::new_v4().to_string())
 }
@@ -49,7 +52,7 @@ fn error(code: ErrorCode, message: &str, request_id: &str) -> (u16, Value) {
 
 struct Receipt {
     fingerprint: Vec<u8>,
-    root: Option<std::path::PathBuf>,
+    policy: ReceiptPolicy,
     run: Option<String>,
     created: u64,
     cached_bytes: usize,
@@ -137,146 +140,6 @@ fn parse_token(token: &str) -> Option<(&str, u64)> {
     Some((epoch, timestamp))
 }
 
-fn token_time(token: &str) -> Option<u64> {
-    let (epoch, time) = parse_token(token)?;
-    (epoch == instance()).then_some(time)
-}
-
-pub(super) enum Begin {
-    New(ReceiptGuard),
-    Reply(u16, Value),
-}
-pub(super) struct ReceiptGuard {
-    token: String,
-    finished: bool,
-    root: Option<std::path::PathBuf>,
-}
-impl ReceiptGuard {
-    // Publish only an admitted identity (never a provisional request field).
-    // A connection lost before run_started can then follow the same live log.
-    pub(super) fn planner_started(&self, run_id: &str, planning_id: &str) {
-        if let Ok(mut receipts) = RECEIPTS.get_or_init(Default::default).lock() {
-            if let Some(Receipt {
-                state: ReceiptState::Pending(attempt),
-                run, ..
-            }) = receipts.entries.get_mut(&self.token)
-            {
-                if attempt.is_some() { return; }
-                *run = Some(run_id.to_owned());
-                *attempt = Some((run_id.to_owned(), planning_id.to_owned()));
-                drop(receipts);
-                self.persist_admission(run_id, planning_id);
-            }
-        }
-    }
-
-    /// Routing failed before dispatch. Keep the fingerprint, but allow one
-    /// later, identical request to claim this token again.
-    pub(super) fn not_dispatched(mut self) {
-        if let Ok(mut receipts) = RECEIPTS.get_or_init(Default::default).lock() {
-            if let Some(receipt) = receipts.entries.get_mut(&self.token) {
-                if matches!(receipt.state, ReceiptState::Pending(_)) {
-                    receipt.state = ReceiptState::NotDispatched;
-                }
-            }
-        }
-        self.finished = true;
-    }
-
-    pub(super) fn finish(self, status: u16, body: &Value) {
-        let bytes = body.to_string().len();
-        self.finish_with_size(status, body, bytes);
-    }
-
-    pub(super) fn finish_with_size(mut self, status: u16, body: &Value, bytes: usize) {
-        // Bind the result before releasing the mutex for I/O. A deletion
-        // during that write retires this token and wins over a late finish.
-        let mut outcome = compact_outcome(status, body);
-        let mut bound_error = None;
-        if let Ok(mut receipts) = RECEIPTS.get_or_init(Default::default).lock() {
-            let Some(receipt) = receipts.entries.get_mut(&self.token) else { return };
-            let ReceiptState::Pending(attempt) = &receipt.state else { return };
-            if let Some((run, planning)) = attempt {
-                // A failed response projection may have lost both IDs.
-                outcome.run_id = Some(run.clone());
-                outcome.planning_id = Some(planning.clone());
-                if status >= 400 && body["summary"].is_null() {
-                    let mut error = body.clone();
-                    error["runId"] = json!(run);
-                    error["planningId"] = json!(planning);
-                    bound_error = Some(error);
-                }
-            }
-            if let Some(id) = &outcome.run_id {
-                receipt.run = Some(id.clone());
-            }
-        }
-        if self.persist_result(&outcome) {
-            if let Ok(mut receipts) = RECEIPTS.get_or_init(Default::default).lock() {
-                let (body, bytes) = bound_error.as_ref().map_or((body, bytes), |v| (v, v.to_string().len()));
-                receipts.finish_with_outcome(&self.token, outcome, body, bytes, now_ms());
-            }
-            self.finished = true;
-        }
-    }
-}
-impl Drop for ReceiptGuard {
-    fn drop(&mut self) {
-        if !self.finished {
-            if let Ok(mut receipts) = RECEIPTS.get_or_init(Default::default).lock() {
-                if let Some(receipt) = receipts.entries.get_mut(&self.token) {
-                    receipt.state = ReceiptState::Unknown;
-                }
-            }
-        }
-    }
-}
-
-pub(super) fn begin(
-    token: &str,
-    command: &str,
-    body: &Value,
-    port: u16,
-    request_id: &str,
-) -> Begin {
-    let now = now_ms();
-    let Some(created) = token_time(token).filter(|time| {
-        *time <= now.saturating_add(60_000) && now.saturating_sub(*time) < RETENTION_MS
-    }) else {
-        let (status, body) = error(ErrorCode::OperationOutcomeUnknown, "Operation belongs to a restarted backend or has expired; inspect current state before retrying", request_id);
-        return Begin::Reply(status, body);
-    };
-    let mut hash = Sha1::new();
-    hash.update(port.to_be_bytes());
-    hash.update(command.as_bytes());
-    hash.update([0]);
-    hash.update(serde_json::to_vec(body).unwrap_or_default());
-    let fingerprint = hash.try_finalize();
-    if fingerprint.has_collision() {
-        let (status, body) = error(
-            ErrorCode::InvalidRequest,
-            "Invalid operation fingerprint",
-            request_id,
-        );
-        return Begin::Reply(status, body);
-    }
-    let fingerprint = fingerprint.hash();
-    let mut receipts = RECEIPTS
-        .get_or_init(Default::default)
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    match receipts.reserve(token, &fingerprint, created, now, request_id) {
-        Ok(()) => {
-            if let Some(receipt) = receipts.entries.get_mut(token) {
-                receipt.run = body["runId"].as_str().or_else(|| body["revisionRunId"].as_str())
-                    .filter(|id| !id.is_empty() && id.len() <= 128).map(str::to_owned);
-            }
-            Begin::New(ReceiptGuard { token: token.into(), finished: false, root: None })
-        }
-        Err((status, body)) => Begin::Reply(status, body),
-    }
-}
-
 impl Receipts {
     fn reserve(
         &mut self,
@@ -357,7 +220,7 @@ impl Receipts {
             token.into(),
             Receipt {
                 fingerprint: fingerprint.to_vec(),
-                root: None,
+                policy: ReceiptPolicy::Journal,
                 run: None,
                 created,
                 cached_bytes: 0,
@@ -422,42 +285,6 @@ impl Receipts {
     }
 }
 
-/// Drop response data without making any forgotten write dispatchable.
-pub(super) fn forget_runs(root: &std::path::Path, runs: Option<&[String]>) {
-    let Some(cache) = RECEIPTS.get() else { return };
-    let mut receipts = cache.lock().unwrap_or_else(|e| e.into_inner());
-    let runs = runs.map(|ids| ids.iter().collect::<std::collections::HashSet<_>>());
-    let mut released = 0;
-    for receipt in receipts.entries.values_mut() {
-        if receipt.root.as_deref() != Some(root) { continue; }
-        if let Some(ids) = &runs {
-            if !receipt.run.as_ref().is_some_and(|id| ids.contains(id)) { continue; }
-        }
-        released += std::mem::take(&mut receipt.cached_bytes);
-        receipt.state = ReceiptState::Unknown;
-    }
-    receipts.result_bytes -= released;
-}
-
-pub(super) fn status_for_service(service: &std::sync::Arc<super::Service>, token: &str) -> Value {
-    if parse_token(token).is_some_and(|(epoch, _)| epoch != instance()) {
-        if let Some(status) = super::service_data_root(service).ok()
-            .and_then(|root| journal::lookup(&root, token, now_ms()))
-        {
-            return status;
-        }
-    }
-    operation_status(token)
-}
-
-pub(super) fn operation_status(token: &str) -> Value {
-    let receipts = RECEIPTS
-        .get_or_init(Default::default)
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    operation_status_at(&receipts, token, now_ms())
-}
-
 fn operation_status_at(receipts: &Receipts, token: &str, now: u64) -> Value {
     let mut pending_attempt = None;
     let (state, response, outcome) = match receipts
@@ -496,6 +323,11 @@ fn operation_status_at(receipts: &Receipts, token: &str, now: u64) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn command(name: &str) -> &'static crate::server::commands::Command {
+        crate::server::commands::lookup(name).unwrap()
+    }
+
     #[test]
     fn api_contract_error_codes_are_independent_of_display_text() {
         use crate::model::{ExecutionFailure, FailureKind};
@@ -640,21 +472,21 @@ mod tests {
 
     #[test]
     fn planner_receipt_advertises_only_the_admitted_pending_run_and_attempt() {
-        let id = token();
+        let (_dir, owner, id) = fixture();
         let body = json!({"revisionRunId":"run", "continuePlanningId":"previous"});
-        let Begin::New(guard) = begin(&id, "plan_goal_stream", &body, 1421, "first") else { panic!() };
-        let reserved = operation_status(&id);
+        let Begin::New(mut guard) = owner.begin(&id, command("plan_goal_stream"), &body, 1421, "first") else { panic!() };
+        let reserved = owner.status(&id);
         assert!(reserved.get("pendingRunId").is_none());
         assert!(reserved.get("pendingPlanningId").is_none());
 
         guard.planner_started("run", "admitted");
         guard.planner_started("run", "later");
-        let pending = operation_status(&id);
+        let pending = owner.status(&id);
         assert_eq!(pending["pendingRunId"], "run");
         assert_eq!(pending["pendingPlanningId"], "admitted");
 
         guard.finish(200, &json!({"result":true}));
-        let completed = operation_status(&id);
+        let completed = owner.status(&id);
         assert!(completed.get("pendingRunId").is_none());
         assert!(completed.get("pendingPlanningId").is_none());
     }
@@ -788,37 +620,64 @@ mod tests {
         assert_eq!(receipts.entries.len(), MAX_RECEIPTS);
     }
 
-    fn token() -> String {
-        format!("{}:{}:{}", instance(), now_ms(), Uuid::new_v4())
+    fn fixture() -> (tempfile::TempDir, std::sync::Arc<ReceiptOwner>, String) {
+        let dir = tempfile::tempdir().unwrap();
+        crate::store::Store::open(&dir.path().join("events.sqlite")).unwrap();
+        let owner = ReceiptOwner::new(dir.path().to_owned());
+        let token = format!("{}:{}:{}", owner.epoch(), now_ms(), Uuid::new_v4());
+        (dir, owner, token)
     }
     #[test]
+    fn response_budgets_and_purges_are_independent_between_owners() {
+        let (_first, full, _) = fixture();
+        let (_second, other, _) = fixture();
+        let bytes = 1024 * 1024;
+        let store = |owner: &std::sync::Arc<ReceiptOwner>| {
+            let token = format!("{}:{}:{}", owner.epoch(), now_ms(), Uuid::new_v4());
+            let Begin::New(guard) = owner.begin(&token, command("terminal_write"), &json!({}), 1421, "store") else { panic!() };
+            guard.finish_with_size(200, &json!({"result":true}), bytes);
+            token
+        };
+        for _ in 0..MAX_RESULT_BYTES / bytes {
+            assert_eq!(full.status(&store(&full))["response"]["status"], 200);
+        }
+        let overflow = store(&full);
+        assert!(full.status(&overflow)["response"].is_null());
+        let untouched = store(&other);
+        full.forget_runs(None, || Ok(())).unwrap();
+        assert_eq!(full.status(&overflow)["state"], "unknown");
+        assert_eq!(other.status(&untouched)["response"]["status"], 200);
+        assert_eq!(full.status(&store(&full))["response"]["status"], 200);
+    }
+
+    #[test]
     fn receipts_deduplicate_pending_and_completed_writes_and_reject_changed_payloads() {
-        let token = token();
+        let (_dir, owner, token) = fixture();
         let body = json!({"action":"approve"});
-        let Begin::New(guard) = begin(&token, "control", &body, 1421, "first") else {
+        let Begin::New(guard) = owner.begin(&token, command("control"), &body, 1421, "first") else {
             panic!()
         };
-        assert_eq!(operation_status(&token)["state"], "pending");
+        assert_eq!(owner.status(&token)["state"], "pending");
         assert!(matches!(
-            begin(&token, "control", &body, 1421, "second"),
+            owner.begin(&token, command("control"), &body, 1421, "second"),
             Begin::Reply(409, _)
         ));
         guard.finish(200, &json!({"result":{"runId":"run"}}));
         assert!(matches!(
-            begin(&token, "control", &body, 1421, "third"),
+            owner.begin(&token, command("control"), &body, 1421, "third"),
             Begin::Reply(200, _)
         ));
         assert!(matches!(
-            begin(&token, "control", &json!({"action":"stop"}), 1421, "fourth"),
+            owner.begin(&token, command("control"), &json!({"action":"stop"}), 1421, "fourth"),
             Begin::Reply(409, _)
         ));
-        assert_eq!(operation_status(&token)["state"], "completed");
+        assert_eq!(owner.status(&token)["state"], "completed");
     }
     #[test]
     fn run_lookup_retry_can_be_claimed_once_and_never_reopens_a_dispatched_write() {
-        let token = token();
+        let (_dir, owner, token) = fixture();
         let body = json!({"action":"pause"});
-        let attempt = || begin(&token, "control", &body, 1421, "request");
+        let attempt = || owner.begin(&token, command("control"), &body, 1421, "request");
         let Begin::New(first) = attempt() else {
             panic!()
         };
@@ -834,26 +693,26 @@ mod tests {
         let (status, busy) = error_response(ApiError::lookup_busy(), "request");
         retry.finish(status, &busy);
         assert!(matches!(attempt(), Begin::Reply(503, info) if info == busy));
-        assert_eq!(operation_status(&token)["state"], "completed");
+        assert_eq!(owner.status(&token)["state"], "completed");
     }
     #[test]
     fn receipts_never_repeat_unknown_expired_or_restarted_operations() {
-        let token = token();
-        let Begin::New(guard) = begin(&token, "save_graph", &json!({}), 1421, "first") else {
+        let (_dir, owner, token) = fixture();
+        let Begin::New(guard) = owner.begin(&token, command("save_graph"), &json!({}), 1421, "first") else {
             panic!()
         };
         drop(guard);
-        assert_eq!(operation_status(&token)["state"], "unknown");
+        assert_eq!(owner.status(&token)["state"], "unknown");
         assert!(matches!(
-            begin(&token, "save_graph", &json!({}), 1421, "again"),
+            owner.begin(&token, command("save_graph"), &json!({}), 1421, "again"),
             Begin::Reply(409, _)
         ));
         for stale in [
-            format!("{}:0:{}", instance(), Uuid::new_v4()),
+            format!("{}:0:{}", owner.epoch(), Uuid::new_v4()),
             format!("{}:{}:{}", Uuid::new_v4(), now_ms(), Uuid::new_v4()),
         ] {
             assert!(matches!(
-                begin(&stale, "save_graph", &json!({}), 1421, "stale"),
+                owner.begin(&stale, command("save_graph"), &json!({}), 1421, "stale"),
                 Begin::Reply(409, _)
             ));
         }

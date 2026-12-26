@@ -19,6 +19,7 @@ struct RunRegistry {
     app: Weak<AppContext>,
     construction: Arc<RwLock<()>>,
     history: Arc<super::run_queries::HistoryCache>,
+    receipts: Arc<super::api_transport::ReceiptOwner>,
     owners: Mutex<HashMap<String, Weak<Service>>>,
     reservations: KeyedGates<String>,
     // The primary binding alone owns this queue. Children cannot pin their
@@ -321,6 +322,7 @@ fn lookup_context(primary: &Arc<Service>) -> Result<Arc<RunRegistry>, String> {
                 primary: Arc::downgrade(primary),
                 construction: Default::default(),
                 history: Default::default(),
+                receipts: super::api_transport::ReceiptOwner::new(runtime.root.clone()),
                 owners: Default::default(),
                 reservations: Default::default(),
                 hot: Arc::downgrade(&hot),
@@ -338,6 +340,12 @@ fn lookup_context(primary: &Arc<Service>) -> Result<Arc<RunRegistry>, String> {
 
 pub(super) fn register_primary(service: &Arc<Service>) -> Result<(), String> {
     lookup_context(service).map(|_| ())
+}
+
+/// The primary is registered before HTTP starts. Every child inherits its
+/// registry, so operation lookup never needs to wait for a busy Run.
+pub(super) fn receipt_owner(service: &Arc<Service>) -> ApiResult<Arc<super::api_transport::ReceiptOwner>> {
+    Ok(lookup_context(service)?.receipts.clone())
 }
 
 pub(super) fn app_context(service: &Arc<Service>) -> ApiResult<Arc<AppContext>> {

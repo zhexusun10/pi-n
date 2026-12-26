@@ -77,17 +77,10 @@ printf '%s\n' '{"type":"message_end","message":{"role":"assistant","content":[{"
         planning: AtomicBool::new(false),
         extension: temp.path().join("unused.ts"),
     });
-    let snapshot = plan_goal_internal(
-        "Add a node while jobs run".into(),
-        config,
-        Some("graph"),
-        None,
-        Some(run_id),
-        &service,
-        |_| {},
-        |_| {},
-    )
-    .unwrap();
+    let snapshot = fixture_graph("Add a node while jobs run".into(), config)
+        .revision(Some(run_id))
+        .run(&service)
+        .unwrap();
     assert!(!snapshot.paused);
     assert_eq!(snapshot.nodes["change"].status, "running");
     assert_eq!(snapshot.nodes["other"].status, "running");
@@ -158,18 +151,8 @@ printf '%s\n' '{{"type":"message_end","message":{{"role":"assistant","content":[
                 extension: temp.path().join("unused.ts"),
             });
             let worker_service = service.clone();
-            let worker = thread::spawn(move || {
-                plan_goal_internal(
-                    "test".into(),
-                    config,
-                    Some("graph"),
-                    None,
-                    None,
-                    &worker_service,
-                    |_| {},
-                    |_| {},
-                )
-            });
+            let worker =
+                thread::spawn(move || fixture_graph("test".into(), config).run(&worker_service));
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(25);
             while !started.exists() && std::time::Instant::now() < deadline {
                 thread::sleep(std::time::Duration::from_millis(20));
@@ -266,16 +249,7 @@ printf '%s\n' '{{"type":"message_end","message":{{"role":"assistant","content":[
         };
         let service = service_for_run(&primary, &Uuid::new_v4().to_string(), true).unwrap();
         workers.push(thread::spawn(move || {
-            plan_goal_internal(
-                "test".into(),
-                config,
-                Some("graph"),
-                None,
-                None,
-                &service,
-                |_| {},
-                |_| {},
-            )
+            fixture_graph("test".into(), config).run(&service)
         }));
         markers.push((started, release));
     }
@@ -344,16 +318,7 @@ printf '%s\n' '{{"type":"message_end","message":{{"role":"assistant","content":[
         };
         let service = service_for_run(&primary, &Uuid::new_v4().to_string(), true).unwrap();
         workers.push(thread::spawn(move || {
-            plan_goal_internal(
-                "test".into(),
-                config,
-                Some("graph"),
-                None,
-                None,
-                &service,
-                |_| {},
-                |_| {},
-            )
+            fixture_graph("test".into(), config).run(&service)
         }));
         markers.push((started, release));
     }

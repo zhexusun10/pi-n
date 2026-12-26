@@ -1,4 +1,6 @@
 use super::*;
+#[cfg(feature = "fixture")]
+use crate::scheduler::DispatchMode;
 
 #[cfg(feature = "fixture")]
 #[path = "workspace_policy_tests/planner_workspaces.rs"]

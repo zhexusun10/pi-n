@@ -4,7 +4,7 @@ use super::{prioritize, Config, Decision, DispatchMode, Node, NodeState, Snapsho
 use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(in crate::runtime) enum Path {
+pub(crate) enum Path {
     Wait,
     Dag,
     Recorded {
@@ -13,7 +13,7 @@ pub(in crate::runtime) enum Path {
     },
 }
 
-pub(in crate::runtime) fn route(
+pub(crate) fn route(
     state: &Snapshot,
     mode: DispatchMode,
     serial: bool,
@@ -43,12 +43,12 @@ pub(in crate::runtime) fn route(
     }
 }
 
-pub(in crate::runtime) fn publishing(state: &Snapshot) -> bool {
+pub(crate) fn publishing(state: &Snapshot) -> bool {
     matches!(state.phase.as_str(), "publishing" | "merging")
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(in crate::runtime) enum DispatchTarget {
+pub(crate) enum DispatchTarget {
     Serial,
     SharedSource,
     Private,
@@ -56,7 +56,7 @@ pub(in crate::runtime) enum DispatchTarget {
 
 /// A historical group has a single binding. A DAG has one binding per
 /// candidate, including each lower-ranked alternative in the disk quote.
-pub(in crate::runtime) enum Placement {
+pub(crate) enum Placement {
     Recorded(DispatchTarget),
     Dag(BTreeSet<String>),
 }
@@ -101,7 +101,7 @@ pub(super) fn pending_inputs<'a>(
         .filter(|(_, head)| state.needs_writeback(head))
 }
 
-pub(in crate::runtime) fn admission_heads(
+pub(crate) fn admission_heads(
     state: &Snapshot,
     parents: &[String],
     node: &str,
@@ -130,7 +130,7 @@ pub(in crate::runtime) fn admission_heads(
     Ok(heads)
 }
 
-pub(in crate::runtime) struct Window {
+pub(crate) struct Window {
     pub ready: Vec<Node>,
     pub alternatives: Vec<Node>,
     pub slots: usize,
@@ -164,7 +164,7 @@ impl Window {
     }
 }
 
-pub(in crate::runtime) fn ordinary(node: &NodeState) -> bool {
+pub(crate) fn ordinary(node: &NodeState) -> bool {
     node.status == "waiting"
         && !node.continuation
         && !node.human_instruction
@@ -175,7 +175,7 @@ pub(in crate::runtime) fn ordinary(node: &NodeState) -> bool {
 /// Placement and ownership facts are collected outside this module. In
 /// particular, recognizing a retained retry can require resolving a directory.
 #[derive(Default)]
-pub(in crate::runtime) struct Recorded {
+pub(crate) struct Recorded {
     pub retained: BTreeSet<String>,
     pub source_recovery: BTreeSet<String>,
     pub during_publication: BTreeSet<String>,
@@ -264,13 +264,13 @@ impl Recorded {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-pub(in crate::runtime) enum Completion {
+pub(crate) enum Completion {
     Wait,
     CheckDelivery,
     Settle,
 }
 
-pub(in crate::runtime) fn recorded_completion(
+pub(crate) fn recorded_completion(
     state: &Snapshot,
     mode: DispatchMode,
     active: bool,

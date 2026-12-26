@@ -6,12 +6,21 @@ import type { PlannerStreamState } from "./plannerStream";
 import { workspaceKey } from "./workspaceConversations";
 import { deduceRouteType } from "./executionRoute";
 
-// Legacy private turns may depend on unpublished files. They can only be
-// followed by a new source message, not retried as an empty continuation.
-export function canContinuePlanner(summary: PlanningSummary | null | undefined, runId: string): summary is PlanningSummary {
-  return !!runId && summary?.runId === runId && !!summary.planningId && summary.status === "failed" &&
-    summary.planType === "graph" && !summary.workspaceExecutionId &&
-    (!summary.worktree || !summary.repository || workspaceKey(summary.worktree) === workspaceKey(summary.repository));
+/** The same projection supplies the visible action and the attempt it
+ * targets. A stale local failure cannot authorize or hide a newer retry. */
+export function plannerContinuation(snapshot: Snapshot, failed?: PlanningSummary | null): PlanningSummary | undefined {
+  const { runId, canContinuePlanner: eligible } = snapshot;
+  if (eligible !== undefined) {
+    const turn = snapshot.planning;
+    return eligible && turn && turn.runId === runId && !!turn.planningId ? turn : undefined;
+  }
+  // Old offline snapshots predate server eligibility. Never resume an
+  // attempt that may depend on unpublished files in a private workspace.
+  const previous = failed ?? snapshot.planning;
+  return runId && previous?.runId === runId && previous.planningId && previous.status === "failed" &&
+    previous.planType === "graph" && !previous.workspaceExecutionId &&
+    (!previous.worktree || !previous.repository || workspaceKey(previous.worktree) === workspaceKey(previous.repository))
+    ? previous : undefined;
 }
 
 export function isPlannerStop(error: string): boolean {

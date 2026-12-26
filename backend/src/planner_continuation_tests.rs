@@ -107,19 +107,12 @@ console.log(JSON.stringify({type:'message_end',message:{role:'assistant',content
             .unwrap();
         runtime.state.run_id.clone()
     };
-    let failed = plan_goal_internal(
-        "revise".into(),
-        config.clone(),
-        Some("graph"),
-        None,
-        Some(run_id.clone()),
-        &current,
-        |_| {},
-        |_| {},
-    )
-    .unwrap_err()
-    .1
-    .unwrap();
+    let failed = fixture_graph("revise".into(), config.clone())
+        .revision(Some(run_id.clone()))
+        .run(&current)
+        .unwrap_err()
+        .1
+        .unwrap();
     assert!(crate::path_identity::same_path(
         std::path::Path::new(failed.worktree.as_ref().unwrap()),
         &repository,
@@ -159,21 +152,20 @@ console.log(JSON.stringify({type:'message_end',message:{role:'assistant',content
         assert!(runtime.shared_source_workspace());
     }
     let mut started = false;
-    let result = plan_goal_internal_with_options(
-        "revise".into(),
-        config,
-        Some("graph"),
-        None,
-        Some(run_id),
-        &current,
-        false,
-        Some(&failed.planning_id),
-        |_| {
-            started = true;
-        },
-        |_| {},
-        |_| {},
-    );
+    let result = fixture_graph("revise".into(), config)
+        .revision(Some(run_id))
+        .continuation(Some(&failed.planning_id))
+        .observe(
+            &current,
+            PlannerCallbacks {
+                started: &mut |_, _| {
+                    started = true;
+                },
+                route: &mut |_| {},
+                line: &mut |_| {},
+                preview: None,
+            },
+        );
     let error = result.unwrap_err().0;
     assert!(error.message.contains("workspace policy"), "{error}");
     assert!(
@@ -305,19 +297,12 @@ console.log(JSON.stringify({type:'message_end',message:{role:'assistant',content
             }
             runtime.state.run_id.clone()
         };
-        let failed = plan_goal_internal(
-            "revise".into(),
-            config.clone(),
-            Some("graph"),
-            None,
-            Some(run_id.clone()),
-            &current,
-            |_| {},
-            |_| {},
-        )
-        .unwrap_err()
-        .1
-        .unwrap();
+        let failed = fixture_graph("revise".into(), config.clone())
+            .revision(Some(run_id.clone()))
+            .run(&current)
+            .unwrap_err()
+            .1
+            .unwrap();
         let workspace = PathBuf::from(failed.worktree.as_ref().unwrap());
         assert!(crate::path_identity::same_path(&workspace, &repository));
         assert_eq!(failed.workspace_execution_id, None);
@@ -353,28 +338,27 @@ console.log(JSON.stringify({type:'message_end',message:{role:'assistant',content
                 );
             }
         };
-        let result = plan_goal_internal_with_options(
-            "revise".into(),
-            config.clone(),
-            Some("graph"),
-            None,
-            Some(run_id.clone()),
-            &current,
-            false,
-            Some(&failed.planning_id),
-            |_| {
-                if drain_at == "before-launch" {
-                    drain_workers();
-                }
-            },
-            |_| {},
-            |text| {
-                if drain_at == "during-turn" && text.contains("\"type\":\"message_end\"") {
-                    drain_workers();
-                }
-            },
-        )
-        .unwrap_or_else(|error| panic!("{mode}, drain={drain_at}: {error:?}"));
+        let result = fixture_graph("revise".into(), config.clone())
+            .revision(Some(run_id.clone()))
+            .continuation(Some(&failed.planning_id))
+            .observe(
+                &current,
+                PlannerCallbacks {
+                    started: &mut |_, _| {
+                        if drain_at == "before-launch" {
+                            drain_workers();
+                        }
+                    },
+                    route: &mut |_| {},
+                    line: &mut |text| {
+                        if drain_at == "during-turn" && text.contains("\"type\":\"message_end\"") {
+                            drain_workers();
+                        }
+                    },
+                    preview: None,
+                },
+            )
+            .unwrap_or_else(|error| panic!("{mode}, drain={drain_at}: {error:?}"));
         let planning = result.planning.as_ref().unwrap();
         assert_eq!(result.run_id, run_id);
         assert_eq!(planning.status.as_deref(), Some("success"));
@@ -462,34 +446,26 @@ console.log(JSON.stringify({type:'message_end',message:{role:'assistant',content
     };
     // Keep the fake driver from launching real workers after a revision.
     current.driving.store(true, Ordering::SeqCst);
-    let failed = plan_goal_internal(
-        "revision".into(),
-        config.clone(),
-        Some("graph"),
-        None,
-        Some(run_id.clone()),
-        &current,
-        |_| {},
-        |_| {},
-    )
-    .unwrap_err()
-    .1
-    .unwrap();
+    let failed = fixture_graph("revision".into(), config.clone())
+        .revision(Some(run_id.clone()))
+        .run(&current)
+        .unwrap_err()
+        .1
+        .unwrap();
     assert_eq!(current.runtime.lock().unwrap().state.graph.nodes.len(), 1);
     let crashed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let _ = plan_goal_internal_with_options(
-            "revision".into(),
-            config.clone(),
-            Some("graph"),
-            None,
-            Some(run_id.clone()),
-            &current,
-            false,
-            Some(&failed.planning_id),
-            |_| panic!("simulated crash before revision launch"),
-            |_| {},
-            |_| {},
-        );
+        let _ = fixture_graph("revision".into(), config.clone())
+            .revision(Some(run_id.clone()))
+            .continuation(Some(&failed.planning_id))
+            .observe(
+                &current,
+                PlannerCallbacks {
+                    started: &mut |_, _| panic!("simulated crash before revision launch"),
+                    route: &mut |_| {},
+                    line: &mut |_| {},
+                    preview: None,
+                },
+            );
     }));
     assert!(crashed.is_err());
     drop(current);
@@ -506,20 +482,11 @@ console.log(JSON.stringify({type:'message_end',message:{role:'assistant',content
         .unwrap();
     assert_eq!(interrupted.status.as_deref(), Some("failed"));
     assert_ne!(interrupted.planning_id, failed.planning_id);
-    let result = plan_goal_internal_with_options(
-        "revision".into(),
-        config,
-        Some("graph"),
-        None,
-        Some(run_id.clone()),
-        &current,
-        false,
-        Some(&interrupted.planning_id),
-        |_| {},
-        |_| {},
-        |_| {},
-    )
-    .unwrap();
+    let result = fixture_graph("revision".into(), config)
+        .revision(Some(run_id.clone()))
+        .continuation(Some(&interrupted.planning_id))
+        .run(&current)
+        .unwrap();
     assert_eq!(result.run_id, run_id);
     assert!(result.approved);
     assert_eq!(
@@ -583,19 +550,11 @@ console.log(JSON.stringify({type:'message_end',message:{role:'assistant',content
     .unwrap();
     let root = temp.path().join("runtime");
     let first = service(&root);
-    let failed = plan_goal_internal(
-        "original goal".into(),
-        config.clone(),
-        Some("graph"),
-        None,
-        None,
-        &first,
-        |_| {},
-        |_| {},
-    )
-    .unwrap_err()
-    .1
-    .unwrap();
+    let failed = fixture_graph("original goal".into(), config.clone())
+        .run(&first)
+        .unwrap_err()
+        .1
+        .unwrap();
     let run_id = failed.run_id.clone().unwrap();
     assert_eq!(failed.status.as_deref(), Some("failed"));
     assert_eq!(first.runtime.lock().unwrap().state.run_id, run_id);
@@ -603,19 +562,10 @@ console.log(JSON.stringify({type:'message_end',message:{role:'assistant',content
 
     let resumed = service(&root);
     let before = resumed.runtime.lock().unwrap().state.events.len();
-    let stale = plan_goal_internal_with_options(
-        "original goal".into(),
-        config.clone(),
-        Some("graph"),
-        None,
-        Some(run_id.clone()),
-        &resumed,
-        false,
-        Some(&Uuid::new_v4().to_string()),
-        |_| {},
-        |_| {},
-        |_| {},
-    );
+    let stale = fixture_graph("original goal".into(), config.clone())
+        .revision(Some(run_id.clone()))
+        .continuation(Some(&Uuid::new_v4().to_string()))
+        .run(&resumed);
     assert!(stale.is_err());
     assert_eq!(resumed.runtime.lock().unwrap().state.events.len(), before);
     let draft = root
@@ -633,21 +583,19 @@ console.log(JSON.stringify({type:'message_end',message:{role:'assistant',content
     header["cwd"] = format!("{}/.", header["cwd"].as_str().unwrap()).into();
     let history = format!("{header}\n{body}").into_bytes();
     fs::write(&session_file, &history).unwrap();
-    let missing = plan_goal_internal_with_options(
-        "original goal".into(),
-        config.clone(),
-        Some("graph"),
-        None,
-        Some(run_id.clone()),
-        &resumed,
-        false,
-        Some(&failed.planning_id),
-        |_| {},
-        |_| {},
-        |_| {},
+    let missing = fixture_graph("original goal".into(), config.clone())
+        .revision(Some(run_id.clone()))
+        .continuation(Some(&failed.planning_id))
+        .run(&resumed);
+    assert!(missing
+        .unwrap_err()
+        .0
+        .message
+        .contains("retained Planner draft"));
+    assert_eq!(
+        fs::read_to_string(&session_file).unwrap().as_bytes(),
+        history
     );
-    assert!(missing.unwrap_err().0.message.contains("retained Planner draft"));
-    assert_eq!(fs::read_to_string(&session_file).unwrap().as_bytes(), history);
     assert_eq!(
         resumed.runtime.lock().unwrap().state.events.len(),
         before,
@@ -664,38 +612,28 @@ console.log(JSON.stringify({type:'message_end',message:{role:'assistant',content
         .to_vec();
     header.push(b'\n');
     fs::write(&session_file, header).unwrap();
-    let header_only = plan_goal_internal_with_options(
-        "original goal".into(),
-        config.clone(),
-        Some("graph"),
-        None,
-        Some(run_id.clone()),
-        &resumed,
-        false,
-        Some(&failed.planning_id),
-        |_| {},
-        |_| {},
-        |_| {},
-    );
+    let header_only = fixture_graph("original goal".into(), config.clone())
+        .revision(Some(run_id.clone()))
+        .continuation(Some(&failed.planning_id))
+        .run(&resumed);
     assert!(header_only.is_err());
     assert_eq!(resumed.runtime.lock().unwrap().state.events.len(), before);
     fs::write(&session_file, history).unwrap();
     // Simulate a crash immediately after publishing the new attempt, before Pi
     // launches. The retry's own draft and workspace must already be durable.
     let crashed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let _ = plan_goal_internal_with_options(
-            "original goal".into(),
-            config.clone(),
-            Some("graph"),
-            None,
-            Some(run_id.clone()),
-            &resumed,
-            false,
-            Some(&failed.planning_id),
-            |_| panic!("simulated crash before Planner launch"),
-            |_| {},
-            |_| {},
-        );
+        let _ = fixture_graph("original goal".into(), config.clone())
+            .revision(Some(run_id.clone()))
+            .continuation(Some(&failed.planning_id))
+            .observe(
+                &resumed,
+                PlannerCallbacks {
+                    started: &mut |_, _| panic!("simulated crash before Planner launch"),
+                    route: &mut |_| {},
+                    line: &mut |_| {},
+                    preview: None,
+                },
+            );
     }));
     assert!(crashed.is_err());
     drop(resumed);
@@ -717,22 +655,13 @@ console.log(JSON.stringify({type:'message_end',message:{role:'assistant',content
         "recovery keeps the interrupted continuation link"
     );
     fs::write(temp.path().join("fail-once"), "").unwrap();
-    let failed_again = plan_goal_internal_with_options(
-        "original goal".into(),
-        config.clone(),
-        Some("graph"),
-        None,
-        Some(run_id.clone()),
-        &resumed,
-        false,
-        Some(&interrupted.planning_id),
-        |_| {},
-        |_| {},
-        |_| {},
-    )
-    .unwrap_err()
-    .1
-    .unwrap();
+    let failed_again = fixture_graph("original goal".into(), config.clone())
+        .revision(Some(run_id.clone()))
+        .continuation(Some(&interrupted.planning_id))
+        .run(&resumed)
+        .unwrap_err()
+        .1
+        .unwrap();
     assert_ne!(failed_again.planning_id, failed.planning_id);
     assert_eq!(
         failed_again.continued_from.as_deref(),
@@ -742,20 +671,11 @@ console.log(JSON.stringify({type:'message_end',message:{role:'assistant',content
         resumed.runtime.lock().unwrap().state.phase,
         "planning_failed"
     );
-    let result = plan_goal_internal_with_options(
-        "original goal".into(),
-        config.clone(),
-        Some("graph"),
-        None,
-        Some(run_id.clone()),
-        &resumed,
-        false,
-        Some(&failed_again.planning_id),
-        |_| {},
-        |_| {},
-        |_| {},
-    )
-    .unwrap();
+    let result = fixture_graph("original goal".into(), config.clone())
+        .revision(Some(run_id.clone()))
+        .continuation(Some(&failed_again.planning_id))
+        .run(&resumed)
+        .unwrap();
     assert_eq!(result.run_id, run_id);
     assert_eq!(
         result.planning.as_ref().and_then(|planning| planning.continued_from.as_deref()),
@@ -773,38 +693,22 @@ console.log(JSON.stringify({type:'message_end',message:{role:'assistant',content
     assert_eq!(result.original_goal, "original goal");
     assert!(!result.approved);
     assert_eq!(result.phase, "awaiting_approval");
-    let failed_revision = plan_goal_internal(
-        "revision".into(),
-        config.clone(),
-        Some("graph"),
-        None,
-        Some(run_id.clone()),
-        &resumed,
-        |_| {},
-        |_| {},
-    )
-    .unwrap_err()
-    .1
-    .unwrap();
+    let failed_revision = fixture_graph("revision".into(), config.clone())
+        .revision(Some(run_id.clone()))
+        .run(&resumed)
+        .unwrap_err()
+        .1
+        .unwrap();
     assert_eq!(
         resumed.runtime.lock().unwrap().state.graph.nodes.len(),
         3,
         "failed draft never commits"
     );
-    let result = plan_goal_internal_with_options(
-        "revision".into(),
-        config.clone(),
-        Some("graph"),
-        None,
-        Some(run_id.clone()),
-        &resumed,
-        false,
-        Some(&failed_revision.planning_id),
-        |_| {},
-        |_| {},
-        |_| {},
-    )
-    .unwrap();
+    let result = fixture_graph("revision".into(), config.clone())
+        .revision(Some(run_id.clone()))
+        .continuation(Some(&failed_revision.planning_id))
+        .run(&resumed)
+        .unwrap();
     assert_eq!(result.run_id, run_id);
     assert_eq!(
         result
@@ -821,19 +725,12 @@ console.log(JSON.stringify({type:'message_end',message:{role:'assistant',content
             "revision-finished"
         ]
     );
-    let stale_revision = plan_goal_internal(
-        "revision".into(),
-        config.clone(),
-        Some("graph"),
-        None,
-        Some(run_id.clone()),
-        &resumed,
-        |_| {},
-        |_| {},
-    )
-    .unwrap_err()
-    .1
-    .unwrap();
+    let stale_revision = fixture_graph("revision".into(), config.clone())
+        .revision(Some(run_id.clone()))
+        .run(&resumed)
+        .unwrap_err()
+        .1
+        .unwrap();
     {
         let mut runtime = resumed.runtime.lock().unwrap();
         runtime
@@ -841,19 +738,10 @@ console.log(JSON.stringify({type:'message_end',message:{role:'assistant',content
             .unwrap();
     }
     let count = resumed.runtime.lock().unwrap().state.events.len();
-    let stale = plan_goal_internal_with_options(
-        "revision".into(),
-        config,
-        Some("graph"),
-        None,
-        Some(run_id.clone()),
-        &resumed,
-        false,
-        Some(&stale_revision.planning_id),
-        |_| {},
-        |_| {},
-        |_| {},
-    );
+    let stale = fixture_graph("revision".into(), config)
+        .revision(Some(run_id.clone()))
+        .continuation(Some(&stale_revision.planning_id))
+        .run(&resumed);
     assert!(stale.unwrap_err().0.message.contains("graph changed"));
     assert_eq!(resumed.runtime.lock().unwrap().state.events.len(), count);
     let session_dir = root.join("planner-sessions").join(&run_id);
@@ -899,17 +787,9 @@ console.log(JSON.stringify({type:'message_end',message:{role:'assistant',content
     let srv = service(&root);
 
     // Turn 1: conversational question without calling edit_graph/read_graph settles cleanly.
-    let turn1 = plan_goal_internal(
-        "Why did CI fail?".into(),
-        config.clone(),
-        Some("graph"),
-        None,
-        None,
-        &srv,
-        |_| {},
-        |_| {},
-    )
-    .unwrap();
+    let turn1 = fixture_graph("Why did CI fail?".into(), config.clone())
+        .run(&srv)
+        .unwrap();
     let run_id = turn1.run_id.clone();
     assert_eq!(turn1.phase, "completed");
     assert!(!turn1.approved);
@@ -923,17 +803,10 @@ console.log(JSON.stringify({type:'message_end',message:{role:'assistant',content
     assert!(srv.runtime.lock().unwrap().approve().is_err());
 
     // Turn 2: conversational follow-up without graph edits stays on the same Run and settles cleanly.
-    let turn2 = plan_goal_internal(
-        "Skip macOS-15".into(),
-        config.clone(),
-        Some("graph"),
-        None,
-        Some(run_id.clone()),
-        &srv,
-        |_| {},
-        |_| {},
-    )
-    .unwrap();
+    let turn2 = fixture_graph("Skip macOS-15".into(), config.clone())
+        .revision(Some(run_id.clone()))
+        .run(&srv)
+        .unwrap();
     assert_eq!(turn2.run_id, run_id);
     assert_eq!(turn2.phase, "completed");
     assert!(!turn2.approved);
@@ -945,17 +818,10 @@ console.log(JSON.stringify({type:'message_end',message:{role:'assistant',content
     );
 
     // Turn 3: follow-up that adds nodes transitions the same Run to awaiting_approval.
-    let turn3 = plan_goal_internal(
-        "Please build the fix".into(),
-        config.clone(),
-        Some("graph"),
-        None,
-        Some(run_id.clone()),
-        &srv,
-        |_| {},
-        |_| {},
-    )
-    .unwrap();
+    let turn3 = fixture_graph("Please build the fix".into(), config.clone())
+        .revision(Some(run_id.clone()))
+        .run(&srv)
+        .unwrap();
     assert_eq!(turn3.run_id, run_id);
     assert_eq!(turn3.phase, "awaiting_approval");
     assert!(!turn3.approved);
@@ -1017,32 +883,17 @@ console.log(JSON.stringify({type:'message_end',message:{role:'assistant',content
     let root = temp.path().join("runtime");
     let srv = service(&root);
 
-    let (_, summary1) = plan_goal_internal(
-        "Initial goal".into(),
-        config.clone(),
-        Some("graph"),
-        None,
-        None,
-        &srv,
-        |_| {},
-        |_| {},
-    )
-    .unwrap_err();
+    let (_, summary1) = fixture_graph("Initial goal".into(), config.clone())
+        .run(&srv)
+        .unwrap_err();
     let summary1 = summary1.unwrap();
     let run_id = summary1.run_id.clone().unwrap();
     assert_eq!(srv.runtime.lock().unwrap().state.phase, "planning_failed");
 
-    let (_, summary2) = plan_goal_internal(
-        "fail again".into(),
-        config.clone(),
-        Some("graph"),
-        None,
-        Some(run_id.clone()),
-        &srv,
-        |_| {},
-        |_| {},
-    )
-    .unwrap_err();
+    let (_, summary2) = fixture_graph("fail again".into(), config.clone())
+        .revision(Some(run_id.clone()))
+        .run(&srv)
+        .unwrap_err();
     let summary2 = summary2.unwrap();
     assert_eq!(summary2.run_id.as_deref(), Some(run_id.as_str()));
     assert_ne!(summary2.planning_id, summary1.planning_id);
@@ -1053,17 +904,10 @@ console.log(JSON.stringify({type:'message_end',message:{role:'assistant',content
         "Initial goal"
     );
 
-    let snapshot = plan_goal_internal(
-        "Please build the fix".into(),
-        config,
-        Some("graph"),
-        None,
-        Some(run_id.clone()),
-        &srv,
-        |_| {},
-        |_| {},
-    )
-    .unwrap();
+    let snapshot = fixture_graph("Please build the fix".into(), config)
+        .revision(Some(run_id.clone()))
+        .run(&srv)
+        .unwrap();
     assert_eq!(snapshot.run_id, run_id);
     assert_eq!(snapshot.phase, "awaiting_approval");
     assert_eq!(snapshot.original_goal, "Initial goal");

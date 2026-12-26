@@ -11,7 +11,7 @@ pub(super) fn commit(
     // Only historical/imported graphs without any workspace choices use
     // batch scheduling. An omitted field in a new plan means shared source,
     // even if every node omitted it. Normalize before revision analysis.
-    if turn.input.request.mode == "graph" {
+    if turn.input.request.target.mode() == "graph" {
         graph.normalize_workspaces(
             turn.input.kind.initial()
                 || turn.input.original_graph.as_ref().is_some_and(|old| {
@@ -46,11 +46,12 @@ pub(super) fn commit(
         let _source = turn.input.source.lock()?;
         let mut runtime = lifecycle.service.runtime.lock()?;
         check_owner(&runtime, lifecycle)?;
-        if turn.input.kind == TurnKind::Review {
-            let review = summary.acceptance.as_ref().ok_or("Missing review requirements")?;
-            if !runtime.owns_review(&summary.planning_id, &review.execution_id) {
-                return Err(ApiError::conflict("Delivery changed while the Planner was reviewing it."));
-            }
+        if turn.input.kind == TurnKind::Review
+            && !runtime.state.planner_projection().allows_commit(&summary)
+        {
+            return Err(ApiError::conflict(
+                "Delivery changed while the Planner was reviewing it.",
+            ));
         }
         apply(&mut runtime, &turn.input, graph, &mut summary)?;
         let repository = if runtime.state.phase == "completed"
@@ -140,12 +141,12 @@ fn apply(
             Some(id),
             Some(summary.clone()),
         )?;
-        let images = if request.mode == "serial" {
+        let images = if request.target.mode() == "serial" {
             request.images.clone()
         } else {
             None
         };
-        runtime.set_route_with_images(request.mode, images)?;
+        runtime.set_route_with_images(request.target.mode(), images)?;
     } else if runtime.state.approved {
         runtime.commit_graph_revision(
             graph,
@@ -155,5 +156,5 @@ fn apply(
     } else {
         runtime.update_draft_graph(graph, id, summary.clone())?;
     }
-    lifecycle::approve_committed(runtime, request.mode, auto_approve)
+    lifecycle::approve_committed(runtime, request.target.mode(), auto_approve)
 }

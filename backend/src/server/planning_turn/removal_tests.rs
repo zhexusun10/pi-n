@@ -79,12 +79,8 @@ fn dag_removing_last_explicit_workspace_preserves_shared_peer_as_previewed() {
         goal: "delete task".into(),
         literal_slash: false,
         config: cfg,
-        mode: "graph",
         images: None,
-        revision_run_id: Some(id),
-        background_review: false,
-        continue_planning_id: None,
-        edit_sequence: None,
+        target: TurnTarget::Revision(id),
     };
     let admitted = admission::admit(&lifecycle, request).unwrap();
     let turn = preparation::prepare(&lifecycle, admitted).unwrap();
@@ -120,11 +116,8 @@ fn workspace_deletion_rejected_new_plan_has_no_recoverable_attempt() {
     let child = service_for_run(&service, &id, true).unwrap();
     let gate = app_context(&service).unwrap().binding_gate(&repo).unwrap();
     let removing = gate.write().unwrap();
-    let err = plan_goal(
-        "rejected".into(),
-        config.clone(),
-        Some("serial".into()),
-        None,
+    let err = plan_opening(
+        &serde_json::json!({ "goal": "rejected", "config": config.clone(), "mode": "serial" }),
         &child,
     )
     .unwrap_err();
@@ -160,11 +153,8 @@ fn workspace_deletion_prepared_files_without_planning_started_are_not_imported()
         BEGIN SELECT RAISE(ABORT, 'rejected planning start'); END;",
     )
     .unwrap();
-    let error = plan_goal(
-        "unpublished".into(),
-        config,
-        Some("serial".into()),
-        None,
+    let error = plan_opening(
+        &serde_json::json!({ "goal": "unpublished", "config": config, "mode": "serial" }),
         &child,
     )
     .unwrap_err();
@@ -189,12 +179,11 @@ fn start(service: &Arc<Service>, config: &Config) -> (Lifecycle, Turn) {
         goal: "work".into(),
         literal_slash: false,
         config: config.clone(),
-        mode: "graph",
         images: None,
-        revision_run_id: None,
-        background_review: false,
-        continue_planning_id: None,
-        edit_sequence: None,
+        target: TurnTarget::New {
+            mode: "graph",
+            draft: None,
+        },
     };
     let admitted = admission::admit(&lifecycle, request).unwrap();
     let turn = preparation::prepare(&lifecycle, admitted).unwrap();

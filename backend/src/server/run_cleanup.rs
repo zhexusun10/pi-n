@@ -25,6 +25,7 @@ pub(super) fn clear_history(service: &Arc<Service>) -> ApiResult<()> {
     if service.driving.load(Ordering::SeqCst) || service.planning.load(Ordering::SeqCst) {
         return Err(ApiError::conflict("Wait for the current operation to finish"));
     }
+    let receipts = receipt_owner(service)?;
     let gate = construction_gate(service)?;
     let construction = gate.write().map_err(|e| e.to_string())?;
     let mut runtime = service.runtime.lock()?;
@@ -49,8 +50,7 @@ pub(super) fn clear_history(service: &Arc<Service>) -> ApiResult<()> {
         child_guards.push(guard);
     }
     let run_ids = runtime.store.runs().map_err(ApiError::internal)?;
-    runtime.clear_history_deferred()?;
-    api_transport::forget_runs(&root, None);
+    receipts.forget_runs(None, || runtime.clear_history_deferred())?;
     for guard in &mut child_guards {
         guard.forget_deleted_runs(&run_ids)?;
     }
@@ -72,13 +72,14 @@ pub(super) fn delete_run(run_id: String, service: &Arc<Service>) -> ApiResult<()
     if service.driving.load(Ordering::SeqCst) || service.planning.load(Ordering::SeqCst) {
         return Err(ApiError::conflict("Wait for the current operation to finish"));
     }
+    let receipts = receipt_owner(service)?;
     let mut runtime = service.runtime.lock()?;
     if service.driving.load(Ordering::SeqCst) || service.planning.load(Ordering::SeqCst) {
         return Err(ApiError::conflict("Wait for the current operation to finish"));
     }
     let root = runtime.root.clone();
-    runtime.delete_runs_deferred(std::slice::from_ref(&run_id))?;
-    api_transport::forget_runs(&root, Some(std::slice::from_ref(&run_id)));
+    let ids = std::slice::from_ref(&run_id);
+    receipts.forget_runs(Some(ids), || runtime.delete_runs_deferred(ids))?;
     drop(runtime);
     invalidate_service_cache(&root, Some(&run_id));
     // Retire parked services only after deletion commits and Run locks are
@@ -115,6 +116,7 @@ pub(super) fn delete_workspace(repository: String, service: &Arc<Service>) -> Ap
     if repository.trim().is_empty() || !std::path::Path::new(&repository).is_absolute() {
         return Err("An absolute workspace repository is required".into());
     }
+    let receipts = receipt_owner(service)?;
     let gate = construction_gate(service)?;
     let construction = gate.try_read().map_err(|_| ApiError::lookup_busy())?;
     let app = app_context(service)?;
@@ -174,8 +176,8 @@ pub(super) fn delete_workspace(repository: String, service: &Arc<Service>) -> Ap
         prepare(id, &runtime.state)?;
         runtimes.push(runtime);
     }
-    writer.delete_runs_with_cleanup_deferred(&cleanups).map_err(ApiError::internal)?;
-    api_transport::forget_runs(&root, Some(&ids));
+    receipts.forget_runs(Some(&ids), || writer.delete_runs_with_cleanup_deferred(&cleanups))
+        .map_err(ApiError::internal)?;
     for runtime in &mut runtimes {
         let id = runtime.state.run_id.clone();
         runtime.forget_deleted_runs(&[id])?;

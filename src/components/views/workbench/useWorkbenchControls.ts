@@ -105,7 +105,7 @@ export function useWorkbenchControls({ state, activity, routeType, selectedNode,
   const footerStatusKey = activityStatus ? `activity:${activityStatus}`
     : publicationFailedNow ? "publication:failed"
       : publicationWorking ? `publication:${publicationMerging ? "merging" : "publishing"}`
-        : `phase:${graphPhase}:${state.reviewPending ? "pending" : state.planning?.acceptance?.status ?? ""}:${state.approved ? "approved" : "draft"}:${resumingPausedWork ? "resuming" : "stopped"}:${hasOtherFailures ? "failed" : "clean"}`;
+        : `phase:${graphPhase}:${state.reviewState?.status ?? ""}:${state.approved ? "approved" : "draft"}:${resumingPausedWork ? "resuming" : "stopped"}:${hasOtherFailures ? "failed" : "clean"}`;
   const footerControlKey = publicationFailedNow ? "publication:failed"
     : graphPhase === "awaiting_approval" ? "approval" : state.approved && !publicationWorking ? "execution" : "none";
   const onToggleExecution = () => {

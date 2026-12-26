@@ -1,6 +1,7 @@
 import { t } from "../i18n";
 import { admitPlanner, plannerIdentity, type PlannerAdmission } from "../lib/plannerAdmission";
-import type { Config, ImageAttachment, PlanMode, PlanStreamEvent, PlanningSummary, Snapshot } from "../types";
+import type { PlannerRequest } from "./apiContract.generated";
+import type { PlanStreamEvent, PlanningSummary, Snapshot } from "../types";
 import type { postPlanningStream } from "./planningTransport";
 import { CompletedWithoutResultError, RunNotFoundError } from "./apiErrors";
 import { PlanningRequestError } from "./planningErrors";
@@ -16,10 +17,9 @@ export function createPlanningStream(
   snapshotForRun: (runId: string, signal?: AbortSignal) => Promise<Snapshot>,
 ) {
   return async function planGoalStream(
-    goal: string, config: Config, onEvent: (event: PlanStreamEvent) => void,
-    mode?: PlanMode, signal?: AbortSignal, images?: ImageAttachment[], revisionRunId?: string,
-    continuePlanningId?: string, extensionDraftId?: string, literalSlash?: boolean, editSequence?: number,
+    request: PlannerRequest, onEvent: (event: PlanStreamEvent) => void, signal?: AbortSignal,
   ): Promise<Snapshot> {
+    const { revisionRunId, mode } = request;
     let owner: PlannerAdmission = { runId: revisionRunId };
     const direct = mode === "serial";
     let following = false;
@@ -38,10 +38,7 @@ export function createPlanningStream(
       following = true;
       onEvent({ type: "planning_recovery", runId: owner.runId, planningId: owner.planningId });
     };
-    const { requestId, operationId, events } = post({
-      goal, config, mode, revisionRunId, continuePlanningId, extensionDraftId, literalSlash,
-      ...(editSequence === undefined ? { images } : { editSequence }),
-    }, signal, follow);
+    const { requestId, operationId, events } = post(request, signal, follow);
 
     const fail = (body: Failure, status?: number, replayed = true): never => {
       settle();

@@ -1,6 +1,7 @@
 //! Dispatch jobs, commit worker output and drive publication.
 use super::*;
-use crate::runtime::{DispatchMode, NodeResult};
+use crate::runtime::NodeResult;
+use crate::scheduler::DispatchMode;
 
 #[cfg(test)]
 mod tests;

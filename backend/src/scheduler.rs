@@ -1,9 +1,8 @@
 //! Pure dependency/slot decision. Reads a single projection; no session, Git,
 //! store or clock access. Workspace policy narrows this result before truncation.
-pub(super) mod batch;
-pub(super) mod dag;
-pub(super) mod feedback;
-use super::DispatchMode;
+pub(crate) mod batch;
+pub(crate) mod dag;
+pub(crate) mod feedback;
 use crate::compiler::DependencyIndex;
 use crate::model::{
     Config, EventKind, Node, NodeState, Snapshot, TurnIntent, DEFAULT_MAX_PARALLEL,
@@ -11,14 +10,21 @@ use crate::model::{
 };
 use std::collections::{BTreeMap, BTreeSet};
 
-pub(super) struct Decision {
-    pub(super) parents: BTreeMap<String, Vec<String>>,
-    pub(super) blocked: Vec<String>,
-    pub(super) ready: Vec<Node>,
-    pub(super) slots: usize,
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DispatchMode {
+    Normal,
+    DeferPublication,
+    CurrentPrivateBatch,
 }
 
-pub(super) fn decide_pending(
+pub(crate) struct Decision {
+    pub(crate) parents: BTreeMap<String, Vec<String>>,
+    pub(crate) blocked: Vec<String>,
+    pub(crate) ready: Vec<Node>,
+    pub(crate) slots: usize,
+}
+
+pub(crate) fn decide_pending(
     state: &Snapshot,
     pending_sources: &[&str],
     parallelism: usize,
@@ -150,7 +156,7 @@ fn decide(
 /// Count unfinished nodes on the longest path in reverse topological order.
 /// Keep reserved peers and explicit recovery ahead of new work.
 /// Stable ties retain the existing layer and graph order.
-pub(super) fn prioritize(state: &Snapshot, ready: &mut [Node], slots: usize) {
+fn prioritize(state: &Snapshot, ready: &mut [Node], slots: usize) {
     if slots == 0 || ready.len() <= slots {
         return;
     }

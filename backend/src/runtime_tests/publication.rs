@@ -60,13 +60,14 @@ fn check_stopped_review_after_delivery(git: bool) {
     let (target, _) = runtime.pending_review().unwrap();
     let mut planning = PlanningSummary {
         run_id: Some(runtime.state.run_id.clone()),
+        acceptance: Some(runtime.review_requirements().unwrap()),
         planning_id: Uuid::new_v4().to_string(),
         status: Some("running".into()),
         ..Default::default()
     };
     assert!(runtime.start_review(planning.clone(), Some(&target)).unwrap());
     runtime.emit(EventKind::StopRequested).unwrap();
-    planning.status = Some("failed".into());
+    planning.fail("Stopped during Planner review");
     runtime
         .emit(EventKind::PlannerReviewFinished {
             planning,

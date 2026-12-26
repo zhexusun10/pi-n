@@ -209,28 +209,34 @@ fn execute() -> Result<(), CompileError> {
         drive_locked(&service, runtime);
         return finish_run(&service, &owner, &cancelled);
     }
-    let state = plan_goal_internal_with_preview(
+    let turn = TurnRequest::try_from(crate::api_contract::PlannerRequest {
         goal,
-        true,
         config,
-        Some("graph"),
+        mode: Some("graph".into()),
         images,
-        revision,
-        &service,
-        false,
-        None,
-        None,
-        |id| {
-            if cancelled.load(Ordering::SeqCst) {
-                let _ = cancel_planning(&service, id, StopScope::Run);
-            } else {
-                send(json!({"type":"started"}));
-            }
-        },
-        |_| {},
-        planner_output,
-    )
-    .map_err(|(error, _)| error.to_string())?;
+        revision_run_id: revision,
+        continue_planning_id: None,
+        edit_sequence: None,
+        extension_draft_id: None,
+        literal_slash: Some(true),
+    })?;
+    let state = turn
+        .submit(
+            &service,
+            PlannerCallbacks {
+                started: &mut |id, _| {
+                    if cancelled.load(Ordering::SeqCst) {
+                        let _ = cancel_planning(&service, id, StopScope::Run);
+                    } else {
+                        send(json!({"type":"started"}));
+                    }
+                },
+                route: &mut |_| {},
+                preview: None,
+                line: &mut |text| planner_output(text),
+            },
+        )
+        .map_err(|(error, _)| error.to_string())?;
     // A stopped Run has no separate Resume button in ACP. A newly authorized,
     // validated change can schedule work again; a question alone cannot.
     if let Some(previous) = stopped_graph.filter(|_| state.paused) {
@@ -278,14 +284,8 @@ fn wait_for_run(
             if final_state.phase == "publication_failed" {
                 return Err(publication_error(final_state));
             }
-            if let Some(plan) = &final_state.planning {
-                if plan.status.as_deref() == Some("failed") {
-                    return Err(plan
-                        .error
-                        .clone()
-                        .unwrap_or_else(|| "Piⁿ Planner review failed".into())
-                        .into());
-                }
+            if let Some(error) = final_state.planner_projection().completion_error() {
+                return Err(error.into());
             }
             if !final_state.graph.nodes.is_empty() && final_state.phase != "completed" {
                 return Err(format!("Piⁿ Compile stopped in phase: {}", final_state.phase).into());

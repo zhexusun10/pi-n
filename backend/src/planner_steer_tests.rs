@@ -757,16 +757,15 @@ printf '%s\n' '{{"type":"message_end","message":{{"role":"assistant","content":[
     let worker = {
         let service = service.clone();
         thread::spawn(move || {
-            plan_goal_internal(
-                "goal".into(),
-                config,
-                Some("graph"),
-                None,
-                None,
+            fixture_graph("goal".into(), config).observe(
                 &service,
-                |_| {},
-                |line| {
-                    let _ = tx.send(line.to_string());
+                PlannerCallbacks {
+                    started: &mut |_, _| {},
+                    route: &mut |_| {},
+                    line: &mut |line| {
+                        let _ = tx.send(line.to_string());
+                    },
+                    preview: None,
                 },
             )
         })

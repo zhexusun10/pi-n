@@ -717,6 +717,7 @@ mod tests {
     #[cfg(feature = "fixture")]
     #[test]
     fn cancelled_preflight_returns_all_reservations_without_admitting_work() {
+        use crate::scheduler::DispatchMode;
         let temp = tempfile::tempdir().unwrap();
         let mut rt = run(temp.path(), true, 1);
         let volume = volume();

@@ -2,8 +2,9 @@
 //! A scheduling pass reserves worker slots, never a layer or a delivery group.
 //! Sealed results remain usable by private consumers until a source reader
 //! actually needs them. Publication is a separate, source-exclusive writer.
-use super::scheduler::dag::{self as plan, Action, Delivery, ProbeResult, Selection, Terminals};
 use super::*;
+use crate::scheduler::dag::{self as plan, Action, Delivery, ProbeResult, Selection, Terminals};
+use crate::scheduler::{self, batch, DispatchMode};
 
 enum DagPass {
     Wait,

@@ -1214,23 +1214,21 @@ if (mode === "planner") {
     // Stage 1: Planning + Compiler + Planner RPC + live preview callback.
     let previews = Arc::new(Mutex::new(Vec::<Graph>::new()));
     let previews_cb = previews.clone();
-    let planned = plan_goal_internal_with_preview(
+    let planned = fixture_graph(
         "Build parallel modules, merge conflicts, integrate, review with feedback, and publish"
             .into(),
-        false,
         config,
-        Some("graph"),
-        None,
-        None,
+    )
+    .observe(
         &service,
-        false,
-        None,
-        Some(Arc::new(move |graph: &Graph| {
-            previews_cb.lock().unwrap().push(graph.clone());
-        })),
-        |_| {},
-        |_| {},
-        |_| {},
+        PlannerCallbacks {
+            started: &mut |_, _| {},
+            route: &mut |_| {},
+            line: &mut |_| {},
+            preview: Some(Arc::new(move |graph: &Graph| {
+                previews_cb.lock().unwrap().push(graph.clone());
+            })),
+        },
     )
     .expect("initial planning turn must succeed");
 
@@ -1562,21 +1560,11 @@ if (mode === "planner") {
     }))
     .unwrap();
 
-    let planned = plan_goal_internal_with_preview(
+    let planned = fixture_graph(
         "Test publication failure, repair, concurrent source edit, and retry".into(),
-        false,
         config,
-        Some("graph"),
-        None,
-        None,
-        &service,
-        false,
-        None,
-        None,
-        |_| {},
-        |_| {},
-        |_| {},
     )
+    .run(&service)
     .unwrap();
     let run_id = planned.run_id.clone();
 
@@ -2190,21 +2178,11 @@ if (mode === "planner") {
     }))
     .unwrap();
 
-    let planned = plan_goal_internal_with_preview(
+    let planned = fixture_graph(
         "Plain folder multi-batch publication, repair, shadow reclaim, and review".into(),
-        false,
         config,
-        Some("graph"),
-        None,
-        None,
-        &service,
-        false,
-        None,
-        None,
-        |_| {},
-        |_| {},
-        |_| {},
     )
+    .run(&service)
     .unwrap();
     let run_id = planned.run_id.clone();
 

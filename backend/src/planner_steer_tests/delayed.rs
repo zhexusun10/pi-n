@@ -154,29 +154,26 @@ fn admit(service: &Arc<Service>, run: &str, config: &Config, previous: Option<St
     let (opened, ready) = mpsc::channel();
     let (service, run, config) = (service.clone(), run.to_owned(), config.clone());
     let worker = thread::spawn(move || {
-        service.plan_goal_with_admission(
-            "revise".into(),
-            false,
-            config,
-            Some("graph"),
-            None,
-            Some(run.clone()),
-            false,
-            previous.as_deref(),
-            None,
-            None,
-            |owner, id| {
-                assert_eq!(owner, run);
-                started.send(id.to_owned()).unwrap();
-                gate.recv_timeout(TIMEOUT).unwrap();
-            },
-            |_| {},
-            |line| {
-                if line.contains("tool_execution_start") {
-                    opened.send(()).unwrap();
-                }
-            },
-        )
+        fixture_graph("revise".into(), config)
+            .revision(Some(run.clone()))
+            .continuation(previous.as_deref())
+            .observe(
+                &service,
+                PlannerCallbacks {
+                    started: &mut |owner, id| {
+                        assert_eq!(owner, run);
+                        started.send(id.to_owned()).unwrap();
+                        gate.recv_timeout(TIMEOUT).unwrap();
+                    },
+                    route: &mut |_| {},
+                    line: &mut |line| {
+                        if line.contains("tool_execution_start") {
+                            opened.send(()).unwrap();
+                        }
+                    },
+                    preview: None,
+                },
+            )
     });
     let plan = admission.recv_timeout(TIMEOUT).unwrap();
     Turn {

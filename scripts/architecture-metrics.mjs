@@ -652,7 +652,7 @@ export function replayImports(snapshot) {
   const files = snapshot?.keys() ?? sourceFiles('backend/src', ['.rs']);
   for (const file of files) {
     if (!deliverySource(file)) continue;
-    const layer = /^backend\/src\/(model|compiler|environment_contract|attachment_mentions|path_identity)(?:\/|\.rs$)/.exec(file)?.[1];
+    const layer = /^backend\/src\/(model|scheduler|compiler|environment_contract|attachment_mentions|path_identity)(?:\/|\.rs$)/.exec(file)?.[1];
     if (!layer) continue;
     const targets = result[layer] ??= new Set();
     const code = productionRust(snapshot ? snapshot.get(file) : readFileSync(join(root, file), 'utf8'));

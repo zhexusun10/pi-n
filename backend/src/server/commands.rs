@@ -65,8 +65,20 @@ pub(super) enum Handler {
     TerminalStream,
 }
 
+/// Server-only retention for writes that need a transport receipt. The wire
+/// policy separately determines whether admission is needed for this operation.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum ReceiptPolicy {
+    Journal,
+    // Keystrokes and terminal dimensions have no surviving consumer.
+    MemoryOnly,
+    // The deletion's own acknowledgement must survive its purge.
+    Cleanup,
+}
+
 pub(crate) struct Command {
-    name: &'static str,
+    pub(super) name: &'static str,
+    pub(super) receipt: ReceiptPolicy,
     route: Route,
     default: RequestPolicy,
     operations: &'static [(&'static str, RequestPolicy)],
@@ -84,6 +96,7 @@ const fn command(
         route,
         default,
         operations: &[],
+        receipt: ReceiptPolicy::Journal,
         handler,
     }
 }
@@ -97,6 +110,11 @@ const fn json(
 }
 
 impl Command {
+    const fn with_receipt(mut self, policy: ReceiptPolicy) -> Self {
+        self.receipt = policy;
+        self
+    }
+
     const fn operations(mut self, operations: &'static [(&'static str, RequestPolicy)]) -> Self {
         self.operations = operations;
         self
@@ -269,10 +287,7 @@ fn compact(snapshot: &mut Value) {
 
 static COMMANDS: &[Command] = &[
     json("operation_status", Primary, READ, |r| {
-        Ok(api_transport::status_for_service(
-            r.service,
-            &r.arg::<String>("operationId")?,
-        ))
+        Ok(receipt_owner(r.service)?.status(&r.arg::<String>("operationId")?))
     }),
     json("bootstrap", Primary, READ, |r| {
         let mut result = value(bootstrap(r.service, r.metadata()).map_err(ApiError::internal)?)?;
@@ -381,7 +396,7 @@ static COMMANDS: &[Command] = &[
     }),
     json("clear_history", Primary, MUTATE, |r| {
         value(clear_history(r.service)?)
-    }),
+    }).with_receipt(ReceiptPolicy::Cleanup),
     json("branch_conversation", Run, MUTATE, |r| {
         r.snapshot(conversation_fork::create(
             r.service, r.arg("runId")?, r.arg("checkpoint")?, r.arg("mode")?,
@@ -389,18 +404,12 @@ static COMMANDS: &[Command] = &[
     }),
     json("delete_run", Run, MUTATE, |r| {
         value(delete_run(r.arg("runId")?, r.service)?)
-    }),
+    }).with_receipt(ReceiptPolicy::Cleanup),
     json("delete_workspace", Primary, MUTATE, |r| {
         value(delete_workspace(r.arg("repository")?, r.service)?)
-    }),
+    }).with_receipt(ReceiptPolicy::Cleanup),
     json("plan_goal", NewRun, MUTATE, |r| {
-        r.snapshot(plan_goal(
-            r.arg("goal")?,
-            r.arg("config")?,
-            r.arg("mode")?,
-            r.arg("images")?,
-            r.service,
-        )?)
+        r.snapshot(plan_opening(&r.body, r.service)?)
     }),
     command("plan_goal_stream", NewRun, MUTATE, Handler::PlanStream),
     json("get_planning_snapshot", Primary, READ, planning_snapshot),
@@ -591,9 +600,9 @@ static COMMANDS: &[Command] = &[
     ),
     json("terminal_write", Primary, WRITE, |r| {
         terminal::write(&r.body)
-    }),
+    }).with_receipt(ReceiptPolicy::MemoryOnly),
     json("terminal_resize", Primary, WRITE, |r| {
         terminal::resize(&r.body)
-    }),
+    }).with_receipt(ReceiptPolicy::MemoryOnly),
     json("terminal_kill", Primary, WRITE, |r| terminal::kill(&r.body)),
 ];

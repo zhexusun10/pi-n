@@ -1622,18 +1622,8 @@ fn stopping_a_concurrent_planner_does_not_stop_the_other_run() {
     };
     let first_config = config(&first_script);
     let second_config = config(&second_script);
-    let first_worker = thread::spawn(move || {
-        plan_goal_internal(
-            "first".into(),
-            first_config,
-            Some("graph"),
-            None,
-            None,
-            &first,
-            |_| {},
-            |_| {},
-        )
-    });
+    let first_worker =
+        thread::spawn(move || fixture_graph("first".into(), first_config).run(&first));
     let mut deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
     while !started.exists() && std::time::Instant::now() < deadline {
         thread::sleep(std::time::Duration::from_millis(20));
@@ -1641,18 +1631,7 @@ fn stopping_a_concurrent_planner_does_not_stop_the_other_run() {
     assert!(started.exists());
     let second_worker = thread::spawn({
         let second = second.clone();
-        move || {
-            plan_goal_internal(
-                "second".into(),
-                second_config,
-                Some("graph"),
-                None,
-                None,
-                &second,
-                |_| {},
-                |_| {},
-            )
-        }
+        move || fixture_graph("second".into(), second_config).run(&second)
     });
     deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
     while !second.planning.load(Ordering::SeqCst) && std::time::Instant::now() < deadline {

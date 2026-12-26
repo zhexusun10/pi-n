@@ -2597,6 +2597,56 @@ for (const outcome of ["unknown", "deleted", "malformed", "gateway", "empty-erro
   } finally { gate.resolve(); await context.close(); }
 });
 
+test("Direct approval waits for pending navigation to select its owner", { timeout: 30_000 }, async () => {
+  const next = Promise.withResolvers();
+  let direct = { ...fast, runId: "direct", planType: "serial", phase: "planning", originalGoal: "Preparing",
+    events: [{ type: "created", sequence: 1, timestamp: 1 }] };
+  let loading = false, polled = false;
+  const approvals = [];
+  const { context, page, errors } = await app(async (route, command, body) => {
+    let result;
+    if (command === "bootstrap") result = { ...bootstrap, snapshot: empty,
+      runs: ["direct", "fast"], conversations: [summary(direct), summary(fast)] };
+    else if (command === "snapshot" && body.runId === "fast") {
+      loading = true;
+      await next.promise;
+      result = fast;
+    } else if (command === "snapshot" && body.runId === "direct") result = direct;
+    else if (command === "snapshot_if_changed" && body.runId === "direct") {
+      polled ||= direct.phase === "awaiting_approval";
+      result = { version: direct.phase, snapshot: direct };
+    } else if (command === "control") {
+      approvals.push([body.action, body.runId, body.draftSequence]);
+      direct = { ...direct, approved: true, phase: "running" };
+      result = direct;
+    } else return false;
+    await route.fulfill({ json: { result } });
+    return true;
+  });
+  try {
+    const first = page.locator('[data-run-id="direct"]');
+    await first.click();
+    await page.locator('[data-run-id="direct"][aria-current="true"]').waitFor();
+    await page.locator('[data-run-id="fast"]').click();
+    await until(() => loading);
+    direct = { ...direct, phase: "awaiting_approval", approvalSequence: 7,
+      graph: { nodes: [{ id: "task", task: "Late draft" }], edges: [] },
+      nodes: { task: { status: "waiting", revision: 1 } },
+      events: [...direct.events, { type: "draft_edited", sequence: 7, timestamp: 2 }] };
+    await page.clock.runFor(5_000);
+    await until(() => polled);
+    await page.locator('.workspace-view-wrapper[inert] .pane-bottom-chat textarea').waitFor();
+    await page.clock.runFor(2_000);
+    next.resolve();
+    await page.locator('[data-run-id="fast"][aria-current="true"]').waitFor();
+    assert.deepEqual(approvals, [], "the inert workbench cannot start a Run while navigating away");
+    await first.click();
+    await until(() => approvals.length > 0);
+    assert.deepEqual(approvals, [["approve", "direct", 7]]);
+    assert.deepEqual(errors, []);
+  } finally { next.resolve(); await context.close(); }
+});
+
 for (const delayed of [false, true]) test(`Direct failed approval remains manual across another draft's approval (delayed=${delayed})`, { timeout: 30_000 }, async () => {
   const gate = Promise.withResolvers();
   const runs = ["first", "second"].map(runId => ({ ...fast, runId, originalGoal: runId, planType: "serial",

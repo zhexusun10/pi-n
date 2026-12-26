@@ -1338,27 +1338,35 @@ fn deliver(
         }
         (mode, config)
     };
-    plan_goal_internal_with_started(
-        prompt,
+    let turn = TurnRequest::try_from(crate::api_contract::PlannerRequest {
+        goal: prompt,
         config,
-        Some(mode.route()),
-        None,
-        definition.target_run_id.clone(),
+        mode: Some(mode.route().into()),
+        images: None,
+        revision_run_id: definition.target_run_id.clone(),
+        continue_planning_id: None,
+        edit_sequence: None,
+        extension_draft_id: None,
+        literal_slash: None,
+    })?;
+    turn.submit(
         &target,
-        false,
-        |run_id| {
-            if new_run {
-                if let Err(error) = composer::rename(
-                    &json!({"runId": run_id, "title": definition.name, "detail": "metadata"}),
-                    &target,
-                ) {
-                    eprintln!("Cannot title Hook conversation: {error}");
+        PlannerCallbacks {
+            started: &mut |run_id, _| {
+                if new_run {
+                    if let Err(error) = composer::rename(
+                        &json!({"runId": run_id, "title": definition.name, "detail": "metadata"}),
+                        &target,
+                    ) {
+                        eprintln!("Cannot title Hook conversation: {error}");
+                    }
                 }
-            }
-            note_wake();
+                note_wake();
+            },
+            route: &mut |_| {},
+            preview: None,
+            line: &mut |_| {},
         },
-        |_| {},
-        |_| {},
     )
     .map(|_| ())
     .map_err(|(error, _)| error.into())

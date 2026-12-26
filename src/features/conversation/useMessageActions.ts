@@ -99,10 +99,11 @@ export function useMessageActions(state: Snapshot, inputs: MessageInputs, planne
       const isGraphConversation = state.planType !== "serial" && state.planning?.planType !== "serial" && (
         routeType === "graph" || state.planType === "graph" || state.graph.nodes.length > 0 || !!state.planningId || !!state.planning?.planningId
       );
-      if (isGraphConversation && runId) return startPlanGoal(text, options, "graph", runId).accepted;
+      if (isGraphConversation && runId) return startPlanGoal({ goal: text, options, target: { kind: "revision", runId } }).accepted;
       const baseGoal = state.originalGoal || goal;
-      const fallbackMode = routeType === "graph" || state.planType === "graph" ? "graph" : undefined;
-      return startPlanGoal(baseGoal && text ? t("{0}\n\n补充规划要求：\n{1}", baseGoal, text) : text, options, fallbackMode).accepted;
+      const fallbackMode = routeType === "graph" || state.planType === "graph" ? "graph" : planner.planMode;
+      return startPlanGoal({ goal: baseGoal && text ? t("{0}\n\n补充规划要求：\n{1}", baseGoal, text) : text, options,
+        target: { kind: "new", mode: fallbackMode } }).accepted;
     }
     const generation = foregroundGeneration.current;
     const isCurrent = () => generation === foregroundGeneration.current;

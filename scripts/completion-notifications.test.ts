@@ -241,9 +241,9 @@ test('selectFinalOutputSources and resolveFinalAgentOutput pick the newest compl
 
 test('Compile waits for acceptance even when a full review fits between two polls', () => {
   const store = new RunSnapshotStore(emptySnapshot);
-  const delivered = makeSnapshot({ planType: 'graph', reviewPending: true,
+  const delivered = makeSnapshot({ planType: 'graph', reviewState: { status: "pending", executionId: "worker", retry: "resume", blocksCompletion: true },
     events: [{ sequence: 4, type: 'finished', execution_id: 'worker', timestamp: 1 }] });
-  store.commit({ ...delivered, phase: 'running', reviewPending: undefined, events: [] });
+  store.commit({ ...delivered, phase: 'running', reviewState: undefined, events: [] });
   store.commit(delivered);
   const indicator = () => store.indicators.get()[delivered.runId];
   assert.equal(indicator().completion, undefined);
@@ -252,7 +252,7 @@ test('Compile waits for acceptance even when a full review fits between two poll
     const planning = { planningId: 'review', status: 'success', roles: {}, totalPlanningDuration: 0, modelDuration: 0,
       acceptance: { status, executionId: 'worker', items: [{ id: 'goal-1-0', source: 'goal' as const, sequence: 1,
         offset: 0, text: 'Deliver', verdict: 'passed' as const, evidence: 'Inspected the result' }] } };
-    const reviewed = { ...delivered, reviewPending: undefined, planning,
+    const reviewed = { ...delivered, reviewState: { status, blocksCompletion: status !== "passed" }, planning,
       events: [...delivered.events, { type: 'planner_review_finished', sequence: 5, timestamp: 2, planning }] };
     if (status === 'passed') {
       store.commit(reviewed);

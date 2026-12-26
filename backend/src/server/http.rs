@@ -101,6 +101,7 @@ fn respond_api_json(
     origin: Option<&str>,
     request_id: &str,
     replayed: bool,
+    epoch: &str,
 ) {
     let payload = body.to_string();
     respond_api_json_bytes(
@@ -110,6 +111,7 @@ fn respond_api_json(
         origin,
         request_id,
         replayed,
+        epoch,
     );
 }
 
@@ -120,12 +122,13 @@ fn respond_api_json_bytes(
     origin: Option<&str>,
     request_id: &str,
     replayed: bool,
+    epoch: &str,
 ) {
     let mut headers = vec![
         ("Cache-Control", "no-store"),
         ("Content-Type", "application/json"),
         ("X-Pi-N-Events", "1"),
-        ("X-Pi-N-Instance", api_transport::instance()),
+        ("X-Pi-N-Instance", epoch),
         ("X-Pi-N-Request-Id", request_id),
         ("X-Pi-N-Replayed", if replayed { "1" } else { "0" }),
     ];
@@ -284,6 +287,11 @@ pub(super) fn handle_http_request_with_options(
         return;
     }
     if let Some(command) = url.strip_prefix("/api/") {
+        let Ok(receipts) = receipt_owner(service) else {
+            respond_closed(request, 503, &[], b"Service unavailable");
+            return;
+        };
+        let epoch = receipts.epoch();
         if command == "events" && request.method() == &tiny_http::Method::Get {
             let cross_site = request.headers().iter().any(|h| {
                 h.field.equiv("Sec-Fetch-Site")
@@ -307,10 +315,11 @@ pub(super) fn handle_http_request_with_options(
             // so open EventSource tabs can never starve `stop`/`snapshot`.
             let stream = subscribe_runtime_events();
             let origin = req_origin.clone();
+            let epoch = epoch.to_owned();
             if thread::Builder::new()
                 .name("pi-n-sse-client".into())
                 .spawn(move || {
-                    let _ = respond_sse(request, stream, origin.as_deref(), false);
+                    let _ = respond_sse(request, stream, origin.as_deref(), false, &epoch);
                 })
                 .is_err()
             {
@@ -342,7 +351,7 @@ pub(super) fn handle_http_request_with_options(
                 "The app and backend use incompatible API versions. Restart the backend and reload the app.",
             );
             let (status, body) = api_transport::error_response(error, &request_id);
-            respond_api_json(request, status, &body, req_origin.as_deref(), &request_id, false);
+            respond_api_json(request, status, &body, req_origin.as_deref(), &request_id, false, epoch);
             return;
         }
 
@@ -352,7 +361,7 @@ pub(super) fn handle_http_request_with_options(
             Ok(endpoint) => endpoint,
             Err(error) => {
                 let (status, body) = api_transport::error_response(error, &request_id);
-                respond_api_json(request, status, &body, req_origin.as_deref(), &request_id, false);
+                respond_api_json(request, status, &body, req_origin.as_deref(), &request_id, false, epoch);
                 return;
             }
         };
@@ -364,14 +373,15 @@ pub(super) fn handle_http_request_with_options(
                 Ok(stream) => stream,
                 Err(error) => {
                     let (status, body) = api_transport::error_response(error, &request_id);
-                    respond_api_json(request, status, &body, req_origin.as_deref(), &request_id, false);
+                    respond_api_json(request, status, &body, req_origin.as_deref(), &request_id, false, epoch);
                     return;
                 }
             };
+            let epoch = epoch.to_owned();
             if thread::Builder::new()
                 .name("pi-n-terminal-sse".into())
                 .spawn(move || {
-                    let _ = respond_sse(request, stream, req_origin.as_deref(), false);
+                    let _ = respond_sse(request, stream, req_origin.as_deref(), false, &epoch);
                 })
                 .is_err()
             {
@@ -383,55 +393,9 @@ pub(super) fn handle_http_request_with_options(
             let (_, body_res) =
                 read_json_request_body(request.as_reader(), MAX_JSON_REQUEST_BYTES);
 
-            struct StreamPlanRequest {
-                receipt_body: serde_json::Value,
-                goal: String,
-                config: Config,
-                plan_mode: Option<String>,
-                images: Option<Vec<crate::model::ImageAttachment>>,
-                revision_run_id: Option<String>,
-                continue_planning_id: Option<String>,
-                edit_sequence: Option<i64>,
-                extension_draft_id: Option<String>,
-                literal_slash: bool,
-            }
-            let StreamPlanRequest {
-                receipt_body,
-                goal,
-                config,
-                plan_mode,
-                images,
-                revision_run_id,
-                continue_planning_id,
-                edit_sequence,
-                extension_draft_id,
-                literal_slash,
-            } = match body_res.and_then(|body| {
-                let goal: String = argument(&body, "goal")?;
-                let config: Config = argument(&body, "config")?;
-                // Missing or null is optional. A malformed revision target must
-                // fail before dispatch, since None would start a new Run.
-                let plan_mode = argument(&body, "mode")?;
-                let images = argument(&body, "images")?;
-                let revision_run_id = argument::<Option<String>>(&body, "revisionRunId")?;
-                let continue_planning_id = argument::<Option<String>>(&body, "continuePlanningId")?;
-                let edit_sequence = argument::<Option<i64>>(&body, "editSequence")?;
-                if edit_sequence.is_some() && (revision_run_id.is_none() || continue_planning_id.is_some()) {
-                    return Err("A Planner replacement must name the edited Run".into());
-                }
-                let extension_draft_id = argument(&body, "extensionDraftId")?;
-                Ok(StreamPlanRequest {
-                    literal_slash: argument::<Option<bool>>(&body, "literalSlash")?.unwrap_or_default(),
-                    receipt_body: body,
-                    goal,
-                    config,
-                    plan_mode,
-                    images,
-                    revision_run_id,
-                    continue_planning_id,
-                    edit_sequence,
-                    extension_draft_id,
-                })
+            let (receipt_body, turn) = match body_res.and_then(|body| {
+                let turn = TurnRequest::decode(&body)?;
+                Ok((body, turn))
             }) {
                 Ok(parsed) => parsed,
                 Err(err) => {
@@ -443,12 +407,13 @@ pub(super) fn handle_http_request_with_options(
                         req_origin.as_deref(),
                         &request_id,
                         false,
+                        epoch,
                     );
                     return;
                 }
             };
 
-            if let Err(err) = validate_planning_preflight(&config, plan_mode.as_deref()) {
+            if let Err(err) = validate_planning_preflight(&turn.config, Some(turn.target.mode())) {
                 let (status, body) = api_transport::error_response(ApiError::invalid(err), &request_id);
                 respond_api_json(
                     request,
@@ -457,6 +422,7 @@ pub(super) fn handle_http_request_with_options(
                     req_origin.as_deref(),
                     &request_id,
                     false,
+                    epoch,
                 );
                 return;
             }
@@ -487,13 +453,14 @@ pub(super) fn handle_http_request_with_options(
                     req_origin.as_deref(),
                     &request_id,
                     false,
+                    epoch,
                 );
                 return;
             }
             let plan_stream_slot = Arc::new(PlanStreamSlot);
-            let stream_receipt = if let Some(token) = &operation_id {
-                match api_transport::begin(token, command, &receipt_body, port, &request_id) {
-                    api_transport::Begin::New(guard) => Some(guard.for_service(service, command)),
+            let mut stream_receipt = if let Some(token) = &operation_id {
+                match receipts.begin(token, endpoint, &receipt_body, port, &request_id) {
+                    api_transport::Begin::New(guard) => Some(guard),
                     api_transport::Begin::Reply(status, body) => {
                         respond_api_json(
                             request,
@@ -502,6 +469,7 @@ pub(super) fn handle_http_request_with_options(
                             req_origin.as_deref(),
                             &request_id,
                             true,
+                            epoch,
                         );
                         return;
                     }
@@ -512,17 +480,17 @@ pub(super) fn handle_http_request_with_options(
             let (tx, rx) = std::sync::mpsc::sync_channel(512);
             #[cfg(not(feature = "fixture"))]
             let mut home = None;
-            let service_clone = match (revision_run_id.as_deref(), extension_draft_id.as_deref()) {
-                (Some(run_id), _) => service_for_run(service, run_id, false),
+            let service_clone = match &turn.target {
                 #[cfg(not(feature = "fixture"))]
-                (None, Some(draft)) => {
-                    crate::engine::home::reserve(draft, &config, plan_mode.as_deref()).and_then(|reservation| {
+                TurnTarget::New { draft: Some(draft), mode } => {
+                    crate::engine::home::reserve(draft, &turn.config, Some(mode)).and_then(|reservation| {
                         let owner = service_for_run(service, reservation.run_id(), true)?;
                         home = Some(reservation);
                         Ok(owner)
                     })
                 }
-                (None, _) => endpoint.service(service, &receipt_body),
+                TurnTarget::New { .. } => endpoint.service(service, &receipt_body),
+                target => service_for_run(service, target.run_id().expect("existing Run"), false),
             };
             let service_clone = match service_clone {
                 Ok(service) => service,
@@ -543,6 +511,7 @@ pub(super) fn handle_http_request_with_options(
                         req_origin.as_deref(),
                         &request_id,
                         false,
+                        epoch,
                     );
                     return;
                 }
@@ -556,17 +525,8 @@ pub(super) fn handle_http_request_with_options(
                 let tx_route = tx.clone();
                 let tx_plan = tx.clone();
                 let tx_preview = tx.clone();
-                let result = service_clone.plan_goal_with_admission(
-                    goal,
-                    literal_slash,
-                    config,
-                    plan_mode.as_deref(),
-                    images,
-                    revision_run_id,
-                    false,
-                    continue_planning_id.as_deref(),
-                    edit_sequence,
-                    Some(Arc::new(move |graph: &Graph| {
+                let result = turn.submit(&service_clone, PlannerCallbacks {
+                    preview: Some(Arc::new(move |graph: &Graph| {
                         send_sse_event(
                             &tx_preview,
                             "graph_preview",
@@ -574,8 +534,8 @@ pub(super) fn handle_http_request_with_options(
                             false,
                         );
                     })),
-                    |run_id, planning_id| {
-                        if let Some(receipt) = &stream_receipt {
+                    started: &mut |run_id, planning_id| {
+                        if let Some(receipt) = &mut stream_receipt {
                             receipt.planner_started(run_id, planning_id);
                         }
                         #[cfg(not(feature = "fixture"))]
@@ -589,7 +549,7 @@ pub(super) fn handle_http_request_with_options(
                             false,
                         )
                     },
-                    |route| {
+                    route: &mut |route| {
                         send_sse_event(
                             &tx_route,
                             "route_decision",
@@ -597,13 +557,13 @@ pub(super) fn handle_http_request_with_options(
                             false,
                         );
                     },
-                    |line| {
+                    line: &mut |line| {
                         let frame = crate::api_contract::PlannerOutputFrame::from_line(line);
                         if let Ok(value) = serde_json::to_value(frame) {
                             send_sse_event(&tx_plan, "planner", &value, true);
                         }
                     },
-                );
+                });
 
                 match result {
                     Ok(snapshot) => match snapshot_metadata(&snapshot) {
@@ -655,11 +615,12 @@ pub(super) fn handle_http_request_with_options(
                 closed: None,
             };
             let origin = req_origin.clone();
+            let epoch = epoch.to_owned();
             if thread::Builder::new()
                 .name("pi-n-plan-sse".into())
                 .spawn(move || {
                     let _slot = plan_stream_slot;
-                    let _ = respond_sse(request, stream, origin.as_deref(), true);
+                    let _ = respond_sse(request, stream, origin.as_deref(), true, &epoch);
                 })
                 .is_err()
             {
@@ -679,7 +640,7 @@ pub(super) fn handle_http_request_with_options(
                 Ok(image) => image,
                 Err(error) => {
                     let (status, body) = api_transport::error_response(error, &request_id);
-                    respond_api_json(request, status, &body, req_origin.as_deref(), &request_id, false);
+                    respond_api_json(request, status, &body, req_origin.as_deref(), &request_id, false, epoch);
                     return;
                 }
             };
@@ -702,8 +663,8 @@ pub(super) fn handle_http_request_with_options(
         let result = parsed.and_then(|body| {
             if endpoint.needs_receipt(&body) {
                 if let Some(token) = &operation_id {
-                    match api_transport::begin(token, command, &body, port, &request_id) {
-                        api_transport::Begin::New(guard) => receipt = Some(guard.for_service(service, command)),
+                    match receipts.begin(token, endpoint, &body, port, &request_id) {
+                        api_transport::Begin::New(guard) => receipt = Some(guard),
                         api_transport::Begin::Reply(status, body) => {
                             replay = Some((status, body));
                             return Ok(serde_json::Value::Null);
@@ -761,6 +722,7 @@ pub(super) fn handle_http_request_with_options(
             req_origin.as_deref(),
             &request_id,
             replayed,
+            epoch,
         );
     } else {
         let Some(path) = static_asset_path(web_root, &url) else {

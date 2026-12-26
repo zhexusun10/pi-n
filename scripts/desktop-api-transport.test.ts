@@ -184,7 +184,7 @@ test("browser protocol prevents legacy JSON-only admission, including edits and 
   legacy = true;
   await assert.rejects(settingsApi.bootstrap(), mismatch);
   await assert.rejects(conversationApi.editNode(branch), mismatch);
-  await assert.rejects(plannerApi.planGoalStream("Plan", defaultConfig, () => {}),
+  await assert.rejects(plannerApi.planGoalStream({ goal: "Plan", config: defaultConfig }, () => {}),
     error => mismatch(error) && planningFailureDisposition(error, false) === "rejected");
   await assert.rejects(imageApi.getWorkspaceImage("run", "image.png"), mismatch);
   assert.deepEqual(admitted, []);
@@ -262,7 +262,7 @@ test("browser mode retains exact relative /api URLs across all services without 
     assert.equal(await resolveApiUrl("/api/bootstrap"), "/api/bootstrap");
 
     await runQueries.snapshot();
-    const plan = await plannerApi.planGoalStream("Ship desktop", defaultConfig, () => {});
+    const plan = await plannerApi.planGoalStream({ goal: "Ship desktop", config: defaultConfig }, () => {});
     assert.equal(plan.runId, "run-1");
     const blob = await imageApi.getWorkspaceImage("run-1", "img.png");
     assert.equal(blob.size, 4);
@@ -358,7 +358,7 @@ test("Tauri mode waits for narrow backend_url IPC once and routes every service 
     assert.equal(imageBlob.size, 3);
 
     // Subsequent streaming call reuses the cached dynamic origin without re-invoking IPC.
-    const plan = await plannerApi.planGoalStream("Stream in desktop", defaultConfig, () => {});
+    const plan = await plannerApi.planGoalStream({ goal: "Stream in desktop", config: defaultConfig }, () => {});
     assert.equal(plan.runId, "run-1");
 
     assert.deepEqual(commands, ["backend_url"]);
@@ -699,7 +699,7 @@ test("Tauri fetch failure probes backend_url to report closed sidecar or transpa
       return new Response(stream, { status: 200, headers: { "Content-Type": "text/event-stream" } });
     }) as typeof fetch;
     await assert.rejects(
-      plannerApi.planGoalStream("Long stream", defaultConfig, () => {}),
+      plannerApi.planGoalStream({ goal: "Long stream", config: defaultConfig }, () => {}),
       error => error instanceof DesktopBackendError && error.kind === "closed" && /exit status: 9/.test(error.message),
     );
     assert.equal(getDesktopBackendState().phase, "error");

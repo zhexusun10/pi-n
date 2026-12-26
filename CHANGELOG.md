@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Graph cards mark private workspaces with a monochrome overlapping-squares icon. The execution overview shows how many nodes use private workspaces or when all nodes share the source workspace.
+
 - In ACP and A2A Compile, send `/retry-review` alone in the original conversation to retry an incomplete review. The Planner checks the existing delivery and can schedule repairs if needed.
 - Compile shows a checklist for post-task review. Open it to see each original requirement, the Planner’s verdict and the evidence behind it. Missing checks keep the review open for correction.
 - After a backend restart, the app can look up a recent write and recover the Run or Planner attempt without repeating the request.

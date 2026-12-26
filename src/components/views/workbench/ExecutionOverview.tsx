@@ -41,6 +41,7 @@ export function ExecutionOverview({ state, completed, publicationWorking, hasCom
   const totalGraphNodes = state.graph.nodes.length;
   const layerCount = Math.max(summaryLayers.length, state.plan?.executionBatches.length ?? 0, totalGraphNodes > 0 ? 1 : 0);
   const dependencyDriven = state.graph.nodes.some(node => node.isolatedWorkspace !== undefined);
+  const privateCount = state.graph.nodes.filter(node => node.isolatedWorkspace).length;
   const privateBatch = dependencyDriven ? [] : state.privateBatch ?? [];
   const privateBatchCompleted = privateBatch.filter(name => state.nodes[name]?.status === "completed").length;
 
@@ -82,6 +83,15 @@ export function ExecutionOverview({ state, completed, publicationWorking, hasCom
               </span>
               <span className="plan-summary-sep" aria-hidden="true">·</span>
               <span>{t("{0} 拓扑边", state.graph.edges.length)}</span>
+              {dependencyDriven && <>
+                <span className="plan-summary-sep" aria-hidden="true">·</span>
+                {privateCount > 0 ? (
+                  <span className="plan-summary-workspaces"
+                    title={t("独立工作区：{0} · 共享工作区：{1}", privateCount, totalGraphNodes - privateCount)}>
+                    {t("独立工作区 {0}", privateCount)}
+                  </span>
+                ) : <span>{t("全部共享工作区")}</span>}
+              </>}
               <span className="plan-summary-sep" aria-hidden="true">·</span>
               <span className="plan-summary-completed">{t("已完成 {0}/{1}", completed, totalGraphNodes)}</span>
               {executionMs != null && <>

@@ -1,5 +1,6 @@
 import { t } from "../../i18n";
 import React from "react";
+import { Copy } from "lucide-react";
 import { Handle, Position, type NodeProps, type Node } from "@xyflow/react";
 import { ExecutionTimeTookText } from "../ExecutionTimeTook";
 import { type Execution, type FeedbackExhaustion, type Status } from "../../types";
@@ -7,6 +8,7 @@ import { type Execution, type FeedbackExhaustion, type Status } from "../../type
 export type WorkNode = Node<{
   id: string;
   task: string;
+  isolatedWorkspace?: boolean;
   /** Merger cards share task geometry while retaining their execution identity. */
   kind?: "task" | "merger";
   status: Status;
@@ -31,12 +33,19 @@ export const TaskNode = React.memo(({ id, data }: NodeProps<WorkNode>) => {
     <div
       data-node-id={data.kind === "merger" ? undefined : data.id}
       data-card-id={id}
+      data-isolated-workspace={data.isolatedWorkspace || undefined}
       data-node-kind={data.kind === "merger" ? "merger" : "task"}
       className={`task-node ${data.kind === "merger" ? "merger" : ""} ${data.selected ? "selected" : ""} ${data.status}`}
     >
       <Handle id="top" type="target" position={Position.Top}
         className={`react-flow__handle ${data.hasTop ? "connected" : ""}`} />
       <div className="node-heading">
+        {data.isolatedWorkspace && (
+          <span className="node-workspace-icon" role="img" aria-label={t("独立工作区")}
+            title={t("独立工作区：节点在源码副本中执行，改动由系统写回项目。")}>
+            <Copy size={16} aria-hidden="true" />
+          </span>
+        )}
         <strong>{data.id}</strong>
         <span className="node-duration" title={t("耗时")}>
           <ExecutionTimeTookText execution={data.execution} priorDurationSeconds={data.priorDurationSeconds} />

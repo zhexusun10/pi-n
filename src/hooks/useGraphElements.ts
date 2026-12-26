@@ -344,6 +344,7 @@ export function useGraphElements(
         data: {
           id: node.id,
           task: node.task,
+          isolatedWorkspace: node.isolatedWorkspace,
           status,
           // Pause/Continue creates another execution record, not another attempt.
           attempts: nodeAttempts.reduce((latest, execution) => Math.max(latest, execution.attempt), 0),

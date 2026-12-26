@@ -54,6 +54,7 @@ for (const [language, reducedMotion] of [["en", "no-preference"], ["zh-CN", "red
     const snapshots = {
       "details-completed": completed,
       "details-approval": { ...completed, runId: "details-approval", phase: "awaiting_approval", approved: false,
+        graph: { ...graph, nodes: graph.nodes.map(node => ({ ...node, isolatedWorkspace: false })) },
         nodes: { [longName]: { status: "completed" }, verify: { status: "waiting" } } },
       "details-followup": { ...completed, runId: "details-followup", phase: "followup" },
     };
@@ -108,6 +109,16 @@ for (const [language, reducedMotion] of [["en", "no-preference"], ["zh-CN", "red
         language === "en" ? ["Layer 1", "Layer 2"] : ["第 1 层", "第 2 层"]);
       assert.match(await page.locator(".plan-summary-stats").textContent(),
         language === "en" ? /Layers: 2/ : /2 层/);
+      const workspaces = page.locator(".plan-summary-workspaces");
+      await expect(workspaces).toHaveText(language === "en" ? "Private workspaces: 1" : "独立工作区 1");
+      await expect(workspaces.locator("svg")).toHaveCount(0);
+      await expect(workspaces).toHaveAttribute("title", language === "en"
+        ? "Private workspaces: 1 · Shared: 1" : "独立工作区：1 · 共享工作区：1");
+      const privateCard = page.locator(".task-node[data-isolated-workspace]");
+      await expect(privateCard.locator(".node-heading strong")).toHaveText(longName);
+      await expect(privateCard.getByRole("img", { name: language === "en" ? "Private workspaces" : "独立工作区" })).toBeVisible();
+      assert.equal(await privateCard.evaluate(card => getComputedStyle(card, "::before").content), "none");
+      await expect(page.locator('[data-node-id="verify"] .node-workspace-icon')).toHaveCount(0);
       assert.equal(await page.locator(".plan-private-batch-status").count(), 0);
       await assertOverviewVerticalSpacing(page);
       await chip.hover();
@@ -152,6 +163,9 @@ for (const [language, reducedMotion] of [["en", "no-preference"], ["zh-CN", "red
 
       await page.locator('[data-run-id="details-approval"]').click();
       await page.getByRole("button", { name: labels.approve, exact: true }).waitFor();
+      await expect(page.locator(".plan-summary-stats")).toContainText(
+        language === "en" ? "All nodes share the workspace" : "全部共享工作区");
+      await expect(privateCard).toHaveCount(0);
       await assertOverviewVerticalSpacing(page);
       assert.equal(await page.getByRole("button", { name: labels.reject, exact: true }).isVisible(), true,
         "both approval actions use the selected language");

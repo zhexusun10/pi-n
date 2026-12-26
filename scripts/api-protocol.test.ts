@@ -3,7 +3,10 @@ import test from 'node:test';
 import { defaultConfig, emptySnapshot, type PlanStreamEvent } from '../src/types.ts';
 import { planningFailureDisposition } from '../src/services/planningErrors.ts';
 import { plannerSteerReceipt } from '../src/services/executionIndex.ts';
-import { createRunControl } from '../src/services/runControls.ts';
+import { createRunControl, directStopTarget } from '../src/services/runControls.ts';
+import { runCapabilitiesFixture } from './fixtures/run-capabilities.ts';
+import { RUN_PHASES, isRunPhase } from '../src/lib/runPhases.generated.ts';
+import { conversationCursor } from '../src/features/conversation/domain/composerTarget.ts';
 import { captureGraphCommands, createGraphExecutor, type GraphCommand } from '../src/features/planner/application/graphCommands.ts';
 import { createDirectApprovals } from '../src/features/planner/application/directApprovals.ts';
 import { RunSnapshotStore } from '../src/services/runSnapshotStore.ts';
@@ -369,9 +372,76 @@ test('queue HTTP identities and JSON selectors stay bound to the exact owner, op
   } finally { resetApiBaseForTest(); }
 });
 
-const graphCommandView = () => ({
-  ...emptySnapshot, runId: 'owner', phase: 'awaiting_approval', approvalSequence: 4,
+const graphCommandView = (action = '') => ({
+  ...emptySnapshot, runId: 'owner', phase: action === 'retry_publication' ? 'publication_failed' as const : 'awaiting_approval' as const, approvalSequence: 4,
   events: [{ type: 'created', timestamp: 1, sequence: 9 }],
+});
+
+test('generated Run phases validate full snapshots and deltas and reject unknown runtime states', () => {
+  const base = validateSnapshot(emptySnapshot);
+  const delta: SnapshotDelta = { baseVersion: 'one', version: 'two', set: {}, removed: [], afterSequence: 0, events: [] };
+  for (const phase of RUN_PHASES) {
+    assert.ok(isRunPhase(phase));
+    assert.equal(validateSnapshot({ ...base, phase }).phase, phase);
+    assert.equal(applySnapshotDelta(base, 'one', 'two', { ...delta, set: { phase } }).phase, phase);
+  }
+  for (const phase of ['unknown', 'Running', 'completed ', null, false, 1, ['paused']]) {
+    assert.equal(isRunPhase(phase), false);
+    assert.throws(() => validateSnapshot({ ...base, phase }), /Invalid browser snapshot/);
+    assert.throws(() => applySnapshotDelta(base, 'one', 'two', { ...delta, set: { phase } }), /Invalid browser snapshot/);
+  }
+});
+
+test('Run capabilities bind an explicit decision version across approval, recovery and composer commands', async () => {
+  const allow = { allowed: true };
+  const base = graphCommandView();
+  const version = 14; // The metadata event list ends earlier than the server cursor.
+  const capabilities = runCapabilitiesFixture(base.runId, version);
+  const denied = { ...base, capabilities };
+  const capture = (state: typeof denied) => captureGraphCommands(state, 'graph', 'worker', 1, '/bound');
+  const all = { ...capabilities, approve: allow, reject: allow, pause: allow, resume: allow, retryPublication: allow };
+  const enabled = { ...denied, capabilities: all, nodes: { worker: { status: 'paused' as const, canResume: true,
+    revision: 1, head: null, instruction: '', error: null } } };
+  for (const action of ['approve', 'reject', 'resume', 'resume_node', 'retry_publication', 'pause'] as const) {
+    const select = (state: typeof denied) => action === 'approve' ? capture(state).review : capture(state).prepare(action);
+    assert.equal(select(denied), undefined, action);
+    const command = select(enabled);
+    assert.ok(command, action);
+    await command.send(createRunControl(async body => {
+      assert.equal(body.action, action);
+      assert.equal(body.draftSequence, action === 'approve' || action === 'reject' ? 4 : undefined);
+      assert.equal(body.recoverySequence, ['resume', 'resume_node', 'retry_publication'].includes(action) ? version : undefined);
+      return emptySnapshot;
+    }));
+  }
+  assert.equal(conversationCursor(enabled, null).recoverySequence, version);
+  assert.deepEqual(directStopTarget(enabled), { directStartIndex: 0, directStartSequence: version });
+  assert.equal(conversationCursor({ ...enabled, runId: 'replacement' }, null).recoverySequence, 9);
+  assert.equal(captureGraphCommands({ ...denied, planType: 'serial' }, 'serial', '', 1, '/').direct, undefined);
+});
+
+test('Run capability validation rejects stale, foreign, malformed and removed permissions without losing output-only deltas', () => {
+  const base = { ...graphCommandView(), capabilities: runCapabilitiesFixture('owner', 12) };
+  validateSnapshot(base);
+  for (const change of [
+    { runId: 'other' }, { version: 8 }, { version: 1.5 }, { version: Number.MAX_SAFE_INTEGER + 1 },
+    { live: null }, { scheduling: 1 }, { approve: undefined }, { addManualNode: { allowed: false } },
+    { resume: { allowed: true, reason: 'paused' } }, { editPlanner: { allowed: false, reason: 'unknown' } },
+  ]) assert.throws(() => validateSnapshot({ ...base, capabilities: { ...base.capabilities, ...change } }), /capabilities/);
+  const granted = { ...base.capabilities, approve: { allowed: true } };
+  for (const approvalSequence of [undefined, -1, 13]) {
+    assert.throws(() => validateSnapshot({ ...base, approvalSequence, capabilities: granted }), /capabilities/);
+  }
+  const delta: SnapshotDelta = { baseVersion: 'one', version: 'two', set: {}, removed: [], afterSequence: 9, events: [] };
+  assert.throws(() => applySnapshotDelta(base, 'one', 'two', { ...delta, removed: ['capabilities'] }), /capabilities/);
+  assert.throws(() => applySnapshotDelta(base, 'one', 'two', { ...delta, events: [{ sequence: 13, type: 'new', timestamp: 2 }] }), /capabilities/);
+  assert.throws(() => applySnapshotDelta(base, 'one', 'two', { ...delta,
+    set: { capabilities: { ...base.capabilities, version: 11 } } }), /capabilities/);
+  const run = { ...base, executions: [{ id: 'active', status: 'running', outputBytes: 0 }] } as typeof base;
+  const next = applySnapshotDelta(run, 'one', 'two', { ...delta,
+    executionUpdates: [{ id: 'active', merger: false, index: 0, outputBytes: 200, pid: null }] });
+  assert.equal(next.capabilities, base.capabilities);
+  assert.equal(next.executions[0].outputBytes, 200);
 });
 
 test('Graph controls bind the reviewed proposal or clicked recovery target before repository checks', async () => {
@@ -385,7 +455,7 @@ test('Graph controls bind the reviewed proposal or clicked recovery target befor
     ['resolve', { recoverySequence: 9, node }, false, true],
     ['retry_publication', { recoverySequence: 9 }, true, true],
   ] as const) {
-    const view = graphCommandView();
+    const view = graphCommandView(action);
     const reviewed = captureGraphCommands(view, 'graph', '', 1, '/review').review;
     view.approvalSequence = 6;
     const displayed = captureGraphCommands(view, 'graph', '', 1, '/displayed');
@@ -420,8 +490,8 @@ test('Graph controls cannot substitute a different Run, a missing review or an u
   }));
 });
 
-function commandFixture() {
-  const view = graphCommandView();
+function commandFixture(action = '') {
+  const view = graphCommandView(action);
   const decisions = captureGraphCommands(view, 'graph', 'node', 1, '/bound');
   const direct = captureGraphCommands({ ...view, planType: 'serial' }, 'serial', 'node', 1, '/bound').direct!;
   const foregroundGeneration = { current: 1 }, runNavigation = { pendingId: null as string | null };
@@ -442,11 +512,70 @@ function commandFixture() {
   return { executor, decisions, direct, foregroundGeneration, runNavigation, view, state, events, bodies, tokens };
 }
 
+test('Graph dispatch rejects stale and revoked views at capture and before a pending write', async () => {
+  for (const capabilities of [runCapabilitiesFixture('foreign', 9), runCapabilitiesFixture('owner', 8), undefined]) {
+    const fx = commandFixture();
+    const stale = { ...fx.view, capabilities };
+    const click = captureGraphCommands(stale, 'graph', 'worker', 1, '/bound');
+    assert.equal(click.review, undefined);
+    assert.equal(captureGraphCommands({ ...stale, planType: 'serial' }, 'serial', '', 1, '/bound').direct, undefined);
+    for (const action of ['reject', 'pause', 'resume', 'resume_node', 'retry_publication', 'resolve'] as const) {
+      assert.equal(click.prepare(action), undefined);
+    }
+    for (const action of ['save_graph', 'create_graph', 'add_manual_node', 'update_unstarted_node_task'] as const) {
+      assert.equal(await fx.executor.execute({ action, owner: click.owner, send: async () => assert.fail() }), 'skipped');
+    }
+    fx.state.preflight = () => { fx.view.capabilities = capabilities; };
+    assert.equal(await fx.executor.execute(fx.decisions.review!), 'skipped');
+    assert.deepEqual(fx.bodies, []);
+  }
+  const home = commandFixture();
+  home.view.runId = '';
+  home.view.capabilities = runCapabilitiesFixture('', 9);
+  const { owner } = captureGraphCommands(home.view, 'graph', '', 1, '/bound');
+  assert.equal(await home.executor.execute({ owner, action: 'create_graph',
+    send: async () => ({ ...emptySnapshot, runId: 'new' }) }), 'accepted');
+});
+
+test('Graph dispatch blocks unprojected publication retries if a writer starts during preflight', async () => {
+  const fx = commandFixture('retry_publication');
+  const retry = fx.decisions.prepare('retry_publication');
+  assert.ok(retry);
+  fx.state.preflight = () => { fx.view.resultExecution = { status: 'running' }; };
+  assert.equal(await fx.executor.execute(retry), 'skipped');
+  assert.deepEqual(fx.bodies, []);
+  assert.equal(fx.decisions.prepare('retry_publication'), undefined);
+  fx.view.capabilities = runCapabilitiesFixture('wrong-owner', 9, { retryPublication: { allowed: true } });
+  assert.equal(fx.decisions.prepare('retry_publication'), undefined);
+});
+
+test('Graph dispatch never uses a permission revoked while checking the repository', async () => {
+  for (const action of ['approve', 'resume', 'retry_publication', 'resume_node'] as const) {
+    const fx = commandFixture(action);
+    const command = action === 'approve' ? fx.decisions.review! : fx.decisions.prepare(action)!;
+    fx.state.preflight = () => { fx.view.capabilities = runCapabilitiesFixture('owner', 12); };
+    assert.equal(await fx.executor.execute(command), 'skipped', action);
+    assert.deepEqual(fx.bodies, []);
+    assert.equal(fx.tokens.size, 0);
+  }
+  const projected = commandFixture();
+  projected.view.capabilities = runCapabilitiesFixture('owner', 13, { resume: { allowed: true } });
+  const captured = captureGraphCommands(projected.view, 'graph', '', 1, '/bound').prepare('resume')!;
+  projected.state.preflight = () => { delete projected.view.capabilities; };
+  assert.equal(await projected.executor.execute(captured), 'skipped');
+  assert.deepEqual(projected.bodies, []);
+  for (const action of ['save_graph', 'create_graph', 'add_manual_node'] as const) {
+    const fx = commandFixture();
+    fx.view.capabilities = runCapabilitiesFixture('owner', 10);
+    assert.equal(await fx.executor.execute({ action, owner: fx.decisions.owner, send: async () => assert.fail() }), 'skipped');
+  }
+});
+
 test('Graph dispatch rechecks the original owner before and after preflight across all controls', async () => {
   for (const action of ['approve', 'direct', 'pause', 'resume', 'resume_node', 'reject', 'retry_publication', 'resolve'] as const) {
     for (const change of ['pending', 'reopened', 'removed', 'different'] as const) {
       for (const when of ['before', 'during'] as const) {
-        const fx = commandFixture();
+        const fx = commandFixture(action);
         const command = action === 'direct' ? fx.direct : action === 'approve' ? fx.decisions.review : fx.decisions.prepare(action);
         assert.ok(command);
         const retire = () => {

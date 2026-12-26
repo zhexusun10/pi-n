@@ -73,7 +73,6 @@ export function bindQueueAccess(session: AgentSession, pi: PiQueue, policy: {
   const images = (item: UserMessage) => Array.isArray(item.content) ? item.content.filter(part => part.type === 'image') : [];
   const display = (lane: LaneName) => lane === 'steering' ? session.getSteeringMessages() : session.getFollowUpMessages();
   const posted: Record<LaneName, Labels> = { steering: new WeakMap(), followUp: new WeakMap() };
-  labels.set(agent, posted);
   // Only the batch Pi has already drained, through message_end. A view
   // identifies the label array Pi will edit; a session clear replaces it.
   const delivery = new Map<UserMessage, { identity?: QueueIdentity; view?: readonly string[] }>();
@@ -85,8 +84,8 @@ export function bindQueueAccess(session: AgentSession, pi: PiQueue, policy: {
   });
 
   const clearSteering = agent.clearSteeringQueue.bind(agent), clearFollowUp = agent.clearFollowUpQueue.bind(agent);
-  agent.clearSteeringQueue = () => { posted.steering = new WeakMap(); clearSteering(); };
-  agent.clearFollowUpQueue = () => { posted.followUp = new WeakMap(); clearFollowUp(); };
+  const clearSteeringQueue = () => { posted.steering = new WeakMap(); clearSteering(); };
+  const clearFollowUpQueue = () => { posted.followUp = new WeakMap(); clearFollowUp(); };
 
   function take(index: Labels, item: object) {
     const identity = index.get(item);
@@ -177,8 +176,6 @@ export function bindQueueAccess(session: AgentSession, pi: PiQueue, policy: {
       if (posting && message.role === 'user') posting.item = message;
     };
   }
-  agent.steer = observe(steer);
-  agent.followUp = observe(followUp);
   function post(lane: LaneName, work: () => Promise<void>) {
     const outer = posting, current: Post = { provisional: display(lane) };
     posting = current;
@@ -245,7 +242,7 @@ export function bindQueueAccess(session: AgentSession, pi: PiQueue, policy: {
     return resumeAgent();
   }
 
-  session.clearQueue = () => {
+  const clearQueue: AgentSession['clearQueue'] = () => {
     if (!policy.admission.allowed()) return { steering: [], followUp: [], messages: [] };
     if (!policy.enabled()) return clear();
     const remove = (lane: Lane) => {
@@ -345,5 +342,13 @@ export function bindQueueAccess(session: AgentSession, pi: PiQueue, policy: {
   return {
     withdraw: (requestId: string) => { select(requestId, 'withdraw'); },
     send, open, promptInput, resume, setRpcMode,
+    install(input: Pick<AgentSession, 'steer' | 'followUp' | 'sendCustomMessage' | 'prompt'>,
+      loop: Pick<Agent, 'prompt' | 'continue'>) {
+      native.install({ ...input, clearQueue }, {
+        ...loop, clearSteeringQueue, clearFollowUpQueue, steer: observe(steer), followUp: observe(followUp),
+      });
+      // Do not publish an unread index for a session Pi refused to bind.
+      labels.set(agent, posted);
+    },
   };
 }

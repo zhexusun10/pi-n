@@ -3,6 +3,7 @@ import type { RunForeground } from "../../hooks/useRunForeground";
 import { localizeError, t } from "../../i18n";
 import type { ConversationPort } from "../../services/conversationCommands";
 import type { Snapshot } from "../../types";
+import { permissionSource } from "../../lib/runCapabilities";
 import { recoveryTarget, type RecoveryTarget } from "../../services/snapshotOrdering";
 import { createRunPublication, type RunContext } from "./application/runPublication";
 
@@ -22,7 +23,7 @@ export function useRunReceipts(
   // Failed write-back also sets paused. Its Merger can run independently;
   // only an explicit retry_publication may release that barrier.
   const canAutoResume = (snapshot: Snapshot) =>
-    snapshot.paused && !["publishing", "merging", "publication_failed"].includes(snapshot.phase);
+    permissionSource(snapshot) !== "revoked" && snapshot.paused && !["publishing", "merging", "publication_failed"].includes(snapshot.phase);
   // The message may be accepted after a new Pause. Its receipt cannot
   // authorize releasing a barrier that the sender did not see.
   const resumeAcceptedConversation = async (receipt: Snapshot, generation: number, target: RecoveryTarget) => {

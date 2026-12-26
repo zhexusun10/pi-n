@@ -189,30 +189,7 @@ impl Input {
             node, &self.instruction, self.images, Some(self.request_id), self.literal_slash,
         )?;
         let snapshot = runtime.state.clone();
-        drop(runtime);
-        drive(service.clone());
+        drive_locked(service, runtime);
         Ok(snapshot)
-    }
-}
-
-impl ControlRequest {
-    pub(super) fn message_node(self, service: &Arc<Service>) -> ApiResult<Snapshot> {
-        let Self {
-            run_id,
-            node,
-            instruction,
-            images,
-            ..
-        } = self;
-        let mut runtime = service.runtime.lock()?;
-        if run_id.as_deref() != Some(runtime.state.run_id.as_str()) {
-            return Err(ApiError::conflict("Run changed while messaging node"));
-        }
-        runtime.message_completed_node(
-            node.as_deref().unwrap_or_default(),
-            instruction.as_deref().unwrap_or_default(),
-            images,
-        )?;
-        Ok(runtime.state.clone())
     }
 }

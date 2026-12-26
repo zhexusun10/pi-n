@@ -4,10 +4,15 @@ use std::collections::{BTreeMap, BTreeSet};
 
 mod acceptance;
 mod review;
+#[doc(hidden)]
+pub use review::ReviewHistory;
 pub(crate) use review::{ContinuationError, PlannerProjection, ReviewRetry, ReviewState, ReviewStatus, ReviewTarget};
 pub use acceptance::{Acceptance, AcceptanceStatus, Requirement, RequirementSource, Verdict};
 pub(crate) use acceptance::Observation;
 mod decisions;
+mod lifecycle;
+pub use lifecycle::{RunPhase, RunState, RunView};
+use lifecycle::Transition;
 mod delivery;
 mod failure;
 mod feedback;
@@ -818,11 +823,15 @@ pub struct BranchPoint {
 
 /// The delivery's exclusive Pi entry boundary accompanies its log cursor.
 /// Only the writer includes the marker, so its file has a separate seal.
-#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NodeSessionCut {
     pub entry_index: usize,
     pub writer_bytes: u64,
     pub writer_seal: [u8; 20],
+    /// The exact JSONL suffix reserved by a node edit. Legacy cuts are
+    /// verify-only. Planner replacements carry their marker alongside the cut.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) marker: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -1562,13 +1571,13 @@ pub struct Snapshot {
     #[serde(default)]
     pub publication: Option<Publication>,
     pub events: Vec<Event>,
-    pub approved: bool,
-    pub paused: bool,
-    #[serde(default)]
-    pub stop_requested: bool,
+    #[doc(hidden)]
+    #[serde(skip)]
+    pub review_history: ReviewHistory,
+    #[serde(flatten)]
+    pub lifecycle: RunState,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub execution_stop_requests: Vec<String>,
-    pub phase: String,
     pub base: String,
     /// Most recent lazy/adaptive source snapshot commit (recorded by
     /// `SourceSnapshotted` or `GraphRevised.source_head`) while `base` keeps
@@ -1782,10 +1791,10 @@ impl Snapshot {
             self.reconcile_feedback_inputs();
         }
         if !self.approved {
-            self.phase = if self.graph.nodes.is_empty() { "completed" } else { "awaiting_approval" }.into();
+            self.lifecycle.advance(Transition::Draft { empty: self.graph.nodes.is_empty() });
         } else if changed {
             self.publication = None;
-            self.phase = if self.paused { "paused" } else { "running" }.into();
+            self.lifecycle.advance(Transition::Schedule { standalone: false });
         }
     }
 
@@ -1903,6 +1912,7 @@ impl Snapshot {
     /// Rebuild the per-turn Planning history after replaying persisted events.
     /// Checkpoints skip derived state, so events are the source of truth.
     pub(crate) fn rebuild_planning_turns(&mut self) {
+        self.review_history.rebuild(&self.events);
         self.planning_turns.clear();
         // The last event for each turn wins. Clone only those summaries, not
         // every intermediate progress update. The displayed turn is a fallback.
@@ -1968,10 +1978,8 @@ impl Snapshot {
             // Between DAG dispatch and delivery there may be no live writer.
             // An unrelated failure must not turn Pause into a run-wide retry.
             && !(self.planner_workspaces() && self.scheduling_in_progress() && !self.paused)
-            && !matches!(
-                self.phase.as_str(),
-                "completed" | "publishing" | "merging" | "publication_failed"
-            )
+            && self.phase != RunPhase::Completed
+            && !self.phase.owns_publication()
             && !self
                 .executions
                 .iter()
@@ -2065,7 +2073,7 @@ impl Snapshot {
         self.plan_type.as_deref() == Some("serial")
             && self.approved
             && self.paused
-            && self.phase == "paused"
+            && self.phase == RunPhase::Paused
             && self.graph.nodes.len() == 1
             && self.nodes.get("task").is_some_and(|node| {
                 matches!(node.status.as_str(), "waiting" | "dirty")
@@ -2075,10 +2083,7 @@ impl Snapshot {
 
     /// Backend-owned recovery hint; neither a retry nor a completion claim.
     pub fn can_resume(&self) -> bool {
-        self.planner_projection().can_resume_review() || self.recovery_is_idle()
-            && (self.paused_direct_task()
-                || !self.failed_retry_nodes().is_empty()
-                || !self.preparation_failed_nodes().is_empty())
+        self.recovery_hints().0
     }
 
     pub fn activity_facts(&self) -> RunActivityFacts {
@@ -2088,7 +2093,7 @@ impl Snapshot {
             node_running: self.nodes.values().any(|n| n.status == "running"),
             merger_running: self.mergers.iter().rev().any(|m| m.status == "running"),
             result_running: self.result_execution.as_ref().is_some_and(|e| e.status == "running"),
-            publishing: matches!(self.phase.as_str(), "publishing" | "merging"),
+            publishing: self.phase.publishing(),
         }
     }
 
@@ -2096,13 +2101,12 @@ impl Snapshot {
     /// must not replace the committed topology while that is true, so a
     /// provisional edit never passes for running work.
     pub fn has_live_work(&self) -> bool {
-        matches!(
-            self.phase.as_str(),
-            "running" | "followup" | "publishing" | "merging" | "publication_failed"
-        ) || self
-            .executions
-            .iter()
-            .any(|execution| execution.status == "running")
+        self.phase.owns_publication()
+            || matches!(self.phase, RunPhase::Running | RunPhase::Followup)
+            || self
+                .executions
+                .iter()
+                .any(|execution| execution.status == "running")
             || self.mergers.iter().any(|merger| merger.status == "running")
             || self
                 .nodes

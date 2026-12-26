@@ -8,6 +8,7 @@ import { join, resolve } from 'node:path';
 import { once } from 'node:events';
 import { randomUUID } from 'node:crypto';
 import net from 'node:net';
+import { isRunPhase } from '../src/lib/runPhases.generated.ts';
 import { BROWSER_API_MEDIA_TYPE } from '../src/services/apiContract.generated.ts';
 import { graphDraft, recoveryTarget, snapshotEventSequence } from '../engine/contracts/run-decision.ts';
 
@@ -81,6 +82,27 @@ try {
   const created = await create();
   assert.equal(created.status, 200);
   const { result: draft } = await created.json();
+  const view = async runId => {
+    const snapshot = await api('snapshot', { runId, detail: 'metadata', compact: true });
+    assert.ok(isRunPhase(snapshot.phase));
+    const { capabilities } = snapshot;
+    assert.equal(capabilities.runId, runId);
+    assert.equal(capabilities.version, snapshotEventSequence(await api('snapshot', { runId })));
+    assert.equal(recoveryTarget(snapshot).recoverySequence, capabilities.version);
+    assert.equal(capabilities.resume.allowed, false);
+    assert.equal(capabilities.pause.allowed, false);
+    assert.equal(capabilities.retryPublication.allowed, false);
+    assert.equal(capabilities.continuePlanner.allowed, false);
+    return snapshot;
+  };
+  const preview = await view(draft.runId);
+  // A graph draft belongs to Created. Isolation and routing advance the
+  // Run cursor without changing the proposal the user just reviewed.
+  assert.equal(graphDraft(preview).draftSequence, draft.events.find(e => e.type === 'created').sequence);
+  assert.ok(preview.approvalSequence < preview.capabilities.version);
+  for (const action of ['approve', 'reject', 'editGraph', 'addManualNode']) {
+    assert.deepEqual(preview.capabilities[action], { allowed: true });
+  }
   // No orderly shutdown. The next process must read terminal evidence from
   // the same data directory, and must not dispatch an old write token.
   const exited = once(child, 'exit');
@@ -88,6 +110,7 @@ try {
   await exited;
   await startBackend();
   assert.notEqual(await getEpoch(), epoch);
+  assert.deepEqual((await view(draft.runId)).capabilities, preview.capabilities);
   const receipt = await api('operation_status', { operationId });
   assert.equal(receipt.state, 'completed');
   assert.equal(receipt.response, null);
@@ -143,7 +166,7 @@ try {
   const saveTask = body => api('update_unstarted_node_task', body);
   const branchSequence = snapshotEventSequence(draft);
   const originalEdit = { ...opening, branchSequence };
-  for (const incompatible of ['application/json', BROWSER_API_MEDIA_TYPE.replace(/\.v\d+\./, '.v2.'), 'application/vnd.pi-n.v999+json']) {
+  for (const incompatible of ['application/json', BROWSER_API_MEDIA_TYPE.replace(/\.v\d+\./, '.v3.'), 'application/vnd.pi-n.v999+json']) {
     const rejected = await post('update_unstarted_node_task', originalEdit, incompatible);
     assert.equal(rejected.status, 415);
     await rejected.arrayBuffer();
@@ -162,7 +185,13 @@ try {
   await assert.rejects(saveTask(originalEdit), { code: 'CONFLICT' });
   assert.equal(snapshotEventSequence(await api('snapshot')), snapshotEventSequence(restored));
   await writeFile(join(source, 'planner.txt'), 'planner must survive reject');
-  await api('control', { action: 'reject', ...graphDraft(restored) });
+  const latest = await view(runId);
+  assert.ok(latest.capabilities.version > preview.capabilities.version);
+  await assert.rejects(api('control', { action: 'reject', ...graphDraft(preview) }), { code: 'CONFLICT' });
+  const rejectedView = await api('control', { action: 'reject', ...graphDraft(latest), compact: true, detail: 'metadata' });
+  assert.equal(rejectedView.phase, 'rejected');
+  assert.deepEqual(rejectedView.capabilities.approve, { allowed: false, reason: 'not_draft' });
+  assert.deepEqual(rejectedView.capabilities, (await view(runId)).capabilities);
   assert.equal(await readFile(join(source, 'planner.txt'), 'utf8'), 'planner must survive reject');
   const before = await api('save_graph', { originalGoal: 'binding regression', graph, config });
   assert.notEqual(before.runId, runId);

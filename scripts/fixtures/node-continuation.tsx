@@ -2,6 +2,7 @@ import React, { useState } from "react";
 import { createRoot } from "react-dom/client";
 import { GraphWorkbench } from "../../src/components/views/GraphWorkbench";
 import { executionFixture } from "./execution";
+import { runCapabilitiesFixture } from "./run-capabilities";
 import { workbenchDefaults } from "./workbench";
 import { defaultConfig, emptySnapshot, type Snapshot } from "../../src/types";
 import { tokens } from "../../src/tokens";
@@ -70,6 +71,10 @@ function Fixture() {
     state.mergers = [{ ...state.executions[0], id: "merger-execution", node: publicationMerger ? "merger" : "merge:task",
       status: mergerStatus, sessionId: "merger-session", completedAt: mergerRunning ? null : 2 }];
     if (writer) {
+      if (!params.has("legacy")) state.capabilities = runCapabilitiesFixture(state.runId, 9, {
+        active: true, live: true,
+        retryPublication: publicationFailed && writer === "private" ? { allowed: true } : { allowed: false, reason: "running" },
+      });
       state.batchHandoff = { recoveryExecutionIds: [] };
       state.graph.nodes[0].isolatedWorkspace = true;
       state.graph.nodes.push({ id: "worker", task: "Live worker", isolatedWorkspace: writer !== "shared" });

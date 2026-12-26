@@ -2,7 +2,8 @@
 //! Tokens include this backend's epoch: a restart can never re-execute an old token.
 mod journal;
 mod owner;
-pub(super) use owner::{Begin, ReceiptOwner};
+pub(super) use journal::ExternalEffect;
+pub(super) use owner::{Begin, ReceiptGuard, ReceiptOwner};
 use super::commands::ReceiptPolicy;
 use crate::api_contract::{
     ApiError, ApiErrorInfo, ErrorCode, OperationOutcome, OperationProjection, OperationResponse,

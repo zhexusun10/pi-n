@@ -2,6 +2,7 @@ import { useConversationEdits } from "../../hooks/useConversationEdits";
 import type { usePlannerLifecycle } from "../../hooks/usePlannerLifecycle";
 import { useStableCallback } from "../../hooks/useStableCallback";
 import { t, localizeError } from "../../i18n";
+import { canDispatchFrom, permissionSource, type PermissionSource } from "../../lib/runCapabilities";
 import { selectedMergerNode } from "../../lib/graphNodeIdentity";
 import { plannerSteerOwner, requestKey } from "../../lib/steerDelivery";
 import { submissionId, type ComposerSubmission } from "./application/submission";
@@ -44,9 +45,10 @@ export function useMessageActions(state: Snapshot, inputs: MessageInputs, planne
   // Recheck the conversation before dispatch, never reselect the attempt.
   // A live send can only reach its captured writer; a passive send must not
   // turn into a steer if a writer appeared while we were preparing it.
-  const ownsView = useStableCallback((destination: ComposerDestination) => {
+  const ownsView = useStableCallback((destination: ComposerDestination, source: PermissionSource) => {
     const view = snapshots.getView();
-    if (runNavigation.pendingId !== null || destination.target.runId !== state.runId || view.runId !== state.runId) return false;
+    if (!canDispatchFrom(source, view) || runNavigation.pendingId !== null ||
+        destination.target.runId !== state.runId || view.runId !== state.runId) return false;
     if (destination.kind === "starting") return routeType === "serial";
     if (destination.kind === "planner" || destination.kind === "revision") {
       return routeType !== "serial" && !selected && (destination.kind === "planner" || !plannerRunning);
@@ -77,7 +79,8 @@ export function useMessageActions(state: Snapshot, inputs: MessageInputs, planne
     }
     const cursor = options?.cursor;
     const destination = cursor?.destination;
-    if (!destination || !options || cursor.runId !== destination.target.runId || !ownsView(destination)) return false;
+    if (!destination || !options || cursor.runId !== destination.target.runId ||
+        !ownsView(destination, cursor.source)) return false;
     const { kind, target } = destination;
     const { runId } = target;
     if (kind === "starting") {
@@ -153,7 +156,7 @@ export function useMessageActions(state: Snapshot, inputs: MessageInputs, planne
       if (workToken) beginLocalWork(workToken, runId);
       try {
         await requireRepository(state.config?.repository || config.repository);
-        if (!isCurrent() || !ownsView(destination)) { updateBridge("remove"); return false; }
+        if (!isCurrent() || !ownsView(destination, cursor.source)) { updateBridge("remove"); return false; }
         const bindTiming = startsWork && kind === "intervene"
           ? dispatchTiming(routeType === "serial" ? "direct" : "node", sentAt) : undefined;
         const delivery = await deliverExecutionInput(conversation, destination, message, options,
@@ -193,7 +196,7 @@ export function useMessageActions(state: Snapshot, inputs: MessageInputs, planne
         }
         const resume = kind === "continue" || (accepted && !(accepted.type === "node_messaged" && accepted.queued));
         const snapshot = resume ? await resumeAcceptedConversation(receipt, generation, cursor) : receipt;
-        if (kind === "continue" && isCurrent() && ownsView(destination)) {
+        if (kind === "continue" && isCurrent() && ownsView(destination, cursor.source)) {
           const next = snapshot.mergers?.filter(item => item.node === node).at(-1);
           if (next && next.id !== target.executionId && (!accepted || next.id === accepted.execution_id)) {
             setSelectedMergerId(next.id);
@@ -258,7 +261,8 @@ export function useMessageActions(state: Snapshot, inputs: MessageInputs, planne
   const { handleEditMessageSubmit, handleSwitchMessageVersion, retryPlannerReplacement } = useConversationEdits({
     conversation, state, routeType, setSelectedMergerId, sessionEntries, effectiveMessages,
     ownsEdit: session => {
-      if (runNavigation.pendingId !== null || snapshots.getView().runId !== session.runId) return false;
+      const view = snapshots.getView();
+      if (runNavigation.pendingId !== null || view.runId !== session.runId || permissionSource(view) === "revoked") return false;
       if (session.routeType !== "graph") return true;
       const merger = selectedMergerNode(state.graph, state.mergers, selected, selectedMergerId);
       if (session.target.kind === "merger") return merger === session.target.node;
@@ -272,7 +276,10 @@ export function useMessageActions(state: Snapshot, inputs: MessageInputs, planne
   });
 
   const withdrawMessages = async (owner: QueueOwner, requestId: string, queued?: QueuedMessageSelection) => {
-    if (owner.runId !== state.runId) throw new Error(t("执行记录与请求不匹配"));
+    const view = snapshots.getView();
+    if (owner.runId !== state.runId || owner.runId !== view.runId || !canDispatchFrom(permissionSource(state), view)) {
+      throw new Error(t("执行记录与请求不匹配"));
+    }
     const generation = foregroundGeneration.current;
     const result = await conversation.withdrawMessages(owner, requestId, queued);
     applyForegroundSnapshot(result.snapshot, generation, true);

@@ -1,6 +1,7 @@
 //! Disposable sidebar projection: no Store::load, transcript hydration, Git
 //! inspection, schema changes or runtime lock. Only business metadata is reduced;
 //! the canonical reducer remains the authority for phase and active work.
+use crate::model::RunPhase;
 use crate::model::{project_event, Event, Snapshot};
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 use serde::Serialize;
@@ -21,14 +22,14 @@ pub struct ConversationSummary {
     #[ts(type = "number")]
     pub last_sequence: i64,
     pub plan_type: Option<String>,
-    pub phase: String,
+    pub phase: RunPhase,
     pub has_active_executions: bool,
     pub planner_running: bool,
 }
 
 impl ConversationSummary {
     pub(crate) fn has_live_writers(&self) -> bool {
-        self.planner_running || self.phase == "planning" || self.has_active_executions
+        self.planner_running || self.phase == RunPhase::Planning || self.has_active_executions
     }
 }
 
@@ -377,7 +378,7 @@ fn build_summary(state: &Snapshot, updated_at: u64, last_sequence: i64) -> Optio
         updated_at,
         last_sequence,
         plan_type: state.plan_type.clone(),
-        phase: state.phase.clone(),
+        phase: state.phase,
         has_active_executions: facts.has_active_executions(),
         planner_running: facts.planner_running,
     })

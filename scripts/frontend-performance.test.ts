@@ -93,7 +93,7 @@ test("snapshot commits preserve event order in both response directions", () => 
 
 test("Run shards fence actions, equal-sequence navigation reads and deleted background polls", () => {
   const store = new RunSnapshotStore(emptySnapshot);
-  const running = { ...emptySnapshot, runId: "a", phase: "running" };
+  const running = { ...emptySnapshot, runId: "a", phase: "running" as const };
   const since = store.capture(), poll = store.beginPoll("a")!;
   store.commit({ ...running, phase: "completed" });
   const reply = { version: "stale", snapshot: running, activity: [] };
@@ -113,8 +113,8 @@ test("Run shards fence actions, equal-sequence navigation reads and deleted back
 });
 
 test("stale poll responses back off only their own Run and never acknowledge a newer push", () => {
-  const older = { ...emptySnapshot, runId: "a", phase: "running" };
-  const newer: Snapshot = { ...older, phase: "completed", events: [{ type: "status", sequence: 1, timestamp: 1 }] };
+  const older = { ...emptySnapshot, runId: "a", phase: "running" as const };
+  const newer: Snapshot = { ...older, phase: "completed" as const, events: [{ type: "status", sequence: 1, timestamp: 1 }] };
   const store = new RunSnapshotStore(newer);
   store.finishPoll(store.beginPoll("a", 100)!, { version: "accepted", snapshot: newer, activity: [] }, "", 100);
   store.push("a", "stale");
@@ -139,7 +139,7 @@ test("stale poll responses back off only their own Run and never acknowledge a n
 });
 
 test("failed polls retain their base and pushes, cap retries, and ignore superseded failures", () => {
-  const snapshot = { ...emptySnapshot, runId: "retry", phase: "running" };
+  const snapshot = { ...emptySnapshot, runId: "retry", phase: "running" as const };
   const store = new RunSnapshotStore(snapshot);
   store.finishPoll(store.beginPoll("retry", 0)!, { version: "base", snapshot, activity: [] }, "", 0);
   let now = 100;

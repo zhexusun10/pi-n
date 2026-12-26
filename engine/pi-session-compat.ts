@@ -1,5 +1,6 @@
 // Only the host composition root imports this binding at runtime. Keep all
 // hooks on the admitted session, never on the SDK's shared prototypes.
+import { overrideMethods, restoreSlot } from './contracts/instance-methods.ts';
 import { runToolCall, type AgentToolCallOutcome } from '../pi/packages/agent/src/index.ts';
 import type {
   ToolExecutionStartEvent, ToolExecutionUpdateEvent, ToolExecutionEndEvent,
@@ -117,15 +118,15 @@ export function bindPiQueue(session: AgentSession, hooks: {
     throw new Error('Unsupported Pi session input boundary');
   }
   // An attempt may be cancelled while before_agent_start is awaiting.
-  session['_startRun'] = (trigger, started) => hooks.commit(() =>
+  const startRun: typeof start = (trigger, started) => hooks.commit(() =>
     start.call(session, trigger, started && (() => { if (hooks.allowed()) started(); })));
-  session['_queueSteer'] = (...args) => hooks.commit(() => hooks.post('steering', () => steer.call(session, ...args)));
-  session['_queueFollowUp'] = (...args) => hooks.commit(() => hooks.post('followUp', () => followUp.call(session, ...args)));
+  const queueSteer: typeof steer = (...args) => hooks.commit(() => hooks.post('steering', () => steer.call(session, ...args)));
+  const queueFollowUp: typeof followUp = (...args) => hooks.commit(() => hooks.post('followUp', () => followUp.call(session, ...args)));
 
   // Pi applies extension edits in place, publishes synchronously and then
   // persists the same user object. Project once, before *any* subscriber.
   const emit = notify.bind(session);
-  session['_emit'] = event => {
+  const publish: typeof notify = event => {
     if (event.type === 'queue_update') return hooks.publish(emit, event);
     if (event.type === 'agent_end') hooks.ended(); // Also retire a batch interrupted by a throwing listener.
     if ((event.type === 'message_start' || event.type === 'message_end') && event.message.role === 'user') {
@@ -140,7 +141,7 @@ export function bindPiQueue(session: AgentSession, hooks: {
 
   // No public interrupt-without-drain or priority poll. Pi can poll again
   // after an interrupted tool settles. Native loops retain Pi's behavior.
-  agent['createLoopConfig'] = options => {
+  const prepareLoop: typeof createLoopConfig = options => {
     if (hooks.skipInitialSteer()) options = { ...options, skipInitialSteeringPoll: true };
     const config = createLoopConfig.call(agent, options);
     const signal = agent.signal;
@@ -174,6 +175,32 @@ export function bindPiQueue(session: AgentSession, hooks: {
   // own label for Pi to consume (steering first) and publish at message_start.
   type Label = { lane: 'steering' | 'followUp'; text: string };
   return {
+    // All SDK method writes are local to this adapter. Compile the policy
+    // first. If Pi refuses a late hook, unwind already installed methods
+    // synchronously before another binder or subscriber can observe them.
+    install(input: Pick<AgentSession, 'steer' | 'followUp' | 'sendCustomMessage' | 'prompt' | 'clearQueue'>,
+      loop: Pick<AgentSession['agent'], 'prompt' | 'continue' | 'steer' | 'followUp' | 'clearSteeringQueue' | 'clearFollowUpQueue'>) {
+      const rollback: Array<() => void> = [];
+      try {
+        rollback.push(overrideMethods(session, input));
+        rollback.push(overrideMethods(agent, loop));
+        // Private slots must remain explicit typed assignments. A reflective
+        // private patch would hide a renamed SDK method from the compiler.
+        rollback.push(restoreSlot(session, '_startRun', startRun));
+        session['_startRun'] = startRun;
+        rollback.push(restoreSlot(session, '_queueSteer', queueSteer));
+        session['_queueSteer'] = queueSteer;
+        rollback.push(restoreSlot(session, '_queueFollowUp', queueFollowUp));
+        session['_queueFollowUp'] = queueFollowUp;
+        rollback.push(restoreSlot(session, '_emit', publish));
+        session['_emit'] = publish;
+        rollback.push(restoreSlot(agent, 'createLoopConfig', prepareLoop));
+        agent['createLoopConfig'] = prepareLoop;
+      } catch (error) {
+        for (const restore of rollback.reverse()) restore();
+        throw error;
+      }
+    },
     sync(change: 'clear' | Label | (Label & { index: number; opening?: string }) |
       { lane: Label['lane']; rejected: readonly string[] } | { lane: Label['lane']; update: QueueUpdate; unread: string[] }) {
       if (change === 'clear') {

@@ -406,7 +406,7 @@ fn manually_created_graph_uses_one_planner_session_even_before_first_revision_su
 fn planner_node_status_distinguishes_user_paused_and_failed_nodes() {
     let mut snapshot = Snapshot {
         run_id: "test-run".into(),
-        approved: true,
+        lifecycle: crate::model::RunState::fixture("", true),
         plan_type: Some("graph".into()),
         original_goal: "test goal".into(),
         graph: Graph {
@@ -515,9 +515,8 @@ fn planner_node_status_distinguishes_user_paused_and_failed_nodes() {
 fn planner_followup_context_is_omitted_when_there_is_no_active_work() {
     let mut snapshot = Snapshot {
         run_id: "test-run".into(),
-        approved: true,
+        lifecycle: crate::model::RunState::fixture("completed", true),
         plan_type: Some("graph".into()),
-        phase: "completed".into(),
         original_goal: "test goal".into(),
         graph: Graph {
             nodes: vec![

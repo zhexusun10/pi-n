@@ -1,6 +1,6 @@
 import { releaseRetries } from './session-owner.ts';
 import { sharedStartup } from './session-startup.ts';
-import { overrideMethods } from './instance-methods.ts';
+import { overrideMethods } from './contracts/instance-methods.ts';
 import type { SettingsManager, InlineExtension } from './pi-compat.ts';
 
 // SettingsManager rebuilds its effective settings on every save, even in

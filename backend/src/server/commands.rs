@@ -205,10 +205,19 @@ impl Command {
     }
 
     pub(super) fn dispatch(&self, service: &Arc<Service>, body: Value) -> ApiResult<Value> {
+        self.dispatch_admitted(service, body, None)
+    }
+
+    pub(super) fn dispatch_admitted(
+        &self, service: &Arc<Service>, body: Value, receipt: Option<&mut api_transport::ReceiptGuard>,
+    ) -> ApiResult<Value> {
         let Handler::Json(handler) = self.handler else {
             return Err(ApiError::unknown_command());
         };
-        handler(Request { service, body })
+        if let Some(guard) = &receipt {
+            guard.authorize(&receipt_owner(service)?, self.name)?;
+        }
+        handler(Request { service, body, receipt })
     }
 }
 
@@ -241,12 +250,22 @@ pub(crate) fn policies() -> BTreeMap<&'static str, BTreeMap<&'static str, Reques
 pub(super) struct Request<'a> {
     service: &'a Arc<Service>,
     body: Value,
+    receipt: Option<&'a mut api_transport::ReceiptGuard>,
 }
 
 impl Request<'_> {
     fn arg<T: serde::de::DeserializeOwned>(&self, key: &str) -> ApiResult<T> {
         Ok(argument(&self.body, key)?)
     }
+    fn mutate(self, apply: impl FnOnce(RunCommand<'_>, Value) -> ApiResult<Snapshot>) -> ApiResult<Value> {
+        let metadata = self.metadata();
+        let compact = self.compact();
+        let state = apply(RunCommand::new(self.service, self.receipt), self.body)?;
+        // A projection failure cannot retroactively reject the command.
+        project_snapshot(state, metadata, compact)
+            .map_err(|error| ApiError::new(ErrorCode::OperationOutcomeUnknown, error.message))
+    }
+
     fn branch_edit(&self) -> ApiResult<BranchEdit> {
         BranchEdit::deserialize(&self.body).map_err(|error| ApiError::invalid(error.to_string()))
     }
@@ -320,13 +339,10 @@ static COMMANDS: &[Command] = &[
             (None, None) => None,
             _ => return Err(ApiError::conflict("Reload the graph before saving this draft")),
         };
-        r.snapshot(save_graph(
-            r.arg("originalGoal")?,
-            r.arg("graph")?,
-            r.arg("config")?,
-            draft,
-            r.service,
-        )?)
+        let goal = r.arg("originalGoal")?;
+        let graph = r.arg("graph")?;
+        let config = r.arg("config")?;
+        r.mutate(|command, _| command.save_graph(goal, graph, config, draft))
     }),
     json("update_unstarted_node_task", Run, MUTATE, |r| {
         let edit = BranchEdit {
@@ -337,14 +353,12 @@ static COMMANDS: &[Command] = &[
             version_index: None,
         };
         let target = EditTarget::Unstarted { node: r.arg("node")? };
-        r.snapshot(edit_conversation(edit, target, r.service)?)
+        r.mutate(|command, _| command.edit(edit, target))
     }),
     json("add_manual_node", Run, MUTATE, |r| {
-        r.snapshot(add_manual_node(
-            r.arg("runId")?,
-            r.arg("request")?,
-            r.service,
-        )?)
+        let run = r.arg("runId")?;
+        let request = r.arg("request")?;
+        r.mutate(|command, _| command.add_manual_node(run, request))
     }),
     json("save_config", Run, SETTINGS, |r| {
         value(save_settings_projection(
@@ -356,14 +370,11 @@ static COMMANDS: &[Command] = &[
         )?)
     }),
     json("control", Control, MUTATE, |r| {
-        let metadata = r.metadata();
-        let strip_output = r.compact();
-        let command: ControlRequest = serde_json::from_value(r.body)
-            .map_err(|e| ApiError::invalid(e.to_string()))?;
-        let state = dispatch_control(command, r.service)?;
-        // Projection can lose a committed result, never reject the command.
-        project_snapshot(state, metadata, strip_output)
-            .map_err(|error| ApiError::new(ErrorCode::OperationOutcomeUnknown, error.message))
+        r.mutate(|command, body| {
+            let request: ControlRequest = serde_json::from_value(body)
+                .map_err(|e| ApiError::invalid(e.to_string()))?;
+            command.control(request)
+        })
     }),
     json("edit_planner", Run, MUTATE, |r| {
         let images: Option<Vec<ImageAttachment>> = r.arg("images")?;
@@ -380,7 +391,8 @@ static COMMANDS: &[Command] = &[
                 r.arg("userTurnOffset")?,
             ).map_err(ApiError::invalid)?,
         };
-        r.snapshot(edit_conversation(r.branch_edit()?, target, r.service)?)
+        let edit = r.branch_edit()?;
+        r.mutate(|command, _| command.edit(edit, target))
     }),
     json("edit_node", Run, MUTATE, |r| {
         let target = EditTarget::Node {
@@ -389,7 +401,8 @@ static COMMANDS: &[Command] = &[
             images: r.arg("images")?,
             user_turn_offset: r.arg("userTurnOffset")?,
         };
-        r.snapshot(edit_conversation(r.branch_edit()?, target, r.service)?)
+        let edit = r.branch_edit()?;
+        r.mutate(|command, _| command.edit(edit, target))
     }),
     json("reset_workspace", Primary, MUTATE, |r| {
         r.snapshot(reset_workspace(r.service)?)
@@ -398,9 +411,10 @@ static COMMANDS: &[Command] = &[
         value(clear_history(r.service)?)
     }).with_receipt(ReceiptPolicy::Cleanup),
     json("branch_conversation", Run, MUTATE, |r| {
-        r.snapshot(conversation_fork::create(
-            r.service, r.arg("runId")?, r.arg("checkpoint")?, r.arg("mode")?,
-        )?)
+        let run = r.arg("runId")?;
+        let checkpoint = r.arg("checkpoint")?;
+        let mode = r.arg("mode")?;
+        r.mutate(|command, _| command.fork(run, checkpoint, mode))
     }),
     json("delete_run", Run, MUTATE, |r| {
         value(delete_run(r.arg("runId")?, r.service)?)
@@ -438,7 +452,7 @@ static COMMANDS: &[Command] = &[
         composer::models(&r.body, r.service)
     }),
     json("composer_rename", Run, SETTINGS, |r| {
-        composer::rename(&r.body, r.service)
+        composer::rename_command(&r.body, RunCommand::new(r.service, r.receipt))
     }),
     json("composer_command", Run, WRITE, |r| {
         composer::command(&r.body, r.service)

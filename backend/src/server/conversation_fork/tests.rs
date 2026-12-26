@@ -1007,6 +1007,86 @@ fn pending_direct_edit_keeps_its_export_origin_but_retires_stale_checkpoints() {
     assert_eq!(runtime.store.runs().unwrap(), vec![state.run_id]);
 }
 
+fn saved_direct_followup_edit() -> (tempfile::TempDir, Runtime, PathBuf, String) {
+    let (temp, mut runtime, path) = source();
+    let first = &runtime.state.executions[0];
+    let original = fs::read_to_string(&path).unwrap().replace(
+        r#""timestamp":5"#, &format!(r#""timestamp":{}"#, first.started_at),
+    );
+    runtime.intervene("task", "Removed turn").unwrap();
+    let next = runtime.jobs().unwrap().remove(0).execution;
+    let raw = original + &line(json!({
+        "type":"message","id":"u3","parentId":"a2",
+        "message":{"role":"user","timestamp":next.started_at,"content":"Removed turn"}
+    })) + &reply("a3", "u3", next.started_at, "Removed answer");
+    fs::write(&path, &raw).unwrap();
+    runtime.finish(&next, Ok((String::new(), "done".into()))).unwrap();
+    runtime.edit_node_message("task", &next.id, "Removed turn", "Replace", None).unwrap();
+    (temp, runtime, path, raw)
+}
+
+#[test]
+fn pending_direct_edit_recovers_an_interrupted_marker_before_fork_and_export() {
+    for fork in [true, false] {
+        let (_temp, runtime, path, raw) = saved_direct_followup_edit();
+        let complete = fs::read_to_string(&path).unwrap();
+        let marker = complete.strip_prefix(&raw).unwrap();
+        assert!(marker.contains("pi-n-edit"));
+        // Lose the last append, or leave a torn JSON line, then reopen SQLite.
+        fs::write(&path, if fork { &raw } else { &complete[..raw.len() + marker.len()/2] }).unwrap();
+        let root = runtime.root.clone();
+        drop(runtime);
+        let recovered = Runtime::open(&root).unwrap();
+        if fork {
+            let child = import(&recovered, None, "serial").unwrap();
+            let (file, _) = session_export::main_session_file(&root, &child).unwrap().unwrap();
+            let history = fs::read_to_string(file).unwrap();
+            assert!(history.contains("Follow-up") && !history.contains("Removed"));
+        }
+        for _ in 0..2 {
+            let (file, _) = session_export::export_source(&root, &recovered.state).unwrap().unwrap();
+            assert_eq!(fs::read_to_string(file).unwrap(), complete);
+        }
+        assert_eq!(fs::read_to_string(&path).unwrap(), complete);
+    }
+}
+
+#[test]
+fn pending_direct_edit_cannot_repair_foreign_progress_or_an_older_generation() {
+    let (_temp, mut runtime, path, raw) = saved_direct_followup_edit();
+    let old = runtime.state.clone();
+    let complete = fs::read_to_string(&path).unwrap();
+    let foreign = raw.clone() + &reply("foreign", "a3", 50, "preserve");
+    fs::write(&path, &foreign).unwrap();
+    assert!(session_export::export_source(&runtime.root, &old).is_err());
+    assert!(import(&runtime, None, "graph").is_err());
+    assert_eq!(fs::read_to_string(&path).unwrap(), foreign);
+    fs::write(&path, &complete).unwrap();
+    let first = old.executions[0].id.clone();
+    runtime.edit_node_message("task", &first, "Opening", "New opening", None).unwrap();
+    // A slow export still holds the first cut. Even an identical file and
+    // prefix cannot authorize replay of a marker superseded in SQLite.
+    fs::write(&path, &raw).unwrap();
+    assert!(session_export::export_source(&runtime.root, &old).is_err());
+    assert!(session_export::export_source(&runtime.root, &runtime.state).is_err());
+    assert_eq!(fs::read_to_string(&path).unwrap(), raw);
+}
+
+#[test]
+fn pending_direct_edit_from_legacy_events_can_verify_but_never_recreate_a_missing_marker() {
+    let (_temp, runtime, path, raw) = saved_direct_followup_edit();
+    let mut state = runtime.state.clone();
+    let edit = state.events.iter_mut().rev().find(|event|
+        matches!(event.kind, EventKind::ConversationEdited { .. })).unwrap();
+    let mut legacy = json!(edit.kind);
+    assert!(legacy["session_cut"].as_object_mut().unwrap().remove("marker").is_some());
+    edit.kind = serde_json::from_value(legacy).unwrap();
+    assert!(session_export::export_source(&runtime.root, &state).unwrap().is_some());
+    fs::write(&path, &raw).unwrap();
+    assert!(session_export::export_source(&runtime.root, &state).is_err());
+    assert_eq!(fs::read_to_string(&path).unwrap(), raw);
+}
+
 #[test]
 fn checkpoint_cannot_choose_a_superseded_attempt_even_for_a_live_reply() {
     let (_temp, mut runtime, path) = source();
@@ -1060,4 +1140,53 @@ fn stale_or_ambiguous_checkpoints_do_not_create_runs() {
         runtime.store.runs().unwrap(),
         vec![runtime.state.run_id.clone()]
     );
+}
+
+#[test]
+fn branch_receipt_commits_with_child_and_follows_its_lifetime() {
+    for mode in ["graph", "serial"] {
+        let (_temp, runtime, _) = source();
+        let root = runtime.root.clone();
+        let parent = runtime.state.run_id.clone();
+        let service = service(runtime);
+        let receipts = receipt_owner(&service).unwrap();
+        let command = commands::lookup("branch_conversation").unwrap();
+        let body = json!({"runId":parent,"mode":mode,"detail":"metadata"});
+        let admit = || {
+            let token = format!("{}:{}:{}", receipts.epoch(), crate::model::now(), Uuid::new_v4());
+            let api_transport::Begin::New(guard) = receipts.begin(&token, command, &body, 1421, "test")
+                else { panic!("fresh admission refused") };
+            (token, guard)
+        };
+        let db = rusqlite::Connection::open(root.join("events.sqlite")).unwrap();
+        db.execute_batch("CREATE TRIGGER abort_branch BEFORE INSERT ON operation_receipts
+            BEGIN SELECT RAISE(ABORT,'branch receipt unavailable'); END;").unwrap();
+        let (failed, mut guard) = admit();
+        let error = command.dispatch_admitted(&service, body.clone(), Some(&mut guard)).unwrap_err();
+        assert!(error.message.contains("branch receipt unavailable"), "{error}");
+        drop(guard);
+        {
+            let runtime = service.runtime.lock().unwrap();
+            assert_eq!(runtime.store.runs().unwrap(), vec![parent.clone()]);
+            assert!(runtime.store.read_receipt(&failed, crate::model::now()).unwrap().is_none());
+        }
+        db.execute_batch("DROP TRIGGER abort_branch").unwrap();
+        let (token, mut guard) = admit();
+        let projected = command.dispatch_admitted(&service, body.clone(), Some(&mut guard)).unwrap();
+        let child = projected["runId"].as_str().unwrap().to_owned();
+        assert_ne!(child, parent);
+        // The child is committed. Removing the source before the HTTP reply
+        // cannot retire the child's receipt or release the original token.
+        delete_run(parent, &service).unwrap();
+        guard.finish(500, &json!({"error":"projection lost"}));
+        assert_eq!(receipts.status(&token)["outcome"]["runId"], child);
+        drop((db, service, receipts));
+        let reopened = service_responsiveness_tests::primary(&root);
+        let fresh = receipt_owner(&reopened).unwrap();
+        assert_eq!(fresh.status(&token)["outcome"]["runId"], child);
+        assert!(matches!(fresh.begin(&token, command, &body, 1421, "again"), api_transport::Begin::Reply(409, _)));
+        let branch = service_for_run(&reopened, &child, false).unwrap();
+        delete_run(child, &branch).unwrap();
+        assert_eq!(fresh.status(&token)["state"], "unknown");
+    }
 }

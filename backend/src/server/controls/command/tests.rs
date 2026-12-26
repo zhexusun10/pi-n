@@ -1,0 +1,508 @@
+use super::*;
+use crate::server::{api_transport::Begin, commands, service_responsiveness_tests::primary};
+use serde_json::{json, Value};
+
+fn draft() -> (tempfile::TempDir, Arc<Service>, String) {
+    let temp = tempfile::tempdir().unwrap();
+    let service = primary(temp.path());
+    let mut runtime = service.runtime.lock().unwrap();
+    runtime
+        .create(
+            serde_json::from_value(json!({"nodes":[{"id":"task","task":"work"}],"edges":[]}))
+                .unwrap(),
+            serde_json::from_value(json!({"repository":temp.path(),"model":"test/model"})).unwrap(),
+        )
+        .unwrap();
+    runtime.set_route("graph").unwrap();
+    let id = runtime.state.run_id.clone();
+    drop(runtime);
+    (temp, service, id)
+}
+
+fn admit(service: &Arc<Service>, name: &str, body: &Value) -> (String, ReceiptGuard) {
+    let owner = receipt_owner(service).unwrap();
+    let token = format!(
+        "{}:{}:{}",
+        owner.epoch(),
+        crate::model::now(),
+        Uuid::new_v4()
+    );
+    let Begin::New(guard) =
+        owner.begin(&token, commands::lookup(name).unwrap(), body, 1421, "test")
+    else {
+        panic!("fresh admission refused")
+    };
+    (token, guard)
+}
+
+fn dispatch(
+    service: &Arc<Service>,
+    name: &str,
+    body: Value,
+    guard: &mut ReceiptGuard,
+) -> ApiResult<Value> {
+    commands::lookup(name)
+        .unwrap()
+        .dispatch_admitted(service, body, Some(guard))
+}
+
+#[test]
+fn event_and_receipt_survive_loss_before_http_finish_and_reopen() {
+    let (root, service, run) = draft();
+    let owner = receipt_owner(&service).unwrap();
+    let mut tokens = Vec::new();
+    for name in ["composer_rename", "update_unstarted_node_task", "control"] {
+        let cursor = service.runtime.lock().unwrap().state.event_cursor();
+        let body = match name {
+            "composer_rename" => json!({"runId":run,"title":"private title"}),
+            "update_unstarted_node_task" => json!({
+                "runId":run,"node":"task","branchSequence":cursor,"oldTask":"work","task":"private task"
+            }),
+            _ => json!({"runId":run,"action":"reject","draftSequence":cursor}),
+        };
+        let (token, mut guard) = admit(&service, name, &body);
+        let result = dispatch(&service, name, body.clone(), &mut guard).unwrap();
+        assert_eq!(result["runId"], run);
+        let reader = history_reader(root.path()).unwrap();
+        let data = reader
+            .read_receipt(&token, crate::model::now())
+            .unwrap()
+            .unwrap();
+        assert!(!data.contains("private"));
+        assert!(reader.load(&run).unwrap().event_cursor() > cursor);
+        // The business command has returned, but the HTTP reply has not yet
+        // been encoded. A projection error cannot turn this success into a failure.
+        if name == "control" {
+            guard.finish(500, &json!({"error":"projection failed"}));
+        } else {
+            drop(guard);
+        }
+        assert_eq!(owner.status(&token)["outcome"]["status"], 200);
+        tokens.push((token, name, body));
+    }
+    drop((owner, service));
+    let reopened = primary(root.path());
+    let fresh = receipt_owner(&reopened).unwrap();
+    for (token, name, body) in tokens {
+        let status = fresh.status(&token);
+        assert_eq!(status["outcome"]["projection"], "snapshot");
+        assert_eq!(status["outcome"]["runId"], run);
+        assert!(status["response"].is_null());
+        assert!(matches!(
+            fresh.begin(
+                &token,
+                commands::lookup(name).unwrap(),
+                &body,
+                1421,
+                "retry"
+            ),
+            Begin::Reply(409, _)
+        ));
+    }
+    let stored = reopened.runtime.lock().unwrap().store.load(&run).unwrap();
+    assert_eq!(stored.phase, "rejected");
+    assert_eq!(stored.title.as_deref(), Some("private title"));
+    assert_eq!(stored.graph.nodes[0].task, "private task");
+}
+
+#[test]
+fn failing_last_event_or_receipt_rolls_back_the_whole_stop_batch() {
+    for fault in [
+        "events WHEN NEW.kind='execution_stop_requested'",
+        "operation_receipts",
+    ] {
+        let (root, service, run) = draft();
+        let cursor = {
+            let mut runtime = service.runtime.lock().unwrap();
+            runtime
+                .emit(EventKind::Approved {
+                    base: String::new(),
+                })
+                .unwrap();
+            runtime.emit(EventKind::Started {
+                execution: serde_json::from_value(json!({
+                    "id":"worker", "node":"task", "sessionId":"session", "revision":1, "attempt":1,
+                    "worktree":"", "before":"", "status":"running", "startedAt":1,
+                })).unwrap(),
+                message_sequences: None, fresh_restart: false,
+            }).unwrap();
+            runtime.state.event_cursor()
+        };
+        let db = rusqlite::Connection::open(root.path().join("events.sqlite")).unwrap();
+        db.execute_batch(&format!(
+            "CREATE TRIGGER interrupt BEFORE INSERT ON {fault}
+            BEGIN SELECT RAISE(ABORT, 'fault before commit'); END;"
+        ))
+        .unwrap();
+        let body = json!({"runId":run, "action":"pause"});
+        let (token, mut guard) = admit(&service, "control", &body);
+        let error = dispatch(&service, "control", body, &mut guard).unwrap_err();
+        assert!(error.message.contains("fault before commit"), "{error}");
+        let runtime = service.runtime.lock().unwrap();
+        let replay = runtime.store.load(&run).unwrap();
+        for state in [&runtime.state, &replay] {
+            assert_eq!(state.event_cursor(), cursor);
+            assert!(!state.paused);
+            assert!(state.execution_stop_requests.is_empty());
+        }
+        assert!(runtime
+            .store
+            .read_receipt(&token, crate::model::now())
+            .unwrap()
+            .is_none());
+        drop(runtime);
+        db.execute_batch("DROP TRIGGER interrupt").unwrap();
+        guard.finish(500, &json!({"error":"fault before commit"}));
+        assert_eq!(
+            receipt_owner(&service).unwrap().status(&token)["response"]["status"],
+            500
+        );
+    }
+}
+
+#[test]
+fn stale_versions_and_foreign_owners_do_not_publish_success() {
+    let (root, service, run) = draft();
+    let owner = receipt_owner(&service).unwrap();
+    let other_root = tempfile::tempdir().unwrap();
+    let other = primary(other_root.path());
+    let body = json!({"runId":run, "action":"reject", "draftSequence":i64::MAX});
+    let (token, mut guard) = admit(&service, "control", &body);
+    assert_eq!(
+        dispatch(&service, "control", body, &mut guard)
+            .unwrap_err()
+            .code,
+        ErrorCode::Conflict
+    );
+    assert!(history_reader(root.path())
+        .unwrap()
+        .read_receipt(&token, crate::model::now())
+        .unwrap()
+        .is_none());
+    guard.finish(
+        409,
+        &json!({"error":"rejected","errorInfo":{"code":"CONFLICT"}}),
+    );
+    let body = json!({"runId":run, "title":"must not write"});
+    let (_, mut old) = admit(&service, "composer_rename", &body);
+    assert_eq!(
+        dispatch(&other, "composer_rename", body.clone(), &mut old)
+            .unwrap_err()
+            .code,
+        ErrorCode::Conflict
+    );
+    drop(service);
+    let next = primary(root.path());
+    let fresh = receipt_owner(&next).unwrap();
+    assert_ne!(owner.epoch(), fresh.epoch());
+    assert_eq!(fresh.status(&token)["outcome"]["status"], 409);
+    assert_eq!(
+        dispatch(&next, "composer_rename", body, &mut old)
+            .unwrap_err()
+            .code,
+        ErrorCode::Conflict
+    );
+    assert!(next
+        .runtime
+        .lock()
+        .unwrap()
+        .store
+        .load(&run)
+        .unwrap()
+        .title
+        .is_none());
+}
+
+#[test]
+fn process_handoff_requires_a_durable_intent_and_never_recovers_as_success() {
+    let (root, service, run) = draft();
+    let db = rusqlite::Connection::open(root.path().join("events.sqlite")).unwrap();
+    let body = json!({"runId":run, "action":"stop_planner"});
+    let (token, mut guard) = admit(&service, "control", &body);
+    db.execute_batch(
+        "CREATE TRIGGER unavailable BEFORE INSERT ON operation_receipts
+        BEGIN SELECT RAISE(ABORT, 'intent unavailable'); END;",
+    )
+    .unwrap();
+    let error = dispatch(&service, "control", body.clone(), &mut guard).unwrap_err();
+    assert!(error.message.contains("intent unavailable"), "{error}");
+    db.execute_batch("DROP TRIGGER unavailable").unwrap();
+    drop(guard);
+    let (late, mut guard) = admit(&service, "control", &body);
+    dispatch(&service, "control", body.clone(), &mut guard).unwrap();
+    let reader = history_reader(root.path()).unwrap();
+    assert!(reader
+        .read_receipt(&token, crate::model::now())
+        .unwrap()
+        .is_none());
+    let evidence: Value = serde_json::from_str(
+        &reader
+            .read_receipt(&late, crate::model::now())
+            .unwrap()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(evidence["kind"], "Intent");
+    assert_eq!(evidence["effect"], "StopPlanner");
+    assert_eq!(
+        evidence["cursor"],
+        service.runtime.lock().unwrap().state.event_cursor()
+    );
+    // Even an erroneously reported routing failure must not reopen a token
+    // after the handoff was authorized.
+    guard.not_dispatched();
+    assert!(matches!(
+        receipt_owner(&service).unwrap().begin(
+            &late,
+            commands::lookup("control").unwrap(),
+            &body,
+            1421,
+            "retry"
+        ),
+        Begin::Reply(409, _)
+    ));
+    drop((reader, service));
+    let reopened = primary(root.path());
+    let owner = receipt_owner(&reopened).unwrap();
+    assert_eq!(owner.status(&late)["state"], "unknown");
+    assert!(matches!(
+        owner.begin(
+            &late,
+            commands::lookup("control").unwrap(),
+            &body,
+            1421,
+            "retry"
+        ),
+        Begin::Reply(409, _)
+    ));
+}
+
+#[test]
+fn graph_creation_selects_a_routed_draft_only_on_commit_and_edits_share_the_receipt() {
+    let (root, service, previous) = draft();
+    let repository = root.path().join("project");
+    fs::create_dir(&repository).unwrap();
+    let owner = receipt_owner(&service).unwrap();
+    let db = rusqlite::Connection::open(root.path().join("events.sqlite")).unwrap();
+    let mut body = json!({
+        "originalGoal":"private objective",
+        "graph":{"nodes":[{"id":"task","task":"work"}],"edges":[]},
+        "config":{"repository":repository, "model":"test/model"}
+    });
+    let create = commands::lookup("save_graph").unwrap();
+    let (old_graph, old_cursor, old_version) = {
+        let runtime = service.runtime.lock().unwrap();
+        (
+            runtime.state.graph.clone(),
+            runtime.state.event_cursor(),
+            runtime.snapshot_version(),
+        )
+    };
+    // Dispatching directly on the selected Run would bind a fresh write's
+    // token to the old identity before creating a different projection.
+    let (stale, mut guard) = admit(&service, "save_graph", &body);
+    let error = dispatch(&service, "save_graph", body.clone(), &mut guard).unwrap_err();
+    assert_eq!(error.code, ErrorCode::Conflict);
+    drop(guard);
+    assert_eq!(owner.status(&stale)["state"], "unknown");
+    for fault in [
+        "INSERT ON events WHEN NEW.kind='routed'",
+        "UPDATE ON workspace_selection",
+        "INSERT ON operation_receipts",
+    ] {
+        db.execute_batch(&format!(
+            "CREATE TRIGGER reject_new BEFORE {fault}
+            BEGIN SELECT RAISE(ABORT,'creation interrupted'); END;"
+        ))
+        .unwrap();
+        let target = create.service(&service, &body).unwrap();
+        let target_version = target.runtime.lock().unwrap().snapshot_version();
+        let (token, mut guard) = admit(&service, "save_graph", &body);
+        let error = dispatch(&target, "save_graph", body.clone(), &mut guard).unwrap_err();
+        assert!(error.message.contains("creation interrupted"), "{error}");
+        drop(guard);
+        let runtime = target.runtime.lock().unwrap();
+        assert_eq!(
+            runtime.store.selected_run().unwrap(),
+            Some(previous.clone())
+        );
+        assert!(runtime.state.events.is_empty());
+        assert!(!runtime.store.contains_run(&runtime.state.run_id).unwrap());
+        assert!(runtime
+            .store
+            .read_receipt(&token, crate::model::now())
+            .unwrap()
+            .is_none());
+        assert_eq!(runtime.snapshot_version(), target_version);
+        drop(runtime);
+        let selected = service.runtime.lock().unwrap();
+        assert_eq!(selected.state.run_id, previous);
+        assert_eq!(selected.state.graph, old_graph);
+        assert_eq!(selected.state.event_cursor(), old_cursor);
+        assert_eq!(selected.snapshot_version(), old_version);
+        assert_eq!(
+            selected.store.selected_run().unwrap(),
+            Some(previous.clone())
+        );
+        drop(selected);
+        db.execute_batch("DROP TRIGGER reject_new").unwrap();
+    }
+    let target = create.service(&service, &body).unwrap();
+    let run = target.runtime.lock().unwrap().state.run_id.clone();
+    for step in ["create", "edit", "add"] {
+        let name = match step {
+            "edit" => {
+                body["runId"] = json!(run);
+                body["draftSequence"] = json!(target.runtime.lock().unwrap().state.event_cursor());
+                body["graph"]["nodes"][0]["task"] = json!("revised");
+                "save_graph"
+            }
+            "add" => {
+                body = json!({"runId":run,"request":{
+                    "node":{"id":"extra","task":"extra work"}, "from":"task", "feedback":false,
+                }});
+                "add_manual_node"
+            }
+            _ => "save_graph",
+        };
+        let (token, mut guard) = admit(&service, name, &body);
+        dispatch(&target, name, body.clone(), &mut guard).unwrap();
+        let runtime = target.runtime.lock().unwrap();
+        let stored = runtime.store.load(&run).unwrap();
+        assert_eq!(stored.plan_type.as_deref(), Some("graph"));
+        assert_eq!(runtime.store.selected_run().unwrap(), Some(run.clone()));
+        assert_eq!(stored.graph.nodes.len(), if step == "add" { 2 } else { 1 });
+        assert_eq!(
+            stored.graph.nodes[0].task,
+            if step == "create" { "work" } else { "revised" }
+        );
+        let payload = runtime
+            .store
+            .read_receipt(&token, crate::model::now())
+            .unwrap()
+            .unwrap();
+        assert!(payload.contains(&run) && !payload.contains("private"));
+        drop(guard);
+        assert_eq!(owner.status(&token)["outcome"]["runId"], run);
+    }
+}
+
+#[test]
+fn node_marker_and_receipt_share_a_commit_and_keep_storage_failures_typed() {
+    let (root, service, run) = draft();
+    let mut runtime = service.runtime.lock().unwrap();
+    runtime.set_route("serial").unwrap();
+    runtime.approve().unwrap();
+    let job = runtime.jobs().unwrap().remove(0);
+    let e = &job.execution;
+    let dir = root.path().join("sessions").join(&e.id);
+    fs::create_dir_all(&dir).unwrap();
+    let path = dir.join(format!("test_{}.jsonl", e.session_id));
+    let header = json!({"type":"session", "version":3, "piNFormat":1, "piNRunId":run, "id":e.session_id,"cwd":e.worktree});
+    let user =
+        json!({"role":"user","content":[{"type":"text","text":job.task}],"timestamp":e.started_at});
+    let reply = json!({"role":"assistant","content":[{"type":"text","text":"done"}],"timestamp":e.started_at});
+    let first = json!({"type":"message","id":"first","parentId":null,"message":user});
+    let last = json!({"type":"message","id":"last","parentId":"first","message":reply});
+    let prior = format!("{header}\n{first}\n{last}\n");
+    fs::write(&path, &prior).unwrap();
+    runtime
+        .emit(EventKind::Output {
+            execution_id: e.id.clone(),
+            text: format!(
+                "{}\n{}\n",
+                json!({"type":"message_end","message":user}),
+                json!({"type":"message_end","message":reply})
+            ),
+        })
+        .unwrap();
+    runtime
+        .finish(e, Ok((String::new(), "done".into())))
+        .unwrap();
+    runtime.emit(EventKind::Settled).unwrap();
+    let body = json!({"runId":run,"node":"task","executionId":e.id,
+        "branchSequence":runtime.state.event_cursor(),"oldText":job.task,"instruction":"replacement","detail":"metadata"});
+    drop(runtime);
+    // Keep the post-commit driver from consuming the pending edit.
+    service.driving.store(true, Ordering::SeqCst);
+    let db = rusqlite::Connection::open(root.path().join("events.sqlite")).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER abort_edit_receipt BEFORE INSERT ON operation_receipts WHEN NEW.sealed=1
+        BEGIN SELECT RAISE(ABORT,'edit storage failed'); END;",
+    )
+    .unwrap();
+    let (token, mut guard) = admit(&service, "edit_node", &body);
+    let error = dispatch(&service, "edit_node", body.clone(), &mut guard).unwrap_err();
+    assert!(error.message.contains("edit storage failed"), "{error}");
+    assert_eq!(error.code, ErrorCode::InternalError);
+    let (status, failure) = api_transport::error_response(error, "request");
+    guard.finish(status, &failure);
+    assert_eq!(fs::read_to_string(&path).unwrap(), prior);
+    assert!(service
+        .runtime
+        .lock()
+        .unwrap()
+        .state
+        .pending_node_edit("task")
+        .is_none());
+
+    db.execute_batch("DROP TRIGGER abort_edit_receipt").unwrap();
+    let (saved, mut guard) = admit(&service, "edit_node", &body);
+    dispatch(&service, "edit_node", body, &mut guard).unwrap();
+    let after = fs::read_to_string(&path).unwrap();
+    assert!(after.strip_prefix(&prior).unwrap().contains("pi-n-edit"));
+    guard.finish(500, &json!({"error":"late error"}));
+    drop((db, service));
+    let reopened = primary(root.path());
+    let owner = receipt_owner(&reopened).unwrap();
+    assert_eq!(
+        owner.status(&token)["outcome"]["errorInfo"]["code"],
+        "INTERNAL_ERROR"
+    );
+    assert_eq!(owner.status(&saved)["outcome"]["runId"], run);
+    assert_eq!(owner.status(&saved)["outcome"]["status"], 200);
+}
+
+#[test]
+fn driver_handoff_blocks_reload_while_the_first_dispatch_is_pending() {
+    let (_root, service, run) = draft();
+    let command = RunCommand::new(&service, None);
+    let mut runtime = command.acquire(Some(&run), |_| Ok(())).unwrap();
+    runtime
+        .emit(EventKind::Approved {
+            base: String::new(),
+        })
+        .unwrap();
+    runtime.emit(EventKind::Paused { paused: true }).unwrap();
+
+    // Queue a reload behind the write lock and hold the driver before it can
+    // start any job. Ownership must protect queued work even without a worker.
+    let gate = service.drive_signal.0.lock().unwrap();
+    let contender = service.clone();
+    let (ready, wait) = std::sync::mpsc::sync_channel(0);
+    let reload = thread::spawn(move || {
+        ready.send(()).unwrap();
+        load_run(run, &contender)
+    });
+    wait.recv().unwrap();
+    let result = command
+        .publish(
+            runtime,
+            vec![EventKind::Paused { paused: false }],
+            AfterCommit::Drive,
+        )
+        .unwrap();
+    assert_eq!(reload.join().unwrap().unwrap_err().code, ErrorCode::Conflict);
+    {
+        let mut runtime = service.runtime.lock().unwrap();
+        assert_eq!(result.event_cursor(), runtime.state.event_cursor());
+        assert!(!runtime.state.paused && runtime.state.executions.is_empty());
+        runtime.emit(EventKind::Paused { paused: true }).unwrap();
+    }
+    drop(gate);
+    let start = std::time::Instant::now();
+    while service.driving.load(Ordering::SeqCst) {
+        assert!(start.elapsed() < std::time::Duration::from_secs(5));
+        thread::sleep(std::time::Duration::from_millis(5));
+    }
+}

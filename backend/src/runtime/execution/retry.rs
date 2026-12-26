@@ -5,7 +5,7 @@ use super::*;
 #[derive(Default)]
 pub(super) struct RetryEvidence<'a> {
     pub fallback_anchor: Option<&'a Execution>,
-    pub edit_retry: Option<(&'a Execution, NodeSessionCut)>,
+    pub edit_retry: Option<(&'a Execution, &'a NodeSessionCut)>,
     pub unstarted_bound_input: bool,
     pub failed_before_session: bool,
     pub initial_recovery: bool,
@@ -150,7 +150,7 @@ impl Runtime {
 
     /// Only an uninterrupted chain of failed launches can retry a cut.
     /// A later turn or a from-zero dispatch owns a different conversation.
-    fn retry_edit_writer(&self, previous: &Execution) -> Option<(&Execution, NodeSessionCut)> {
+    fn retry_edit_writer(&self, previous: &Execution) -> Option<(&Execution, &NodeSessionCut)> {
         let node = &previous.node;
         let mut attempts = self.state.executions.iter().rev().filter(|e| &e.node == node);
         for event in self.state.events.iter().rev() {
@@ -169,7 +169,7 @@ impl Runtime {
                     target, writer_execution_id, from_execution_id, session_cut, ..
                 } if target == node => {
                     let id = writer_execution_id.as_ref().unwrap_or(from_execution_id);
-                    return Some((attempts.find(|e| &e.id == id)?, (*session_cut)?));
+                    return Some((attempts.find(|e| &e.id == id)?, session_cut.as_ref()?));
                 }
                 _ => {}
             }

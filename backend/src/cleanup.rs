@@ -1,5 +1,6 @@
 //! Durable, narrowly scoped cleanup. Database deletion and its cleanup manifest
 //! commit together; failed filesystem operations never lose their ownership.
+use crate::model::RunPhase;
 use crate::{
     model::{Config, EventKind, Snapshot},
     path_safety::real_child_path,
@@ -506,7 +507,7 @@ struct RunRetention {
 impl RunRetention {
     fn from_snapshot(state: &Snapshot, mut protected: BTreeSet<String>) -> Self {
         let repository = state.config.as_ref().map(|c| PathBuf::from(&c.repository)).unwrap_or_default();
-        let keep_all_views = state.phase != "completed" || has_undelivered_private_results(state);
+        let keep_all_views = state.phase != RunPhase::Completed || has_undelivered_private_results(state);
         // Checkpoint-covered heads follow the same lifetime policy as the
         // suffix. In particular, a completed Run still protects its commits.
         let mut retained_views = if keep_all_views { protected.clone() } else { BTreeSet::new() };
@@ -692,8 +693,8 @@ fn execute_inner(root: &Path, store: &Store, task: &Task, detach: bool) -> Resul
                 return store.finish_cleanup(&task.run_id);
             }
             if matches!(
-                state.phase.as_str(),
-                "planning" | "publishing" | "merging" | "launching_result"
+                state.phase,
+                RunPhase::Planning | RunPhase::Publishing | RunPhase::Merging | RunPhase::LaunchingResult
             ) || state.nodes.values().any(|node| node.status == "running")
                 || state
                     .executions

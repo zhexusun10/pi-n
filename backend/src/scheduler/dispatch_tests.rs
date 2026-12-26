@@ -6,8 +6,7 @@ use DispatchMode::{CurrentPrivateBatch, DeferPublication, Normal};
 
 fn graph(names: &[&str], edges: &[(&str, &str)]) -> Snapshot {
     let mut state = Snapshot {
-        phase: "running".into(),
-        approved: true,
+        lifecycle: crate::model::RunState::fixture("running", true),
         dependency_scheduling: true,
         ..Default::default()
     };

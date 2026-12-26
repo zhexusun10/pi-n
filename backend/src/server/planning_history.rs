@@ -1,4 +1,5 @@
 //! Persist, recover and page Planner turn history.
+use crate::model::RunPhase;
 use super::*;
 
 pub(super) const BACKEND_STOPPED_PLANNING_ERROR: &str =
@@ -221,11 +222,11 @@ pub(super) fn recover_plannings(service: &Arc<Service>) -> Result<(), String> {
         }
         if recovered.state.planning_id.as_ref() == Some(&summary.planning_id)
             && matches!(
-                recovered.state.phase.as_str(),
-                "planning" | "planning_failed"
+                recovered.state.phase,
+                RunPhase::Planning | RunPhase::PlanningFailed
             )
         {
-            if recovered.state.phase != "planning_failed"
+            if recovered.state.phase != RunPhase::PlanningFailed
                 || recovered.state.planning.as_ref() != Some(&summary)
             {
                 recovered.emit(EventKind::PlanningFailed { planning: summary })?;

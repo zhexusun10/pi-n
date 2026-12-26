@@ -14,6 +14,7 @@ interface EditorModalProps {
   initialGraph: Graph;
   busy: boolean;
   active: boolean;
+  disabledReason?: string;
   draft?: GraphDraft;
   onSave: (graph: Graph, draft?: GraphDraft) => void;
   onError: (err: string) => void;
@@ -26,6 +27,7 @@ export const EditorModal: React.FC<EditorModalProps> = React.memo(({
   draft,
   busy,
   active,
+  disabledReason,
   onSave,
   onError,
 }) => {
@@ -105,7 +107,7 @@ export const EditorModal: React.FC<EditorModalProps> = React.memo(({
           <button
             type="button"
             className="primary"
-            disabled={busy || active}
+            disabled={busy || active} title={disabledReason}
             onClick={() => {
               try {
                 const parsed = JSON.parse(editorText) as Graph;

@@ -1,4 +1,5 @@
 //! Planner-directed workspace selection and legacy batch isolation.
+use crate::model::RunPhase;
 use super::*;
 use crate::scheduler::DispatchMode;
 
@@ -276,7 +277,7 @@ impl Runtime {
     /// A single node stop holds delivery, but only a Run stop holds all branches.
     pub(super) fn can_pipeline_private(&self, mode: DispatchMode) -> bool {
         mode == DispatchMode::Normal
-            && self.state.phase == "running"
+            && self.state.phase == RunPhase::Running
             && self.state.isolated_workspaces == Some(true)
             && !self.state.stop_requested
             && !self.latest_source_head().is_empty()
@@ -386,10 +387,7 @@ impl Runtime {
 
     pub(super) fn restore_private_batch(&mut self) -> Result<(), String> {
         if !self.batch_workspaces()
-            || matches!(
-                self.state.phase.as_str(),
-                "publishing" | "merging" | "publication_failed"
-            )
+            || self.state.phase.owns_publication()
         {
             return Ok(());
         }
@@ -492,7 +490,7 @@ impl Runtime {
         mode: DispatchMode,
         preflight: &mut BatchPreflight,
     ) -> Result<Option<PathBuf>, String> {
-        if matches!(self.state.phase.as_str(), "publishing" | "merging") {
+        if self.state.phase.publishing() {
             if ready.is_empty()
                 || !ready
                     .iter()
@@ -553,7 +551,7 @@ impl Runtime {
                 || (!private_dispatch && !self.shared_source_workspace())
                 || (private_dispatch && self.shared_source_workspace())
                 || (!private_dispatch && self.state.mergers.iter().any(|e| e.status == "running"))
-                || self.state.phase == "launching_result"
+                || self.state.phase == RunPhase::LaunchingResult
                 || self
                     .state
                     .result_execution
@@ -642,7 +640,7 @@ impl Runtime {
             .keys()
             .any(|node| self.unfinished_private_execution(node).is_some())
         {
-            if !active && mode == DispatchMode::Normal && self.state.phase != "needs_attention" {
+            if !active && mode == DispatchMode::Normal && self.state.phase != RunPhase::NeedsAttention {
                 self.emit(EventKind::Settled)?;
             }
             return Ok(None);

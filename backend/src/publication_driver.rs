@@ -1,4 +1,5 @@
 //! Publication is a driver-owned worker, not a blocking scheduler turn.
+use crate::model::RunPhase;
 use super::*;
 use std::path::Path;
 
@@ -208,7 +209,7 @@ pub(super) fn publish_batch(
     let repository = PathBuf::from(&publication.repository);
     let owns_receipt = |state: &Snapshot| {
         state.run_id == run_id
-            && matches!(state.phase.as_str(), "publishing" | "merging")
+            && state.phase.publishing()
             && state.publication.as_ref().is_some_and(|current| {
                 current.heads == publication.heads
                     && (current.repository == publication.repository
@@ -355,12 +356,12 @@ pub(super) fn publish_batch(
     if let Err(error) = runtime.defer_cleanup_worktrees() {
         eprintln!("Cannot retire completed run worktrees: {error}");
     }
-    if runtime.batch_workspaces() && runtime.state.phase != "completed" {
+    if runtime.batch_workspaces() && runtime.state.phase != RunPhase::Completed {
         if let Err(error) = runtime.retire_idle_workspace_slots() {
             eprintln!("Cannot retire idle batch workspace slots: {error}");
         }
     }
-    let env_prune_plan = if runtime.state.phase == "completed" {
+    let env_prune_plan = if runtime.state.phase == RunPhase::Completed {
         runtime.plan_stale_environment_snapshot_prune()
     } else {
         None

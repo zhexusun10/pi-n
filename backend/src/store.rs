@@ -1,3 +1,4 @@
+use crate::model::RunPhase;
 use crate::committed::{publish, CommittedEvent};
 use crate::model::{now, Event, EventKind, Snapshot};
 use rusqlite::{params, Connection, OptionalExtension};
@@ -9,9 +10,11 @@ use std::{
 };
 
 mod append;
+pub(crate) use append::CommitOptions;
 mod checkpoint;
 mod readers;
 mod receipts;
+pub(crate) use receipts::CommandReceipt;
 pub(crate) use readers::{db_file_id, Reader, ReaderPool};
 #[cfg(test)]
 mod performance;
@@ -771,7 +774,7 @@ impl Store {
                     // Older checkpoints could retain needs_attention after
                     // RecoveryQueued. Replay to recover the scheduling phase;
                     // a later Settled event, if any, is still authoritative.
-                    && !(state.phase == "needs_attention" && state.nodes.values().any(|node| {
+                    && !(state.phase == RunPhase::NeedsAttention && state.nodes.values().any(|node| {
                         matches!(node.status.as_str(), "waiting" | "dirty")
                             && (node.continuation || node.source_direct_recovery || !node.pending_messages.is_empty())
                     }))
@@ -834,8 +837,8 @@ impl Store {
         Ok(RunMetadataRow {
             run_id: run_id.to_owned(),
             repository,
+            phase: state.phase.to_string(),
             plan_type: state.plan_type,
-            phase: state.phase,
             undelivered_result,
         })
     }

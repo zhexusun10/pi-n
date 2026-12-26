@@ -57,10 +57,8 @@ impl MainSession<'_> {
     pub fn open(&self, state: &Snapshot) -> Result<Option<session_branch::Session>, String> {
         let find = || session_branch::find_session_file(&self.directory, self.id);
         let session = if let Some(writer) = self.writer {
-            let session = match session_branch::pending_writer_seal(state, &writer.node)? {
-                Some(seal) => session_branch::verify_edited_session(
-                    &self.directory, self.id, Path::new(&writer.worktree), &seal,
-                )?,
+            let session = match session_branch::NodeMarker::pending(state, writer)? {
+                Some(marker) => marker.open_locked(&self.directory)?,
                 None => match find()? {
                     Some(session) => session,
                     None => return Ok(None),
@@ -100,6 +98,12 @@ pub(super) fn export_source<'a>(
     let Some(session) = main_session(root, state)? else {
         return Ok(None);
     };
+    // Fork already owns this gate. Export reads a detached snapshot and
+    // may need to finish an interrupted marker on the same writer.
+    let access = session.writer.filter(|w| state.pending_node_edit(&w.node).is_some())
+        .map(|_| crate::process_control::session_access(session.id)).transpose()?;
+    let _gate = access.as_ref().map(|gate| gate.try_lock()
+        .map_err(|_| "Pi session is busy; try exporting again after setup finishes")).transpose()?;
     Ok(session.open(state)?.map(|(file, _, _)| (file, session.id)))
 }
 

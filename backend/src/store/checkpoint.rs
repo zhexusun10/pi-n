@@ -345,6 +345,29 @@ mod tests {
     }
 
     #[test]
+    fn contradictory_run_authority_invalidates_even_a_well_formed_checkpoint() {
+        for (phase, approved, paused) in [
+            ("awaiting_approval", true, false),
+            ("rejected", true, false),
+            ("running", true, true),
+            ("paused", true, false),
+            ("publication_failed", true, false),
+            ("publishing", true, true),
+        ] {
+            let mut state = Snapshot {
+                run_id: "inconsistent".into(),
+                ..Default::default()
+            };
+            state.phase = phase.into();
+            state.approved = approved;
+            state.paused = paused;
+            // Generate an otherwise correct payload through the normal writer.
+            let (encoded, _) = encode(&state).unwrap();
+            assert!(decode(encoded, None).is_none(), "{phase}");
+        }
+    }
+
+    #[test]
     fn streamed_checkpoint_and_legacy_sorted_checksum_both_require_valid_bytes() {
         let state = Snapshot {
             run_id: "streamed".into(),

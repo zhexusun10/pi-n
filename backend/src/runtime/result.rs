@@ -1,4 +1,5 @@
 //! Runtime result operations.
+use crate::model::RunPhase;
 use super::*;
 
 pub(crate) struct ResultJob {
@@ -118,7 +119,7 @@ impl Runtime {
             .as_ref()
             .is_some_and(|e| e.status == "failed");
         if self.active()
-            || !(self.state.phase == "completed" || self.state.phase == "needs_attention" && retry)
+            || !(self.state.phase == RunPhase::Completed || self.state.phase == RunPhase::NeedsAttention && retry)
         {
             return Err(
                 "Wait for successful publication or explicitly retry the failed result execution"

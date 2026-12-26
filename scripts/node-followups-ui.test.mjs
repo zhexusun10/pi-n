@@ -1231,7 +1231,7 @@ for (const scenario of ["publication", "node", "failed-handoff"]) {
       worktree: "/a", before: "base", after: "task-head", status: "completed", startedAt: 0, completedAt: 1, output: output("Task done"),
     };
     const empty = {
-      runId: "", config, planType: "graph", phase: "idle", approved: false, paused: false, base: "",
+      runId: "", config, planType: "graph", phase: "", approved: false, paused: false, base: "",
       originalGoal: "", graph: { nodes: [], edges: [] }, nodes: {}, executions: [], mergers: [], events: [], feedbackCounts: {},
     };
     let current = {

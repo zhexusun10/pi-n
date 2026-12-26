@@ -741,8 +741,7 @@ fn graph_revised_omits_unchanged_graph_and_preserves_state_on_replay() {
     };
     let mut state = Snapshot {
         graph: original_graph.clone(),
-        approved: true,
-        phase: "completed".into(),
+        lifecycle: crate::model::RunState::fixture("completed", true),
         ..Snapshot::default()
     };
     state.nodes.insert(

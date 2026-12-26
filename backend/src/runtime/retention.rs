@@ -1,4 +1,5 @@
 //! Retention and cleanup of private workspace slots, environments and source snapshots.
+use crate::model::RunPhase;
 use super::*;
 
 impl Runtime {
@@ -59,8 +60,8 @@ impl Runtime {
             return Ok(());
         }
         if matches!(
-            self.state.phase.as_str(),
-            "planning" | "publishing" | "merging" | "launching_result"
+            self.state.phase,
+            RunPhase::Planning | RunPhase::Publishing | RunPhase::Merging | RunPhase::LaunchingResult
         ) || self
             .state
             .publication
@@ -264,7 +265,7 @@ impl Runtime {
         &self,
     ) -> Option<(crate::environment::Environments, BTreeSet<String>, BTreeSet<String>)> {
         if !self.batch_workspaces()
-            || self.state.phase != "completed"
+            || self.state.phase != RunPhase::Completed
             || self.active()
             || !self.state.pending_feedback.is_empty()
             || self
@@ -502,7 +503,7 @@ impl Runtime {
     /// for retry and evidence.
     pub(crate) fn shadow_reclaimable(&self, repository: &Path) -> Result<bool, String> {
         if self.is_serial()
-            || self.state.phase != "completed"
+            || self.state.phase != RunPhase::Completed
             || self.state.published_head.is_none()
         {
             return Ok(false);

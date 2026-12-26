@@ -76,6 +76,7 @@ impl<'a> Transition<'a> {
 impl RecoveryAction<'_> {
     /// Shared by workbench controls, Hooks and the private Compile adapter.
     /// The caller holds the Run lock and owns the subsequent driver wakeup.
+    #[cfg(not(feature = "fixture"))]
     pub(in crate::server) fn apply(
         self,
         runtime: &mut Runtime,
@@ -83,6 +84,19 @@ impl RecoveryAction<'_> {
         owner: &str,
         seen: i64,
     ) -> ApiResult<()> {
+        let events = self.prepare(runtime, service, owner, seen, || Ok(()))?;
+        runtime.emit_outputs(events)?;
+        Ok(())
+    }
+
+    fn prepare(
+        self,
+        runtime: &Runtime,
+        service: &Service,
+        owner: &str,
+        seen: i64,
+        before_resolution: impl FnOnce() -> ApiResult<()>,
+    ) -> ApiResult<Vec<EventKind>> {
         if runtime.state.run_id != owner
             || !RunDecision::Recovery(self).is_current(&runtime.state, seen)
         {
@@ -98,63 +112,56 @@ impl RecoveryAction<'_> {
                 "Wait for active executions to finish before retrying publication",
             ));
         }
-        match self {
+        Ok(match self {
             Self::Run => {
                 if let Some(request) = runtime.state.planner_projection().recheck_request() {
                     if service.planning.load(Ordering::SeqCst)
                         || !RunDecision::PlannerContinuation.is_current(&runtime.state, seen) {
                         return Err(ApiError::conflict("Review target changed. Reload before continuing."));
                     }
-                    runtime.emit(request)?;
+                    vec![request]
                 } else {
-                    runtime.pause(false)?;
+                    runtime.pause_events(false)?
                 }
             }
-            Self::AfterIntervention => runtime.resume_after_intervention()?,
-            Self::ResumeNode(node) => runtime.resume_node(node)?,
-            Self::Resolve(node) => runtime.resolved(node)?,
-            Self::Publication => runtime.retry_publication()?,
-        }
-        Ok(())
+            Self::AfterIntervention => runtime.intervention_resume_events()?,
+            Self::ResumeNode(node) => runtime.resume_node_events(node)?,
+            Self::Resolve(node) => {
+                before_resolution()?;
+                runtime.resolution_events(node)?
+            }
+            Self::Publication => runtime.publication_retry_events()?,
+        })
     }
 }
 
-pub(super) fn dispatch(request: &ControlRequest, service: &Arc<Service>) -> ApiResult<Snapshot> {
-    let (owner, command) = Transition::decode(request)?;
-    command.check_busy(service)?;
-    let mut runtime = service.runtime.lock()?;
-    if runtime.state.run_id != owner {
-        return Err(ApiError::conflict(
-            "Run changed; reload this conversation before controlling it",
-        ));
-    }
-    command.check_busy(service)?;
-    match command {
-        Transition::Approve(seen) => {
-            // Capture before waiting on the source lock. Approval checks
-            // the same identity again after reacquiring the Run lock.
-            let draft = PendingDraft::reviewed(&runtime.state, seen)?;
-            drop(runtime);
-            let snapshot = draft.approve_manually(service)?;
-            drive(service.clone());
-            Ok(snapshot)
-        }
-        Transition::Reject(seen) => {
-            PendingDraft::reviewed(&runtime.state, seen)?;
-            runtime.emit(EventKind::Rejected)?;
-            Ok(runtime.state.clone())
-        }
-        Transition::Pause => {
-            runtime.pause(true)?;
-            stop_node_executions(&mut runtime, None)?;
-            Ok(runtime.state.clone())
-        }
-        Transition::Recover(action, seen) => {
-            action.apply(&mut runtime, service, owner, seen)?;
-            let snapshot = runtime.state.clone();
-            drop(runtime);
-            drive(service.clone());
-            Ok(snapshot)
+impl RunCommand<'_> {
+    pub(super) fn transition(mut self, request: &ControlRequest) -> ApiResult<Snapshot> {
+        let (owner, action) = Transition::decode(request)?;
+        let runtime = self.acquire(Some(owner), |service| action.check_busy(service))?;
+        match action {
+            Transition::Approve(seen) => {
+                // Approval releases the Run while waiting for the source lock.
+                // The draft is checked again before publishing the whole batch.
+                let draft = PendingDraft::reviewed(&runtime.state, seen)?;
+                drop(runtime);
+                let service = self.service;
+                draft.approve_manually(service, |runtime| {
+                    self.commit(runtime, runtime.approval_events()?)
+                })
+            }
+            Transition::Reject(seen) => {
+                PendingDraft::reviewed(&runtime.state, seen)?;
+                self.publish(runtime, vec![EventKind::Rejected], AfterCommit::Return)
+            }
+            Transition::Pause => {
+                let events = runtime.pause_events(true)?;
+                self.stop_workers(runtime, events, None, false)
+            }
+            Transition::Recover(action, seen) => {
+                let events = action.prepare(&runtime, self.service, owner, seen, || self.intent(&runtime, ExternalEffect::ResolveWorkspace))?;
+                self.publish(runtime, events, AfterCommit::Drive)
+            }
         }
     }
 }

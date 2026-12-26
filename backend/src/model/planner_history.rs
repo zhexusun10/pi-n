@@ -110,15 +110,12 @@ impl Snapshot {
     /// A newer explicit edit supersedes an unstarted one. Only the attempt
     /// reserved by that edit can consume it, including after a process restart.
     pub(crate) fn pending_planner_edit(&self) -> Option<PendingPlannerEdit<'_>> {
-        let index = self.events.iter().rposition(|e| matches!(e.kind, EventKind::PlannerConversationEdited { .. }))?;
+        let index = self.review_history.read(&self.events).pending_edit?;
         let event = &self.events[index];
         let EventKind::PlannerConversationEdited {
             instruction, literal_slash, planner_cut: Some(cut), ..
         } = &event.kind else { return None };
         let input = cut.replacement.as_ref()?;
-        if self.events[index + 1..].iter().any(|e| e.planning_summary().is_some_and(|p| p.planning_id == input.planning_id)) {
-            return None;
-        }
         Some(PendingPlannerEdit { sequence: event.sequence, instruction, literal_slash: *literal_slash, input })
     }
 
@@ -639,7 +636,7 @@ impl ExecutionBranch {
                     None => None,
                 };
                 let entry_end = previous.and_then(|p| p.entry_end).into_iter()
-                    .chain(session_cut.map(|cut| cut.entry_index)).min();
+                    .chain(session_cut.as_ref().map(|cut| cut.entry_index)).min();
                 self.prefixes.insert(from_execution_id.clone(), ExecutionPrefix {
                     edit_sequence: sequence, extent, before, steers, entry_end,
                 });

@@ -15,6 +15,7 @@ import {
   sessionEntriesAfterNodeEdit,
 } from "../services/conversationBranch";
 import { directStopTarget } from "../services/runControls";
+import { canDispatchFrom, runPermissions, permissionSource, capabilityReason } from "../lib/runCapabilities";
 import { withoutSteerIdentity } from "../lib/steerDelivery";
 
 import type { PlannerStartOptions, StartPlanner } from "../features/planner/application/launch";
@@ -59,7 +60,13 @@ export function useConversationEdits({
   acceptConversationSnapshot, resumeAcceptedConversation,
 }: ConversationEditsOptions) {
   const stillOwns = useStableCallback(ownsEdit);
-  const pending = routeType === "graph" && !plannerRunning ? pendingPlannerEdit(state) : undefined;
+  // A poll can revoke editing while the repository is being checked.
+  const canEditPlanner = useStableCallback(() => {
+    const restriction = capabilityReason(runPermissions(state)?.editPlanner);
+    if (restriction) setError(restriction);
+    return !restriction;
+  });
+  const pending = routeType === "graph" && !plannerRunning && permissionSource(state) !== "revoked" ? pendingPlannerEdit(state) : undefined;
   // Retry the saved input by sequence, never by repeating the edit or
   // reconstructing images from an optimistic row in this window.
   const retryPlannerReplacement = pending && typeof pending.instruction === "string" ? () => {
@@ -78,7 +85,8 @@ export function useConversationEdits({
     edit: MessageEdit,
   ) => {
     const { cursor, session } = edit;
-    if (!cursor || !session || !stillOwns(session) || edit.isCurrent?.() === false) return false;
+    if (!cursor || !session || !canDispatchFrom(cursor.source, state) ||
+        !stillOwns(session) || edit.isCurrent?.() === false) return false;
     const { runId, branchSequence, message: targetMsg, target: bound, opening: isInitialGoal } = session;
     if (runId !== state.runId || cursor.runId !== runId || row.id !== targetMsg.id ||
         session.routeType !== routeType || (targetMsg.runId && targetMsg.runId !== runId)) return false;
@@ -125,6 +133,7 @@ export function useConversationEdits({
     }
     const isMergerMessage = bound.kind === "merger";
 
+    if (bound.kind === "planner" && !canEditPlanner()) return false;
     if (!isMergerMessage && (state.phase === "publishing" || state.phase === "merging" || state.phase === "publication_failed")) {
       setError(t("发布期间不能修改消息，请等待发布结束或处理发布失败。"));
       return false;
@@ -207,7 +216,7 @@ export function useConversationEdits({
 
       if (bound.kind === "planner") {
         if (routeType !== "graph" || !runId) throw new Error(t("当前没有可回退的 Planner 会话。"));
-        if (!await requireEditRepository()) return false;
+        if (!await requireEditRepository() || !canEditPlanner()) return false;
         const input = { runId, branchSequence, requestId: edit.requestId, oldText: original, instruction, images,
           ...(selectedVersion ? { versionIndex }
             : { messageTimestamp: targetMsg.piMessageTimestamp, plannerSteerId: targetMsg.plannerSteerId }) };

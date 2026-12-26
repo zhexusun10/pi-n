@@ -114,7 +114,7 @@ export function bindSessionQueue(session: AgentSession, pi: PiQueue, policy: Que
     return admission.commit(() => policy.run(work));
   }
   const promptAgent = agent.prompt.bind(agent);
-  agent.prompt = (input: string | AgentMessage | AgentMessage[], images?: Parameters<Agent['prompt']>[1]) => run(() => {
+  const prompt: Agent['prompt'] = (input: string | AgentMessage | AgentMessage[], images?: Parameters<Agent['prompt']>[1]) => run(() => {
     if (typeof input === 'string') return promptAgent(input, images);
     if (agent.state.isStreaming) return promptAgent(input); // Pi rejects before touching the active batch.
     input = queue.promptInput(input);
@@ -140,23 +140,23 @@ export function bindSessionQueue(session: AgentSession, pi: PiQueue, policy: Que
     }
     return promptAgent(input);
   });
-  agent.continue = () => run(queue.resume);
+
 
   const { prompt: submit, steer, followUp: later, sendCustomMessage } = session;
-  session.followUp = (...args) => admission.submit(
+  const followUp: AgentSession['followUp'] = (...args) => admission.submit(
     () => queueInput.run(undefined, () => later.call(session, ...args)), () => 'handled' as const);
-  session.steer = (text, images, options) => admission.submit(async () => {
+  const postSteer: AgentSession['steer'] = (text, images, options) => admission.submit(async () => {
     const input: QueueInput = { agent };
     const disposition = await queueInput.run(input, () => steer.call(session, text, images, options));
     if (options?.source === 'rpc' && disposition === 'queued') policy.steered(input.message?.deref());
     return disposition;
   }, () => 'handled' as const);
-  session.sendCustomMessage = (message, options) => {
+  const postCustom: AgentSession['sendCustomMessage'] = (message, options) => {
     const deferred = options && deferredInputs.get(options);
     return (deferred?.submit ?? admission.submit)(
       () => queueInput.run(undefined, () => sendCustomMessage.call(session, message, handoff(options ?? {}))), () => undefined);
   };
-  session.prompt = async (text, options) => {
+  const postPrompt: AgentSession['prompt'] = async (text, options) => {
     // Replay Pi's already prepared options under the original attempt, even
     // if the transport or literal slash source changed during settlement.
     const deferred = options && deferredInputs.get(options);
@@ -251,5 +251,11 @@ export function bindSessionQueue(session: AgentSession, pi: PiQueue, policy: Que
     }));
   }
 
-  return { setRpcMode: queue.setRpcMode };
+  return {
+    setRpcMode: queue.setRpcMode,
+    install: () => queue.install(
+      { followUp, steer: postSteer, sendCustomMessage: postCustom, prompt: postPrompt },
+      { prompt, continue: () => run(queue.resume) },
+    ),
+  };
 }

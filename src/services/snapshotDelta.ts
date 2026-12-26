@@ -1,6 +1,8 @@
+import { isRunPhase } from '../lib/runPhases.generated';
 import type { GraphEvent, Snapshot } from '../types';
 import type { SnapshotDelta } from './apiContract.generated';
 import { shareJson } from './structuralSharing';
+import { capabilityActions, validRunAction } from '../lib/runCapabilities';
 
 const record = (value: unknown): value is Record<string, unknown> =>
   value !== null && typeof value === 'object' && !Array.isArray(value);
@@ -128,12 +130,28 @@ function checkHistory(value: Record<string, unknown>, base?: Snapshot) {
   }
 }
 
+const actionKeys = Object.keys(capabilityActions);
+function checkCapabilities(value: Record<string, unknown>, base?: Snapshot) {
+  const c = value.capabilities;
+  if (c === undefined && !base?.capabilities) return;
+  const tail = (value.events as GraphEvent[]).at(-1)?.sequence ?? 0;
+  if (!record(c) || c.runId !== value.runId || !offset(c.version) ||
+      Number(c.version) < Math.max(tail, base?.capabilities?.version ?? 0) ||
+      typeof c.scheduling !== 'boolean' || typeof c.live !== 'boolean' || typeof c.active !== 'boolean' ||
+      actionKeys.some(key => !validRunAction(c[key])) ||
+      ([c.approve, c.reject].some(action => validRunAction(action) && action.allowed) &&
+        (!offset(value.approvalSequence) || Number(value.approvalSequence) > Number(c.version)))) {
+    throw new Error('Invalid Run capabilities');
+  }
+}
+
 function checkFields(value: unknown, base?: Snapshot): asserts value is Snapshot {
   if (!record(value) || typeof value.runId !== 'string' || !record(value.graph) ||
       !Array.isArray(value.graph.nodes) || !Array.isArray(value.graph.edges) ||
       !record(value.nodes) || !Array.isArray(value.executions) || !Array.isArray(value.events) ||
-      typeof value.phase !== 'string') throw new Error('Invalid browser snapshot');
+      !isRunPhase(value.phase)) throw new Error('Invalid browser snapshot');
   checkHistory(value, base);
+  checkCapabilities(value, base);
   const review = value.reviewState;
   if (value.canContinuePlanner !== undefined && typeof value.canContinuePlanner !== 'boolean') throw new Error('Invalid Planner retry eligibility');
   if (review !== undefined && (!record(review) || typeof review.blocksCompletion !== 'boolean' ||
@@ -155,6 +173,7 @@ function checkFields(value: unknown, base?: Snapshot): asserts value is Snapshot
   if (!base || !verifiedNodes.has(value.nodes)) {
     for (const node of Object.values(value.nodes)) {
       if (!record(node) || typeof node.status !== 'string' || !statuses.has(node.status)) throw new Error('Unsupported node status');
+      if (node.canResume !== undefined && typeof node.canResume !== 'boolean') throw new Error('Invalid node retry eligibility');
     }
     verifiedNodes.add(value.nodes);
   }

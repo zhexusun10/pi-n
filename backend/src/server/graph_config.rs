@@ -5,6 +5,7 @@ pub(super) fn compile_graph(graph: Graph) -> Result<Plan, Vec<compiler::Diagnost
     compiler::compile(&graph, true)
 }
 
+#[cfg(test)]
 pub(super) fn save_graph(
     original_goal: Option<String>,
     graph: Graph,
@@ -12,79 +13,7 @@ pub(super) fn save_graph(
     draft: Option<(String, i64)>,
     service: &Arc<Service>,
 ) -> ApiResult<Snapshot> {
-    if service.driving.load(Ordering::SeqCst) || service.planning.load(Ordering::SeqCst) {
-        return Err(ApiError::conflict(
-            "Wait for the current operation to finish",
-        ));
-    }
-    // Draft edits validate their existing binding in Runtime::edit_draft_graph.
-    if draft.is_none() {
-        let repository = std::path::Path::new(&config.repository);
-        crate::workspace::validate_binding(repository)?;
-        crate::workspace::validate_compile_workspace(repository)?;
-    }
-    let mut runtime = service.runtime.lock()?;
-    if service.driving.load(Ordering::SeqCst) || service.planning.load(Ordering::SeqCst) {
-        return Err(ApiError::conflict(
-            "Wait for the current operation to finish",
-        ));
-    }
-    if let Some((expected, seen)) = draft {
-        // Check the editor's original cursor under the write lock. Renames
-        // and other unrelated events must not invalidate a draft.
-        let state = &runtime.state;
-        if state.run_id != expected
-            || state.approved
-            || !RunDecision::Draft.is_current(state, seen)
-        {
-            return Err(ApiError::conflict(
-                "Graph changed while editing; reopen the editor and review the current draft",
-            ));
-        }
-        runtime.edit_draft_graph(graph, config)?;
-    } else {
-        let mut config = config;
-        config.clear_legacy_workspace_settings();
-        runtime.create_with_goal(original_goal.unwrap_or_default(), graph, config)?;
-        // A new manual Graph IR is a graph even if its only node is "task".
-        runtime.set_route("graph")?;
-    }
-    Ok(runtime.state.clone())
-}
-
-pub(super) fn add_manual_node(
-    run_id: String,
-    request: crate::runtime::ManualNodeRequest,
-    service: &Arc<Service>,
-) -> ApiResult<Snapshot> {
-    // Match the source-lock -> Run-lock ordering used by Planner revisions.
-    let repository = {
-        let runtime = service.runtime.lock()?;
-        if runtime.state.run_id != run_id {
-            return Err(ApiError::conflict("Run changed while adding the node"));
-        }
-        runtime.source_repository()?.ok_or("Missing config")?
-    };
-    let lock = source_lock(&repository)?;
-    let _source_guard = lock.lock()?;
-    // Planner claims its flag before acquiring this mutex to read the graph.
-    // Checking it under the mutex either rejects an active turn or commits
-    // before a newly starting Planner can capture its revision base.
-    let mut runtime = service.runtime.lock()?;
-    if service.planning.load(Ordering::SeqCst) {
-        return Err(ApiError::conflict("Wait for the Planner to finish before adding a node"));
-    }
-    if runtime.state.run_id != run_id || runtime.source_repository()?.as_ref() != Some(&repository)
-    {
-        return Err(ApiError::conflict("Run changed while adding the node"));
-    }
-    runtime.add_manual_node(request)?;
-    let snapshot = runtime.state.clone();
-    drop(runtime);
-    if snapshot.approved && !snapshot.paused && snapshot.phase == "running" {
-        drive(service.clone());
-    }
-    Ok(snapshot)
+    RunCommand::new(service, None).save_graph(original_goal, graph, config, draft)
 }
 
 #[cfg(test)]
@@ -165,8 +94,7 @@ pub(super) fn save_settings_projection(
         None => Ok(None),
     };
     match approval {
-        Ok(Some(_)) => drive(service.clone()),
-        Ok(None) => {}
+        Ok(_) => {}
         Err(error) => eprintln!(
             "[Pi^n] Auto Approve saved but could not start Run {}: {error}",
             run_id.as_deref().unwrap_or_default()

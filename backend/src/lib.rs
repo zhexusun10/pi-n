@@ -20,6 +20,7 @@ pub mod api_contract {
 mod attachment_inputs;
 mod attachment_mentions;
 mod byte_channel;
+mod capabilities;
 pub mod cleanup;
 #[cfg(test)]
 mod cleanup_tests;

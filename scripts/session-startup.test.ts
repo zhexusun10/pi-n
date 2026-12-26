@@ -562,3 +562,38 @@ test('disposed session startup callbacks lose only their own permission to send'
   assert.equal(h.session.agent.hasQueuedMessages(), false);
   assert.deepEqual(other.session.getSteeringMessages(), ['current']);
 });
+
+for (const [owner, slot] of [
+  ['session', 'dispose'], ['session', 'clearQueue'], ['agent', 'continue'],
+  ['session', '_emit'], ['agent', 'createLoopConfig'],
+] as const) test(`host installation rolls back every earlier hook if Pi refuses ${owner}.${slot}`, async t => {
+  // Use Pi's native harness so no host policy exists before the fault.
+  const { createHarness } = await import('../pi/packages/coding-agent/test/suite/harness.ts');
+  const { bindHostSession } = await import('../engine/host-session.ts');
+  const raw = await createHarness({ tools: [] });
+  t.after(() => raw.cleanup());
+  const { session } = raw;
+  const { agent } = session;
+  const target = owner === 'session' ? session : agent;
+  const previous = Object.getOwnPropertyDescriptor(target, slot);
+  const capture = () => [session, agent].map(object => Object.entries(Object.getOwnPropertyDescriptors(object))
+    .filter(([, entry]) => typeof entry.value === 'function'));
+  const original = capture();
+  Object.defineProperty(target, slot, { value: Reflect.get(target, slot), writable: false, configurable: true });
+  const locked = capture();
+  assert.throws(() => bindHostSession(session, { transport: 'rpc' }));
+  assert.deepEqual(capture(), locked, 'partial installation leaked methods');
+  if (previous) Object.defineProperty(target, slot, previous);
+  else Reflect.deleteProperty(target, slot);
+  assert.deepEqual(capture(), original);
+
+  const nativePrompt = session.prompt;
+  bindHostSession(session, { transport: 'rpc' });
+  assert.notEqual(session.prompt, nativePrompt, 'the refused session must still be bindable');
+  const installed = capture();
+  bindHostSession(session, { transport: 'rpc' });
+  assert.deepEqual(capture(), installed);
+  raw.faux.setResponses([fauxAssistantMessage('bound once')]);
+  await session.prompt('retry the installation');
+  assert.deepEqual(getUserTexts(raw), ['retry the installation']);
+});

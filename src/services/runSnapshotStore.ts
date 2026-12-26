@@ -3,7 +3,8 @@ import type { NavigationRead } from "./runQueries";
 import type { SnapshotPollResponse } from "./apiContract.generated";
 import { BoundedLruCache, utf8Bytes } from "../lib/BoundedLruCache";
 import { runHasWriter, runHasLiveWork, summaryHasWriter } from "../lib/runPhase";
-import { snapshotEventSequence } from "./snapshotOrdering";
+import { decisionVersion } from "../../engine/contracts/run-decision";
+import { optimisticProjection, permissionSource } from "../lib/runCapabilities";
 import { shareJson } from "./structuralSharing";
 import { shareProjection } from "./snapshotDelta";
 import { RunIndicators } from "./runIndicators";
@@ -11,7 +12,7 @@ import { RunIndicators } from "./runIndicators";
 const noActivity: RuntimeActivity[] = [];
 const failedPollDelay = (attempt: number) => Math.min(8_000, 750 * 2 ** Math.min(attempt - 1, 4));
 const newShard = () => ({
-  revision: 0, sequence: -1, summarySequence: -1, phase: "", writer: false, activity: noActivity, activityRevision: 0,
+  revision: 0, sequence: -1, summarySequence: -1, projected: false, revokedPreview: false, phase: "", writer: false, live: false, activity: noActivity, activityRevision: 0,
   suspended: false, version: null as string | null, pending: null as { version?: string; activity?: symbol } | null,
   ticket: null as symbol | null, retryAt: 0, failedPolls: 0, busyPolls: 0,
   // Only a successful, versioned read advances the watchdog. A view switch
@@ -102,7 +103,17 @@ export class RunSnapshotStore {
   }
   // Navigation resets and Planner previews change only the displayed projection.
   updateView = (action: Snapshot | ((previous: Snapshot) => Snapshot)) => {
-    const next = typeof action === "function" ? action(this.view) : action;
+    const previous = this.view;
+    const next = typeof action === "function" ? action(previous) : action;
+    if (this.isDeleted(next.runId)) return;
+    const shard = this.shards.get(next.runId);
+    const preview = optimisticProjection(previous, next, !!(shard?.projected || shard?.revokedPreview));
+    // An optimistic promotion can refer to a Run with no durable base yet.
+    // Navigating away and back must not turn the revoked view into a legacy one.
+    if (preview.runId && permissionSource(preview) === "revoked") this.shard(preview.runId).revokedPreview = true;
+    this.showView(preview);
+  };
+  private showView(next: Snapshot) {
     if (this.isDeleted(next.runId)) return;
     const value = this.view.runId === next.runId ? shareProjection(this.view, next) : next;
     if (value === this.view) return;
@@ -110,27 +121,35 @@ export class RunSnapshotStore {
     this.view = value;
     if (this.windowFocused) this.indicators.clearRunUnread(value.runId);
     this.viewListeners.forEach(listener => listener());
-  };
+  }
   private display(base: Base, { view, holdDraft }: CommitOptions) {
     const { snapshot } = base;
     if (view !== "select" && this.view.runId !== snapshot.runId) return;
     this.viewedDurable = base;
     if (view === "background") return;
-    this.updateView(holdDraft && this.view.runId === snapshot.runId ? {
+    this.shard(snapshot.runId).revokedPreview = false;
+    this.showView(holdDraft && this.view.runId === snapshot.runId ? {
       ...snapshot, graph: this.view.graph, plan: this.view.plan,
     } : snapshot);
   }
   private publish(snapshot: Snapshot, options: CommitOptions, poll?: { ticket?: PollTicket; result: SnapshotPollResponse }) {
     if (this.isDeleted(snapshot.runId)) return false;
     const shard = this.shard(snapshot.runId);
-    const sequence = snapshotEventSequence(snapshot);
+    // A full response can race a versioned read, just as a delta can.
+    // Once a Run has supplied permissions, a legacy response cannot revoke
+    // their ownership and silently re-enable phase-based controls.
+    const source = permissionSource(snapshot);
+    if (source === "revoked" || (shard.projected && source !== "current")) return false;
+    const sequence = decisionVersion(snapshot);
     if (sequence < shard.sequence || (sequence === shard.sequence && options.since !== undefined && shard.revision > options.since)) return false;
     const previous = this.latest(snapshot.runId);
     if (previous) snapshot = shareProjection(previous, snapshot);
     shard.revision = ++this.clock;
     shard.sequence = sequence;
+    shard.projected = source === "current";
     shard.phase = snapshot.phase;
     shard.writer = runHasWriter(snapshot);
+    shard.live = runHasLiveWork(snapshot.phase, snapshot);
     shard.suspended = false;
     shard.retryAt = shard.failedPolls = shard.busyPolls = 0;
     const base = { snapshot, version: poll?.result.version ?? null,
@@ -176,7 +195,7 @@ export class RunSnapshotStore {
     // A poll that finished during navigation may have started earlier.
     // Output can advance without a new event, and opaque versions have no order.
     if ("snapshot" in read && latest.version && latest.version !== read.version &&
-        snapshotEventSequence(snapshot) === snapshotEventSequence(latest.snapshot) && !this.status(snapshot.runId).pending) {
+        decisionVersion(snapshot) === decisionVersion(latest.snapshot) && !this.status(snapshot.runId).pending) {
       this.push(snapshot.runId);
     }
     return latest.snapshot;
@@ -197,7 +216,7 @@ export class RunSnapshotStore {
     const shard = this.shard(id);
     shard.version = null;
     shard.ticket = null;
-    if (shard.writer || runHasLiveWork(shard.phase)) shard.pending = {};
+    if (shard.live) shard.pending = {};
     this.wakeListeners.forEach(listener => listener(id));
   }
   seedSummaries(summaries: Iterable<ConversationSummary>, since: number) {
@@ -206,10 +225,20 @@ export class RunSnapshotStore {
       if (!summary.runId || !summary.phase || this.isDeleted(summary.runId)) continue;
       const shard = this.shard(summary.runId);
       if (shard.revision > since) continue;
+      if (shard.projected && (summary.lastSequence ?? -1) <= shard.sequence) {
+        // A reappearing Run needs a fresh read, even when its cursor did
+        // not advance. The index still cannot override its permissions.
+        if (shard.suspended) {
+          shard.suspended = false;
+          this.push(summary.runId);
+        }
+        continue;
+      }
       accepted.push(summary);
       shard.phase = summary.phase;
       shard.summarySequence = summary.lastSequence ?? -1;
       shard.writer = summaryHasWriter(summary);
+      shard.live = shard.writer || runHasLiveWork(summary.phase);
       shard.suspended = false;
       shard.ticket = null;
       // A conversation index read can update status without acknowledging a snapshot.
@@ -217,14 +246,14 @@ export class RunSnapshotStore {
       shard.version = null;
       // The index has no workspace choices. Check a Compile follow-up once
       // to distinguish pending write-back from a settled legacy conversation.
-      if (shard.writer || runHasLiveWork(shard.phase) ||
+      if (shard.live ||
           (summary.phase === "followup" && summary.planType === "graph")) this.push(summary.runId);
     }
     this.indicators.seed(accepted);
   }
   suspend = (id: string) => {
     const shard = this.shard(id);
-    Object.assign(shard, { suspended: true, phase: "", writer: false, activity: noActivity, version: null, ticket: null, pending: null,
+    Object.assign(shard, { suspended: true, phase: "", writer: false, live: false, activity: noActivity, version: null, ticket: null, pending: null,
       retryAt: 0, failedPolls: 0, busyPolls: 0, revision: ++this.clock });
     this.indicators.clearRunUnread(id);
     this.indicators.updateActivity(id, noActivity);

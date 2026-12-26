@@ -26,7 +26,7 @@ const pendingHistory = (pendingEditSequence?: number) => ({
   removedPlanningIds: [], removedInputSequences: [], prefixes: [], replacements: [], unresolvedEdits: [], pendingEditSequence,
 });
 const message = { id: "msg-initial-goal", parentId: null, role: "user" as const, text: "Original" };
-const state = { ...emptySnapshot, runId: "run", approved: true, phase: "completed",
+const state = { ...emptySnapshot, runId: "run", approved: true, phase: "completed" as const,
   originalGoal: message.text, graph: { nodes: [{ id: "task", task: message.text }], edges: [] } };
 
 test("a history-only delta removes stale messages from the mounted node conversation", () => {
@@ -113,7 +113,7 @@ for (const version of [undefined, 0]) {
     const next = { ...prior, id: "fresh", status: "running" };
     const input = { ...message, id: "event-3", node: prior.node, executionId: prior.id, conversationKind: "merger" as const,
       steerRequestId: "old", versions: [{ id: "v1", text: "Retry", timestamp: 1 }] };
-    const graph = { ...state, planType: "graph" as const, phase: "needs_attention", mergers: [prior] };
+    const graph = { ...state, planType: "graph" as const, phase: "needs_attention" as const, mergers: [prior] };
     const requests: string[] = [];
     let scenario = "";
     t.mock.method(conversationApi, "control", async (action: string, fields: Record<string, string>) => {
@@ -148,7 +148,7 @@ test("Merger edits send only the images retained in the editor", async t => {
   const writer = executionFixture({ id: "running", node: "merger", status: "running", completedAt: null });
   const images: ImageAttachment[] = [{ type: "image", mimeType: "image/png", data: "AAAA" }];
   const input = { ...message, id: "event-3", node: writer.node, executionId: writer.id, images };
-  const graph = { ...state, planType: "graph" as const, phase: "merging", mergers: [writer] };
+  const graph = { ...state, planType: "graph" as const, phase: "merging" as const, mergers: [writer] };
   const control = t.mock.method(conversationApi, "control", async (_action: string, _fields: { images?: ImageAttachment[] }) => graph);
   const { actions } = fixture({ state: graph, routeType: "graph", sessionEntries: [message, input] });
   assert.equal(await actions.handleEditMessageSubmit(input, "Keep", bodyEdit()), true);
@@ -159,7 +159,7 @@ test("Merger edits send only the images retained in the editor", async t => {
 test("a lost live Merger edit response reports its scoped rejection and keeps the editor open", async t => {
   const writer = executionFixture({ id: "running", node: "merger", status: "running", completedAt: null });
   const input = { ...message, id: "event-3", node: writer.node, executionId: writer.id, conversationKind: "merger" as const };
-  const graph = { ...state, planType: "graph" as const, phase: "merging", mergers: [writer] };
+  const graph = { ...state, planType: "graph" as const, phase: "merging" as const, mergers: [writer] };
   const { actions, errors, effects } = fixture({ state: graph, routeType: "graph", sessionEntries: [message, input] });
   let requestId: string;
   t.mock.method(conversationApi, "control", async (action: string, fields: Record<string, string>) => {
@@ -439,6 +439,20 @@ test("unchanged text retries with original, added or removed images", async () =
   await actions.handleEditMessageSubmit(messageWithImage, messageWithImage.text, bodyEdit([]));
   assert.deepEqual(submitted, [undefined]);
   assert.ok(effects.includes("plan"));
+});
+
+test("revoked Run permissions cannot authorize send or edit after a newer view appears", async () => {
+  const revoked = { ...state, capabilities: undefined };
+  const cursor = conversationCursor(revoked, { kind: "revision", target: { runId: state.runId } });
+  for (const kind of ["send", "edit"] as const) {
+    const transaction = beginSubmission(kind, {}, () => true, () => ({ cursor, follow: () => assert.fail() }));
+    assert.equal(await transaction.dispatch(() => assert.fail("write from a revoked view")), false);
+  }
+  for (const view of [state, revoked]) {
+    const { actions, effects } = fixture({ state: view });
+    assert.equal(await actions.handleEditMessageSubmit(message, "Changed", { ...bodyEdit(), cursor }), false);
+    assert.deepEqual(effects, []);
+  }
 });
 
 for (const kind of ["send", "edit"] as const) {

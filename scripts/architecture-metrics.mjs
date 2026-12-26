@@ -451,11 +451,10 @@ const reviewedOverrides = {
   'engine/host-session.ts#bindHostSession': ['AgentSession.bindExtensions', 'AgentSession.reload',
     'AgentSession.subscribe', 'AgentSession.dispose'],
   [queueBinding]: ['AgentLoopConfig.prepareNextTurn', 'AgentLoopConfig.getSteeringMessages',
-    'AgentLoopConfig.getFollowUpMessages'],
-  'engine/queue-access.ts#bindQueueAccess': ['Agent.clearSteeringQueue', 'Agent.clearFollowUpQueue',
-    'Agent.steer', 'Agent.followUp', 'AgentSession.clearQueue'],
-  'engine/session-queue.ts#bindSessionQueue': ['Agent.prompt', 'Agent.continue', 'AgentSession.prompt',
-    'AgentSession.steer', 'AgentSession.followUp', 'AgentSession.sendCustomMessage', 'PromptOptions.preflightResult'],
+    'AgentLoopConfig.getFollowUpMessages', 'Agent.clearSteeringQueue', 'Agent.clearFollowUpQueue',
+    'Agent.steer', 'Agent.followUp', 'AgentSession.clearQueue', 'Agent.prompt', 'Agent.continue',
+    'AgentSession.prompt', 'AgentSession.steer', 'AgentSession.followUp', 'AgentSession.sendCustomMessage'],
+  'engine/session-queue.ts#bindSessionQueue': ['PromptOptions.preflightResult'],
   'engine/pi-session-compat.ts#piNestedTools': ['ExtensionRunner.createToolContext'],
   'engine/tool-execution.ts#bindRunner': ['ExtensionRunner.emit', 'ExtensionRunner.emitMessageEnd'],
   'engine/tool-result-policy.ts#bindToolResults': ['ExtensionRunner.emitToolResult', 'Agent.prepareRequest', 'Agent.afterToolCall'],
@@ -513,13 +512,13 @@ export function inspectEngine(program) {
     steeringMode: [], followUpMode: [], setActiveTools: [], selectedTools: [],
   };
   const members = new Set();
-  const violations = [], computedImports = [], queueAccess = [];
+  const violations = [], computedImports = [], queueAccess = [], queueInstalls = [];
   const unused = piGrants(reviewed);
   const overrides = new Set(), overrideViolations = [], unusedOverrides = piGrants(reviewedOverrides);
   for (const file of program.getSourceFiles()) {
     const path = rel(file.fileName);
     if (!path.startsWith('engine/')) continue;
-    function check(node, receiver, key, access = 'typed') {
+    function check(node, receiver, key, access = 'typed', installing = false) {
       const type = checker.getNonNullableType(checker.getTypeAtLocation(receiver));
       const { parent } = node;
       const op = ts.isBinaryExpression(parent) && parent.left === node ? parent.operatorToken.kind : ts.SyntaxKind.Unknown;
@@ -539,7 +538,10 @@ export function inspectEngine(program) {
           const member = `${owner}.${key}`;
           const display = displayQueue.includes(member) && operation(node) !== queueBinding;
           if ((display || physicalQueue.has(member)) && !ts.isIndexedAccessTypeNode(node) && declaredByPi(decl)) {
-            queueAccess.push([path, member]);
+            // The adapter may install the typed policy with overrideMethods.
+            // Reading or calling a raw lane remains a distinct, audited operation.
+            if (installing) queueInstalls.push([operation(node), member]);
+            else queueAccess.push([path, member]);
           }
           if (!(ts.getCombinedModifierFlags(decl) & (ts.ModifierFlags.Private | ts.ModifierFlags.Protected))) {
             if (!write || !declaredByPi(decl)) continue;
@@ -614,11 +616,13 @@ export function inspectEngine(program) {
         if (object && key && name === 'getOwnPropertyDescriptor') keyed(node, target, key, 'read');
         // Inspect temporary guards at the typed call site, not inside the
         // generic installer where the receiver and keys have been erased.
+        // --compare must count the same overrides before and after the
+        // installer moved. Recognizing a write grants no permission for it.
         const temporary = name === 'overrideMethods' && method &&
-          rel(method.getSourceFile().fileName) === 'engine/instance-methods.ts';
+          /^engine\/(?:contracts\/)?instance-methods\.ts$/.test(rel(method.getSourceFile().fileName));
         if (temporary || (object && (name === 'assign' || name === 'defineProperties'))) {
           for (const source of node.arguments.slice(1)) {
-            for (const prop of checker.getTypeAtLocation(source).getProperties()) check(node, target, prop.name, 'unchecked');
+            for (const prop of checker.getTypeAtLocation(source).getProperties()) check(node, target, prop.name, 'unchecked', temporary);
           }
         }
       }
@@ -626,7 +630,7 @@ export function inspectEngine(program) {
     }
     visit(file);
   }
-  return { sites, members: [...members].sort(), violations, unused: [...unused], computedImports, queueAccess,
+  return { sites, members: [...members].sort(), violations, unused: [...unused], computedImports, queueAccess, queueInstalls,
     overrides: [...overrides].sort(), overrideViolations, unusedOverrides: [...unusedOverrides] };
 }
 
@@ -652,7 +656,7 @@ export function replayImports(snapshot) {
   const files = snapshot?.keys() ?? sourceFiles('backend/src', ['.rs']);
   for (const file of files) {
     if (!deliverySource(file)) continue;
-    const layer = /^backend\/src\/(model|scheduler|compiler|environment_contract|attachment_mentions|path_identity)(?:\/|\.rs$)/.exec(file)?.[1];
+    const layer = /^backend\/src\/(model|capabilities|scheduler|compiler|environment_contract|attachment_mentions|path_identity|engine\/request)(?:\/|\.rs$)/.exec(file)?.[1];
     if (!layer) continue;
     const targets = result[layer] ??= new Set();
     const code = productionRust(snapshot ? snapshot.get(file) : readFileSync(join(root, file), 'utf8'));

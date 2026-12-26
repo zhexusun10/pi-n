@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { smoothScrollToLatest } from "../src/services/smoothConversationScroll.ts";
-import { ConversationScrollLifecycle } from "../src/services/scrollLifecycle.ts";
+import { ConversationScrollLifecycle, createTranscriptLoading } from "../src/services/scrollLifecycle.ts";
+import { ConversationReader } from "../src/services/conversationReader.ts";
 import {
   FOLLOW_LATEST_EVENT, LATEST_SCROLL_FINISHED_EVENT, historyPageAction, isNestedScrollGesture, isScrollbarPointer,
   observeHistoryGestures, observeScrollGestures, syncOverscrollContainment, transcriptPosition, transcriptScrollKey,
@@ -207,6 +208,74 @@ function fakeScroller() {
   return Object.assign(new EventTarget(), { scrollTop: 100, scrollHeight: 20_000, clientHeight: 600,
     dataset: {} as Record<string, string>, style: { scrollBehavior: "smooth" } }) as unknown as HTMLElement;
 }
+
+test("a reopened conversation ignores prior loading completions for the same execution", () => {
+  const outgoing = createTranscriptLoading();
+  const reopened = createTranscriptLoading();
+  let changes = 0;
+  const detach = reopened.subscribe(() => changes++);
+  const initial = reopened.getSnapshot();
+  assert.equal(initial, reopened.getSnapshot());
+  for (const visit of [outgoing, reopened]) {
+    visit.setExecution("shared", true);
+    visit.setPlanner(true);
+  }
+  const filling = reopened.getSnapshot();
+  assert.equal(changes, 2);
+  outgoing.setExecution("shared", false);
+  outgoing.setPlanner(false);
+  reopened.setExecution("shared", true);
+  reopened.setPlanner(true);
+  assert.equal(reopened.getSnapshot(), filling, "stale and idempotent changes preserve snapshot identity");
+  assert.equal(changes, 2);
+  assert.equal(filling.planner, true);
+  assert.deepEqual([...filling.executions], ["shared"]);
+  assert.equal(initial.executions.size, 0);
+  detach();
+  reopened.setPlanner(false);
+  assert.equal(changes, 2);
+});
+
+for (const cause of ["layout", "gesture", "history", "drag", "dispose"]) {
+  test(`queued final output respects the viewport owner after ${cause}`, () => {
+    const frames = fakeAnimation();
+    const reader = new ConversationReader();
+    const el = reader.scrollRef.current = fakeScroller() as HTMLDivElement;
+    reader.preparing = false;
+    try {
+      reader.setReading(true);
+      reader.schedulePin(false);
+      reader.schedulePin(true);
+      assert.equal(frames.pending.size, 1);
+      const queued = [...frames.pending.values()][0];
+      if (cause === "gesture") reader.gesture(-2);
+      if (cause === "history") reader.prependHistory();
+      if (cause === "drag") reader.beginScrollbar(4);
+      if (cause === "dispose") reader.dispose();
+      queued(1);
+      assert.equal(el.scrollTop, cause === "layout" ? el.scrollHeight : 100);
+      if (cause === "dispose") assert.equal(frames.pending.size, 0);
+    } finally { reader.dispose(); frames.restore(); }
+  });
+}
+
+test("a replacement restores a reader once after resizing, but yields to a later gesture", () => {
+  for (const gesture of [false, true]) {
+    const reader = new ConversationReader();
+    const el = reader.scrollRef.current = fakeScroller() as HTMLDivElement;
+    reader.preparing = false;
+    reader.holdPosition();
+    reader.lifecycle.captureExecution("one", null);
+    reader.lifecycle.captureExecution("two", 800);
+    if (gesture) reader.gesture(-1);
+    reader.onResize();
+    assert.equal(el.scrollTop, gesture ? 100 : 800);
+    el.scrollTop = 150;
+    reader.onResize();
+    assert.equal(el.scrollTop, 150);
+    reader.dispose();
+  }
+});
 
 for (const owner of ["attempt", "card", "details", "cards", "pane", "latest"] as const) {
   test(`${owner} releases resources once and cannot move a later owner's scroll position`, () => {

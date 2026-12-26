@@ -25,7 +25,15 @@ pub(in crate::server) struct ReceiptGuard {
     // database after the last service has gone away.
     owner: Weak<ReceiptOwner>,
     token: String,
-    finished: bool,
+    command: &'static str,
+    progress: Progress,
+}
+
+enum Progress {
+    Reserved,
+    Dispatched,
+    Committed(OperationOutcome),
+    Released,
 }
 
 impl ReceiptOwner {
@@ -95,7 +103,8 @@ impl ReceiptOwner {
         Begin::New(ReceiptGuard {
             owner: Arc::downgrade(self),
             token: token.into(),
-            finished: false,
+            command: command.name,
+            progress: Progress::Reserved,
         })
     }
 
@@ -143,6 +152,91 @@ impl ReceiptOwner {
 }
 
 impl ReceiptGuard {
+    pub(in crate::server) fn authorize(
+        &self,
+        owner: &Arc<ReceiptOwner>,
+        command: &str,
+    ) -> Result<(), ApiError> {
+        if self.command != command
+            || !self.owner.ptr_eq(&Arc::downgrade(owner))
+            || !matches!(self.progress, Progress::Reserved)
+        {
+            return Err(ApiError::conflict(
+                "Command admission no longer belongs to this service",
+            ));
+        }
+        Ok(())
+    }
+
+    /// An event transaction can publish evidence only through its own
+    /// registration. This lock order is Runtime -> publication -> SQLite,
+    /// identical to Run deletion. Never hold the cache mutex over I/O.
+    fn bound_owner(&self, root: &std::path::Path) -> Result<Arc<ReceiptOwner>, ApiError> {
+        self.owner
+            .upgrade()
+            .filter(|owner| {
+                owner.root == root
+                    && matches!(self.progress, Progress::Reserved | Progress::Dispatched)
+            })
+            .ok_or_else(|| ApiError::conflict("Command service changed"))
+    }
+
+    fn check_pending(&self, owner: &ReceiptOwner, run: &str) -> Result<(), ApiError> {
+        let mut cache = owner.cache();
+        let receipt = cache
+            .entries
+            .get_mut(&self.token)
+            .filter(|entry| {
+                matches!(entry.state, ReceiptState::Pending(None))
+                    && entry.policy == ReceiptPolicy::Journal
+                    && entry.run.as_deref().is_none_or(|id| id == run)
+            })
+            .ok_or_else(|| ApiError::conflict("Command receipt is no longer current"))?;
+        receipt.run = Some(run.to_owned());
+        Ok(())
+    }
+
+    pub(in crate::server) fn intent(
+        &mut self,
+        root: &std::path::Path,
+        run: &str,
+        effect: ExternalEffect,
+        cursor: i64,
+    ) -> Result<(), ApiError> {
+        if !matches!(self.progress, Progress::Reserved) {
+            return Err(ApiError::conflict("Command was already dispatched"));
+        }
+        let owner = self.bound_owner(root)?;
+        let _publication = owner.publication.read().unwrap_or_else(|e| e.into_inner());
+        self.check_pending(&owner, run)?;
+        journal::intent(root, &self.token, run, effect, cursor)?;
+        self.progress = Progress::Dispatched;
+        Ok(())
+    }
+
+    pub(in crate::server) fn commit_snapshot(
+        &mut self,
+        root: &std::path::Path,
+        source: &str,
+        destination: &str,
+        commit: impl FnOnce(&crate::store::CommandReceipt) -> Result<(), ApiError>,
+    ) -> Result<(), ApiError> {
+        let owner = self.bound_owner(root)?;
+        let _publication = owner.publication.read().unwrap_or_else(|e| e.into_inner());
+        self.check_pending(&owner, source)?;
+        let (receipt, outcome) = journal::snapshot(&self.token, destination)?;
+        commit(&receipt)?;
+        // A branch command addresses the source but returns the independent
+        // child. Transfer deletion ownership under the publication gate.
+        if source != destination {
+            if let Some(entry) = owner.cache().entries.get_mut(&self.token) {
+                entry.run = Some(destination.to_owned());
+            }
+        }
+        self.progress = Progress::Committed(outcome);
+        Ok(())
+    }
+
     // Publish only an admitted identity (never a provisional request field).
     // A connection lost before run_started can then follow the same live log.
     pub(in crate::server) fn planner_started(&mut self, run_id: &str, planning_id: &str) {
@@ -166,6 +260,7 @@ impl ReceiptGuard {
             self.invalidate(&owner);
             return;
         }
+        self.progress = Progress::Dispatched;
         let mut receipts = owner.cache();
         if let Some(receipt) = receipts.entries.get_mut(&self.token) {
             receipt.run = Some(run_id.to_owned());
@@ -177,6 +272,9 @@ impl ReceiptGuard {
     /// Routing failed before dispatch. Keep the fingerprint, but allow one
     /// later, identical request to claim this token again.
     pub(in crate::server) fn not_dispatched(mut self) {
+        if !matches!(self.progress, Progress::Reserved) {
+            return;
+        }
         let Some(owner) = self.owner.upgrade() else {
             return;
         };
@@ -185,7 +283,7 @@ impl ReceiptGuard {
                 receipt.state = ReceiptState::NotDispatched;
             }
         }
-        self.finished = true;
+        self.progress = Progress::Released;
     }
 
     pub(in crate::server) fn finish(self, status: u16, body: &Value) {
@@ -197,7 +295,13 @@ impl ReceiptGuard {
         let Some(owner) = self.owner.upgrade() else {
             return;
         };
+        // A reply projection can fail after the durable command. Retain the
+        // committed snapshot identity instead of recording a second outcome.
         let mut outcome = compact_outcome(status, body);
+        if matches!(&self.progress, Progress::Committed(saved) if status != 200 || saved.run_id != outcome.run_id)
+        {
+            return;
+        }
         let mut bound_error = None;
         let _publication = owner.publication.read().unwrap_or_else(|e| e.into_inner());
         let (policy, target) = {
@@ -231,7 +335,8 @@ impl ReceiptGuard {
             };
             (receipt.policy, target)
         };
-        if policy != ReceiptPolicy::MemoryOnly
+        if !matches!(self.progress, Progress::Committed(_))
+            && policy != ReceiptPolicy::MemoryOnly
             && !journal::finish(&owner.root, &self.token, &outcome, target.as_deref())
         {
             return;
@@ -242,13 +347,20 @@ impl ReceiptGuard {
         owner
             .cache()
             .finish_with_outcome(&self.token, outcome, body, bytes, now_ms());
-        self.finished = true;
+        self.progress = Progress::Released;
     }
 
     fn invalidate(&self, owner: &ReceiptOwner) {
         if let Some(receipt) = owner.cache().entries.get_mut(&self.token) {
             if matches!(receipt.state, ReceiptState::Pending(_)) {
-                receipt.state = ReceiptState::Unknown;
+                receipt.state = match &self.progress {
+                    Progress::Committed(outcome) => ReceiptState::Finished {
+                        completed_at: now_ms(),
+                        response: None,
+                        outcome: Some(Box::new(outcome.clone())),
+                    },
+                    _ => ReceiptState::Unknown,
+                };
             }
         }
     }
@@ -256,7 +368,7 @@ impl ReceiptGuard {
 
 impl Drop for ReceiptGuard {
     fn drop(&mut self) {
-        if !self.finished {
+        if !matches!(self.progress, Progress::Released) {
             if let Some(owner) = self.owner.upgrade() {
                 self.invalidate(&owner);
             }

@@ -717,7 +717,7 @@ fn reclaim_source_snapshot(service: &Arc<Service>, repository: &std::path::Path)
         let _guard = lock.lock().map_err(|error| error.to_string())?;
         let candidate = {
             let runtime = service.runtime.lock().map_err(|error| error.to_string())?;
-            if !runtime.is_serial() && runtime.state.phase == "completed" {
+            if !runtime.is_serial() && runtime.state.phase == RunPhase::Completed {
                 Some((
                     runtime.app.clone(),
                     runtime.state.run_id.clone(),
@@ -1266,10 +1266,7 @@ pub fn run_with_options(options: ServerOptions) -> Result<(), String> {
                     loop {
                         match svc.runtime.try_lock() {
                             Ok(mut runtime) => {
-                                if matches!(
-                                    runtime.state.phase.as_str(),
-                                    "publishing" | "merging"
-                                ) {
+                                if runtime.state.phase.publishing() {
                                     let _ = runtime.emit(EventKind::PublicationFailed {
                                         error: "Backend stopped during publication; inspect and retry publication."
                                             .into(),

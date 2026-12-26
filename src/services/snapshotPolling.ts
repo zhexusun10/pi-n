@@ -1,4 +1,3 @@
-import { runHasLiveWork } from "../lib/runPhase";
 import { ApiRequestError, RunNotFoundError } from "./apiErrors";
 import type { RunSnapshotStore } from "./runSnapshotStore";
 import { connectionApi } from "./backend/connection";
@@ -40,8 +39,8 @@ export function startSnapshotPolling(store: RunSnapshotStore) {
 
   const available = (id: string) => ids.has(id) && !store.isDeleted(id) && !store.status(id).suspended;
   const active = (id: string) => {
-    const { phase, writer, activity } = store.status(id);
-    return (!!id && !phase) || writer || activity.length > 0 || working.has(id) || runHasLiveWork(phase);
+    const { phase, live, activity } = store.status(id);
+    return (!!id && !phase) || live || activity.length > 0 || working.has(id);
   };
   function watchdogAt(id: string) {
     const { phase, watchdogBase } = store.status(id);

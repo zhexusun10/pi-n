@@ -1509,8 +1509,7 @@ fn stale_conversation_cannot_stop_active_run() {
 #[test]
 fn user_stopped_node_is_recognized_as_interrupted_and_recoverable() {
     let mut snapshot = Snapshot {
-        approved: true,
-        phase: "running".into(),
+        lifecycle: crate::model::RunState::fixture("running", true),
         original_goal: "test goal".into(),
         graph: Graph {
             nodes: vec![Node {

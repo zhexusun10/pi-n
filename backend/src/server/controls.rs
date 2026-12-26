@@ -1,10 +1,13 @@
 //! Node and Planner controls, steer delivery and conversation edits.
+use crate::model::RunPhase;
 use super::*;
 use crate::api_contract::{ControlAction, ControlRequest, StreamingBehavior};
 use crate::engine::mailbox::{InputSlot, Reservation};
 use crate::keyed_gates::KeyedGates;
 use std::sync::MutexGuard;
+mod command;
 mod edit;
+mod graph;
 mod merger;
 mod planner_edit;
 mod planner_input;
@@ -12,7 +15,12 @@ mod receipts;
 mod steering;
 mod transition;
 
-pub(super) use edit::{edit_conversation, EditTarget};
+pub(super) use command::RunCommand;
+use command::AfterCommit;
+use api_transport::ExternalEffect;
+#[cfg(all(test, feature = "fixture"))]
+pub(super) use edit::edit_conversation;
+pub(super) use edit::EditTarget;
 pub(super) use planner_input::live_planner;
 pub(in crate::server) use steering::live_execution;
 
@@ -272,42 +280,58 @@ pub(super) fn dispatch_control(
     request: ControlRequest,
     service: &Arc<Service>,
 ) -> ApiResult<Snapshot> {
-    use ControlAction::*;
-    match (request.direct_start_index, request.direct_start_sequence) {
-        (None, None) => {}
-        (Some(_), Some(_))
-            if request.action == Stop
-                && request.run_id.as_deref().is_some_and(|id| !id.trim().is_empty())
-                && request.node.is_none()
-                && request.execution_id.is_none()
-                && request.planning_id.is_none() => {}
-        _ => return Err(ApiError::invalid("Inconsistent Direct startup stop owner")),
-    }
-    match request.action {
-        Approve | Reject | Resume | ResumeNode | ResumeAfterIntervention | Resolve
-        | RetryPublication | Pause => transition::dispatch(&request, service),
-        _ if request.draft_sequence.is_some() || request.recovery_sequence.is_some() => {
-            Err(ApiError::invalid("Inconsistent control version"))
-        }
-        SteerPlanner | InterruptSteerPlanner | Steer | InterruptSteer | Intervene => {
-            request.send_input(service)
-        }
-        // Other controls (especially Stop) may be unscoped, but never apply
-        // an explicitly scoped request to a different conversation.
-        _ if matches!(&request.run_id, Some(id) if *id != service.runtime.lock()?.state.run_id) => {
-            Err(ApiError::conflict(
-                "Run changed; reload this conversation before controlling it",
-            ))
-        }
-        MessageNode => request.message_node(service),
-        ContinueMerger => request.continue_merger(service),
-        StopPlanner | StopMerger | Stop | Cancel => request.stop(service),
-    }
+    RunCommand::new(service, None).control(request)
 }
 
-impl ControlRequest {
-    fn stop(self, service: &Arc<Service>) -> ApiResult<Snapshot> {
-        let Self {
+impl RunCommand<'_> {
+    pub(in crate::server) fn control(mut self, mut request: ControlRequest) -> ApiResult<Snapshot> {
+        use ControlAction::*;
+        match (request.direct_start_index, request.direct_start_sequence) {
+            (None, None) => {}
+            (Some(_), Some(_))
+                if request.action == Stop
+                    && request.run_id.as_deref().is_some_and(|id| !id.trim().is_empty())
+                    && request.node.is_none()
+                    && request.execution_id.is_none()
+                    && request.planning_id.is_none() => {}
+            _ => return Err(ApiError::invalid("Inconsistent Direct startup stop owner")),
+        }
+        match request.action {
+            Approve | Reject | Resume | ResumeNode | ResumeAfterIntervention | Resolve
+            | RetryPublication | Pause => self.transition(&request),
+            _ if request.draft_sequence.is_some() || request.recovery_sequence.is_some() => {
+                Err(ApiError::invalid("Inconsistent control version"))
+            }
+            MessageNode => {
+                let owner = request.run_id.as_deref().ok_or("Missing Run identity")?;
+                let runtime = self.acquire(Some(owner), |_| Ok(()))?;
+                let message = runtime.completed_node_message(
+                    request.node.as_deref().unwrap_or_default(),
+                    request.instruction.as_deref().unwrap_or_default(),
+                    request.images,
+                )?;
+                self.publish(runtime, vec![message], AfterCommit::Return)
+            }
+            SteerPlanner | InterruptSteerPlanner | Steer | InterruptSteer | Intervene | ContinueMerger => {
+                let runtime = self.acquire(request.run_id.as_deref(), |_| Ok(()))?;
+                if request.run_id.is_none() && request.action == Intervene && request.execution_id.is_none() {
+                    request.run_id = Some(runtime.state.run_id.clone());
+                }
+                self.intent(&runtime, ExternalEffect::DeliverInput)?;
+                drop(runtime);
+                if request.action == ContinueMerger {
+                    request.continue_merger(self.service)
+                } else {
+                    request.send_input(self.service)
+                }
+            }
+            StopPlanner | StopMerger | Stop | Cancel => self.stop(request),
+        }
+    }
+
+    fn stop(mut self, request: ControlRequest) -> ApiResult<Snapshot> {
+        let service = self.service;
+        let ControlRequest {
             action,
             node,
             run_id,
@@ -316,12 +340,9 @@ impl ControlRequest {
             direct_start_sequence,
             planning_id,
             ..
-        } = self;
-        let mut runtime = service.runtime.lock()?;
+        } = request;
+        let runtime = self.acquire(run_id.as_deref(), |_| Ok(()))?;
         let active_id = runtime.state.run_id.clone();
-        if run_id.as_ref().is_some_and(|id| id != &active_id) {
-            return Err(ApiError::conflict("Run changed before stopping execution"));
-        }
         if action == ControlAction::StopPlanner {
             // The published owner can precede the new durable summary on a
             // revision. Acquisition and release also take this Runtime lock.
@@ -337,6 +358,7 @@ impl ControlRequest {
                 }
             }
             // A conversation Stop leaves workers and the Run's pause state alone.
+            self.intent(&runtime, ExternalEffect::StopPlanner)?;
             cancel_planning(service, &active_id, StopScope::Planner)?;
             return Ok(runtime.state.clone());
         }
@@ -358,13 +380,12 @@ impl ControlRequest {
                     "Merger execution is no longer running in this Run",
                 ));
             }
+            self.intent(&runtime, ExternalEffect::StopMerger)?;
             crate::process_control::stop_merger(id)?;
             // Only a successful cancellation of this reservation is user intent.
             // Do not route through node stop: a literal node can have the same name.
-            runtime.emit(EventKind::ExecutionStopRequested {
-                execution_ids: vec![id.to_owned()],
-            })?;
-            return Ok(runtime.state.clone());
+            let event = EventKind::ExecutionStopRequested { execution_ids: vec![id.to_owned()] };
+            return self.publish(runtime, vec![event], AfterCommit::Return);
         }
         // Resolve the slot and stop under the same Run lock. It can still
         // be queued, or have become an exact writer since the click. Never
@@ -380,7 +401,7 @@ impl ControlRequest {
             if let Some(attempt) = attempts.get(index) {
                 execution_id = Some(attempt.id.clone());
             } else if index != attempts.len()
-                || !(index == 0 && runtime.state.phase == "planning"
+                || !(index == 0 && runtime.state.phase == RunPhase::Planning
                     || runtime.state.nodes.get("task").is_some_and(|node| {
                         matches!(node.status.as_str(), "waiting" | "dirty")
                     }))
@@ -410,34 +431,29 @@ impl ControlRequest {
         }
         if let Some(name) = target_node {
             // Node names are literal (including `merger` and `merge:<node>`).
-            stop_node_executions(&mut runtime, Some(name))?;
-            return Ok(runtime.state.clone());
+            return self.stop_workers(runtime, Vec::new(), Some(name), false);
         }
 
         if action == ControlAction::Stop && runtime.is_serial() {
-            if runtime.state.phase == "planning" && !runtime.state.approved {
+            if runtime.state.phase == RunPhase::Planning && !runtime.state.approved {
                 // Direct has no Planner process. Let admission persist the task
                 // and attachments, then pause it before the first dispatch.
-                if !runtime.state.stop_requested {
-                    runtime.emit(EventKind::StopRequested)?;
-                }
-                return Ok(runtime.state.clone());
+                let events = (!runtime.state.stop_requested).then_some(EventKind::StopRequested)
+                    .into_iter().collect();
+                return self.publish(runtime, events, AfterCommit::Return);
             }
             // The final output can beat the Stop RPC to the Run lock.
             if runtime.state.nodes.get("task").is_some_and(|node| node.status == "completed") {
                 return Ok(runtime.state.clone());
             }
         }
-        cancel_planning(service, &active_id, StopScope::Run)?;
-        if runtime.state.approved {
-            let _ = runtime.pause(true);
+        let mut events = Vec::new();
+        // Run-wide Stop remains valid while publication owns the phase.
+        if runtime.state.pause_blocker(true).is_none() {
+            events.push(EventKind::Paused { paused: true });
         }
-        runtime.emit(EventKind::StopRequested)?;
-        stop_node_executions(&mut runtime, None)?;
-        // Do not let Resume dispatch a fresh attempt before the run-wide stop
-        // takes its process snapshot. Termination does not wait for workers.
-        crate::engine::terminate_run(&active_id);
-        Ok(runtime.state.clone())
+        events.push(EventKind::StopRequested);
+        self.stop_workers(runtime, events, None, true)
     }
 }
 
@@ -452,13 +468,19 @@ pub(super) fn reserve_merger_continuation(
     Ok((owner, reservation))
 }
 
+#[cfg(all(test, feature = "fixture"))]
 pub(super) fn stop_node_executions(
     runtime: &mut Runtime,
     node: Option<&str>,
 ) -> Result<(), String> {
-    for (node, execution_id) in runtime.request_execution_stop(node)? {
+    let workers = runtime.request_execution_stop(node)?;
+    stop_workers(&runtime.state.run_id, workers)
+}
+
+fn stop_workers(run: &str, workers: Vec<(String, String)>) -> Result<(), String> {
+    for (node, execution_id) in workers {
         crate::process_control::stop_owner(&crate::process_control::execution_owner(
-            &runtime.state.run_id,
+            run,
             &node,
             &execution_id,
         ))?;

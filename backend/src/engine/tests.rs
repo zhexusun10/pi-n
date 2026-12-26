@@ -263,7 +263,10 @@ fn warm_session() -> (tempfile::TempDir, PathBuf, NodeKey, SessionStamp) {
         "type":"session","version":3,"piNFormat":1,"piNRunId":id,"id":id,"cwd":root
     }))).unwrap();
     let (before, _) = session_stamp(&root, &id, &root, None).unwrap();
-    let key = (root.clone(), root, id, "p/m".into(), "high".into(), String::new());
+    let key = NodeKey {
+        cwd: root.clone(), session_dir: root, session_id: id, model: "p/m".into(),
+        thinking: "high".into(), source_alias: String::new(),
+    };
     (temp, path, key, before)
 }
 
@@ -278,7 +281,7 @@ fn prewarm_session_hash_allows_one_background_preference() {
         startup_session_hash(&key, stamp)
     };
     fs::write(&path, format!("{before}{policy}\n")).unwrap();
-    let (expected, _) = session_stamp(&key.1, &key.2, &key.0, None).unwrap();
+    let (expected, _) = session_stamp(&key.session_dir, &key.session_id, &key.cwd, None).unwrap();
     assert_eq!(check(policy), Ok(expected));
     assert!(check(&policy.replace("false", "true")).is_ok());
     assert!(check(&policy.replace("false", "null")).is_err());
@@ -308,9 +311,9 @@ fn prewarm_session_hash_accepts_provider_ids_with_slashes() {
         })
     );
     fs::OpenOptions::new().append(true).open(path).unwrap().write_all(appended.as_bytes()).unwrap();
-    key.3 = model;
+    key.model = model;
     assert!(startup_session_hash(&key, stamp).is_ok());
-    key.3 = format!("{provider}/other");
+    key.model = format!("{provider}/other");
     assert!(startup_session_hash(&key, stamp).is_err());
 }
 

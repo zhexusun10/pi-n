@@ -16,11 +16,12 @@ interface Options {
   onCancelEditMessage?: () => void;
   onAddManualNode: (runId: string, request: ManualNodeRequest) => Promise<boolean>;
   busy: boolean;
+  manual: { allowed: boolean; reason?: string };
   showConversation: (focus: boolean) => void;
 }
 
 export function useNodeEditor({ state, selected, setSelected, setSelectedMergerId, onCancelEditMessage,
-  onAddManualNode, busy, showConversation }: Options) {
+  onAddManualNode, busy, manual, showConversation }: Options) {
   const [attemptId, setAttemptId] = useState("");
   const [taskEdit, setTaskEdit] = useState<EditSession | null>(null);
   const cancelTaskEdit = (owner?: EditSession) => setTaskEdit(current => owner && owner !== current ? current : null);
@@ -94,10 +95,7 @@ export function useNodeEditor({ state, selected, setSelected, setSelectedMergerI
       top: Math.max(getDesktopTitlebarInset() + 8, Math.min(menu.y, window.innerHeight - 50)),
     }} onClick={event => event.stopPropagation()}>
       <button type="button" role="menuitem" className="context-menu-item"
-        disabled={!state.runId || state.runId.startsWith("pending-") || busy || state.phase === "followup" ||
-          state.mergers?.some(merger => merger.status === "running") ||
-          (!state.approved && !["awaiting_approval", "rejected"].includes(state.phase)
-            && !(state.phase === "completed" && state.graph.nodes.length === 0))}
+        disabled={busy || !manual.allowed} title={manual.reason}
         onClick={() => {
           setMenu(null);
           form.current = {};

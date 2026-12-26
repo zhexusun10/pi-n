@@ -1,4 +1,5 @@
 //! Planner prompts, session continuation and graph previews.
+use crate::model::RunPhase;
 use super::*;
 use crate::session_branch;
 use std::path::Path;
@@ -121,7 +122,7 @@ pub(super) fn review_transcript_line(
 pub(super) fn planner_rework_note_pending(snapshot: &Snapshot, revision_run_id: Option<&str>) -> bool {
     revision_run_id == Some(snapshot.run_id.as_str())
         && snapshot.approved
-        && snapshot.phase != "awaiting_approval"
+        && snapshot.phase != RunPhase::AwaitingApproval
         && snapshot.plan_type.as_deref() == Some("graph")
         && !snapshot
             .events
@@ -134,7 +135,7 @@ pub(super) fn planner_followup_prompt_text(
     snapshot: &Snapshot,
     include_rework_note: bool,
 ) -> String {
-    if include_rework_note && snapshot.approved && snapshot.phase != "awaiting_approval" {
+    if include_rework_note && snapshot.approved && snapshot.phase != RunPhase::AwaitingApproval {
         format!("{PLANNER_REWORK_NOTE}\n\n{instruction}")
     } else {
         instruction.to_string()

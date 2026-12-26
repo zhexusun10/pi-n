@@ -1,4 +1,5 @@
 //! Drain affected writers, then commit under the source and Run locks, in that order.
+use crate::model::RunPhase;
 use super::*;
 use execution::Candidate;
 
@@ -54,7 +55,7 @@ pub(super) fn commit(
             ));
         }
         apply(&mut runtime, &turn.input, graph, &mut summary)?;
-        let repository = if runtime.state.phase == "completed"
+        let repository = if runtime.state.phase == RunPhase::Completed
             && !runtime.is_serial()
             && !lifecycle.service.driving.load(Ordering::SeqCst)
         {
@@ -92,11 +93,11 @@ fn drain_revision(lifecycle: &mut Lifecycle, graph: &Graph) -> ApiResult<()> {
         if !runtime.state.approved {
             return Ok(());
         }
-        match runtime.state.phase.as_str() {
+        match runtime.state.phase {
             // An admitted handoff owns this phase. Never pause the publication
             // merger, and never hold either lock across the wait.
-            "publishing" | "merging" => validated = false,
-            "publication_failed" => {
+            RunPhase::Publishing | RunPhase::Merging => validated = false,
+            RunPhase::PublicationFailed => {
                 return Err(ApiError::conflict(
                     "Batch publication failed during planning; retry publication before revising the graph",
                 ));

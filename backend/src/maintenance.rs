@@ -1,5 +1,6 @@
 //! Offline, opt-in maintenance; never bypass the runtime's exclusive lease.
 
+use crate::model::RunPhase;
 use crate::{model::Snapshot, path_safety::real_child_path, store::Store};
 use std::{
     collections::BTreeSet,
@@ -32,8 +33,8 @@ fn run_is_stale_reclaimable(state: &Snapshot) -> bool {
         return false;
     }
     if matches!(
-        state.phase.as_str(),
-        "planning" | "publishing" | "merging" | "launching_result" | "completed"
+        state.phase,
+        RunPhase::Planning | RunPhase::Publishing | RunPhase::Merging | RunPhase::LaunchingResult | RunPhase::Completed
     ) {
         return false;
     }
@@ -55,8 +56,8 @@ fn run_is_stale_reclaimable(state: &Snapshot) -> bool {
         return false;
     }
     matches!(
-        state.phase.as_str(),
-        "failed" | "paused" | "needs_attention" | "interrupted" | "publication_failed"
+        state.phase,
+        RunPhase::Failed | RunPhase::Paused | RunPhase::NeedsAttention | RunPhase::PublicationFailed
     ) || state.paused
         || state
             .nodes
@@ -110,7 +111,7 @@ fn workspace_plan_with_stale(
     let stale_cutoff_ms = stale_days.map(|days| days.saturating_mul(86_400_000));
     for id in &live {
         let state = store.load(id)?;
-        if state.phase == "completed" && !tasks.iter().any(|task| task.run_id == *id) {
+        if state.phase == RunPhase::Completed && !tasks.iter().any(|task| task.run_id == *id) {
             let manifest = crate::cleanup::manifest(root, store, &state, false)?;
             if manifest.targets.iter().any(|target| matches!(target, crate::cleanup::Target::Workspace { parent: owner_parent, .. } if crate::path_identity::same_path(owner_parent, parent))
                 && target.resolve(root, id).ok().flatten().is_some())
@@ -146,7 +147,7 @@ fn workspace_plan_with_stale(
                                     {
                                         stale_paths.insert(StaleWorkspace {
                                             run_id: id.clone(),
-                                            phase: state.phase.clone(),
+                                            phase: state.phase.to_string(),
                                             idle_days,
                                             path,
                                         });

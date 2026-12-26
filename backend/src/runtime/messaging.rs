@@ -1,10 +1,11 @@
 //! Runtime messaging operations.
+use crate::model::RunPhase;
 use super::*;
 
 mod edit;
 
 impl Runtime {
-    fn queue_node_recovery(&mut self, scope: RecoveryScope) -> Result<(), String> {
+    fn node_recovery_events(&self, scope: RecoveryScope) -> Vec<EventKind> {
         let mut roots = if scope == RecoveryScope::InterruptedOnly {
             self.state.interrupted_nodes()
         } else {
@@ -13,23 +14,23 @@ impl Runtime {
         if scope == RecoveryScope::AllFailed {
             roots.extend(self.state.preparation_failed_nodes());
         }
-        self.queue_recovery_roots(roots, scope == RecoveryScope::AllFailed, false)
+        self.recovery_events(roots, scope == RecoveryScope::AllFailed, false)
     }
 
-    fn queue_recovery_roots(
-        &mut self,
+    fn recovery_events(
+        &self,
         mut roots: Vec<String>,
         resume_failed: bool,
         targeted: bool,
-    ) -> Result<(), String> {
+    ) -> Vec<EventKind> {
         roots.sort();
         roots.dedup();
         if roots.is_empty() {
-            return Ok(());
+            return Vec::new();
         }
         // Older Runs may already have failed after a settings save made while
         // the writer was active. Retarget the roots before changing their state.
-        self.sync_failed_node_models(Some(&roots))?;
+        let mut events: Vec<_> = self.failed_node_models_event(Some(&roots)).into_iter().collect();
         // Recovery follows the failed execution's input, not the directory
         // it used. Standalone turns do not reopen their old graph branches.
         let source_direct_nodes: Vec<_> = roots
@@ -69,36 +70,42 @@ impl Runtime {
             })
         });
         if recovery.is_empty() {
-            return Ok(());
+            return events;
         }
-        self.emit(EventKind::RecoveryQueued {
+        events.push(EventKind::RecoveryQueued {
             nodes: recovery.into_iter().collect(),
             continuation_nodes,
             resume_failed,
             source_direct_nodes,
-        })
+        });
+        events
     }
 
     /// Continue one node without retrying other failed branches or
     /// creating a user message. Global pause remains a run-wide barrier; only
     /// a single-node Run can be unpaused without scheduling unrelated work.
     pub fn resume_node(&mut self, node: &str) -> Result<(), String> {
+        let events = self.resume_node_events(node)?;
+        self.emit_outputs(events)
+    }
+
+    pub(crate) fn resume_node_events(&self, node: &str) -> Result<Vec<EventKind>, String> {
         if !self.state.can_resume_node(node) {
             return Err("This node cannot be continued while it is running, blocked by another node, or the Run is paused".into());
         }
         if self.state.paused_direct_task() {
             // The turn is already queued. Preserve its original input and session.
-            return self.resume_scheduling();
+            return self.scheduling_events(false, None);
         }
         resolve_repository(
             &self.root,
             self.state.config.as_ref().ok_or("Missing config")?,
         )?;
-        self.queue_recovery_roots(vec![node.to_string()], true, true)?;
+        let mut events = self.recovery_events(vec![node.to_string()], true, true);
         if self.state.paused {
-            self.emit(EventKind::Paused { paused: false })?;
+            events.push(EventKind::Paused { paused: false });
         }
-        Ok(())
+        Ok(events)
     }
 
     /// Record intent before terminating processes, including workers not yet spawned.
@@ -130,6 +137,11 @@ impl Runtime {
     }
 
     pub fn pause(&mut self, paused: bool) -> Result<(), String> {
+        let events = self.pause_events(paused)?;
+        self.emit_outputs(events)
+    }
+
+    pub(crate) fn pause_events(&self, paused: bool) -> Result<Vec<EventKind>, String> {
         // Resuming interrupted or queued work must not silently retry an
         // unrelated failure. Once that work settles, Continue remains
         // available for an explicit retry of the failed nodes.
@@ -145,59 +157,46 @@ impl Runtime {
         } else {
             RecoveryScope::AllFailed
         };
-        self.set_paused(paused, Some(scope))
+        self.scheduling_events(paused, Some(scope))
     }
 
     /// Undo an internal scheduling-only pause without retrying failed work.
     pub fn resume_scheduling(&mut self) -> Result<(), String> {
-        self.set_paused(false, None)
+        let events = self.scheduling_events(false, None)?;
+        self.emit_outputs(events)
     }
 
     /// A message to one node may unpause the Run, but is not an explicit
     /// request to retry any unrelated failure.
     pub fn resume_after_intervention(&mut self) -> Result<(), String> {
-        self.set_paused(false, Some(RecoveryScope::InterruptedOnly))
+        let events = self.intervention_resume_events()?;
+        self.emit_outputs(events)
     }
 
-    fn set_paused(
-        &mut self,
+    pub(crate) fn intervention_resume_events(&self) -> Result<Vec<EventKind>, String> {
+        self.scheduling_events(false, Some(RecoveryScope::InterruptedOnly))
+    }
+
+    fn scheduling_events(
+        &self,
         paused: bool,
         recovery: Option<RecoveryScope>,
-    ) -> Result<(), String> {
-        if matches!(
-            self.state.phase.as_str(),
-            "publishing" | "merging" | "publication_failed"
-        ) {
-            return Err("Publication has its own lifecycle; wait for it to finish or retry failed publication".into());
+    ) -> Result<Vec<EventKind>, String> {
+        if let Some(reason) = self.state.pause_blocker(paused) {
+            return Err(reason.into());
         }
-        if self.state.phase == "launching_result"
-            || self
-                .state
-                .result_execution
-                .as_ref()
-                .is_some_and(|execution| execution.status == "running")
-        {
-            return Err("Wait for the published result execution to finish".into());
-        }
-        if !self.state.approved {
-            return Err("Approve the graph first".into());
-        }
+        let mut events = Vec::new();
         if !paused {
-            if self.state.executions.iter().any(|execution| {
-                execution.status == "running"
-                    && self.state.execution_stop_requests.contains(&execution.id)
-            }) {
-                return Err("Wait for paused executions to stop before continuing".into());
-            }
             resolve_repository(
                 &self.root,
                 self.state.config.as_ref().ok_or("Missing config")?,
             )?;
             if let Some(scope) = recovery {
-                self.queue_node_recovery(scope)?;
+                events = self.node_recovery_events(scope);
             }
         }
-        self.emit(EventKind::Paused { paused })
+        events.push(EventKind::Paused { paused });
+        Ok(events)
     }
 
     /// Record a turn addressed to a completed node without changing its result
@@ -208,6 +207,13 @@ impl Runtime {
         instruction: &str,
         images: Option<Vec<ImageAttachment>>,
     ) -> Result<(), String> {
+        let event = self.completed_node_message(node, instruction, images)?;
+        self.emit(event)
+    }
+
+    pub(crate) fn completed_node_message(
+        &self, node: &str, instruction: &str, images: Option<Vec<ImageAttachment>>,
+    ) -> Result<EventKind, String> {
         if !self.state.approved
             || self.state.nodes.get(node).map(|n| n.status.as_str()) != Some("completed")
         {
@@ -216,7 +222,7 @@ impl Runtime {
         if !has_message_content(instruction, images.as_deref()) {
             return Err("Enter a message for the node".into());
         }
-        self.emit(EventKind::NodeMessaged {
+        Ok(EventKind::NodeMessaged {
             node: node.into(),
             instruction: instruction.trim().into(),
             images,
@@ -433,13 +439,10 @@ impl Runtime {
         {
             return Err("Wait for the native result writer or recover its interrupted execution before editing nodes".into());
         }
-        if self.state.phase == "planning" {
+        if self.state.phase == RunPhase::Planning {
             return Err("Wait for planning to finish".into());
         }
-        if matches!(
-            self.state.phase.as_str(),
-            "publishing" | "merging" | "publication_failed"
-        ) && (!allow_disjoint_publication || !self.private_continuation_during_publication(node))
+        if self.state.phase.owns_publication() && (!allow_disjoint_publication || !self.private_continuation_during_publication(node))
         {
             return Err("This node shares publication inputs or has no retained private workspace; wait for delivery or retry failed publication".into());
         }
@@ -489,6 +492,11 @@ impl Runtime {
     }
 
     pub fn resolved(&mut self, node: &str) -> Result<(), String> {
+        let events = self.resolution_events(node)?;
+        self.emit_outputs(events)
+    }
+
+    pub(crate) fn resolution_events(&self, node: &str) -> Result<Vec<EventKind>, String> {
         self.require_current_file_contract()?;
         let repository = resolve_repository(
             &self.root,
@@ -564,7 +572,7 @@ impl Runtime {
         )?;
         // This was a preparation failure, not a completed node task. Commit
         // the resolved inputs without emitting a fictitious Finished event.
-        self.emit(EventKind::WorkspaceResolved {
+        Ok(vec![EventKind::WorkspaceResolved {
             execution_id: execution.id.clone(),
             head,
             nodes: if self.state.is_standalone(execution) {
@@ -572,6 +580,6 @@ impl Runtime {
             } else {
                 downstream(&self.state.graph, node).into_iter().collect()
             },
-        })
+        }])
     }
 }

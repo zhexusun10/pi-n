@@ -1,5 +1,6 @@
 //! Own the planning slot, cancellation boundary and scheduling-only pauses.
 //! When both locks are needed, always take Runtime before the turn registry.
+use crate::model::RunPhase;
 use super::*;
 use std::collections::HashMap;
 
@@ -162,7 +163,7 @@ impl Lifecycle {
             return;
         };
         let state = &runtime.state;
-        if !state.approved || !state.paused || state.phase != "paused" || state.stop_requested {
+        if !state.approved || !state.paused || state.phase != RunPhase::Paused || state.stop_requested {
             return;
         }
         // A later Pause belongs to the user even when the graph was already
@@ -192,7 +193,7 @@ impl Lifecycle {
 
     pub fn finish(mut self, mut result: PlanningResult) -> PlanningResult {
         let service = self.service.clone();
-        let (stop, mut schedule) = {
+        let (stop, scheduled) = {
             let mut runtime = service
                 .runtime
                 .lock()
@@ -226,7 +227,11 @@ impl Lifecycle {
                 && runtime.state.scheduling_in_progress()
                 && !runtime.state.stop_requested
                 && !runtime.state.paused;
-            if !schedule {
+            if schedule {
+                // Reserve the driver before a concurrent reload can interpret
+                // this newly runnable Run as an interrupted process.
+                RunLifecycle::Schedule.finalize(&service, runtime, &self.owner);
+            } else {
                 // Seal before the next Planner can replace the provisional
                 // evidence. A draft awaiting approval is not terminal.
                 let next = if stop.is_some() {
@@ -240,21 +245,13 @@ impl Lifecycle {
         };
         // A settings save during post-commit cleanup deferred to the Planner.
         // Recheck the exact draft only after releasing the planning slot.
-        if stop.is_none() {
+        if stop.is_none() && !scheduled {
             if let Ok(snapshot) = &mut result {
                 match reconcile_approval(&service, snapshot) {
-                    Ok(Some(approved)) => {
-                        *snapshot = approved;
-                        schedule = true;
-                    }
+                    Ok(Some(approved)) => *snapshot = approved,
                     Ok(None) => {}
                     Err(error) => eprintln!("Cannot auto-approve committed Planner draft: {error}"),
                 }
-            }
-        }
-        if schedule {
-            if let Ok(runtime) = service.runtime.lock() {
-                RunLifecycle::Schedule.finalize(&service, runtime, &self.owner);
             }
         }
         result
@@ -323,8 +320,12 @@ impl PendingDraft {
         Ok(draft)
     }
 
-    pub(in crate::server) fn approve_manually(self, service: &Arc<Service>) -> ApiResult<Snapshot> {
-        self.approve(service, Approval::Manual)?.ok_or_else(|| {
+    pub(in crate::server) fn approve_manually(
+        self,
+        service: &Arc<Service>,
+        commit: impl FnOnce(&mut Runtime) -> ApiResult<()>,
+    ) -> ApiResult<Snapshot> {
+        self.approve(service, Approval::Manual, commit)?.ok_or_else(|| {
             ApiError::conflict("Run changed; reload this conversation before controlling it")
         })
     }
@@ -333,10 +334,13 @@ impl PendingDraft {
         self,
         service: &Arc<Service>,
     ) -> ApiResult<Option<Snapshot>> {
-        self.approve(service, Approval::Saved)
+        self.approve(service, Approval::Saved, |runtime| Ok(runtime.approve()?))
     }
 
-    fn approve(self, service: &Arc<Service>, approval: Approval) -> ApiResult<Option<Snapshot>> {
+    fn approve(
+        self, service: &Arc<Service>, approval: Approval,
+        commit: impl FnOnce(&mut Runtime) -> ApiResult<()>,
+    ) -> ApiResult<Option<Snapshot>> {
         let source = source_lock(&self.repository)?;
         let _source = source.lock()?;
         let mut runtime = service.runtime.lock()?;
@@ -369,8 +373,10 @@ impl PendingDraft {
             }
         };
         crate::workspace::validate_binding(&self.repository)?;
-        runtime.approve()?;
-        Ok(Some(runtime.state.clone()))
+        commit(&mut runtime)?;
+        let snapshot = runtime.state.clone();
+        drive_locked(service, runtime);
+        Ok(Some(snapshot))
     }
 }
 

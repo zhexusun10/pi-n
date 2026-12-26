@@ -35,7 +35,7 @@ impl Snapshot {
         let (Some(publication), Some(handoff)) = (&self.publication, &self.batch_handoff) else {
             return false;
         };
-        matches!(self.phase.as_str(), "publishing" | "merging")
+        self.phase.publishing()
             && !self.stop_requested
             && !self.paused
             && (self.planner_workspaces() || self.isolated_workspaces == Some(true))

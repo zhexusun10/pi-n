@@ -1,6 +1,6 @@
 import type { ControlAction, ControlRequest } from './apiContract.generated';
 import type { Snapshot } from '../types';
-import { snapshotEventSequence } from './snapshotOrdering';
+import { decisionVersion } from '../../engine/contracts/run-decision';
 import type { ExecutionQueue, PlannerQueue } from './composerDrafts';
 
 // The wire also accepts legacy unscoped stops. UI mutations and messages must
@@ -35,10 +35,10 @@ type ControlFields<A extends ControlAction> = With<RequiredFields<A>> & VersionF
 
 /** Capture both coordinates from the clicked view. A pause and resume
  * can replace the scheduling intent without appending any execution. */
-export function directStopTarget(state: Pick<Snapshot, 'executions' | 'events'>) {
+export function directStopTarget(state: Pick<Snapshot, 'executions' | 'events' | 'runId' | 'capabilities'>) {
   const latest = state.executions.at(-1);
   return latest?.status === 'running' ? { executionId: latest.id }
-    : { directStartIndex: state.executions.length, directStartSequence: snapshotEventSequence(state) };
+    : { directStartIndex: state.executions.length, directStartSequence: decisionVersion(state) };
 }
 
 export function createRunControl(send: (command: ControlRequest) => Promise<Snapshot>) {

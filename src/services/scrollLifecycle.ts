@@ -119,3 +119,30 @@ export class ConversationScrollLifecycle {
     this.executionId = undefined;
   }
 }
+
+/** The same execution ID can be mounted again after a view switch.
+ * Retain loading subscriptions only within a single visit. */
+export function createTranscriptLoading() {
+  const listeners = new Set<() => void>();
+  let state = { executions: new Set<string>() as ReadonlySet<string>, planner: false };
+  const publish = (next: typeof state) => {
+    state = next;
+    listeners.forEach(listener => listener());
+  };
+  return {
+    subscribe(listener: () => void) {
+      listeners.add(listener);
+      return () => listeners.delete(listener);
+    },
+    getSnapshot: () => state,
+    setExecution(id: string, loading: boolean) {
+      if (state.executions.has(id) === loading) return;
+      const executions = new Set(state.executions);
+      if (loading) executions.add(id); else executions.delete(id);
+      publish({ ...state, executions });
+    },
+    setPlanner(loading: boolean) {
+      if (state.planner !== loading) publish({ ...state, planner: loading });
+    },
+  };
+}

@@ -40,10 +40,11 @@ export function completedDownstream(state: Snapshot, target: string): ManualNode
   });
 }
 
-export function CreateNodeForm({ state, feedbackEnabled = state.config?.feedbackEnabled ?? false, busy, saving = false, onCancel, onSave, onRequestConfirmation }: {
+export function CreateNodeForm({ state, feedbackEnabled = state.config?.feedbackEnabled ?? false, busy, manual, saving = false, onCancel, onSave, onRequestConfirmation }: {
   state: Snapshot;
   feedbackEnabled?: boolean;
   busy: boolean;
+  manual: { allowed: boolean; reason?: string };
   saving?: boolean;
   onCancel: () => void;
   onSave: (request: ManualNodeRequest) => Promise<boolean>;
@@ -84,7 +85,7 @@ export function CreateNodeForm({ state, feedbackEnabled = state.config?.feedback
 
   const submit = (event: React.FormEvent<HTMLFormElement>) => {
     event.preventDefault();
-    if (busy || saving) return;
+    if (busy || saving || !manual.allowed) return;
     const first = Object.keys(errors)[0];
     if (first) {
       setTouched({ id: true, task: true, from: true, to: true });
@@ -157,7 +158,7 @@ export function CreateNodeForm({ state, feedbackEnabled = state.config?.feedback
         <p className="create-node-hint">{t("保存后，新节点将插入这两个节点之间，替换原有的直接依赖边。")}</p>}
       <div className="create-node-actions">
         <button type="button" className="create-node-cancel-btn" disabled={busy} onClick={onCancel}>{t("取消")}</button>
-        <button type="submit" className="primary save-config-btn" disabled={busy}><Check size={14} />{t("保存")}</button>
+        <button type="submit" className="primary save-config-btn" disabled={busy || !manual.allowed} title={manual.reason}><Check size={14} />{t("保存")}</button>
       </div>
     </form>
   </div>;

@@ -14,6 +14,8 @@ mod edit_tree;
 pub(crate) use edit_tree::PlannerEditDelivery;
 pub(crate) mod files;
 mod lineage;
+mod node_marker;
+pub(crate) use node_marker::NodeMarker;
 
 use edit_tree::{EditTree, SessionPin};
 #[cfg(not(feature = "fixture"))]
@@ -133,24 +135,6 @@ fn validate_session_header(header: &Value, directory: &Path, id: &str) -> Result
 }
 
 pub(crate) type Session = (PathBuf, std::io::BufReader<fs::File>, Value);
-
-/// Pending edits outlive the Runtime. Dispatch, export and cross-Run forks
-/// must agree on the writer that accepted the marker.
-pub(crate) fn pending_writer_seal(
-    state: &crate::model::Snapshot,
-    node: &str,
-) -> Result<Option<[u8; 20]>, String> {
-    use crate::model::EventKind;
-    match state.pending_node_edit(node) {
-        Some(EventKind::ConversationEdited { session_cut: Some(cut), .. }) => Ok(Some(cut.writer_seal)),
-        // Legacy edits predate transfers. An explicit fork can never
-        // represent a failed start with no conversation to verify.
-        Some(EventKind::ConversationEdited { writer_execution_id: Some(_), .. }) => {
-            Err("Missing edited Pi writer evidence".into())
-        }
-        _ => Ok(None),
-    }
-}
 
 pub(crate) fn session_file(directory: &Path, id: &str) -> Result<Session, String> {
     find_session_file(directory, id)?.ok_or_else(|| "Missing Pi session file".into())
@@ -1349,7 +1333,7 @@ impl UserBranch {
         self.stage()?.append()
     }
 
-    /// The Planner first commits a recoverable marker in its edit event.
+    /// Run edits first commit a recoverable marker in the edit event.
     pub(crate) fn stage(self) -> Result<PreparedBranch, String> {
         // The complete ancestor files and the writer prefix (including
         // headers) must still be the ones whose fork links we proved.
@@ -1375,6 +1359,7 @@ impl UserBranch {
                 entry_index: self.selected_index.unwrap_or(tree.index.topology.entries.len()),
                 writer_bytes: tree.len + line.len() as u64,
                 writer_seal: tree.seal_after(&line)?,
+                marker: None,
             },
             #[cfg(test)]
             path: self.writer.file.path,
@@ -1391,7 +1376,12 @@ impl UserBranch {
 
 impl PreparedBranch {
     pub(crate) fn planned_marker(&self) -> (crate::model::NodeSessionCut, String) {
-        (self.session_cut, self.marker.clone())
+        (self.session_cut.clone(), self.marker.clone())
+    }
+
+    pub(crate) fn into_node_cut(mut self) -> crate::model::NodeSessionCut {
+        self.session_cut.marker = Some(self.marker);
+        self.session_cut
     }
 
     fn append(self) -> Result<Self, String> {

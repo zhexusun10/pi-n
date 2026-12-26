@@ -1,6 +1,6 @@
 //! A turn's intent governs its incoming edges and review protocol. A retry
 //! keeps the intent of its own attempt, even across workspace changes.
-use super::{Event, EventKind, FailureKind, NodeState, PendingNodeMessage, Snapshot};
+use super::{Event, EventKind, FailureKind, NodeState, PendingNodeMessage, RunPhase, Snapshot};
 use crate::compiler::DependencyIndex;
 use std::collections::BTreeSet;
 
@@ -169,8 +169,8 @@ impl Snapshot {
     /// A DAG follow-up still needs scheduling during private preflight and
     /// between Finished and delivery. Legacy follow-ups can end in this phase.
     pub(crate) fn scheduling_in_progress(&self) -> bool {
-        self.phase == "running"
-            || (self.phase == "followup"
+        self.phase == RunPhase::Running
+            || (self.phase == RunPhase::Followup
                 && self.plan_type.as_deref() == Some("graph")
                 && self.planner_workspaces())
     }
@@ -204,7 +204,7 @@ impl Snapshot {
     /// Pause and resume overwrite the Run phase. Look for settlement of this
     /// graph generation before classifying a new question on a different node.
     fn after_graph_delivery(&self) -> bool {
-        if self.phase == "completed" {
+        if self.phase == RunPhase::Completed {
             return true;
         }
         if !self.only_standalone_work() {
@@ -213,7 +213,7 @@ impl Snapshot {
         // Historical batch Runs may predate Settled. Keep their explicit
         // follow-up phase, but use the same event fence after pause/resume.
         if !self.planner_workspaces()
-            && matches!(self.phase.as_str(), "followup" | "needs_attention")
+            && matches!(self.phase, RunPhase::Followup | RunPhase::NeedsAttention)
         {
             return true;
         }

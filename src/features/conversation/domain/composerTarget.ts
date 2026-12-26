@@ -1,5 +1,6 @@
 import type { Execution, Snapshot } from "../../../types";
 import type { ExecutionQueue, PlannerQueue, QueueOwner } from "../../../services/composerDrafts";
+import { permissionSource } from "../../../lib/runCapabilities";
 import { recoveryTarget } from "../../../services/snapshotOrdering";
 
 /** The viewed conversation decides the action, not the state at dispatch.
@@ -44,7 +45,7 @@ export function executionDestination(state: Snapshot, stopped: ReadonlySet<strin
 
 /** Keep the authorization separate from the queue fields sent on the wire.
  * Capture it from the unfiltered snapshot, before a later Pause can arrive. */
-export function conversationCursor(state: Pick<Snapshot, "runId" | "events">, destination: ComposerDestination | null) {
-  return { ...recoveryTarget(state), destination };
+export function conversationCursor(state: Pick<Snapshot, "runId" | "events" | "capabilities">, destination: ComposerDestination | null) {
+  return { ...recoveryTarget(state), destination, source: permissionSource(state) };
 }
 export type ConversationCursor = ReturnType<typeof conversationCursor>;

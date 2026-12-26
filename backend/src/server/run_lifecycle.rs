@@ -1,6 +1,7 @@
 //! The last owner either resumes scheduling or seals the terminal evidence.
 //! Check identity and seal under the same lock as teardown: a new turn can
 //! replace provisional evidence as soon as its first event is committed.
+use crate::model::RunPhase;
 use super::*;
 use std::sync::MutexGuard;
 
@@ -75,8 +76,8 @@ impl RunLifecycle {
         let resume = allow_restart
             && state.approved
             && !state.paused
-            && (state.phase == "publishing"
-                || (matches!(state.phase.as_str(), "running" | "followup") && !runtime.active()));
+            && (state.phase == RunPhase::Publishing
+                || (matches!(state.phase, RunPhase::Running | RunPhase::Followup) && !runtime.active()));
         let next = if resume { Self::Schedule } else { Self::Settle };
         next.finalize(service, runtime, owner);
     }

@@ -75,6 +75,23 @@ test('Run replay depends on data contracts and graph/path rules, not storage, ho
   assert.deepEqual(replayImports(example).model, ['model_window', 'native', 'store']);
 });
 
+test('Run permissions and borrowed engine requests stay independent of live services', () => {
+  const allowed = {
+    capabilities: new Set(['model', 'path_identity']),
+    'engine/request': new Set(['model']),
+  };
+  function violations(snapshot) {
+    const imports = replayImports(snapshot);
+    return Object.entries(allowed).flatMap(([layer, grants]) =>
+      imports[layer].filter(name => !grants.has(name)).map(name => layer + ' -> ' + name));
+  }
+  assert.deepEqual(violations(), []);
+  assert.deepEqual(violations(new Map([
+    ['backend/src/capabilities.rs', 'use crate::{model::Snapshot, runtime::Runtime};'],
+    ['backend/src/engine/request.rs', 'use crate::store::Store;'],
+  ])), ['capabilities -> runtime', 'engine/request -> store']);
+});
+
 test('scheduling decisions depend only on replayable inputs and graph rules', () => {
   const allowed = new Set(['model', 'compiler']);
   const violations = snapshot => replayImports(snapshot).scheduler.filter(name => !allowed.has(name));

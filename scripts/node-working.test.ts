@@ -2,15 +2,141 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { isNodeWorking, nodeDependenciesCompleted } from "../src/lib/nodeWorking.ts";
 import { resolveGraphPhase } from "../src/lib/graphPhase.ts";
-import { graphWorkState, runHasActiveExecutions, runHasLiveWork } from "../src/lib/runPhase.ts";
+import { graphWorkState, isGraphScheduling, runHasActiveExecutions, runHasLiveWork } from "../src/lib/runPhase.ts";
+import { permissionSource, runCapabilities, runPermissions } from "../src/lib/runCapabilities.ts";
 import { mergeSummaryIndicators } from "../src/services/runIndicators.ts";
 import { RunSnapshotStore } from "../src/services/runSnapshotStore.ts";
 import { emptySnapshot, type ExecutionMetrics, type NodeState } from "../src/types.ts";
 import { executionFixture } from "./fixtures/execution.ts";
+import { runCapabilitiesFixture } from "./fixtures/run-capabilities.ts";
+import { graphControls, manualNodeControl } from "../src/features/workbench/selectors/graphControls.ts";
+import { plannerContinuation } from "../src/services/planningRecovery.ts";
 
 const nodeState = (status: NodeState["status"]): NodeState =>
   ({ status, revision: 1, head: null, instruction: "", error: null });
 import { isWaitingForBackgroundJobs } from "../src/components/views/workbench/workbenchLabels.ts";
+
+test("Run capabilities govern work indicators, polling, editor actions and recovery even when older hints disagree", () => {
+  const runId = "graph";
+  const capabilities = runCapabilitiesFixture(runId, 7);
+  const state = { ...emptySnapshot, runId, phase: "running" as const, planType: "graph" as const,
+    approved: true, paused: true, canResume: true, canContinuePlanner: true, capabilities };
+  assert.equal(graphWorkState(state).active, false);
+  assert.equal(isGraphScheduling(state.phase, state), false);
+  assert.equal(runHasLiveWork(state.phase, state), false);
+  const store = new RunSnapshotStore(state);
+  assert.equal(store.status(runId).live, false);
+  assert.equal(store.indicators.get()[runId].working, false);
+  assert.equal(manualNodeControl(state).allowed, false);
+  const blocked = graphControls(state, false, true, false, false);
+  assert.equal(blocked.canToggle, false);
+  assert.ok(blocked.toggleReason);
+  assert.equal(blocked.canApprove, false);
+  const planning = { runId, planningId: "attempt" } as NonNullable<typeof state.planning>;
+  assert.equal(plannerContinuation({ ...state, planning }), undefined);
+  const grant = { allowed: true };
+  const changed = { ...state, phase: "completed" as const, paused: false, planning, canResume: false, canContinuePlanner: false,
+    capabilities: { ...capabilities, version: 9, live: true, scheduling: true, active: true,
+      resume: grant, continuePlanner: grant, addManualNode: grant } };
+  assert.equal(manualNodeControl(changed).allowed, true);
+  assert.equal(graphControls(changed, false, false, false, false).canToggle, true);
+  assert.equal(plannerContinuation(changed), planning);
+  assert.equal(store.commit(changed), true);
+  assert.equal(store.commit(state), false);
+  assert.equal(store.knownSequence(runId), 9);
+  assert.equal(store.commit({ ...changed, capabilities: undefined, events: [{ type: "old", sequence: 10, timestamp: 0 }] }), false);
+  store.seedSummaries([{ runId, phase: "completed", lastSequence: 9, title: "old", repository: "/repo" }], store.capture());
+  assert.equal(store.indicators.get()[runId].working, true);
+  assert.equal(store.status(runId).live, true);
+  store.suspend(runId);
+  store.seedSummaries([{ runId, phase: "completed", lastSequence: 9, title: "back", repository: "/repo" }], store.capture());
+  assert.equal(store.status(runId).suspended, false);
+  assert.ok(store.status(runId).pending, "returning to the index requests a fresh projection");
+  assert.equal(runHasLiveWork("paused", changed), false, "synthetic phase cannot inherit another phase's liveness");
+});
+
+test("Run capabilities fail closed for a foreign owner, superseded cursor or explicitly revoked view", () => {
+  const runId = "draft";
+  const planning = { runId, planningId: "attempt" } as NonNullable<typeof emptySnapshot.planning>;
+  const legacy = { ...emptySnapshot, runId, planType: "graph" as const, phase: "awaiting_approval" as const,
+    events: [{ type: "created", sequence: 3, timestamp: 1 }], planning, canContinuePlanner: true, canResume: true };
+  const allow = { allowed: true };
+  const grants = runCapabilitiesFixture(runId, 3, {
+    approve: allow, reject: allow, pause: allow, resume: allow, retryPublication: allow, continuePlanner: allow,
+    editPlanner: allow, addManualNode: allow, editGraph: allow,
+  });
+  assert.equal(permissionSource(legacy), "legacy");
+  assert.equal(manualNodeControl(legacy).allowed, true);
+  assert.equal(plannerContinuation(legacy), planning);
+  assert.equal(graphControls(legacy, false, false, false, false).canApprove, true);
+  for (const capabilities of [{ ...grants, runId: "other" }, { ...grants, version: 2 }, undefined]) {
+    const state = { ...legacy, capabilities };
+    assert.equal(permissionSource(state), "revoked");
+    assert.equal(runCapabilities(state), undefined, "no synthetic cursor or activity facts");
+    assert.equal(runPermissions(state)?.editPlanner.allowed, false);
+    assert.equal(runHasLiveWork("running", { ...state, phase: "running" }), true, "phase remains useful for display");
+    assert.equal(manualNodeControl(state).allowed, false);
+    assert.ok(manualNodeControl(state).reason);
+    assert.equal(plannerContinuation(state), undefined);
+    const controls = graphControls(state, false, false, false, false);
+    assert.equal(controls.canToggle || controls.canApprove || controls.canEditGraph || controls.canReject, false);
+    assert.ok(controls.approveReason && controls.rejectReason && controls.editReason && controls.toggleReason);
+    const failed = graphControls({ ...state, phase: "publication_failed" }, false, false, false, true);
+    assert.equal(failed.canRetryPublication, false);
+    assert.ok(failed.retryReason);
+  }
+});
+
+test("optimistic Run changes stay revoked through spreads and revisits until the durable view returns", () => {
+  const runId = "draft";
+  const draft = { ...emptySnapshot, runId, phase: "awaiting_approval" as const };
+  const original = { ...draft, capabilities: runCapabilitiesFixture(runId, 5, { approve: { allowed: true } }) };
+  const store = new RunSnapshotStore(original);
+  store.updateView(previous => ({ ...previous, graph: { ...previous.graph } }));
+  assert.equal(permissionSource(store.getView()), "current");
+  store.updateView(previous => ({ ...previous, paused: true }));
+  const revoked = store.getView();
+  assert.equal(permissionSource(revoked), "revoked");
+  for (const next of [{ ...revoked, paused: false }, { ...revoked, title: "spread" }, { ...original }, { ...draft }]) {
+    store.updateView(next);
+    assert.equal(permissionSource(store.getView()), "revoked");
+    assert.equal(graphControls(store.getView(), false, false, false, false).canApprove, false);
+  }
+  store.updateView(emptySnapshot);
+  assert.equal(permissionSource(store.getView()), "legacy");
+  store.updateView({ ...draft });
+  assert.equal(permissionSource(store.getView()), "revoked");
+  assert.equal(store.commit(store.getView()), false);
+  store.releaseDraft(runId);
+  assert.equal(runPermissions(store.getView())?.approve.allowed, true);
+  assert.equal(store.getView().capabilities?.version, 5);
+  const other = "unseen";
+  store.updateView(previous => ({ ...previous, runId: other }));
+  assert.equal(permissionSource(store.getView()), "revoked");
+  store.updateView(emptySnapshot);
+  store.updateView({ ...draft, runId: other });
+  assert.equal(permissionSource(store.getView()), "revoked");
+  assert.equal(store.commit({ ...draft, runId: other, capabilities: runCapabilitiesFixture(other, 2) }), true);
+  assert.equal(permissionSource(store.getView()), "current");
+});
+
+test("optimistic Run changes shed inherited capabilities without altering the durable projection", () => {
+  const runId = "source";
+  const state = { ...emptySnapshot, runId, phase: "completed" as const, capabilities: runCapabilitiesFixture(runId, 2),
+    canResume: true, canContinuePlanner: true, nodes: { task: { ...nodeState("paused"), canResume: true } } };
+  for (const change of [{ runId: "other" }, { paused: true }, { approved: true }, { planningId: "attempt" },
+    { phase: "planning" as const }, { events: [{ type: "paused", sequence: 3, timestamp: 1 }] }]) {
+    const store = new RunSnapshotStore(state);
+    store.updateView(previous => ({ ...previous, ...change }));
+    assert.equal(store.getView().capabilities, undefined);
+    assert.equal(permissionSource(store.getView()), "revoked");
+    assert.equal(store.getView().canResume, false);
+    assert.equal(store.getView().canContinuePlanner, false);
+    assert.equal(store.getView().nodes.task.canResume, false);
+    assert.equal(store.latest(runId)?.capabilities?.version, 2);
+    assert.equal(store.latest(runId)?.nodes.task.canResume, true);
+  }
+});
 
 test('background waits only change the footer for the matching execution or Planner', () => {
   const activity = [{ kind: 'bash_wait', nodes: ['first', 'second'] }];
@@ -27,7 +153,7 @@ test('background Bash wait does not stop polling, announce completion or hide co
   const runId = 'planner';
   const activity = [{ kind: 'planner_bash_wait', nodes: [] }];
   const indicator = () => store.indicators.get()[runId];
-  const snapshot = { ...emptySnapshot, runId, phase: 'planning' };
+  const snapshot = { ...emptySnapshot, runId, phase: 'planning' as const };
   store.indicators.beginLocalWork('draft', runId);
   store.finishPoll(store.beginPoll(runId)!, { version: '1', snapshot, activity });
   assert.equal(indicator().waitingForBash, true);
@@ -63,7 +189,7 @@ test('a background Bash activity push during a read cannot be acknowledged by a 
 test('background Bash activity survives snapshot eviction but not a replacement execution', () => {
   const store = new RunSnapshotStore(emptySnapshot);
   const runId = 'direct';
-  const snapshot = (id: string) => ({ ...emptySnapshot, runId, phase: 'running', planType: 'serial',
+  const snapshot = (id: string) => ({ ...emptySnapshot, runId, phase: 'running' as const, planType: 'serial',
     executions: [{ id, node: 'direct', status: 'running', output: '' }] } as typeof emptySnapshot);
   const activity = [{ kind: 'bash_wait', nodes: ['first'] }];
   const waiting = () => store.indicators.get()[runId].waitingForBash;
@@ -79,12 +205,12 @@ test('background Bash activity survives snapshot eviction but not a replacement 
   store.finishPoll(store.beginPoll(runId)!, { version: '2', snapshot: null, activity: [{ kind: 'bash_wait', nodes: ['second'] }] });
   assert.equal(waiting(), true);
   store.suspend(runId);
-  store.seedSummaries([{ runId, phase: 'planning', title: 'new', repository: '/repo', plannerRunning: true }], store.capture());
+  store.seedSummaries([{ runId, phase: 'planning' as const, title: 'new', repository: '/repo', plannerRunning: true }], store.capture());
   assert.ok(!waiting(), 'a new Planner must not inherit the previous execution’s wait');
 });
 
 test("sidebar and snapshot agree on a Planner revision without a graph phase change", () => {
-  for (const phase of ["completed", "paused", "awaiting_approval"]) {
+  for (const phase of ["completed", "paused", "awaiting_approval"] as const) {
     const store = new RunSnapshotStore(emptySnapshot);
     const runId = "revision";
     store.seedSummaries([{ runId, phase, title: "test", repository: "/repo", lastSequence: 5,
@@ -109,7 +235,7 @@ test("quota activity follows actual planner and concurrent worker models through
   const providers = () => store.indicators.get()[runId].usageProviders;
   store.commit({ ...base, phase: "planning" });
   assert.deepEqual(providers(), ["anthropic"]);
-  const running = { ...base, phase: "running", executions: [
+  const running = { ...base, phase: "running" as const, executions: [
     executionFixture({ status: "running", node: "a", metrics: { model: "openai-codex/gpt" } as ExecutionMetrics }),
     executionFixture({ status: "running", node: "b", id: "other" }),
   ], nodes: { b: { ...nodeState("running"), modelConfig: { model: "anthropic/claude" } } } };
@@ -122,7 +248,7 @@ test("quota activity follows actual planner and concurrent worker models through
 test("bootstrap indicators preserve unread and local work across a batch of summaries", () => {
   const idle = { phase: "completed", unread: true, durableWorking: false, working: false };
   const previous = { local: idle, untouched: idle };
-  const summaries = [
+  const summaries: Parameters<typeof mergeSummaryIndicators>[1] = [
     { runId: "local", phase: "completed" },
     { runId: "merger", phase: "completed", hasActiveExecutions: true },
     { runId: "unknown" },
@@ -167,7 +293,7 @@ test("run activity counts result launches and active planning but not queued dir
 test("a Compile preview cannot replace the live graph between scheduling and delivery", () => {
   const graph = { nodes: [{ id: "a", task: "work", isolatedWorkspace: true }], edges: [] };
   const snapshot = { ...emptySnapshot, planType: "graph" as const, approved: true, graph };
-  for (const phase of ["running", "followup"]) {
+  for (const phase of ["running", "followup"] as const) {
     const pending = { ...snapshot, phase };
     assert.equal(runHasActiveExecutions(pending), false);
     assert.equal(graphWorkState(pending).active, true);

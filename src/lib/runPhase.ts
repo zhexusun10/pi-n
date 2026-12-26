@@ -1,4 +1,5 @@
 import type { ConversationSummary, Snapshot } from "../types";
+import { runCapabilities, runPermissions, type ActionPermission, type CapabilityView } from "./runCapabilities";
 
 /**
  * Run phases whose own progress is enough to call the Run live: a Planner turn,
@@ -17,7 +18,7 @@ const livePhaseNames = new Set([
   "launching_result",
 ]);
 
-type WorkSnapshot = Partial<Pick<Snapshot, "planType" | "graph" | "executions" | "mergers" | "nodes" | "resultExecution" | "planning" | "activityFacts">>;
+type WorkSnapshot = CapabilityView & Partial<Pick<Snapshot, "phase" | "planType" | "graph" | "executions" | "mergers" | "nodes" | "resultExecution" | "planning" | "activityFacts">>;
 
 /** Superseded executions, retained prefixes and removed tasks are not
  * live attempts, even if an older Run omitted a supersession event. */
@@ -35,6 +36,8 @@ export function usesDependencyScheduling(graph?: Snapshot["graph"]) {
 // A DAG follow-up owns the scheduler even when no worker is live. Older
 // batch Runs can remain in this phase after the source writer has stopped.
 export function isGraphScheduling(phase: string, snapshot?: WorkSnapshot | null) {
+  const capabilities = phase === snapshot?.phase ? runCapabilities(snapshot) : undefined;
+  if (capabilities) return capabilities.scheduling;
   return snapshot?.planType === "graph" &&
     (phase === "running" || (phase === "followup" && usesDependencyScheduling(snapshot.graph)));
 }
@@ -51,13 +54,22 @@ export function runHasWriter(snapshot?: WorkSnapshot | null) {
   return plannerRunning(snapshot) || runHasActiveExecutions(snapshot);
 }
 
+// Only the server knows whether a live worker shares a physical path
+// with a publication input. A legacy view can retry only after writers drain.
+export function publicationRetry(state: Snapshot): ActionPermission {
+  const action = runPermissions(state)?.retryPublication;
+  if (action) return action;
+  if (state.phase !== "publication_failed") return { allowed: false, reason: "no_publication" };
+  return runHasWriter(state) ? { allowed: false, reason: "running" } : { allowed: true };
+}
+
 // An approved dirty node is queued for dispatch. In an unapproved review
 // draft it is only a proposed rerun and must not lock the graph editor.
 export function graphWorkState(snapshot: Snapshot) {
   const publishing = snapshot.activityFacts?.publishing ?? (snapshot.phase === "publishing" || snapshot.phase === "merging");
   const publicationFailed = snapshot.phase === "publication_failed";
-  const active = publishing || publicationFailed || isGraphScheduling(snapshot.phase, snapshot) || runHasActiveExecutions(snapshot) ||
-    (snapshot.approved && Object.values(snapshot.nodes).some(node => node.status === "dirty"));
+  const active = runCapabilities(snapshot)?.active ?? (publishing || publicationFailed || isGraphScheduling(snapshot.phase, snapshot) || runHasActiveExecutions(snapshot) ||
+    (snapshot.approved && Object.values(snapshot.nodes).some(node => node.status === "dirty")));
   const backendPlanning = snapshot.phase === "planning" || plannerRunning(snapshot);
   return { active, publishing, publicationFailed, backendPlanning };
 }
@@ -81,6 +93,8 @@ export function runHasActiveExecutions(snapshot?: WorkSnapshot | null): boolean 
  * before `Settled` flips `phase` out of `running`; checking settled nodes lets
  * the indicator retire on the same frame the conversation finishes. */
 export function runHasLiveWork(phase: string, snapshot?: WorkSnapshot | null): boolean {
+  const capabilities = phase === snapshot?.phase ? runCapabilities(snapshot) : undefined;
+  if (capabilities) return capabilities.live;
   if (runHasWriter(snapshot) || isGraphScheduling(phase, snapshot)) return true;
   if (phase === "running" && snapshot?.planType === "serial") {
     const nodes = Object.values(snapshot.nodes ?? {});

@@ -3,7 +3,7 @@
 use super::{
     append_live_output, feedback_key, FailureKind,
     BatchHandoff, Event, EventKind, NodeState, PendingNodeMessage, Publication, ResultExecution,
-    Snapshot, TurnIntent,
+    RunPhase, Snapshot, Transition, TurnIntent,
 };
 
 pub fn apply(state: &mut Snapshot, event: &Event) {
@@ -22,6 +22,7 @@ pub fn apply_without_metrics(state: &mut Snapshot, event: &Event) -> bool {
     }
     // Streaming logs must never accumulate a second copy in business history.
     if !matches!(event.kind, EventKind::Output { .. }) {
+        state.review_history.append(&state.events, event);
         state.events.push(event.clone());
     }
     changed
@@ -73,7 +74,7 @@ fn reduce_event(state: &mut Snapshot, event: &Event) -> bool {
             state.planning_id = Some(planning.planning_id.clone());
             state.planning = Some(planning.clone());
             state.plan_type = plan_type.clone();
-            state.phase = "planning".into();
+            state.lifecycle.advance(Transition::Plan);
             state.preview_graph = None;
         }
         EventKind::PlannerWorkspaceSelected { planning }
@@ -144,10 +145,10 @@ fn reduce_event(state: &mut Snapshot, event: &Event) -> bool {
                 // must run again; keeping `completed` would bypass the barrier.
                 if state.isolated_workspaces.is_some()
                     && state.approved
-                    && state.phase == "completed"
+                    && state.phase == RunPhase::Completed
                     && !state.paused
                 {
-                    state.phase = "running".into();
+                    state.lifecycle.advance(Transition::Schedule { standalone: false });
                 }
             }
         }
@@ -156,7 +157,7 @@ fn reduce_event(state: &mut Snapshot, event: &Event) -> bool {
             state.planning = Some(planning.clone());
             state.review_graph = Some(state.graph.clone());
             state.preview_graph = None;
-            state.phase = "planning".into();
+            state.lifecycle.advance(Transition::Review);
         }
         EventKind::PlannerReviewProgress { graph } => {
             if state.review_graph.is_some() {
@@ -172,17 +173,10 @@ fn reduce_event(state: &mut Snapshot, event: &Event) -> bool {
         } => {
             state.planning = Some(planning.clone());
             state.review_graph = None;
-            if *approval_required {
-                state.approved = false;
-                state.paused = false;
-                state.phase = "awaiting_approval".into();
-            } else if state.stop_requested || state.paused {
-                state.phase = "paused".into();
-            } else if state.nodes.values().all(|node| node.status == "completed") {
-                state.phase = "completed".into();
-            } else {
-                state.phase = "running".into();
-            }
+            state.lifecycle.advance(Transition::Reviewed {
+                approval_required: *approval_required,
+                complete: state.nodes.values().all(|node| node.status == "completed"),
+            });
         }
         // History marker only: an aborted revision keeps the compiled graph
         // and phase, but the latest planning summary remains visible so the UI
@@ -195,7 +189,7 @@ fn reduce_event(state: &mut Snapshot, event: &Event) -> bool {
         }
         EventKind::PlanningFailed { planning } => {
             state.planning = Some(planning.clone());
-            state.phase = "planning_failed".into();
+            state.lifecycle.advance(Transition::PlanFailed);
             state.preview_graph = None;
         }
         EventKind::Created {
@@ -208,7 +202,7 @@ fn reduce_event(state: &mut Snapshot, event: &Event) -> bool {
             // A Planner retry commits with Created and supersedes an earlier
             // Stop. Direct has no such retry: the Stop belongs to this opening.
             if state.plan_type.as_deref() != Some("serial") {
-                state.stop_requested = false;
+                state.lifecycle.advance(Transition::ClearStop);
             }
             state.original_goal.clone_from(goal);
             state.dependency_scheduling = graph.planner_workspaces()
@@ -227,12 +221,7 @@ fn reduce_event(state: &mut Snapshot, event: &Event) -> bool {
                 .iter()
                 .map(|node| (node.id.clone(), NodeState::default()))
                 .collect();
-            state.phase = if graph.nodes.is_empty() {
-                "completed"
-            } else {
-                "awaiting_approval"
-            }
-            .into();
+            state.lifecycle.advance(Transition::Draft { empty: graph.nodes.is_empty() });
         }
         EventKind::Routed { plan_type, images } => {
             state.plan_type = Some(plan_type.clone());
@@ -296,7 +285,7 @@ fn reduce_event(state: &mut Snapshot, event: &Event) -> bool {
             {
                 state.publication = None;
             }
-            state.phase = if standalone { "followup" } else { "running" }.into();
+            state.lifecycle.advance(Transition::Schedule { standalone });
         }
         EventKind::BatchHandoffRequested {
             recovery_execution_ids,
@@ -308,20 +297,12 @@ fn reduce_event(state: &mut Snapshot, event: &Event) -> bool {
             });
         }
         EventKind::Approved { base } => {
-            state.approved = true;
+            state.lifecycle.advance(Transition::Approve {
+                direct: state.plan_type.as_deref() == Some("serial"),
+            });
             state.base = base.clone();
             if !base.is_empty() {
                 state.latest_source_base = base.clone();
-            }
-            // Direct's automatic approval is not consent to undo an early
-            // Stop. Persist the task as resumable without a running window.
-            if state.plan_type.as_deref() == Some("serial") && state.stop_requested {
-                state.paused = true;
-                state.phase = "paused".into();
-            } else {
-                // Explicit approval of a stopped graph authorizes its review too.
-                state.stop_requested = false;
-                state.phase = "running".into();
             }
         }
         EventKind::GraphRevised {
@@ -331,7 +312,7 @@ fn reduce_event(state: &mut Snapshot, event: &Event) -> bool {
             invalidated,
             source_head,
         } => {
-            state.stop_requested = false;
+            state.lifecycle.advance(Transition::ClearStop);
             state.planning_id = Some(planning_id.clone());
             state.planning = Some(planning.clone());
             state.apply_graph_revision(graph.as_ref(), invalidated, source_head.as_deref());
@@ -366,12 +347,7 @@ fn reduce_event(state: &mut Snapshot, event: &Event) -> bool {
                 .iter()
                 .map(|node| (node.id.clone(), NodeState::default()))
                 .collect();
-            state.phase = if graph.nodes.is_empty() {
-                "completed"
-            } else {
-                "awaiting_approval"
-            }
-            .into();
+            state.lifecycle.advance(Transition::Draft { empty: graph.nodes.is_empty() });
             // Planning identity and conversation history stay with this Run.
         }
         EventKind::ConversationBranched { lineage, base_title, planner_history_bytes, .. } => {
@@ -388,7 +364,7 @@ fn reduce_event(state: &mut Snapshot, event: &Event) -> bool {
             }
         }
         EventKind::StopRequested => {
-            state.stop_requested = true;
+            state.lifecycle.advance(Transition::Stop);
         }
         EventKind::ExecutionStopRequested { execution_ids } => {
             for id in execution_ids {
@@ -398,15 +374,10 @@ fn reduce_event(state: &mut Snapshot, event: &Event) -> bool {
             }
         }
         EventKind::WorkspaceDiskPaused { .. } | EventKind::DispatchPaused { .. } => {
-            state.paused = true;
-            state.phase = "paused".into();
+            state.lifecycle.advance(Transition::Pause);
         }
         EventKind::Paused { paused } => {
-            state.paused = *paused;
-            if !paused {
-                state.stop_requested = false;
-            }
-            state.phase = if *paused { "paused" } else { "running" }.into();
+            state.lifecycle.advance(if *paused { Transition::Pause } else { Transition::Resume });
         }
         EventKind::NodeModelOverrideUpdated { node, settings } => {
             if let Some(node) = state.nodes.get_mut(node) {
@@ -508,18 +479,13 @@ fn reduce_event(state: &mut Snapshot, event: &Event) -> bool {
             // Recovery owns a scheduling pass as soon as it is queued. A
             // private preflight (or restart) can precede Started by minutes.
             // Never take the phase away from a concurrent write-back.
-            if state.phase == "needs_attention" && !state.paused {
-                state.phase = if state.planner_workspaces() && state.only_standalone_work() {
-                    "followup"
-                } else {
-                    "running"
-                }
-                .into();
+            if state.phase == RunPhase::NeedsAttention && !state.paused {
+                let standalone = state.planner_workspaces() && state.only_standalone_work();
+                state.lifecycle.advance(Transition::Recover { standalone });
             }
         }
         EventKind::Rejected => {
-            state.phase = "rejected".into();
-            state.approved = false;
+            state.lifecycle.advance(Transition::Reject);
         }
         EventKind::Started {
             execution,
@@ -537,7 +503,7 @@ fn reduce_event(state: &mut Snapshot, event: &Event) -> bool {
                 && state.isolated_workspaces == Some(false)
                 && !dag
             {
-                state.phase = "followup".into();
+                state.lifecycle.advance(Transition::Schedule { standalone: true });
             }
             // Refilling a private batch does not end the active Planner draft.
             // The committed graph remains authoritative for dispatch.
@@ -569,9 +535,7 @@ fn reduce_event(state: &mut Snapshot, event: &Event) -> bool {
                 state.superseded_execution_ids.extend(superseded);
             }
             state.executions.push(execution.clone());
-            if state.phase == "needs_attention" {
-                state.phase = if state.paused { "paused" } else { "running" }.into();
-            }
+            state.lifecycle.advance(Transition::Recover { standalone: false });
             // A revision may have added consumers while a standalone turn
             // was failed. Release scheduler blocks, never a descendant's own
             // failure or workspace conflict, when that turn restarts.
@@ -618,9 +582,7 @@ fn reduce_event(state: &mut Snapshot, event: &Event) -> bool {
             }
         }
         EventKind::Steered { .. } => {
-            if state.phase == "needs_attention" {
-                state.phase = if state.paused { "paused" } else { "running" }.into();
-            }
+            state.lifecycle.advance(Transition::Recover { standalone: false });
         }
         EventKind::EnvironmentPolicyRequested => {
             if !state.approved
@@ -695,7 +657,7 @@ fn reduce_event(state: &mut Snapshot, event: &Event) -> bool {
                     status: "running".into(),
                     error: None,
                 });
-                state.phase = "launching_result".into();
+                state.lifecycle.advance(Transition::LaunchResult);
             }
         }
         EventKind::ResultExecutionPrepared { input } => {
@@ -715,8 +677,7 @@ fn reduce_event(state: &mut Snapshot, event: &Event) -> bool {
             {
                 execution.status = "failed".into();
                 execution.error = Some(error.clone());
-                state.phase = "needs_attention".into();
-                state.paused = true;
+                state.lifecycle.advance(Transition::ResultFailed);
             }
         }
         EventKind::ResultExecutionFinished { descriptor } => {
@@ -739,8 +700,7 @@ fn reduce_event(state: &mut Snapshot, event: &Event) -> bool {
                 }
                 state.published_result = Some(descriptor.clone());
                 state.publication = None;
-                state.phase = "running".into();
-                state.paused = false;
+                state.lifecycle.advance(Transition::ResultFinished);
             }
         }
         EventKind::Output { execution_id, text } => {
@@ -869,7 +829,7 @@ fn reduce_event(state: &mut Snapshot, event: &Event) -> bool {
                         node.instruction_images = message.images.clone();
                         node.shared_workspace = message.shared_workspace;
                         if message.source_direct && state.isolated_workspaces == Some(false) {
-                            state.phase = "followup".into();
+                            state.lifecycle.advance(Transition::Schedule { standalone: true });
                         }
                     }
                 }
@@ -997,9 +957,9 @@ fn reduce_event(state: &mut Snapshot, event: &Event) -> bool {
             }
             // Resolving this private preparation does not settle or replace
             // a different branch's failed handoff. Retry owns its exact heads.
-            if state.phase != "publication_failed" {
+            if !state.phase.owns_publication() {
                 state.publication = None;
-                state.phase = if state.paused { "paused" } else { "running" }.into();
+                state.lifecycle.advance(Transition::Schedule { standalone: false });
             }
         }
         EventKind::NodeInputDelivered { execution_id } => {
@@ -1034,7 +994,7 @@ fn reduce_event(state: &mut Snapshot, event: &Event) -> bool {
             source_direct,
             ..
         } => {
-            state.stop_requested = false;
+            state.lifecycle.advance(Transition::ClearStop);
             if !*human {
                 state.private_batch.clear();
                 state.private_pipeline.clear();
@@ -1062,7 +1022,7 @@ fn reduce_event(state: &mut Snapshot, event: &Event) -> bool {
                     return true;
                 }
             }
-            let publishing = matches!(state.phase.as_str(), "publishing" | "merging");
+            let publishing = state.phase.owns_publication();
             if *source_direct {
                 // This is a standalone turn even when it will run privately.
                 // Do not replace the phase of an independent write-back.
@@ -1082,13 +1042,8 @@ fn reduce_event(state: &mut Snapshot, event: &Event) -> bool {
                 node.feedback_workspace = None;
                 node.clear_feedback_inputs();
                 if !publishing {
-                    state.phase = if state.paused {
-                        "paused"
-                    } else if state.planner_workspaces() && !state.only_standalone_work() {
-                        "running"
-                    } else {
-                        "followup"
-                    }.into();
+                    let standalone = !state.planner_workspaces() || state.only_standalone_work();
+                    state.lifecycle.advance(Transition::Schedule { standalone });
                 }
                 return true;
             }
@@ -1168,7 +1123,7 @@ fn reduce_event(state: &mut Snapshot, event: &Event) -> bool {
                 target_node.shared_workspace = false;
             }
             if !publishing {
-                state.phase = if state.paused { "paused" } else { "running" }.into();
+                state.lifecycle.advance(Transition::Schedule { standalone: false });
             }
         }
         EventKind::ConversationEdited {
@@ -1224,7 +1179,7 @@ fn reduce_event(state: &mut Snapshot, event: &Event) -> bool {
                     anchor.before.clone()
                 }
             });
-            state.stop_requested = false;
+            state.lifecycle.advance(Transition::ClearStop);
             // A task-only edit cuts at Started, leaving the earlier queued
             // constraints intact. A whole-turn edit cuts at the first claim.
             let mut retained = if *first_turn && state.plan_type.as_deref() == Some("graph") {
@@ -1285,21 +1240,15 @@ fn reduce_event(state: &mut Snapshot, event: &Event) -> bool {
             // just like a Planner edit. Its repair target is upstream and
             // therefore outside the edited node's invalidation scope.
             state.reconcile_feedback_inputs();
-            state.phase = if state.paused {
-                "paused"
-            } else if source_direct && (!state.planner_workspaces() || state.only_standalone_work()) {
-                "followup"
-            } else {
-                "running"
-            }
-            .into();
+            let standalone = source_direct && (!state.planner_workspaces() || state.only_standalone_work());
+            state.lifecycle.advance(Transition::Schedule { standalone });
         }
         EventKind::PlannerConversationEdited {
             instruction,
             first_turn,
             ..
         } => {
-            state.stop_requested = false;
+            state.lifecycle.advance(Transition::ClearStop);
             if *first_turn {
                 state.original_goal = instruction.clone();
             }
@@ -1338,8 +1287,7 @@ fn reduce_event(state: &mut Snapshot, event: &Event) -> bool {
                 started_at: event.timestamp,
                 completed_at: None,
             });
-            state.paused = false;
-            state.phase = "publishing".into();
+            state.lifecycle.advance(Transition::Publish);
         }
         EventKind::PublicationCompleted { head } => {
             state.private_batch.clear();
@@ -1366,24 +1314,17 @@ fn reduce_event(state: &mut Snapshot, event: &Event) -> bool {
             // Publication owns its phase and cannot be paused in place. A Run
             // Stop during write-back must still hold the next dispatch/review.
             let handoff = state.batch_handoff.take().is_some();
-            state.paused = handoff && state.stop_requested;
-            state.phase = if handoff {
-                if !state.results_covered_by(&[]) {
-                    state.publication = None;
-                }
-                if state.paused { "paused" } else { "running" }
-            } else {
-                "completed"
+            if handoff && !state.results_covered_by(&[]) {
+                state.publication = None;
             }
-            .into();
+            state.lifecycle.advance(Transition::Published { handoff });
         }
         EventKind::PublicationFailed { error } => {
             if let Some(publication) = &mut state.publication {
                 publication.status = "failed".into();
                 publication.error = Some(error.clone());
             }
-            state.phase = "publication_failed".into();
-            state.paused = true;
+            state.lifecycle.advance(Transition::PublicationFailed);
         }
         EventKind::MergerStarted { execution } => {
             state.mergers.push(execution.clone());
@@ -1396,12 +1337,12 @@ fn reduce_event(state: &mut Snapshot, event: &Event) -> bool {
                     .as_ref()
                     .is_some_and(|publication| publication.status == "publishing")
             {
-                state.phase = "merging".into();
+                state.lifecycle.advance(Transition::Merge);
                 if let Some(publication) = &mut state.publication {
                     publication.status = "merging".into();
                 }
-            } else if state.phase == "needs_attention" {
-                state.phase = if state.paused { "paused" } else { "running" }.into();
+            } else {
+                state.lifecycle.advance(Transition::Recover { standalone: false });
             }
         }
         EventKind::MergerFinished {
@@ -1440,7 +1381,7 @@ fn reduce_event(state: &mut Snapshot, event: &Event) -> bool {
                     .as_ref()
                     .is_some_and(|publication| publication.status == "merging")
             {
-                state.phase = "publishing".into();
+                state.lifecycle.advance(Transition::Publish);
                 if let Some(publication) = &mut state.publication {
                     publication.status = "publishing".into();
                 }
@@ -1460,9 +1401,7 @@ fn reduce_event(state: &mut Snapshot, event: &Event) -> bool {
                         node.error = None;
                         node.revision += 1;
                         node.source_direct_recovery = standalone;
-                        if matches!(state.phase.as_str(), "failed" | "needs_attention") {
-                            state.phase = if state.paused { "paused" } else { "running" }.into();
-                        }
+                        state.lifecycle.advance(Transition::Recover { standalone: false });
                     }
                 }
             }
@@ -1512,12 +1451,9 @@ fn reduce_event(state: &mut Snapshot, event: &Event) -> bool {
             }
         }
         EventKind::Settled => {
-            state.phase = if state.nodes.values().all(|node| node.status == "completed") {
-                "completed"
-            } else {
-                "needs_attention"
-            }
-            .into();
+            state.lifecycle.advance(Transition::Settle {
+                complete: state.nodes.values().all(|node| node.status == "completed"),
+            });
         }
     }
     true

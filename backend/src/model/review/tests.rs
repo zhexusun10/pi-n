@@ -13,8 +13,7 @@ fn execution(id: &str) -> Execution {
 fn delivery() -> Snapshot {
     Snapshot {
         run_id: "run".into(),
-        phase: "completed".into(),
-        approved: true,
+        lifecycle: crate::model::RunState::fixture("completed", true),
         config: Some(
             serde_json::from_value(
                 json!({"model":"test", "repository":"project", "postTaskReview":true}),
@@ -487,4 +486,203 @@ fn legacy_failure_after_an_answer_requires_the_same_review_claim_and_delivery() 
             assert!(state.review_target().is_none());
         }
     }
+}
+
+#[test]
+fn review_index_live_checkpoint_tail_and_full_replay_share_the_same_ownership() {
+    use crate::model::{EventKind::*, Graph};
+    use crate::store::Store;
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("events.sqlite");
+    let mut db = Store::open(&path).unwrap();
+    let mut state = Snapshot {
+        run_id: "run".into(),
+        ..Default::default()
+    };
+    let mut job = execution("first");
+    job.status = "running".into();
+    job.completed_at = None;
+    history::REPLAYED_EVENTS.set(0);
+    db.append_batch(
+        &mut state,
+        vec![
+            Created {
+                goal: "Run the check".into(),
+                graph: serde_json::from_value::<Graph>(json!({
+                    "nodes":[{"id":"task","task":"Run the check"}],"edges":[]
+                }))
+                .unwrap(),
+                config: delivery().config.unwrap(),
+                planning_id: None,
+                planning: None,
+            },
+            Routed {
+                plan_type: "graph".into(),
+                images: None,
+            },
+            Approved {
+                base: String::new(),
+            },
+            Started {
+                execution: job,
+                message_sequences: Some(vec![]),
+                fresh_restart: false,
+            },
+            Finished {
+                execution_id: "first".into(),
+                head: String::new(),
+                output: String::new(),
+                output_bytes: 0,
+                metrics: None,
+            },
+            Settled,
+        ],
+    )
+    .unwrap();
+    let mut review = plan();
+    review.acceptance = Some(Acceptance::for_delivery(&state, "first"));
+    db.append_batch(
+        &mut state,
+        vec![
+            SharedWorkspaceReviewRequested {
+                execution_id: "first".into(),
+            },
+            PlannerReviewStarted {
+                planning: review.clone(),
+            },
+        ],
+    )
+    .unwrap();
+    assert_eq!(
+        state.planner_projection().review.unwrap().status,
+        ReviewStatus::Running
+    );
+    review.fail("interrupted");
+    db.append(
+        &mut state,
+        PlannerReviewFinished {
+            planning: review,
+            approval_required: false,
+        },
+    )
+    .unwrap();
+    assert!(state.planner_projection().continuation.is_ok());
+    db.append_batch(
+        &mut state,
+        (0..256)
+            .map(|n| ConversationRenamed {
+                title: format!("title {n}"),
+            })
+            .collect(),
+    )
+    .unwrap();
+    let boundary = state.event_cursor();
+    let answer = PlanningSummary {
+        planning_id: "response".into(),
+        status: Some("success".into()),
+        ..plan()
+    };
+    db.append(
+        &mut state,
+        GraphRevised {
+            graph: None,
+            planning_id: answer.planning_id.clone(),
+            planning: answer,
+            invalidated: vec![],
+            source_head: None,
+        },
+    )
+    .unwrap();
+    let request = state.planner_projection().recheck_request().unwrap();
+    db.append(&mut state, request).unwrap();
+    let check = |current: &Snapshot| {
+        let projection = current.planner_projection();
+        assert_eq!(projection.pending(), Some("first"));
+        assert!(projection.acceptance.is_none());
+        assert!(projection.continuation.is_err());
+        assert!(current.review_target().is_some());
+    };
+    check(&state);
+    assert_eq!(
+        history::REPLAYED_EVENTS.get(),
+        0,
+        "live append never refolds the prefix"
+    );
+    drop(db);
+    let inspector = rusqlite::Connection::open(&path).unwrap();
+    assert_eq!(
+        inspector
+            .query_row(
+                "SELECT sequence FROM checkpoints WHERE run_id = 'run'",
+                [],
+                |r| r.get::<_, i64>(0)
+            )
+            .unwrap(),
+        boundary
+    );
+    for with_checkpoint in [true, false] {
+        if !with_checkpoint {
+            inspector
+                .execute("DELETE FROM checkpoints WHERE run_id = 'run'", [])
+                .unwrap();
+        }
+        let store = Store::open(&path).unwrap();
+        history::REPLAYED_EVENTS.set(0);
+        let mut loaded = store.load("run").unwrap();
+        assert_eq!(history::REPLAYED_EVENTS.get(), state.events.len());
+        assert_eq!(loaded.lifecycle, state.lifecycle);
+        assert_eq!(
+            loaded.review_history.read(&loaded.events),
+            state.review_history.read(&state.events)
+        );
+        for _ in 0..32 {
+            check(&loaded);
+        }
+        append(&mut loaded, PlannerReviewStarted { planning: plan() });
+        assert_eq!(
+            loaded.planner_projection().review.unwrap().status,
+            ReviewStatus::Running
+        );
+        assert_eq!(
+            history::REPLAYED_EVENTS.get(),
+            state.events.len(),
+            "no new fold on reads or append"
+        );
+    }
+}
+
+#[test]
+fn review_index_is_derived_after_deserialization_and_follows_manual_fixture_edits() {
+    let original = terminal("failed");
+    let wire = serde_json::to_value(&original).unwrap();
+    assert!(wire.get("reviewHistory").is_none());
+    let mut restored: Snapshot = serde_json::from_value(wire).unwrap();
+    history::REPLAYED_EVENTS.set(0);
+    for _ in 0..4 {
+        assert!(restored.planner_projection().continuation.is_ok());
+    }
+    assert_eq!(history::REPLAYED_EVENTS.get(), restored.events.len());
+    restored.events.push(Event {
+        sequence: 771,
+        timestamp: 0,
+        kind: EventKind::PublicationCompleted {
+            head: "later".into(),
+        },
+    });
+    assert_eq!(
+        restored.planner_projection().review.unwrap().status,
+        ReviewStatus::Stale
+    );
+    append(
+        &mut restored,
+        EventKind::ConversationRenamed {
+            title: "again".into(),
+        },
+    );
+    let visited = history::REPLAYED_EVENTS.get();
+    assert_eq!(
+        restored.planner_projection().review.unwrap().status,
+        ReviewStatus::Stale
+    );
+    assert_eq!(history::REPLAYED_EVENTS.get(), visited);
 }

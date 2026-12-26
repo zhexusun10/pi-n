@@ -1,8 +1,8 @@
-import React, { useState, useEffect, useCallback } from "react";
+import { useState, useEffect, useCallback } from "react";
 import { Execution } from "../../../types";
 import { type ConversationExecution } from "../../../services/conversationBranch";
 import { calculateExpandedCardScrollDelta, distanceFromBottom } from "../../../services/conversationScroll";
-import type { ConversationScrollLifecycle } from "../../../services/scrollLifecycle";
+import type { ConversationReader } from "../../../services/conversationReader";
 import { scrollPixelStep } from "../../../services/pixelQuantization";
 import { TRANSCRIPT_SCROLL_ADJUSTED_EVENT } from "../../../services/transcriptScroll";
 import { SUMMARY_DISCLOSURE_DURATION_MS } from "../../ActivitySummaryRow";
@@ -17,23 +17,12 @@ function isDefaultAttemptExpanded(execution: Execution, latestId: string | undef
 interface RecordExpansionOptions {
   selected: string;
   runId: string;
-  handleChatScroll: () => void;
-  setUserScrolledUp: (scrolled: boolean) => void;
-  shouldFollowOutput: () => boolean;
-  chatScrollRef: React.RefObject<HTMLDivElement | null>;
-  scrollLifecycle: ConversationScrollLifecycle;
-  resumeFollow: () => void;
-  userScrolledAwayRef: React.RefObject<boolean>;
-  userGestureUpRef: React.RefObject<boolean>;
-  lastScrollTopRef: React.RefObject<number>;
-  prevScrollHeightRef: React.RefObject<number>;
+  reader: ConversationReader;
 }
 
-export function useRecordExpansion({
-  selected, runId, handleChatScroll, setUserScrolledUp,
-  shouldFollowOutput, chatScrollRef, scrollLifecycle, resumeFollow,
-  userScrolledAwayRef, userGestureUpRef, lastScrollTopRef, prevScrollHeightRef,
-}: RecordExpansionOptions) {
+export function useRecordExpansion({ selected, runId, reader }: RecordExpansionOptions) {
+  const { lifecycle: scrollLifecycle, scrollRef: chatScrollRef, onScroll: handleChatScroll,
+    setReading: setUserScrolledUp, follows: shouldFollowOutput, resumeFollow } = reader;
   const [collapsedAttemptIds, setCollapsedAttemptIds] = useState<Set<string>>(new Set());
   const [openedAttemptIds, setOpenedAttemptIds] = useState<ReadonlySet<string>>(() => new Set());
   useEffect(() => {
@@ -52,8 +41,7 @@ export function useRecordExpansion({
     const wasFollowing = shouldFollowOutput();
     const followOutput = !insideActivitySummary && wasFollowing;
     if (insideActivitySummary && expanded && !wasFollowing) {
-      userScrolledAwayRef.current = true;
-      userGestureUpRef.current = true;
+      reader.holdPosition();
     }
     // The virtualizer pins followers independently of the viewport's scroll
     // suppression. Give an opening card sole ownership until the reveal ends.
@@ -66,8 +54,7 @@ export function useRecordExpansion({
         if (followOutput && shouldFollowOutput()) {
           scroll.scrollTop = scroll.scrollHeight;
         }
-        lastScrollTopRef.current = scroll.scrollTop;
-        prevScrollHeightRef.current = scroll.scrollHeight;
+        reader.recordPosition(scroll);
       }
       handleChatScroll();
     });
@@ -90,8 +77,7 @@ export function useRecordExpansion({
         const prevTop = scroll.scrollTop;
         scroll.scrollTop += delta;
         revealTop = scroll.scrollTop;
-        lastScrollTopRef.current = revealTop;
-        prevScrollHeightRef.current = scroll.scrollHeight;
+        reader.recordPosition(scroll);
         if (revealTop !== prevTop) scroll.dispatchEvent(new Event(TRANSCRIPT_SCROLL_ADJUSTED_EVENT));
       };
       const reveal = operation.guard(() => {
@@ -100,7 +86,7 @@ export function useRecordExpansion({
         const scroll = chatScrollRef.current;
         if (!scroll || !scroll.contains(card)) return;
         if (followOutput) {
-          if (userScrolledAwayRef.current) return;
+          if (reader.deliberatelyAway) return;
           // Leave any new rows below the card out of the bottom pin, even
           // when a sibling enters on the same frame as the body grows.
           advance(scroll, distanceFromBottom(scroll) - growthBelowCard());
@@ -170,7 +156,7 @@ export function useRecordExpansion({
         const scroll = chatScrollRef.current;
         if (!wasFollowing || !scroll) return;
         // A scroll gesture or explicit follow request takes precedence.
-        if (userScrolledAwayRef.current || shouldFollowOutput()) return;
+        if (reader.deliberatelyAway || shouldFollowOutput()) return;
         // A short summary may have opened entirely within the viewport.
         // Only keep the reading anchor if it actually left Latest behind.
         if (!scroll.contains(anchor) || distanceFromBottom(scroll) <= 2 || (followOutput && growthBelowCard() <= 2)) {
@@ -178,8 +164,7 @@ export function useRecordExpansion({
         } else {
           // Preserve the clicked summary or the card that was still opening
           // when output arrived below it.
-          userScrolledAwayRef.current = true;
-          userGestureUpRef.current = true;
+          reader.holdPosition();
         }
       });
     } else {
@@ -194,8 +179,7 @@ export function useRecordExpansion({
           if (!shouldFollowOutput()) return;
           const prevTop = scroll.scrollTop;
           scroll.scrollTop = scroll.scrollHeight;
-          lastScrollTopRef.current = scroll.scrollTop;
-          prevScrollHeightRef.current = scroll.scrollHeight;
+          reader.recordPosition(scroll);
           if (scroll.scrollTop !== prevTop) scroll.dispatchEvent(new Event(TRANSCRIPT_SCROLL_ADJUSTED_EVENT));
         });
         operation.observeResize(pinCollapseBottom, card, scroll.firstElementChild);
@@ -204,7 +188,7 @@ export function useRecordExpansion({
       }
       operation.timeout(finishResize, isActivitySummary ? SUMMARY_DISCLOSURE_DURATION_MS + 100 : 300);
     }
-  }, [handleChatScroll, setUserScrolledUp, shouldFollowOutput, scrollLifecycle]);
+  }, [reader, handleChatScroll, setUserScrolledUp, shouldFollowOutput, scrollLifecycle]);
 
   // Keep successful conversation turns visible, but do not mount readers for
   // old failed/stopped attempts until requested. Explicit choices win even as
@@ -250,7 +234,7 @@ export function useRecordExpansion({
         const step = scrollPixelStep();
         if (delta > 0.5) scroll.scrollTop += Math.ceil(delta / step) * step;
       }
-      lastScrollTopRef.current = scroll.scrollTop;
+      reader.lastTop = scroll.scrollTop;
       if (scroll.scrollTop !== previousTop) scroll.dispatchEvent(new Event(TRANSCRIPT_SCROLL_ADJUSTED_EVENT));
     });
     if (willExpand) {
@@ -262,10 +246,10 @@ export function useRecordExpansion({
     operation.timeout(() => {
       follow();
       operation.end();
-      prevScrollHeightRef.current = scroll.scrollHeight;
+      reader.recordPosition(scroll);
       handleChatScroll();
     }, willExpand ? 600 : 260);
-  }, [isAttemptExpanded, handleChatScroll, resumeFollow, scrollLifecycle, setUserScrolledUp]);
+  }, [reader, isAttemptExpanded, handleChatScroll, resumeFollow, scrollLifecycle, setUserScrolledUp]);
 
   return { collapsedAttemptIds, openedAttemptIds, handleExpandableContentChange, handleToggleAttempt, isAttemptExpanded };
 }

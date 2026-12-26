@@ -1,8 +1,9 @@
 //! Handlers with multi-step reads or side effects. Command policy and routing
 //! belong to the registry in the parent module.
+use crate::model::RunPhase;
 use super::*;
 
-pub(super) fn poll_snapshot(Request { service, body }: Request<'_>) -> ApiResult<Value> {
+pub(super) fn poll_snapshot(Request { service, body, .. }: Request<'_>) -> ApiResult<Value> {
     let metadata = body["detail"] == "metadata";
     let strip_output = body["compact"] == true;
     use crate::api_contract::{SnapshotPollRequest, SnapshotPollResponse};
@@ -94,7 +95,7 @@ pub(super) fn read_snapshot(r: Request<'_>) -> ApiResult<Value> {
     if !r.metadata() {
         return r.snapshot(scoped_snapshot(r.service, r.body["runId"].as_str())?);
     }
-    let Request { service, body } = r;
+    let Request { service, body, .. } = r;
     let run_id = body.get("runId").and_then(serde_json::Value::as_str);
     // Pair a version only with bytes captured under that exact runtime lock.
     // A contended read still returns plain durable metadata, never a live cursor.
@@ -190,7 +191,7 @@ pub(super) fn cancel_result(Request { body, .. }: Request<'_>) -> ApiResult<Valu
     Ok(serde_json::json!({"requested": true}))
 }
 
-pub(super) fn launch_result(Request { body, service }: Request<'_>) -> ApiResult<Value> {
+pub(super) fn launch_result(Request { body, service, .. }: Request<'_>) -> ApiResult<Value> {
     // Publication can be durable before the driver thread has finished its
     // final cleanup. Give that short teardown window to close before starting
     // a result execution; otherwise drive() below can observe the old driver
@@ -198,7 +199,7 @@ pub(super) fn launch_result(Request { body, service }: Request<'_>) -> ApiResult
     if service.driving.load(Ordering::SeqCst) && !service.planning.load(Ordering::SeqCst) {
         let settled = {
             let runtime = service.runtime.lock()?;
-            runtime.state.phase == "completed" && !runtime.active()
+            runtime.state.phase == RunPhase::Completed && !runtime.active()
         };
         if settled {
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
@@ -252,7 +253,7 @@ pub(super) fn launch_result(Request { body, service }: Request<'_>) -> ApiResult
     Ok(serde_json::json!({"output": output}))
 }
 
-pub(super) fn conversation_revisions(Request { body, service }: Request<'_>) -> ApiResult<Value> {
+pub(super) fn conversation_revisions(Request { body, service, .. }: Request<'_>) -> ApiResult<Value> {
     let ids: Vec<String> = argument(&body, "runIds")?;
     let root = service_data_root(service).map_err(ApiError::internal)?;
     let reader = history_reader(&root).map_err(ApiError::internal)?;
@@ -263,7 +264,7 @@ pub(super) fn conversation_revisions(Request { body, service }: Request<'_>) -> 
     )
 }
 
-pub(super) fn planning_snapshot(Request { body, service }: Request<'_>) -> ApiResult<Value> {
+pub(super) fn planning_snapshot(Request { body, service, .. }: Request<'_>) -> ApiResult<Value> {
     let id: String = argument(&body, "planningId")?;
     let repository: String = argument(&body, "repository")?;
     let (in_memory, root) = {
@@ -318,7 +319,7 @@ pub(super) fn read_repository_status(Request { body, .. }: Request<'_>) -> ApiRe
     Ok(status)
 }
 
-pub(super) fn planning_output(Request { service, body }: Request<'_>) -> ApiResult<Value> {
+pub(super) fn planning_output(Request { service, body, .. }: Request<'_>) -> ApiResult<Value> {
     get_planning_output_with_options(
         argument(&body, "planningId")?,
         argument(&body, "role")?,

@@ -1,5 +1,6 @@
 //! Immutable DAG planning. Repository identity, executable paths and probe
 //! ownership are facts provided by the executor. No filesystem or event writes.
+use crate::model::RunPhase;
 use super::{
     batch, prioritize, Decision, DependencyIndex, DispatchMode, EventKind, Node, Snapshot,
 };
@@ -173,7 +174,7 @@ pub(crate) fn delivery(
         Delivery::Wait
     } else if pending_heads {
         Delivery::Publish
-    } else if quiescent && mode == DispatchMode::Normal && state.phase != "needs_attention" {
+    } else if quiescent && mode == DispatchMode::Normal && state.phase != RunPhase::NeedsAttention {
         Delivery::Settle
     } else {
         Delivery::Wait

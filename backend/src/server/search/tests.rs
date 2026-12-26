@@ -1097,7 +1097,7 @@ fn replayed_worker_cuts_cannot_grow_either_cursor_or_grant_new_receipts() {
                 literal_slash: false, target: "task".into(), nodes: vec!["task".into()],
                 instruction: "next".into(), images: None, writer_execution_id: None,
                 session_cut: entry.map(|entry_index| NodeSessionCut {
-                    entry_index, writer_bytes: 100, writer_seal: [0; 20],
+                    entry_index, writer_bytes: 100, writer_seal: [0; 20], marker: None,
                 }),
                 from_execution_id: "exec".into(), from_event_sequence: 1, from_output_offset: end,
                 retained_steer_sequences: ids, old_instruction: "same".into(),

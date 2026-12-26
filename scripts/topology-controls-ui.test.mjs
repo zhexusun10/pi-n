@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { runCapabilitiesFixture } from "./fixtures/run-capabilities.ts";
 import { fixtureSummaries, fixtureFileChanges, fixtureExecutionPage } from "./fixtures/current-api.mjs";
 import { registerFrontendAudit, waitFor, catalog } from "./fixtures/frontend-audit-ui.mjs";
 
@@ -129,6 +130,71 @@ for (const reducedMotion of ["no-preference"]) {
     } finally { await context.close(); }
   });
 }
+
+test("server permissions bind topology controls, editor locks and publication recovery to the displayed Run", { timeout: 30_000 }, async () => {
+  const runId = "projected", config = { repository: "/a", model: "test/old", maxParallel: 2, maxFeedback: 3, autoApprove: false };
+  const empty = { runId: "", config: null, phase: "draft", originalGoal: "", graph: { nodes: [], edges: [] },
+    plan: null, nodes: {}, executions: [], events: [], approved: false, paused: false, base: "", feedbackCounts: {} };
+  let state = { ...empty, runId, config, planType: "graph", phase: "awaiting_approval", originalGoal: "Review permissions",
+    graph: { nodes: [{ id: "task", task: "Do the work" }], edges: [] },
+    nodes: { task: { status: "waiting", revision: 1, error: null, instruction: "" } },
+    capabilities: runCapabilitiesFixture(runId, 10) };
+  const calls = [], errors = [];
+  const context = await ui.browser.newContext({ viewport: { width: 1280, height: 900 }, locale: "en-US", reducedMotion: "reduce" });
+  await context.addInitScript(() => localStorage.setItem("pi_n_language_v1", "en"));
+  await context.route("**/api/*", async route => {
+    const command = new URL(route.request().url()).pathname.slice(5), body = route.request().postDataJSON();
+    let result;
+    switch (command) {
+      case "bootstrap": result = { config, snapshot: empty, runs: [runId], conversations: fixtureSummaries([state]),
+        repositoryInfo: { path: "/a", name: "Alpha", branch: "main", head: "", clean: true }, dataPath: "/mock" }; break;
+      case "get_file_changes": result = fixtureFileChanges(body); break;
+      case "extension_command": result = { instance: "standalone", commands: [] }; break;
+      case "load_run": case "history": case "snapshot": result = state; break;
+      case "snapshot_if_changed": result = { version: String(state.capabilities.version), snapshot: state }; break;
+      case "repository_status": result = { repository: body.repository, valid: true, error: null }; break;
+      case "list_plannings": result = []; break;
+      case "list_files": result = { files: [] }; break;
+      case "list_skills": result = { skills: [] }; break;
+      case "provider_auth": result = catalog; break;
+      case "pi_extensions": result = { globalDirectory: "mock", extensions: [] }; break;
+      case "control": calls.push(body); result = state; break;
+      default: errors.push(command); result = null;
+    }
+    await route.fulfill({ json: { result } });
+  });
+  const page = await context.newPage();
+  page.setDefaultTimeout(10_000);
+  page.on("pageerror", error => errors.push(String(error)));
+  try {
+    await page.goto(ui.origin, { waitUntil: "networkidle", timeout: 20_000 });
+    await page.locator('[data-run-id="projected"]').click();
+    const checkDisabled = async (button, hint) => {
+      await button.waitFor({ state: "attached" });
+      assert.equal(await button.isDisabled(), true);
+      assert.match(await button.getAttribute("title"), hint);
+    };
+    const button = name => page.getByRole("button", { name, exact: true });
+    await checkDisabled(button("Approve"), /draft/);
+    await checkDisabled(button("Reject"), /draft/);
+    await checkDisabled(button("Edit Graph IR"), /running tasks/);
+    await checkDisabled(page.locator(".chat-message-edit-btn").first(), /pending message edit/);
+    await page.locator(".react-flow__pane").click({ button: "right", position: { x: 12, y: 12 } });
+    await checkDisabled(page.getByRole("menuitem", { name: "New node" }), /publication/);
+    await page.keyboard.press("Escape");
+    state = { ...state, phase: "publication_failed", approved: true,
+      publication: { status: "failed", heads: [], repository: "/a", error: "Conflict" },
+      capabilities: runCapabilitiesFixture(runId, 11, { retryPublication: { allowed: false, reason: "running" } }) };
+    await checkDisabled(button("Retry publication"), /running tasks/);
+    assert.deepEqual(calls, []);
+    state = { ...state, capabilities: runCapabilitiesFixture(runId, 17, { retryPublication: { allowed: true } }) };
+    await button("Retry publication").click();
+    await waitFor(() => calls.length > 0);
+    assert.deepEqual(calls.map(({ runId, action, recoverySequence }) => [runId, action, recoverySequence]),
+      [[runId, "retry_publication", 17]]);
+    assert.deepEqual(errors, []);
+  } finally { await context.close(); }
+});
 
 test("topology Pause/Continue controls running nodes and distinguishes paused attempts from failures", { timeout: 30_000 }, async () => {
   const config = { repository: "/a", model: "test/old", thinkingLevel: "medium", maxParallel: 2, maxFeedback: 3, autoApprove: false };

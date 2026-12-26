@@ -5,11 +5,29 @@ use crate::store::Store;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
+// Only the type and observed cursor of an external action survive a lost
+// response. The action's body cannot be reconstructed or resubmitted here.
+#[derive(Serialize, Deserialize)]
+pub(in crate::server) enum ExternalEffect {
+    DeliverInput,
+    StopPlanner,
+    StopMerger,
+    ResolveWorkspace,
+    EditSession,
+}
+
 // Explicit allowlist: no fingerprint, request body, raw response, client
 // request ID, or diagnostic text (which can contain prompts and secrets).
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "kind", deny_unknown_fields)]
 enum Evidence {
+    // A process-side operation may have been issued. It is never safe to
+    // retry automatically, or to present this as a successful command.
+    Intent {
+        run: Uuid,
+        effect: ExternalEffect,
+        cursor: i64,
+    },
     Admitted {
         run: Uuid,
         planning: Uuid,
@@ -43,7 +61,7 @@ impl Evidence {
         target: Option<&str>,
     ) -> Result<bool, String> {
         let run = match self {
-            Self::Admitted { run, .. } => Some(*run),
+            Self::Admitted { run, .. } | Self::Intent { run, .. } => Some(*run),
             Self::Finished { run, .. } => *run,
         }
         .or_else(|| target.and_then(|id| Uuid::parse_str(id).ok()))
@@ -69,6 +87,7 @@ impl Evidence {
             outcome: None,
         };
         match self {
+            Self::Intent { .. } => result.state = OperationState::Unknown,
             Self::Admitted { run, planning } => {
                 result.pending_run_id = Some(run.to_string());
                 result.pending_planning_id = Some(planning.to_string());
@@ -98,6 +117,56 @@ impl Evidence {
         }
         result
     }
+}
+
+pub(super) fn intent(
+    root: &Path,
+    token: &str,
+    run: &str,
+    effect: ExternalEffect,
+    cursor: i64,
+) -> Result<(), ApiError> {
+    let run = Uuid::parse_str(run).map_err(|_| ApiError::invalid("Invalid command Run"))?;
+    if !(Evidence::Intent {
+        run,
+        effect,
+        cursor,
+    })
+    .save(root, token, now_ms(), None)
+    .map_err(ApiError::internal)?
+    {
+        return Err(ApiError::run_not_found());
+    }
+    Ok(())
+}
+
+pub(super) fn snapshot(
+    token: &str,
+    run: &str,
+) -> Result<(crate::store::CommandReceipt, OperationOutcome), ApiError> {
+    let id = Uuid::parse_str(run).map_err(|_| ApiError::invalid("Invalid command Run"))?;
+    if id.to_string() != run {
+        return Err(ApiError::invalid("Noncanonical command Run"));
+    }
+    let outcome = OperationOutcome {
+        status: 200,
+        run_id: Some(run.to_owned()),
+        planning_id: None,
+        projection: Some(OperationProjection::Snapshot),
+        error_info: None,
+    };
+    let payload =
+        serde_json::to_string(&Evidence::finished(outcome.clone())).map_err(ApiError::internal)?;
+    Ok((
+        crate::store::CommandReceipt {
+            token: token.to_owned(),
+            run: run.to_owned(),
+            payload,
+            retention_ms: RETENTION_MS,
+            capacity: MAX_RECEIPTS,
+        },
+        outcome,
+    ))
 }
 
 fn persist(root: &Path, token: &str, evidence: Evidence, target: Option<&str>) -> bool {

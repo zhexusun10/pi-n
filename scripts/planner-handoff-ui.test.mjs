@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { expect } from "@playwright/test";
 import { fixtureSummaries, fixtureFileChanges } from "./fixtures/current-api.mjs";
+import { runCapabilitiesFixture } from "./fixtures/run-capabilities.ts";
 import test, { before, after } from "node:test";
 import { connectOrLaunchBrowser } from "./fixtures/ui-browser.mjs";
 import { createServer } from "vite";
@@ -438,6 +439,9 @@ for (const recheck of [false, true]) test(`post-task review output ${recheck
       retry: "resume", blocksCompletion: true };
     completed.canContinuePlanner = false;
     completed.canResume = true;
+    completed.capabilities = runCapabilitiesFixture(completed.runId, 5, {
+      resume: { allowed: true }, editPlanner: { allowed: true }, editGraph: { allowed: true }, addManualNode: { allowed: true },
+    });
     outputs.answer = assistant("FOLLOW UP ANSWER");
   }
   const { context, page, errors } = await newPage(route => {
@@ -480,7 +484,7 @@ for (const recheck of [false, true]) test(`post-task review output ${recheck
       await page.getByRole("button", { name: "Review again", exact: true }).click();
       await received;
       assert.deepEqual(controls.map(({ runId, action, recoverySequence }) => [runId, action, recoverySequence]),
-        [[completed.runId, "resume", 4]]);
+        [[completed.runId, "resume", 5]]);
       assert.deepEqual(errors, []);
       return;
     }

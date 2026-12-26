@@ -98,7 +98,7 @@ test("a delayed versioned navigation cannot rewind an activity-only poll", () =>
 test("an overlapping poll and navigation with different cursors at the same sequence need a conditional refresh", () => {
   const store = new RunSnapshotStore(emptySnapshot);
   const runId = "chosen";
-  const state = { ...snapshot(runId), phase: "running", events: [{ sequence: 1, type: "started", timestamp: 1 }] };
+  const state = { ...snapshot(runId), phase: "running" as const, events: [{ sequence: 1, type: "started", timestamp: 1 }] };
   const poll = store.beginPoll(runId)!;
   const since = store.capture();
   // Transcript output changes the version without appending a browser event.
@@ -120,7 +120,7 @@ test("navigation finishing first cannot discard a concurrent output poll without
   const runId = "streaming";
   const store = new RunSnapshotStore(emptySnapshot);
   const read = (version: string, outputBytes: number) => ({ version, activity: [],
-    snapshot: { ...snapshot(runId), phase: "running",
+    snapshot: { ...snapshot(runId), phase: "running" as const,
       executions: [{ id: "task", status: "running", outputBytes } as Snapshot["executions"][number]] } });
   store.finishPoll(store.beginPoll(runId)!, read("first", 10));
   const since = store.capture();
@@ -331,7 +331,7 @@ test("leaving the view retires an obsolete not-found error without pruning the c
 test("navigation refetches a newer snapshot evicted while its first read was pending", async () => {
   const store = new RunSnapshotStore(snapshot("initial"));
   const stale = { ...snapshot("target"), events: [{ sequence: 1, timestamp: 1, type: "status" }] };
-  const fresh = { ...stale, phase: "completed", title: "Latest result", events: [{ sequence: 2, timestamp: 2, type: "status" }] };
+  const fresh = { ...stale, phase: "completed" as const, title: "Latest result", events: [{ sequence: 2, timestamp: 2, type: "status" }] };
   let reads = 0;
   const navigation = createRunNavigation(store, async () => {
     if (++reads > 1) return fresh;

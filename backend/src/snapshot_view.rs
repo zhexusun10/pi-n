@@ -487,6 +487,9 @@ fn metadata_event(event: &Event, include_planning_goal: bool) -> Value {
             let Some(object) = value.as_object_mut() else {
                 return value;
             };
+            if let Some(cut) = object.get_mut("session_cut").and_then(Value::as_object_mut) {
+                cut.remove("marker");
+            }
             for key in [
                 "graph",
                 "config",
@@ -598,6 +601,8 @@ pub(crate) struct SnapshotProjection<'a> {
     #[ts(optional)]
     activity_facts: Option<crate::model::RunActivityFacts>,
     #[ts(optional)]
+    capabilities: Option<crate::capabilities::RunCapabilities<'a>>,
+    #[ts(optional)]
     #[serde(skip_serializing_if = "Option::is_none")]
     title: Option<&'a str>,
     #[ts(optional = nullable)]
@@ -648,7 +653,7 @@ pub(crate) struct SnapshotProjection<'a> {
     review_state: Option<crate::model::ReviewState<'a>>,
     #[ts(optional)]
     can_continue_planner: Option<bool>,
-    phase: &'a str,
+    phase: crate::model::RunPhase,
     base: &'a str,
     #[ts(type = "Record<string, number>")]
     feedback_counts: &'a std::collections::BTreeMap<String, usize>,
@@ -743,6 +748,9 @@ pub fn snapshot_metadata(state: &Snapshot) -> Result<Value, String> {
     }
     let planner = state.planner_projection();
     let (can_resume, resumable) = state.recovery_hints_for(&planner);
+    let activity = state.activity_facts();
+    let approval_sequence = state.approval_sequence();
+    let capabilities = state.capabilities(activity, &planner, can_resume, approval_sequence);
     // Persist failure events as recorded; expose user interruptions as a
     // distinct UI state. Ordinary provider errors stay failed.
     let running_merge_targets: std::collections::BTreeSet<&str> = state
@@ -862,7 +870,8 @@ pub fn snapshot_metadata(state: &Snapshot) -> Result<Value, String> {
     serde_json::to_value(SnapshotProjection {
         run_id: &state.run_id,
         original_goal: &state.original_goal,
-        activity_facts: Some(state.activity_facts()),
+        activity_facts: Some(activity),
+        capabilities: Some(capabilities),
         title: state.title.as_deref(),
         isolated_workspaces: state.isolated_workspaces,
         private_batch: Some(&state.private_batch),
@@ -883,12 +892,12 @@ pub fn snapshot_metadata(state: &Snapshot) -> Result<Value, String> {
         execution_history: Some(branch.executions.facts(state)),
         delivery_facts: Some(deliveries.facts()),
         approved: state.approved,
-        approval_sequence: state.approval_sequence(),
+        approval_sequence,
         paused: state.paused,
         can_resume: Some(can_resume),
         review_state: planner.review,
         can_continue_planner: Some(planner.continuation.is_ok()),
-        phase: &state.phase,
+        phase: state.phase,
         base: &state.base,
         feedback_counts: &state.feedback_counts,
         environment_policy: &state.environment_policy,
@@ -917,8 +926,7 @@ mod tests {
     fn batched_recovery_matches_individual_checks_for_mixed_nodes_and_mergers() {
         let mut state = Snapshot {
             run_id: "recovery-projection".into(),
-            approved: true,
-            phase: "needs_attention".into(),
+            lifecycle: crate::model::RunState::fixture("needs_attention", true),
             ..Default::default()
         };
         for index in 0..64 {
@@ -1029,8 +1037,7 @@ mod tests {
     #[test]
     fn indexed_recovery_preserves_preparation_session_and_merger_failure_evidence() {
         let mut state = Snapshot {
-            approved: true,
-            phase: "needs_attention".into(),
+            lifecycle: crate::model::RunState::fixture("needs_attention", true),
             ..Default::default()
         };
         state.graph.nodes.push(crate::model::Node {
@@ -1133,8 +1140,7 @@ mod tests {
         let count = 2000;
         let mut state = Snapshot {
             run_id: "large-recovery".into(),
-            approved: true,
-            phase: "needs_attention".into(),
+            lifecycle: crate::model::RunState::fixture("needs_attention", true),
             ..Default::default()
         };
         for index in 0..count {

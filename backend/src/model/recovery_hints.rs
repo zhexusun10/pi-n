@@ -223,17 +223,20 @@ impl Snapshot {
 }
 
 pub(super) fn project(state: &Snapshot, planner: &super::PlannerProjection<'_>) -> (bool, BTreeSet<String>) {
-    if state.phase == "completed" {
+    if state.phase == RunPhase::Completed {
         return (planner.can_resume_review(), BTreeSet::new());
     }
     if state.paused_direct_task() {
         return (true, BTreeSet::from(["task".into()]));
     }
-    let publishing = matches!(state.phase.as_str(), "publishing" | "merging");
+    let publishing = state.phase.publishing();
     let dag = state.planner_workspaces();
     if !state.approved
-        || state.phase == "publication_failed"
+        || state.phase == RunPhase::PublicationFailed
         || (publishing && (!dag || state.stop_requested || state.paused))
+        // Healthy work has no retry roots. In particular, never scan the
+        // failure history on every progress tick of an ordinary execution.
+        || !state.nodes.values().any(|node| matches!(node.status.as_str(), "failed" | "blocked"))
     {
         return (false, BTreeSet::new());
     }

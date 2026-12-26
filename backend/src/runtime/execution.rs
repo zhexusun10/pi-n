@@ -537,7 +537,7 @@ impl Runtime {
             let fork = resume.filter(|e| fallback_anchor.is_none() && e.session_id != writer.session_id);
             let dir = fork.map(|e| self.node_session_directory(e)).transpose()?;
             Some(crate::session_branch::verify_edit_retry(
-                &self.node_session_directory(writer)?, writer, &cut, dir.as_deref().zip(fork),
+                &self.node_session_directory(writer)?, writer, cut, dir.as_deref().zip(fork),
             )?)
         } else {
             None

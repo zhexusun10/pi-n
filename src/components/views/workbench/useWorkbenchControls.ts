@@ -1,8 +1,9 @@
-import { useEffect, useState } from "react";
+import { useLayoutEffect, useRef, useState } from "react";
 import type { Execution, PlanRouteType, RuntimeActivity, Snapshot } from "../../../types";
 import type { GraphAction } from "../../../services/runControls";
-import { resolveGraphPhase } from "../../../lib/graphPhase";
+import { graphControls } from "../../../features/workbench/selectors/graphControls";
 import { isGraphScheduling } from "../../../lib/runPhase";
+import { permissionSource, runCapabilities } from "../../../lib/runCapabilities";
 import { activityStatusText, publicationActivityStatusText } from "./workbenchLabels";
 
 export interface WorkbenchControls {
@@ -27,50 +28,41 @@ interface ControlOptions extends WorkbenchControls {
   nodeMergerTarget: string;
 }
 
-// The backend also checks physical path identity (including aliases) at retry.
-function canRetryBesideWorkers(state: Snapshot): boolean {
-  const publication = state.publication;
-  if (!publication || state.stopRequested || state.batchHandoff?.recoveryExecutionIds.length !== 0
-    || !state.graph.nodes.some(node => node.isolatedWorkspace != null)
-    || state.mergers?.some(item => item.node === "merger" && item.status === "running")) return false;
-
-  const protectedPaths = new Set([publication.repository]);
-  const heads = new Set(publication.heads);
-  const superseded = new Set(state.supersededExecutionIds);
-  for (const item of state.executions) {
-    if (item.status === "completed" && item.after && heads.has(item.after) && !superseded.has(item.id)) {
-      protectedPaths.add(item.worktree);
-    }
-  }
-  const overlaps = (item: Execution) =>
-    item.status === "running" && (!item.worktree || protectedPaths.has(item.worktree));
-  return !state.executions.some(overlaps) && !state.mergers?.some(overlaps);
-}
-
 export function useWorkbenchControls({ state, activity, routeType, selectedNode, selectedState, selectedMerger,
   publicationMergerSelected, isNodeMergerSelected, nodeMergerTarget, active, isPlanning, locked,
   publishing, publicationFailed, onControl, onOpenApproval }: ControlOptions) {
-  // The runtime lock can delay a pause/resume. Reflect the click immediately.
+  const controls = graphControls(state, isPlanning, active, publishing, publicationFailed);
+  const projected = runCapabilities(state);
+  const { graphPhase } = controls;
+  // Claim synchronously, including two keyboard submits in one render.
+  // A stale or refused dispatch may never set the global busy flag.
   const [controlPending, setControlPending] = useState<"pause" | "resume" | null>(null);
-  useEffect(() => {
-    if (!locked) setControlPending(null);
-  }, [locked, state.paused, state.phase]);
+  const owner = useRef<symbol | null>(null);
+  useLayoutEffect(() => {
+    setControlPending(null);
+    return () => { owner.current = null; };
+  }, [state.runId]);
+  const send = async (action: GraphAction, node?: string) => {
+    if (locked || owner.current) return false;
+    const operation = owner.current = Symbol(action);
+    setControlPending(action === "pause" ? "pause" : "resume");
+    try {
+      return await onControl(action, node ? { node } : undefined);
+    } finally {
+      if (owner.current === operation) {
+        owner.current = null;
+        setControlPending(null);
+      }
+    }
+  };
   const nodes = Object.values(state.nodes);
   const completed = state.graph.nodes.filter(node => state.nodes[node.id]?.status === "completed").length;
   const resumingPausedWork = nodes.some(n => n.status === "paused" ||
     (state.paused && (n.status === "waiting" || n.status === "dirty")));
   const hasOtherFailures = nodes.some(n => n.status === "failed" || n.status === "blocked");
-  const canContinue = !publishing && !publicationFailed && (state.paused || state.canResume === true);
-  // Individual retry eligibility comes from the backend, not the Run phase.
   const canContinueNode = (node?: { canResume?: boolean }) =>
-    node?.canResume === true && !isPlanning && !publicationFailed && controlPending === null;
-  const continueNode = (node: string) => {
-    setControlPending("resume");
-    return onControl("resume_node", { node });
-  };
-  const graphPhase = resolveGraphPhase({ isPlanning, approved: state.approved, paused: state.paused,
-    canResume: state.canResume, publishing, publicationFailed, phase: state.phase, active,
-    nodes: state.nodes, executions: state.executions, mergers: state.mergers });
+    permissionSource(state) !== "revoked" && node?.canResume === true && !isPlanning && (!!projected || !publicationFailed) && controlPending === null;
+  const continueNode = (node: string) => canContinueNode(state.nodes[node]) && send("resume_node", node);
   const publicationStatus = state.publication?.status;
   const publicationMerging = graphPhase === "merging" || publicationStatus === "merging";
   const publicationWriting = graphPhase === "publishing" || publicationStatus === "publishing";
@@ -81,14 +73,9 @@ export function useWorkbenchControls({ state, activity, routeType, selectedNode,
     : publicationWriting ? publicationStep ?? "Publishing…"
       : selectedMerger?.node === "merger" && selectedMerger.status === "running" ? "Publishing…" : undefined;
   const publicationFailedNow = graphPhase === "publication_failed" || publicationStatus === "failed";
-  const hasRunningExecution = state.executions.some(item => item.status === "running") ||
-    !!state.mergers?.some(item => item.status === "running");
-  const canRetryPublication = state.phase === "publication_failed" && !isPlanning && controlPending === null
-    && state.resultExecution?.status !== "running" && (!hasRunningExecution || canRetryBesideWorkers(state));
-  const retryPublication = () => {
-    setControlPending("resume");
-    return onControl("retry_publication");
-  };
+
+  const canRetryPublication = controls.canRetryPublication && controlPending === null;
+  const retryPublication = () => canRetryPublication && send("retry_publication");
   const continueSelectedAgent = selectedMerger
     ? publicationMergerSelected && canRetryPublication ? retryPublication
       : isNodeMergerSelected && selectedMerger.status === "failed" && canContinueNode(state.nodes[nodeMergerTarget])
@@ -98,7 +85,7 @@ export function useWorkbenchControls({ state, activity, routeType, selectedNode,
   const publicationTarget = publicationWorking || publicationFailedNow ? state.publication?.repository : undefined;
   // A follow-up can retain the previous receipt until its private checkout starts.
   // An empty Planner answer is also "completed", but has no execution to show.
-  const scheduling = isGraphScheduling(graphPhase, state);
+  const scheduling = isGraphScheduling(state.phase, state);
   const hasCompletedPublication = routeType === "graph" && !scheduling && (publicationStatus === "completed" ||
     (state.phase === "completed" && state.graph.nodes.length > 0 && !publicationStatus));
   // Animate only copy/control group changes, never token ticks or disabled state.
@@ -108,20 +95,17 @@ export function useWorkbenchControls({ state, activity, routeType, selectedNode,
         : `phase:${graphPhase}:${state.reviewState?.status ?? ""}:${state.approved ? "approved" : "draft"}:${resumingPausedWork ? "resuming" : "stopped"}:${hasOtherFailures ? "failed" : "clean"}`;
   const footerControlKey = publicationFailedNow ? "publication:failed"
     : graphPhase === "awaiting_approval" ? "approval" : state.approved && !publicationWorking ? "execution" : "none";
-  const onToggleExecution = () => {
-    const action = canContinue ? "resume" : "pause";
-    setControlPending(action);
-    onControl(action);
-  };
   return {
-    footer: { completed, activityStatus, publicationWorking, publicationMerging, publicationFailedNow,
-      publicationErrorText, publicationTarget, graphPhase, footerStatusKey, footerControlKey,
-      resumingPausedWork, hasOtherFailures, canContinue, controlPending, locked, isPlanning,
-      publishing, publicationFailed, canRetryPublication, onRetryPublication: retryPublication, onOpenApproval,
-      onReject: () => onControl("reject"), onToggleExecution },
+    footer: { ...controls, completed, activityStatus, publicationWorking, publicationMerging, publicationFailedNow,
+      publicationErrorText, publicationTarget, footerStatusKey, footerControlKey,
+      resumingPausedWork, hasOtherFailures, controlPending, locked,
+      canRetryPublication, onRetryPublication: retryPublication, onOpenApproval,
+      onReject: () => controls.canReject && onControl("reject"),
+      onToggleExecution: () => controls.canToggle && send(controls.toggle) },
     main: { completed, publicationWorking, hasCompletedPublication, canContinueNode, continueNode, canRetryPublication, retryPublication },
     continueSelectedAgent, publicationWorkingLabel,
     // Standalone Merger and source follow-ups can run outside the running phase.
-    working: hasRunningExecution || scheduling || graphPhase === "running" || publicationWorking,
+    working: projected?.live ?? (scheduling || graphPhase === "running" || publicationWorking ||
+      state.executions.some(item => item.status === "running") || !!state.mergers?.some(item => item.status === "running")),
   };
 }

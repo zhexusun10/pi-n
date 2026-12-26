@@ -135,6 +135,10 @@ function computeUserBubblePreviewEnd(text: string): number {
   return limit;
 }
 
+// Preserve an open editor and its draft when a poll revokes permission.
+// Queue controls and cancellation remain independent of the edit lock.
+export const PlannerEditRestriction = React.createContext<string | undefined>(undefined);
+
 export function EditableUserBubble({
   text,
   timestamp,
@@ -175,6 +179,7 @@ export function EditableUserBubble({
   onSwitchVersion?: (targetIndex: number) => void;
 }) {
   const captureView = React.useContext(SubmissionViewContext);
+  const editRestriction = React.useContext(PlannerEditRestriction);
   const cardRef = useRef<HTMLDivElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const editButtonRef = useRef<HTMLButtonElement>(null);
@@ -486,7 +491,7 @@ export function EditableUserBubble({
   const submit = async () => {
     const value = draft.trim();
     const currentEditImages = editImagesRef.current;
-    if ((!value && !currentEditImages.length) || disabled || submittingRef.current) return;
+    if ((!value && !currentEditImages.length) || disabled || editRestriction || submittingRef.current) return;
     const editor = editingRef.current;
     const isCurrent = () => mountedRef.current && editingRef.current === editor;
     const submission = beginSubmission("edit", { kind: "body" as const, session, isCurrent }, isCurrent, captureView);
@@ -695,7 +700,7 @@ export function EditableUserBubble({
               <X size={14} />
             </button>
             <button type="button" className="chat-bubble-action-btn send" onClick={submit}
-              disabled={disabled || submitting || !hasContent} aria-label={t("回退并重试")}>
+              disabled={disabled || !!editRestriction || submitting || !hasContent} title={editRestriction} aria-label={t("回退并重试")}>
               <Check size={14} />
             </button>
           </>
@@ -717,7 +722,8 @@ export function EditableUserBubble({
                 type="button"
                 ref={editButtonRef}
                 className="chat-message-edit-btn"
-                disabled={disabled}
+                disabled={disabled || !!editRestriction}
+                title={editRestriction}
                 onClick={beginEdit}
                 aria-label={t("修改消息并回退重试")}
               >

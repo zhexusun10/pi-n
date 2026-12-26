@@ -14,7 +14,7 @@ import { bindHostSession, type HostBinding } from './host-session.ts';
 import type { CliDiscovery } from './global-extensions.ts';
 import { executionRetryPolicy } from './retry-policy.ts';
 import { decodeMailboxFrame } from './rpc-prompt.ts';
-import { overrideMethods } from './instance-methods.ts';
+import { overrideMethods } from './contracts/instance-methods.ts';
 
 // Bare CLI factories are for auth and package commands. Only a session's
 // services need execution policies and the request-time cache setting.

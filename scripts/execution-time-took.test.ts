@@ -54,7 +54,7 @@ test("Planner turn duration adds its interrupted continuation segments", () => {
 });
 
 test("turn duration counts parallel Graph executions once and ignores earlier revisions", () => {
-  const state = { phase: "completed", events: [{ type: "graph_revised", sequence: 1, timestamp: 10000 }], executions: [
+  const state = { phase: "completed" as const, events: [{ type: "graph_revised", sequence: 1, timestamp: 10000 }], executions: [
     createMockExecution(), createMockExecution({ startedAt: 11000, completedAt: 20000 }),
     createMockExecution({ startedAt: 13000, completedAt: 23000 }),
   ] };
@@ -63,7 +63,7 @@ test("turn duration counts parallel Graph executions once and ignores earlier re
 });
 
 test("Graph time excludes prior manual revisions and idle gaps before a follow-up", () => {
-  const state = { phase: "followup", events: [{ type: "manual_graph_revised", sequence: 1, timestamp: 10000 }],
+  const state = { phase: "followup" as const, events: [{ type: "manual_graph_revised", sequence: 1, timestamp: 10000 }],
     executions: [createMockExecution(), createMockExecution({ startedAt: 11000, completedAt: 18000 }),
       createMockExecution({ startedAt: 90000, completedAt: 96000 })],
     mergers: [createMockExecution({ startedAt: 15000, completedAt: 20000 })] };

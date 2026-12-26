@@ -798,6 +798,7 @@ mod turn_lifecycle {
     #[test]
     fn an_approval_captured_before_a_manual_edit_cannot_start_the_edited_draft() {
         let (_temp, service, _run) = draft();
+        service.driving.store(true, Ordering::SeqCst);
         let stale = {
             let mut runtime = service.runtime.lock().unwrap();
             let stale = PendingDraft::capture(&runtime.state).unwrap();
@@ -810,6 +811,7 @@ mod turn_lifecycle {
             stale
         };
         assert!(stale.approve_if_enabled(&service).unwrap().is_none());
+        assert_eq!(*service.drive_signal.0.lock().unwrap(), 0);
         let current = PendingDraft::capture(&service.runtime.lock().unwrap().state).unwrap();
         assert!(
             current
@@ -818,6 +820,7 @@ mod turn_lifecycle {
                 .unwrap()
                 .approved
         );
+        assert_eq!(*service.drive_signal.0.lock().unwrap(), 1);
     }
 
     #[test]

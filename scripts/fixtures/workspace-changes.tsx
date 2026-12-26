@@ -1,3 +1,4 @@
+import { isRunPhase } from "../../src/lib/runPhases.generated";
 import React, { useState } from "react";
 import { createRoot } from "react-dom/client";
 import { GraphWorkbench } from "../../src/components/views/GraphWorkbench";
@@ -134,6 +135,7 @@ function Fixture() {
   const writeDebug = params.get("write") === "1";
   const repeatedAttempts = params.get("attempts") === "2";
   const livePhase = params.get("phase") || "running";
+  if (!isRunPhase(livePhase)) throw new Error("Unknown Run phase");
   const [running, setRunning] = useState(params.get("settled") !== "1");
   const [empty, setEmpty] = useState(false);
   const [plannerItems, setPlannerItems] = useState(plannerCardItems);

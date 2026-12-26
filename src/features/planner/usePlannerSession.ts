@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { useFrameBatchedStore } from "../../hooks/useFrameBatchedState";
 import { useStartupPlannerRecovery } from "../../hooks/useStartupPlannerRecovery";
+import { canDispatchFrom, permissionSource } from "../../lib/runCapabilities";
 import { graphWorkState } from "../../lib/runPhase";
 import { deduceRouteType } from "../../services/executionRoute";
 import { useCompileModeHidden } from "../../services/displayPreferences";
@@ -131,7 +132,7 @@ export function usePlannerSession(state: Snapshot, inputs: PlannerInputs, isInit
     const turn = !targetNode ? planningRecovery.capture() : null;
     const controller = attached.current;
     let runId = state.runId || plannerRunId || recoveredPlanning?.runId;
-    if (!runId) return;
+    if (!runId || !canDispatchFrom(permissionSource(state), snapshots.getView())) return;
     // A reopened Run takes its identity from its running summary. An old
     // detached request may still be waiting for its final response.
     const start = !targetNode && (isPlanning || runId.startsWith("pending-"))

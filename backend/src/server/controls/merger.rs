@@ -1,4 +1,5 @@
 //! Merger continuation retains its own process reservation and workspace checks.
+use crate::model::RunPhase;
 use super::*;
 
 struct MergerTarget {
@@ -79,7 +80,7 @@ impl MergerTarget {
         // The publication writer/materializer owns the source directory
         // while its phase is active; never start a second writer there.
         if previous.node == "merger"
-            && matches!(runtime.state.phase.as_str(), "publishing" | "merging")
+            && runtime.state.phase.publishing()
         {
             return Err(ApiError::conflict(
                 "Wait for publication to finish before messaging the merger",
@@ -98,7 +99,7 @@ impl MergerTarget {
         if previous.node == "merger"
             && previous.status == "completed"
             && !source_direct
-            && runtime.state.phase != "publication_failed"
+            && runtime.state.phase != RunPhase::PublicationFailed
         {
             return Err(ApiError::conflict(
                 "This publication merger has already settled and can no longer be continued",
@@ -215,7 +216,7 @@ impl MergerTarget {
         // Re-check under the Run lock: publication may have started and a
         // scheduled execution may have claimed the workspace meanwhile.
         if previous.node == "merger"
-            && matches!(runtime.state.phase.as_str(), "publishing" | "merging")
+            && runtime.state.phase.publishing()
         {
             return Err(ApiError::conflict(
                 "Wait for publication to finish before messaging the merger",
@@ -235,7 +236,7 @@ impl MergerTarget {
         if previous.node == "merger"
             && previous.status == "completed"
             && !now_source_direct
-            && runtime.state.phase != "publication_failed"
+            && runtime.state.phase != RunPhase::PublicationFailed
         {
             return Err(ApiError::conflict(
                 "This publication merger has already settled and can no longer be continued",
@@ -300,8 +301,9 @@ impl ControlRequest {
             thread::Builder::new()
                 .name("pi-n-merger".into())
                 .spawn(move || {
-                    crate::process_control::with_owner(&merger_owner, || {
-                        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let mut terminal = None;
+                    let result = crate::process_control::with_owner(&merger_owner, || {
+                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                             crate::graph_merge::continue_merger_for_node_scoped(
                                 &reservation,
                                 &worker_previous,
@@ -312,51 +314,78 @@ impl ControlRequest {
                                 &session_dir,
                                 Some(&run_id),
                                 &exclusions,
-                                |event| worker_service.commit_worker(|runtime| {
-                                    if runtime.state.run_id != run_id {
-                                        return Err("Run changed during merger continuation".into());
+                                |event| {
+                                    // Output commits synchronously. The terminal event
+                                    // also releases the workspace to the next job, so
+                                    // hold it until the private Git view has closed.
+                                    if matches!(event, EventKind::MergerFinished { .. } | EventKind::MergerFailed { .. }) {
+                                        terminal = Some(event);
+                                        return Ok(());
                                     }
-                                    runtime.emit(event)
-                                }),
+                                    worker_service.commit_worker(|runtime| {
+                                        if runtime.state.run_id != run_id {
+                                            return Err("Run changed during merger continuation".into());
+                                        }
+                                        runtime.emit(event)
+                                    })
+                                },
                             )
                         }))
-                        .unwrap_or_else(|_| Err("Merger continuation worker panicked".into()));
-                        if let Err(error) = result {
-                            eprintln!("[Pi^n] [Merger] Continuation worker failed: {error}");
-                            // An early filesystem error or panic may return before the model
-                            // turn recorded its terminal event; never leave a running
-                            // merger behind without a native process.
-                            if let Ok(mut runtime) = worker_service.runtime.lock() {
-                                if runtime.state.run_id == run_id
-                                    && runtime.state.mergers.iter().any(|m| {
-                                        m.id == worker_execution.id && m.status == "running"
-                                    })
-                                {
-                                    let _ = runtime.emit(EventKind::MergerFailed {
-                                        execution_id: worker_execution.id.clone(),
-                                        error,
-                                        output_bytes: 0,
-                                        metrics: None,
-                                    });
-                                }
-                            }
-                        }
+                        .unwrap_or_else(|_| Err("Merger continuation worker panicked".into()))
                     });
-                    // Wake the scheduler: the workspace reservation is released.
-                    drive(worker_service.clone());
+                    drop(reservation);
+                    finish_merger(&worker_service, &run_id, &worker_execution.id, terminal, result);
                 });
         if let Err(error) = spawned {
-            let mut runtime = service.runtime.lock()?;
-            runtime.emit(EventKind::MergerFailed {
-                execution_id: id,
-                error: ExecutionFailure::new(FailureKind::SessionStart, format!("Cannot start merger worker: {error}")),
-                output_bytes: 0,
-                metrics: None,
-            })?;
-            return Err(ApiError::internal(format!(
-                "Cannot start merger worker: {error}"
-            )));
+            let message = format!("Cannot start merger worker: {error}");
+            finish_merger(service, &snapshot.run_id, &id, None,
+                Err(ExecutionFailure::new(FailureKind::SessionStart, message.clone())));
+            return Err(ApiError::internal(message));
         }
         Ok(snapshot)
+    }
+}
+
+/// The terminal event may unblock a repaired node. Reserve its driver before
+/// a concurrent reload can recover the queued work as interrupted.
+fn finish_merger(
+    service: &Arc<Service>,
+    run: &str,
+    id: &str,
+    terminal: Option<EventKind>,
+    result: Result<(), ExecutionFailure>,
+) {
+    let Ok(mut runtime) = service.runtime.lock() else { return };
+    if runtime.state.run_id != run
+        || !runtime.state.mergers.iter().any(|m| m.id == id && m.status == "running")
+    {
+        return;
+    }
+    let failed = |error| EventKind::MergerFailed {
+        execution_id: id.to_owned(),
+        error,
+        output_bytes: 0,
+        metrics: None,
+    };
+    // Filesystem setup errors and panics can precede the terminal callback.
+    let event = match (result, terminal) {
+        (Err(_), Some(event @ EventKind::MergerFailed { .. })) => event,
+        (Err(error), _) => failed(error),
+        (Ok(()), Some(event)) => event,
+        (Ok(()), None) => failed("Merger returned without a terminal event".into()),
+    };
+    let (committed, save) = runtime.defer_sidecar(|runtime| {
+        runtime.emit(event).or_else(|error| {
+            runtime.emit(failed(ExecutionFailure::new(FailureKind::Persistence, error)))
+        })
+    });
+    if let Err(error) = committed {
+        eprintln!("[Pi^n] [Merger] Cannot persist continuation result: {error}");
+        drop(runtime);
+    } else {
+        drive_locked(service, runtime);
+    }
+    if let Err(error) = save.flush() {
+        eprintln!("[Pi^n] Cannot persist file-change summary: {error}");
     }
 }

@@ -21,6 +21,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Reloading a Run just after an approval, edit or Merger repair no longer pauses newly queued work before its first worker starts.
+- A stale permission from another Run or a local preview can no longer authorize a graph edit or a recovery action. Publication retries with concurrent writers require the backend to confirm their workspaces are independent.
+- If the backend exits while saving a Direct or node edit, the next reader can restore the committed Pi branch after verifying the writer and history. An uncommitted edit leaves the previous branch selected.
+- A late scroll gesture, measurement or reveal from a previous conversation can no longer take over the newly opened view.
+- A failed Pi queue setup restores the original session methods so another startup can safely reuse the session.
 - ACP v2 acknowledges queued Compile messages before reporting Direct-only command errors. A2A keeps those commands as literal user text.
 - A2A Compile checks the submitted text without counting the transport label as an extra requirement.
 - After an ordinary follow-up, a later Compile review can use the goal checklist again. A previous failed review stays visible for older conversations when the recorded attempt and delivery match.
@@ -83,7 +88,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- Compile separates scheduling decisions from workspace checks, publication and worker launches. The browser, desktop host and backend now use protocol revision 3 for saved edits, restart recovery and review evidence.
+- Compile separates scheduling decisions from workspace checks, publication and worker launches. The browser, desktop host and backend now use protocol revision 4. Upgrade them together. The backend reports which Run controls are available, the reason for each restriction and the version to check before acting.
+- Run controls, graph changes, conversation edits and forks now save their successful operation receipts in the same transaction as the Run events. A lost reply can be reconciled after a restart. If an external action may have started, the app leaves its outcome unknown and never repeats it automatically.
+- Run replay validates phase and scheduling flags together. Repeated reads of Planner review and pending edit status reuse an index updated as events arrive.
 - The desktop can now be selected as a workspace. Sending in Compile at the desktop root shows an error and keeps the draft. Direct and project folders on the desktop work as usual.
 - **Control API compatibility** — Clients must send `runId` for graph controls and history edits, `draftSequence` for Approve and Reject, and `recoverySequence` for recovery or write-back retry. Direct startup Stop requires both `directStartIndex` and `directStartSequence`. Capture `branchSequence` when opening the editor for `edit_planner`, `edit_node` and `update_unstarted_node_task`. A later Save captures its own recovery cursor. Existing saved Runs need no migration.
 - Browser and desktop requests now carry the application version and protocol revision. An incompatible backend refuses the request before any changes. After upgrading, restart the backend and reload the workbench together. The desktop sidecar check verifies both matching and mismatched WebView versions.

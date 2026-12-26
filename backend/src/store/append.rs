@@ -2,6 +2,14 @@
 //! projections or cache cursors.
 use super::*;
 
+/// Selecting a newly created Run and recording its receipt are part of the
+/// same logical commit. A fork, by contrast, leaves the selection unchanged.
+#[derive(Default)]
+pub(crate) struct CommitOptions<'a> {
+    pub(crate) receipt: Option<&'a CommandReceipt>,
+    pub(crate) select_run: bool,
+}
+
 struct PendingChange {
     event: Event,
     output_bytes: usize,
@@ -20,12 +28,25 @@ impl Store {
         &self,
         state: &mut Snapshot,
         kinds: Vec<EventKind>,
+        observe: impl FnMut(CommittedEvent<'_>),
+    ) -> Result<bool, String> {
+        self.commit_command(state, kinds, observe, CommitOptions::default())
+    }
+
+    pub(crate) fn commit_command(
+        &self,
+        state: &mut Snapshot,
+        kinds: Vec<EventKind>,
         mut observe: impl FnMut(CommittedEvent<'_>),
+        options: CommitOptions<'_>,
     ) -> Result<bool, String> {
         if kinds
             .iter()
             .all(|kind| matches!(kind, EventKind::Output { .. }))
         {
+            if options.receipt.is_some() || options.select_run {
+                return Err("A command receipt requires a business event".into());
+            }
             return self.append_logs(state, kinds, observe);
         }
         // Inline imports could replace already committed logs. All output must
@@ -130,6 +151,16 @@ impl Store {
                     .filter(|change| change.event.sequence > 0)
                     .ok_or("Outbox message has no durable source event")?;
                 message.insert(&tx, &state.run_id, source.event.sequence)?;
+            }
+            if options.select_run {
+                tx.execute(
+                    "INSERT INTO workspace_selection(id,run_id) VALUES(1,?1)
+                     ON CONFLICT(id) DO UPDATE SET run_id=excluded.run_id",
+                    [&state.run_id],
+                ).map_err(|e| e.to_string())?;
+            }
+            if let Some(receipt) = options.receipt {
+                receipt.insert(&tx, &state.run_id)?;
             }
             tx.commit().map_err(|e| e.to_string())?;
         }

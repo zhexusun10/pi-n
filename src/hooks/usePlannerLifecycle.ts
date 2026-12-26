@@ -1,4 +1,5 @@
 import { t } from "../i18n";
+import { canDispatchFrom, permissionSource } from "../lib/runCapabilities";
 import { emptySnapshot, type ChatMessage, type PlanningSummary, type Snapshot } from "../types";
 import type { ConversationSession } from "../features/conversation/useConversationSession";
 import type { RunContext } from "../features/conversation/application/runPublication";
@@ -77,6 +78,7 @@ export function usePlannerLifecycle({
         return reject(t("执行记录与请求不匹配"));
       }
       const view = snapshots.getView();
+      if (!canDispatchFrom(permissionSource(state), view)) return reject(t("操作资格已过期，请刷新后重试。"));
       if (target.kind === "replacement" && view.plannerHistory?.pendingEditSequence !== target.editSequence) {
         return reject(t("执行记录与请求不匹配"));
       }

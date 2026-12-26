@@ -1,5 +1,6 @@
 //! Project-scoped turn notifications. Observe the settled Run, not individual Pi
 //! processes, browser refreshes, tool calls, or a Compile node finishing.
+use crate::model::RunPhase;
 use super::*;
 use std::cell::RefCell;
 
@@ -101,10 +102,10 @@ fn terminal(state: &Snapshot, planner_stop: bool) -> Option<(i64, &'static str)>
     {
         "failed"
     } else {
-        match state.phase.as_str() {
-            "completed" => "completed",
-            "needs_attention" | "publication_failed" | "planning_failed" => "failed",
-            "paused"
+        match state.phase {
+            RunPhase::Completed => "completed",
+            RunPhase::NeedsAttention | RunPhase::PublicationFailed | RunPhase::PlanningFailed => "failed",
+            RunPhase::Paused
                 if matches!(
                     event.kind,
                     EventKind::Failed { .. } | EventKind::PublicationFailed { .. }

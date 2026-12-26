@@ -79,6 +79,10 @@ pub(super) fn models(body: &Value, service: &Arc<Service>) -> ApiResult<Value> {
 }
 
 pub(super) fn rename(body: &Value, service: &Arc<Service>) -> ApiResult<Value> {
+    rename_command(body, RunCommand::new(service, None))
+}
+
+pub(super) fn rename_command(body: &Value, command: RunCommand<'_>) -> ApiResult<Value> {
     let run: String = argument(body, "runId")?;
     if body
         .get("node")
@@ -92,15 +96,7 @@ pub(super) fn rename(body: &Value, service: &Arc<Service>) -> ApiResult<Value> {
     if title.is_empty() {
         return Err("Conversation name cannot be empty".into());
     }
-    let mut runtime = service.runtime.lock()?;
-    if runtime.state.run_id != run {
-        return Err(ApiError::conflict("Run changed while renaming conversation"));
-    }
-    if runtime.state.title.as_deref() != Some(title) {
-        runtime.emit(EventKind::ConversationRenamed {
-            title: title.to_string(),
-        }).map_err(ApiError::internal)?;
-    }
+    let runtime = command.rename(&run, title)?;
     if body.get("detail").and_then(Value::as_str) == Some("metadata") {
         crate::snapshot_view::snapshot_metadata(&runtime.state).map_err(ApiError::internal)
     } else {

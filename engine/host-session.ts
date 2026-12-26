@@ -6,7 +6,7 @@ import { reasoningDrop } from './contracts/reasoning-notice.ts';
 import { createSessionOwner } from './session-owner.ts';
 import { createSessionStartup } from './session-startup.ts';
 import { createExecutionRetries } from './retry-policy.ts';
-import { overrideMethods } from './instance-methods.ts';
+import { overrideMethods } from './contracts/instance-methods.ts';
 import { bindSessionQueue, type Transport } from './session-queue.ts';
 import { SessionJobs } from './session-jobs.ts';
 import { bindToolExecution, boundToolExecution, runToolExecution, toolExecution } from './tool-execution.ts';
@@ -35,7 +35,6 @@ export function bindHostSession(session: AgentSession, host: HostBinding = {}) {
     isRpc: () => !!toolExecution(session),
     steered: jobs.steered,
   });
-  scopedSessions.add(session);
   const owner = createSessionOwner(session, {
     setRpcMode: queue.setRpcMode, releaseRetries: retries.release, jobs,
     interceptLoadout: hooks => interceptLoadout(session, hooks),
@@ -70,7 +69,7 @@ export function bindHostSession(session: AgentSession, host: HostBinding = {}) {
       finally { if (finishRetries) await finishRetries(success); }
     }
   }
-  session.bindExtensions = bindings => start(prepare => {
+  const bind: typeof bindExtensions = bindings => start(prepare => {
     if (bindings.mode === 'rpc') host.bindCommands?.(session);
     prepare(bindings.mode);
     return bindExtensions.call(session, bindings);
@@ -92,11 +91,11 @@ export function bindHostSession(session: AgentSession, host: HostBinding = {}) {
       boundToolExecution(session)?.refresh();
     }
   });
-  const restoreReload = overrideMethods(session, { reload: hostReload });
+  let restoreReload: () => void;
 
   // Direct SDK disposal skips session_shutdown. A single host hook keeps
   // disposal independent of RPC rebinds, failed startup and retry policy.
-  session.dispose = () => {
+  const close: typeof dispose = () => {
     startup.dispose();
     restoreReload();
     try {
@@ -109,10 +108,23 @@ export function bindHostSession(session: AgentSession, host: HostBinding = {}) {
   };
 
   // Subscribers can predate the first RPC binding or outlive a mode switch.
-  session.subscribe = listener => {
+  const observe: typeof subscribe = listener => {
     const deliver = projectEvents(session, host, listener);
     return subscribe.call(session, event => deliver(toolExecution(session)?.project(event) ?? event));
   };
+
+  // Hooks are prepared without mutating the SDK. Publish ownership only
+  // when the host and both input lanes have been installed successfully.
+  restoreReload = overrideMethods(session, { reload: hostReload });
+  try {
+    const undo = overrideMethods(session, { bindExtensions: bind, subscribe: observe, dispose: close });
+    try { queue.install(); }
+    catch (error) { undo(); throw error; }
+  } catch (error) {
+    restoreReload();
+    throw error;
+  }
+  scopedSessions.add(session);
 }
 
 // The session's live branch still ends at the preceding response during

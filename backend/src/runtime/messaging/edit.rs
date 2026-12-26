@@ -58,6 +58,24 @@ impl Runtime {
         selected_version: Option<usize>,
         user_turn_offset: Option<usize>,
     ) -> Result<(), String> {
+        self.edit_node_with_commit(
+            node, execution_id, old_text, instruction, images, selected_version,
+            user_turn_offset, Runtime::emit_outputs,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn edit_node_with_commit<E: From<String>>(
+        &mut self,
+        node: &str,
+        execution_id: &str,
+        old_text: &str,
+        instruction: &str,
+        images: Option<Vec<ImageAttachment>>,
+        selected_version: Option<usize>,
+        user_turn_offset: Option<usize>,
+        commit: impl FnOnce(&mut Runtime, Vec<EventKind>) -> Result<(), E>,
+    ) -> Result<(), E> {
         let plan = self.plan_node_edit(EditRequest {
             node,
             execution_id,
@@ -67,7 +85,7 @@ impl Runtime {
             selected_version,
             offset: user_turn_offset,
         })?;
-        plan.commit(self)
+        plan.commit(self, commit)
     }
 
     fn plan_node_edit<'a>(&self, request: EditRequest<'a>) -> Result<EditPlan<'a>, String> {
@@ -556,16 +574,10 @@ impl Runtime {
     /// A pending marker can outlive this Runtime. Neither another edit nor
     /// admission may replace that binding with a new file at the same path.
     pub(in crate::runtime) fn pending_edit_seal(&self, writer: &Execution) -> Result<Option<[u8; 20]>, String> {
-        let Some(seal) = session_branch::pending_writer_seal(&self.state, &writer.node)? else {
+        let Some(marker) = session_branch::NodeMarker::pending(&self.state, writer)? else {
             return Ok(None);
         };
-        session_branch::verify_edited_session(
-            &self.node_session_directory(writer)?,
-            &writer.session_id,
-            Path::new(&writer.worktree),
-            &seal,
-        )?;
-        Ok(Some(seal))
+        marker.admission_seal(&self.node_session_directory(writer)?).map(Some)
     }
 }
 
@@ -730,9 +742,13 @@ impl EditPlan<'_> {
         Ok(())
     }
 
-    fn commit(self, runtime: &mut Runtime) -> Result<(), String> {
+    fn commit<E: From<String>>(
+        self,
+        runtime: &mut Runtime,
+        commit: impl FnOnce(&mut Runtime, Vec<EventKind>) -> Result<(), E>,
+    ) -> Result<(), E> {
         // Never wait for setup while holding the Run mutex. Keep the writer
-        // gate through both durable writes and any compensating rollback.
+        // gate through the SQLite commit and marker publication.
         let access = process_control::session_access(&self.session_id)?;
         let _gate = access.try_lock().map_err(|_| {
             "Cannot edit while this session is starting; retry after setup finishes".to_string()
@@ -747,21 +763,21 @@ impl EditPlan<'_> {
         // A settled execution can still have an idle or retiring host.
         process_control::stop_owner_and_drain(&owners, &self.session_id, std::time::Duration::from_secs(2))?;
         self.check_writer(runtime)?;
-        runtime.sync_failed_node_models(Some(&[node.to_string()]))?;
-        let branch = self.branch.map(UserBranch::commit).transpose()?;
+        let model = runtime.failed_node_models_event(Some(&[node.to_string()]));
+        let branch = self.branch.map(UserBranch::stage).transpose()?;
         let literal_slash = session_branch::literal_slash_for_edit(
             branch.as_ref(),
             self.request.instruction,
             self.request.images.as_ref().is_some_and(|items| !items.is_empty()),
         );
-        let result = runtime.emit(EventKind::ConversationEdited {
+        let edit = EventKind::ConversationEdited {
             nodes: vec![node.into()],
             target: node.into(),
             instruction: self.request.instruction.trim().into(),
             images: self.request.images,
             literal_slash,
             writer_execution_id: self.forked.then_some(self.writer_id),
-            session_cut: branch.as_ref().map(|b| b.session_cut),
+            session_cut: branch.map(session_branch::PreparedBranch::into_node_cut),
             from_execution_id: self.cut.from_execution_id,
             from_event_sequence: self.cut.from_event_sequence,
             from_output_offset: self.cut.from_output_offset,
@@ -771,10 +787,16 @@ impl EditPlan<'_> {
             selected_version: self.request.selected_version,
             // This legacy field records turn intent, not physical placement.
             source_direct: self.intent == TurnIntent::Standalone,
-        });
-        result.map_err(|error| match branch.map(|b| b.rollback()).transpose() {
-            Ok(_) => error,
-            Err(rollback) => format!("{error}; {rollback}"),
-        })
+        };
+        commit(runtime, model.into_iter().chain([edit]).collect())?;
+        // The durable cut and receipt now own the edit. A failed publication
+        // must not invite another submission. Every consumer verifies and
+        // repairs this exact marker before using the new leaf.
+        if let Err(error) = session_branch::NodeMarker::publish(
+            &runtime.root, &runtime.state, node, &self.session_id,
+        ) {
+            eprintln!("Node edit saved; marker pending: {error}");
+        }
+        Ok(())
     }
 }

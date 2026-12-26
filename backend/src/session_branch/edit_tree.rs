@@ -438,17 +438,25 @@ fn writer_digest(body: Sha1, header: [u8; 20], identity: u128) -> Result<[u8; 20
     digest(body.chain_update(header).chain_update(identity.to_le_bytes()))
 }
 
-/// SQLite is authoritative for a saved Planner edit. An interrupted marker
-/// can be completed only on the same private file, with the exact sealed
-/// prefix and an empty, partial or complete copy of this marker. Never
-/// truncate the session or assume a different writer's progress is ours.
 pub(crate) fn ensure_planner_marker(root: &Path, state: &crate::model::Snapshot) -> Result<(), String> {
     let Some(pending) = state.pending_planner_edit() else { return Ok(()) };
     let Some((cut, marker)) = &pending.input.marker else { return Ok(()) };
     let directory = files::planner_directory(root, &state.run_id)?;
-    let (_, handle, identity) = files::locate(&directory, &state.run_id, true)?.ok_or(CHANGED)?;
+    ensure_marker(&directory, &state.run_id, cut, marker)
+}
+
+/// SQLite is authoritative for saved edits. Complete an interrupted marker
+/// only on the same private file with the exact sealed prefix and an empty,
+/// partial or complete copy of this suffix. Never truncate other progress.
+pub(super) fn ensure_marker(
+    directory: &Path,
+    id: &str,
+    cut: &crate::model::NodeSessionCut,
+    marker: &str,
+) -> Result<(), String> {
+    let (_, handle, identity) = files::locate(directory, id, true)?.ok_or(CHANGED)?;
     let mut input = BufReader::new(handle);
-    let (_, header) = read_header_line(&mut input, &directory, &state.run_id)?;
+    let (_, header) = read_header_line(&mut input, directory, id)?;
     let original = cut.writer_bytes.checked_sub(marker.len() as u64).ok_or(CHANGED)?;
     let body_len = original.checked_sub(header.len() as u64).ok_or(CHANGED)?;
     let mut body = (&mut input).take(body_len);

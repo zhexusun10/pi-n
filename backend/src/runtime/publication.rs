@@ -1,4 +1,5 @@
 //! Publication lifecycle and native result descriptors.
+use crate::model::RunPhase;
 use super::*;
 
 impl Runtime {
@@ -15,7 +16,7 @@ impl Runtime {
                     planning,
                     approval_required,
                 })?;
-                if self.state.phase == "completed" {
+                if self.state.phase == RunPhase::Completed {
                     let _ = self.prune_stale_environment_snapshots();
                 }
             }
@@ -52,7 +53,7 @@ impl Runtime {
                 }),
             })?;
         }
-        if matches!(self.state.phase.as_str(), "publishing" | "merging") {
+        if self.state.phase.publishing() {
             self.emit(EventKind::PublicationFailed { error: "Publication interrupted. Results and any pending merge are preserved; retry publication to verify and continue.".into() })?;
         }
         Ok(())
@@ -62,21 +63,15 @@ impl Runtime {
     /// must enforce the same ownership checks as first publication, including
     /// a fresh path check in case a retained directory was rebound.
     pub(crate) fn can_overlap_publication_retry(&self) -> bool {
-        self.state.phase == "publication_failed"
-            && !self.state.stop_requested
-            && self.state.planner_workspaces()
-            && self
-                .state
-                .batch_handoff
-                .as_ref()
-                .is_some_and(|handoff| handoff.recovery_execution_ids.is_empty())
-            && self.state.publication.as_ref().is_some_and(|publication| {
-                self.publication_blocker(Path::new(&publication.repository), &publication.heads)
-                    .is_none()
-            })
+        self.state.can_overlap_publication_retry()
     }
 
     pub fn retry_publication(&mut self) -> Result<(), String> {
+        let events = self.publication_retry_events()?;
+        self.emit_outputs(events)
+    }
+
+    pub(crate) fn publication_retry_events(&self) -> Result<Vec<EventKind>, String> {
         self.require_current_file_contract()?;
         // An invalidated attempt may still be draining after its node left
         // the running state. Check live executions, not only node statuses.
@@ -88,7 +83,7 @@ impl Runtime {
                     .into(),
             );
         }
-        if self.state.phase != "publication_failed" {
+        if self.state.phase != RunPhase::PublicationFailed {
             return Err("Only failed publication can be retried".into());
         }
         let publication = self
@@ -112,7 +107,7 @@ impl Runtime {
                 {
                     // Nothing new to deliver: restore the completed phase and mark
                     // the record successful without touching reclaimed Git state.
-                    return self.emit_outputs(vec![EventKind::PublicationCompleted {
+                    return Ok(vec![EventKind::PublicationCompleted {
                         head: published_head,
                     }]);
                 }
@@ -121,34 +116,17 @@ impl Runtime {
             None => publication.heads,
         };
         workspace::validate_binding(Path::new(&publication.repository))?;
-        self.emit(EventKind::PublicationStarted {
+        Ok(vec![EventKind::PublicationStarted {
             repository: publication.repository,
             heads,
-        })
+        }])
     }
 
     /// Publication consumes sealed commits, never a sibling's live directory.
     /// Protect the source and the physical owners of the selected inputs; an
     /// independent private writer does not own either resource.
     pub(super) fn publication_blocker(&self, repository: &Path, heads: &[String]) -> Option<String> {
-        if self.result_writer_active() || self.path_is_running(repository)
-            || self.state.mergers.iter().any(|e| e.node == "merger" && e.status == "running")
-        {
-            return Some(repository.to_string_lossy().into_owned());
-        }
-        let live: Vec<_> = self.state.executions.iter().chain(&self.state.mergers)
-            .filter(|e| e.status == "running")
-            .map(|e| Path::new(&e.worktree))
-            .collect();
-        if live.is_empty() {
-            return None;
-        }
-        self.state.executions.iter().find(|execution| {
-            execution.status == "completed"
-                && execution.after.as_ref().is_some_and(|head| heads.contains(head))
-                && !self.state.superseded_execution_ids.contains(&execution.id)
-                && live.iter().any(|path| Self::same_workspace_path(path, Path::new(&execution.worktree)))
-        }).map(|execution| execution.worktree.clone())
+        self.state.publication_blocker(repository, heads)
     }
 
     /// Publication must never merge over a live writer, even when environment

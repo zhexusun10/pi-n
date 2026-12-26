@@ -1,4 +1,5 @@
 //! Dispatch jobs, commit worker output and drive publication.
+use crate::model::RunPhase;
 use super::*;
 use crate::runtime::NodeResult;
 use crate::scheduler::DispatchMode;
@@ -26,6 +27,7 @@ pub(super) fn wake_driver(service: &Service) {
     }
 }
 
+#[cfg(all(test, feature = "fixture"))]
 pub(super) fn drive(service: Arc<Service>) {
     if let Ok(runtime) = service.runtime.lock() {
         drive_locked(&service, runtime);
@@ -143,7 +145,7 @@ pub(super) fn drive_locked(service: &Arc<Service>, runtime: std::sync::MutexGuar
                         // DAG publication owns only the source and its pinned
                         // inputs. The scheduler and worker both verify those
                         // bindings, so independent private workers may stay live.
-                        if runtime.state.phase == "publishing"
+                        if runtime.state.phase == RunPhase::Publishing
                             && (in_flight == 0 || runtime.state.planner_workspaces())
                         {
                             Ok(Some((
@@ -204,7 +206,7 @@ pub(super) fn drive_locked(service: &Arc<Service>, runtime: std::sync::MutexGuar
                             .map_err(|e| e.to_string())?
                             .state
                             .phase
-                            == "publishing"
+                            == RunPhase::Publishing
                     {
                         continue;
                     }
@@ -212,7 +214,7 @@ pub(super) fn drive_locked(service: &Arc<Service>, runtime: std::sync::MutexGuar
                     // Review is run-level, never an intermediate handoff step.
                     let env_prune_plan = {
                         let runtime = service.runtime.lock().map_err(|e| e.to_string())?;
-                        if runtime.batch_workspaces() && runtime.state.phase == "completed" {
+                        if runtime.batch_workspaces() && runtime.state.phase == RunPhase::Completed {
                             if let Err(error) = runtime.defer_cleanup_worktrees() {
                                 eprintln!("Cannot retire completed batch workspaces: {error}");
                             }
@@ -237,7 +239,7 @@ pub(super) fn drive_locked(service: &Arc<Service>, runtime: std::sync::MutexGuar
                     // repository lifecycle, even when it shares a Graph source.
                     let settled_repository = {
                         let runtime = service.runtime.lock().map_err(|e| e.to_string())?;
-                        if runtime.state.phase == "completed" && !runtime.is_serial() {
+                        if runtime.state.phase == RunPhase::Completed && !runtime.is_serial() {
                             runtime.source_repository()?
                         } else {
                             None
@@ -406,10 +408,7 @@ pub(super) fn drive_locked(service: &Arc<Service>, runtime: std::sync::MutexGuar
                                         .runtime
                                         .lock()
                                         .map_err(|e| e.to_string())?;
-                                    if matches!(
-                                        runtime.state.phase.as_str(),
-                                        "publishing" | "merging"
-                                    ) {
+                                    if runtime.state.phase.publishing() {
                                         runtime.emit(EventKind::PublicationFailed { error })
                                     } else {
                                         Ok(())
@@ -462,7 +461,7 @@ pub(super) fn drive_locked(service: &Arc<Service>, runtime: std::sync::MutexGuar
         if let Err(error) = result {
             eprintln!("Runtime halted safely: {error}");
             if let Ok(mut runtime) = service.runtime.lock() {
-                if matches!(runtime.state.phase.as_str(), "publishing" | "merging") {
+                if runtime.state.phase.publishing() {
                     let _ = runtime.emit(EventKind::PublicationFailed { error });
                 } else {
                     let _ = runtime.emit(EventKind::DispatchPaused { error });

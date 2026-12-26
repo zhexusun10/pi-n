@@ -111,8 +111,8 @@ fn wait_for_worker(service: &Arc<Service>) {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
     loop {
         let active = service.runtime.lock().unwrap().active();
-        // The terminal event precedes the scheduler wake. Wait for both worker
-        // and driver references to drain before dropping their test workspace.
+        // Wait for both worker and driver references to drain before
+        // dropping their test workspace.
         if !active && !service.driving.load(Ordering::SeqCst) && Arc::strong_count(service) == 1 {
             return;
         }
@@ -221,6 +221,34 @@ fn merger_continuation_recovery_is_atomic_with_completion_and_replays() {
     let recovered = Runtime::open(&root).unwrap().open_run(&run).unwrap();
     assert_eq!(recovered.state.nodes["task"].status, "dirty");
     assert_eq!(recovered.state.nodes["task"].revision, revision + 1);
+}
+
+#[test]
+fn merger_continuation_terminal_fault_preserves_output_and_fails_without_recovery() {
+    let (_temp, service, run, previous, _source) = setup("merge:task");
+    let db = {
+        let runtime = service.runtime.lock().unwrap();
+        rusqlite::Connection::open(runtime.root.join("events.sqlite")).unwrap()
+    };
+    db.execute_batch(
+        "CREATE TRIGGER fail_completion BEFORE INSERT ON events WHEN NEW.kind='merger_finished'
+         BEGIN SELECT RAISE(ABORT, 'merger terminal fault'); END;",
+    )
+    .unwrap();
+    let started = continue_with(&service, &run, &previous, "repair".into()).unwrap();
+    let id = &started.mergers.last().unwrap().id;
+    wait_for_worker(&service);
+    let runtime = service.runtime.lock().unwrap();
+    let replay = runtime.store.load(&run).unwrap();
+    assert_eq!(replay.mergers.last().unwrap().status, "failed");
+    assert_eq!(replay.nodes["task"].revision, started.nodes["task"].revision);
+    let log = runtime.store.execution_log_page(&run, id, 0, 65536).unwrap();
+    assert!(log.complete && log.content.contains("resolved"));
+    assert!(log.content.contains("merger terminal fault"));
+    assert!(replay.events.iter().any(|event| matches!(&event.kind,
+        EventKind::MergerFailed { execution_id, error, output_bytes, .. }
+        if execution_id == id && error.kind() == FailureKind::Persistence && *output_bytes == log.total_bytes
+    )));
 }
 
 #[test]

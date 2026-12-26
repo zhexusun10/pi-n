@@ -8,5 +8,5 @@ pub mod terminal;
 /// Browser and WebView requests must match both the application release
 /// and the wire revision. Bump the latter for incompatible changes.
 pub fn browser_api_media_type(app_version: &str) -> String {
-    format!("application/vnd.pi-n.v3.{app_version}+json")
+    format!("application/vnd.pi-n.v4.{app_version}+json")
 }

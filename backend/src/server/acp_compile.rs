@@ -1,5 +1,6 @@
 //! One stdio request owns one complete Compile turn. The adapter gives each
 //! ACP conversation its own data lease, never the workbench's selected Run.
+use crate::model::RunPhase;
 use super::*;
 use crate::api_contract::{ControlAction, ControlRequest};
 use crate::model::ReviewRetry;
@@ -108,7 +109,7 @@ fn watch_cancellation(service: &Arc<Service>) -> Arc<AtomicBool> {
         }
         // Stopping a question about an already completed graph must not
         // pause that graph. Once dispatch starts, stop the entire Run.
-        if !target.driving.load(Ordering::Acquire) && runtime.state.phase != "running" {
+        if !target.driving.load(Ordering::Acquire) && runtime.state.phase != RunPhase::Running {
             let _ = cancel_planning(&target, &owner, StopScope::Run);
             return;
         }
@@ -133,12 +134,12 @@ enum CompileTurn {
 // A retry is a control on the original delivery. Resolve it from the same
 // projection as the workbench, before modifying settings or spawning Pi.
 fn select_turn(state: &Snapshot, control: Option<&str>) -> Result<CompileTurn, CompileError> {
-    if state.phase == "publication_failed" && control != Some(RETRY_PUBLICATION) {
+    if state.phase == RunPhase::PublicationFailed && control != Some(RETRY_PUBLICATION) {
         return Err(publication_error(state));
     }
     match control {
         None => Ok(CompileTurn::Message),
-        Some(RETRY_PUBLICATION) if state.phase == "publication_failed" => {
+        Some(RETRY_PUBLICATION) if state.phase == RunPhase::PublicationFailed => {
             Ok(CompileTurn::Recover(RecoveryAction::Publication))
         }
         Some(RETRY_PUBLICATION) => Err("Only failed publication can be retried".into()),
@@ -357,7 +358,7 @@ fn wait_for_run(
             if final_state.run_id != owner || cancelled.load(Ordering::SeqCst) {
                 return Err("ACP Compile stopped".into());
             }
-            if final_state.phase == "publication_failed" {
+            if final_state.phase == RunPhase::PublicationFailed {
                 return Err(publication_error(final_state));
             }
             let planner = final_state.planner_projection();
@@ -367,7 +368,7 @@ fn wait_for_run(
                 }
                 return Err(error.into());
             }
-            if !final_state.graph.nodes.is_empty() && final_state.phase != "completed" {
+            if !final_state.graph.nodes.is_empty() && final_state.phase != RunPhase::Completed {
                 return Err(format!("Piⁿ Compile stopped in phase: {}", final_state.phase).into());
             }
             return Ok(());

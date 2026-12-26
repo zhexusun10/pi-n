@@ -2,6 +2,9 @@ import { openEditSession, type EditSession } from "../../features/conversation/a
 import React, { useRef, useState, useEffect, useLayoutEffect, useCallback, useMemo } from "react";
 import { ChevronsDownUp, ChevronsUpDown, ChevronLeft } from "lucide-react";
 import { t } from "../../i18n";
+import { runPermissions, permissionSource, capabilityReason } from "../../lib/runCapabilities";
+import { manualNodeControl } from "../../features/workbench/selectors/graphControls";
+import { PlannerEditRestriction } from "./ChatBubbles";
 import { useStableCallback } from "../../hooks/useStableCallback";
 import {
   CHANGES_SPLIT_RATIO_STORAGE_KEY, DEFAULT_CHANGES_SPLIT_RATIO, DEFAULT_SPLIT_RATIO,
@@ -89,9 +92,11 @@ export const GraphWorkbench: React.FC<GraphWorkbenchProps> = React.memo(function
     state: sourceState, effectiveMessages: sourceMessages, transcriptRunId = sourceState.runId,
     activity = EMPTY_ACTIVITY, envOverrides = EMPTY_ENV,
     revertedPlannerSteerIds = EMPTY_ID_SET, routeType, selected, setSelected, selectedMergerId, setSelectedMergerId,
-    config, locked, pendingRequest, isPlanning, plannerStream, failedPlanning, recoveredPlanning, localReview,
+    config, pendingRequest, isPlanning, plannerStream, failedPlanning, recoveredPlanning, localReview,
     publishing, publicationFailed, onRequestConfirmation, onOpenEditor, nodes, edges, nodeTypes, edgeTypes, tokens,
   } = props;
+  const revoked = permissionSource(sourceState) === "revoked";
+  const locked = props.locked || revoked;
   const composerDrafts = useMemo(() => props.composerDrafts ?? new ComposerDrafts(), [props.composerDrafts, sourceState.runId]);
   // Output-only snapshots retain the event array. Don't rebuild the filtered
   // log or its index on every byte update after the first withdrawal.
@@ -112,8 +117,9 @@ export const GraphWorkbench: React.FC<GraphWorkbenchProps> = React.memo(function
   }, []);
   const [narrowGraphVisible, setNarrowGraphVisible] = useState(false);
   const conversationSwitchRef = useRef<HTMLButtonElement>(null);
-  const busy = locked || isPlanning || publishing || publicationFailed || state.phase === "launching_result";
-  const editor = useNodeEditor({ state, selected, setSelected, setSelectedMergerId, busy,
+  const busy = locked || isPlanning;
+  const manual = manualNodeControl(sourceState);
+  const editor = useNodeEditor({ state, selected, setSelected, setSelectedMergerId, busy, manual,
     onCancelEditMessage: props.onCancelEditMessage, onAddManualNode: props.onAddManualNode,
     showConversation(focus) {
       setNarrowGraphVisible(false);
@@ -270,7 +276,7 @@ export const GraphWorkbench: React.FC<GraphWorkbenchProps> = React.memo(function
     cancelTaskEdit: editor.task.cancelTaskEdit,
   });
   const controls = useWorkbenchControls({
-    state, activity, routeType, selectedNode, selectedState: node.selectedState, selectedMerger,
+    state: sourceState, activity, routeType, selectedNode, selectedState: node.selectedState, selectedMerger,
     publicationMergerSelected: node.publicationMergerSelected, isNodeMergerSelected: node.isNodeMergerSelected,
     nodeMergerTarget, active: props.active, locked, isPlanning, publishing, publicationFailed,
     onControl: props.onControl, onOpenApproval: props.onOpenApproval,
@@ -343,6 +349,7 @@ export const GraphWorkbench: React.FC<GraphWorkbenchProps> = React.memo(function
       <FilePreviewContext.Provider value={showReview}>
       <OpenEditorContext.Provider value={openEditor}>
       <SubmissionViewContext.Provider value={captureSubmissionView}>
+      <PlannerEditRestriction.Provider value={!nodeView && routeType === "graph" ? capabilityReason(runPermissions(sourceState)?.editPlanner) : undefined}>
       <TranscriptEditLocked.Provider value={locked && (nodeView || routeType === "serial")}>
       <section key={currentRunKey}
         className={`workbench ${isResizing ? "resizing" : ""} ${showRightPane ? "graph-mode" : "dialogue-only-mode"} ${hasGraphPane && graphPaneCollapsed ? "graph-collapsed" : ""} ${rightPaneClosing ? "right-pane-closing" : ""} ${narrowGraphVisible && showRightPane ? "narrow-graph-visible" : ""} ${isPlanning ? "planning-active" : "historical-settled"} ${viewport.wasLivePlanning ? "was-live-planning" : ""}`}
@@ -368,7 +375,7 @@ export const GraphWorkbench: React.FC<GraphWorkbenchProps> = React.memo(function
         <div ref={viewport.conversationPaneRef} className={`conversation-pane ${showRightPane ? "split" : "full-width"}`}
           style={showRightPane ? undefined : { width: "100%", maxWidth: "100%" }}>
           {creatingNode ? (
-            <CreateNodeForm key={state.runId} state={state} saving={!!editor.savingNodeId} busy={busy}
+            <CreateNodeForm key={state.runId} state={state} saving={!!editor.savingNodeId} busy={busy} manual={manual}
               feedbackEnabled={(state.config ?? config).feedbackEnabled ?? false} onCancel={editor.cancel}
               onRequestConfirmation={onRequestConfirmation} onSave={editor.save} />
           ) : nodeView ? (
@@ -385,7 +392,7 @@ export const GraphWorkbench: React.FC<GraphWorkbenchProps> = React.memo(function
               isMainViewCompacting={serial.isMainViewWorking && ((showLivePlanner && plannerStream.compacting) || plannerHistoryCompacting)}
               compactingAttempts={compactingAttempts} setPlannerHistoryCompacting={setPlannerHistoryCompacting}
               onPlannerQueueAction={steer.onPlannerQueueAction} planningFailure={planningFailure} showExecutionOverview={showExecutionOverview}
-              onContinuePlanner={props.onContinuePlanner} mainComposerDisabled={!!props.editingMessage || (locked && !isPlanning)} />
+              onContinuePlanner={props.onContinuePlanner} mainComposerDisabled={revoked || !!props.editingMessage || (locked && !isPlanning)} />
           )}
         </div>
         {hasGraphPane && graphPaneCollapsed && (
@@ -412,6 +419,7 @@ export const GraphWorkbench: React.FC<GraphWorkbenchProps> = React.memo(function
           }} />
       </section>
       </TranscriptEditLocked.Provider>
+      </PlannerEditRestriction.Provider>
       </SubmissionViewContext.Provider>
       </OpenEditorContext.Provider>
       </FilePreviewContext.Provider>

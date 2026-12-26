@@ -4,8 +4,13 @@ use crate::compiler::RevisionDelta;
 
 impl Runtime {
     pub fn approve(&mut self) -> Result<(), String> {
+        let events = self.approval_events()?;
+        self.emit_outputs(events)
+    }
+
+    pub(crate) fn approval_events(&self) -> Result<Vec<EventKind>, String> {
         self.require_current_file_contract()?;
-        if !self.state.awaiting_approval() || self.state.graph.nodes.is_empty() {
+        if !self.state.approvable_draft() {
             return Err("Only a compiled, unapproved graph can be approved".into());
         }
         let config = self.state.config.as_ref().ok_or("No graph")?;
@@ -13,36 +18,38 @@ impl Runtime {
         if !self.is_serial() {
             workspace::validate_compile_workspace(&repository)?;
         }
-        if self.state.environment_policy.as_deref() == Some("automatic-pending") {
+        let mut events = Vec::new();
+        let managed = if self.state.environment_policy.as_deref() == Some("automatic-pending") {
             let (environment, reason) = if self.batch_workspaces() {
-                (
-                    None,
-                    "Native environments are selected at dispatch".into(),
-                )
+                (None, "Native environments are selected at dispatch".into())
             } else {
                 crate::environment_automatic::resolve(&repository, self.is_serial())?
             };
-            self.emit(EventKind::EnvironmentPolicyResolved {
-                environment,
-                reason,
-            })?;
-        }
-        let config = self.state.config.as_ref().ok_or("No graph")?;
-        if self.is_serial() && config.environment.is_some() {
+            let managed = environment.is_some();
+            events.push(EventKind::EnvironmentPolicyResolved { environment, reason });
+            managed
+        } else {
+            config.environment.is_some()
+        };
+        if self.is_serial() && managed {
             return Err("Managed environments require explicit Graph mode; Planner/Serial keep native source semantics".into());
         }
         workspace::validate_binding(&repository)?;
-        // Approval authorizes execution, not a particular workspace. Only
-        // private workspace admission initializes native inputs and snapshots.
-        self.emit(EventKind::Approved { base: String::new() })
+        // Neither automatic policy selection nor approval can stand alone if
+        // the second event or its receipt fails to persist.
+        events.push(EventKind::Approved { base: String::new() });
+        Ok(events)
     }
 
-    pub fn edit_draft_graph(&mut self, mut graph: Graph, mut config: Config) -> Result<(), String> {
+    pub fn edit_draft_graph(&mut self, graph: Graph, config: Config) -> Result<(), String> {
+        let event = self.draft_event(graph, config)?;
+        self.emit(event)
+    }
+
+    pub(crate) fn draft_event(&self, mut graph: Graph, mut config: Config) -> Result<EventKind, String> {
         self.require_current_file_contract()?;
         graph.normalize_workspaces(self.state.planner_workspaces());
-        let editable_draft = matches!(self.state.phase.as_str(), "rejected" | "awaiting_approval")
-            || (self.state.phase == "completed" && self.state.graph.nodes.is_empty());
-        if self.state.run_id.is_empty() || self.state.approved || !editable_draft {
+        if !self.state.editable_draft() {
             return Err("Only an unapproved graph draft can be edited in place".into());
         }
         let previous = self.state.config.as_ref().ok_or("Missing config")?;
@@ -94,7 +101,7 @@ impl Runtime {
             crate::native::require_graph_execution()?;
         }
         let invalidated = Some(self.draft_revision_invalidations(&graph)?);
-        self.emit(EventKind::DraftEdited { graph, config, invalidated })
+        Ok(EventKind::DraftEdited { graph, config, invalidated })
     }
 
     pub fn update_draft_graph(
@@ -133,6 +140,16 @@ impl Runtime {
         old_task: &str,
         task: &str,
     ) -> Result<(), String> {
+        let events = self.node_task_events(node, old_task, task)?;
+        self.emit_outputs(events)
+    }
+
+    pub(crate) fn node_task_events(
+        &self,
+        node: &str,
+        old_task: &str,
+        task: &str,
+    ) -> Result<Vec<EventKind>, String> {
         self.require_current_file_contract()?;
         if self.state.run_id.is_empty() || self.is_serial() {
             return Err("Node task edits require an existing Graph run".into());
@@ -168,7 +185,7 @@ impl Runtime {
             return Err("Enter a node task".into());
         }
         if current.task == task {
-            return Ok(());
+            return Ok(Vec::new());
         }
         let mut graph = self.state.graph.clone();
         graph
@@ -179,39 +196,31 @@ impl Runtime {
             .task = task.into();
         compile(&graph, true)
             .map_err(|errors| serde_json::to_string(&errors).unwrap_or_default())?;
-        self.emit(EventKind::NodeTaskUpdated {
+        Ok(vec![EventKind::NodeTaskUpdated {
             node: node.into(),
             task: task.into(),
-        })
+        }])
     }
 
     /// Add exactly one node to the current graph, preserving Planner history.
     /// The caller holds the Run mutex and excludes concurrent Planner turns.
-    pub fn add_manual_node(&mut self, mut request: ManualNodeRequest) -> Result<(), String> {
+    pub fn add_manual_node(&mut self, request: ManualNodeRequest) -> Result<(), String> {
+        let event = self.manual_node_event(request)?;
+        self.emit(event)?;
+        self.retire_after_manual_node();
+        Ok(())
+    }
+
+    pub(crate) fn retire_after_manual_node(&self) {
+        if self.state.approved && !self.active() {
+            let _ = self.retire_idle_workspace_slots();
+        }
+    }
+
+    pub(crate) fn manual_node_event(&self, mut request: ManualNodeRequest) -> Result<EventKind, String> {
         self.require_current_file_contract()?;
-        if self.state.run_id.is_empty() || self.is_serial() {
-            return Err("Manual nodes require an existing Graph run".into());
-        }
-        // A launched published result owns a physical workspace and commits its
-        // own phase when it finishes. A concurrent revision could otherwise
-        // dispatch a second writer or have its phase overwritten on settlement.
-        if self.result_writer_active() {
-            return Err("Wait for the published result to finish before adding a node".into());
-        }
-        if matches!(
-            self.state.phase.as_str(),
-            "publishing" | "merging" | "publication_failed" | "followup"
-        ) || self
-            .state
-            .mergers
-            .iter()
-            .any(|merger| merger.status == "running")
-            || self.state.nodes.values().any(|node| node.pending_intent() == TurnIntent::Standalone)
-        {
-            return Err(
-                "Wait for publication or the active follow-up to finish before adding a node"
-                    .into(),
-            );
+        if let Some(blocker) = self.state.manual_node_blocker() {
+            return Err(blocker.into());
         }
         // Existing Runs freeze their session-level Feedback setting.
         let feedback_enabled = self
@@ -268,15 +277,9 @@ impl Runtime {
             return Err("Pause or wait for affected running nodes before adding this node".into());
         }
         if !self.state.approved {
-            let editable_draft =
-                matches!(self.state.phase.as_str(), "rejected" | "awaiting_approval")
-                    || (self.state.phase == "completed" && self.state.graph.nodes.is_empty());
-            if !editable_draft {
-                return Err("Only an unapproved graph draft can be edited in place".into());
-            }
             if self.state.executions.is_empty() {
                 return self
-                    .edit_draft_graph(graph, self.state.config.clone().ok_or("Missing config")?);
+                    .draft_event(graph, self.state.config.clone().ok_or("Missing config")?);
             }
             // Post-review manual insertions retain their confirmation and edit history.
         }
@@ -284,15 +287,11 @@ impl Runtime {
             &self.root,
             self.state.config.as_ref().ok_or("Missing config")?,
         )?;
-        self.emit(EventKind::ManualGraphRevised {
+        Ok(EventKind::ManualGraphRevised {
             graph,
             invalidated: delta.into_invalidated().into_iter().collect(),
             source_head: None,
-        })?;
-        if self.state.approved && !self.active() {
-            let _ = self.retire_idle_workspace_slots();
-        }
-        Ok(())
+        })
     }
 
     fn validate_manual_confirmations(
@@ -454,7 +453,7 @@ impl Runtime {
     /// during that wait without recording them as successfully delivered.
     pub(crate) fn planner_unremovable_nodes(&self) -> Vec<String> {
         let pinned = self.state.publication.as_ref()
-            .filter(|_| matches!(self.state.phase.as_str(), "publishing" | "merging"))
+            .filter(|_| self.state.phase.publishing())
             .map_or(&[][..], |publication| publication.heads.as_slice());
         let mut protected = self.delivery_protected_nodes(pinned);
         if self.state.planner_workspaces() {
@@ -598,10 +597,7 @@ impl Runtime {
         }
         if !self.state.approved
             || self.is_serial()
-            || matches!(
-                self.state.phase.as_str(),
-                "publishing" | "merging" | "publication_failed"
-            )
+            || self.state.phase.owns_publication()
         {
             return Err(
                 "Wait for active executions/publication before revising the approved graph".into(),
@@ -731,15 +727,18 @@ impl Runtime {
         &mut self,
         only: Option<&[String]>,
     ) -> Result<(), String> {
-        let Some(settings) = self.state.model_config.clone() else {
-            return Ok(());
-        };
-        let Some(original) = self.state.config.as_ref() else {
-            return Ok(());
-        };
+        if let Some(event) = self.failed_node_models_event(only) {
+            self.emit(event)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn failed_node_models_event(&self, only: Option<&[String]>) -> Option<EventKind> {
+        let settings = self.state.model_config.clone()?;
+        let original = self.state.config.as_ref()?;
         let node_settings = settings.node_agent_settings();
         if node_settings.model.is_empty() {
-            return Ok(());
+            return None;
         }
         let original_node = original.node_agent_settings();
         let preparation_failures = std::cell::OnceCell::new();
@@ -771,8 +770,8 @@ impl Runtime {
             })
             .collect();
         if nodes.is_empty() {
-            return Ok(());
+            return None;
         }
-        self.emit(EventKind::ConversationModelsUpdated { settings, nodes })
+        Some(EventKind::ConversationModelsUpdated { settings, nodes })
     }
 }

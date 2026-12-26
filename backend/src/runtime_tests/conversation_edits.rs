@@ -1,6 +1,71 @@
 use super::*;
 
 #[test]
+fn node_edit_reserves_the_marker_before_touching_pi_and_recovers_the_same_writer() {
+    for route in ["serial", "graph"] {
+        let (_temp, _, mut runtime) = setup(true, single());
+        runtime.set_route(route).unwrap();
+        runtime.approve().unwrap();
+        let mut first = runtime.jobs().unwrap().remove(0);
+        prepare_edit_job(&mut runtime, &mut first);
+        finish_retained_turn(&mut runtime, &first);
+        let e = &first.execution;
+        let dir = runtime.node_session_directory(e).unwrap();
+        let file = crate::session_branch::find_session_path(&dir, &e.session_id).unwrap().unwrap();
+        let before = fs::read(&file).unwrap();
+        let root = runtime.root.clone();
+        let db = rusqlite::Connection::open(root.join("events.sqlite")).unwrap();
+        db.execute_batch(
+            "CREATE TRIGGER block_edit BEFORE INSERT ON events WHEN NEW.kind='conversation_edited'
+             BEGIN SELECT RAISE(ABORT,'edit denied'); END;"
+        ).unwrap();
+        let interrupt = |rt: &mut Runtime| {
+            rt.edit_node_with_commit(
+                "task", &e.id, &first.task, "replacement", None, None, None,
+                |rt, events| -> Result<(), String> {
+                    assert_eq!(fs::read(&file).unwrap(), before, "marker visible before COMMIT");
+                    rt.emit_outputs(events)?;
+                    // Simulate loss of the publishing task immediately after COMMIT.
+                    Err("publisher stopped".into())
+                },
+            )
+        };
+        assert!(interrupt(&mut runtime).unwrap_err().contains("edit denied"));
+        assert!(runtime.store.load(&runtime.state.run_id).unwrap().pending_node_edit("task").is_none());
+        assert_eq!(fs::read(&file).unwrap(), before);
+        db.execute_batch("DROP TRIGGER block_edit").unwrap();
+        drop(db);
+        assert_eq!(interrupt(&mut runtime).unwrap_err(), "publisher stopped");
+        assert_eq!(fs::read(&file).unwrap(), before);
+        drop(runtime);
+
+        let mut recovered = Runtime::open(&root).unwrap();
+        let Some(EventKind::ConversationEdited { session_cut: Some(cut), .. }) =
+            recovered.state.pending_node_edit("task") else { panic!("missing edit") };
+        let marker = cut.marker.clone().unwrap();
+        let expected = [before.as_slice(), marker.as_bytes()].concat();
+        let seal = cut.writer_seal;
+        let view = crate::snapshot_view::snapshot_metadata(&recovered.state).unwrap();
+        let projected = view["events"].as_array().unwrap().iter()
+            .find(|event| event["type"] == "conversation_edited").unwrap();
+        assert!(projected["session_cut"]["writer_bytes"].is_number());
+        assert!(projected["session_cut"].get("marker").is_none());
+        if route == "graph" {
+            fs::write(&file, &expected[..before.len() + marker.len() / 2]).unwrap();
+        }
+        if recovered.state.paused {
+            recovered.pause(false).unwrap();
+        }
+        let replacement = recovered.jobs().unwrap().remove(0);
+        assert_eq!(replacement.task, "replacement");
+        assert_eq!(replacement.edit_seal, Some(seal));
+        assert_eq!(fs::read(&file).unwrap(), expected);
+        assert_eq!(recovered.state.events.iter().filter(|event|
+            matches!(event.kind, EventKind::ConversationEdited { .. })).count(), 1);
+    }
+}
+
+#[test]
 fn editing_an_earlier_serial_turn_branches_pi_and_supersedes_later_executions() {
     let (_temp, source, mut runtime) = setup(true, single());
     runtime.set_route("serial").unwrap();
@@ -1153,6 +1218,10 @@ fn editing_serial_initial_turn_updates_goal_without_replacing_the_run() {
     assert_eq!(runtime.state.run_id, run_id);
     assert_eq!(runtime.state.original_goal, "new goal");
     assert_eq!(runtime.state.graph.nodes[0].task, "new goal");
+    // A concurrent export can own the setup gate while reading this
+    // already-complete marker. Admission only needs the verified seal.
+    let access = crate::process_control::session_access(&first.execution.session_id).unwrap();
+    let _export = access.lock().unwrap();
     let next = runtime.jobs().unwrap().remove(0);
     assert_eq!(next.task, "new goal");
     assert_eq!(next.execution.session_id, first.execution.session_id);

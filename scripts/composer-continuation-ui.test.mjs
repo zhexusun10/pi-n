@@ -89,13 +89,13 @@ test("empty composer continues without submitting a message; drafts and stop ret
         assert.equal(await page.getByTestId("calls").textContent(), "resume_node:task");
       }
     }
-    for (const writer of ["private", "shared", "input"]) {
+    for (const [writer, allowed] of [["private", true], ["shared", false], ["input", false], ["private&legacy", false]]) {
       await page.goto(`http://127.0.0.1:${server.httpServer.address().port}/__node-continuation?mode=publication-main&writer=${writer}`);
       await page.locator(".pane-bottom-chat textarea").waitFor();
       const retry = page.getByRole("button", { name: "重试回写", exact: true });
-      assert.equal(await retry.isEnabled(), writer === "private", `footer retry with ${writer} writer`);
-      assert.equal(await continueButton.count(), writer === "private" ? 1 : 0, `composer retry with ${writer} writer`);
-      if (writer === "private") {
+      assert.equal(await retry.isEnabled(), allowed, `footer retry with ${writer} writer`);
+      assert.equal(await continueButton.count(), allowed ? 1 : 0, `composer retry with ${writer} writer`);
+      if (allowed) {
         await continueButton.click();
         assert.equal(await page.getByTestId("calls").textContent(), "retry_publication");
       }

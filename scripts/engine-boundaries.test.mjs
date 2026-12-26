@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { existsSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import test from 'node:test';
 import ts from 'typescript';
 import { analyzeModules, engineProgram, inspectEngine, reportDiagnostics, sourceModules } from './architecture-metrics.mjs';
@@ -28,7 +28,7 @@ test('public Pi methods and callbacks are replaced only by reviewed operations',
 });
 
 test('temporary method guards restore only their own changes, including after partial installation', async () => {
-  const { overrideMethods } = await import('../engine/instance-methods.ts');
+  const { overrideMethods } = await import('../engine/contracts/instance-methods.ts');
   const instance = Object.create({ first: () => 1 });
   Object.defineProperty(instance, 'second', { value: () => 2, writable: true });
   const original = Object.getOwnPropertyDescriptor(instance, 'second');
@@ -135,6 +135,17 @@ test('queue modes and tool selection stay with the queue adapter and registry re
   assert.deepEqual([...setActiveTools, ...selectedTools].filter(file => file !== 'engine/tool-registry.ts'), []);
 });
 
+test('only the pinned queue binding installs Pi input methods and the installer has no dependencies', () => {
+  const members = ['Agent.steer', 'Agent.followUp', 'Agent.clearSteeringQueue',
+    'Agent.clearFollowUpQueue', 'AgentSession.clearQueue'];
+  assert.deepEqual(engine().queueInstalls.slice().sort(), members.map(name =>
+    ['engine/pi-session-compat.ts#bindPiQueue', name]).sort());
+  const installer = ts.createSourceFile('instance-methods.ts',
+    readFileSync(new URL('../engine/contracts/instance-methods.ts', import.meta.url), 'utf8'),
+    ts.ScriptTarget.Latest);
+  assert.deepEqual(installer.statements.filter(ts.isImportDeclaration), []);
+});
+
 test('only the queue adapter can edit raw Pi lanes or synchronize their display', () => {
   assert.deepEqual(engine().queueAccess.filter(([file]) => file !== 'engine/queue-access.ts'), []);
 });
@@ -230,7 +241,7 @@ test('engine metrics resolve private keys, session returns and aliased or chaine
     ['engine/pi-compat.ts', `
       function piNestedTools(session: AgentSession) { session['_emit'](); }
     `],
-    ['engine/instance-methods.ts', 'declare function overrideMethods(target: object, methods: object): void;'],
+    ['engine/contracts/instance-methods.ts', 'declare function overrideMethods(target: object, methods: object): void;'],
     ['engine/pi-provider-compat.ts', `
       function createPiNModelRuntime(runtime: ModelRuntime) {
         runtime.getModel = () => {}; // reviewed for this operation only
@@ -280,6 +291,12 @@ test('engine metrics resolve private keys, session returns and aliased or chaine
   host.readFile = path => files.get(path);
   const { members, violations, sites, computedImports, queueAccess, overrideViolations } =
     inspectEngine(ts.createProgram([...files.keys()], options, host));
+  // A source comparison across the installer move must still inspect
+  // aliases at the typed call site in the historical tree.
+  files.set('engine/instance-methods.ts', files.get('engine/contracts/instance-methods.ts'));
+  files.delete('engine/contracts/instance-methods.ts');
+  const historical = inspectEngine(ts.createProgram([...files.keys()], options, host));
+  assert.deepEqual(historical.overrideViolations, overrideViolations);
   assert.deepEqual(overrideViolations.filter(site => site.includes('ModelRuntime.')).map(site => site.split(' ')[1]).sort(), [
     'ModelRuntime.getAllModels', 'ModelRuntime.getModel', 'ModelRuntime.getModels', 'ModelRuntime.streamSimple',
   ]);

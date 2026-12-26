@@ -49,7 +49,7 @@ function WorkspaceFooterFixture() {
   const [messages, setMessages] = useState<ChatMessage[]>([{ id: "initial", role: "user", text: "Initial task" }]);
   const [pending, setPending] = useState(!followUp);
   const [status, setStatus] = useState<"completed" | "dirty" | "running">(followUp ? "completed" : "dirty");
-  const [runPhase, setRunPhase] = useState<string>();
+  const [runPhase, setRunPhase] = useState<Snapshot["phase"]>();
   const [runMetrics, setRunMetrics] = useState<Snapshot["runMetrics"]>();
   const [mergerId, setMergerId] = useState("");
   const [publication, setPublication] = useState<Snapshot["publication"]>();
@@ -147,7 +147,7 @@ function WorkspaceFooterFixture() {
     previous.map(item => item.id === id ? { ...item, startedAt, completedAt } : item));
   audit.setPlannerRoles = (roles: PlanningSummary["roles"], index = -1) => setPlannerTurns(previous =>
     previous.map((turn, i) => i === (index < 0 ? previous.length - 1 : index) ? { ...turn, roles } : turn));
-  audit.setRunSummary = (phase: string, metrics: Snapshot["runMetrics"]) => {
+  audit.setRunSummary = (phase: Snapshot["phase"], metrics: Snapshot["runMetrics"]) => {
     setRunPhase(phase);
     setRunMetrics(metrics);
   };

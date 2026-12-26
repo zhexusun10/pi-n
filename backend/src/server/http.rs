@@ -682,7 +682,7 @@ pub(super) fn handle_http_request_with_options(
                     }
                 }
             })?;
-            endpoint.dispatch(&scoped, body)
+            endpoint.dispatch_admitted(&scoped, body, receipt.as_mut())
         });
         let replayed = replay.is_some();
         // Move the projection into its envelope. json! would serialize an

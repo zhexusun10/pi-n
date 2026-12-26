@@ -1,5 +1,6 @@
 //! A ranked window belongs to one observation. Restrict it before quoting
 //! private work, then admit alternatives only under a limited disk budget.
+use crate::model::RunPhase;
 use super::{prioritize, Config, Decision, DispatchMode, Node, NodeState, Snapshot};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -25,7 +26,7 @@ pub(crate) fn route(
     if !state.approved
         || result_active
         || state.paused
-        || matches!(state.phase.as_str(), "publication_failed" | "completed")
+        || matches!(state.phase, RunPhase::PublicationFailed | RunPhase::Completed)
         || (publishing && state.stop_requested)
         || (current_only
             && ((!dag && state.private_batch.is_empty())
@@ -44,7 +45,7 @@ pub(crate) fn route(
 }
 
 pub(crate) fn publishing(state: &Snapshot) -> bool {
-    matches!(state.phase.as_str(), "publishing" | "merging")
+    state.phase.publishing()
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -284,7 +285,7 @@ pub(crate) fn recorded_completion(
         || !state.pending_feedback.is_empty()
         || dispatched
         || active
-        || matches!(state.phase.as_str(), "completed" | "needs_attention")
+        || matches!(state.phase, RunPhase::Completed | RunPhase::NeedsAttention)
     {
         Completion::Wait
     } else if state.private_batch.is_empty() {

@@ -1,4 +1,5 @@
 //! Delete Runs and workspaces and resume deferred cleanup.
+use crate::model::RunPhase;
 use super::*;
 
 pub(super) fn reset_workspace(service: &Arc<Service>) -> ApiResult<Snapshot> {
@@ -101,8 +102,8 @@ fn interrupted_history(state: &Snapshot) -> bool {
     let review = state.review_graph.is_some() && state.planning.is_some();
     // Initial planning is reconciled separately from its request files. Do
     // not guess about an unexplained busy phase or a missing writer record.
-    if ((state.phase == "planning" || facts.planner_running) && !review)
-        || (state.phase == "launching_result" && !facts.result_running)
+    if ((state.phase == RunPhase::Planning || facts.planner_running) && !review)
+        || (state.phase == RunPhase::LaunchingResult && !facts.result_running)
         || (facts.node_running && !facts.execution_running)
     {
         return false;

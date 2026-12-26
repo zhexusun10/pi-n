@@ -26,7 +26,7 @@ export function beginSubmission<T extends object>(kind: "send" | "edit", intent:
   let dispatched = false;
   return {
     async dispatch(send: (request: T & SubmissionId) => SubmissionResult) {
-      if (dispatched || !isCurrent()) return false;
+      if (dispatched || view?.cursor.source === "revoked" || !isCurrent()) return false;
       dispatched = true;
       // A new turn is visible optimistically. An edit keeps its preview in
       // place until the branch is accepted, including through slow conversion.

@@ -1,4 +1,5 @@
 import { t, localizePlanWarning } from "../../i18n";
+import { runPermissions, capabilityReason } from "../../lib/runCapabilities";
 import React, { useId } from "react";
 import { createPortal } from "react-dom";
 import { motion, useReducedMotion } from "motion/react";
@@ -30,6 +31,7 @@ export const ApprovalModal: React.FC<ApprovalModalProps> = React.memo(({
   const dialogRef = useDialogFocus<HTMLElement>({ open: isOpen, onClose: busy ? null : onClose });
   if (!isOpen) return null;
 
+  const permissions = runPermissions(state);
   const run = state.config ?? config;
   const maxParallel = normalizeMaxParallel(run.maxParallel);
   const count = state.graph.nodes.length;
@@ -111,14 +113,16 @@ export const ApprovalModal: React.FC<ApprovalModalProps> = React.memo(({
           <button
             type="button"
             className="secondary"
-            disabled={busy}
+            disabled={busy || permissions?.editGraph.allowed === false}
+            title={capabilityReason(permissions?.editGraph)}
             onClick={onAdjustPlan}
           >
             {t("调整计划")}</button>
           <button
             type="button"
             className="primary"
-            disabled={busy}
+            disabled={busy || permissions?.approve.allowed === false}
+            title={capabilityReason(permissions?.approve)}
             onClick={onApprove}
           >
             <Play size={14} aria-hidden="true" />{t("批准并启动")}</button>

@@ -1,7 +1,7 @@
 //! Decide whether committed events have superseded an operation. Use the
 //! same event predicates for exposing a revision and for validating a click.
 //! Eligibility (e.g. whether a node may run) still belongs to the runtime.
-use super::{Event, EventKind, Snapshot};
+use super::{Event, EventKind, RunPhase, Snapshot};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum RunDecision<'a> {
@@ -177,7 +177,7 @@ impl Snapshot {
     }
 
     pub(crate) fn awaiting_approval(&self) -> bool {
-        !self.approved && self.phase == "awaiting_approval"
+        !self.approved && self.phase == RunPhase::AwaitingApproval
     }
 
     pub(crate) fn approval_sequence(&self) -> Option<i64> {

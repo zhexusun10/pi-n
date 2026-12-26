@@ -1,16 +1,21 @@
 import { t } from "../../../i18n";
+import { canDispatchFrom, permissionSource, runCapabilities, type PermissionSource } from "../../../lib/runCapabilities";
+import { publicationRetry } from "../../../lib/runPhase";
 import { ApiRequestError } from "../../../services/apiErrors";
 import { graphDraft, recoveryTarget } from "../../../services/snapshotOrdering";
 import type { GraphAction, RunControl } from "../../../services/runControls";
 import { dispatchTiming } from "../../../services/turnTiming";
 import type { PlanRouteType, Snapshot } from "../../../types";
 
-import { ownsForegroundRun, type ForegroundOwner as Owner } from "../../conversation/application/foreground";
+import { ownsForegroundRun, type ForegroundOwner } from "../../conversation/application/foreground";
+
+type Owner = ForegroundOwner & { source: PermissionSource };
 
 type Send = (control: RunControl) => Promise<Snapshot>;
 type Control = {
   owner: Owner;
   action: GraphAction;
+  node?: string;
   repository?: string;
   startsWork: boolean;
   send: Send;
@@ -24,13 +29,34 @@ export type GraphCommand = Control | Mutation;
 export type Approval = Control & { action: "approve"; draftSequence: number };
 export type GraphOutcome = "accepted" | "skipped" | "refused";
 
+// Check eligibility independently of identity. The server still decides
+// whether an intervening event replaced the version this command captured.
+function allowed(view: Snapshot, action: GraphCommand["action"], node?: string) {
+  if (action === "retry_publication") return publicationRetry(view).allowed;
+  if ((!view.runId && action === "create_graph") || permissionSource(view) === "legacy") return true;
+  const permissions = runCapabilities(view);
+  if (!permissions) return false;
+  switch (action) {
+    case "approve":
+    case "reject":
+    case "pause":
+    case "resume": return permissions[action].allowed;
+    case "resume_node": return !!node && view.nodes?.[node]?.canResume === true;
+    case "save_graph":
+    case "create_graph": return permissions.editGraph.allowed;
+    case "add_manual_node": return permissions.addManualNode.allowed;
+    case "update_unstarted_node_task":
+    case "resolve": return true;
+  }
+}
+
 /** Each rendered control owns its decision, even when a later render supplies
  * the dispatcher. Capture only scalars, not the snapshot or its execution log.
  * An approval dialog retains this very command until confirmation. */
 export function captureGraphCommands(view: Snapshot, route: PlanRouteType, selected: string,
   generation: number, fallbackRepository: string) {
   const { runId } = view;
-  const owner = { runId, generation };
+  const owner = { runId, generation, source: permissionSource(view) };
   const repository = view.config?.repository || fallbackRepository;
   const draft = graphDraft(view);
   const recovery = recoveryTarget(view);
@@ -42,7 +68,7 @@ export function captureGraphCommands(view: Snapshot, route: PlanRouteType, selec
     ...bind("approve", "start", control => control("approve", draft)), draftSequence: draft.draftSequence,
   };
   function prepare(action: Exclude<GraphAction, "approve">, node = defaultNode): Control | undefined {
-    if (!runId) return;
+    if (!runId || !allowed(view, action, node)) return;
     switch (action) {
       case "pause":
         return bind(action, "local", control => control(action, { runId }));
@@ -54,10 +80,12 @@ export function captureGraphCommands(view: Snapshot, route: PlanRouteType, selec
       case "resume_node":
       case "resolve":
         if (!node) return;
-        return bind(action, action === "resolve" ? "check" : "start", control => control(action, { ...recovery, node }));
+        return { ...bind(action, action === "resolve" ? "check" : "start",
+          control => control(action, { ...recovery, node })), node };
     }
   }
-  const pending = !!runId && !view.approved && view.phase === "awaiting_approval";
+  const pending = !!runId && (owner.source !== "legacy"
+    ? allowed(view, "approve") : !view.approved && view.phase === "awaiting_approval");
   return {
     owner, prepare,
     review: pending && route === "graph" && view.planType !== "serial" ? approval : undefined,
@@ -70,7 +98,7 @@ interface Ports {
   runNavigation: { readonly pendingId: string | null };
   run(work: () => Promise<boolean>): Promise<boolean>;
   snapshots: {
-    getView(): Pick<Snapshot, "runId">;
+    getView(): Snapshot;
     isDeleted(runId: string): boolean;
     indicators: { beginLocalWork(token: symbol, runId: string): void; endLocalWork(token: symbol): void };
   };
@@ -92,7 +120,14 @@ export function createGraphExecutor(ports: Ports) {
     conflict?: () => void;
   } = {}): Promise<GraphOutcome> {
     const { owner, action } = command;
-    if (!current(owner)) return "skipped";
+    const eligible = () => {
+      if (!current(owner)) return false;
+      const view = snapshots.getView();
+      if (!owner.runId && action === "create_graph") return true;
+      if (!canDispatchFrom(owner.source, view)) return false;
+      return allowed(view, action, "node" in command ? command.node : undefined);
+    };
+    if (!eligible()) return "skipped";
     const { runId, generation } = owner;
     const sentAt = performance.now();
     let skipped = false;
@@ -104,7 +139,7 @@ export function createGraphExecutor(ports: Ports) {
           try { await ports.requireRepository(command.repository); }
           catch (error) { if (current(owner)) throw error; }
         }
-        if (!current(owner)) {
+        if (!eligible()) {
           skipped = true;
           return false;
         }

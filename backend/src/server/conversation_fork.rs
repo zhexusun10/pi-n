@@ -12,6 +12,7 @@ pub(super) fn create(
     run: String,
     checkpoint: Option<Checkpoint>,
     mode: Option<String>,
+    receipt: Option<&mut api_transport::ReceiptGuard>,
 ) -> ApiResult<Snapshot> {
     let mode = resolve_plan_mode(mode.as_deref()).map_err(ApiError::invalid)?;
     let construction = construction_gate(service)?;
@@ -22,13 +23,19 @@ pub(super) fn create(
     if runtime.state.run_id != run || run.is_empty() {
         return Err(ApiError::run_not_found());
     }
-    import(&runtime, checkpoint.as_ref(), mode).map_err(ApiError::conflict)
+    import_admitted(&runtime, checkpoint.as_ref(), mode, receipt).map_err(ApiError::conflict)
 }
 
-fn import(
+#[cfg(test)]
+fn import(runtime: &Runtime, checkpoint: Option<&Checkpoint>, mode: &str) -> Result<Snapshot, String> {
+    import_admitted(runtime, checkpoint, mode, None)
+}
+
+fn import_admitted(
     runtime: &Runtime,
     checkpoint: Option<&Checkpoint>,
     mode: &str,
+    receipt: Option<&mut api_transport::ReceiptGuard>,
 ) -> Result<Snapshot, String> {
     if !runtime.is_serial() {
         return Err("Only Direct conversations can be branched".into());
@@ -121,6 +128,13 @@ fn import(
     if crate::session_branch::files::directory_exists(&directory)? {
         return Err("Refusing to overwrite a forked conversation".into());
     }
+    // Interrupted imports have no Run events yet. Give cleanup ownership
+    // to the new UUID before creating the session or copying attachments.
+    runtime.store.remember_cleanup_targets(&fork.run_id, &BTreeSet::from([
+        crate::cleanup::Target::data(bucket, owner),
+        crate::cleanup::Target::data(crate::attachment_inputs::BUCKET, &fork.run_id),
+        crate::cleanup::Target::data(crate::attachment_inputs::READ_IMAGE_BUCKET, &fork.run_id),
+    ]))?;
     fs::create_dir_all(&sessions).map_err(|e| e.to_string())?;
     fs::create_dir(&directory).map_err(|e| e.to_string())?;
     let fork_id = fork.run_id.clone();
@@ -232,7 +246,15 @@ fn import(
         }
         // One atomic import, not a live dispatch: do not replay tool side effects,
         // baseline captures, notifications or Ambient Hook delivery for old turns.
-        writer.commit_events(&mut fork, events, |_| {})?;
+        if let Some(guard) = receipt {
+            guard.commit_snapshot(root, &state.run_id, &fork_id, |receipt| {
+                writer.commit_command(&mut fork, events, |_| {}, crate::store::CommitOptions {
+                    receipt: Some(receipt), select_run: false,
+                }).map(|_| ()).map_err(ApiError::internal)
+            })?;
+        } else {
+            writer.commit_events(&mut fork, events, |_| {})?;
+        }
         // The usual Created observer is intentionally skipped above. Sample
         // the new conversation's Fast default once, after the import commits.
         crate::pi_extensions::initialize_run_speed(&fork.run_id);

@@ -21,69 +21,48 @@ pub(in crate::server) enum EditTarget {
     },
 }
 
+#[cfg(all(test, feature = "fixture"))]
 pub(in crate::server) fn edit_conversation(
     edit: BranchEdit,
     target: EditTarget,
     service: &Arc<Service>,
 ) -> ApiResult<Snapshot> {
-    let check_planning = || {
-        if service.planning.load(Ordering::SeqCst) {
-            return Err(ApiError::conflict(
-                "Wait for planning to finish before editing history",
-            ));
+    RunCommand::new(service, None).edit(edit, target)
+}
+
+impl RunCommand<'_> {
+    pub(in crate::server) fn edit(mut self, edit: BranchEdit, target: EditTarget) -> ApiResult<Snapshot> {
+        let mut runtime = self.acquire(Some(&edit.run_id), |service| {
+            if service.planning.load(Ordering::SeqCst) {
+                return Err(ApiError::conflict("Wait for planning to finish before editing history"));
+            }
+            Ok(())
+        })?;
+        let decision = match &target {
+            EditTarget::Planner { .. } => RunDecision::PlannerEdit,
+            EditTarget::Node { node, .. } | EditTarget::Unstarted { node } => RunDecision::NodeEdit(node),
+        };
+        if !decision.is_current(&runtime.state, edit.branch_sequence) {
+            return Err(ApiError::conflict("Conversation changed. Reload before editing this message."));
         }
-        Ok(())
-    };
-    check_planning()?;
-    let mut runtime = service.runtime.lock()?;
-    check_planning()?;
-    let decision = match &target {
-        EditTarget::Planner { .. } => RunDecision::PlannerEdit,
-        EditTarget::Node { node, .. } | EditTarget::Unstarted { node } => {
-            RunDecision::NodeEdit(node)
-        }
-    };
-    if runtime.state.run_id != edit.run_id
-        || !decision.is_current(&runtime.state, edit.branch_sequence)
-    {
-        return Err(ApiError::conflict(
-            "Conversation changed. Reload before editing this message.",
-        ));
-    }
-    match target {
-        EditTarget::Planner {
-            request_id,
-            images,
-            selector,
-        } => {
-            edit_planner(&mut runtime, edit, request_id, images, selector)?;
-            Ok(runtime.state.clone())
-        }
-        EditTarget::Unstarted { node } => {
-            // Never upgrade an objective edit into a history cut if a worker
-            // started while the editor was open.
-            runtime.update_unstarted_node_task(&node, &edit.old_text, &edit.instruction)?;
-            Ok(runtime.state.clone())
-        }
-        EditTarget::Node {
-            node,
-            execution_id,
-            images,
-            user_turn_offset,
-        } => {
-            runtime.edit_node_message_at(
-                &node,
-                &execution_id,
-                &edit.old_text,
-                &edit.instruction,
-                images,
-                edit.version_index,
-                user_turn_offset,
-            )?;
-            let snapshot = runtime.state.clone();
-            drop(runtime);
-            drive(service.clone());
-            Ok(snapshot)
+        match target {
+            EditTarget::Planner { request_id, images, selector } => {
+                let event = edit_planner(&mut runtime, edit, request_id, images, selector)?;
+                self.publish(runtime, vec![event], AfterCommit::PlannerMarker)
+            }
+            EditTarget::Unstarted { node } => {
+                // A task that started since opening the editor cannot become a history cut.
+                let events = runtime.node_task_events(&node, &edit.old_text, &edit.instruction)?;
+                self.publish(runtime, events, AfterCommit::Return)
+            }
+            EditTarget::Node { node, execution_id, images, user_turn_offset } => {
+                self.intent(&runtime, ExternalEffect::EditSession)?;
+                runtime.edit_node_with_commit(
+                    &node, &execution_id, &edit.old_text, &edit.instruction, images, edit.version_index,
+                    user_turn_offset, |runtime, events| self.commit(runtime, events),
+                )?;
+                self.publish(runtime, Vec::new(), AfterCommit::Drive)
+            }
         }
     }
 }
@@ -94,7 +73,7 @@ fn edit_planner(
     request_id: String,
     images: Option<Vec<ImageAttachment>>,
     selector: Option<OutputUserTurn>,
-) -> ApiResult<()> {
+) -> ApiResult<EventKind> {
     let BranchEdit {
         old_text,
         instruction,
@@ -105,10 +84,7 @@ fn edit_planner(
     if state.plan_type.as_deref() != Some("graph") {
         return Err("Select the active Graph Planner conversation".into());
     }
-    if matches!(
-        state.phase.as_str(),
-        "publishing" | "merging" | "publication_failed"
-    ) {
+    if state.phase.owns_publication() {
         return Err(ApiError::conflict(
             "Wait for publication before editing the Planner",
         ));
@@ -141,7 +117,7 @@ fn edit_planner(
         .map(crate::session_branch::UserBranch::stage)
         .transpose()?;
     planner_cut.reserve_replacement(request_id, images, branch.as_ref().map(|b| b.planned_marker()));
-    runtime.emit(EventKind::PlannerConversationEdited {
+    Ok(EventKind::PlannerConversationEdited {
         literal_slash: crate::session_branch::literal_slash_for_edit(
             branch.as_ref(),
             &instruction,
@@ -154,11 +130,5 @@ fn edit_planner(
         from_message_timestamp: branch.as_ref().and_then(|branch| branch.selected_timestamp),
         from_occurrence: branch.as_ref().map(|branch| branch.selected_occurrence),
         planner_cut: Some(planner_cut),
-    })?;
-    // Never append a marker without the Run event that owns it. A failure
-    // here leaves a saved edit, which must repair its marker before launch.
-    if let Err(error) = crate::session_branch::ensure_planner_marker(&runtime.root, &runtime.state) {
-        eprintln!("Planner edit saved; marker pending: {error}");
-    }
-    Ok(())
+    })
 }

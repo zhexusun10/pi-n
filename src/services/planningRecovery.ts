@@ -5,11 +5,13 @@ import type { PlannerQueue } from "./composerDrafts";
 import type { PlannerStreamState } from "./plannerStream";
 import { workspaceKey } from "./workspaceConversations";
 import { deduceRouteType } from "./executionRoute";
+import { runPermissions } from "../lib/runCapabilities";
 
 /** The same projection supplies the visible action and the attempt it
  * targets. A stale local failure cannot authorize or hide a newer retry. */
 export function plannerContinuation(snapshot: Snapshot, failed?: PlanningSummary | null): PlanningSummary | undefined {
-  const { runId, canContinuePlanner: eligible } = snapshot;
+  const { runId } = snapshot;
+  const eligible = runPermissions(snapshot)?.continuePlanner.allowed ?? snapshot.canContinuePlanner;
   if (eligible !== undefined) {
     const turn = snapshot.planning;
     return eligible && turn && turn.runId === runId && !!turn.planningId ? turn : undefined;

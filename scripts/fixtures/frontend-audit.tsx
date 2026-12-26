@@ -522,7 +522,7 @@ function PollingFixture() {
   audit.removeBroken = () => setIds(["background", "view"]);
   audit.setPollingRuns = setIds;
   audit.setPollingView = (runId: string) => flushSync(() => setSnapshot(previous => ({ ...previous, runId })));
-  audit.setPollingPhase = (phase: string) => setSnapshot(previous => ({ ...previous, phase }));
+  audit.setPollingPhase = (phase: Snapshot["phase"]) => setSnapshot(previous => ({ ...previous, phase }));
   return <output data-viewed-goal data-viewed-phase={snapshot.phase}>{snapshot.originalGoal}</output>;
 }
 function ThinkingFixture() {

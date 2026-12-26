@@ -62,7 +62,7 @@ fn live_planner_metrics_fold_matches_the_whole_log_parse() {
 fn planner_turn_progress_publishes_live_session_metrics() {
     let mut state = Snapshot {
         run_id: "run".into(),
-        phase: "running".into(),
+        lifecycle: crate::model::RunState::fixture("running", false),
         ..Default::default()
     };
     let planning = PlanningSummary {

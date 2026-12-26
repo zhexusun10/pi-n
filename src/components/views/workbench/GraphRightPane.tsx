@@ -4,6 +4,7 @@ import { AnimatePresence, motion } from "motion/react";
 import { t, localizeError } from "../../../i18n";
 import type { Snapshot } from "../../../types";
 import { usesDependencyScheduling } from "../../../lib/runPhase";
+import type { useWorkbenchControls } from "./useWorkbenchControls";
 import { checkoutSpaceErrorText, diskPauseText } from "./workbenchLabels";
 import { graphFeedbackEnabled } from "../../../hooks/useGraphElements";
 import { lazySurface } from "../../ui/lazySurface";
@@ -53,31 +54,7 @@ type GraphRightPaneProps = {
     onClose: () => void;
     onEntered: () => void;
   };
-  footer: {
-    completed: number;
-    activityStatus: string | null;
-    publicationWorking: boolean;
-    publicationMerging: boolean;
-    publicationFailedNow: boolean;
-    locked: boolean;
-    isPlanning: boolean;
-    publishing: boolean;
-    publicationFailed: boolean;
-    publicationErrorText: string;
-    publicationTarget?: string;
-    graphPhase: string;
-    footerStatusKey: string;
-    footerControlKey: string;
-    resumingPausedWork: boolean;
-    hasOtherFailures: boolean;
-    canContinue: boolean;
-    controlPending: "pause" | "resume" | null;
-    onReject: () => void;
-    canRetryPublication: boolean;
-    onRetryPublication: () => boolean | void | Promise<boolean | void>;
-    onOpenApproval: () => void;
-    onToggleExecution: () => void;
-  };
+  footer: ReturnType<typeof useWorkbenchControls>["footer"];
   setGraphResizerRef: (control: HTMLDivElement | null) => void;
   onStartResize: (event: PointerEvent<HTMLDivElement>) => void;
   onResizeKeyDown: (event: KeyboardEvent<HTMLDivElement>) => void;
@@ -100,7 +77,7 @@ export function GraphRightPane({
   const { review, onClose, onEntered } = changes;
   const {
     completed, activityStatus, publicationWorking, publicationMerging,
-    publicationFailedNow, locked, isPlanning, publishing, publicationFailed, publicationErrorText, publicationTarget,
+    publicationFailedNow, locked, publicationErrorText, publicationTarget,
     graphPhase, footerStatusKey, footerControlKey, resumingPausedWork, hasOtherFailures, canContinue, controlPending,
     onReject, canRetryPublication, onRetryPublication, onOpenApproval, onToggleExecution,
   } = footer;
@@ -153,7 +130,7 @@ export function GraphRightPane({
                           type="button"
                           className="icon-button"
                           aria-label={t("编辑 Graph IR")}
-                          title={t("编辑 Graph IR")}
+                          title={footer.editReason ?? t("编辑 Graph IR")} disabled={!footer.canEditGraph}
                           onClick={graph.onOpenEditor}
                         >
                           <Code2 size={16} />
@@ -234,15 +211,15 @@ export function GraphRightPane({
                           </FooterStatusLabel>
                           <FooterControlsGroup token={footerControlKey} disabled={reduceMotion}>
                             {publicationFailedNow ? (
-                              <button key="retry-publication-btn" type="button" className="primary" disabled={locked || !canRetryPublication} onClick={onRetryPublication}>
+                              <button key="retry-publication-btn" type="button" className="primary" disabled={locked || !canRetryPublication} title={footer.retryReason} onClick={onRetryPublication}>
                                 {t("重试回写")}
                               </button>
                             ) : graphPhase === "awaiting_approval" ? (
                               <>
-                                <button key="reject-btn" type="button" className="text-button" disabled={locked} onClick={onReject}>
+                                <button key="reject-btn" type="button" className="text-button" disabled={locked || !footer.canReject} title={footer.rejectReason} onClick={onReject}>
                                   {t("拒绝")}
                                 </button>
-                                <button key="approve-btn" type="button" className="primary" disabled={locked} onClick={onOpenApproval}>
+                                <button key="approve-btn" type="button" className="primary" disabled={locked || !footer.canApprove} title={footer.approveReason} onClick={onOpenApproval}>
                                   <Play size={13} fill="currentColor" aria-hidden="true" />{t("批准")}
                                 </button>
                               </>
@@ -251,15 +228,9 @@ export function GraphRightPane({
                                 key="execution-control-btn"
                                 type="button"
                                 className="primary graph-execution-control"
-                                // A settled run with nothing running or paused has no
-                                // pause/resume semantics: pausing is a no-op and the
-                                // following 继续 would just un-pause it without
-                                // continuing any node. The backend recovery hint
-                                // identifies failed attempts that Continue can retry.
-                                // Planner turns use their composer's Stop, not this control.
-                                disabled={isPlanning || locked || controlPending !== null || publishing || publicationFailed || (state.phase === "completed" && !canContinue) || graphPhase === "pausing"
-                                  || (graphPhase === "needs_attention" && !canContinue)}
-                                title={graphPhase === "needs_attention" && !canContinue ? t("执行已停止；请在失败节点的对话中发送介入指令以继续") : undefined}
+                                disabled={locked || controlPending !== null || !footer.canToggle}
+                                title={footer.toggleReason ?? (graphPhase === "needs_attention" && !canContinue
+                                  ? t("执行已停止，请在失败节点的对话中发送介入指令以继续") : undefined)}
                                 onClick={onToggleExecution}
                               >
                                 {controlPending ? <Loader2 size={13} className="spin" /> : canContinue ? <Play size={13} /> : <Pause size={13} />}

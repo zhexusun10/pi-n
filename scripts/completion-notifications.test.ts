@@ -138,7 +138,7 @@ test('Compile follow-ups stay live until settlement and notify only after write-
       events: [{ type: 'finished', sequence: 1, timestamp: 1, execution_id: 'old' }] });
     const store = new RunSnapshotStore(past);
     const indicator = () => store.indicators.get()[past.runId];
-    const next = { ...past, phase: 'followup',
+    const next = { ...past, phase: 'followup' as const,
       events: [...past.events, { type: 'invalidated', sequence: 2, timestamp: 2, target: 'task', human: true }] };
     store.commit(next);
     assert.equal(indicator().working, true, 'a follow-up can be preparing without a running worker');
@@ -156,7 +156,7 @@ test('Compile follow-ups stay live until settlement and notify only after write-
 
 test('a writer-free Compile follow-up in the sidebar gets one scheduling check', () => {
   const store = new RunSnapshotStore(emptySnapshot);
-  const summary = { title: 'Question', runId: 'legacy', repository: '/repo', phase: 'followup', planType: 'graph' };
+  const summary = { title: 'Question', runId: 'legacy', repository: '/repo', phase: 'followup' as const, planType: 'graph' };
   store.seedSummaries([summary, { ...summary, runId: 'direct', planType: 'serial' }], store.capture());
   assert.ok(store.status('legacy').pending);
   assert.equal(store.status('direct').pending, null);
@@ -338,7 +338,7 @@ test('completion notifications never reuse an abandoned Planner reply after an e
         } }] });
     assert.equal(runCompletionEvidence(snapshot), undefined);
     assert.deepEqual(selectFinalOutputSources(snapshot), []);
-    const next = { ...snapshot, phase: 'completed', executions: [makeExecution()],
+    const next = { ...snapshot, phase: 'completed' as const, executions: [makeExecution()],
       events: [...snapshot.events, { type: 'finished', sequence: 3, timestamp: 300, execution_id: 'exec-1' }] };
     assert.deepEqual(selectFinalOutputSources(next).map(source => source.kind), ['execution']);
   }

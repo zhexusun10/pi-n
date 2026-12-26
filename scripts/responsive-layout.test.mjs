@@ -162,6 +162,11 @@ test(`desktop workbench adapts to available width and short windows (${reducedMo
         innerHeight - workbench.bottom, workbench.left - sidebar.right, innerWidth - workbench.right];
     });
     assert.deepEqual(gutters, Array(7).fill(0), "the sidebar and workbench meet each other and the window edges");
+    const firstRow = await page.evaluate(() => {
+      const top = selector => document.querySelector(selector).getBoundingClientRect().top;
+      return [top(".sidebar .brand-mark"), top(".initial-query-scroll .chat-bubble-user")];
+    });
+    assert.deepEqual(firstRow, [24, 24], "the logo and first message share a top edge in split view");
     assert.deepEqual(await page.locator(".workbench").evaluate(element => {
       const style = getComputedStyle(element);
       return [style.borderWidth, style.borderRadius, style.boxShadow];
@@ -400,18 +405,9 @@ test(`desktop workbench adapts to available width and short windows (${reducedMo
     await page.locator(".graph-pane").waitFor({ state: "detached" });
     await page.setViewportSize({ width: 1600, height: 1000 });
     await expectConversationCentered(page, "full-width conversation");
-    const firstBubbleAlignment = await page.evaluate(() => {
-      const logo = document.querySelector(".sidebar-brand-row").getBoundingClientRect();
-      const bubble = document.querySelector(".initial-query-scroll .chat-bubble-user").getBoundingClientRect();
-      return {
-        logoCenter: (logo.top + logo.bottom) / 2,
-        bubbleCenter: (bubble.top + bubble.bottom) / 2,
-        bubbleHeight: bubble.height,
-        dy: Math.abs((bubble.top + bubble.bottom) / 2 - (logo.top + logo.bottom) / 2),
-      };
-    });
-    assert.equal(firstBubbleAlignment.dy, 0,
-      `first user message bubble centerline aligns exactly with sidebar logo: ${JSON.stringify(firstBubbleAlignment)}`);
+    assert.equal(await page.locator(".initial-query-scroll .chat-bubble-user").first().evaluate(
+      bubble => bubble.getBoundingClientRect().top,
+    ), 24, "the first message keeps its top inset in full-width conversation");
     const scroller = page.locator(".initial-query-scroll");
     assert.equal(await scroller.evaluate(element => element.scrollHeight > element.clientHeight), false,
       "short history fits without a scrollbar");

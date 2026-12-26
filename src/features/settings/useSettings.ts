@@ -11,6 +11,7 @@ import type { WorkspaceStore } from "../workspace/workspaceStore";
 function normalized(config: Config): Config {
   const next = {
     ...config, repository: normalizeWorkspacePath(config.repository),
+    feedbackEnabled: config.feedbackEnabled ?? true,
     maxFeedback: normalizeMaxFeedback(config.maxFeedback), maxParallel: normalizeMaxParallel(config.maxParallel),
   };
   // Older backends can send retired Run options in the bootstrap defaults.

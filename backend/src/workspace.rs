@@ -45,7 +45,7 @@ pub use git_command::git;
 use git_command::run_git_bytes_allowing;
 pub(crate) use git_command::{
     check_committed_patch, check_staged_patch, check_staged_patch_against, git_bytes, git_file_url,
-    merge_graph_head, project_git, project_git_bytes,
+    fetch_project_upstream, merge_graph_head, project_git, project_git_bytes,
 };
 #[cfg(test)]
 use git_command::{git_command_failure, git_read};

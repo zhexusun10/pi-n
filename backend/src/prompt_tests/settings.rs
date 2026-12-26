@@ -278,7 +278,7 @@ fn save_config_updates_bootstrap_and_persists() {
     assert!(initial.config.auto_approve);
     assert!(initial.config.post_task_review);
     assert!(initial.config.planner_write_tools);
-    assert!(!initial.config.feedback_enabled);
+    assert!(initial.config.feedback_enabled);
     let mut legacy = serde_json::to_value(&initial.config).unwrap();
     assert!(legacy.get("isolateParallelNodes").is_none());
     assert!(legacy.get("strictWorkspaceIsolation").is_none());
@@ -292,7 +292,7 @@ fn save_config_updates_bootstrap_and_persists() {
 
     // 2. Save new config with valid model
     let new_config = Config {
-        feedback_enabled: true,
+        feedback_enabled: false,
         environment: None,
         repository: temp_dir.path().to_string_lossy().into(),
         // Saving from an older client cannot reintroduce global overrides.
@@ -387,7 +387,7 @@ fn save_config_updates_bootstrap_and_persists() {
     assert_eq!(reloaded.config.max_feedback, 3);
     assert!(reloaded.config.auto_approve);
     assert!(!reloaded.config.planner_write_tools);
-    assert!(reloaded.config.feedback_enabled);
+    assert!(!reloaded.config.feedback_enabled);
     assert_eq!(
         reloaded.effective_role_models.get("planner").unwrap(),
         "openai/gpt-4o"

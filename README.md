@@ -65,6 +65,8 @@ Same Pi<sup>n</sup> repo, same GPT-6 Luna model (`max`), same `Hi` in a fresh se
   </tbody>
 </table>
 
+<sub>The Pi<sup>n</sup> image shows the previously published readings in the current UI, not a new measurement.</sub>
+
 </details>
 
 Independent benchmarks confirm both the **Harness Tax** and the strength of Pi's minimal scaffold:
@@ -159,7 +161,7 @@ The sidebar shows your remaining quota in real time. A single ring with a diamon
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="assets/macos/readme-codex-usage-dark.webp">
-    <img src="assets/macos/readme-codex-usage.webp" width="380" alt="Codex has 62% of the five-hour quota and 80% of the weekly quota left, with a reset time for each.">
+    <img src="assets/macos/readme-codex-usage.webp" width="380" alt="The Claude ring sits beside the hovered Codex ring. The Codex card shows 62% of the five-hour quota and 80% of the weekly quota left, with reset times for both.">
   </picture>
 </p>
 
@@ -267,7 +269,7 @@ Coding goal
 1. **Self-contained tasks** — Dependencies carry workspace results, not conversations. The [default Planner](backend/resources/prompts/planner.md) spells out key decisions, a concrete approach and how to check the result. For integration and verification, it also describes what users should see and how to resolve disagreements between components. [See an example](docs/user-guide.md#what-a-node-receives).
 2. **No Supervisor in the Execution Loop** — The Planner compiles the execution graph once, then steps out completely. No middle-manager LLM summarizing instructions, babysitting workers, or burning tokens between hops.
 3. **Deterministic** — Dependency resolution, bounded concurrency (2–40 workers), per-node workspace selection (macOS Seatbelt / Linux `bubblewrap` for private workspaces), retries, invalidation, and on-demand write-back are all deterministic Rust state transitions.
-4. **Autonomous Loops & Bounded Feedback** — **Auto Approve** and **Post-task Planner review** are on by default so the Planner inspects delivered code and drives follow-up iterations automatically. Turn on **Enable Feedback** to wire verification nodes back to upstream nodes with explicit retry budgets.
+4. **Autonomous Loops & Bounded Feedback** — **Auto Approve** and **Post-task Planner review** are on by default so the Planner inspects delivered code and drives follow-up iterations automatically. **Feedback** is also on by default, so verification nodes can request upstream rework within a retry budget.
 5. **Node-level recovery** — A failed or paused private node leaves independent branches running. Retries reuse its session and workspace. Shared consumers get their upstream results without waiting for unrelated private branches. [Recovery and retries →](docs/user-guide.md#recover-without-starting-over)
 6. **Zero Hardcoded Role Theater** — Every node runs a full-capability Pi coding agent; specialization comes purely from its task objective and inherited repository state.
 
@@ -281,7 +283,7 @@ Coding goal
 | **Workspace** | Direct in your project | The Planner chooses shared source or an isolated workspace for each node. |
 | **Scheduling** | Sequential | Dependency-aware, bounded parallelism (2–40 workers) in Rust |
 
-> **Tip:** Unlock bounded rework edges under **Settings → Compile mode settings → Enable Feedback**.
+> **Tip:** Adjust the feedback budget or turn off **Enable Feedback** under **Settings → Compile mode settings**.
 
 ---
 

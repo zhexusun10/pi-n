@@ -77,6 +77,12 @@
   cursor: not-allowed;
 }
 
+/* Keep temporary submission locks visually distinct from a read-only composer. */
+.prompt-box-container[data-pending] :is(.prompt-box-model-trigger, .prompt-box-icon-btn, .prompt-box-image-remove-btn, .prompt-box-file-remove-btn):disabled {
+  opacity: 1;
+  cursor: default;
+}
+
 /* 拖拽文件进入输入框悬浮状态 */
 .prompt-box-container.dragging-over {
   border-color: var(--composer-accent) !important;
@@ -505,13 +511,13 @@
 
 .prompt-box-mode-btn.active:hover .prompt-box-mode-pill-indicator,
 .prompt-box-send-btn.active:hover:not(:disabled) {
-  --action-hover-fill: color-mix(in srgb, var(--action-hover-base, var(--composer-accent)) 96%, black);
+  --action-hover-fill: color-mix(in srgb, var(--composer-accent) 96%, black);
   background: var(--action-hover-fill);
 }
 
 .prompt-box-send-btn.active:hover:not(:disabled) {
   /* Grow the painted circle, not the button or its icon. */
-  box-shadow: var(--send-hover-glow, var(--composer-accent-shadow)), 0 0 0 var(--border-width) var(--action-hover-fill);
+  box-shadow: var(--composer-accent-shadow), 0 0 0 var(--border-width) var(--action-hover-fill);
   filter: none;
 }
 
@@ -520,18 +526,12 @@
 }
 
 .prompt-box-send-btn:disabled {
-  cursor: not-allowed;
-  opacity: 0.3;
+  cursor: default;
 }
 
-/* 发送按钮工作/打断状态 */
-.prompt-box-send-btn.working {
-  --action-hover-base: var(--status-danger);
-  --send-hover-glow: 0 0 8px rgba(239, 68, 68, 0.35);
-  opacity: 1 !important;
-  background: var(--composer-accent);
-  box-shadow: var(--composer-accent-working-shadow);
-  cursor: pointer;
+.prompt-box-send-btn:disabled:not(.active) {
+  cursor: not-allowed;
+  opacity: 0.3;
 }
 
 .prompt-box-stop-icon {

@@ -1,4 +1,5 @@
 import { jsonRequest } from './apiClient';
+import { createIntegrationSettings } from './integrationSettings';
 
 export interface AcpSettings {
   enabled: boolean;
@@ -25,12 +26,19 @@ export function addToT3() {
   return jsonRequest<T3SetupResult>('provider_auth', { version: 1, operation: 'add_to_t3' });
 }
 
-export function readAcpSettings(signal?: AbortSignal) {
+function readAcpSettings(signal?: AbortSignal) {
   return jsonRequest<AcpView>('provider_auth', { version: 1, operation: 'acp_settings' }, { signal });
 }
 
-export function changeAcpSettings(change: Partial<AcpSettings>) {
+function changeAcpSettings(change: Partial<AcpSettings>) {
   return jsonRequest<AcpView>('provider_auth', { version: 1, operation: 'configure_acp', change }, {
     revalidateReplay: (_, signal) => readAcpSettings(signal),
   });
 }
+
+export const acpSettings = createIntegrationSettings<AcpView, Partial<AcpSettings>>({
+  read: readAcpSettings,
+  write: changeAcpSettings,
+  preview: (view, patch) => ({ ...view, settings: { ...view.settings, ...patch } }),
+  poll: view => view.settings?.enabled,
+});

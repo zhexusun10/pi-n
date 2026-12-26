@@ -28,9 +28,9 @@ function visuallyEqual(left, right) {
 
 let server, defaultBrowser, rasterBrowser, origin;
 
-// With the completed thought folded, the fixture must fit as summaries but
-// overflow once the tool and thinking headers are visible.
-const OVERFLOW_TOGGLE_HEIGHT = 510;
+// Including the graph overview and composer, the fixture needs about 537px
+// as summaries and 705px as cards. Exercise the crossing, not two pinned views.
+const OVERFLOW_TOGGLE_HEIGHT = 618;
 
 before(async () => {
   server = await createServer({

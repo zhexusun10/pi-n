@@ -2,8 +2,9 @@ import { useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
 import { AlertCircle, Check, Copy } from 'lucide-react';
 import { motion, useReducedMotion } from 'motion/react';
 import { localizeError, t } from '../i18n';
-import { changeA2aAccess, readA2aSettings, type A2aView } from '../services/a2aSettings';
+import { a2aSettings, type A2aView } from '../services/a2aSettings';
 import { SettingsReveal } from './ui/SettingsReveal';
+import { useIntegrationSettings } from '../hooks/useIntegrationSettings';
 import { copyTextToClipboard } from '../services/externalLink';
 import { SettingsRefreshButton } from './ui/SettingsRefreshButton';
 
@@ -114,47 +115,16 @@ function Setup({ view, busy, disabled, onRefresh }: {
 }
 
 export function A2aSettings({ disabled, visible }: { disabled: boolean; visible: boolean }) {
-  const [view, setView] = useState<A2aView>();
-  const [error, setError] = useState('');
-  const [refresh, setRefresh] = useState(0);
-  const [reading, setReading] = useState(false);
-  const [saving, setSaving] = useState(false);
+  const { view, saving, reading, error, change, reload } = useIntegrationSettings(visible, a2aSettings);
   const id = useId();
   const enabled = view?.enabled === true;
   const locked = disabled || saving || reading || !view;
-
-  useEffect(() => {
-    if (!visible) return;
-    const controller = new AbortController();
-    setReading(true);
-    readA2aSettings(controller.signal).then(data => {
-      if (controller.signal.aborted) return;
-      setView(data);
-      setError('');
-    }, reason => {
-      if (!controller.signal.aborted) setError(String(reason));
-    }).finally(() => {
-      if (!controller.signal.aborted) setReading(false);
-    });
-    return () => controller.abort();
-  }, [visible, refresh]);
-
-  const change = async (next: boolean) => {
-    if (locked || !view) return;
-    setError('');
-    setSaving(true);
-    setView({ ...view, enabled: next });
-    try { setView(await changeA2aAccess(next)); }
-    catch (reason) { setView(view); setError(String(reason)); }
-    finally { setSaving(false); }
-  };
-  const reload = () => setRefresh(n => n + 1);
 
   return <div className="settings-group-surface a2a-settings" aria-busy={reading || saving}>
     <label className="settings-toggle-row">
       <span><strong>{t('启用 A2A 接入')}</strong></span>
       <input type="checkbox" aria-label={t('启用 A2A 接入')} aria-controls={id}
-        checked={enabled} disabled={locked} onChange={event => void change(event.target.checked)} />
+        checked={enabled} disabled={locked} onChange={event => void change({ enabled: event.target.checked })} />
     </label>
     <div id={id}>
       <SettingsReveal>{enabled && view &&

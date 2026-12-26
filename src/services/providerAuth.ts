@@ -46,7 +46,7 @@ export interface ProviderUsage {
   opus?: UsageWindow | null;
   extra?: { currency: string; used: number; limit: number | null } | null;
 }
-type UsageResponse = ProviderUsage | { cached: ProviderUsage; ageMs: number } |
+type UsageResponse = ProviderUsage | { cached: ProviderUsage; ageMs: number; revalidate?: boolean } |
   { retryAfterSeconds: number; cached?: ProviderUsage } | null;
 export interface ModelVisibility { hiddenModels: string[]; promptCacheKeys?: CacheKeyChange[] }
 export interface ModelVisibilityChange { model: string; hidden: boolean }
@@ -134,6 +134,7 @@ let cachedCatalog: ProviderCatalog | null = null;
 let inFlightCatalog: Promise<ProviderCatalog> | null = null;
 let catalogGeneration = 0;
 export const USAGE_HOVER_MS = 15_000;
+const USAGE_TURN_MIN_MS = 10_000;
 const USAGE_RETRY_MS = [5_000, 15_000, 30_000, 60_000, 120_000];
 const USAGE_WINDOWS = ["weekly", "fiveHour", "opus", "sonnet"] as const;
 type UsageRead = {
@@ -230,8 +231,12 @@ function nextReset(data?: ProviderUsage) {
 }
 
 export function usageDue(read: UsageRead, interval: number) {
+  // A turn can finish during a slow read. Use the final measurement time so
+  // its follow-up won't just hit the same shared snapshot. Zero is a warm
+  // start requesting immediate revalidation, not a turn completion.
+  const afterTurn = read.refreshAt === 0 ? 0 : Math.max(read.refreshAt, read.measuredAt + USAGE_TURN_MIN_MS);
   // During cooldown, wake to retire expired percentages but don't call the API.
-  return Math.min(nextReset(read.lastSuccess), read.retryAt || Math.min(read.measuredAt + interval, read.refreshAt));
+  return Math.min(nextReset(read.lastSuccess), read.retryAt || Math.min(read.measuredAt + interval, afterTurn));
 }
 
 function usageRead(provider: UsageProvider, interval = USAGE_HOVER_MS): UsageRead | null {
@@ -244,7 +249,7 @@ function usageRead(provider: UsageProvider, interval = USAGE_HOVER_MS): UsageRea
   }
   const operation = provider === "anthropic" ? "claude_usage" : "codex_usage";
   const expedited = cached && (cached.refreshAt <= now || cached.retryAt > 0);
-  const maxAgeMs = !cached ? USAGE_HOVER_MS : expedited ? 10_000 : interval;
+  const maxAgeMs = !cached ? USAGE_HOVER_MS : expedited ? USAGE_TURN_MIN_MS : interval;
   const read: UsageRead = {
     lastSuccess: currentUsage(cached?.lastSuccess, now),
     measuredAt: now, retryAt: 0, refreshAt: Infinity, pending: true, failures: 0,
@@ -259,7 +264,7 @@ function usageRead(provider: UsageProvider, interval = USAGE_HOVER_MS): UsageRea
         // The first read can paint a disk snapshot immediately. Its original
         // age, not the time this tab opened, controls the silent revalidation.
         read.measuredAt -= result.ageMs;
-        if (!cached && result.ageMs >= USAGE_HOVER_MS) read.refreshAt = 0;
+        if (!cached && (result.revalidate || result.ageMs >= USAGE_HOVER_MS)) read.refreshAt = 0;
         result = result.cached;
       }
       // Null means the login no longer applies, not a network failure.
@@ -313,7 +318,7 @@ export const providerAuth = {
     // Allow the provider to settle, coalesce bursts, and never postpone an
     // already scheduled refresh. Pending reads still own their Retry-After.
     const read = usageReads.get(provider);
-    if (read) read.refreshAt = Math.min(read.refreshAt, Math.max(Date.now() + 2_000, read.measuredAt + 10_000));
+    if (read) read.refreshAt = Math.min(read.refreshAt, Date.now() + 2_000);
   },
   getComposerCatalog: () => cachedCatalog ?? composerHint,
   subscribeCatalog: (listener: () => void) => {

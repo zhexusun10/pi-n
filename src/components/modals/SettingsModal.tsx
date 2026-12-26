@@ -266,7 +266,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = React.memo(({
   const [plannerWriteTools, setPlannerWriteTools] = useState(config.plannerWriteTools ?? true);
   const [maxParallelInput, setMaxParallelInput] = useState(() => String(normalizeMaxParallel(config.maxParallel)));
   const [maxFeedbackInput, setMaxFeedbackInput] = useState(() => String(normalizeMaxFeedback(config.maxFeedback)));
-  const [feedbackEnabled, setFeedbackEnabled] = useState(config.feedbackEnabled ?? false);
+  const [feedbackEnabled, setFeedbackEnabled] = useState(config.feedbackEnabled ?? true);
   // Display-only preference, but it follows the same contract as the other
   // toggles: staged here, committed only when the settings save is accepted.
   const [autoExpandCot, setAutoExpandCotDraft] = useState(() => autoExpandCotEnabled());
@@ -347,7 +347,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = React.memo(({
     setPlannerWriteTools(config.plannerWriteTools ?? true);
     setMaxParallelInput(String(normalizeMaxParallel(config.maxParallel)));
     setMaxFeedbackInput(String(normalizeMaxFeedback(config.maxFeedback)));
-    setFeedbackEnabled(config.feedbackEnabled ?? false);
+    setFeedbackEnabled(config.feedbackEnabled ?? true);
   }, [config]);
   const save = async () => {
     if (savingRef.current) return;
@@ -458,7 +458,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = React.memo(({
       setPlannerWriteTools(config.plannerWriteTools ?? true);
       setMaxParallelInput(String(normalizeMaxParallel(config.maxParallel)));
       setMaxFeedbackInput(String(normalizeMaxFeedback(config.maxFeedback)));
-      setFeedbackEnabled(config.feedbackEnabled ?? false);
+      setFeedbackEnabled(config.feedbackEnabled ?? true);
       setAutoExpandCotDraft(autoExpandCotEnabled());
       setHideCompileDraft(undefined);
       setExecutionOverviewDraft(executionOverviewPreference());

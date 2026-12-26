@@ -99,11 +99,6 @@ export const GraphWorkbench: React.FC<GraphWorkbenchProps> = React.memo(function
   }, [sourceState.events, sourceState.runId, sourceMessages, withdrawals]);
   const state = useMemo(() => events === sourceState.events ? sourceState : { ...sourceState, events }, [events, sourceState]);
   useMemo(() => { indexOriginalImagePathsFromEvents(state.events, state.runId); }, [state.events, state.runId]);
-  const messages: MessageActions = {
-    editingMessage: props.editingMessage, onEditMessage: props.onEditMessage, onCancelEditMessage: props.onCancelEditMessage,
-    editPrefillText: props.editPrefillText, onEditPrefillTextChange: props.onEditPrefillTextChange,
-    onSwitchMessageVersion: props.onSwitchMessageVersion, onEditMessageSubmit: props.onEditMessageSubmit, onSendMessage: props.onSendMessage,
-  };
   const cardsCollapsed = useCollapseCards();
   const showExecutionOverview = useExecutionOverview();
   const [compactingAttempts, setCompactingAttempts] = useState<Record<string, boolean>>({});
@@ -249,6 +244,21 @@ export const GraphWorkbench: React.FC<GraphWorkbenchProps> = React.memo(function
     : routeType === "serial"
       ? executionDestination(state, index.stopped, "task", serial.serialNode?.id, serial.serialExecution)
       : plannerDestination(state.runId, plannerQueue);
+  const onEditMessageSubmit = useMemo<MessageActions["onEditMessageSubmit"]>(() => {
+    const submit = props.onEditMessageSubmit;
+    if (!submit) return;
+    return async (...args) => {
+      const follow = viewport.prepareEditFollow();
+      const accepted = await submit(...args);
+      if (accepted !== false) follow();
+      return accepted;
+    };
+  }, [props.onEditMessageSubmit, viewport.prepareEditFollow]);
+  const messages: MessageActions = {
+    editingMessage: props.editingMessage, onEditMessage: props.onEditMessage, onCancelEditMessage: props.onCancelEditMessage,
+    editPrefillText: props.editPrefillText, onEditPrefillTextChange: props.onEditPrefillTextChange,
+    onSwitchMessageVersion: props.onSwitchMessageVersion, onEditMessageSubmit, onSendMessage: props.onSendMessage,
+  };
   const steer = useSteerPresentation({
     ...messages, state, index, withdrawals, locked,
     selected: nodeView ? selected : "", selectedMerger: nodeView ? selectedMerger : undefined,

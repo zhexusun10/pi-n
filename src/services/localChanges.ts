@@ -91,10 +91,12 @@ export function cachedLocalChanges(repository: string): Readonly<Pick<Entry, "pa
 
 /** A preview can close or become the active workspace while Git is fetching.
  * Share that work per checkout, but always display the caller's fresh local refs
- * when the upstream was already checked recently. */
+ * when the upstream was already checked recently. Undefined means that
+ * the subscriber must resample local refs, never publish the remote reply. */
 export async function fetchBranchUpstream(
   repository: string, local: GitBranchStatus, mode: "if-stale" | "force", onPending?: () => void,
-): Promise<GitBranchStatus | null> {
+  latestLocal?: () => GitBranchStatus | undefined,
+): Promise<GitBranchStatus | undefined> {
   const { branch, upstream } = local;
   if (!branch || !upstream) return local;
   const now = performance.now();
@@ -108,8 +110,15 @@ export async function fetchBranchUpstream(
 
   // Both new and shared fetches are pending; a fresh cache hit never is.
   onPending?.();
-  if (cached instanceof Promise) return cached;
+  const next = await (cached instanceof Promise ? cached : startFetch(repository, workspace, key, branch, upstream));
+  // Only the network operation is shared. Each subscriber may have observed
+  // a later commit, even on the same branch, before joining or while waiting.
+  const current = latestLocal?.() ?? local;
+  return next && next.branch === current.branch && next.upstream === current.upstream && next.commit === current.commit
+    ? next : undefined;
+}
 
+async function startFetch(repository: string, workspace: string, key: string, branch: string, upstream: string) {
   const controller = new AbortController();
   const signal = connectionApi.untilBackendChange(controller.signal);
   const task = repositoryApi.syncWorkspaceBranch(repository, branch, upstream, "fetch", signal);

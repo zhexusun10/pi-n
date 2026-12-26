@@ -4,7 +4,7 @@ import { registerFrontendAudit, deferred, waitFor } from "./fixtures/frontend-au
 
 const { fixture, ui } = registerFrontendAudit(import.meta.url);
 
-test("hovering Send and Stop keeps the icon steady without dimming it", { timeout: 30_000 }, async () => {
+test("Send and Stop share the same accent hover without moving or dimming the icon", { timeout: 30_000 }, async () => {
   const { context, page, errors } = await fixture("interruptPrompt");
   try {
     const snapshot = button => button.evaluate(async element => {
@@ -17,6 +17,7 @@ test("hovering Send and Stop keeps the icon steady without dimming it", { timeou
       const rgb = Array.from(pixel.getImageData(0, 0, 1, 1).data).slice(0, 3);
       return { bounds: [x, y, width, height], filter, rgb, boxShadow };
     });
+    const hovers = [];
     for (const state of ["Stop", "Send"]) {
       if (state === "Send") await page.locator("textarea").fill("Steer");
       const button = page.locator(`.prompt-box-send-btn${state === "Stop" ? ".working" : ".active:not(.working)"}`);
@@ -30,12 +31,13 @@ test("hovering Send and Stop keeps the icon steady without dimming it", { timeou
       const after = await snapshot(button);
       assert.deepEqual(after.bounds, before.bounds, `${state} icon must not move or resize`);
       assert.equal(after.filter, "none");
-      const base = state === "Stop" ? [239, 68, 68] : before.rgb;
-      assert.ok(after.rgb.every((channel, i) => channel < base[i] && channel >= 0.92 * base[i]),
-        `${state} should only slightly darken its ${state === "Stop" ? "warning red" : "accent"}`);
+      assert.ok(after.rgb.every((channel, i) => channel < before.rgb[i] && channel >= 0.92 * before.rgb[i]),
+        `${state} should only slightly darken the accent`);
+      hovers.push([after.rgb, after.boxShadow]);
       assert.match(after.boxShadow, /0px 0px 0px 0\.\d+px/, "only the painted circle grows, by less than a pixel on each side");
       await page.mouse.move(0, 0);
     }
+    assert.deepEqual(hovers[0], hovers[1], "switching to Stop must not introduce a warning fill or glow");
     assert.deepEqual(errors, []);
   } finally { await context.close(); }
 });
@@ -46,9 +48,16 @@ test("a pointer send does not flash the Stop control under the cursor", { timeou
     const input = page.locator(".pane-bottom-chat textarea");
     const send = page.locator(".pane-bottom-chat .prompt-box-send-btn");
     await input.fill("STEER AFTER POINTER SEND");
+    await send.evaluate(element => Promise.all(element.getAnimations().map(animation => animation.finished)));
+    const arrow = send.locator("span:has(.lucide-arrow-up)");
+    const direction = await arrow.evaluate(element => getComputedStyle(element).transform);
     await send.click();
     assert.equal(await send.evaluate(element => element.classList.contains("working")), false,
-      "the click keeps the send affordance briefly instead of repainting the same spot red");
+      "the click keeps the send affordance briefly");
+    assert.equal(await send.evaluate(element => getComputedStyle(element).opacity), "1",
+      "pointer grace must not flash the disabled button between Send and Stop");
+    assert.equal(await arrow.evaluate(element => getComputedStyle(element).transform), direction,
+      "the arrow keeps its direction until Stop replaces it");
     await page.waitForTimeout(700);
     assert.equal(await send.evaluate(element => element.classList.contains("working")), true,
       "the live Stop control appears after the pointer grace period");
@@ -174,7 +183,7 @@ test("a rejected send can be retried immediately during pointer grace", { timeou
   } finally { await context.close(); }
 });
 
-test("pending sends expose a localized busy label", { timeout: 30_000 }, async () => {
+test("pending sends keep the arrow still and expose a localized busy label", { timeout: 30_000 }, async () => {
   for (const [language, label] of [["en", "Sending…"], ["zh-CN", "正在发送…"]]) {
     const context = await ui.browser.newContext({ viewport: { width: 1280, height: 900 }, reducedMotion: "reduce" });
     await context.addInitScript(value => localStorage.setItem("pi_n_language_v1", value), language);
@@ -185,11 +194,16 @@ test("pending sends expose a localized busy label", { timeout: 30_000 }, async (
       await page.waitForFunction(() => !!window.audit?.setValue);
       await page.evaluate(() => { window.audit.deferSubmit = true; });
       const input = page.locator("textarea");
-      await input.fill("Pending"); await input.press("Enter");
+      await input.fill("Pending");
+      const arrow = page.locator(".prompt-box-send-btn > span:has(.lucide-arrow-up)");
+      const direction = await arrow.evaluate(element => getComputedStyle(element).transform);
+      await input.press("Enter");
       const sending = page.getByRole("button", { name: label, exact: true });
       await sending.waitFor();
       assert.equal(await sending.isDisabled(), true);
       assert.equal(await sending.getAttribute("aria-busy"), "true");
+      assert.equal(await sending.locator(".prompt-box-spin").count(), 0);
+      assert.equal(await arrow.evaluate(element => getComputedStyle(element).transform), direction);
       await page.evaluate(() => window.audit.resolve(false));
       assert.deepEqual(errors, []);
     } finally { await context.close(); }
@@ -522,6 +536,8 @@ for (const name of ["prompt"]) {
       await page.evaluate(() => window.audit.reject(new Error("Send failed")));
       await page.waitForFunction(() => !document.querySelector("textarea").disabled);
       assert.equal(await input.inputValue(), draft, "a thrown failure restores the exact, untrimmed draft");
+      assert.equal(await page.getByRole("alert").innerText(), "Send failed");
+      assert.equal(await page.locator('.prompt-box-container [role="alert"]').count(), 0);
       await input.press("Enter");
       await page.waitForFunction(() => window.audit.submissions === 2);
       assert.equal(await input.inputValue(), "");

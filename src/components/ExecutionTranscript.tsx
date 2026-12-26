@@ -14,8 +14,8 @@ import { transcriptRetry } from "../services/transcriptRetry";
 import { liveOutputDelay, startVisibilityPolling } from "../services/visibilityPolling";
 import { isRuntimeEventsConnected, notifyExecutionSettled, RUNTIME_EVENTS_OUTPUT_WATCHDOG_MS, subscribeExecutionOutput, subscribeRuntimeEventsStatus } from "../services/runtimeEvents";
 import { cacheTranscriptWindow, executionTranscriptCache, executionTranscriptKey, transcriptFromCache } from "../services/transcriptCache";
-import { appendTranscriptPage, coversTranscriptWindow, normalizeTranscriptProjection, prependTranscriptPage, renderTranscriptWindow, retainTranscriptCoverage, targetTranscriptProjection, validateTranscriptPrepend, windowFromPage, type TranscriptProjectionMode, type TranscriptWindow } from "../services/transcriptWindow";
-import { isTranscriptPinned, markTranscriptPrepend, markTranscriptPrependIfReading, olderPageFits, onTranscriptScroll, TRANSCRIPT_SCROLL_ADJUSTED_EVENT, transcriptScrollParent } from "../services/transcriptScroll";
+import { appendTranscriptPage, coversTranscriptWindow, normalizeTranscriptProjection, prependTranscriptWindow, renderTranscriptWindow, retainTranscriptCoverage, targetTranscriptProjection, validateTranscriptPrepend, windowFromPage, type TranscriptProjectionMode, type TranscriptWindow } from "../services/transcriptWindow";
+import { isTranscriptPinned, markTranscriptPrepend, markTranscriptPrependIfReading, olderPageFits, TRANSCRIPT_SCROLL_ADJUSTED_EVENT, transcriptScrollParent } from "../services/transcriptScroll";
 import { INITIAL_TRANSCRIPT_BYTES, OLDER_TRANSCRIPT_BYTES, SUMMARY_INITIAL_TRANSCRIPT_BYTES, SUMMARY_OLDER_TRANSCRIPT_BYTES, transcriptAutoFillBudget, TRANSCRIPT_REVEAL_FALLBACK_MS } from "../services/transcriptPaging";
 import { observeElementResize } from "../services/sharedResizeObserver";
 import { utf8Bytes } from "../lib/BoundedLruCache";
@@ -151,7 +151,7 @@ function ViewportExecutionHistory(props: Props) {
     if (typeof IntersectionObserver === "undefined") { setActivated(true); return; }
     const observer = new IntersectionObserver(entries => {
       if (entries.some(entry => entry.isIntersecting)) setActivated(true);
-    }, { root: transcriptScrollParent(element), rootMargin: "600px 0px 0px 0px" });
+    }, { root: transcriptScrollParent(element), rootMargin: "1200px 0px 0px 0px" });
     observer.observe(element);
     return () => observer.disconnect();
   }, [active, activated, props.foregroundReady]);
@@ -292,52 +292,34 @@ function ExecutionHistory({
     setWindow(next);
   }, [fullCacheKey]);
 
-  // A page the reader has not scrolled to yet: it stays out of the layout until
-  // its insertion point reaches the viewport top, so extending the history never
-  // compensates the scroll position under an active gesture.
-  const pendingOlder = useRef<Awaited<ReturnType<typeof transcriptApi.getExecutionOutput>> | null>(null);
+  const pendingOlder = useRef<TranscriptWindow | null>(null);
   const [holdingOlder, setHoldingOlder] = useState(false);
-  const commitPendingOlder = useStableCallback((fromScroll = false) => {
-    const page = pendingOlder.current;
-    if (!page || lifetime.current?.aborted || !olderPageFits(wrapperRef.current)) return false;
+  const commitPendingOlder = useStableCallback(() => {
+    const older = pendingOlder.current;
+    if (!older || lifetime.current?.aborted) return;
     pendingOlder.current = null;
+    setHoldingOlder(false);
     const latest = windowRef.current;
-    if (!latest || normalizeTranscriptProjection(latest) !== normalizeTranscriptProjection(page) || latest.start !== page.nextOffset) {
-      setHoldingOlder(false);
-      return true;
-    }
+    if (!latest || normalizeTranscriptProjection(latest) !== normalizeTranscriptProjection(older) || latest.start !== older.end) return;
     try {
       markTranscriptPrependIfReading(wrapperRef.current);
       // A simultaneous forward response may have extended end; never replace it.
-      const next = prependTranscriptPage(latest, page);
-      if (fromScroll) {
-        try { flushSync(() => { publish(next); setHoldingOlder(false); }); }
-        catch { publish(next); setHoldingOlder(false); }
-      } else {
-        publish(next);
-        setHoldingOlder(false);
-      }
-    } catch (caught) { failedOlder.current = true; setError(String(caught)); setHoldingOlder(false); }
-    return true;
+      publish(prependTranscriptWindow(latest, older));
+    } catch (caught) { failedOlder.current = true; setError(String(caught)); }
   });
-  useEffect(() => {
-    if (!holdingOlder) return;
-    if (commitPendingOlder(false)) { setHoldingOlder(false); return; }
-    return onTranscriptScroll(wrapperRef.current, () => { if (commitPendingOlder(true)) setHoldingOlder(false); });
-  }, [holdingOlder, commitPendingOlder]);
 
   const loadOlder = useStableCallback(async (preserveReading: boolean = true, readerRequested: boolean = preserveReading) => {
     const before = windowRef.current;
     const signal = lifetime.current;
     if (!signal || signal.aborted) return;
     if (olderBusy.current) {
-      if (preserveReading) {
+      if (readerRequested) {
         setShowOlderLoading(true);
         markTranscriptPrepend(wrapperRef.current);
       }
       return;
     }
-    if (pendingOlder.current) { if (commitPendingOlder()) setHoldingOlder(false); return; }
+    if (pendingOlder.current) return;
     if (!before || before.start === 0) return;
     const beforeProj = normalizeTranscriptProjection(before);
     const olderLimit = beforeProj === "summary" ? SUMMARY_OLDER_TRANSCRIPT_BYTES : OLDER_TRANSCRIPT_BYTES;
@@ -346,7 +328,7 @@ function ExecutionHistory({
     if (scroller && !reservation) return;
     let receivedBytes = 0;
     olderBusy.current = true; failedOlder.current = false;
-    setLoadingOlder(true); setShowOlderLoading(preserveReading); setError("");
+    setLoadingOlder(true); setShowOlderLoading(readerRequested); setError("");
     if (preserveReading) markTranscriptPrepend(wrapperRef.current);
     try {
       const page = await transcriptApi.getExecutionOutput(runId, execution.id, {
@@ -358,18 +340,14 @@ function ExecutionHistory({
       if (!currentAfterAwait || normalizeTranscriptProjection(currentAfterAwait) !== beforeProj || currentAfterAwait.start !== before.start) return;
       const older = validateTranscriptPrepend(currentAfterAwait, page);
       receivedBytes = normalizeTranscriptProjection(older) ? utf8Bytes(older.text) : (older.end - older.start);
-      // Older bytes extend the history above the reader. Keep them out of the
-      // layout until the reader reaches that point, so the page lands where
-      // they scrolled to instead of compensating the scroll position under
-      // their gesture.
       if (preserveReading && !olderPageFits(wrapperRef.current)) {
-        pendingOlder.current = page;
+        pendingOlder.current = older;
         setHoldingOlder(true);
         return;
       }
       if (announcedRef.current) markTranscriptPrependIfReading(wrapperRef.current);
       // A simultaneous forward response may have extended end; never replace it.
-      const next = prependTranscriptPage(currentAfterAwait, page);
+      const next = prependTranscriptWindow(currentAfterAwait, older);
       publish(next);
     } catch (caught) { if (!signal.aborted) { failedOlder.current = true; setError(String(caught)); } }
     finally {
@@ -730,7 +708,7 @@ function ExecutionHistory({
       steerOffsetsAuthoritative={window?.steerOffsetsAuthoritative}
       onEditUser={!inherited && onEditUser ? handleEditUser : undefined}
       onInlineUserTurnsChange={inherited ? undefined : notifyInlineUserTurns}
-      onReachTop={window?.start && !error ? () => { void loadOlder(); } : undefined}
+      onReachTop={window?.start && !error && !holdingOlder ? () => { void loadOlder(); } : undefined}
       onUserResize={onUserResize}
       onCompactingChange={onCompactingChange ? notifyCompacting : undefined}
       emptyText={execution.status === "running" || execution.status === "paused" ? "" : t("该节点没有产生日志输出")} />

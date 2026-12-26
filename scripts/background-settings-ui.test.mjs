@@ -418,7 +418,7 @@ test("Codex quota refreshes on the active and idle clocks, on completion and on 
   } finally { poll.resolve(); await context.close(); }
 });
 
-test("Harness defaults keep Feedback opt-in and saved choices survive reload", { timeout: 90_000 }, async () => {
+test("Harness defaults enable Feedback and saved choices survive reload", { timeout: 90_000 }, async () => {
   const context = await browser.newContext({ viewport: { width: 1280, height: 900 }, locale: "en-US", reducedMotion: "reduce" });
   let savedConfig = { ...config, maxParallel: 0, maxFeedback: 0, isolateParallelNodes: false, strictWorkspaceIsolation: true };
   delete savedConfig.autoApprove;
@@ -464,9 +464,9 @@ test("Harness defaults keep Feedback opt-in and saved choices survive reload", {
     assert.equal(await checkbox("Isolate parallel node workspaces").count(), 0);
     assert.equal(await checkbox("Strict workspace isolation").count(), 0);
     assert.equal(await uiCard.getByRole("checkbox", { name: "Hide Auto mode", exact: true }).count(), 0);
-    assert.equal(await feedback.isChecked(), false, "Feedback is opt-in when absent from saved settings");
+    assert.equal(await feedback.isChecked(), true, "Feedback defaults on when absent from saved settings");
     assert.equal(await harnessCard.getByText("Maximum number of automatic rework cycles Feedback can trigger per run (2–40, default 4).", { exact: true }).isVisible(), true);
-    assert.equal(await maxFeedbackInput.isDisabled(), true);
+    assert.equal(await maxFeedbackInput.isEnabled(), true);
     assert.equal(await maxParallelInput.inputValue(), "20", "legacy maxParallel=0 defaults to 20");
     assert.equal(await maxParallelInput.getAttribute("min"), "2");
     assert.equal(await maxParallelInput.getAttribute("max"), "40");
@@ -481,13 +481,11 @@ test("Harness defaults keep Feedback opt-in and saved choices survive reload", {
     }
     assert.equal(saves[0].maxParallel, 20);
     assert.equal(saves[0].maxFeedback, 4);
-    assert.equal(saves[0].feedbackEnabled, false);
+    assert.equal(saves[0].feedbackEnabled, true);
     assert.ok(!("isolateParallelNodes" in saves[0]) && !("strictWorkspaceIsolation" in saves[0]));
 
     await openSettings(page);
     for (const label of defaultOnHarnessLabels) await checkbox(label).uncheck();
-    await feedback.check();
-    assert.equal(await maxFeedbackInput.isEnabled(), true);
     await maxParallelInput.fill("1");
     await maxParallelInput.blur();
     assert.equal(await maxParallelInput.inputValue(), "2", "values below 2 clamp to minimum 2");
@@ -502,6 +500,8 @@ test("Harness defaults keep Feedback opt-in and saved choices survive reload", {
     await maxFeedbackInput.blur();
     assert.equal(await maxFeedbackInput.inputValue(), "40", "feedback budget above 40 clamps to maximum 40");
     await maxFeedbackInput.fill("16");
+    await feedback.uncheck();
+    assert.equal(await maxFeedbackInput.isDisabled(), true);
     await page.locator(".save-config-btn").click();
     await page.locator(".settings-modal").waitFor({ state: "detached" });
     for (const key of ["autoApprove", "postTaskReview", "plannerWriteTools"]) {
@@ -509,14 +509,14 @@ test("Harness defaults keep Feedback opt-in and saved choices survive reload", {
     }
     assert.equal(saves[1].maxParallel, 24);
     assert.equal(saves[1].maxFeedback, 16);
-    assert.equal(saves[1].feedbackEnabled, true);
+    assert.equal(saves[1].feedbackEnabled, false);
     assert.ok(!("isolateParallelNodes" in saves[1]) && !("strictWorkspaceIsolation" in saves[1]));
     await page.reload({ waitUntil: "domcontentloaded" });
     await modes.filter({ hasText: "Compile" }).waitFor();
     await openSettings(page);
     for (const label of defaultOnHarnessLabels) assert.equal(await checkbox(label).isChecked(), false, label);
-    assert.equal(await feedback.isChecked(), true);
-    assert.equal(await maxFeedbackInput.isEnabled(), true);
+    assert.equal(await feedback.isChecked(), false);
+    assert.equal(await maxFeedbackInput.isDisabled(), true);
     assert.equal(await maxParallelInput.inputValue(), "24");
     assert.equal(await maxFeedbackInput.inputValue(), "16");
     assert.deepEqual(errors, []);

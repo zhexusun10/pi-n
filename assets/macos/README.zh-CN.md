@@ -87,7 +87,7 @@
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="readme-codex-usage-zh-dark.webp">
-    <img src="readme-codex-usage-zh.webp" width="380" alt="Codex 额度卡片：5 小时额度剩余 62%，每周额度剩余 80%，下方分别列出重置时间。">
+    <img src="readme-codex-usage-zh.webp" width="380" alt="侧栏底部并排显示 Claude 和 Codex 额度环。悬停在 Codex 上，卡片显示 5 小时额度剩余 62%、每周额度剩余 80% 及各自的重置时间。">
   </picture>
 </p>
 

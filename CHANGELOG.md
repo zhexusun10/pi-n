@@ -15,6 +15,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Clicking an image to enlarge it no longer highlights the Close button. Press Tab to focus it.
+- The send arrow stays still during uploads and message submission instead of switching to a spinner. The composer no longer dims or flashes red as Send changes to Stop. Send and upload errors appear in the app’s error banner instead of inside the composer.
+- Resending an edited message keeps the session details bar above the composer, just like a new send. Scrolling while the edit is pending keeps your reading position.
+- Scrolling up through long conversations now fetches earlier messages farther ahead and joins them before you reach the top, reducing pauses and loading indicators.
+- Scrolling back through a conversation keeps earlier replies in place when tool and reasoning cards appear or update below them.
+- Quota checks after a turn no longer reuse a slow poll’s stale reading. When one limit resets, reopening the app during a provider cooldown still shows other valid limits.
 - Conversations no longer flicker under the sidebar’s bottom fade when switching between light and dark modes.
 - **Model configuration** and **Manage visible models** now show newer versions first within each model family, even when names include suffixes like “Astra” or “(Global)”.
 - The API credential removal confirmation now covers the full window. Clicking outside Settings dismisses only the confirmation.
@@ -22,6 +28,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - ACP and A2A acceptance tests now clean up Linux sandbox masks after private Compile runs without weakening isolation during execution.
 - Desktop packaging tests now use production staging and verify that the private Graph runtime can load A2A. Direct startup tests check that Web Search activates alongside Bash.
 - Double-clicking the sidebar divider to restore its default width now tolerates slight pointer movement. The center grip is also easier to hit.
+- Restoring an extension’s original tool list now revokes temporary grants, including write access. A2A respects explicit tool restrictions and checks task and context IDs in ordinary replies as well as streams.
+- Reopening Settings during an ACP or A2A save keeps the latest selection until all queued changes finish.
+- Shared graph connectors no longer merge with unrelated straight dependencies.
+- Standalone conversation views keep the last reply clear of the composer.
+- Reopening an inactive workspace preview no longer lets a late fetch overwrite a newer commit. Fetches have a 15-second budget and no longer hold the source lock or replace `FETCH_HEAD`; Pull still locks the worktree.
+- Claude and Codex quota checks honor `Retry-After` during temporary provider outages, not just rate limits.
 - A2A respects Agent Card interface order without forwarding credentials to another origin, preserves empty task pages, and reports incomplete streams and mismatched contexts, including single-message replies. The listener validates both Protobuf and JSON field names before starting a turn. Direct can still call configured agents when both Code Mode and MCP are disabled.
 - A2A Compile reports failed write-back without disclosing local diagnostics. After fixing the cause, send `/retry-publication` as one text part in the same context to deliver saved results and resume review.
 - Hovering over the active workspace refreshes its local branch and commit even while an earlier fetch is pending. A late response cannot replace a newer checkout.
@@ -43,6 +55,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- In windowed macOS, the first message starts 14px below the titlebar and the sidebar logo stays at 20px. In macOS fullscreen, on Windows and in browsers, both start 24px from the top of the content area.
+- Execution graphs use rounded connectors and shared paths for matching dependencies. Straight runs take less vertical space than wide branches. Node cards keep their width and four-line preview at a 1.4:1 base aspect ratio.
+- Softened borders and dividers in dark mode, including the outline of blue user messages.
+- Feedback is now on by default in Compile mode. Saved opt-outs and existing Runs keep their settings.
 - Stacked images in Markdown now show only the previous, next and expand icons, without circular backgrounds.
 - Outline icons are slightly larger and bolder without changing button sizes or spacing. Send arrows and sidebar quota rings match the 1.4px stroke without scaling up. The Workspace and Conversation headings are now one pixel smaller than the sidebar entries at standard widths.
 - The standard composer now uses an 11px Stop icon with the same 1.4px stroke as Send. The plus button’s 30px hover background matches the Send button.
@@ -54,7 +70,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Bash and Code Mode now share session-owned background job admission and cleanup without relying on the timeout plugin's job controller. Bash keeps its native execution settings, and moving a command to the background no longer relies on parsing log notices from its output.
 - Web Search now enables Keenable’s free public endpoint by default when no dedicated retrieval key is available. Existing opt-outs are preserved. Queries and URLs sent there may be public; turn it off in **Settings → Extensions → pi-better-web-search → Configure → Keenable**.
 - Reduced the default sidebar width by 5% at all window sizes.
-- Refreshed the English and Chinese README galleries for macOS and Windows in light and dark themes. Workbench screenshots show the Codex Pro weekly quota ring with its diamond and a narrower File changes pane. Only the Codex hover close-up shows both five-hour and weekly quotas.
+- Refreshed the English and Chinese README galleries for macOS and Windows in light and dark themes to show the new spacing above the sidebar logo and first message. The context comparison shows the previously published readings in the current UI. Workbench screenshots show the Codex Pro weekly quota ring with its diamond and a narrower File changes pane. Dark screenshots reflect the softer borders and dividers. The quota close-up keeps the Claude ring visible beside the hovered Codex ring in both themes.
 - Model settings group Node and Planner together, show provider names and the model inherited by Planner, and report the visible model count next to the visibility controls.
 - Settings shows a compact, searchable Provider list and a brief confirmation after sign-in or re-authorization. Open Provider sections collapse after 2 seconds unless you start another action.
 - Hovering over a workspace card refreshes its Git branch and commit immediately and checks the upstream without pulling. While fetching, only the ahead/behind counts are replaced with a skeleton; branch details stay visible. Previews and workspace switches share a five-minute fetch window per branch and upstream, even after the local changes page is evicted.

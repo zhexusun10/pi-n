@@ -65,12 +65,21 @@ export function piNestedTools(session: AgentSession) {
 
 export type PiNestedTools = ReturnType<typeof piNestedTools>;
 
-export function interceptLoadout(session: AgentSession, project: (options: LoadoutOptions) => void) {
+export interface LoadoutHooks {
+  project(options: LoadoutOptions): void;
+  applied(base: Partial<Pick<LoadoutOptions, 'selectedTools' | 'hiddenTools'>>, options: LoadoutOptions): void;
+}
+
+export function interceptLoadout(session: AgentSession, hooks: LoadoutHooks) {
   const prepare = session['_preparePromptAndToolLoadout'];
   if (typeof prepare !== 'function') throw new Error('Unsupported Pi Code Mode loadout boundary');
+  const context = session.extensionRunner.createCommandContext();
   const intercept: typeof prepare = (options, ...rest) => {
-    project(options);
-    return prepare.call(session, options, ...rest);
+    hooks.project(options);
+    const update = prepare.call(session, options, ...rest);
+    // The command context returns this runner's live base, not the per-run copy.
+    hooks.applied(context.getSystemPromptOptions(), options);
+    return update;
   };
   session['_preparePromptAndToolLoadout'] = intercept;
   return () => {

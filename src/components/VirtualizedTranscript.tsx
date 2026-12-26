@@ -6,7 +6,7 @@ import type { LegacyPlannerReceipts } from "../services/plannerText";
 import { plannerUserTurnKey } from "../services/plannerUserTurns";
 import { distanceFromBottom, type TranscriptRestoreAnchor } from "../services/conversationScroll";
 import type { ThinkingTagState } from "../services/thinkingTranscript";
-import { isTranscriptPinned, notifyTranscriptFinalOutput, observeScrollGestures, transcriptScrollParent } from "../services/transcriptScroll";
+import { isTranscriptPinned, notifyTranscriptFinalOutput, observeScrollGestures, olderInsertionDistance, transcriptScrollParent } from "../services/transcriptScroll";
 import { parsePrependedTranscriptChunk, parseTranscriptChunkLines, type ParseTranscriptChunkState, type TranscriptParseOptions } from "../services/transcriptParser";
 import { freshSegmentState, splitPlanningSegments, type PlanningSegment, type SegmentParseState } from "../services/planningSegments";
 import type { NoticeTrackerState } from "../services/transcriptNotices";
@@ -23,7 +23,7 @@ import type { CardsTransitionPhase } from "./ActivitySummaryRow";
 import { markCardsPresented } from "../services/cardAnimations";
 import { TranscriptCatchUp } from "../hooks/useTranscriptCatchUp";
 import { useTranscriptCardExpansion } from "../hooks/useTranscriptCardExpansion";
-import { TRANSCRIPT_VIEWPORT_BUFFER } from "../services/transcriptPaging";
+import { transcriptRequestDistance } from "../services/transcriptPaging";
 import { observeElementResize } from "../services/sharedResizeObserver";
 import { inlineSteerRows, type InlineSteerAttachment, type LiveSteerMarker } from "../lib/pendingSteers";
 import {
@@ -84,7 +84,9 @@ interface VirtualizedTranscriptProps {
   onRestoreScroll?: (scrollTop: number | null) => void;
   onDeferredReveal?: () => void;
   onEditUser?: EditTranscriptUser;
-  /** Called when the user reaches the top of a shared history scroller. */
+  /** A partially loaded revision may start well below the first loaded row. */
+  olderSource?: string;
+  /** Called when the user approaches the missing page in a shared scroller. */
   onReachTop?: () => void;
   /** Reports whether the parsed stream sits inside a compaction (a
    * compaction_start seen without its matching compaction_end), so
@@ -218,6 +220,7 @@ export const VirtualizedTranscript: React.FC<VirtualizedTranscriptProps> = React
   onRestoreScroll,
   onDeferredReveal,
   onEditUser,
+  olderSource,
   onReachTop,
   onCompactingChange,
   onInlineUserTurnsChange,
@@ -949,14 +952,16 @@ export const VirtualizedTranscript: React.FC<VirtualizedTranscriptProps> = React
     // the newest output would lock the conversation out of following a
     // streaming turn. A reader's own wheel/touch/key gesture clears these
     // before the resulting scroll event reaches this listener.
-    const relativeTop = getTranscriptRelativeScroll() + nextScrollTop - scrollParent.scrollTop;
-    const threshold = Math.max(480, scrollParent.clientHeight * TRANSCRIPT_VIEWPORT_BUFFER);
+    const currentTop = olderSource && containerRef.current
+      ? olderInsertionDistance(containerRef.current, scrollParent, olderSource) : getTranscriptRelativeScroll();
+    const relativeTop = currentTop + nextScrollTop - scrollParent.scrollTop;
+    const threshold = transcriptRequestDistance(scrollParent.clientHeight);
     const nearTranscriptTop = relativeTop >= -threshold && relativeTop <= threshold;
     const owner = containerRef.current?.closest("[data-execution-id]");
     const firstExecution = scrollParent.querySelector("[data-execution-id]");
     const nearPaneTop = !inline && owner && owner === firstExecution && nextScrollTop <= 160;
     if (nearTranscriptTop || nearPaneTop) onReachTop();
-  }, [getTranscriptRelativeScroll, inline, onReachTop]);
+  }, [getTranscriptRelativeScroll, inline, olderSource, onReachTop]);
 
   const syncScrollState = useCallback(() => {
     const scrollParent = getScrollParent(containerRef.current) || containerRef.current;

@@ -144,7 +144,6 @@
   --composer-accent-subtle: var(--brand-subtle);
   --composer-accent-border: var(--brand-border);
   --composer-accent-shadow: 0 0 8px rgb(var(--shadow-rgb) / 0.35);
-  --composer-accent-working-shadow: var(--composer-accent-shadow);
   --composer-pill-shadow: 0 1px 3px rgb(var(--shadow-rgb) / 0.35);
   --composer-drag-shadow: 0 0 0 2px var(--brand-border), 0 0 24px rgb(var(--shadow-rgb) / 0.15);
   --composer-banner-border: rgba(59, 130, 246, 0.25);
@@ -191,7 +190,6 @@
   --composer-accent-subtle: var(--brand-subtle);
   --composer-accent-border: var(--brand-border);
   --composer-accent-shadow: 0 0 8px rgb(var(--shadow-rgb) / 0.3);
-  --composer-accent-working-shadow: var(--composer-accent-shadow);
   --composer-pill-shadow: 0 1px 3px rgb(var(--shadow-rgb) / 0.25);
   --composer-drag-shadow: 0 0 0 2px rgb(var(--black-accent-rgb) / 0.16), 0 0 24px rgb(var(--shadow-rgb) / 0.1);
   --composer-banner-border: rgb(var(--black-accent-rgb) / 0.18);
@@ -239,9 +237,9 @@
   --bg-canvas: #1C1C1E;
   --bg-surface: #232326;
   --bg-surface-hover: #323236;
-  --border-subtle: #313135;
-  --border-default: #3D3D42;
-  --border-hover: #59595F;
+  --border-subtle: #2E2E32;
+  --border-default: #38383D;
+  --border-hover: #515157;
   --neutral-ink-rgb: 226 226 230;
   --text-secondary: #B6B6BE;
   --text-tertiary: #A2A2AB;
@@ -276,6 +274,7 @@
   --composer-hover-bg: var(--bg-surface-hover);
   --composer-banner-border: var(--brand-border);
   --user-bubble-text: var(--text-primary);
+  --user-bubble-border: #324563;
   --running-card-rgb: var(--blue-accent-rgb);
   --running-status-color: var(--brand-default);
 
@@ -306,6 +305,7 @@
 }
 
 :root.dark[data-accent-color="black"] {
+  --user-bubble-border: #3D3D42;
   --brand-subtle: var(--black-accent-card-bg);
   --brand-border: var(--border-hover);
   --brand-tint: rgb(var(--black-accent-rgb) / 10%);

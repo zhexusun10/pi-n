@@ -85,6 +85,52 @@ test('quota cache shares reads, restores only the same grant and rejects expired
   assert.equal(existsSync(path), false);
 });
 
+test('quota cache keeps an unexpired week across a five-hour reset, restart and cooldown', async t => {
+  const { credentials, adapter, create, advance } = setup(t);
+  await credentials.modify('anthropic', async () => ({
+    type: 'oauth', access: 'test-access', refresh: 'test-refresh', expires: Date.now() + 3600_000,
+  }));
+  const api = t.mock.method(globalThis, 'fetch', async () => Response.json({
+    five_hour: { utilization: 98, resets_at: new Date(Date.now() + 3_000).toISOString() },
+    seven_day: { utilization: 20, resets_at: new Date(Date.now() + 90_000).toISOString() },
+  }));
+  const request = { version: 1, operation: 'claude_usage', cacheFirst: true };
+  const first = await adapter.dispatch(request);
+  advance(4);
+  const restarted = create();
+  t.after(() => restarted.close());
+  api.mock.mockImplementationOnce(async () => new Response(null, { status: 429, headers: { 'Retry-After': '120' } }));
+  const valid = { ...first, fiveHour: null };
+  assert.deepEqual(await restarted.dispatch(request), { cached: valid, ageMs: 4_000, revalidate: true });
+  assert.equal(api.mock.callCount(), 1);
+  assert.equal((await restarted.dispatch({ ...request, cacheFirst: false })).retryAfterSeconds, 120);
+  assert.deepEqual((await restarted.dispatch(request)).cached, valid);
+  advance(90);
+  assert.equal((await restarted.dispatch(request)).cached, undefined);
+  assert.equal(api.mock.callCount(), 2, 'retiring the week cannot bypass the provider cooldown');
+});
+
+test('a service outage enforces Retry-After across windows for both delay and date headers', async t => {
+  const { credentials, adapter, advance } = setup(t);
+  await credentials.modify('anthropic', async () => ({
+    type: 'oauth', access: 'fixture-access', refresh: 'unused', expires: Date.now() + 3600_000,
+  }));
+  const read = () => adapter.dispatch({ version: 1, operation: 'claude_usage' });
+  const fetch = t.mock.method(globalThis, 'fetch', async () => Response.json({ seven_day: { utilization: 20 } }));
+  for (const date of [false, true]) {
+    const retry = date ? new Date(Date.now() + 120_000).toUTCString() : '120';
+    fetch.mock.mockImplementationOnce(async () => new Response(null, { status: 503, headers: { 'Retry-After': retry } }));
+    const before = fetch.mock.callCount();
+    assert.equal((await read()).retryAfterSeconds, 120);
+    advance(6);
+    assert.equal((await read()).retryAfterSeconds, 114);
+    assert.equal(fetch.mock.callCount(), before + 1);
+    advance(114);
+    assert.equal((await read()).weekly.remaining, 80);
+    advance(16);
+  }
+});
+
 test('Claude quota projects percent remaining and ISO resets separately from extra spend', () => {
   const reset = '2026-12-30T12:00:00.987654+00:00';
   assert.deepEqual(claudeUsageSnapshot({

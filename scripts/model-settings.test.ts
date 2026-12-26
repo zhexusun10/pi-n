@@ -418,7 +418,7 @@ test('only required pi-trim is locked; bundled continuity and user extensions re
   } finally { await vite.close(); }
 });
 
-test('Harness settings preserve defaults and explicit selections, with feedback opt-in', async () => {
+test('Harness settings enable Feedback by default and preserve explicit selections', async () => {
   assert.equal(defaultConfig.autoApprove, true);
   assert.equal(defaultConfig.postTaskReview, true);
   assert.equal(defaultConfig.plannerWriteTools, true);
@@ -426,7 +426,7 @@ test('Harness settings preserve defaults and explicit selections, with feedback 
   assert.ok(!("strictWorkspaceIsolation" in defaultConfig));
   assert.equal(defaultConfig.maxParallel, 20);
   assert.equal(defaultConfig.maxFeedback, 4);
-  assert.equal(defaultConfig.feedbackEnabled, false);
+  assert.equal(defaultConfig.feedbackEnabled, true);
   assert.equal(normalizeMaxParallel(0), 20);
   assert.equal(normalizeMaxParallel(1), 2);
   assert.equal(normalizeMaxParallel(2), 2);
@@ -473,9 +473,9 @@ test('Harness settings preserve defaults and explicit selections, with feedback 
       assert.match(checkbox(legacy as Config, label), /checked=""/, `${label} defaults on when absent`);
       assert.doesNotMatch(checkbox({ ...defaultConfig, [key]: false }, label), /checked=""/, `${label} preserves opt-outs`);
     }
-    assert.doesNotMatch(checkbox(defaultConfig, '启用 Feedback'), /checked=""/);
-    assert.doesNotMatch(checkbox({ ...defaultConfig, feedbackEnabled: undefined }, '启用 Feedback'), /checked=""/);
-    assert.match(checkbox({ ...defaultConfig, feedbackEnabled: true }, '启用 Feedback'), /checked=""/);
+    assert.match(checkbox(defaultConfig, '启用 Feedback'), /checked=""/);
+    assert.match(checkbox({ ...defaultConfig, feedbackEnabled: undefined }, '启用 Feedback'), /checked=""/);
+    assert.doesNotMatch(checkbox({ ...defaultConfig, feedbackEnabled: false }, '启用 Feedback'), /checked=""/);
     // Approval and review remain independent.
     assert.doesNotMatch(checkbox({ ...defaultConfig, autoApprove: true, postTaskReview: false }, '任务后 Planner 复盘'), /checked=""/);
     assert.match(checkbox({ ...defaultConfig, autoApprove: false, postTaskReview: true }, '任务后 Planner 复盘'), /checked=""/);
@@ -534,8 +534,8 @@ test('Harness settings preserve defaults and explicit selections, with feedback 
     assert.match(defaultFeedbackInput, /min="2"/);
     assert.match(defaultFeedbackInput, /max="40"/);
     assert.match(defaultFeedbackInput, /value="4"/);
-    assert.match(defaultFeedbackInput, /disabled=""/);
-    assert.doesNotMatch(maxFeedbackMarkup({ ...defaultConfig, feedbackEnabled: true }) ?? '', /disabled=""/);
+    assert.doesNotMatch(defaultFeedbackInput, /disabled=""/);
+    assert.match(maxFeedbackMarkup({ ...defaultConfig, feedbackEnabled: false }) ?? '', /disabled=""/);
     assert.match(maxFeedbackMarkup({ ...defaultConfig, maxFeedback: 0 }) ?? '', /value="4"/);
     assert.match(maxFeedbackMarkup({ ...defaultConfig, maxFeedback: 24 }) ?? '', /value="24"/);
     assert.match(maxFeedbackMarkup({ ...defaultConfig, maxFeedback: 99 }) ?? '', /value="40"/);
@@ -934,6 +934,51 @@ test("Codex quota refreshes a warm start, coalesces turns and retires an expired
   assert.equal(blocked.lastSuccess?.weekly?.remaining, 61);
   assert.equal(usageDue(blocked, 60_000), blocked.retryAt);
   assert.equal(requests, 4);
+});
+
+test("Codex quota waits for the shared cache to expire when a turn finishes during a slow poll", async t => {
+  const original = providerAuth.getCachedCatalog();
+  t.after(() => providerAuth.setCachedCatalog(original));
+  const provider = "openai-codex";
+  providerAuth.setCachedCatalog({ ...catalog, providers: [{ ...catalog.providers[0], id: provider, authType: "oauth" }] });
+  let now = Date.now(), requests = 0;
+  t.mock.method(Date, "now", () => now);
+  t.mock.method(globalThis, "fetch", async (_url: string, init: RequestInit) => {
+    const { maxAgeMs } = JSON.parse(String(init.body));
+    if (++requests === 1) return Response.json({ result: { weekly: { remaining: 88 } } });
+    assert.equal(maxAgeMs, 10_000);
+    return Response.json({ result: { weekly: { remaining: 75 } } });
+  });
+  const read = () => providerAuth.usageRead(provider, 60_000)!;
+  const pending = read();
+  now += 1_000;
+  providerAuth.invalidateUsage(provider);
+  now += 2_000;
+  await pending.result;
+  assert.equal(usageDue(pending, 60_000), now + 10_000);
+  now += 9_999;
+  assert.equal(read(), pending);
+  now++;
+  assert.equal((await read().result)?.weekly?.remaining, 75);
+  assert.equal(requests, 2);
+});
+
+test("Codex quota immediately rechecks a partially reset cache even if it is under 15 seconds old", async t => {
+  const original = providerAuth.getCachedCatalog();
+  t.after(() => providerAuth.setCachedCatalog(original));
+  const provider = "openai-codex";
+  providerAuth.setCachedCatalog({ ...catalog, providers: [{ ...catalog.providers[0], id: provider, authType: "oauth" }] });
+  const valid = { weekly: { remaining: 80 }, fiveHour: null };
+  t.mock.method(globalThis, "fetch", async (_url: string, init: RequestInit) => Response.json({
+    result: JSON.parse(String(init.body)).cacheFirst
+      ? { cached: valid, ageMs: 4_000, revalidate: true } : { retryAfterSeconds: 120 },
+  }));
+  const read = () => providerAuth.usageRead(provider, 60_000)!;
+  assert.deepEqual(await read().result, valid);
+  const blocked = read();
+  await assert.rejects(blocked.result, /rate limited/);
+  assert.deepEqual(providerAuth.lastUsage(provider), valid);
+  assert.equal(read(), blocked);
 });
 
 test("Codex quota backs off failed requests and resets the delay after a good response", async t => {

@@ -674,6 +674,37 @@ test("new workspace refreshes Git locally and throttles upstream fetches on swit
     await expect(card.locator(".proj-branch-detail")).toHaveCount(0);
     assert.deepEqual(remoteOps, Array(5).fill("fetch"), "opening a previewed workspace reuses its upstream check");
 
+    // An inactive card may be reopened while the first hover is still
+    // fetching. The new preview joins the fetch but owns its own local HEAD.
+    await switchTo("Alpha");
+    await page.mouse.move(600, 300);
+    const inactive = page.locator(".project-workspace-item", { hasText: "Beta" });
+    betaBranch = "tracked-inactive";
+    fetchGate = Promise.withResolvers();
+    const pending = fetchGate;
+    const beforeInactive = remoteOps.length;
+    try {
+      await hover(inactive);
+      await expect(divergenceSkeleton).toBeVisible();
+      await page.mouse.move(600, 300);
+      await page.clock.runFor(400);
+      await expect(tooltip).toHaveCount(0);
+      commit = "5678abcd";
+      await hover(inactive);
+      await expect(tooltip).toContainText(commit);
+      const reread = nextBetaStatus();
+      pending.resolve();
+      await reread;
+      await expect(divergenceSkeleton).toHaveCount(0);
+      await expect(tooltip).toContainText(commit);
+      assert.equal(remoteOps.length, beforeInactive + 1);
+    } finally {
+      pending.resolve();
+      fetchGate = undefined;
+    }
+    commit = "1234abcd";
+    await switchTo("Beta");
+
     // A slow remote must not block sampling the checkout again on hover.
     for (const change of ["commit", "branch"]) {
       await page.mouse.move(600, 300);

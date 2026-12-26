@@ -1,4 +1,4 @@
-use crate::workspace::project_git;
+use crate::{keyed_gates::KeyedGates, process_control, workspace::project_git};
 use git2::{ErrorCode, Repository, RepositoryOpenFlags};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -170,6 +170,21 @@ pub(super) enum BranchOperation {
     Pull,
 }
 
+// Fetch and Pull share tracking refs, but only Pull writes the worktree.
+// Always acquire this gate before the source lock, never the other way round.
+static BRANCH_SYNCS: KeyedGates<String> = KeyedGates::new();
+const FETCH_DEADLINE: std::time::Duration = std::time::Duration::from_secs(15);
+
+fn tracked_status(repository: &Path, branch: &str, upstream: &str) -> Result<BranchStatus, String> {
+    // Recheck both the binding and tracking pair after waiting for the gate.
+    crate::workspace::validate_binding(repository)?;
+    let status = read(repository).ok_or("无法读取工作区分支状态。")?;
+    if status.branch.as_deref() != Some(branch) || status.upstream.as_deref() != Some(upstream) {
+        return Err("分支或上游已更改，请重新点击分支查看状态。".into());
+    }
+    Ok(status)
+}
+
 pub(super) fn sync(
     repository: PathBuf,
     branch: String,
@@ -177,29 +192,32 @@ pub(super) fn sync(
     operation: BranchOperation,
 ) -> Result<Option<BranchStatus>, String> {
     crate::workspace::validate_binding(&repository)?;
-    let lock = super::source_lock(&repository)?;
-    let _guard = lock.lock().map_err(|e| e.to_string())?;
-    let status = read(&repository).ok_or("无法读取工作区分支状态。")?;
-    if status.branch.as_ref() != Some(&branch) || status.upstream.as_ref() != Some(&upstream) {
-        return Err("分支或上游已更改，请重新点击分支查看状态。".into());
-    }
+    let gate = BRANCH_SYNCS.get(crate::path_identity::path_key(&repository))?;
     match operation {
-        BranchOperation::Fetch => {
-            // Resolve the remote and source ref from Git's tracking configuration.
+        BranchOperation::Fetch => process_control::within_deadline(FETCH_DEADLINE, move || {
+            let _sync = gate.lock().map_err(|e| e.to_string())?;
+            process_control::check_current_owner_stop()?;
+            tracked_status(&repository, &branch, &upstream)?;
             let remote = project_git(&repository, &["config", "--get", &format!("branch.{branch}.remote")])?;
-            let merge_ref = project_git(&repository, &["config", "--get", &format!("branch.{branch}.merge")])?;
             if remote != "." {
-                project_git(&repository, &["fetch", "--no-tags", "--no-recurse-submodules", "--", &remote, &merge_ref])?;
+                let merge_ref = project_git(&repository, &["config", "--get", &format!("branch.{branch}.merge")])?;
+                crate::workspace::fetch_project_upstream(&repository, &remote, &merge_ref)?;
             }
-        }
+            Ok(read(&repository))
+        })
+        .ok_or("Git fetch timed out")?,
         BranchOperation::Pull => {
+            let _sync = gate.lock().map_err(|e| e.to_string())?;
+            let source = super::source_lock(&repository)?;
+            let _write = source.lock().map_err(|e| e.to_string())?;
+            let status = tracked_status(&repository, &branch, &upstream)?;
             if status.behind.unwrap_or(0) == 0 {
                 return Ok(Some(status));
             }
             project_git(&repository, &["pull", "--no-edit"])?;
+            Ok(read(&repository))
         }
     }
-    Ok(read(&repository))
 }
 
 #[cfg(test)]
@@ -220,7 +238,16 @@ mod tests {
         git(&remote, &["commit", "--allow-empty", "-m", "upstream change"]).unwrap();
 
         let run = |operation| sync(checkout.clone(), "topic".into(), "origin/topic".into(), operation);
-        assert_eq!(run(BranchOperation::Fetch).unwrap().unwrap().behind, Some(1));
+        // Simulate a Planner holding the worktree lock. A metadata-only
+        // fetch must finish independently, without disturbing FETCH_HEAD.
+        let fetch_head = checkout.join(".git/FETCH_HEAD");
+        std::fs::write(&fetch_head, b"previous fetch\n").unwrap();
+        let source = super::super::source_lock(&checkout).unwrap();
+        let guard = source.lock().unwrap();
+        let fetched = run(BranchOperation::Fetch);
+        drop(guard);
+        assert_eq!(fetched.unwrap().unwrap().behind, Some(1));
+        assert_eq!(std::fs::read(fetch_head).unwrap(), b"previous fetch\n");
         assert_eq!(git(&checkout, &["rev-parse", "HEAD"]).unwrap(), base);
         assert!(sync(checkout.clone(), "other".into(), "origin/topic".into(), BranchOperation::Pull).is_err());
         assert_eq!(git(&checkout, &["rev-parse", "HEAD"]).unwrap(), base);

@@ -11,7 +11,7 @@
 
 More agents help only when work can progress independently. Repeatedly splitting edits to the same files can add conflicts instead of useful parallelism.
 
-In **Settings → Compile mode settings**, **Enable Feedback** defaults off; the other toggles default on. Saved choices are preserved.
+All toggles in **Settings → Compile mode settings**, including **Enable Feedback**, default on. Saved choices are preserved.
 
 ## Code Mode
 
@@ -96,7 +96,7 @@ If Pi^n also has its own `models.json`, local Pi definitions win for the same pr
 
 In **Settings → UI**, choose **Tri-color grid** (the default), **Animated paths** or **+** to upload a custom background. You can import an image or use self-contained HTML, CSS, SVG or GLSL. Only the browser version runs background scripts, including JavaScript Canvas. Use code you trust.
 
-Under **Accent color**, choose **Blue** (the default), **Neutral** or **Custom**. Neutral uses dark controls in light mode and light controls in dark mode. For Custom, enter a hex color and either use the suggested message bubble tint or choose a second color, then save. Dark mode lightens dim accents for readability and keeps your saved hex values. Sidebar selection and hover backgrounds stay neutral gray with every accent. In the same card you can also configure **Auto-expand chain of thought while running**, **Enable Compile mode → Show execution graph overview** (on by default), **Completion notifications** (system alerts when a background task finishes, with a desktop OS permission button when needed), and **Notification sound**. These preferences are stored in the current browser and do not change a conversation or backend settings.
+Under **Accent color**, choose **Blue** (the default), **Neutral** or **Custom**. Neutral uses dark controls in light mode and light controls in dark mode. For Custom, enter a hex color and either use the suggested message bubble tint or choose a second color, then save. Dark mode lightens dim accents for readability and keeps your saved hex values. Sidebar selection and hover backgrounds stay neutral gray with every accent. In the same card you can also configure **Auto-expand chain of thought while running**, **Enable Compile mode → Show execution graph overview** (on by default), **Completion notifications** (on by default, with a desktop OS permission button when needed), and **Notification sound** (off by default). These preferences are stored in the current browser and do not change a conversation or backend settings.
 
 ## Choose node workspace isolation
 
@@ -279,7 +279,7 @@ If the graph changes while you are editing its JSON, saving rejects the stale ve
 
 The Planner always works in your source project, including during private execution. In `read_graph`, `completed` means the result is available in your project. A node that finished in a private workspace is shown to the Planner as `awaiting_integration` until its result is written back. Already running work can finish and eligible results can be written back during a Planner turn. A later `read_graph` in that same turn can see `completed`, and the Planner can inspect the files in source. New nodes wait for the turn to end. Draft edits that invalidate a result can hold its delivery. The graph UI still shows execution status, and edits can cause nodes in either state to rerun. If an interrupted Planner turn from an older version used a private workspace, send a new Planner message to continue in source rather than retrying that turn.
 
-Feedback is optional and **off by default**. Enable **Settings → Compile mode settings → Enable Feedback** to let subsequent Planner turns or manual node additions create feedback routes; the feedback budget becomes editable when enabled. Turning it off removes the Planner's feedback option and prevents adding feedback routes through graph editing, including Graph JSON. Existing sessions keep their feedback edges visible because those routes, execution and queued feedback are preserved, not cancelled. Sessions without Feedback omit the edge-type legend; old sessions with retained routes keep their edges and legend.
+Feedback is **on by default**. The Planner and manual node editor can add feedback routes, and you can adjust the feedback budget. Turning off **Settings → Compile mode settings → Enable Feedback** removes the Planner's feedback option and prevents adding feedback routes through graph editing, including Graph JSON. Existing sessions keep their feedback edges visible because those routes, execution and queued feedback are preserved, not cancelled. Sessions without Feedback omit the edge-type legend; old sessions with retained routes keep their edges and legend.
 
 When enabled, review nodes can send bounded feedback to their graph-defined target. The target continues its own conversation with explicit instructions and completed file state. Reviewers and other affected nodes retain their own conversations too: after their dependencies update, they receive a new message and recheck their tasks against current files instead of starting over. Old results still need fresh verification; agent chat histories are never passed between nodes. An exhausted feedback budget means the requested rework was **not applied**, not that the review passed.
 

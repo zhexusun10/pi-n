@@ -1,16 +1,16 @@
 // Return only runner-scoped queries and actions, never an AgentSession.
-import type { AgentSession, ExtensionAPI, ExtensionContext, LoadoutOptions, ToolDefinition } from './pi-compat.ts';
+import type { AgentSession, ExtensionAPI, ExtensionContext, ToolDefinition } from './pi-compat.ts';
+import type { LoadoutHooks } from './pi-session-compat.ts';
 import type { SessionJobs } from './session-jobs.ts';
 
 type Actions = {
   setRpcMode(rpc: boolean): void;
   releaseRetries(): void;
-  interceptLoadout(project: Project): () => void;
+  interceptLoadout(hooks: LoadoutHooks): () => void;
   jobs: Pick<ReturnType<typeof SessionJobs.forSession>, 'bind' | 'stopped'>;
 };
 type Runtime = ReturnType<AgentSession['resourceLoader']['getExtensions']>['runtime'];
 type Command = Parameters<ExtensionAPI['registerCommand']>[1];
-type Project = (options: LoadoutOptions) => void;
 type ManagedTool = 'bash' | 'codemode' | 'a2a';
 
 function registration(session: AgentSession, actions: Actions) {
@@ -19,11 +19,11 @@ function registration(session: AgentSession, actions: Actions) {
   return {
     ...actions,
     definition,
-    bindLoadout(project: Project, reset: () => void) {
+    bindLoadout(hooks: LoadoutHooks, reset: () => void) {
       releaseLoadout?.();
       const runtime: Pick<Runtime, 'getActiveTools' | 'setActiveTools' | 'refreshTools'> =
         session.resourceLoader.getExtensions().runtime;
-      const restore = actions.interceptLoadout(project);
+      const restore = actions.interceptLoadout(hooks);
       function dispose() {
         if (releaseLoadout !== dispose) return;
         releaseLoadout = undefined;
@@ -90,10 +90,10 @@ export function toolDefinition(registry: Registry, name: ManagedTool) {
   return owners.get(registry)?.definition(name);
 }
 
-export function bindLoadout(ctx: ExtensionContext, project: Project, reset: () => void) {
+export function bindLoadout(ctx: ExtensionContext, hooks: LoadoutHooks, reset: () => void) {
   const owner = owners.get(ctx.modelRegistry);
   if (!owner) throw new Error('Discovery needs a bound Pi session');
-  return owner.bindLoadout(project, reset);
+  return owner.bindLoadout(hooks, reset);
 }
 
 export function removeCommand(ctx: ExtensionContext, name: string, handler: Command['handler']) {

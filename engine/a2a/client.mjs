@@ -34,6 +34,25 @@ function scopedFetch(directory, origin, token, signal) {
 
 const terminal = new Set(['TASK_STATE_COMPLETED', 'TASK_STATE_FAILED', 'TASK_STATE_CANCELED', 'TASK_STATE_REJECTED']);
 
+// Check the peer's reply, not just the transport envelope. A standalone
+// Message may omit its bindings, but cannot contradict a supplied one.
+// Tasks (including every list entry) must always have both identifiers.
+function checkedTask(task, { taskId, contextId }) {
+  if (!task?.id || !task.contextId || (taskId && task.id !== taskId) ||
+      (contextId && task.contextId !== contextId)) {
+    throw new Error('A2A task or context mismatch');
+  }
+  return task;
+}
+
+function checkedMessage(message, { taskId, contextId }) {
+  if ((taskId && message.taskId && message.taskId !== taskId) ||
+      (contextId && message.contextId && message.contextId !== contextId)) {
+    throw new Error('A2A task or context mismatch');
+  }
+  return message;
+}
+
 // SDK parsers validate frames individually. A clean HTTP EOF alone does
 // not establish that we received a complete A2A lifecycle.
 async function consumeStream(events, request, onEvent) {
@@ -43,17 +62,11 @@ async function consumeStream(events, request, onEvent) {
     if (message || terminal.has(state)) throw new Error('Unexpected event after A2A stream completion');
     if (!task) {
       if (event.message && request.action === 'send') {
-        if ((request.contextId && event.message.contextId && request.contextId !== event.message.contextId) ||
-            (request.taskId && event.message.taskId && request.taskId !== event.message.taskId)) {
-          throw new Error('A2A stream task or context mismatch');
-        }
+        checkedMessage(event.message, request);
         message = true;
       } else {
-        task = event.task;
-        if (!task?.id || !task.contextId) throw new Error('Expected an A2A task as the first event');
-        if ((request.taskId && request.taskId !== task.id) || (request.contextId && request.contextId !== task.contextId)) {
-          throw new Error('A2A stream task or context mismatch');
-        }
+        if (!event.task) throw new Error('Expected an A2A task as the first event');
+        task = checkedTask(event.task, request);
         state = task.status?.state;
       }
     } else {
@@ -106,11 +119,12 @@ export async function callAgent(directory, request, { signal, onEvent } = {}) {
   const options = { signal };
   switch (action) {
     case 'get':
-      return Task.toJSON(await client.getTask(GetTaskRequest.fromJSON({ id: taskId }), options));
+      return Task.toJSON(checkedTask(await client.getTask(GetTaskRequest.fromJSON({ id: taskId }), options), request));
     case 'cancel':
-      return Task.toJSON(await client.cancelTask(CancelTaskRequest.fromJSON({ id: taskId }), options));
+      return Task.toJSON(checkedTask(await client.cancelTask(CancelTaskRequest.fromJSON({ id: taskId }), options), request));
     case 'tasks': {
       const page = await client.listTasks(ListTasksRequest.fromJSON({ contextId, pageToken, historyLength: 0 }), options);
+      for (const task of page.tasks) checkedTask(task, { contextId });
       // Protobuf JSON omits default values, but these fields are required even on the last/empty page.
       return { tasks: [], nextPageToken: '', pageSize: 0, totalSize: 0, ...ListTasksResponse.toJSON(page) };
     }
@@ -122,7 +136,9 @@ export async function callAgent(directory, request, { signal, onEvent } = {}) {
       });
       if (action === 'send' && !onEvent) {
         const result = await client.sendMessage(params, options);
-        return 'messageId' in result ? { message: Message.toJSON(result) } : { task: Task.toJSON(result) };
+        return 'messageId' in result
+          ? { message: Message.toJSON(checkedMessage(result, request)) }
+          : { task: Task.toJSON(checkedTask(result, request)) };
       }
       if (!card.capabilities?.streaming || !onEvent) throw new Error('A2A streaming unavailable');
       const events = action === 'send' ? client.sendMessageStream(params, options)

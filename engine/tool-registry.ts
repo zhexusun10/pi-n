@@ -79,13 +79,25 @@ function withTool(names: string[], name: Route | 'a2a', enabled?: boolean) {
 // continuation. Apply the Harness preference and discovery routes here.
 // Everything else, including new registrations, comes from Pi.
 export function bindDiscoveryLoadout(pi: ExtensionAPI, ctx: ExtensionContext, discovery: Discovery) {
-  const { runtime, definition, dispose } = bindLoadout(ctx, project, () => {
+  const { runtime, definition, dispose } = bindLoadout(ctx, {
+    project,
+    applied(base, options) {
+      if (released) return;
+      // Pi compares before_agent_start edits to the base prompt. Unlike
+      // setActiveTools, selectedTools edits only change the executors. Keep
+      // the baseline in sync so restoring the original set revokes temporary
+      // grants, without re-running prepareLoadout or persisting prompt edits.
+      base.selectedTools = [...options.selectedTools];
+      base.hiddenTools = [...options.hiddenTools];
+    },
+  }, () => {
     released = true;
     request = undefined;
     syncActions();
   });
   const { getActiveTools, setActiveTools, refreshTools } = runtime;
   const managed = () => isWorkspaceTool(definition('codemode'));
+  const delegation = () => isWorkspaceTool(definition('a2a'));
   const prefer = (names: string[]) => {
     const mode = discovery.mode;
     return !mode || mode === 'auto' || !managed() ? names : withTool(names, 'codemode', mode !== 'off');
@@ -100,6 +112,7 @@ export function bindDiscoveryLoadout(pi: ExtensionAPI, ctx: ExtensionContext, di
   };
   let previewScript = false;
   let automaticSearch = false;
+  let automaticDelegation = false;
 
   // Pi snapshots executors before agent_start, but reads the live Only
   // declaration mask later, during context projection. Hold just that switch
@@ -154,36 +167,49 @@ export function bindDiscoveryLoadout(pi: ExtensionAPI, ctx: ExtensionContext, di
       if (discovery.mode === 'off' && mcp?.codemode && reaches('tool_search')) names = withTool(names, 'tool_search', true);
       else if (automaticSearch) names = withTool(names, 'tool_search', false);
     }
-    if (names !== active) apply(names, true);
+    // A host policy switch (e.g. restoring Code Mode Off) can remove
+    // the last route before extensions have selected the request tools.
+    if (names !== active) apply(withDelegationDefault(names), true);
   }
 
   function reaches(name: Route) {
     return pi.getAllTools().some(tool => tool.name === name && tool.reachesTools && tool.exposure !== 'hidden');
   }
+  function activeRoute(names: string[]): Route | undefined {
+    if (names.includes('codemode') && reaches('codemode')) return 'codemode';
+    if (names.includes('tool_search') && reaches('tool_search')) return 'tool_search';
+  }
+
+  function withDelegationDefault(names: string[]) {
+    if (!delegation() || names.includes('a2a') || activeRoute(names)) return names;
+    automaticDelegation = true;
+    return withTool(names, 'a2a', true);
+  }
+
   function project(options: LoadoutOptions) {
     if (released) return;
     let names = prefer(options.selectedTools);
     const mcp = discovery.mcp?.routes;
-    let route: Route | undefined;
+    const a2a = delegation();
+    let route = mcp || a2a ? activeRoute(names) : undefined;
     if (mcp) {
       noteRemoved(pi.getActiveTools(), names);
       for (const name of names) removed.delete(name);
-      if (names.includes('codemode') && reaches('codemode')) route = 'codemode';
       if (route || names.includes('tool_search')) fallback = 'auto';
       else if (removed.size) fallback = removed.size === 1 && removed.has('codemode') ? 'handoff' : 'disabled';
       if (!route && reaches('tool_search')) {
         const search = fallback === 'handoff' ? mcp.codemode || mcp.deferred : fallback === 'auto' && mcp.auto && mcp.codemode;
-        if (search) names = withTool(names, 'tool_search', true);
-        if (names.includes('tool_search')) route = 'tool_search';
+        if (search) {
+          names = withTool(names, 'tool_search', true);
+          route = 'tool_search';
+        }
       }
     }
     removed.clear();
-    // Keep A2A out of the ordinary Code Mode declarations and inline catalog.
-    // With no discovery route, declare our own tool so it remains usable.
-    if (isWorkspaceTool(definition('a2a'))) {
-      if (names.includes('codemode') && reaches('codemode')) names = withTool(names, 'a2a', false);
-      else if (!names.includes('tool_search') || !reaches('tool_search')) names = withTool(names, 'a2a', true);
-    }
+    // Retire only the standalone default when search takes over. Search
+    // can subsequently load the tool explicitly. Code Mode always defers it.
+    if (a2a && route && (route === 'codemode' || automaticDelegation)) names = withTool(names, 'a2a', false);
+    if (!names.includes('a2a')) automaticDelegation = false;
     if (names !== options.selectedTools) options.selectedTools = names;
     const ours = managed();
     const listed = discovery.render(options, ours);
@@ -210,7 +236,7 @@ export function bindDiscoveryLoadout(pi: ExtensionAPI, ctx: ExtensionContext, di
     syncCommand();
   };
 
-  // Plain Auto needs no live overrides. MCP observes split edits, /bg also
+  // Plain Auto needs no live overrides. Discovery observes split edits, /bg also
   // follows idle replacements. Never overwrite an action installed later.
   function syncActions() {
     const registry = !released && (!!discovery.command || !!request?.pinMask);
@@ -225,6 +251,12 @@ export function bindDiscoveryLoadout(pi: ExtensionAPI, ctx: ExtensionContext, di
     if (!pending && runtime.getActiveTools === live) runtime.getActiveTools = getActiveTools;
   }
 
+  // Seed the standalone default before extensions see or narrow the
+  // loadout. Never append it to a request after those decisions, even
+  // when the only name removed was A2A itself.
+  const initial = getActiveTools();
+  const defaults = withDelegationDefault(initial);
+  if (defaults !== initial) apply(defaults, true);
   return {
     preview, finishRequest,
     executing: () => withTool(pi.getActiveTools(), 'codemode', request?.active),

@@ -65,6 +65,8 @@
   </tbody>
 </table>
 
+<sub>Pi<sup>n</sup> 截图用当前界面展示此前公布的读数，未重新测量。</sub>
+
 </details>
 
 多项独立基准研究同样印证了 **Harness Tax** 的存在以及 Pi 极简框架的优势：
@@ -159,7 +161,7 @@ Pi 默认不支持在后台运行 Code Mode 脚本，Pi<sup>n</sup> 增加了这
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="assets/macos/readme-codex-usage-zh-dark.webp">
-    <img src="assets/macos/readme-codex-usage-zh.webp" width="380" alt="Codex 额度卡片：5 小时额度剩余 62%，每周额度剩余 80%，下方分别列出重置时间。">
+    <img src="assets/macos/readme-codex-usage-zh.webp" width="380" alt="侧栏底部并排显示 Claude 和 Codex 额度环。悬停在 Codex 上，卡片显示 5 小时额度剩余 62%、每周额度剩余 80% 及各自的重置时间。">
   </picture>
 </p>
 
@@ -268,7 +270,7 @@ Pi 默认不支持在后台运行 Code Mode 脚本，Pi<sup>n</sup> 增加了这
 1. **节点任务可独立理解** — 依赖边传递工作区成果，不传递对话。[默认 Planner](backend/resources/prompts/planner.md) 会把关键决策、具体做法和检查方法写进任务。负责集成或验收的节点还会拿到预期的端到端行为，知道各部分实现不一致时该以什么为准。[查看示例](docs/user-guide.md#what-a-node-receives)。
 2. **No Supervisor in the Execution Loop（执行循环零主管）** — Planner 编译出执行图后即彻底退出调度循环，没有居中传话、反复总结或消耗 Token 的“主管 LLM”。
 3. **Deterministic（全链路确定性）** — 依赖解析、有界并发（2–40 并发）、按节点分配工作区（独立工作区使用 macOS Seatbelt / Linux `bubblewrap` 沙箱）、重试、失效重算与按需写回全部由确定性 Rust 状态机驱动。
-4. **自主闭环与有界反馈** — **Auto Approve** 与 **任务后 Planner 复盘** 默认开启，交付后自动审查仓库并推进后续迭代；开启 **启用 Feedback** 可为测试/审查节点挂载带重试预算的返工回路。
+4. **自主闭环与有界反馈** — **Auto Approve** 与 **任务后 Planner 复盘** 默认开启，交付后自动审查仓库并推进后续迭代；**Feedback** 也默认开启，测试或审查节点可在预算内要求上游节点返工。
 5. **节点级恢复** — 独立工作区内，单个节点失败或暂停时，无依赖关系的分支继续执行。重试复用原会话和工作区。共享节点需要的上游成果按需写回，不必等待无关的独立分支。[恢复与重试 →](docs/user-guide.md#recover-without-starting-over)
 6. **拒绝预定义“角色扮演”** — 每个节点都是全能力的通用 Pi Coding Agent，专业化完全源于任务目标与继承的代码状态。
 
@@ -282,7 +284,7 @@ Pi 默认不支持在后台运行 Code Mode 脚本，Pi<sup>n</sup> 增加了这
 | **工作区策略** | 直接操作源项目 | 由 Planner 为每个节点选择共享源目录或独立工作区。 |
 | **调度引擎** | 顺序执行 | Rust 依赖感知、有界并发调度（2–40 并发） |
 
-> **提示：** 在 **Settings → Compile模式设置** 中开启 **启用 Feedback** 可解锁有界返工边。
+> **提示：** 可在 **Settings → Compile模式设置** 中调整反馈预算或关闭 **启用 Feedback**。
 
 ---
 

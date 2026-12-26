@@ -267,6 +267,8 @@ h3 {
   /* Match the normal Windows 11 window corner (DWMWCP_ROUND). */
   --window-radius: 8px;
   --sidebar-divider-width: 0.8px;
+  /* Align the sidebar logo and first message below any window controls. */
+  --shell-content-top: 24px;
   flex: 1;
   min-height: 0;
   display: grid;
@@ -462,8 +464,10 @@ h3 {
 
 /* The workbench clips at the window edge so messages can scroll behind the
    transparent drag strip. Keep controls below it, including absolute overlays. */
-.has-desktop-titlebar .app-shell.is-tauri-macos .main {
+.has-desktop-titlebar .app-shell.is-tauri-macos {
   --workbench-titlebar-inset: var(--desktop-titlebar-inset);
+  /* Center the logo at 55pt, between the traffic lights (17pt) and Workspace (93pt). */
+  --shell-content-top: 20px;
 }
 
 .has-desktop-titlebar .app-shell.is-tauri-macos:not(.landing-active) .main {

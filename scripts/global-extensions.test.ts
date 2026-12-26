@@ -2844,6 +2844,69 @@ for (const selection of ['on', 'off', 'off without search', 'setActiveTools with
   }
 });
 
+test('restoring Code Mode Off supplies standalone A2A before the first request', async t => {
+  const { createHarness } = await import('./fixtures/pi-session.ts');
+  const { discoveryExtensions } = await import('../engine/codemode-discovery.ts');
+  const { a2aExtension } = await import('../engine/a2a/tool.ts');
+  const { fauxAssistantMessage, getCurrentTools } = await import('../pi/packages/ai/src/index.ts');
+  const f = fixture();
+  t.after(() => f.close());
+  const discovery = discoveryExtensions('off', f.own, () => f.global, createBashTimeoutBridge('direct'), false);
+  const h = await createHarness({
+    initialActiveToolNames: ['read', 'codemode'],
+    extensionFactories: [a2aExtension(f.own, discovery.bindDelegation).factory, discovery.codemode],
+  });
+  t.after(async () => { await h.session.extensionRunner.emit({ type: 'session_shutdown', reason: 'quit' }); h.cleanup(); });
+  await h.session.bindExtensions({ mode: 'rpc' });
+  let tools: string[] = [];
+  h.setResponses([context => {
+    tools = getCurrentTools(context.messages).map(tool => tool.name);
+    return fauxAssistantMessage('done');
+  }]);
+  await h.session.prompt('hello', { source: 'rpc' });
+  assert.deepEqual(tools, ['read', 'a2a']);
+});
+
+for (const edit of ['selectedTools', 'setActiveTools'] as const) test(
+  `standalone A2A respects explicit ${edit} narrowing across continuations`, async t => {
+    const { createHarness } = await import('./fixtures/pi-session.ts');
+    const { discoveryExtensions } = await import('../engine/codemode-discovery.ts');
+    const { a2aExtension } = await import('../engine/a2a/tool.ts');
+    const { fauxAssistantMessage, fauxToolCall, getCurrentTools } = await import('../pi/packages/ai/src/index.ts');
+    const f = fixture();
+    t.after(() => f.close());
+    const discovery = discoveryExtensions('auto', f.own, () => f.global, createBashTimeoutBridge('direct'), false);
+    const requests: string[][] = [];
+    const defaults = ['read', 'a2a'];
+    // Returning to the initial set must work in both directions: re-authorize
+    // after an empty turn and revoke a temporary write grant on the next one.
+    const selections = [['read'], [], defaults, [...defaults, 'write'], defaults, ['a2a']];
+    let turn = 0;
+    const h = await createHarness({
+      initialActiveToolNames: ['read'],
+      extensionFactories: [a2aExtension(f.own, discovery.bindDelegation).factory, pi => {
+        pi.on('before_agent_start', ({ systemPromptOptions }) => {
+          const names = [...selections[turn++]];
+          if (edit === 'selectedTools') systemPromptOptions.selectedTools = names;
+          else pi.setActiveTools(names);
+        });
+      }],
+    });
+    t.after(async () => { await h.session.extensionRunner.emit({ type: 'session_shutdown', reason: 'quit' }); h.cleanup(); });
+    await h.session.bindExtensions({ mode: 'rpc' });
+    assert.deepEqual(h.session.getActiveToolNames(), defaults);
+    h.setResponses(Array.from({ length: selections.length + 1 }, (_, index) => context => {
+      requests.push(getCurrentTools(context.messages).map(tool => tool.name));
+      return index ? fauxAssistantMessage('done') :
+        fauxAssistantMessage(fauxToolCall('read', { path: f.extension }), { stopReason: 'toolUse' });
+    }));
+    for (const [index, names] of selections.entries()) {
+      await h.session.prompt(`turn ${index}`, { source: 'rpc' });
+      assert.deepEqual(h.session.getActiveToolNames(), names, `executors for turn ${index}`);
+    }
+    assert.deepEqual(requests, [selections[0], ...selections], 'including the first read continuation');
+  });
+
 for (const [first, finish] of [
   ['tool_search', 'setActiveTools'], ['tool_search', 'selectedTools'],
   ['codemode', 'setActiveTools'], ['bash', 'selectedTools'],

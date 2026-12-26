@@ -616,8 +616,24 @@ for (const direct of [true, false]) for (const interrupt of [false, true]) {
     await composer.fill(original);
     const preview = await holdImageRead(page);
     const send = () => interrupt ? composer.press("Alt+s") : page.locator(".pane-bottom-chat .prompt-box-send-btn").click();
+    await page.locator(".pane-bottom-chat .prompt-box-send-btn").evaluate(element =>
+      Promise.all(element.getAnimations().map(animation => animation.finished)));
+    const checkPending = async () => {
+      assert.equal(await composer.isDisabled(), true, "the submission lock is still enforced");
+      assert.equal(await page.locator(".pane-bottom-chat .prompt-box-send-btn .lucide-arrow-up").count(), 1,
+        "preparing attachments and waiting for the receipt both keep the send arrow");
+      const styles = await page.locator(".pane-bottom-chat .prompt-box-container").evaluate(box =>
+        [box, ...box.querySelectorAll(".composer-tools-trigger, .prompt-box-model-trigger, .prompt-box-send-btn")]
+          .map(element => {
+            const { opacity, cursor } = getComputedStyle(element);
+            return { opacity, cursor };
+          }));
+      assert.ok(styles.every(style => style.opacity === "1" && style.cursor !== "not-allowed"),
+        `a pending send must not look unavailable: ${JSON.stringify(styles)}`);
+    };
     await send();
     await page.waitForFunction(() => !!window.convert);
+    await checkPending();
     const replace = async (previous, id) => {
       Object.assign(previous, { status: "completed", completedAt: current.events.length + 1 });
       event("completed", { execution_id: previous.id, node });
@@ -631,6 +647,7 @@ for (const direct of [true, false]) for (const interrupt of [false, true]) {
     assert.equal(controls.length, 0);
     await page.evaluate(() => window.convert());
     await waitFor(() => controls.length === 1);
+    await checkPending();
     const [first] = controls;
     assert.match(first.body.requestId, /^[0-9a-f-]{36}$/);
     assert.ok((await page.evaluate(() => window.idsBeforeConversion)).includes(first.body.requestId));
@@ -640,7 +657,8 @@ for (const direct of [true, false]) for (const interrupt of [false, true]) {
       streamingBehavior: interrupt ? "steer" : "followUp", images: [proof], compact: true, detail: "metadata",
     });
     await first.route.fulfill({ status: 409, json: { error: "Execution changed" } });
-    await page.getByRole("alert").filter({ hasText: "Execution changed" }).waitFor();
+    await page.locator('.floating-error-banner[role="alert"]').filter({ hasText: "Execution changed" }).waitFor();
+    assert.equal(await page.locator('.prompt-box-container [role="alert"]').count(), 0);
     await draft(original);
     assert.equal(await preview.count(), 1);
     assert.equal(await page.locator(".chat-message-row.user", { hasText: original.trim() }).count(), 0);
@@ -702,6 +720,24 @@ test("a named planner task rechecks live slash input and retires its catalog on 
     Array(2).fill(["catalog", current.runId, "planner", a.id, undefined]));
   assert.deepEqual(standalone, []);
   assert.equal(controls.length, 0);
+  assert.deepEqual(errors, []);
+});
+
+test("a rejected queued send reports the error outside the composer", { timeout: 30_000 }, async t => {
+  const { current, page, open, composer, steer, recoveries, errors } = await stopFixture(t, { direct: true });
+  const queued = steer(current.executions[0], "Queued instruction");
+  await open();
+  await composer.press("Alt+s");
+  await waitFor(() => recoveries.length === 1);
+  const [{ body, route }] = recoveries;
+  assert.equal(body.operation, "send_queued");
+  assert.equal(body.queuedMessageId, queued.request_id);
+  assert.equal(await page.locator('.prompt-box-send-btn[aria-busy="true"] .lucide-arrow-up').count(), 1);
+  await route.fulfill({ status: 409, json: { error: "Queue changed" } });
+  await page.locator('.floating-error-banner[role="alert"]').filter({ hasText: "Queue changed" }).waitFor();
+  assert.equal(await page.locator('.prompt-box-container [role="alert"]').count(), 0);
+  assert.equal(await composer.isEnabled(), true);
+  assert.equal(await composer.inputValue(), "");
   assert.deepEqual(errors, []);
 });
 

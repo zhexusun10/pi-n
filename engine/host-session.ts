@@ -38,7 +38,7 @@ export function bindHostSession(session: AgentSession, host: HostBinding = {}) {
   scopedSessions.add(session);
   const owner = createSessionOwner(session, {
     setRpcMode: queue.setRpcMode, releaseRetries: retries.release, jobs,
-    interceptLoadout: project => interceptLoadout(session, project),
+    interceptLoadout: hooks => interceptLoadout(session, hooks),
   });
 
   // Pi starts extensions immediately on bind, but only after replacing the

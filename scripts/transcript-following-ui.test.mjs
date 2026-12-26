@@ -154,25 +154,29 @@ test("a row measured before a pending wheel scroll is corrected when the gesture
     const scroller = page.locator("[data-virtual-scroll]");
     await scroller.evaluate(element => { element.scrollTop = 200; });
     await page.waitForTimeout(250);
-    const result = await scroller.evaluate(async element => {
+    const resizeDuringWheel = distance => scroller.evaluate(async (element, distance) => {
       const top = element.getBoundingClientRect().top;
       const row = [...element.querySelectorAll("[data-transcript-id]")].find(row => row.getBoundingClientRect().top > top + 140);
       const previous = row.previousElementSibling;
       const start = row.getBoundingClientRect().top;
-      row.dispatchEvent(new WheelEvent("wheel", { bubbles: true, deltaY: -50 }));
-      previous.firstElementChild.style.height = "124px";
+      const scrollTop = element.scrollTop;
+      row.dispatchEvent(new WheelEvent("wheel", { bubbles: true, deltaY: -distance }));
+      previous.firstElementChild.style.height = previous.offsetHeight + 100 + "px";
       // Let ResizeObserver and the measurement commit run while Chromium's
       // synthetic wheel is still waiting for its default scroll.
       await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
       const beforeScroll = row.getBoundingClientRect().top;
-      element.scrollTop -= 50;
+      element.scrollTop -= distance;
       element.dispatchEvent(new Event("scroll"));
       await new Promise(resolve => setTimeout(resolve, 100));
-      return { start, beforeScroll, end: row.getBoundingClientRect().top };
-    });
+      return { start, beforeScroll, end: row.getBoundingClientRect().top, moved: scrollTop - element.scrollTop };
+    }, distance);
+    const result = await resizeDuringWheel(50);
     assert.ok(result.beforeScroll - result.start > 90, `the resize must actually precede the scroll: ${JSON.stringify(result)}`);
     assert.ok(Math.abs(result.end - result.start - 50) <= 3,
       `the resize must not steal or add to the pending wheel motion: ${JSON.stringify(result)}`);
+    const past = await resizeDuringWheel(180);
+    assert.equal(past.moved, 180, "do not compensate a pending resize once the gesture carried its target out of view");
     assert.deepEqual(errors, []);
   } finally { await context.close(); }
 });
@@ -569,6 +573,72 @@ test("paged Node output keeps the answer being read visible during late reasonin
     assert.deepEqual(errors, []);
   } finally { clearInterval(timer); await context.close(); }
 });
+
+for (const gesture of ["wheel", "past tool", "scrollbar", "keyboard"]) {
+  test(`live tool and reasoning updates below a reader do not shift earlier replies (${gesture})`, async () => {
+    const inserting = gesture === "wheel" || gesture === "past tool";
+    const { context, page, errors } = await fixture("latestScroll&layout=live-tool&view=node", undefined,
+      gesture === "wheel" || gesture === "scrollbar" ? "no-preference" : "reduce");
+    try {
+      const scroll = page.locator(".initial-query-scroll.conversation-ready");
+      await scroll.getByText("Virtualized message 79", { exact: true }).waitFor();
+      const append = events => page.evaluate(events => window.audit.appendToolEvents(events), events);
+      const settled = () => scroll.locator(".card-reveal.entering").first().waitFor({ state: "detached" });
+      const thinking = (type, content) => ({ type: "message_update", assistantMessageEvent: { type, contentIndex: 0, content } });
+      const tool = toolCallId => ({ type: "tool_execution_start", toolCallId, toolName: "bash", args: { command: "pwd" } });
+      await append([
+        { type: "message_start", message: { role: "assistant", content: [] } },
+        ...(inserting ? [] : [thinking("thinking_start", "Seed")]),
+        tool("current"),
+      ]);
+      const current = scroll.locator('[data-transcript-id="current"]');
+      await current.locator(".tool-call-card.running").waitFor();
+      await settled();
+      const reply = scroll.getByText("Virtualized message 72", { exact: true });
+      const position = () => reply.evaluate(row => row.getBoundingClientRect().top);
+      await reply.evaluate((row, gesture) => {
+        const el = row.closest(".initial-query-scroll");
+        const distance = gesture === "past tool" ? 150 : 55;
+        if (gesture === "scrollbar") {
+          const rect = el.getBoundingClientRect();
+          el.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, pointerId: 5, clientX: rect.right - 7, clientY: rect.bottom - 50 }));
+        } else if (gesture === "keyboard") {
+          el.dispatchEvent(new KeyboardEvent("keydown", { bubbles: true, key: "ArrowUp" }));
+        } else {
+          const target = gesture === "past tool" ? el.querySelector(".tool-call-header") : row;
+          target.dispatchEvent(new WheelEvent("wheel", { bubbles: true, deltaY: -distance }));
+        }
+        el.scrollTop -= distance;
+        el.dispatchEvent(new Event("scroll"));
+        if (gesture === "scrollbar") window.dispatchEvent(new PointerEvent("pointerup", { pointerId: 5 }));
+        if (gesture === "past tool") {
+          // A trackpad can still send the last fractional delta to the old
+          // wheel target without producing another outer scroll event.
+          el.querySelector(".tool-call-header").dispatchEvent(new WheelEvent("wheel", { bubbles: true, deltaY: -0.25 }));
+        }
+      }, gesture);
+      const before = await position();
+      const toolTop = (await current.boundingBox()).y;
+      assert.equal(toolTop > (await page.locator(".pane-bottom-chat").boundingBox()).y, gesture === "past tool");
+      // Late reasoning can be inserted before an existing call or finish
+      // growing in place while its result and the next call arrive together.
+      await append([
+        thinking("thinking_end", "Seed" + "\n\nMore reasoning".repeat(12)),
+        { type: "tool_execution_end", toolCallId: "current", toolName: "bash", result: { content: "/project" } },
+        tool("next"),
+      ]);
+      await current.locator(".tool-call-card.success").waitFor();
+      await scroll.locator('[data-transcript-id="next"]').waitFor();
+      await scroll.locator(".thinking-card.settled").waitFor();
+      await settled();
+      assert.equal(await scroll.getAttribute("data-transcript-following"), null);
+      const after = await position();
+      assert.ok(Math.abs(after - before) <= 2, `earlier reply moved from ${before} to ${after}`);
+      assert.ok((await current.boundingBox()).y > toolTop + 200, "the tool should move down with the new content");
+      assert.deepEqual(errors, []);
+    } finally { await context.close(); }
+  });
+}
 
 test("a reader who scrolls past the answer is not anchored back to it while CoT grows", { timeout: 30_000 }, async () => {
   const { context, page, errors } = await fixture("latestScroll&layout=live-tool&view=node", undefined, "no-preference");

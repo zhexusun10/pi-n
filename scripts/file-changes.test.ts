@@ -39,6 +39,26 @@ test("workspace previews and activation share a pending fetch, but a failed fetc
   assert.equal(fetches, 2);
 });
 
+test("each subscriber validates a shared fetch against its latest local commit", async t => {
+  const repository = "/mock/late-upstream";
+  t.after(() => forgetLocalChanges(repository));
+  const local = { branch: "main", commit: "abc", upstream: "origin/main", ahead: 0, behind: 0, defaultBranch: "main" };
+  const updated = { ...local, commit: "def", ahead: 1 };
+  const held = Promise.withResolvers<typeof local>();
+  const sync = t.mock.method(repositoryApi, "syncWorkspaceBranch", () => held.promise);
+  const original = fetchBranchUpstream(repository, local, "if-stale");
+  let current = local;
+  const active = fetchBranchUpstream(repository, local, "if-stale", undefined, () => current);
+  current = updated;
+  const reopened = fetchBranchUpstream(repository, updated, "if-stale");
+  held.resolve({ ...local, behind: 2 });
+  assert.equal((await original)?.behind, 2);
+  assert.equal(await active, undefined);
+  assert.equal(await reopened, undefined);
+  assert.equal(await fetchBranchUpstream(repository, updated, "if-stale"), updated);
+  assert.equal(sync.mock.callCount(), 1);
+});
+
 test("evicting change pages does not reset a checkout's upstream fetch window", async t => {
   const repositories = Array.from({ length: 10 }, (_, n) => `/mock/preview-${n}`);
   t.after(() => repositories.forEach(forgetLocalChanges));

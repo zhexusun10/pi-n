@@ -7,17 +7,20 @@ const { ui } = registerFrontendAudit(import.meta.url);
 
 const tall = (label, n) => Array.from({ length: n }, (_, i) => `${label} line ${i} — some longer text to wrap and fill vertical space in the transcript.`).join("\n");
 
-// Editing a sent follow-up swaps the node's execution. The outgoing transcript
-// unmounts before the replacement loads, briefly collapsing the content and
-// clamping scrollTop. A reader who is scrolled up must land back at the same
-// position once the replacement is ready, not parked lower down the page.
-test("editing a sent follow-up keeps the reader's scroll position across the execution swap", { timeout: 60_000 }, async () => {
+for (const planType of ["serial", "graph"]) {
+  test(`${planType}: an accepted edit follows the session bar above the composer, not the edited bubble`, { timeout: 60_000 },
+    () => checkEditScroll({ planType }));
+}
+test("scrolling while an edit is pending preserves the new reading position across the execution swap", { timeout: 60_000 },
+  () => checkEditScroll({ planType: "graph", readWhilePending: true }));
+
+async function checkEditScroll({ planType, readWhilePending = false }) {
   const config = { repository: "/a", model: "test/old", thinkingLevel: "medium", maxParallel: 1, maxFeedback: 0, autoApprove: false };
   const output = text => JSON.stringify({ type: "message_end", message: { role: "assistant", content: [{ type: "text", text }] } }) + "\n";
   const exec = (id, attempt, text, status = "completed") => ({ id, node: "task", status, revision: attempt, attempt,
     sessionId: "s", worktree: "/a", before: "", after: "", startedAt: attempt * 1000, completedAt: status === "completed" ? attempt * 1000 + 1 : null,
     output: output(text) });
-  let current = { runId: "edit-scroll-run", config, planType: "graph", approved: true, paused: false, phase: "completed",
+  let current = { runId: "edit-scroll-run", config, planType, approved: true, paused: false, phase: "completed",
     originalGoal: "Original goal", graph: { nodes: [{ id: "task", task: "Original task" }], edges: [] },
     nodes: { task: { status: "completed", revision: 1, instruction: "", error: null, pendingMessages: [] } },
     executions: [exec("e1", 1, tall("Response one", 40))], plan: null,
@@ -28,7 +31,8 @@ test("editing a sent follow-up keeps the reader's scroll position across the exe
   const empty = { ...current, runId: "", config: null, approved: false, phase: "draft", originalGoal: "", graph: { nodes: [], edges: [] }, nodes: {}, executions: [] };
   const sendGate = deferred(), editGate = deferred(), errors = [];
   let controls = 0, followUpSeq = 0;
-  const context = await ui.browser.newContext({ viewport: { width: 1280, height: 900 }, locale: "en-US", reducedMotion: "reduce" });
+  const context = await ui.browser.newContext({ viewport: { width: 1280, height: 900 }, locale: "en-US",
+    reducedMotion: planType === "serial" ? "no-preference" : "reduce" });
   await context.addInitScript(() => localStorage.setItem("pi_n_language_v1", "en"));
   await context.route("**/api/*", async route => {
     const command = new URL(route.request().url()).pathname.slice(5), body = route.request().postDataJSON();
@@ -60,7 +64,7 @@ test("editing a sent follow-up keeps the reader's scroll position across the exe
       case "edit_node": {
         await editGate.promise;
         const seq = current.events.length + 1;
-        const replacement = exec("e3", 3, tall("Edited response", 30), "running");
+        const replacement = exec("e3", 3, tall("Edited response", readWhilePending ? 30 : 2), "running");
         current = { ...current, supersededExecutionIds: ["e2"],
           executions: [...current.executions.map(e => e.id === "e2" ? { ...e, status: "paused", completedAt: seq } : e), replacement],
           events: [...current.events,
@@ -78,7 +82,7 @@ test("editing a sent follow-up keeps the reader's scroll position across the exe
   try {
     await page.goto(ui.origin, { waitUntil: "networkidle" });
     await page.locator('[data-run-id="edit-scroll-run"]').click();
-    await page.locator('[data-node-id="task"]').click();
+    if (planType === "graph") await page.locator('[data-node-id="task"]').click();
     await page.getByText("Response one line 0", { exact: false }).first().waitFor();
     const composer = page.locator(".pane-bottom-chat textarea");
     await composer.click(); await composer.fill("Follow-up to edit"); await composer.press("Enter");
@@ -87,14 +91,21 @@ test("editing a sent follow-up keeps the reader's scroll position across the exe
     await page.getByText("Response two line 0", { exact: false }).first().waitFor();
     await page.waitForTimeout(400);
 
-    // Read away from the bottom: an upward gesture pauses following, then the
-    // follow-up bubble is centered in the viewport.
+    const sessionGap = () => page.evaluate(() =>
+      document.querySelector(".pane-bottom-chat").getBoundingClientRect().top -
+      document.querySelector(".workspace-details-summary").getBoundingClientRect().bottom);
+    const sentGap = await sessionGap();
+    assert.ok(sentGap > 0, "the session bar is above the composer after a normal send");
+
+    // Pause following and place the turn low enough that restoring the bubble
+    // here would put the session bar behind the composer.
     await page.mouse.move(640, 450);
     await page.mouse.wheel(0, -6000);
     await page.waitForTimeout(250);
     await page.evaluate(() => {
       const rows = [...document.querySelectorAll(".chat-message-row.user")];
       rows.find(r => r.textContent.includes("Follow-up to edit")).scrollIntoView({ block: "center" });
+      document.querySelector(".initial-query-scroll").scrollTop -= 160;
     });
     await page.waitForTimeout(300);
 
@@ -114,13 +125,27 @@ test("editing a sent follow-up keeps the reader's scroll position across the exe
     await editor.fill("Edited follow-up");
     await editor.press("Enter");
     await page.getByText("Edited follow-up", { exact: true }).waitFor();
+    assert.deepEqual(await position(), before, "the pending preview must not jump to the old reply's footer");
+    if (readWhilePending) {
+      await page.locator(".initial-query-scroll").evaluate(el => new Promise(resolve => {
+        el.addEventListener("scroll", () => resolve(), { once: true });
+        el.dispatchEvent(new WheelEvent("wheel", { deltaY: -80, bubbles: true }));
+        el.scrollTop -= 80;
+      }));
+    }
+    const pending = await position();
+    if (readWhilePending) assert.ok(pending.scrollTop < before.scrollTop);
     editGate.resolve();
     await page.getByText("Edited response line 0", { exact: false }).first().waitFor();
     await page.waitForTimeout(500);
 
-    const after = await position();
-    assert.equal(after.scrollTop, before.scrollTop, "the edit must not clamp the reader's scroll position");
-    assert.equal(after.bubbleTop, before.bubbleTop, "the edited bubble stays at the same viewport position");
+    if (readWhilePending) {
+      assert.deepEqual(await position(), pending, "the late receipt must not override a newer scroll gesture");
+    } else {
+      const gap = await sessionGap();
+      assert.ok(Math.abs(gap - sentGap) <= 1, `expected the normal session bar gap of ${sentGap}px, got ${gap}px`);
+      assert.equal(await page.locator(".initial-query-scroll").getAttribute("data-transcript-following"), "true");
+    }
     assert.deepEqual(errors, []);
   } finally { await context.close(); }
-});
+}

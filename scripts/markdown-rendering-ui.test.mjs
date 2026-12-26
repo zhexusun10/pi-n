@@ -710,6 +710,20 @@ async function openImagePreview(page) {
   return image;
 }
 
+test("image preview focuses the dialog on click and highlights Close only after Tab", async () => {
+  const { context, page, errors } = await fixture("markdownCopy");
+  try {
+    await openImagePreview(page);
+    const dialog = page.locator(".image-preview-dialog");
+    assert.ok(await dialog.evaluate(el => el === document.activeElement));
+    await page.keyboard.press("Tab");
+    assert.ok(await dialog.locator(".image-preview-close-btn").evaluate(el => el.matches(":focus-visible")));
+    await page.keyboard.press("Enter");
+    await dialog.waitFor({ state: "detached" });
+    assert.deepEqual(errors, []);
+  } finally { await context.close(); }
+});
+
 test("image preview zoom follows the cursor, pans and resets on navigation or reopening", async () => {
   const { context, page, errors } = await fixture("markdownCopy");
   try {

@@ -21,6 +21,7 @@ import { DesktopTitlebar, useDesktopTitlebar } from "./components/layout/Desktop
 import { UpdateBanner } from "./components/UpdateBanner";
 import { ConversationBranches } from "./components/ConversationBranches";
 import { SessionLandingView } from "./components/views/LandingView";
+import { SubmissionErrorContext } from "./components/ui/prompt-input/shared";
 import { lazySurface } from "./components/ui/lazySurface";
 import { FloatingPathsBackground } from "./components/ui/floating-paths";
 import { TerminalDockBoundary } from "./components/terminal/TerminalDockBoundary";
@@ -216,6 +217,7 @@ export default function App() {
       livePlannerRunId={isPlanning ? planner.plannerRunId : ""}
       onOpenNotificationRun={conversation.handleOpenNotificationRun}
     />
+    <SubmissionErrorContext.Provider value={setError}>
     <WorkspaceTerminalContext.Provider value={workspaceTerminals.control}>
       <div className={`app-background-root${desktopTitlebar.visible ? " has-desktop-titlebar" : ""}`}>
         {desktopTitlebar.visible && desktopTitlebar.platform && (
@@ -527,6 +529,7 @@ export default function App() {
         </div>
       </div>
     </WorkspaceTerminalContext.Provider>
+    </SubmissionErrorContext.Provider>
     </ComposerModels.Provider>
   );
 }

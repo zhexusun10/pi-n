@@ -762,7 +762,8 @@ test("a first-launch Planner sends only to its SSE admission and blocks missing 
     const input = page.locator(".pane-bottom-chat textarea");
     await input.fill("Before admission");
     await input.press("Enter");
-    const blocked = page.getByText("Planner is starting. Wait a moment before sending another message.", { exact: true });
+    const blocked = page.locator('.floating-error-banner[role="alert"]').getByText(
+      "Planner is starting. Wait a moment before sending another message.", { exact: true });
     await expect(blocked).toBeVisible();
     await expect(input).toHaveValue("Before admission");
     assert.deepEqual(controls, []);

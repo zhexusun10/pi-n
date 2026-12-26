@@ -101,8 +101,14 @@ impl SettingsStore {
         };
         #[cfg(windows)]
         drop(reader);
-        let mut settings: SavedSettings =
+        let mut value: serde_json::Value =
             serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+        // Only global defaults inherit the new policy, never saved Run configs.
+        if let Some(settings) = value.as_object_mut() {
+            settings.entry("feedbackEnabled").or_insert(true.into());
+        }
+        let mut settings: SavedSettings =
+            serde_json::from_value(value).map_err(|e| e.to_string())?;
         settings.config.clear_legacy_workspace_settings();
         Ok(Some(settings))
     }

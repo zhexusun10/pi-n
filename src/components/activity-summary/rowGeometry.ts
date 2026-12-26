@@ -8,10 +8,12 @@ export const CARDS_TRANSITION_MAX_DURATION_MS = 270;
 export const LIVE_GROWTH_MIN_DURATION_MS = 80;
 export const LIVE_GROWTH_MAX_DURATION_MS = 180;
 export const LIVE_GROWTH_MAX_EXTEND_MS = 160;
-export const VIEWPORT_BUDGET_MARGIN_PX = 28;
 // Even a compact notice has an 18px line, 16px padding and a 10px row gap.
 // Leave a few pixels of headroom for fractional borders and display scaling.
 export const MIN_TRANSITION_CARD_STRIDE_PX = 40;
+// Allow a whole folded card past the viewport edge. A single line of
+// overscan can leave part of a header to snap in when the reveal ends.
+export const VIEWPORT_BUDGET_MARGIN_PX = MIN_TRANSITION_CARD_STRIDE_PX;
 
 export function resolveCardsTransitionDuration(totalAnimatedPx: number): number {
   const ratio = Math.min(1, Math.max(0, (totalAnimatedPx - 460) / 300));

@@ -28,7 +28,8 @@ export function useDialogFocus<T extends HTMLElement>({
 }: {
   open: boolean;
   onClose: (() => void) | null;
-  initialFocus?: string;
+  /** A descendant selector, null for the dialog itself, or omit for the first tab stop. */
+  initialFocus?: string | null;
   /** A loading dialog can be replaced by its real view in the same commit. */
   handoff?: boolean;
   /** Navigation may replace the opener rather than dismiss back to it. */
@@ -55,7 +56,8 @@ export function useDialogFocus<T extends HTMLElement>({
     const tabStops = () => Array.from(dialog.querySelectorAll<HTMLElement>(focusableSelector))
       .filter(element => element.tabIndex >= 0 && canFocus(element));
     const focus = () => {
-      const preferred = initialFocus ? dialog.querySelector<HTMLElement>(initialFocus) : null;
+      const preferred = initialFocus === null ? dialog :
+        initialFocus && dialog.querySelector<HTMLElement>(initialFocus);
       const target = lastFocused && canFocus(lastFocused) ? lastFocused :
         preferred && canFocus(preferred) ? preferred : tabStops()[0] ?? dialog;
       target.focus({ preventScroll: true });

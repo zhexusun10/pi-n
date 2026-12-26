@@ -1308,7 +1308,6 @@ try {
       setScoped('pi_n_config', config);
       localStorage.setItem('pi_n_workbench_split_ratio', '0.5');
       localStorage.setItem('pi_n_changes_split_ratio', '0.6');
-      localStorage.setItem('pi_n_claude_usage_v1', '0');
     }, {
       repository,
       secondaryRepository,
@@ -1526,16 +1525,21 @@ try {
       return createDesktopCapture(page, platform);
     };
     let captureFrame = await openHome();
-    const themes = await page.locator('.sidebar-theme-btn').count() ? ['light', 'dark'] : ['light'];
-    if (themes.length === 1) console.warn('No theme switch on this revision. Only refreshing light images.');
+    // Use the app's explicit preference: Chromium can coalesce consecutive system
+    // theme changes while a menu or dialog is open.
+    const setTheme = async theme => {
+      await page.evaluate(async value => {
+        const { setThemePreference } = await import('/src/services/displayPreferences.ts');
+        setThemePreference(value);
+      }, theme);
+      await page.waitForFunction(dark => document.documentElement.classList.contains('dark') === dark, theme === 'dark');
+    };
     const capture = async (name, { highlight, ...options } = {}) => {
       if (highlight) await highlight.hover();
       else await page.mouse.move(10, 10);
       await page.evaluate(() => document.fonts.ready);
-      // Exercise the app's system theme switching, including open menus and the PTY.
-      for (const colorScheme of themes) {
-        await page.emulateMedia({ colorScheme });
-        await page.waitForFunction(dark => document.documentElement.classList.contains('dark') === dark, colorScheme === 'dark');
+      for (const colorScheme of ['light', 'dark']) {
+        await setTheme(colorScheme);
         const path = `${outputDir}/readme-${name}${zh ? '-zh' : ''}${colorScheme === 'dark' ? '-dark' : ''}.webp`;
         const png = await captureFrame(options);
         if (!options.target && !options.clip) {
@@ -1545,25 +1549,30 @@ try {
         screenshots.set(path, image);
         console.log(`Captured ${path}`);
       }
-      await page.emulateMedia({ colorScheme: 'light' });
+      await setTheme('light');
     };
     const captureComposer = async (name, options) => {
       await page.locator('[data-testid="composer-fast-toggle"][aria-pressed="true"] svg').waitFor({ timeout: 5000 });
-      if (macos && name !== 'home') {
+      if (name !== 'home') {
         const gap = await page.evaluate(() => {
           const message = document.querySelector('.initial-query-scroll .chat-bubble-user');
-          const titlebar = document.querySelector('.desktop-titlebar.is-macos');
-          return message.getBoundingClientRect().top - titlebar.getBoundingClientRect().bottom;
+          // macOS overlays the scroller; Windows Mica adds a border above it.
+          const titlebar = document.querySelector('.desktop-titlebar').getBoundingClientRect();
+          const scroller = message.closest('.initial-query-scroll').getBoundingClientRect();
+          return message.getBoundingClientRect().top - Math.max(titlebar.bottom, scroller.top);
         });
-        assert.equal(gap, 18, `preserve the macOS resting gap above the first message in ${name}`);
+        assert.equal(gap, macos ? 14 : 24, `preserve the ${platform} resting gap above the first message in ${name}`);
       }
       await capture(name, options);
     };
 
-    // Only the hover close-up demonstrates both five-hour and weekly quotas.
+    // Show both loaded rings in the close-up, with only the Codex card open.
     const codexRing = page.getByRole('img', { name: /Codex/ });
+    const claudeRing = page.getByRole('img', { name: /Claude/ });
+    await claudeRing.locator('svg g').nth(1).waitFor();
     await codexRing.hover();
     const usageCard = page.locator('.provider-usage-card');
+    await usageCard.getByText(/Codex/).waitFor();
     await usageCard.locator('.provider-usage-row small').nth(1).waitFor();
     const usageTop = Math.floor((await usageCard.boundingBox()).y) - 16;
     await capture('codex-usage', {
@@ -1576,7 +1585,8 @@ try {
     // -------------------------------------------------------------------------
     // Shot 1: Home / Landing screen (Tri-color notebook grid, Direct & Compile)
     // -------------------------------------------------------------------------
-    // Start fresh so the close-up's cached quota cannot replace the Pro diamond.
+    // Reload with just the Codex Pro diamond for the regular workbench shots.
+    await page.evaluate(() => localStorage.setItem('pi_n_claude_usage_v1', '0'));
     codexUsage = { plan: 'Pro', weekly: quotaWindow(80, 72), fiveHour: null };
     captureFrame = await openHome();
     await codexRing.locator('svg rect').waitFor();

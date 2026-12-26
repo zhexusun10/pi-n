@@ -363,6 +363,26 @@ fn host_git_restores_msys_path_conversion() {
 
 #[cfg(test)]
 #[test]
+fn tracking_fetch_does_not_require_a_source_snapshot_lease() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().to_owned();
+    git(&root, &["init", "-q", "-b", "topic"]).unwrap();
+    git(&root, &["commit", "--allow-empty", "-qm", "base"]).unwrap();
+    git(&root, &["remote", "add", "origin", "."]).unwrap();
+    let lease = SlotGitGuard::acquire(&root).unwrap();
+    let fetched = crate::process_control::within_deadline(std::time::Duration::from_secs(5), move || {
+        fetch_project_upstream(&root, "origin", "refs/heads/topic")
+    });
+    drop(lease);
+    fetched.expect("fetch waited for the snapshot lease").unwrap();
+    assert_eq!(
+        git(temp.path(), &["rev-parse", "refs/remotes/origin/topic"]).unwrap(),
+        git(temp.path(), &["rev-parse", "HEAD"]).unwrap()
+    );
+}
+
+#[cfg(test)]
+#[test]
 fn git_file_url_fetches_literal_snapshot_paths() {
     let node = tempfile::Builder::new()
         .prefix("node [测试] O'Brien %20%2F ")
@@ -425,6 +445,25 @@ pub(crate) fn project_git(cwd: &Path, args: &[&str]) -> Result<String, String> {
     } else {
         text.trim_end_matches(['\r', '\n']).into()
     })
+}
+
+/// Branch previews update remote-tracking refs, not the working tree,
+/// index or FETCH_HEAD. A network wait must not hold the per-path Git
+/// lease needed by source snapshots. Private slots still require that lease
+/// because their Git metadata can be relocated during preparation or cleanup.
+pub(crate) fn fetch_project_upstream(cwd: &Path, remote: &str, merge_ref: &str) -> Result<(), String> {
+    let args = [
+        "--git-dir=.git", "--work-tree=.", "fetch", "--no-write-fetch-head",
+        "--no-auto-maintenance", "--no-prune", "--no-tags", "--no-recurse-submodules",
+        "--", remote, merge_ref,
+    ];
+    let root = cwd.canonicalize().map_err(|e| e.to_string())?;
+    if super::private_slot_layout(&root) || crate::workspace_view::owner(&root).is_some() {
+        project_git_bytes(cwd, &args, None)?;
+    } else {
+        run_git_process(cwd, &args, None, None, true, &[])?;
+    }
+    Ok(())
 }
 
 pub(crate) fn project_git_bytes(
@@ -672,7 +711,17 @@ pub(super) fn run_git_bytes_allowing(
         }
     }
     command_args.extend_from_slice(args);
-    let args = command_args.as_slice();
+    run_git_process(cwd, &command_args, index, input, project_view, allowed_failures)
+}
+
+fn run_git_process(
+    cwd: &Path,
+    args: &[&str],
+    index: Option<&Path>,
+    input: Option<&[u8]>,
+    project_view: bool,
+    allowed_failures: &[i32],
+) -> Result<(Vec<u8>, Option<i32>), String> {
     use std::io::Write;
     use std::process::Stdio;
     #[cfg(windows)]

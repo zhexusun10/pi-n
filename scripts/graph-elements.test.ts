@@ -9,6 +9,7 @@ import { defaultConfig, emptySnapshot, type Execution, type Graph, type Plan, ty
 import { t } from "../src/i18n/index.ts";
 import { graphCardIds, graphEdgeId, selectedMergerNode } from "../src/lib/graphNodeIdentity.ts";
 import { filterGraph } from "../src/lib/graphInspection.ts";
+import type { DependencyBus } from "../src/lib/graphLayout.ts";
 
 const graph: Graph = {
   nodes: ["a", "b", "c"].map(name => ({ id: name, task: name })),
@@ -259,6 +260,59 @@ test("wide fan-outs and detached cards do not leave a full-width void between na
   const published = projectGraph({ ...state, mergers: publicationMergerState().mergers }, "");
   const lane = published.edges.find(edge => edge.source === "b-end" && edge.target === "merger:publication")!.data?.routeX as number;
   assert.ok(lane > Math.max(...leaves.map(x)) + width, "publication wiring clears the widened final fork");
+});
+
+test("adjacent branches share tracks only for matching sets of parents", () => {
+  const project = (pairs: string[][]) => projectGraph({ ...emptySnapshot, graph: {
+    nodes: ["a", "b", "x", "y", "z", "join", "tail"].map(id => ({ id, task: id })),
+    edges: [
+      ...pairs.map(([from, to]) => ({ from, to, feedback: false })),
+      ...["x", "y", "z"].map(from => ({ from, to: "join", feedback: false })),
+      { from: "join", to: "tail", feedback: false }, { from: "join", to: "z", feedback: true },
+    ],
+  } }, "");
+  const pairs = [["a", "x"], ["b", "x"], ["b", "y"], ["a", "y"], ["a", "z"], ["b", "z"]];
+  const { nodes, edges } = project(pairs);
+  const card = (id: string) => nodes.find(node => node.id === id)!;
+  const fork = edges.filter(edge => edge.source === "a" || edge.source === "b");
+  assert.equal(fork.length, 6, "each logical dependency retains its identity");
+  const bus = fork[0].data?.bus as DependencyBus;
+  assert.equal(bus.trunk?.x, card("y").position.x + card("y").width! / 2);
+  for (const edge of fork) assert.deepEqual(edge.data?.bus, bus);
+  assert.equal(edges.find(edge => edge.data?.isFeedback)!.data?.bus, undefined);
+  const pitch = (from: string, to: string) => card(to).position.y - card(from).position.y;
+  assert.ok(pitch("join", "tail") < pitch("x", "join"));
+  assert.ok(pitch("join", "tail") > card("tail").width! / 1.4);
+
+  const partial = project(pairs.slice(0, -1));
+  const track = (to: string) => (partial.edges.find(edge => edge.target === to && edge.source === "a")!.data?.bus as DependencyBus);
+  assert.deepEqual(track("x"), track("y"));
+  assert.notEqual(track("x").y, track("z").y, "a → z must not appear to depend on b");
+});
+
+test("a shared dependency trunk clears the unrelated straight link through its center", () => {
+  const batches = [["a", "b", "c"], ["v", "w", "x"], ["join"]];
+  const { nodes, edges } = projectGraph({
+    ...emptySnapshot,
+    graph: {
+      nodes: batches.flat().map(id => ({ id, task: id })),
+      edges: [["a", "v"], ["a", "x"], ["b", "w"], ["c", "v"], ["c", "x"],
+        ["v", "join"], ["w", "join"], ["x", "join"]].map(([from, to]) => ({ from, to, feedback: false })),
+    },
+    plan: { executionBatches: batches, rootNodes: batches[0], terminals: ["join"], warnings: [] },
+  }, "");
+  const center = (id: string) => {
+    const card = nodes.find(node => node.id === id)!;
+    return card.position.x + card.width! / 2;
+  };
+  assert.equal(center("b"), center("w"));
+  assert.equal(center("b"), (center("a") + center("c")) / 2);
+  const fork = edges.filter(edge => edge.source === "a" || edge.source === "c");
+  const bus = fork[0].data?.bus as DependencyBus;
+  assert.ok(bus.trunk && Math.abs(bus.trunk.x - center("b")) >= 20);
+  assert.ok(bus.trunk.x > center("a") && bus.trunk.x < center("c"));
+  for (const edge of fork) assert.deepEqual(edge.data?.bus, bus);
+  assert.equal(edges.find(edge => edge.source === "b")!.data?.bus, undefined);
 });
 
 test("long dependencies and feedback stay in separate lanes between neighboring flows", () => {

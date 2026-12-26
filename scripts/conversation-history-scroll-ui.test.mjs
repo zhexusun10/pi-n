@@ -90,10 +90,15 @@ test("scrolling into a deferred history loader keeps the next reply in place whe
     await pane.evaluate(el => {
       el.dispatchEvent(new WheelEvent("wheel", { deltaY: -100, bubbles: true }));
       const stub = el.querySelector('[data-deferred-execution-id="older"]');
-      // Move halfway into the loader while the earlier request is blocked.
-      el.scrollTop += stub.getBoundingClientRect().bottom - el.getBoundingClientRect().top - 60;
+      el.scrollTop += stub.getBoundingClientRect().bottom - el.getBoundingClientRect().top + 1000;
     });
-    await pane.locator('[data-execution-id="older"] .transcript-loading').waitFor();
+    const loader = pane.locator('[data-execution-id="older"] .transcript-loading');
+    await loader.waitFor({ state: "attached" });
+    await loader.evaluate(element => {
+      // Move halfway into the loader while the earlier request is blocked.
+      const pane = element.closest(".initial-query-scroll");
+      pane.scrollTop += element.getBoundingClientRect().bottom - pane.getBoundingClientRect().top - 60;
+    });
     await page.getByText("current_ROW_0", { exact: true }).waitFor();
     await pane.evaluate(el => {
       const row = el.querySelector('[data-execution-id="current"] [data-transcript-id]');
@@ -255,6 +260,66 @@ for (const role of ["node", "planner"]) {
 }
 
 for (const role of ["node", "planner"]) {
+  test(`${role}: continued scrollback joins a quiet prefetch before the loaded rows run out`, { timeout: 30_000 }, async () => {
+    const replies = (label, count) => Array.from({ length: count }, (_, i) => assistant(`${label}_${i}`)).join("");
+    const prefix = replies("PREVIOUS_PAGE", 50), split = Buffer.byteLength(prefix);
+    const log = Buffer.from(prefix + replies("RECENT", 120));
+    // A Planner page can be missing in the middle, far from the list's top.
+    const previous = Buffer.from(replies("EARLIER_REVISION", 80));
+    let release, reads = 0;
+    const gate = new Promise(resolve => { release = resolve; });
+    const { context, page, errors } = await newPage(async route => {
+      const body = route.request().postDataJSON();
+      const data = body.planningId === "planner-previous" ? previous : log;
+      const end = body.before ?? data.length;
+      const start = body.tail ? (body.before === undefined && data === log ? split : 0) : body.offset;
+      if (body.before !== undefined) { reads++; await gate; }
+      await route.fulfill({ json: { result: { runId: body.runId, executionId: body.executionId,
+        planningId: body.planningId, role: "planner", content: data.subarray(start, end).toString(),
+        startOffset: start, nextOffset: end, totalBytes: data.length, complete: end === data.length,
+        status: "completed", running: false } } });
+    });
+    try {
+      await page.goto(`${ui.origin}/__history?case=historyRegression`, { waitUntil: "domcontentloaded" });
+      await page.waitForFunction(() => !!window.audit?.selectHistory);
+      await page.evaluate(role => { window.audit.setRunning(false); window.audit.selectHistory(role); }, role);
+      const pane = page.locator("[data-shared-scroll]");
+      if (role === "planner") await page.waitForFunction(() => window.audit.planningCacheKeys().includes("regression:planner-previous"));
+      await pane.locator(role === "node" ? '[data-execution-id][aria-busy="false"]' : '.planning-activity[aria-busy="false"]').waitFor();
+      await page.waitForFunction(role => (role === "node" ? window.audit.cachedExecution() : window.audit.cachedPlanning())?.startOffset > 0, role);
+      await pane.evaluate(el => { el.scrollTop = el.scrollHeight; });
+      await page.getByText("RECENT_119", { exact: true }).waitFor();
+      assert.equal(reads, 0, "opening a conversation should not initiate scrollback");
+      const approach = screens => pane.evaluate((el, screens) => {
+        const boundary = el.querySelector('[data-transcript-source-start="planner-latest"]') ?? el.querySelector(".virtualized-transcript-container");
+        el.dispatchEvent(new WheelEvent("wheel", { deltaY: -100, bubbles: true }));
+        el.scrollTop += boundary.getBoundingClientRect().top - el.getBoundingClientRect().top + screens * el.clientHeight;
+      }, screens);
+      await approach(3.5);
+      for (let i = 0; !reads && i < 50; i++) await page.waitForTimeout(20);
+      assert.equal(reads, 1, "prefetch with several screens still available");
+      await page.waitForTimeout(220);
+      assert.equal(await pane.locator(".transcript-history-status .spin").count(), 0);
+      release();
+      await page.waitForTimeout(150);
+      await approach(1.25);
+      await page.waitForTimeout(100);
+      assert.equal(await page.evaluate(role => (role === "node" ? window.audit.cachedExecution() : window.audit.cachedPlanning()).startOffset, role), split);
+      const anchor = await pane.evaluate(el => {
+        const top = el.getBoundingClientRect().top;
+        const row = [...el.querySelectorAll("[data-transcript-id]")].find(r => r.getBoundingClientRect().top >= top);
+        const before = row.getBoundingClientRect().top;
+        el.scrollTop -= 160;
+        return { id: row.dataset.transcriptId, before };
+      });
+      await page.waitForFunction(role => (role === "node" ? window.audit.cachedExecution() : window.audit.cachedPlanning()).startOffset === 0, role);
+      const after = await pane.locator(`[data-transcript-id="${anchor.id}"]`).evaluate(row => row.getBoundingClientRect().top);
+      assert.ok(Math.abs(after - anchor.before - 160) <= 2, "only the requested scroll should move the retained row");
+      assert.equal(reads, 1, "reuse the held page");
+      assert.deepEqual(errors, []);
+    } finally { release(); await context.close(); }
+  });
+
   test(`${role}: delayed prepend and simultaneous append preserve the current visible row`, { timeout: 30_000 }, async () => {
     const prefix = Array.from({ length: 80 }, (_, i) => assistant(`OLDER_ANCHOR_${i}`)).join("");
     const tail = Array.from({ length: 60 }, (_, i) => assistant(`VISIBLE_ANCHOR_${i}`)).join("");

@@ -167,6 +167,37 @@ test('A2A client preserves the card and selects the first usable same-origin int
   assert.equal(paths.at(-1), '/first/message:send');
 });
 
+test('non-streaming A2A replies must belong to the requested task and context', async t => {
+  const f = await fixture();
+  t.after(() => f.close());
+  const origin = 'https://peer.invalid';
+  const call = configure(t, f, origin);
+  let reply;
+  t.mock.method(globalThis, 'fetch', async url => Response.json(String(url).includes('.well-known') ? {
+    name: 'Peer', supportedInterfaces: [{ protocolBinding: 'HTTP+JSON', protocolVersion: '1.0', url: origin }],
+  } : reply));
+  const task = { id: 't', contextId: 'c', status: { state: 'TASK_STATE_COMPLETED' } };
+  const question = { text: 'continue', contextId: 'c', taskId: 't' };
+  const agent = { ...message, role: 'ROLE_AGENT' };
+  for (const wrong of [{ id: 'other' }, { contextId: 'other' }, { id: '' }, { contextId: '' }]) {
+    reply = { ...task, ...wrong };
+    for (const action of ['get', 'cancel']) await assert.rejects(call(action, question), /mismatch/);
+    reply = { task: reply };
+    await assert.rejects(call('send', question), /mismatch/);
+  }
+  for (const wrong of [{ taskId: 'other' }, { contextId: 'other' }]) {
+    reply = { message: { ...agent, ...wrong } };
+    await assert.rejects(call('send', question), /mismatch/);
+  }
+  reply = { tasks: [task, { ...task, id: 'second', contextId: 'other' }] };
+  await assert.rejects(call('tasks', { contextId: 'c' }), /mismatch/);
+  assert.equal((await call('tasks')).tasks.length, 2);
+  reply = { task };
+  assert.deepEqual((await call('send', question)).task, task);
+  reply = { message: agent };
+  assert.equal((await call('send', { text: 'hello' })).message.messageId, agent.messageId);
+});
+
 test('A2A client rejects empty, interrupted and mismatched SSE but accepts messages and paused tasks', async t => {
   const f = await fixture();
   t.after(() => f.close());

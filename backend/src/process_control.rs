@@ -115,6 +115,38 @@ pub fn with_owner<T>(run_id: &str, work: impl FnOnce() -> T) -> T {
     work()
 }
 
+/// Bound a whole background operation, including time spent between Git
+/// commands. Stop only its tracked children, never the enclosing Run.
+pub(crate) fn within_deadline<T: Send + 'static>(
+    deadline: Duration,
+    work: impl FnOnce() -> T + Send + 'static,
+) -> Option<T> {
+    // Keep cancellation registered until both sides have retired, even if
+    // the worker finishes just as the waiter decides to time out.
+    struct Owner(String);
+    impl Drop for Owner {
+        fn drop(&mut self) {
+            clear_owner_stop(&self.0);
+        }
+    }
+    let owner = Arc::new(Owner(format!("bounded:{}", uuid::Uuid::new_v4())));
+    let worker = Arc::clone(&owner);
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::Builder::new()
+        .name("bounded-operation".into())
+        .spawn(move || {
+            let _ = sender.send(with_owner(&worker.0, work));
+        })
+        .ok()?;
+    match receiver.recv_timeout(deadline) {
+        Ok(value) => Some(value),
+        Err(_) => {
+            let _ = stop_owner(&owner.0);
+            None
+        }
+    }
+}
+
 fn registry() -> &'static Mutex<Vec<RegisteredProcess>> {
     PROCESSES.get_or_init(|| Mutex::new(Vec::new()))
 }
@@ -1415,6 +1447,20 @@ fn resume_child(child: &Child) -> Result<(), String> {
 mod tests {
     use super::*;
     use std::process::Stdio;
+
+    #[test]
+    fn expired_deadline_blocks_work_still_waiting_for_a_gate() {
+        let (release, gate) = std::sync::mpsc::channel();
+        let (finished, result) = std::sync::mpsc::channel();
+        let timed = within_deadline(Duration::from_millis(50), move || {
+            gate.recv().unwrap();
+            finished.send(check_current_owner_stop()).unwrap();
+        });
+        assert!(timed.is_none());
+        assert!(check_current_owner_stop().is_ok(), "the caller is not cancelled");
+        release.send(()).unwrap();
+        assert!(result.recv_timeout(Duration::from_secs(5)).unwrap().is_err());
+    }
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[test]

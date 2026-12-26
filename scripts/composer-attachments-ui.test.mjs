@@ -100,6 +100,7 @@ test("attachment upload failure retains the draft and file and never submits a m
     assert.equal(writes, 0);
     await input.press("Enter");
     await page.getByRole("alert").filter({ hasText: "Attachment workspace directory is unavailable" }).waitFor();
+    assert.equal(await page.locator('.prompt-box-container [role="alert"]').count(), 0);
     assert.equal(writes, 1);
     assert.equal(await page.evaluate(() => window.audit.submissions ?? 0), 0);
     assert.equal(await input.inputValue(), "Keep this draft");

@@ -178,8 +178,8 @@ fn feedback_settings_only_missing_files_may_use_the_initial_configuration() {
     }
     fs::write(&path, r#"{"repository":"","model":""}"#).unwrap();
     assert!(
-        !runtime.feedback_enabled(true).unwrap(),
-        "legacy settings default off"
+        runtime.feedback_enabled(false).unwrap(),
+        "global settings without a Feedback preference default on"
     );
     fs::remove_file(&path).unwrap();
     fs::create_dir(&path).unwrap();

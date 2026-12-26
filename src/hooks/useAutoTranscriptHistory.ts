@@ -1,7 +1,8 @@
 import { useLayoutEffect, useRef, useState, type RefObject } from "react";
+import { flushSync } from "react-dom";
 import { CONVERSATION_BOTTOM_THRESHOLD } from "../services/conversationScroll";
-import { FOLLOW_LATEST_EVENT, TRANSCRIPT_SCROLL_ADJUSTED_EVENT, isNestedScrollGesture, olderInsertionTop, transcriptScrollParent } from "../services/transcriptScroll";
-import { transcriptAutoFillBudget, TRANSCRIPT_VIEWPORT_BUFFER } from "../services/transcriptPaging";
+import { FOLLOW_LATEST_EVENT, TRANSCRIPT_SCROLL_ADJUSTED_EVENT, isNestedScrollGesture, isTranscriptPinned, olderInsertionDistance, transcriptScrollParent } from "../services/transcriptScroll";
+import { transcriptAutoFillBudget, transcriptRequestDistance, TRANSCRIPT_PREFETCH_VIEWPORTS, TRANSCRIPT_VIEWPORT_BUFFER } from "../services/transcriptPaging";
 import { observeElementResize } from "../services/sharedResizeObserver";
 import { useStableCallback } from "./useStableCallback";
 
@@ -20,7 +21,7 @@ function needsInitialTranscriptFill(element: HTMLElement | null, hasOlder: boole
 export function useAutoTranscriptHistory(ref: RefObject<HTMLElement | null>, hasOlder: boolean,
   busy: boolean, error: string, progress: unknown, loadOlder: (preserveReading: boolean) => void,
   ready: boolean, loadedBytes: number, holdingOlder = false, olderSource?: string,
-  commitPendingOlder?: (fromScroll?: boolean) => boolean): boolean {
+  commitPendingOlder?: () => void): boolean {
   const load = useStableCallback(loadOlder);
   const [initialReady, setInitialReady] = useState(false);
   const initialReadyRef = useRef(false);
@@ -37,6 +38,7 @@ export function useAutoTranscriptHistory(ref: RefObject<HTMLElement | null>, has
   olderSourceRef.current = olderSource;
   const commitPendingRef = useRef(commitPendingOlder);
   commitPendingRef.current = commitPendingOlder;
+
   // The prompt or an earlier turn is already in the DOM above a partially
   // loaded transcript. A fast fling can cross that gap before the page arrives,
   // briefly exposing content that is not actually adjacent to the loaded rows.
@@ -48,6 +50,8 @@ export function useAutoTranscriptHistory(ref: RefObject<HTMLElement | null>, has
     const parent = transcriptScrollParent(element);
     if (!ready || !hasOlder || error || !element || !parent) return;
     let lastGesture = -Infinity;
+    let lastScrollTop = parent.scrollTop;
+    const rebase = () => { lastScrollTop = parent.scrollTop; };
     const noteGesture = (event: Event) => {
       if (event.type === "wheel" && (event as WheelEvent).deltaY >= 0) return;
       if (event.type === "keydown") {
@@ -64,38 +68,49 @@ export function useAutoTranscriptHistory(ref: RefObject<HTMLElement | null>, has
       lastGesture = performance.now();
     };
     const containMissingHistory = () => {
-      if (element.closest("[data-transcript-staged='true']") || parent.dataset.transcriptScrollMode === "latest" ||
-          (parent.dataset.transcriptHistoryReading !== "true" && performance.now() - lastGesture > 1000)) return;
-      let top = olderInsertionTop(element, olderSourceRef.current);
-      if (top === null) return;
-      let overshoot = top - parent.getBoundingClientRect().top - parent.clientTop;
-      // When the next older page is already prefetched in memory, commit it
-      // synchronously BEFORE clamping so fast upward scrolling crosses into
-      // the older rows seamlessly instead of bouncing back off the boundary.
-      if (overshoot >= -1 && holdingOlderRef.current && commitPendingRef.current) {
-        if (commitPendingRef.current(true)) {
-          if (!hasOlderRef.current) return;
-          top = olderInsertionTop(element, olderSourceRef.current);
-          if (top === null) return;
-          overshoot = top - parent.getBoundingClientRect().top - parent.clientTop;
-        }
+      const movingUp = parent.scrollTop < lastScrollTop - 1;
+      rebase();
+      if (element.closest("[data-transcript-staged='true']") || parent.dataset.transcriptScrollMode === "latest") return;
+      const reading = parent.dataset.transcriptHistoryReading === "true" || performance.now() - lastGesture <= 1000;
+      if (!reading && !holdingOlderRef.current) return;
+      const pinned = isTranscriptPinned(parent);
+      const approaching = reading && movingUp && !pinned;
+      let distance = olderInsertionDistance(element, parent, olderSourceRef.current);
+      // Keep one page in memory well before the ordinary near-top request.
+      // This uses the shared automatic budget, not the explicit reader bypass.
+      if (approaching && initialReadyRef.current && !busyRef.current && !holdingOlderRef.current &&
+          distance > transcriptRequestDistance(parent.clientHeight) &&
+          distance <= parent.clientHeight * TRANSCRIPT_PREFETCH_VIEWPORTS) {
+        load(true);
+        return;
       }
-      if (overshoot <= 1) return;
+      // Only continued upward motion gets a screen of runway. A reader who
+      // stopped or reversed should not have scrollTop rewritten on arrival.
+      // Flush before clamping so a fling can cross directly into the new rows.
+      const commit = commitPendingRef.current;
+      if (holdingOlderRef.current && commit && (pinned || distance <= (approaching ? parent.clientHeight : 1))) {
+        flushSync(commit);
+        if (!hasOlderRef.current) return;
+        distance = olderInsertionDistance(element, parent, olderSourceRef.current);
+      }
+      if (!reading || distance >= -1) return;
       // A short initial tail cannot fill the viewport even at the bottom. Do
       // not push the reader there: it would turn an in-flight background fill
       // back into bottom-following and lose their visible-row anchor.
-      const clamped = Math.ceil(overshoot);
+      const clamped = Math.ceil(-distance);
       if (parent.scrollTop + clamped > parent.scrollHeight - parent.clientHeight + 1) return;
       parent.scrollTop += clamped;
       parent.dispatchEvent(new Event(TRANSCRIPT_SCROLL_ADJUSTED_EVENT));
       if (!busyRef.current && !holdingOlderRef.current) load(true);
     };
+    parent.addEventListener(TRANSCRIPT_SCROLL_ADJUSTED_EVENT, rebase);
     parent.addEventListener("scroll", containMissingHistory, { passive: true });
     parent.addEventListener("wheel", noteGesture, { passive: true });
     parent.addEventListener("touchmove", noteGesture, { passive: true });
     parent.addEventListener("pointerdown", noteGesture, { passive: true });
     parent.addEventListener("keydown", noteGesture);
     return () => {
+      parent.removeEventListener(TRANSCRIPT_SCROLL_ADJUSTED_EVENT, rebase);
       parent.removeEventListener("scroll", containMissingHistory);
       parent.removeEventListener("wheel", noteGesture);
       parent.removeEventListener("touchmove", noteGesture);
@@ -138,9 +153,17 @@ export function useAutoTranscriptHistory(ref: RefObject<HTMLElement | null>, has
           return;
         }
         const staged = Boolean(element.closest("[data-transcript-staged='true']"));
-        const relativeTop = parent.getBoundingClientRect().top - element.getBoundingClientRect().top;
-        const threshold = Math.max(480, parent.clientHeight * TRANSCRIPT_VIEWPORT_BUFFER);
-        const readingNearTop = !staged && hasOlder && parent.dataset.transcriptHistoryReading === "true" && relativeTop >= -threshold && relativeTop <= threshold;
+        // The edge can move into view without another scroll (e.g. a resize
+        // or a collapse while the page is being held).
+        if (!staged && holdingOlder && commitPendingRef.current) {
+          if (isTranscriptPinned(parent) || olderInsertionDistance(element, parent, olderSourceRef.current) <= 1) {
+            commitPendingRef.current();
+            return;
+          }
+          if (initialReadyRef.current) return;
+        }
+        const readingNearTop = !staged && !holdingOlder && hasOlder && parent.dataset.transcriptHistoryReading === "true" &&
+          Math.abs(olderInsertionDistance(element, parent, olderSourceRef.current)) <= transcriptRequestDistance(parent.clientHeight);
         // Background viewport filling is not the reader asking for a page: it
         // commits immediately even when they sit somewhere in the middle of the
         // history. Once the reader is actively paging up through history

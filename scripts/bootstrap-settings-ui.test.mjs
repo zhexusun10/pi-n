@@ -421,12 +421,129 @@ test("A2A access animates both directions and restores the saved value on write 
       assert.equal(await setup.isChecked(), enabled);
     }
     fail = true;
-    await setup.click();
+    await until(() => setup.isEnabled());
+    await setup.evaluate(input => input.click());
     await card.getByText(/A2A save failed/).waitFor();
     assert.equal(await setup.isChecked(), false);
     await card.getByRole('radio', { name: 'Call agents' }).waitFor({ state: 'hidden' });
     assert.deepEqual(errors, []);
   } finally { await context.close(); }
+});
+
+test("returning to Integrations during an A2A save cannot race the write with a stale read", async () => {
+  const gate = Promise.withResolvers();
+  let enabled = false;
+  const { context, page, errors, setup, calls } = await integrationsPage(async (route, body) => {
+    if (body.operation === 'configure_a2a') {
+      await gate.promise;
+      enabled = body.enabled;
+    }
+    await route.fulfill({ json: { result: { ...a2aView, enabled } } });
+  });
+  const reads = () => calls.filter(({ body }) => body.operation === 'a2a_settings').length;
+  const jump = name => page.getByRole('navigation').getByRole('button', { name, exact: true }).click();
+  try {
+    await setup.check();
+    await until(() => calls.some(({ body }) => body.operation === 'configure_a2a'));
+    const before = reads();
+    await jump('Provider');
+    await page.waitForFunction(() => {
+      const panel = document.querySelector('.acp-settings');
+      return panel.getBoundingClientRect().top > panel.closest('.settings-sections').getBoundingClientRect().bottom;
+    });
+    // ACP shares the visibility observer, so a new ACP read proves re-entry.
+    const reopened = page.waitForResponse(r => r.url().endsWith('/api/provider_auth') &&
+      r.request().postDataJSON().operation === 'acp_settings');
+    await jump('Integrations');
+    await reopened;
+    assert.equal(await setup.isChecked(), true);
+    assert.equal(await setup.isEnabled(), false);
+    gate.resolve();
+    await until(() => setup.isEnabled());
+    assert.equal(reads(), before, 'only the write receipt may update the pending switch');
+    assert.equal(enabled, true);
+    assert.equal(await setup.isChecked(), enabled);
+    assert.deepEqual(errors, []);
+  } finally { gate.resolve(); await context.close(); }
+});
+
+test("a reopened Settings panel rolls back a failed A2A save from the previous panel", async () => {
+  const gate = Promise.withResolvers();
+  const { context, page, errors, setup, calls, card } = await integrationsPage(async (route, body) => {
+    if (body.operation === 'configure_a2a') {
+      await gate.promise;
+      return route.fulfill({ status: 400, json: { error: 'A2A save failed' } });
+    }
+    await route.fulfill({ json: { result: { ...a2aView, enabled: false } } });
+  });
+  try {
+    await setup.check();
+    await until(() => calls.some(c => c.body.operation === 'configure_a2a'));
+    const reads = () => calls.filter(c => c.body.operation === 'a2a_settings').length;
+    const before = reads();
+    await page.locator('.settings-modal').getByRole('button', { name: 'Cancel', exact: true }).click();
+    await page.locator('.settings-modal').waitFor({ state: 'detached' });
+    await openSettings(page);
+    await page.getByRole('navigation').getByRole('button', { name: 'Integrations', exact: true }).click();
+    await until(() => card.getByRole('checkbox', { name: 'Enable ACP access' }).isEnabled());
+    assert.equal(await setup.isChecked(), true);
+    assert.equal(await setup.isDisabled(), true);
+    assert.equal(reads(), before);
+    gate.resolve();
+    await card.getByText(/A2A save failed/).waitFor();
+    assert.equal(await setup.isChecked(), false);
+    assert.equal(await setup.isEnabled(), true);
+    assert.deepEqual(errors, []);
+  } finally { gate.resolve(); await context.close(); }
+});
+
+test("reopening Settings joins the ACP write queue instead of reading between two saves", async () => {
+  const gate = Promise.withResolvers();
+  const settings = { enabled: true, trustProject: false, idleMinutes: 5, maxWorkers: 3 };
+  const writes = [];
+  const { context, page, errors, calls } = await app(async (route, command, body) => {
+    if (command !== 'provider_auth' || !['acp_settings', 'configure_acp'].includes(body.operation)) return false;
+    if (body.operation === 'configure_acp') {
+      writes.push(body.change);
+      if (writes.length === 1) await gate.promise;
+      Object.assign(settings, body.change);
+    }
+    await route.fulfill({ json: { result: { settings } } });
+    return true;
+  });
+  const reads = operation => calls.filter(c => c.body.operation === operation).length;
+  const open = async () => {
+    await openSettings(page);
+    await page.getByRole('navigation').getByRole('button', { name: 'Integrations', exact: true }).click();
+  };
+  try {
+    await open();
+    const toggle = page.getByRole('checkbox', { name: 'Enable ACP access' });
+    await until(() => toggle.isEnabled());
+    await toggle.uncheck();
+    await until(() => writes.length === 1);
+    await toggle.check();
+    const before = reads('acp_settings');
+    const other = reads('a2a_settings');
+    await page.locator('.settings-modal').getByRole('button', { name: 'Cancel', exact: true }).click();
+    await page.locator('.settings-modal').waitFor({ state: 'detached' });
+    await open();
+    // Both sections have the same visibility observer. A2A can read normally.
+    await until(() => reads('a2a_settings') > other);
+    const group = page.locator('.settings-group-surface').filter({ has: toggle });
+    assert.equal(reads('acp_settings'), before);
+    assert.equal(await group.getAttribute('aria-busy'), 'true');
+    assert.equal(await toggle.isChecked(), true);
+    assert.equal(writes.length, 1);
+    gate.resolve();
+    await until(async () => await group.getAttribute('aria-busy') === 'false');
+    assert.deepEqual(writes, [{ enabled: false }, { enabled: true }]);
+    assert.equal(settings.enabled, true);
+    assert.equal(await toggle.isChecked(), true);
+    await page.clock.fastForward(5100);
+    await until(() => reads('acp_settings') > before);
+    assert.deepEqual(errors, []);
+  } finally { gate.resolve(); await context.close(); }
 });
 
 test("ACP manual refresh reports read failure after a failed write", async () => {
@@ -1217,7 +1334,7 @@ for (const withdrawn of [false, true]) test(
   },
 );
 
-test("Feedback defaults off and is staged until saved, then survives reopening and reload", { timeout: 30_000 }, async () => {
+test("Feedback defaults on and is staged until saved, then survives reopening and reload", { timeout: 30_000 }, async () => {
   let saved = { ...config };
   let saves = 0;
   const { context, page, errors } = await app(async (route, command, body) => {
@@ -1232,25 +1349,25 @@ test("Feedback defaults off and is staged until saved, then survives reopening a
     await openSettings(page);
     const feedback = () => page.getByRole("checkbox", { name: "Enable Feedback", exact: true });
     const budget = () => page.getByRole("spinbutton", { name: "Feedback rework budget", exact: true });
-    assert.equal(await feedback().isChecked(), false);
-    assert.equal(await budget().isDisabled(), true);
-    await feedback().check();
+    assert.equal(await feedback().isChecked(), true);
     assert.equal(await budget().isEnabled(), true);
+    await feedback().uncheck();
+    assert.equal(await budget().isDisabled(), true);
     await page.getByRole("button", { name: "Cancel", exact: true }).click();
     await openSettings(page);
-    assert.equal(await feedback().isChecked(), false);
-    assert.equal(saves, 0);
-    await feedback().check();
-    await page.getByRole("button", { name: "Save", exact: true }).click();
-    await page.locator(".settings-modal").waitFor({ state: "hidden" });
-    assert.equal(saved.feedbackEnabled, true);
-    await page.reload({ waitUntil: "domcontentloaded" });
-    await openSettings(page);
     assert.equal(await feedback().isChecked(), true);
+    assert.equal(saves, 0);
     await feedback().uncheck();
     await page.getByRole("button", { name: "Save", exact: true }).click();
     await page.locator(".settings-modal").waitFor({ state: "hidden" });
     assert.equal(saved.feedbackEnabled, false);
+    await page.reload({ waitUntil: "domcontentloaded" });
+    await openSettings(page);
+    assert.equal(await feedback().isChecked(), false);
+    await feedback().check();
+    await page.getByRole("button", { name: "Save", exact: true }).click();
+    await page.locator(".settings-modal").waitFor({ state: "hidden" });
+    assert.equal(saved.feedbackEnabled, true);
     assert.equal(saved.maxFeedback, config.maxFeedback);
     assert.equal(saves, 2);
     assert.deepEqual(errors, []);

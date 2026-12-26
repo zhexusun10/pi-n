@@ -62,6 +62,9 @@ export function visionImageMimeType(file: File): string | null {
   return VISION_IMAGE_EXTS[ext] ?? null;
 }
 
+// Delivery errors belong to the foreground, not to the draft or command popover.
+export const SubmissionErrorContext = React.createContext<(message: string) => void>(console.error);
+
 export interface PromptBoxSubmitOptions extends ComposerSubmission {
   extensionDraftId?: string;
   selectedTool?: string | null;
@@ -180,9 +183,8 @@ export function measureComposerSnapshot(
   };
 }
 
-// A pointer click leaves the send button under the cursor. Do not repaint it
-// as the red Stop control in that same click; wait briefly for the pointer to
-// leave, then show the live control.
+// A second click under a stationary pointer must not interrupt the turn
+// we just sent. Moving away releases this guard early.
 export const SEND_GRACE_MS = 500;
 export const SEND_GRACE_FALLBACK_MS = 1500;
 

@@ -102,6 +102,8 @@ export function useConversationViewport({
   const userScrolledAwayRef = useRef(false);
   const shouldFollowOutput = useStableCallback(() => !isUnrunNode && !isUserScrolledUpRef.current);
   const lastScrollTopRef = useRef(0);
+  const executionSwapScrollRef = useRef<{ execId?: string; pending: number | null }>({ pending: null });
+  const editFollowRequestRef = useRef(0);
   const prevScrollHeightRef = useRef(0);
   // A pane resize changes how much of the newest output is visible without
   // changing scrollHeight. Followers must re-pin the bottom instead of leaving
@@ -262,6 +264,8 @@ export function useConversationViewport({
     previousNodeViewRef.current = Boolean(selected);
     activeConversationViewRef.current = conversationViewKey;
     conversationGenerationRef.current += 1;
+    editFollowRequestRef.current += 1;
+    executionSwapScrollRef.current = { pending: null };
     if (revealChatFrameRef.current !== null) {
       cancelAnimationFrame(revealChatFrameRef.current);
       revealChatFrameRef.current = null;
@@ -445,6 +449,20 @@ export function useConversationViewport({
     setScrollBottomVisible(false);
   }, [stopLatestScroll, setScrollBottomVisible, setUserScrolledUp]);
 
+  // Keep the preview in place until the edit is accepted. Then follow the
+  // in-flow session bar (including Working and the composer inset) just like
+  // a new send, unless the reader has since moved or switched conversations.
+  const prepareEditFollow = useCallback(() => {
+    const request = ++editFollowRequestRef.current;
+    return () => {
+      if (request !== editFollowRequestRef.current || !chatScrollRef.current) return;
+      executionSwapScrollRef.current.pending = null;
+      conversationScrollStateRef.current.delete(conversationViewKey);
+      followSubmittedMessage();
+      pinContentBottom();
+    };
+  }, [conversationViewKey, followSubmittedMessage, pinContentBottom]);
+
   // Listen to wheel and touch gestures on chat scroll container to immediately lock auto-scroll upon upward scrolling
   useEffect(() => {
     const el = chatScrollRef.current;
@@ -463,7 +481,10 @@ export function useConversationViewport({
     const applyReaderIntent = (direction: number) => {
       stopLatestForReader();
       // A real reader gesture takes over from any pending edit-swap restore.
-      if (direction) executionSwapScrollRef.current.pending = null;
+      if (direction) {
+        editFollowRequestRef.current += 1;
+        executionSwapScrollRef.current.pending = null;
+      }
       if (direction < 0 && (el.scrollTop > 1 || remainingScroll(el) > CONVERSATION_BOTTOM_THRESHOLD)) {
         userScrolledAwayRef.current = true;
         userGestureUpRef.current = true;
@@ -599,6 +620,7 @@ export function useConversationViewport({
       }
     };
     const onPointerDown = (event: PointerEvent) => {
+      editFollowRequestRef.current += 1;
       stopLatestForReader();
       pointerHeldRef.current = true;
       if (isNestedScrollGesture(event, el) || scrollbarGestureRef.current) return;
@@ -995,31 +1017,15 @@ export function useConversationViewport({
   const foregroundExecutionId = foregroundExecution?.id;
   // An edit or retry swaps the foreground execution. The outgoing transcript
   // unmounts before the replacement loads, so the content briefly collapses and
-  // the browser clamps scrollTop away from the reader's position. Track the
-  // reader's offset per execution and carry it across the swap; the resize
-  // observer restores it once the replacement transcript has grown back enough
-  // to hold it. The swap is detected during render because the replacement
-  // transcript's own layout effect reports output ready before this hook's
-  // layout effects run.
-  const executionSwapScrollRef = useRef<{ execId?: string; scrollTop: number; pending: number | null }>({
-    execId: undefined, scrollTop: 0, pending: null,
-  });
-  {
-    const swap = executionSwapScrollRef.current;
-    if (swap.execId !== foregroundExecutionId) {
-      swap.pending = swap.execId !== undefined && isUserScrolledUpRef.current && !isPreparingConversationRef.current
-        ? swap.scrollTop : null;
-      swap.execId = foregroundExecutionId;
-    }
+  // the browser clamps scrollTop away from the reader's position. Capture the
+  // last scroll event, not the last render: the reader may have moved while
+  // waiting for the receipt. Child layout effects can already see the clamp.
+  const swap = executionSwapScrollRef.current;
+  if (swap.execId !== foregroundExecutionId) {
+    swap.pending = swap.execId !== undefined && isUserScrolledUpRef.current && !isPreparingConversationRef.current
+      ? lastScrollTopRef.current : null;
+    swap.execId = foregroundExecutionId;
   }
-  useLayoutEffect(() => {
-    const el = chatScrollRef.current;
-    const swap = executionSwapScrollRef.current;
-    if (!el) { swap.execId = undefined; swap.pending = null; return; }
-    if (swap.pending === null && isUserScrolledUpRef.current && !isPreparingConversationRef.current) {
-      swap.scrollTop = el.scrollTop;
-    }
-  });
   // Re-entering the same view must not reuse readiness if an intervening read stalled.
   const foregroundExecutionKey = JSON.stringify([conversationViewKey, conversationGenerationRef.current, foregroundExecutionId]);
   const foregroundExecutionReady = readyForegroundExecution === foregroundExecutionKey;
@@ -1240,7 +1246,7 @@ export function useConversationViewport({
   }, [cardsCollapsed, reduceMotion, releaseCardsScrollSuppression, setUserScrolledUp, shouldFollowOutput]);
 
   return {
-    loadingExecutionIds, followSubmittedMessage, conversationPaneRef, captureInstantPaneAnchor, wasLivePlanning, toggleCardsCollapsed,
+    loadingExecutionIds, followSubmittedMessage, prepareEditFollow, conversationPaneRef, captureInstantPaneAnchor, wasLivePlanning, toggleCardsCollapsed,
     conversation: {
       chatScrollRef, handleChatScroll, conversationRevealStyle, isConversationReady, initialFillPending, isUserScrolledUpRef,
       allowDeferredHistory, handleExpandableContentChange, handleExecutionOutputReady, handleExecutionLoadingChange,

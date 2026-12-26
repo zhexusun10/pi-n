@@ -25,10 +25,26 @@ function restore(provider, token) {
   } catch { /* Missing or damaged cache: use the provider. */ }
 }
 
-function usable(record, now) {
-  if (!record || now < record.at || now - record.at >= MAX_AGE) return false;
-  const { weekly, fiveHour, sonnet, opus } = record.data;
-  return ![weekly, fiveHour, sonnet, opus].some(limit => limit?.resetsAt && limit.resetsAt * 1000 <= now);
+const WINDOWS = ["weekly", "fiveHour", "sonnet", "opus"];
+
+function cachedUsage(record, now) {
+  if (!record || now < record.at || now - record.at >= MAX_AGE) return;
+  const ageMs = now - record.at;
+  const cached = { ...record.data };
+  let revalidate = false;
+  for (const key of WINDOWS) {
+    const reset = cached[key]?.resetsAt;
+    if (reset && reset * 1000 <= now) {
+      cached[key] = null;
+      revalidate = true;
+    }
+  }
+  if (!revalidate) return { cached, ageMs };
+  // One reset must not erase other limits during a cold start or cooldown.
+  // A partial reading can paint immediately but cannot satisfy a live poll.
+  if (WINDOWS.some(key => cached[key]) || cached.credits != null || cached.extra) {
+    return { cached, ageMs, revalidate };
+  }
 }
 
 // One host serves all windows. A warm start may return an older reading
@@ -50,15 +66,12 @@ export class ProviderUsageCache {
       this.slots.set(provider, slot);
     }
     const now = Date.now();
-    const record = usable(slot.record, now) ? slot.record : undefined;
-    const ageMs = record ? now - record.at : Infinity;
+    const hit = cachedUsage(slot.record, now);
     const maxAge = [10_000, 15_000, 30_000, 60_000, 300_000].includes(request.maxAgeMs) ? request.maxAgeMs : 15_000;
     if (now < slot.retryAt) {
-      return { retryAfterSeconds: Math.ceil((slot.retryAt - now) / 1000), cached: record?.data };
+      return { retryAfterSeconds: Math.ceil((slot.retryAt - now) / 1000), cached: hit?.cached };
     }
-    if (record && (ageMs < maxAge || request.cacheFirst === true)) {
-      return { cached: record.data, ageMs };
-    }
+    if (hit && (request.cacheFirst === true || (!hit.revalidate && hit.ageMs < maxAge))) return hit;
     if (slot.pending) return slot.pending;
     slot.pending = load().then(data => {
       if (data.retryAfterSeconds) {

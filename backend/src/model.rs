@@ -202,7 +202,7 @@ pub struct Config {
     pub strict_workspace_isolation: bool,
     #[serde(default = "default_max_feedback")]
     pub max_feedback: usize,
-    /// Opt-in Planner capability; persisted graph routes remain replayable.
+    /// Historical Runs without this flag keep their original disabled policy.
     #[serde(default)]
     pub feedback_enabled: bool,
     #[serde(default = "default_auto_approve")]

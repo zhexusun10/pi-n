@@ -16,8 +16,8 @@ import { useAutoTranscriptHistory } from "../hooks/useAutoTranscriptHistory";
 import type { EditTranscriptUser } from "./TranscriptRow";
 import { VirtualizedTranscript } from "./VirtualizedTranscript";
 import { plannerOutputStartsAtActiveGoal } from "../lib/plannerOutput";
-import { appendTranscriptPage, coversTranscriptWindow, normalizeTranscriptProjection, prependTranscriptPage, retainTranscriptCoverage, targetTranscriptProjection, validateTranscriptPrepend, windowFromPage, type TranscriptProjectionMode, type TranscriptWindow } from "../services/transcriptWindow";
-import { markTranscriptPrepend, markTranscriptPrependIfReading, olderPageFits, onTranscriptScroll, transcriptScrollParent } from "../services/transcriptScroll";
+import { appendTranscriptPage, coversTranscriptWindow, normalizeTranscriptProjection, prependTranscriptWindow, retainTranscriptCoverage, targetTranscriptProjection, validateTranscriptPrepend, windowFromPage, type TranscriptProjectionMode, type TranscriptWindow } from "../services/transcriptWindow";
+import { markTranscriptPrepend, markTranscriptPrependIfReading, olderPageFits, transcriptScrollParent } from "../services/transcriptScroll";
 import { INITIAL_TRANSCRIPT_BYTES, OLDER_TRANSCRIPT_BYTES, SUMMARY_INITIAL_TRANSCRIPT_BYTES, SUMMARY_OLDER_TRANSCRIPT_BYTES, transcriptAutoFillBudget, TRANSCRIPT_REVEAL_FALLBACK_MS } from "../services/transcriptPaging";
 import { utf8Bytes } from "../lib/BoundedLruCache";
 import { TranscriptHistoryStatus } from "./TranscriptHistoryStatus";
@@ -148,7 +148,8 @@ function PlanningHistory({ transcript, onReady, onOutputChange, onLoadingChange,
     return onEditUser?.(message, replacement, undefined, images);
   });
   const skipInitialUser = skipFirstUser && plannerOutputStartsAtActiveGoal(output, planningIds[0]);
-  const hasOlder = ready && olderTarget(planningIds, segments.current) !== null;
+  const olderSource = ready ? olderTarget(planningIds, segments.current) ?? undefined : undefined;
+  const hasOlder = olderSource !== undefined;
 
   const publish = useStableCallback((planningId: string, window: TranscriptWindow) => {
     segments.current.set(planningId, window);
@@ -156,57 +157,35 @@ function PlanningHistory({ transcript, onReady, onOutputChange, onLoadingChange,
     setSegmentVersion(value => value + 1);
   });
 
-  // A page the reader has not scrolled to yet: it stays out of the layout (and
-  // out of the byte cursor) until its insertion point reaches the viewport top.
-  const pendingOlder = useRef<{ id: string; page: Awaited<ReturnType<PlanningTranscript["read"]>> } | null>(null);
+  const pendingOlder = useRef<{ id: string; older: TranscriptWindow } | null>(null);
   const [holdingOlder, setHoldingOlder] = useState(false);
-  const commitPendingOlder = useStableCallback((fromScroll = false) => {
+  const commitPendingOlder = useStableCallback(() => {
     const pending = pendingOlder.current;
-    if (!pending || lifetime.current?.aborted || !olderPageFits(sectionRef.current, pending.id)) return false;
+    if (!pending || lifetime.current?.aborted) return;
     pendingOlder.current = null;
-    const latest = segments.current.get(pending.id);
-    if (latest && (normalizeTranscriptProjection(latest) !== normalizeTranscriptProjection(pending.page) || latest.start !== pending.page.nextOffset)) {
-      setHoldingOlder(false);
-      return true;
-    }
+    setHoldingOlder(false);
+    const { id, older } = pending;
+    const latest = segments.current.get(id);
+    if (latest && (normalizeTranscriptProjection(latest) !== normalizeTranscriptProjection(older) || latest.start !== older.end)) return;
     try {
       markTranscriptPrependIfReading(sectionRef.current);
-      const next = latest
-        ? prependTranscriptPage(latest, pending.page) : windowFromPage(pending.page, !pending.page.running);
-      if (fromScroll) {
-        try { flushSync(() => { publish(pending.id, next); setHoldingOlder(false); }); }
-        catch { publish(pending.id, next); setHoldingOlder(false); }
-      } else {
-        publish(pending.id, next);
-        setHoldingOlder(false);
-      }
-    } catch (caught) { failedOlder.current = true; setError(caught instanceof Error ? caught.message : String(caught)); setHoldingOlder(false); }
-    return true;
+      publish(id, latest ? prependTranscriptWindow(latest, older) : older);
+    } catch (caught) { failedOlder.current = true; setError(caught instanceof Error ? caught.message : String(caught)); }
   });
-  useEffect(() => {
-    if (!holdingOlder) return;
-    if (commitPendingOlder(false)) { setHoldingOlder(false); return; }
-    return onTranscriptScroll(sectionRef.current, () => { if (commitPendingOlder(true)) setHoldingOlder(false); });
-  }, [holdingOlder, commitPendingOlder]);
 
   const loadOlder = useStableCallback(async (preserveReading: boolean = true, requestedId?: string, quiet = false,
     readerRequested: boolean = preserveReading) => {
     const signal = lifetime.current;
     if (!ready || !signal || signal.aborted) return false;
     if (olderBusy.current) {
-      if (preserveReading) {
+      if (readerRequested) {
         olderRequested.current = true;
         setShowOlderLoading(true);
         markTranscriptPrepend(sectionRef.current);
       }
       return false;
     }
-    // A page the reader has not reached yet is already in memory; retry its
-    // landing here instead of reading the same bytes again.
-    if (pendingOlder.current) {
-      if (commitPendingOlder()) setHoldingOlder(false);
-      return true;
-    }
+    if (pendingOlder.current) return true;
     // The generic scrollback target completes the newest revision first. A
     // reviewed Run also needs its preceding revision mounted even when the
     // newer review fills the viewport on its own.
@@ -220,8 +199,8 @@ function PlanningHistory({ transcript, onReady, onOutputChange, onLoadingChange,
     const reservation = scroller ? transcriptAutoFillBudget(scroller).reserve(olderLimit, readerRequested) : null;
     if (scroller && !reservation) return false;
     let receivedBytes = 0;
-    olderBusy.current = true; olderRequested.current = preserveReading;
-    setLoadingOlder(true); setShowOlderLoading(preserveReading);
+    olderBusy.current = true; olderRequested.current = readerRequested;
+    setLoadingOlder(true); setShowOlderLoading(readerRequested);
     if (!quiet) { failedOlder.current = false; setError(""); }
     if (preserveReading) markTranscriptPrepend(sectionRef.current);
     try {
@@ -238,17 +217,13 @@ function PlanningHistory({ transcript, onReady, onOutputChange, onLoadingChange,
       }
       const older = latestAfterAwait ? validateTranscriptPrepend(latestAfterAwait, page) : windowFromPage(page, !page.running);
       receivedBytes = normalizeTranscriptProjection(older) ? utf8Bytes(older.text) : (older.end - older.start);
-      // Older bytes extend the history above the reader. Keep them out of the
-      // layout until the reader reaches that point, so the page lands where
-      // they scrolled to instead of compensating the scroll position under
-      // their gesture.
       if (preserveReading && !olderPageFits(sectionRef.current, id)) {
-        pendingOlder.current = { id, page };
+        pendingOlder.current = { id, older };
         setHoldingOlder(true);
         return true;
       }
       if (announcedRef.current) markTranscriptPrependIfReading(sectionRef.current);
-      const next = latestAfterAwait ? prependTranscriptPage(latestAfterAwait, page) : windowFromPage(page, !page.running);
+      const next = latestAfterAwait ? prependTranscriptWindow(latestAfterAwait, older) : older;
       publish(id, next);
     } catch (caught) {
       if (!signal.aborted && (!quiet || olderRequested.current)) {
@@ -388,7 +363,7 @@ function PlanningHistory({ transcript, onReady, onOutputChange, onLoadingChange,
   const loadedBytes = [...segments.current.values()].reduce((sum, window) => sum + window.end - window.start, 0);
   const initialReady = useAutoTranscriptHistory(sectionRef, hasOlder, loadingOlder, error, output,
     preserveReading => { void loadOlder(preserveReading, undefined, false, false); }, ready, loadedBytes, holdingOlder,
-    olderTarget(planningIds, segments.current) ?? undefined, commitPendingOlder);
+    olderSource, commitPendingOlder);
 
   useLayoutEffect(() => { notifyOutput(output); }, [key, output, notifyOutput]);
   useLayoutEffect(() => {
@@ -639,7 +614,7 @@ function PlanningHistory({ transcript, onReady, onOutputChange, onLoadingChange,
     {output && <div className="planning-activity-output">
       <TranscriptCatchUp.Provider value={catchingUp}>
       <VirtualizedTranscript key={runId} parseCacheKey={`${key}:planning${projectionTag}`} output={output} inline sourceOrder={planningIds} plannerReceipts={plannerReceipts}
-        onReachTop={hasOlder && !error ? () => {
+        olderSource={olderSource} onReachTop={hasOlder && !error && !holdingOlder ? () => {
           // Before reveal, virtual-row measurements can clamp the scroller up.
           // That is not a history request; only the bounded auto-fill owns reads
           // until the caller can establish its initial position.

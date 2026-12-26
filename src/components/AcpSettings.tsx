@@ -2,8 +2,9 @@ import { useEffect, useRef, useState } from 'react';
 import { Check, Copy, Plug } from 'lucide-react';
 import { SettingsRefreshButton } from './ui/SettingsRefreshButton';
 import { localizeError, t } from '../i18n';
-import { addToT3, changeAcpSettings, readAcpSettings, type AcpSettings, type AcpView, type T3SetupResult } from '../services/acpSettings';
+import { acpSettings, addToT3, type T3SetupResult } from '../services/acpSettings';
 import { A2aSettings } from './A2aSettings';
+import { useIntegrationSettings } from '../hooks/useIntegrationSettings';
 import { copyTextToClipboard } from '../services/externalLink';
 import { SettingsSelect } from './ui/SettingsSelect';
 import { SettingsReveal } from './ui/SettingsReveal';
@@ -47,13 +48,7 @@ function T3Setup({ disabled }: { disabled: boolean }) {
 export function AcpIntegrationSettings({ disabled }: { disabled: boolean }) {
   const section = useRef<HTMLElement>(null);
   const [visible, setVisible] = useState(false);
-  const [view, setView] = useState<AcpView>();
-  const [error, setError] = useState('');
-  const [saving, setSaving] = useState(false);
-  const queued = useRef<Partial<AcpSettings> | null>(null);
-  const [refresh, setRefresh] = useState(0);
-  const [refreshing, setRefreshing] = useState(false);
-  const [readError, setReadError] = useState('');
+  const { view, saving, reading, error, setActionError, change, reload } = useIntegrationSettings(visible, acpSettings);
   const [copied, setCopied] = useState('');
   const enabled = view?.settings?.enabled;
   const locked = disabled || enabled === undefined;
@@ -66,63 +61,14 @@ export function AcpIntegrationSettings({ disabled }: { disabled: boolean }) {
     return () => observer.disconnect();
   }, []);
   useEffect(() => {
-    if (!visible || saving) return;
-    const controller = new AbortController();
-    let timer: ReturnType<typeof setTimeout>;
-    const load = async () => {
-      if (document.hidden) return;
-      try {
-        const result = await readAcpSettings(controller.signal);
-        if (controller.signal.aborted || queued.current) return;
-        setView(result);
-        setReadError('');
-        if (result?.settings?.enabled) timer = setTimeout(load, 5000);
-      } catch (reason) {
-        if (!controller.signal.aborted) setReadError(String(reason));
-      } finally {
-        if (!controller.signal.aborted) setRefreshing(false);
-      }
-    };
-    const onVisibility = () => { if (!document.hidden) setRefresh(n => n + 1); };
-    document.addEventListener('visibilitychange', onVisibility);
-    void load();
-    return () => {
-      document.removeEventListener('visibilitychange', onVisibility);
-      controller.abort(); clearTimeout(timer);
-    };
-  }, [visible, saving, refresh]);
-  useEffect(() => {
     if (!copied) return;
     const timer = setTimeout(() => setCopied(''), 1800);
     return () => clearTimeout(timer);
   }, [copied]);
 
-  const change = async (patch: Partial<AcpSettings>) => {
-    if (!view || locked) return;
-    setError('');
-    setView(current => current && { ...current, settings: { ...current.settings, ...patch } });
-    // Keep controls interactive. Serialize writes and merge edits made while
-    // saving so an earlier response can't flash an old value back into view.
-    if (queued.current) {
-      Object.assign(queued.current, patch);
-      return;
-    }
-    setSaving(true);
-    let confirmed = view;
-    let next = patch;
-    do {
-      queued.current = {};
-      try { confirmed = await changeAcpSettings(next); }
-      catch (reason) { setError(String(reason)); }
-      next = queued.current;
-    } while (Object.keys(next).length);
-    queued.current = null;
-    setView(confirmed);
-    setSaving(false);
-  };
   const copy = async (id: string, value: string) => {
     if (await copyTextToClipboard(value)) setCopied(id);
-    else setError(t('复制失败，请检查剪贴板权限。'));
+    else setActionError(t('复制失败，请检查剪贴板权限。'));
   };
   const field = (label: string, value: string, swatch = false) => (
     <div className="acp-command" key={label}>
@@ -137,8 +83,7 @@ export function AcpIntegrationSettings({ disabled }: { disabled: boolean }) {
     <div className="settings-card-title">
       <Plug size={16} /><h4 id="integrations-settings-title">{t('集成')}</h4>
       <span className="settings-scope-badge">{t('全局')}</span>
-      <SettingsRefreshButton label={t('刷新 ACP 状态')} busy={refreshing} disabled={disabled}
-        onRefresh={() => { setError(''); setRefreshing(true); setRefresh(n => n + 1); }} />
+      <SettingsRefreshButton label={t('刷新 ACP 状态')} busy={reading} disabled={disabled} onRefresh={reload} />
     </div>
     <div className="settings-group-surface" aria-busy={saving}>
       <label className="settings-toggle-row">
@@ -197,7 +142,6 @@ export function AcpIntegrationSettings({ disabled }: { disabled: boolean }) {
       </details>
     </>}</SettingsReveal>
     {error && <p role="alert" className="settings-language-error">{localizeError(error)}</p>}
-    {readError && <p role="alert" className="settings-language-error">{localizeError(readError)}</p>}
     <A2aSettings disabled={disabled} visible={visible} />
   </section>;
 }

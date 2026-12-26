@@ -10,11 +10,7 @@ import { layoutGraphColumns, NODE_WIDTH, PADDING_X, routeGraphEdges, type GraphP
 import { tokens } from "../tokens";
 import type { WorkNode } from "../components/graph/TaskNode";
 
-// Use the same card dimensions and row spacing for tasks and Merger executions.
-const NODE_BASE_HEIGHT = 196;
 const NODE_ORIGIN: [number, number] = [0, 0.5];
-const ROW_PITCH = 320;
-const PADDING_Y = 24;
 
 type GraphEdge = Graph["edges"][number];
 
@@ -255,12 +251,9 @@ export function useGraphElements(
     const positions = new Map<string, GraphPosition>();
     const mergerPlacements = new Map<string, GraphPosition>();
     let publicationPosition: GraphPosition | undefined;
-    let y = PADDING_Y + NODE_BASE_HEIGHT / 2;
-    let renderedLayer = -1;
-    const nextRow = () => {
-      if (renderedLayer >= 0) y += ROW_PITCH;
-      return { y, layer: ++renderedLayer };
-    };
+    // Resolve vertical spacing after the visible dependencies are projected.
+    let rowCount = 0;
+    const nextRow = () => ({ layer: rowCount++ });
     const placePublication = () => {
       const producers = Array.from(publicationTargets, name => positions.get(name)).filter(position => !!position);
       const xs = producers.map(position => position.x);
@@ -280,7 +273,7 @@ export function useGraphElements(
       if (publicationMerger && publicationContext.handoff && layer === publicationLayer) placePublication();
     });
     if (publicationMerger && !publicationPosition) placePublication();
-    return { positions, mergerPlacements, publicationPosition };
+    return { positions, mergerPlacements, publicationPosition, rowCount };
   }, [layers, columns, mergeTargets, publicationMerger, publicationContext.handoff, publicationTargets]);
   const publicationPosition = graphLayout.publicationPosition;
   // Only the readers that requested this write-back depend on its Merger.
@@ -308,7 +301,7 @@ export function useGraphElements(
     return [...projected.values()];
   }, [state.graph, publicationContext, publicationPosition, publicationTargets, graphLayout, cardIds, mergeTargets]);
   const publicationHasDownstream = projectedDependencies.some(edge => edge.throughPublication);
-  const edgeRouting = useMemo(() => {
+  const { routing: edgeRouting, rowY } = useMemo(() => {
     const links = projectedDependencies.map(({ id, edge, throughPublication }) => ({
       id, feedback: edge.feedback,
       from: throughPublication ? publicationPosition : graphLayout.positions.get(edge.from),
@@ -319,11 +312,11 @@ export function useGraphElements(
         links.push({ id: `publication:${name}`, feedback: false, from: graphLayout.positions.get(name), to: publicationPosition });
       }
     }
-    const routing = routeGraphEdges(links, publicationPosition);
+    const { routing, rowY } = routeGraphEdges(links, graphLayout.rowCount, publicationPosition);
     for (const { id, originalIds } of projectedDependencies) {
       for (const originalId of originalIds) routing.set(originalId, routing.get(id)!);
     }
-    return routing;
+    return { routing, rowY };
   }, [projectedDependencies, graphLayout, publicationPosition, publicationTargets]);
 
   const indexes = useMemo(() => indexGraphInputs(state.graph, state.executions, inactive), [state.graph, state.executions, inactive]);
@@ -331,7 +324,7 @@ export function useGraphElements(
 
   const nodes = useMemo<WorkNode[]>(() => {
     const taskNodes: WorkNode[] = state.graph.nodes.map((node) => {
-      const position = graphLayout.positions.get(node.id) ?? { x: PADDING_X, y: PADDING_Y, layer: 0 };
+      const position = graphLayout.positions.get(node.id) ?? { x: PADDING_X, layer: 0 };
       const nodeAttempts = indexes.attempts.get(node.id) ?? [];
       const incoming = indexes.incoming.get(node.id) ?? [];
       const outgoing = indexes.outgoing.get(node.id) ?? [];
@@ -344,7 +337,7 @@ export function useGraphElements(
         type: "work",
         width: NODE_WIDTH,
         origin: NODE_ORIGIN,
-        position: { x: position.x, y: position.y },
+        position: { x: position.x, y: rowY[position.layer] },
         // A short-lived entrance class lets newly created cards animate in
         // without re-triggering the animation on later data updates.
         className: recentlyAddedNodeNames.has(node.id) ? "node-entering" : undefined,
@@ -386,7 +379,7 @@ export function useGraphElements(
       const attempts = mergerAttempts.get(merger.node)!;
       return {
         id: cardIds.mergers.get(target)!, type: "work", width: NODE_WIDTH, origin: NODE_ORIGIN,
-        position: { x: placement.x, y: placement.y },
+        position: { x: placement.x, y: rowY[placement.layer] },
         data: {
           id: "merger", task: t("合并上游分支冲突"), kind: "merger",
           status: merger.status === "completed" ? "completed" : merger.status === "running" ? "running" : "failed",
@@ -402,7 +395,7 @@ export function useGraphElements(
     if (!publicationAttempts || !publicationMerger || !publicationPosition) return [...taskNodes, ...mergerNodes];
     return [...taskNodes, ...mergerNodes, {
       id: cardIds.publication, type: "work", width: NODE_WIDTH, origin: NODE_ORIGIN,
-      position: { x: publicationPosition.x, y: publicationPosition.y },
+      position: { x: publicationPosition.x, y: rowY[publicationPosition.layer] },
       data: {
         id: "merger",
         task: t("合并以及修复已完成的节点的写回冲突，一次合并可能调用多次merger合并多个工作区"), kind: "merger",
@@ -414,7 +407,7 @@ export function useGraphElements(
         hasLeftTarget: false, hasLeftSource: false, hasRightTarget: false, hasRightSource: false,
       },
     }];
-  }, [state.graph, state.nodes, indexes, feedbackExhaustion, mergerAttempts, selected, selectedMergerId, graphLayout, edgeRouting, mergeTargets, publicationMerger, publicationAttempts, publicationPosition, publicationTargets, publicationHasDownstream, recentlyAddedNodeNames, cardIds]);
+  }, [state.graph, state.nodes, indexes, feedbackExhaustion, mergerAttempts, selected, selectedMergerId, graphLayout, edgeRouting, rowY, mergeTargets, publicationMerger, publicationAttempts, publicationPosition, publicationTargets, publicationHasDownstream, recentlyAddedNodeNames, cardIds]);
 
   const edges = useMemo<Edge[]>(() => {
     const graphEdges = projectedDependencies.map(({ id, edge, source, target, throughPublication, originalIds }) => {
@@ -479,7 +472,7 @@ export function useGraphElements(
         className: [isNew && "edge-entering", isFeedback && "feedback-edge"].filter(Boolean).join(" ") || undefined,
         animated,
         markerEnd: isFeedback ? "workflow-arrow-feedback" : "workflow-arrow-default",
-        data: { isNew, isFeedback, routeX: routing?.routeX, routeSide: routing?.routeSide },
+        data: { isNew, isFeedback, bus: routing?.bus, routeX: routing?.routeX, routeSide: routing?.routeSide },
         style: {
           stroke: isFeedback ? tokens.graphEdgeFeedback : tokens.graphEdgeDefault,
           strokeWidth: 1.5,
@@ -497,7 +490,7 @@ export function useGraphElements(
             sourceHandle: routing?.sourceHandle ?? "bottom", targetHandle: routing?.targetHandle ?? "top", type: "workflow",
             markerEnd: "workflow-arrow-default",
             animated: isTerminalCompleted && isMergerRunning,
-            data: { routeX: routing?.routeX, routeSide: routing?.routeSide },
+            data: { bus: routing?.bus, routeX: routing?.routeX, routeSide: routing?.routeSide },
             style: { stroke: tokens.graphEdgeDefault, strokeWidth: 1.5 },
           };
         })

@@ -89,7 +89,7 @@ export function ImagePreviewModal({
   const dialogRef = useDialogFocus<HTMLDivElement>({
     open,
     onClose,
-    initialFocus: ".image-preview-close-btn",
+    initialFocus: null,
   });
   const imageRef = useImagePreviewZoom(dialogRef, index, targetKey);
 

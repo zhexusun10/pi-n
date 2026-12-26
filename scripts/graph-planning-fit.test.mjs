@@ -371,6 +371,39 @@ function mockGraphFixtureApi(context, errors, resolveExtra = () => null) {
   });
 }
 
+test("shared dependency paths converge before branching and keep individual hover targets", { timeout: 25_000 }, async () => {
+  const context = await browser.newContext({ viewport: { width: 1280, height: 800 }, reducedMotion: "reduce" });
+  const errors = [];
+  await mockGraphFixtureApi(context, errors);
+  const page = await context.newPage();
+  page.on("pageerror", error => errors.push(String(error)));
+  try {
+    await page.goto(`${origin}/__graph-planning`, { waitUntil: "networkidle" });
+    await page.waitForFunction(() => !!window.graphFixture);
+    await page.evaluate(() => window.graphFixture.update({
+      runId: "shared-path", phase: "awaiting_approval", originalGoal: "Preview dependencies",
+      graph: {
+        nodes: ["a", "b", "x", "y", "z"].map(id => ({ id, task: id })),
+        edges: ["a", "b"].flatMap(from => ["x", "y", "z"].map(to => ({ from, to, feedback: false }))),
+      },
+    }, false));
+    await waitForSettledGraph(page, 5);
+    const paths = page.locator(".react-flow__edge-path");
+    assert.equal(await paths.count(), 6);
+    const shared = await paths.evaluateAll(paths => {
+      const boxes = paths.map(path => path.getBBox());
+      const x = (Math.min(...boxes.map(b => b.x)) + Math.max(...boxes.map(b => b.x + b.width))) / 2;
+      const y = boxes[0].y + boxes[0].height / 2;
+      return paths.every(path => [-4, 4].every(dy => path.isPointInStroke({ x, y: y + dy })));
+    });
+    assert.ok(shared, "all six paths follow the same vertical trunk between rows");
+    await page.locator('.task-node[data-node-id="x"]').hover();
+    await page.waitForFunction(() => document.querySelectorAll(".react-flow__edge.chain-edge").length === 2);
+    assert.equal(await page.locator(".react-flow__edge.chain-muted").count(), 4);
+    assert.deepEqual(errors, []);
+  } finally { await context.close(); }
+});
+
 test("long graph node summaries fill the card without moving the footer", { timeout: 25_000 }, async () => {
   const context = await browser.newContext({ viewport: { width: 1280, height: 800 }, reducedMotion: "reduce" });
   const errors = [];
@@ -756,7 +789,9 @@ test("graph inspection keeps full cards across zoom levels, dependency focus and
     await page.emulateMedia({ reducedMotion: "reduce" });
     await filter.press("ArrowDown");
     assert.equal(await filter.locator(".graph-status-chevron").evaluate(el => getComputedStyle(el).transitionDuration), "0s");
-    await page.locator(".react-flow__pane").click({ position: { x: 5, y: 5 } });
+    // The splitter owns the first 6px of the canvas.
+    const clickEmptyPane = () => page.locator(".react-flow__pane").click({ position: { x: 16, y: 5 } });
+    await clickEmptyPane();
     assert.equal(await filter.getAttribute("aria-expanded"), "false");
     await filter.press("ArrowDown");
     await filter.press("ArrowDown");
@@ -815,7 +850,7 @@ test("graph inspection keeps full cards across zoom levels, dependency focus and
     assert.equal(await unrelatedOpacity(), selectedOpacity, "previewing another path keeps the selected card styling steady");
     await filter.hover();
     assert.equal(await page.locator(".feedback-edge.chain-edge").count(), 1);
-    await page.locator(".react-flow__pane").click({ position: { x: 5, y: 5 } });
+    await clickEmptyPane();
     assert.equal(await page.locator(".chain-muted").count(), 0);
     assert.deepEqual(errors, []);
   } finally { await context.close(); }

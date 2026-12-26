@@ -520,7 +520,7 @@ fn bootstrap_projection(
             auto_approve: true,
             post_task_review: true,
             planner_write_tools: true,
-            feedback_enabled: false,
+            feedback_enabled: true,
             isolate_parallel_nodes: true,
             strict_workspace_isolation: false,
             environment: None,

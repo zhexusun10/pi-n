@@ -2,9 +2,11 @@
 export async function usageResponse(response, provider, snapshot) {
   if (response.ok) return snapshot(await response.json());
   await response.body?.cancel();
-  if (response.status !== 429) throw new Error(`${provider} usage unavailable`);
-
-  const retry = response.headers.get("retry-after") ?? "";
-  const seconds = /^\d+$/.test(retry) ? Number(retry) : (Date.parse(retry) - Date.now()) / 1000;
-  return { retryAfterSeconds: Number.isFinite(seconds) ? Math.max(30, Math.ceil(seconds)) : 300 };
+  // Retry-After also applies to temporary outages (notably HTTP 503).
+  // Let the shared host cache enforce the same deadline for every window.
+  const retry = response.headers.get("retry-after")?.trim() ?? "";
+  const seconds = /^\d+$/.test(retry) ? Number(retry) : Math.ceil((Date.parse(retry) - Date.now()) / 1000);
+  if (Number.isSafeInteger(seconds * 1000)) return { retryAfterSeconds: Math.max(30, seconds) };
+  if (response.status === 429) return { retryAfterSeconds: 300 };
+  throw new Error(`${provider} usage unavailable`);
 }

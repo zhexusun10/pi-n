@@ -96,18 +96,28 @@ export function appendTranscriptPage(window: TranscriptWindow, page: TranscriptP
   };
 }
 
+function checkPrepend(window: TranscriptWindow, older: TranscriptWindow) {
+  if (normalizeTranscriptProjection(window) !== normalizeTranscriptProjection(older)) throw new Error("Mismatched transcript projection");
+  if (older.end !== window.start || older.start >= window.start) throw new Error("Non-contiguous transcript history");
+}
+
 /** Validate a fetched page before holding it outside the layout. A malformed or
  * non-contiguous response must be reported immediately, not from a later scroll
  * event after the request's error handler has already finished. */
 export function validateTranscriptPrepend(window: TranscriptWindow, page: TranscriptPage): TranscriptWindow {
   const older = windowFromPage(page, window.settled);
-  if (normalizeTranscriptProjection(window) !== normalizeTranscriptProjection(older)) throw new Error("Mismatched transcript projection");
-  if (older.end !== window.start || older.start >= window.start) throw new Error("Non-contiguous transcript history");
+  checkPrepend(window, older);
   return older;
 }
 
 export function prependTranscriptPage(window: TranscriptWindow, page: TranscriptPage): TranscriptWindow {
-  const older = validateTranscriptPrepend(window, page);
+  return prependTranscriptWindow(window, windowFromPage(page, window.settled));
+}
+
+/** A held page has already been byte-validated. Join it to the latest live
+ * suffix without scanning its UTF-8 content again in the scroll handler. */
+export function prependTranscriptWindow(window: TranscriptWindow, older: TranscriptWindow): TranscriptWindow {
+  checkPrepend(window, older);
   return {
     ...window,
     text: older.text + window.text, start: older.start, total: Math.max(window.total, older.total),

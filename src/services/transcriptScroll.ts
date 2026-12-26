@@ -188,46 +188,24 @@ export function observeScrollGestures(scroller: HTMLElement, listener: GestureLi
  * fixed-height card). */
 export const TRANSCRIPT_CONTENT_GROWTH_EVENT = "pi-n:transcript-content-growth";
 
-/** The actual insertion point, including revisions with no mounted rows. Tool
- * and user row IDs do not necessarily contain the revision ID, and virtualized
- * rows can be unmounted, so neither is a reliable boundary. */
-export function olderInsertionTop(element: HTMLElement | null, source?: string): number | null {
-  if (!element) return null;
-  if (source) {
-    for (const boundary of element.querySelectorAll<HTMLElement>("[data-transcript-source-start]")) {
-      if (boundary.dataset.transcriptSourceStart === source) return boundary.getBoundingClientRect().top;
-    }
-  }
-  const list = element.querySelector<HTMLElement>(".virtualized-transcript-container") ?? element;
-  return list.getBoundingClientRect().top;
+/** Pixels of loaded history above the viewport. A negative value means we
+ * crossed the gap. Use the revision marker, not a possibly unmounted row or
+ * the start of an earlier, already loaded Planner revision. */
+export function olderInsertionDistance(element: HTMLElement, scroller: HTMLElement, source?: string): number {
+  const boundary = source
+    ? element.querySelector<HTMLElement>(`[data-transcript-source-start="${CSS.escape(source)}"]`)
+    : null;
+  const start = boundary ?? element.querySelector<HTMLElement>(".virtualized-transcript-container") ?? element;
+  return scroller.getBoundingClientRect().top + scroller.clientTop - start.getBoundingClientRect().top;
 }
 
-/** Older bytes are inserted above the rows their revision already has, so the
- * layout grows above the viewport and the virtualizer compensates the scroll
- * position to keep the reader's rows in place. Committing that while the reader
- * is still inside the loaded history moves the scroll position under their
- * gesture, which reads as being pulled back. A fetched page therefore becomes
- * part of the layout only once the reader has scrolled to its insertion point -
- * the history is extended where they stopped, never somewhere above them. A view
- * that is following the newest output is at that end already. */
+/** A response may land immediately at the insertion point or while following
+ * the bottom. Otherwise hold it until the reader continues scrolling up. */
 export function olderPageFits(element: HTMLElement | null, source?: string): boolean {
   const scroller = transcriptScrollParent(element);
-  if (!scroller) return true;
-  // A view that follows the newest output is anchored at its end, so the page
-  // lands there without a gesture to fight.
-  if (scroller.dataset.transcriptFollowing === "true" || scroller.dataset.transcriptPreparing === "true") return true;
-  const top = olderInsertionTop(element, source);
-  if (top === null) return true;
-  return top >= scroller.getBoundingClientRect().top + scroller.clientTop - 1;
-}
-
-/** Calls `run` whenever the shared scroller moves, so a held page can land as
- * soon as the reader reaches its insertion point. */
-export function onTranscriptScroll(element: HTMLElement | null, run: () => void): () => void {
-  const scroller = transcriptScrollParent(element);
-  if (!scroller) return () => {};
-  scroller.addEventListener("scroll", run, { passive: true });
-  return () => scroller.removeEventListener("scroll", run);
+  if (!scroller || !element) return true;
+  return scroller.dataset.transcriptFollowing === "true" || scroller.dataset.transcriptPreparing === "true" ||
+    olderInsertionDistance(element, scroller, source) <= 1;
 }
 
 export function notifyTranscriptContentGrowth(

@@ -409,8 +409,8 @@
   position: relative;
   box-sizing: border-box;
   width: 260px;
-  min-height: 196px;
-  padding: 18px;
+  min-height: calc(260px / 1.4);
+  padding: 13px 18px;
   display: flex;
   flex-direction: column;
   background: var(--bg-canvas);

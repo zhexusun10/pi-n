@@ -322,7 +322,7 @@
      Keep block layout on the scroller itself: WebKit flexbox subtracts both
      gutters from the width without offsetting children from the left edge. */
   scrollbar-gutter: stable both-edges;
-  padding: 16px 18px calc(var(--composer-height, 100px) + 16px);
+  padding: var(--shell-content-top, 24px) 18px calc(var(--composer-height, 100px) + 16px);
   display: block;
   box-sizing: border-box;
   min-height: 0;
@@ -335,7 +335,8 @@
 }
 
 .has-desktop-titlebar .is-tauri-macos .initial-query-scroll:first-child {
-  padding-top: calc(18px + var(--conversation-titlebar-overlap));
+  /* The transparent titlebar leaves more visible space above the message than above the logo. */
+  padding-top: calc(14px + var(--conversation-titlebar-overlap));
   scroll-padding-top: var(--conversation-titlebar-overlap);
 }
 

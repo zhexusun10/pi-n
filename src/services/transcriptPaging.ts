@@ -7,6 +7,15 @@ export const OLDER_TRANSCRIPT_BYTES = 1024 * 1024;
 export const SUMMARY_INITIAL_TRANSCRIPT_BYTES = 1024 * 1024;
 export const SUMMARY_OLDER_TRANSCRIPT_BYTES = 2 * 1024 * 1024;
 export const TRANSCRIPT_VIEWPORT_BUFFER = 2;
+/** Only while scrolling up: fetch one page ahead without enlarging initial fill. */
+export const TRANSCRIPT_PREFETCH_VIEWPORTS = 5;
+
+/** Inside this distance a scroll is an explicit request, even when the
+ * speculative budget has been exhausted. */
+export function transcriptRequestDistance(viewportHeight: number): number {
+  return Math.max(480, viewportHeight * TRANSCRIPT_VIEWPORT_BUFFER);
+}
+
 /** Stop sparse initial/history auto-fill after this many loaded bytes per gesture.
  * A single in-flight page (including boundary look-behind) can cross the budget. */
 export const MAX_AUTO_TRANSCRIPT_BYTES = 4 * 1024 * 1024;

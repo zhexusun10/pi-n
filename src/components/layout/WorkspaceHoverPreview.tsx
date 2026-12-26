@@ -17,16 +17,18 @@ export function WorkspaceHoverPreview({ repository, activeBranch, ...anchor }: P
     // read once per preview and show local refs before waiting on the network.
     if (refreshActive) return refreshActive();
     const controller = new AbortController();
-    repositoryApi.repositoryStatus(repository, controller.signal, true).then(async result => {
+    const readLocal = async () => (await repositoryApi.repositoryStatus(repository, controller.signal, true)).branchStatus ?? null;
+    readLocal().then(async local => {
       if (controller.signal.aborted) return;
-      const local = result.branchStatus ?? null;
       cacheLocalBranch(repository, local);
       setLocalStatus(local);
       if (!local?.upstream) return;
       const next = await fetchBranchUpstream(repository, local, "if-stale", () => setInactiveFetching(true));
       if (controller.signal.aborted || next === local) return;
-      cacheLocalBranch(repository, next);
-      setLocalStatus(next);
+      const current = next ?? await readLocal();
+      if (controller.signal.aborted) return;
+      cacheLocalBranch(repository, current);
+      setLocalStatus(current);
     }).catch(() => {
       if (!controller.signal.aborted) setLocalStatus(previous => previous ?? null);
     }).finally(() => {

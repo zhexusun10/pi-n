@@ -27,6 +27,8 @@
   --sidebar-footer-inset: 6px;
   /* Center the 26px Add button over the card's 12px status slot. */
   --sidebar-action-inset: calc(var(--sidebar-heading-inset) - 7px);
+  /* The 18px mark is centered in a 26px row. */
+  --sidebar-brand-inset: 4px;
   --sidebar-brand-gap: 13px;
   --sidebar-card-gap: 3px;
   --sidebar-heading-card-gap: 2px;
@@ -75,7 +77,8 @@
   position: absolute;
   inset: 0 0 0 auto;
   width: var(--sidebar-width);
-  padding: 26px var(--sidebar-padding-right) var(--sidebar-footer-inset) var(--sidebar-padding-left);
+  padding: calc(var(--workbench-titlebar-inset, 0px) + var(--shell-content-top) - var(--sidebar-brand-inset))
+    var(--sidebar-padding-right) var(--sidebar-footer-inset) var(--sidebar-padding-left);
   display: flex;
   flex-direction: column;
   container: sidebar / inline-size;
@@ -94,11 +97,6 @@
   .sidebar.is-collapsed:not([data-collapse="auto"]) .sidebar-content {
     transition: visibility 0s var(--sidebar-slide-duration);
   }
-}
-
-.has-desktop-titlebar .app-shell.is-tauri-macos .sidebar-content {
-  /* Center the logo at 55pt, between the traffic lights (17pt) and Workspace (93pt). */
-  padding-top: calc(var(--desktop-titlebar-inset) + 16px);
 }
 
 .app-background-root:not(.has-desktop-titlebar) .app-shell.is-tauri-macos .sidebar {
@@ -165,8 +163,7 @@
 }
 
 .sidebar-brand-row {
-  /* The 18px mark already leaves 4px below it in its 26px row. */
-  margin-bottom: calc(var(--sidebar-brand-gap) - 4px);
+  margin-bottom: calc(var(--sidebar-brand-gap) - var(--sidebar-brand-inset));
   padding: 0 var(--sidebar-heading-inset);
 }
 

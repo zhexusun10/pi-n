@@ -2,6 +2,7 @@
 //! and execution/planning tool-call transcripts (`write`, `edit`, `bash`).
 
 use crate::model::{Execution, Snapshot};
+use crate::process_control::within_deadline;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
@@ -2037,33 +2038,6 @@ pub fn parse_jsonl_file_changes(
         is_execution_running,
     );
     accumulator_summary(&acc)
-}
-
-/// Run `work` on a helper thread with a dedicated `process_control` owner so
-/// any child Git subprocess is terminated if `deadline` elapses. Shared by
-/// bash verification, direct snapshots, previews and local review reads.
-pub(super) fn within_deadline<T: Send + 'static>(
-    deadline: std::time::Duration,
-    work: impl FnOnce() -> T + Send + 'static,
-) -> Option<T> {
-    let owner = format!("file-changes:{}", uuid::Uuid::new_v4());
-    let worker_owner = owner.clone();
-    let (sender, receiver) = std::sync::mpsc::channel();
-    std::thread::Builder::new()
-        .name("file-change-git".into())
-        .spawn(move || {
-            let result = crate::process_control::with_owner(&worker_owner, work);
-            crate::process_control::clear_owner_stop(&worker_owner);
-            let _ = sender.send(result);
-        })
-        .ok()?;
-    match receiver.recv_timeout(deadline) {
-        Ok(value) => Some(value),
-        Err(_) => {
-            let _ = crate::process_control::stop_owner(&owner);
-            None
-        }
-    }
 }
 
 mod committed;

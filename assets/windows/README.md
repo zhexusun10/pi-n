@@ -87,7 +87,7 @@ Hover or tap a ring at the bottom of the sidebar to see your remaining five-hour
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="readme-codex-usage-dark.webp">
-    <img src="readme-codex-usage.webp" width="380" alt="Codex has 62% of the five-hour quota and 80% of the weekly quota left, with a reset time for each.">
+    <img src="readme-codex-usage.webp" width="380" alt="The Claude ring sits beside the hovered Codex ring. The Codex card shows 62% of the five-hour quota and 80% of the weekly quota left, with reset times for both.">
   </picture>
 </p>
 

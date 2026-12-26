@@ -6,6 +6,7 @@ import { EditorModal } from "../../src/components/modals/EditorModal";
 import { EditableUserBubble } from "../../src/components/views/ChatBubbles";
 import { NodeTaskCard } from "../../src/components/views/NodeTaskCard";
 import { PromptBox } from "../../src/components/ui/chatgpt-prompt-input";
+import { SubmissionErrorContext } from "../../src/components/ui/prompt-input/shared";
 import { LandingView } from "../../src/components/views/LandingView";
 import { useSnapshotState } from "../../src/hooks/useSnapshotState";
 import { useSnapshotPolling } from "../../src/hooks/useSnapshotPolling";
@@ -123,20 +124,24 @@ function NodeTaskFixture() {
 function PromptFixture({ compact = false, uncontrolled = false }: { compact?: boolean; uncontrolled?: boolean }) {
   const [repository, setRepository] = useState("/a");
   const [value, setValue] = useState("");
+  const [error, setError] = useState("");
   audit.switchRepository = () => { setRepository("/b"); setValue(""); };
   audit.setValue = setValue;
   audit.value = value;
-  return <PromptBox compact={compact} repository={repository} value={uncontrolled ? undefined : value}
-    onChange={uncontrolled ? undefined : event => setValue(event.target.value)}
-    onCancel={() => { audit.cancels++; }}
-    onPaste={() => { audit.pastes++; }}
-    onSubmit={async (message, options) => {
-      audit.submissions++;
-      audit.lastMessage = message;
-      audit.lastOptions = options;
-      if (audit.deferSubmit) return new Promise<boolean>((resolve, reject) => { audit.resolve = resolve; audit.reject = reject; });
-      return true;
-    }} />;
+  return <SubmissionErrorContext.Provider value={setError}>
+    {error && <div role="alert">{error}</div>}
+    <PromptBox compact={compact} repository={repository} value={uncontrolled ? undefined : value}
+      onChange={uncontrolled ? undefined : event => setValue(event.target.value)}
+      onCancel={() => { audit.cancels++; }}
+      onPaste={() => { audit.pastes++; }}
+      onSubmit={async (message, options) => {
+        audit.submissions++;
+        audit.lastMessage = message;
+        audit.lastOptions = options;
+        if (audit.deferSubmit) return new Promise<boolean>((resolve, reject) => { audit.resolve = resolve; audit.reject = reject; });
+        return true;
+      }} />
+  </SubmissionErrorContext.Provider>;
 }
 
 function ModePromptFixture({ compact = false }: { compact?: boolean }) {

@@ -81,13 +81,10 @@ export function useWorkspaceBranchStatus(repository: string | null, readLocalSta
         ? await fetchBranchUpstream(repository, target, mode, () => {
           request.fetching = target;
           setPhase("fetch");
-        })
+        }, () => request.fetching)
         : await repositoryApi.syncWorkspaceBranch(repository, target.branch, target.upstream, "pull", controller.signal);
       if (controller.signal.aborted) return null;
-      // The shared fetch might predate the local read, including a new commit
-      // on the same branch. Recheck local refs before publishing different ones.
-      const local = request.fetching;
-      if (local && (next?.branch !== local.branch || next.upstream !== local.upstream || next.commit !== local.commit)) {
+      if (next === undefined) {
         wake.current?.();
         return null;
       }

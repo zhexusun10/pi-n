@@ -2,7 +2,9 @@ import React, { useCallback, useEffect, useMemo, useRef, useState, type MutableR
 import { t } from "../../../i18n";
 import { attachmentApi } from "../../../services/backend/attachments";
 import type { ComposerDraftAttachment, ComposerDrafts } from "../../../services/composerDrafts";
-import { extractDroppedFiles, hasDraggedFiles } from "../../../utils/fileDrop";
+import { useStableCallback } from "../../../hooks/useStableCallback";
+import { readDesktopDrop, subscribeDesktopDrop } from "../../../services/desktopDrop";
+import { droppedProjectPath, fileMention, extractDroppedFiles, hasDraggedFiles } from "../../../utils/fileDrop";
 import {
   imageAttachmentFingerprint,
   registerImageBlobUrl,
@@ -20,6 +22,11 @@ import {
 } from "./shared";
 
 interface UsePromptAttachmentsParams {
+  repository?: string;
+  containerRef: MutableRefObject<HTMLDivElement | null>;
+  attachmentGenerationRef: MutableRefObject<number>;
+  setIsPreparing: (value: boolean) => void;
+  appendMentions: (mentions: string[]) => void;
   runId?: string;
   drafts: ComposerDrafts;
   draftKey: string;
@@ -38,6 +45,11 @@ interface UsePromptAttachmentsParams {
 }
 
 export function usePromptAttachments({
+  repository,
+  containerRef,
+  attachmentGenerationRef,
+  setIsPreparing,
+  appendMentions,
   runId,
   drafts,
   draftKey,
@@ -122,7 +134,7 @@ export function usePromptAttachments({
     const errors: string[] = [];
 
     if (options?.skippedDirectories) {
-      errors.push(t("暂不支持直接拖入文件夹，请选择具体文件。"));
+      errors.push(t("浏览器无法获取文件夹路径，请在桌面端拖入或直接输入目录路径。"));
     }
 
     for (const rawFile of incomingFiles) {
@@ -266,6 +278,47 @@ export function usePromptAttachments({
       window.removeEventListener("blur", resetDrag);
     };
   }, [isDraggingOver, canAcceptFileDrop]);
+
+  const onDesktopDrop = useStableCallback(async (target: Element | null, paths?: string[]) => {
+    const over = canAcceptFileDrop && !submittingRef.current && containerRef.current?.contains(target);
+    setIsDraggingOver(!!over && !paths);
+    if (!over || !paths?.length) return;
+
+    const generation = attachmentGenerationRef.current;
+    const isCurrent = () => mountedRef.current && generation === attachmentGenerationRef.current;
+    submittingRef.current = true;
+    setIsPreparing(true);
+    try {
+      const files: File[] = [];
+      const mentions: string[] = [];
+      let error = "";
+      for (const path of paths.slice(0, MAX_COMPOSER_ATTACHMENTS)) {
+        const relative = droppedProjectPath(path, repository);
+        const name = path.split(/[\\/]/).pop()!;
+        const image = visionImageMimeType({ name, type: "" });
+        try {
+          const limit = image ? MAX_VISION_IMAGE_INPUT_BYTES : MAX_EXTERNAL_ATTACHMENT_BYTES;
+          const item = await readDesktopDrop(path, limit, relative !== null && !image, image);
+          if (item instanceof File) files.push(item);
+          else mentions.push(fileMention(relative ?? path));
+        } catch (reason) {
+          error ||= reason !== "too-large" ? t("无法读取附件，请重新选择文件后重试。")
+            : image ? t("图片「{0}」体积过大，无法处理。", name) : t("文件「{0}」超过 22 MB 上限。", name);
+        }
+        if (!isCurrent()) return;
+      }
+      processIncomingFiles(files);
+      if (mentions.length) appendMentions(mentions);
+      if (error) setAttachmentError(error);
+      else if (paths.length > MAX_COMPOSER_ATTACHMENTS) setAttachmentError(t("单次最多添加 {0} 个附件。", MAX_COMPOSER_ATTACHMENTS));
+    } finally {
+      if (isCurrent()) {
+        submittingRef.current = false;
+        setIsPreparing(false);
+      }
+    }
+  });
+  useEffect(() => subscribeDesktopDrop(onDesktopDrop), [onDesktopDrop]);
 
   const handleDragEnter = (e: React.DragEvent) => {
     if (!hasDraggedFiles(e.dataTransfer)) return;

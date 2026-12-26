@@ -352,11 +352,6 @@ h3 {
   background: transparent;
 }
 
-.desktop-titlebar.is-windows {
-  background: var(--bg-canvas);
-  border-bottom: var(--border-width) solid var(--border-default);
-}
-
 .desktop-titlebar-drag-region {
   flex: 1 1 auto;
   min-width: 0;
@@ -433,16 +428,14 @@ h3 {
 
 :where(html[data-windows-titlebar-mica][data-windows-theme-ready]) .desktop-titlebar.is-windows {
   background: transparent;
-  border-bottom: 0;
 }
 
 :where(html[data-windows-titlebar-mica]) .desktop-window-control {
   color: var(--text-primary);
 }
 
-/* Mica drops the titlebar divider so the native backdrop shows through; keep a
-   hairline at the top of the workbench so it stays visually separated. */
-:where(html[data-windows-titlebar-mica][data-windows-theme-ready]) .app-shell.is-tauri-windows .workbench {
+/* Keep the Windows divider off Home and the sidebar, with or without Mica. */
+.has-desktop-titlebar .app-shell.is-tauri-windows .workbench {
   border-top: var(--border-width) solid var(--border-default);
 }
 

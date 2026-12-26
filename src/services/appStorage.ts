@@ -54,6 +54,7 @@ function projects(value: unknown): ProjectItem[] | null {
       branch: typeof item.branch === "string" ? item.branch : "",
       clean: item.clean === true,
       ...(typeof item.isShadow === "boolean" ? { isShadow: item.isShadow } : {}),
+      ...(item.directOnly === true ? { directOnly: true } : {}),
       ...(item.archived === true ? { archived: true } : {}),
       lastOpened: typeof item.lastOpened === "number" && Number.isFinite(item.lastOpened) ? item.lastOpened : 0,
     }];

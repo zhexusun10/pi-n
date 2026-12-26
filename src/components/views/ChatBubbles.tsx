@@ -33,7 +33,7 @@ import {
   normalizeIncomingFile,
   visionImageMimeType,
 } from "../ui/prompt-input/shared";
-import { imagePreparation } from "../ui/prompt-input/prepareSubmission";
+import { prepareImages } from "../ui/prompt-input/prepareSubmission";
 import { beginSubmission, type BodyEdit, type SubmissionResult } from "../../features/conversation/application/submission";
 
 type EditableImageItem =
@@ -495,14 +495,8 @@ export function EditableUserBubble({
     setSubmitting(true);
     setPasteError("");
     try {
-      const retained = currentEditImages.flatMap(item => item.kind === "existing" ? [item.image] : []);
-      const prepareImage = imagePreparation(retained, currentEditImages.length - retained.length, runId, isCurrent);
-      const nextImages: ImageAttachment[] = [];
-      for (const item of currentEditImages) {
-        const image = item.kind === "existing" ? item.image : await prepareImage(item.file, item.mimeType, item.src || null);
-        if (!image) return;
-        nextImages.push(image);
-      }
+      const nextImages = await prepareImages(currentEditImages, runId, isCurrent);
+      if (!nextImages || !isCurrent()) return;
       // Keep the original Hook binding and guide out of the editable text.
       const next = cleanText === instruction ? value
         : HOOK_MESSAGE_PREFIX + value + instruction.slice(instruction.lastIndexOf(HOOK_GUIDE_SEPARATOR));

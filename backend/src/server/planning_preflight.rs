@@ -13,11 +13,10 @@ pub(super) fn resolve_plan_mode(mode: Option<&str>) -> Result<&'static str, Stri
 
 pub fn validate_planning_preflight(config: &Config, mode: Option<&str>) -> Result<(), String> {
     let resolved_mode = resolve_plan_mode(mode)?;
-    #[cfg(not(feature = "fixture"))]
-    {
-        // Cover unsaved/request-specific bindings too. Preparation can overlap
-        // provider validation; no project snapshot is taken.
-        if resolved_mode == "graph" {
+    if resolved_mode == "graph" {
+        crate::workspace::validate_compile_workspace(std::path::Path::new(&config.repository))?;
+        #[cfg(not(feature = "fixture"))]
+        {
             crate::native::warm_graph_runtime(PathBuf::from(&config.repository));
             crate::native::require_graph_execution()?;
         }

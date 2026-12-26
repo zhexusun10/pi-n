@@ -22,6 +22,7 @@ pub mod windows_dialog;
 mod backend;
 use pi_n_host::codec;
 mod commands;
+mod file_drop;
 mod image;
 mod keep_awake;
 mod notifications;
@@ -79,7 +80,13 @@ pub fn run() {
                 }
             }
         })
+        .manage(file_drop::FileDrops::default())
         .on_window_event(|_window, _event| {
+            if let tauri::WindowEvent::DragDrop(tauri::DragDropEvent::Drop { paths, .. }) = _event {
+                if _window.label() == "main" {
+                    _window.state::<file_drop::FileDrops>().register(paths);
+                }
+            }
             #[cfg(target_os = "macos")]
             if let tauri::WindowEvent::CloseRequested { api, .. } = _event {
                 platform::handle_macos_close_requested(_window, api);
@@ -125,6 +132,7 @@ pub fn run() {
             commands::retry_git_bootstrap,
             commands::open_external_url,
             commands::pick_desktop_folder,
+            file_drop::read_desktop_drop,
             commands::save_conversation_export,
             image::save_desktop_image,
             image::open_desktop_image,

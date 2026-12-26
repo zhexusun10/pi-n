@@ -11,7 +11,7 @@ export const repositoryApi = {
   async repositoryStatus(repository: string, signal?: AbortSignal, includeBranch = false) {
     const status = await metadata<{
       repository: string; valid: boolean; error: string | null;
-      missing?: boolean; sizeLimitExceeded?: boolean; branchStatus?: GitBranchStatus | null;
+      directOnly?: boolean; missing?: boolean; sizeLimitExceeded?: boolean; branchStatus?: GitBranchStatus | null;
     }>("repository_status", { repository, ...(includeBranch && { includeBranch }) }, signal);
     // The sidebar and the pre-write check must validate the same binding.
     if (status?.repository !== repository || typeof status.valid !== "boolean") throw new Error("Unexpected repository status");

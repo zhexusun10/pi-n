@@ -1,3 +1,4 @@
+import { fileMention } from "../../../utils/fileDrop";
 import { useCallback, useEffect, useMemo, useRef, useState, type Dispatch, type MutableRefObject, type SetStateAction } from "react";
 import { t } from "../../../i18n";
 import { workspaceCatalog } from "../../../services/backend/catalog";
@@ -242,7 +243,7 @@ export function usePromptSuggestions({
           type: "file",
           title: f.fileName,
           subtitle: f.dir ? `${f.dir}/` : f.file,
-          value: `@${/[\s"\\]/.test(f.file) ? JSON.stringify(f.file) : f.file} `,
+          value: `${fileMention(f.file)} `,
           badge: ext,
           _score: f.score,
         });

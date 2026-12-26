@@ -11,7 +11,8 @@ function readProjects() {
 
 function projectFor(directory: WorkspaceDirectory): ProjectItem {
   const path = normalizeWorkspacePath(directory.path);
-  return { id: path, path, name: directory.name, branch: "", clean: false, lastOpened: Date.now() };
+  return { id: path, path, name: directory.name, branch: "", clean: false, lastOpened: Date.now(),
+    ...(directory.directOnly && { directOnly: true }) };
 }
 
 /** The project list is global; it is not scoped to a conversation data path. */
@@ -63,7 +64,7 @@ export class WorkspaceStore {
       return { repository: "", repoInfo: null, discover: true };
     }
     const name = directory?.name ?? (path.replace(/[\\/]+$/, "").split(/[\\/]/).pop() || path);
-    this.commit([projectFor({ name, path })]);
+    this.commit([projectFor({ ...directory, name, path })]);
     return { repository: path, repoInfo: directory ? { ...directory, path } : null, discover: false };
   }
 

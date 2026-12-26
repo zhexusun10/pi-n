@@ -4,6 +4,7 @@ import { locale } from "./i18n";
 import { applyAccentColor, currentAccentColor, currentCustomAccentHex, currentCustomAccentSecondaryHex } from "./services/displayPreferences";
 import { installDesktopExternalLinkHandler } from "./services/externalLink";
 import { installDesktopContextMenuGuard } from "./services/contextMenuGuard";
+import { installDesktopDrop } from "./services/desktopDrop";
 import { installWindowFileDropGuard } from "./utils/fileDrop";
 import "@xyflow/react/dist/style.css";
 import "katex/dist/katex.min.css";
@@ -25,4 +26,5 @@ applyAccentColor(currentAccentColor(), currentCustomAccentHex(), currentCustomAc
 installDesktopExternalLinkHandler();
 installDesktopContextMenuGuard();
 installWindowFileDropGuard();
+void installDesktopDrop().catch(error => console.warn("Desktop drag and drop unavailable", error));
 ReactDOM.createRoot(document.getElementById("root")!).render(<App />);

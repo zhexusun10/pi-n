@@ -16,7 +16,7 @@ import { liveQueue } from "../../features/conversation/domain/composerTarget";
 import { ComposerDrafts } from "../../services/composerDrafts";
 import { useStreamingBehavior } from "../../services/displayPreferences";
 import { useComposerCommands } from "../../hooks/useComposerCommands";
-import { parseSlashCommand } from "../../services/composerCommands";
+import { ComposerModels, parseSlashCommand } from "../../services/composerCommands";
 import { ExtensionCommandUI } from "./ExtensionCommandUI";
 import { ComposerNotice } from "./ComposerNotice";
 import { ComposerModelSelector } from "./ComposerModelSelector";
@@ -100,6 +100,7 @@ export const PromptBox = React.forwardRef<HTMLTextAreaElement, PromptBoxProps>(
   ) => {
     const captureView = React.useContext(SubmissionViewContext);
     const reportSubmissionError = React.useContext(SubmissionErrorContext);
+    const compileError = React.useContext(ComposerModels)?.compileError;
     const localDrafts = useRef<ComposerDrafts>(null);
     localDrafts.current ??= new ComposerDrafts();
     const hasExternalDraftStoreRef = useRef(Boolean(draftStore));
@@ -397,6 +398,17 @@ export const PromptBox = React.forwardRef<HTMLTextAreaElement, PromptBoxProps>(
       handleDrop,
       handleRemoveAttachment,
     } = usePromptAttachments({
+      repository,
+      containerRef,
+      attachmentGenerationRef,
+      setIsPreparing: preparing => {
+        if (preparing && document.activeElement === internalTextareaRef.current) submitFocusKey.current = key;
+        setIsPreparing(preparing);
+      },
+      appendMentions: mentions => {
+        const text = internalTextareaRef.current?.value ?? currentText;
+        setCommandText(text + (text && !/\s$/.test(text) ? " " : "") + mentions.join(" ") + " ");
+      },
       runId,
       drafts,
       draftKey: key,
@@ -531,15 +543,17 @@ export const PromptBox = React.forwardRef<HTMLTextAreaElement, PromptBoxProps>(
         }
         if (!promptCommand || !isCurrent()) return;
       }
-      if (destination === null) {
-        reportSubmissionError(node ? t("执行记录与请求不匹配") : t("Planner 正在启动，请稍候再追加消息。"));
+      // Reject before uploading attachments, while keeping local commands available.
+      const blocked = planMode === "graph" && compileError;
+      if (blocked || destination === null) {
+        reportSubmissionError(blocked || (node ? t("执行记录与请求不匹配") : t("Planner 正在启动，请稍候再追加消息。")));
         submittingRef.current = false;
         setIsSubmitting(false);
         endSendGrace();
         return;
       }
       let combinedPrompt = trimmed;
-      let structuredImages: ImageAttachment[] = [];
+      let structuredImages = restoredImages;
       let externalFiles: File[] = [];
       let fileMentions: string[] = [];
 
@@ -569,9 +583,7 @@ export const PromptBox = React.forwardRef<HTMLTextAreaElement, PromptBoxProps>(
         combinedPrompt = trimmed ? `${prefix} ${trimmed}` : prefix;
       }
       const displayText = combinedPrompt;
-      const combinedImages = restoredImages.length || structuredImages.length
-        ? [...restoredImages, ...structuredImages]
-        : undefined;
+      const combinedImages = structuredImages.length ? structuredImages : undefined;
 
       const wasExpandedBeforeSubmit = isExpandedRef.current;
       try {
@@ -846,7 +858,7 @@ export const PromptBox = React.forwardRef<HTMLTextAreaElement, PromptBoxProps>(
               transition={{ duration: 0.15 }}
             >
               <Paperclip size={20} className="prompt-box-drag-icon" />
-              <span className="prompt-box-drag-text">{t("释放以添加图片或文件附件")}</span>
+              <span className="prompt-box-drag-text">{t("释放以添加图片、文件或目录引用")}</span>
             </motion.div>
           )}
         </AnimatePresence>

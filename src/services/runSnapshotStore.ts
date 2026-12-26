@@ -59,6 +59,7 @@ export class RunSnapshotStore {
   readonly indicators = new RunIndicators();
   private clock = 0;
   private view: Snapshot;
+  private windowFocused = true;
   // Keep the viewed durable base even when it exceeds the shared LRU budget.
   // Never derive a version or a base from the displayed Planner draft.
   private viewedDurable?: Base;
@@ -94,6 +95,11 @@ export class RunSnapshotStore {
     listeners.add(listener);
     return () => { listeners.delete(listener); };
   }
+  // A selected conversation can still receive unread updates while minimized.
+  setWindowFocused(focused: boolean) {
+    this.windowFocused = focused;
+    if (focused) this.indicators.clearRunUnread(this.view.runId);
+  }
   // Navigation resets and Planner previews change only the displayed projection.
   updateView = (action: Snapshot | ((previous: Snapshot) => Snapshot)) => {
     const next = typeof action === "function" ? action(this.view) : action;
@@ -102,7 +108,7 @@ export class RunSnapshotStore {
     if (value === this.view) return;
     if (value.runId !== this.view.runId) this.viewedDurable = this.durable(value.runId);
     this.view = value;
-    this.indicators.clearRunUnread(value.runId);
+    if (this.windowFocused) this.indicators.clearRunUnread(value.runId);
     this.viewListeners.forEach(listener => listener());
   };
   private display(base: Base, { view, holdDraft }: CommitOptions) {
@@ -131,7 +137,8 @@ export class RunSnapshotStore {
       bytes: projectionBytes(snapshot, poll?.ticket?.base, poll?.result.delta) };
     this.projections.set(snapshot.runId, base);
     this.display(base, options);
-    this.indicators.observe(snapshot, this.view.runId === snapshot.runId, poll ? poll.result.activity : shard.activity);
+    this.indicators.observe(snapshot, this.windowFocused && this.view.runId === snapshot.runId,
+      poll ? poll.result.activity : shard.activity, shard.summarySequence);
     this.commitListeners.forEach(listener => listener(snapshot));
     return true;
   }
@@ -219,6 +226,7 @@ export class RunSnapshotStore {
     const shard = this.shard(id);
     Object.assign(shard, { suspended: true, phase: "", writer: false, activity: noActivity, version: null, ticket: null, pending: null,
       retryAt: 0, failedPolls: 0, busyPolls: 0, revision: ++this.clock });
+    this.indicators.clearRunUnread(id);
     this.indicators.updateActivity(id, noActivity);
     if (id === this.view.runId) this.viewListeners.forEach(listener => listener());
   };

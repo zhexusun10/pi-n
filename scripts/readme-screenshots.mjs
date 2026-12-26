@@ -1556,7 +1556,7 @@ try {
       if (name !== 'home') {
         const gap = await page.evaluate(() => {
           const message = document.querySelector('.initial-query-scroll .chat-bubble-user');
-          // macOS overlays the scroller; Windows Mica adds a border above it.
+          // macOS overlays the scroller; Windows adds a border above it.
           const titlebar = document.querySelector('.desktop-titlebar').getBoundingClientRect();
           const scroller = message.closest('.initial-query-scroll').getBoundingClientRect();
           return message.getBoundingClientRect().top - Math.max(titlebar.bottom, scroller.top);

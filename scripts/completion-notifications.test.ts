@@ -66,6 +66,48 @@ function withDesktopGlobal<T>(
   });
 }
 
+test('the first snapshot badges a known running turn that settled, not historical conversations', () => {
+  const store = new RunSnapshotStore(emptySnapshot);
+  store.seedSummaries([{ runId: 'live', repository: '/repo', title: 'Live', phase: 'running' }], store.capture());
+  const finished = makeSnapshot({ events: [{ type: 'finished', sequence: 1, timestamp: 1 }] });
+  store.commit({ ...finished, runId: 'past' });
+  store.commit({ ...finished, runId: 'live' });
+  assert.equal(store.indicators.get().past.unread, false);
+  assert.equal(store.indicators.get().live.unread, true);
+});
+
+test('badge ignores title and model changes but catches replies in the same poll', () => {
+  const store = new RunSnapshotStore(emptySnapshot);
+  const past = makeSnapshot({ events: [{ type: 'finished', sequence: 1, timestamp: 1, execution_id: 'old' }] });
+  const unread = () => store.indicators.get()[past.runId].unread;
+  store.commit(past);
+  const renamed = [...past.events, { type: 'conversation_renamed', sequence: 2, timestamp: 2 },
+    { type: 'conversation_models_updated', sequence: 3, timestamp: 3 }];
+  store.commit({ ...past, events: renamed });
+  assert.equal(unread(), false);
+  store.commit({ ...past, events: [...renamed, { type: 'finished', sequence: 4, timestamp: 4, execution_id: 'new' },
+    { type: 'conversation_renamed', sequence: 5, timestamp: 5 }] });
+  assert.equal(unread(), true);
+});
+
+test('badge sees activity after an idle startup summary even without a previous full snapshot', () => {
+  const store = new RunSnapshotStore(emptySnapshot);
+  const runId = 'idle';
+  store.seedSummaries([{ runId, repository: '/repo', title: 'Idle', phase: 'completed', lastSequence: 3 }], store.capture());
+  store.commit(makeSnapshot({ runId, events: [{ type: 'finished', sequence: 5, timestamp: 5, execution_id: 'new' }] }));
+  assert.equal(store.indicators.get()[runId].unread, true);
+});
+
+test('badge drops missing background conversations when polling stops', () => {
+  const store = new RunSnapshotStore(emptySnapshot);
+  const runId = 'missing';
+  store.commit(makeSnapshot({ runId, phase: 'running' }));
+  store.commit(makeSnapshot({ runId, phase: 'completed' }));
+  assert.equal(store.indicators.get()[runId].unread, true);
+  store.suspend(runId);
+  assert.equal(store.indicators.get()[runId].unread, false);
+});
+
 test('only a new durable successful turn changes the notification marker', () => {
   const store = new RunSnapshotStore(emptySnapshot);
   const past = makeSnapshot({ events: [{ type: 'finished', sequence: 1, timestamp: 1, execution_id: 'old' }] });

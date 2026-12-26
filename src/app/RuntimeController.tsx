@@ -1,5 +1,6 @@
 import { memo, useEffect, useMemo, useSyncExternalStore } from "react";
 import type { ConversationIndex } from "../features/conversation/conversationIndex";
+import { useDesktopUnreadBadge } from "../hooks/useDesktopUnreadBadge";
 import { useRunCompletionNotifications } from "../hooks/useRunCompletionNotifications";
 import { useRunIndicators } from "../hooks/useRunIndicators";
 import { useSnapshotPolling } from "../hooks/useSnapshotPolling";
@@ -28,6 +29,7 @@ export const RuntimeController = memo(function RuntimeController({
 }: Props) {
   const completionNotifications = useCompletionNotifications();
   const workspaceRuns = useSyncExternalStore(index.subscribe, () => index.getSnapshot().workspaceRuns);
+  const archivedRuns = useSyncExternalStore(index.subscribe, () => index.getSnapshot().archivedRuns);
   const { runIndicators } = useRunIndicators(snapshots);
   useEffect(() => {
     if (enabled) return subscribeDesktopNotificationClicks(onOpenNotificationRun);
@@ -43,6 +45,7 @@ export const RuntimeController = memo(function RuntimeController({
     [workspaceRuns],
   );
   const allRunIds = useMemo(() => allRunIdsKey ? allRunIdsKey.split("\u0000") : [], [allRunIdsKey]);
+  const unreadBadge = useDesktopUnreadBadge(snapshots, runIndicators, allRunIds, archivedRuns);
   const workingKey = useMemo(() => Object.entries(runIndicators)
     .filter(([id, indicator]) => indicator.working && id && !id.startsWith("pending-") && !snapshots.isDeleted(id))
     .map(([id]) => id).sort().join("\u0000"), [runIndicators, snapshots]);
@@ -50,6 +53,6 @@ export const RuntimeController = memo(function RuntimeController({
   // A live Planner owns the draft topology until its terminal snapshot arrives.
   const heldRunId = livePlannerRunId.startsWith("pending-") ? "" : livePlannerRunId;
   useSnapshotPolling(snapshots, allRunIds, viewedRunId, viewedPhase, viewedHasActiveExecutions,
-    heldRunId, enabled, activeWorkingRunIds, completionNotifications);
+    heldRunId, enabled, activeWorkingRunIds, completionNotifications || unreadBadge);
   return null;
 });

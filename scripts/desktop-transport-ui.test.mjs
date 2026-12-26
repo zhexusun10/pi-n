@@ -170,6 +170,7 @@ async function setupContext({
       };
       window.__TEST_TAURI__ = {
         invokedCommands,
+        badges: [],
         notifications: [],
         autostart: autostartState,
         keepAwake: { enabled: false, failRead: false, failWrite: false },
@@ -235,6 +236,10 @@ async function setupContext({
           if (cmd === "plugin:window|set_background_color" || cmd === "plugin:webview|set_webview_background_color") {
             const layer = cmd.startsWith("plugin:window|") ? "window" : "webview";
             windowState.backgrounds[layer] = args.value.toLowerCase();
+            return Promise.resolve(null);
+          }
+          if (cmd === "plugin:window|set_badge_count" || cmd === "plugin:window|set_overlay_icon") {
+            window.__TEST_TAURI__.badges.push(args.value);
             return Promise.resolve(null);
           }
           if (cmd === "plugin:window|set_theme") {
@@ -691,7 +696,8 @@ for (const [name, platform, uaPlatform] of [
         };
       });
       assert.deepEqual(edge, {
-        top: name === "Windows" ? 32 : 0, padding: "24px", topFade: "none",
+        top: name === "Windows" ? 33 : 0, // 32px titlebar + 1px workbench border
+        padding: "24px", topFade: "none",
         bottom: { bottom: "0px", height: "20px", blur: "blur(4px)", mirrored: true, pointerEvents: "none" },
       });
       await scroller.evaluate(scroll => {
@@ -891,6 +897,7 @@ test("desktop Retry alone does not advertise SSE on a polling-only backend", asy
 test("desktop Retry after bootstrap retires pending notification output and keeps fresh SSE callbacks", async () => {
   const { context, page, pageErrors } = await setupContext({
     tauriMode: true, initialBackendResult: { kind: "ok", value: origin },
+    platformOverride: { platform: "MacIntel", uaPlatform: "macOS", userAgent: "Mozilla/5.0 (Macintosh)" },
   });
   const blocked = Promise.withResolvers();
   const { runId } = fast;
@@ -942,6 +949,8 @@ test("desktop Retry after bootstrap retires pending notification output and keep
     }, runId);
     await page.waitForFunction(() => window.__TEST_TAURI__.notifications.some(item => item.body === "task-2"));
     assert.deepEqual(await page.evaluate(() => window.__TEST_TAURI__.notifications.map(item => item.body)), ["task-2"]);
+    assert.equal(await page.evaluate(() => window.__TEST_TAURI__.badges.at(-1)), 1,
+      "two background replies in the same conversation contribute one Dock badge across reconnect");
     assert.equal(bootstraps, 1, "post-bootstrap Retry must not reinitialize the workspace");
     assert.deepEqual(pageErrors, []);
   } finally { blocked.resolve(); await context.close(); }
@@ -1064,7 +1073,7 @@ test("macOS sidebar clears traffic lights and preserves typing focus and full wi
   } finally { await context.close(); }
 });
 
-test("macOS Tauri renders a transparent overlay titlebar over full-bleed background, Windows renders a bordered strip, both collapse in fullscreen, and modals stay below the safe area", async () => {
+test("macOS Tauri renders a transparent overlay titlebar over full-bleed background, Windows renders a borderless strip, both collapse in fullscreen, and modals stay below the safe area", async () => {
   const macTitlebarHeight = 26;
   const mac = await setupContext({
     tauriMode: true,
@@ -1306,9 +1315,10 @@ test("macOS Tauri renders a transparent overlay titlebar over full-bleed backgro
       };
     });
     assert.equal(winLayout.barHeight, "32px");
+    assert.equal(await winTitlebar.evaluate(el => getComputedStyle(el).borderBottomWidth), "0px", "the solid Windows titlebar has no divider");
     assert.equal(winLayout.barBackgroundColor, "rgb(255, 255, 255)", "Windows titlebar has a pure white background");
     assert.equal(winLayout.bgStageTop, 32);
-    assert.equal(winLayout.gridCenterY, 32 + (winLayout.viewportHeight - 32) / 2, "Windows grid centers vertically on the content area below its bordered titlebar");
+    assert.equal(winLayout.gridCenterY, 32 + (winLayout.viewportHeight - 32) / 2, "Windows grid centers vertically on the content area below its titlebar");
     assert.equal(winLayout.gridLeft, winLayout.sidebarRight, "the Windows background starts at the sidebar divider");
     assert.equal(winLayout.sidebarTop, winLayout.bgStageTop, "Windows docks the sidebar directly below its titlebar");
     assert.equal(winLayout.sidebarMarginTop, "0px");
@@ -1323,9 +1333,12 @@ test("macOS Tauri renders a transparent overlay titlebar over full-bleed backgro
     const calls = await win.page.evaluate(() => window.__TEST_WINDOW__.state.calls);
     assert.deepEqual(calls, ["minimize", "toggle_maximize", "close"]);
 
-    // Entering fullscreen on Windows also collapses the titlebar.
+    await win.page.locator('[data-run-id="run-desktop-1"]').first().click();
+    const workbenchBorder = () => win.page.locator(".workbench").evaluate(el => getComputedStyle(el).borderTopStyle);
+    assert.equal(await workbenchBorder(), "solid", "only the workbench draws a divider below the solid titlebar");
     await win.page.evaluate(() => window.__TEST_WINDOW__.setFullscreen(true));
     await winTitlebar.waitFor({ state: "hidden" });
+    assert.equal(await workbenchBorder(), "none", "the divider disappears with the titlebar");
     assert.equal(await win.page.evaluate(() => window.__TEST_WINDOW__.state.shownShells.length), 1, "window state changes must not reveal the window again");
     assert.deepEqual(win.pageErrors, []);
   } finally {
@@ -1363,6 +1376,9 @@ test("Windows Mica titlebar exposes the native backdrop and keeps the canvas opa
     const lightControlColor = await control.evaluate(el => getComputedStyle(el).color);
     assert.equal(await bar.evaluate(el => getComputedStyle(el).backgroundColor), "rgba(0, 0, 0, 0)");
     assert.equal(await bar.evaluate(el => getComputedStyle(el).borderBottomWidth), "0px", "Mica titlebar has no bottom divider");
+    await page.locator('[data-run-id="run-desktop-1"]').first().click();
+    assert.equal(await page.locator(".workbench").evaluate(el => getComputedStyle(el).borderTopStyle), "solid",
+      "only the workbench draws a divider below Mica");
     await page.emulateMedia({ colorScheme: "dark" });
     await page.waitForFunction(() => document.documentElement.classList.contains("dark"));
     const darkCanvas = await canvas.evaluate(el => getComputedStyle(el).backgroundColor);

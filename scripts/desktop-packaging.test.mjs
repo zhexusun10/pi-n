@@ -69,7 +69,7 @@ test('Tauri v2 config enforces least privilege, synced versions, and .dmg / NSIS
   assert.equal(mainWindow.title, 'Pi^n');
   assert.equal(mainWindow.titleBarStyle, 'Overlay');
   assert.equal(mainWindow.hiddenTitle, true);
-  assert.equal(mainWindow.dragDropEnabled, false, 'HTML5 drag-and-drop must not be intercepted by Tauri native dragDropHandler');
+  assert.equal(mainWindow.dragDropEnabled, true, 'native drops provide the original project paths');
   assert.equal(conf.build.devUrl, 'http://127.0.0.1:1420');
   assert.equal(conf.build.frontendDist, '../dist');
 
@@ -147,6 +147,7 @@ test('Tauri v2 capability grants least-privilege backend_url, autostart, updater
     'allow-git-bootstrap',
     'allow-open-external-url',
     'allow-desktop-folder-picker',
+    'allow-desktop-drop',
     'allow-desktop-image',
     'allow-conversation-export',
     'allow-desktop-notification',
@@ -247,6 +248,7 @@ test('Tauri v2 capability grants least-privilege backend_url, autostart, updater
   assert.deepEqual(macosWindowCap.platforms, ['macOS']);
   assert.deepEqual(macosWindowCap.windows, ['main']);
   assert.deepEqual(macosWindowCap.permissions, [
+    'core:window:allow-set-badge-count',
     'core:window:allow-set-background-color',
     'core:webview:allow-set-webview-background-color',
     'core:window:allow-start-dragging',
@@ -261,6 +263,7 @@ test('Tauri v2 capability grants least-privilege backend_url, autostart, updater
   assert.deepEqual(windowsWindowCap.platforms, ['windows']);
   assert.deepEqual(windowsWindowCap.windows, ['main']);
   assert.deepEqual(windowsWindowCap.permissions, [
+    'core:window:allow-set-overlay-icon',
     'core:window:allow-show',
     'core:window:allow-set-theme',
     'core:window:allow-set-background-color',

@@ -62,8 +62,11 @@ import {
   CustomBackgroundError,
   detectCustomCodeLanguage,
   MAX_CUSTOM_CODE_BYTES,
+  MAX_CUSTOM_IMAGE_RAW_BYTES,
   parseCustomBackgroundFile,
 } from "../../services/customBackground";
+import { readDesktopDrop, subscribeDesktopDrop } from "../../services/desktopDrop";
+import { useStableCallback } from "../../hooks/useStableCallback";
 import { GlslShaderCanvas } from "../ui/GlslShaderCanvas";
 import { SettingsSelect } from "../ui/SettingsSelect";
 import {
@@ -632,6 +635,19 @@ export const SettingsModal: React.FC<SettingsModalProps> = React.memo(({
     const file = event.dataTransfer.files?.[0];
     if (file) void handleCustomBackgroundFile(file, { closeOnImage: true });
   };
+
+  const onDesktopDrop = useStableCallback(async (target: Element | null, paths?: string[]) => {
+    const over = !saving && !!target?.closest("[data-background-drop]");
+    setCustomBackgroundDragOver(over && !paths);
+    if (!over || !paths?.length) return;
+    try {
+      const file = await readDesktopDrop(paths[0], MAX_CUSTOM_IMAGE_RAW_BYTES);
+      if (file instanceof File) await handleCustomBackgroundFile(file, { closeOnImage: true });
+    } catch (error) {
+      setCustomBackgroundError(error === "too-large" ? t("背景文件过大，请压缩后重试。") : t("无法读取该背景文件，请重试。"));
+    }
+  });
+  useEffect(() => isOpen ? subscribeDesktopDrop(onDesktopDrop) : undefined, [isOpen, onDesktopDrop]);
 
   if (!isOpen) return null;
 
@@ -1230,6 +1246,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = React.memo(({
                 </label>
                 {customBackground ? (
                   <div
+                    data-background-drop
                     className={`settings-background-option settings-background-option-custom ${landingBackground === "custom" ? "is-selected" : ""}${customBackgroundDragOver ? " is-drag-over" : ""}`}
                     onDragOver={handleCustomBackgroundDragOver}
                     onDragLeave={handleCustomBackgroundDragLeave}
@@ -1301,6 +1318,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = React.memo(({
                 ) : (
                   <button
                     type="button"
+                    data-background-drop
                     className={`settings-background-option settings-background-add${customBgEditorOpen ? " is-open" : ""}${customBackgroundDragOver ? " is-drag-over" : ""}`}
                     disabled={saving}
                     aria-label={t("上传自定义背景")}
@@ -1375,6 +1393,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = React.memo(({
                   {customBgTab === "image" ? (
                     <button
                       type="button"
+                      data-background-drop
                       className={`settings-custom-bg-dropzone${customBackgroundDragOver ? " is-drag-over" : ""}`}
                       disabled={saving}
                       onClick={() => customImageInputRef.current?.click()}

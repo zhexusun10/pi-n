@@ -147,6 +147,8 @@ pub struct RepositoryInfo {
 pub struct WorkspaceDirectory {
     pub path: String,
     pub name: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub direct_only: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -411,7 +413,50 @@ mod workspace_guard_tests {
     use super::*;
 
     #[test]
-    fn desktop_is_not_a_valid_workspace_root() {
+    fn desktop_allows_direct_but_not_compile() {
+        // Isolate HOME from parallel tests and never touch the user's desktop.
+        const MARKER: &str = "PI_N_TEST_DESKTOP_HOME";
+        let Some(home) = std::env::var_os(MARKER) else {
+            let temp = tempfile::tempdir().unwrap();
+            let home = temp.path().canonicalize().unwrap();
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "workspace::workspace_guard_tests::desktop_allows_direct_but_not_compile"])
+                .env(MARKER, &home)
+                .env("HOME", &home)
+                .env("USERPROFILE", &home)
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        };
+        let desktop = PathBuf::from(home).join("Desktop");
+        let project = desktop.join("project");
+        fs::create_dir_all(&project).unwrap();
+        let info = inspect_directory(Some(&desktop)).unwrap().unwrap();
+        assert!(info.direct_only);
+        let binding = Path::new(&info.path);
+        validate_binding(binding).unwrap();
+        assert!(detect(Some(binding)).unwrap().is_some());
+        let config = serde_json::from_value(serde_json::json!({
+            "repository": info.path, "model": "test/model"
+        })).unwrap();
+        #[cfg(feature = "fixture")]
+        crate::server::validate_planning_preflight(&config, Some("serial")).unwrap();
+        let error = crate::server::validate_planning_preflight(&config, Some("graph")).unwrap_err();
+        assert!(error.contains("Direct") && error.contains("Compile"));
+        assert_eq!(ensure_shadow_metadata(binding).unwrap_err(), error);
+        assert!(!inspect_directory(Some(&project)).unwrap().unwrap().direct_only);
+        validate_compile_workspace(&project).unwrap();
+        #[cfg(unix)]
+        {
+            let alias = desktop.with_file_name("alias");
+            std::os::unix::fs::symlink(&desktop, &alias).unwrap();
+            assert_eq!(validate_compile_workspace(&alias).unwrap_err(), error);
+        }
+    }
+
+    #[test]
+    fn desktop_guard_matches_only_system_desktop_roots() {
         let home = PathBuf::from("C:/Users/test");
         let env = |name: &str| match name {
             "USERPROFILE" => Some(home.clone()),
@@ -466,10 +511,8 @@ mod workspace_guard_tests {
     }
 }
 
-/// Desktop folders are not valid project workspaces. Runtime collection is
-/// forced and ignores `.gitignore`, so a desktop binding would drag unrelated
-/// personal data into shadow Git history and stall every run. This is a
-/// product guard, not a sandbox boundary.
+/// Compile snapshots include ignored files. Never collect the entire system
+/// desktop into shadow Git history, but allow projects underneath it.
 fn is_desktop_workspace(
     candidate: &Path,
     platform: &str,
@@ -511,20 +554,20 @@ fn is_desktop_workspace(
     roots.iter().any(|root| normalize(root) == target)
 }
 
-fn prohibited_workspace_reason(candidate: &Path) -> Option<String> {
+pub(crate) fn direct_only(candidate: &Path) -> bool {
     let probe = candidate
         .canonicalize()
         .unwrap_or_else(|_| candidate.to_path_buf());
-    if is_desktop_workspace(&probe, std::env::consts::OS, |name| {
+    is_desktop_workspace(&probe, std::env::consts::OS, |name| {
         std::env::var_os(name).map(PathBuf::from)
-    }) {
-        return Some(
-            "不能选择系统桌面作为项目工作区：Pi^n 会强制把工作区内所有文件收录进 Git 快照（无视 .gitignore），\
-             而桌面通常包含大量无关个人数据，会让运行长时间卡住。请选择具体的项目或代码仓库目录。"
-                .to_string(),
-        );
+    })
+}
+
+pub(crate) fn validate_compile_workspace(repository: &Path) -> Result<(), String> {
+    if direct_only(repository) {
+        return Err("系统桌面仅支持 Direct 模式。要使用 Compile，请选择具体的项目文件夹。".into());
     }
-    None
+    Ok(())
 }
 
 /// Host-only graph metadata for a physical slot. Its .git, when present,
@@ -1057,9 +1100,7 @@ fn copy_shadow_git_settings(source: &Path, shadow: &Path) -> Result<(), String> 
 
 fn ensure_shadow_metadata(target: &Path) -> Result<PathBuf, String> {
     let canonical_target = canonical_workspace_path(target)?;
-    if let Some(reason) = prohibited_workspace_reason(&canonical_target) {
-        return Err(reason);
-    }
+    validate_compile_workspace(&canonical_target)?;
     let shadow_dir = shadow_repo_dir(&canonical_target)?;
     let shadow_parent = data_root().join("shadow_repos");
     if !checked_shadow_directory(&shadow_parent)? {
@@ -1521,7 +1562,11 @@ pub fn inspect_directory(target: Option<&Path>) -> Result<Option<WorkspaceDirect
         .file_name()
         .map(|name| name.to_string_lossy().to_string())
         .unwrap_or_else(|| path.clone());
-    Ok(Some(WorkspaceDirectory { path, name }))
+    Ok(Some(WorkspaceDirectory {
+        path,
+        name,
+        direct_only: direct_only(&canonical),
+    }))
 }
 
 fn detect_git_metadata_fast(candidate: &Path) -> Option<(PathBuf, String, String)> {
@@ -1567,9 +1612,6 @@ pub fn detect(target: Option<&Path>) -> Result<Option<RepositoryInfo>, String> {
             Err(_) => return Ok(None),
         },
     };
-    if let Some(reason) = prohibited_workspace_reason(&candidate) {
-        return Err(reason);
-    }
 
     if is_standard_git(&candidate) {
         let (top_level, branch, head) = match detect_git_metadata_fast(&candidate) {
@@ -1706,9 +1748,6 @@ pub fn validate_binding(repository: &Path) -> Result<(), String> {
             repository.display()
         )
     })?;
-    if let Some(reason) = prohibited_workspace_reason(repository) {
-        return Err(reason);
-    }
     Ok(())
 }
 

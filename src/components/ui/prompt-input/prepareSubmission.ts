@@ -1,3 +1,4 @@
+import { fileMention } from '../../../utils/fileDrop';
 import { t } from '../../../i18n';
 import type { ComposerDraftAttachment, ComposerDrafts } from '../../../services/composerDrafts';
 import { indexOriginalImagePath, rememberSessionOriginalImage } from '../../../services/originalImagePreview';
@@ -17,24 +18,40 @@ interface Submission {
   upload: typeof attachmentApi.writeWorkspaceFile;
 }
 
-/** One budget per submission, including retained or recalled images. Only
- * new uploads may persist originals. Paste-only edits keep previews local. */
-export function imagePreparation(retained: readonly ImageAttachment[], count: number, runId: string | undefined,
-  isCurrent: () => boolean) {
-  let remainingBytes = MAX_TOTAL_INLINE_IMAGE_BASE64_BYTES - retained.reduce((n, image) => n + image.data.length, 0);
-  const tooLarge = () => new Error(t('图片总大小超过单次请求限制，请减少图片数量后重试。'));
+type ImageInput = { image: ImageAttachment } | {
+  file: File;
+  mimeType: string;
+  src: string | null;
+  persist?: () => string | Promise<string | undefined>;
+};
 
-  return async (file: File, mime: string, preview: string | null,
-    persist?: () => string | Promise<string | undefined>): Promise<ImageAttachment | undefined> => {
+/** Budget only for transport. On overflow, encode the biggest file first:
+ * the resulting savings may let every other image reach Pi unmodified.
+ * Write results to their original slots, including retained and recalled images. */
+export async function prepareImages(items: readonly ImageInput[], runId: string | undefined, isCurrent: () => boolean) {
+  const images: ImageAttachment[] = [];
+  let remainingBytes = MAX_TOTAL_INLINE_IMAGE_BASE64_BYTES;
+  const pending = items.flatMap((item, index) => {
+    if ('file' in item) return [{ ...item, index }];
+    images[index] = item.image;
+    remainingBytes -= item.image.data.length;
+    return [];
+  });
+  if (!pending.length) return images;
+  const tooLarge = () => new Error(t('图片总大小超过单次请求限制，请减少图片数量后重试。'));
+  const { computePerImageBase64Budget, prepareVisionImageAttachment } = await import('../../../utils/imageCompress');
+  const total = pending.reduce((sum, { file }) => sum + Math.ceil(file.size / 3) * 4, 0);
+  const overflow = total > remainingBytes;
+  if (overflow) pending.sort((a, b) => b.file.size - a.file.size);
+
+  for (const [position, { file, mimeType, src, persist, index }] of pending.entries()) {
     if (!isCurrent()) return;
-    if (remainingBytes <= 0) throw tooLarge();
-    const { computePerImageBase64Budget, prepareVisionImageAttachment } = await import('../../../utils/imageCompress');
+    const maxBase64Bytes = overflow
+      ? computePerImageBase64Budget(remainingBytes, pending.slice(position).map(item => item.file))
+      : remainingBytes;
+    if (maxBase64Bytes <= 0) throw tooLarge();
+    const prepared = await prepareVisionImageAttachment(file, mimeType, src, { maxBase64Bytes });
     if (!isCurrent()) return;
-    const prepared = await prepareVisionImageAttachment(file, mime, preview, {
-      maxBase64Bytes: computePerImageBase64Budget(remainingBytes, count),
-    });
-    if (!isCurrent()) return;
-    count--;
     remainingBytes -= prepared.data.length;
     if (remainingBytes < 0) throw tooLarge();
     let originalPath: string | undefined;
@@ -47,19 +64,18 @@ export function imagePreparation(retained: readonly ImageAttachment[], count: nu
       data: prepared.data, name: file.name, ...(originalPath ? { originalPath } : {}) };
     if (originalPath) indexOriginalImagePath(image, runId);
     else if (prepared.compressed) rememberSessionOriginalImage(image, file, runId);
-    return image;
-  };
+    images[index] = image;
+  }
+  return images;
 }
 
 /** Preparation can outlive the selected conversation. Only the originating
  * draft may receive upload receipts; acceptance/removal stays with the caller. */
 export async function prepareSubmission({ attachments, restoredImages, repository, runId, node,
   drafts, key, isCurrent, upload }: Submission) {
-  const structuredImages: ImageAttachment[] = [];
+  const images: ImageInput[] = restoredImages.map(image => ({ image }));
   const externalFiles: File[] = [];
   const fileMentions: string[] = [];
-  const prepareImage = imagePreparation(restoredImages, attachments.filter(item => visionImageMimeType(item.file)).length,
-    runId, isCurrent);
 
   async function persist(item: ComposerDraftAttachment, target?: string) {
     const { path } = await upload(item.file, repository, { runId, node: target, attachmentId: item.attachmentId });
@@ -78,17 +94,20 @@ export async function prepareSubmission({ attachments, restoredImages, repositor
       const path = await persist(item, node);
       if (path === undefined) return;
       externalFiles.push(item.file);
-      fileMentions.push(`@${/[\s"\\]/.test(path) ? JSON.stringify(path) : path}`);
+      fileMentions.push(fileMention(path));
       continue;
     }
-    const image = await prepareImage(item.file, mime, item.imagePreview, () => {
-      if (item.uploadedPath && item.uploadedContext?.repository === repository && item.uploadedContext?.runId === runId) {
-        return item.uploadedPath;
-      }
-      return persist(item);
+    images.push({
+      file: item.file, mimeType: mime, src: item.imagePreview,
+      persist: () => {
+        if (item.uploadedPath && item.uploadedContext?.repository === repository && item.uploadedContext?.runId === runId) {
+          return item.uploadedPath;
+        }
+        return persist(item);
+      },
     });
-    if (!image) return;
-    structuredImages.push(image);
   }
+  const structuredImages = await prepareImages(images, runId, isCurrent);
+  if (!structuredImages || !isCurrent()) return;
   return { structuredImages, externalFiles, fileMentions };
 }

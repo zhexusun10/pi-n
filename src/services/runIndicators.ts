@@ -89,9 +89,21 @@ export function mergeSummaryIndicators(previous: Entries, summaries: Iterable<Su
   return next;
 }
 
+// Renames and model preferences advance the durable cursor without adding
+// conversation activity. Check the entire new suffix, not just its last event.
+function hasNewActivity(snapshot: Snapshot, since: number) {
+  if (since < 0) return false;
+  for (let i = snapshot.events.length - 1; i >= 0; i--) {
+    const { sequence, type } = snapshot.events[i];
+    if (sequence <= since) break;
+    if (type !== "conversation_renamed" && type !== "conversation_models_updated" && type !== "node_model_override_updated") return true;
+  }
+  return false;
+}
+
 function activityKey(snapshot: Snapshot) {
   const work = (executions: Execution[] = []) => executions.map(e => `${e.id}:${e.status}:${e.outputBytes ?? 0}`).join(",");
-  return [snapshot.phase, snapshot.approved, snapshotEventSequence(snapshot),
+  return [snapshot.phase, snapshot.approved,
     work(snapshot.executions), work(snapshot.mergers), snapshot.publication?.status ?? ""].join("|");
 }
 
@@ -125,13 +137,12 @@ export class RunIndicators {
       this.set({ ...this.entries, [id]: { ...prev, waitingForBash } });
     }
   }
-  observe(snapshot: Snapshot, viewed: boolean, activity: RuntimeActivity[] = []) {
+  observe(snapshot: Snapshot, viewed: boolean, activity: RuntimeActivity[] = [], summarySequence = -1) {
     const id = snapshot.runId;
     if (!id) return;
     const priorKey = this.activity.get(id), key = activityKey(snapshot);
     this.activity.set(id, key);
     const prev = this.entries[id];
-    const unread = !viewed && Boolean(prev?.unread || (priorKey !== undefined && priorKey !== key));
     const local = this.hasLocal(id), durableWorking = runHasLiveWork(snapshot.phase, snapshot), working = durableWorking || local;
     const bashOwner = soleBashOwner(snapshot);
     const waitingForBash = onlyWaitingForBash(bashOwner, activity);
@@ -152,7 +163,11 @@ export class RunIndicators {
     const awaitingReview = snapshot.reviewState?.status === "pending";
     const completion = advanced && (prev?.durableWorking || prev?.awaitingReview || priorCompletion || fastLocalTurn)
       ? evidence.key : prev?.completion;
-    const completed = completion !== prev?.completion ? evidence?.source : undefined;
+    // A turn known to be running can finish before its first full snapshot.
+    const justCompleted = completion !== prev?.completion;
+    const unread = !viewed && (prev?.unread || justCompleted || (priorKey !== undefined && priorKey !== key) ||
+      hasNewActivity(snapshot, prev?.observedSequence ?? summarySequence));
+    const completed = justCompleted ? evidence?.source : undefined;
     const providers = durableWorking || completed || (!prev?.usageProviders && (working || completion))
       ? usageProviders(snapshot, prev?.usageProviders, completed) : prev?.usageProviders;
     if (prev?.usageProviders === providers && prev?.phase === snapshot.phase && prev.working === working && prev.durableWorking === durableWorking &&

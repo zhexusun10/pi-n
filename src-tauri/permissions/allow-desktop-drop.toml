@@ -1,0 +1,4 @@
+[[permission]]
+identifier = "allow-desktop-drop"
+description = "Allows a one-time, size-limited read of a file just dropped on the main window. No directory traversal."
+commands.allow = ["read_desktop_drop"]

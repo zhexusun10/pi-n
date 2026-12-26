@@ -1205,6 +1205,66 @@ test("workspace removal commits backend deletion before pruning indexes and surv
   }
 });
 
+test("desktop allows selecting Compile but rejects sending without clearing the draft", { timeout: 30_000 }, async () => {
+  const desktop = { path: "/mock/Desktop", name: "Desktop", directOnly: true };
+  const project = { path: "/mock/Desktop/Project", name: "Project" };
+  const sent = [];
+  const config = { repository: project.path, model: "test/model" };
+  const snapshot = { runId: "", phase: "draft", graph: { nodes: [], edges: [] }, nodes: {}, executions: [], events: [] };
+  const context = await browser.newContext({ locale: "en-US", reducedMotion: "reduce" });
+  try {
+    await context.addInitScript(() => localStorage.setItem("pi_n_language_v1", "en"));
+    await context.route("**/api/*", async route => {
+      const command = new URL(route.request().url()).pathname.slice(5);
+      const body = route.request().postDataJSON();
+      if (command === "plan_goal_stream" || command === "write_workspace_attachment") sent.push(body);
+      const responses = {
+        bootstrap: { config, snapshot, conversations: [], repositoryInfo: project, dataPath: "/mock/.pi-n" },
+        pick_repository: { supported: true, repository: desktop },
+        repository_status: { repository: body.repository, valid: true, directOnly: body.repository === desktop.path },
+        list_plannings: [], list_files: { files: [] }, list_skills: { skills: [] },
+        provider_auth: { providers: [], models: [] },
+      };
+      await route.fulfill({ json: { result: responses[command] ?? null } });
+    });
+    const page = await context.newPage();
+    page.setDefaultTimeout(6000);
+    await page.goto(origin, { timeout: 15_000 });
+    const compile = page.locator(".landing-screen").getByRole("button", { name: "Compile", exact: true });
+    const active = page.locator(".project-workspace-item.active");
+    await page.getByRole("button", { name: "Add or open a local Git repository" }).click();
+    await expect(active).toContainText("Desktop");
+    const composer = page.locator(".landing-screen textarea").first();
+    const alert = page.locator(".floating-error-banner");
+    const blocked = async () => {
+      await compile.click();
+      await expect(compile).toHaveAttribute("aria-pressed", "true");
+      await expect(alert).toHaveCount(0);
+      await composer.fill("Keep this draft");
+      await composer.press("Enter");
+      await expect(alert).toContainText("The system desktop only supports Direct mode");
+      await expect(composer).toHaveValue("Keep this draft");
+      await expect(compile).toHaveAttribute("aria-pressed", "true");
+      assert.deepEqual(sent, []);
+    };
+    await page.locator(".landing-screen input[type=file]").setInputFiles({
+      name: "draft.txt", mimeType: "text/plain", buffer: Buffer.from("local only"),
+    });
+    await blocked();
+    await expect(page.locator(".landing-screen")).toContainText("draft.txt");
+    await page.reload();
+    await expect(active).toContainText("Desktop");
+    await blocked();
+    await page.locator(".landing-screen").getByRole("button", { name: "Direct", exact: true }).click();
+    await composer.fill("Work directly on the desktop");
+    const request = page.waitForRequest("**/api/plan_goal_stream");
+    await composer.press("Enter");
+    const submitted = (await request).postDataJSON();
+    assert.equal(submitted.mode, "serial");
+    assert.equal(submitted.config.repository, desktop.path);
+  } finally { await context.close(); }
+});
+
 test("Compile reaches the plan without restoring retired workspace settings or showing a size warning", { timeout: 30_000 }, async () => {
   const repository = "C:\\Projects\\Alpha";
   let config = { repository, model: "test/model", maxParallel: 1, maxFeedback: 3, isolateParallelNodes: true };

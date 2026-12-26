@@ -19,7 +19,9 @@ pub(super) fn save_graph(
     }
     // Draft edits validate their existing binding in Runtime::edit_draft_graph.
     if draft.is_none() {
-        crate::workspace::validate_binding(std::path::Path::new(&config.repository))?;
+        let repository = std::path::Path::new(&config.repository);
+        crate::workspace::validate_binding(repository)?;
+        crate::workspace::validate_compile_workspace(repository)?;
     }
     let mut runtime = service.runtime.lock()?;
     if service.driving.load(Ordering::SeqCst) || service.planning.load(Ordering::SeqCst) {

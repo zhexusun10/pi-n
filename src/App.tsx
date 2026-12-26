@@ -158,9 +158,12 @@ export default function App() {
   const graph = useGraphActions(state, planner, session.composerDrafts, {
     config, snapshots, foreground, repository, receipts, setModal, commands: graphApi, conversation: conversationApi,
   });
+  // The picker already knows the restriction before the first status poll.
+  const directOnly = repositoryStatus?.directOnly ?? workspaceStore.findProject(config.repository)?.directOnly;
+  const compileError = directOnly ? t("系统桌面仅支持 Direct 模式。要使用 Compile，请选择具体的项目文件夹。") : undefined;
   const { startPlanGoal, handlePlanGoal, continuePlanner } = usePlannerLifecycle({
     ...runs, state, foreground, planner, session, isBootstrapReady, envOverrides, repositoryStatus,
-    setModal, applyForegroundSnapshot, snapshotForRun: runQueries.snapshotForRun,
+    compileError, setModal, applyForegroundSnapshot, snapshotForRun: runQueries.snapshotForRun,
     planning: plannerApi, getCatalog: providerAuth.getCachedCatalog,
   });
   const messages = useMessageActions(state, {
@@ -201,8 +204,8 @@ export default function App() {
   const rename = useStableCallback(conversation.renameComposerConversation);
   const composerModels = useMemo(() => ({
     config, snapshot: { planType: state.planType, nodes: state.nodes }, envOverrides, ready: isBootstrapReady,
-    navigationPending, save, rename, supportsAmbientHooks, authorHook, hookIndex: index, openHookRun: conversation.handleLoadRun,
-  }), [config, state.planType, state.nodes, envOverrides, isBootstrapReady, navigationPending, save, rename, supportsAmbientHooks, authorHook, index, conversation.handleLoadRun]);
+    navigationPending, compileError, save, rename, supportsAmbientHooks, authorHook, hookIndex: index, openHookRun: conversation.handleLoadRun,
+  }), [config, state.planType, state.nodes, envOverrides, isBootstrapReady, navigationPending, compileError, save, rename, supportsAmbientHooks, authorHook, index, conversation.handleLoadRun]);
 
   return (
     <ComposerModels.Provider value={composerModels}>

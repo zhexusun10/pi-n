@@ -32,6 +32,7 @@ export interface PlannerLifecycleOptions extends RunContext {
   state: Snapshot;
   foreground: Pick<RunForeground, "run" | "setError" | "foregroundGeneration" | "runNavigation">;
   repositoryStatus: RepositoryAccess["repositoryStatus"];
+  compileError?: string;
   applyForegroundSnapshot: RunReceipts["applyForegroundSnapshot"];
   snapshotForRun: PlannerQueries["snapshotForRun"];
   setModal: (modal: "settings") => void;
@@ -47,7 +48,7 @@ export interface PlannerLifecycleOptions extends RunContext {
 // still confirm its identity and publish a durable snapshot, never a preview.
 export function usePlannerLifecycle({
   state, foreground, session, planner, planning, getCatalog, isBootstrapReady, envOverrides,
-  config, repositoryStatus, snapshots, setModal, index, applyForegroundSnapshot, snapshotForRun,
+  config, repositoryStatus, compileError, snapshots, setModal, index, applyForegroundSnapshot, snapshotForRun,
 }: PlannerLifecycleOptions) {
   const { foregroundGeneration, setError, run, runNavigation } = foreground;
   const {
@@ -91,6 +92,7 @@ export function usePlannerLifecycle({
     const planningGeneration = foregroundGeneration.current;
     const isContinuing = !!revisionId;
     const liveRevision = isContinuing && state.approved && (active || state.phase === "running");
+    if (effectiveMode === "graph" && compileError) return reject(compileError);
     const targetRepo = config.repository;
     const problem = plannerPreflight(config, effectiveMode, envOverrides, repositoryStatus, getCatalog());
     if (problem) {

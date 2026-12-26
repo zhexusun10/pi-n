@@ -3,6 +3,28 @@
  * WebView2 (Windows), and standard desktop browsers.
  */
 
+export function fileMention(path: string): string {
+  return "@" + (/[\s"\\]/.test(path) ? JSON.stringify(path) : path);
+}
+
+/** Only native absolute paths are trustworthy. Browser File.name and
+ * webkitGetAsEntry().fullPath are relative to the drop, not the workspace. */
+export function droppedProjectPath(path: string, repository?: string): string | null {
+  if (!repository) return null;
+  const windows = /^[A-Za-z]:[\\/]|^\\\\/.test(repository);
+  const normalize = (value: string) => windows
+    ? value.replace(/\\/g, "/").replace(/^\/\/\?\/(UNC\/)?/i, (_, unc) => unc ? "//" : "")
+    : value;
+  const root = normalize(repository).replace(/\/+$/, "");
+  const file = normalize(path).replace(/\/+$/, "");
+  const key = (value: string) => windows ? value.toLowerCase() : value;
+  if (!windows && !repository.startsWith("/")) return null;
+  if (key(file) === key(root)) return ".";
+  if (!key(file).startsWith(key(root) + "/")) return null;
+  const relative = file.slice(root.length + 1);
+  return relative.split("/").some(part => !part || part === "." || part === "..") ? null : relative;
+}
+
 export interface DragDataTransferItemLike {
   kind?: string;
   getAsFile?: () => File | null;

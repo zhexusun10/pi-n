@@ -158,6 +158,9 @@ pub fn warm_planning_engines(config: Config) {
     {
         return;
     }
+    if crate::workspace::direct_only(Path::new(&config.repository)) {
+        return;
+    }
     PLANNING_PREWARM_SELECTION.dispatch(ticket, || {
         crate::native::warm_graph_runtime(PathBuf::from(&config.repository));
         process_prewarm::request_project(&config, PiRole::Planner, false);
@@ -193,7 +196,9 @@ pub fn warm_planning_engines_staggered(
     {
         return;
     }
-    if !sleep_unless_prewarm_stopping(initial_delay) {
+    if !sleep_unless_prewarm_stopping(initial_delay)
+        || crate::workspace::direct_only(Path::new(&config.repository))
+    {
         return;
     }
     if !PLANNING_PREWARM_SELECTION.dispatch(ticket, || {

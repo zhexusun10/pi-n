@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import {
+  droppedProjectPath,
+  fileMention,
   extractDroppedFiles,
   getFirstDroppedFile,
   hasDraggedFiles,
@@ -202,15 +204,27 @@ test('computeScaledDimensions scales oversized images proportionally and never u
   assert.equal(extractBase64FromDataUrl('QUJD'), 'QUJD');
 });
 
-test('computePerImageBase64Budget balances multi-image turns inside total turn cap', () => {
-  // 1-5 images each get the full single-image cap (4.5M).
-  assert.equal(computePerImageBase64Budget(24_000_000, 1), 4_500_000);
-  assert.equal(computePerImageBase64Budget(24_000_000, 5), 4_500_000);
-  // 10 images split the 24M budget evenly so all 10 fit instead of failing at #6.
-  assert.equal(computePerImageBase64Budget(24_000_000, 10), 2_400_000);
-  // If earlier images compressed tiny, later images reclaim remaining budget.
-  assert.equal(computePerImageBase64Budget(23_500_000, 5), 4_500_000);
-  assert.equal(computePerImageBase64Budget(0, 3), 0);
+test('native references use the project boundary, preserve spelling and quote like @ completion', () => {
+  assert.equal(droppedProjectPath('/home/repo/file.ts', '/home/repo/'), 'file.ts');
+  assert.equal(droppedProjectPath('/home/repo', '/home/repo/'), '.');
+  assert.equal(droppedProjectPath('/home/repo-copy/file.ts', '/home/repo'), null);
+  assert.equal(droppedProjectPath('/home/repo/../file.ts', '/home/repo'), null);
+  assert.equal(droppedProjectPath('file.ts', '/home/repo'), null);
+  assert.equal(droppedProjectPath('C:\\Repo\\src\\App.tsx', 'c:/repo'), 'src/App.tsx');
+  assert.equal(droppedProjectPath('\\\\server\\share\\dir', '\\\\server\\share'), 'dir');
+  assert.equal(fileMention('src/a b.ts'), '@"src/a b.ts"');
+  assert.equal(fileMention('src/test.ts'), '@src/test.ts');
+});
+
+test('image budget preserves uneven originals and only shares the overflow among large images', () => {
+  const budget = (bytes: number, sizes: number[]) =>
+    computePerImageBase64Budget(bytes, sizes.map(size => ({ size }) as File));
+  assert.equal(budget(24_000_000, [18_000_000]), 24_000_000);
+  assert.equal(budget(24_000_000, [15_000_000, 3_000_000]), 24_000_000);
+  assert.equal(budget(24_000_000, [20_000_000, 3_000_000]), 20_000_000);
+  assert.equal(budget(24_000_000, [10_000_000, 3_000_000, 12_000_000]), 10_000_000);
+  assert.equal(budget(12, [4, 1]), 12);
+  assert.equal(budget(0, [3]), 0);
 });
 
 test('prepareVisionImageAttachment preserves small images and compresses oversized ones with binary quality search', async () => {
@@ -325,7 +339,7 @@ test('prepareVisionImageAttachment preserves small images and compresses oversiz
   }
 });
 
-test('prepareVisionImageAttachment prefers WebP when supported, preserves compact PNGs, optimizes bloated PNGs, and picks dark matte for light transparent foregrounds', async () => {
+test('prepareVisionImageAttachment uses WebP only on overflow, preserves PNGs that fit, and picks dark matte for light transparent foregrounds', async () => {
   const host = globalThis as Record<string, unknown>;
   const prevImage = host.Image;
   const prevDocument = host.document;
@@ -366,12 +380,12 @@ test('prepareVisionImageAttachment prefers WebP when supported, preserves compac
       new File(['4k'], 'ui.png', { type: 'image/png' }),
       'image/png',
       `data:image/png;base64,${'X'.repeat(4000)}`,
-      { maxWidth: 2000, maxHeight: 2000, maxBase64Bytes: 1000, softTargetBase64Bytes: 600 },
+      { maxWidth: 2000, maxHeight: 2000, maxBase64Bytes: 1000 },
     );
     assert.equal(webpChoice.mimeType, 'image/webp');
     assert.equal(webpChoice.compressed, true);
 
-    // 2. Compact downscaled PNG (<= softTarget) stays lossless PNG.
+    // 2. An in-budget downscaled PNG stays lossless even if WebP would be smaller.
     host.document = {
       createElement() {
         return {
@@ -389,7 +403,7 @@ test('prepareVisionImageAttachment prefers WebP when supported, preserves compac
           },
           toDataURL(mimeType: string) {
             if (mimeType === 'image/png') return `data:image/png;base64,${'P'.repeat(400)}`;
-            return `data:image/webp;base64,${'W'.repeat(350)}`;
+            return `data:image/webp;base64,${'W'.repeat(80)}`;
           },
         };
       },
@@ -398,64 +412,23 @@ test('prepareVisionImageAttachment prefers WebP when supported, preserves compac
       new File(['diagram'], 'diagram.png', { type: 'image/png' }),
       'image/png',
       `data:image/png;base64,${'X'.repeat(4000)}`,
-      { maxWidth: 2000, maxHeight: 2000, maxBase64Bytes: 1000, softTargetBase64Bytes: 600 },
+      { maxWidth: 2000, maxHeight: 2000, maxBase64Bytes: 1000 },
     );
     assert.equal(losslessChoice.mimeType, 'image/png');
     assert.equal(losslessChoice.compressed, true);
 
-    // 3. Bloated within-dimension PNG (> softTarget, <= maxBase64Bytes) gets
-    //    opportunistically optimized at full resolution when >= 35% smaller,
-    //    while an already-compact JPEG that doesn't shrink >= 35% stays untouched.
-    class Fake1080pImage {
-      naturalWidth = 1920;
-      naturalHeight = 1080;
-      onload: (() => void) | null = null;
-      set src(_v: string) { queueMicrotask(() => this.onload?.()); }
+    // No decode, dimension check or canvas for any original that fits the turn.
+    let decodes = 0;
+    host.Image = class { constructor() { decodes++; throw new Error('unexpected decode'); } };
+    for (const mime of ['image/png', 'image/jpeg', 'image/webp', 'image/gif']) {
+      const data = 'X'.repeat(5_000_000);
+      const image = await prepareVisionImageAttachment(
+        new File(['original'], 'shot', { type: mime }), mime, `data:${mime};base64,${data}`,
+        { maxBase64Bytes: data.length },
+      );
+      assert.deepEqual(image, { mimeType: mime, data, compressed: false });
     }
-    host.Image = Fake1080pImage;
-    host.document = {
-      createElement() {
-        return {
-          width: 0,
-          height: 0,
-          getContext() {
-            return {
-              fillStyle: '',
-              globalCompositeOperation: 'source-over',
-              imageSmoothingEnabled: true,
-              imageSmoothingQuality: 'high',
-              fillRect() {},
-              drawImage() {},
-            };
-          },
-          toDataURL(mimeType: string) {
-            if (mimeType === 'image/webp') return `data:image/webp;base64,${'W'.repeat(1200)}`;
-            return `data:image/jpeg;base64,${'J'.repeat(1500)}`;
-          },
-        };
-      },
-    };
-    const bloatedPng = await prepareVisionImageAttachment(
-      new File(['bloated'], 'shot.png', { type: 'image/png' }),
-      'image/png',
-      `data:image/png;base64,${'X'.repeat(3000)}`,
-      { maxWidth: 2000, maxHeight: 2000, maxBase64Bytes: 4500, softTargetBase64Bytes: 1500 },
-    );
-    assert.equal(bloatedPng.mimeType, 'image/webp');
-    assert.equal(bloatedPng.compressed, true);
-    assert.equal(bloatedPng.width, 1920);
-    assert.equal(bloatedPng.height, 1080);
-
-    const alreadyCompactJpeg = await prepareVisionImageAttachment(
-      new File(['photo'], 'photo.jpg', { type: 'image/jpeg' }),
-      'image/jpeg',
-      `data:image/jpeg;base64,${'X'.repeat(1800)}`,
-      { maxWidth: 2000, maxHeight: 2000, maxBase64Bytes: 4500, softTargetBase64Bytes: 1500 },
-    );
-    // 1200 / 1800 = 0.667 > 0.65 -> not enough savings, keep original untouched!
-    assert.equal(alreadyCompactJpeg.mimeType, 'image/jpeg');
-    assert.equal(alreadyCompactJpeg.compressed, false);
-    assert.equal(alreadyCompactJpeg.data.length, 1800);
+    assert.equal(decodes, 0);
 
     // 4. White foreground on transparent PNG selects dark #1e1e1e JPEG matte.
     const mattesUsed: string[] = [];
@@ -493,6 +466,7 @@ test('prepareVisionImageAttachment prefers WebP when supported, preserves compac
         };
       },
     };
+    host.Image = Fake4KImage;
     const darkMatteResult = await prepareVisionImageAttachment(
       new File(['white-icon'], 'icon.png', { type: 'image/png' }),
       'image/png',

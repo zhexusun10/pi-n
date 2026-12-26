@@ -1,10 +1,11 @@
 {
   "identifier": "macos-window",
-  "description": "Least-privilege macOS-only capability enabling native background colors, window dragging, double-click maximize, and fullscreen state queries for the overlay titlebar.",
+  "description": "Least-privilege macOS-only capability enabling the Dock unread count, native background colors, window dragging, double-click maximize, and fullscreen state queries for the overlay titlebar.",
   "local": true,
   "platforms": ["macOS"],
   "windows": ["main"],
   "permissions": [
+    "core:window:allow-set-badge-count",
     "core:window:allow-set-background-color",
     "core:webview:allow-set-webview-background-color",
     "core:window:allow-start-dragging",

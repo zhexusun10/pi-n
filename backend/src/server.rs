@@ -891,6 +891,7 @@ fn repository_status(repository: String) -> Result<serde_json::Value, String> {
             .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound);
     Ok(serde_json::json!({
         "repository": repository, "valid": valid, "missing": missing,
+        "directOnly": valid && crate::workspace::direct_only(path),
         "error": error, "sizeLimitExceeded": false,
     }))
 }

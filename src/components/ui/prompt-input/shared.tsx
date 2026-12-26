@@ -58,7 +58,7 @@ export function normalizeIncomingFile(file: File): File {
 /** Return a vision-API-compatible MIME type for raster images that can travel
  * inline via Pi RPC `images`; vector/unsupported formats (e.g. SVG) fall
  * through to external read-only file attachments so the agent can read them. */
-export function visionImageMimeType(file: File): string | null {
+export function visionImageMimeType(file: Pick<File, "name" | "type">): string | null {
   const normalized = file.type.trim().toLowerCase();
   if (normalized) return VISION_IMAGE_TYPES[normalized] ?? null;
   const ext = file.name.split(".").pop()?.toLowerCase() ?? "";

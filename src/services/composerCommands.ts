@@ -19,6 +19,7 @@ export const ComposerModels = createContext<{
   envOverrides: Record<string, string>;
   ready?: boolean;
   navigationPending?: boolean;
+  compileError?: string;
   save: (scope: ComposerScope, settings: RoleModelConfig) => Promise<void>;
   supportsAmbientHooks?: boolean;
   hookIndex?: HookConversationIndex;

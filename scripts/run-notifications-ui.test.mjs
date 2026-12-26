@@ -26,6 +26,95 @@ function executionOutput(executionId) {
     nextOffset: content.length, totalBytes: content.length, complete: true, status: "completed" } };
 }
 
+for (const platform of ["macOS", "Windows"]) {
+  test(`${platform} badge counts unread conversations, including the selected one while unfocused`, { timeout: 15_000 }, async () => {
+    const context = await browser.newContext();
+    try {
+      await context.addInitScript(platform => {
+        Object.defineProperty(navigator, "userAgentData", { value: { platform } });
+        window.focused = true;
+        document.hasFocus = () => window.focused;
+        window.badges = [];
+        window.__TAURI_INTERNALS__ = { invoke: async (command, { value }) => {
+          window.badges.push({ command, value });
+        } };
+      }, platform);
+      const page = await context.newPage();
+      page.setDefaultTimeout(5_000);
+      await page.goto(`${origin}/__notifications`);
+      const wait = length => page.waitForFunction(n => window.badges.length >= n, length);
+      await wait(1);
+      await page.evaluate(() => {
+        const { select, commit, snapshot } = window.notificationsAudit;
+        select("run");
+        commit("first", true); // Focused updates are read.
+        for (const runId of ["other", "archived"]) {
+          snapshot({ runId, phase: "completed" }); // Historical baseline.
+          snapshot({ runId, phase: "running" });
+        }
+      });
+      await wait(2);
+      await page.evaluate(() => {
+        window.focused = false;
+        window.dispatchEvent(new Event("blur"));
+        window.notificationsAudit.commit("first", true);
+        window.notificationsAudit.commit("first", true);
+      });
+      await wait(3);
+      await page.evaluate(() => {
+        window.focused = true;
+        window.dispatchEvent(new Event("focus"));
+      });
+      await wait(4);
+      await page.evaluate(() => window.notificationsAudit.select("other"));
+      await wait(5);
+      await page.evaluate(() => {
+        Object.defineProperty(document, "hidden", { configurable: true, value: true });
+        document.dispatchEvent(new Event("visibilitychange"));
+        window.notificationsAudit.snapshot({ runId: "other", phase: "paused" });
+      });
+      await wait(6);
+      await page.evaluate(() => {
+        delete document.hidden;
+        document.dispatchEvent(new Event("visibilitychange"));
+      });
+      await wait(7);
+      const badges = await page.evaluate(() => window.badges);
+      const command = platform === "macOS" ? "plugin:window|set_badge_count" : "plugin:window|set_overlay_icon";
+      assert.ok(badges.every(entry => entry.command === command));
+      const values = badges.map(entry => entry.value);
+      if (platform === "macOS") assert.deepEqual(values, [null, 1, 2, 1, null, 1, null]);
+      else {
+        const [initial, one, two, back, cleared] = values;
+        assert.equal(initial, null);
+        assert.equal(one.rgba.length, one.width * one.height * 4);
+        assert.equal(one.rgba[3], 0, "transparent corners");
+        assert.ok(one.rgba.includes(255), "visible foreground");
+        assert.notDeepEqual(one, two);
+        assert.deepEqual(one, back);
+        assert.equal(cleared, null);
+        assert.deepEqual(values.slice(5), [one, null]);
+
+        // Hiding to the tray removes the taskbar button. Its replacement
+        // needs the overlay even if the unread count did not change.
+        await page.evaluate(() => {
+          Object.defineProperty(document, "hidden", { configurable: true, value: true });
+          document.dispatchEvent(new Event("visibilitychange"));
+          window.notificationsAudit.commit("first", true);
+        });
+        await page.waitForFunction(() => window.badges.at(-1).value !== null);
+        const hiddenWrites = await page.evaluate(() => window.badges.length);
+        await page.evaluate(() => {
+          delete document.hidden;
+          document.dispatchEvent(new Event("visibilitychange"));
+        });
+        await wait(hiddenWrites + 1);
+        assert.deepEqual(await page.evaluate(() => window.badges.at(-1).value), one);
+      }
+    } finally { await context.close(); }
+  });
+}
+
 test("focused desktop completion uses the workspace selected at delivery", { timeout: 15_000 }, async () => {
   const context = await browser.newContext();
   const requested = Promise.withResolvers(), release = Promise.withResolvers();

@@ -211,6 +211,7 @@ export interface SkillItem {
 export interface WorkspaceDirectory {
   path: string;
   name: string;
+  directOnly?: boolean;
 }
 
 export const PIN_DOT_COLORS = ["accent", "black", "coral", "blue", "yellow"] as const;
@@ -222,10 +223,8 @@ export function isPinDotColor(value: unknown): value is PinDotColor {
   return typeof value === "string" && pinDotColorSet.has(value);
 }
 
-export interface ProjectItem {
+export interface ProjectItem extends WorkspaceDirectory {
   id: string;
-  name: string;
-  path: string;
   branch: string;
   clean: boolean;
   lastOpened: number;

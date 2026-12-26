@@ -10,6 +10,9 @@ impl Runtime {
         }
         let config = self.state.config.as_ref().ok_or("No graph")?;
         let repository = resolve_repository(&self.root, config)?;
+        if !self.is_serial() {
+            workspace::validate_compile_workspace(&repository)?;
+        }
         if self.state.environment_policy.as_deref() == Some("automatic-pending") {
             let (environment, reason) = if self.batch_workspaces() {
                 (
@@ -75,7 +78,8 @@ impl Runtime {
                 "Environment domain is already initialized for this workspace execution".into(),
             );
         }
-        resolve_repository(&self.root, &config)?;
+        let repository = resolve_repository(&self.root, &config)?;
+        workspace::validate_compile_workspace(&repository)?;
         compile(&graph, true)
             .map_err(|errors| serde_json::to_string(&errors).unwrap_or_default())?;
         #[cfg(feature = "fixture")]

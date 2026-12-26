@@ -1,5 +1,6 @@
 import React, { useState } from "react";
 import { createRoot } from "react-dom/client";
+import { useDesktopUnreadBadge } from "../../src/hooks/useDesktopUnreadBadge";
 import { useRunCompletionNotifications } from "../../src/hooks/useRunCompletionNotifications";
 import { useRunIndicators } from "../../src/hooks/useRunIndicators";
 import { RunSnapshotStore } from "../../src/services/runSnapshotStore";
@@ -20,6 +21,7 @@ commit("first", true);
 function Notifications() {
   const { runIndicators } = useRunIndicators(store);
   const [enabled, setEnabled] = useState(true);
+  useDesktopUnreadBadge(store, runIndicators, ["run", "other", "archived"], ["archived"]);
   const [workspace, setWorkspace] = useState("");
   useRunCompletionNotifications({ store, getRunLabel: () => undefined, activeWorkspaceKey: workspaceKey(workspace),
     completionNotifications: enabled, onOpenNotificationRun: () => {} });
@@ -29,6 +31,7 @@ function Notifications() {
 
 const root = createRoot(document.getElementById("root")!);
 (window as any).notificationsAudit = { commit, remove: () => store.remove("run"), unmount: () => root.unmount(),
+  select: (id: string) => store.updateView(store.latest(id)!),
   snapshot: (snapshot: Partial<typeof emptySnapshot>) => store.commit({ ...emptySnapshot, runId: "run", ...snapshot }),
   startLocal: () => store.indicators.beginLocalWork("local", "run"),
   finishLocal: () => { store.indicators.endLocalWork("local"); commit("second", false); },

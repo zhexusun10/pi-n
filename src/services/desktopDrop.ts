@@ -1,0 +1,34 @@
+import { getTauriInvoke, isTauriDesktop, isWindowsPlatform } from "./desktopPlatform";
+import type { DragDropEvent } from "@tauri-apps/api/webview";
+
+type Listener = (target: Element | null, paths?: string[]) => void;
+const listeners = new Set<Listener>();
+
+export function routeDesktopDrop(event: DragDropEvent) {
+  // Wry supplies NSView points on macOS and physical pixels on Windows.
+  const scale = isWindowsPlatform() ? window.devicePixelRatio || 1 : 1;
+  const target = event.type === "leave" ? null
+    : document.elementFromPoint(event.position.x / scale, event.position.y / scale);
+  for (const listener of listeners) listener(target, event.type === "drop" ? event.paths : undefined);
+}
+
+export function subscribeDesktopDrop(listener: Listener) {
+  listeners.add(listener);
+  return () => { listeners.delete(listener); };
+}
+
+export async function installDesktopDrop() {
+  if (!isTauriDesktop()) return;
+  const { getCurrentWindow } = await import("@tauri-apps/api/window");
+  return getCurrentWindow().onDragDropEvent(({ payload }) => routeDesktopDrop(payload));
+}
+
+/** Reference requests return metadata only. The shell never enumerates folders. */
+export async function readDesktopDrop(path: string, limit: number, referenceOnly = false, mimeType?: string | null) {
+  const invoke = getTauriInvoke();
+  if (!invoke) throw new Error("Desktop drop unavailable");
+  const result = await invoke<ArrayBuffer | "file" | "directory">("read_desktop_drop", { path, referenceOnly, limit });
+  if (result === "file" || result === "directory") return result;
+  if (!(result instanceof ArrayBuffer)) throw new Error("Unexpected desktop drop response");
+  return new File([result], path.split(/[\\/]/).pop()!, { type: mimeType ?? "" });
+}

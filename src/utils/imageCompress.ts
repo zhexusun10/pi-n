@@ -1,27 +1,9 @@
 /**
- * Client-side raster image resizing/compression for inline Pi RPC vision images.
- *
- * Keeps ordinary images untouched while intelligently optimizing oversized or
- * bloated screenshots/photos (for example 5K Retina PNGs) to stay well within
- * both Pi^n's JSON request limit and upstream vision API budgets (e.g. 5 MB):
- *   - Progressive (>2x) downscaling for crisper UI text and hairlines
- *   - Content/alpha-aware format selection: preserves compact lossless PNGs,
- *     prefers WebP when supported by the canvas encoder, and falls back to JPEG
- *     with luminance-matched transparency matte
- *   - Binary search over encoder quality to maximize fidelity within budget
- *   - Adaptive area-based scale stepping instead of coarse fixed jumps
- *   - Opportunistic high-quality optimization for bloated within-dimension
- *     images (> ~1.1 MiB raw) only when re-encoding saves >= 35%
+ * Preserve the original bytes unless the whole turn exceeds the transport
+ * budget. Pi applies model-specific dimensions and byte limits downstream.
+ * Only the overflow fallback needs a canvas; bound its backing store.
  */
-
-export const MAX_VISION_IMAGE_DIMENSION = 2000;
-/** ~4.3 MiB of base64 payload (~3.2 MiB raw), below Anthropic's 5 MB limit. */
-export const MAX_VISION_IMAGE_BASE64_BYTES = 4_500_000;
-/** ~1.43 MiB base64 (~1.1 MiB raw): above this, try high-quality optimization. */
-export const SOFT_VISION_IMAGE_BASE64_BYTES = 1_500_000;
-
-const OPPORTUNISTIC_MIN_SAVINGS_RATIO = 0.65;
-const OPPORTUNISTIC_QUALITY = 0.9;
+const MAX_CANVAS_DIMENSION = 4096;
 const MAX_WEBP_QUALITY = 0.92;
 const MIN_WEBP_QUALITY = 0.6;
 const MAX_JPEG_QUALITY = 0.92;
@@ -45,13 +27,7 @@ export interface PreparedVisionImage {
 export interface VisionImageResizeOptions {
   maxWidth?: number;
   maxHeight?: number;
-  maxBase64Bytes?: number;
-  /**
-   * Soft byte budget (base64 chars) above which within-dimension images are
-   * opportunistically optimized at high quality if doing so saves >= 35%.
-   * Set to Infinity to disable opportunistic optimization.
-   */
-  softTargetBase64Bytes?: number;
+  maxBase64Bytes: number;
 }
 
 export function extractBase64FromDataUrl(dataUrl: string): string {
@@ -62,8 +38,8 @@ export function extractBase64FromDataUrl(dataUrl: string): string {
 export function computeScaledDimensions(
   width: number,
   height: number,
-  maxWidth = MAX_VISION_IMAGE_DIMENSION,
-  maxHeight = MAX_VISION_IMAGE_DIMENSION,
+  maxWidth = MAX_CANVAS_DIMENSION,
+  maxHeight = MAX_CANVAS_DIMENSION,
 ): { width: number; height: number; scaled: boolean } {
   if (width <= 0 || height <= 0) {
     return { width: Math.max(1, Math.round(width)), height: Math.max(1, Math.round(height)), scaled: false };
@@ -79,21 +55,17 @@ export function computeScaledDimensions(
   };
 }
 
-/**
- * Dynamically allocate a base64 byte budget for the next image in a multi-image
- * turn so sending 6-10 large images succeeds within the total turn cap instead
- * of failing on the later attachments.
- */
-export function computePerImageBase64Budget(
-  remainingTotalBase64Bytes: number,
-  remainingImageCount: number,
-  singleImageMax = MAX_VISION_IMAGE_BASE64_BYTES,
-): number {
-  const safeRemaining = Math.max(0, remainingTotalBase64Bytes);
-  if (remainingImageCount <= 1) {
-    return Math.min(singleImageMax, safeRemaining);
+/** Reserve only what smaller images actually need, then split the rest
+ * among oversized ones. Recompute after each encode to reuse any slack. */
+export function computePerImageBase64Budget(remainingBytes: number, files: readonly File[]): number {
+  const sizes = files.map(file => Math.ceil(file.size / 3) * 4).sort((a, b) => a - b);
+  let bytes = Math.max(0, remainingBytes);
+  for (let i = 0; i < sizes.length; i++) {
+    const share = Math.floor(bytes / (sizes.length - i) / 4) * 4;
+    if (sizes[i] > share) return share;
+    bytes -= sizes[i];
   }
-  return Math.min(singleImageMax, Math.floor(safeRemaining / remainingImageCount));
+  return Math.max(0, remainingBytes);
 }
 
 function readFileAsDataUrl(file: File): Promise<string> {
@@ -156,9 +128,9 @@ function analyzeTransparencyMatte(
   naturalWidth: number,
   naturalHeight: number,
   initialMimeType: string,
-): { hasAlpha: boolean; jpegMatte: string } {
+): string {
   if (initialMimeType !== "image/png" && initialMimeType !== "image/webp") {
-    return { hasAlpha: false, jpegMatte: "#ffffff" };
+    return "#ffffff";
   }
   const sampleW = Math.max(1, Math.min(32, naturalWidth));
   const sampleH = Math.max(1, Math.min(32, naturalHeight));
@@ -168,7 +140,7 @@ function analyzeTransparencyMatte(
   try {
     const ctx = sample.getContext("2d");
     if (!ctx || typeof ctx.getImageData !== "function") {
-      return { hasAlpha: true, jpegMatte: "#ffffff" };
+      return "#ffffff";
     }
     ctx.drawImage(img, 0, 0, sampleW, sampleH);
     const pixels = ctx.getImageData(0, 0, sampleW, sampleH).data;
@@ -185,15 +157,12 @@ function analyzeTransparencyMatte(
       }
     }
     if (!hasAlpha) {
-      return { hasAlpha: false, jpegMatte: "#ffffff" };
+      return "#ffffff";
     }
     const avgLuminance = totalWeight > 0 ? weightedLuminance / totalWeight : 0;
-    return {
-      hasAlpha: true,
-      jpegMatte: avgLuminance > 185 ? "#1e1e1e" : "#ffffff",
-    };
+    return avgLuminance > 185 ? "#1e1e1e" : "#ffffff";
   } catch {
-    return { hasAlpha: true, jpegMatte: "#ffffff" };
+    return "#ffffff";
   } finally {
     releaseCanvas(sample);
   }
@@ -339,170 +308,33 @@ function computeNextAdaptiveScale(
 export async function prepareVisionImageAttachment(
   file: File,
   initialMimeType: string,
-  existingPreviewUrl?: string | null,
-  options?: VisionImageResizeOptions,
+  existingPreviewUrl: string | null,
+  options: VisionImageResizeOptions,
 ): Promise<PreparedVisionImage> {
-  const maxWidth = options?.maxWidth ?? MAX_VISION_IMAGE_DIMENSION;
-  const maxHeight = options?.maxHeight ?? MAX_VISION_IMAGE_DIMENSION;
-  const maxBase64Bytes = options?.maxBase64Bytes ?? MAX_VISION_IMAGE_BASE64_BYTES;
-  const softTargetBase64Bytes = Math.min(
-    options?.softTargetBase64Bytes ?? SOFT_VISION_IMAGE_BASE64_BYTES,
-    maxBase64Bytes,
-  );
-
-  const existingDataUrl = existingPreviewUrl?.startsWith("data:") ? existingPreviewUrl : null;
-  const existingBlobUrl = existingPreviewUrl?.startsWith("blob:") ? existingPreviewUrl : null;
-
-  let cachedOriginal: { mimeType: string; data: string } | null = existingDataUrl
-    ? { mimeType: initialMimeType, data: extractBase64FromDataUrl(existingDataUrl) }
-    : null;
-  const readOriginal = async (): Promise<{ mimeType: string; data: string }> => {
-    if (cachedOriginal) return cachedOriginal;
-    const dataUrl = await readFileAsDataUrl(file);
-    cachedOriginal = { mimeType: initialMimeType, data: extractBase64FromDataUrl(dataUrl) };
-    return cachedOriginal;
-  };
-
-  // Preserve animated GIFs untouched whenever they already fit the byte budget.
-  if (initialMimeType === "image/gif") {
-    const estimatedBase64 = cachedOriginal
-      ? cachedOriginal.data.length
-      : Math.ceil(file.size / 3) * 4;
-    if (estimatedBase64 <= maxBase64Bytes) {
-      const original = await readOriginal();
-      if (original.data.length <= maxBase64Bytes) {
-        return { ...original, compressed: false };
-      }
-    }
+  const { maxWidth, maxHeight, maxBase64Bytes } = options;
+  const preview = existingPreviewUrl?.startsWith("data:") ? existingPreviewUrl : null;
+  const originalSize = preview ? extractBase64FromDataUrl(preview).length : Math.ceil(file.size / 3) * 4;
+  if (originalSize <= maxBase64Bytes) {
+    const data = extractBase64FromDataUrl(preview ?? await readFileAsDataUrl(file));
+    if (data.length <= maxBase64Bytes) return { mimeType: initialMimeType, data, compressed: false };
   }
 
   if (typeof Image === "undefined" || typeof document === "undefined") {
-    const original = await readOriginal();
-    if (original.data.length > maxBase64Bytes) {
-      throw new Error("Image exceeds maximum supported size");
-    }
-    return { ...original, compressed: false };
+    throw new Error("Image exceeds maximum supported size");
   }
-
-  let temporaryObjectUrl: string | null = null;
-  let img: HTMLImageElement;
+  let temporaryObjectUrl: string | undefined;
   try {
-    let imageSrc = existingDataUrl || existingBlobUrl;
-    if (!imageSrc) {
-      if (typeof URL !== "undefined" && typeof URL.createObjectURL === "function") {
-        temporaryObjectUrl = URL.createObjectURL(file);
-        imageSrc = temporaryObjectUrl;
-      } else {
-        const original = await readOriginal();
-        imageSrc = `data:${original.mimeType};base64,${original.data}`;
-      }
+    let src = preview ?? (existingPreviewUrl?.startsWith("blob:") ? existingPreviewUrl : null);
+    if (!src && typeof URL !== "undefined" && typeof URL.createObjectURL === "function") {
+      temporaryObjectUrl = URL.createObjectURL(file);
+      src = temporaryObjectUrl;
     }
-    img = await loadHtmlImage(imageSrc);
-  } catch {
-    if (temporaryObjectUrl) URL.revokeObjectURL(temporaryObjectUrl);
-    const original = await readOriginal();
-    if (original.data.length > maxBase64Bytes) {
-      throw new Error("Image could not be decoded or compressed within size limit");
-    }
-    return { ...original, compressed: false };
-  }
-
-  try {
+    const img = await loadHtmlImage(src ?? await readFileAsDataUrl(file));
     const naturalWidth = img.naturalWidth || img.width;
     const naturalHeight = img.naturalHeight || img.height;
     const initialTarget = computeScaledDimensions(naturalWidth, naturalHeight, maxWidth, maxHeight);
-    const estimatedOriginalBase64 = cachedOriginal
-      ? cachedOriginal.data.length
-      : Math.ceil(file.size / 3) * 4;
+    let jpegMatte: string | undefined;
 
-    // Fast path: within dimensions and already compact -> keep verbatim.
-    if (!initialTarget.scaled && estimatedOriginalBase64 <= softTargetBase64Bytes) {
-      const original = await readOriginal();
-      if (original.data.length <= softTargetBase64Bytes) {
-        return {
-          ...original,
-          compressed: false,
-          originalWidth: naturalWidth,
-          originalHeight: naturalHeight,
-          width: naturalWidth,
-          height: naturalHeight,
-        };
-      }
-    }
-
-    const { hasAlpha, jpegMatte } = analyzeTransparencyMatte(
-      img,
-      naturalWidth,
-      naturalHeight,
-      initialMimeType,
-    );
-
-    // Opportunistic path: within dimensions and within hard limit, but bloated
-    // (e.g., a 3 MiB uncompressed 1080p PNG screenshot). Re-encode at full
-    // resolution and high quality only when it yields a >= 35% size reduction.
-    if (!initialTarget.scaled && estimatedOriginalBase64 <= maxBase64Bytes) {
-      const original = await readOriginal();
-      if (original.data.length <= maxBase64Bytes) {
-        if (original.data.length <= softTargetBase64Bytes) {
-          return {
-            ...original,
-            compressed: false,
-            originalWidth: naturalWidth,
-            originalHeight: naturalHeight,
-            width: naturalWidth,
-            height: naturalHeight,
-          };
-        }
-        const savingsCap = Math.min(
-          maxBase64Bytes,
-          Math.floor(original.data.length * OPPORTUNISTIC_MIN_SAVINGS_RATIO),
-        );
-        const canvas = createScaledCanvas(img, naturalWidth, naturalHeight, naturalWidth, naturalHeight);
-        if (canvas) {
-          try {
-            const webp = encodeExistingCanvas(canvas, "image/webp", OPPORTUNISTIC_QUALITY);
-            if (webp && webp.data.length <= savingsCap) {
-              return {
-                mimeType: webp.mimeType,
-                data: webp.data,
-                compressed: true,
-                originalWidth: naturalWidth,
-                originalHeight: naturalHeight,
-                width: webp.width,
-                height: webp.height,
-              };
-            }
-            if (!hasAlpha || !webp) {
-              paintMatteBehindCanvas(canvas, jpegMatte);
-              const jpeg = encodeExistingCanvas(canvas, "image/jpeg", OPPORTUNISTIC_QUALITY);
-              if (jpeg && jpeg.data.length <= savingsCap) {
-                return {
-                  mimeType: jpeg.mimeType,
-                  data: jpeg.data,
-                  compressed: true,
-                  originalWidth: naturalWidth,
-                  originalHeight: naturalHeight,
-                  width: jpeg.width,
-                  height: jpeg.height,
-                };
-              }
-            }
-          } finally {
-            releaseCanvas(canvas);
-          }
-        }
-        return {
-          ...original,
-          compressed: false,
-          originalWidth: naturalWidth,
-          originalHeight: naturalHeight,
-          width: naturalWidth,
-          height: naturalHeight,
-        };
-      }
-    }
-
-    let best: EncodedCandidate | null = null;
     let webpSupported: boolean | null = null;
     let scale = 1;
     let prevWidth = Infinity;
@@ -524,105 +356,24 @@ export async function prepareVisionImageAttachment(
 
       let scaleSmallest: EncodedCandidate | null = null;
       try {
-        let pngWithinLimit: EncodedCandidate | null = null;
-
-        // 1. Preserve lossless PNG at full target scale when compact (great for diagrams/UI/text).
+        // Keep a resized PNG lossless if it fits, even if WebP would be smaller.
         if (round === 0 && initialMimeType === "image/png") {
           const png = encodeExistingCanvas(canvas, "image/png");
           scaleSmallest = pickSmaller(scaleSmallest, png);
-          best = pickSmaller(best, png);
-          if (png && png.data.length <= softTargetBase64Bytes) {
-            return {
-              mimeType: png.mimeType,
-              data: png.data,
-              compressed: true,
-              originalWidth: naturalWidth,
-              originalHeight: naturalHeight,
-              width: png.width,
-              height: png.height,
-            };
-          }
           if (png && png.data.length <= maxBase64Bytes) {
-            pngWithinLimit = png;
+            return { ...png, compressed: true, originalWidth: naturalWidth, originalHeight: naturalHeight };
           }
         }
-
-        // 2. Prefer WebP (preserves alpha, sharper text/edges, smaller than JPEG) when supported.
         if (webpSupported !== false) {
-          if (pngWithinLimit) {
-            const webp = encodeExistingCanvas(canvas, "image/webp", OPPORTUNISTIC_QUALITY);
-            if (!webp) {
-              webpSupported = false;
-            } else {
-              webpSupported = true;
-              best = pickSmaller(best, webp);
-              if (webp.data.length <= Math.floor(pngWithinLimit.data.length * OPPORTUNISTIC_MIN_SAVINGS_RATIO)) {
-                return {
-                  mimeType: webp.mimeType,
-                  data: webp.data,
-                  compressed: true,
-                  originalWidth: naturalWidth,
-                  originalHeight: naturalHeight,
-                  width: webp.width,
-                  height: webp.height,
-                };
-              }
-            }
-          } else {
-            const webpSearch = binarySearchQuality(
-              canvas,
-              "image/webp",
-              maxBase64Bytes,
-              MIN_WEBP_QUALITY,
-              MAX_WEBP_QUALITY,
-            );
-            webpSupported = webpSearch.supported;
-            scaleSmallest = pickSmaller(scaleSmallest, webpSearch.smallest);
-            best = pickSmaller(best, webpSearch.smallest);
-            if (webpSearch.fit) {
-              return {
-                mimeType: webpSearch.fit.mimeType,
-                data: webpSearch.fit.data,
-                compressed: true,
-                originalWidth: naturalWidth,
-                originalHeight: naturalHeight,
-                width: webpSearch.fit.width,
-                height: webpSearch.fit.height,
-              };
-            }
+          const webp = binarySearchQuality(canvas, "image/webp", maxBase64Bytes, MIN_WEBP_QUALITY, MAX_WEBP_QUALITY);
+          webpSupported = webp.supported;
+          scaleSmallest = pickSmaller(scaleSmallest, webp.smallest);
+          if (webp.fit) {
+            return { ...webp.fit, compressed: true, originalWidth: naturalWidth, originalHeight: naturalHeight };
           }
         }
-
-        // 3. Fallback to JPEG with smart matte and binary-searched quality.
+        jpegMatte ??= analyzeTransparencyMatte(img, naturalWidth, naturalHeight, initialMimeType);
         paintMatteBehindCanvas(canvas, jpegMatte);
-        if (pngWithinLimit) {
-          if (!hasAlpha || webpSupported === false) {
-            const jpeg = encodeExistingCanvas(canvas, "image/jpeg", OPPORTUNISTIC_QUALITY);
-            best = pickSmaller(best, jpeg);
-            if (jpeg && jpeg.data.length <= Math.floor(pngWithinLimit.data.length * OPPORTUNISTIC_MIN_SAVINGS_RATIO)) {
-              return {
-                mimeType: jpeg.mimeType,
-                data: jpeg.data,
-                compressed: true,
-                originalWidth: naturalWidth,
-                originalHeight: naturalHeight,
-                width: jpeg.width,
-                height: jpeg.height,
-              };
-            }
-          }
-          // Lossless PNG was already within hard budget and lossy didn't save >= 35%.
-          return {
-            mimeType: pngWithinLimit.mimeType,
-            data: pngWithinLimit.data,
-            compressed: true,
-            originalWidth: naturalWidth,
-            originalHeight: naturalHeight,
-            width: pngWithinLimit.width,
-            height: pngWithinLimit.height,
-          };
-        }
-
         const jpegSearch = binarySearchQuality(
           canvas,
           "image/jpeg",
@@ -631,17 +382,8 @@ export async function prepareVisionImageAttachment(
           MAX_JPEG_QUALITY,
         );
         scaleSmallest = pickSmaller(scaleSmallest, jpegSearch.smallest);
-        best = pickSmaller(best, jpegSearch.smallest);
         if (jpegSearch.fit) {
-          return {
-            mimeType: jpegSearch.fit.mimeType,
-            data: jpegSearch.fit.data,
-            compressed: true,
-            originalWidth: naturalWidth,
-            originalHeight: naturalHeight,
-            width: jpegSearch.fit.width,
-            height: jpegSearch.fit.height,
-          };
+          return { ...jpegSearch.fit, compressed: true, originalWidth: naturalWidth, originalHeight: naturalHeight };
         }
       } finally {
         // Release GPU backing store promptly on WebKit/WKWebView.
@@ -655,17 +397,6 @@ export async function prepareVisionImageAttachment(
       );
     }
 
-    if (best && best.data.length <= maxBase64Bytes) {
-      return {
-        mimeType: best.mimeType,
-        data: best.data,
-        compressed: true,
-        originalWidth: naturalWidth,
-        originalHeight: naturalHeight,
-        width: best.width,
-        height: best.height,
-      };
-    }
     throw new Error("Image exceeds maximum supported size after compression");
   } finally {
     if (temporaryObjectUrl) URL.revokeObjectURL(temporaryObjectUrl);

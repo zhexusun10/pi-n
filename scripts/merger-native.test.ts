@@ -11,6 +11,7 @@ import { once } from 'node:events';
 import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { removeSandboxMasks } from './fixtures/sandbox-masks.mjs';
+import { graphDraft } from '../engine/contracts/run-decision.ts';
 
 const root = resolve('.');
 const quote = (value: string) => `'${value.replaceAll("'", "'\\''")}'`;
@@ -296,7 +297,7 @@ test('production Planner writes source directly and private nodes resolve fan-in
         assert.equal(initial.phase, 'awaiting_approval');
         assert.ok(initial.graph.nodes.every((node: any) => node.isolatedWorkspace === true));
       }
-      await api('control', { action: 'approve', runId: initial.runId });
+      await api('control', { action: 'approve', ...graphDraft(initial) });
       const state = await until(async () => {
         const current = await api('snapshot', { runId: initial.runId });
         if (fail) return current.nodes.join.status === 'blocked' && current;

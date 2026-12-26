@@ -161,12 +161,7 @@ impl Lifecycle {
         }
         // A later Pause belongs to the user even when the graph was already
         // paused. Never turn that Pause into an implicit Continue.
-        let latest = state
-            .events
-            .iter()
-            .rev()
-            .find(|event| matches!(event.kind, EventKind::Paused { .. } | EventKind::WorkspaceDiskPaused { .. } | EventKind::DispatchPaused { .. }));
-        if latest.is_some_and(|event| event.sequence == sequence) {
+        if RunDecision::Scheduling.is_current(state, sequence) {
             if let Err(error) = runtime.resume_scheduling() {
                 eprintln!("Cannot resume scheduling after Planner revision: {error}");
             }
@@ -269,7 +264,7 @@ pub(super) fn approve_committed(
 }
 
 /// Capture the draft identity before dropping Runtime to wait for the source lock.
-/// An unscoped Approve must also stay bound to the observed Run and attempt.
+/// Automatic and manual approval stay bound to the same proposal while waiting.
 #[derive(PartialEq, Eq)]
 pub(in crate::server) struct PendingDraft {
     run_id: String,
@@ -285,7 +280,7 @@ enum Approval {
 
 impl PendingDraft {
     pub(in crate::server) fn capture(state: &Snapshot) -> Option<Self> {
-        if state.approved || state.phase != "awaiting_approval" {
+        if !state.awaiting_approval() {
             return None;
         }
         Some(Self {
@@ -299,23 +294,21 @@ impl PendingDraft {
     // Approve and Reject decide the same displayed proposal. Accept an
     // older event cursor after unrelated updates, but never a later graph
     // edit, a Stop, or a cursor beyond this Run's committed history.
-    pub(in crate::server) fn reviewed(state: &Snapshot, seen: Option<i64>) -> ApiResult<Self> {
+    pub(in crate::server) fn reviewed(state: &Snapshot, seen: i64) -> ApiResult<Self> {
         let draft = Self::capture(state)
             .ok_or_else(|| ApiError::conflict("This plan is no longer awaiting approval"))?;
-        if seen.is_some_and(|cursor| {
-            draft
-                .approval_sequence
-                .is_none_or(|version| cursor < version)
-                || state
-                    .events
-                    .last()
-                    .is_none_or(|last| cursor > last.sequence)
-        }) {
+        if draft.approval_sequence.is_none() || !RunDecision::Draft.is_current(state, seen) {
             return Err(ApiError::conflict(
                 "The plan changed; reload and review the current draft",
             ));
         }
         Ok(draft)
+    }
+
+    pub(in crate::server) fn approve_manually(self, service: &Arc<Service>) -> ApiResult<Snapshot> {
+        self.approve(service, Approval::Manual)?.ok_or_else(|| {
+            ApiError::conflict("Run changed; reload this conversation before controlling it")
+        })
     }
 
     pub(in crate::server) fn approve_if_enabled(
@@ -368,27 +361,6 @@ fn reconcile_approval(service: &Arc<Service>, state: &Snapshot) -> ApiResult<Opt
         Some(draft) if draft.planning_id.is_some() => draft.approve_if_enabled(service),
         _ => Ok(None),
     }
-}
-
-pub(in crate::server) fn approve_manually(
-    service: &Arc<Service>,
-    expected: Option<&str>,
-    draft_sequence: Option<i64>,
-) -> ApiResult<Snapshot> {
-    let changed =
-        || ApiError::conflict("Run changed; reload this conversation before controlling it");
-    let draft = {
-        let runtime = service.runtime.lock()?;
-        if expected.is_some_and(|id| id != runtime.state.run_id) {
-            return Err(changed());
-        }
-        PendingDraft::reviewed(&runtime.state, draft_sequence)?
-    };
-    let snapshot = draft
-        .approve(service, Approval::Manual)?
-        .ok_or_else(changed)?;
-    drive(service.clone());
-    Ok(snapshot)
 }
 
 pub(super) fn prune_snapshots(

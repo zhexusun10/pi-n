@@ -1,5 +1,8 @@
+import { OpenEditorContext } from "./ui/prompt-input/shared";
+import type { EditSession } from "../features/conversation/application/editSession";
+import type { EditMessage } from "../features/conversation/application/submission";
 import { createContext, memo, use, useCallback } from "react";
-import type { FileAttachment, ImageAttachment, TranscriptItem } from "../types";
+import type { ChatMessage, FileAttachment, ImageAttachment, TranscriptItem } from "../types";
 import { ToolCallCard } from "./ToolCallCard";
 import { ThinkingCard } from "./ThinkingCard";
 import { CompactedCard } from "./CompactedCard";
@@ -32,13 +35,11 @@ function mergeImageMetadata(
 // A transient request lock disables the action without removing it from editable turns.
 export const TranscriptEditLocked = createContext(false);
 
-export type EditTranscriptUser = (
-  text: string, replacement: string,
-  original: TranscriptItem,
-  editedImages?: ImageAttachment[],
-) => boolean | void | Promise<unknown>;
+type TranscriptSource = { message: ChatMessage; submit: EditMessage };
+export type EditTranscriptUser = (item: TranscriptItem) => TranscriptSource | undefined;
+export type TranscriptEditor = TranscriptSource & { id: string; session?: EditSession };
 
-export const TranscriptRow = memo(function TranscriptRow({ item, streamingText = false, revealInitial = false, expanded, cardsTransition, animateNotices, showNotices = false, getChildExpanded, onExpandedChange, onChildResize, onChildExpandedChange, editing, draft,
+export const TranscriptRow = memo(function TranscriptRow({ item, streamingText = false, revealInitial = false, expanded, cardsTransition, animateNotices, showNotices = false, getChildExpanded, onExpandedChange, onChildResize, onChildExpandedChange, editor, draft,
   onDraftChange, onStartEdit, onCancelEdit, onEditUser, steerAttachments }: {
   item: TranscriptItem; streamingText?: boolean; revealInitial?: boolean; expanded?: boolean;
   cardsTransition?: CardsTransitionPhase;
@@ -48,8 +49,8 @@ export const TranscriptRow = memo(function TranscriptRow({ item, streamingText =
   onExpandedChange: (id: string, expanded: boolean, card?: HTMLElement) => void;
   onChildResize?: (expanded: boolean, card?: HTMLElement) => void;
   onChildExpandedChange?: (child: TranscriptItem, expanded: boolean, card?: HTMLElement) => void;
-  editing: boolean; draft: string; onDraftChange: (text: string) => void;
-  onStartEdit: (id: string) => void; onCancelEdit: () => void;
+  editor?: TranscriptEditor; draft: string; onDraftChange: (text: string) => void;
+  onStartEdit: (editor: TranscriptEditor) => void; onCancelEdit: (owner: TranscriptEditor) => void;
   onEditUser?: EditTranscriptUser;
   steerAttachments?: { text?: string; images?: ImageAttachment[]; files?: FileAttachment[] };
 }) {
@@ -75,19 +76,25 @@ export const TranscriptRow = memo(function TranscriptRow({ item, streamingText =
   </div>;
   if (item.role === "user") {
     const editLocked = use(TranscriptEditLocked);
+    const openEditor = use(OpenEditorContext);
     const displayedText = item.steerRequestId && steerAttachments?.text !== undefined ? steerAttachments.text : (item.content || "");
     const resolvedImages = mergeImageMetadata(item.images, steerAttachments?.images);
     return <AnimatedUserTurn id={item.steerRequestId ? `msg-${item.steerRequestId}` : item.id} animateAppear={item.animateAppear}
     className="chat-message-row user planner-user-turn"><EditableUserBubble text={displayedText} timestamp={item.timestamp}
     images={resolvedImages} files={item.files ?? steerAttachments?.files}
-    editing={editing} draft={draft} onDraftChange={onDraftChange} disabled={editLocked}
-    onEdit={onEditUser ? () => onStartEdit(item.id) : undefined}
-    onCancel={onCancelEdit} onSend={onEditUser ? (text, editedImages) => {
-      return Promise.resolve(onEditUser(item.content || "", text, { ...item, images: resolvedImages }, editedImages)).then(accepted => {
-        if (accepted !== false) onCancelEdit();
-        return accepted === false ? false : true;
-      });
-    } : () => {}} /></AnimatedUserTurn>;
+    editing={!!editor} editSession={editor?.session} draft={draft} onDraftChange={onDraftChange} disabled={editLocked}
+    onEdit={onEditUser ? () => {
+      // Resolve the byte offset while the corresponding history window is
+      // still mounted. Paging or hydration may replace that window on Save.
+      const source = onEditUser({ ...item, images: resolvedImages, files: item.files ?? steerAttachments?.files });
+      if (source) onStartEdit({ ...source, id: item.id, session: openEditor?.(source.message) });
+    } : undefined}
+    onCancel={() => { if (editor) onCancelEdit(editor); }} onSend={async (text, edit) => {
+      if (!editor || !onEditUser) return false;
+      if (await editor.submit(editor.message, text, edit) === false) return false;
+      onCancelEdit(editor);
+      return true;
+    }} /></AnimatedUserTurn>;
   }
   // Keep virtualized Markdown rows out of Motion's transform layer: fenced code
   // contains its own horizontal scroller, and transformed scrollable descendants

@@ -4,12 +4,15 @@ use crate::api_contract::{ControlAction, ControlRequest, StreamingBehavior};
 use crate::engine::mailbox::{InputSlot, Reservation};
 use crate::keyed_gates::KeyedGates;
 use std::sync::MutexGuard;
+mod edit;
 mod merger;
 mod planner_edit;
 mod planner_input;
 mod receipts;
 mod steering;
+mod transition;
 
+pub(super) use edit::{edit_conversation, EditTarget};
 pub(super) use planner_input::live_planner;
 pub(in crate::server) use steering::live_execution;
 
@@ -230,8 +233,9 @@ pub(super) fn control(
     .map_err(Into::into)
 }
 
-// Node controls and legacy unscoped actions only. Planner input must supply
-// the selected attempt explicitly through dispatch_control.
+// Test clients capture the current view at the point of the simulated
+// click. Tests of malformed and delayed wire input call dispatch_control directly.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn control_with_request_id(
     action: String,
@@ -245,10 +249,23 @@ pub(super) fn control_with_request_id(
 ) -> ApiResult<Snapshot> {
     let action = serde_json::from_value(serde_json::Value::String(action))
         .map_err(|_| ApiError::invalid("Unknown action"))?;
-    dispatch_control(ControlRequest {
+    let mut request = ControlRequest {
         node, instruction, execution_id, images, request_id,
         ..ControlRequest::new(action, run_id)
-    }, service)
+    };
+    use ControlAction::*;
+    match action {
+        Approve | Reject => {
+            let runtime = service.runtime.lock()?;
+            request.draft_sequence = runtime.state.approval_sequence();
+        }
+        Resume | ResumeNode | ResumeAfterIntervention | Resolve | RetryPublication => {
+            let runtime = service.runtime.lock()?;
+            request.recovery_sequence = Some(runtime.state.event_cursor());
+        }
+        _ => {}
+    }
+    dispatch_control(request, service)
 }
 
 pub(super) fn dispatch_control(
@@ -256,15 +273,22 @@ pub(super) fn dispatch_control(
     service: &Arc<Service>,
 ) -> ApiResult<Snapshot> {
     use ControlAction::*;
-    let recovery = request.checked_versions()?;
-    if (request.direct_start_index.is_some() || request.direct_start_sequence.is_some())
-        && (request.direct_start_index.is_none() || request.action != Stop
-            || request.run_id.as_deref().is_none_or(str::is_empty) || request.node.is_some()
-            || request.execution_id.is_some() || request.planning_id.is_some())
-    {
-        return Err(ApiError::invalid("Inconsistent Direct startup stop owner"));
+    match (request.direct_start_index, request.direct_start_sequence) {
+        (None, None) => {}
+        (Some(_), Some(_))
+            if request.action == Stop
+                && request.run_id.as_deref().is_some_and(|id| !id.trim().is_empty())
+                && request.node.is_none()
+                && request.execution_id.is_none()
+                && request.planning_id.is_none() => {}
+        _ => return Err(ApiError::invalid("Inconsistent Direct startup stop owner")),
     }
     match request.action {
+        Approve | Reject | Resume | ResumeNode | ResumeAfterIntervention | Resolve
+        | RetryPublication | Pause => transition::dispatch(&request, service),
+        _ if request.draft_sequence.is_some() || request.recovery_sequence.is_some() => {
+            Err(ApiError::invalid("Inconsistent control version"))
+        }
         SteerPlanner | InterruptSteerPlanner | Steer | InterruptSteer | Intervene => {
             request.send_input(service)
         }
@@ -278,8 +302,6 @@ pub(super) fn dispatch_control(
         MessageNode => request.message_node(service),
         ContinueMerger => request.continue_merger(service),
         StopPlanner | StopMerger | Stop | Cancel => request.stop(service),
-        Approve | Reject | Resume | ResumeNode | ResumeAfterIntervention | Resolve
-        | RetryPublication | Pause => request.transition(service, recovery),
     }
 }
 
@@ -347,12 +369,11 @@ impl ControlRequest {
         // Resolve the slot and stop under the same Run lock. It can still
         // be queued, or have become an exact writer since the click. Never
         // let it become an unscoped Stop once that slot has been consumed.
-        if let Some(index) = direct_start_index {
+        if let Some((index, seen)) = direct_start_index.zip(direct_start_sequence) {
             if !runtime.is_serial() {
                 return Err(ApiError::invalid("Startup stop requires a Direct Run"));
             }
-            // An index-only client can prove only the original launch.
-            if !runtime.state.owns_direct_dispatch(direct_start_sequence.unwrap_or(0)) {
+            if !RunDecision::DirectDispatch.is_current(&runtime.state, seen) {
                 return Err(ApiError::conflict("Direct dispatch changed before stopping"));
             }
             let attempts = &runtime.state.executions;
@@ -418,120 +439,6 @@ impl ControlRequest {
         crate::engine::terminate_run(&active_id);
         Ok(runtime.state.clone())
     }
-
-    /// A sequence is local to one Run and one kind of decision. Never
-    /// downgrade an inconsistent versioned request to a legacy command.
-    fn checked_versions(&self) -> ApiResult<Option<(RecoveryTarget<'_>, i64)>> {
-        use ControlAction::*;
-        if self.draft_sequence.is_none() && self.recovery_sequence.is_none() {
-            return Ok(None);
-        }
-        if self.run_id.as_deref().is_none_or(|id| id.trim().is_empty()) {
-            return Err(ApiError::invalid("Missing Run identity"));
-        }
-        if self.execution_id.is_some() || self.planning_id.is_some() {
-            return Err(ApiError::invalid("Inconsistent control owner"));
-        }
-        let target = match (
-            self.action,
-            self.draft_sequence,
-            self.recovery_sequence,
-            self.node.as_deref(),
-        ) {
-            (Approve | Reject, Some(_), None, None) => return Ok(None),
-            (Resume, None, Some(seen), None) => (RecoveryTarget::Run, seen),
-            (ResumeAfterIntervention, None, Some(seen), None) => {
-                (RecoveryTarget::AfterIntervention, seen)
-            }
-            (RetryPublication, None, Some(seen), None) => (RecoveryTarget::Publication, seen),
-            (ResumeNode | Resolve, None, Some(seen), Some(node)) if !node.is_empty() => {
-                (RecoveryTarget::Node(node), seen)
-            }
-            _ => return Err(ApiError::invalid("Inconsistent control version")),
-        };
-        Ok(Some(target))
-    }
-
-    fn transition(
-        &self,
-        service: &Arc<Service>,
-        recovery: Option<(RecoveryTarget<'_>, i64)>,
-    ) -> ApiResult<Snapshot> {
-        use ControlAction::*;
-        let action = self.action;
-        let node = self.node.as_deref();
-        let run_id = self.run_id.as_deref();
-        check_transition(service, action)?;
-        if action == Approve {
-            return approve_manually(service, run_id, self.draft_sequence);
-        }
-        let mut runtime = service.runtime.lock()?;
-        if run_id.is_some_and(|expected| runtime.state.run_id != expected) {
-            return Err(ApiError::conflict(
-                "Run changed; reload this conversation before controlling it",
-            ));
-        }
-        check_transition(service, action)?;
-        if let Some((target, seen)) = recovery {
-            if !target.unchanged_since(&runtime.state, seen) {
-                return Err(ApiError::conflict(
-                    "Recovery target changed; reload and review before continuing",
-                ));
-            }
-        }
-        if action == RetryPublication
-            && service.driving.load(Ordering::SeqCst)
-            && !runtime.can_overlap_publication_retry()
-        {
-            return Err(ApiError::conflict(
-                "Wait for active executions to finish before retrying publication",
-            ));
-        }
-        match action {
-            RetryPublication => runtime.retry_publication()?,
-            Pause => {
-                runtime.pause(true)?;
-                // UI Pause interrupts current nodes, not the Planner or other Runs.
-                stop_node_executions(&mut runtime, None)?;
-            }
-            Resume => runtime.pause(false)?,
-            ResumeNode => runtime.resume_node(
-                node.filter(|name| !name.is_empty())
-                    .ok_or("Select a node to continue")?,
-            )?,
-            ResumeAfterIntervention => runtime.resume_after_intervention()?,
-            Reject => {
-                PendingDraft::reviewed(&runtime.state, self.draft_sequence)?;
-                runtime.emit(EventKind::Rejected)?;
-            }
-            Resolve => runtime.resolved(node.unwrap_or_default())?,
-            _ => return Err("Unknown action".into()),
-        }
-        let snapshot = runtime.state.clone();
-        drop(runtime);
-        if matches!(
-            action,
-            Resume | ResumeNode | ResumeAfterIntervention | Resolve | RetryPublication
-        ) {
-            drive(service.clone());
-        }
-        Ok(snapshot)
-    }
-}
-
-fn check_transition(service: &Service, action: ControlAction) -> ApiResult<()> {
-    use ControlAction::*;
-    if !matches!(action, Pause | Resume | ResumeAfterIntervention)
-        && service.planning.load(Ordering::SeqCst)
-    {
-        return Err(ApiError::conflict("Wait for planning to finish"));
-    }
-    if action == Resolve && service.driving.load(Ordering::SeqCst) {
-        return Err(ApiError::conflict(
-            "Wait for active executions to finish before resolving",
-        ));
-    }
-    Ok(())
 }
 
 /// Reserve cancellation before exposing MergerStarted. The guard moves into
@@ -557,108 +464,6 @@ pub(super) fn stop_node_executions(
         ))?;
     }
     Ok(())
-}
-
-pub(super) fn edit_planner(
-    run_id: String,
-    old_text: String,
-    instruction: String,
-    has_images: bool,
-    selected_version: Option<usize>,
-    selector: Option<crate::session_branch::OutputUserTurn>,
-    service: &Arc<Service>,
-) -> ApiResult<Snapshot> {
-    if service.planning.load(Ordering::SeqCst) {
-        return Err(ApiError::conflict(
-            "Wait for the current Planner turn to finish before editing history",
-        ));
-    }
-    let mut runtime = service.runtime.lock()?;
-    if service.planning.load(Ordering::SeqCst) {
-        return Err(ApiError::conflict(
-            "Wait for the current Planner turn to finish before editing history",
-        ));
-    }
-    let state = &runtime.state;
-    if state.run_id != run_id || state.plan_type.as_deref() != Some("graph") {
-        return Err("Select the active Graph Planner conversation".into());
-    }
-    if matches!(
-        state.phase.as_str(),
-        "publishing" | "merging" | "publication_failed"
-    ) {
-        return Err(ApiError::conflict(
-            "Wait for publication before editing the Planner",
-        ));
-    }
-    // The replacement planning request sends and validates the actual images.
-    if instruction.trim().is_empty() && !has_images {
-        return Err("Enter a Planner message".into());
-    }
-    let repository = PathBuf::from(&state.config.as_ref().ok_or("Missing config")?.repository);
-    crate::workspace::validate_binding(&repository)?;
-    let (branch, planner_cut) =
-        planner_edit::prepare(&runtime, &repository, old_text.trim(), selector, selected_version)?;
-    let first_turn = branch.as_ref().is_none_or(|branch| branch.first_user_turn);
-    let branch = branch
-        .map(crate::session_branch::UserBranch::commit)
-        .transpose()?;
-    if let Err(error) = runtime.emit(EventKind::PlannerConversationEdited {
-        literal_slash: crate::session_branch::literal_slash_for_edit(branch.as_ref(), &instruction, has_images),
-        old_instruction: old_text.trim().into(),
-        instruction: instruction.trim().into(),
-        first_turn,
-        selected_version,
-        from_message_timestamp: branch.as_ref().and_then(|branch| branch.selected_timestamp),
-        from_occurrence: branch.as_ref().map(|branch| branch.selected_occurrence),
-        planner_cut: Some(planner_cut),
-    }) {
-        return Err(ApiError::internal(match branch {
-            Some(branch) => match branch.rollback() {
-                Ok(()) => error,
-                Err(rollback) => format!("{error}; {rollback}"),
-            },
-            None => error,
-        }));
-    }
-    Ok(runtime.state.clone())
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(super) fn edit_node(
-    node: String,
-    execution_id: String,
-    old_text: String,
-    instruction: String,
-    run_id: String,
-    images: Option<Vec<crate::model::ImageAttachment>>,
-    selected_version: Option<usize>,
-    user_turn_offset: Option<usize>,
-    service: &Arc<Service>,
-) -> ApiResult<Snapshot> {
-    if service.planning.load(Ordering::SeqCst) {
-        return Err(ApiError::conflict("Wait for planning to finish"));
-    }
-    let mut runtime = service.runtime.lock()?;
-    if service.planning.load(Ordering::SeqCst) {
-        return Err(ApiError::conflict("Wait for planning to finish"));
-    }
-    if runtime.state.run_id != run_id {
-        return Err(ApiError::conflict("Run changed while editing a message"));
-    }
-    runtime.edit_node_message_at(
-        &node,
-        &execution_id,
-        &old_text,
-        &instruction,
-        images,
-        selected_version,
-        user_turn_offset,
-    )?;
-    let snapshot = runtime.state.clone();
-    drop(runtime);
-    drive(service.clone());
-    Ok(snapshot)
 }
 
 #[cfg(test)]
@@ -736,63 +541,6 @@ mod tests {
             !runtime.state.approved,
             "switching Runs while approve waited on source_lock must never approve the new Run"
         );
-    }
-
-    #[test]
-    fn approve_without_explicit_run_id_rejects_when_run_changes_during_source_lock() {
-        let temp = tempfile::tempdir().unwrap();
-        let repo = temp.path().join("repo");
-        fs::create_dir_all(&repo).unwrap();
-        crate::workspace::git(&repo, &["init", "-q"]).unwrap();
-        fs::write(repo.join("file.txt"), "hello\n").unwrap();
-        crate::workspace::git(&repo, &["add", "-A"]).unwrap();
-        crate::workspace::git(&repo, &["commit", "-qm", "init"]).unwrap();
-        let data = temp.path().join("data");
-        let service = Arc::new(Service {
-            runtime: Mutex::new(Runtime::open(&data).unwrap()),
-            driving: AtomicBool::new(false),
-            drive_signal: (Mutex::new(0), Condvar::new()),
-            planning: AtomicBool::new(false),
-            extension: data.join("pi-n-planner.ts"),
-        });
-        let config: Config = serde_json::from_value(serde_json::json!({
-            "repository": repo.to_string_lossy(),
-            "model": "test/model",
-        }))
-        .unwrap();
-        let graph = |goal: &str| Graph {
-            nodes: vec![Node {
-                isolated_workspace: None,
-                id: "task".into(),
-                task: goal.into(),
-            }],
-            edges: vec![],
-        };
-        let (run_a, run_b) = {
-            let mut runtime = service.runtime.lock().unwrap();
-            runtime.create(graph("Run A"), config.clone()).unwrap();
-            let run_a = runtime.state.run_id.clone();
-            runtime.create(graph("Run B"), config.clone()).unwrap();
-            let run_b = runtime.state.run_id.clone();
-            runtime.load_run(&run_a).unwrap();
-            (run_a, run_b)
-        };
-
-        let lock = source_lock(&repo).unwrap();
-        let guard = lock.lock().unwrap();
-        let svc = service.clone();
-        let worker =
-            thread::spawn(move || control("approve".into(), None, None, None, None, None, &svc));
-        thread::sleep(std::time::Duration::from_millis(40));
-        service.runtime.lock().unwrap().load_run(&run_b).unwrap();
-        drop(guard);
-
-        let err = worker.join().unwrap().unwrap_err();
-        assert!(err.contains("Run changed"), "{err}");
-        let runtime = service.runtime.lock().unwrap();
-        assert_eq!(runtime.state.run_id, run_b);
-        assert!(!runtime.state.approved);
-        assert_ne!(run_a, run_b);
     }
 
     #[test]

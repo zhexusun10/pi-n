@@ -246,10 +246,11 @@ pub(super) fn handle_http_request_with_options(
         );
         return;
     }
-    let request_id = request
+    let request_header = request
         .headers()
         .iter()
-        .find(|h| h.field.equiv("X-Pi-N-Request-Id"))
+        .find(|h| h.field.equiv("X-Pi-N-Request-Id"));
+    let request_id = request_header
         .map(|h| h.value.as_str())
         .filter(|id| Uuid::parse_str(id).is_ok())
         .map(str::to_owned)
@@ -319,21 +320,29 @@ pub(super) fn handle_http_request_with_options(
         }
         // JSON-only POST + exact Host/Origin checks limit browser access.
         // This is still an unauthenticated, trusted-user local API.
-        let is_json = request.headers().iter().any(|h| {
-            h.field.equiv("Content-Type")
-                && h.value
-                    .as_str()
-                    .split(';')
-                    .next()
-                    .is_some_and(|value| value.trim().eq_ignore_ascii_case("application/json"))
-        });
-        if request.method() != &tiny_http::Method::Post || !is_json {
+        let mut types = request.headers().iter().filter(|h| h.field.equiv("Content-Type"));
+        let media_type = types.next().and_then(|h| h.value.as_str().split(';').next()).unwrap_or("").trim();
+        if request.method() != &tiny_http::Method::Post || types.next().is_some() {
             respond_closed(
                 request,
                 415,
                 &[("Content-Type", "text/plain; charset=utf-8")],
                 b"JSON POST required",
             );
+            return;
+        }
+        // Local scripts can still send plain JSON. Browser POSTs have an
+        // Origin, and the app also marks requests crossing a dev proxy.
+        // Check every call before receipts, streaming or service selection.
+        let script_json = req_origin.is_none() && request_header.is_none()
+            && media_type.eq_ignore_ascii_case("application/json");
+        if !script_json && !media_type.eq_ignore_ascii_case(crate::api_contract::browser_api_media_type()) {
+            let error = ApiError::new(
+                ErrorCode::ProtocolMismatch,
+                "The app and backend use incompatible API versions. Restart the backend and reload the app.",
+            );
+            let (status, body) = api_transport::error_response(error, &request_id);
+            respond_api_json(request, status, &body, req_origin.as_deref(), &request_id, false);
             return;
         }
 

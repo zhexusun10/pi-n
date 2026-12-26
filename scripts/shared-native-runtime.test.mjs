@@ -9,6 +9,7 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { createServer } from 'node:http';
 import { root } from './pi-baseline.mjs';
+import { graphDraft } from '../engine/contracts/run-decision.ts';
 
 const delay = ms => new Promise(completed => setTimeout(completed, ms));
 
@@ -121,7 +122,7 @@ test('Windows projects/backends share a persistent engine and default workspaces
     const draft = await first.api('save_graph', { originalGoal: 'Return Completed', graph: { nodes, edges: [] }, config: first.config });
     assert.deepEqual(draft.graph.nodes, nodes);
     assert.equal(draft.config.maxParallel, 2);
-    await first.api('control', { action: 'approve', runId: draft.runId });
+    await first.api('control', { action: 'approve', ...graphDraft(draft) });
     let completed;
     await until(first, async () => {
       completed = await first.api('snapshot');

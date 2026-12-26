@@ -1,7 +1,9 @@
+import type { EditSession } from "../features/conversation/application/editSession";
+import type { EditMessage } from "../features/conversation/application/submission";
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useTranscriptCardExpansion } from "../hooks/useTranscriptCardExpansion";
 import { stripPlannerContext } from "../services/plannerText";
-import type { ChatMessage, ImageAttachment, TranscriptItem } from "../types";
+import type { ChatMessage, TranscriptItem } from "../types";
 import { VirtualizedList } from "./VirtualizedList";
 import { visibleTranscriptRows, activitySummaryAnchor, matchActivitySummary, stabilizeActivitySummaryIds, type ActivitySummaryAnchor } from "../services/transcriptLayout";
 import { CodeModeViews, ToolCallCard } from "./ToolCallCard";
@@ -19,16 +21,15 @@ type Props = {
   cardsCollapsed?: boolean;
   cardsTransition?: CardsTransitionPhase;
   showNotices?: boolean;
-  editingMessage?: ChatMessage | null; draft: string;
+  editingMessage?: ChatMessage | null; editSession?: EditSession | null; draft: string;
   onDraftChange: (text: string) => void; onEditMessage?: (message: ChatMessage) => void;
   onCancelEdit?: () => void;
-  onEditSubmit?: (message: ChatMessage, value: string, selectedVersion?: number, images?: ImageAttachment[]) => boolean | void | Promise<boolean | void>;
-  onSendMessage: (value: string) => boolean | void | Promise<boolean>;
+  onEditSubmit?: EditMessage;
   onUserResize: (expanded?: boolean, card?: HTMLElement) => void;
 };
 
 const PlannerRow = memo(function PlannerRow({ item, streaming, locked, editing, draft, expanded, cardsTransition, animateNotices, showNotices = false, getChildExpanded, onExpandedChange, onChildResize, onChildExpandedChange,
-  onDraftChange, onEditMessage, onCancelEdit, onEditSubmit, onSendMessage }: Omit<Props, "items" | "isPlanning" | "editingMessage" | "onUserResize"> & {
+  onDraftChange, onEditMessage, onCancelEdit, onEditSubmit, editSession }: Omit<Props, "items" | "isPlanning" | "editingMessage" | "onUserResize"> & {
   item: TranscriptItem; streaming: boolean; editing: boolean; expanded?: boolean;
   cardsTransition?: CardsTransitionPhase;
   animateNotices?: boolean;
@@ -41,15 +42,19 @@ const PlannerRow = memo(function PlannerRow({ item, streaming, locked, editing, 
   const expand = useCallback((value: boolean, card?: HTMLElement) => onExpandedChange(item.id, value, card), [item.id, onExpandedChange]);
   // Virtualization can remount a still-running reply after a scrollback.
   const revealInitial = useCardAppear(streaming && item.type === "text" ? item.id : undefined, streaming);
-  if (item.role === "user") return <AnimatedUserTurn id={item.id} animateAppear={item.animateAppear}
-    className="chat-message-row user planner-user-turn">
-    <EditableUserBubble text={stripPlannerContext(item.content || "")} timestamp={item.timestamp} images={item.images} files={item.files}
-      editing={editing} draft={draft} onDraftChange={onDraftChange}
-      onEdit={onEditMessage ? () => onEditMessage({ id: item.id, parentId: null, role: "user", text: stripPlannerContext(item.content || "") }) : undefined}
-      onCancel={() => onCancelEdit?.()}
-      onSend={(value, nextImages) => onEditSubmit ? onEditSubmit({ id: item.id, parentId: null, role: "user", text: stripPlannerContext(item.content || ""), images: item.images, files: item.files }, value, undefined, nextImages) : onSendMessage(value)}
-      disabled={locked} />
-  </AnimatedUserTurn>;
+  if (item.role === "user") {
+    const message: ChatMessage = { id: item.id, parentId: null, role: "user",
+      text: stripPlannerContext(item.content || ""), images: item.images, files: item.files };
+    return <AnimatedUserTurn id={item.id} animateAppear={item.animateAppear}
+      className="chat-message-row user planner-user-turn">
+      <EditableUserBubble text={message.text} timestamp={item.timestamp} images={item.images} files={item.files}
+        editing={editing} editSession={editSession} draft={draft} onDraftChange={onDraftChange}
+        onEdit={onEditMessage && onEditSubmit ? () => onEditMessage(message) : undefined}
+        onCancel={() => onCancelEdit?.()}
+        onSend={(value, edit) => onEditSubmit ? onEditSubmit(message, value, edit) : false}
+        disabled={locked} />
+    </AnimatedUserTurn>;
+  }
   if (item.type === "divider") return <div className="transcript-divider" role="separator" aria-hidden="true" />;
   if (item.type === "activity_summary") return <ActivitySummaryRow item={item} expanded={expanded} transitionPhase={cardsTransition} showNotices={showNotices} getChildExpanded={getChildExpanded} onExpandedChange={expand} onChildResize={onChildResize} onChildExpandedChange={onChildExpandedChange} />;
   if (item.type === "tool_call") return <ToolCallCard item={item} expanded={expanded} onExpandedChange={expand}
@@ -173,11 +178,12 @@ export const PlannerTranscript = memo(function PlannerTranscript(props: Props) {
     streaming={props.isPlanning && item.status === "running" && (item.type === "thinking" || index === items.length - 1)}
     locked={props.locked && !props.isPlanning} editing={props.editingMessage?.id === item.id}
     draft={props.editingMessage?.id === item.id ? props.draft : ""}
+    editSession={props.editingMessage?.id === item.id ? props.editSession : undefined}
     expanded={getChildExpanded(item.id)} cardsTransition={allowTransition ? props.cardsTransition : "idle"} animateNotices={animateNotices}
     showNotices={effectiveShowNotices} getChildExpanded={getChildExpanded} onExpandedChange={expand} onChildResize={props.onUserResize}
     onChildExpandedChange={handleChildExpandedChange}
     onDraftChange={props.onDraftChange || noop} onEditMessage={props.onEditMessage} onCancelEdit={props.onCancelEdit}
-    onEditSubmit={props.onEditSubmit} onSendMessage={props.onSendMessage} />;
+    onEditSubmit={props.onEditSubmit} />;
   return <div className="planner-transcript">
     <CodeModeViews><TranscriptStreamOrder items={items}>
       <VirtualizedList items={items} renderRow={renderRow} gap={10} overscan={props.cardsCollapsed ? 36 : 16} transitionPhase={props.cardsTransition} />

@@ -1,3 +1,4 @@
+import type { EditSession } from "./application/editSession";
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { useConversationTranscriptCache } from "../../hooks/useConversationTranscriptCache";
 import { resetPresentedCardIds } from "../../services/cardAnimations";
@@ -9,7 +10,7 @@ import { initialPlannerStream } from "../../services/plannerStream";
 import { conversationApi } from "../../services/backend/conversation";
 import { workspaceKey } from "../../services/workspaceConversations";
 import { emptySnapshot, type ChatMessage, type PlanningSummary, type Snapshot } from "../../types";
-import { parseMessageAttachmentsAndText } from "../../utils/attachmentUtils";
+import { parseMessageAttachmentsAndText } from "../../utils/messageAttachments";
 import type { PlannerSession } from "../planner/usePlannerSession";
 import type { RunForeground } from "../../hooks/useRunForeground";
 import type { RunContext } from "./application/runPublication";
@@ -49,8 +50,10 @@ export function useConversationSession(state: Snapshot, inputs: SessionInputs, p
   // Keep optimistic turns scoped to their Run while navigating away. Planner
   // steer turns may not have reached the durable JSONL when the user goes home.
   const messagesByRunRef = useRef(new Map<string, ChatMessage[]>());
-  const [editingMessage, setEditingMessage] = useState<ChatMessage | null>(null);
-  const [editPrefillText, setEditPrefillText] = useState<string>("");
+  const [editor, setEditor] = useState<{ session: EditSession; draft: string } | null>(null);
+  const setEditPrefillText = useCallback((draft: string) => {
+    setEditor(current => current && current.draft !== draft ? { ...current, draft } : current);
+  }, []);
   // Planner steer requests whose send was rejected and whose text went back to
   // the composer. Their durable submission must not rebuild the card as a
   // second copy of that draft. The same ID in another Run is unrelated.
@@ -63,8 +66,7 @@ export function useConversationSession(state: Snapshot, inputs: SessionInputs, p
   const resetSessionMessages = useCallback(() => {
     resetPresentedCardIds();
     setSessionEntries([]);
-    setEditingMessage(null);
-    setEditPrefillText("");
+    setEditor(null);
   }, []);
   // Only the current card's fallback title can affect this transcript.
   const knownGoal = state.originalGoal || goal || state.planning?.goal || recoveredPlanning?.goal;
@@ -97,15 +99,14 @@ export function useConversationSession(state: Snapshot, inputs: SessionInputs, p
   }, [sessionEntries, initialGoal, state.planType, state.originalGoal, state.events]);
 
   // 开始编辑消息
-  const handleStartEditMessage = useCallback((msg: ChatMessage) => {
-    setEditingMessage(msg);
+  const handleStartEditMessage = useCallback((session: EditSession) => {
+    const msg = session.message;
     const { cleanText } = parseMessageAttachmentsAndText(msg.text, msg.files, msg.images);
-    setEditPrefillText(ambientHookSummary(cleanText));
+    setEditor({ session, draft: ambientHookSummary(cleanText) });
   }, []);
 
-  const handleCancelEditMessage = useCallback(() => {
-    setEditingMessage(null);
-    setEditPrefillText("");
+  const handleCancelEditMessage = useCallback((expected?: EditSession) => {
+    setEditor(current => expected && current?.session !== expected ? current : null);
   }, []);
   useConversationTranscriptCache(planner.transcriptRunId);
 
@@ -175,8 +176,7 @@ export function useConversationSession(state: Snapshot, inputs: SessionInputs, p
 
   const restoreConversationEntries = (id: string) => {
     setSessionEntries(messagesByRunRef.current.get(id) ?? []);
-    setEditingMessage(null);
-    setEditPrefillText("");
+    setEditor(null);
   };
 
   // Called only after backend acknowledgement or an authoritative not-found
@@ -215,7 +215,7 @@ export function useConversationSession(state: Snapshot, inputs: SessionInputs, p
   return {
     landingGoal, handleLandingGoalChange, landingComposerDraftsRef, composerDrafts,
     sessionEntries, setSessionEntries, effectiveMessages, messagesByRunRef, workbenchKey: workbenchIdentityRef.current.key,
-    editingMessage, setEditingMessage, editPrefillText, setEditPrefillText, handleStartEditMessage, handleCancelEditMessage,
+    editingMessage: editor?.session, editPrefillText: editor?.draft ?? "", setEditPrefillText, handleStartEditMessage, handleCancelEditMessage,
     revertedPlannerSteers: rejectedByRun.get(state.runId), revertPlannerSteer,
     detachForeground, showHome, restoreConversationEntries, resetSessionMessages, replaceProvisionalRunId,
     removeProvisionalRunId, forgetRuns, clearWorkspaceDraft,

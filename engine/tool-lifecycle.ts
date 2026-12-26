@@ -1,7 +1,9 @@
 // A tool has one caller until a receipt transfers the wait to the session.
 // Only the transition winner may perform the corresponding side effect.
 export type LaunchPolicy = 'steer' | 'window';
-type Phase = 'running' | 'detached' | 'returning' | 'delivering' | 'stopping' | 'aborting' | 'closed';
+export type LogPolicy = 'inline' | 'keep-receipt' | 'keep-live' | 'publish' | 'discard';
+type Phase = 'running' | 'detached' | 'returning' | 'draining' | 'reviewing' |
+  'stopping' | 'stopping-review' | 'aborting' | 'closed';
 
 export class ToolLifecycle {
   readonly policy: LaunchPolicy;
@@ -9,8 +11,8 @@ export class ToolLifecycle {
 
   constructor(policy: LaunchPolicy) { this.policy = policy; }
 
-  get background() { return this.phase === 'detached' || this.phase === 'delivering'; }
-  get transferred() { return this.background || this.phase === 'stopping'; }
+  get background() { return this.phase === 'detached' || this.phase === 'draining' || this.phase === 'reviewing'; }
+  get transferred() { return this.background || this.phase === 'stopping' || this.phase === 'stopping-review'; }
   get running() { return this.phase === 'running'; }
 
   detach(reason: LaunchPolicy) {
@@ -27,15 +29,33 @@ export class ToolLifecycle {
       return 'inline';
     }
     if (this.phase === 'detached') {
-      this.phase = 'delivering';
+      this.phase = 'draining';
       return 'deliver';
     }
     return 'discard';
   }
 
+  // Child cleanup may outlive execution. A stop before review still owns the
+  // receipt, while a stop during review releases unpublished placeholders.
+  beginReview() {
+    if (this.phase !== 'draining') return false;
+    this.phase = 'reviewing';
+    return true;
+  }
+
+  get logPolicy(): LogPolicy {
+    switch (this.phase) {
+      case 'returning': return 'inline';
+      case 'stopping': return 'keep-receipt';
+      case 'stopping-review': return 'keep-live';
+      case 'reviewing': return 'publish';
+      default: return 'discard';
+    }
+  }
+
   stop(source: 'caller' | 'job' | 'shutdown') {
     if (!(this.running && source !== 'job') && !(this.background && source !== 'caller')) return false;
-    this.phase = this.running ? 'aborting' : 'stopping';
+    this.phase = this.running ? 'aborting' : this.phase === 'reviewing' ? 'stopping-review' : 'stopping';
     return true;
   }
 
@@ -45,8 +65,8 @@ export class ToolLifecycle {
     const terminal = this.phase;
     this.phase = 'closed';
     if (terminal === 'returning') return 'inline';
-    if (terminal === 'delivering') return 'deliver';
-    if (terminal === 'stopping') return 'stopped';
+    if (terminal === 'draining' || terminal === 'reviewing') return 'deliver';
+    if (terminal === 'stopping' || terminal === 'stopping-review') return 'stopped';
     if (terminal === 'aborting') return 'aborted';
     return 'discard';
   }

@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { configuredAgents, endpoint, requireA2aAccess } from './settings.mjs';
 import {
   A2A_PROTOCOL_VERSION, AGENT_CARD_PATH, AgentCard, CancelTaskRequest, GetTaskRequest, ListTasksRequest, ListTasksResponse,
-  Message, SendMessageRequest, StreamResponse, SubscribeToTaskRequest, Task,
+  Message, Role, SendMessageRequest, StreamResponse, SubscribeToTaskRequest, Task,
 } from '@a2a-js/sdk';
 import { ClientFactory, JsonRpcTransportFactory, RestTransportFactory } from '@a2a-js/sdk/client';
 
@@ -50,6 +50,12 @@ function checkedMessage(message, { taskId, contextId }) {
       (contextId && message.contextId && message.contextId !== contextId)) {
     throw new Error('A2A task or context mismatch');
   }
+  // The SDK also parses an empty object as a Message. A standalone reply
+  // completes the whole send, so require an agent message with actual parts.
+  if (!message.messageId.trim() || message.role !== Role.ROLE_AGENT ||
+      !message.parts.length || message.parts.some(part => !part.content)) {
+    throw new Error('Invalid A2A agent message');
+  }
   return message;
 }
 
@@ -62,7 +68,7 @@ async function consumeStream(events, request, onEvent) {
     if (message || terminal.has(state)) throw new Error('Unexpected event after A2A stream completion');
     if (!task) {
       if (event.message && request.action === 'send') {
-        checkedMessage(event.message, request);
+        checkedMessage(frame.payload.value, request);
         message = true;
       } else {
         if (!event.task) throw new Error('Expected an A2A task as the first event');

@@ -1,3 +1,4 @@
+import { openEditSession, type EditSession } from "../../features/conversation/application/editSession";
 import React, { useRef, useState, useEffect, useLayoutEffect, useCallback, useMemo } from "react";
 import { ChevronsDownUp, ChevronsUpDown, ChevronLeft } from "lucide-react";
 import { t } from "../../i18n";
@@ -12,7 +13,8 @@ import type {
 } from "../../types";
 import type { PlannerStreamState } from "../../services/plannerStream";
 import { planningErrorForDisplay } from "../../services/planningRecovery";
-import { ComposerDrafts, executionDestination, plannerDestination } from "../../services/composerDrafts";
+import { ComposerDrafts } from "../../services/composerDrafts";
+import { conversationCursor, executionDestination, plannerDestination } from "../../features/conversation/domain/composerTarget";
 import { executionWithdrawals, projectWithdrawnSteers } from "../../lib/pendingSteers";
 import { indexExecutionEvents } from "../../services/executionIndex";
 import { indexOriginalImagePathsFromEvents } from "../../services/originalImagePreview";
@@ -26,6 +28,7 @@ import { FilePreviewContext, type FilePreviewRequest } from "../markdownFileLink
 import { WorkspaceChangesTrigger } from "../changes/WorkspaceChangesPanel";
 import type { LocalReview } from "../changes/LocalChangesPane";
 import { CreateNodeForm } from "./CreateNodeForm";
+import { OpenEditorContext, SubmissionViewContext } from "../ui/prompt-input/shared";
 import { GraphRightPane } from "./workbench/GraphRightPane";
 import { NodeConversationView } from "./workbench/NodeConversationView";
 import { MainConversationView } from "./workbench/MainConversationView";
@@ -42,7 +45,7 @@ const EMPTY_ID_SET: ReadonlySet<string> = new Set();
 const EMPTY_ACTIVITY: RuntimeActivity[] = [];
 const EMPTY_ENV: Record<string, string> = {};
 
-interface GraphWorkbenchProps extends MessageActions, SteerActions, WorkbenchControls,
+interface GraphWorkbenchProps extends Omit<MessageActions, "onEditMessage">, SteerActions, WorkbenchControls,
   Pick<React.ComponentProps<typeof GraphCanvas>, "nodes" | "edges" | "nodeTypes" | "edgeTypes" | "tokens" | "onCanvasReady"> {
   state: Snapshot;
   transcriptRunId?: string;
@@ -64,8 +67,9 @@ interface GraphWorkbenchProps extends MessageActions, SteerActions, WorkbenchCon
   onRequestConfirmation: (config: ConfirmModalState) => void;
   followUpQueue?: Array<{ id: string; text: string; node?: string; timestamp: number }>;
   onCancelFollowUp?: (id: string) => void;
+  onEditMessage?: (session: EditSession) => void;
   onAddManualNode: (runId: string, request: ManualNodeRequest) => Promise<boolean>;
-  onUpdateUnstartedNodeTask: (runId: string, node: string, oldTask: string, task: string) => Promise<boolean>;
+  onUpdateUnstartedNodeTask: (runId: string, node: string, oldTask: string, task: string, branchSequence: number) => Promise<boolean>;
   onOpenEditor: () => void;
   onOpenFile: (request: OpenWorkspaceFileRequest) => void;
   localReview?: LocalReview | null;
@@ -244,20 +248,17 @@ export const GraphWorkbench: React.FC<GraphWorkbenchProps> = React.memo(function
     : routeType === "serial"
       ? executionDestination(state, index.stopped, "task", serial.serialNode?.id, serial.serialExecution)
       : plannerDestination(state.runId, plannerQueue);
-  const onEditMessageSubmit = useMemo<MessageActions["onEditMessageSubmit"]>(() => {
-    const submit = props.onEditMessageSubmit;
-    if (!submit) return;
-    return async (...args) => {
-      const follow = viewport.prepareEditFollow();
-      const accepted = await submit(...args);
-      if (accepted !== false) follow();
-      return accepted;
-    };
-  }, [props.onEditMessageSubmit, viewport.prepareEditFollow]);
+  const captureSubmissionView = useStableCallback(() => ({
+    cursor: conversationCursor(sourceState, destination),
+    follow: viewport.prepareSubmissionFollow(),
+  }));
+  const openEditor = useStableCallback((message: ChatMessage, kind: "body" | "task" = "body") =>
+    openEditSession(sourceState, routeType, message, destination, effectiveMessages[0]?.id, kind));
+  const openMessage = useStableCallback((message: ChatMessage) => props.onEditMessage?.(openEditor(message)));
   const messages: MessageActions = {
-    editingMessage: props.editingMessage, onEditMessage: props.onEditMessage, onCancelEditMessage: props.onCancelEditMessage,
+    editingMessage: props.editingMessage, onEditMessage: props.onEditMessage ? openMessage : undefined, onCancelEditMessage: props.onCancelEditMessage,
     editPrefillText: props.editPrefillText, onEditPrefillTextChange: props.onEditPrefillTextChange,
-    onSwitchMessageVersion: props.onSwitchMessageVersion, onEditMessageSubmit, onSendMessage: props.onSendMessage,
+    onSwitchMessageVersion: props.onSwitchMessageVersion, onEditMessageSubmit: props.onEditMessageSubmit, onSendMessage: props.onSendMessage,
   };
   const steer = useSteerPresentation({
     ...messages, state, index, withdrawals, locked,
@@ -265,8 +266,8 @@ export const GraphWorkbench: React.FC<GraphWorkbenchProps> = React.memo(function
     composerDrafts, turns: routeType === "serial" ? serial.serialTurns : node.nodeTurns,
     destination, pendingPlannerSteers: planner.pendingPlannerSteers,
     onWithdrawMessages: props.onWithdrawMessages,
-    loadingExecutionIds: viewport.loadingExecutionIds, followSubmittedMessage: viewport.followSubmittedMessage,
-    setEditingTaskNode: editor.task.setEditingTaskNode,
+    loadingExecutionIds: viewport.loadingExecutionIds,
+    cancelTaskEdit: editor.task.cancelTaskEdit,
   });
   const controls = useWorkbenchControls({
     state, activity, routeType, selectedNode, selectedState: node.selectedState, selectedMerger,
@@ -340,6 +341,8 @@ export const GraphWorkbench: React.FC<GraphWorkbenchProps> = React.memo(function
   return (
     <WorkspaceImageProvider runId={state.runId}>
       <FilePreviewContext.Provider value={showReview}>
+      <OpenEditorContext.Provider value={openEditor}>
+      <SubmissionViewContext.Provider value={captureSubmissionView}>
       <TranscriptEditLocked.Provider value={locked && (nodeView || routeType === "serial")}>
       <section key={currentRunKey}
         className={`workbench ${isResizing ? "resizing" : ""} ${showRightPane ? "graph-mode" : "dialogue-only-mode"} ${hasGraphPane && graphPaneCollapsed ? "graph-collapsed" : ""} ${rightPaneClosing ? "right-pane-closing" : ""} ${narrowGraphVisible && showRightPane ? "narrow-graph-visible" : ""} ${isPlanning ? "planning-active" : "historical-settled"} ${viewport.wasLivePlanning ? "was-live-planning" : ""}`}
@@ -409,6 +412,8 @@ export const GraphWorkbench: React.FC<GraphWorkbenchProps> = React.memo(function
           }} />
       </section>
       </TranscriptEditLocked.Provider>
+      </SubmissionViewContext.Provider>
+      </OpenEditorContext.Provider>
       </FilePreviewContext.Provider>
     </WorkspaceImageProvider>
   );

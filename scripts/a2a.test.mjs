@@ -63,6 +63,15 @@ test('A2A is opt-in, authenticated and versioned; invalid input never starts a t
   await bad('SendMessage', { message: { ...message, context_id: {} } }, -32602);
   await bad('SendMessage', { message: { ...message, parts: [{ text: 'x', media_type: 'image/png' }] } }, -32005);
   await bad('ListTasks', { history_length: -1 }, -32602);
+  await bad('ListTasks', { includeArtifacts: 'false' }, -32602);
+  await bad('ListTasks', { include_artifacts: 1 }, -32602);
+  await bad('ListTasks', { page_size: true }, -32602);
+  await bad('ListTasks', { pageToken: [] }, -32602);
+  await bad('ListTasks', { context_id: [] }, -32602);
+  await bad('ListTasks', { statusTimestampAfter: ['2026-01-01'] }, -32602);
+  await bad('ListTasks', { contextId: 'a', context_id: 'b' }, -32602);
+  await bad('GetTask', { id: 42 }, -32602);
+  await bad('SubscribeToTask', { id: ['unknown'] }, -32602);
   await bad('SendMessage', { message: { ...message, referenceTaskIds: Array(17).fill('task') } }, -32602);
   await bad('SendMessage', { message, configuration: { taskPushNotificationConfig: { url: 'https://example.org' } } }, -32003);
   await bad('SendMessage', { message: { ...message, taskId: 'unknown' } }, -32001);
@@ -70,6 +79,27 @@ test('A2A is opt-in, authenticated and versioned; invalid input never starts a t
   await bad('SubscribeToTask', { id: 'unknown' }, -32001);
   await bad('message/send', { message }, -32601);
   assert.equal(calls, 0);
+});
+
+test('A2A rejects a non-string cancellation ID without stopping the matching task', async t => {
+  const finish = Promise.withResolvers();
+  const server = await serve({ token, port: 0 }, async ({ signal, emit }) => {
+    signal.addEventListener('abort', () => finish.resolve(), { once: true });
+    await finish.promise;
+    emit('done');
+  });
+  t.after(async () => { finish.resolve(); await server.close(); });
+  const { origin } = server;
+  const { result: { task } } = await rpc(origin, 'SendMessage', { message, configuration: { returnImmediately: true } });
+  assert.equal((await rpc(origin, 'CancelTask', { id: [task.id] })).error?.code, -32602);
+  assert.equal((await rpc(origin, 'GetTask', { id: task.id })).result.status.state, 'TASK_STATE_WORKING');
+  finish.resolve();
+  await t.waitFor(async () => {
+    const { result } = await rpc(origin, 'ListTasks', { context_id: task.contextId, include_artifacts: true });
+    assert.equal(answer(result.tasks[0]), 'done');
+  });
+  const { result } = await rpc(origin, 'ListTasks', { contextId: task.contextId, includeArtifacts: false });
+  assert.equal(result.tasks[0].artifacts, undefined);
 });
 
 test('A2A Compile describes Piⁿ as a multi-agent system on both the card and skill', async t => {
@@ -189,6 +219,10 @@ test('non-streaming A2A replies must belong to the requested task and context', 
     reply = { message: { ...agent, ...wrong } };
     await assert.rejects(call('send', question), /mismatch/);
   }
+  for (const wrong of [{ messageId: '' }, { role: 'ROLE_USER' }, { parts: [] }, { parts: [{}] }]) {
+    reply = { message: { ...agent, ...wrong } };
+    await assert.rejects(call('send', question), /Invalid A2A agent message/);
+  }
   reply = { tasks: [task, { ...task, id: 'second', contextId: 'other' }] };
   await assert.rejects(call('tasks', { contextId: 'c' }), /mismatch/);
   assert.equal((await call('tasks')).tasks.length, 2);
@@ -226,6 +260,8 @@ test('A2A client rejects empty, interrupted and mismatched SSE but accepts messa
   await assert.rejects(run(working, update('TASK_STATE_COMPLETED', 'other')), /mismatch/i);
   await assert.rejects(run(update('TASK_STATE_COMPLETED')), /first event/i);
   await run(working, update('TASK_STATE_INPUT_REQUIRED'));
+  await assert.rejects(run({ message: {} }), /Invalid A2A agent message/);
+  await assert.rejects(run({ message }), /Invalid A2A agent message/);
   await run({ message: { ...message, role: 'ROLE_AGENT' } });
   const follow = () => call('send', { text: 'again', contextId: 'c' }, { onEvent() {} });
   frames = [{ message: { ...message, role: 'ROLE_AGENT', contextId: 'other' } }];

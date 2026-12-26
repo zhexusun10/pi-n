@@ -1,4 +1,5 @@
 import { jsonRequest } from "./apiClient";
+import { BROWSER_API_MEDIA_TYPE } from "./apiContract.generated";
 import { fetchApi, getCachedApiUrl } from "./apiBase";
 import type { TerminalExitEvent, TerminalOutputEvent, TerminalSessionInfo } from "./desktopTerminal";
 
@@ -71,7 +72,7 @@ async function readStream(controller: AbortController) {
   try {
     const sessions = Array.from(cursors, ([sessionId, cursor]) => ({ sessionId, cursor }));
     const response = await fetchApi("/api/terminal_stream", {
-      method: "POST", headers: { "Content-Type": "application/json" },
+      method: "POST", headers: { "Content-Type": BROWSER_API_MEDIA_TYPE },
       body: JSON.stringify({ sessions }), signal,
     });
     if (!response.ok || !response.body || !response.headers.get("content-type")?.includes("text/event-stream")) return;
@@ -112,7 +113,7 @@ function closeOnPageHide() {
   const url = getCachedApiUrl("/api/terminal_kill");
   for (const sessionId of cursors.keys()) {
     if (url && typeof navigator.sendBeacon === "function") {
-      navigator.sendBeacon(url, new Blob([JSON.stringify({ sessionId })], { type: "application/json" }));
+      navigator.sendBeacon(url, new Blob([JSON.stringify({ sessionId })], { type: BROWSER_API_MEDIA_TYPE }));
     }
   }
 }

@@ -3,6 +3,7 @@
 //! binary detection, and bounded line rendering) while honoring Pi^n's shadow
 //! repositories, isolated worktrees, and path-safety boundaries.
 
+use super::{Coverage, Merge};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{HashMap, HashSet},
@@ -78,12 +79,40 @@ impl ParsedFileDiff {
 
 #[derive(Clone, Debug, Default)]
 pub(crate) struct PreviewAccumulator {
+    coverage: Option<Coverage>,
     preview: Option<ParsedFileDiff>,
     missing: bool,
 }
 
 impl PreviewAccumulator {
+    /// A later raw document replaces saved or measured previews too. Keep
+    /// the same precedence that supplies the additions/deletions in the list.
+    pub(crate) fn push_transcript(&mut self, segment: TranscriptDiffAccumulator, max_lines: usize) {
+        let coverage = segment.coverage();
+        if let Some(diff) = segment.finish(max_lines) {
+            self.push_covered(coverage, diff, max_lines);
+        } else if coverage == Coverage::Rewrite {
+            self.push_covered(coverage, ParsedFileDiff::default(), max_lines);
+        }
+    }
+
+    pub(crate) fn push_snapshot(&mut self, patch: ParsedFileDiff, max_lines: usize) {
+        self.push_covered(Coverage::Snapshot, patch, max_lines);
+    }
+
     pub(crate) fn push(&mut self, patch: ParsedFileDiff, max_lines: usize) {
+        self.push_covered(Coverage::Delta, patch, max_lines);
+    }
+
+    fn push_covered(&mut self, next: Coverage, patch: ParsedFileDiff, max_lines: usize) {
+        if let Some(previous) = self.coverage {
+            match previous.merge(next, false) {
+                Merge::Keep => return,
+                Merge::Replace => *self = Self::default(),
+                Merge::Append => {}
+            }
+        }
+        self.coverage = Some(next);
         self.missing |= patch.snapshot_unavailable || patch.partial;
         if patch.snapshot_unavailable {
             return;
@@ -1207,8 +1236,17 @@ impl TranscriptDiffAccumulator {
     }
 
     /// Only a complete rewrite can replace the entire preceding snapshot.
-    pub(crate) fn contains_write(&self) -> bool {
-        self.committed.iter().any(|op| matches!(op, TranscriptOp::Write(_)))
+    fn coverage(&self) -> Coverage {
+        if self.committed.iter().any(|op| matches!(op, TranscriptOp::Write(_))) {
+            Coverage::Rewrite
+        } else {
+            Coverage::Delta
+        }
+    }
+
+    pub(crate) fn replace_snapshot(self, max_lines: usize) -> Option<ParsedFileDiff> {
+        (Coverage::Snapshot.merge(self.coverage(), false) == Merge::Replace)
+            .then(|| self.finish(max_lines).unwrap_or_default())
     }
 
     pub fn finish(self, max_lines: usize) -> Option<ParsedFileDiff> {
@@ -1228,7 +1266,8 @@ impl TranscriptDiffAccumulator {
             match op {
                 TranscriptOp::Write(content) => {
                     // A full write supersedes any earlier partial edits to this
-                    // path; subsequent edits that match will fold into it.
+                    // path, including already flushed measured tool patches.
+                    previews = PreviewAccumulator::default();
                     parsed = ParsedFileDiff::default();
                     written_doc = Some(content);
                 }
@@ -1270,6 +1309,8 @@ impl TranscriptDiffAccumulator {
 
         if let Some(doc) = written_doc {
             append_added_content(&mut parsed, &doc, max_lines);
+            // A complete write to an empty file is still a known result.
+            return Some(parsed);
         }
 
         flush(&mut previews, &mut parsed);
@@ -1605,6 +1646,9 @@ index 1111111,2222222..0000000
             .lines
             .iter()
             .any(|l| l.kind == DiffLineKind::Added && l.text == "final line"));
+        let cleared = jsonl.replace("final line\\n", "");
+        let empty = compute_transcript_file_diff(&cleared, "src/a.ts", "/repo", "/repo", false, 100);
+        assert_eq!(empty, Some(ParsedFileDiff::default()));
     }
 
     #[test]

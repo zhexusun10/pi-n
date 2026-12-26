@@ -5,7 +5,7 @@ use crate::compiler::RevisionDelta;
 impl Runtime {
     pub fn approve(&mut self) -> Result<(), String> {
         self.require_current_file_contract()?;
-        if self.state.phase != "awaiting_approval" || self.state.graph.nodes.is_empty() {
+        if !self.state.awaiting_approval() || self.state.graph.nodes.is_empty() {
             return Err("Only a compiled, unapproved graph can be approved".into());
         }
         let config = self.state.config.as_ref().ok_or("No graph")?;

@@ -1,6 +1,6 @@
 import type { ControlAction, ControlRequest } from './apiContract.generated';
 import type { Snapshot } from '../types';
-import { snapshotEventSequence } from './snapshotOrdering';
+import { graphDraft, recoveryTarget, snapshotEventSequence, type GraphDraft, type RunView } from './snapshotOrdering';
 import type { ExecutionQueue, PlannerQueue } from './composerDrafts';
 
 // The wire also accepts legacy unscoped stops. UI mutations and messages must
@@ -9,6 +9,7 @@ export type GraphAction = Extract<ControlAction, 'approve' | 'pause' | 'resume' 
 type VersionedRun = { node?: never; executionId?: never; planningId?: never };
 type Recovery = { recoverySequence: number; draftSequence?: never };
 type VersionFields<A extends ControlAction> =
+  A extends 'pause' ? VersionedRun & { draftSequence?: never; recoverySequence?: never } :
   A extends 'approve' | 'reject' ? VersionedRun & { draftSequence: number; recoverySequence?: never } :
   A extends 'resume' | 'resume_after_intervention' | 'retry_publication' ? VersionedRun & Recovery :
   A extends 'resume_node' | 'resolve' ? Recovery & { node: string; executionId?: never; planningId?: never } :
@@ -43,4 +44,49 @@ export function directStopTarget(state: Pick<Snapshot, 'executions' | 'events'>)
 export function createRunControl(send: (command: ControlRequest) => Promise<Snapshot>) {
   return <A extends ControlAction>(action: A, fields: ControlFields<NoInfer<A>>) =>
     send({ ...fields, action });
+}
+
+type GraphControl = {
+  startsWork: boolean;
+  requiresRepository: boolean;
+  send: (control: ReturnType<typeof createRunControl>) => Promise<Snapshot>;
+};
+
+// Prepare synchronously. A repository check can yield to another snapshot,
+// but must never move this click onto its new draft, node or recovery target.
+export function prepareGraphControl(
+  view: RunView,
+  action: GraphAction,
+  node?: string,
+  reviewed?: GraphDraft,
+): GraphControl | undefined {
+  const { runId } = view;
+  if (!runId) return;
+  const bind = (mode: 'local' | 'check' | 'start', send: GraphControl['send']): GraphControl => ({
+    startsWork: mode === 'start', requiresRepository: mode !== 'local', send,
+  });
+  switch (action) {
+    case 'pause':
+      return bind('local', control => control(action, { runId }));
+    case 'approve': {
+      if (reviewed?.runId !== runId) return;
+      const { draftSequence } = reviewed;
+      return bind('start', control => control(action, { runId, draftSequence }));
+    }
+    case 'reject': {
+      const draft = graphDraft(view);
+      return bind('local', control => control(action, draft));
+    }
+    case 'resume':
+    case 'retry_publication': {
+      const target = recoveryTarget(view);
+      return bind('start', control => control(action, target));
+    }
+    case 'resume_node':
+    case 'resolve': {
+      if (!node) return;
+      const target = { ...recoveryTarget(view), node };
+      return bind(action === 'resolve' ? 'check' : 'start', control => control(action, target));
+    }
+  }
 }

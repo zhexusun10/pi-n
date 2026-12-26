@@ -1,8 +1,12 @@
 import { useLayoutEffect, useRef, useState, type RefObject } from "react";
 import { flushSync } from "react-dom";
 import { CONVERSATION_BOTTOM_THRESHOLD } from "../services/conversationScroll";
-import { FOLLOW_LATEST_EVENT, TRANSCRIPT_SCROLL_ADJUSTED_EVENT, isNestedScrollGesture, isTranscriptPinned, olderInsertionDistance, transcriptScrollParent } from "../services/transcriptScroll";
-import { transcriptAutoFillBudget, transcriptRequestDistance, TRANSCRIPT_PREFETCH_VIEWPORTS, TRANSCRIPT_VIEWPORT_BUFFER } from "../services/transcriptPaging";
+import { ScrollOperation } from "../services/scrollLifecycle";
+import {
+  FOLLOW_LATEST_EVENT, LATEST_SCROLL_FINISHED_EVENT, TRANSCRIPT_SCROLL_ADJUSTED_EVENT, historyPageAction, isNestedScrollGesture, isScrollbarPointer, isTranscriptPinned,
+  observeHistoryGestures, olderInsertionDistance, olderPageFits, transcriptPosition, transcriptScrollParent,
+} from "../services/transcriptScroll";
+import { transcriptAutoFillBudget, transcriptRequestDistance, TRANSCRIPT_VIEWPORT_BUFFER } from "../services/transcriptPaging";
 import { observeElementResize } from "../services/sharedResizeObserver";
 import { useStableCallback } from "./useStableCallback";
 
@@ -27,7 +31,6 @@ export function useAutoTranscriptHistory(ref: RefObject<HTMLElement | null>, has
   const initialReadyRef = useRef(false);
   const filledInitialRef = useRef(false);
   const measuredViewportRef = useRef("");
-  const busyRetryRef = useRef<number | null>(null);
   const hasOlderRef = useRef(hasOlder);
   hasOlderRef.current = hasOlder;
   const busyRef = useRef(busy);
@@ -52,35 +55,22 @@ export function useAutoTranscriptHistory(ref: RefObject<HTMLElement | null>, has
     let lastGesture = -Infinity;
     let lastScrollTop = parent.scrollTop;
     const rebase = () => { lastScrollTop = parent.scrollTop; };
-    const noteGesture = (event: Event) => {
-      if (event.type === "wheel" && (event as WheelEvent).deltaY >= 0) return;
-      if (event.type === "keydown") {
-        const key = event as KeyboardEvent;
-        if (!["ArrowUp", "PageUp", "Home"].includes(key.key) && !(key.key === " " && key.shiftKey)) return;
-        if ((key.target as HTMLElement | null)?.closest?.("input, textarea, [contenteditable=true]")) return;
-      }
-      if (event.type === "pointerdown") {
-        const pointer = event as PointerEvent, bounds = parent.getBoundingClientRect();
-        const width = parent.offsetWidth - parent.clientWidth - parent.clientLeft;
-        if (pointer.clientX < bounds.right - (width || 14)) return;
-      }
-      if (isNestedScrollGesture(event, parent)) return;
-      lastGesture = performance.now();
+    const reset = () => { lastGesture = -Infinity; rebase(); };
+    const noteGesture = () => { lastGesture = performance.now(); };
+    const onPointer = (event: PointerEvent) => {
+      if (isScrollbarPointer(parent, event) && !isNestedScrollGesture(event, parent)) noteGesture();
     };
+    const release = observeHistoryGestures(parent, noteGesture);
     const containMissingHistory = () => {
       const movingUp = parent.scrollTop < lastScrollTop - 1;
       rebase();
-      if (element.closest("[data-transcript-staged='true']") || parent.dataset.transcriptScrollMode === "latest") return;
-      const reading = parent.dataset.transcriptHistoryReading === "true" || performance.now() - lastGesture <= 1000;
+      const position = transcriptPosition(parent);
+      if (position === "latest" || element.closest("[data-transcript-staged='true']")) return;
+      const reading = position === "history" || (position !== "bottom" && performance.now() - lastGesture <= 1000);
       if (!reading && !holdingOlderRef.current) return;
-      const pinned = isTranscriptPinned(parent);
-      const approaching = reading && movingUp && !pinned;
       let distance = olderInsertionDistance(element, parent, olderSourceRef.current);
-      // Keep one page in memory well before the ordinary near-top request.
-      // This uses the shared automatic budget, not the explicit reader bypass.
-      if (approaching && initialReadyRef.current && !busyRef.current && !holdingOlderRef.current &&
-          distance > transcriptRequestDistance(parent.clientHeight) &&
-          distance <= parent.clientHeight * TRANSCRIPT_PREFETCH_VIEWPORTS) {
+      const action = historyPageAction(position, distance, parent.clientHeight, reading && movingUp, holdingOlderRef.current);
+      if (action === "prefetch" && initialReadyRef.current && !busyRef.current) {
         load(true);
         return;
       }
@@ -88,9 +78,9 @@ export function useAutoTranscriptHistory(ref: RefObject<HTMLElement | null>, has
       // stopped or reversed should not have scrollTop rewritten on arrival.
       // Flush before clamping so a fling can cross directly into the new rows.
       const commit = commitPendingRef.current;
-      if (holdingOlderRef.current && commit && (pinned || distance <= (approaching ? parent.clientHeight : 1))) {
+      if (action === "commit" && commit) {
         flushSync(commit);
-        if (!hasOlderRef.current) return;
+        if (!hasOlderRef.current || ref.current !== element || isTranscriptPinned(parent)) return;
         distance = olderInsertionDistance(element, parent, olderSourceRef.current);
       }
       if (!reading || distance >= -1) return;
@@ -105,17 +95,14 @@ export function useAutoTranscriptHistory(ref: RefObject<HTMLElement | null>, has
     };
     parent.addEventListener(TRANSCRIPT_SCROLL_ADJUSTED_EVENT, rebase);
     parent.addEventListener("scroll", containMissingHistory, { passive: true });
-    parent.addEventListener("wheel", noteGesture, { passive: true });
-    parent.addEventListener("touchmove", noteGesture, { passive: true });
-    parent.addEventListener("pointerdown", noteGesture, { passive: true });
-    parent.addEventListener("keydown", noteGesture);
+    parent.addEventListener(FOLLOW_LATEST_EVENT, reset);
+    parent.addEventListener("pointerdown", onPointer, { passive: true });
     return () => {
+      release();
       parent.removeEventListener(TRANSCRIPT_SCROLL_ADJUSTED_EVENT, rebase);
       parent.removeEventListener("scroll", containMissingHistory);
-      parent.removeEventListener("wheel", noteGesture);
-      parent.removeEventListener("touchmove", noteGesture);
-      parent.removeEventListener("pointerdown", noteGesture);
-      parent.removeEventListener("keydown", noteGesture);
+      parent.removeEventListener(FOLLOW_LATEST_EVENT, reset);
+      parent.removeEventListener("pointerdown", onPointer);
     };
   }, [ref, ready, hasOlder, error, load]);
   useLayoutEffect(() => {
@@ -129,11 +116,15 @@ export function useAutoTranscriptHistory(ref: RefObject<HTMLElement | null>, has
     };
     if (error || !element || !parent) { complete(); return; }
     const budget = transcriptAutoFillBudget(parent);
-    let frame: number | null = null;
+    const operation = new ScrollOperation();
+    let queued = false;
+    let retry = false;
     const check = () => {
-      if (frame !== null) return;
-      frame = requestAnimationFrame(() => {
-        frame = null;
+      if (queued || !operation.active) return;
+      queued = true;
+      operation.frame(() => {
+        queued = false;
+        if (ref.current !== element) return;
         if (document.hidden || !parent.clientHeight || !element.getClientRects().length || parent.dataset.transcriptScrollMode === "latest") {
           complete();
           return;
@@ -143,9 +134,10 @@ export function useAutoTranscriptHistory(ref: RefObject<HTMLElement | null>, has
           // (the loader releases its guard slightly after the state flip). Drop
           // the frame, but reschedule once so the fill loop cannot stall with
           // no further resize, scroll or visibility events.
-          if (busyRetryRef.current === null) {
-            busyRetryRef.current = window.setTimeout(() => {
-              busyRetryRef.current = null;
+          if (!retry) {
+            retry = true;
+            operation.timeout(() => {
+              retry = false;
               check();
             }, 180);
           }
@@ -156,13 +148,13 @@ export function useAutoTranscriptHistory(ref: RefObject<HTMLElement | null>, has
         // The edge can move into view without another scroll (e.g. a resize
         // or a collapse while the page is being held).
         if (!staged && holdingOlder && commitPendingRef.current) {
-          if (isTranscriptPinned(parent) || olderInsertionDistance(element, parent, olderSourceRef.current) <= 1) {
+          if (olderPageFits(element, olderSourceRef.current)) {
             commitPendingRef.current();
             return;
           }
           if (initialReadyRef.current) return;
         }
-        const readingNearTop = !staged && !holdingOlder && hasOlder && parent.dataset.transcriptHistoryReading === "true" &&
+        const readingNearTop = !staged && !holdingOlder && hasOlder && transcriptPosition(parent) === "history" &&
           Math.abs(olderInsertionDistance(element, parent, olderSourceRef.current)) <= transcriptRequestDistance(parent.clientHeight);
         // Background viewport filling is not the reader asking for a page: it
         // commits immediately even when they sit somewhere in the middle of the
@@ -196,46 +188,26 @@ export function useAutoTranscriptHistory(ref: RefObject<HTMLElement | null>, has
         }
       });
     };
-    let lastTouchY = 0;
-    const onTouchStart = (event: TouchEvent) => {
-      if (event.touches[0]) lastTouchY = event.touches[0].clientY;
-    };
-    const resumeFill = (event: Event) => {
-      let touchDeltaY: number | undefined;
-      if (event.type === "touchmove") {
-        const touch = (event as TouchEvent).touches[0];
-        if (!touch) return;
-        touchDeltaY = lastTouchY - touch.clientY;
-        lastTouchY = touch.clientY;
-        if (touchDeltaY >= -1) return;
-      }
-      if ((event.target as HTMLElement | null)?.closest?.("input, textarea, [contenteditable=true]")) return;
-      if (event instanceof WheelEvent && event.deltaY >= -0.5) return;
-      if (event instanceof KeyboardEvent && !["ArrowUp", "PageUp", "Home"].includes(event.key) && !(event.key === " " && event.shiftKey)) return;
-      if (isNestedScrollGesture(event, parent, touchDeltaY)) return;
+    const release = observeHistoryGestures(parent, event => {
       budget.renew(event);
       check();
-    };
+    });
     const unsubscribeBudget = budget.subscribe(check);
     const unobserveElement = observeElementResize(element, check);
     const unobserveParent = observeElementResize(parent, check);
-    parent.addEventListener("wheel", resumeFill, { passive: true });
-    parent.addEventListener("touchstart", onTouchStart, { passive: true });
-    parent.addEventListener("touchmove", resumeFill, { passive: true });
-    parent.addEventListener("keydown", resumeFill);
     parent.addEventListener(FOLLOW_LATEST_EVENT, check);
+    parent.addEventListener(LATEST_SCROLL_FINISHED_EVENT, check);
     document.addEventListener("visibilitychange", check);
     check();
     return () => {
+      operation.end("dispose");
       unsubscribeBudget();
-      unobserveElement(); unobserveParent(); parent.removeEventListener(FOLLOW_LATEST_EVENT, check);
-      parent.removeEventListener("wheel", resumeFill);
-      parent.removeEventListener("touchstart", onTouchStart);
-      parent.removeEventListener("touchmove", resumeFill);
-      parent.removeEventListener("keydown", resumeFill);
+      release();
+      unobserveElement();
+      unobserveParent();
+      parent.removeEventListener(FOLLOW_LATEST_EVENT, check);
+      parent.removeEventListener(LATEST_SCROLL_FINISHED_EVENT, check);
       document.removeEventListener("visibilitychange", check);
-      if (frame !== null) cancelAnimationFrame(frame);
-      if (busyRetryRef.current !== null) { clearTimeout(busyRetryRef.current); busyRetryRef.current = null; }
     };
   }, [ref, ready, hasOlder, busy, error, progress, loadedBytes, holdingOlder, load]);
   return initialReady;

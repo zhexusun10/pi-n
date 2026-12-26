@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { resetApiBaseForTest } from '../src/services/apiBase.ts';
+import { BROWSER_API_MEDIA_TYPE } from '../src/services/apiContract.generated.ts';
 import { resizeDesktopTerminal, writeDesktopTerminal } from '../src/services/desktopTerminal.ts';
 import { createWebTerminal, killWebTerminal, subscribeWebTerminalEvents } from '../src/services/webTerminal.ts';
 
@@ -12,6 +13,7 @@ function stubTransport(mode: 'desktop' | 'browser', call: (command: string, args
   if (mode === 'desktop') host.__TAURI_INTERNALS__ = { invoke };
   else delete host.__TAURI_INTERNALS__;
   globalThis.fetch = async (input, init) => {
+    assert.equal(new Headers(init?.headers).get('Content-Type'), BROWSER_API_MEDIA_TYPE);
     const result = await call(String(input).split('/').at(-1)!, JSON.parse(String(init?.body)), init?.signal ?? undefined);
     if (result instanceof Response) return result;
     return new Response(JSON.stringify({ result: result ?? null }));

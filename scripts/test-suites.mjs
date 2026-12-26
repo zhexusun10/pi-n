@@ -3,7 +3,7 @@
 // platform-specific acceptance, browser builds and expensive stress probes.
 const files = names => names.map(name => `scripts/${name}`);
 const nodeTests = (...names) => ['--test', ...files(names)];
-const uiTests = (...args) => ['scripts/run-ui-tests.mjs', '--test-concurrency=3',
+const uiTests = (concurrency, ...args) => ['scripts/run-ui-tests.mjs', `--test-concurrency=${concurrency}`,
   ...args.map(arg => arg.startsWith('--') ? arg : `scripts/${arg}`)];
 const sourceTests = (...names) => ['scripts/node-ts.mjs', '--test', ...files(names)];
 const tsxTests = (...names) => ['--import', 'tsx', '--test', ...files(names)];
@@ -13,6 +13,34 @@ const desktopCargo = (command, ...args) => ['scripts/cargo.mjs', command, '--man
 // Reuse the same production CLI across API, prewarm and native acceptance checks.
 export const productionBuild = cargo('build', '--bin', 'pi-n');
 const verifyPi = ['scripts/pi-baseline.mjs', 'verify'];
+
+// Literal fragments of test titles, including the stable part of each parameterized
+// title. test-runner.test.mjs checks them against their source files: node --test
+// would otherwise report success when a renamed case no longer matches.
+export const browserGate = {
+  'graph-planning-fit.test.mjs': ['literal task IDs and colliding Merger cards',
+    'prototype-like and Unicode task IDs', 'Merger history stays separate'],
+  'frontend-performance-ui.test.mjs': ['output-only updates keep node messages stable', 'a delayed Stop response'],
+  'snapshot-polling-ui.test.mjs': ['a stale poll cannot overwrite an action with equal event sequence'],
+  'bootstrap-settings-ui.test.mjs': ['Direct failed approval remains manual',
+    'a paused node intervention keeps the original pause', 'Graph and Serial replay place the shared response'],
+  'planner-recovery-ui.test.mjs': ['planner revision'],
+  'node-followups-ui.test.mjs': ['an image edit cannot resume a later pause', 'a delayed receipt follows its Run',
+    'late node sends and edits cannot overwrite another workspace'],
+  'topology-controls-ui.test.mjs': ['confirming a running task edit', 'opening a task editor pins'],
+  'manual-node-ui.test.mjs': ['graph background menu creates nodes with explicit completed-result confirmation'],
+  'edit-scroll-position-ui.test.mjs': ['opening a message editor pins', 'scrolling while an edit is pending',
+    "scrolling during an edit's image conversion", "scrolling during a new send's image conversion"],
+  'conversation-history-scroll-ui.test.mjs': ['delayed prepend and simultaneous append preserve the current visible row',
+    'attempt reveal gives control back to the reader'],
+  'conversation-planner-turns-ui.test.mjs': ['Planner scrollback reads the retained end',
+    'mounted Planner history retires unavailable and removed sources', 'actual App renders an edited Planner'],
+  'planner-handoff-ui.test.mjs': ['a delayed follow-up replay keeps mounted history'],
+  'workspace-ui.test.mjs': ['workspace preview loads once per hover', 'new workspace refreshes Git locally'],
+  'background-settings-ui.test.mjs': ['Codex quota refreshes on the active and idle clocks'],
+};
+const gatePattern = Object.values(browserGate).flat().map(title =>
+  title.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|');
 
 // Each array is passed directly to the current Node executable, without a shell.
 // A { suite } entry reuses another suite's steps without duplicating its list.
@@ -28,7 +56,7 @@ export const suites = {
       nodeTests('frontend-boundaries.test.mjs'),
       sourceTests(
         'display-preferences.test.ts', 'app-storage.test.ts', 'landing-draft.test.ts', 'model-thinking-memory.test.ts', 'graph-elements.test.ts',
-        'file-changes.test.ts', 'planner-user-turns.test.ts', 'planner-graph-edits.test.ts', 'planner-events.test.ts',
+        'file-changes.test.ts', 'workspace-branch.test.ts', 'planner-user-turns.test.ts', 'planner-graph-edits.test.ts', 'planner-events.test.ts',
         'conversation-branch.test.ts', 'conversation-scroll.test.ts', 'transcript-window.test.ts',
         'tool-output.test.ts', 'planner-branch.test.ts',
         'node-working.test.ts', 'pending-steers.test.ts', 'frontend-i18n.test.ts',
@@ -47,9 +75,14 @@ export const suites = {
       ),
     ],
   },
+  'ui:gate': {
+    description: 'PR and main browser checks for delayed actions, edits, approval, history, Git and quotas. Install Chromium with npx playwright install chromium.',
+    steps: [uiTests(1, '--classic-scrollbars', `--test-name-pattern=${gatePattern}`,
+      ...Object.keys(browserGate))],
+  },
   ui: {
-    description: 'Fast mocked-API feature browser flows; Chromium/PI_N_BROWSER_CHANNEL, no production build.',
-    steps: [uiTests(
+    description: 'Mocked-API feature browser flows. Weekly or manually via Planner Source Contract. Requires Chromium/PI_N_BROWSER_CHANNEL.',
+    steps: [uiTests(3,
       'background-settings-ui.test.mjs', 'workspace-ui.test.mjs', 'workspace-search-ui.test.mjs', 'sidebar-copy-prompt-ui.test.mjs',
       'manual-node-ui.test.mjs', 'workspace-changes-ui.test.mjs', 'diff-cache-version-ui.test.mjs', 'bootstrap-settings-ui.test.mjs',
       'transcript-summary-loading-ui.test.mjs', 'transcript-summary-motion-ui.test.mjs',
@@ -61,8 +94,8 @@ export const suites = {
     )],
   },
   'ui:audit': {
-    description: 'Deep mocked-API transcript/history/audit browser suites; Chromium/PI_N_BROWSER_CHANNEL, no production build.',
-    steps: [uiTests(
+    description: 'Deep transcript and history browser flows. Weekly or manually via Planner Source Contract. Requires Chromium/PI_N_BROWSER_CHANNEL.',
+    steps: [uiTests(3,
       '--classic-scrollbars',
       'frontend-audit.test.mjs', 'markdown-rendering-ui.test.mjs', 'provider-auth-ui.test.mjs',
       'composer-input-ui.test.mjs', 'composer-attachments-ui.test.mjs', 'thinking-stream-ui.test.mjs',
@@ -187,7 +220,7 @@ export const suites = {
     steps: [productionBuild, sourceTests('merger-native.test.ts')],
   },
   bindings: {
-    description: 'Production backend build, project bindings and execution routing.',
+    description: 'Production HTTP control and edit version checks, project bindings and execution routing. Runs on PRs and main.',
     steps: [productionBuild, ['scripts/check-project-binding.mjs'], sourceTests('execution-route.test.mjs')],
   },
   extensions: {

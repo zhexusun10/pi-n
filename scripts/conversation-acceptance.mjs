@@ -14,6 +14,7 @@ import { chromium } from '@playwright/test';
 import { workerBody } from './fixtures/conversation-acceptance-worker.mjs';
 import { privateGraph } from './fixtures/current-run.mjs';
 import { createTemporaryTarget } from './temporary-target.mjs';
+import { graphDraft } from '../engine/contracts/run-decision.ts';
 
 const root = resolve(process.env.PI_N_ACCEPTANCE_DIR || `.pi-n/acceptance/${new Date().toISOString().replace(/[:.]/g, '-')}`);
 const repository = join(root, 'repo');
@@ -85,7 +86,7 @@ async function startWorker(server, mode) {
     maxParallel: 2, maxFeedback: 0, autoApprove: false, postTaskReview: false };
   const graph = { nodes: [{ id: 'worker', task: mode, isolatedWorkspace: false }], edges: [] };
   const state = await server.api('save_graph', { originalGoal: `ACCEPTANCE-${mode}`, graph, config });
-  await server.api('control', { action: 'approve', runId: state.runId });
+  await server.api('control', { action: 'approve', ...graphDraft(state) });
   await until(() => fs.existsSync(marker), 'worker did not write its stdout prefix');
   const ready = JSON.parse(await readFile(marker, 'utf8'));
   let execution, output;
@@ -117,8 +118,10 @@ async function browserChecks(server, workers) {
     try {
       if (req.url.startsWith('/api/')) {
         let body = ''; for await (const chunk of req) body += chunk;
+        const headers = { 'Content-Type': req.headers['content-type'] };
+        if (req.headers['x-pi-n-request-id']) headers['X-Pi-N-Request-Id'] = req.headers['x-pi-n-request-id'];
         const response = await fetch(`http://127.0.0.1:${server.apiPort}${req.url}`, {
-          method: req.method, headers: { 'Content-Type': 'application/json' }, body,
+          method: req.method, headers, body,
         });
         res.writeHead(response.status, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
         res.end(Buffer.from(await response.arrayBuffer()));

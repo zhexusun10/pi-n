@@ -1,11 +1,12 @@
 import assert from "node:assert/strict";
-import test from "node:test";
+import test, { type TestContext } from "node:test";
 import React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { defaultConfig, normalizeMaxFeedback, normalizeMaxParallel, type Config, type ThinkingLevel } from "../src/types.ts";
 import { applyModelConfig, availableCatalogModels, defaultRoleThinkingLevel, normalizeModelThinkingLevels, planningModelRoles, providerIdForModel, resolveExecutionModelAndThinking, resolveRetryModelAndThinking, roleModelConfig, updateRoleModelConfig } from "../src/modelConfig.ts";
 import { RoleModelSettings, roleModelFields } from "../src/components/RoleModelSettings.tsx";
-import { providerAuth, usageDue, hasUnsupportedCredentialCharacters, loadStorageCatalog, type ProviderCatalog } from "../src/services/providerAuth.ts";
+import { resetApiBaseForTest } from "../src/services/apiBase.ts";
+import { providerAuth, hasUnsupportedCredentialCharacters, loadStorageCatalog, type ProviderCatalog } from "../src/services/providerAuth.ts";
 import { t } from "../src/i18n/index.ts";
 import { executionFixture } from "./fixtures/execution.ts";
 
@@ -867,41 +868,211 @@ test("provider catalog subscribers observe replacement and invalidation, but not
   }
 });
 
-test("Codex quota deduplicates reads but never reuses a snapshot across logins", async t => {
+// Exercise the actual subscription and request deadlines. Flush promise
+// continuations separately so each clock tick observes the preceding result.
+function quotaClock(t: TestContext) {
   const original = providerAuth.getCachedCatalog();
   t.after(() => providerAuth.setCachedCatalog(original));
-  const signedIn = { ...catalog, providers: [{ ...catalog.providers[0], id: "openai-codex", authType: "oauth" }] };
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: 1_800_000_000_000 });
+  const login = () => providerAuth.setCachedCatalog({ ...catalog, providers: ["openai-codex", "anthropic"].map(id =>
+    ({ ...catalog.providers[0], id, authType: "oauth" })) });
+  login();
+  const watch = (provider: "openai-codex" | "anthropic" = "openai-codex") => {
+    const session = providerAuth.usageSession(provider)!;
+    const unsubscribe = session.subscribe(() => {});
+    session.observeRuns({});
+    let turns = 0;
+    const finish = () => session.observeRuns({ run: {
+      working: false, unread: false, phase: "completed", usageProviders: [provider], completion: String(++turns),
+    } });
+    const data = () => {
+      const value = session.getSnapshot();
+      assert.ok(value && value !== "error");
+      return value;
+    };
+    return { session, unsubscribe, finish, data };
+  };
+  const tick = async (ms = 0) => {
+    t.mock.timers.tick(ms);
+    await new Promise<void>(resolve => setImmediate(resolve));
+  };
+  return { watch, tick, login };
+}
+
+test("Codex quota deduplicates reads but never reuses a snapshot across logins", async t => {
+  const { watch, tick, login } = quotaClock(t);
   let reads = 0;
+  const pending = Promise.withResolvers<Response>();
+  let oldSignal: AbortSignal | null | undefined;
   t.mock.method(globalThis, "fetch", async (_url: string, init: RequestInit) => {
     const { operation } = JSON.parse(String(init.body));
     if (operation === "logout") return Response.json({ result: { loggedOut: true } });
     assert.equal(operation, "codex_usage");
-    return Response.json({ result: { plan: "Pro", credits: ++reads, weekly: null, fiveHour: null } });
+    if (++reads === 2) {
+      oldSignal = init.signal;
+      return pending.promise;
+    }
+    return Response.json({ result: { plan: "Pro", credits: reads, weekly: null, fiveHour: null } });
   });
-  providerAuth.setCachedCatalog(signedIn);
-  const active = providerAuth.usageSession("openai-codex");
-  const first = providerAuth.usageRead("openai-codex");
-  assert.equal(first, providerAuth.usageRead("openai-codex"));
-  assert.equal((await first?.result)?.credits, 1);
-  assert.equal(providerAuth.lastUsage("openai-codex")?.credits, 1);
+  const first = watch(), other = watch();
+  assert.equal(first.session, other.session);
+  await tick();
+  assert.equal(reads, 1);
+  assert.equal(first.data().credits, 1);
+  first.unsubscribe();
+  await tick(60_000);
+  assert.equal(reads, 2, "the second subscriber still owns the poll");
   await providerAuth.logout("openai-codex");
-  assert.equal(providerAuth.lastUsage("openai-codex"), undefined);
+  assert.equal(oldSignal?.aborted, true);
+  assert.equal(first.session.getSnapshot(), undefined);
   assert.equal(providerAuth.usageSession("openai-codex"), null);
-  assert.equal(providerAuth.usageRead("openai-codex"), null);
-  providerAuth.setCachedCatalog(signedIn);
-  assert.notEqual(providerAuth.usageSession("openai-codex"), active);
-  assert.equal((await providerAuth.usageRead("openai-codex")?.result)?.credits, 2);
+  login();
+  const next = watch();
+  assert.notEqual(next.session, first.session);
+  pending.resolve(Response.json({ result: { credits: 2 } }));
+  await tick();
+  assert.equal(first.session.getSnapshot(), undefined);
+  assert.equal(next.data().credits, 3);
+});
+
+test("Codex quota stops polling after the last subscriber and reuses a synchronous rebind", async t => {
+  const { tick, watch } = quotaClock(t);
+  const pending = Promise.withResolvers<Response>();
+  const signals: AbortSignal[] = [];
+  t.mock.method(globalThis, "fetch", async (_url: string, init: RequestInit) => {
+    signals.push(init.signal!);
+    return signals.length === 1 ? pending.promise : Response.json({ result: { credits: 2 } });
+  });
+  const first = watch();
+  await tick();
+  first.unsubscribe();
+  const rebound = watch();
+  await tick();
+  assert.equal(signals.length, 1);
+  assert.equal(signals[0].aborted, false);
+  rebound.unsubscribe();
+  await tick();
+  assert.equal(signals[0].aborted, true);
+  pending.resolve(Response.json({ result: { credits: 1 } }));
+  await tick(300_000);
+  assert.equal(first.session.getSnapshot(), undefined);
+  assert.equal(signals.length, 1);
+  const next = watch();
+  await tick();
+  assert.equal(next.data().credits, 2);
+  next.unsubscribe();
+  await tick(300_000);
+  assert.equal(signals.length, 2, "unsubscribed clocks cannot schedule another read");
+});
+
+for (const provider of ["openai-codex", "anthropic"] as const) {
+  test(`${provider} quota hides expired windows before resubscription without moving the clock`, async t => {
+    const { watch, tick } = quotaClock(t);
+    const start = Date.now() / 1000;
+    const initial = {
+      fiveHour: { remaining: 10, resetsAt: start + 3 },
+      weekly: { remaining: 40, resetsAt: start + 3600 },
+      sonnet: { remaining: 30, resetsAt: start + 4 },
+    };
+    const fetch = t.mock.method(globalThis, "fetch", async () => Response.json({ result: initial }));
+    const first = watch(provider);
+    await tick();
+    const original = first.data();
+    first.unsubscribe();
+    await tick(3_000);
+    const partial = first.data();
+    assert.equal(partial.fiveHour, null);
+    assert.equal(partial.sonnet?.remaining, 30);
+    assert.equal(first.data(), partial);
+    await tick(1_000);
+    const current = first.data();
+    assert.equal(current.sonnet, null);
+    assert.equal(current.weekly, original.weekly);
+    assert.equal(first.data(), current);
+    assert.equal(original.fiveHour?.remaining, 10);
+    assert.equal(fetch.mock.callCount(), 1);
+    const rebound = watch(provider);
+    assert.equal(rebound.data(), current, "subscribing retains the first rendered snapshot");
+    await tick(1_999);
+    assert.equal(fetch.mock.callCount(), 1);
+    await tick(1);
+    assert.equal(fetch.mock.callCount(), 2, "settlement is measured from the first window reset");
+    rebound.unsubscribe();
+  });
+}
+
+test("Codex quota releases the desktop readiness wait when its last subscriber leaves", async t => {
+  const host = globalThis as typeof globalThis & { __TAURI_INTERNALS__?: { invoke: () => Promise<string> } };
+  const previous = host.__TAURI_INTERNALS__;
+  const cold = Promise.withResolvers<string>();
+  const invoke = t.mock.fn(() => cold.promise);
+  host.__TAURI_INTERNALS__ = { invoke };
+  resetApiBaseForTest();
+  const { watch, tick } = quotaClock(t);
+  const fetch = t.mock.method(globalThis, "fetch", async () => Response.json({ result: { credits: 2 } }));
+  try {
+    const first = watch();
+    assert.equal(invoke.mock.callCount(), 1);
+    first.unsubscribe();
+    await tick();
+    // The shell detached while its IPC wait was unresolved. The replacement
+    // subscriber can use the browser backend without waiting for that IPC.
+    delete host.__TAURI_INTERNALS__;
+    const rebound = watch();
+    await tick();
+    assert.equal(fetch.mock.callCount(), 1);
+    assert.equal(rebound.data().credits, 2);
+    cold.resolve("http://127.0.0.1:54321");
+    await tick();
+    assert.equal(fetch.mock.callCount(), 1);
+    rebound.unsubscribe();
+  } finally {
+    host.__TAURI_INTERNALS__ = previous;
+    resetApiBaseForTest();
+  }
+});
+
+test("Codex quota shares visibility and resumes once with the hover age", async t => {
+  const previous = Object.getOwnPropertyDescriptor(globalThis, "document");
+  const page = Object.assign(new EventTarget(), { hidden: true });
+  Object.defineProperty(globalThis, "document", { value: page, configurable: true });
+  t.after(() => {
+    if (previous) Object.defineProperty(globalThis, "document", previous);
+    else Reflect.deleteProperty(globalThis, "document");
+  });
+  const { watch, tick } = quotaClock(t);
+  const reads: number[] = [];
+  t.mock.method(globalThis, "fetch", async (_url: string, init: RequestInit) => {
+    reads.push(JSON.parse(String(init.body)).maxAgeMs);
+    return Response.json({ result: { credits: reads.length } });
+  });
+  const first = watch(), second = watch();
+  const visible = (value: boolean) => {
+    page.hidden = !value;
+    page.dispatchEvent(new Event("visibilitychange"));
+  };
+  await tick(60_000);
+  assert.deepEqual(reads, []);
+  visible(true);
+  await tick();
+  visible(false);
+  await tick(65_000);
+  assert.deepEqual(reads, [15_000]);
+  first.unsubscribe();
+  visible(true);
+  await tick();
+  assert.deepEqual(reads, [15_000, 15_000]);
+  second.unsubscribe();
+  await tick(60_000);
+  visible(true);
+  await tick();
+  assert.equal(reads.length, 2);
 });
 
 test("Codex quota refreshes a warm start, coalesces turns and retires an expired limit during backoff", async t => {
-  const original = providerAuth.getCachedCatalog();
-  t.after(() => providerAuth.setCachedCatalog(original));
-  const provider = "openai-codex";
-  providerAuth.setCachedCatalog({ ...catalog, providers: [{ ...catalog.providers[0], id: provider, authType: "oauth" }] });
-  let now = 1_800_000_000_000;
-  t.mock.method(Date, "now", () => now);
+  const { tick, watch } = quotaClock(t);
   let requests = 0;
-  const data = { weekly: { remaining: 61 }, fiveHour: { remaining: 9, resetsAt: now / 1000 + 25 } };
+  const data = { weekly: { remaining: 61 }, fiveHour: { remaining: 9, resetsAt: Date.now() / 1000 + 25 } };
   t.mock.method(globalThis, "fetch", async (_url: string, init: RequestInit) => {
     const { cacheFirst } = JSON.parse(String(init.body));
     assert.equal(cacheFirst, ++requests === 1);
@@ -909,134 +1080,171 @@ test("Codex quota refreshes a warm start, coalesces turns and retires an expired
     if (requests === 4) return Response.json({ result: { retryAfterSeconds: 120 } });
     return Response.json({ result: data });
   });
-  const read = () => providerAuth.usageRead(provider, 60_000)!;
-  assert.deepEqual(await read().result, data);
-  const live = read();
-  await live.result;
+  const usage = watch();
+  await tick();
+  assert.deepEqual(usage.data(), data);
   assert.equal(requests, 2);
-  assert.equal(usageDue(live, 60_000), now + 28_000);
-  now += 12_000;
-  providerAuth.invalidateUsage(provider);
-  now += 1_000;
-  providerAuth.invalidateUsage(provider);
-  assert.equal(read(), live);
-  now += 1_000;
-  await read().result;
+  await tick(12_000);
+  usage.finish();
+  await tick(1_000);
+  usage.finish();
+  assert.equal(requests, 2);
+  await tick(1_000);
   assert.equal(requests, 3, "completions wait two seconds and coalesce");
-  now += 8_000;
-  providerAuth.invalidateUsage(provider);
-  now += 2_000;
-  const blocked = read();
-  await assert.rejects(blocked.result, /rate limited/);
-  now += 4_000;
-  assert.equal(read(), blocked);
-  assert.equal(blocked.lastSuccess?.fiveHour, null, "a failed reset never displays the old five-hour reading");
-  assert.equal(blocked.lastSuccess?.weekly?.remaining, 61);
-  assert.equal(usageDue(blocked, 60_000), blocked.retryAt);
+  await tick(8_000);
+  usage.finish();
+  await tick(2_000);
   assert.equal(requests, 4);
+  await tick(1_000);
+  assert.equal(usage.data().fiveHour, null, "a failed reset never displays the old five-hour reading");
+  assert.equal(usage.data().weekly?.remaining, 61);
+  await tick(118_999);
+  assert.equal(requests, 4, "retiring a percentage cannot break Retry-After");
+  await tick(1);
+  assert.equal(requests, 5);
+});
+
+test("Codex quota retires a limit even while an earlier hover is still pending", async t => {
+  const { tick, watch } = quotaClock(t);
+  const pending = Promise.withResolvers<Response>();
+  const fetch = t.mock.method(globalThis, "fetch", async () => pending.promise);
+  fetch.mock.mockImplementationOnce(async () => Response.json({ result: {
+    weekly: { remaining: 61 }, fiveHour: { remaining: 9, resetsAt: Date.now() / 1000 + 16 },
+  } }));
+  const usage = watch();
+  await tick();
+  await tick(15_000);
+  usage.session.hover();
+  await tick(1_000);
+  assert.equal(usage.data().fiveHour, null);
+  assert.equal(usage.data().weekly?.remaining, 61);
+  assert.equal(fetch.mock.callCount(), 2);
+  pending.resolve(Response.json({ result: { retryAfterSeconds: 120 } }));
+  await tick();
+  await tick(30_000);
+  assert.equal(fetch.mock.callCount(), 2);
 });
 
 test("Codex quota waits for the shared cache to expire when a turn finishes during a slow poll", async t => {
-  const original = providerAuth.getCachedCatalog();
-  t.after(() => providerAuth.setCachedCatalog(original));
-  const provider = "openai-codex";
-  providerAuth.setCachedCatalog({ ...catalog, providers: [{ ...catalog.providers[0], id: provider, authType: "oauth" }] });
-  let now = Date.now(), requests = 0;
-  t.mock.method(Date, "now", () => now);
+  const { tick, watch } = quotaClock(t);
+  const pending = Promise.withResolvers<Response>();
+  let requests = 0;
   t.mock.method(globalThis, "fetch", async (_url: string, init: RequestInit) => {
     const { maxAgeMs } = JSON.parse(String(init.body));
-    if (++requests === 1) return Response.json({ result: { weekly: { remaining: 88 } } });
+    if (++requests === 1) return pending.promise;
     assert.equal(maxAgeMs, 10_000);
     return Response.json({ result: { weekly: { remaining: 75 } } });
   });
-  const read = () => providerAuth.usageRead(provider, 60_000)!;
-  const pending = read();
-  now += 1_000;
-  providerAuth.invalidateUsage(provider);
-  now += 2_000;
-  await pending.result;
-  assert.equal(usageDue(pending, 60_000), now + 10_000);
-  now += 9_999;
-  assert.equal(read(), pending);
-  now++;
-  assert.equal((await read().result)?.weekly?.remaining, 75);
+  const usage = watch();
+  await tick(1_000);
+  usage.finish();
+  await tick(2_000);
+  pending.resolve(Response.json({ result: { weekly: { remaining: 88 } } }));
+  await tick();
+  await tick(9_999);
+  assert.equal(requests, 1);
+  await tick(1);
+  assert.equal(usage.data().weekly?.remaining, 75);
   assert.equal(requests, 2);
 });
 
+for (const source of ["hover", "shared cache", "shared poll"]) test(
+  `Codex quota keeps the post-turn check when an earlier ${source} supplies the next reading`, async t => {
+    const { tick, watch } = quotaClock(t);
+    let requests = 0;
+    const ageMs = source === "shared cache" ? 4_000 : 0;
+    t.mock.method(globalThis, "fetch", async () => {
+      const result = { weekly: { remaining: 90 - ++requests } };
+      if (requests !== 2 || source === "hover") return Response.json({ result });
+      return Response.json({ result: { cached: result, ageMs, durationMs: 4_000 - ageMs } });
+    });
+    const usage = watch();
+    await tick();
+    await tick(15_000);
+    usage.finish();
+    await tick(source === "hover" ? 500 : 2_000);
+    usage.session.hover();
+    await tick();
+    assert.equal(usage.data().weekly?.remaining, 88);
+    await tick(9_999 - ageMs);
+    assert.equal(requests, 2);
+    await tick(1);
+    assert.equal(usage.data().weekly?.remaining, 87);
+    await tick(59_999);
+    assert.equal(requests, 3);
+    await tick(1);
+    assert.equal(requests, 4, "a fresh reading restores the ordinary clock");
+  },
+);
+
 test("Codex quota immediately rechecks a partially reset cache even if it is under 15 seconds old", async t => {
-  const original = providerAuth.getCachedCatalog();
-  t.after(() => providerAuth.setCachedCatalog(original));
-  const provider = "openai-codex";
-  providerAuth.setCachedCatalog({ ...catalog, providers: [{ ...catalog.providers[0], id: provider, authType: "oauth" }] });
+  const { tick, watch } = quotaClock(t);
   const valid = { weekly: { remaining: 80 }, fiveHour: null };
-  t.mock.method(globalThis, "fetch", async (_url: string, init: RequestInit) => Response.json({
+  const fetch = t.mock.method(globalThis, "fetch", async (_url: string, init: RequestInit) => Response.json({
     result: JSON.parse(String(init.body)).cacheFirst
       ? { cached: valid, ageMs: 4_000, revalidate: true } : { retryAfterSeconds: 120 },
   }));
-  const read = () => providerAuth.usageRead(provider, 60_000)!;
-  assert.deepEqual(await read().result, valid);
-  const blocked = read();
-  await assert.rejects(blocked.result, /rate limited/);
-  assert.deepEqual(providerAuth.lastUsage(provider), valid);
-  assert.equal(read(), blocked);
+  const usage = watch();
+  await tick();
+  assert.deepEqual(usage.data(), valid);
+  usage.session.hover();
+  assert.equal(fetch.mock.callCount(), 2);
 });
 
 test("Codex quota backs off failed requests and resets the delay after a good response", async t => {
-  const original = providerAuth.getCachedCatalog();
-  t.after(() => providerAuth.setCachedCatalog(original));
-  const provider = "openai-codex";
-  providerAuth.setCachedCatalog({ ...catalog, providers: [{ ...catalog.providers[0], id: provider, authType: "oauth" }] });
-  let now = Date.now(), offline = true;
-  t.mock.method(Date, "now", () => now);
-  t.mock.method(globalThis, "fetch", async () => offline
+  const { tick, watch } = quotaClock(t);
+  let offline = true;
+  const fetch = t.mock.method(globalThis, "fetch", async () => offline
     ? Response.json({ error: "offline" }, { status: 503 })
     : Response.json({ result: { weekly: { remaining: 80 } } }));
-  const read = () => providerAuth.usageRead(provider)!;
+  const usage = watch();
+  await tick();
   for (const delay of [5, 15, 30, 60, 120, 120]) {
-    const failed = read();
-    await assert.rejects(failed.result);
-    assert.equal(usageDue(failed, 60_000), now + delay * 1000);
-    now += delay * 1000 - 1;
-    assert.equal(read(), failed);
-    now++;
+    const reads = fetch.mock.callCount();
+    assert.equal(usage.session.getSnapshot(), "error");
+    await tick(delay * 1000 - 1);
+    usage.session.hover();
+    assert.equal(fetch.mock.callCount(), reads);
+    await tick(1);
+    assert.equal(fetch.mock.callCount(), reads + 1);
   }
   offline = false;
-  const live = read();
-  await live.result;
-  now += 14_999;
-  assert.equal(read(), live);
-  now++;
+  await tick(120_000);
+  assert.equal(usage.data().weekly?.remaining, 80);
+  const reads = fetch.mock.callCount();
+  await tick(14_999);
+  usage.session.hover();
+  assert.equal(fetch.mock.callCount(), reads);
+  await tick(1);
   offline = true;
-  const hover = read();
-  await assert.rejects(hover.result);
-  assert.equal(hover.retryAt, now + 5_000);
-  assert.equal(hover.lastSuccess?.weekly?.remaining, 80);
+  usage.session.hover();
+  await tick();
+  assert.equal(fetch.mock.callCount(), reads + 1);
+  assert.equal(usage.data().weekly?.remaining, 80);
+  await tick(5_000);
+  assert.equal(fetch.mock.callCount(), reads + 2);
 });
 
 test("Claude quota respects Retry-After even on completion and does not block Codex", async t => {
-  const original = providerAuth.getCachedCatalog();
-  t.after(() => providerAuth.setCachedCatalog(original));
-  providerAuth.setCachedCatalog({ ...catalog, providers: ["anthropic", "openai-codex"].map(id =>
-    ({ ...catalog.providers[0], id, authType: "oauth" })) });
-  let now = Date.now();
-  t.mock.method(Date, "now", () => now);
+  const { watch, tick } = quotaClock(t);
   let reads = 0;
   t.mock.method(globalThis, "fetch", async (_url: string, init: RequestInit) => {
     const { operation } = JSON.parse(String(init.body));
     if (operation === "claude_usage" && ++reads === 1) return Response.json({ result: { retryAfterSeconds: 120 } });
     return Response.json({ result: { weekly: { remaining: 75 }, fiveHour: null } });
   });
-  const first = providerAuth.usageRead("anthropic");
-  assert.ok(first);
-  providerAuth.invalidateUsage("anthropic");
-  assert.equal(providerAuth.usageRead("anthropic"), first, "a turn finishing during a poll must wait for its Retry-After");
-  await assert.rejects(first.result, /rate limited/);
-  now += 65_000;
-  providerAuth.invalidateUsage("anthropic");
-  assert.equal(providerAuth.usageRead("anthropic"), first);
-  assert.equal((await providerAuth.usageRead("openai-codex")?.result)?.weekly?.remaining, 75);
-  now += 56_000;
-  assert.equal((await providerAuth.usageRead("anthropic")?.result)?.weekly?.remaining, 75);
+  const claude = watch("anthropic");
+  claude.finish();
+  await tick();
+  assert.equal(claude.session.getSnapshot(), "error");
+  await tick(65_000);
+  claude.finish();
+  const codex = watch();
+  await tick();
+  assert.equal(codex.data().weekly?.remaining, 75);
+  assert.equal(reads, 1);
+  await tick(55_000);
+  assert.equal(claude.data().weekly?.remaining, 75);
   assert.equal(reads, 2);
 });
 

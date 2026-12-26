@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { formatFileSize, parseMessageAttachmentsAndText } from "../src/utils/attachmentUtils.tsx";
+import { parseMessageAttachmentsAndText } from "../src/utils/messageAttachments.ts";
+import { formatFileSize } from "../src/utils/attachmentUtils.tsx";
 import {
   editedMessageText,
   extractLeadingAttachmentPrefix,

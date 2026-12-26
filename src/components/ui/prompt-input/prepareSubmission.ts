@@ -17,6 +17,40 @@ interface Submission {
   upload: typeof attachmentApi.writeWorkspaceFile;
 }
 
+/** One budget per submission, including retained or recalled images. Only
+ * new uploads may persist originals. Paste-only edits keep previews local. */
+export function imagePreparation(retained: readonly ImageAttachment[], count: number, runId: string | undefined,
+  isCurrent: () => boolean) {
+  let remainingBytes = MAX_TOTAL_INLINE_IMAGE_BASE64_BYTES - retained.reduce((n, image) => n + image.data.length, 0);
+  const tooLarge = () => new Error(t('图片总大小超过单次请求限制，请减少图片数量后重试。'));
+
+  return async (file: File, mime: string, preview: string | null,
+    persist?: () => string | Promise<string | undefined>): Promise<ImageAttachment | undefined> => {
+    if (!isCurrent()) return;
+    if (remainingBytes <= 0) throw tooLarge();
+    const { computePerImageBase64Budget, prepareVisionImageAttachment } = await import('../../../utils/imageCompress');
+    if (!isCurrent()) return;
+    const prepared = await prepareVisionImageAttachment(file, mime, preview, {
+      maxBase64Bytes: computePerImageBase64Budget(remainingBytes, count),
+    });
+    if (!isCurrent()) return;
+    count--;
+    remainingBytes -= prepared.data.length;
+    if (remainingBytes < 0) throw tooLarge();
+    let originalPath: string | undefined;
+    if (persist && prepared.compressed && file.size <= MAX_EXTERNAL_ATTACHMENT_BYTES) {
+      try { originalPath = await persist(); }
+      catch (error) { console.warn('Failed to persist original image for HD preview:', error); }
+      if (!isCurrent()) return;
+    }
+    const image: ImageAttachment = { type: 'image', mimeType: prepared.mimeType,
+      data: prepared.data, name: file.name, ...(originalPath ? { originalPath } : {}) };
+    if (originalPath) indexOriginalImagePath(image, runId);
+    else if (prepared.compressed) rememberSessionOriginalImage(image, file, runId);
+    return image;
+  };
+}
+
 /** Preparation can outlive the selected conversation. Only the originating
  * draft may receive upload receipts; acceptance/removal stays with the caller. */
 export async function prepareSubmission({ attachments, restoredImages, repository, runId, node,
@@ -24,9 +58,8 @@ export async function prepareSubmission({ attachments, restoredImages, repositor
   const structuredImages: ImageAttachment[] = [];
   const externalFiles: File[] = [];
   const fileMentions: string[] = [];
-  let remainingBytes = MAX_TOTAL_INLINE_IMAGE_BASE64_BYTES - restoredImages.reduce((n, image) => n + image.data.length, 0);
-  let remainingImages = attachments.filter(item => visionImageMimeType(item.file)).length;
-  const tooLarge = () => new Error(t('图片总大小超过单次请求限制，请减少图片数量后重试。'));
+  const prepareImage = imagePreparation(restoredImages, attachments.filter(item => visionImageMimeType(item.file)).length,
+    runId, isCurrent);
 
   async function persist(item: ComposerDraftAttachment, target?: string) {
     const { path } = await upload(item.file, repository, { runId, node: target, attachmentId: item.attachmentId });
@@ -48,32 +81,13 @@ export async function prepareSubmission({ attachments, restoredImages, repositor
       fileMentions.push(`@${/[\s"\\]/.test(path) ? JSON.stringify(path) : path}`);
       continue;
     }
-    if (remainingBytes <= 0) throw tooLarge();
-    const { computePerImageBase64Budget, prepareVisionImageAttachment } = await import('../../../utils/imageCompress');
-    if (!isCurrent()) return;
-    const prepared = await prepareVisionImageAttachment(item.file, mime, item.imagePreview, {
-      maxBase64Bytes: computePerImageBase64Budget(remainingBytes, remainingImages),
-    });
-    if (!isCurrent()) return;
-    remainingImages--;
-    remainingBytes -= prepared.data.length;
-    if (remainingBytes < 0) throw tooLarge();
-    let originalPath: string | undefined;
-    if (prepared.compressed) {
-      if (item.file.size <= MAX_EXTERNAL_ATTACHMENT_BYTES) {
-        if (item.uploadedPath && item.uploadedContext?.repository === repository && item.uploadedContext?.runId === runId) {
-          originalPath = item.uploadedPath;
-        } else {
-          try { originalPath = await persist(item); }
-          catch (error) { console.warn('Failed to persist original image for HD preview:', error); }
-          if (!isCurrent()) return;
-        }
+    const image = await prepareImage(item.file, mime, item.imagePreview, () => {
+      if (item.uploadedPath && item.uploadedContext?.repository === repository && item.uploadedContext?.runId === runId) {
+        return item.uploadedPath;
       }
-    }
-    const image: ImageAttachment = { type: 'image', mimeType: prepared.mimeType,
-      data: prepared.data, name: item.file.name, ...(originalPath ? { originalPath } : {}) };
-    if (originalPath) indexOriginalImagePath(image, runId);
-    else if (prepared.compressed) rememberSessionOriginalImage(image, item.file, runId);
+      return persist(item);
+    });
+    if (!image) return;
     structuredImages.push(image);
   }
   return { structuredImages, externalFiles, fileMentions };

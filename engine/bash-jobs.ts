@@ -1,5 +1,4 @@
 // Adapt Pi's command, progress and structured result to a session-owned wait.
-import type { FileHandle } from 'node:fs/promises';
 import { finished } from 'node:stream/promises';
 import { stripVTControlCharacters } from 'node:util';
 import { createBashToolDefinition, createLocalBashOperations, DEFAULT_MAX_BYTES, truncateTail, type AgentToolResult,
@@ -7,7 +6,7 @@ import { createBashToolDefinition, createLocalBashOperations, DEFAULT_MAX_BYTES,
 import { writeChunk, SteerLog } from './bash-capture.ts';
 import type { ForegroundJobs } from './foreground-jobs.ts';
 import { launchDetails, launchText, truncatedMarker } from './job-events.ts';
-import { saveJobLog } from './job-log.ts';
+import { JobLog, saveJobLog } from './job-log.ts';
 import type { Handoff } from './steer-tools.ts';
 import { bashFailure, bashTimeoutStatus, executionFacts, type ExecutionFacts } from './tool-outcome.ts';
 
@@ -16,7 +15,7 @@ type BashStream = (signal: AbortSignal, onData: (chunk: Buffer) => void) => Prom
 // A streamed job reads a tail, not the entire file. It has a truncation
 // flag, not Pi's full TruncationResult (line counts, retained text, etc.).
 export type BashDetails = (BashToolDetails | {
-  fullOutputPath: string;
+  fullOutputPath?: string;
   bashStatus: ExecutionFacts['status'];
   exitCode: number | null;
   truncation: Partial<NonNullable<BashToolDetails['truncation']>> & { truncated: boolean };
@@ -27,6 +26,10 @@ type BashWait = BashLaunch & {
   update?: Update;
   execute(signal: AbortSignal, update: Update, capture: SteerLog): Promise<Result>;
 };
+
+// A result handler can redact output. No unreviewed bytes may reach that
+// job's public log, regardless of how the wait moved to the background.
+const liveOutput = ({ handoff }: BashLaunch) => !handoff || !!handoff.liveBashOutput;
 
 function commandOutput(value: unknown) {
   if (value && typeof value === 'object' && 'output' in value && typeof value.output === 'string') return value.output;
@@ -110,8 +113,9 @@ export async function startBash(jobs: ForegroundJobs,
   { execute, maxBytes, ...call }: BashLaunch & { execute: BashStream; maxBytes: number }) {
   type Capture = Awaited<ReturnType<typeof captureBash>>;
   let capture: Capture | undefined;
+  const logs = new JobLog('bash', liveOutput(call));
   const result = await jobs.run<Capture['result'] | ReturnType<typeof bashReceipt>>({
-    ...call, policy: 'window',
+    ...call, policy: 'window', capture: logs,
     async execute(jobSignal, log) {
       capture = await captureBash(log!, execute, jobSignal, maxBytes);
       return capture.result;
@@ -124,9 +128,18 @@ export async function startBash(jobs: ForegroundJobs,
     },
     failure: message => ({ text: message }),
   });
-  // Inline results bypass the delivery envelope. Decorate them only here.
-  if (capture && result === capture.result && capture.result.details.truncation.truncated) {
-    result.content[0].text = `${capture.label}\n\n${truncatedMarker}${capture.body}\nFull output: ${result.details.fullOutputPath}`;
+  // Inline results bypass the delivery envelope. Verify the closed file
+  // immediately before returning any of its three public references.
+  if (capture && result === capture.result) {
+    const path = logs.publishedPath();
+    if (!path) {
+      delete capture.result.details.fullOutputPath;
+      if (capture.result.structuredContent) delete capture.result.structuredContent.full_output_path;
+    }
+    if (capture.result.details.truncation.truncated) {
+      const location = path ? `Full output: ${path}` : 'Could not save the full output.';
+      result.content[0].text = `${capture.label}\n\n${truncatedMarker}${capture.body}\n${location}`;
+    }
   }
   return result;
 }
@@ -135,7 +148,7 @@ export function runBash(jobs: ForegroundJobs, { execute, update, ...call }: Bash
   // Pi throws on timeout. Its last progress snapshot still has the raw
   // output and the truncation flag, including a line-limited short tail.
   let last: Result | undefined;
-  const capture = new SteerLog(DEFAULT_MAX_BYTES, !call.handoff || !!call.handoff.liveBashOutput);
+  const capture = new SteerLog(DEFAULT_MAX_BYTES, liveOutput(call));
   return jobs.run<AgentToolResult<BashDetails | undefined>>({
     ...call, capture,
     execute(jobSignal) {
@@ -169,8 +182,8 @@ export function runBash(jobs: ForegroundJobs, { execute, update, ...call }: Bash
   });
 }
 
-async function captureBash(log: { file: FileHandle; path: string }, run: BashStream, signal: AbortSignal, maxBytes: number) {
-  const { file, path } = log;
+async function captureBash(log: Awaited<ReturnType<JobLog['open']>>, run: BashStream, signal: AbortSignal, maxBytes: number) {
+  const { file } = log;
   const started = performance.now();
   const stream = file.createWriteStream({ autoClose: false });
   const writer = new AbortController();
@@ -204,12 +217,13 @@ async function captureBash(log: { file: FileHandle; path: string }, run: BashStr
     // Keep transport metadata separate so XML escaping can truncate only
     // the body. Both parts still go through the result filter together.
     const body = output || '(no output)';
+    const path = log.currentPath();
     const result = {
       content: [{ type: 'text' as const, text: label + '\n\n' + body }],
-      details: { fullOutputPath: path, exitCode: exitCode ?? null, bashStatus: status, truncation: { truncated } },
+      details: { ...(path && { fullOutputPath: path }), exitCode: exitCode ?? null, bashStatus: status, truncation: { truncated } },
       isError: status !== 'completed',
       structuredContent: exitCode === undefined ? undefined : {
-        output, truncated, full_output_path: path, exit_code: exitCode,
+        output, truncated, ...(path && { full_output_path: path }), exit_code: exitCode,
         wall_time_seconds: (performance.now() - started) / 1000,
       },
     };

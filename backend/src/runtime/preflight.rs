@@ -30,17 +30,13 @@ fn preflight_generation(state: &Snapshot, dag: bool) -> Option<i64> {
                     EventKind::PlannerTurnProgress { .. } | EventKind::ConversationRenamed { .. }
                 );
             }
-            if invalidates_source_snapshot(&event.kind) {
+            if invalidates_source_snapshot(&event.kind) || event.changes_scheduling(state) {
                 return true;
             }
             matches!(
                 event.kind,
                 EventKind::Created { .. }
                     | EventKind::Approved { .. }
-                    | EventKind::Paused { .. }
-                    | EventKind::StopRequested
-                    | EventKind::WorkspaceDiskPaused { .. }
-                    | EventKind::DispatchPaused { .. }
                     | EventKind::DraftEdited { .. }
                     | EventKind::NodeTaskUpdated { .. }
                     | EventKind::ConversationEdited { .. }

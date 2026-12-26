@@ -1,9 +1,11 @@
+import type { EditSession } from "../../../features/conversation/application/editSession";
+import type { EditMessage, SubmitMessage } from "../../../features/conversation/application/submission";
 import { useCallback, useEffect, useMemo, useRef, useState, type ChangeEvent } from "react";
 import { localizeError, t } from "../../../i18n";
-import type { ChatMessage, Execution, ImageAttachment, Snapshot } from "../../../types";
-import type { PromptBoxSubmitOptions } from "../../ui/chatgpt-prompt-input";
+import type { ChatMessage, Execution, Snapshot } from "../../../types";
 import type { PlannerSteerRow } from "../../../services/plannerSteers";
-import { ComposerDrafts, liveQueue, type ComposerDestination, type QueueOwner, type QueuedMessageAction, type QueuedMessageSelection, type RecalledMessage } from "../../../services/composerDrafts";
+import { liveQueue, type ComposerDestination } from "../../../features/conversation/domain/composerTarget";
+import { ComposerDrafts, type QueueOwner, type QueuedMessageAction, type QueuedMessageSelection, type RecalledMessage } from "../../../services/composerDrafts";
 import type { ConversationTurnShape } from "../../../services/conversationBranch";
 import type { ExecutionEventIndex } from "../../../services/executionIndex";
 import { indexTranscriptSteers, type SteersForExecution } from "../../../features/workbench/selectors/transcriptSteers";
@@ -15,15 +17,18 @@ import {
 } from "../../../lib/pendingSteers";
 import { EditableUserBubble } from "../ChatBubbles";
 
-export interface MessageActions {
-  editingMessage?: ChatMessage | null;
+export interface EditActions {
+  editingMessage?: EditSession | null;
   editPrefillText?: string;
   onEditPrefillTextChange?: (text: string) => void;
   onEditMessage?: (message: ChatMessage) => void;
   onCancelEditMessage?: () => void;
-  onEditMessageSubmit?: (message: ChatMessage, newText: string, selectedVersion?: number, images?: ImageAttachment[]) => boolean | void | Promise<boolean | void>;
+  onEditMessageSubmit?: EditMessage;
   onSwitchMessageVersion?: (message: ChatMessage, targetIndex: number) => void;
-  onSendMessage: (text: string, options?: PromptBoxSubmitOptions) => boolean | void | Promise<boolean>;
+}
+
+export interface MessageActions extends EditActions {
+  onSendMessage: SubmitMessage;
 }
 
 export interface SteerActions {
@@ -42,8 +47,7 @@ interface Options extends MessageActions, SteerActions {
   locked: boolean;
   composerDrafts: ComposerDrafts;
   loadingExecutionIds: ReadonlySet<string>;
-  followSubmittedMessage: () => void;
-  setEditingTaskNode: (id: string) => void;
+  cancelTaskEdit: () => void;
 }
 
 type Windows = Record<string, InlineUserTurnWindow>;
@@ -77,7 +81,7 @@ function useInlineTurns(view: string) {
 
 export function useSteerPresentation({ state, withdrawals, index, turns,
   selected, selectedMerger, destination, pendingPlannerSteers, locked, loadingExecutionIds,
-  composerDrafts, followSubmittedMessage, setEditingTaskNode, editingMessage, editPrefillText, onEditPrefillTextChange,
+  composerDrafts, cancelTaskEdit, editingMessage, editPrefillText, onEditPrefillTextChange,
   onEditMessage, onCancelEditMessage, onEditMessageSubmit, onSwitchMessageVersion, onSendMessage,
   onWithdrawMessages }: Options) {
   const { windows, handleInlineUserTurns } = useInlineTurns(`${state.runId}\u0000${selected}`);
@@ -96,13 +100,6 @@ export function useSteerPresentation({ state, withdrawals, index, turns,
     previousWithdrawals.current = { runId: state.runId, removed };
   }, [state.runId, withdrawals]);
 
-  // Keep the edit handler that owns the cursor at the time of submission.
-  const handleEditInlineSteer = useCallback((executionId: string, node: string, text: string, replacement: string,
-    userTurnOffset?: number, images?: ImageAttachment[], editedImages?: ImageAttachment[]) => {
-    if (locked || readOnly || !onEditMessageSubmit || userTurnOffset === undefined) return false;
-    return onEditMessageSubmit({ id: `execution-user-${executionId}-${userTurnOffset}`, role: "user", text,
-      images, node, runId: state.runId, executionId, userTurnOffset }, replacement, undefined, editedImages);
-  }, [locked, readOnly, onEditMessageSubmit, state.runId]);
   const transcriptFor = useMemo(() => indexTranscriptSteers(index, turns, liveSteers), [index, turns, liveSteers]);
   const steersForExecution: SteersForExecution = (exec, expanded) => transcriptFor(exec, expanded, windows, loadingExecutionIds);
   function steerPresentation(steer: ChatMessage) {
@@ -139,23 +136,23 @@ export function useSteerPresentation({ state, withdrawals, index, turns,
     return <AnimatedUserTurn key={steer.id} id={steer.steerRequestId ? `msg-${steer.steerRequestId}` : steer.id}
       animateAppear={steer.animateAppear} className="chat-message-row user planner-follow-up queued-steer-message">
       <EditableUserBubble text={steer.text.trim()} timestamp={steer.timestamp} images={steer.images} files={steer.files}
-        editing={editingMessage?.id === steer.id} draft={editPrefillText ?? ""} onDraftChange={onEditPrefillTextChange ?? (() => {})}
-        onEdit={onEditMessage && !label && !readOnly && (selectedMerger || !steer.steerRequestId && steer.delivery !== "node_messaged") && !queued
-          ? () => { setEditingTaskNode(""); onEditMessage(steer); } : undefined}
+        editSession={editingMessage} editing={editingMessage?.message.id === steer.id} draft={editPrefillText ?? ""} onDraftChange={onEditPrefillTextChange ?? (() => {})}
+        onEdit={onEditMessageSubmit && onEditMessage && !label && !readOnly && (selectedMerger || !steer.steerRequestId && steer.delivery !== "node_messaged") && !queued
+          ? () => { cancelTaskEdit(); onEditMessage(steer); } : undefined}
         deliveryLabel={status === "accepted" ? label : undefined}
         queued={queued}
         onQueueAction={target && queueAction ? action => queueAction({ id: target, action }) : undefined}
         onCancel={() => onCancelEditMessage?.()}
-        onSend={(value, images) => onEditMessageSubmit ? onEditMessageSubmit(steer, value, undefined, images) : onSendMessage(value)}
+        onSend={(value, edit) => onEditMessageSubmit ? onEditMessageSubmit(steer, value, edit) : false}
         disabled={locked} versions={steer.versions} currentVersionIndex={steer.currentVersionIndex}
         onSwitchVersion={idx => onSwitchMessageVersion?.(steer, idx)} />
       {label && status !== "accepted" && <div className="planner-steer-state">{label}</div>}
     </AnimatedUserTurn>;
   }
-  const handleSendMessageWithScroll = useCallback(async (val: string, options: PromptBoxSubmitOptions) => {
-    const { requestId, destination } = options;
+  const submitComposerMessage = useCallback<SubmitMessage>(async (val, options) => {
+    const { requestId, cursor } = options;
+    const destination = cursor?.destination;
     if (!requestId || !destination) return false;
-    followSubmittedMessage();
     const text = val.trim();
     let marker: LiveSteerMarker | undefined;
     if (destination.kind === "steer" && (text || options.images?.length)) {
@@ -177,13 +174,13 @@ export function useSteerPresentation({ state, withdrawals, index, turns,
     } finally {
       if (!accepted && marker) setLiveSteers(previous => previous.filter(item => item !== marker));
     }
-  }, [onSendMessage, followSubmittedMessage, state.executions, state.mergers, windows, liveSteers]);
+  }, [onSendMessage, state.executions, state.mergers, windows, liveSteers]);
   return {
     onPlannerQueueAction: owner?.planningId && queueAction ? (id: string, action: QueuedMessageAction) => queueAction({ id, action }) : undefined,
     conversation: {
-      handleInlineUserTurns, handleEditInlineSteer, canEditInlineSteer: !!onEditMessageSubmit && !readOnly,
+      handleInlineUserTurns,
       steersForExecution, renderSteerBubble,
-      composerDrafts, composerDraftKey, destination, handleSendMessageWithScroll,
+      composerDrafts, composerDraftKey, destination, submitComposerMessage,
       handleComposerChange(event: ChangeEvent<HTMLTextAreaElement>) {
         const text = event.target.value;
         if (text) composerDrafts.set(composerDraftKey, text);

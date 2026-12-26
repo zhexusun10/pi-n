@@ -1,4 +1,4 @@
-import React, { useRef, useState, useEffect, useLayoutEffect, useCallback } from "react";
+import React, { useRef, useMemo, useState, useEffect, useLayoutEffect, useCallback } from "react";
 import { useStableCallback } from "../../../hooks/useStableCallback";
 import type { Snapshot, PlanRouteType, Execution, ChatMessage } from "../../../types";
 import { captureViewScrollState, resolveViewScroll, CONVERSATION_BOTTOM_THRESHOLD, distanceFromBottom as remainingScroll, type ViewScrollState } from "../../../services/conversationScroll";
@@ -9,12 +9,13 @@ import {
 import { getConversationViewport } from "../../AnimatedDisclosure";
 import { setCollapseCards } from "../../../services/displayPreferences";
 import {
-  COMPOSER_HEIGHT_SYNC_EVENT, HISTORY_PREPEND_EVENT, TRANSCRIPT_CONTENT_GROWTH_EVENT,
+  COMPOSER_HEIGHT_SYNC_EVENT, FOLLOW_LATEST_EVENT, HISTORY_PREPEND_EVENT, TRANSCRIPT_CONTENT_GROWTH_EVENT,
   TRANSCRIPT_FINAL_OUTPUT_EVENT, TRANSCRIPT_READING_TARGET_EVENT, TRANSCRIPT_SCROLL_ADJUSTED_EVENT, isNestedScrollGesture,
-  isScrollbarPointer, observeScrollGestures, scrollKeyDirection, transcriptReadingTarget,
+  isScrollbarPointer, observeScrollGestures, transcriptScrollKey, transcriptReadingTarget,
 } from "../../../services/transcriptScroll";
 import { TRANSCRIPT_REVEAL_FALLBACK_MS } from "../../../services/transcriptPaging";
 import { MESSAGE_FADE_MS } from "../../../services/messageAnimations";
+import { ConversationScrollLifecycle, ScrollOperation } from "../../../services/scrollLifecycle";
 import { smoothScrollToLatest } from "../../../services/smoothConversationScroll";
 import type { PlannerStreamState } from "../../../services/plannerStream";
 import { waitForTranscriptImages } from "./pendingTranscriptImages";
@@ -93,17 +94,15 @@ export function useConversationViewport({
   const { reduceMotion } = layout;
   const chatScrollRef = useRef<HTMLDivElement>(null);
   const failureNoticeRef = useRef<HTMLDivElement>(null);
-  const expandedCardObserverRef = useRef<ResizeObserver | null>(null);
-  const expandedCardTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const workspaceDetailsTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const scrollLifecycle = useMemo(() => new ConversationScrollLifecycle(), [conversationViewKey]);
+  const revealRef = useRef<ScrollOperation | null>(null);
   const isUserScrolledUpRef = useRef(false);
   // Distinguish a real reader gesture from a layout-induced scroll-up. Only a
   // gesture should prevent later final output from reclaiming the bottom.
   const userScrolledAwayRef = useRef(false);
+  const historyReadingRef = useRef(false);
   const shouldFollowOutput = useStableCallback(() => !isUnrunNode && !isUserScrolledUpRef.current);
   const lastScrollTopRef = useRef(0);
-  const executionSwapScrollRef = useRef<{ execId?: string; pending: number | null }>({ pending: null });
-  const editFollowRequestRef = useRef(0);
   const prevScrollHeightRef = useRef(0);
   // A pane resize changes how much of the newest output is visible without
   // changing scrollHeight. Followers must re-pin the bottom instead of leaving
@@ -111,14 +110,15 @@ export function useConversationViewport({
   const prevViewportRef = useRef<{ width: number; height: number } | null>(null);
   const lastChatViewportRef = useRef<{ width: number; height: number } | null>(null);
   const prevViewKeyRef = useRef("");
-  const suppressAutoScrollRef = useRef(false);
-  const resetChatScrollFrameRef = useRef<number | null>(null);
-  const revealChatFrameRef = useRef<number | null>(null);
-  const revealImagesCleanupRef = useRef<(() => void) | null>(null);
-  const revealingGenerationRef = useRef(-1);
+  const initialPositionRef = useRef<ScrollOperation | null>(null);
   const contentGrowthFrameRef = useRef<number | null>(null);
-  const [readyConversationKey, setReadyConversationKey] = useState("");
-  const isConversationReady = readyConversationKey === conversationViewKey;
+  const [readyConversation, setReadyConversation] = useState<ConversationScrollLifecycle | null>(null);
+  const isConversationReady = readyConversation === scrollLifecycle;
+  useLayoutEffect(() => () => {
+    scrollLifecycle.dispose();
+    revealRef.current?.end("dispose");
+    initialPositionRef.current?.end("dispose");
+  }, [scrollLifecycle]);
   const livePlanningRunRef = useRef<{ key: string; active: boolean }>({ key: currentRunKey, active: isPlanning });
   if (livePlanningRunRef.current.key !== currentRunKey) {
     livePlanningRunRef.current = { key: currentRunKey, active: isPlanning };
@@ -136,12 +136,14 @@ export function useConversationViewport({
   };
   const activeConversationViewRef = useRef(conversationViewKey);
   const conversationGenerationRef = useRef(0);
-  const isScrollingToBottomRef = useRef(false);
-  const latestScrollRef = useRef<(() => void) | null>(null);
   const setUserScrolledUp = useStableCallback((scrolledUp: boolean) => {
     isUserScrolledUpRef.current = scrolledUp;
-    if (!scrolledUp) userScrolledAwayRef.current = false;
     const el = chatScrollRef.current;
+    if (!scrolledUp) {
+      userScrolledAwayRef.current = false;
+      historyReadingRef.current = false;
+      if (el) delete el.dataset.transcriptHistoryReading;
+    }
     if (!el) return;
     // Drive the virtualizer's bottom pin imperatively as well: follow state can
     // change from a scroll event without a React render, and a measured row in
@@ -154,16 +156,7 @@ export function useConversationViewport({
     if (scrolledUp || (!isPreparingConversationRef.current && !initialFillPending)) delete el.dataset.transcriptPreparing;
     else el.dataset.transcriptPreparing = "true";
   });
-  const stopLatestScroll = useCallback(() => {
-    if (latestScrollRef.current) {
-      latestScrollRef.current();
-      latestScrollRef.current = null;
-      setUserScrolledUp(true);
-    }
-    isScrollingToBottomRef.current = false;
-  }, [setUserScrolledUp]);
   const userGestureUpRef = useRef(false);
-  const historyReadingRef = useRef(false);
   const focusScrollPendingRef = useRef(false);
   // A held pointer (text selection, autoscroll, scrollbar drag) owns the scroll
   // position; only layout without any held pointer may reclaim the bottom.
@@ -182,7 +175,7 @@ export function useConversationViewport({
   const recoverOnContentFrameRef = useRef(false);
   const pinContentBottom = useStableCallback((recoverLayoutScroll = false) => {
     const el = chatScrollRef.current;
-    if (!el || suppressAutoScrollRef.current || latestScrollRef.current) return;
+    if (!el || scrollLifecycle.suppressed) return;
     if (recoverLayoutScroll) resumeFollowingAfterLayoutScroll();
     if (!shouldFollowOutput()) return;
     const height = el.scrollHeight;
@@ -264,37 +257,20 @@ export function useConversationViewport({
     previousNodeViewRef.current = Boolean(selected);
     activeConversationViewRef.current = conversationViewKey;
     conversationGenerationRef.current += 1;
-    editFollowRequestRef.current += 1;
-    executionSwapScrollRef.current = { pending: null };
-    if (revealChatFrameRef.current !== null) {
-      cancelAnimationFrame(revealChatFrameRef.current);
-      revealChatFrameRef.current = null;
-    }
-    revealImagesCleanupRef.current?.();
-    revealImagesCleanupRef.current = null;
-    revealingGenerationRef.current = -1;
-    expandedCardObserverRef.current?.disconnect();
-    expandedCardObserverRef.current = null;
-    if (expandedCardTimerRef.current !== null) {
-      clearTimeout(expandedCardTimerRef.current);
-      expandedCardTimerRef.current = null;
-    }
-    if (workspaceDetailsTimerRef.current !== null) {
-      clearTimeout(workspaceDetailsTimerRef.current);
-      workspaceDetailsTimerRef.current = null;
-    }
+    prevViewportRef.current = null;
+    lastChatViewportRef.current = null;
+    userGestureUpRef.current = false;
     const saved = conversationScrollStateRef.current.get(conversationViewKey);
     isUserScrolledUpRef.current = saved?.isUserScrolledUp ?? false;
     userScrolledAwayRef.current = saved?.isUserScrolledUp ?? false;
     historyReadingRef.current = false;
     if (chatScrollRef.current) delete chatScrollRef.current.dataset.transcriptHistoryReading;
-    suppressAutoScrollRef.current = false;
     isPreparingConversationRef.current = true;
   }
 
   const handleChatScroll = useCallback(() => {
     if (!chatScrollRef.current) return;
-    if (suppressAutoScrollRef.current || isPreparingConversationRef.current) return;
+    if (scrollLifecycle.suppressed || isPreparingConversationRef.current) return;
     const { scrollTop, scrollHeight, clientHeight } = chatScrollRef.current;
     const distanceFromBottom = scrollHeight - scrollTop - clientHeight;
     const showLatest = !isUnrunNode && distanceFromBottom > clientHeight / 2;
@@ -310,7 +286,6 @@ export function useConversationViewport({
     lastScrollTopRef.current = scrollTop;
 
     const isScrollingUp = scrollTop < prevScrollTop - 1;
-    if (latestScrollRef.current) { setScrollBottomVisible(false); return; }
     if (historyReadingRef.current) {
       setScrollBottomVisible(showLatest);
       return;
@@ -339,7 +314,6 @@ export function useConversationViewport({
 
     // When near bottom, definitely lock to bottom state (prevent elastic bounce from locking scrolled-up)
     if (distanceFromBottom <= CONVERSATION_BOTTOM_THRESHOLD && !userGestureUpRef.current) {
-      isScrollingToBottomRef.current = false;
       setUserScrolledUp(false);
       setScrollBottomVisible(false);
       return;
@@ -349,15 +323,7 @@ export function useConversationViewport({
         prevScrollTop >= 0 && scrollTop > 0.5 && scrollTop > prevScrollTop + 0.5) {
       userGestureUpRef.current = false;
       setUserScrolledUp(false);
-      isScrollingToBottomRef.current = false;
       setScrollBottomVisible(false);
-      return;
-    }
-
-    if (isScrollingToBottomRef.current) {
-      // While programmatically scrolling to bottom, keep following down until
-      // reaching the bottom threshold. Do not allow sub-pixel offset jitter or
-      // intermediate row height shifts to abort the scroll down.
       return;
     }
 
@@ -385,31 +351,39 @@ export function useConversationViewport({
     // A resize or a newly mounted transcript can change the distance without
     // any user scroll. Do not mistake that for an intentional scroll-up.
     setScrollBottomVisible(isUserScrolledUpRef.current && showLatest);
-  }, [isUnrunNode, setScrollBottomVisible, setUserScrolledUp]);
+  }, [isUnrunNode, scrollLifecycle, setScrollBottomVisible, setUserScrolledUp]);
 
-  const scrollToBottom = useCallback(() => {
-    stopLatestScroll();
-    // Explicit Latest takes over from any card reveal/collapse still in flight.
-    expandedCardObserverRef.current?.disconnect();
-    expandedCardObserverRef.current = null;
-    if (expandedCardTimerRef.current !== null) clearTimeout(expandedCardTimerRef.current);
-    expandedCardTimerRef.current = null;
-    suppressAutoScrollRef.current = false;
-    historyReadingRef.current = false;
-    if (chatScrollRef.current) delete chatScrollRef.current.dataset.transcriptHistoryReading;
+  // Invalidate queued history/row anchors before any new follow writes to
+  // scrollTop. Smooth Latest announces its own start and finish.
+  const resumeFollow = useCallback((smooth = false) => {
+    scrollLifecycle.follow();
+    conversationScrollStateRef.current.delete(conversationViewKey);
+    const el = chatScrollRef.current;
     setUserScrolledUp(false);
     userGestureUpRef.current = false;
-    isScrollingToBottomRef.current = true;
     setScrollBottomVisible(false);
+    if (!smooth) el?.dispatchEvent(new Event(FOLLOW_LATEST_EVENT));
+  }, [conversationViewKey, scrollLifecycle, setScrollBottomVisible, setUserScrolledUp]);
+
+  const scrollToBottom = useCallback(() => {
     const el = chatScrollRef.current;
     if (!el) return;
-    latestScrollRef.current = smoothScrollToLatest(el, () => {
-      latestScrollRef.current = null;
-      isScrollingToBottomRef.current = false;
+    resumeFollow(true);
+    const operation = scrollLifecycle.begin("latest");
+    const stop = smoothScrollToLatest(el, operation.guard(() => {
+      operation.end();
       lastScrollTopRef.current = el.scrollTop;
       setScrollBottomVisible(false);
+    }));
+    operation.onEnd(reason => {
+      stop();
+      if (reason === "reader") {
+        userScrolledAwayRef.current = true;
+        userGestureUpRef.current = true;
+        setUserScrolledUp(true);
+      }
     });
-  }, [stopLatestScroll, setScrollBottomVisible, setUserScrolledUp]);
+  }, [resumeFollow, scrollLifecycle, setScrollBottomVisible, setUserScrolledUp]);
 
   // The failure notice and the reinstated result cards are siblings of the
   // transcript, so mounting them changes the scroller's content without
@@ -424,7 +398,7 @@ export function useConversationViewport({
     let frame = requestAnimationFrame(() => {
       frame = requestAnimationFrame(() => {
         const notice = failureNoticeRef.current;
-        if (!notice || !shouldFollowOutput()) return;
+        if (!notice || scrollLifecycle.suppressed || !shouldFollowOutput()) return;
         const pane = el.getBoundingClientRect();
         const noticeBox = notice.getBoundingClientRect();
         if (noticeBox.top >= pane.top && noticeBox.bottom <= pane.bottom) return;
@@ -436,55 +410,24 @@ export function useConversationViewport({
       });
     });
     return () => cancelAnimationFrame(frame);
-  }, [failureNoticeKey, hidePlannerResultCards, shouldFollowOutput]);
+  }, [failureNoticeKey, hidePlannerResultCards, scrollLifecycle, shouldFollowOutput]);
 
-  const followSubmittedMessage = useCallback(() => {
-    stopLatestScroll();
-    historyReadingRef.current = false;
-    if (chatScrollRef.current) delete chatScrollRef.current.dataset.transcriptHistoryReading;
-    setUserScrolledUp(false);
-    userScrolledAwayRef.current = false;
-    userGestureUpRef.current = false;
-    isScrollingToBottomRef.current = true;
-    setScrollBottomVisible(false);
-  }, [stopLatestScroll, setScrollBottomVisible, setUserScrolledUp]);
+  // Capture before uploads or image conversion. Reader gestures and navigation
+  // revoke only the pending follow, never the underlying submission.
+  const prepareSubmissionFollow = useCallback(() => scrollLifecycle.prepareSubmissionFollow(() => {
+    if (!chatScrollRef.current) return;
+    resumeFollow();
+    pinContentBottom();
+  }), [scrollLifecycle, resumeFollow, pinContentBottom]);
 
-  // Keep the preview in place until the edit is accepted. Then follow the
-  // in-flow session bar (including Working and the composer inset) just like
-  // a new send, unless the reader has since moved or switched conversations.
-  const prepareEditFollow = useCallback(() => {
-    const request = ++editFollowRequestRef.current;
-    return () => {
-      if (request !== editFollowRequestRef.current || !chatScrollRef.current) return;
-      executionSwapScrollRef.current.pending = null;
-      conversationScrollStateRef.current.delete(conversationViewKey);
-      followSubmittedMessage();
-      pinContentBottom();
-    };
-  }, [conversationViewKey, followSubmittedMessage, pinContentBottom]);
-
-  // Listen to wheel and touch gestures on chat scroll container to immediately lock auto-scroll upon upward scrolling
-  useEffect(() => {
+  useLayoutEffect(() => {
     const el = chatScrollRef.current;
     if (!el) return;
 
-    const stopLatestForReader = () => {
-      const interrupted = latestScrollRef.current !== null;
-      stopLatestScroll();
-      if (interrupted) {
-        userScrolledAwayRef.current = true;
-        userGestureUpRef.current = true;
-      }
-    };
     // An upward input on an empty/short conversation cannot move the reader
     // away. Do not let it disable following before the first output arrives.
     const applyReaderIntent = (direction: number) => {
-      stopLatestForReader();
-      // A real reader gesture takes over from any pending edit-swap restore.
-      if (direction) {
-        editFollowRequestRef.current += 1;
-        executionSwapScrollRef.current.pending = null;
-      }
+      if (direction || scrollLifecycle.owner === "latest") scrollLifecycle.readerIntent();
       if (direction < 0 && (el.scrollTop > 1 || remainingScroll(el) > CONVERSATION_BOTTOM_THRESHOLD)) {
         userScrolledAwayRef.current = true;
         userGestureUpRef.current = true;
@@ -495,7 +438,7 @@ export function useConversationViewport({
         if (remainingScroll(el) <= 2) {
           userGestureUpRef.current = false;
           setUserScrolledUp(false);
-        } else if (suppressAutoScrollRef.current) {
+        } else if (scrollLifecycle.suppressed) {
           // The transition owns scrollTop until handoff. Its final position
           // becomes the new baseline, so the scroll handler won't see this
           // downward movement. Let it check the bottom again on release.
@@ -513,12 +456,11 @@ export function useConversationViewport({
     });
 
     const onHistoryPrepend = () => {
-      stopLatestScroll();
+      if (scrollLifecycle.owner === "latest") scrollLifecycle.readerIntent();
       historyReadingRef.current = true;
       userScrolledAwayRef.current = true;
       userGestureUpRef.current = true;
       setUserScrolledUp(true);
-      isScrollingToBottomRef.current = false;
     };
     const onContentGrowth = (event: Event) => {
       pinContentBottom();
@@ -541,11 +483,7 @@ export function useConversationViewport({
       }
     };
     const onKeyDown = (event: KeyboardEvent) => {
-      const target = event.target as HTMLElement;
-      if (target.closest("input, textarea, [contenteditable=true]") ||
-          (event.key === " " && target.closest("button, [role=button]"))) return;
-      if (isNestedScrollGesture(event, el)) return;
-      const direction = scrollKeyDirection(event);
+      const direction = transcriptScrollKey(event, el);
       if (direction) applyReaderIntent(direction);
     };
     // Selection and Tab navigation can start on the newest line, without
@@ -578,7 +516,7 @@ export function useConversationViewport({
       // A scroll that put this control or selection in view can still have a
       // queued event. Only movement after this point can resume following.
       lastScrollTopRef.current = el.scrollTop;
-      stopLatestForReader();
+      if (!target.matches(".chat-message-row textarea")) scrollLifecycle.readerIntent();
       userScrolledAwayRef.current = true;
       userGestureUpRef.current = true;
       setUserScrolledUp(true);
@@ -598,7 +536,7 @@ export function useConversationViewport({
         // Tab returned to the footer. Check for Latest at its settled position.
         userGestureUpRef.current = false;
       }
-      if (latestScrollRef.current) stopLatestForReader();
+      if (scrollLifecycle.owner === "latest") scrollLifecycle.readerIntent();
       const distance = remainingScroll(el);
       // Browsers can scroll the focused element into view before focusin and
       // dispatch the outer scroll event afterwards. That is reader navigation,
@@ -606,7 +544,6 @@ export function useConversationViewport({
       if (el.scrollTop < lastScrollTopRef.current - 1 && distance > CONVERSATION_BOTTOM_THRESHOLD) {
         userScrolledAwayRef.current = true;
         userGestureUpRef.current = true;
-        isScrollingToBottomRef.current = false;
         setUserScrolledUp(true);
       } else if (target.getBoundingClientRect().top < el.getBoundingClientRect().top) {
         // Some browsers scroll after focusin. Lock only if a scroll actually
@@ -620,8 +557,7 @@ export function useConversationViewport({
       }
     };
     const onPointerDown = (event: PointerEvent) => {
-      editFollowRequestRef.current += 1;
-      stopLatestForReader();
+      scrollLifecycle.readerIntent(true);
       pointerHeldRef.current = true;
       if (isNestedScrollGesture(event, el) || scrollbarGestureRef.current) return;
       if (isScrollbarPointer(el, event)) {
@@ -649,8 +585,6 @@ export function useConversationViewport({
       const movedUp = gesture.movedUp || (!clampedAtBottom && el.scrollTop < gesture.startTop - 1);
       const reachedBottom = el.scrollTop > gesture.startTop + 1 && distance <= CONVERSATION_BOTTOM_THRESHOLD;
       if ((gesture.wasFollowing && !movedUp) || reachedBottom) {
-        historyReadingRef.current = false;
-        delete el.dataset.transcriptHistoryReading;
         userGestureUpRef.current = false;
         setUserScrolledUp(false);
         if (gesture.wasFollowing) pinContentBottom();
@@ -696,12 +630,12 @@ export function useConversationViewport({
       }
       recoverOnContentFrameRef.current = false;
     };
-  }, [conversationViewKey, pinContentBottom, resumeFollowingAfterLayoutScroll, scheduleContentPin, stopLatestScroll, setUserScrolledUp, shouldFollowOutput]);
+  }, [conversationViewKey, pinContentBottom, resumeFollowingAfterLayoutScroll, scheduleContentPin, scrollLifecycle, setUserScrolledUp, shouldFollowOutput]);
 
   const { collapsedAttemptIds, openedAttemptIds, handleExpandableContentChange, handleToggleAttempt, isAttemptExpanded } = useRecordExpansion({
     selected, runId: state.runId, handleChatScroll, setUserScrolledUp,
-    shouldFollowOutput, chatScrollRef, suppressAutoScrollRef, expandedCardTimerRef, expandedCardObserverRef,
-    conversationGenerationRef, userScrolledAwayRef, userGestureUpRef, lastScrollTopRef, prevScrollHeightRef,
+    shouldFollowOutput, chatScrollRef, scrollLifecycle, resumeFollow,
+    userScrolledAwayRef, userGestureUpRef, lastScrollTopRef, prevScrollHeightRef,
   });
 
   useLayoutEffect(() => {
@@ -709,7 +643,8 @@ export function useConversationViewport({
     const composer = view?.querySelector<HTMLElement>(".pane-bottom-chat");
     if (!view || !composer) return;
     let wasExpanded = false;
-    const update = () => {
+    const operation = new ScrollOperation();
+    const update = operation.guard(() => {
       const box = composer.querySelector<HTMLElement>(".prompt-box-container");
       const isExpanded = Boolean(box?.classList.contains("expanded"));
       const isResizing = Boolean(box?.hasAttribute("data-resizing"));
@@ -734,77 +669,37 @@ export function useConversationViewport({
       // The composer is overlaid; changing its height changes the scroll area's
       // bottom padding without resizing the observed transcript content.
       const scroll = chatScrollRef.current;
-      if (scroll && !suppressAutoScrollRef.current && !latestScrollRef.current &&
-          (shouldFollowOutput() || isScrollingToBottomRef.current)) {
+      if (scroll && !scrollLifecycle.suppressed && shouldFollowOutput()) {
         scroll.scrollTop = scroll.scrollHeight;
         lastScrollTopRef.current = scroll.scrollTop;
         prevScrollHeightRef.current = scroll.scrollHeight;
         setScrollBottomVisible(false);
       }
-    };
+    });
     update();
-    const observer = new ResizeObserver(update);
-    observer.observe(composer);
+    operation.observeResize(update, composer);
     view.addEventListener(COMPOSER_HEIGHT_SYNC_EVENT, update);
     return () => {
       view.removeEventListener(COMPOSER_HEIGHT_SYNC_EVENT, update);
-      observer.disconnect();
+      operation.end("dispose");
     };
-  }, [conversationViewKey, setScrollBottomVisible, shouldFollowOutput]);
+  }, [scrollLifecycle, setScrollBottomVisible, shouldFollowOutput]);
 
-  useEffect(() => () => {
-    expandedCardObserverRef.current?.disconnect();
-    if (expandedCardTimerRef.current !== null) clearTimeout(expandedCardTimerRef.current);
-    if (workspaceDetailsTimerRef.current !== null) clearTimeout(workspaceDetailsTimerRef.current);
-    stopLatestScroll();
-    if (resetChatScrollFrameRef.current !== null) {
-      cancelAnimationFrame(resetChatScrollFrameRef.current);
-      resetChatScrollFrameRef.current = null;
-    }
-    if (revealChatFrameRef.current !== null) {
-      cancelAnimationFrame(revealChatFrameRef.current);
-      revealChatFrameRef.current = null;
-    }
-    revealImagesCleanupRef.current?.();
-    revealImagesCleanupRef.current = null;
-    revealingGenerationRef.current = -1;
+  const recordPosition = useCallback((scroll: HTMLElement) => {
+    lastScrollTopRef.current = scroll.scrollTop;
+    prevScrollHeightRef.current = scroll.scrollHeight;
   }, []);
 
-  const handleWorkspaceDetailsBeforeToggle = useCallback(() => {
-    suppressAutoScrollRef.current = true;
-    if (chatScrollRef.current) {
-      prevScrollHeightRef.current = chatScrollRef.current.scrollHeight;
-      lastScrollTopRef.current = chatScrollRef.current.scrollTop;
-    }
-    if (workspaceDetailsTimerRef.current !== null) {
-      clearTimeout(workspaceDetailsTimerRef.current);
-    }
-    // Safety fallback in case animation is somehow abruptly interrupted
-    const generation = conversationGenerationRef.current;
-    workspaceDetailsTimerRef.current = setTimeout(() => {
-      workspaceDetailsTimerRef.current = null;
-      if (conversationGenerationRef.current !== generation) return;
-      suppressAutoScrollRef.current = false;
-      if (chatScrollRef.current) {
-        prevScrollHeightRef.current = chatScrollRef.current.scrollHeight;
-        lastScrollTopRef.current = chatScrollRef.current.scrollTop;
-      }
+  const beginWorkspaceDetailsScroll = useCallback((suppress: boolean) => {
+    const operation = scrollLifecycle.begin("details", suppress);
+    if (chatScrollRef.current) recordPosition(chatScrollRef.current);
+    operation.onEnd(reason => {
+      if (reason !== "settled" || !chatScrollRef.current) return;
+      recordPosition(chatScrollRef.current);
       handleChatScroll();
-    }, 450);
-  }, [handleChatScroll]);
-
-  const handleWorkspaceDetailsAfterToggle = useCallback(() => {
-    if (workspaceDetailsTimerRef.current !== null) {
-      clearTimeout(workspaceDetailsTimerRef.current);
-      workspaceDetailsTimerRef.current = null;
-    }
-    suppressAutoScrollRef.current = false;
-    if (chatScrollRef.current) {
-      prevScrollHeightRef.current = chatScrollRef.current.scrollHeight;
-      lastScrollTopRef.current = chatScrollRef.current.scrollTop;
-    }
-    handleChatScroll();
-  }, [handleChatScroll]);
+    });
+    return operation;
+  }, [scrollLifecycle, recordPosition, handleChatScroll]);
 
   // Ensure scroll button visibility is evaluated immediately on render and on size changes
   useLayoutEffect(() => {
@@ -813,9 +708,9 @@ export function useConversationViewport({
 
     handleChatScroll(); // initial check
 
-    const observer = new ResizeObserver(() => {
-      const el = chatScrollRef.current;
-      if (!el) return;
+    const operation = new ScrollOperation();
+    const observer = operation.observeResize(() => {
+      if (el !== chatScrollRef.current) return;
 
       const currentScrollHeight = el.scrollHeight;
       const viewport = { width: el.clientWidth, height: el.clientHeight };
@@ -828,17 +723,15 @@ export function useConversationViewport({
         currentScrollHeight < prevScrollHeightRef.current - 2;
       prevScrollHeightRef.current = currentScrollHeight;
 
-      if (suppressAutoScrollRef.current) return;
+      if (scrollLifecycle.suppressed) return;
 
       // An edit/retry swapped the execution and the outgoing transcript's
       // unmount clamped scrollTop while the replacement was still loading.
       // Once the replacement has grown back enough to hold the reader's old
       // offset, restore it instead of leaving the conversation parked lower.
-      const swap = executionSwapScrollRef.current;
-      if (swap.pending !== null && isUserScrolledUpRef.current &&
-          currentScrollHeight >= swap.pending + el.clientHeight) {
-        el.scrollTop = swap.pending;
-        swap.pending = null;
+      const offset = isUserScrolledUpRef.current ? scrollLifecycle.takeExecutionOffset(el) : null;
+      if (offset !== null) {
+        el.scrollTop = offset;
         lastScrollTopRef.current = el.scrollTop;
         prevScrollHeightRef.current = currentScrollHeight;
         el.dispatchEvent(new Event(TRANSCRIPT_SCROLL_ADJUSTED_EVENT));
@@ -852,11 +745,10 @@ export function useConversationViewport({
       // resize re-wraps rows without changing scrollHeight, so a follower must
       // be re-pinned here as well; otherwise a tall streaming card can remain
       // anchored at its title after the conversation pane changes size.
-      if ((heightGrew || heightShrankWhilePreparing || viewportResized) && !latestScrollRef.current &&
-          (shouldFollowOutput() || isScrollingToBottomRef.current)) {
+      if ((heightGrew || heightShrankWhilePreparing || viewportResized) && shouldFollowOutput()) {
         el.scrollTop = currentScrollHeight;
         lastScrollTopRef.current = el.scrollTop;
-      } else if (!isUserScrolledUpRef.current && !latestScrollRef.current) {
+      } else if (!isUserScrolledUpRef.current) {
         lastScrollTopRef.current = el.scrollTop;
       }
       handleChatScroll();
@@ -879,23 +771,24 @@ export function useConversationViewport({
     };
     observer.observe(el);
     syncChildren();
-    const childObserver = new MutationObserver(syncChildren);
+    const childObserver = new MutationObserver(operation.guard(syncChildren));
     childObserver.observe(el, { childList: true });
 
     return () => {
       childObserver.disconnect();
-      observer.disconnect();
+      operation.end("dispose");
     };
-  }, [handleChatScroll, conversationViewKey, shouldFollowOutput]);
+  }, [handleChatScroll, scrollLifecycle, shouldFollowOutput]);
 
   // Auto-scroll to bottom when new messages or streaming content arrives
   useLayoutEffect(() => {
-    if (!latestScrollRef.current && shouldFollowOutput() && !suppressAutoScrollRef.current && chatScrollRef.current) {
+    if (shouldFollowOutput() && !scrollLifecycle.suppressed && chatScrollRef.current) {
       chatScrollRef.current.scrollTop = chatScrollRef.current.scrollHeight;
       lastScrollTopRef.current = chatScrollRef.current.scrollTop;
     }
   }, [
     effectiveMessages,
+    scrollLifecycle,
     plannerStream.plannerText,
     plannerStream.items,
     plannerStream.plannerThinking,
@@ -912,19 +805,15 @@ export function useConversationViewport({
   ]);
 
   const isFollowingLayout = useStableCallback(() => shouldFollowOutput() && !userScrolledAwayRef.current && !historyReadingRef.current);
-  const recordPosition = useCallback((scroll: HTMLElement) => {
-    lastScrollTopRef.current = scroll.scrollTop;
-    prevScrollHeightRef.current = scroll.scrollHeight;
-  }, []);
   const { conversationPaneRef, captureInstantPaneAnchor } = useConversationPaneReflow({
-    ...layout, conversationViewKey, chatScrollRef, isFollowingLayout, recordPosition,
+    ...layout, conversationViewKey, scrollLifecycle, chatScrollRef, isFollowingLayout, recordPosition,
   });
 
   const prevMsgCountRef = useRef(effectiveMessages.length);
   useEffect(() => {
     if (effectiveMessages.length > prevMsgCountRef.current) {
       prevMsgCountRef.current = effectiveMessages.length;
-      if (!latestScrollRef.current && !suppressAutoScrollRef.current && shouldFollowOutput() && chatScrollRef.current) {
+      if (!scrollLifecycle.suppressed && shouldFollowOutput() && chatScrollRef.current) {
         chatScrollRef.current.scrollTop = chatScrollRef.current.scrollHeight;
         lastScrollTopRef.current = chatScrollRef.current.scrollTop;
         prevScrollHeightRef.current = chatScrollRef.current.scrollHeight;
@@ -932,7 +821,7 @@ export function useConversationViewport({
     } else {
       prevMsgCountRef.current = effectiveMessages.length;
     }
-  }, [effectiveMessages.length, shouldFollowOutput]);
+  }, [effectiveMessages.length, scrollLifecycle, shouldFollowOutput]);
 
   const updatePlannerRestoredScroll = useStableCallback((scrollTop: number | null) => {
     const saved = conversationScrollStateRef.current.get(conversationViewKey);
@@ -943,91 +832,56 @@ export function useConversationViewport({
     delete saved.anchor;
   });
 
+  const generation = conversationGenerationRef.current;
   const syncViewScroll = useCallback((key: string) => {
     const el = chatScrollRef.current;
-    if (!el) return;
+    if (!el || scrollLifecycle.suppressed || conversationGenerationRef.current !== generation) return;
     const resolved = resolveViewScroll(conversationScrollStateRef.current.get(key), el.scrollHeight);
     if (isUnrunNode) {
       el.scrollTop = 0;
-    } else if (resolved.restoreSaved) {
+    } else if (resolved.restoreSaved && scrollLifecycle.canRestoreView) {
       el.scrollTop = resolved.scrollTop;
     } else if (shouldFollowOutput()) {
       el.scrollTop = el.scrollHeight;
     }
     lastScrollTopRef.current = el.scrollTop;
     prevScrollHeightRef.current = el.scrollHeight;
-  }, [isUnrunNode, shouldFollowOutput]);
+  }, [generation, isUnrunNode, scrollLifecycle, shouldFollowOutput]);
 
   // File-change reads run independently and must not hold up the transcript.
   const revealConversation = useCallback(() => {
     const key = conversationViewKey;
-    const generation = conversationGenerationRef.current;
-    if (activeConversationViewRef.current !== key) return;
-    if ((revealChatFrameRef.current !== null || revealImagesCleanupRef.current !== null) &&
-      revealingGenerationRef.current === generation) return;
-    if (revealChatFrameRef.current !== null) cancelAnimationFrame(revealChatFrameRef.current);
-    revealImagesCleanupRef.current?.();
-    revealImagesCleanupRef.current = null;
-    revealingGenerationRef.current = generation;
+    if (activeConversationViewRef.current !== key || revealRef.current?.active) return;
+    const reveal = revealRef.current = new ScrollOperation();
     const commitReveal = () => {
-      revealChatFrameRef.current = null;
-      revealImagesCleanupRef.current?.();
-      revealImagesCleanupRef.current = null;
-      revealingGenerationRef.current = -1;
-      if (activeConversationViewRef.current !== key || conversationGenerationRef.current !== generation) return;
+      reveal.end();
       syncViewScroll(key);
       isPreparingConversationRef.current = false;
-      suppressAutoScrollRef.current = false;
       setScrollBottomVisible(false);
-      setReadyConversationKey(key);
+      setReadyConversation(scrollLifecycle);
     };
-    // Let the transcript parse and measure its rows before the first visible frame.
-    revealChatFrameRef.current = requestAnimationFrame(() => {
-      revealChatFrameRef.current = null;
-      if (activeConversationViewRef.current !== key || conversationGenerationRef.current !== generation) {
-        revealingGenerationRef.current = -1;
-        return;
-      }
+    // Measure before paint, then give image decoding one more layout frame.
+    reveal.frame(() => {
       syncViewScroll(key);
-      const scroller = chatScrollRef.current;
-      const waiting = waitForTranscriptImages(scroller, () => {
-        revealImagesCleanupRef.current?.();
-        revealImagesCleanupRef.current = null;
-        if (activeConversationViewRef.current !== key || conversationGenerationRef.current !== generation) {
-          revealChatFrameRef.current = null;
-          revealingGenerationRef.current = -1;
-          return;
-        }
+      const waiting = waitForTranscriptImages(chatScrollRef.current, reveal.guard(() => {
         syncViewScroll(key);
-        revealChatFrameRef.current = requestAnimationFrame(() => {
-          if (activeConversationViewRef.current !== key || conversationGenerationRef.current !== generation) {
-            revealChatFrameRef.current = null;
-            revealingGenerationRef.current = -1;
-            return;
-          }
-          syncViewScroll(key);
-          commitReveal();
-        });
-      }, cleanup => { revealImagesCleanupRef.current = cleanup; });
-      if (!waiting) revealChatFrameRef.current = requestAnimationFrame(commitReveal);
+        reveal.frame(commitReveal);
+      }), cleanup => reveal.onEnd(cleanup));
+      if (!waiting) reveal.frame(commitReveal);
     });
-  }, [conversationViewKey, syncViewScroll, setScrollBottomVisible]);
+  }, [conversationViewKey, scrollLifecycle, syncViewScroll, setScrollBottomVisible]);
 
-  const savedPlannerViewKey = JSON.stringify([conversationViewKey, conversationGenerationRef.current, savedPlannerKey]);
+  const savedPlannerViewKey = JSON.stringify([conversationViewKey, generation, savedPlannerKey]);
   const foregroundExecutionId = foregroundExecution?.id;
   // An edit or retry swaps the foreground execution. The outgoing transcript
   // unmounts before the replacement loads, so the content briefly collapses and
   // the browser clamps scrollTop away from the reader's position. Capture the
   // last scroll event, not the last render: the reader may have moved while
   // waiting for the receipt. Child layout effects can already see the clamp.
-  const swap = executionSwapScrollRef.current;
-  if (swap.execId !== foregroundExecutionId) {
-    swap.pending = swap.execId !== undefined && isUserScrolledUpRef.current && !isPreparingConversationRef.current
-      ? lastScrollTopRef.current : null;
-    swap.execId = foregroundExecutionId;
-  }
+  scrollLifecycle.captureExecution(foregroundExecutionId,
+    isUserScrolledUpRef.current && !isPreparingConversationRef.current ? lastScrollTopRef.current : null);
   // Re-entering the same view must not reuse readiness if an intervening read stalled.
-  const foregroundExecutionKey = JSON.stringify([conversationViewKey, conversationGenerationRef.current, foregroundExecutionId]);
+  const foregroundExecutionKey = JSON.stringify([conversationViewKey, generation, foregroundExecutionId]);
   const foregroundExecutionReady = readyForegroundExecution === foregroundExecutionKey;
   const waitingForForeground = !!foregroundExecutionId && !foregroundExecutionReady &&
     !(hasSelectedNode && showExecutionRecords && collapsedAttemptIds.has(foregroundExecutionId));
@@ -1044,11 +898,11 @@ export function useConversationViewport({
   }, [waitingForHistory, foregroundExecutionKey]);
   const handleExecutionOutputReady = useCallback((execId: string) => {
     // Position the newest transcript before observing earlier records.
-    if (execId === foregroundExecutionId) {
+    if (execId === foregroundExecutionId && conversationGenerationRef.current === generation) {
       syncViewScroll(conversationViewKey);
       setReadyForegroundExecution(foregroundExecutionKey);
     }
-  }, [foregroundExecutionId, foregroundExecutionKey, conversationViewKey, syncViewScroll]);
+  }, [generation, foregroundExecutionId, foregroundExecutionKey, conversationViewKey, syncViewScroll]);
 
   useLayoutEffect(() => {
     const el = chatScrollRef.current;
@@ -1056,7 +910,7 @@ export function useConversationViewport({
       // The create-node form has no conversation element. Mark the old one as
       // unmounted so a return to the same Planner still prepares a fresh view.
       prevViewKeyRef.current = conversationViewKey;
-      setReadyConversationKey("");
+      setReadyConversation(null);
       return;
     }
 
@@ -1064,10 +918,7 @@ export function useConversationViewport({
     prevViewKeyRef.current = conversationViewKey;
 
     if (isNewView) {
-      stopLatestScroll();
-      suppressAutoScrollRef.current = false;
       isPreparingConversationRef.current = true;
-      isScrollingToBottomRef.current = false;
 
       const resolved = resolveViewScroll(conversationScrollStateRef.current.get(conversationViewKey), el.scrollHeight);
       setUserScrolledUp(resolved.isUserScrolledUp);
@@ -1076,11 +927,9 @@ export function useConversationViewport({
       prevScrollHeightRef.current = el.scrollHeight;
       setScrollBottomVisible(false);
 
-      if (resetChatScrollFrameRef.current !== null) {
-        cancelAnimationFrame(resetChatScrollFrameRef.current);
-      }
-      resetChatScrollFrameRef.current = requestAnimationFrame(() => {
-        resetChatScrollFrameRef.current = null;
+      const initial = initialPositionRef.current = new ScrollOperation();
+      initial.frame(() => {
+        initial.end();
         syncViewScroll(conversationViewKey);
       });
     }
@@ -1092,14 +941,14 @@ export function useConversationViewport({
     const needsPlanner = !hasSelectedNode && routeType !== "serial" && savedPlannerCount > 0 && useSavedPlanner;
     const plannerReadyForView = readySavedPlannerViewKey === savedPlannerViewKey || extendsReadyPlannerHistory;
     const executionReady = foregroundExecution?.status === "running" || allowDeferredHistory;
-    if (readyConversationKey === conversationViewKey || (needsPlanner && !plannerReadyForView) || !executionReady) return;
+    if (isConversationReady || (needsPlanner && !plannerReadyForView) || !executionReady) return;
     syncViewScroll(conversationViewKey);
     if (foregroundExecutionId && !revealTimedOut && hasPendingVisibleHistory(el, foregroundExecutionId, loadingExecutionIds)) return;
     revealConversation();
   }, [
     conversationViewKey,
     isUnrunNode,
-    readyConversationKey,
+    isConversationReady,
     hasSelectedNode,
     routeType,
     savedPlannerCount,
@@ -1115,64 +964,45 @@ export function useConversationViewport({
     loadingExecutionIds,
     revealConversation,
     syncViewScroll,
-    stopLatestScroll,
     setScrollBottomVisible,
     setUserScrolledUp,
   ]);
 
   const [cardsTransition, setCardsTransition] = useState<CardsTransitionPhase>("idle");
-  const cardsTransitionTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const pendingCardsExpandSeqRef = useRef(0);
-  const cardsSuppressingScrollRef = useRef(false);
-  const releaseCardsScrollSuppression = useCallback((syncScrollState = true) => {
-    if (!cardsSuppressingScrollRef.current) return;
-    cardsSuppressingScrollRef.current = false;
-    suppressAutoScrollRef.current = false;
-    if (syncScrollState && chatScrollRef.current) {
-      lastScrollTopRef.current = chatScrollRef.current.scrollTop;
-      prevScrollHeightRef.current = chatScrollRef.current.scrollHeight;
-      handleChatScroll();
-    }
-  }, [handleChatScroll]);
-  const clearCardsTransition = useCallback(() => {
-    pendingCardsExpandSeqRef.current += 1;
-    if (cardsTransitionTimerRef.current !== null) {
-      clearTimeout(cardsTransitionTimerRef.current);
-      cardsTransitionTimerRef.current = null;
-    }
-    cancelCardsTransitionAnchor();
-    releaseCardsScrollSuppression(false);
+  // A slow prefetch, the visual transition and its position can end at
+  // different times. A reader may release the anchor while cards keep moving.
+  const cardsPreparationRef = useRef<ScrollOperation | null>(null);
+  const cardsAnimationRef = useRef<ScrollOperation | null>(null);
+  const cardsScrollRef = useRef<ScrollOperation | null>(null);
+  useLayoutEffect(() => {
     setCardsTransition("idle");
-  }, [releaseCardsScrollSuppression]);
-  useEffect(() => {
-    clearCardsTransition();
     return () => {
-      pendingCardsExpandSeqRef.current += 1;
-      if (cardsTransitionTimerRef.current !== null) {
-        clearTimeout(cardsTransitionTimerRef.current);
-        cardsTransitionTimerRef.current = null;
-      }
+      cardsPreparationRef.current?.end("dispose");
+      cardsAnimationRef.current?.end("dispose");
       cancelCardsTransitionAnchor();
-      if (cardsSuppressingScrollRef.current) {
-        cardsSuppressingScrollRef.current = false;
-        suppressAutoScrollRef.current = false;
-      }
     };
-  }, [conversationViewKey, clearCardsTransition]);
+  }, [scrollLifecycle]);
   useLayoutEffect(() => {
     if (cardsTransition === "idle") {
       finishCardsTransitionAnchor();
-      releaseCardsScrollSuppression(true);
+      cardsScrollRef.current?.end();
     }
-  }, [cardsTransition, releaseCardsScrollSuppression]);
+  }, [cardsTransition]);
   const effectiveCardsCollapsed = cardsCollapsed || cardsTransition === "expanding";
   const toggleCardsCollapsed = useCallback((event?: React.MouseEvent<HTMLButtonElement>) => {
     const clickedTrigger = event?.currentTarget ?? null;
     const nextCollapsed = !cardsCollapsed;
-    const seq = ++pendingCardsExpandSeqRef.current;
+    cardsPreparationRef.current?.end("replaced");
+    const preparation = cardsPreparationRef.current = new ScrollOperation();
 
-    const commitToggle = () => {
-      if (pendingCardsExpandSeqRef.current !== seq) return;
+    const commitToggle = preparation.guard(() => {
+      preparation.end();
+      if (scrollLifecycle.owner === "latest") {
+        // A prefetch can settle after a newer Latest request. Apply the
+        // preference without replacing its in-flight animation.
+        setCollapseCards(nextCollapsed);
+        return;
+      }
       const el = chatScrollRef.current;
       const triggerEl = (clickedTrigger && clickedTrigger.isConnected ? clickedTrigger : null)
         ?? el?.querySelector<HTMLElement>('[data-testid="collapse-cards-trigger"]') ?? null;
@@ -1195,45 +1025,34 @@ export function useConversationViewport({
           setUserScrolledUp(true);
         }
       }
-      if (cardsTransitionTimerRef.current !== null) {
-        clearTimeout(cardsTransitionTimerRef.current);
-        cardsTransitionTimerRef.current = null;
-      }
-      // Cancel any in-flight single-card (e.g. CoT) expand observer/timer so
-      // it cannot clear scroll suppression or rewrite scrollTop mid-transition.
-      expandedCardObserverRef.current?.disconnect();
-      expandedCardObserverRef.current = null;
-      if (expandedCardTimerRef.current !== null) {
-        clearTimeout(expandedCardTimerRef.current);
-        expandedCardTimerRef.current = null;
-      }
-      // Even an instant swap needs the footer (or selected message) as its
-      // anchor. Don't mistake its scroll correction for a return to Latest.
-      suppressAutoScrollRef.current = true;
-      cardsSuppressingScrollRef.current = true;
-      const release = () => releaseCardsScrollSuppression(true);
-      const finish = () => {
+      cardsAnimationRef.current?.end("replaced");
+      const animation = cardsAnimationRef.current = new ScrollOperation();
+      const operation = cardsScrollRef.current = scrollLifecycle.begin("cards");
+      operation.onEnd(reason => {
+        if (reason !== "settled" || !el || chatScrollRef.current !== el) return;
+        recordPosition(el);
+        handleChatScroll();
+      });
+      const release = () => operation.end();
+      const finish = animation.guard(() => {
+        animation.end();
         if (reduceMotion) {
           // No phase change to trigger the idle layout effect.
           finishCardsTransitionAnchor();
           release();
-          return;
+        } else {
+          setCardsTransition("idle");
         }
-        if (cardsTransitionTimerRef.current !== null) {
-          clearTimeout(cardsTransitionTimerRef.current);
-          cardsTransitionTimerRef.current = null;
-        }
-        setCardsTransition("idle");
-      };
+      });
       beginCardsTransitionAnchor(el, triggerEl, pinToBottom, finish, release, readingRow);
       if (reduceMotion) {
         setCardsTransition("idle");
       } else {
         setCardsTransition(nextCollapsed ? "collapsing" : "expanding");
-        cardsTransitionTimerRef.current = setTimeout(finish, CARDS_TRANSITION_MAX_DURATION_MS + 400);
+        animation.timeout(finish, CARDS_TRANSITION_MAX_DURATION_MS + 400);
       }
       setCollapseCards(nextCollapsed);
-    };
+    });
 
     if (!nextCollapsed) {
       const prepare = prepareLiveCardsExpand();
@@ -1243,14 +1062,14 @@ export function useConversationViewport({
       }
     }
     commitToggle();
-  }, [cardsCollapsed, reduceMotion, releaseCardsScrollSuppression, setUserScrolledUp, shouldFollowOutput]);
+  }, [cardsCollapsed, reduceMotion, scrollLifecycle, recordPosition, handleChatScroll, setUserScrolledUp, shouldFollowOutput]);
 
   return {
-    loadingExecutionIds, followSubmittedMessage, prepareEditFollow, conversationPaneRef, captureInstantPaneAnchor, wasLivePlanning, toggleCardsCollapsed,
+    loadingExecutionIds, prepareSubmissionFollow, conversationPaneRef, captureInstantPaneAnchor, wasLivePlanning, toggleCardsCollapsed,
     conversation: {
       chatScrollRef, handleChatScroll, conversationRevealStyle, isConversationReady, initialFillPending, isUserScrolledUpRef,
       allowDeferredHistory, handleExpandableContentChange, handleExecutionOutputReady, handleExecutionLoadingChange,
-      effectiveCardsCollapsed, cardsTransition, handleWorkspaceDetailsBeforeToggle, handleWorkspaceDetailsAfterToggle,
+      effectiveCardsCollapsed, cardsTransition, beginWorkspaceDetailsScroll,
       scrollBottomBtnRef, scrollToBottom,
     },
     node: { foregroundExecutionId, foregroundExecutionReady, collapsedAttemptIds, openedAttemptIds, isAttemptExpanded, handleToggleAttempt },

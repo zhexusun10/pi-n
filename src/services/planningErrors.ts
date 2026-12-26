@@ -14,7 +14,7 @@ export class PlanningRequestError extends ApiRequestError {
     super(error.info, error.status, error.operationId, error.message);
     // A fallback message from responseError is not evidence of a refusal.
     const message = body.errorInfo?.message ?? body.error;
-    const refused = typeof message === "string" && !!message.trim() &&
+    const refused = this.code === "PROTOCOL_MISMATCH" || typeof message === "string" && !!message.trim() &&
       ((this.status >= 400 && this.status < 500 && this.status !== 408) ||
         this.code === "CAPACITY_EXCEEDED" || this.code === "RUN_LOOKUP_BUSY" || this.code === "PLANNING_NOT_ADMITTED") &&
       !["OPERATION_IN_PROGRESS", "OPERATION_OUTCOME_UNKNOWN", "IDEMPOTENCY_CONFLICT"].includes(this.code);

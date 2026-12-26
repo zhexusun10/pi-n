@@ -1311,7 +1311,7 @@ fn deliver(
                 definition.apply_models(&mut config, mode, catalog)?;
                 rt.update_node_models(&config)?;
             }
-            let seen = rt.state.events.last().map_or(0, |event| event.sequence);
+            let seen = rt.state.event_cursor();
             (mode, config, planning_id, seen)
         };
         match (mode, planning_id) {

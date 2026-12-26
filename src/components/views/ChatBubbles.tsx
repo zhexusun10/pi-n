@@ -1,3 +1,4 @@
+import type { EditSession } from "../../features/conversation/application/editSession";
 import { localizeError, t } from "../../i18n";
 import React, { useEffect, useLayoutEffect, useRef, useState, useMemo } from "react";
 import { ArrowDown, ArrowUp, Check, ChevronDown, ChevronUp, Clock, Copy, Pencil, X } from "lucide-react";
@@ -9,7 +10,8 @@ import { visibleAssistantText } from "../../services/streamingMarkdown";
 import { MessageTime } from "../MessageTime";
 import { useSmoothStreamText } from "../../hooks/useSmoothStreamText";
 import { markTextPaint, type TurnTiming } from "../../services/turnTiming";
-import { parseMessageAttachmentsAndText, AttachmentCard } from "../../utils/attachmentUtils";
+import { parseMessageAttachmentsAndText } from "../../utils/messageAttachments";
+import { AttachmentCard } from "../../utils/attachmentUtils";
 import { ImagePreviewModal, type PreviewImageItem } from "../modals/ImagePreviewModal";
 import { ImageContextMenu } from "../ui/ImageContextMenu";
 import { useWorkspaceImageRunId } from "../WorkspaceImages";
@@ -17,7 +19,6 @@ import type { ContextMenuAnchor } from "../ui/context-menu";
 import {
   imageAttachmentFingerprint,
   registerImageBlobUrl,
-  rememberSessionOriginalImage,
   resolveOriginalImagePath,
   unregisterImageBlobUrl,
 } from "../../services/originalImagePreview";
@@ -27,15 +28,13 @@ import { ambientHookSummary, HOOK_GUIDE_SEPARATOR, HOOK_MESSAGE_PREFIX } from ".
 import { createUuid } from "../../lib/uuid";
 import {
   MAX_COMPOSER_ATTACHMENTS,
-  MAX_TOTAL_INLINE_IMAGE_BASE64_BYTES,
+  SubmissionViewContext,
   MAX_VISION_IMAGE_INPUT_BYTES,
   normalizeIncomingFile,
   visionImageMimeType,
 } from "../ui/prompt-input/shared";
-import {
-  computePerImageBase64Budget,
-  prepareVisionImageAttachment,
-} from "../../utils/imageCompress";
+import { imagePreparation } from "../ui/prompt-input/prepareSubmission";
+import { beginSubmission, type BodyEdit, type SubmissionResult } from "../../features/conversation/application/submission";
 
 type EditableImageItem =
   | {
@@ -142,6 +141,7 @@ export function EditableUserBubble({
   images,
   files,
   editing,
+  editSession,
   draft,
   onDraftChange,
   onEdit,
@@ -160,6 +160,7 @@ export function EditableUserBubble({
   images?: ImageAttachment[];
   files?: FileAttachment[];
   editing: boolean;
+  editSession?: EditSession | null;
   draft: string;
   onDraftChange: (value: string) => void;
   onEdit?: () => void;
@@ -167,12 +168,13 @@ export function EditableUserBubble({
   deliveryLabel?: string;
   onQueueAction?: (action: QueuedMessageAction) => Promise<void>;
   onCancel: () => void;
-  onSend: (value: string, images?: ImageAttachment[]) => boolean | void | Promise<boolean | void>;
+  onSend: (value: string, edit: BodyEdit) => SubmissionResult;
   disabled?: boolean;
   versions?: ChatMessageVersion[];
   currentVersionIndex?: number;
   onSwitchVersion?: (targetIndex: number) => void;
 }) {
+  const captureView = React.useContext(SubmissionViewContext);
   const cardRef = useRef<HTMLDivElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const editButtonRef = useRef<HTMLButtonElement>(null);
@@ -197,13 +199,16 @@ export function EditableUserBubble({
   const [editImages, setEditImages] = useState<EditableImageItem[] | null>(null);
   const [pasteError, setPasteError] = useState("");
   const editImagesRef = useRef<EditableImageItem[]>([]);
+  const editingRef = useRef(0);
   const submittingRef = useRef(false);
   const copyTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const mountedRef = useRef(true);
 
-  const { cleanText: instruction, attachments, images: allImages } = useMemo(() => {
-    return parseMessageAttachmentsAndText(text, files, images);
-  }, [text, files, images]);
+  const session = editing ? editSession ?? undefined : undefined;
+  const original = session?.message;
+  const { cleanText: instruction, attachments, images: allImages } = useMemo(() => original
+    ? parseMessageAttachmentsAndText(original.text, original.files, original.images)
+    : parseMessageAttachmentsAndText(text, files, images), [original, text, files, images]);
   const cleanText = useMemo(() => ambientHookSummary(instruction), [instruction]);
 
   // A branch receipt can replace this row (and its execution). Preview only
@@ -271,7 +276,7 @@ export function EditableUserBubble({
 
   editImagesRef.current = editImages ?? [];
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
@@ -314,6 +319,7 @@ export function EditableUserBubble({
   };
 
   useLayoutEffect(() => {
+    editingRef.current++;
     setPasteError("");
     if (editing) {
       setCopied(false);
@@ -327,7 +333,7 @@ export function EditableUserBubble({
         return null;
       });
     }
-  }, [editing]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [editing, session]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const showCopied = copied || copyHold;
 
@@ -481,59 +487,30 @@ export function EditableUserBubble({
     const value = draft.trim();
     const currentEditImages = editImagesRef.current;
     if ((!value && !currentEditImages.length) || disabled || submittingRef.current) return;
+    const editor = editingRef.current;
+    const isCurrent = () => mountedRef.current && editingRef.current === editor;
+    const submission = beginSubmission("edit", { kind: "body" as const, session, isCurrent }, isCurrent, captureView);
     preserveFocusForEdit();
     submittingRef.current = true;
     setSubmitting(true);
     setPasteError("");
     try {
-      let totalImageBase64Bytes = currentEditImages.reduce(
-        (sum, item) => sum + (item.kind === "existing" ? item.image.data.length : 0),
-        0,
-      );
-      let remainingPastedImages = currentEditImages.reduce(
-        (count, item) => count + (item.kind === "pasted" ? 1 : 0),
-        0,
-      );
+      const retained = currentEditImages.flatMap(item => item.kind === "existing" ? [item.image] : []);
+      const prepareImage = imagePreparation(retained, currentEditImages.length - retained.length, runId, isCurrent);
       const nextImages: ImageAttachment[] = [];
       for (const item of currentEditImages) {
-        if (item.kind === "existing") {
-          nextImages.push(item.image);
-          continue;
-        }
-        const remainingBudget = MAX_TOTAL_INLINE_IMAGE_BASE64_BYTES - totalImageBase64Bytes;
-        if (remainingBudget <= 0) {
-          throw new Error(t("图片总大小超过单次请求限制，请减少图片数量后重试。"));
-        }
-        const perImageBudget = computePerImageBase64Budget(remainingBudget, remainingPastedImages);
-        const prepared = await prepareVisionImageAttachment(
-          item.file,
-          item.mimeType,
-          item.src || null,
-          { maxBase64Bytes: perImageBudget },
-        );
-        remainingPastedImages -= 1;
-        if (!mountedRef.current) return;
-        totalImageBase64Bytes += prepared.data.length;
-        if (totalImageBase64Bytes > MAX_TOTAL_INLINE_IMAGE_BASE64_BYTES) {
-          throw new Error(t("图片总大小超过单次请求限制，请减少图片数量后重试。"));
-        }
-        const image: ImageAttachment = {
-          type: "image",
-          mimeType: prepared.mimeType,
-          data: prepared.data,
-          name: item.name,
-        };
-        if (prepared.compressed) rememberSessionOriginalImage(image, item.file, runId);
+        const image = item.kind === "existing" ? item.image : await prepareImage(item.file, item.mimeType, item.src || null);
+        if (!image) return;
         nextImages.push(image);
       }
       // Keep the original Hook binding and guide out of the editable text.
       const next = cleanText === instruction ? value
         : HOOK_MESSAGE_PREFIX + value + instruction.slice(instruction.lastIndexOf(HOOK_GUIDE_SEPARATOR));
-      await onSend(next, nextImages);
+      await submission.dispatch(request => onSend(next, { ...request, images: nextImages }));
     } catch (error) {
       // The owner reports errors; retain the editable draft for retry.
       console.error("Failed to edit message:", error);
-      if (mountedRef.current && error instanceof Error && error.message) {
+      if (isCurrent() && error instanceof Error && error.message) {
         setPasteError(error.message);
       }
     } finally {

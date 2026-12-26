@@ -3,6 +3,7 @@ import type { AgentSession, AgentToolResult } from './pi-compat.ts';
 import type { CallBinding } from './tool-call-identity.ts';
 import { resultPhase, runToolResult } from './tool-scope.ts';
 import type { JobNotice } from './job-events.ts';
+import { scriptLogFooter } from './job-log.ts';
 import { executionFacts, isWorkspaceTool, resolveResult, type ExecutionFacts } from './tool-outcome.ts';
 
 type Agent = AgentSession['agent'];
@@ -79,10 +80,22 @@ const editedBodies = new WeakSet<object>();
 // Pi returns one report block followed by the script's actual output blocks.
 // Record the boundary in the reviewed text, without copying the body into
 // details. A filter that replaces the report owns the entire new body.
-function scriptOutputStart(content: Result['content'], report: string) {
+function setScriptOutputRange(details: Record<string, unknown>, content: Result['content'], report: string, path: unknown) {
   const first = content[0];
-  return first?.type === 'text' && first.text === report
+  const start = first?.type === 'text' && first.text === report
     ? report.length + Number(content.some((part, i) => i > 0 && part.type === 'text')) : 0;
+  details.piNOutputStart = start;
+  delete details.piNOutputEnd;
+  // Pi joins truncated script text into one block. Leave its log link on
+  // the card, and never infer a path from something the script printed.
+  const output = content[1];
+  if (!start || typeof path !== 'string' || output?.type !== 'text') return;
+  const footer = scriptLogFooter(path);
+  // With mixed output Pi appends the first image label to this same block.
+  const end = output.text.lastIndexOf(footer);
+  if (end >= 0 && (end + footer.length === output.text.length || content[2]?.type === 'image')) {
+    details.piNOutputEnd = start + end;
+  }
 }
 
 // Pi allows message_end to replace details, not just add keys. Restore only
@@ -134,7 +147,9 @@ export async function editToolMessage(message: ToolMessage | JobNotice, edit: Me
     const first = message.content[0];
     if (changed && message.toolName === 'codemode' && first?.type === 'text' && details &&
         typeof details === 'object' && 'piNOutputStart' in details && details.piNOutputStart) {
-      details = { ...details, piNOutputStart: scriptOutputStart(content, first.text) };
+      const next = { ...details };
+      setScriptOutputRange(next, content, first.text, 'fullOutputPath' in details ? details.fullOutputPath : undefined);
+      details = next;
     }
     if (changed) editedBodies.add(content);
     return { ...message, content, details };
@@ -238,6 +253,7 @@ export function bindToolResults(session: AgentSession, applies: () => boolean) {
     const { toolCall, isError } = context;
     let execution = scope.execution;
     let report: string | undefined;
+    let scriptPath: unknown;
     const filtered = await process(toolCall, () => context.result.usage, async () => {
       execution ??= executionFacts(toolCall.name, context.result, isError, {
         forwarded: settledFailures.has(context.result.content), aborted: !!signal?.aborted,
@@ -247,6 +263,7 @@ export function bindToolResults(session: AgentSession, applies: () => boolean) {
         const { content, details } = context.result;
         if (content[0]?.type === 'text' && Array.isArray((details as { calls?: unknown })?.calls)) {
           report = content[0].text;
+          scriptPath = (details as { fullOutputPath?: unknown }).fullOutputPath;
         }
       }
       return snapshotResult(context.result, await after?.(context, signal), nestedUsage);
@@ -254,10 +271,8 @@ export function bindToolResults(session: AgentSession, applies: () => boolean) {
     const resolved = resolveResult(toolCall.name, execution ?? { status: 'failed', exitCode: null }, filtered);
     const { result, decision } = resolved;
     if (report !== undefined && !filtered.failed) {
-      // Only delivery can set an end offset, when it appends the log link.
       const details = { ...result.details as Record<string, unknown> };
-      delete details.piNOutputEnd;
-      details.piNOutputStart = scriptOutputStart(result.content, report);
+      setScriptOutputRange(details, result.content, report, scriptPath);
       result.details = details;
     }
     if (scope.parent !== undefined && result.usage) nestedUsage.add(result.usage);

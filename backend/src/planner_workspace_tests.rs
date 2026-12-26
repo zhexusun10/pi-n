@@ -1599,18 +1599,11 @@ fn edit_node_is_rejected_while_planner_is_active_or_in_planning_phase() {
         (runtime.state.run_id.clone(), root)
     };
     service.planning.store(true, Ordering::SeqCst);
-    let error = edit_node(
-        "root".into(),
-        root.id.clone(),
-        "root".into(),
-        "edited".into(),
-        run_id.clone(),
-        None,
-        None,
-        None,
-        &service,
-    )
-    .unwrap_err();
+    let seen = service.runtime.lock().unwrap().state.event_cursor();
+    let error = dispatch(&service, "edit_node", serde_json::json!({
+        "runId":run_id, "branchSequence":seen, "node":"root", "executionId":root.id,
+        "oldText":"root", "instruction":"edited",
+    })).unwrap_err();
     assert!(error.message.contains("planning"), "{error}");
     service.planning.store(false, Ordering::SeqCst);
 

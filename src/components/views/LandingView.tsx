@@ -1,7 +1,8 @@
 import React, { useState } from "react";
 import { t } from "../../i18n";
 import { motion, useIsPresent, useReducedMotion } from "motion/react";
-import { PromptBox, type PromptBoxSubmitOptions } from "../ui/chatgpt-prompt-input";
+import type { SubmitMessage } from "../../features/conversation/application/submission";
+import { PromptBox } from "../ui/chatgpt-prompt-input";
 import { MODE_OPTIONS } from "../ui/prompt-input/shared";
 import { PiBrandMark } from "../ui/PiBrandMark";
 import type { ComposerDrafts } from "../../services/composerDrafts";
@@ -13,7 +14,7 @@ interface LandingViewProps {
   goal: string;
   onDismissUnknown?: () => void;
   setGoal: (val: string) => void;
-  onPlanGoal: (val: string, options?: PromptBoxSubmitOptions) => boolean | void | Promise<boolean>;
+  onPlanGoal: SubmitMessage;
   isBusy: boolean;
   planMode?: PlanMode;
   onPlanModeChange?: (mode: PlanMode) => void;

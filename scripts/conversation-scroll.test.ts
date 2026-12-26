@@ -1,7 +1,11 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { smoothScrollToLatest } from "../src/services/smoothConversationScroll.ts";
-import { isNestedScrollGesture, isScrollbarPointer, observeScrollGestures, syncOverscrollContainment } from "../src/services/transcriptScroll.ts";
+import { ConversationScrollLifecycle } from "../src/services/scrollLifecycle.ts";
+import {
+  FOLLOW_LATEST_EVENT, LATEST_SCROLL_FINISHED_EVENT, historyPageAction, isNestedScrollGesture, isScrollbarPointer,
+  observeHistoryGestures, observeScrollGestures, syncOverscrollContainment, transcriptPosition, transcriptScrollKey,
+} from "../src/services/transcriptScroll.ts";
 import {
   CONVERSATION_BOTTOM_THRESHOLD,
   calculateExpandedCardScrollDelta,
@@ -90,7 +94,8 @@ test("shared touch tracking hands a nested drag to the conversation once per cro
     for (const receive of listeners.get(type)!) receive({ type, target: card, touches: [{ clientY: y }], deltaY: y } as unknown as Event);
   };
   try {
-    const inputs: number[] = [], anchors: number[] = [];
+    const inputs: number[] = [], anchors: number[] = [], paging: string[] = [];
+    const releasePaging = observeHistoryGestures(scroller, event => paging.push(event.type));
     const releasePane = observeScrollGestures(scroller, ({ deltaY }) => inputs.push(deltaY));
     const releaseList = observeScrollGestures(scroller, ({ deltaY, entered }) => { if (entered) anchors.push(deltaY); });
     assert.equal(listeners.get("touchmove")?.size, 1);
@@ -106,6 +111,8 @@ test("shared touch tracking hands a nested drag to the conversation once per cro
     assert.deepEqual(inputs, [-4, -5, -3, -10]);
     assert.deepEqual(anchors, [-4, -3]);
     releasePane();
+    releasePaging();
+    assert.deepEqual(paging, ["touchmove", "touchmove", "touchmove", "wheel"]);
     assert.ok([...listeners.values()].every(set => !set.size));
   } finally { globalThis.getComputedStyle = original; }
 });
@@ -200,6 +207,139 @@ function fakeScroller() {
   return Object.assign(new EventTarget(), { scrollTop: 100, scrollHeight: 20_000, clientHeight: 600,
     dataset: {} as Record<string, string>, style: { scrollBehavior: "smooth" } }) as unknown as HTMLElement;
 }
+
+for (const owner of ["attempt", "card", "details", "cards", "pane", "latest"] as const) {
+  test(`${owner} releases resources once and cannot move a later owner's scroll position`, () => {
+    const frames = fakeAnimation();
+    const original = globalThis.ResizeObserver;
+    let notifyResize!: ResizeObserverCallback;
+    let disconnected = 0, writes = 0;
+    globalThis.ResizeObserver = class {
+      constructor(callback: ResizeObserverCallback) { notifyResize = callback; }
+      observe() {}
+      disconnect() { disconnected++; }
+      unobserve() {}
+    };
+    try {
+      const lifecycle = new ConversationScrollLifecycle();
+      const previous = lifecycle.begin(owner);
+      const write = () => { writes++; };
+      previous.observeResize(write, fakeScroller());
+      previous.frame(write);
+      const lateFrame = [...frames.pending.values()][0];
+      const replacement = lifecycle.begin("details");
+      assert.equal(frames.pending.size, 0);
+      lateFrame(12);
+      notifyResize([], {} as ResizeObserver);
+      previous.end();
+      assert.equal(writes, 0);
+      assert.equal(disconnected, 1);
+      assert.equal(lifecycle.suppressed, true);
+      lifecycle.dispose();
+      assert.equal(replacement.active, false);
+      assert.equal(lifecycle.suppressed, false);
+    } finally { frames.restore(); globalThis.ResizeObserver = original; }
+  });
+}
+
+for (const stop of ["reader", "pointer", "follow", "dispose"] as const) {
+  test(`${stop} revokes pending submission, execution restore and attempt reveal as one`, () => {
+    const lifecycle = new ConversationScrollLifecycle();
+    lifecycle.captureExecution("outgoing", null);
+    lifecycle.captureExecution("incoming", 700);
+    assert.equal(lifecycle.canRestoreView, true);
+    const receipt = lifecycle.prepareSubmissionFollow(() => assert.fail("stale receipt followed"));
+    const reveal = lifecycle.begin("attempt");
+    const resize = reveal.guard(() => assert.fail("stale resize moved viewport"));
+    assert.equal(lifecycle.takeExecutionOffset(metrics(120, 500, 300)), null, "short replacement is not ready");
+    if (stop === "follow" || stop === "dispose") lifecycle[stop]();
+    else lifecycle.readerIntent(stop === "pointer");
+    resize();
+    receipt();
+    assert.equal(lifecycle.canRestoreView, false);
+    assert.equal(lifecycle.takeExecutionOffset(metrics(120, 1200, 300)), null);
+    assert.equal(lifecycle.suppressed, false);
+  });
+}
+
+for (const interrupted of [true, false]) {
+  test(`an execution handoff with an empty commit ${interrupted ? "respects a gesture" : "retains the original offset"}`, () => {
+    const lifecycle = new ConversationScrollLifecycle();
+    const enough = metrics(50, 1200, 300);
+    lifecycle.captureExecution("previous", null);
+    lifecycle.captureExecution(undefined, 700);
+    assert.equal(lifecycle.takeExecutionOffset(enough), null);
+    if (interrupted) lifecycle.readerIntent();
+    lifecycle.captureExecution("replacement", 50);
+    assert.equal(lifecycle.takeExecutionOffset(enough), interrupted ? null : 700);
+  });
+}
+
+test("only the latest submission may follow and execution restores are consumed once", () => {
+  const lifecycle = new ConversationScrollLifecycle();
+  lifecycle.captureExecution("outgoing", null);
+  lifecycle.captureExecution("incoming", 700);
+  const enough = metrics(120, 1200, 300);
+  assert.equal(lifecycle.takeExecutionOffset(enough), 700);
+  assert.equal(lifecycle.takeExecutionOffset(enough), null);
+  let commits = 0;
+  const stale = lifecycle.prepareSubmissionFollow(() => assert.fail("old submission followed"));
+  const receipt = lifecycle.prepareSubmissionFollow(() => { commits++; });
+  const pane = lifecycle.begin("pane", false);
+  stale();
+  assert.equal(pane.active, true);
+  receipt();
+  receipt();
+  assert.equal(commits, 1);
+  assert.equal(pane.active, false);
+});
+
+test("only a follow request releases the reading anchor, interrupting its animation only wakes paging", () => {
+  const frames = fakeAnimation(), element = fakeScroller();
+  const events: string[] = [];
+  for (const type of [FOLLOW_LATEST_EVENT, LATEST_SCROLL_FINISHED_EVENT]) {
+    element.addEventListener(type, event => events.push(event.type));
+  }
+  try {
+    const stop = smoothScrollToLatest(element, () => assert.fail("interrupted"), false);
+    stop();
+    stop();
+    assert.deepEqual(events, [FOLLOW_LATEST_EVENT, LATEST_SCROLL_FINISHED_EVENT]);
+  } finally { frames.restore(); }
+});
+
+for (const flag of ["transcriptPreparing", "transcriptFollowing"]) {
+  test(`paging rechecks ${flag} against the current reader and Latest before committing`, () => {
+    const element = fakeScroller();
+    element.dataset[flag] = "true";
+    const action = (distance: number, approaching = false, held = true) =>
+      historyPageAction(transcriptPosition(element), distance, 600, approaching, held);
+    assert.equal(action(1800), "commit");
+    element.dataset.transcriptDisclosureAnimating = "true";
+    assert.equal(action(1800), "wait");
+    element.dataset.transcriptHistoryReading = "true";
+    assert.equal(transcriptPosition(element), "history");
+    assert.equal(action(1800, true, false), "prefetch");
+    assert.equal(action(1800, false, false), "wait");
+    assert.equal(action(500, true), "commit");
+    assert.equal(action(500, false), "wait");
+    assert.equal(action(0), "commit");
+    element.dataset.transcriptScrollMode = "latest";
+    assert.equal(action(0, true), "wait");
+    assert.equal(action(1800, true, false), "wait");
+  });
+}
+
+test("history, viewport and virtualizer ignore editor keys and button activations consistently", () => {
+  const key = (key: string, target?: string) => ({ key, shiftKey: true, target: {
+    closest: (selector: string) => target && selector.includes(target),
+  } }) as unknown as KeyboardEvent;
+  const element = fakeScroller();
+  assert.equal(transcriptScrollKey(key(" ", "button"), element), 0);
+  assert.equal(transcriptScrollKey(key(" "), element), -1);
+  assert.equal(transcriptScrollKey(key("PageUp", "textarea"), element), 0);
+  assert.equal(transcriptScrollKey(key("End"), element), 1);
+});
 
 test("Latest animates the full distance and chases a growing bottom instead of pre-jumping", () => {
   const frames = fakeAnimation(), element = fakeScroller();

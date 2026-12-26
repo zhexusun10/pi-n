@@ -33,7 +33,7 @@ pub(super) fn save_graph(
         let state = &runtime.state;
         if state.run_id != expected
             || state.approved
-            || !state.unchanged_since(seen, Event::changes_graph)
+            || !RunDecision::Draft.is_current(state, seen)
         {
             return Err(ApiError::conflict(
                 "Graph changed while editing; reopen the editor and review the current draft",
@@ -47,24 +47,6 @@ pub(super) fn save_graph(
         // A new manual Graph IR is a graph even if its only node is "task".
         runtime.set_route("graph")?;
     }
-    Ok(runtime.state.clone())
-}
-
-pub(super) fn update_unstarted_node_task(
-    run_id: String,
-    node: String,
-    old_task: String,
-    task: String,
-    service: &Arc<Service>,
-) -> ApiResult<Snapshot> {
-    let mut runtime = service.runtime.lock()?;
-    if service.planning.load(Ordering::SeqCst) {
-        return Err(ApiError::conflict("Wait for the Planner to finish before editing the node task"));
-    }
-    if runtime.state.run_id != run_id {
-        return Err(ApiError::conflict("Run changed while editing the node task"));
-    }
-    runtime.update_unstarted_node_task(&node, &old_task, &task)?;
     Ok(runtime.state.clone())
 }
 

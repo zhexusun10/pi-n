@@ -7,8 +7,8 @@ import { ComposerDrafts } from "../../services/composerDrafts";
 import { deduceRouteType } from "../../services/executionRoute";
 import type { graphApi } from "../../services/backend/graph";
 import { dispatchTiming } from "../../services/turnTiming";
-import { editableGraphDraft, snapshotEventSequence, type GraphDraft } from "../../services/snapshotOrdering";
-import type { GraphAction } from "../../services/runControls";
+import { editableGraphDraft, graphDraft, type GraphDraft } from "../../services/snapshotOrdering";
+import { prepareGraphControl, type GraphAction } from "../../services/runControls";
 import type { Graph, ManualNodeRequest, Snapshot } from "../../types";
 import type { RunForeground } from "../../hooks/useRunForeground";
 import type { RunContext } from "../conversation/application/runPublication";
@@ -20,7 +20,7 @@ import type { PlannerSession } from "./usePlannerSession";
 type StopScope = Parameters<PlannerSession["handleInterrupt"]>;
 
 interface GraphInputs extends Pick<RunContext, "config" | "snapshots"> {
-  foreground: Pick<RunForeground, "run" | "foregroundGeneration" | "busy">;
+  foreground: Pick<RunForeground, "run" | "foregroundGeneration" | "busy" | "runNavigation">;
   repository: Pick<RepositoryAccess, "requireRepository" | "repositoryBlocked">;
   receipts: Pick<RunReceipts, "applyForegroundSnapshot" | "setComposerSnapshot">;
   conversation: Pick<ConversationPort, "control" | "recoverStopped">;
@@ -66,10 +66,11 @@ export function useGraphActions(state: Snapshot, planner: PlannerSession, drafts
 
   // Polls can replace the draft behind an open dialog. Confirm only the
   // version the user opened, not the latest render of the same Run.
-  const approvalSequence = state.approvalSequence ?? snapshotEventSequence(state);
-  const review = useRef<{ runId: string; sequence: number } | null>(null);
+  const proposal = graphDraft(state);
+  const approvalSequence = proposal.draftSequence;
+  const review = useRef<GraphDraft | undefined>(undefined);
   const openApproval = useStableCallback(() => {
-    review.current = { runId: state.runId, sequence: approvalSequence };
+    review.current = proposal;
     setModal("approval");
   });
 
@@ -79,33 +80,21 @@ export function useGraphActions(state: Snapshot, planner: PlannerSession, drafts
     // Approve confirms the open dialog; Reject acts on the visible graph
     // directly. Both must carry the version the user actually saw.
     const confirming = action === "approve" && routeType === "graph";
-    const dialog = confirming ? review.current : null;
-    if (confirming && dialog?.runId !== state.runId) {
+    const { runId } = state;
+    const node = extra.node ?? (selected || (routeType === "serial" ? state.graph.nodes[0]?.id : undefined));
+    const command = prepareGraphControl(state, action, node, confirming ? review.current : proposal);
+    if (!command) {
+      if (!confirming) return false;
       setModal(null);
-      throw new Error("The plan changed; reload and review it before approving");
+      throw new Error("The plan changed. Reload and review it before approving.");
     }
-    const startsWork = ["approve", "resume", "resume_node", "retry_publication"].includes(action) && !!state.runId;
-    const workToken = startsWork ? Symbol(action) : null;
-    if (workToken) beginLocalWork(workToken, state.runId);
+    const workToken = command.startsWork ? Symbol(action) : null;
+    if (workToken) beginLocalWork(workToken, runId);
     try {
-      if (["approve", "resume", "resume_node", "intervene", "resolve", "retry_publication"].includes(action)) {
-        await requireRepository(state.config?.repository || config.repository);
-      }
+      if (command.requiresRepository) await requireRepository(state.config?.repository || config.repository);
       if (generation !== foregroundGeneration.current) return;
-      const runId = state.runId;
-      const node = extra.node ?? (selected || (routeType === "serial" ? state.graph.nodes[0]?.id : undefined));
-      let snapshot: Snapshot;
-      if (action === "resume_node" || action === "resolve") {
-        if (!node) return false;
-        snapshot = await conversation.control(action, { runId, node, recoverySequence: snapshotEventSequence(state) });
-      } else if (action === "resume" || action === "retry_publication") {
-        snapshot = await conversation.control(action, { runId, recoverySequence: snapshotEventSequence(state) });
-      } else if (action === "approve" || action === "reject") {
-        if (action === "approve") dispatchTiming("node", sentAt)(runId);
-        snapshot = await conversation.control(action, { runId, draftSequence: dialog?.sequence ?? approvalSequence });
-      } else {
-        snapshot = await conversation.control(action, { runId });
-      }
+      if (action === "approve") dispatchTiming("node", sentAt)(runId);
+      const snapshot = await command.send(conversation.control);
       if (action === "pause") {
         if (snapshot.runId !== runId || snapshots.isDeleted(runId)) return false;
         recoverStopped(snapshot);
@@ -141,10 +130,11 @@ export function useGraphActions(state: Snapshot, planner: PlannerSession, drafts
     node: string,
     oldTask: string,
     task: string,
+    branchSequence: number,
   ) => run(async () => {
-    if (!runId || state.runId !== runId) return false;
+    if (!runId || state.runId !== runId || selected !== node || inputs.foreground.runNavigation.pendingId !== null) return false;
     const generation = foregroundGeneration.current;
-    const snapshot = await commands.updateUnstartedNodeTask(runId, node, oldTask, task);
+    const snapshot = await commands.updateUnstartedNodeTask(runId, node, oldTask, task, branchSequence);
     return applyForegroundSnapshot(snapshot, generation);
   });
 

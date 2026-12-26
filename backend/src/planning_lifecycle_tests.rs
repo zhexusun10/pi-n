@@ -237,6 +237,63 @@ mod turn_lifecycle {
         (temp, service, reviewed.run_id.clone(), reviewed)
     }
 
+    fn edit_task(service: &Arc<Service>, run: &str, node: &str, original: &str, next: &str, seen: i64) -> ApiResult<Snapshot> {
+        edit_conversation(
+            crate::api_contract::BranchEdit {
+                run_id: run.into(),
+                branch_sequence: seen,
+                old_text: original.into(),
+                instruction: next.into(),
+                version_index: None,
+            },
+            EditTarget::Unstarted { node: node.into() },
+            service,
+        )
+    }
+
+    #[test]
+    fn task_editor_rejects_a_replaced_branch_even_after_the_original_text_returns() {
+        for via_graph_editor in [false, true] {
+            let (_temp, service, run, original) = private_draft();
+            let mut view = original.clone();
+            for next in ["other task", "original task"] {
+                let mut graph = view.graph.clone();
+                let seen = view.event_cursor();
+                view = if via_graph_editor {
+                    graph.nodes[0].task = next.into();
+                    save_graph(None, graph, view.config.clone().unwrap(), Some((run.clone(), seen)), &service).unwrap()
+                } else {
+                    edit_task(&service, &run, "task", &view.graph.nodes[0].task, next, seen).unwrap()
+                };
+            }
+            let stale = edit_task(&service, &run, "task", "original task", "stale", original.event_cursor());
+            assert_eq!(stale.unwrap_err().code, ErrorCode::Conflict);
+            assert_eq!(service.runtime.lock().unwrap().state.event_cursor(), view.event_cursor());
+            let latest = edit_task(&service, &run, "task", "original task", "accepted", view.event_cursor()).unwrap();
+            assert_eq!(latest.graph.nodes[0].task, "accepted");
+        }
+    }
+
+    #[test]
+    fn task_editor_survives_an_unrelated_node_change_but_not_its_first_dispatch() {
+        let (_temp, service, run, mut view) = private_draft();
+        view.graph.nodes.push(Node { id: "peer".into(), task: "other".into(), isolated_workspace: Some(true) });
+        let seen = view.event_cursor();
+        let saved = save_graph(None, view.graph, view.config.unwrap(), Some((run.clone(), seen)), &service).unwrap();
+        let observed = saved.event_cursor();
+        edit_task(&service, &run, "peer", "other", "changed", observed).unwrap();
+        edit_task(&service, &run, "task", "original task", "accepted", observed).unwrap();
+
+        let (_temp, service, run) = approved();
+        let mut runtime = service.runtime.lock().unwrap();
+        let seen = runtime.state.event_cursor();
+        assert!(!runtime.jobs().unwrap().is_empty());
+        let started = runtime.state.event_cursor();
+        drop(runtime);
+        assert!(edit_task(&service, &run, "task", "work", "late", seen).is_err());
+        assert_eq!(service.runtime.lock().unwrap().state.event_cursor(), started);
+    }
+
     #[test]
     fn graph_editor_rejects_a_stale_or_unversioned_save_but_ignores_renames() {
         let (_temp, service, run, draft) = private_draft();
@@ -258,17 +315,46 @@ mod turn_lifecycle {
         request["draftSequence"] =
             saved["events"].as_array().unwrap().last().unwrap()["sequence"].clone();
         let node = &draft.graph.nodes[0];
-        let current = update_unstarted_node_task(
-            run.clone(),
-            node.id.clone(),
-            node.task.clone(),
-            "new task".into(),
-            &service,
-        )
-        .unwrap();
+        let current = edit_task(&service, &run, &node.id, &node.task, "new task",
+            request["draftSequence"].as_i64().unwrap()).unwrap();
         assert_eq!(save(&request).unwrap_err().code, ErrorCode::Conflict);
         let replay = service.runtime.lock().unwrap().store.load(&run).unwrap();
         assert_eq!(replay.graph, current.graph);
+
+        // Rejection leaves the graph text intact but closes this proposal.
+        // Only an editor opened on that rejected state may reopen it.
+        request["draftSequence"] = current.approval_sequence().unwrap().into();
+        let rejected = dispatch(
+            &service,
+            "control",
+            serde_json::json!({
+                "runId": run, "action":"reject", "draftSequence": request["draftSequence"],
+            }),
+        )
+        .unwrap();
+        assert_eq!(save(&request).unwrap_err().code, ErrorCode::Conflict);
+        assert_eq!(service.runtime.lock().unwrap().state.phase, "rejected");
+        request["draftSequence"] =
+            rejected["events"].as_array().unwrap().last().unwrap()["sequence"].clone();
+        assert_eq!(save(&request).unwrap()["phase"], "awaiting_approval");
+    }
+
+    #[test]
+    fn a_new_review_cannot_be_decided_with_the_previous_approval_cursor() {
+        let (_temp, service, run, first) = private_draft();
+        let seen = first.approval_sequence().unwrap();
+        let mut runtime = service.runtime.lock().unwrap();
+        runtime.approve().unwrap();
+        let planning = PlanningSummary { planning_id: Uuid::new_v4().to_string(), ..Default::default() };
+        runtime.emit(EventKind::PlannerReviewStarted { planning: planning.clone() }).unwrap();
+        runtime.emit(EventKind::PlannerReviewFinished { planning, approval_required: true }).unwrap();
+        let current = runtime.state.approval_sequence().unwrap();
+        drop(runtime);
+        let decide = |sequence| dispatch(&service, "control", serde_json::json!({
+            "runId": run, "action": "reject", "draftSequence": sequence,
+        }));
+        assert_eq!(decide(seen).unwrap_err().code, ErrorCode::Conflict);
+        assert_eq!(decide(current).unwrap()["phase"], "rejected");
     }
 
     #[test]
@@ -281,14 +367,8 @@ mod turn_lifecycle {
             .unwrap();
             dispatch_control(request, &service)
         };
-        let edited = update_unstarted_node_task(
-            run.clone(),
-            "task".into(),
-            "original task".into(),
-            "edited task".into(),
-            &service,
-        )
-        .unwrap();
+        let edited = edit_task(&service, &run, "task", "original task", "edited task",
+            first.event_cursor()).unwrap();
         let seen = edited.approval_sequence().unwrap();
         let mut runtime = service.runtime.lock().unwrap();
         runtime
@@ -329,6 +409,12 @@ mod turn_lifecycle {
             .unwrap();
         for body in [
             serde_json::json!({"action":"reject", "draftSequence":seen}),
+            serde_json::json!({"action":"approve"}),
+            serde_json::json!({"action":"pause"}),
+            serde_json::json!({"action":"resume", "runId":run}),
+            serde_json::json!({"action":"stop", "directStartIndex":0, "directStartSequence":0}),
+            serde_json::json!({"action":"stop", "directStartIndex":0, "runId":run}),
+            serde_json::json!({"action":"stop", "directStartSequence":0, "runId":run}),
             serde_json::json!({"action":"approve", "runId":run, "recoverySequence":seen}),
             serde_json::json!({"action":"resume", "runId":run, "draftSequence":seen}),
             serde_json::json!({"action":"stop", "runId":run, "recoverySequence":seen}),
@@ -778,7 +864,7 @@ mod turn_lifecycle {
             false,
             |id| {
                 let request = serde_json::from_value(serde_json::json!({
-                    "action": "stop", "runId": id, "directStartIndex": 0,
+                    "action": "stop", "runId": id, "directStartIndex": 0, "directStartSequence": 0,
                 })).unwrap();
                 dispatch_control(request, &service).unwrap();
                 command(&service, id, "stop");

@@ -476,8 +476,8 @@ test("current completion statuses and literal user content pass through snapshot
       () => conversationApi.control("pause", { runId: wire.runId }),
       () => graphApi.saveGraph(wire.graph, defaultConfig),
       () => plannerApi.planGoal("goal", defaultConfig),
-      () => conversationApi.editPlanner({ runId: wire.runId, oldText: "old", instruction: "new" }),
-      () => conversationApi.editNode({ runId: wire.runId, node: "done", executionId: "exec", oldText: "old", instruction: "new" }),
+      () => conversationApi.editPlanner({ runId: wire.runId, branchSequence: 0, oldText: "old", instruction: "new" }),
+      () => conversationApi.editNode({ runId: wire.runId, branchSequence: 0, node: "done", executionId: "exec", oldText: "old", instruction: "new" }),
     ];
     for (const read of reads) assert.deepEqual(await read(), expected);
     assert.deepEqual((await settingsApi.bootstrap()).snapshot, expected);

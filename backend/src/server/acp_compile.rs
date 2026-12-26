@@ -1,6 +1,7 @@
 //! One stdio request owns one complete Compile turn. The adapter gives each
 //! ACP conversation its own data lease, never the workbench's selected Run.
 use super::*;
+use crate::api_contract::{ControlAction, ControlRequest};
 use serde_json::{json, Value};
 use std::time::Duration;
 
@@ -110,16 +111,7 @@ fn watch_cancellation(service: &Arc<Service>) -> Arc<AtomicBool> {
             return;
         }
         drop(runtime);
-        let _ = control_with_request_id(
-            "stop".into(),
-            None,
-            None,
-            Some(owner),
-            None,
-            None,
-            None,
-            &target,
-        );
+        let _ = dispatch_control(ControlRequest::new(ControlAction::Stop, Some(owner)), &target);
     });
     cancelled
 }
@@ -169,7 +161,7 @@ fn execute() -> Result<(), CompileError> {
     if retry && (goal.trim() != RETRY_PUBLICATION || images.as_ref().is_some_and(|v| !v.is_empty())) {
         return Err("Invalid publication retry request".into());
     }
-    let (revision, stopped_graph) = {
+    let (revision, stopped_graph, seen) = {
         let mut runtime = service.runtime.lock().map_err(|e| e.to_string())?;
         let selected = runtime.store.selected_run()?;
         if let Some(id) = &selected {
@@ -198,20 +190,10 @@ fn execute() -> Result<(), CompileError> {
         // A no-op Planner reply clears stop_requested, but it does not end
         // the pause. Don't mistake a disk or failure pause for a user Stop.
         let stopped = (!retry && runtime.state.paused
-            && runtime
-                .state
-                .events
-                .iter()
-                .rev()
-                .find_map(|e| match e.kind {
-                    EventKind::StopRequested => Some(true),
-                    EventKind::Paused { .. } | EventKind::WorkspaceDiskPaused { .. }
-                    | EventKind::DispatchPaused { .. } => Some(false),
-                    _ => None,
-                })
-                == Some(true))
+            && RunDecision::Scheduling.latest(&runtime.state)
+                .is_some_and(|event| matches!(event.kind, EventKind::StopRequested)))
         .then(|| runtime.state.graph.clone());
-        (selected, stopped)
+        (selected, stopped, runtime.state.event_cursor())
     };
     let cancelled = watch_cancellation(&service);
     if retry {
@@ -222,7 +204,7 @@ fn execute() -> Result<(), CompileError> {
         }
         // Announce the authorized control before the driver can stream review.
         // Runtime owns the pinned receipt and all checks for retry eligibility.
-        runtime.retry_publication()?;
+        RecoveryAction::Publication.apply(&mut runtime, &service, &owner, seen)?;
         send(json!({"type":"started"}));
         drive_locked(&service, runtime);
         return finish_run(&service, &owner, &cancelled);
@@ -257,7 +239,7 @@ fn execute() -> Result<(), CompileError> {
         }
         let mut runtime = service.runtime.lock().map_err(|e| e.to_string())?;
         if !cancelled.load(Ordering::SeqCst) {
-            runtime.resume_after_intervention()?;
+            RecoveryAction::AfterIntervention.apply(&mut runtime, &service, &state.run_id, seen)?;
             drive_locked(&service, runtime);
         }
     }

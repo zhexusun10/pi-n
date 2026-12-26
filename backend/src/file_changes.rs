@@ -116,8 +116,12 @@ struct LogCacheState {
     scanned: Option<(usize, bool)>,
 }
 
+mod history;
 mod planner;
-pub(crate) use planner::{PlannerLog, WriterOrder};
+const MAX_TRANSCRIPT_SUMMARY_BYTES: usize = 4 * 1024 * 1024;
+pub(crate) use history::{retained_transcript, Attempt, ChangeHistory, PublishedPath, Writer};
+use history::{Coverage, Merge};
+use planner::PlannerLog;
 
 type CacheToken = (u64, u64, u64);
 
@@ -126,8 +130,8 @@ type CacheToken = (u64, u64, u64);
 pub(crate) struct WarmFence {
     run_id: String,
     logs: HashMap<String, CacheToken>,
-    planning: Vec<(PlannerLog, CacheToken)>,
-    order: WriterOrder,
+    planning: Vec<CacheToken>,
+    pub(crate) history: ChangeHistory,
 }
 
 type RunEntryKey = (String, String);
@@ -1272,12 +1276,6 @@ fn build_tool_change_items(
     }
 }
 
-/// Git and verified-bash counts are absolute against a baseline; transcript
-/// counts are deltas. Absolute counts replace, never add to, other counts.
-fn is_absolute_source(source: Option<&str>) -> bool {
-    matches!(source, Some("git" | bash_verify::VERIFIED_SOURCE))
-}
-
 fn union_into(target: &mut Vec<String>, extra: Vec<String>) {
     for value in extra {
         if !target.contains(&value) {
@@ -1339,6 +1337,7 @@ pub(super) fn merge_file_item_into_folded(
             merge_candidate_item(existing, incoming);
             return;
         }
+        let next = Coverage::of(&incoming);
         let next_status = match (existing.status.as_str(), incoming.status.as_str()) {
             ("added", "modified") => "added",
             ("added", "deleted") => "deleted",
@@ -1351,33 +1350,29 @@ pub(super) fn merge_file_item_into_folded(
         if incoming.old_path.is_some() {
             existing.old_path = incoming.old_path;
         }
-        if is_absolute_source(incoming.source.as_deref()) {
-            existing.additions = incoming.additions;
-            existing.deletions = incoming.deletions;
-            existing.source = incoming.source;
-            if incoming.content_version.is_some() {
-                existing.content_version = incoming.content_version;
-            }
-        } else if !is_absolute_source(existing.source.as_deref())
-            // A snapshot is authoritative for its writer, not a subsequent
-            // full replacement by another attempt (e.g. post-delivery review).
-            || (incoming.source.as_deref() == Some("write")
-                && incoming.execution_ids.iter().any(|id| !existing.execution_ids.contains(id)))
-        {
-            if incoming.source.as_deref() == Some("write") {
+        let old = Coverage::of(existing);
+        let same_writer = next == Coverage::Rewrite
+            && incoming.execution_ids.iter().all(|id| existing.execution_ids.contains(id));
+        match old.merge(next, same_writer) {
+            Merge::Keep => {}
+            Merge::Replace => {
                 existing.additions = incoming.additions;
                 existing.deletions = incoming.deletions;
-                existing.content_version = incoming.content_version;
-            } else {
+                existing.source = incoming.source;
+                if next == Coverage::Rewrite || incoming.content_version.is_some() {
+                    existing.content_version = incoming.content_version;
+                }
+            }
+            Merge::Append => {
                 existing.additions += incoming.additions;
                 existing.deletions += incoming.deletions;
                 existing.content_version = combine_content_versions(
                     existing.content_version.as_deref(),
                     incoming.content_version.as_deref(),
                 );
-            }
-            if incoming.source.is_some() {
-                existing.source = incoming.source;
+                if incoming.source.is_some() {
+                    existing.source = incoming.source;
+                }
             }
         }
         existing.is_running |= incoming.is_running;
@@ -2924,69 +2919,89 @@ pub fn get_cached_execution_changes(
 }
 
 pub fn get_cached_run_changes(state: &Snapshot) -> Option<FileChangeSummary> {
-    run_changes(state, PlannerLog::for_run(state).iter(), &WriterOrder::for_run(state), None)
+    run_changes(state, &ChangeHistory::for_run(state), None, None)
 }
 
 impl WarmFence {
-    pub(crate) fn run_changes(&self, state: &Snapshot, root: &Path) -> Option<FileChangeSummary> {
+    pub(crate) fn run_changes(&self, state: &Snapshot, root: &Path, reader: &crate::store::Store) -> Option<FileChangeSummary> {
         if state.run_id != self.run_id {
             return None;
         }
-        run_changes(state, self.planning.iter().map(|(log, _)| log), &self.order, Some(root))
+        run_changes(state, &self.history, Some(root), Some(reader))
     }
 }
 
-fn run_changes<'a>(
+fn run_changes(
     state: &Snapshot,
-    logs: impl Iterator<Item = &'a PlannerLog>,
-    order: &WriterOrder,
+    history: &ChangeHistory,
     root: Option<&Path>,
+    reader: Option<&crate::store::Store>,
 ) -> Option<FileChangeSummary> {
     if state.run_id.is_empty() {
         return None;
     }
     let repo = state.config.as_ref().map_or("", |config| config.repository.as_str());
-    // Resolve cut prefixes before locking the shared cache.
-    let planner: Vec<_> = logs.map(|log| (log, log.prefix_summary(root, repo))).collect();
+    // Resolve branch-specific prefixes before taking the global cache lock.
+    // A cut never falls back to the cached, uncut copy of its transcript.
+    let mut prefixes: HashMap<_, _> = history.planner.iter()
+        .filter_map(|log| Some((&log.id, log.prefix_summary(root, repo)?)))
+        .collect();
+    let selected = history.select(
+        state.executions.iter().chain(&state.mergers),
+        None,
+    );
+    let mut retained = HashMap::new();
+    for exec in &selected {
+        let Some(end) = history.limit(&exec.id) else { continue };
+        let summary = retained_transcript(
+            reader, &state.run_id, &exec.id, end, &exec.output, exec.output_bytes,
+        ).map(|text| history::retained_summary(&text, &exec.node, &exec.id, &exec.worktree, repo))
+            .unwrap_or_else(|| FileChangeSummary::default().with_incomplete(true));
+        retained.insert(&exec.id, summary);
+    }
+    let mut any_running = selected.iter().any(|exec| history.limit(&exec.id).is_none() && exec.status == "running");
+    let mut parts = Vec::with_capacity(selected.len() + history.planner.len() + 1);
     let guard = cache().lock().ok()?;
     let cached = guard.planning_changes.for_run(&state.run_id);
-    let mut parts: Vec<_> = planner.into_iter().filter_map(|(log, prefix)| {
-        let summary = if log.end.is_some() { prefix } else { cached?.get(&log.id).cloned() }?;
-        Some((order.planner(log), summary))
-    }).collect();
-    let planner_tool_running = parts.iter().any(|(_, summary)| summary.is_running);
-
-    for exec in state.executions.iter().chain(state.mergers.iter()) {
-        if state.superseded_execution_ids.contains(&exec.id) {
-            continue;
-        }
-        let key = (state.run_id.clone(), exec.id.clone());
-        let position = order.execution(&exec.id, exec.started_at);
-        if let Some(l) = guard.execution_log_view(&key) {
-            parts.push((position, l));
-        }
-        if let Some(g) = guard.git_changes.get(&key) {
-            parts.push((position, g.clone()));
+    for (at, writer) in history.writers(&selected, true) {
+        match writer {
+            Writer::Planner(log) => {
+                let summary = if log.end.is_some() {
+                    prefixes.remove(&log.id)
+                } else {
+                    cached.and_then(|entries| entries.get(&log.id)).cloned()
+                };
+                if let Some(summary) = summary {
+                    any_running |= summary.is_running;
+                    parts.push((at, summary));
+                }
+            }
+            Writer::Execution(exec) => {
+                if let Some(prefix) = retained.remove(&exec.id) {
+                    parts.push((at, prefix));
+                    continue;
+                }
+                let key = (state.run_id.clone(), exec.id.clone());
+                // Within an attempt Git supersedes the transcript.
+                if let Some(summary) = guard.execution_log_view(&key) {
+                    parts.push((at, summary));
+                }
+                if let Some(summary) = guard.git_changes.get(&key) {
+                    parts.push((at, summary.clone()));
+                }
+            }
         }
     }
-
-    if let Some(pub_changes) = guard.publication_changes.get(&state.run_id) {
-        parts.push((order.publication(), pub_changes.clone()));
-    }
-    // Everything below operates on one owned snapshot. Large Run unions must
-    // not keep other Runs' streaming writers behind the global display cache.
+    let publication = history.published_rows(&guard, &state.run_id)
+        .map(|(at, summary)| (at, summary.clone()));
     drop(guard);
-
+    if let Some((at, summary)) = publication {
+        let index = parts.partition_point(|(position, _)| *position <= at);
+        parts.insert(index, (at, summary));
+    }
     if parts.is_empty() {
         return None;
     }
-    let any_running = planner_tool_running || state
-        .executions
-        .iter()
-        .chain(state.mergers.iter())
-        .any(|e| e.status == "running" && !state.superseded_execution_ids.contains(&e.id));
-    // Stable ties preserve log-before-Git for each writer.
-    parts.sort_by_key(|(position, _)| *position);
     let merged = merge_summaries(parts.into_iter().map(|(_, summary)| summary), any_running);
     if !any_running {
         let mut settled = merged;
@@ -3151,23 +3166,15 @@ pub(crate) fn capture_warm_fence(
     state: &Snapshot,
     scope: Option<&[String]>,
 ) -> Result<WarmFence, String> {
-    let (planner, order) = if scope.is_none() {
-        (PlannerLog::for_run(state), WriterOrder::for_run(state))
-    } else {
-        Default::default()
-    };
+    let history = ChangeHistory::capture(state, scope);
+    let selected = history.select(state.executions.iter().chain(&state.mergers), scope);
     let mut guard = cache()
         .try_lock()
         .map_err(|_| "File-change cache is busy; retry the read".to_string())?;
     guard.touch_run(&state.run_id);
-    let logs = state
-        .executions
-        .iter()
-        .chain(&state.mergers)
-        .filter(|exec| {
-            !state.superseded_execution_ids.contains(&exec.id)
-                && scope.is_none_or(|ids| ids.contains(&exec.id))
-        })
+    // Cut prefixes are read separately and never populate whole-attempt caches.
+    let logs = selected.into_iter()
+        .filter(|exec| history.limit(&exec.id).is_none())
         .map(|exec| {
             (
                 exec.id.clone(),
@@ -3175,15 +3182,14 @@ pub(crate) fn capture_warm_fence(
             )
         })
         .collect();
-    let planning = planner.into_iter().map(|log| {
-        let token = guard.planning_token(&(state.run_id.clone(), log.id.clone()));
-        (log, token)
-    }).collect();
+    let planning = history.planner.iter()
+        .map(|log| guard.planning_token(&(state.run_id.clone(), log.id.clone())))
+        .collect();
     Ok(WarmFence {
         run_id: state.run_id.clone(),
         logs,
         planning,
-        order,
+        history,
     })
 }
 
@@ -3197,7 +3203,7 @@ fn warm_execution_log(
     read: impl FnOnce(usize) -> Result<String, String>,
 ) {
     let bytes = exec.output_bytes.max(exec.output.len());
-    if bytes == 0 || bytes > 4 * 1024 * 1024 {
+    if bytes == 0 || bytes > MAX_TRANSCRIPT_SUMMARY_BYTES {
         return;
     }
     let key = (run.to_string(), exec.id.clone());
@@ -3293,7 +3299,7 @@ pub(crate) fn warm_scoped_changes(
     let repo_path = Path::new(repo_str);
 
     if let (None, Some(root)) = (scope, root) {
-        for (log, token) in &fence.planning {
+        for (log, token) in fence.history.planner.iter().zip(&fence.planning) {
             log.warm(&state.run_id, *token, root, repo_str);
         }
     }
@@ -3304,15 +3310,11 @@ pub(crate) fn warm_scoped_changes(
         .map(|exec| (false, exec))
         .chain(state.mergers.iter().map(|exec| (true, exec)))
     {
-        if state.superseded_execution_ids.contains(&exec.id)
-            || scope.is_some_and(|ids| !ids.contains(&exec.id))
-        {
-            continue;
-        }
-        let key = (state.run_id.clone(), exec.id.clone());
+        // The capture already selected the branch and explicit scope.
         let Some(token) = fence.logs.get(&exec.id).copied() else {
             continue;
         };
+        let key = (state.run_id.clone(), exec.id.clone());
         warm_execution_log(&state.run_id, exec, repo_str, token, |bytes| {
             store
                 .execution_log_page(&state.run_id, &exec.id, 0, bytes)
@@ -3352,23 +3354,11 @@ pub(crate) fn warm_scoped_changes(
         }
     }
 
-    if let (None, Some(pub_state)) = (scope, &state.publication) {
-        if let Some(head) = &pub_state.head {
-            let pub_base = state.publication_base();
-            if !pub_base.is_empty() && !head.is_empty() && !pub_state.repository.is_empty() {
-                let has_pub = cache()
-                    .lock()
-                    .ok()
-                    .is_some_and(|g| g.publication_changes.contains_key(&state.run_id));
-                if !has_pub {
-                    record_publication_git_changes(
-                        &state.run_id,
-                        Path::new(&pub_state.repository),
-                        pub_base,
-                        head,
-                    );
-                }
-            }
+    if let Some(span) = fence.history.latest() {
+        let has_pub = cache().lock().ok()
+            .is_some_and(|guard| fence.history.published_rows(&guard, &state.run_id).is_some());
+        if !has_pub {
+            record_publication_git_changes(&state.run_id, &span.repository, &span.base, &span.head);
         }
     }
 

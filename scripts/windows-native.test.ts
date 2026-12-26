@@ -12,6 +12,7 @@ import { join, resolve } from 'node:path';
 import { once } from 'node:events';
 import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
+import { graphDraft } from '../engine/contracts/run-decision.ts';
 
 const windows = process.platform === 'win32';
 const root = resolve('.');
@@ -173,13 +174,13 @@ test('production Windows Planner/Graph: concurrent shared-source runs, dependenc
       assert.equal(snapshot.graph.edges.length, 2);
       assert.equal(await readFile(join(repository, 'planned.txt'), 'utf8'), 'planned');
       progress(`Planner ${label} ready for approval: ${snapshot.runId}`);
-      return { label, repository, runId: snapshot.runId };
+      return { label, repository, draft: graphDraft(snapshot) };
     }));
-    assert.notEqual(plans[0].runId, plans[1].runId);
+    assert.notEqual(plans[0].draft.runId, plans[1].draft.runId);
     progress('Approving both Graph runs');
-    await Promise.all(plans.map(plan => api('control', { action: 'approve', runId: plan.runId })));
+    await Promise.all(plans.map(plan => api('control', { action: 'approve', ...plan.draft })));
     const completed = await Promise.all(plans.map(plan => until(async () => {
-      const snapshot = await api('snapshot', { runId: plan.runId });
+      const snapshot = await api('snapshot', { runId: plan.draft.runId });
       assert.ok(!['needs_attention', 'failed', 'publication_failed'].includes(snapshot.phase), JSON.stringify(snapshot));
       return snapshot.phase === 'completed' && snapshot;
     }, `Graph ${plan.label} did not complete`)));
@@ -217,7 +218,7 @@ test('production Windows Planner/Graph: concurrent shared-source runs, dependenc
       progress(`Starting background writer ${label}`);
       const snapshot = await api('save_graph', { originalGoal: label, graph: {
         nodes: [{ id: 'worker', task: `${label} LONG_RUNNING`, isolatedWorkspace: false }], edges: [] }, config: config(repositories.get(label)!) });
-      await api('control', { action: 'approve', runId: snapshot.runId });
+      await api('control', { action: 'approve', ...graphDraft(snapshot) });
       const marker = join(directory, `writer-${label}.txt`);
       try {
         await until(async () => {

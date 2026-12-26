@@ -1,7 +1,7 @@
 //! One registration per POST command. The handler and service selection live
 //! alongside the exact policy exported to the browser, including sub-operations.
 use super::*;
-use crate::api_contract::{ControlAction, ControlRequest, RequestPolicy};
+use crate::api_contract::{BranchEdit, ControlAction, ControlRequest, RequestPolicy};
 use serde::Deserialize;
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -130,15 +130,23 @@ impl Command {
             NewRun => return new_run(),
             _ => {}
         }
-        // Planner input and versioned controls cannot use an implicit Run.
-        // Reject malformed owners before opening or selecting any Run.
-        if self.route == Control
-            && body["runId"].as_str().is_none_or(|id| id.trim().is_empty())
-            && (!body["draftSequence"].is_null()
-                || !body["recoverySequence"].is_null()
-                || ControlAction::deserialize(&body["action"]).is_ok_and(ControlAction::is_planner_input))
-        {
-            return Err(ApiError::invalid("Missing Run identity"));
+        if self.route == Control {
+            // Never use a selected Run to complete an incomplete target. Only
+            // the old, unbound controls may select a service implicitly.
+            if let Some(id) = body["runId"].as_str().filter(|id| !id.trim().is_empty()) {
+                return service_for_run(primary, id, false);
+            }
+            let bound = ["runId", "draftSequence", "recoverySequence", "directStartIndex",
+                "directStartSequence", "planningId", "executionId"];
+            if bound.iter().any(|field| !body[*field].is_null()) {
+                return Err(ApiError::invalid("Missing Run identity"));
+            }
+            return match ControlAction::deserialize(&body["action"]) {
+                Ok(ControlAction::Stop | ControlAction::Cancel | ControlAction::StopPlanner) =>
+                    active_planning_service(primary),
+                Ok(ControlAction::Intervene) => latest_service(primary),
+                _ => Err(ApiError::invalid("Missing Run identity")),
+            };
         }
         if let Some(id) = body["runId"].as_str() {
             if id.is_empty() && matches!(self.route, RunOrActive | DurableOrActive) {
@@ -156,15 +164,7 @@ impl Command {
         }
         match self.route {
             RunOrNew => new_run(),
-            Control
-                if matches!(
-                    body["action"].as_str(),
-                    Some("stop" | "cancel" | "stop_planner")
-                ) =>
-            {
-                active_planning_service(primary)
-            }
-            Control | RunOrLatest | SnapshotRead | SnapshotPoll => latest_service(primary),
+            RunOrLatest | SnapshotRead | SnapshotPoll => latest_service(primary),
             _ => Ok(primary.clone()),
         }
     }
@@ -228,6 +228,9 @@ pub(super) struct Request<'a> {
 impl Request<'_> {
     fn arg<T: serde::de::DeserializeOwned>(&self, key: &str) -> ApiResult<T> {
         Ok(argument(&self.body, key)?)
+    }
+    fn branch_edit(&self) -> ApiResult<BranchEdit> {
+        BranchEdit::deserialize(&self.body).map_err(|error| ApiError::invalid(error.to_string()))
     }
     fn metadata(&self) -> bool {
         self.body["detail"] == "metadata"
@@ -310,13 +313,15 @@ static COMMANDS: &[Command] = &[
         )?)
     }),
     json("update_unstarted_node_task", Run, MUTATE, |r| {
-        r.snapshot(update_unstarted_node_task(
-            r.arg("runId")?,
-            r.arg("node")?,
-            r.arg("oldTask")?,
-            r.arg("task")?,
-            r.service,
-        )?)
+        let edit = BranchEdit {
+            run_id: r.arg("runId")?,
+            branch_sequence: r.arg("branchSequence")?,
+            old_text: r.arg("oldTask")?,
+            instruction: r.arg("task")?,
+            version_index: None,
+        };
+        let target = EditTarget::Unstarted { node: r.arg("node")? };
+        r.snapshot(edit_conversation(edit, target, r.service)?)
     }),
     json("add_manual_node", Run, MUTATE, |r| {
         r.snapshot(add_manual_node(
@@ -345,33 +350,25 @@ static COMMANDS: &[Command] = &[
             .map_err(|error| ApiError::new(ErrorCode::OperationOutcomeUnknown, error.message))
     }),
     json("edit_planner", Run, MUTATE, |r| {
-        r.snapshot(edit_planner(
-            r.arg("runId")?,
-            r.arg("oldText")?,
-            r.arg("instruction")?,
-            r.arg::<Option<bool>>("hasImages")?.unwrap_or(false),
-            r.arg("versionIndex")?,
-            crate::session_branch::OutputUserTurn::planner_at(
+        let target = EditTarget::Planner {
+            has_images: r.arg::<Option<bool>>("hasImages")?.unwrap_or(false),
+            selector: crate::session_branch::OutputUserTurn::planner_at(
                 r.arg("messageTimestamp")?,
                 r.arg("plannerSteerId")?,
                 r.arg("planningId")?,
                 r.arg("userTurnOffset")?,
             ).map_err(ApiError::invalid)?,
-            r.service,
-        )?)
+        };
+        r.snapshot(edit_conversation(r.branch_edit()?, target, r.service)?)
     }),
     json("edit_node", Run, MUTATE, |r| {
-        r.snapshot(edit_node(
-            r.arg("node")?,
-            r.arg("executionId")?,
-            r.arg("oldText")?,
-            r.arg("instruction")?,
-            r.arg("runId")?,
-            r.arg("images")?,
-            r.arg("versionIndex")?,
-            r.arg("userTurnOffset")?,
-            r.service,
-        )?)
+        let target = EditTarget::Node {
+            node: r.arg("node")?,
+            execution_id: r.arg("executionId")?,
+            images: r.arg("images")?,
+            user_turn_offset: r.arg("userTurnOffset")?,
+        };
+        r.snapshot(edit_conversation(r.branch_edit()?, target, r.service)?)
     }),
     json("reset_workspace", Primary, MUTATE, |r| {
         r.snapshot(reset_workspace(r.service)?)

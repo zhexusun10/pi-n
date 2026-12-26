@@ -1,16 +1,19 @@
+import type { ScrollOperation } from "../../../services/scrollLifecycle";
+import type { EditActions } from "./useSteerPresentation";
 import React, { type MutableRefObject, type RefObject } from "react";
 import { AlertCircle, ArrowDown, Clock } from "lucide-react";
 import { motion } from "motion/react";
 import { t, localizeError } from "../../../i18n";
 import type {
-  ChatMessage, Config, Execution, ImageAttachment, PlanRouteType, PlanningSummary,
+  ChatMessage, Config, Execution, PlanRouteType, PlanningSummary,
   RuntimeActivity, SessionContext, Snapshot, TokenUsage, TranscriptItem, WorkspaceDirectory,
 } from "../../../types";
 import type { PlanningTranscript } from "../../../services/planningTranscript";
 import { openingEdit } from "../../../services/conversationBranch";
 import type { ViewScrollState } from "../../../services/conversationScroll";
 import type { PlannerStreamState } from "../../../services/plannerStream";
-import { PromptBox, type PromptBoxSubmitOptions } from "../../ui/chatgpt-prompt-input";
+import type { SubmitMessage } from "../../../features/conversation/application/submission";
+import { PromptBox } from "../../ui/chatgpt-prompt-input";
 import { MarkdownRenderer } from "../../MarkdownRenderer";
 import { ConversationBranches } from "../../ConversationBranches";
 import { EditableUserBubble } from "../ChatBubbles";
@@ -24,7 +27,8 @@ import { PlanningActivity } from "../../PlanningActivity";
 import { PlannerTranscript } from "../../PlannerTranscript";
 import { AnimatedUserTurn } from "../../AnimatedUserTurn";
 import { canContinuePlanner } from "../../../services/planningRecovery";
-import type { ComposerDestination, ComposerDrafts } from "../../../services/composerDrafts";
+import type { ComposerDestination } from "../../../features/conversation/domain/composerTarget";
+import type { ComposerDrafts } from "../../../services/composerDrafts";
 import type { SerialTurn } from "../../../features/workbench/selectors/conversationProjection";
 import type { SteersForExecution } from "../../../features/workbench/selectors/transcriptSteers";
 import { WorkspaceDetailsPanel } from "./WorkspaceDetailsPanel";
@@ -32,7 +36,7 @@ import { PlannerSessionDetails } from "./PlannerSessionDetails";
 import { ExecutionOverview } from "./ExecutionOverview";
 import { isWaitingForBackgroundJobs, nodeCompletionStatusText, plannerSteerLabel } from "./workbenchLabels";
 
-export interface MainConversationViewProps {
+export interface MainConversationViewProps extends EditActions {
   state: Snapshot;
   config: Config;
   repoInfo: WorkspaceDirectory | null;
@@ -79,8 +83,7 @@ export interface MainConversationViewProps {
   footerSummaryActions: React.ReactNode;
   detailsPanelOpen: boolean;
   toggleDetailsPanel: () => void;
-  handleWorkspaceDetailsBeforeToggle: () => void;
-  handleWorkspaceDetailsAfterToggle: () => void;
+  beginWorkspaceDetailsScroll: (suppress: boolean) => ScrollOperation;
   allowDeferredHistory: boolean;
   steersForExecution: SteersForExecution;
   renderSteerBubble: (steer: ChatMessage) => React.ReactNode;
@@ -90,8 +93,6 @@ export interface MainConversationViewProps {
   handleAttemptCompacting: (execId: string, compacting: boolean) => void;
   effectiveCardsCollapsed: boolean;
   cardsTransition: CardsTransitionPhase;
-  canEditInlineSteer: boolean;
-  handleEditInlineSteer: (executionId: string, node: string, text: string, replacement: string, userTurnOffset?: number, images?: ImageAttachment[]) => boolean | void | Promise<boolean | void>;
   handleInlineUserTurns: (
     execId: string,
     texts: string[],
@@ -134,21 +135,13 @@ export interface MainConversationViewProps {
   hidePlannerResultCards: boolean;
   setSelected: (node: string) => void;
   setSelectedMergerId: (id: string) => void;
-  editingMessage?: ChatMessage | null;
-  editPrefillText?: string;
-  onEditPrefillTextChange?: (text: string) => void;
-  onEditMessage?: (msg: ChatMessage) => void;
-  onCancelEditMessage?: () => void;
-  onEditMessageSubmit?: (msg: ChatMessage, newText: string, selectedVersion?: number, editedImages?: ImageAttachment[]) => boolean | void | Promise<boolean | void>;
-  onSwitchMessageVersion?: (msg: ChatMessage, versionIndex: number) => void;
-  onSendMessage: (val: string, options?: PromptBoxSubmitOptions) => boolean | void | Promise<boolean>;
   locked: boolean;
   followUpQueue?: Array<{ id: string; text: string; node?: string; timestamp: number }>;
   onCancelFollowUp?: (id: string) => void;
   composerDrafts: ComposerDrafts;
   composerDraftKey: string;
   handleComposerChange: (event: React.ChangeEvent<HTMLTextAreaElement>) => void;
-  handleSendMessageWithScroll: (val: string, options: PromptBoxSubmitOptions) => Promise<boolean>;
+  submitComposerMessage: SubmitMessage;
   onInterrupt?: () => void;
   withdrawMessages?: () => Promise<void>;
   sendQueuedMessage?: () => Promise<void>;
@@ -207,8 +200,7 @@ export const MainConversationView: React.FC<MainConversationViewProps> = ({
   footerSummaryActions,
   detailsPanelOpen,
   toggleDetailsPanel,
-  handleWorkspaceDetailsBeforeToggle,
-  handleWorkspaceDetailsAfterToggle,
+  beginWorkspaceDetailsScroll,
   allowDeferredHistory,
   steersForExecution,
   renderSteerBubble,
@@ -218,8 +210,6 @@ export const MainConversationView: React.FC<MainConversationViewProps> = ({
   handleAttemptCompacting,
   effectiveCardsCollapsed,
   cardsTransition,
-  canEditInlineSteer,
-  handleEditInlineSteer,
   handleInlineUserTurns,
   plannerMessages,
   plannerFollowUps,
@@ -260,14 +250,13 @@ export const MainConversationView: React.FC<MainConversationViewProps> = ({
   onCancelEditMessage,
   onEditMessageSubmit,
   onSwitchMessageVersion,
-  onSendMessage,
   locked,
   followUpQueue,
   onCancelFollowUp,
   composerDrafts,
   composerDraftKey,
   handleComposerChange,
-  handleSendMessageWithScroll,
+  submitComposerMessage,
   onInterrupt,
   withdrawMessages,
   sendQueuedMessage,
@@ -343,13 +332,13 @@ export const MainConversationView: React.FC<MainConversationViewProps> = ({
                         timestamp={turn.userMessage.timestamp ?? (turn.isInitial ? openingTime : undefined)}
                         images={turn.userMessage.images}
                         files={turn.userMessage.files}
-                        editing={editingMessage?.id === turn.userMessage.id}
+                        editSession={editingMessage} editing={editingMessage?.message.id === turn.userMessage.id}
                         draft={editPrefillText ?? ""}
                         onDraftChange={onEditPrefillTextChange ?? (() => { })}
-                        onEdit={onEditMessage && turn.userMessage.delivery !== "node_messaged" && !(turn.isInitial && inherited)
+                        onEdit={onEditMessageSubmit && onEditMessage && turn.userMessage.delivery !== "node_messaged" && !(turn.isInitial && inherited)
                           ? () => onEditMessage(turn.userMessage!) : undefined}
                         onCancel={() => onCancelEditMessage?.()}
-                        onSend={(value, nextImages) => onEditMessageSubmit ? onEditMessageSubmit(turn.userMessage!, value, undefined, nextImages) : onSendMessage(value)}
+                        onSend={(value, edit) => onEditMessageSubmit ? onEditMessageSubmit(turn.userMessage!, value, edit) : false}
                         disabled={locked && !isPlanning}
                         versions={turn.userMessage.versions}
                         currentVersionIndex={turn.userMessage.currentVersionIndex}
@@ -387,7 +376,7 @@ export const MainConversationView: React.FC<MainConversationViewProps> = ({
                               {...transcript}
                               cardsCollapsed={effectiveCardsCollapsed}
                               cardsTransition={cardsTransition}
-                              onEditUser={canEditInlineSteer && !exec.historyReadOnly ? handleEditInlineSteer : undefined}
+                              onEditUser={!exec.historyReadOnly ? onEditMessageSubmit : undefined}
                               onInlineUserTurnsChange={handleInlineUserTurns}
                             />
                           </div>
@@ -422,8 +411,7 @@ export const MainConversationView: React.FC<MainConversationViewProps> = ({
               workingLabel={nodeCompletionStatusText(activity, serialNode?.id) ?? publicationWorkingLabel}
               summaryAction={footerSummaryActions}
               scrollContainerRef={chatScrollRef}
-              onBeforeToggle={handleWorkspaceDetailsBeforeToggle}
-              onAfterToggle={handleWorkspaceDetailsAfterToggle}
+              beginScroll={beginWorkspaceDetailsScroll}
             >
               <div className="session-details-row">
                 <p>Start Time: {formatSessionStartTime(serialSession.startedAt ?? serialExecution?.startedAt)}</p>
@@ -455,12 +443,12 @@ export const MainConversationView: React.FC<MainConversationViewProps> = ({
                     timestamp={plannerEditTime ?? plannerMessages[0].timestamp ?? openingTime}
                     images={plannerMessages[0].images}
                     files={plannerMessages[0].files}
-                    editing={editingMessage?.id === plannerMessages[0].id}
+                    editSession={editingMessage} editing={editingMessage?.message.id === plannerMessages[0].id}
                     draft={editPrefillText ?? ""}
                     onDraftChange={onEditPrefillTextChange ?? (() => { })}
-                    onEdit={onEditMessage && !transferLog ? () => onEditMessage(plannerMessages[0]) : undefined}
+                    onEdit={onEditMessageSubmit && onEditMessage && !transferLog ? () => onEditMessage(plannerMessages[0]) : undefined}
                     onCancel={() => onCancelEditMessage?.()}
-                    onSend={(value, nextImages) => onEditMessageSubmit ? onEditMessageSubmit(plannerMessages[0], value, undefined, nextImages) : onSendMessage(value)}
+                    onSend={(value, edit) => onEditMessageSubmit ? onEditMessageSubmit(plannerMessages[0], value, edit) : false}
                     disabled={locked && !isPlanning}
                     versions={plannerMessages[0].versions}
                     currentVersionIndex={plannerMessages[0].currentVersionIndex}
@@ -524,12 +512,12 @@ export const MainConversationView: React.FC<MainConversationViewProps> = ({
                   timestamp={msg.timestamp}
                   images={msg.images}
                   files={msg.files}
-                  editing={editingMessage?.id === msg.id}
+                  editSession={editingMessage} editing={editingMessage?.message.id === msg.id}
                   draft={editPrefillText ?? ""}
                   onDraftChange={onEditPrefillTextChange ?? (() => { })}
-                  onEdit={onEditMessage ? () => onEditMessage(msg) : undefined}
+                  onEdit={onEditMessageSubmit && onEditMessage ? () => onEditMessage(msg) : undefined}
                   onCancel={() => onCancelEditMessage?.()}
-                  onSend={(value, nextImages) => onEditMessageSubmit ? onEditMessageSubmit(msg, value, undefined, nextImages) : onSendMessage(value)}
+                  onSend={(value, edit) => onEditMessageSubmit ? onEditMessageSubmit(msg, value, edit) : false}
                   disabled={locked && !isPlanning}
                   versions={msg.versions}
                   currentVersionIndex={msg.currentVersionIndex}
@@ -543,10 +531,10 @@ export const MainConversationView: React.FC<MainConversationViewProps> = ({
               <PlannerTranscript items={plannerRows} isPlanning={isPlanning} locked={locked}
                 cardsCollapsed={effectiveCardsCollapsed}
                 cardsTransition={cardsTransition}
-                editingMessage={editingMessage} draft={editPrefillText ?? ""}
+                editingMessage={editingMessage?.message} editSession={editingMessage} draft={editPrefillText ?? ""}
                 onDraftChange={onEditPrefillTextChange ?? (() => { })} onEditMessage={onEditMessage}
                 onCancelEdit={onCancelEditMessage} onEditSubmit={onEditMessageSubmit}
-                onSendMessage={onSendMessage} onUserResize={handleExpandableContentChange} />
+                onUserResize={handleExpandableContentChange} />
             )}
             {pendingPlannerSteers.length > 0 && (
               <div className="planner-steer-list" aria-label={t("Planner 待处理消息")} aria-live="polite">
@@ -587,8 +575,7 @@ export const MainConversationView: React.FC<MainConversationViewProps> = ({
             workingLabel={publicationWorkingLabel}
             summaryAction={footerSummaryActions}
             scrollContainerRef={chatScrollRef}
-            onBeforeToggle={handleWorkspaceDetailsBeforeToggle}
-            onAfterToggle={handleWorkspaceDetailsAfterToggle}
+            beginScroll={beginWorkspaceDetailsScroll}
           >
             <PlannerSessionDetails state={state} failedPlanning={failedPlanning} config={config}
               envOverrides={envOverrides} isPlanning={isPlanning} startedAt={plannerStream?.startedAt}
@@ -663,7 +650,7 @@ export const MainConversationView: React.FC<MainConversationViewProps> = ({
         draftStore={composerDrafts}
         draftKey={composerDraftKey}
         destination={destination}
-        onSubmit={handleSendMessageWithScroll}
+        onSubmit={submitComposerMessage}
         isWorking={isMainViewWorking}
         onInterrupt={onInterrupt}
         onWithdraw={withdrawMessages}

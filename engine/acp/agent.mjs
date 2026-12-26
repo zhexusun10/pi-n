@@ -59,7 +59,13 @@ function sessionServers(servers = []) {
   assertSupportedMcpServers(typed, mcp);
   return typed.map(server => {
     const { type, name } = server;
-    if (type === 'http') return { type, name, url: server.url, headers: server.headers ?? [] };
+    // Match Pi's MCP name and transport constraints before admitting a
+    // session. Loading the worker's full SDK here would penalize every probe.
+    if (!/^[A-Za-z0-9_-]+$/.test(name)) throw invalid('Invalid MCP server name');
+    if (type === 'http') {
+      if (!['http:', 'https:'].includes(URL.parse(server.url)?.protocol)) throw invalid('Expected an HTTP or HTTPS MCP URL');
+      return { type, name, url: server.url, headers: server.headers ?? [] };
+    }
     if (!isAbsolute(server.command)) throw invalid('Expected absolute MCP command');
     return { name, command: server.command, args: server.args ?? [], env: server.env ?? [] };
   });

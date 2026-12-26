@@ -404,6 +404,42 @@ test("shared dependency paths converge before branching and keep individual hove
   } finally { await context.close(); }
 });
 
+test("crossing dependency tracks do not draw a direct connection between unrelated cards", { timeout: 25_000 }, async () => {
+  const context = await browser.newContext({ viewport: { width: 1280, height: 800 }, reducedMotion: "reduce" });
+  const errors = [];
+  await mockGraphFixtureApi(context, errors);
+  const page = await context.newPage();
+  page.on("pageerror", error => errors.push(String(error)));
+  try {
+    await page.goto(`${origin}/__graph-planning`, { waitUntil: "networkidle" });
+    await page.waitForFunction(() => !!window.graphFixture);
+    await page.evaluate(() => window.graphFixture.update({
+      runId: "crossing-paths", phase: "awaiting_approval", originalGoal: "Crossing tracks",
+      graph: {
+        nodes: ["a", "b", "c", "w", "x", "y"].map(id => ({ id, task: id })),
+        edges: ["ax", "ay", "bw", "by", "cw", "cx"].map(([from, to]) => ({ from, to, feedback: false })),
+      },
+    }, false));
+    await waitForSettledGraph(page, 6);
+    const paths = page.locator(".react-flow__edge-path");
+    assert.equal(await paths.count(), 6);
+    const connected = await paths.evaluateAll(paths => {
+      const edge = (source, target) => paths.find(path =>
+        path.closest(".react-flow__edge").dataset.id === JSON.stringify([source, "dep", target]));
+      const from = edge("b", "w").getPointAtLength(0);
+      const incoming = edge("a", "x");
+      const to = incoming.getPointAtLength(incoming.getTotalLength());
+      if (Math.abs(from.x - to.x) > 1) return false;
+      for (let y = from.y + 1; y < to.y; y++) {
+        if (!paths.some(path => path.isPointInStroke({ x: from.x, y }))) return false;
+      }
+      return true;
+    });
+    assert.equal(connected, false, "b and x have no direct dependency");
+    assert.deepEqual(errors, []);
+  } finally { await context.close(); }
+});
+
 test("long graph node summaries fill the card without moving the footer", { timeout: 25_000 }, async () => {
   const context = await browser.newContext({ viewport: { width: 1280, height: 800 }, reducedMotion: "reduce" });
   const errors = [];

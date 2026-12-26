@@ -1,64 +1,7 @@
 //! A Run owns a branch of Planner logs, not just its latest planning ID.
 //! Keep list and diff readers on the same order, workspace and byte cut.
 use super::*;
-use crate::model::EventKind;
 use std::io::Read;
-
-/// A follow-up (even an aborted one) can write after a worker. Retain the
-/// first event of each attempt, not its terminal summary or wall clock.
-/// Older snapshots can lack start events: keep their original Planner-first
-/// fallback and never reorder Direct's append-only execution list.
-#[derive(Default)]
-pub(crate) struct WriterOrder {
-    serial: bool,
-    plans: HashMap<String, i64>,
-    workers: HashMap<String, i64>,
-    publication: Option<i64>,
-}
-
-impl WriterOrder {
-    pub(crate) fn for_run(state: &Snapshot) -> Self {
-        let mut order = Self {
-            serial: state.plan_type.as_deref() == Some("serial"),
-            ..Default::default()
-        };
-        if order.serial {
-            return order;
-        }
-        for event in &state.events {
-            match &event.kind {
-                EventKind::Started { execution, .. } | EventKind::MergerStarted { execution } => {
-                    order.workers.insert(execution.id.clone(), event.sequence);
-                }
-                EventKind::PublicationCompleted { .. } => order.publication = Some(event.sequence),
-                _ => {
-                    if let Some(id) = event.planner_id() {
-                        if !order.plans.contains_key(id) {
-                            order.plans.insert(id.to_owned(), event.sequence);
-                        }
-                    }
-                }
-            }
-        }
-        order
-    }
-
-    pub(crate) fn planner(&self, log: &PlannerLog) -> (i64, u64) {
-        (self.plans.get(&log.id).copied().unwrap_or(i64::MIN), 0)
-    }
-
-    pub(crate) fn execution(&self, id: &str, started_at: u64) -> (i64, u64) {
-        if self.serial {
-            (0, 0)
-        } else {
-            (self.workers.get(id).copied().unwrap_or(i64::MIN + 1), started_at)
-        }
-    }
-
-    pub(crate) fn publication(&self) -> (i64, u64) {
-        (self.publication.unwrap_or(i64::MAX), 0)
-    }
-}
 
 pub(crate) struct PlannerLog {
     pub(super) id: String,
@@ -138,8 +81,20 @@ impl PlannerLog {
         (text.len() as u64 == end).then_some(text)
     }
 
+    pub(crate) fn feed_diff(
+        &self,
+        acc: &mut file_diff::TranscriptDiffAccumulator,
+        root: &Path,
+        repo: &str,
+        limit: usize,
+    ) {
+        if let Some(jsonl) = self.read(root, limit) {
+            acc.feed_jsonl(&jsonl, self.worktree(repo), repo, false);
+        }
+    }
+
     fn summary(&self, root: &Path, repository: &str) -> Option<FileChangeSummary> {
-        let text = self.read(root, 4 * 1024 * 1024)?;
+        let text = self.read(root, MAX_TRANSCRIPT_SUMMARY_BYTES)?;
         Some(parse_jsonl_file_changes(
             &text,
             "planner",
@@ -181,7 +136,12 @@ impl PlannerLog {
         root: Option<&Path>,
         repo: &str,
     ) -> Option<FileChangeSummary> {
-        self.end?;
-        self.summary(root?, repo)
+        if self.end? == 0 {
+            return None;
+        }
+        let Some(text) = root.and_then(|root| self.read(root, MAX_TRANSCRIPT_SUMMARY_BYTES)) else {
+            return Some(FileChangeSummary::default().with_incomplete(true));
+        };
+        Some(history::retained_summary(&text, "planner", &self.id, self.worktree(repo), repo))
     }
 }

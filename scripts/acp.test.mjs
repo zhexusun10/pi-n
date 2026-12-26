@@ -74,6 +74,8 @@ for (const version of [1, 2]) test(`ACP v${version} validates session instructio
     { systemPrompt: { mode: 'append', content: [{ type: 'text', text: 'required instructions' }] } },
     { additionalDirectories: [f.home] },
     { mcpServers: [{ ...stdio, command: 'relative' }] },
+    { mcpServers: [{ ...stdio, name: 'not a server name' }] },
+    { mcpServers: [{ ...http, url: 'file:///not-http' }] },
     { mcpServers: [{ ...http, type: 'sse' }] },
     { mcpServers: [stdio, { ...http, name: stdio.name }] },
   ]) {

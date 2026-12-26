@@ -1,10 +1,11 @@
 import { randomBytes } from 'node:crypto';
 import { closeSync, constants, fstatSync, lstatSync, openSync, type BigIntStats } from 'node:fs';
-import { copyFile, link, lstat, open, rename, unlink, writeFile } from 'node:fs/promises';
+import { copyFile, link, lstat, open, rename, unlink, type FileHandle } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import { jobLogDirectory } from './bash-output-path.mjs';
 import type { AgentToolResult } from './pi-compat.ts';
+import type { ToolLifecycle } from './tool-lifecycle.ts';
 
 export function jobLogPath(tool: 'bash' | 'codemode', id = randomBytes(8).toString('hex')) {
   return join(jobLogDirectory(), `pi-${tool}-${id}.log`);
@@ -15,7 +16,8 @@ export function jobLogPath(tool: 'bash' | 'codemode', id = randomBytes(8).toStri
 export async function saveJobLog(tool: 'bash' | 'codemode', text: string) {
   const path = jobLogPath(tool);
   try {
-    await writeFile(path, text, { flag: 'wx', mode: 0o600 });
+    const log = await writeNewLog(path, text);
+    if (!log.currentPath()) throw new Error('Output log replaced');
     return { fullOutputPath: path };
   } catch (error) {
     return { fullOutputError: error instanceof Error ? error.message : String(error) };
@@ -79,18 +81,16 @@ function stagingPath(path: string) {
 
 // Check the destination after staging, not before a potentially slow
 // write or cross-volume copy. Never reopen the public name for writing.
-async function publish(staged: string, target: TrackedLog) {
-  if (!await target.owns()) throw new Error('Output log replaced');
-  await renameRetried(staged, target.path);
-}
-
-// Windows antivirus or an external reader (Get-Content -Wait, an editor without
-// FILE_SHARE_DELETE) can briefly lock the public name. Retry transient sharing
-// errors instead of failing the handoff and discarding complete evidence.
 const RETRYABLE_RENAME = new Set(['EPERM', 'EACCES', 'EBUSY']);
-async function renameRetried(from: string, to: string) {
+async function publish(staged: TrackedLog, target: TrackedLog) {
   for (let attempt = 0; ; attempt++) {
-    try { await rename(from, to); return; }
+    // Recheck both identities after a Windows sharing violation. A different
+    // file can take either name during the wait.
+    if (!await staged.owns() || !await target.owns()) throw new Error('Output log replaced');
+    try {
+      await rename(staged.path, target.path);
+      return trackLog(target.path, staged.pin());
+    }
     catch (error) {
       const code = (error as NodeJS.ErrnoException).code;
       if (!code || !RETRYABLE_RENAME.has(code) || attempt >= 5) throw error;
@@ -99,19 +99,33 @@ async function renameRetried(from: string, to: string) {
   }
 }
 
-export async function replaceLog(target: TrackedLog, text: string | Buffer) {
-  const staged = stagingPath(target.path);
-  const handle = await open(staged, 'wx', 0o600);
+async function writeNewLog(path: string, text: string | Buffer) {
+  const handle = await open(path, 'wx', 0o600);
+  let output: TrackedLog | undefined;
   try {
-    try { await handle.writeFile(text); }
+    try {
+      output = trackLog(path, await handle.stat({ bigint: true }));
+      await handle.writeFile(text);
+      return output;
+    }
     finally { await handle.close(); }
-    await publish(staged, target);
   }
   catch (error) {
-    await unlink(staged).catch(() => {});
+    await output?.remove();
     throw error;
   }
 }
+
+async function replaceLog(target: TrackedLog, text: string | Buffer) {
+  const staged = await writeNewLog(stagingPath(target.path), text);
+  try { return await publish(staged, target); }
+  catch (error) {
+    await staged.remove();
+    throw error;
+  }
+}
+
+export const scriptLogFooter = (path: string) => `\n\n[Full output: ${path} (read with offset/limit)]`;
 
 // Only the original Code Mode result can nominate Pi's temporary spill.
 // Neither the filtered details nor a path parsed from script output suffices.
@@ -124,7 +138,7 @@ export function scriptSpill({ details, content }: AgentToolResult<unknown>, jobP
   if (/^pi-codemode-[a-f0-9]{16}\.log$/.test(name)) {
     if (path !== join(dirname(jobPath), name)) return;
   } else if (!/^pi-codemode-[a-f0-9]{16}\.txt$/.test(name) || path !== join(tmpdir(), name)) return;
-  const footer = `\n\n[Full output: ${path} (read with offset/limit)]`;
+  const footer = scriptLogFooter(path);
   const index = content.findIndex(block => block.type === 'text' && block.text.includes(footer));
   if (index < 0) return;
   // Keep Pi's native spill convention and its presentation together. Never
@@ -140,31 +154,140 @@ export function scriptSpill({ details, content }: AgentToolResult<unknown>, jobP
 export async function followSpill(source: TrackedLog, target: TrackedLog) {
   const staged = stagingPath(target.path);
   await link(source.path, staged);
+  const linked = trackLog(staged);
   try {
-    const owner = source.pin();
-    if (!owner || !await source.owns(staged)) throw new Error('Output log replaced');
-    await publish(staged, target);
-    return trackLog(target.path, owner);
+    if (!source.pin() || !await source.owns(staged)) throw new Error('Output log replaced');
+    return await publish(linked, target);
   }
   catch (error) {
-    await unlink(staged).catch(() => {});
+    await linked.remove();
     throw error;
   }
 }
 
-export async function adoptSpill(source: TrackedLog, target: TrackedLog) {
-  if (!await source.owns()) throw new Error('Invalid output file');
-  try { await publish(source.path, target); }
+async function adoptSpill(source: TrackedLog, target: TrackedLog) {
+  try { return await publish(source, target); }
   catch (error) {
     if ((error as NodeJS.ErrnoException).code !== 'EXDEV') throw error;
     // The temporary directory and the RPC session may be on different volumes.
     const staged = stagingPath(target.path);
     await copyFile(source.path, staged, constants.COPYFILE_EXCL);
-    try { await publish(staged, target); }
+    const copy = trackLog(staged);
+    try {
+      if (!await source.owns()) throw new Error('Output log replaced');
+      return await publish(copy, target);
+    }
     catch (error) {
-      await unlink(staged).catch(() => {});
+      await copy.remove();
       throw error;
     }
-    await source.remove();
+  }
+}
+
+// All jobs have a single owner for their public receipt and any private
+// output. Captures describe where the complete bytes are after flushing.
+// Only this owner may choose a fallback or release either file.
+export type LogSource = 'receipt' | 'spill' | 'invalid' | Buffer;
+
+export class JobLog {
+  protected readonly live: boolean;
+  protected receipt?: TrackedLog;
+  protected spill?: TrackedLog;
+  private file?: FileHandle;
+  private drained?: Promise<LogSource>;
+  private published?: TrackedLog;
+  private readonly kind: 'bash' | 'codemode';
+
+  constructor(kind: 'bash' | 'codemode', live = false) {
+    this.kind = kind;
+    this.live = live;
+  }
+
+  get log() { return this.receipt?.path; }
+  currentPath() { return this.receipt?.currentPath(); }
+  publishedPath() { return this.published?.currentPath(); }
+
+  // An explicit Bash command writes even before it has a receipt. Pin the
+  // file while the handle is ours, before the executor destroys its stream.
+  async open(publicPath: string) {
+    const path = this.live ? publicPath : jobLogPath(this.kind);
+    const file = this.file = await open(path, 'wx+', 0o600);
+    const output = trackLog(path, await file.stat({ bigint: true }));
+    if (this.live) this.receipt = output;
+    else this.spill = output;
+    return { file, path, currentPath: output.currentPath };
+  }
+
+  promote(path: string) {
+    this.receipt ??= reserveLog(path);
+    return this.currentPath();
+  }
+
+  // Pin before draining children or running filters, even if a stop wins.
+  takeScript(result: AgentToolResult<unknown>, publicPath: string) {
+    const output = scriptSpill(result, publicPath);
+    this.spill = output?.log;
+    return output?.preview;
+  }
+
+  protected async flush(): Promise<LogSource> {
+    await this.file?.close();
+    return this.spill ? 'spill' : 'receipt';
+  }
+
+  private drain() {
+    return this.drained ??= this.flush().catch(() => 'invalid' as const);
+  }
+
+  async publish({ text, changed, failed }: { text: string; changed: boolean; failed?: boolean }) {
+    const source = await this.drain();
+    const target = this.receipt;
+    // A filter owns the replacement, even when it is empty. If its write
+    // fails, no unfiltered bytes may be selected as fallback evidence.
+    const writeText = changed || (this.kind === 'codemode' && !this.spill);
+    // An explicit stream returns command failures, so a throw from its
+    // executor indicates that capturing the output itself failed.
+    if (!writeText && (source === 'invalid' || (this.file && failed))) return;
+    if (target) {
+      try {
+        if (writeText) this.published = await replaceLog(target, text);
+        else if (Buffer.isBuffer(source)) this.published = await replaceLog(target, source);
+        else if (source === 'spill') this.published = await adoptSpill(this.spill!, target);
+        else this.published = target;
+        this.receipt = this.published;
+      } catch { /* The public name is unavailable. Check the original below. */ }
+    }
+    // Both failed reservations and failed handoffs can leave one complete
+    // original. A partial live stream or an empty placeholder never qualifies.
+    if (!this.published && !writeText && source === 'spill' && await this.spill?.owns()) this.published = this.spill;
+    return this.publishedPath();
+  }
+
+  // XML escaping can require a full log even when Pi kept the whole output.
+  // A late stop must also clean up this file, using its pinned identity.
+  async saveOverflow(text: string) {
+    try {
+      this.published = await writeNewLog(jobLogPath(this.kind), text);
+      return this.published.currentPath();
+    } catch { return undefined; }
+  }
+
+  async release(life: Pick<ToolLifecycle, 'transferred' | 'logPolicy'>, failed: boolean) {
+    // An unpromoted Pi call still owns its native output, including a
+    // timeout's log. An inline explicit Bash result owns its file on success.
+    if (!life.transferred && !this.file && !(this.kind === 'codemode' && this.spill)) return;
+    const source = await this.drain();
+    if (life.logPolicy === 'inline' && !failed && source !== 'invalid') {
+      this.published = this.receipt ?? this.spill;
+      return;
+    }
+    const { receipt, spill, published } = this;
+    if (spill && spill !== published && spill.path !== receipt?.path) await spill.remove();
+    const policy = life.logPolicy;
+    const keepReceipt = policy === 'keep-receipt' || (policy === 'keep-live' && this.live) ||
+      (policy === 'publish' && published === receipt);
+    if (!keepReceipt) await receipt?.remove();
+    // A stop can arrive while we release a placeholder for a fallback.
+    if (published && published !== receipt && life.logPolicy !== 'publish') await published.remove();
   }
 }

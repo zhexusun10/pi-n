@@ -16,6 +16,7 @@ import { fileURLToPath } from 'node:url';
 import { cargoTestEnv } from './cargo.mjs';
 import { graphColdStartMs, waitForGraphTools } from './fixtures/graph-launch.mjs';
 import { removeSandboxMasks } from './fixtures/sandbox-masks.mjs';
+import { graphDraft } from '../engine/contracts/run-decision.ts';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
 const windows = process.platform === 'win32';
@@ -147,10 +148,11 @@ test('a Graph node stays running until its background Bash job finishes', { time
     const config = { repository: source, model: modelId, thinkingLevel: 'off', maxParallel: 1,
       autoApprove: false, postTaskReview: false, plannerWriteTools: true };
     const graph = { edges: [], nodes: [{ id: 'worker', task: 'BG_WORKER', isolatedWorkspace: true }] };
-    const { runId } = await api('save_graph', { config, originalGoal: 'Graph background job hold', graph });
+    const created = await api('save_graph', { config, originalGoal: 'Graph background job hold', graph });
+    const { runId } = created;
     const snapshot = () => api('snapshot', { runId, detail: 'metadata' });
     const execution = async () => (await snapshot()).executions.find(value => value.node === 'worker');
-    await api('control', { runId, action: 'approve' });
+    await api('control', { action: 'approve', ...graphDraft(created) });
 
     // Wait until the foreground turn has settled (the model answered the launch
     // receipt), which means the background job is now pending.

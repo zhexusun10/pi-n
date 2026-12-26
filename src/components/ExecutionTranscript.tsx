@@ -1,10 +1,11 @@
+import type { EditMessage } from "../features/conversation/application/submission";
 import { t, localizeError } from "../i18n";
 import { memo, useCallback, useContext, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { ConversationBranches } from "./ConversationBranches";
 import { BranchDivider, ExecutionEnd } from "./ReplyActions";
 import { flushSync } from "react-dom";
 import { Loader2 } from "lucide-react";
-import type { Execution, ImageAttachment } from "../types";
+import type { Execution } from "../types";
 import { transcriptApi } from "../services/backend/transcripts";
 import { combineAbortSignals } from "../services/requestTimeout";
 import type { EditTranscriptUser } from "./TranscriptRow";
@@ -63,15 +64,7 @@ type Props = {
   inlineSteerAttachments?: readonly InlineSteerAttachment[];
   cardsCollapsed?: boolean;
   cardsTransition?: CardsTransitionPhase;
-  onEditUser?: (
-    executionId: string,
-    node: string,
-    text: string,
-    replacement: string,
-    userTurnOffset?: number,
-    images?: ImageAttachment[],
-    editedImages?: ImageAttachment[],
-  ) => boolean | void | Promise<unknown>;
+  onEditUser?: EditMessage;
 };
 
 const LIVE_OUTPUT_COALESCE_MS = 48;
@@ -277,11 +270,12 @@ function ExecutionHistory({
     steerOffsetsAuthoritative?: boolean,
   ) => onInlineUserTurnsChange?.(execution.id, texts, complete, turns, end, start, steerOffsets, steerOffsetsAuthoritative));
   const handleEditUser = useCallback<EditTranscriptUser>(
-    (text, replacement, { userTurnOffset, userTurnOffsetExplicit, images }, editedImages) => {
-      if (currentProjection && !userTurnOffsetExplicit) return false;
-      return onEditUser?.(execution.id, execution.node, text, replacement, userTurnOffset, images, editedImages);
+    ({ userTurnOffset, userTurnOffsetExplicit, images, files, content }) => {
+      if (!onEditUser || userTurnOffset === undefined || (currentProjection && !userTurnOffsetExplicit)) return;
+      return { submit: onEditUser, message: { id: `execution-user-${execution.id}-${userTurnOffset}`, role: "user", text: content ?? "",
+        images, files, node: execution.node, runId, executionId: execution.id, userTurnOffset } };
     },
-    [onEditUser, execution.id, execution.node, currentProjection],
+    [onEditUser, execution.id, execution.node, runId, currentProjection],
   );
   const hasOlder = ready && Boolean(window?.start);
   const displayedText = window ? renderTranscriptWindow(window) : "";

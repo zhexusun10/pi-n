@@ -1,3 +1,4 @@
+import type { ScrollOperation } from "../../../services/scrollLifecycle";
 import { t } from "../../../i18n";
 import React, { useRef, useEffect, useLayoutEffect, useState } from "react";
 import { ChevronRight } from "lucide-react";
@@ -131,8 +132,7 @@ interface WorkspaceDetailsPanelProps {
   summaryAction?: React.ReactNode;
   children: React.ReactNode;
   scrollContainerRef?: React.RefObject<HTMLDivElement | null>;
-  onBeforeToggle?: () => void;
-  onAfterToggle?: () => void;
+  beginScroll: (suppress: boolean) => ScrollOperation;
 }
 
 export const WorkspaceDetailsPanel: React.FC<WorkspaceDetailsPanelProps> = ({
@@ -149,8 +149,7 @@ export const WorkspaceDetailsPanel: React.FC<WorkspaceDetailsPanelProps> = ({
   summaryAction,
   children,
   scrollContainerRef,
-  onBeforeToggle,
-  onAfterToggle,
+  beginScroll,
 }) => {
   const panelRef = useRef<HTMLDivElement>(null);
   const workingRef = useRef<HTMLDivElement>(null);
@@ -304,8 +303,7 @@ export const WorkspaceDetailsPanel: React.FC<WorkspaceDetailsPanelProps> = ({
         open={open}
         panelRef={panelRef}
         scrollContainerRef={scrollContainerRef}
-        onBeforeToggle={onBeforeToggle}
-        onAfterToggle={onAfterToggle}
+        beginScroll={beginScroll}
       >
         <div className="workspace-details-body">{children}</div>
       </AnimatedDisclosure>

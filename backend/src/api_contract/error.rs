@@ -15,6 +15,7 @@ impl ErrorCode {
     pub fn status(self) -> u16 {
         match self {
             Self::RunNotFound | Self::NotFound => 404,
+            Self::ProtocolMismatch => 415,
             Self::Conflict
             | Self::PlannerInactive
             | Self::OperationInProgress

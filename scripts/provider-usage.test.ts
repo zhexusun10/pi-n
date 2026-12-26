@@ -6,6 +6,7 @@ import test, { type TestContext } from 'node:test';
 import { InMemoryCredentialStore } from '../pi/packages/ai/src/index.ts';
 import { createProviderRuntime } from '../engine/pi-provider-compat.ts';
 import { ProviderAuthAdapter } from '../engine/provider-auth-adapter.mjs';
+import { ProviderUsageCache } from '../engine/provider-usage-cache.mjs';
 import { codexUsageSnapshot } from '../engine/codex-usage.mjs';
 import { claudeUsageSnapshot, readClaudeUsage } from '../engine/claude-usage.mjs';
 
@@ -83,6 +84,45 @@ test('quota cache shares reads, restores only the same grant and rejects expired
   assert.equal(api.mock.callCount(), 4);
   await other.logout('anthropic');
   assert.equal(existsSync(path), false);
+});
+
+test('quota readers can distinguish a slow shared poll from a fresh measurement', async t => {
+  const { advance } = setup(t);
+  const cache = new ProviderUsageCache();
+  const pending = Promise.withResolvers<{ weekly: { remaining: number } }>();
+  const load = t.mock.fn(() => pending.promise);
+  const read = () => cache.read('anthropic', 'fixture-token', {}, load);
+  const first = read();
+  advance(3);
+  const joined = read();
+  advance(1);
+  const data = { weekly: { remaining: 80 } };
+  pending.resolve(data);
+  assert.deepEqual(await first, data);
+  assert.deepEqual(await joined, { cached: data, ageMs: 0, durationMs: 4000 });
+  advance(2);
+  assert.deepEqual(await read(), { cached: data, ageMs: 2000, durationMs: 4000 });
+  assert.equal(load.mock.callCount(), 1);
+});
+
+for (const change of ['logout', 'new login']) test(`quota cache fences a slow shared poll after ${change}`, async t => {
+  const { dir } = setup(t);
+  const cache = new ProviderUsageCache();
+  const pending = Promise.withResolvers<{ weekly: { remaining: number } }>();
+  const oldRead = () => cache.read('anthropic', 'first-grant', {}, () => pending.promise);
+  const reads = [oldRead(), oldRead()];
+  const fresh = { weekly: { remaining: 25 } };
+  const read = () => cache.read('anthropic', 'second-grant', {}, async () => fresh);
+  if (change === 'logout') cache.clear('anthropic');
+  else assert.deepEqual(await read(), fresh);
+  pending.resolve({ weekly: { remaining: 80 } });
+  assert.deepEqual(await Promise.all(reads), [null, null]);
+  const path = join(dir, 'usage-anthropic.json');
+  if (change === 'logout') assert.equal(existsSync(path), false);
+  else {
+    assert.deepEqual((await read()).cached, fresh);
+    assert.deepEqual(JSON.parse(readFileSync(path, 'utf8')).record.data, fresh);
+  }
 });
 
 test('quota cache keeps an unexpired week across a five-hour reset, restart and cooldown', async t => {

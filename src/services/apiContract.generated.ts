@@ -14,8 +14,9 @@ export type Snapshot = { runId: string, originalGoal: string, activityFacts?: Ru
 export type ControlAction = "approve" | "reject" | "pause" | "resume" | "resume_node" | "resume_after_intervention" | "resolve" | "retry_publication" | "stop" | "stop_planner" | "stop_merger" | "cancel" | "steer" | "steer_planner" | "interrupt_steer" | "interrupt_steer_planner" | "message_node" | "intervene" | "continue_merger";
 export type StreamingBehavior = "steer" | "followUp";
 export type ControlRequest = { action: ControlAction, draftSequence?: number, recoverySequence?: number, directStartIndex?: number, directStartSequence?: number, streamingBehavior?: StreamingBehavior, literalSlash?: boolean, runId?: string, node?: string, executionId?: string, planningId?: string, instruction?: string, requestId?: string, images?: ImageAttachment[], };
+export type BranchEdit = { runId: string, branchSequence: number, oldText: string, instruction: string, versionIndex?: number, };
 export type JsonValue = number | string | boolean | Array<JsonValue> | { [key in string]?: JsonValue } | null;
-export type ErrorCode = "RUN_NOT_FOUND" | "RUN_LOOKUP_BUSY" | "PLANNER_INACTIVE" | "NOT_FOUND" | "CONFLICT" | "INVALID_REQUEST" | "INTERNAL_ERROR" | "PLANNING_NOT_ADMITTED" | "UNKNOWN_COMMAND" | "OPERATION_IN_PROGRESS" | "OPERATION_OUTCOME_UNKNOWN" | "IDEMPOTENCY_CONFLICT" | "CAPACITY_EXCEEDED";
+export type ErrorCode = "RUN_NOT_FOUND" | "RUN_LOOKUP_BUSY" | "PLANNER_INACTIVE" | "NOT_FOUND" | "CONFLICT" | "INVALID_REQUEST" | "PROTOCOL_MISMATCH" | "INTERNAL_ERROR" | "PLANNING_NOT_ADMITTED" | "UNKNOWN_COMMAND" | "OPERATION_IN_PROGRESS" | "OPERATION_OUTCOME_UNKNOWN" | "IDEMPOTENCY_CONFLICT" | "CAPACITY_EXCEEDED";
 export type ApiErrorInfo = { code: ErrorCode, status?: number, message: string, retryable: boolean, requestId: string, };
 export type StorageUsage = { dataBytes: number, workspaceBytes: number, engineBytes: number, partial: boolean, };
 export type SnapshotPollRequest = { version: string | null, runId?: string, delta: boolean, executionUpdates?: boolean, };
@@ -34,6 +35,8 @@ export type OperationOutcome = { status: number, runId: string | null, planningI
 export type OperationStatus = { operationId: string, state: OperationState, pendingRunId?: string, pendingPlanningId?: string, response: OperationResponse | null, outcome?: OperationOutcome, };
 export type PlannerOutputFrame = { raw?: string, event?: JsonValue, };
 export type RequestPolicy = { read: boolean, bounded: boolean, mutatesSnapshot: boolean, };
+
+export const BROWSER_API_MEDIA_TYPE = "application/vnd.pi-n.v1.2.9.1+json";
 
 export const COMMAND_POLICIES = {
   "add_manual_node": {"":{"read":false,"bounded":false,"mutatesSnapshot":true}},

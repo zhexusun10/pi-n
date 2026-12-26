@@ -391,7 +391,7 @@ fn failed_save_keeps_prior_sidecar_and_dirty_rows_through_warming_and_eviction()
             run_id: run.into(),
             logs: HashMap::new(),
             planning: Vec::new(),
-            order: WriterOrder::default(),
+            history: ChangeHistory::default(),
         };
         warm_scoped_changes(&state, &store, Some(temp.path()), Some(&[]), &fence);
     };

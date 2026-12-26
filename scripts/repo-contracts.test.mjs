@@ -213,7 +213,7 @@ test('browser HTTP and IPC capabilities are not view facts or service barrel exp
 });
 
 test('passive browser ports cannot load transport or React through a helper', () => {
-  for (const name of ['apiErrors', 'desktopPlatform', 'keepAwake']) {
+  for (const name of ['apiErrors', 'desktopPlatform', 'keepAwake', 'runControls', 'snapshotOrdering', 'providerUsage', 'scrollLifecycle']) {
     const entry = 'src/services/' + name + '.ts';
     assert.ok(allModules().has(entry), 'Missing passive port: ' + entry);
     const snapshot = new Map([
@@ -239,7 +239,7 @@ test('upstream Pi SDK/CLI imports stay isolated inside the engine Pi compatibili
   const violations = [];
   for (const [name, imports] of allModules()) {
     if (name.startsWith('engine/contracts/') && imports.length) {
-      violations.push(name + ': shared transcript contracts must be dependency-free');
+      violations.push(name + ': shared contracts must be dependency-free');
     }
     for (const { specifier, target } of imports) {
       if (name.startsWith('src/') && target.startsWith('engine/') && !target.startsWith('engine/contracts/')) {

@@ -15,12 +15,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Opening an editor pins the original task or message. A poll during typing can no longer let an old draft overwrite a newer Direct, node or Planner branch, even if the text changes back. Saving an unstarted task after dispatch cannot stop its new worker. A live Merger edit can no longer turn into a continuation while an image is being prepared.
+- Scrolling away while expanding an execution keeps your reading position. Late animation callbacks can no longer cancel a newer scroll or pull the conversation back to the bottom.
+- Hovering over a workspace during its initial status read now checks the upstream. A removed workspace or replaced backend can no longer update a preview with an old response.
+- Bash and Code Mode recheck output files before announcing them, keep valid full output if reserving the public log fails and clean up late output after a cancelled launch.
 - Clicking an image to enlarge it no longer highlights the Close button. Press Tab to focus it.
 - The send arrow stays still during uploads and message submission instead of switching to a spinner. The composer no longer dims or flashes red as Send changes to Stop. Send and upload errors appear in the app’s error banner instead of inside the composer.
-- Resending an edited message keeps the session details bar above the composer, just like a new send. Scrolling while the edit is pending keeps your reading position.
+- Resending an edited message keeps the session details bar above the composer, just like a new send. Scrolling while the edit is pending keeps your reading position, including during image conversion.
+- Editing a Graph node task keeps inline file references exactly once and respects deletions. Merger edits no longer resend the last image after you remove it.
 - Scrolling up through long conversations now fetches earlier messages farther ahead and joins them before you reach the top, reducing pauses and loading indicators.
 - Scrolling back through a conversation keeps earlier replies in place when tool and reasoning cards appear or update below them.
-- Quota checks after a turn no longer reuse a slow poll’s stale reading. When one limit resets, reopening the app during a provider cooldown still shows other valid limits.
+- Quota checks after a turn survive early hover refreshes and slow polls, including reads shared with other windows. Reopening a quota ring drops expired limits immediately, keeps other valid limits during a cooldown and releases pending startup reads on sign-out.
 - Conversations no longer flicker under the sidebar’s bottom fade when switching between light and dark modes.
 - **Model configuration** and **Manage visible models** now show newer versions first within each model family, even when names include suffixes like “Astra” or “(Global)”.
 - The API credential removal confirmation now covers the full window. Clicking outside Settings dismisses only the confirmation.
@@ -30,7 +35,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Double-clicking the sidebar divider to restore its default width now tolerates slight pointer movement. The center grip is also easier to hit.
 - Restoring an extension’s original tool list now revokes temporary grants, including write access. A2A respects explicit tool restrictions and checks task and context IDs in ordinary replies as well as streams.
 - Reopening Settings during an ACP or A2A save keeps the latest selection until all queued changes finish.
-- Shared graph connectors no longer merge with unrelated straight dependencies.
+- Shared graph connectors no longer merge with unrelated straight dependencies. Crossing paths no longer imply a dependency between unrelated cards in the same column.
 - Standalone conversation views keep the last reply clear of the composer.
 - Reopening an inactive workspace preview no longer lets a late fetch overwrite a newer commit. Fetches have a 15-second budget and no longer hold the source lock or replace `FETCH_HEAD`; Pull still locks the worktree.
 - Claude and Codex quota checks honor `Retry-After` during temporary provider outages, not just rate limits.
@@ -39,22 +44,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Hovering over the active workspace refreshes its local branch and commit even while an earlier fetch is pending. A late response cannot replace a newer checkout.
 - Tool and reasoning updates keep the focused card or selected text in view, even inside an expanded activity summary. Appending to a command or its arguments preserves text selected earlier in the block.
 - ACP v2 now finishes tool updates and reports `idle` with `stopReason: "cancelled"` before closing an active turn. Cancelling a queued request withdraws its retries without interrupting other turns. ACP v1 and v2 validate session roots and MCP transports up front and list unique commands, including `/bg` when the timeout plugin is enabled.
-- Copying Code Mode results uses the returned text for foreground and background scripts. Status, timing and background log links stay on the card. Text printed by the script is preserved even when it resembles a status report.
+- A2A rejects malformed task IDs and list options before they can cancel a task or return unintended artifacts. Empty replies and echoed user messages no longer count as successful agent responses. ACP validates MCP server names and HTTP URLs before opening or replacing a worker.
+- Copying Code Mode results uses the returned text for foreground and background scripts. Status, timing and log links stay on the card, including when foreground output is truncated. Text printed by the script is preserved even when it resembles a status report or log link.
+- Stopping a running Bash command that moved to the background during steering keeps the empty log named in its receipt when a result filter is active. Unreviewed output is discarded.
 - Web Search honors Keenable opt-outs in UTF-8 BOM settings and keeps public access off when preferences cannot be read. Choosing Automatic in `/web-search-api keenable` requires a key, even after a key is removed. Changing another provider no longer saves the public default as explicit consent.
 - Compile refreshes source snapshots for new private nodes after an aborted Planner revision, without resetting retained retries. Workspace-only Planner edits also preserve the task in local previews.
-- Graph IR saves check the draft version from when the editor opened, so a stale editor cannot overwrite another client's changes.
+- Graph IR saves check the draft version from when the editor opened. Rejecting a draft or opening a new review invalidates stale edits and decisions even when the graph text stays the same.
 - Compile now checks the displayed plan for both Approve and Reject. Planner previews remove redundant dependencies even when only node tasks change.
-- A delayed Continue or write-back retry can no longer act on a newer failure. If another client finishes a paused task, the old Continue won't retry an unrelated failed branch. Node retries wait for upstream results to settle, including through completed intermediate nodes.
-- Sending a message or editing a turn respects a later Pause even if the pause arrives during an attachment upload or image conversion. A Direct Hook also keeps its delivered message without undoing a newer Pause.
+- A delayed Continue, automatic resume or write-back retry can no longer act on a newer failure, including a failed relaunch of a published result. If another client finishes a paused task, the old Continue won't retry an unrelated failed branch. Node retries wait for upstream results to settle, including through completed intermediate nodes.
+- Sending a message or editing a turn respects a later Pause even if the pause arrives during an attachment upload, image conversion or confirmation of a running task edit. A Direct Hook also keeps its delivered message without undoing a newer Pause.
 - Run file changes and transcript diffs retain earlier Planner writes across follow-ups, review and reload, respecting branch cuts and the recorded order of Planner, node and Merger writes. A later batch that changes other files no longer hides a Planner rewrite between write-backs.
+- Planner diffs exclude later checkout edits and patches superseded by a complete rewrite. If a newer published snapshot is unavailable, the diff no longer presents an older Planner write as the final result.
 - ACP Compile reports write-back failures with their cause. After fixing the cause, send `/retry-publication` as a single text block in the same thread to retry the saved delivery and resume scheduling and review. Attachments cannot trigger a retry.
 - A delayed Direct startup Stop no longer interrupts a later turn or a resumed launch. Failed approvals stay manual for that draft even across conversation switches.
 - A rejected first send restores Home text and attachments in the original project, including storage failures before admission and returns to Home with a separate unbound draft. Drafts typed before selecting a project stay with their files even when storage is full. Uncertain delivery warns without overwriting newer typing or offering an accidental resend.
 - Edits preserve Markdown, literal `[@...]` text and inline managed attachments. Editing a reloaded steer message keeps each attachment once. Direct opening versions retain verified local timestamps and file details while using durable execution identities, even for identical prompts.
-- Direct file diffs follow execution order even when the system clock moves backwards.
+- Direct file diffs follow execution order even when the system clock moves backwards. After a Direct or node edit, the Run list and diff keep changes from the retained part of the transcript and exclude abandoned writes. Opening a specific older attempt still shows its original changes after reload.
 
 ### Changed
 
+- **Control API compatibility** — Clients must send `runId` for graph controls and history edits, `draftSequence` for Approve and Reject, and `recoverySequence` for recovery or write-back retry. Direct startup Stop requires both `directStartIndex` and `directStartSequence`. Capture `branchSequence` when opening the editor for `edit_planner`, `edit_node` and `update_unstarted_node_task`. A later Save captures its own recovery cursor. Existing saved Runs need no migration.
+- Browser and desktop requests now carry the application version and protocol revision. An incompatible backend refuses the request before any changes. After upgrading, restart the backend and reload the workbench together.
+- Pull requests and pushes to `main` now run the browser concurrency checks and production HTTP checks. Broader browser tests run weekly and on request.
+- The workbench and scripted clients share the same control targets. File lists and diffs share branch history, and editing, sending and steering share submission and attachment handling.
 - In windowed macOS, the first message starts 14px below the titlebar and the sidebar logo stays at 20px. In macOS fullscreen, on Windows and in browsers, both start 24px from the top of the content area.
 - Execution graphs use rounded connectors and shared paths for matching dependencies. Straight runs take less vertical space than wide branches. Node cards keep their width and four-line preview at a 1.4:1 base aspect ratio.
 - Softened borders and dividers in dark mode, including the outline of blue user messages.

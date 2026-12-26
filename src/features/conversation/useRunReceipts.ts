@@ -3,7 +3,7 @@ import type { RunForeground } from "../../hooks/useRunForeground";
 import { localizeError, t } from "../../i18n";
 import type { ConversationPort } from "../../services/conversationCommands";
 import type { Snapshot } from "../../types";
-import { snapshotEventSequence } from "../../services/snapshotOrdering";
+import { recoveryTarget, type RecoveryTarget } from "../../services/snapshotOrdering";
 import { createRunPublication, type RunContext } from "./application/runPublication";
 
 export function useRunReceipts(
@@ -25,8 +25,9 @@ export function useRunReceipts(
     snapshot.paused && !["publishing", "merging", "publication_failed"].includes(snapshot.phase);
   // The message may be accepted after a new Pause. Its receipt cannot
   // authorize releasing a barrier that the sender did not see.
-  const resumeAcceptedConversation = async (receipt: Snapshot, generation: number, recoverySequence: number) => {
-    const runId = receipt.runId;
+  const resumeAcceptedConversation = async (receipt: Snapshot, generation: number, target: RecoveryTarget) => {
+    const { runId, recoverySequence } = target;
+    if (receipt.runId !== runId) return receipt;
     const stillPaused = () => generation === foregroundGeneration.current &&
       snapshots.getView().runId === runId && canAutoResume(snapshots.getView());
     if (!canAutoResume(receipt) || !stillPaused()) return receipt;
@@ -49,7 +50,7 @@ export function useRunReceipts(
     ? () => pendingResume.generation === foregroundGeneration.current && run(async () => {
       const receipt = snapshots.getView();
       if (receipt.runId !== pendingResume.runId) return false;
-      await resumeAcceptedConversation(receipt, pendingResume.generation, snapshotEventSequence(receipt));
+      await resumeAcceptedConversation(receipt, pendingResume.generation, recoveryTarget(receipt));
     })
     : null;
 

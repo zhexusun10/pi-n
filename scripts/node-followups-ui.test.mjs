@@ -384,7 +384,7 @@ for (const planType of ["graph", "serial"]) {
       });
       assert.ok(ordered, "earlier turns and the edited instruction precede its replacement response");
       assert.equal(edits.length, 2);
-      assert.deepEqual(edits[1], { runId: current.runId, node: "task", executionId: live.id, oldText: instruction,
+      assert.deepEqual(edits[1], { runId: current.runId, branchSequence: 5, node: "task", executionId: live.id, oldText: instruction,
         instruction: `${attachment} Replacement steer`, userTurnOffset: Buffer.byteLength(live.output), compact: true, detail: "metadata" });
       assert.equal(current.originalGoal, "Original goal");
       assert.equal(current.graph.nodes[0].task, "Original task");

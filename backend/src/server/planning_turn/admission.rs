@@ -195,7 +195,8 @@ fn validate_continuation<'a>(
     let failure = state
         .events
         .iter()
-        .rposition(|event| match &event.kind {
+        .rev()
+        .find(|event| match &event.kind {
             EventKind::PlanningFailed { planning }
             | EventKind::PlannerTurnAborted { planning }
             | EventKind::PlannerReviewFinished { planning, .. } => {
@@ -204,12 +205,12 @@ fn validate_continuation<'a>(
             _ => false,
         })
         .ok_or("The failed Planner turn is not recorded")?;
-    if state.events[failure + 1..].iter().any(Event::changes_graph) {
+    if !RunDecision::PlannerContinuation.is_current(state, failure.sequence) {
         return Err(ApiError::conflict(
             "The graph changed after this Planner turn; its draft can no longer be resumed safely",
         ));
     }
-    Ok(&state.events[failure].kind)
+    Ok(&failure.kind)
 }
 
 fn retained_draft(

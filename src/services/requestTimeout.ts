@@ -5,6 +5,31 @@ export class RequestTimeoutError extends Error {
   }
 }
 
+export function abortReason(signal: AbortSignal): unknown {
+  return signal.reason ?? new DOMException("Cancelled", "AbortError");
+}
+
+/** Leave a shared request immediately without cancelling the work for other observers. */
+export function awaitWithSignal<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) return promise;
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => reject(abortReason(signal));
+    // Observe the shared result even if a synchronous subscriber just cancelled.
+    if (signal.aborted) onAbort();
+    else signal.addEventListener("abort", onAbort, { once: true });
+    promise.then(
+      value => {
+        signal.removeEventListener("abort", onAbort);
+        resolve(value);
+      },
+      error => {
+        signal.removeEventListener("abort", onAbort);
+        reject(error);
+      },
+    );
+  });
+}
+
 /** Combine a local effect signal with a shared lifetime signal without requiring `AbortSignal.any`. */
 export function combineAbortSignals(local: AbortSignal, lifetime?: AbortSignal | null): AbortSignal {
   if (!lifetime) return local;

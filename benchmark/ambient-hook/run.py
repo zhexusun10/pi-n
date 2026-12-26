@@ -64,8 +64,13 @@ class Trial:
     def stage(self,label): self.r['stage']=label
 
     def follow(self,run,instruction):
+        # A Pause recorded during the send must survive its receipt.
+        before=self.b.api('snapshot',runId=run,detail='metadata')
+        seen=before['events'][-1]['sequence'] if before['events'] else 0
         s=self.b.api('control',action='intervene',node='task',runId=run,instruction=instruction,requestId=str(uuid.uuid4()))
-        if s['paused']: self.b.api('control',action='resume_after_intervention',runId=run)
+        latest=s['events'][-1] if s['events'] else {}
+        if s['paused'] and not (latest.get('type')=='node_messaged' and latest.get('queued')):
+            self.b.api('control',action='resume_after_intervention',runId=run,recoverySequence=seen)
         return self.b.settled(run)
 
     def start(self,repo):

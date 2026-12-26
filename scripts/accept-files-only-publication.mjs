@@ -8,6 +8,7 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { once } from 'node:events';
 import { privateGraph } from './fixtures/current-run.mjs';
+import { graphDraft, recoveryTarget } from '../engine/contracts/run-decision.ts';
 
 const directory = await mkdtemp(join(tmpdir(), 'pi-n-files-only-acceptance-'));
 const agent = join(directory, 'agent');
@@ -198,7 +199,7 @@ try {
         edges: label === 'NODE_FANIN' ? [{ from: 'left', to: 'join', feedback: false }, { from: 'right', to: 'join', feedback: false }] : [] } });
     }
     console.log(`[acceptance] ${label}: approving ${initial.runId}`);
-    await api('control', { action: 'approve', runId: initial.runId });
+    await api('control', { action: 'approve', ...graphDraft(initial) });
     if (label === 'PUBLICATION_RETRY') {
       const failed = await waitPhase(initial.runId, 'publication_failed');
       assert.ok(cases.get(label).failed, 'the model must have refused repair');
@@ -213,7 +214,7 @@ try {
       await start();
       assert.equal((await api('snapshot', { runId: initial.runId })).phase, 'publication_failed');
       cases.get(label).allowRepair = true;
-      await api('control', { action: 'retry_publication', runId: initial.runId });
+      await api('control', { action: 'retry_publication', ...recoveryTarget(failed) });
     }
     const state = await waitPhase(initial.runId, 'completed');
     verify(repository, original, state, before);
@@ -235,7 +236,7 @@ try {
       assert.equal((await readFile(join(repository, 'shared.txt'), 'utf8')).replaceAll('\r\n', '\n'), 'left\nright\n');
     }
     const deliveredHead = git(repository, 'rev-parse', 'HEAD');
-    await api('control', { action: 'resume', runId: initial.runId });
+    await api('control', { action: 'resume', ...recoveryTarget(state) });
     await waitPhase(initial.runId, 'completed');
     assert.equal(git(repository, 'rev-parse', 'HEAD'), deliveredHead, 'settle/resume must not publish twice');
     assert.equal(git(repository, 'cat-file', '--batch-all-objects', '--batch-check=%(objectname) %(objecttype)'), before.commits, 'settle/resume must not add Git objects');

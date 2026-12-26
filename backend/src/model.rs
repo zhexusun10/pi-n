@@ -2,6 +2,7 @@ use crate::environment_contract::{CompositeResult, EnvironmentConfig, ResultDesc
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
+mod decisions;
 mod delivery;
 mod failure;
 mod feedback;
@@ -16,7 +17,7 @@ pub(crate) use planner_history::{
 };
 pub use planner_history::{PlannerCut, PlannerPrefix};
 mod recovery_hints;
-pub(crate) use recovery_hints::RecoveryTarget;
+pub(crate) use decisions::{RunDecision, RecoveryAction};
 mod reducer;
 mod turn;
 mod workspace;
@@ -1349,20 +1350,6 @@ pub struct Event {
 }
 
 impl Event {
-    pub(crate) fn changes_graph(&self) -> bool {
-        matches!(
-            self.kind,
-            EventKind::Created { .. }
-                | EventKind::GraphRevised { .. }
-                | EventKind::ManualGraphRevised { .. }
-                | EventKind::NodeTaskUpdated { .. }
-                // Editing the opening turn rewrites the node task or original goal.
-                | EventKind::ConversationEdited { first_turn: true, .. }
-                | EventKind::PlannerConversationEdited { first_turn: true, .. }
-                | EventKind::DraftEdited { .. }
-        )
-    }
-
     pub(crate) fn planning_summary(&self) -> Option<&PlanningSummary> {
         match &self.kind {
             EventKind::PlanningStarted { planning, .. }
@@ -1589,49 +1576,6 @@ pub struct Snapshot {
 }
 
 impl Snapshot {
-    /// Compare the caller's view with committed history under the Run lock.
-    /// Each command defines what replaces its target; unrelated events are safe.
-    pub(crate) fn unchanged_since(&self, seen: i64, replaces: impl Fn(&Event) -> bool) -> bool {
-        seen >= 0
-            && seen <= self.events.last().map_or(0, |event| event.sequence)
-            && !self
-                .events
-                .iter()
-                .rev()
-                .take_while(|event| event.sequence > seen)
-                .any(replaces)
-    }
-
-    /// A pre-dispatch Direct Stop may cross Started, but not a change of
-    /// scheduling intent. A queued addition alone still belongs to that turn.
-    /// Sequence zero is the initial launch, before run_started was received.
-    pub(crate) fn owns_direct_dispatch(&self, seen: i64) -> bool {
-        self.unchanged_since(seen, |event| {
-            matches!(
-                event.kind,
-                EventKind::Paused { .. }
-                    | EventKind::StopRequested
-                    | EventKind::DispatchPaused { .. }
-                    | EventKind::WorkspaceDiskPaused { .. }
-                    | EventKind::RecoveryQueued { .. }
-                    | EventKind::Invalidated { .. }
-                    | EventKind::ConversationEdited { .. }
-                    | EventKind::DraftEdited { .. }
-            )
-        })
-    }
-
-    /// Approval and automatic dispatch share this cursor. Unrelated events
-    /// (e.g. a rename) don't create a new draft, but a Stop fences approval.
-    pub(crate) fn approval_sequence(&self) -> Option<i64> {
-        if self.approved || self.phase != "awaiting_approval" {
-            return None;
-        }
-        self.events.iter().rev()
-            .find(|event| event.changes_graph() || matches!(event.kind, EventKind::StopRequested))
-            .map(|event| event.sequence)
-    }
-
     pub(crate) fn planner_workspaces(&self) -> bool {
         self.dependency_scheduling || self.graph.planner_workspaces()
     }

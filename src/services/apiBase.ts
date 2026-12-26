@@ -1,7 +1,7 @@
 import { t } from "../i18n";
 import { classifyBackendUrlError, DesktopBackendError } from "./apiErrors";
 import { getTauriInvoke, isTauriDesktop, isWindowsAutostart } from "./desktopPlatform";
-import { withRequestTimeout } from "./requestTimeout";
+import { abortReason, awaitWithSignal, withRequestTimeout } from "./requestTimeout";
 
 export type DesktopBackendPhase = "browser" | "connecting" | "ready" | "error";
 
@@ -79,30 +79,6 @@ export function normalizeBackendBaseUrl(raw: unknown): string {
     );
   }
   return parsed.origin;
-}
-
-function abortReason(signal: AbortSignal): unknown {
-  return signal.reason ?? new DOMException("Cancelled", "AbortError");
-}
-
-function awaitWithSignal<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
-  if (!signal) return promise;
-  return new Promise<T>((resolve, reject) => {
-    const onAbort = () => reject(abortReason(signal));
-    // Observe the shared result even if a synchronous subscriber just cancelled.
-    if (signal.aborted) onAbort();
-    else signal.addEventListener("abort", onAbort, { once: true });
-    promise.then(
-      value => {
-        signal.removeEventListener("abort", onAbort);
-        resolve(value);
-      },
-      error => {
-        signal.removeEventListener("abort", onAbort);
-        reject(error);
-      },
-    );
-  });
 }
 
 const CONNECTING: DesktopBackendState = Object.freeze({ isDesktop: true, phase: "connecting", error: null, closed: false });

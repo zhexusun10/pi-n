@@ -124,7 +124,7 @@ export function layoutGraphColumns(layers: string[][], edges: readonly GraphEdge
   return { columns, layers: ordered };
 }
 
-export type DependencyBus = { y: number; trunk?: { x: number; halfHeight: number } };
+export type DependencyBus = { y: number; trunk?: { x: number; halfHeight: number }; offsetTarget?: boolean };
 type Route = { sourceHandle: string; targetHandle: string; routeX?: number; routeSide?: string; bus?: DependencyBus };
 type Link = { id: string; from?: GraphPosition; to?: GraphPosition; feedback?: boolean };
 type Branch = { x: number; route: Route };
@@ -188,6 +188,24 @@ function routeRow(incoming: Map<number, Branch[]>, previousY: number) {
       bus.trunk = { x: center + offset + NODE_WIDTH / 2, halfHeight: step * 0.4 };
     }
     for (const route of group.routes) route.bus = bus;
+  }
+  // A source running down to a lower track can meet the vertical lead
+  // from an upper track into an unrelated target in the same column.
+  // Offset just that target's approach, keeping its shared track intact.
+  if (tracks.length > 1) {
+    const exits = new Map<number, number>();
+    for (const branches of incoming.values()) {
+      for (const { x, route: { bus } } of branches) {
+        if (bus) exits.set(x, Math.max(exits.get(x) ?? 0, bus.y - (bus.trunk?.halfHeight ?? 0)));
+      }
+    }
+    for (const [target, branches] of incoming) {
+      const bus = branches[0].route.bus;
+      if (!bus || (exits.get(target) ?? 0) <= bus.y + (bus.trunk?.halfHeight ?? 0) ||
+          branches.some(branch => branch.x === target)) continue;
+      const offset = { ...bus, offsetTarget: true };
+      for (const branch of branches) branch.route.bus = offset;
+    }
   }
   return previousY + pitch;
 }

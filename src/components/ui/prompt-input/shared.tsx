@@ -1,6 +1,9 @@
+import type { OpenEditor } from "../../../features/conversation/application/editSession";
+import type { CaptureSubmissionView, SubmitMessage } from "../../../features/conversation/application/submission";
 import React from "react";
 import { AnimatePresence, motion, useIsPresent, useReducedMotion, type HTMLMotionProps } from "motion/react";
-import type { ComposerDestination, ComposerDrafts, ComposerSubmission } from "../../../services/composerDrafts";
+import type { ComposerDestination } from "../../../features/conversation/domain/composerTarget";
+import type { ComposerDrafts } from "../../../services/composerDrafts";
 import type { PlanMode } from "../../../types";
 
 export const MAX_EXTERNAL_ATTACHMENT_BYTES = 22 * 1024 * 1024;
@@ -62,13 +65,11 @@ export function visionImageMimeType(file: File): string | null {
   return VISION_IMAGE_EXTS[ext] ?? null;
 }
 
+export const OpenEditorContext = React.createContext<OpenEditor | null>(null);
+export const SubmissionViewContext = React.createContext<CaptureSubmissionView | null>(null);
+
 // Delivery errors belong to the foreground, not to the draft or command popover.
 export const SubmissionErrorContext = React.createContext<(message: string) => void>(console.error);
-
-export interface PromptBoxSubmitOptions extends ComposerSubmission {
-  extensionDraftId?: string;
-  selectedTool?: string | null;
-}
 
 export interface SuggestionCandidate {
   id: string;
@@ -85,7 +86,7 @@ export interface PromptBoxProps
   extends Omit<React.TextareaHTMLAttributes<HTMLTextAreaElement>, "onSubmit"> {
   value?: string;
   onChange?: (e: React.ChangeEvent<HTMLTextAreaElement> | any) => void;
-  onSubmit?: (message: string, options: PromptBoxSubmitOptions) => boolean | void | Promise<boolean>;
+  onSubmit?: SubmitMessage;
   placeholder?: string;
   disabled?: boolean;
   isBusy?: boolean;

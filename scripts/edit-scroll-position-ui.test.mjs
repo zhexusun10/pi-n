@@ -11,10 +11,40 @@ for (const planType of ["serial", "graph"]) {
   test(`${planType}: an accepted edit follows the session bar above the composer, not the edited bubble`, { timeout: 60_000 },
     () => checkEditScroll({ planType }));
 }
+test("opening a message editor pins the branch independently from its Save and recovery click", { timeout: 60_000 },
+  () => checkEditScroll({ planType: "graph", ownership: true }));
 test("scrolling while an edit is pending preserves the new reading position across the execution swap", { timeout: 60_000 },
   () => checkEditScroll({ planType: "graph", readWhilePending: true }));
+test("scrolling during an edit's image conversion also cancels following its receipt", { timeout: 60_000 },
+  () => checkEditScroll({ planType: "graph", readWhilePending: true, withImage: true }));
 
-async function checkEditScroll({ planType, readWhilePending = false }) {
+test("scrolling during a new send's image conversion keeps the same reading position", { timeout: 60_000 },
+  () => checkEditScroll({ planType: "graph", newSend: true }));
+
+async function pasteAndHold(editor) {
+  await editor.evaluate(element => {
+    const data = atob("R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==");
+    const clipboardData = new DataTransfer();
+    clipboardData.items.add(new File([Uint8Array.from(data, c => c.charCodeAt(0))], "edit.gif", { type: "image/gif" }));
+    element.dispatchEvent(new ClipboardEvent("paste", { clipboardData, bubbles: true, cancelable: true }));
+    const read = FileReader.prototype.readAsDataURL;
+    FileReader.prototype.readAsDataURL = function (file) {
+      if (file.name !== "edit.gif") return read.call(this, file);
+      FileReader.prototype.readAsDataURL = read;
+      window.finishConversion = () => read.call(this, file);
+    };
+  });
+}
+
+async function readEarlier(page) {
+  await page.locator(".initial-query-scroll").evaluate(el => new Promise(resolve => {
+    el.addEventListener("scroll", () => resolve(), { once: true });
+    el.dispatchEvent(new WheelEvent("wheel", { deltaY: -80, bubbles: true }));
+    el.scrollTop -= 80;
+  }));
+}
+
+async function checkEditScroll({ planType, readWhilePending = false, withImage = false, newSend = false, ownership = false }) {
   const config = { repository: "/a", model: "test/old", thinkingLevel: "medium", maxParallel: 1, maxFeedback: 0, autoApprove: false };
   const output = text => JSON.stringify({ type: "message_end", message: { role: "assistant", content: [{ type: "text", text }] } }) + "\n";
   const exec = (id, attempt, text, status = "completed") => ({ id, node: "task", status, revision: attempt, attempt,
@@ -30,7 +60,7 @@ async function checkEditScroll({ planType, readWhilePending = false }) {
     ], base: "", feedbackCounts: {} };
   const empty = { ...current, runId: "", config: null, approved: false, phase: "draft", originalGoal: "", graph: { nodes: [], edges: [] }, nodes: {}, executions: [] };
   const sendGate = deferred(), editGate = deferred(), errors = [];
-  let controls = 0, followUpSeq = 0;
+  let controls = 0, followUpSeq = 0, branchSequence, recoverySequence;
   const context = await ui.browser.newContext({ viewport: { width: 1280, height: 900 }, locale: "en-US",
     reducedMotion: planType === "serial" ? "no-preference" : "reduce" });
   await context.addInitScript(() => localStorage.setItem("pi_n_language_v1", "en"));
@@ -51,17 +81,23 @@ async function checkEditScroll({ planType, readWhilePending = false }) {
       case "provider_auth": result = catalog; break;
       case "pi_extensions": result = { globalDirectory: "mock", extensions: [] }; break;
       case "control": {
+        if (body.action === "resume_after_intervention") {
+          recoverySequence = body.recoverySequence;
+          result = { ...current, paused: false };
+          break;
+        }
         controls++;
         await sendGate.promise;
         followUpSeq = current.events.length + 1;
         const next = exec("e2", 2, tall("Response two", 30));
         current = { ...current, nodes: { task: { ...current.nodes.task, revision: 2, instruction: body.instruction } },
           executions: [...current.executions, next], events: [...current.events,
-            { type: "invalidated", sequence: followUpSeq, timestamp: 3, target: "task", nodes: ["task"], human: true, request_id: body.requestId, instruction: body.instruction },
+            { type: "invalidated", sequence: followUpSeq, timestamp: 3, target: "task", nodes: ["task"], human: true, request_id: body.requestId, instruction: body.instruction, images: body.images },
             { type: "started", sequence: followUpSeq + 1, timestamp: 3, execution: next, message_sequences: [followUpSeq] }] };
         result = current; break;
       }
       case "edit_node": {
+        branchSequence = body.branchSequence;
         await editGate.promise;
         const seq = current.events.length + 1;
         const replacement = exec("e3", 3, tall("Edited response", readWhilePending ? 30 : 2), "running");
@@ -69,7 +105,7 @@ async function checkEditScroll({ planType, readWhilePending = false }) {
           executions: [...current.executions.map(e => e.id === "e2" ? { ...e, status: "paused", completedAt: seq } : e), replacement],
           events: [...current.events,
             { type: "conversation_edited", sequence: seq, timestamp: seq, target: "task", nodes: ["task"], instruction: body.instruction,
-              old_instruction: body.oldText, from_execution_id: "e2", from_event_sequence: followUpSeq, first_turn: false },
+              old_instruction: body.oldText, images: body.images, from_execution_id: "e2", from_event_sequence: followUpSeq, first_turn: false },
             { type: "started", sequence: seq + 1, timestamp: seq + 1, execution: replacement, message_sequences: [] }] };
         result = current; break;
       }
@@ -85,12 +121,28 @@ async function checkEditScroll({ planType, readWhilePending = false }) {
     if (planType === "graph") await page.locator('[data-node-id="task"]').click();
     await page.getByText("Response one line 0", { exact: false }).first().waitFor();
     const composer = page.locator(".pane-bottom-chat textarea");
-    await composer.click(); await composer.fill("Follow-up to edit"); await composer.press("Enter");
+    await composer.click(); await composer.fill("Follow-up to edit");
+    if (newSend) await pasteAndHold(composer);
+    await composer.press("Enter");
+    const scroller = page.locator(".initial-query-scroll");
+    let reading;
+    if (newSend) {
+      await page.waitForFunction(() => !!window.finishConversion);
+      await readEarlier(page);
+      reading = await scroller.evaluate(el => el.scrollTop);
+      await page.evaluate(() => window.finishConversion());
+    }
     await waitFor(() => controls === 1);
     sendGate.resolve();
     await page.getByText("Response two line 0", { exact: false }).first().waitFor();
     await page.waitForTimeout(400);
 
+    if (newSend) {
+      assert.equal(await scroller.evaluate(el => el.scrollTop), reading);
+      assert.equal(current.events.at(-2).images.length, 1);
+      assert.deepEqual(errors, []);
+      return;
+    }
     const sessionGap = () => page.evaluate(() =>
       document.querySelector(".pane-bottom-chat").getBoundingClientRect().top -
       document.querySelector(".workspace-details-summary").getBoundingClientRect().bottom);
@@ -123,18 +175,30 @@ async function checkEditScroll({ planType, readWhilePending = false }) {
     await bubble.locator(".chat-message-edit-btn").click();
     const editor = page.locator(".chat-bubble-edit-textarea");
     await editor.fill("Edited follow-up");
+    if (ownership) {
+      const opened = current.events.at(-1).sequence;
+      current = { ...current, paused: true, canResume: true, phase: "paused",
+        nodes: { task: { ...current.nodes.task, status: "paused" } },
+        events: [...current.events, { type: "paused", paused: true, sequence: opened + 1, timestamp: 5 }] };
+      await page.locator('[data-node-id="task"] .status', { hasText: "Paused" }).waitFor();
+      await editor.press("Enter");
+      editGate.resolve();
+      await waitFor(() => recoverySequence !== undefined);
+      assert.equal(branchSequence, opened);
+      assert.equal(recoverySequence, opened + 1);
+      assert.deepEqual(errors, []);
+      return;
+    }
+    if (withImage) await pasteAndHold(editor);
     await editor.press("Enter");
     await page.getByText("Edited follow-up", { exact: true }).waitFor();
-    assert.deepEqual(await position(), before, "the pending preview must not jump to the old reply's footer");
-    if (readWhilePending) {
-      await page.locator(".initial-query-scroll").evaluate(el => new Promise(resolve => {
-        el.addEventListener("scroll", () => resolve(), { once: true });
-        el.dispatchEvent(new WheelEvent("wheel", { deltaY: -80, bubbles: true }));
-        el.scrollTop -= 80;
-      }));
-    }
+    if (withImage) await page.waitForFunction(() => !!window.finishConversion);
+    else assert.deepEqual(await position(), before, "the pending preview must not jump to the old reply's footer");
+    const preview = await position();
+    if (readWhilePending) await readEarlier(page);
     const pending = await position();
-    if (readWhilePending) assert.ok(pending.scrollTop < before.scrollTop);
+    if (readWhilePending) assert.ok(pending.scrollTop < preview.scrollTop);
+    if (withImage) await page.evaluate(() => window.finishConversion());
     editGate.resolve();
     await page.getByText("Edited response line 0", { exact: false }).first().waitFor();
     await page.waitForTimeout(500);

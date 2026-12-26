@@ -14,7 +14,7 @@ function readImage(command: 'get_workspace_image' | 'get_local_file_image' | 'ge
       method: 'POST', headers, body: JSON.stringify(body), signal: deadline,
     }, { retrySafe: true });
     const mime = (response.headers.get('Content-Type') || '').split(';', 1)[0].trim();
-    if (!response.ok && mime === 'application/json') {
+    if (!response.ok && (mime === 'application/json' || response.status === 415)) {
       throw responseError(await response.json().catch(() => null), response.status, requestId);
     }
     if (!response.ok || !allowed.test(mime)) throw new Error(t('无法加载图片'));

@@ -1,4 +1,4 @@
-import { FOLLOW_LATEST_EVENT } from "./transcriptScroll";
+import { FOLLOW_LATEST_EVENT, LATEST_SCROLL_FINISHED_EVENT } from "./transcriptScroll";
 import { scrollPixelStep } from "./pixelQuantization";
 
 /** Animate the entire distance, without a pre-jump. Recompute the target on each
@@ -27,7 +27,7 @@ export function smoothScrollToLatest(element: HTMLElement, onComplete: () => voi
     element.style.scrollBehavior = previousBehavior;
     element.style.overflowAnchor = previousAnchor;
     delete element.dataset.transcriptScrollMode;
-    element.dispatchEvent(new Event(FOLLOW_LATEST_EVENT));
+    element.dispatchEvent(new Event(LATEST_SCROLL_FINISHED_EVENT));
   };
   const step = (now: number) => {
     if (stopped) return;

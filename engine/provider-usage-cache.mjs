@@ -3,8 +3,9 @@ import { readFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { resolveAgentDir } from "./agent-dir.mjs";
 import { writeJson } from "./atomic-file.mjs";
+import { currentUsage, usageAge, usageProviders, usageRetryDelay, usageWindows } from "./contracts/provider-usage.ts";
 
-const RECOVERY_MS = [5_000, 15_000, 30_000, 60_000, 120_000];
+const allowedAges = new Set(Object.values(usageAge));
 const MAX_AGE = 24 * 60 * 60_000;
 
 function pathFor(provider) {
@@ -25,25 +26,16 @@ function restore(provider, token) {
   } catch { /* Missing or damaged cache: use the provider. */ }
 }
 
-const WINDOWS = ["weekly", "fiveHour", "sonnet", "opus"];
-
 function cachedUsage(record, now) {
   if (!record || now < record.at || now - record.at >= MAX_AGE) return;
   const ageMs = now - record.at;
-  const cached = { ...record.data };
-  let revalidate = false;
-  for (const key of WINDOWS) {
-    const reset = cached[key]?.resetsAt;
-    if (reset && reset * 1000 <= now) {
-      cached[key] = null;
-      revalidate = true;
-    }
-  }
-  if (!revalidate) return { cached, ageMs };
+  const cached = currentUsage(record.data, now);
+  const hit = { cached, ageMs, ...(record.durationMs && { durationMs: record.durationMs }) };
+  if (cached === record.data) return hit;
   // One reset must not erase other limits during a cold start or cooldown.
   // A partial reading can paint immediately but cannot satisfy a live poll.
-  if (WINDOWS.some(key => cached[key]) || cached.credits != null || cached.extra) {
-    return { cached, ageMs, revalidate };
+  if (usageWindows.some(key => cached[key]) || cached.credits != null || cached.extra) {
+    return { ...hit, revalidate: true };
   }
 }
 
@@ -53,7 +45,7 @@ export class ProviderUsageCache {
   slots = new Map();
 
   clear(provider) {
-    if (provider !== "anthropic" && provider !== "openai-codex") return;
+    if (!usageProviders.includes(provider)) return;
     this.slots.delete(provider);
     try { rmSync(pathFor(provider), { force: true }); } catch { /* Best effort. */ }
   }
@@ -67,28 +59,34 @@ export class ProviderUsageCache {
     }
     const now = Date.now();
     const hit = cachedUsage(slot.record, now);
-    const maxAge = [10_000, 15_000, 30_000, 60_000, 300_000].includes(request.maxAgeMs) ? request.maxAgeMs : 15_000;
+    const maxAge = allowedAges.has(request.maxAgeMs) ? request.maxAgeMs : usageAge.hover;
     if (now < slot.retryAt) {
       return { retryAfterSeconds: Math.ceil((slot.retryAt - now) / 1000), cached: hit?.cached };
     }
     if (hit && (request.cacheFirst === true || (!hit.revalidate && hit.ageMs < maxAge))) return hit;
-    if (slot.pending) return slot.pending;
+    if (slot.pending) {
+      const data = await slot.pending;
+      // A second window may be waiting for a post-turn sample. Let it
+      // distinguish when the shared read started from when it finished.
+      if (!data || data.retryAfterSeconds) return data;
+      return { cached: data, ageMs: 0, durationMs: slot.record.durationMs };
+    }
     slot.pending = load().then(data => {
+      // A replaced grant can no longer publish to any waiting window or disk.
+      if (this.slots.get(provider) !== slot) return null;
       if (data.retryAfterSeconds) {
         slot.retryAt = Date.now() + data.retryAfterSeconds * 1000;
         return data;
       }
       slot.failures = 0;
-      slot.record = { at: Date.now(), data };
-      // A superseded request must not repopulate a logged-out account.
-      if (this.slots.get(provider) === slot) {
-        try {
-          writeJson(pathFor(provider), { record: slot.record, signature: tag(token, provider, slot.record) });
-        } catch { /* Read-only profile: keep the in-memory snapshot. */ }
-      }
+      const at = Date.now();
+      slot.record = { at, durationMs: Math.max(0, at - now), data };
+      try {
+        writeJson(pathFor(provider), { record: slot.record, signature: tag(token, provider, slot.record) });
+      } catch { /* Read-only profile: keep the in-memory snapshot. */ }
       return data;
     }).catch(error => {
-      slot.retryAt = Date.now() + RECOVERY_MS[Math.min(slot.failures++, RECOVERY_MS.length - 1)];
+      slot.retryAt = Date.now() + usageRetryDelay(slot.failures++);
       throw error;
     }).finally(() => { slot.pending = undefined; });
     return slot.pending;

@@ -1,4 +1,4 @@
-import type { ChatMessage, ChatMessageVersion, Execution, FileAttachment, GraphEvent, ImageAttachment, Snapshot } from "../types";
+import type { ChatMessage, ChatMessageVersion, Execution, GraphEvent, Snapshot } from "../types";
 import { nodeInstructionText, sameImages, withoutSteerIdentity } from "../lib/steerDelivery";
 import { positionCounter, textKey, type Position } from "../lib/steerPositions";
 import { indexExecutionEvents, type ExecutionEventIndex } from "./executionIndex";
@@ -161,36 +161,31 @@ export function findBranchTargetIndex(
   });
 }
 
-/** A version stores one input. Only the Run can authorize a suffix on
- * activation; never snapshot later optimistic requests inside a version. */
-export function branchEditedMessageEntries(
-  entries: readonly ChatMessage[],
-  targetMsg: ChatMessage,
-  cleanText: string,
-  attachments: FileAttachment[] | undefined,
-  transform: (msg: ChatMessage) => ChatMessage = message => message,
-  nextImages: ImageAttachment[] | undefined = targetMsg.images,
-): { updatedMsg: ChatMessage; previousEntries: ChatMessage[] } {
-  const now = Date.now();
-  const index = findBranchTargetIndex(entries, targetMsg);
-  const current = index < 0 ? targetMsg : entries[index];
-  const prefix = index < 0 ? [...entries] : entries.slice(0, index);
+/** Every edit supplies a complete input. An explicit undefined images value
+ * clears the prior images, even if they are retained in an earlier version. */
+export interface EditedInput {
+  text: string;
+  files: ChatMessage["files"];
+  images: ChatMessage["images"];
+}
+
+export function editedMessage(current: ChatMessage, input: EditedInput,
+  receipt?: GraphEvent, sourceExecutionId?: string): ChatMessage {
+  const timestamp = receipt?.timestamp ?? Date.now();
   const initialVersion: ChatMessageVersion = {
-    id: "v1", text: current.text, files: current.files, images: current.images, timestamp: current.timestamp ?? now,
+    id: "v1", text: current.text, files: current.files, images: current.images,
+    timestamp: current.timestamp ?? timestamp, executionId: sourceExecutionId,
   };
-  const versions = [...(current.versions ?? [initialVersion]), {
-    id: `v${now}`, text: cleanText, files: attachments, images: nextImages, timestamp: now,
-  }];
-  const updatedMsg = transform({
-    ...withoutSteerIdentity(current),
-    parentId: index < 0 ? current.parentId : prefix.at(-1)?.id ?? null,
-    text: cleanText, files: attachments, images: nextImages, timestamp: now,
-    versions, currentVersionIndex: versions.length - 1,
-  });
-  return {
-    updatedMsg,
-    previousEntries: index < 0 ? entries.slice(0, 1) : prefix,
-  };
+  const id = sourceExecutionId && receipt ? editVersionId(receipt) : `v${timestamp}`;
+  const versions = [...(current.versions ?? [initialVersion]), { id, ...input, timestamp }];
+  return { ...withoutSteerIdentity(current), ...input, timestamp, versions, currentVersionIndex: versions.length - 1 };
+}
+
+export function branchEditedMessageEntries(entries: readonly ChatMessage[], targetMsg: ChatMessage, input: EditedInput) {
+  const index = findBranchTargetIndex(entries, targetMsg);
+  const updatedMsg = editedMessage(index < 0 ? targetMsg : entries[index], input);
+  if (index >= 0) updatedMsg.parentId = entries[index - 1]?.id ?? null;
+  return { updatedMsg, previousEntries: entries.slice(0, index < 0 ? 1 : index) };
 }
 
 export function executionIdForMessage(state: Snapshot, event: GraphEvent): string | undefined {

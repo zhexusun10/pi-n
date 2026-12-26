@@ -1,7 +1,11 @@
 import { CONVERSATION_BOTTOM_THRESHOLD, distanceFromBottom } from "./conversationScroll";
+import { transcriptRequestDistance, TRANSCRIPT_PREFETCH_VIEWPORTS } from "./transcriptPaging";
 
 export const HISTORY_PREPEND_EVENT = "pi-n:history-prepend";
 export const FOLLOW_LATEST_EVENT = "pi-n:follow-latest";
+/** Ending a smooth scroll can be caused by a new gesture. Only wake paging,
+ * never revoke the reader's newly captured anchor on interruption. */
+export const LATEST_SCROLL_FINISHED_EVENT = "pi-n:latest-scroll-finished";
 /** A selection or a focused control can identify the row being read even
  * when the user hasn't scrolled. The virtualizer anchors that row on resize. */
 export const TRANSCRIPT_READING_TARGET_EVENT = "pi-n:transcript-reading-target";
@@ -55,9 +59,20 @@ export function markTranscriptPrependIfReading(element: HTMLElement | null): voi
   markTranscriptPrepend(element);
 }
 
-export function isTranscriptPinned({ dataset }: HTMLElement): boolean {
-  return dataset.transcriptScrollMode === "latest" || dataset.transcriptFollowing === "true" ||
-    dataset.transcriptPreparing === "true";
+/** Read the current owner again at measurement/commit time. The DOM can
+ * change modes between a render and its layout effect without a new render. */
+export function transcriptPosition(parent: HTMLElement | null) {
+  const state = parent?.dataset;
+  if (state?.transcriptScrollMode === "latest") return "latest";
+  if (state?.transcriptHistoryReading === "true") return "history";
+  if (state?.transcriptDisclosureAnimating === "true") return "disclosure";
+  if (state?.transcriptFollowing === "true" || state?.transcriptPreparing === "true") return "bottom";
+  return "reader";
+}
+
+export function isTranscriptPinned(parent: HTMLElement): boolean {
+  const position = transcriptPosition(parent);
+  return position === "latest" || position === "bottom";
 }
 
 /** clientLeft includes a mirrored stable gutter. Overlay scrollbars occupy no
@@ -72,6 +87,14 @@ export function scrollKeyDirection({ key, shiftKey }: KeyboardEvent): number {
   if (key === " ") return shiftKey ? -1 : 1;
   if (["ArrowUp", "PageUp", "Home"].includes(key)) return -1;
   return ["ArrowDown", "PageDown", "End"].includes(key) ? 1 : 0;
+}
+
+export function transcriptScrollKey(event: KeyboardEvent, scroller: HTMLElement): number {
+  const target = event.target as Element | null;
+  const direction = scrollKeyDirection(event);
+  if (!direction || target?.closest?.("input, textarea, [contenteditable=true]") ||
+      (event.key === " " && target?.closest?.("button, [role=button]"))) return 0;
+  return isNestedScrollGesture(event, scroller) ? 0 : direction;
 }
 
 /** Vertical scrolling chains to the conversation at a card's edge. Contain
@@ -182,6 +205,35 @@ export function observeScrollGestures(scroller: HTMLElement, listener: GestureLi
   };
 }
 
+/** Paging shares the outer viewport's direction and nested-card decisions.
+ * An inner touch drag can enter the transcript halfway through a gesture. */
+export function observeHistoryGestures(parent: HTMLElement, listener: (event: Event) => void) {
+  const release = observeScrollGestures(parent, ({ event, deltaY }) => {
+    if (deltaY >= (event.type === "wheel" ? -0.5 : -1)) return;
+    if (!(event.target as Element | null)?.closest?.("input, textarea, [contenteditable=true]")) listener(event);
+  });
+  const key = (event: KeyboardEvent) => {
+    if (transcriptScrollKey(event, parent) < 0) listener(event);
+  };
+  parent.addEventListener("keydown", key);
+  return () => {
+    release();
+    parent.removeEventListener("keydown", key);
+  };
+}
+
+/** A held page can enter a reader's viewport early only while approaching
+ * the gap. Latest is a moving target and owns the position until it settles. */
+export function historyPageAction(position: ReturnType<typeof transcriptPosition>, distance: number,
+  height: number, approaching: boolean, held: boolean) {
+  if (position === "latest") return "wait";
+  if (position === "bottom") return held ? "commit" : "wait";
+  if (held) return distance <= (approaching ? height : 1) ? "commit" : "wait";
+  if (approaching && distance > transcriptRequestDistance(height) &&
+      distance <= height * TRANSCRIPT_PREFETCH_VIEWPORTS) return "prefetch";
+  return "wait";
+}
+
 /** Tell the conversation that streamed card content grew. The owner can pin a
  * following viewport even when no row or scrollHeight change is observed by
  * its generic resize path (for example while a thinking body scrolls inside a
@@ -204,8 +256,9 @@ export function olderInsertionDistance(element: HTMLElement, scroller: HTMLEleme
 export function olderPageFits(element: HTMLElement | null, source?: string): boolean {
   const scroller = transcriptScrollParent(element);
   if (!scroller || !element) return true;
-  return scroller.dataset.transcriptFollowing === "true" || scroller.dataset.transcriptPreparing === "true" ||
-    olderInsertionDistance(element, scroller, source) <= 1;
+  const position = transcriptPosition(scroller);
+  if (position === "bottom") return true;
+  return historyPageAction(position, olderInsertionDistance(element, scroller, source), scroller.clientHeight, false, true) === "commit";
 }
 
 export function notifyTranscriptContentGrowth(

@@ -712,6 +712,11 @@ fn failed_node_instruction_control_starts_a_new_running_execution() {
 }
 
 #[cfg(feature = "fixture")]
+fn branch_sequence(service: &Service) -> i64 {
+    service.runtime.lock().unwrap().state.event_cursor()
+}
+
+#[cfg(feature = "fixture")]
 fn planner_edit_service(runtime: Runtime) -> Arc<Service> {
     Arc::new(Service {
         extension: runtime.root.join("unused.ts"),
@@ -826,7 +831,7 @@ fn editing_a_transformed_planner_steer_keeps_only_the_consumed_prefix_after_rest
     let events = service.runtime.lock().unwrap().state.events.len();
     let reject = |id: &str, cursor: Option<usize>| {
         assert!(dispatch(&service, "edit_planner", json!({
-            "runId":run, "oldText":"same", "instruction":"must fail", "messageTimestamp":3, "plannerSteerId":id,
+            "runId":run, "branchSequence":branch_sequence(&service), "oldText":"same", "instruction":"must fail", "messageTimestamp":3, "plannerSteerId":id,
             "planningId":cursor.map(|_| &plan), "userTurnOffset":cursor,
         })).is_err());
         assert_eq!(fs::read(session.join(format!("session_{run}.jsonl"))).unwrap(), previous_session);
@@ -838,7 +843,7 @@ fn editing_a_transformed_planner_steer_keeps_only_the_consumed_prefix_after_rest
     }
     reject(&edited, Some(0));
     assert!(dispatch(&service, "edit_planner", json!({
-        "runId":run, "oldText":"same", "instruction":"wrong owner", "messageTimestamp":3,
+        "runId":run, "branchSequence":branch_sequence(&service), "oldText":"same", "instruction":"wrong owner", "messageTimestamp":3,
         "plannerSteerId":edited, "planningId":other, "userTurnOffset":0,
     })).is_err());
     assert_eq!(fs::read(session.join(format!("session_{run}.jsonl"))).unwrap(), previous_session);
@@ -852,7 +857,7 @@ fn editing_a_transformed_planner_steer_keeps_only_the_consumed_prefix_after_rest
     reject(&edited, None);
     fs::write(&log, &output).unwrap();
     let result = dispatch(&service, "edit_planner", json!({
-        "runId":run, "oldText":"same", "instruction":"replacement", "messageTimestamp":3,"plannerSteerId":edited,
+        "runId":run, "branchSequence":branch_sequence(&service), "oldText":"same", "instruction":"replacement", "messageTimestamp":3,"plannerSteerId":edited,
         "compact":true, "detail":"metadata",
     })).unwrap();
     assert_eq!(hits(&service, "abandoned reply"), 0);
@@ -873,12 +878,12 @@ fn editing_a_transformed_planner_steer_keeps_only_the_consumed_prefix_after_rest
     let service = planner_edit_service(restored);
     assert_eq!(hits(&service, "replacement"), 1);
     assert!(dispatch(&service, "edit_planner", json!({
-        "runId":run, "oldText":"same", "instruction":"stale", "messageTimestamp":3,"plannerSteerId":edited,
+        "runId":run, "branchSequence":branch_sequence(&service), "oldText":"same", "instruction":"stale", "messageTimestamp":3,"plannerSteerId":edited,
     })).is_err());
     // A missing log does not invalidate the exact persisted consumption cursor.
     fs::remove_file(&log).unwrap();
     let result = dispatch(&service, "edit_planner", json!({
-        "runId":run, "oldText":"same", "instruction":"second edit", "messageTimestamp":3,"plannerSteerId":keep,
+        "runId":run, "branchSequence":branch_sequence(&service), "oldText":"same", "instruction":"second edit", "messageTimestamp":3,"plannerSteerId":keep,
         "planningId":plan,"userTurnOffset":0,
     })).unwrap();
     fs::write(&log, &output).unwrap();
@@ -961,7 +966,7 @@ fn edit_planner_api_cuts_repeated_extension_users_at_their_own_raw_frame() {
     }).unwrap();
     let service = planner_edit_service(runtime);
     let edit = |offset| json!({
-        "runId":run, "oldText":"Repeat", "instruction":"replacement", "messageTimestamp":10,
+        "runId":run, "branchSequence":branch_sequence(&service), "oldText":"Repeat", "instruction":"replacement", "messageTimestamp":10,
         "planningId":plan, "userTurnOffset":offset, "compact":true, "detail":"metadata",
     });
     let reject = |body| {
@@ -1002,7 +1007,7 @@ fn edit_planner_api_cuts_repeated_extension_users_at_their_own_raw_frame() {
     }
     reject(edit(prefix.len() + 1));
     reject(edit(prefix.len() + start.len())); // Paired end is not another turn.
-    reject(json!({"runId":run,"oldText":"Repeat","instruction":"no guessing","messageTimestamp":10}));
+    reject(json!({"runId":run,"branchSequence":branch_sequence(&service), "oldText":"Repeat","instruction":"no guessing","messageTimestamp":10}));
     fs::write(&log, &prefix).unwrap();
     reject(edit(first.len())); // A missing equal user must not shift an ordinal.
     for damaged in [
@@ -1043,14 +1048,14 @@ fn edit_planner_api_cuts_repeated_extension_users_at_their_own_raw_frame() {
     // Existing clients only send the Pi timestamp. A distinct extension
     // turn is still inline rather than a second opening of this attempt.
     let old = dispatch(&service, "edit_planner", json!({
-        "runId":run, "oldText":"saved version", "instruction":"earlier edit", "messageTimestamp":11,
+        "runId":run, "branchSequence":branch_sequence(&service), "oldText":"saved version", "instruction":"earlier edit", "messageTimestamp":11,
     })).unwrap();
     let old = old["events"].as_array().unwrap().last().unwrap();
     assert_eq!(marker()["parentId"], "again");
     assert_eq!(old["planner_cut"]["prefix"], json!({"planning_id":plan,"end_offset":before_later.len()}));
     assert_eq!(old["planner_cut"]["removed_input_sequences"], json!([pending]));
     let version = dispatch(&service, "edit_planner", json!({
-        "runId":run,"oldText":"saved version","instruction":"saved version","versionIndex":0,
+        "runId":run,"branchSequence":branch_sequence(&service), "oldText":"saved version","instruction":"saved version","versionIndex":0,
     })).unwrap();
     let version = version["events"].as_array().unwrap().last().unwrap();
     assert_eq!(version["planner_cut"]["removed_input_sequences"], json!([old["sequence"]]));
@@ -1185,7 +1190,7 @@ fn edit_repeated_planner_turns(rewrite: bool, starts: [Option<u64>; 2]) {
             &service,
             "edit_planner",
             serde_json::json!({
-                "runId":run_id, "oldText":"/goal explain", "instruction":"/goal explain again",
+                "runId":run_id, "branchSequence":branch_sequence(&service), "oldText":"/goal explain", "instruction":"/goal explain again",
                 "messageTimestamp": timestamp, "compact":true, "detail":"metadata",
             }),
         )
@@ -1227,7 +1232,7 @@ fn edit_repeated_planner_turns(rewrite: bool, starts: [Option<u64>; 2]) {
             .contains(&serde_json::json!(inputs[1 - i])));
     }
     let result = dispatch(&service, "edit_planner", serde_json::json!({
-        "runId":run_id, "oldText":"original", "instruction":"replacement", "compact":true, "detail":"metadata",
+        "runId":run_id, "branchSequence":branch_sequence(&service), "oldText":"original", "instruction":"replacement", "compact":true, "detail":"metadata",
     })).unwrap();
     assert_eq!(result["runId"], run_id);
     assert_eq!(result["originalGoal"], "replacement");
@@ -1326,13 +1331,14 @@ fn edit_failed_planning(has_session: bool) {
         })
         .unwrap();
     let service = planner_edit_service(runtime);
+    let before_edit = branch_sequence(&service);
     let count = service.runtime.lock().unwrap().state.events.len();
     assert!(dispatch(&service, "edit_planner", serde_json::json!({
-        "runId":run_id, "oldText":"original", "instruction":"cannot guess", "planningId":id, "userTurnOffset":0,
+        "runId":run_id, "branchSequence":branch_sequence(&service), "oldText":"original", "instruction":"cannot guess", "planningId":id, "userTurnOffset":0,
     })).is_err());
     assert_eq!(service.runtime.lock().unwrap().state.events.len(), count);
     let result = dispatch(&service, "edit_planner", serde_json::json!({
-        "runId":run_id, "oldText":"original", "instruction":"replacement", "compact":true, "detail":"metadata",
+        "runId":run_id, "branchSequence":branch_sequence(&service), "oldText":"original", "instruction":"replacement", "compact":true, "detail":"metadata",
     })).unwrap();
     assert_eq!(result["originalGoal"], "replacement");
     if has_session {
@@ -1343,10 +1349,20 @@ fn edit_failed_planning(has_session: bool) {
     let edited = result["events"].as_array().unwrap().last().unwrap();
     assert_eq!(edited["type"], "planner_conversation_edited");
     assert_eq!(edited["planner_cut"]["removed_planning_ids"], serde_json::json!([id]));
+    // The same version index is a valid selector on the new branch, but
+    // cannot authorize an edit captured before the branch changed.
+    let marker = fs::read(&path).ok();
+    let error = dispatch(&service, "edit_planner", serde_json::json!({
+        "runId":run_id, "branchSequence":before_edit, "oldText":"original",
+        "instruction":"original", "versionIndex":0,
+    })).unwrap_err();
+    assert_eq!(error.code, ErrorCode::Conflict);
+    assert_eq!(fs::read(&path).ok(), marker);
+    assert_eq!(branch_sequence(&service), edited["sequence"].as_i64().unwrap());
     // Choosing a saved version is the explicit exception to active-only
     // selection. Retire the unsent replacement without reopening its suffix.
     let result = dispatch(&service, "edit_planner", serde_json::json!({
-        "runId":run_id, "oldText":"original", "instruction":"original", "versionIndex":0,
+        "runId":run_id, "branchSequence":branch_sequence(&service), "oldText":"original", "instruction":"original", "versionIndex":0,
     })).unwrap();
     let selected = result["events"].as_array().unwrap().last().unwrap();
     assert_eq!(selected["selected_version"], 0);
@@ -1404,11 +1420,12 @@ fn edit_node_api_branches_the_pi_session_before_driving_a_new_turn() {
         planning: AtomicBool::new(false),
         extension: temp.path().join("unused.ts"),
     });
+    let before_edit = branch_sequence(&service);
     let reply = dispatch(
         &service,
         "edit_node",
         serde_json::json!({
-            "node":"task", "executionId":job.execution.id, "oldText":"original",
+            "node":"task", "executionId":job.execution.id, "branchSequence":before_edit, "oldText":"original",
             "instruction":"replacement", "runId":run_id, "compact":true, "detail":"metadata",
         }),
     )
@@ -1424,6 +1441,14 @@ fn edit_node_api_branches_the_pi_session_before_driving_a_new_turn() {
         );
         thread::sleep(std::time::Duration::from_millis(20));
     }
+    // Only compare session bytes once the replacement writer has settled.
+    let marker = fs::read(&path).unwrap();
+    let stale = dispatch(&service, "edit_node", serde_json::json!({
+        "runId":run_id, "branchSequence":before_edit, "node":"task", "executionId":job.execution.id,
+        "oldText":"original", "instruction":"stale",
+    })).unwrap_err();
+    assert_eq!(stale.code, ErrorCode::Conflict);
+    assert_eq!(fs::read(&path).unwrap(), marker);
 }
 
 #[test]

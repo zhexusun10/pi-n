@@ -63,6 +63,57 @@ for (const mode of ["serial", "graph", "merger", "node-merger"]) {
   });
 }
 
+for (const [attempt, interrupt] of [["older", true], ["latest", true], ["older", false]]) {
+  test(`scrolling ${interrupt ? "during" : "after"} the ${attempt} attempt reveal gives control back to the reader`, { timeout: 30_000 }, async () => {
+    const executions = ["older", "latest"].map((id, index) => ({
+      id, node: "task", status: index ? "completed" : "failed", revision: 1, attempt: index + 1,
+      startedAt: index + 1, completedAt: index + 2, sessionId: id, worktree: "/mock", before: "", after: "",
+      output: Array.from({ length: 80 }, (_, i) => assistant(`${id}_ROW_${i}`)).join(""),
+    }));
+    const { context, page, errors } = await newPage(route => {
+      const result = route.request().url().endsWith("/get_execution_output")
+        ? fixtureExecutionPage(route.request().postDataJSON(), [{ runId: "footer-run", executions }]) : {};
+      return route.fulfill({ json: { result } });
+    });
+    try {
+      await page.goto(`${ui.origin}/__workspace-footer?mode=graph`, { waitUntil: "domcontentloaded" });
+      await page.waitForFunction(() => !!window.audit?.setExecutions);
+      await page.evaluate(attempts => {
+        window.audit.startExecution();
+        window.audit.setExecutions(attempts);
+        window.audit.finish();
+      }, executions);
+      const pane = page.locator(".initial-query-scroll.conversation-ready");
+      await pane.locator('[data-execution-id="latest"][aria-busy="false"]').waitFor();
+      const header = pane.locator(".execution-record-panel .session-label-toggle").nth(attempt === "older" ? 0 : 1);
+      if (await header.getAttribute("aria-expanded") === "true") {
+        await header.evaluate(button => button.click());
+        await page.waitForFunction(el => el.ariaExpanded === "false", await header.elementHandle());
+      }
+      await header.evaluate(button => button.click());
+      await pane.locator(`[data-execution-id="${attempt}"][aria-busy="false"]`).waitFor();
+      if (interrupt) {
+        await page.waitForTimeout(75);
+        const before = await pane.evaluate(el => {
+          el.dispatchEvent(new WheelEvent("wheel", { deltaY: -150, bubbles: true }));
+          el.scrollTop -= 150;
+          return el.scrollTop;
+        });
+        await page.waitForTimeout(650);
+        assert.ok(Math.abs(await pane.evaluate(el => el.scrollTop) - before) < 3, "timer must not reclaim scrollTop");
+      } else {
+        await page.waitForTimeout(650);
+      }
+      await pane.evaluate(el => {
+        el.dispatchEvent(new WheelEvent("wheel", { deltaY: 150, bubbles: true }));
+        el.scrollTop = el.scrollHeight;
+      });
+      await page.waitForFunction(el => el.dataset.transcriptFollowing === "true", await pane.elementHandle(), { timeout: 1000 });
+      assert.deepEqual(errors, []);
+    } finally { await context.close(); }
+  });
+}
+
 test("scrolling into a deferred history loader keeps the next reply in place when older rows arrive", { timeout: 30_000 }, async () => {
   const executions = ["older", "current"].map(id => ({ id, status: "completed",
     // Together these exceed the eager history budget; each fits in one page.

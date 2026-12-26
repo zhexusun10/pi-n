@@ -4,11 +4,13 @@ import { useStableCallback } from "../../hooks/useStableCallback";
 import { t, localizeError } from "../../i18n";
 import { selectedMergerNode } from "../../lib/graphNodeIdentity";
 import { plannerSteerOwner, requestKey } from "../../lib/steerDelivery";
-import { createUuid } from "../../lib/uuid";
-import { executionDestination, type ComposerDestination, type ComposerSubmission, type QueueOwner, type QueuedMessageSelection } from "../../services/composerDrafts";
+import { submissionId, type ComposerSubmission } from "./application/submission";
+import { deliverExecutionInput, executionSubmission, needsReadBack } from "./application/executionDelivery";
+import { conversationCursor, executionDestination, type ComposerDestination } from "./domain/composerTarget";
+import type { QueueOwner, QueuedMessageSelection } from "../../services/composerDrafts";
 import { indexConversationBranch } from "../../services/conversationBranch";
-import { indexExecutionEvents, mergerContinuationReceipt, plannerSteerReceipt } from "../../services/executionIndex";
-import { ApiRequestError, CompletedWithoutResultError, hasUnknownOutcome, RunNotFoundError } from "../../services/apiErrors";
+import { plannerSteerReceipt } from "../../services/executionIndex";
+import { ApiRequestError, RunNotFoundError } from "../../services/apiErrors";
 import { dispatchTiming } from "../../services/turnTiming";
 import type { ChatMessage, Snapshot } from "../../types";
 import type { PlannerSession } from "../planner/usePlannerSession";
@@ -36,8 +38,8 @@ export function useMessageActions(state: Snapshot, inputs: MessageInputs, planne
   const { noteRunMessage } = index;
   const { goal, setGoal, routeType, selected, selectedMergerId, setSelectedMergerId, publishing, publicationFailed,
     isPlanning, backendPlanning, plannerRunning, active } = planner;
-  const { sessionEntries, setSessionEntries, effectiveMessages, messagesByRunRef, setEditingMessage,
-    setEditPrefillText, revertPlannerSteer, handleCancelEditMessage } = session;
+  const { sessionEntries, setSessionEntries, effectiveMessages, messagesByRunRef,
+    revertPlannerSteer, handleCancelEditMessage } = session;
 
   // Recheck the conversation before dispatch, never reselect the attempt.
   // A live send can only reach its captured writer; a passive send must not
@@ -71,10 +73,11 @@ export function useMessageActions(state: Snapshot, inputs: MessageInputs, planne
       const node = state.graph.nodes[0]?.id;
       const branch = indexConversationBranch(state);
       const direct = executionDestination(state, branch.index.stopped, "task", node, branch.byNode.get(node)?.executions.at(-1));
-      if (direct) options = { requestId: createUuid(), destination: direct };
+      if (direct) options = submissionId(conversationCursor(state, direct));
     }
-    const destination = options?.destination;
-    if (!destination || !options?.requestId || !ownsView(destination)) return false;
+    const cursor = options?.cursor;
+    const destination = cursor?.destination;
+    if (!destination || !options || cursor.runId !== destination.target.runId || !ownsView(destination)) return false;
     const { kind, target } = destination;
     const { runId } = target;
     if (kind === "starting") {
@@ -105,29 +108,17 @@ export function useMessageActions(state: Snapshot, inputs: MessageInputs, planne
     const isCurrent = () => generation === foregroundGeneration.current;
     const { requestId: id, images, files, literalSlash, mode, interrupt } = options;
     const fields = { requestId: id, instruction: text, images, literalSlash, streamingBehavior: mode };
-    const message: ChatMessage = {
+    const original: ChatMessage = {
       id: `msg-${id}`, parentId: (sessionEntries.at(-1) || effectiveMessages.at(-1))?.id ?? null,
       role: "user", runId, text, images, timestamp: Date.now(), animateAppear: true,
       files: files?.length ? files.map(({ name, size, type }) => ({ name, size, type })) : undefined,
     };
-    if (kind === "planner") {
-      message.text = options.displayText ?? text;
-      message.plannerSteerId = id;
-      message.plannerAttemptId = target.planningId;
-      message.plannerSteerStatus = "submitting";
-    } else {
-      message.node = target.node;
-      message.conversationKind = kind === "steer" ? destination.role : kind === "continue" ? "merger" : "task";
-      message.steerRequestId = id;
-      // A failed attempt identifies a continuation, not its new opening.
-      if (kind === "steer") {
-        message.delivery = "steered";
-        message.executionId = target.executionId;
-      }
-    }
+    const message: ChatMessage = kind === "planner"
+      ? { ...original, text: options.displayText ?? text, plannerSteerId: id,
+        plannerAttemptId: target.planningId, plannerSteerStatus: "submitting" }
+      : executionSubmission(original, destination, id);
     setSessionEntries(prev => [...(prev.length ? prev : effectiveMessages), message]);
-    setEditingMessage(null);
-    setEditPrefillText("");
+    handleCancelEditMessage();
     // The bridge lives in the originating Run, never in the Pi transcript.
     // A detached request may finish after that Run has already been reopened.
     const updateBridge = (outcome: "unknown" | "remove") => {
@@ -149,7 +140,6 @@ export function useMessageActions(state: Snapshot, inputs: MessageInputs, planne
         return snapshot;
       } catch { return; }
     };
-    const needsReadBack = (error: unknown) => error instanceof CompletedWithoutResultError || hasUnknownOutcome(error);
     const reportUnknown = (error: unknown) => {
       if (isCurrent()) setError(t("送达状态未知，请检查对话后再重试：{0}", localizeError(error instanceof Error ? error.message : String(error))));
     };
@@ -158,22 +148,6 @@ export function useMessageActions(state: Snapshot, inputs: MessageInputs, planne
       const nodeStatus = state.nodes[node]?.status;
       const startsWork = kind === "continue" || (kind === "intervene" && !state.paused &&
         (nodeStatus === "completed" || nodeStatus === "failed"));
-      // A lost response may hide a committed rejection. Only the exact
-      // submission and its own failure receipt can return this draft.
-      const admission = (snapshot: Snapshot) => {
-        if (kind === "continue") return mergerContinuationReceipt(snapshot, target, message);
-        const { lookup, receiptFor } = indexExecutionEvents(snapshot);
-        const sent = lookup(message);
-        if (sent?.type === "steered" && sent.execution_id) {
-          const status = receiptFor(sent);
-          if (status?.status === "failed") {
-            updateBridge("remove");
-            if (isCurrent()) setError(status.error ? t("提交失败：{0}", localizeError(status.error)) : t("提交失败"));
-            return false;
-          }
-        }
-        return sent;
-      };
       const workToken = startsWork ? Symbol(kind) : null;
       if (workToken) beginLocalWork(workToken, runId);
       try {
@@ -181,27 +155,19 @@ export function useMessageActions(state: Snapshot, inputs: MessageInputs, planne
         if (!isCurrent() || !ownsView(destination)) { updateBridge("remove"); return false; }
         const bindTiming = startsWork && kind === "intervene"
           ? dispatchTiming(routeType === "serial" ? "direct" : "node", sentAt) : undefined;
-        let receipt: Snapshot;
-        let readFailure: unknown;
-        try {
-          receipt = kind === "intervene"
-            ? await conversation.control("intervene", { ...target, ...fields })
-            : await conversation.control(kind === "continue" ? "continue_merger" : interrupt ? "interrupt_steer" : "steer",
-                { ...target, ...fields });
-          if (receipt?.runId !== runId) throw new CompletedWithoutResultError();
-        } catch (error) {
-          if (!needsReadBack(error)) throw error;
-          const snapshot = await readBack() ?? snapshots.latest(runId);
-          if (!snapshot) { reportUnknown(error); return true; }
-          receipt = snapshot;
-          readFailure = error;
+        const delivery = await deliverExecutionInput(conversation, destination, message, options,
+          async () => await readBack() ?? snapshots.latest(runId));
+        if (delivery.outcome === "rejected") {
+          updateBridge("remove");
+          if (isCurrent()) setError(delivery.message);
+          return false;
         }
-        const accepted = admission(receipt);
-        if (accepted === false) return false;
-        if (readFailure && (!accepted || kind !== "continue")) {
-          if (!accepted) reportUnknown(readFailure);
+        if (delivery.outcome === "unknown") {
+          reportUnknown(delivery.error);
           return true;
         }
+        const { receipt, sent: accepted, recovered } = delivery;
+        if (recovered && kind !== "continue") return true;
         if (bindTiming) {
           const next = [...receipt.executions].reverse().find(item => item.node === node);
           if (next && !state.executions.some(item => item.id === next.id)) bindTiming(receipt.runId, next.id);
@@ -225,7 +191,7 @@ export function useMessageActions(state: Snapshot, inputs: MessageInputs, planne
           if (accepted && accepted.execution_id !== latest?.id) return true;
         }
         const resume = kind === "continue" || (accepted && !(accepted.type === "node_messaged" && accepted.queued));
-        const snapshot = resume ? await resumeAcceptedConversation(receipt, generation, destination.recoverySequence) : receipt;
+        const snapshot = resume ? await resumeAcceptedConversation(receipt, generation, cursor) : receipt;
         if (kind === "continue" && isCurrent() && ownsView(destination)) {
           const next = snapshot.mergers?.filter(item => item.node === node).at(-1);
           if (next && next.id !== target.executionId && (!accepted || next.id === accepted.execution_id)) {
@@ -289,7 +255,15 @@ export function useMessageActions(state: Snapshot, inputs: MessageInputs, planne
   };
 
   const { handleEditMessageSubmit, handleSwitchMessageVersion, retryPlannerReplacement } = useConversationEdits({
-    conversation, state, routeType, selected, selectedMergerId, setSelectedMergerId, sessionEntries, effectiveMessages,
+    conversation, state, routeType, setSelectedMergerId, sessionEntries, effectiveMessages,
+    ownsEdit: session => {
+      if (runNavigation.pendingId !== null || snapshots.getView().runId !== session.runId) return false;
+      if (session.routeType !== "graph") return true;
+      const merger = selectedMergerNode(state.graph, state.mergers, selected, selectedMergerId);
+      if (session.target.kind === "merger") return merger === session.target.node;
+      if (session.target.kind === "node") return !merger && selected === session.target.selector.node;
+      return session.target.kind === "unavailable" || !selected;
+    },
     setSessionEntries, setGoal, setError, cancelEdit: handleCancelEditMessage, startPlanGoal, run,
     requireRepository, repository: config.repository, repositoryBlocked, repositoryError: repositoryStatus?.error,
     isBootstrapReady, plannerRunning,

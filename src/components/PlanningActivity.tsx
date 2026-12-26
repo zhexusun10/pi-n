@@ -1,5 +1,6 @@
+import type { EditMessage } from "../features/conversation/application/submission";
 import { t, localizeError } from "../i18n";
-import type { ChatMessage, ImageAttachment, TranscriptItem } from "../types";
+import type { ChatMessage, TranscriptItem } from "../types";
 import type { TranscriptRestoreAnchor } from "../services/conversationScroll";
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, memo, useMemo } from "react";
 import { flushSync } from "react-dom";
@@ -32,7 +33,7 @@ type Props = {
   showUserTurns?: boolean;
   skipFirstUser?: boolean;
   onUserResize?: (expanded?: boolean, card?: HTMLElement) => void;
-  onEditUser?: (message: ChatMessage, replacement: string, selectedVersion?: number, editedImages?: ImageAttachment[]) => ReturnType<EditTranscriptUser>;
+  onEditUser?: EditMessage;
   /** Revisions whose output starts a new conversation section (post-task review). */
   dividerSources?: ReadonlySet<string>;
   /** Local prompts belonging to saved revisions, used only if their log omits the user row. */
@@ -140,13 +141,13 @@ function PlanningHistory({ transcript, onReady, onOutputChange, onLoadingChange,
   const notifyOutput = useStableCallback((text: string) =>
     onOutputChange?.(text, !!segments.current.get(planningIds.at(-1)!)?.text));
   const notifyLoading = useStableCallback((loading: boolean) => onLoadingChange?.(loading));
-  const editUser = useStableCallback((_text: string, replacement: string, item: TranscriptItem, images?: ImageAttachment[]) => {
+  const editUser = useCallback<EditTranscriptUser>(item => {
     const message = plannerHistoryMessage(runId, item, segments.current);
     // A fallback row or a projected line with no original cursor is not a
     // selector. Never let a history click degrade to a text-only edit.
-    if (!message.plannerSource) return false;
-    return onEditUser?.(message, replacement, undefined, images);
-  });
+    if (!onEditUser || !message.plannerSource) return;
+    return { message, submit: onEditUser };
+  }, [onEditUser, runId]);
   const skipInitialUser = skipFirstUser && plannerOutputStartsAtActiveGoal(output, planningIds[0]);
   const olderSource = ready ? olderTarget(planningIds, segments.current) ?? undefined : undefined;
   const hasOlder = olderSource !== undefined;

@@ -5,7 +5,8 @@ import { estimateTranscriptRowHeight, FOLDED_CARD_HEIGHT, retainedRowAnchor, row
 import { shareJson } from "../services/structuralSharing";
 import { scrollPixelStep } from "../services/pixelQuantization";
 import { HistoryRow } from "../services/cardAnimations";
-import { FOLLOW_LATEST_EVENT, TRANSCRIPT_CONTENT_GROWTH_EVENT, TRANSCRIPT_READING_TARGET_EVENT, TRANSCRIPT_SCROLL_ADJUSTED_EVENT, isNestedScrollGesture, isScrollbarPointer, observeScrollGestures, scrollKeyDirection, transcriptReadingTarget, transcriptScrollParent } from "../services/transcriptScroll";
+import { ScrollOperation } from "../services/scrollLifecycle";
+import { FOLLOW_LATEST_EVENT, TRANSCRIPT_CONTENT_GROWTH_EVENT, TRANSCRIPT_READING_TARGET_EVENT, TRANSCRIPT_SCROLL_ADJUSTED_EVENT, isNestedScrollGesture, isScrollbarPointer, observeScrollGestures, transcriptPosition, transcriptScrollKey, transcriptReadingTarget, transcriptScrollParent } from "../services/transcriptScroll";
 import { observeElementResize } from "../services/sharedResizeObserver";
 import {
   cardsTransitionReadingAnchor, getTransitionTailCardLimit, hasActiveCardsTransitionAnchor,
@@ -47,7 +48,9 @@ const MeasuredListRow = memo(function MeasuredListRow({ id, consecutiveUser, fro
     const element = ref.current!;
     rowElements.current.set(id, element);
     measureElement(id, element);
-    const unobserve = observeElementResize(element, entry => measureElement(id, element, entry));
+    const unobserve = observeElementResize(element, entry => {
+      if (rowElements.current.get(id) === element) measureElement(id, element, entry);
+    });
     return () => {
       unobserve();
       if (rowElements.current.get(id) === element) rowElements.current.delete(id);
@@ -226,8 +229,7 @@ export function VirtualizedList<T extends { id: string; type?: string; role?: st
       stabilizingAnchorRef.current ||
       transitionAnchorRef.current !== null ||
       gestureRowAnchor.current !== null ||
-      parentEl?.dataset.transcriptFollowing === "true" ||
-      parentEl?.dataset.transcriptPreparing === "true" ||
+      transcriptPosition(parentEl) === "bottom" ||
       Boolean(
         parentEl && rect.top < parentEl.getBoundingClientRect().top + parentEl.clientTop - 1,
       );
@@ -310,17 +312,10 @@ export function VirtualizedList<T extends { id: string; type?: string; role?: st
     stabilizingAnchorRef.current = true;
   }
   const parent = parentRef.current;
-  const followingLatest = parent?.dataset.transcriptScrollMode === "latest";
-  const readingHistory = !followingLatest && parent?.dataset.transcriptHistoryReading === "true";
-  const preparingBottom = !followingLatest && !readingHistory &&
-    parent?.dataset.transcriptPreparing === "true";
-  // The conversation reports whether it is following the newest output. A
-  // follower must move with every measured row change, not just during the
-  // initial fill; otherwise a tall streaming reasoning card can become the
-  // de facto scroll anchor once it reaches the middle of the viewport.
-  const followingOutput = !followingLatest && !readingHistory &&
-    parent?.dataset.transcriptFollowing === "true";
-  const pinnedToBottom = preparingBottom || followingOutput;
+  const position = transcriptPosition(parent);
+  const followingLatest = position === "latest";
+  const readingHistory = position === "history";
+  const pinnedToBottom = position === "bottom";
 
   const externalTransitionAnchor = hasActiveCardsTransitionAnchor();
   if (transitionPhase === "idle") {
@@ -476,6 +471,7 @@ export function VirtualizedList<T extends { id: string; type?: string; role?: st
     }
   }, [updateViewport]);
   useLayoutEffect(() => {
+    const operation = new ScrollOperation();
     mounted.current = true;
     parentRef.current = transcriptScrollParent(ref.current);
     const parent = parentRef.current;
@@ -506,6 +502,14 @@ export function VirtualizedList<T extends { id: string; type?: string; role?: st
       gestureRowAnchor.current = null;
       pendingGestureMeasurementRef.current = false;
       releaseAnchor();
+    };
+    const onFollowLatest = () => {
+      // A partially measured prepend and a Planner remount can both outlive
+      // the gesture that requested them. Neither owns an explicit follow.
+      cancelRestore();
+      stabilizingAnchorRef.current = false;
+      pendingResizeDeltasRef.current.clear();
+      clearGestureAnchor();
     };
     // One virtual row can hold an entire open summary or Code Mode script.
     // Anchor the card's layout box, not its animated contents or the whole group.
@@ -602,10 +606,9 @@ export function VirtualizedList<T extends { id: string; type?: string; role?: st
       captureGestureAnchor(visibleRowsInConversation()[0]);
     };
     const onKeyDown = (event: KeyboardEvent) => {
-      if (parent && isNestedScrollGesture(event, parent)) return;
       const target = event.target instanceof Element ? event.target : null;
-      const scrollKey = scrollKeyDirection(event) !== 0 && !(event.key === " " && target?.closest("button, [role=button]"));
-      if (!scrollKey || target?.closest("input, textarea, [contenteditable=true]")) {
+      if (!parent || !transcriptScrollKey(event, parent)) {
+        if (parent && isNestedScrollGesture(event, parent)) return;
         // Copy shortcuts and activating a focused control do not move the
         // reader. Keep compensating for any reasoning still growing above.
         if (!parent || !transcriptReadingTarget(parent)) clearGestureAnchor();
@@ -749,12 +752,12 @@ export function VirtualizedList<T extends { id: string; type?: string; role?: st
         }
       }
     };
-    const observer = new ResizeObserver(() => updateViewport());
+    if (parent) operation.observeResize(() => updateViewport(), parent);
     // Measurements and the workbench's initial scroll settle over multiple
     // frames. Never keep ownership after the user starts interacting.
-    const restoreTimer = restoreRef.current ? setTimeout(cancelRestore, 300) : null;
+    if (restoreRef.current) operation.timeout(cancelRestore, 300);
     if (parent) {
-      parent.addEventListener(FOLLOW_LATEST_EVENT, clearGestureAnchor);
+      parent.addEventListener(FOLLOW_LATEST_EVENT, onFollowLatest);
       parent.addEventListener(TRANSCRIPT_READING_TARGET_EVENT, onReadingTarget);
       parent.addEventListener(TRANSCRIPT_CONTENT_GROWTH_EVENT, onContentGrowth);
       parent.addEventListener(TRANSCRIPT_SCROLL_ADJUSTED_EVENT, onExternalScrollAdjusted);
@@ -763,11 +766,10 @@ export function VirtualizedList<T extends { id: string; type?: string; role?: st
       parent.addEventListener("keydown", onKeyDown);
       window.addEventListener("pointerup", onPointerUp);
       window.addEventListener("pointercancel", onPointerUp);
-      observer.observe(parent);
     }
     return () => {
       mounted.current = false;
-      parent?.removeEventListener(FOLLOW_LATEST_EVENT, clearGestureAnchor);
+      parent?.removeEventListener(FOLLOW_LATEST_EVENT, onFollowLatest);
       parent?.removeEventListener(TRANSCRIPT_READING_TARGET_EVENT, onReadingTarget);
       parent?.removeEventListener(TRANSCRIPT_CONTENT_GROWTH_EVENT, onContentGrowth);
       parent?.removeEventListener(TRANSCRIPT_SCROLL_ADJUSTED_EVENT, onExternalScrollAdjusted);
@@ -778,8 +780,7 @@ export function VirtualizedList<T extends { id: string; type?: string; role?: st
       window.removeEventListener("pointerup", onPointerUp);
       window.removeEventListener("pointercancel", onPointerUp);
       cancelGestureTimer();
-      if (restoreTimer !== null) clearTimeout(restoreTimer);
-      observer.disconnect();
+      operation.end("dispose");
       if (frame.current !== null) cancelAnimationFrame(frame.current);
       frame.current = null;
       if (deferredHeightRafRef.current !== null) cancelAnimationFrame(deferredHeightRafRef.current);
@@ -1056,11 +1057,10 @@ export function VirtualizedList<T extends { id: string; type?: string; role?: st
     // Follow state is also updated imperatively from scroll handlers without a
     // React render. Re-read it at commit time so a reader who just scrolled up
     // is never pulled back by this frame's row measurement.
-    const followingLatestNow = parent?.dataset.transcriptScrollMode === "latest";
-    const readingHistoryNow = !followingLatestNow && parent?.dataset.transcriptHistoryReading === "true";
-    const disclosureAnimatingNow = parent?.dataset.transcriptDisclosureAnimating === "true";
-    const bottomPinnedNow = !followingLatestNow && !readingHistoryNow && !disclosureAnimatingNow &&
-      (parent?.dataset.transcriptPreparing === "true" || parent?.dataset.transcriptFollowing === "true");
+    const positionNow = transcriptPosition(parent);
+    const followingLatestNow = positionNow === "latest";
+    const bottomPinnedNow = positionNow === "bottom";
+    const committedAnchor = followingLatestNow || bottomPinnedNow ? null : anchor;
 
     const restore = restoreRef.current;
     if (restore && parent && ref.current) {
@@ -1093,12 +1093,12 @@ export function VirtualizedList<T extends { id: string; type?: string; role?: st
       frozenEstimatesRef.current.clear();
     }
     let scheduledSyncCommit = false;
-    readingAnchor.current = anchor;
+    readingAnchor.current = committedAnchor;
     if (externalTransitionAnchor && parent) {
       pendingResizeDeltasRef.current.clear();
       syncCardsTransitionAnchorScroll();
-    } else if (anchor && parent) {
-      const retained = anchor;
+    } else if (committedAnchor && parent) {
+      const retained = committedAnchor;
       const row = rowElements.current.get(retained.id)
         ?? ref.current?.querySelector<HTMLElement>(`[data-transcript-id="${retained.id.replace(/["\\]/g, "\\$&")}"]`);
       let shifted = false;

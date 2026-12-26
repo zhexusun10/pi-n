@@ -713,6 +713,10 @@ test('stageLeanPiRuntime retains the Code Mode reference but omits development f
 
   verifyBaseline({ installationRoot: outRoot, baseline: piBaselineLock });
   assert.equal(verifyPiDependencies(outRoot), piBaselineLock.packageVersion);
+  // The standalone provider worker loads the shared usage contract directly.
+  execFileSync(process.execPath, ['--input-type=module', '-e', "import { ProviderUsageCache } from './engine/provider-usage-cache.mjs'"], {
+    cwd: outRoot, env: { ...process.env, NODE_PATH: '', NODE_OPTIONS: '' },
+  });
 
   // Also verify prepare-native-runtime.mjs can copy a .git-less bundled runtime and admit it via --cache-key-session.
   const runtimeParent = tempDir(t);

@@ -2,7 +2,7 @@ import React, { useState } from "react";
 import { createRoot } from "react-dom/client";
 import { PromptBox } from "../../src/components/ui/chatgpt-prompt-input";
 import { ComposerModels, type ComposerScope } from "../../src/services/composerCommands";
-import type { ComposerDestination } from "../../src/services/composerDrafts";
+import type { ComposerDestination } from "../../src/features/conversation/domain/composerTarget";
 import { piExtensions } from "../../src/services/piExtensions";
 import { conversationApi } from "../../src/services/backend/conversation";
 import { defaultConfig, emptySnapshot, type RoleModelConfig, type Snapshot } from "../../src/types";
@@ -25,7 +25,7 @@ function Fixture() {
   const [publication, setPublication] = useState(false);
   const { runId } = snapshot;
   const destination: ComposerDestination | null | undefined = !working ? undefined : params.has("unresolved") ? null
-    : node ? { kind: "steer", role: publication ? "merger" : "task", recoverySequence: 0,
+    : node ? { kind: "steer", role: publication ? "merger" : "task",
       target: { runId, node, executionId: publication ? "publication" : `exec-${node}-${attempt}` } }
     : { kind: "planner", target: { runId, planningId: `plan-${attempt}` } };
   const [calls, setCalls] = useState<unknown[]>([]);

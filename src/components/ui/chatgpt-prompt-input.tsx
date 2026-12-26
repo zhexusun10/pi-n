@@ -12,7 +12,8 @@ import {
 } from "lucide-react";
 import { isMacosPlatform, isWindowsPlatform, isWindowsTauriDesktop } from "../../services/desktopPlatform";
 import { attachmentApi } from "../../services/backend/attachments";
-import { ComposerDrafts, liveQueue } from "../../services/composerDrafts";
+import { liveQueue } from "../../features/conversation/domain/composerTarget";
+import { ComposerDrafts } from "../../services/composerDrafts";
 import { useStreamingBehavior } from "../../services/displayPreferences";
 import { useComposerCommands } from "../../hooks/useComposerCommands";
 import { parseSlashCommand } from "../../services/composerCommands";
@@ -25,7 +26,7 @@ import { LazyScopedModelsModal } from "../modals/lazyDialogs";
 import { ImageContextMenu } from "./ImageContextMenu";
 import type { ContextMenuAnchor } from "./context-menu";
 import { prepareSubmission } from "./prompt-input/prepareSubmission";
-import { createUuid } from "../../lib/uuid";
+import { beginSubmission } from "../../features/conversation/application/submission";
 import type { ImageAttachment } from "../../types";
 import {
   ModeSelectorSlot,
@@ -35,8 +36,8 @@ import {
   SEND_GRACE_FALLBACK_MS,
   SEND_GRACE_MS,
   SubmissionErrorContext,
+  SubmissionViewContext,
   type PromptBoxProps,
-  type PromptBoxSubmitOptions,
 } from "./prompt-input/shared";
 import { usePromptLayoutMotion } from "./prompt-input/usePromptLayoutMotion";
 import { usePromptSuggestions } from "./prompt-input/usePromptSuggestions";
@@ -44,7 +45,7 @@ import { usePromptAttachments } from "./prompt-input/usePromptAttachments";
 import { PromptSuggestionsPopover } from "./prompt-input/PromptSuggestionsPopover";
 import { PromptAttachmentsPreview } from "./prompt-input/PromptAttachmentsPreview";
 
-export { PROMPT_BOX_RESIZE_DURATION, type PromptBoxSubmitOptions };
+export { PROMPT_BOX_RESIZE_DURATION };
 
 function errorMessage(error: unknown) {
   return error instanceof Error ? error.message : String(error);
@@ -97,6 +98,7 @@ export const PromptBox = React.forwardRef<HTMLTextAreaElement, PromptBoxProps>(
     },
     forwardedRef
   ) => {
+    const captureView = React.useContext(SubmissionViewContext);
     const reportSubmissionError = React.useContext(SubmissionErrorContext);
     const localDrafts = useRef<ComposerDrafts>(null);
     localDrafts.current ??= new ComposerDrafts();
@@ -438,7 +440,6 @@ export const PromptBox = React.forwardRef<HTMLTextAreaElement, PromptBoxProps>(
     };
 
     const handleSubmitAction = async (fromPointer = false, interrupt = false) => {
-      const sentAt = performance.now();
       const trimmed = currentText.trim();
       if (disabled || isBusy || isPreparing || isVerifyingModel || submittingRef.current) return;
       submittedWithTextRef.current = !!trimmed;
@@ -502,12 +503,11 @@ export const PromptBox = React.forwardRef<HTMLTextAreaElement, PromptBoxProps>(
       const submitKey = key;
       // Capture the rendered attempt and draft before any command, upload or
       // image conversion can yield to another turn in the very same Run.
-      const submission: PromptBoxSubmitOptions = {
-        sentAt, requestId: createUuid(), destination: destination ?? undefined,
+      const submission = beginSubmission("send", {
         extensionDraftId: !runId && !node ? submitDrafts.extensionDraftIds.get(extensionKey) : undefined,
         interrupt: interrupt && !!liveOwner,
-        mode: liveOwner ? (interrupt ? "steer" : streamingBehavior) : undefined,
-      };
+        mode: liveOwner ? (interrupt ? "steer" as const : streamingBehavior) : undefined,
+      }, isCurrent, captureView);
       const clearSubmitted = submitDrafts.captureSubmission(submitKey);
       const parsed = parseSlashCommand(currentText);
       const goalTask = parsed?.name === "goal" && !!parsed.args;
@@ -579,14 +579,14 @@ export const PromptBox = React.forwardRef<HTMLTextAreaElement, PromptBoxProps>(
         if (onSubmit) {
           setIsAwaitingAcceptance(true);
           if (wasExpandedBeforeSubmit) changeExpanded(false);
-          const accepted = await onSubmit(combinedPrompt, {
-            ...submission,
+          const accepted = await submission.dispatch(request => onSubmit(combinedPrompt, {
+            ...request,
             files: externalFiles,
             images: combinedImages,
             rawText: trimmed,
             literalSlash: !slash && combinedPrompt.startsWith("/") ? true : undefined,
             displayText,
-          });
+          }));
           if (accepted === false) {
             if (wasExpandedBeforeSubmit && isCurrent()) changeExpanded(true);
             return;

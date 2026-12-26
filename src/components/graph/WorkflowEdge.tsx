@@ -22,12 +22,13 @@ function workflowPath(sx: number, sy: number, tx: number, ty: number, bus?: Depe
   const margin = (bus?.trunk?.halfHeight ?? 0) + 4;
   if (bus && sy + margin < bus.y && bus.y < ty - margin) {
     const { y, trunk } = bus;
-    if (trunk) {
-      const join = step(sx, sy, trunk.x, y, y - trunk.halfHeight);
-      const fork = step(trunk.x, y, tx, ty, y + trunk.halfHeight);
-      return [start + join + fork, trunk.x, y];
-    }
-    return [start + step(sx, sy, tx, ty, y), (sx + tx) / 2, y];
+    const crossY = y + (trunk?.halfHeight ?? 0);
+    const offset = bus.offsetTarget ? Math.min(36, (ty - crossY) / 2) : 0;
+    const join = trunk ? step(sx, sy, trunk.x, y, y - trunk.halfHeight) : "";
+    const fork = step(trunk?.x ?? sx, trunk ? y : sy, tx + offset, ty - offset, crossY);
+    // Return to the port with a vertical tangent for the arrowhead.
+    const end = offset ? ` C${tx + offset},${ty} ${tx},${ty - offset} ${tx},${ty}` : "";
+    return [start + join + fork + end, trunk?.x ?? (sx + tx) / 2, y];
   }
   const mid = (sy + ty) / 2;
   return [start + step(sx, sy, tx, ty, mid), (sx + tx) / 2, mid];

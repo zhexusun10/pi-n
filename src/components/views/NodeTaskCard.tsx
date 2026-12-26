@@ -1,8 +1,13 @@
-import React, { useState, useRef, useEffect, useLayoutEffect } from "react";
+import type { EditSession } from "../../features/conversation/application/editSession";
+import React, { useState, useRef, useLayoutEffect } from "react";
 import { Check, Copy, Pencil, X } from "lucide-react";
 import { localizeError, t } from "../../i18n";
 import { MarkdownRenderer } from "../MarkdownRenderer";
 import { copyTextToClipboard } from "../../services/externalLink";
+import { beginSubmission, type SubmissionResult } from "../../features/conversation/application/submission";
+import { SubmissionViewContext } from "../ui/prompt-input/shared";
+
+type TaskSubmission = ReturnType<typeof beginSubmission<{ kind: "task"; session?: EditSession; isCurrent: () => boolean }>>;
 
 export interface NodeTaskCardProps {
   taskText: string;
@@ -10,11 +15,12 @@ export interface NodeTaskCardProps {
   /** Reserve the task's space until history is ready; never hide it again on this mount. */
   historyReady?: boolean;
   editing: boolean;
+  editSession?: EditSession | null;
   draft: string;
   onDraftChange: (value: string) => void;
   onEdit?: () => void;
   onCancel: () => void;
-  onSave: (value: string) => boolean | void | Promise<boolean | void>;
+  onSave: (value: string, edit: TaskSubmission) => SubmissionResult;
   confirmSave?: (commit: () => void) => void;
   disabled?: boolean;
 }
@@ -24,6 +30,7 @@ export const NodeTaskCard: React.FC<NodeTaskCardProps> = React.memo(({
   badgeText,
   historyReady = true,
   editing,
+  editSession,
   draft,
   onDraftChange,
   onEdit,
@@ -32,6 +39,7 @@ export const NodeTaskCard: React.FC<NodeTaskCardProps> = React.memo(({
   confirmSave,
   disabled = false,
 }) => {
+  const captureView = React.useContext(SubmissionViewContext);
   const [copied, setCopied] = useState(false);
   const [saving, setSaving] = useState("");
   const [saveError, setSaveError] = useState("");
@@ -47,7 +55,7 @@ export const NodeTaskCard: React.FC<NodeTaskCardProps> = React.memo(({
   const composingRef = useRef(false);
   const compositionEndedAtRef = useRef(0);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
@@ -83,20 +91,30 @@ export const NodeTaskCard: React.FC<NodeTaskCardProps> = React.memo(({
     }).catch(() => {});
   };
 
-  const isChanged = draft.trim() !== taskText.trim();
+  const owner = useRef(0);
+  useLayoutEffect(() => {
+    owner.current++;
+    setSaveError("");
+  }, [editing, editSession]);
+  const isChanged = draft.trim() !== (editSession?.message.text ?? taskText).trim();
   const handleSave = () => {
     const value = draft.trim();
     if (!value || !isChanged || disabled) return;
+    // Confirmation authorizes this edit, including its original branch and
+    // pause boundary. Another window may change either while the dialog is open.
+    const opened = owner.current;
+    const isCurrent = () => mountedRef.current && owner.current === opened;
+    const edit = beginSubmission("edit", { kind: "task" as const, session: editSession ?? undefined, isCurrent }, isCurrent, captureView);
     const commit = async () => {
-      if (!mountedRef.current || inFlight.current) return;
+      if (!isCurrent() || inFlight.current) return;
       inFlight.current = true;
       setSaving(value);
       setSaveError("");
       try {
-        const accepted = await onSave(value);
-        if (accepted !== false && mountedRef.current) onCancel();
+        const accepted = await onSave(value, edit);
+        if (accepted !== false && isCurrent()) onCancel();
       } catch (err) {
-        if (mountedRef.current) setSaveError(localizeError(err));
+        if (isCurrent()) setSaveError(localizeError(err));
       } finally {
         inFlight.current = false;
         if (mountedRef.current) setSaving("");

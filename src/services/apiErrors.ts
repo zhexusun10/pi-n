@@ -113,6 +113,10 @@ export function responseError(body: unknown, httpStatus: number | undefined, req
   const raw = envelope.errorInfo as Partial<ApiErrorInfo> | undefined;
   // SSE has already sent 200 when a Planner turn fails; use the frame's status.
   const status = httpStatus ?? (typeof raw?.status === 'number' ? raw.status : 400);
+  if (status === 415) {
+    const message = t("应用与后端的接口版本不匹配，请重启后端并重新加载应用。");
+    return new ApiRequestError({ code: "PROTOCOL_MISMATCH", status, message, retryable: false, requestId }, status, operationId);
+  }
   const message = typeof raw?.message === 'string' ? raw.message :
     typeof envelope.error === 'string' ? envelope.error : t('后端请求失败 ({0})', status);
   // Only pre-errorInfo backends use these two exact legacy sentinels. Never

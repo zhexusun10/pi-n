@@ -1,4 +1,5 @@
 use super::*;
+use crate::api_contract::browser_api_media_type;
 use serde_json::json;
 
 #[test]
@@ -20,6 +21,63 @@ fn service(root: &std::path::Path) -> Arc<Service> {
     })
 }
 
+#[test]
+fn browser_protocol_checks_each_request_before_dispatch() {
+    use std::{io::{Read, Write}, net::TcpStream, time::Duration};
+    let temp = tempfile::tempdir().unwrap();
+    let service = service(temp.path());
+    let run = Uuid::new_v4().to_string();
+    service.runtime.lock().unwrap().state.run_id = run.clone();
+    let server = Arc::new(tiny_http::Server::http("127.0.0.1:0").unwrap());
+    let address = server.server_addr().to_ip().unwrap();
+    let listener = server.clone();
+    let target = service.clone();
+    let root = temp.path().to_path_buf();
+    let worker = thread::spawn(move || {
+        while let Ok(request) = listener.recv() {
+            handle_http_request_with_options(request, &target, &root, address.port(), true);
+        }
+    });
+    let post = |command: &str, media: &str, extra: &str| {
+        let mut socket = TcpStream::connect(address).unwrap();
+        socket.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let body = json!({"runId":run, "title":"New title"}).to_string();
+        write!(socket, "POST /api/{command} HTTP/1.1\r\nHost: {address}\r\nContent-Type: {media}\r\n{extra}Content-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+        let mut response = String::new();
+        socket.read_to_string(&mut response).unwrap();
+        response
+    };
+    let browser = format!("Origin: http://{address}\r\n");
+    let desktop = "Origin: tauri://localhost\r\n";
+    let proxy = format!("X-Pi-N-Request-Id: {}\r\n", Uuid::new_v4());
+    let count = || service.runtime.lock().unwrap().state.events.len();
+    let before = count();
+    for (command, media, extra) in [
+        ("composer_rename", "application/json", browser.as_str()),
+        ("composer_rename", "application/json; charset=UTF-8", desktop),
+        ("composer_rename", "application/json", &proxy),
+        ("plan_goal_stream", "application/json", desktop),
+        ("bootstrap", "application/vnd.pi-n.v0+json", desktop),
+        ("edit_node", "application/vnd.pi-n.v0+json", ""),
+    ] {
+        let response = post(command, media, extra);
+        let (headers, body) = response.split_once("\r\n\r\n").unwrap();
+        assert!(headers.starts_with("HTTP/1.1 415"), "{response}");
+        if extra == desktop {
+            assert!(headers.contains("Access-Control-Allow-Origin: tauri://localhost"));
+        }
+        let body: serde_json::Value = serde_json::from_str(body).unwrap();
+        assert_eq!(body["errorInfo"]["code"], "PROTOCOL_MISMATCH");
+        assert_eq!(body["errorInfo"]["retryable"], false);
+        assert_eq!(count(), before);
+    }
+    assert!(post("composer_rename", browser_api_media_type(), desktop).starts_with("HTTP/1.1 200"));
+    assert_eq!(count(), before + 1);
+    assert!(post("snapshot", "application/json", "").starts_with("HTTP/1.1 200"));
+    server.unblock();
+    worker.join().unwrap();
+}
+
 #[cfg(unix)]
 #[test]
 fn browser_terminal_http_runs_in_workspace_replays_output_and_checks_origin() {
@@ -27,6 +85,7 @@ fn browser_terminal_http_runs_in_workspace_replays_output_and_checks_origin() {
     use std::net::TcpStream;
     use std::time::{Duration, Instant};
     let temp = tempfile::tempdir().unwrap();
+    let media_type = browser_api_media_type();
     let service = service(temp.path());
     let server = Arc::new(tiny_http::Server::http("127.0.0.1:0").unwrap());
     let address = server.server_addr().to_ip().unwrap();
@@ -41,7 +100,7 @@ fn browser_terminal_http_runs_in_workspace_replays_output_and_checks_origin() {
         let mut socket = TcpStream::connect(address).unwrap();
         socket.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
         let body = body.to_string();
-        write!(socket, "POST /api/{command} HTTP/1.1\r\nHost: {address}\r\nOrigin: {origin}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+        write!(socket, "POST /api/{command} HTTP/1.1\r\nHost: {address}\r\nOrigin: {origin}\r\nContent-Type: {media_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
         let mut response = String::new();
         socket.read_to_string(&mut response).unwrap();
         response
@@ -62,7 +121,7 @@ fn browser_terminal_http_runs_in_workspace_replays_output_and_checks_origin() {
     let mut socket = TcpStream::connect(address).unwrap();
     socket.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
     let body = subscriptions.to_string();
-    write!(socket, "POST /api/terminal_stream HTTP/1.0\r\nHost: {address}\r\nOrigin: {origin}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
+    write!(socket, "POST /api/terminal_stream HTTP/1.0\r\nHost: {address}\r\nOrigin: {origin}\r\nContent-Type: {media_type}\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
     let mut stream = BufReader::new(socket);
     let mut response = String::new();
     while !response.contains("\"missing\":true") {

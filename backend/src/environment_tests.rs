@@ -2529,6 +2529,7 @@ fn stale_result_events_do_not_advance_current_aliases_or_stop_a_new_generation()
             args: vec!["entry-arg".into()],
         })
         .unwrap();
+    let launching = runtime.state.events.last().unwrap().sequence;
     let mut stale = descriptor.clone();
     stale.result = original.clone();
     runtime
@@ -2540,6 +2541,7 @@ fn stale_result_events_do_not_advance_current_aliases_or_stop_a_new_generation()
             error: "stale".into(),
         })
         .unwrap();
+    assert!(RunDecision::Scheduling.is_current(&runtime.state, launching));
     assert_eq!(runtime.state.phase, "launching_result");
     assert_eq!(runtime.state.nodes["A"].result.as_ref().unwrap(), &original);
     runtime
@@ -2554,6 +2556,39 @@ fn stale_result_events_do_not_advance_current_aliases_or_stop_a_new_generation()
         runtime.state.executions[0].result.as_ref().unwrap(),
         &original
     );
+}
+
+#[cfg(feature = "fixture")]
+#[test]
+fn a_result_relaunch_owns_its_pause_across_all_recovery_entry_points() {
+    let (_temp, _source, mut runtime) = setup(graph(&["A"], &[]), policy(), "");
+    let job = runtime.jobs().unwrap().remove(0);
+    run(&mut runtime, &job);
+    let mut input = runtime.state.nodes["A"].result.clone().unwrap();
+    for _ in 0..2 {
+        let before = runtime.state.events.last().unwrap().sequence;
+        input.generation = Uuid::new_v4().to_string();
+        runtime.emit(EventKind::ResultExecutionStarted {
+            input: input.clone(),
+            args: vec![],
+        }).unwrap();
+        let launching = runtime.state.events.last().unwrap().sequence;
+        runtime.emit(EventKind::ResultExecutionFailed {
+            generation: input.generation.clone(),
+            error: "entry failed".into(),
+        }).unwrap();
+        assert!(runtime.state.paused);
+        let failed = runtime.state.events.last().unwrap().sequence;
+        for action in [
+            RecoveryAction::Run, RecoveryAction::AfterIntervention,
+            RecoveryAction::ResumeNode("A"), RecoveryAction::Resolve("A"),
+        ] {
+            let decision = RunDecision::Recovery(action);
+            assert!(!decision.is_current(&runtime.state, before), "{action:?}");
+            assert!(!decision.is_current(&runtime.state, launching), "{action:?}");
+            assert!(decision.is_current(&runtime.state, failed), "{action:?}");
+        }
+    }
 }
 
 #[cfg(unix)]

@@ -14,6 +14,7 @@ import { once } from 'node:events';
 import { venvCreationCommand } from './fixtures/environment-native.mjs';
 import { removeSandboxMasks } from './fixtures/sandbox-masks.mjs';
 import { readCurrentLaunch } from './fixtures/current-run.mjs';
+import { graphDraft, recoveryTarget } from '../engine/contracts/run-decision.ts';
 
 const root = resolve('.');
 const quote = (value: string) => `'${value.replaceAll("'", "'\\''")}'`;
@@ -303,7 +304,7 @@ test('native managed environment: install once, real Pi tools, editable/launcher
         .then(([records, blobs, proofs]) => console.error(JSON.stringify({ stage: 'progress', elapsedMs: Date.now() - started, modelCalls, records, blobs: blobs.length, proofs: proofs.length })));
     }, 30_000) : undefined;
     if (progress) { progress.unref(); t.after(() => clearInterval(progress)); }
-    await api('control', { runId, action: 'approve' }); stage('approved');
+    await api('control', { action: 'approve', ...graphDraft(saved) }); stage('approved');
     const settled = () => until(async () => {
       const state = await api('snapshot', { runId, detail: 'metadata' });
       if (['needs_attention', 'publication_failed', 'paused'].includes(state.phase)) throw new Error(JSON.stringify(state.nodes) + '\n' + diagnostics);
@@ -406,7 +407,7 @@ test('native managed environment: install once, real Pi tools, editable/launcher
       const run = await api('save_graph', { originalGoal: 'native drain boundary', graph: { nodes: [
         { id: 'writer', task, isolatedWorkspace: true }, { id: 'downstream', task: 'B_AFTER_RETRY', isolatedWorkspace: true },
       ], edges: [{ from: 'writer', to: 'downstream', feedback: false }] }, config });
-      await api('control', { runId: run.runId, action: 'approve' });
+      await api('control', { action: 'approve', ...graphDraft(run) });
       return run;
     };
     // Native lifecycle: a real owned project-extension writer may never
@@ -450,7 +451,7 @@ test('native managed environment: install once, real Pi tools, editable/launcher
     await api('control', { runId: background.runId, action: 'stop' });
     heldBackground!.destroy(); heldBackground = undefined;
     // The stop is honored without a result and without dropping the work it made.
-    await until(async () => {
+    const paused = await until(async () => {
       const state = await api('snapshot', { runId: background.runId });
       return !state.nodes.writer.result && state.executions.every((execution: any) => execution.status !== 'running') && state;
     }, 'stopped writer keeps its partial environment');
@@ -458,7 +459,7 @@ test('native managed environment: install once, real Pi tools, editable/launcher
     // Continue requeues the interrupted turn on the retained workspace. A
     // continuation that cannot answer its own turn falls back to an explicit
     // retry of the same node, which must rediscover the created environment.
-    await api('control', { runId: background.runId, action: 'resume' });
+    await api('control', { action: 'resume', ...recoveryTarget(paused) });
     let repaired = await until(async () => {
       const state = await api('snapshot', { runId: background.runId });
       return state.nodes.writer.result || ['needs_attention', 'completed'].includes(state.phase) ? state : false;
@@ -501,7 +502,7 @@ test('native managed environment: install once, real Pi tools, editable/launcher
       execFileSync('git', ['-c', 'core.hooksPath=' + (process.platform === 'win32' ? 'NUL' : '/dev/null'), '-c', 'commit.gpgsign=false', '-c', 'user.name=Test', '-c', 'user.email=test@localhost', 'commit', '-qm', 'plain baseline'], { cwd: plain });
       const empty = await api('save_graph', { originalGoal: 'No environment needed', graph: {
         nodes: [{ id: 'plain', task: 'NO_ENVIRONMENT', isolatedWorkspace: true }], edges: [] }, config: { ...config, repository: plain } });
-      await api('control', { runId: empty.runId, action: 'approve' });
+      await api('control', { action: 'approve', ...graphDraft(empty) });
       const completed = await until(async () => {
         const state = await api('snapshot', { runId: empty.runId });
         if (['needs_attention', 'publication_failed'].includes(state.phase)) throw new Error(JSON.stringify(state.nodes));

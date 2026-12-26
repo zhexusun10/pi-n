@@ -682,9 +682,11 @@ test('release preflight checks the tag before Pi checkout or npm installation', 
   const dir = tempDir(t);
   mkdirSync(join(dir, 'scripts'));
   mkdirSync(join(dir, 'src-tauri'));
+  mkdirSync(join(dir, 'src/services'), { recursive: true });
+  const contract = 'src/services/apiContract.generated.ts';
   for (const path of [
     'scripts/release-version.mjs', 'scripts/desktop-updater-manifest.mjs', 'scripts/sha256-file.mjs',
-    'package.json', 'src-tauri/tauri.conf.json', 'src-tauri/Cargo.toml',
+    'package.json', 'src-tauri/tauri.conf.json', 'src-tauri/Cargo.toml', contract,
   ]) {
     copyFileSync(join(root, path), join(dir, path));
   }
@@ -695,6 +697,11 @@ test('release preflight checks the tag before Pi checkout or npm installation', 
   const mismatch = check(`v${version}-different`);
   assert.equal(mismatch.status, 1);
   assert.match(mismatch.stderr, /does not match synced desktop version/);
+  const api = join(dir, contract);
+  writeFileSync(api, readFileSync(api, 'utf8').replace(`.${version}+json`, '.0.0.0-stale+json'));
+  const stale = check(`v${version}`);
+  assert.equal(stale.status, 1);
+  assert.match(stale.stderr, /Browser API version mismatch.*npm run api:generate/);
   writeFileSync(join(dir, 'src-tauri/tauri.conf.json'), '{}');
   const drift = check(`v${version}`);
   assert.equal(drift.status, 1);

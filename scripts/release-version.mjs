@@ -30,6 +30,11 @@ export function assertVersionsSynced(installationRoot = root) {
       `Desktop version mismatch: package.json=${versions.packageJson}, tauri.conf.json=${versions.tauriConf}, src-tauri/Cargo.toml=${versions.cargoToml}`,
     );
   }
+  const generated = readFileSync(join(installationRoot, 'src/services/apiContract.generated.ts'), 'utf8');
+  const apiVersion = generated.match(/^export const BROWSER_API_MEDIA_TYPE = "application\/vnd\.pi-n\.v\d+\.(.+)\+json";$/m)?.[1];
+  if (apiVersion !== versions.packageJson) {
+    throw new Error(`Browser API version mismatch. Run npm run api:generate for ${versions.packageJson} before tagging.`);
+  }
   return versions.packageJson;
 }
 

@@ -1,7 +1,7 @@
 import { t } from '../i18n';
 import { createUuid } from '../lib/uuid';
 import { fetchApi, getApiTransportSignal, isCurrentApiResponse } from './apiBase';
-import { COMMAND_POLICIES, type ApiCommand, type OperationOutcome, type OperationStatus, type RequestPolicy } from './apiContract.generated';
+import { BROWSER_API_MEDIA_TYPE, COMMAND_POLICIES, type ApiCommand, type OperationOutcome, type OperationStatus, type RequestPolicy } from './apiContract.generated';
 import { ApiRequestError, CompletedWithoutResultError, DesktopBackendError, isTransientReadError, ReadTransportError, responseError } from './apiErrors';
 import { isTauriDesktop } from './desktopPlatform';
 import { enableRuntimeEvents } from './runtimeEvents';
@@ -40,7 +40,7 @@ export interface ApiRequestOptions<T> {
 
 export function observeApiResponse(response: Response, signal?: AbortSignal): void {
   signal?.throwIfAborted();
-  if (!isCurrentApiResponse(response)) return;
+  if (response.status === 415 || !isCurrentApiResponse(response)) return;
   const instance = response.headers.get('x-pi-n-instance');
   if (instance && /^[0-9a-f-]{36}$/i.test(instance)) {
     // Keep issued tokens across URL invalidation; their backend epoch remains authoritative.
@@ -51,7 +51,7 @@ export function observeApiResponse(response: Response, signal?: AbortSignal): vo
 
 export function requestHeaders(command: ApiCommand, body: Record<string, unknown>, options: Pick<ApiRequestOptions<unknown>, 'operationId' | 'operationKey'> = {}) {
   const requestId = createUuid();
-  const headers: Record<string, string> = { 'Content-Type': 'application/json', 'X-Pi-N-Request-Id': requestId };
+  const headers: Record<string, string> = { 'Content-Type': BROWSER_API_MEDIA_TYPE, 'X-Pi-N-Request-Id': requestId };
   let operationId = options.operationId ?? (options.operationKey ? operationKeys.get(options.operationKey) : undefined);
   if (!isReadRequest(command, body)) {
     const instance = backendInstance?.owner === getApiTransportSignal() ? backendInstance.value : null;
@@ -103,6 +103,8 @@ export async function jsonRequest<T>(command: ApiCommand, body: Record<string, u
       data = await response.json();
     } catch (error) {
       if (signal?.aborted) throw signal.reason ?? error;
+      // Older servers return a plain-text 415 before admitting any command.
+      if (response?.status === 415) throw responseError(null, response.status, requestId, operationId);
       // Missing headers and truncated bodies both require a read, never a replay.
       const recovered = !read && operationId ? await recoverOperationResponse(operationId, signal) : null;
       if (signal?.aborted) throw signal.reason ?? error;

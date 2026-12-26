@@ -1,4 +1,5 @@
 import {
+  FOLLOW_LATEST_EVENT,
   TRANSCRIPT_CONTENT_GROWTH_EVENT,
   TRANSCRIPT_FINAL_OUTPUT_EVENT,
   TRANSCRIPT_READING_TARGET_EVENT,
@@ -599,6 +600,7 @@ export function beginCardsTransitionAnchor(
     // An interruption releases the anchor, not the card animation.
     if (carriedRoom) scroller.style.setProperty(TAIL_ROOM, `${carriedRoom}px`);
     const interrupt = () => {
+      if (activeTransitionAnchor !== anchor) return;
       detachCardsTransitionAnchor();
       onUserInterrupt?.();
     };
@@ -618,6 +620,7 @@ export function beginCardsTransitionAnchor(
     // own auto-scroll is suppressed. Compensate synchronously before paint so
     // the anchored footer/trigger never drops for a frame and snaps back.
     const syncLiveScroll = () => {
+      if (activeTransitionAnchor !== anchor) return;
       // While `tailRoom > 0` the animation clock interpolates scrollTop on
       // its own schedule, so a second writer would alternate between two
       // scrollHeight snapshots. Once already overflowing (`!tailRoom`), pin
@@ -634,6 +637,7 @@ export function beginCardsTransitionAnchor(
       observer.observe(scroller);
       if (scroller.firstElementChild) observer.observe(scroller.firstElementChild);
     }
+    scroller.addEventListener(FOLLOW_LATEST_EVENT, interrupt);
     scroller.addEventListener(TRANSCRIPT_FINAL_OUTPUT_EVENT, syncLiveScroll);
     scroller.addEventListener(TRANSCRIPT_CONTENT_GROWTH_EVENT, syncLiveScroll);
     const anchor: CardsTransitionAnchor & CardsTransitionInput = {
@@ -670,6 +674,7 @@ export function beginCardsTransitionAnchor(
       cleanup: () => {
         scroller.style.removeProperty(TAIL_ROOM);
         observer?.disconnect();
+        scroller.removeEventListener(FOLLOW_LATEST_EVENT, interrupt);
         scroller.removeEventListener(TRANSCRIPT_FINAL_OUTPUT_EVENT, syncLiveScroll);
         scroller.removeEventListener(TRANSCRIPT_CONTENT_GROWTH_EVENT, syncLiveScroll);
         scroller.removeEventListener("pointerdown", onPointerDown);

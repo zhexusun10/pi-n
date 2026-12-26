@@ -3,7 +3,11 @@ import { connectionApi } from "./backend/connection";
 import { fileApi } from "./backend/files";
 import { repositoryApi } from "./backend/repositories";
 import { FILE_CHANGES_PAGE_SIZE } from "./fileChanges";
+import { checkoutLifetime, forgetWorkspaceGit } from "./workspaceGit";
+import { awaitWithSignal, combineAbortSignals } from "./requestTimeout";
 import { workspaceKey } from "./workspaceConversations";
+
+export { fetchBranchUpstream } from "./workspaceGit";
 
 export type LocalCount = number | { staged: number; unstaged: number } | null;
 type Page = LocalFileChanges | null;
@@ -22,17 +26,7 @@ type Entry = {
 const cache = new Map<string, Entry>();
 let nextRead = 0;
 const HANDOFF_MS = 1_000;
-const FETCH_TTL_MS = 5 * 60_000;
 const MAX_CACHED_CHECKOUTS = 8;
-
-// A page eviction must not cancel a remote operation or reset the per-ref
-// fetch window. Keep only in-flight requests and unexpired deadlines here.
-const upstreamFetches = new Map<string, {
-  workspace: string;
-  controller: AbortController;
-  signal: AbortSignal;
-  result: number | Promise<GitBranchStatus | null>;
-}>();
 
 function dropPage(key: string) {
   cache.get(key)?.controller.abort();
@@ -40,13 +34,8 @@ function dropPage(key: string) {
 }
 
 export function forgetLocalChanges(repository: string) {
-  const key = workspaceKey(repository);
-  dropPage(key);
-  for (const [ref, entry] of upstreamFetches) {
-    if (entry.workspace !== key) continue;
-    upstreamFetches.delete(ref);
-    entry.controller.abort();
-  }
+  dropPage(workspaceKey(repository));
+  forgetWorkspaceGit(repository);
 }
 
 function entryFor(repository: string) {
@@ -89,52 +78,6 @@ export function cachedLocalChanges(repository: string): Readonly<Pick<Entry, "pa
   return entry && !entry.signal.aborted ? entry : undefined;
 }
 
-/** A preview can close or become the active workspace while Git is fetching.
- * Share that work per checkout, but always display the caller's fresh local refs
- * when the upstream was already checked recently. Undefined means that
- * the subscriber must resample local refs, never publish the remote reply. */
-export async function fetchBranchUpstream(
-  repository: string, local: GitBranchStatus, mode: "if-stale" | "force", onPending?: () => void,
-  latestLocal?: () => GitBranchStatus | undefined,
-): Promise<GitBranchStatus | undefined> {
-  const { branch, upstream } = local;
-  if (!branch || !upstream) return local;
-  const now = performance.now();
-  for (const [ref, { signal, result }] of upstreamFetches) {
-    if (signal.aborted || (typeof result === "number" && result <= now)) upstreamFetches.delete(ref);
-  }
-  const workspace = workspaceKey(repository);
-  const key = JSON.stringify([workspace, branch, upstream]);
-  const cached = upstreamFetches.get(key)?.result;
-  if (mode === "if-stale" && typeof cached === "number") return local;
-
-  // Both new and shared fetches are pending; a fresh cache hit never is.
-  onPending?.();
-  const next = await (cached instanceof Promise ? cached : startFetch(repository, workspace, key, branch, upstream));
-  // Only the network operation is shared. Each subscriber may have observed
-  // a later commit, even on the same branch, before joining or while waiting.
-  const current = latestLocal?.() ?? local;
-  return next && next.branch === current.branch && next.upstream === current.upstream && next.commit === current.commit
-    ? next : undefined;
-}
-
-async function startFetch(repository: string, workspace: string, key: string, branch: string, upstream: string) {
-  const controller = new AbortController();
-  const signal = connectionApi.untilBackendChange(controller.signal);
-  const task = repositoryApi.syncWorkspaceBranch(repository, branch, upstream, "fetch", signal);
-  upstreamFetches.set(key, { workspace, controller, signal, result: task });
-  try {
-    const next = await task;
-    const entry = upstreamFetches.get(key);
-    if (entry?.result === task && !signal.aborted && next?.branch === branch && next.upstream === upstream) {
-      entry.result = performance.now() + FETCH_TTL_MS;
-    }
-    return next;
-  } finally {
-    if (upstreamFetches.get(key)?.result === task) upstreamFetches.delete(key);
-  }
-}
-
 function countFiles(changes: Page): LocalCount {
   if (!changes) return null;
   if (changes.totalFiles !== undefined) return changes.totalFiles;
@@ -169,7 +112,8 @@ export function readLocalChanges(
     performance.now() - entry.fetchedAt < HANDOFF_MS) return Promise.resolve(entry.page);
 
   const seq = ++nextRead;
-  const task = fileApi.getLocalFileChanges(repository, limit, entry.signal).then(page => {
+  const task = awaitWithSignal(fileApi.getLocalFileChanges(repository, limit, entry.signal), entry.signal).then(page => {
+    entry.signal.throwIfAborted();
     // Only the latest refresh or enlarged page may update the handoff cache.
     if (entry.pending?.task === task && !entry.signal.aborted) {
       entry.page = page && { ...page, staged: firstPage(page.staged), unstaged: firstPage(page.unstaged) };
@@ -190,7 +134,17 @@ export function prefetchLocalChanges(repository: string) {
 
 /** Read a fresh checkout count for a hover preview without filling the pane cache. */
 export async function readLocalChangeCount(repository: string, signal: AbortSignal): Promise<LocalCount> {
-  const scope = connectionApi.untilBackendChange(signal);
+  signal.throwIfAborted();
+  const lifetime = checkoutLifetime(repository);
+  const scope = connectionApi.untilBackendChange(combineAbortSignals(signal, lifetime.signal));
+  try {
+    return await awaitWithSignal(scanLocalCount(repository, scope), scope);
+  } finally {
+    lifetime.abort();
+  }
+}
+
+async function scanLocalCount(repository: string, scope: AbortSignal): Promise<LocalCount> {
   let seq = ++nextRead;
   const count = await repositoryApi.localChangeCount(repository, scope);
   scope.throwIfAborted();

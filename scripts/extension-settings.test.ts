@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import { BROWSER_API_MEDIA_TYPE } from '../src/services/apiContract.generated.ts';
 import { catalogCodeMode, MCP_AUTO_CODEMODE_ID, OPENAI_CODEMODE_ONLY_ID, piExtensions } from '../src/services/piExtensions.ts';
 
 test('extension settings use local JSON POSTs and return the persisted remove/add catalogs', async () => {
@@ -11,7 +12,7 @@ test('extension settings use local JSON POSTs and return the persisted remove/ad
     assert.equal(init?.method, 'POST');
     assert.equal(init?.cache, 'no-store');
     const headers = new Headers(init?.headers);
-    assert.equal(headers.get('Content-Type'), 'application/json');
+    assert.equal(headers.get('Content-Type'), BROWSER_API_MEDIA_TYPE);
     assert.match(headers.get('X-Pi-N-Request-Id')!, /^[0-9a-f-]{36}$/i);
     const body = JSON.parse(String(init?.body));
     requests.push(body);

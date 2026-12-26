@@ -1,4 +1,5 @@
-import { useEffect, useRef, useState, type MouseEvent as ReactMouseEvent } from "react";
+import type { EditSession } from "../../../features/conversation/application/editSession";
+import { useEffect, useLayoutEffect, useRef, useState, type MouseEvent as ReactMouseEvent } from "react";
 import { createPortal } from "react-dom";
 import { Plus } from "lucide-react";
 import { t } from "../../../i18n";
@@ -21,7 +22,8 @@ interface Options {
 export function useNodeEditor({ state, selected, setSelected, setSelectedMergerId, onCancelEditMessage,
   onAddManualNode, busy, showConversation }: Options) {
   const [attemptId, setAttemptId] = useState("");
-  const [editingTaskNode, setEditingTaskNode] = useState("");
+  const [taskEdit, setTaskEdit] = useState<EditSession | null>(null);
+  const cancelTaskEdit = (owner?: EditSession) => setTaskEdit(current => owner && owner !== current ? current : null);
   const [taskDraft, setTaskDraft] = useState("");
   const [creatingNode, setCreatingNode] = useState(false);
   const [pending, setPending] = useState<{ runId: string; id: string } | null>(null);
@@ -34,9 +36,9 @@ export function useNodeEditor({ state, selected, setSelected, setSelectedMergerI
     setMenu(null);
     return () => { form.current = null; };
   }, [state.runId]);
-  useEffect(() => {
+  useLayoutEffect(() => {
     setAttemptId("");
-    setEditingTaskNode("");
+    setTaskEdit(null);
     setTaskDraft("");
     onCancelEditMessage?.();
   }, [selected, state.runId]);
@@ -110,5 +112,5 @@ export function useNodeEditor({ state, selected, setSelected, setSelectedMergerI
   );
   return { attemptId, creatingNode, graphMenu, openGraphMenu, select, save, cancel,
     savingNodeId: pending?.runId === state.runId ? pending.id : undefined,
-    task: { editingTaskNode, setEditingTaskNode, taskDraft, setTaskDraft } };
+    task: { taskEdit, setTaskEdit, cancelTaskEdit, taskDraft, setTaskDraft } };
 }

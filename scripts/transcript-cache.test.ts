@@ -208,7 +208,7 @@ test("blank assistant text does not create live Planner rows", () => {
     { id: "private-thinking", type: "thinking", role: "assistant", content: "" },
   ];
   const html = renderToStaticMarkup(createElement(PlannerTranscript, { items, isPlanning: true, locked: false,
-    draft: "", onDraftChange: () => {}, onSendMessage: () => {}, onUserResize: () => {} }));
+    draft: "", onDraftChange: () => {}, onUserResize: () => {} }));
   assert.doesNotMatch(html, /data-transcript-id="blank"/);
   for (const id of ["first-tool", "second-tool", "private-thinking"]) assert.match(html, new RegExp(`data-transcript-id="${id}"`));
 });

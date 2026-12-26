@@ -54,6 +54,21 @@ async function validateInput({ method, params }, handler, context) {
   if (history != null && (!Number.isSafeInteger(history) || history < 0)) {
     throw new RequestMalformedError('Expected a nonnegative historyLength');
   }
+  // The SDK converts a single-element array into the enclosed task ID,
+  // which would let a malformed CancelTask stop a running turn.
+  if (['GetTask', 'CancelTask', 'SubscribeToTask'].includes(method) && typeof params?.id !== 'string') {
+    throw new RequestMalformedError('Expected a string task ID');
+  }
+  if (method === 'ListTasks') {
+    const artifacts = field(params, 'includeArtifacts');
+    const pageSize = field(params, 'pageSize');
+    const filters = ['contextId', 'pageToken', 'statusTimestampAfter'].map(key => field(params, key));
+    if ((artifacts != null && typeof artifacts !== 'boolean') ||
+        (pageSize != null && !Number.isSafeInteger(pageSize)) ||
+        filters.some(value => value != null && typeof value !== 'string')) {
+      throw new RequestMalformedError('Invalid task list options');
+    }
+  }
   if (!send) return;
   const immediate = field(config, 'returnImmediately');
   const modes = field(config, 'acceptedOutputModes');

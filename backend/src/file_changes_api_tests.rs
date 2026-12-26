@@ -460,16 +460,18 @@ fn planner_changes_and_diffs_follow_the_active_branch_across_review_and_reload()
         })
         .unwrap();
     runtime.set_route("graph").unwrap();
-    let write = |name: &str| {
+    let write = |call: &str, name: &str, content: &str| {
         format!(
             "{}\n{}\n",
-            json!({"type":"tool_execution_start","toolCallId":name,"toolName":"write",
-            "args":{"path":name,"content":"recorded"}}),
-            json!({"type":"tool_execution_end","toolCallId":name,"toolName":"write","isError":false})
+            json!({"type":"tool_execution_start","toolCallId":call,"toolName":"write",
+            "args":{"path":name,"content":content}}),
+            json!({"type":"tool_execution_end","toolCallId":call,"toolName":"write","isError":false})
         )
     };
-    let first = write("plan.md");
-    let log = format!("{first}{}", write("later.md"));
+    let first = write("opening", "plan.md", "recorded");
+    let suffix = write("rewrite", "plan.md", "abandoned\nrewrite");
+    let later = write("later", "later.md", "recorded");
+    let log = format!("{first}{suffix}{later}");
     let directory = temp.path().join("planning").join(&id);
     fs::create_dir_all(&directory).unwrap();
     fs::write(directory.join("planner.jsonl"), &log).unwrap();
@@ -501,12 +503,24 @@ fn planner_changes_and_diffs_follow_the_active_branch_across_review_and_reload()
     let list = || read_changes(|| get_file_changes(&json!({"runId":run}), &service));
     let diff = |name: &str| {
         get_file_diff(
-            &json!({"runId":run,"path":name,"nodes":["planner"]}),
+            &json!({"runId":run,"path":name,"nodes":["planner"],"status":"added"}),
             &service,
         )
         .unwrap()
     };
     assert_eq!(list()["summary"]["totalFiles"], 2);
+    let check_plan = |count: usize, last: &str| {
+        let page = list();
+        let row = page["summary"]["files"].as_array().unwrap().iter()
+            .find(|row| row["path"] == "plan.md").unwrap();
+        assert_eq!(row["additions"], count);
+        let preview = diff("plan.md");
+        let lines: Vec<_> = preview["lines"].as_array().unwrap().iter()
+            .filter(|line| line["kind"] == "added").collect();
+        assert_eq!(lines.len(), count);
+        assert_eq!(lines.last().unwrap()["text"], last);
+    };
+    check_plan(2, "rewrite");
     // Recover just from the branch and its original logs, without live rows.
     changes::invalidate_run(&run);
     {
@@ -514,11 +528,7 @@ fn planner_changes_and_diffs_follow_the_active_branch_across_review_and_reload()
         runtime.load_run(&run).unwrap();
     }
     assert_eq!(list()["summary"]["totalFiles"], 2);
-    assert!(diff("plan.md")["lines"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .any(|line| line["text"] == "recorded"));
+    check_plan(2, "rewrite");
 
     service
         .runtime
@@ -545,13 +555,216 @@ fn planner_changes_and_diffs_follow_the_active_branch_across_review_and_reload()
     let cut = list();
     assert_eq!(cut["summary"]["totalFiles"], 1);
     assert_eq!(cut["summary"]["files"][0]["path"], "plan.md");
+    // The cut applies to the transcript, not to the checkout. A file on disk
+    // may still contain abandoned changes or unrelated edits after the Run.
+    fs::write(repo.join("plan.md"), "later manual edit").unwrap();
+    check_plan(1, "recorded");
+    fs::write(repo.join("later.md"), "abandoned suffix").unwrap();
     assert!(diff("later.md")["lines"].as_array().unwrap().is_empty());
+    fs::write(directory.join("planner.jsonl"), "truncated").unwrap();
     changes::invalidate_run(&run);
+    service.runtime.lock().unwrap().load_run(&run).unwrap();
+    let unavailable = list();
+    assert_eq!(unavailable["summary"]["incomplete"], true, "{unavailable}");
+    assert_eq!(unavailable["summary"]["totalFiles"], 0);
+    assert!(diff("plan.md")["lines"].as_array().unwrap().is_empty());
+    changes::invalidate_run(&run);
+}
+
+#[test]
+fn edited_attempt_windows_match_lists_and_previews_across_cold_reads() {
+    use crate::file_changes as changes;
+    use serde_json::json;
+
+    let write = |id: &str, path: &str, text: &str| {
+        format!(
+            "{}\n{}\n",
+            json!({"type":"tool_execution_start","toolCallId":id,"toolName":"write",
+                "args":{"path":path,"content":text}}),
+            json!({"type":"tool_execution_end","toolCallId":id,"toolName":"write","isError":false})
+        )
+    };
+    let prefix = write("first", "kept.txt", "保留");
+    let whole = prefix.clone()
+        + &write("last", "kept.txt", "discarded\nsuffix")
+        + &write("other", "discarded.txt", "discarded");
+
+    for (route, cut, first_turn) in [
+        ("serial", Some(prefix.len()), false),
+        ("graph", Some(prefix.len()), false),
+        ("serial", None, false),
+        ("graph", Some(prefix.len()), true),
+        ("serial", Some(0), false),
+        ("serial", Some(whole.len() + 20), false),
+        ("serial", Some(4 * 1024 * 1024 + 1), false),
+        ("serial", Some(prefix.find('保').unwrap() + 1), false),
+    ] {
+        let direct = route == "serial";
+        let temp = tempfile::tempdir().unwrap();
+        let repo = temp.path().join("source");
+        fs::create_dir(&repo).unwrap();
+        let mut runtime = Runtime::open(temp.path()).unwrap();
+        let run = Uuid::new_v4().to_string();
+        runtime.state.run_id = run.clone();
+        runtime.emit(EventKind::Created {
+            goal: "work".into(),
+            graph: Graph {
+                nodes: vec![Node {
+                    id: "task".into(),
+                    task: "work".into(),
+                    isolated_workspace: (!direct).then_some(true),
+                }],
+                edges: vec![],
+            },
+            config: open_file_state(&repo).config.unwrap(),
+            planning_id: None,
+            planning: None,
+        }).unwrap();
+        runtime.set_route(route).unwrap();
+        let mut execution = open_file_execution("old", &repo, 100);
+        execution.status = "running".into();
+        execution.completed_at = None;
+        if !direct {
+            execution.before = crate::workspace::snapshot_repository(&repo).unwrap();
+        }
+        runtime.emit(EventKind::Approved { base: execution.before.clone() }).unwrap();
+        runtime.emit(EventKind::Started {
+            execution,
+            message_sequences: None,
+            fresh_restart: false,
+        }).unwrap();
+        let started = runtime.state.events.last().unwrap().sequence;
+        runtime.emit(EventKind::Output {
+            execution_id: "old".into(),
+            text: whole.clone(),
+        }).unwrap();
+        fs::write(repo.join("kept.txt"), "discarded\nsuffix").unwrap();
+        fs::write(repo.join("discarded.txt"), "discarded").unwrap();
+        let head = if direct { String::new() } else { crate::workspace::snapshot_repository(&repo).unwrap() };
+        runtime.emit(EventKind::Finished {
+            execution_id: "old".into(),
+            head: head.clone(),
+            output: String::new(),
+            output_bytes: whole.len(),
+            metrics: None,
+        }).unwrap();
+        if !direct {
+            runtime.emit(EventKind::PublicationStarted {
+                repository: repo.to_string_lossy().into_owned(),
+                heads: vec![head.clone()],
+            }).unwrap();
+            runtime.emit(EventKind::PublicationCompleted { head }).unwrap();
+        }
+        let service = Arc::new(Service {
+            runtime: Mutex::new(runtime),
+            driving: AtomicBool::new(false),
+            drive_signal: (Mutex::new(0), Condvar::new()),
+            planning: AtomicBool::new(false),
+            extension: PathBuf::new(),
+        });
+        let list = |body| read_changes(|| get_file_changes(&body, &service))["summary"].clone();
+        let lines = |path: &str, scoped| {
+            let mut query = json!({"runId":run,"path":path,"status":"added"});
+            if scoped {
+                query["executionId"] = json!("old");
+            }
+            get_file_diff(&query, &service).unwrap()["lines"]
+                .as_array().unwrap().iter()
+                .filter(|line| line["kind"] == "added")
+                .map(|line| line["text"].as_str().unwrap().to_owned())
+                .collect::<Vec<_>>()
+        };
+        // Force the whole-attempt preview and publication into the hot caches.
+        assert_eq!(list(json!({"runId":run}))["totalFiles"], 2);
+        let mut runtime = service.runtime.lock().unwrap();
+        runtime.emit(EventKind::ConversationEdited {
+            literal_slash: false,
+            nodes: vec!["task".into()],
+            target: "task".into(),
+            instruction: "replacement".into(),
+            images: None,
+            writer_execution_id: None,
+            session_cut: None,
+            from_execution_id: "old".into(),
+            from_event_sequence: started,
+            from_output_offset: cut,
+            retained_steer_sequences: Some(vec![]),
+            old_instruction: "work".into(),
+            first_turn,
+            selected_version: None,
+            source_direct: direct,
+        }).unwrap();
+        assert!(runtime.state.superseded_execution_ids.iter().any(|id| id == "old"));
+        drop(runtime);
+
+        for cold in [false, true] {
+            let case = format!("{route} cut={cut:?} first={first_turn} cold={cold}");
+            if cold {
+                changes::invalidate_run(&run);
+                let path = temp.path().join("file-changes").join(&run).join("changes.json");
+                if path.exists() {
+                    fs::remove_file(path).unwrap();
+                }
+                service.runtime.lock().unwrap().load_run(&run).unwrap();
+            }
+            // The archived attempt is addressable in either explicit scope.
+            let archived = list(json!({"runId":run,"executionId":"old"}));
+            assert_eq!(archived["totalFiles"], 2, "{case} {archived}");
+            assert!(lines("kept.txt", true).iter().any(|text| text == "suffix"), "{case}");
+            let summary = list(json!({"runId":run}));
+            if !first_turn && cut == Some(prefix.len()) {
+                assert_eq!(summary["totalFiles"], 1, "{case} {summary}");
+                let row = &summary["files"][0];
+                assert_eq!(row["path"], "kept.txt", "{case}");
+                assert_eq!(row["additions"], 1, "{case}");
+                assert_eq!(lines("kept.txt", false), ["保留"], "{case}");
+                fs::write(repo.join("kept.txt"), "later manual edit").unwrap();
+                assert_eq!(list(json!({"runId":run})), summary, "{case}");
+                fs::write(repo.join("kept.txt"), "discarded\nsuffix").unwrap();
+            } else {
+                assert_eq!(summary["totalFiles"], 0, "{case} {summary}");
+                if !first_turn && cut.is_some_and(|end| end > 0) {
+                    assert_eq!(summary["incomplete"], true, "{case} {summary}");
+                }
+                assert!(lines("kept.txt", false).is_empty(), "{case}");
+            }
+            assert!(lines("discarded.txt", false).is_empty(), "{case}");
+            assert_eq!(list(json!({"runId":run,"executionIds":["old"]})), archived, "{case}");
+        }
+        if !direct && !first_turn {
+            // A subsequent private attempt supersedes the retained prefix
+            // for this path, even after the original publication was retired.
+            let mut runtime = service.runtime.lock().unwrap();
+            let mut execution = open_file_execution("replacement", &repo, 200);
+            execution.revision = runtime.state.nodes["task"].revision;
+            execution.before = runtime.state.executions[0].before.clone();
+            execution.status = "running".into();
+            execution.completed_at = None;
+            runtime.emit(EventKind::Started {
+                execution, message_sequences: None, fresh_restart: false,
+            }).unwrap();
+            fs::remove_file(repo.join("discarded.txt")).unwrap();
+            fs::write(repo.join("kept.txt"), "new\nversion").unwrap();
+            runtime.emit(EventKind::Finished {
+                execution_id: "replacement".into(),
+                head: crate::workspace::snapshot_repository(&repo).unwrap(),
+                output: String::new(), output_bytes: 0, metrics: None,
+            }).unwrap();
+            assert_eq!(runtime.state.superseded_execution_ids, ["old"]);
+            drop(runtime);
+            let summary = list(json!({"runId":run}));
+            assert_eq!(summary["totalFiles"], 1, "{summary}");
+            assert_eq!(summary["files"][0]["additions"], 2, "{summary}");
+            assert_eq!(lines("kept.txt", false), ["new", "version"]);
+        }
+        changes::invalidate_run(&run);
+    }
 }
 
 #[test]
 fn mixed_planner_writes_follow_dispatch_order_in_the_list_and_diff() {
     use crate::file_changes as changes;
+    use changes::operations::{ToolEvidence, FIELD};
     use serde_json::json;
     let temp = tempfile::tempdir().unwrap();
     let repo = temp.path().join("source");
@@ -607,10 +820,19 @@ fn mixed_planner_writes_follow_dispatch_order_in_the_list_and_diff() {
             fresh_restart: false,
         })
         .unwrap();
+    // A source-native Graph node also records the measured per-tool patch.
+    let mut evidence = ToolEvidence::default();
+    let args = json!({"path":"measured.txt","content":"obsolete"});
+    evidence.begin(&repo, "measured", "write", &args);
+    fs::write(repo.join("measured.txt"), "obsolete").unwrap();
+    evidence.finish(&repo, "measured");
+    let start = json!({"type":"tool_execution_start","toolCallId":"measured","toolName":"write","args":args});
+    let end = json!({"type":"tool_execution_end","toolCallId":"measured","toolName":"write",
+        (FIELD):evidence.take("measured").unwrap()});
     runtime
         .emit(EventKind::Output {
             execution_id: "worker".into(),
-            text: write("first.txt", "worker") + &write("last.txt", "old"),
+            text: write("first.txt", "worker") + &write("last.txt", "old") + &format!("{start}\n{end}\n"),
         })
         .unwrap();
     runtime
@@ -622,7 +844,7 @@ fn mixed_planner_writes_follow_dispatch_order_in_the_list_and_diff() {
             metrics: None,
         })
         .unwrap();
-    let follow = planner(write("last.txt", "one\ntwo\nthree"));
+    let follow = planner(write("last.txt", "one\ntwo\nthree") + &write("measured.txt", "new"));
     runtime
         .emit(EventKind::PlannerWorkspaceSelected {
             planning: follow.clone(),
@@ -642,7 +864,7 @@ fn mixed_planner_writes_follow_dispatch_order_in_the_list_and_diff() {
     });
     let list = read_changes(|| get_file_changes(&json!({"runId":run}), &service));
     let rows = list["summary"]["files"].as_array().unwrap();
-    assert_eq!(rows.len(), 2, "{list}");
+    assert_eq!(rows.len(), 3, "{list}");
     let lines = |query| {
         get_file_diff(&query, &service).unwrap()["lines"]
             .as_array()
@@ -655,6 +877,7 @@ fn mixed_planner_writes_follow_dispatch_order_in_the_list_and_diff() {
     for (path, expected) in [
         ("first.txt", vec!["worker"]),
         ("last.txt", vec!["one", "two", "three"]),
+        ("measured.txt", vec!["new"]),
     ] {
         let row = rows.iter().find(|row| row["path"] == path).unwrap();
         assert_eq!(row["additions"], expected.len());
@@ -666,6 +889,10 @@ fn mixed_planner_writes_follow_dispatch_order_in_the_list_and_diff() {
     assert_eq!(
         lines(json!({"runId":run,"path":"last.txt","executionId":"worker"})),
         ["old"]
+    );
+    assert_eq!(
+        lines(json!({"runId":run,"path":"measured.txt","executionId":"worker"})),
+        ["obsolete"]
     );
     changes::invalidate_run(&run);
 }
@@ -2556,7 +2783,7 @@ fn multi_batch_published_run_file_diff_resolves_earlier_publication_and_direct_b
     }
     // Batch 3 (private publication 2): `s2 -> pub2` modifies `src/batch2.rs`.
     let s2 = crate::workspace::snapshot_repository(&repo).unwrap();
-    fs::write(repo.join("src/batch2.rs"), "pub fn b2_v1() {}\n").unwrap();
+    fs::write(repo.join("src/batch2.rs"), "pub fn b2_v1() {}\n// delivered\n").unwrap();
     let pub2 = crate::workspace::snapshot_repository(&repo).unwrap();
 
     let run = Uuid::new_v4().to_string();
@@ -2675,6 +2902,7 @@ fn multi_batch_published_run_file_diff_resolves_earlier_publication_and_direct_b
     }).unwrap();
 
     // Private Batch 3 publication (`s2..pub2`).
+    let saved = crate::file_changes::compute_git_changes(&repo, &s2, Some(&pub2), "", "").unwrap();
     runtime
         .emit(EventKind::SourceSnapshotted { head: s2 })
         .unwrap();
@@ -2684,6 +2912,7 @@ fn multi_batch_published_run_file_diff_resolves_earlier_publication_and_direct_b
             heads: vec![pub2.clone()],
         })
         .unwrap();
+    crate::file_changes::persist_publication_changes(temp.path(), &run, saved).unwrap();
     runtime
         .emit(EventKind::PublicationCompleted { head: pub2 })
         .unwrap();
@@ -2699,6 +2928,30 @@ fn multi_batch_published_run_file_diff_resolves_earlier_publication_and_direct_b
     // The second publication leaves shared.txt alone, but supersedes the
     // same Planner turn's other rewrite. Neither diff may use live contents.
     fs::write(repo.join("shared.txt"), "later manual edit").unwrap();
+    let check_history = |reclaimed: bool| {
+        use serde_json::json;
+        let page = read_changes(|| get_file_changes(&json!({ "runId":run }), &service));
+        let rows = page["summary"]["files"].as_array().unwrap();
+        for (path, source, count) in [("shared.txt", "write", 1), ("src/batch2.rs", "git", 2)] {
+            let row = rows.iter().find(|row| row["path"] == path).unwrap();
+            // Git itself supplies no node IDs. Use exactly the ownership the
+            // list supplied, even when it only mentions the earlier Planner.
+            assert_eq!(row["nodes"], json!(["planner"]));
+            assert_eq!(row["source"], source);
+            assert_eq!(row["additions"], count);
+            let preview = get_file_diff(&json!({
+                "runId": run, "path": path, "nodes": row["nodes"], "status": row["status"],
+            }), &service).unwrap();
+            let lines = preview["lines"].as_array().unwrap();
+            if reclaimed && source == "git" {
+                assert_eq!(preview["snapshotUnavailable"], true, "{preview}");
+                assert!(lines.is_empty());
+            } else {
+                assert_eq!(lines.iter().filter(|line| line["kind"] == "added").count(), count);
+            }
+        }
+    };
+    check_history(false);
     let shared = get_file_diff(
         &serde_json::json!({"runId": run, "path": "shared.txt", "nodes": ["b1", "planner"]}),
         &service,
@@ -2743,12 +2996,17 @@ fn multi_batch_published_run_file_diff_resolves_earlier_publication_and_direct_b
     // readable from recorded transcript/preview evidence.
     fs::write(repo.join("src/batch2.rs"), "pub fn later_manual() {}\n").unwrap();
     crate::workspace::remove_shadow_repo(&repo).unwrap();
-    let reclaimed_b2 = get_file_diff(
-        &serde_json::json!({"runId": run, "path": "src/batch2.rs", "nodes": ["b2"]}),
-        &service,
-    )
-    .unwrap();
-    assert_eq!(reclaimed_b2["snapshotUnavailable"], true);
+    crate::file_changes::invalidate_run(&run);
+    check_history(true);
+    for nodes in [vec!["b2"], vec!["b2", "planner"], vec![]] {
+        let reclaimed_b2 = get_file_diff(
+            &serde_json::json!({"runId": run, "path": "src/batch2.rs", "nodes": nodes}),
+            &service,
+        )
+        .unwrap();
+        assert_eq!(reclaimed_b2["snapshotUnavailable"], true, "{nodes:?}: {reclaimed_b2}");
+        assert!(reclaimed_b2["lines"].as_array().unwrap().is_empty());
+    }
     let persisted_prep = get_file_diff(
         &serde_json::json!({"runId": run, "path": "src/prep.rs", "nodes": ["prep"]}),
         &service,

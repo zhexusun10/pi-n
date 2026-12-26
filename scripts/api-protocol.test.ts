@@ -3,6 +3,8 @@ import test from 'node:test';
 import { emptySnapshot, type PlanStreamEvent } from '../src/types.ts';
 import { planningFailureDisposition } from '../src/services/planningErrors.ts';
 import { plannerSteerReceipt } from '../src/services/executionIndex.ts';
+import { createRunControl, prepareGraphControl } from '../src/services/runControls.ts';
+import { graphDraft } from '../engine/contracts/run-decision.ts';
 import { RunSnapshotStore } from '../src/services/runSnapshotStore.ts';
 import { applySnapshotDelta, validateSnapshot } from '../src/services/snapshotDelta.ts';
 import { isReadRequest, jsonRequest, requestPolicy } from '../src/services/apiClient.ts';
@@ -310,9 +312,9 @@ test('mutations reuse a stable operation identity and expose uncertain outcomes 
   };
   try {
     await jsonRequest('snapshot');
-    await jsonRequest('control', { action: 'pause' }, { operationKey: 'same-action' });
+    await jsonRequest('control', { action: 'pause', runId: 'run-1' }, { operationKey: 'same-action' });
     fail = true;
-    await assert.rejects(jsonRequest('control', { action: 'pause' }, { operationKey: 'same-action' }), error => {
+    await assert.rejects(jsonRequest('control', { action: 'pause', runId: 'run-1' }, { operationKey: 'same-action' }), error => {
       const unknown = error as Error & { operationId: string; outcomeUnknown: boolean };
       assert.equal(unknown.outcomeUnknown, true);
       return hasUnknownOutcome(error) && unknown.operationId === headers[1].get('X-Pi-N-Operation');
@@ -362,6 +364,48 @@ test('queue HTTP identities and JSON selectors stay bound to the exact owner, op
     await assert.rejects(conversationApi.withdrawMessages(worker, requestId));
     await assert.rejects(conversationApi.withdrawMessages({ runId: worker.runId, planningId: 'new' }, requestId));
   } finally { resetApiBaseForTest(); }
+});
+
+test('Graph controls bind the reviewed proposal or clicked recovery target before repository checks', async () => {
+  const node = ' worker ';
+  for (const [action, expected, startsWork, requiresRepository] of [
+    ['approve', { draftSequence: 4 }, true, true],
+    ['reject', { draftSequence: 6 }, false, false],
+    ['pause', {}, false, false],
+    ['resume', { recoverySequence: 9 }, true, true],
+    ['resume_node', { recoverySequence: 9, node }, true, true],
+    ['resolve', { recoverySequence: 9, node }, false, true],
+    ['retry_publication', { recoverySequence: 9 }, true, true],
+  ] as const) {
+    const view = { runId: 'owner', approvalSequence: 4, events: [{ sequence: 9 }] };
+    const reviewed = graphDraft(view);
+    view.approvalSequence = 6;
+    const command = prepareGraphControl(view, action, node, reviewed);
+    assert.ok(command);
+    assert.equal(command.startsWork, startsWork);
+    assert.equal(command.requiresRepository, requiresRepository);
+    view.events.push({ sequence: 10 });
+    view.runId = 'changed';
+    reviewed.draftSequence = 10;
+    const sent: unknown[] = [];
+    await command.send(createRunControl(async body => { sent.push(body); return emptySnapshot; }));
+    assert.deepEqual(sent, [{ action, runId: 'owner', ...expected }]);
+  }
+});
+
+test('Graph controls cannot substitute a different Run, a missing review or an unspecified node', async () => {
+  const view = { runId: 'owner', events: [{ sequence: 5 }] };
+  assert.equal(prepareGraphControl(view, 'approve'), undefined);
+  assert.equal(prepareGraphControl(view, 'approve', undefined, { runId: 'other', draftSequence: 5 }), undefined);
+  assert.equal(prepareGraphControl(view, 'resolve'), undefined);
+  assert.equal(prepareGraphControl(view, 'resume_node', ''), undefined);
+  assert.equal(prepareGraphControl({ ...view, runId: '' }, 'resume'), undefined);
+  const direct = prepareGraphControl(view, 'approve', undefined, graphDraft(view));
+  assert.ok(direct);
+  await direct.send(createRunControl(async body => {
+    assert.deepEqual(body, { action: 'approve', runId: 'owner', draftSequence: 5 });
+    return emptySnapshot;
+  }));
 });
 
 test('Planner steer controls keep the exact attempt and UUID in the JSON and operation key, including old receipt replay', async t => {
@@ -430,7 +474,7 @@ test('a rotated desktop backend may retry reads but never replays a mutation or 
   };
   try {
     await jsonRequest('snapshot');
-    await assert.rejects(jsonRequest('control', { action: 'pause' }));
+    await assert.rejects(jsonRequest('control', { action: 'pause', runId: 'run-1' }));
     assert.deepEqual(calls.filter(url => url.endsWith('/control')), ['http://127.0.0.1:1421/api/control']);
     calls.length = 0;
     await assert.rejects(plannerApi.planGoalStream('goal', {} as never, () => {}));
@@ -464,7 +508,7 @@ test('a late response from the previous desktop backend cannot replace the curre
     await jsonRequest('snapshot');
     lateResponse.resolve(response(null, { 'x-pi-n-instance': oldInstance }));
     await oldRead;
-    await jsonRequest('control', { action: 'pause' });
+    await jsonRequest('control', { action: 'pause', runId: 'run-1' });
     assert.equal(operations.length, 1);
     assert.ok(operations[0]?.startsWith(newInstance + ':'), `write used stale epoch: ${operations[0]}`);
   } finally { globalThis.fetch = original; host.__TAURI_INTERNALS__ = oldTauri; resetApiBaseForTest(); }
@@ -563,7 +607,7 @@ test('an interrupted stream from the old backend cannot tear down its replacemen
     await interrupted;
     assert.equal(resolutions, 2);
     assert.equal(plans, 1);
-    await jsonRequest('control', { action: 'pause' });
+    await jsonRequest('control', { action: 'pause', runId: 'run-1' });
     assert.equal(operations.length, 1);
     assert.ok(operations[0]?.startsWith(newInstance + ':'), `write used stale epoch: ${operations[0]}`);
   } finally { globalThis.fetch = original; host.__TAURI_INTERNALS__ = oldTauri; resetApiBaseForTest(); }
@@ -620,7 +664,7 @@ test('a lost write response is recovered with a receipt read without submitting 
   };
   try {
     await jsonRequest('snapshot');
-    assert.deepEqual(await jsonRequest('control', { action: 'approve' }), { accepted: true });
+    assert.deepEqual(await jsonRequest('control', { action: 'approve', runId: 'run-1', draftSequence: 1 }), { accepted: true });
     assert.deepEqual(calls, ['snapshot', 'control', 'operation_status']);
   } finally { globalThis.fetch = original; resetApiBaseForTest(); }
 });

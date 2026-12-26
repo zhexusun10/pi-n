@@ -50,6 +50,7 @@
     "check": "tsc --noEmit",
     "check:tests": "tsc -p tsconfig.tests.json",
     "test:frontend": "node scripts/test.mjs frontend",
+    "test:ui:gate": "node scripts/test.mjs ui:gate",
     "test:ui": "node scripts/test.mjs ui",
     "test:ui:audit": "node scripts/test.mjs ui:audit",
     "test:ui-polish": "node scripts/test.mjs ui-polish",

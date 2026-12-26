@@ -16,7 +16,7 @@ import { lastMessagePartIndex } from "../services/transcriptUpdates";
 import { Terminal } from "lucide-react";
 import { shareJson } from "../services/structuralSharing";
 import { VirtualizedList } from "./VirtualizedList";
-import { TranscriptRow, type EditTranscriptUser } from "./TranscriptRow";
+import { TranscriptRow, type EditTranscriptUser, type TranscriptEditor } from "./TranscriptRow";
 import { CodeModeViews } from "./ToolCallCard";
 import { TranscriptStreamOrder } from "./TranscriptStreamOrder";
 import type { CardsTransitionPhase } from "./ActivitySummaryRow";
@@ -238,7 +238,7 @@ export const VirtualizedTranscript: React.FC<VirtualizedTranscriptProps> = React
   onHydrateItems,
   suppressInitialAppear = false,
 }) => {
-  const [editingUser, setEditingUser] = useState<string | null>(null);
+  const [editingUser, setEditingUser] = useState<TranscriptEditor | null>(null);
   const [userDraft, setUserDraft] = useState("");
   // Catch-up pages append to a cached window just like live output. Record
   // their provenance now, even for cards that virtualize into view later.
@@ -1206,13 +1206,13 @@ export const VirtualizedTranscript: React.FC<VirtualizedTranscriptProps> = React
 
   // EditableUserBubble already supplied the editable body via onDraftChange.
   // The original transcript text still owns the attachment paths for dispatch.
-  const cancelEdit = useCallback(() => setEditingUser(null), []);
+  const cancelEdit = useCallback((owner: TranscriptEditor) => setEditingUser(current => current === owner ? null : current), []);
   const renderRow = useCallback((item: TranscriptItem, _index?: number, allowTransition = true) => <TranscriptRow item={item}
     streamingText={item.id === streamingTextId} revealInitial={item.id === revealInitialId}
     expanded={getChildExpanded(item.id)} cardsTransition={allowTransition ? cardsTransition : "idle"} animateNotices={animateNotices}
     showNotices={effectiveShowNotices} getChildExpanded={getChildExpanded} onExpandedChange={handleExpandedChange} onChildResize={onUserResize}
     onChildExpandedChange={handleChildExpandedChange}
-    editing={editingUser === item.id} draft={editingUser === item.id ? userDraft : ""}
+    editor={editingUser?.id === item.id ? editingUser : undefined} draft={editingUser?.id === item.id ? userDraft : ""}
     onDraftChange={setUserDraft} onStartEdit={setEditingUser} onCancelEdit={cancelEdit} onEditUser={onEditUser}
     steerAttachments={steerRowAttachments.get(item)} />,
     [streamingTextId, revealInitialId, cardsTransition, animateNotices, effectiveShowNotices, getChildExpanded, handleExpandedChange, handleChildExpandedChange, onUserResize, editingUser, userDraft, cancelEdit, onEditUser, steerRowAttachments]);

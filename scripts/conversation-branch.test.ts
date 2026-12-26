@@ -357,7 +357,7 @@ test('versions and retries cannot inherit another same-text edit or a superseded
   const events = [started, sent('original', 0), sent('other', 1), edit, sibling, selected];
   const snapshot = { ...run, events };
   assert.deepEqual(versionsForEdit(snapshot, selected).map(v => v.images?.[0].data), [undefined, 'version']);
-  const { updatedMsg } = branchEditedMessageEntries([original], original, 'Repeat', []);
+  const { updatedMsg } = branchEditedMessageEntries([original], original, { text: 'Repeat', files: [], images: undefined });
   const restored = withoutSteerIdentity(original);
   for (const copy of [updatedMsg, restored]) {
     assert.equal(copy.steerRequestId, undefined);
@@ -870,7 +870,7 @@ test('editing and restoring a repeated turn prefers its message ID over earlier 
   ];
   const target = entries[1];
   assert.equal(findBranchTargetIndex(entries, target), 1);
-  const branched = branchEditedMessageEntries(entries, target, 'revised request', undefined);
+  const branched = branchEditedMessageEntries(entries, target, { text: 'revised request', files: undefined, images: undefined });
   assert.deepEqual(branched.previousEntries, [entries[0]]);
   assert.equal(branched.updatedMsg.id, 'second');
   assert.equal(JSON.stringify(branched.updatedMsg).includes('later request'), false);
@@ -893,7 +893,7 @@ test('message rollback uses stable IDs across node prefix display changes', () =
   const targetIndex = findBranchTargetIndex(baseEntries, targetMsg);
   assert.equal(targetIndex, 0, 'stable ID survives display prefix normalization');
 
-  const branched = branchEditedMessageEntries(baseEntries, targetMsg, 'revised resolution', undefined);
+  const branched = branchEditedMessageEntries(baseEntries, targetMsg, { text: 'revised resolution', files: undefined, images: undefined });
   assert.equal(branched.previousEntries.length, 0);
   assert.equal(branched.updatedMsg.text, 'revised resolution');
   assert.equal(branched.updatedMsg.versions?.length, 2);

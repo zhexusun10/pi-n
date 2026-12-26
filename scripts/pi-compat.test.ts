@@ -2648,6 +2648,30 @@ for (const failure of ['agent', 'extension', 'explicit', 'lazy text', 'lazy deta
     entry.type === 'usage' && entry.kind === 'codemode' ? [entry.usage.totalTokens] : []), [13]);
 });
 
+test('foreground codemode copy omits the native log link and keeps printed lookalikes', async t => {
+  const { createHarness, getToolResult } = await import('./fixtures/pi-session.ts');
+  const { fauxAssistantMessage, fauxToolCall } = await import('../pi/packages/ai/src/index.ts');
+  const bridge = createBashTimeoutBridge('direct');
+  const h = await createHarness({
+    host: { transport: 'mailbox' }, initialActiveToolNames: ['codemode'],
+    extensionFactories: [pi => createCodemodeExtension()(withBackgroundCodemode(pi, bridge, false))],
+  });
+  t.after(async () => { await bridge.jobs?.shutdown(); h.cleanup(); });
+  await h.session.bindExtensions({ mode: 'rpc' });
+  const literal = '\n\n[Full output: user text (read with offset/limit)]';
+  const code = `// @options: {"max_output_tokens":60}\nreturn "a".repeat(3000)+${JSON.stringify(literal)}`;
+  h.setResponses([fauxAssistantMessage(fauxToolCall('codemode', { code }), { stopReason: 'toolUse' }), fauxAssistantMessage('done')]);
+  await h.session.prompt('run', { source: 'rpc' });
+  const result = getToolResult(h, 'codemode');
+  const { fullOutputPath } = result.details as { fullOutputPath: string };
+  assert.ok(fullOutputPath);
+  t.after(() => rmSync(fullOutputPath, { force: true }));
+  assert.ok(contentText(result.content).includes(fullOutputPath));
+  const copied = codeModeCopyText(result);
+  assert.match(copied, /^Warning: truncated output/);
+  assert.ok(copied.endsWith(literal), copied);
+});
+
 for (const launch of ['explicit', 'steer']) test(`background codemode adopts Pi's full text instead of logging a preview (${launch})`, { timeout: 10000 }, async t => {
   const { createHarness, getToolResult } = await import('./fixtures/pi-session.ts');
   const { fauxAssistantMessage, fauxToolCall } = await import('../pi/packages/ai/src/index.ts');

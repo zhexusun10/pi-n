@@ -7,6 +7,7 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { lock } from './pi-baseline.mjs';
+import { BROWSER_API_MEDIA_TYPE } from '../src/services/apiContract.generated.ts';
 
 const [artifact, platform, arch] = process.argv.slice(2);
 const directory = mkdtempSync(join(tmpdir(), 'pi-n-smoke-'));
@@ -190,7 +191,7 @@ try {
   assert.equal(await index.text(), readFileSync(join(installation, 'dist/index.html'), 'utf8'));
   const api = async (command, body) => {
     const response = await fetch(`${base}/api/${command}`, {
-      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+      method: 'POST', headers: { 'Content-Type': BROWSER_API_MEDIA_TYPE, Origin: base }, body: JSON.stringify(body),
       signal: AbortSignal.timeout(60000),
     });
     const value = await response.json();

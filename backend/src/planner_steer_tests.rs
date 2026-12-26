@@ -489,7 +489,9 @@ fn delivery_identity_sdk_branch_contract() {
         [None, Some(steer), Some(follow), Some(edit), Some(suffix)]
     );
     let at = rows[3].offset;
+    let seen = service.runtime.lock().unwrap().state.event_cursor();
     let edit_at = |id: &str| dispatch(&service, "edit_planner", json!({
+        "branchSequence":seen,
         "runId":run, "planningId":plan, "plannerSteerId":id, "userTurnOffset":at,
         "oldText":"same", "instruction":"replacement",
     }));

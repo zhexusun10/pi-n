@@ -219,7 +219,10 @@ export function browserPortViolations(files, edges = runtimeGraph(files)) {
   const raw = new Set([...http, 'apiContract.generated']);
   const internal = new Set(['backend/metadata', 'backend/request', 'planningTransport']);
   const active = new Set([...raw, ...streams, 'sseFrames']);
-  const passivePaths = new Set([...passive, 'keepAwake'].map(service));
+  // View state machines receive effects from callers. Keep them usable in
+  // contract tests without bootstrapping a window or opening a connection.
+  const passivePaths = new Set([...passive, 'keepAwake', 'runControls', 'snapshotOrdering',
+    'providerUsage', 'scrollLifecycle'].map(service));
   const serviceName = target => /^src\/services\/((?:backend\/)?[^/]+?)(?:\.[cm]?[jt]sx?)?$/.exec(target)?.[1];
   for (const [entry, imports] of files) {
     if (!entry.startsWith('src/')) continue;

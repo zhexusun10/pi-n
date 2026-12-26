@@ -1,4 +1,5 @@
-import React, { useEffect, useLayoutEffect, useRef } from "react";
+import { ScrollOperation } from "../services/scrollLifecycle";
+import React, { useLayoutEffect, useRef } from "react";
 import { calculateWorkspaceDetailsScrollDelta } from "../services/conversationScroll";
 import { quantizeTransitionStep, scrollPixelStep } from "../services/pixelQuantization";
 
@@ -24,40 +25,26 @@ export function getConversationViewport(scroll: HTMLElement) {
   return { top, bottom, height: bottom - top };
 }
 
-// Session details and file changes share a scroller. A newer disclosure owns
-// its positioning so overlapping animations cannot fight over the same anchor.
-const disclosureScrollOwners = new WeakMap<HTMLElement, object>();
-
 interface AnimatedDisclosureProps {
   open: boolean;
   /** Wrapper whose bottom edge is revealed while the height grows. */
   panelRef: React.RefObject<HTMLElement | null>;
   scrollContainerRef?: React.RefObject<HTMLElement | null>;
-  onBeforeToggle?: () => void;
-  onAfterToggle?: () => void;
+  beginScroll: (suppress: boolean) => ScrollOperation;
   children: React.ReactNode;
 }
 
 /** One shared height/opacity disclosure used by the session details and the
  * file-change list, so both expand and collapse identically. */
 export const AnimatedDisclosure: React.FC<AnimatedDisclosureProps> = ({
-  open, panelRef, scrollContainerRef, onBeforeToggle, onAfterToggle, children,
+  open, panelRef, scrollContainerRef, beginScroll, children,
 }) => {
   const animatorRef = useRef<HTMLDivElement>(null);
   const contentRef = useRef<HTMLDivElement>(null);
-  const rafIdRef = useRef<number | null>(null);
-  const interruptedRef = useRef(false);
-  const cleanupListenersRef = useRef<(() => void) | null>(null);
+  const animationRef = useRef<ScrollOperation | null>(null);
   const prevOpenRef = useRef(false);
-  const onBeforeToggleRef = useRef(onBeforeToggle);
-  const onAfterToggleRef = useRef(onAfterToggle);
-  onBeforeToggleRef.current = onBeforeToggle;
-  onAfterToggleRef.current = onAfterToggle;
 
-  useEffect(() => () => {
-    if (rafIdRef.current !== null) cancelAnimationFrame(rafIdRef.current);
-    cleanupListenersRef.current?.();
-  }, []);
+  useLayoutEffect(() => () => animationRef.current?.end("dispose"), []);
 
   useLayoutEffect(() => {
     if (open === prevOpenRef.current) return;
@@ -69,15 +56,12 @@ export const AnimatedDisclosure: React.FC<AnimatedDisclosureProps> = ({
     // commit can still apply the change.
     if (!animator || !content) return;
     prevOpenRef.current = open;
+    animationRef.current?.end("replaced");
     if (!panel) {
       // An ancestor ref is attached after child layout effects on mount, so a
       // panel remounted already open (view switch, conversation key change)
       // has no anchor yet. Show its settled state instead of leaving it
       // collapsed while `open` stays unchanged.
-      if (rafIdRef.current !== null) cancelAnimationFrame(rafIdRef.current);
-      rafIdRef.current = null;
-      cleanupListenersRef.current?.();
-      cleanupListenersRef.current = null;
       animator.style.height = open ? "auto" : "0px";
       animator.style.opacity = open ? "1" : "0";
       return;
@@ -94,13 +78,14 @@ export const AnimatedDisclosure: React.FC<AnimatedDisclosureProps> = ({
     const startAnchorTop = anchor.getBoundingClientRect().top;
     let scrollDelta = 0;
     let appliedScroll = 0;
-    const scrollOwner = {};
+    // A wheel or Latest can take over scrollTop without cutting the height
+    // animation short. A reversal or unmount cancels both together.
+    const animation = animationRef.current = new ScrollOperation();
     const following = container?.dataset.transcriptFollowing === "true"
       && container.dataset.transcriptScrollMode !== "latest";
     let followBottom = false;
     const followAnchor = () => {
-      if (!container || !open || interruptedRef.current || container.dataset.transcriptScrollMode === "latest"
-        || disclosureScrollOwners.get(container) !== scrollOwner) return;
+      if (!container || !open || !position.active || container.dataset.transcriptScrollMode === "latest") return;
       if (followBottom) {
         if (container.dataset.transcriptFollowing === "true") {
           container.scrollTop = container.scrollHeight;
@@ -111,13 +96,6 @@ export const AnimatedDisclosure: React.FC<AnimatedDisclosureProps> = ({
       const correction = anchor.getBoundingClientRect().top - targetAnchorTop;
       if (Math.abs(correction) > 0.5) container.scrollTop += Math.round(correction);
     };
-    interruptedRef.current = false;
-
-    if (rafIdRef.current !== null) cancelAnimationFrame(rafIdRef.current);
-    rafIdRef.current = null;
-    cleanupListenersRef.current?.();
-    cleanupListenersRef.current = null;
-
     if (container && open) {
       const viewport = getConversationViewport(container);
       const visibleTop = viewport.top + 12;
@@ -141,32 +119,17 @@ export const AnimatedDisclosure: React.FC<AnimatedDisclosureProps> = ({
         visibleTop, visibleBottom,
       );
       scrollDelta = rawScrollDelta > 0 ? Math.ceil(rawScrollDelta / step) * step : 0;
-      if (!followBottom) {
-        onBeforeToggleRef.current?.();
+    }
+    const suppress = open ? !followBottom : !following;
+    const position = beginScroll(suppress);
+    animation.onEnd(reason => position.end(reason));
+    if (container && open) {
+      if (suppress) {
         container.dataset.transcriptDisclosureAnimating = "true";
-      } else {
-        delete container.dataset.transcriptDisclosureAnimating;
+        position.onEnd(() => { delete container.dataset.transcriptDisclosureAnimating; });
       }
-      // History can commit between animation frames. Correct its height change
-      // before paint as well, rather than showing one frame of old scrollTop.
-      disclosureScrollOwners.set(container, scrollOwner);
-      const observer = new ResizeObserver(followAnchor);
-      observer.observe(container);
-      if (container.firstElementChild) observer.observe(container.firstElementChild);
-      const onUserScroll = () => { interruptedRef.current = true; };
-      container.addEventListener("wheel", onUserScroll, { passive: true });
-      container.addEventListener("touchmove", onUserScroll, { passive: true });
-      cleanupListenersRef.current = () => {
-        observer.disconnect();
-        if (disclosureScrollOwners.get(container) === scrollOwner) {
-          disclosureScrollOwners.delete(container);
-          delete container.dataset.transcriptDisclosureAnimating;
-        }
-        container.removeEventListener("wheel", onUserScroll);
-        container.removeEventListener("touchmove", onUserScroll);
-      };
-    } else if (!following) {
-      onBeforeToggleRef.current?.();
+      // A page may commit between two frames of the height animation.
+      position.observeResize(followAnchor, container, container.firstElementChild);
     }
 
     const duration = 280;
@@ -191,21 +154,18 @@ export const AnimatedDisclosure: React.FC<AnimatedDisclosureProps> = ({
       appliedScroll = Math.round(quantizeTransitionStep(scrollDelta, ease, step, !open));
       followAnchor();
       if (progress < 1) {
-        rafIdRef.current = requestAnimationFrame(tick);
+        animation.frame(tick);
         return;
       }
-      rafIdRef.current = null;
-      cleanupListenersRef.current?.();
-      cleanupListenersRef.current = null;
       animator.style.height = open ? "auto" : "0px";
       animator.style.opacity = open ? "1" : "0";
-      if (followBottom && container && !interruptedRef.current && container.dataset.transcriptFollowing === "true") {
+      if (followBottom && container && position.active && container.dataset.transcriptFollowing === "true") {
         container.scrollTop = container.scrollHeight;
       }
-      onAfterToggleRef.current?.();
+      animation.end();
     };
-    rafIdRef.current = requestAnimationFrame(tick);
-  }, [open, panelRef, scrollContainerRef]);
+    animation.frame(tick);
+  }, [open, panelRef, scrollContainerRef, beginScroll]);
 
   return <div
     ref={animatorRef}

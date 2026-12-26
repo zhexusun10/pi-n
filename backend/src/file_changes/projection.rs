@@ -168,16 +168,21 @@ pub fn refresh_live_content_versions(summary: &mut FileChangeSummary, state: &Sn
                 .iter()
                 .filter_map(|id| executions.get(id.as_str()).copied())
         };
-        let settled_direct = owners().any(|exec| exec.before.is_empty())
-            && owners().all(|exec| exec.status != "running");
+        // A retired workspace can still contain writes after its branch cut.
+        // Only current owners may contribute a live fingerprint.
+        let current = || owners().filter(|exec| !state.superseded_execution_ids.contains(&exec.id));
+        let only_retired = owners().next().is_some() && current().next().is_none();
+        let settled_direct = current().any(|exec| exec.before.is_empty())
+            && current().all(|exec| exec.status != "running");
         if frozen_commit
+            || only_retired
             || settled_direct
             || item.status == "deleted"
             || !is_safe_relative_path(&item.path)
         {
             continue;
         }
-        let item_root = owners()
+        let item_root = current()
             .filter(|exec| !exec.worktree.is_empty() && Path::new(&exec.worktree).exists())
             .max_by_key(|exec| exec.started_at)
             .map(|exec| Path::new(&exec.worktree))

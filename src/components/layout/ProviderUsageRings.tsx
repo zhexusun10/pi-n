@@ -3,7 +3,9 @@ import { createPortal } from "react-dom";
 import { locale, t } from "../../i18n";
 import { useUsageVisibility } from "../../services/displayPreferences";
 import { openExternalUrl } from "../../services/externalLink";
-import { USAGE_HOVER_MS, providerAuth, usageDue, type ProviderUsage, type UsageProvider, type UsageWindow } from "../../services/providerAuth";
+import type { ProviderUsage, UsageProvider, UsageWindow } from "../../../engine/contracts/provider-usage";
+import { providerAuth } from "../../services/providerAuth";
+import type { UsageSession } from "../../services/providerUsage";
 import type { RunIndicator } from "../../services/runIndicators";
 import "./ProviderUsageRings.css";
 
@@ -25,7 +27,7 @@ export function ProviderUsageRings(props: Props) {
 
 function UsageRing(props: RingProps) {
   const session = useSyncExternalStore(providerAuth.subscribeCatalog, () => providerAuth.usageSession(props.provider), () => null);
-  return session !== null ? <UsageIndicator key={session} {...props} /> : null;
+  return session && <UsageIndicator key={session.id} session={session} runIndicators={props.runIndicators} />;
 }
 
 function quotaClass(limit: UsageWindow) {
@@ -89,76 +91,10 @@ function ExtraSpend({ extra }: { extra: NonNullable<ProviderUsage["extra"]> }) {
   </div>;
 }
 
-function useProviderUsage({ runIndicators, provider }: RingProps) {
-  const [usage, setUsage] = useState<ProviderUsage | null | "error" | undefined>(() => providerAuth.lastUsage(provider));
-  const previous = useRef(runIndicators);
-  const interval = useRef(60_000);
-  const refresh = useRef<(maxAge?: number) => void>(() => {});
-
-  useEffect(() => {
-    const before = previous.current;
-    previous.current = runIndicators;
-    let busy = false, active = false, finished = false;
-    for (const id in runIndicators) {
-      const run = runIndicators[id], prior = before[id];
-      const using = run.usageProviders?.includes(provider);
-      if (run.working) {
-        busy = true;
-        if (using) active = true;
-      }
-      // A Planner can hand off to nodes using a different provider. A fast
-      // turn may also settle before React has rendered its working state.
-      if (!id.startsWith("pending-") && (
-        (prior?.working && prior.usageProviders?.includes(provider) && !(run.working && using)) ||
-        (!run.working && using && run.completion && run.completion !== prior?.completion)
-      )) finished = true;
-      if (active && finished) break;
-    }
-    const next = active ? 30_000 : busy ? 300_000 : 60_000;
-    const changed = interval.current !== next;
-    interval.current = next;
-    if (finished) providerAuth.invalidateUsage(provider);
-    if (finished || changed) refresh.current();
-  }, [runIndicators, provider]);
-
-  useEffect(() => {
-    let timer: number;
-    let current: ReturnType<typeof providerAuth.usageRead> | undefined;
-    function check(maxAge = interval.current) {
-      window.clearTimeout(timer);
-      if (document.hidden) return;
-      const read = providerAuth.usageRead(provider, maxAge);
-      if (!read) return;
-      if (read !== current) {
-        current = read;
-        void read.result.catch(() => read.lastSuccess ?? "error" as const).then(snapshot => {
-          if (current !== read) return;
-          setUsage(snapshot);
-          // A turn may have ended or the provider may have deferred the next poll.
-          check();
-        });
-      }
-      if (read.pending) return;
-      if (read.retryAt && read.lastSuccess) setUsage(read.lastSuccess);
-      // A cache hit (including repeated hovers) must not postpone the next poll.
-      const due = usageDue(read, interval.current);
-      timer = window.setTimeout(check, Math.min(2_147_483_647, Math.max(0, due - Date.now())));
-    }
-    refresh.current = check;
-    const resume = () => check(USAGE_HOVER_MS);
-    resume();
-    document.addEventListener("visibilitychange", resume);
-    return () => {
-      current = undefined;
-      window.clearTimeout(timer);
-      document.removeEventListener("visibilitychange", resume);
-    };
-  }, [provider]);
-
-  return { usage, refresh };
-}
-
-function UsageIndicator({ provider, runIndicators }: RingProps) {
+function UsageIndicator({ session, runIndicators }: Props & { session: UsageSession }) {
+  const { provider } = session;
+  const usage = useSyncExternalStore(session.subscribe, session.getSnapshot, () => null);
+  useEffect(() => session.observeRuns(runIndicators), [session, runIndicators]);
   const id = useId();
   const claude = provider === "anthropic";
   const label = claude ? t("Claude 剩余额度") : t("Codex 剩余额度");
@@ -166,9 +102,8 @@ function UsageIndicator({ provider, runIndicators }: RingProps) {
   const manageRef = useRef<HTMLButtonElement>(null);
   const manageUsage = () => { void openExternalUrl(dashboards[provider]); };
   const [anchor, setAnchor] = useState<ReturnType<typeof flyoutPosition> | null>(null);
-  const { usage, refresh } = useProviderUsage({ provider, runIndicators });
   const showDetails = (trigger: HTMLElement) => {
-    refresh.current(USAGE_HOVER_MS);
+    session.hover();
     setAnchor(flyoutPosition(trigger));
   };
 

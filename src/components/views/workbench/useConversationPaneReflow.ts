@@ -1,8 +1,10 @@
 import { useCallback, useLayoutEffect, useRef, type RefObject } from "react";
-import { FOLLOW_LATEST_EVENT, TRANSCRIPT_SCROLL_ADJUSTED_EVENT } from "../../../services/transcriptScroll";
+import type { ConversationScrollLifecycle } from "../../../services/scrollLifecycle";
+import { TRANSCRIPT_SCROLL_ADJUSTED_EVENT } from "../../../services/transcriptScroll";
 
 interface PaneLayout {
   conversationViewKey: string;
+  scrollLifecycle: ConversationScrollLifecycle;
   showRightPane: boolean;
   isResizing: boolean;
   reduceMotion: boolean | null;
@@ -25,7 +27,7 @@ function visibleRowAnchor(scroll: HTMLElement): RowAnchor | undefined {
   return partial;
 }
 
-export function useConversationPaneReflow({ conversationViewKey, showRightPane, isResizing, reduceMotion,
+export function useConversationPaneReflow({ conversationViewKey, scrollLifecycle, showRightPane, isResizing, reduceMotion,
   chatScrollRef, isFollowingLayout, recordPosition }: PaneLayout) {
   const conversationPaneRef = useRef<HTMLDivElement>(null);
   const previous = useRef({ conversationViewKey, showRightPane });
@@ -42,7 +44,7 @@ export function useConversationPaneReflow({ conversationViewKey, showRightPane, 
     const before = previous.current;
     previous.current = { conversationViewKey, showRightPane };
     if (before.conversationViewKey !== conversationViewKey || before.showRightPane === showRightPane ||
-      isResizing || isFollowingLayout() || (reduceMotion && !captured)) return;
+      scrollLifecycle.owner || isResizing || isFollowingLayout() || (reduceMotion && !captured)) return;
 
     // Let the column follow the actual CSS divider, including reversals. The
     // normal viewport observer already keeps a following reader at the bottom.
@@ -56,10 +58,10 @@ export function useConversationPaneReflow({ conversationViewKey, showRightPane, 
     if (!anchor || !scroll.contains(anchor.row)) return;
     const { row } = anchor;
     const top = scroll.getBoundingClientRect().top + scroll.clientTop + anchor.offset;
-    const controller = new AbortController();
+    const operation = scrollLifecycle.begin("pane", false);
     let notifying = false;
-    const sync = () => {
-      if (notifying || controller.signal.aborted || !row.isConnected || chatScrollRef.current !== scroll) return;
+    const sync = operation.guard(() => {
+      if (notifying || isFollowingLayout() || !row.isConnected || chatScrollRef.current !== scroll) return;
       const delta = row.getBoundingClientRect().top - top;
       if (Math.abs(delta) <= 0.5) return;
       const before = scroll.scrollTop;
@@ -69,23 +71,20 @@ export function useConversationPaneReflow({ conversationViewKey, showRightPane, 
       notifying = true;
       try { scroll.dispatchEvent(new Event(TRANSCRIPT_SCROLL_ADJUSTED_EVENT)); }
       finally { notifying = false; }
-    };
+    });
     if (!transitions.length) {
       sync();
+      operation.end();
       return;
     }
     // Read the animated layout before paint; resizing many history rows can
     // also clamp scrollTop or trigger another virtual-list commit in this frame.
-    let frame = 0;
-    const tick = () => { frame = requestAnimationFrame(tick); sync(); };
-    frame = requestAnimationFrame(tick);
-    scroll.addEventListener(TRANSCRIPT_SCROLL_ADJUSTED_EVENT, sync, { signal: controller.signal });
-    const stop = () => { cancelAnimationFrame(frame); controller.abort(); };
-    for (const event of ["wheel", "touchmove", "pointerdown", "keydown", FOLLOW_LATEST_EVENT]) {
-      scroll.addEventListener(event, stop, { passive: true, signal: controller.signal });
-    }
-    void Promise.allSettled(transitions.map(animation => animation.finished)).then(() => { sync(); stop(); });
-    return stop;
-  }, [conversationViewKey, showRightPane, isResizing, reduceMotion, chatScrollRef, isFollowingLayout, recordPosition]);
+    const tick = () => { operation.frame(tick); sync(); };
+    operation.frame(tick);
+    scroll.addEventListener(TRANSCRIPT_SCROLL_ADJUSTED_EVENT, sync);
+    operation.onEnd(() => scroll.removeEventListener(TRANSCRIPT_SCROLL_ADJUSTED_EVENT, sync));
+    void Promise.allSettled(transitions.map(animation => animation.finished)).then(() => { sync(); operation.end(); });
+    return () => operation.end("dispose");
+  }, [conversationViewKey, scrollLifecycle, showRightPane, isResizing, reduceMotion, chatScrollRef, isFollowingLayout, recordPosition]);
   return { conversationPaneRef, captureInstantPaneAnchor };
 }

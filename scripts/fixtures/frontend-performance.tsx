@@ -51,6 +51,10 @@ function TranscriptFixture() {
   };
   const resize = useCallback((expanded?: boolean) => { audit.resized.push(expanded); }, []);
   const edit = useCallback((text: string, replacement: string) => { audit.edits.push({ text, replacement }); return false; }, []);
+  const editTranscript = useCallback((item: TranscriptItem) => ({
+    message: { id: item.id, role: "user" as const, text: item.content ?? "" },
+    submit: (message: ChatMessage, replacement: string) => edit(message.text, replacement),
+  }), [edit]);
   return <div data-shared-scroll style={{ overflowY: "auto", height: 420, width: 900, border: "1px solid black" }}>
     <div>
       <div data-before style={{ height: 350 }}>Content before the transcript</div>
@@ -59,8 +63,8 @@ function TranscriptFixture() {
         {queries.get("baseline") ? <UnwindowedTranscript items={items} /> : queries.get("live") ? <PlannerTranscript items={liveItems} isPlanning={false} locked={false}
           editingMessage={editingMessage} draft={draft} onDraftChange={setDraft}
           onEditMessage={message => { setEditingMessage(message); setDraft(message.text); }} onCancelEdit={() => setEditingMessage(null)}
-          onEditSubmit={(message, replacement) => edit(message.text, replacement)} onSendMessage={() => {}} onUserResize={resize} /> :
-          <VirtualizedTranscript output={output} inline showUserTurns onUserResize={resize} onEditUser={edit} />}
+          onEditSubmit={(message, replacement) => edit(message.text, replacement)} onUserResize={resize} /> :
+          <VirtualizedTranscript output={output} inline showUserTurns onUserResize={resize} onEditUser={editTranscript} />}
         </div>
       </Profiler>
       <div data-after style={{ height: 250 }}>Content after the transcript</div>

@@ -7,6 +7,7 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { ForegroundJobs, type CompletedOutput } from '../engine/foreground-jobs.ts';
 import { SteerLog } from '../engine/bash-capture.ts';
+import { JobLog } from '../engine/job-log.ts';
 import { runBash, startBash } from '../engine/bash-jobs.ts';
 import { jobResult, type Job } from '../engine/job-events.ts';
 import { ToolLifecycle } from '../engine/tool-lifecycle.ts';
@@ -152,6 +153,216 @@ for (const replaced of [false, true]) test(`a lost live Bash log is not advertis
   }
 });
 
+for (const steered of [false, true]) for (const live of [false, true]) {
+  for (const phase of ['running', 'review', 'publish', 'replace', 'release'] as const) {
+    test(`Bash log ownership at ${phase} (steered: ${steered}, live: ${live})`, async t => {
+      t.mock.timers.enable({ apis: ['setTimeout'] });
+      const started = Promise.withResolvers<void>(), finish = Promise.withResolvers<void>();
+      const reviewing = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
+      const delivered = Promise.withResolvers<CompletedOutput>();
+      const notifications: string[] = [];
+      const jobs = new ForegroundJobs(() => {}, (_, message, output) => {
+        notifications.push(message);
+        delivered.resolve(output);
+      });
+      const spill = join(tmpdir(), `pi-bash-${randomBytes(8).toString('hex')}.log`);
+      t.after(async () => {
+        finish.resolve();
+        release.resolve();
+        await jobs.shutdown();
+        rmSync(spill, { force: true });
+      });
+      const run = async () => {
+        started.resolve();
+        await finish.promise;
+        return { content: [{ type: 'text' as const, text: 'raw' }], details: undefined, structuredContent: { exit_code: 0 } };
+      };
+      const call = {
+        toolCallId: 'call', command: 'fixture',
+        handoff: {
+          binding: { raw: 'call', id: 'call' }, steered, liveBashOutput: live,
+          promote: () => async (raw: AgentToolResult<unknown>) => {
+            reviewing.resolve();
+            await release.promise;
+            const result = live ? raw : { ...raw, content: [{ type: 'text' as const, text: 'reviewed' }] };
+            return resolveResult('bash', executionFacts('bash', raw, false), { result, failed: false });
+          },
+        },
+      };
+      const launch = steered
+        ? runBash(jobs, { ...call, execute(_, _update, capture) {
+          if (live) capture.append(Buffer.from('raw'), undefined);
+          else {
+            writeFileSync(spill, 'raw', { flag: 'wx' });
+            capture.observe({ fullOutputPath: spill });
+          }
+          return run();
+        } })
+        : startBash(jobs, { ...call, maxBytes: 20 * 1024, execute(_, write) {
+          write(Buffer.from('raw'));
+          return run();
+        } });
+      await started.promise;
+      t.mock.timers.tick(500);
+      const details = (await launch).details!;
+      assert.ok('jobId' in details);
+      const { jobId, fullOutputPath: path } = details;
+      assert.ok(jobId && path);
+      const moved = path + '.moved';
+      t.after(() => { for (const file of [path, moved]) rmSync(file, { force: true }); });
+      if (!live) assert.equal(readFileSync(path, 'utf8'), '');
+      if (phase !== 'running') {
+        finish.resolve();
+        await reviewing.promise;
+        if (!live) assert.equal(readFileSync(path, 'utf8'), '');
+      }
+      if (phase === 'running' || phase === 'review') {
+        const stop = jobs.stop(jobId);
+        finish.resolve();
+        release.resolve();
+        assert.equal(await stop, true);
+        assert.equal(notifications.length, 0);
+        if (!live && phase === 'review') assert.equal(existsSync(path), false);
+        else assert.equal(readFileSync(path, 'utf8'), live ? 'raw' : '');
+      } else {
+        const replace = () => {
+          renameSync(path, moved);
+          writeFileSync(path, 'unrelated', { flag: 'wx' });
+        };
+        if (phase === 'replace') replace();
+        if (phase === 'release') {
+          const cleanup = JobLog.prototype.release;
+          t.mock.method(JobLog.prototype, 'release', async function (this: JobLog, ...args: Parameters<typeof cleanup>) {
+            await cleanup.apply(this, args);
+            replace();
+          });
+        }
+        release.resolve();
+        const result = await delivered.promise;
+        assert.equal(notifications.length, 1);
+        if (phase === 'replace' || phase === 'release') {
+          assert.equal(result.fullOutputPath, undefined);
+          assert.ok(!result.text.includes(path));
+          assert.ok(!notifications[0].includes(path));
+          assert.match(notifications[0], /Could not save the full output/);
+          assert.equal(readFileSync(path, 'utf8'), 'unrelated');
+        } else {
+          assert.equal(result.fullOutputPath, path);
+          assert.equal(readFileSync(path, 'utf8'), live ? 'raw' : 'reviewed');
+        }
+      }
+      assert.equal(existsSync(spill), false);
+      assert.deepEqual(jobs.list(), []);
+    });
+  }
+}
+
+for (const live of [false, true]) for (const truncated of [false, true]) {
+  test(`inline Bash rechecks the output file after closing (live: ${live}, truncated: ${truncated})`, async t => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const jobs = new ForegroundJobs(() => assert.fail('unexpected receipt'), () => assert.fail('unexpected wake'));
+    const open = JobLog.prototype.open, release = JobLog.prototype.release;
+    let path: string;
+    t.mock.method(JobLog.prototype, 'open', async function (this: JobLog, target: string) {
+      const output = await open.call(this, target);
+      path = output.path;
+      return output;
+    });
+    t.mock.method(JobLog.prototype, 'release', async function (this: JobLog, ...args: Parameters<typeof release>) {
+      await release.apply(this, args);
+      renameSync(path, path + '.moved');
+      writeFileSync(path, 'unrelated', { flag: 'wx' });
+    });
+    t.after(async () => {
+      await jobs.shutdown();
+      if (path) for (const file of [path, path + '.moved']) rmSync(file, { force: true });
+    });
+    const result = await startBash(jobs, {
+      toolCallId: 'inline', command: 'fixture', maxBytes: 16,
+      handoff: { binding: { id: 'inline', raw: 'inline' }, steered: false, liveBashOutput: live,
+        promote: () => assert.fail('unexpected promotion') },
+      async execute(_, write) {
+        write(Buffer.from((truncated ? 'x'.repeat(24) : '') + 'END'));
+        return { content: [], details: undefined, structuredContent: { exit_code: 0 } };
+      },
+    });
+    assert.equal(readFileSync(path!, 'utf8'), 'unrelated');
+    assert.equal(result.details.fullOutputPath, undefined);
+    assert.equal(result.structuredContent?.full_output_path, undefined);
+    assert.ok(!JSON.stringify(result).includes(path!));
+    assert.match(result.content[0].text, /END/);
+    if (truncated) assert.match(result.content[0].text, /Could not save/);
+  });
+}
+
+for (const source of ['native', 'explicit', 'script']) for (const changed of [false, true]) {
+  test(`a missing receipt can retain only an approved spill (${source}, changed: ${changed})`, async t => {
+    const dir = mkdtempSync(join(tmpdir(), 'pi-n-unreserved-'));
+    const spill = join(dir, 'pi-codemode-0123456789abcdef.log');
+    const path = join(dir, 'missing', 'job.log');
+    const logs = source === 'native' ? new SteerLog(DEFAULT_MAX_BYTES, false) :
+      new JobLog(source === 'script' ? 'codemode' : 'bash');
+    const life = new ToolLifecycle(source === 'explicit' ? 'window' : 'steer');
+    let privatePath = spill;
+    t.after(() => { rmSync(privatePath, { force: true }); rmSync(dir, { recursive: true, force: true }); });
+    if (source === 'explicit') {
+      const stream = await logs.open(path);
+      privatePath = stream.path;
+      await stream.file.writeFile('raw');
+    } else {
+      writeFileSync(spill, 'raw', { flag: 'wx' });
+      if (logs instanceof SteerLog) logs.observe({ fullOutputPath: spill });
+      else logs.takeScript({ content: [{ type: 'text', text: `preview
+
+[Full output: ${spill} (read with offset/limit)]` }],
+        details: { calls: [], fullOutputPath: spill } }, join(dir, 'job.log'));
+    }
+    life.detach(life.policy);
+    assert.equal(logs.promote(path), undefined);
+    life.settle();
+    life.beginReview();
+    const result = await logs.publish({ text: changed ? 'reviewed' : 'raw', changed });
+    await logs.release(life, false);
+    assert.equal(result, changed ? undefined : privatePath);
+    if (changed) assert.equal(existsSync(privatePath), false);
+    else assert.equal(readFileSync(privatePath, 'utf8'), 'raw');
+  });
+}
+
+for (const cancel of ['caller', 'shutdown', 'none']) {
+  test(`Code Mode owns a spill produced within the launch window until inline return (${cancel})`, async t => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const started = Promise.withResolvers<void>(), finish = Promise.withResolvers<void>();
+    const file = join(tmpdir(), `pi-codemode-${randomBytes(8).toString('hex')}.txt`);
+    const jobs = new ForegroundJobs(() => assert.fail('unexpected receipt'), () => assert.fail('unexpected wake'));
+    const controller = new AbortController();
+    t.after(async () => { finish.resolve(); await jobs.shutdown(); rmSync(file, { force: true }); });
+    const result = jobs.run<AgentToolResult<unknown>>({
+      policy: 'window', command: 'script', toolCallId: 'inline', signal: controller.signal,
+      script: { toolCallId: 'inline', background: true },
+      async execute() {
+        started.resolve();
+        await finish.promise;
+        writeFileSync(file, 'private', { flag: 'wx' });
+        return { content: [{ type: 'text', text: `preview
+
+[Full output: ${file} (read with offset/limit)]` }],
+          details: { calls: [], fullOutputPath: file } };
+      },
+      receipt: () => assert.fail('unexpected receipt'),
+      result: () => assert.fail('unexpected delivery'),
+    });
+    await started.promise;
+    const checked = cancel === 'none' ? result : assert.rejects(result, /aborted/);
+    if (cancel === 'caller') controller.abort();
+    const shutdown = cancel === 'shutdown' ? jobs.shutdown() : undefined;
+    finish.resolve();
+    await checked;
+    await (shutdown ?? jobs.shutdown());
+    assert.equal(existsSync(file), cancel === 'none');
+  });
+}
+
 for (const beforeSteer of [true, false]) test(`replacement logs stay out of Bash receipts, /bg and stops (before steer: ${beforeSteer})`, async t => {
   const dir = mkdtempSync(join(tmpdir(), 'pi-n-receipt-'));
   const path = join(dir, 'native.log');
@@ -192,6 +403,17 @@ for (const beforeSteer of [true, false]) test(`replacement logs stay out of Bash
   assert.equal(readFileSync(path, 'utf8'), 'replaced');
 });
 
+async function publishCapture(capture: SteerLog, replacement?: string) {
+  const life = new ToolLifecycle('steer');
+  life.detach('steer');
+  life.settle();
+  life.beginReview();
+  const path = await capture.publish({ text: replacement ?? '', changed: replacement !== undefined });
+  await capture.release(life, false);
+  life.close();
+  return path;
+}
+
 for (const live of [false, true]) test(`a steered Bash job leaves a replacement file alone (live: ${live})`, async t => {
   const dir = mkdtempSync(join(tmpdir(), 'pi-n-steer-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
@@ -201,7 +423,7 @@ for (const live of [false, true]) test(`a steered Bash job leaves a replacement 
   assert.equal(capture.promote(path), path);
   renameSync(path, join(dir, 'moved.log'));
   writeFileSync(path, 'new file'); // Same length, different owner.
-  assert.equal(await capture.close(live ? undefined : 'reviewed'), undefined);
+  assert.equal(await publishCapture(capture, live ? undefined : 'reviewed'), undefined);
   assert.equal(readFileSync(path, 'utf8'), 'new file');
 });
 
@@ -215,7 +437,7 @@ for (const live of [true, false]) test(`a promoted Bash spill cannot be replaced
   const receipt = capture.promote(join(dir, 'job.log'))!;
   renameSync(native, join(dir, 'original.log'));
   writeFileSync(native, 'replaced', { flag: 'wx' });
-  assert.equal(await capture.close(), undefined);
+  assert.equal(await publishCapture(capture), undefined);
   assert.equal(readFileSync(native, 'utf8'), 'replaced');
   if (receipt !== native) assert.equal(existsSync(receipt), false, 'discard the unused reservation');
 });
@@ -232,7 +454,7 @@ test('a steer can arrive while Pi is still opening its native Bash spill', async
   stream.end(' after');
   await finished(stream);
   capture.observe({ fullOutputPath: native });
-  assert.equal(await capture.close(), receipt);
+  assert.equal(await publishCapture(capture), receipt);
   assert.equal(readFileSync(receipt, 'utf8'), 'before after');
 });
 
@@ -452,6 +674,45 @@ function* orders<T>(events: readonly T[]): Generator<T[]> {
 }
 
 for (const policy of ['window', 'steer'] as const) {
+  test(`Code Mode stop during child cleanup keeps only the receipt (${policy})`, async t => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const started = Promise.withResolvers<void>(), finish = Promise.withResolvers<void>();
+    const draining = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
+    const spill = join(tmpdir(), `pi-codemode-${randomBytes(8).toString('hex')}.txt`);
+    const jobs = new ForegroundJobs(() => {}, () => assert.fail('unexpected wake'));
+    t.after(async () => {
+      finish.resolve();
+      release.resolve();
+      await jobs.shutdown();
+      rmSync(spill, { force: true });
+    });
+    const launch = jobs.run<AgentToolResult<unknown>>({
+      policy, command: 'fixture', toolCallId: 'call', script: { toolCallId: 'call', background: policy === 'window' },
+      async execute() {
+        started.resolve();
+        await finish.promise;
+        writeFileSync(spill, 'private output', { flag: 'wx' });
+        return { content: [{ type: 'text', text: `preview\n\n[Full output: ${spill} (read with offset/limit)]` }],
+          details: { calls: [], fullOutputPath: spill } };
+      },
+      async drain() { draining.resolve(); await release.promise; },
+      receipt: (id, _, path) => ({ content: [], details: { id, path } }),
+      result: () => assert.fail('stopped job reached review'),
+    });
+    await started.promise;
+    jobs.steer();
+    t.mock.timers.tick(500);
+    const { id, path } = (await launch).details as { id: string; path: string };
+    t.after(() => rmSync(path, { force: true }));
+    finish.resolve();
+    await draining.promise;
+    const stop = jobs.stop(id);
+    release.resolve();
+    assert.equal(await stop, true);
+    assert.equal(existsSync(spill), false);
+    assert.equal(readFileSync(path, 'utf8'), '');
+  });
+
   test(`tool lifecycle: every signal order, including duplicates (${policy})`, () => {
     let count = 0;
     const events = ['window', 'steer', 'caller', 'job', 'shutdown', 'settle', 'publish'] as const;

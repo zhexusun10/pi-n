@@ -166,12 +166,10 @@ fn build_projection(
     );
 
     let summary = if let Some(ids) = &scope.executions {
-        let selected: Vec<_> = state
-            .executions
-            .iter()
-            .chain(&state.mergers)
-            .filter(|exec| ids.binary_search(&exec.id).is_ok())
-            .collect();
+        let selected = fence.history.select(
+            state.executions.iter().chain(&state.mergers),
+            Some(ids),
+        );
         let parts = selected.iter().map(|exec| {
             let cached =
                 changes::get_cached_execution_changes(&state.run_id, exec).unwrap_or_default();
@@ -190,7 +188,7 @@ fn build_projection(
         });
         changes::merge_summaries(parts, selected.iter().any(|exec| exec.status == "running"))
     } else {
-        fence.run_changes(&state, &scope.root).unwrap_or_default()
+        fence.run_changes(&state, &scope.root, reader).unwrap_or_default()
     };
     let verified = changes::verify_snapshot_changes(summary, &state);
     Projection::new(changes::filter_display_ignored(verified, &state), state)

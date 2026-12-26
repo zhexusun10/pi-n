@@ -1,21 +1,27 @@
+import { OpenEditorContext } from "../../ui/prompt-input/shared";
+import type { EditSession } from "../../../features/conversation/application/editSession";
+import type { ScrollOperation } from "../../../services/scrollLifecycle";
 import React, { type MutableRefObject, type RefObject } from "react";
 import { ArrowDown, ArrowLeft, Clock } from "lucide-react";
 import { motion } from "motion/react";
 import { t } from "../../../i18n";
 import type {
-  ChatMessage, Config, Execution, ImageAttachment, PlanRouteType, RuntimeActivity, SessionContext, Snapshot, TokenUsage,
+  ChatMessage, Config, Execution, PlanRouteType, RuntimeActivity, SessionContext, Snapshot, TokenUsage,
 } from "../../../types";
 import type { ConfirmModalState } from "../../modals/ConfirmModal";
-import { PromptBox, type PromptBoxSubmitOptions } from "../../ui/chatgpt-prompt-input";
+import { PromptBox } from "../../ui/chatgpt-prompt-input";
 import { AnimatedUserTurn } from "../../AnimatedUserTurn";
 import { EditableUserBubble } from "../ChatBubbles";
+import type { EditActions } from "./useSteerPresentation";
+import type { SubmitMessage } from "../../../features/conversation/application/submission";
 import { NodeTaskCard } from "../NodeTaskCard";
 import { ExecutionTranscript, ExecutionTranscriptPlaceholder } from "../../ExecutionTranscript";
 import { ExecutionTimeTookText, formatSessionStartTime } from "../../ExecutionTimeTook";
 import { executionTurnDurationMs } from "../../../services/transcriptDurations";
 import { SessionTokenUsage } from "../../SessionTokenUsage";
 import type { CardsTransitionPhase } from "../../ActivitySummaryRow";
-import type { ComposerDestination, ComposerDrafts } from "../../../services/composerDrafts";
+import type { ComposerDestination } from "../../../features/conversation/domain/composerTarget";
+import type { ComposerDrafts } from "../../../services/composerDrafts";
 import type { SteersForExecution } from "../../../features/workbench/selectors/transcriptSteers";
 import { ExecutionRecordHeader } from "./ExecutionRecord";
 import { WorkspaceDetailsPanel } from "./WorkspaceDetailsPanel";
@@ -27,7 +33,7 @@ function shortCommit(hash: string | null | undefined, empty: string): string {
   return hash.length > 8 ? hash.slice(0, 8) : hash;
 }
 
-export interface NodeConversationViewProps {
+export interface NodeConversationViewProps extends EditActions {
   state: Snapshot;
   config: Config;
   routeType: PlanRouteType;
@@ -71,8 +77,7 @@ export interface NodeConversationViewProps {
   footerSummaryActions: React.ReactNode;
   detailsPanelOpen: boolean;
   toggleDetailsPanel: () => void;
-  handleWorkspaceDetailsBeforeToggle: () => void;
-  handleWorkspaceDetailsAfterToggle: () => void;
+  beginWorkspaceDetailsScroll: (suppress: boolean) => ScrollOperation;
   isConversationReady: boolean;
   initialFillPending: boolean;
   isUserScrolledUpRef: MutableRefObject<boolean>;
@@ -81,19 +86,12 @@ export interface NodeConversationViewProps {
   handleChatScroll: () => void;
   scrollToBottom: () => void;
   conversationRevealStyle: React.CSSProperties;
-  editingTaskNode: string;
-  setEditingTaskNode: (node: string) => void;
+  taskEdit: EditSession | null;
+  setTaskEdit: (session: EditSession) => void;
+  cancelTaskEdit: (session?: EditSession) => void;
   taskDraft: string;
   setTaskDraft: (draft: string) => void;
-  editingMessage?: ChatMessage | null;
-  editPrefillText?: string;
-  onEditPrefillTextChange?: (text: string) => void;
-  onEditMessage?: (msg: ChatMessage) => void;
-  onCancelEditMessage?: () => void;
-  onEditMessageSubmit?: (msg: ChatMessage, newText: string, selectedVersion?: number, editedImages?: ImageAttachment[]) => boolean | void | Promise<boolean | void>;
-  onSwitchMessageVersion?: (msg: ChatMessage, versionIndex: number) => void;
-  onSendMessage: (val: string, options?: PromptBoxSubmitOptions) => boolean | void | Promise<boolean>;
-  onUpdateUnstartedNodeTask: (runId: string, node: string, oldTask: string, task: string) => Promise<boolean>;
+  onUpdateUnstartedNodeTask: (runId: string, node: string, oldTask: string, task: string, branchSequence: number) => Promise<boolean>;
   onRequestConfirmation: (config: ConfirmModalState) => void;
   setSelected: (node: string) => void;
   setSelectedMergerId: (id: string) => void;
@@ -106,8 +104,6 @@ export interface NodeConversationViewProps {
   handleAttemptCompacting: (execId: string, compacting: boolean) => void;
   effectiveCardsCollapsed: boolean;
   cardsTransition: CardsTransitionPhase;
-  canEditInlineSteer: boolean;
-  handleEditInlineSteer: (executionId: string, node: string, text: string, replacement: string, userTurnOffset?: number, images?: ImageAttachment[]) => boolean | void | Promise<boolean | void>;
   handleInlineUserTurns: (
     execId: string,
     texts: string[],
@@ -123,7 +119,7 @@ export interface NodeConversationViewProps {
   composerDrafts: ComposerDrafts;
   composerDraftKey: string;
   handleComposerChange: (event: React.ChangeEvent<HTMLTextAreaElement>) => void;
-  handleSendMessageWithScroll: (val: string, options: PromptBoxSubmitOptions) => Promise<boolean>;
+  submitComposerMessage: SubmitMessage;
   onInterrupt?: (node?: string, executionId?: string, kind?: "node" | "merger") => void;
   withdrawMessages?: () => Promise<void>;
   sendQueuedMessage?: () => Promise<void>;
@@ -175,8 +171,7 @@ export const NodeConversationView: React.FC<NodeConversationViewProps> = ({
   footerSummaryActions,
   detailsPanelOpen,
   toggleDetailsPanel,
-  handleWorkspaceDetailsBeforeToggle,
-  handleWorkspaceDetailsAfterToggle,
+  beginWorkspaceDetailsScroll,
   isConversationReady,
   initialFillPending,
   isUserScrolledUpRef,
@@ -185,8 +180,9 @@ export const NodeConversationView: React.FC<NodeConversationViewProps> = ({
   handleChatScroll,
   scrollToBottom,
   conversationRevealStyle,
-  editingTaskNode,
-  setEditingTaskNode,
+  taskEdit,
+  setTaskEdit,
+  cancelTaskEdit,
   taskDraft,
   setTaskDraft,
   editingMessage,
@@ -196,7 +192,6 @@ export const NodeConversationView: React.FC<NodeConversationViewProps> = ({
   onCancelEditMessage,
   onEditMessageSubmit,
   onSwitchMessageVersion,
-  onSendMessage,
   onUpdateUnstartedNodeTask,
   onRequestConfirmation,
   setSelected,
@@ -210,21 +205,20 @@ export const NodeConversationView: React.FC<NodeConversationViewProps> = ({
   handleAttemptCompacting,
   effectiveCardsCollapsed,
   cardsTransition,
-  canEditInlineSteer,
-  handleEditInlineSteer,
   handleInlineUserTurns,
   followUpQueue,
   onCancelFollowUp,
   composerDrafts,
   composerDraftKey,
   handleComposerChange,
-  handleSendMessageWithScroll,
+  submitComposerMessage,
   onInterrupt,
   withdrawMessages,
   sendQueuedMessage,
   continueSelectedAgent,
   nodeComposerDisabled,
 }) => {
+  const openEditor = React.useContext(OpenEditorContext);
   const latestTurn = nodeTurns.at(-1);
   const followUp = latestTurn?.userMessage && !latestTurn.isInitial && latestTurn.userMessage.delivery !== "steered";
   // The placeholder already represents the newest attempt. Apply historical
@@ -265,32 +259,33 @@ export const NodeConversationView: React.FC<NodeConversationViewProps> = ({
           historyReady={!foregroundExecutionId || foregroundExecutionReady ||
             (showExecutionRecords && collapsedAttemptIds.has(foregroundExecutionId))}
           badgeText={isNodeMergerSelected || publicationMergerSelected ? t("Merger 系统提示词") : undefined}
-          editing={editingTaskNode === selectedNode.id}
+          editing={taskEdit?.message.node === selectedNode.id} editSession={taskEdit}
           draft={taskDraft}
           onDraftChange={setTaskDraft}
-          onEdit={!isNodeMergerSelected && !publicationMergerSelected ? () => {
+          onEdit={openEditor && !isNodeMergerSelected && !publicationMergerSelected ? () => {
             onCancelEditMessage?.();
-            setEditingTaskNode(selectedNode.id);
+            setTaskEdit(openEditor({
+              id: `task-${selectedNode.id}`, role: "user", text: selectedNode.task,
+              node: selectedNode.id, executionId: attempts[0]?.id, runId: state.runId,
+            }, "task"));
             setTaskDraft(selectedNode.task);
           } : undefined}
-          onCancel={() => setEditingTaskNode("")}
+          onCancel={() => cancelTaskEdit(taskEdit ?? undefined)}
           disabled={locked}
-          confirmSave={state.approved && attempts.length > 0 && (selectedState?.status === "running" || attempts.some(a => a.status === "running"))
+          confirmSave={taskEdit?.target.kind === "node" && state.approved && attempts.length > 0 && (selectedState?.status === "running" || attempts.some(a => a.status === "running"))
             ? commit => onRequestConfirmation({
               title: t("节点正在执行"),
               message: t("保存会停止该节点正在执行的进程，并从会话开头以新的任务目标重新运行。"),
               confirmText: t("停止并修改"), danger: true, onConfirm: commit,
             }) : undefined}
-          onSave={value => {
-            const first = attempts[0];
-            if (!first) return onUpdateUnstartedNodeTask(state.runId, selectedNode.id, selectedNode.task, value);
-            // A node with prior executions must branch, never reset its history.
-            if (!onEditMessageSubmit) return false;
-            return onEditMessageSubmit({
-              id: `task-${selectedNode.id}`, role: "user", text: selectedNode.task,
-              node: selectedNode.id, executionId: first.id, runId: state.runId,
-            }, value);
-          }}
+          onSave={(value, edit) => edit.dispatch(intent => {
+            if (!taskEdit || taskEdit.runId !== intent.cursor?.runId) return false;
+            const { runId, target, message, branchSequence } = taskEdit;
+            if (target.kind === "unstarted") {
+              return onUpdateUnstartedNodeTask(runId, target.node, message.text, value, branchSequence);
+            }
+            return onEditMessageSubmit ? onEditMessageSubmit(message, value, intent) : false;
+          })}
         />
 
         {nodeTurns.map((turn, index) => {
@@ -306,14 +301,14 @@ export const NodeConversationView: React.FC<NodeConversationViewProps> = ({
                     timestamp={turn.userMessage.timestamp}
                     images={turn.userMessage.images}
                     files={turn.userMessage.files}
-                    editing={editingMessage?.id === turn.userMessage.id}
+                    editSession={editingMessage} editing={editingMessage?.message.id === turn.userMessage.id}
                     draft={editPrefillText ?? ""}
                     onDraftChange={onEditPrefillTextChange ?? (() => { })}
-                    onEdit={onEditMessage && !completedMergerReadOnly && (selectedMerger || turn.userMessage.delivery !== "node_messaged")
-                      ? () => { setEditingTaskNode(""); onEditMessage(turn.userMessage!); }
+                    onEdit={onEditMessageSubmit && onEditMessage && !completedMergerReadOnly && (selectedMerger || turn.userMessage.delivery !== "node_messaged")
+                      ? () => { cancelTaskEdit(); onEditMessage(turn.userMessage!); }
                       : undefined}
                     onCancel={() => onCancelEditMessage?.()}
-                    onSend={(value, nextImages) => onEditMessageSubmit ? onEditMessageSubmit(turn.userMessage!, value, undefined, nextImages) : onSendMessage(value)}
+                    onSend={(value, edit) => onEditMessageSubmit ? onEditMessageSubmit(turn.userMessage!, value, edit) : false}
                     disabled={locked}
                     versions={turn.userMessage.versions}
                     currentVersionIndex={turn.userMessage.currentVersionIndex}
@@ -355,7 +350,7 @@ export const NodeConversationView: React.FC<NodeConversationViewProps> = ({
                             {...transcript}
                             cardsCollapsed={effectiveCardsCollapsed}
                             cardsTransition={cardsTransition}
-                            onEditUser={canEditInlineSteer && !exec.historyReadOnly ? handleEditInlineSteer : undefined}
+                            onEditUser={!completedMergerReadOnly && !exec.historyReadOnly ? onEditMessageSubmit : undefined}
                             onInlineUserTurnsChange={handleInlineUserTurns}
                           />
                         </div>
@@ -393,8 +388,7 @@ export const NodeConversationView: React.FC<NodeConversationViewProps> = ({
           workingLabel={nodeCompletionStatusText(activity, selectedNode.id) ?? publicationWorkingLabel}
           summaryAction={footerSummaryActions}
           scrollContainerRef={chatScrollRef}
-          onBeforeToggle={handleWorkspaceDetailsBeforeToggle}
-          onAfterToggle={handleWorkspaceDetailsAfterToggle}
+          beginScroll={beginWorkspaceDetailsScroll}
         >
           <p>Workspace: {execution?.worktree || config.repository || "preparing workspace…"}</p>
           <p>Session ID: {execution?.sessionId || "waiting for initialization…"}</p>
@@ -465,7 +459,7 @@ export const NodeConversationView: React.FC<NodeConversationViewProps> = ({
         draftStore={composerDrafts}
         draftKey={composerDraftKey}
         destination={destination}
-        onSubmit={handleSendMessageWithScroll}
+        onSubmit={submitComposerMessage}
         placeholder={completedMergerReadOnly ? t("Merger 已完成") : undefined}
         isWorking={isSelectedNodeWorking}
         onInterrupt={onInterrupt ? () => onInterrupt(conversationNode,

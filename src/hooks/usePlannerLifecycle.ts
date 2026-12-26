@@ -67,7 +67,7 @@ export function usePlannerLifecycle({
   } = planner;
   const {
     landingGoal: landing, effectiveMessages, sessionEntries, messagesByRunRef, landingComposerDraftsRef,
-    setSessionEntries, setEditingMessage, setEditPrefillText, replaceProvisionalRunId, removeProvisionalRunId,
+    setSessionEntries, handleCancelEditMessage, replaceProvisionalRunId, removeProvisionalRunId,
   } = session;
   const { beginLocalWork, endLocalWork } = snapshots.indicators;
   const { recordRunToWorkspace, noteRunMessage, rememberMode } = index;
@@ -148,8 +148,9 @@ export function usePlannerLifecycle({
           content: options?.displayText ?? targetGoal, images: message.images, timestamp: Date.now(), animateAppear: !editedMessage }],
         plannerThinking: "", plannerThinkingActive: false, plannerText: "" }));
     }
-    setEditingMessage(null);
-    setEditPrefillText("");
+    // An edit receipt closes only its own editor, even if a newer draft
+    // was opened while waiting for the durable Planner branch.
+    if (!editedMessage) handleCancelEditMessage();
     setError("");
 
     const restoreCommittedGraph = async () => {

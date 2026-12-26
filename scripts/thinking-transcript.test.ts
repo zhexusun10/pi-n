@@ -64,7 +64,7 @@ test("extension diagnostics remain visible in live Planner and replay without ex
   assert.equal(live.items[0].isError, true);
   assert.match(live.items[0].content ?? "", /HOOK_FAILURE_MARKER/);
   const liveHtml = renderToStaticMarkup(createElement(PlannerTranscript, {
-    items: live.items, isPlanning: true, locked: false, draft: "", onDraftChange() {}, onSendMessage: () => {}, onUserResize() {},
+    items: live.items, isPlanning: true, locked: false, draft: "", onDraftChange() {}, onUserResize() {},
   }));
   assert.match(liveHtml, /HOOK_FAILURE_MARKER/);
 });
@@ -763,7 +763,7 @@ test("consecutive transcript errors render as a compact counted card with full e
   ];
   const planner = renderToStaticMarkup(createElement(PlannerTranscript, {
     items, isPlanning: false, locked: false, draft: "",
-    onDraftChange: () => {}, onSendMessage: () => false, onUserResize: () => {},
+    onDraftChange: () => {}, onUserResize: () => {},
   }));
   assert.match(planner, /data-testid="transcript-error-card"/);
   assert.ok(planner.includes(`aria-label="${t("复制错误")}"`));
@@ -813,7 +813,7 @@ test("chain of thought stays folded while watching when the display option is di
     const plannerItem: TranscriptItem = { id: "think-default-off", type: "thinking", role: "assistant", content: "HIDDEN_PLANNER_COT", status: "running" };
     const planner = renderToStaticMarkup(createElement(PlannerTranscript, {
       items: [plannerItem], isPlanning: true, locked: false, draft: "",
-      onDraftChange: () => {}, onSendMessage: () => false, onUserResize: () => {},
+      onDraftChange: () => {}, onUserResize: () => {},
     }));
     assert.match(planner, /thinking-card streaming collapsed/);
     assert.doesNotMatch(planner, /HIDDEN_PLANNER_COT/);
@@ -1059,7 +1059,6 @@ test("PlannerTranscript opens running and completed thinking when auto-expand is
     locked: false,
     draft: "",
     onDraftChange: () => {},
-    onSendMessage: () => false,
     onUserResize: () => {},
   }));
   assert.match(htmlRunning, /thinking-card streaming expanded/);
@@ -1078,7 +1077,6 @@ test("PlannerTranscript opens running and completed thinking when auto-expand is
     locked: false,
     draft: "",
     onDraftChange: () => {},
-    onSendMessage: () => false,
     onUserResize: () => {},
   }));
   assert.match(htmlCompleted, /thinking-card settled expanded/);

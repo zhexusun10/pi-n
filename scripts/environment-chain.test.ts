@@ -16,6 +16,7 @@ import { once } from 'node:events';
 import { venvCreationCommand } from './fixtures/environment-native.mjs';
 import { removeSandboxMasks } from './fixtures/sandbox-masks.mjs';
 import { readCurrentLaunch } from './fixtures/current-run.mjs';
+import { graphDraft } from '../engine/contracts/run-decision.ts';
 
 const root = resolve('.');
 const quote = (value: string) => `'${value.replaceAll("'", "'\\''")}'`;
@@ -187,7 +188,7 @@ test('native environment discovery binds one private venv across a parallel Grap
     assert.deepEqual(saved.graph.nodes, graph.nodes);
     assert.equal(saved.environmentPolicy, 'automatic-pending', 'no client environment policy is supplied');
     const runId = saved.runId;
-    await api('control', { runId, action: 'approve' });
+    await api('control', { action: 'approve', ...graphDraft(saved) });
     const settled = () => until(async () => {
       const state = await api('snapshot', { runId, detail: 'metadata' });
       if (['needs_attention', 'publication_failed', 'paused'].includes(state.phase)) throw new Error(JSON.stringify(state.nodes) + '\n' + diagnostics);
@@ -283,7 +284,7 @@ test('native environment discovery binds one private venv across a parallel Grap
     // A new Run starts unbound and never references the previous Run's E.
     const isolated = await api('save_graph', { originalGoal: 'New Run isolation', graph: {
       nodes: [{ id: 'plain', task: 'NOOP_ISOLATED_RUN', isolatedWorkspace: true }], edges: [] }, config });
-    await api('control', { runId: isolated.runId, action: 'approve' });
+    await api('control', { action: 'approve', ...graphDraft(isolated) });
     const plain = await until(async () => {
       const check = await api('snapshot', { runId: isolated.runId, detail: 'metadata' });
       if (['needs_attention', 'publication_failed'].includes(check.phase)) throw new Error(JSON.stringify(check.nodes));
@@ -305,7 +306,7 @@ test('native environment discovery binds one private venv across a parallel Grap
       nodes: [{ id: 'create', task: 'CREATE_PROBE' }, { id: 'left', task: 'PREP_BRANCH left' }, { id: 'right', task: 'PREP_BRANCH right' }]
         .map(node => ({ ...node, isolatedWorkspace: true })),
       edges: [{ from: 'create', to: 'left', feedback: false }, { from: 'create', to: 'right', feedback: false }] }, config });
-    await api('control', { runId: fork.runId, action: 'approve' });
+    await api('control', { action: 'approve', ...graphDraft(fork) });
     const forkSettled = () => until(async () => {
       const check = await api('snapshot', { runId: fork.runId, detail: 'metadata' });
       if (['needs_attention', 'publication_failed'].includes(check.phase)) throw new Error(JSON.stringify(check.nodes) + '\n' + diagnostics);

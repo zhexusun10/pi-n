@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { fixtureSummaries, fixtureFileChanges } from "./fixtures/current-api.mjs";
+import { fixtureSummaries, fixtureFileChanges, fixtureExecutionPage } from "./fixtures/current-api.mjs";
 import { registerFrontendAudit, waitFor, catalog } from "./fixtures/frontend-audit-ui.mjs";
 
 const { fixture, ui } = registerFrontendAudit(import.meta.url);
@@ -380,13 +380,167 @@ for (const nodeId of ["merger", "merge:join"]) {
   });
 }
 
+for (const [wasStarted, nowStarted] of [[false, false], [false, true], [true, true], [true, false]]) {
+  test(`opening a task editor pins the original task and endpoint (${wasStarted} → ${nowStarted})`, { timeout: 30_000 }, async t => {
+    const config = { repository: "/a", model: "test/old", maxParallel: 1, maxFeedback: 0, autoApprove: false };
+    const execution = { id: "writer", node: "task", status: "completed", revision: 1, attempt: 1,
+      sessionId: "s", worktree: "/a", before: "", after: "", startedAt: 1, completedAt: 2, output: "" };
+    const empty = { runId: "", config: null, approved: false, paused: false, phase: "draft", originalGoal: "",
+      graph: { nodes: [], edges: [] }, nodes: {}, executions: [], events: [], plan: null, base: "", feedbackCounts: {} };
+    const view = (task, started, sequence) => ({
+      ...empty, runId: "task-owner", config, planType: "graph", approved: true, phase: "completed", originalGoal: "Goal",
+      graph: { nodes: [{ id: "task", task }], edges: [] }, nodes: { task: { status: started ? "completed" : "dirty", revision: 1 } },
+      executions: started ? [execution] : [], events: [{ sequence, timestamp: sequence, type: "created" }],
+    });
+    let current = view("Original", wasStarted, 3);
+    const edits = [], errors = [];
+    const context = await ui.browser.newContext({ viewport: { width: 1280, height: 900 }, locale: "en-US", reducedMotion: "reduce" });
+    t.after(() => context.close());
+    await context.addInitScript(() => localStorage.setItem("pi_n_language_v1", "en"));
+    await context.route("**/api/*", async route => {
+      const command = new URL(route.request().url()).pathname.slice(5), body = route.request().postDataJSON();
+      if (command === "edit_node" || command === "update_unstarted_node_task") {
+        edits.push([command, body.runId, body.node, body.executionId, body.branchSequence, body.oldTask ?? body.oldText, body.task ?? body.instruction]);
+        return route.fulfill({ status: 409, json: { error: "Conversation changed" } });
+      }
+      const responses = {
+        bootstrap: { config, snapshot: empty, runs: [current.runId], conversations: fixtureSummaries([current]),
+          repositoryInfo: { path: "/a", name: "Alpha", branch: "main", head: "", clean: true }, dataPath: "/mock" },
+        get_file_changes: fixtureFileChanges(body), extension_command: { instance: "standalone", commands: [] },
+        load_run: current, history: current, snapshot: current,
+        snapshot_if_changed: { version: String(current.events.at(-1).sequence), snapshot: current },
+        repository_status: { repository: config.repository, valid: true }, provider_auth: catalog,
+        list_plannings: [], list_files: { files: [] }, list_skills: { skills: [] }, pi_extensions: { globalDirectory: "mock", extensions: [] },
+      };
+      if (command === "get_execution_output") return route.fulfill({ json: { result: fixtureExecutionPage(body, [current]) } });
+      if (!Object.hasOwn(responses, command)) errors.push(`Unexpected API: ${command}`);
+      return route.fulfill({ json: { result: responses[command] } });
+    });
+    const page = await context.newPage();
+    page.setDefaultTimeout(10_000);
+    page.on("pageerror", error => errors.push(String(error)));
+    await page.goto(ui.origin, { waitUntil: "networkidle" });
+    await page.locator('[data-run-id="task-owner"]').click();
+    await page.locator('[data-node-id="task"]').click();
+    const editor = page.locator(".node-task-edit-textarea");
+    await page.locator(".node-task-tool-btn.edit").click();
+    await editor.fill("Revised");
+    current = view("Changed in B", nowStarted, 4);
+    await page.locator('[data-node-id="task"]').getByText("Changed in B").waitFor();
+    const expected = (started, sequence, original) => [started ? "edit_node" : "update_unstarted_node_task",
+      "task-owner", "task", started ? "writer" : undefined, sequence, original, "Revised"];
+    for (let i = 0; i < 2; i++) {
+      await page.locator(".node-task-tool-btn.save").click();
+      await waitFor(() => edits.length === i + 1);
+      await editor.waitFor();
+      assert.equal(await editor.inputValue(), "Revised");
+      assert.deepEqual(edits[i], expected(wasStarted, 3, "Original"));
+    }
+    await editor.press("Escape");
+    await page.locator(".node-task-tool-btn.edit").click();
+    assert.equal(await editor.inputValue(), "Changed in B");
+    await editor.fill("Revised");
+    await page.locator(".node-task-tool-btn.save").click();
+    await waitFor(() => edits.length === 3);
+    assert.deepEqual(edits[2], expected(nowStarted, 4, "Changed in B"));
+    assert.deepEqual(errors, []);
+  });
+}
+
+for (const change of ["pause", "branch"]) {
+  test(`confirming a running task edit cannot override a later ${change}`, { timeout: 30_000 }, async t => {
+    const config = { repository: "/a", model: "test/old", maxParallel: 1, maxFeedback: 0, autoApprove: false };
+    const first = { id: "first", node: "task", status: "completed", revision: 1, attempt: 1, sessionId: "s",
+      worktree: "/a", before: "", after: "", startedAt: 1, completedAt: 2, output: "" };
+    const live = { ...first, id: "live", status: "running", attempt: 2, startedAt: 4, completedAt: null };
+    const empty = { runId: "", config: null, approved: false, paused: false, phase: "draft", originalGoal: "",
+      graph: { nodes: [], edges: [] }, nodes: {}, executions: [], events: [], plan: null, base: "", feedbackCounts: {} };
+    const current = { ...empty, runId: "confirm", config, planType: "graph", phase: "running", approved: true, originalGoal: "Goal",
+      graph: { nodes: [{ id: "task", task: "Original" }], edges: [] }, nodes: { task: { status: "running", revision: 1 } },
+      executions: [first, live], events: [
+        { type: "started", sequence: 1, timestamp: 1, execution: first, message_sequences: [] },
+        { type: "invalidated", sequence: 2, timestamp: 3, target: "task", instruction: "Follow-up", human: true },
+        { type: "started", sequence: 3, timestamp: 4, execution: live, message_sequences: [2] },
+      ] };
+    const seen = current.events.at(-1).sequence;
+    const errors = [], edits = [], controls = [];
+    const context = await ui.browser.newContext({ viewport: { width: 1280, height: 900 }, locale: "en-US", reducedMotion: "reduce" });
+    t.after(() => context.close());
+    await context.addInitScript(() => localStorage.setItem("pi_n_language_v1", "en"));
+    await context.route("**/api/*", async route => {
+      const command = new URL(route.request().url()).pathname.slice(5), body = route.request().postDataJSON();
+      const reply = result => route.fulfill({ json: { result } });
+      if (command === "edit_node") {
+        edits.push(body);
+        if (change === "branch") return route.fulfill({ status: 409, json: { error: "Conversation changed" } });
+        current.events.push({ type: "conversation_edited", sequence: 5, timestamp: 6, target: "task", nodes: ["task"],
+          first_turn: true, instruction: body.instruction, old_instruction: body.oldText, from_execution_id: first.id });
+        current.graph.nodes[0].task = body.instruction;
+        return reply(current);
+      }
+      if (command === "control") {
+        controls.push(body);
+        return route.fulfill({ status: 409, json: { error: "Recovery target changed" } });
+      }
+      if (command === "get_execution_output") return reply(fixtureExecutionPage(body, [current]));
+      const responses = {
+        bootstrap: { config, snapshot: empty, runs: [current.runId], conversations: fixtureSummaries([current]),
+          repositoryInfo: { path: "/a", name: "Alpha", branch: "main", head: "", clean: true }, dataPath: "/mock" },
+        get_file_changes: fixtureFileChanges(body), extension_command: { instance: "standalone", commands: [] },
+        load_run: current, history: current, snapshot: current,
+        snapshot_if_changed: { version: String(current.events.length), snapshot: current },
+        repository_status: { repository: config.repository, valid: true, error: null }, provider_auth: catalog,
+        list_plannings: [], list_files: { files: [] }, list_skills: { skills: [] }, pi_extensions: { globalDirectory: "mock", extensions: [] },
+      };
+      if (!Object.hasOwn(responses, command)) errors.push(`Unexpected API: ${command}`);
+      return reply(responses[command]);
+    });
+    const page = await context.newPage();
+    page.setDefaultTimeout(10_000);
+    page.on("pageerror", error => errors.push(String(error)));
+    await page.goto(ui.origin, { waitUntil: "networkidle" });
+    await page.locator('[data-run-id="confirm"]').click();
+    await page.locator('[data-node-id="task"]').click();
+    await page.locator(".node-task-tool-btn.edit").click();
+    const editor = page.locator(".node-task-edit-textarea");
+    await editor.fill("Revised");
+    await page.locator(".node-task-tool-btn.save").click();
+    const confirm = page.getByRole("alertdialog").locator(".danger-btn");
+    await confirm.waitFor();
+    // The opening is unchanged in both cases. Another window pauses the
+    // writer or edits a later turn while the confirmation remains open.
+    const paused = change === "pause";
+    current.paused = current.canResume = paused;
+    current.nodes.task.status = current.phase = paused ? "paused" : "completed";
+    current.executions[1] = { ...live, status: current.phase, completedAt: 5 };
+    current.events.push({ sequence: 4, timestamp: 5, ...paused ? { type: "paused", paused: true }
+      : { type: "conversation_edited", target: "task", nodes: ["task"], first_turn: false,
+        old_instruction: "Follow-up", instruction: "Replacement", from_execution_id: live.id, from_event_sequence: 2 } });
+    await page.locator('[data-node-id="task"] .status', { hasText: paused ? "Paused" : "Completed" }).waitFor();
+    assert.equal(edits.length, 0);
+    await confirm.click();
+    await waitFor(() => edits.length > 0);
+    assert.deepEqual(edits.map(edit => [edit.branchSequence, edit.executionId, edit.instruction]), [[seen, first.id, "Revised"]]);
+    if (paused) {
+      await page.getByRole("button", { name: "Retry resuming execution" }).waitFor();
+      assert.deepEqual(controls.map(body => [body.action, body.recoverySequence]), [["resume_after_intervention", seen]]);
+    } else {
+      await editor.waitFor();
+      assert.equal(await editor.inputValue(), "Revised");
+      assert.deepEqual(controls, []);
+    }
+    assert.deepEqual(errors, []);
+  });
+}
+
 test("editing a node objective replaces the opening turn without creating a chat message", { timeout: 45_000 }, async () => {
+  const attachment = '@"/data/attachment-inputs/00000000-0000-4000-8000-000000000001/notes file.txt"';
   const config = { repository: "/a", model: "test/old", thinkingLevel: "medium", maxParallel: 1, maxFeedback: 0, autoApprove: false };
   const output = text => JSON.stringify({ type: "message_end", message: { role: "assistant", content: [{ type: "text", text }] } }) + "\n";
   const execution = (id, attempt, text) => ({ id, node: "task", status: "completed", revision: attempt, attempt, sessionId: "s", worktree: "/a", before: "", after: "", startedAt: attempt * 10, completedAt: attempt * 10 + 1, output: output(text) });
   const first = execution("first", 1, "First response"), second = execution("second", 2, "Second response");
   let current = { runId: "objective-run", config, planType: "graph", approved: true, paused: false, phase: "completed",
-    originalGoal: "Goal", graph: { nodes: [{ id: "task", task: "Original objective" }], edges: [] },
+    originalGoal: "Goal", graph: { nodes: [{ id: "task", task: `Original objective ${attachment}` }], edges: [] },
     nodes: { task: { status: "completed", revision: 1, head: "", instruction: "", error: null } },
     executions: [first, second], events: [
       { type: "started", sequence: 1, timestamp: 10, execution: first, message_sequences: [] },
@@ -455,15 +609,22 @@ test("editing a node objective replaces the opening turn without creating a chat
     });
     assert.ok(order, "each attempt follows the prompt that produced it");
     await page.locator('.node-task-tool-btn.edit').click();
-    await page.locator('.node-task-edit-textarea').fill('Updated objective');
+    const taskEditor = page.locator('.node-task-edit-textarea');
+    const task = await taskEditor.inputValue();
+    assert.equal(task, `Original objective ${attachment}`, "the task editor exposes the full instruction");
+    const revised = task.replace("Original", "Updated");
+    await taskEditor.fill(revised);
     await page.locator('.node-task-tool-btn.save').click();
     await page.getByRole('alert').filter({ hasText: 'Objective edit rejected' }).waitFor();
-    assert.equal(await page.locator('.node-task-edit-textarea').inputValue(), 'Updated objective');
+    assert.equal(edits[0].instruction, revised, "keep inline references exactly once");
+    assert.equal(await taskEditor.inputValue(), revised);
     assert.equal(await page.locator('.chat-message-row.user', { hasText: 'Follow-up' }).count(), 1, 'a rejected edit keeps the existing conversation');
+    await taskEditor.fill("Updated objective");
     await page.locator('.node-task-tool-btn.save').click();
     await page.getByText('Replacement response', { exact: true }).waitFor();
     assert.equal(edits.length, 2);
     assert.equal(edits[1].executionId, 'first');
+    assert.equal(edits[1].instruction, "Updated objective", "do not restore a reference removed from the raw task");
     assert.equal(await page.locator('.node-task-content').innerText(), 'Updated objective');
     assert.equal(await page.locator('.chat-message-row.user', { hasText: 'Updated objective' }).count(), 0);
     assert.equal(await page.locator('.chat-message-row.user', { hasText: 'Follow-up' }).count(), 0);

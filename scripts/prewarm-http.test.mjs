@@ -11,6 +11,7 @@ import { createServer } from 'node:http';
 import { root } from './pi-baseline.mjs';
 import { cargoTestEnv } from './cargo.mjs';
 import { gitFixture } from './fixtures/git-fixture.mjs';
+import { graphDraft } from '../engine/contracts/run-decision.ts';
 
 const delay = ms => new Promise(completed => setTimeout(completed, ms));
 
@@ -241,7 +242,7 @@ test('NodeAgent refills during execution and model changes retain the unbound re
       await until(() => diagnostics.includes('Graph node prewarm ready in '), 'No Graph node spare during planning');
       assert.equal(nodeReceivedAt, undefined, 'preparation cannot run an unapproved node');
       const approvedAt = Date.now();
-      await api('control', { action: 'approve', runId: graphState.runId });
+      await api('control', { action: 'approve', ...graphDraft(graphState) });
       await until(async () => {
         const { executions } = await api('snapshot', { runId: graphState.runId });
         const execution = executions.find(item => item.node === 'A' && item.status === 'completed');

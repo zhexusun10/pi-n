@@ -415,6 +415,25 @@ test('message_end custom details survive the SDK, RPC and branch without a secon
   for (const end of h.eventsOfType('tool_execution_end')) assert.deepEqual(end.result.details, { fromTool: true });
 });
 
+test('message_end recomputes foreground Code Mode copy boundaries after a body edit', async () => {
+  const { editToolMessage } = await import('../engine/tool-result-policy.ts');
+  const report = fauxText('Script completed\nWall time 0.1 seconds\nOutput:\n');
+  const footer = '\n\n[Full output: /log (read with offset/limit)]';
+  const start = report.text.length + 1;
+  const message = {
+    role: 'toolResult' as const, toolName: 'codemode', toolCallId: 'script', isError: false, timestamp: 1,
+    content: [report, fauxText('old' + footer)],
+    details: { calls: [], fullOutputPath: '/log', piNOutputStart: start, piNOutputEnd: start + 3 },
+  };
+  const edited = await editToolMessage(message, async () => ({ ...message, content: [
+    report, fauxText('new text' + footer + '\n[Image saved to /image (image/png, 68 B)]'),
+    { type: 'image', data: 'AAAA', mimeType: 'image/png' },
+  ] }));
+  assert.deepEqual(edited?.details, { ...message.details, piNOutputEnd: start + 'new text'.length });
+  const replaced = await editToolMessage(message, async () => ({ ...message, content: [fauxText('new body')] }));
+  assert.deepEqual(replaced?.details, { calls: [], fullOutputPath: '/log', piNOutputStart: 0 });
+});
+
 test('message_end can remove custom details without removing or forging execution records', async () => {
   const { editToolMessage } = await import('../engine/tool-result-policy.ts');
   const receipt = {

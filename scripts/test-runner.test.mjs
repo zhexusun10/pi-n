@@ -9,7 +9,7 @@ import { pathToFileURL } from 'node:url';
 import test from 'node:test';
 import { watchLibtestProgress } from './cargo.mjs';
 import { checkInventory, root, runSteps, sanitizedTestEnv } from './test.mjs';
-import { suiteSteps } from './test-suites.mjs';
+import { browserGate, suiteSteps } from './test-suites.mjs';
 
 function fixture(t) {
   const directory = mkdtempSync(join(tmpdir(), 'pi-n-tests-中文 space-'));
@@ -47,6 +47,8 @@ test('production acceptance suites share one Cargo build without fixture feature
     const builds = suiteSteps(suite).filter(([runner, cmd]) => runner === 'scripts/cargo.mjs' && cmd === 'build');
     assert.deepEqual(builds, [build], suite);
   }
+  assert.ok(suiteSteps('bindings').some(([entry]) => entry === 'scripts/check-project-binding.mjs'),
+    'the bindings gate must exercise the production HTTP decoder');
 });
 
 test('libtest progress survives a slow build and a suite longer than ten minutes', t => {
@@ -276,8 +278,45 @@ test('steps use the current Node without a shell and preserve spawn/signal failu
   }), 1);
 });
 
+test('PR browser filters select existing titles from the full UI suites', async () => {
+  const ts = (await import('typescript')).default;
+  const [step] = suiteSteps('ui:gate');
+  const flag = '--test-name-pattern=';
+  const pattern = step.find(arg => arg.startsWith(flag))?.slice(flag.length);
+  assert.ok(pattern, 'the PR gate must select individual cases');
+  const filter = new RegExp(pattern);
+  assert.doesNotMatch('', filter, 'an empty alternative selects every browser case');
+  const weekly = new Set([...suiteSteps('ui'), ...suiteSteps('ui:audit')].flat());
+  // Inspect titles without importing any browser fixtures. A literal can
+  // belong to a plain, interpolated or conditional parameterized test name.
+  function fragments(expr) {
+    if (ts.isStringLiteralLike(expr)) return [expr.text];
+    if (ts.isTemplateExpression(expr)) return [expr.head.text, ...expr.templateSpans.map(span => span.literal.text)];
+    if (ts.isConditionalExpression(expr)) return [...fragments(expr.whenTrue), ...fragments(expr.whenFalse)];
+    return [];
+  }
+  for (const [file, selectors] of Object.entries(browserGate)) {
+    const path = `scripts/${file}`;
+    assert.ok(step.includes(path) && weekly.has(path), path);
+    const source = ts.createSourceFile(file, readFileSync(join(root, path), 'utf8'), ts.ScriptTarget.Latest);
+    const titles = [];
+    function visit(node) {
+      if (ts.isCallExpression(node) && ts.isIdentifier(node.expression) &&
+          node.expression.text === 'test' && node.arguments.length) {
+        titles.push(...fragments(node.arguments[0]));
+      }
+      ts.forEachChild(node, visit);
+    }
+    visit(source);
+    for (const selector of selectors) {
+      assert.ok(selector && titles.some(title => title.includes(selector)), `Stale browser gate in ${file}: ${selector}`);
+      assert.match(selector, filter, file);
+    }
+  }
+});
+
 test('frontend UI suites share a single Playwright browser server and never launch per test', () => {
-  for (const name of ['ui', 'ui:audit']) {
+  for (const name of ['ui', 'ui:audit', 'ui:gate']) {
     for (const step of suiteSteps(name)) {
       assert.equal(step[0], 'scripts/run-ui-tests.mjs', `${name} must use scripts/run-ui-tests.mjs`);
     }

@@ -7,6 +7,7 @@ import type { LiveComposerCommand } from "./composerCommands";
 import { hasUnknownOutcome, isTransientReadError } from "./apiErrors";
 import { RequestTimeoutError, withRequestTimeout } from "./requestTimeout";
 import { createRunControl } from "./runControls";
+import type { BranchEdit } from "./apiContract.generated";
 import type { RunQueries } from "./runQueries";
 
 type Command = "control" | "edit_planner" | "edit_node" | "branch_conversation" |
@@ -26,11 +27,11 @@ export function createConversationCommands(request: Send) {
   const metadataTimeoutMs = 15_000;
   return {
     control: createRunControl(body => request<Snapshot>("control", body)),
-    editPlanner: (input: { runId: string; oldText: string; instruction: string; hasImages?: boolean; versionIndex?: number;
+    editPlanner: (input: BranchEdit & { hasImages?: boolean;
       messageTimestamp?: number; plannerSteerId?: string } &
       (PlannerTurnSource | { planningId?: never; userTurnOffset?: never })) =>
       request<Snapshot>("edit_planner", input),
-    editNode: (input: { runId: string; node: string; executionId: string; oldText: string; instruction: string; images?: ImageAttachment[]; versionIndex?: number; userTurnOffset?: number }) =>
+    editNode: (input: BranchEdit & { node: string; executionId: string; images?: ImageAttachment[]; userTurnOffset?: number }) =>
       request<Snapshot>("edit_node", input),
     async withdrawMessages(owner: QueueOwner, requestId: string, queued?: QueuedMessageSelection) {
       const send = queued?.action === "send";

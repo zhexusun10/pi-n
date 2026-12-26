@@ -370,8 +370,8 @@ test("graph background menu creates nodes with explicit completed-result confirm
     await page.getByRole("button", { name: "Save changes" }).click();
     await page.locator(".node-task-card").getByText("Updated independent work", { exact: true }).waitFor();
     await page.getByRole("button", { name: "Edit task directive" }).waitFor();
-    assert.deepEqual(taskEdits.map(({ runId, node, oldTask, task }) => ({ runId, node, oldTask, task })),
-      [{ runId: "graph-a", node: "independent", oldTask: "Independent work", task: "Updated independent work" }]);
+    assert.deepEqual(taskEdits.map(({ runId, node, oldTask, task, branchSequence }) => ({ runId, node, oldTask, task, branchSequence })),
+      [{ runId: "graph-a", node: "independent", oldTask: "Independent work", task: "Updated independent work", branchSequence: snapshot.events.at(-1)?.sequence ?? 0 }]);
     assert.equal(await page.locator('[data-run-id="graph-a"]').count(), 1);
     assert.equal(await page.locator('[data-run-id]').count(), 1, "editing a waiting node does not create a conversation");
     await page.getByRole("button", { name: "Edit task directive" }).click();

@@ -14,6 +14,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { cargoTestEnv } from './cargo.mjs';
 import { graphColdStartMs, waitForGraphTools } from './fixtures/graph-launch.mjs';
 import { removeSandboxMasks } from './fixtures/sandbox-masks.mjs';
+import { graphDraft, recoveryTarget } from '../engine/contracts/run-decision.ts';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
 const windows = process.platform === 'win32';
@@ -230,8 +231,7 @@ test('private Graph paths stay separate from the source Planner across recovery'
     const created = await api('save_graph', { config, originalGoal: 'Verify private workspace paths', graph });
     const { runId } = created;
     const snapshot = () => api('snapshot', { runId, detail: 'metadata' });
-    const control = action => api('control', { runId, action });
-    await control('approve');
+    await api('control', { action: 'approve', ...graphDraft(created) });
     const active = await waitForGraphTools({ t, until, snapshot, started: () => calls > 0 },
       state => held === 'initial' && state.executions.filter(execution => execution.status === 'completed').length === ids.length - 1 && state,
       'Private Graph tools did not finish', 120_000);
@@ -266,7 +266,7 @@ test('private Graph paths stay separate from the source Planner across recovery'
     assert.equal(planned.planning.workspaceExecutionId, undefined);
     await assertMarkers('worker');
 
-    await control('pause');
+    await api('control', { action: 'pause', runId });
     await until(async () => {
       const state = await snapshot();
       return state.paused && state.executions.find(execution => execution.id === slots.worker.id)?.status === 'paused';
@@ -280,7 +280,7 @@ test('private Graph paths stay separate from the source Planner across recovery'
     assert.equal(await realpath(retained.planning.worktree), await realpath(source));
     assert.equal(retained.planning.workspaceExecutionId, undefined);
     recovering = true;
-    await control('resume');
+    await api('control', { action: 'resume', ...recoveryTarget(retained) });
     const resumed = await until(async () => {
       const state = await snapshot();
       const execution = state.executions.find(value => value.node === 'worker' && value.id !== slots.worker.id);

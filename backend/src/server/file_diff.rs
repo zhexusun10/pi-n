@@ -1,6 +1,6 @@
 use super::{argument, open_file_context, open_file_roots, ApiError, ApiResult, OpenFileContext, Service};
 use crate::{
-    file_changes::{PlannerLog, WriterOrder},
+    file_changes::{retained_transcript, Attempt, ChangeHistory, PublishedPath, Writer},
     file_changes::file_diff::{
         commit_file_diff, compute_git_file_diff, compute_head_file_diff, has_working_tree_git,
         path_exists_in_working_tree_head, read_added_file_diff, validate_relative_diff_path,
@@ -27,146 +27,79 @@ struct DiffExecution {
     after: Option<String>,
     status: String,
     started_at: u64,
-    superseded: bool,
+    retained_end: Option<usize>,
     output: String,
     output_bytes: usize,
 }
 
-struct PublicationSpan {
-    repository: PathBuf,
-    base: String,
-    head: String,
-    sequence: i64,
-}
-
 struct FileDiffContext {
     run_id: String,
-    order: WriterOrder,
+    history: ChangeHistory,
     base: String,
     repository: PathBuf,
-    publication: Option<(PathBuf, String)>,
-    /// Earlier completed publications in event order, excluding `publication`.
-    prior_publications: Vec<PublicationSpan>,
-    planner: Vec<PlannerLog>,
     executions: Vec<DiffExecution>,
     open_file: OpenFileContext,
     store_root: PathBuf,
 }
 
-impl FileDiffContext {
-    /// Keep the same dispatch order as the Changes panel, including Mergers.
-    fn select(&self, scope: Option<&[String]>) -> Vec<&DiffExecution> {
-        let mut rows: Vec<_> = self.executions.iter()
-            .filter(|exec| scope.map_or(!exec.superseded, |ids| ids.contains(&exec.id)))
-            .collect();
-        rows.sort_by_key(|exec| self.order.execution(&exec.id, exec.started_at));
-        rows
+impl Attempt for DiffExecution {
+    fn key(&self) -> (&str, u64) {
+        (&self.id, self.started_at)
     }
 }
 
+impl FileDiffContext {
+    fn select(&self, scope: Option<&[String]>) -> Vec<&DiffExecution> {
+        self.history.select(self.executions.iter(), scope)
+    }
+}
+
+#[cfg(test)]
 fn build_diff_context(state: &Snapshot, store_root: PathBuf) -> FileDiffContext {
+    scoped_diff_context(state, store_root, None)
+}
+
+fn scoped_diff_context(state: &Snapshot, store_root: PathBuf, scope: Option<&[String]>) -> FileDiffContext {
+    let history = ChangeHistory::capture(state, scope);
     let repository = state
         .config
         .as_ref()
         .map(|config| PathBuf::from(&config.repository))
         .unwrap_or_default();
-    let publication = state.publication.as_ref().and_then(|pub_state| {
-        let head = pub_state.head.as_ref().filter(|head| !head.is_empty())?;
-        // A source-direct follow-up can retain the previous publication receipt
-        // while its Changes panel describes a newer batch.
-        if state.events.iter().rev().find_map(|event| match &event.kind {
-            crate::model::EventKind::ExecutionBatchStarted { .. } => Some(false),
-            crate::model::EventKind::PublicationCompleted { .. } => Some(true),
-            _ => None,
-        }) == Some(false) {
-            return None;
-        }
-        let repo = if pub_state.repository.is_empty() {
-            repository.clone()
-        } else {
-            PathBuf::from(&pub_state.repository)
-        };
-        (!repo.as_os_str().is_empty()).then_some((repo, head.clone()))
-    });
-    let mut prior_publications = Vec::new();
-    if let Some((_, latest_head)) = &publication {
-        let mut current_base = state.base.clone();
-        let mut current_repo = repository.clone();
-        for event in &state.events {
-            match &event.kind {
-                crate::model::EventKind::Approved { base } if !base.is_empty() => {
-                    current_base = base.clone();
-                }
-                crate::model::EventKind::SourceSnapshotted { head } if !head.is_empty() => {
-                    current_base = head.clone();
-                }
-                crate::model::EventKind::GraphRevised {
-                    source_head: Some(head),
-                    ..
-                }
-                | crate::model::EventKind::ManualGraphRevised {
-                    source_head: Some(head),
-                    ..
-                } if !head.is_empty() => {
-                    current_base = head.clone();
-                }
-                crate::model::EventKind::PublicationStarted { repository: repo, .. }
-                    if !repo.is_empty() =>
-                {
-                    current_repo = PathBuf::from(repo);
-                }
-                crate::model::EventKind::PublicationCompleted { head } if !head.is_empty() => {
-                    if !current_base.is_empty() && !current_repo.as_os_str().is_empty() {
-                        prior_publications.push(PublicationSpan {
-                            repository: current_repo.clone(),
-                            base: current_base.clone(),
-                            head: head.clone(),
-                            sequence: event.sequence,
-                        });
-                    }
-                }
-                _ => {}
-            }
-        }
-        if prior_publications
-            .last()
-            .is_some_and(|span| &span.head == latest_head)
-        {
-            prior_publications.pop();
-        }
-    }
     let has_store_db = store_root.join("events.sqlite").is_file();
     FileDiffContext {
         run_id: state.run_id.clone(),
-        order: WriterOrder::for_run(state),
         base: state.publication_base().to_string(),
         repository,
-        publication,
-        prior_publications,
-        planner: PlannerLog::for_run(state),
         executions: state
             .executions
             .iter()
             .chain(state.mergers.iter())
-            .map(|exec| DiffExecution {
-                id: exec.id.clone(),
-                node: exec.node.clone(),
-                worktree: PathBuf::from(&exec.worktree),
-                before: exec.before.clone(),
-                after: exec.after.clone(),
-                status: exec.status.clone(),
-                started_at: exec.started_at,
-                superseded: state.superseded_execution_ids.contains(&exec.id),
-                // Avoid cloning multi-MiB transcripts under the Run mutex when
-                // events.sqlite is available for on-demand transcript fallback.
-                output: if !has_store_db && exec.output.len() <= MAX_INLINE_OUTPUT_BYTES {
-                    exec.output.clone()
-                } else {
-                    String::new()
-                },
-                output_bytes: exec.output_bytes.max(exec.output.len()),
+            .map(|exec| {
+                let retained_end = history.limit(&exec.id);
+                // Neither an immutable commit nor a saved Direct preview is
+                // evidence for a *prefix* of the original attempt.
+                DiffExecution {
+                    id: exec.id.clone(),
+                    node: exec.node.clone(),
+                    worktree: PathBuf::from(&exec.worktree),
+                    before: if retained_end.is_none() { exec.before.clone() } else { String::new() },
+                    after: exec.after.clone().filter(|_| retained_end.is_none()),
+                    status: if retained_end.is_none() { exec.status.clone() } else { "completed".into() },
+                    started_at: exec.started_at,
+                    retained_end,
+                    // Avoid cloning multi-MiB transcripts under the Run mutex when
+                    // events.sqlite is available for on-demand transcript fallback.
+                    output: if !has_store_db && exec.output.len() <= MAX_INLINE_OUTPUT_BYTES {
+                        exec.output.clone()
+                    } else {
+                        String::new()
+                    },
+                    output_bytes: exec.output_bytes.max(exec.output.len()),
+                }
             })
             .collect(),
+        history,
         open_file: open_file_context(state),
         store_root,
     }
@@ -228,6 +161,9 @@ fn read_execution_transcript(
     run_id: &str,
     exec: &DiffExecution,
 ) -> Option<String> {
+    if let Some(end) = exec.retained_end {
+        return retained_transcript(store, run_id, &exec.id, end, &exec.output, exec.output_bytes);
+    }
     let mut from_store = None;
     if let Some(reader) = store {
         if !run_id.is_empty() {
@@ -250,21 +186,6 @@ fn read_execution_transcript(
     }
 }
 
-// Both inputs follow durable event order. A later full write replaces
-// earlier writes, so never replay all Planner attempts as a preamble.
-fn planner_feed(context: &FileDiffContext, enabled: bool) -> impl FnMut(&mut TranscriptDiffAccumulator, (i64, u64)) + '_ {
-    let repo = context.repository.to_string_lossy();
-    let logs = if enabled { context.planner.as_slice() } else { &[] };
-    let mut planner = logs.iter().peekable();
-    move |acc, position| {
-        while let Some(log) = planner.next_if(|log| context.order.planner(log) < position) {
-            if let Some(jsonl) = log.read(&context.store_root, MAX_TRANSCRIPT_DIFF_LOG_BYTES) {
-                acc.feed_jsonl(&jsonl, log.worktree(&repo), &repo, false);
-            }
-        }
-    }
-}
-
 fn extract_transcript_diff_for_target(
     context: &FileDiffContext,
     reader: Option<&crate::store::Store>,
@@ -280,9 +201,14 @@ fn extract_transcript_diff_for_target(
         TranscriptDiffAccumulator::new(target_path)
     };
 
-    let mut feed_until = planner_feed(context, include_planner);
-    for exec in executions {
-        feed_until(&mut acc, context.order.execution(&exec.id, exec.started_at));
+    for (_, writer) in context.history.writers(executions, include_planner) {
+        let exec = match writer {
+            Writer::Planner(log) => {
+                log.feed_diff(&mut acc, &context.store_root, &repo_str, MAX_TRANSCRIPT_DIFF_LOG_BYTES);
+                continue;
+            }
+            Writer::Execution(exec) => exec,
+        };
         let Some(jsonl) = read_execution_transcript(reader, &context.run_id, exec) else {
             continue;
         };
@@ -291,7 +217,6 @@ fn extract_transcript_diff_for_target(
         acc.feed_jsonl(&jsonl, &worktree, &repo_str, include_pending);
     }
 
-    feed_until(&mut acc, (i64::MAX, u64::MAX));
     if measured_only {
         acc.finish_measured(MAX_DIFF_LINES_PER_FILE)
     } else {
@@ -461,7 +386,7 @@ fn recorded_direct_diff(
     let running = executions.iter().any(|exec| exec.status == "running");
     let settled_ids = executions
         .iter()
-        .filter(|exec| exec.status != "running" && exec.before.is_empty())
+        .filter(|exec| exec.retained_end.is_none() && exec.status != "running" && exec.before.is_empty())
         .map(|exec| exec.id.as_str());
     let mut saved = direct_preview::lookup(&context.store_root, &context.run_id, settled_ids, path);
     let needs_log = executions
@@ -473,25 +398,31 @@ fn recorded_direct_diff(
     // Shared Graph workers also use Direct previews. Fold adjacent raw
     // transcripts together, but keep each measured/saved patch authoritative
     // for its execution. A scoped read must never admit a Planner log.
-    let mixed = include_planner && !context.planner.is_empty();
-    let mut feed_until = planner_feed(context, mixed);
+    let mixed = include_planner && !context.history.planner.is_empty()
+        || executions.iter().any(|exec| exec.retained_end.is_some());
+    let repo = context.repository.to_string_lossy();
     let mut raw = TranscriptDiffAccumulator::new(path);
     let flush = |raw: &mut TranscriptDiffAccumulator, previews: &mut PreviewAccumulator| {
         let segment = std::mem::replace(raw, TranscriptDiffAccumulator::new(path));
-        if let Some(diff) = segment.finish(MAX_DIFF_LINES_PER_FILE) {
-            previews.push(diff, MAX_DIFF_LINES_PER_FILE);
-        }
+        previews.push_transcript(segment, MAX_DIFF_LINES_PER_FILE);
     };
-    for exec in executions {
+    for (_, writer) in context.history.writers(executions, include_planner) {
+        let exec = match writer {
+            Writer::Planner(log) => {
+                log.feed_diff(&mut raw, &context.store_root, &repo, MAX_TRANSCRIPT_DIFF_LOG_BYTES);
+                continue;
+            }
+            Writer::Execution(exec) => exec,
+        };
         let saved_preview = saved.remove(&exec.id);
         all_unchanged &= matches!(saved_preview, Some(SavedPreview::Unchanged));
         if mixed {
-            feed_until(&mut raw, context.order.execution(&exec.id, exec.started_at));
             if saved_preview.is_none() && exec.before.is_empty() && exec.status != "running"
-                && exec.output_bytes <= MAX_TRANSCRIPT_DIFF_LOG_BYTES && old_path.is_none()
+                && (exec.retained_end.is_some() || exec.output_bytes <= MAX_TRANSCRIPT_DIFF_LOG_BYTES)
+                && old_path.is_none()
             {
                 if let Some(jsonl) = read_execution_transcript(reader.as_deref(), &context.run_id, exec) {
-                    raw.feed_jsonl(&jsonl, &exec.worktree.to_string_lossy(), &context.repository.to_string_lossy(), false);
+                    raw.feed_jsonl(&jsonl, &exec.worktree.to_string_lossy(), &repo, false);
                 }
                 continue;
             }
@@ -506,30 +437,28 @@ fn recorded_direct_diff(
             Some(SavedPreview::Missing) => previews.push(ParsedFileDiff::unavailable(), MAX_DIFF_LINES_PER_FILE),
             None => {}
         }
-        let preview = (|| {
-            if !exec.before.is_empty() {
-                if let Some(diff) = try_execution_diff(exec, &context.repository, path, old_path) {
-                    return Some(diff);
+        if let Some(diff) = try_execution_diff(exec, &context.repository, path, old_path) {
+            previews.push_snapshot(diff, MAX_DIFF_LINES_PER_FILE);
+            continue;
+        }
+        let for_target = |target| {
+            if exec.retained_end.is_none() && exec.before.is_empty()
+                && exec.output_bytes > MAX_TRANSCRIPT_DIFF_LOG_BYTES
+            {
+                if let Some(reader) = &reader {
+                    return read_long_direct_diff(context, reader, exec, target);
                 }
             }
-            let for_target = |target| {
-                if exec.before.is_empty() && exec.output_bytes > MAX_TRANSCRIPT_DIFF_LOG_BYTES {
-                    if let Some(reader) = &reader {
-                        return read_long_direct_diff(context, reader, exec, target);
-                    }
-                }
-                extract_transcript_diff_for_target(
-                    context, reader.as_deref(), &[*exec], false, target, exec.status == "running",
-                )
-            };
-            for_target(path).or_else(|| old_path.filter(|old| *old != path).and_then(for_target))
-        })();
+            extract_transcript_diff_for_target(
+                context, reader.as_deref(), &[exec], false, target, exec.status == "running",
+            )
+        };
+        let preview = for_target(path).or_else(|| old_path.filter(|old| *old != path).and_then(for_target));
         if let Some(preview) = preview {
             previews.push(preview, MAX_DIFF_LINES_PER_FILE);
         }
     }
     if mixed {
-        feed_until(&mut raw, (i64::MAX, u64::MAX));
         flush(&mut raw, &mut previews);
     }
     previews
@@ -609,57 +538,38 @@ fn resolve_file_diff(
         // Compare against the last snapshot that changed this path. A later
         // batch may already include a Planner rewrite in its source base.
         let planner_rewrite_after = |position| {
-            if !include_planner || context.planner.is_empty() {
+            if !include_planner || context.history.planner.is_empty() {
                 return None;
             }
             let repo = context.repository.to_string_lossy();
             let mut later = TranscriptDiffAccumulator::new(path);
-            for log in context.planner.iter().filter(|log| context.order.planner(log) > position) {
-                if let Some(jsonl) = log.read(&context.store_root, MAX_TRANSCRIPT_DIFF_LOG_BYTES) {
-                    later.feed_jsonl(&jsonl, log.worktree(&repo), &repo, false);
-                }
+            for log in context.history.plans_after(position) {
+                log.feed_diff(&mut later, &context.store_root, &repo, MAX_TRANSCRIPT_DIFF_LOG_BYTES);
             }
-            // A partial edit alone cannot displace the immutable snapshot.
-            later.contains_write().then(|| later.finish(MAX_DIFF_LINES_PER_FILE).unwrap_or_default())
+            later.replace_snapshot(MAX_DIFF_LINES_PER_FILE)
         };
 
-        // Published runs compare the authoritative base..publication.head span first.
-        // Adaptive batch runs leave `state.base` empty, so fall back to the
-        // earliest active execution's `before` commit when present. In multi-batch
-        // runs, files modified only in an earlier published or shared-source batch
-        // are unchanged across the latest publication span; check earlier recorded
-        // publications and immutable direct previews without ever reading the live
-        // working tree.
-        if let Some((pub_repo, head)) = &context.publication {
-            let has_diff = |diff: &ParsedFileDiff| {
-                !diff.lines.is_empty() || diff.binary || diff.old_path.is_some()
-            };
-            let pub_base = if !context.base.is_empty() {
-                Some(context.base.as_str())
-            } else {
-                active
-                    .iter()
-                    .find(|exec| !exec.before.is_empty() && (nodes.is_empty() || nodes.contains(&exec.node)))
-                    .or_else(|| active.iter().find(|exec| !exec.before.is_empty()))
-                    .map(|exec| exec.before.as_str())
-            };
-            let latest = match pub_base.and_then(|base| commit_file_diff(pub_repo, base, head, path, old_path)) {
-                Some(diff) if has_diff(&diff) => {
-                    return Ok(planner_rewrite_after(context.order.publication()).unwrap_or(diff));
+        // Resolve the most recent publication that covers this path. A later
+        // complete document can supersede even a reclaimed snapshot.
+        let has_diff = |diff: &ParsedFileDiff| {
+            !diff.lines.is_empty() || diff.binary || diff.old_path.is_some()
+        };
+        let published = context.history.published_path(
+            &context.store_root,
+            &context.run_id,
+            path,
+            |span| commit_file_diff(&span.repository, &span.base, &span.head, path, old_path),
+            has_diff,
+        );
+        if let Some(published) = published {
+            let missing = match published {
+                PublishedPath::Covered { at, patch } => {
+                    return Ok(planner_rewrite_after(at).or(patch).unwrap_or_else(unavailable));
                 }
-                other => other,
+                PublishedPath::Uncertain { at } => Some(at),
+                PublishedPath::Unchanged => None,
             };
-            let mut any_prior_unavailable = false;
-            for span in context.prior_publications.iter().rev() {
-                match commit_file_diff(&span.repository, &span.base, &span.head, path, old_path) {
-                    Some(diff) if has_diff(&diff) => {
-                        return Ok(planner_rewrite_after((span.sequence, 0)).unwrap_or(diff));
-                    }
-                    Some(_) => {}
-                    None => any_prior_unavailable = true,
-                }
-            }
-            if let Some(diff) = planner_rewrite_after(context.order.publication()) {
+            if let Some(diff) = planner_rewrite_after(missing.unwrap_or_else(|| context.history.publication())) {
                 return Ok(diff);
             }
             let direct_owners: Vec<&DiffExecution> = active
@@ -669,13 +579,24 @@ fn resolve_file_diff(
                     exec.before.is_empty() && (nodes.is_empty() || nodes.contains(&exec.node))
                 })
                 .collect();
+            // Recorded shared-source previews remain usable after reclamation.
+            // A private owner, however, may have superseded the transcript.
+            if missing.is_some() && nodes.iter().any(|node| {
+                node != "planner" && !direct_owners.iter().any(|exec| exec.node == *node)
+            }) {
+                return Ok(unavailable());
+            }
             if !direct_owners.is_empty() {
-                if let Some(diff) = recorded_direct_diff(context, &direct_owners, include_planner, path, old_path) {
+                // Without explicit owners the shared-source executions may be
+                // unrelated. Do not replay a pre-publication Planner write
+                // merely because some other file has a saved Direct preview.
+                let use_planner = include_planner && (missing.is_none() || !nodes.is_empty());
+                if let Some(diff) = recorded_direct_diff(context, &direct_owners, use_planner, path, old_path) {
                     if has_diff(&diff) {
                         return Ok(diff);
                     }
                     if diff.snapshot_unavailable {
-                        any_prior_unavailable = true;
+                        return Ok(unavailable());
                     }
                 }
             }
@@ -686,16 +607,23 @@ fn resolve_file_diff(
                     return Ok(diff);
                 }
             }
-            if any_prior_unavailable {
+            if missing.is_some() {
                 return Ok(unavailable());
             }
-            return Ok(latest.unwrap_or_else(unavailable));
+            return Ok(ParsedFileDiff::default());
         }
 
         let owners: Vec<_> = active.iter().copied()
             .filter(|exec| nodes.is_empty() || nodes.contains(&exec.node)).collect();
+        // A retained Planner write belongs to the active transcript branch.
+        // The checkout can still contain the abandoned suffix or later edits.
+        if owners.is_empty() && include_planner {
+            if let Some(diff) = extract_transcript_diff_for_target(context, None, &[], true, path, false) {
+                return Ok(diff);
+            }
+        }
         if let Some(exec) = owners.last().filter(|exec| !exec.before.is_empty()) {
-            if let Some(diff) = planner_rewrite_after(context.order.execution(&exec.id, exec.started_at)) {
+            if let Some(diff) = planner_rewrite_after(context.history.execution(*exec)) {
                 return Ok(diff);
             }
         }
@@ -720,6 +648,12 @@ fn resolve_file_diff(
                 return Ok(diff);
             }
         }
+    }
+
+    // A discarded suffix can still be present on disk, even when the cut
+    // retained no readable attempts at all.
+    if scope.is_none() && context.history.edited() {
+        return Ok(resolve_transcript_diff(context, scope, nodes, path, old_path).unwrap_or_else(unavailable));
     }
 
     // Live fallback for source-direct runs and planner writes.
@@ -810,7 +744,7 @@ pub(super) fn get_file_diff(
             let runtime = service.runtime.lock()?;
             if requested_run_id.is_empty() || runtime.state.run_id == requested_run_id {
                 (
-                    Some(build_diff_context(&runtime.state, runtime.root.clone())),
+                    Some(scoped_diff_context(&runtime.state, runtime.root.clone(), scope.as_deref())),
                     PathBuf::new(),
                 )
             } else {
@@ -822,7 +756,7 @@ pub(super) fn get_file_diff(
             None => {
                 let store = super::history_reader(&root).map_err(ApiError::internal)?;
                 let state = super::run_queries::projection(service, &store, &requested_run_id)?;
-                build_diff_context(&state, root)
+                scoped_diff_context(&state, root, scope.as_deref())
             }
         }
     };
@@ -1694,12 +1628,9 @@ mod tests {
         // Deliberately provide executions in reverse chronological order.
         let context = FileDiffContext {
             run_id: "run-1".into(),
-            order: WriterOrder::default(),
+            history: ChangeHistory::default(),
             repository: repo.to_path_buf(),
             base: c0.clone(),
-            publication: None,
-            prior_publications: Vec::new(),
-            planner: Vec::new(),
             open_file: open_file_context(&Snapshot::default()),
             store_root: repo.to_path_buf(),
             executions: vec![
@@ -1707,7 +1638,7 @@ mod tests {
                     id: "exec-2".into(),
                     node: "n1".into(),
                     status: "completed".into(),
-                    superseded: false,
+                    retained_end: None,
                     started_at: 200,
                     before: c1.clone(),
                     after: Some(c2.clone()),
@@ -1719,7 +1650,7 @@ mod tests {
                     id: "exec-1".into(),
                     node: "n1".into(),
                     status: "completed".into(),
-                    superseded: false,
+                    retained_end: None,
                     started_at: 100,
                     before: c0.clone(),
                     after: Some(c1.clone()),
@@ -1749,22 +1680,11 @@ mod tests {
         let log = planning_dir.join("planner.jsonl");
         fs::write(&log, "{\"type\":\"message_end\"}\n").unwrap();
 
-        let context = FileDiffContext {
-            run_id: "run-1".into(),
-            order: WriterOrder::default(),
-            base: String::new(),
-            repository: dir.path().to_path_buf(),
-            publication: None,
-            prior_publications: Vec::new(),
-            planner: PlannerLog::for_run(&Snapshot {
-                planning_id: Some("plan-1".into()),
-                ..Default::default()
-            }),
-            executions: Vec::new(),
-            open_file: open_file_context(&Snapshot::default()),
-            store_root: dir.path().to_path_buf(),
-        };
-        let read = || context.planner[0].read(&context.store_root, MAX_TRANSCRIPT_DIFF_LOG_BYTES);
+        let history = ChangeHistory::for_run(&Snapshot {
+            planning_id: Some("plan-1".into()),
+            ..Default::default()
+        });
+        let read = || history.planner[0].read(dir.path(), MAX_TRANSCRIPT_DIFF_LOG_BYTES);
         assert!(read().is_some());
 
         // Oversized file is rejected without allocating it into memory.

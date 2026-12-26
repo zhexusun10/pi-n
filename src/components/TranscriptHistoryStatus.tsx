@@ -1,7 +1,7 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { Loader2 } from "lucide-react";
 import { t } from "../i18n";
-import { transcriptScrollParent, TRANSCRIPT_SCROLL_ADJUSTED_EVENT } from "../services/transcriptScroll";
+import { transcriptPosition, transcriptScrollParent, TRANSCRIPT_SCROLL_ADJUSTED_EVENT } from "../services/transcriptScroll";
 
 const SHOW_DELAY_MS = 150;
 const PAGE_GAP_MS = 200;
@@ -49,11 +49,11 @@ export function TranscriptHistoryStatus({ loading, reserve = true }: { loading: 
     if (!painted || !wasPainted || previous === null || height === previous) return;
     const scroller = transcriptScrollParent(element);
     if (!scroller) return;
-    const following = scroller.dataset.transcriptFollowing === "true" ||
-      scroller.dataset.transcriptPreparing === "true";
+    const position = transcriptPosition(scroller);
     // A Latest animation owns the position and recomputes its target every
     // frame; jumping it to the end here would cut that motion short.
-    if (following && scroller.dataset.transcriptScrollMode !== "latest") {
+    if (position === "latest") return;
+    if (position === "bottom") {
       if (scroller.scrollHeight > scroller.clientHeight) scroller.scrollTop = scroller.scrollHeight;
     } else if (scroller.scrollTop > 0 && statusAffectsViewport(element, scroller)) {
       scroller.scrollTop += height - previous;

@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { once } from 'node:events';
 import net from 'node:net';
+import { graphDraft } from '../engine/contracts/run-decision.ts';
 
 if (process.platform === 'win32') {
   console.log('Concurrent fixture HTTP probe requires /bin/sh; skipped on Windows');
@@ -62,7 +63,7 @@ try {
     const graph = { nodes: [{ id: 'worker', task: name }], edges: [] };
     const config = { repository, model: 'test', engine: 'pi', piCommand: '/bin/sh', piArgs: [script], maxParallel: 1, maxFeedback: 0 };
     const snapshot = await api('save_graph', { originalGoal: name, graph, config });
-    await api('control', { action: 'approve', runId: snapshot.runId });
+    await api('control', { action: 'approve', ...graphDraft(snapshot) });
     return { id: snapshot.runId, started, release };
   };
   const first = await startRun('first');

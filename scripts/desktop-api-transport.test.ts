@@ -8,7 +8,9 @@ import {
   resolveApiUrl,
   resolveBackendBaseUrl,
 } from "../src/services/apiBase.ts";
-import { DesktopBackendError, isTransientReadError } from "../src/services/apiErrors.ts";
+import { ApiRequestError, DesktopBackendError, hasUnknownOutcome, isTransientReadError } from "../src/services/apiErrors.ts";
+import { BROWSER_API_MEDIA_TYPE } from "../src/services/apiContract.generated.ts";
+import { planningFailureDisposition } from "../src/services/planningErrors.ts";
 import {
   getDesktopTitlebarInset, isMacosPlatform, isMacosTauriDesktop, isTauriDesktop, isWindowsTauriDesktop, usesAppleShortcuts,
 } from "../src/services/desktopPlatform.ts";
@@ -158,6 +160,66 @@ const validProviderCatalog = {
   }],
   warning: null,
 };
+
+const mismatch = (error: unknown) => error instanceof ApiRequestError && error.code === "PROTOCOL_MISMATCH" &&
+  error.status === 415 && !isTransientReadError(error) && !hasUnknownOutcome(error);
+const branch = { runId: "run", branchSequence: 7, node: "task", executionId: "writer", oldText: "old", instruction: "new" };
+
+test("browser protocol prevents legacy JSON-only admission, including edits and planning streams", async t => {
+  clearTauriGlobals();
+  t.after(clearTauriGlobals);
+  const requests: string[] = [], admitted: string[] = [];
+  let legacy = false;
+  t.mock.method(globalThis, "fetch", async (input: RequestInfo | URL, init: RequestInit) => {
+    const url = String(input);
+    requests.push(url);
+    const media = new Headers(init.headers).get("Content-Type");
+    if (!legacy) return jsonResponse({ conversations: [] }, { "X-Pi-N-Instance": crypto.randomUUID() });
+    // v2.9.1 strips media parameters and rejects non-JSON POSTs before
+    // decoding their fields. Simulate replacement without changing origin.
+    if (media?.split(";")[0].trim().toLowerCase() === "application/json") admitted.push(url);
+    return new Response("JSON POST required", { status: 415 });
+  });
+  await settingsApi.bootstrap();
+  legacy = true;
+  await assert.rejects(settingsApi.bootstrap(), mismatch);
+  await assert.rejects(conversationApi.editNode(branch), mismatch);
+  await assert.rejects(plannerApi.planGoalStream("Plan", defaultConfig, () => {}),
+    error => mismatch(error) && planningFailureDisposition(error, false) === "rejected");
+  await assert.rejects(imageApi.getWorkspaceImage("run", "image.png"), mismatch);
+  assert.deepEqual(admitted, []);
+  assert.deepEqual(requests, ["/api/bootstrap", "/api/bootstrap", "/api/edit_node", "/api/plan_goal_stream",
+    "/api/get_workspace_image"], "a refused command cannot be retried or read back as an uncertain write");
+});
+
+test("browser protocol stays attached across Tauri port rotation and opaque CORS failures", async t => {
+  const first = "http://127.0.0.1:41901", next = "http://127.0.0.1:41902";
+  let port = first, opaque = false;
+  installTauriInvoke(async () => port);
+  t.after(clearTauriGlobals);
+  const requests: [string, string | null][] = [];
+  t.mock.method(globalThis, "fetch", async (input: RequestInfo | URL, init: RequestInit) => {
+    const url = String(input);
+    requests.push([url, new Headers(init.headers).get("Content-Type")]);
+    if (url.startsWith(first)) {
+      port = next;
+      throw new TypeError("Connection refused");
+    }
+    if (opaque) throw new TypeError("Failed to fetch");
+    return Response.json({ error: "Version mismatch", errorInfo: { code: "PROTOCOL_MISMATCH" } }, { status: 415 });
+  });
+  await assert.rejects(settingsApi.bootstrap(), mismatch);
+  await assert.rejects(conversationApi.editNode(branch), mismatch);
+  // Older sidecars do not expose their plain-text 415 through CORS.
+  opaque = true;
+  await assert.rejects(conversationApi.editNode(branch), DesktopBackendError);
+  assert.deepEqual(requests, [
+    [first + "/api/bootstrap", BROWSER_API_MEDIA_TYPE],
+    [next + "/api/bootstrap", BROWSER_API_MEDIA_TYPE],
+    [next + "/api/edit_node", BROWSER_API_MEDIA_TYPE],
+    [next + "/api/edit_node", BROWSER_API_MEDIA_TYPE],
+  ]);
+});
 
 test("browser mode retains exact relative /api URLs across all services without invoking IPC", async () => {
   clearTauriGlobals();

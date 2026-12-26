@@ -1269,6 +1269,10 @@ pub(crate) fn prune_orphaned_publication_dirs(
     min_age: std::time::Duration,
 ) -> Result<usize, String> {
     let parent = crate::workspace::workspaces_parent(root);
+    // A first desktop launch has no workspace cache to canonicalize yet.
+    if !parent.try_exists().map_err(|error| error.to_string())? {
+        return Ok(0);
+    }
     let Some(bucket) = real_child_path(&parent, &parent.join(".pi-n-worktrees"), false)? else {
         return Ok(0);
     };

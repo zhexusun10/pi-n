@@ -15,6 +15,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { root } from './ensure-deps.mjs';
+import { BROWSER_API_MEDIA_TYPE } from '../src/services/apiContract.generated.ts';
 import { findMacosCompatibilitySdk, macosDesktopToolchainEnv } from './cargo.mjs';
 import {
   assertVersionsSynced,
@@ -33,6 +34,7 @@ import {
 } from './desktop-sign-macos.mjs';
 import {
   assertMinimumNodeVersion,
+  backendReleaseBinary,
   dereferenceSymlinksInPlace,
   DESKTOP_TARGETS,
   ensureBundleableGitMetadata,
@@ -44,6 +46,7 @@ import {
   sha256File,
   stageDesktopEngine,
   stageLeanPiRuntime,
+  verifyStagedDesktopResources,
 } from './desktop-stage.mjs';
 import { BUNDLED_PI_MANIFEST_FILE, lock as piBaselineLock, verifyBaseline } from './pi-baseline.mjs';
 import { corePackages, verifyPiDependencies } from './pi-dependencies.mjs';
@@ -97,6 +100,8 @@ test('Tauri v2 config enforces least privilege, synced versions, and .dmg / NSIS
   assert.equal(windowsWindow.decorations, false);
   assert.equal(windowsWindow.theme, undefined, 'Windows must not force a theme before the saved preference loads');
   assert.equal(windowsWindow.visible, false);
+  assert.equal(windowsWindow.preventOverflow, true);
+  assert.equal(windowsWindow.center, true);
   assert.equal(windowsWindow.backgroundColor, '#FFFFFF');
   assert.equal(windowProps.visible.type, 'boolean');
   assert.equal(windowProps.decorations.type, 'boolean');
@@ -423,6 +428,61 @@ test('desktop staging resolves macOS arm64/x64 and Windows x64 targets with pinn
   assert.throws(() => assertMinimumNodeVersion('20.19.0'), /must be >= 22\.19\.0/);
 });
 
+test('desktop staging uses the current native Cargo output when a previous triple build also exists', t => {
+  const target = Object.values(DESKTOP_TARGETS).find(candidate => hostTargetMatches(candidate));
+  if (!target) return t.skip('Requires a desktop host');
+  const dir = tempDir(t);
+  const env = { CARGO_TARGET_DIR: dir };
+  const native = join(dir, 'release', target.backendBinary);
+  const triple = join(dir, target.rustTriple, 'release', target.backendBinary);
+  mkdirSync(join(dir, target.rustTriple, 'release'), { recursive: true });
+  mkdirSync(join(dir, 'release'), { recursive: true });
+  writeFileSync(triple, 'old explicit-target build');
+  writeFileSync(native, 'fresh cargo build --release');
+  assert.equal(backendReleaseBinary(target, env), native);
+  assert.equal(backendReleaseBinary(target, { ...env, CARGO_BUILD_TARGET: target.rustTriple }), triple);
+});
+
+test('desktop staging rejects Windows resources missing the ACP launcher or lazy transport dependencies', t => {
+  const resourcesDir = tempDir(t);
+  const runtime = join(resourcesDir, 'runtime');
+  const target = DESKTOP_TARGETS['windows-x64'];
+  const version = '1.2.3';
+  stageDesktopEngine(root, runtime);
+  const metadataPath = join(runtime, '.pi-n-desktop-stage.json');
+  const metadata = { version, target: target.id, rustTriple: target.rustTriple };
+  writeFileSync(metadataPath, JSON.stringify(metadata));
+  const frontendDir = join(resourcesDir, 'dist');
+  for (const dir of [frontendDir, join(runtime, 'dist')]) {
+    mkdirSync(dir);
+    writeFileSync(join(dir, 'api-media-type.txt'), BROWSER_API_MEDIA_TYPE);
+  }
+  mkdirSync(join(resourcesDir, 'node'));
+  writeFileSync(join(resourcesDir, target.nodeRelPath), 'node');
+  writeFileSync(join(runtime, target.backendBinary), 'backend');
+  const launcher = join(runtime, 'pi-n-acp.exe');
+  const verify = (type = BROWSER_API_MEDIA_TYPE) => verifyStagedDesktopResources(target, version, {
+    resourcesDir, frontendDir, probe: () => type,
+  });
+  assert.throws(verify, /pi-n-acp\.exe/);
+  writeFileSync(launcher, 'acp');
+  assert.equal(verify().target, target.id);
+  for (const name of ['@a2a-js/sdk', 'jose', '@agentclientprotocol/sdk', 'zod']) {
+    const path = join(runtime, 'node_modules', name, 'package.json');
+    const manifest = readFileSync(path);
+    rmSync(path);
+    assert.throws(verify, error => error.message.includes(path));
+    writeFileSync(path, manifest);
+  }
+  if (hostTargetMatches(target)) assert.throws(() => verify('old'), /backend API contract/);
+  for (const dir of [frontendDir, join(runtime, 'dist')]) {
+    const file = join(dir, 'api-media-type.txt');
+    writeFileSync(file, 'old');
+    assert.throws(verify, /frontend API contract/);
+    writeFileSync(file, BROWSER_API_MEDIA_TYPE);
+  }
+});
+
 test('dereferenceSymlinksInPlace turns workspace directory and file symlinks into real bundleable copies', t => {
   const dir = tempDir(t);
   const pkgDir = join(dir, 'pi', 'packages', 'coding-agent');
@@ -508,6 +568,8 @@ test('Tauri bundle directory matches host vs cross-target before the bundle exis
   const dir = tempDir(t);
   const hostTarget = resolveDesktopTarget(null);
   assert.equal(tauriTargetBundleDir(hostTarget, { CARGO_TARGET_DIR: dir }), join(dir, 'release', 'bundle'));
+  assert.equal(tauriTargetBundleDir(hostTarget, { CARGO_TARGET_DIR: dir, CARGO_BUILD_TARGET: hostTarget.rustTriple }),
+    join(dir, hostTarget.rustTriple, 'release', 'bundle'));
   const crossTarget = Object.values(DESKTOP_TARGETS).find(target => !hostTargetMatches(target));
   assert.ok(crossTarget);
   assert.equal(tauriTargetBundleDir(crossTarget, { CARGO_TARGET_DIR: dir }),

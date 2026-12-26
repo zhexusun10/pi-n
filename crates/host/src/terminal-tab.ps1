@@ -1,5 +1,10 @@
 # Run only in the embedded shell, after the user's profile.
 & {
+    # Windows PowerShell 5.1 expands brackets in its initial location as a
+    # wildcard, even though ConPTY supplied the correct process directory.
+    if ($PSVersionTable.PSVersion.Major -le 5 -and [Environment]::CurrentDirectory.Contains('[')) {
+        Set-Location -LiteralPath ([Environment]::CurrentDirectory) -ErrorAction SilentlyContinue
+    }
     try {
         $fallback = (Get-PSReadLineKeyHandler -Chord Tab -ErrorAction Stop).Function
         if ($fallback -notin 'TabCompleteNext', 'Complete', 'MenuComplete') { return }

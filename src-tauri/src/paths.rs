@@ -38,26 +38,14 @@ pub fn bundled_node_relpath() -> &'static str {
     }
 }
 
-/// Strip Windows verbatim `\\?\` prefixes so child tools (Git/Node/shells)
-/// receive ordinary host paths.
-pub fn host_path(path: &Path) -> PathBuf {
-    #[cfg(windows)]
-    {
-        let text = path.to_string_lossy();
-        if let Some(unc) = text.strip_prefix(r"\\?\UNC\") {
-            return PathBuf::from(format!(r"\\{unc}"));
-        }
-        if let Some(rest) = text.strip_prefix(r"\\?\") {
-            return PathBuf::from(rest);
-        }
-    }
-    path.to_path_buf()
-}
+pub use pi_n_host::paths::host_path;
+use pi_n_host::paths::normalize_windows_path;
 
 pub fn non_empty_env_path(name: &str) -> Option<PathBuf> {
     std::env::var_os(name)
         .filter(|value| !value.to_string_lossy().trim().is_empty())
         .map(PathBuf::from)
+        .map(normalize_windows_path)
 }
 
 /// Infer the bundled resource directory directly from `current_exe` when
@@ -924,6 +912,20 @@ fn expand_windows_env_strings(raw: &OsStr) -> OsString {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_desktop_overrides_accept_git_bash_drive_mounts_only() {
+        for (raw, expected) in [
+            ("/c/用户/Pi^n/node/node.exe", "C:/用户/Pi^n/node/node.exe"),
+            ("/cygdrive/d/Program Files/Git/cmd/git.exe", "D:/Program Files/Git/cmd/git.exe"),
+            ("//server/share/data", "//server/share/data"),
+            ("/tmp/pin", "/tmp/pin"),
+            (r"\\?\C:\Pi^n", r"\\?\C:\Pi^n"),
+        ] {
+            assert_eq!(normalize_windows_path(PathBuf::from(raw)), Path::new(expected));
+        }
+    }
 
     #[test]
     fn resolve_runtime_paths_uses_staged_resources_and_bundled_node() {

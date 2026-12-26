@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -17,6 +17,28 @@ const cleanupPowerShell = process.env.PI_N_TEST_POWERSHELL || (process.platform 
   ? join(process.env.SystemRoot || 'C:\\Windows', process.arch === 'x64' ? 'SysWOW64' : 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe')
   : null);
 const cleanupScript = join(root, 'src-tauri', 'nsis', 'stop-installation-runtime.ps1');
+
+const hooks = readFileSync(join(root, 'src-tauri', 'nsis', 'hooks.nsh'), 'utf8');
+function hook(name) {
+  return hooks.split('!macro NSIS_HOOK_' + name)[1].split('!macroend')[0];
+}
+
+test('Windows upgrade cleanup checks the installation before stopping or deleting runtime files', () => {
+  const install = hook('PREINSTALL');
+  const stop = install.indexOf('!insertmacro PI_N_STOP_BUNDLED_RUNTIME');
+  assert.ok(stop > 0 && stop < install.indexOf('RMDir /r'));
+  const guard = install.slice(0, stop);
+  for (const path of ['runtime\\*.*', 'node\\*.*', '${MAINBINARYNAME}.exe', 'runtime\\.pi-n-desktop-stage.json']) {
+    assert.ok(guard.includes(`"$INSTDIR\\${path}"`), path);
+  }
+  assert.match(guard, /SetErrorLevel 1\s+Abort/);
+});
+
+test('Windows install and uninstall let the user cancel before disconnecting the desktop backend', () => {
+  for (const name of ['PREINSTALL', 'PREUNINSTALL']) {
+    assert.match(hook(name), /!insertmacro PI_N_CONFIRM_APP_CLOSED[\s\S]*!insertmacro PI_N_STOP_BUNDLED_RUNTIME/, name);
+  }
+});
 
 test('Windows upgrade cleanup preserves unrelated processes and fails closed on errors', {
   skip: !cleanupPowerShell,

@@ -1,6 +1,11 @@
 use std::io::{self, Read};
 
 fn main() {
+    // Packaging must be able to check a prebuilt sidecar without opening a store.
+    if std::env::args().nth(1).as_deref() == Some("--browser-api-media-type") {
+        println!("{}", pi_n::api_contract::browser_api_media_type());
+        return;
+    }
     if std::env::args().nth(1).as_deref() == Some("--pi-n-env-tool") {
         let status = match pi_n::environment_discovery::tool(std::env::args().skip(2).collect())
         {

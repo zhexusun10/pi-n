@@ -20,6 +20,7 @@ impl RunCommand<'_> {
         mut config: Config,
         draft: Option<(String, i64)>,
     ) -> ApiResult<Snapshot> {
+        crate::runtime::validate_run_settings(&config).map_err(ApiError::invalid)?;
         if let Some((run, seen)) = draft {
             let runtime = self.acquire(Some(&run), idle)?;
             if runtime.state.approved || !RunDecision::Draft.is_current(&runtime.state, seen) {

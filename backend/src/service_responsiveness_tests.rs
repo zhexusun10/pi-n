@@ -611,6 +611,34 @@ fn saving_model_defaults_does_not_rediscover_or_scan_the_repository() {
 }
 
 #[test]
+fn bootstrap_recovers_legacy_model_defaults_without_rewriting_history() {
+    let temp = tempfile::tempdir().unwrap();
+    let service = primary(temp.path());
+    let legacy: Config = serde_json::from_value(serde_json::json!({
+        "repository": temp.path(), "model": "legacy-model", "autoApprove": false
+    })).unwrap();
+    service.runtime.lock().unwrap().replace_state(Snapshot {
+        run_id: "legacy".into(),
+        config: Some(legacy.clone()),
+        ..Default::default()
+    }).unwrap();
+    let path = temp.path().join("config.json");
+    for saved in [false, true] {
+        if saved {
+            fs::write(&path, serde_json::to_vec(&legacy).unwrap()).unwrap();
+        }
+        let boot = bootstrap(&service, true).unwrap();
+        assert_eq!(boot.config.repository, legacy.repository);
+        assert!(!boot.config.auto_approve);
+        assert!(boot.config.model.is_empty());
+        assert_eq!(boot.snapshot["config"]["model"], "legacy-model");
+        assert!(save_config(legacy.clone(), &service).is_err());
+        assert_eq!(path.exists(), saved);
+    }
+    assert_eq!(fs::read(path).unwrap(), serde_json::to_vec(&legacy).unwrap());
+}
+
+#[test]
 fn sidebar_metadata_bootstrap_uses_summaries_without_repository_discovery() {
     let temp = tempfile::tempdir().unwrap();
     let primary = primary(temp.path());

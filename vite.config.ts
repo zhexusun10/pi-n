@@ -2,13 +2,19 @@ import { defineConfig, normalizePath } from "vite";
 import react from "@vitejs/plugin-react";
 import tailwindcss from "@tailwindcss/vite";
 import { fileURLToPath, URL } from "node:url";
+import { BROWSER_API_MEDIA_TYPE } from "./src/services/apiContract.generated";
 
 const isDesktopDev = Boolean(
   process.env.TAURI_ENV_PLATFORM || process.env.PI_N_DESKTOP_DEV === "1",
 );
 
 export default defineConfig({
-  plugins: [react(), tailwindcss()],
+  plugins: [react(), tailwindcss(), {
+    name: "pi-n-api-contract",
+    generateBundle() {
+      this.emitFile({ type: "asset", fileName: "api-media-type.txt", source: BROWSER_API_MEDIA_TYPE });
+    },
+  }],
   envPrefix: ["VITE_", "TAURI_ENV_"],
   // Keep dev/fixture dependency discovery inside the app entry instead of
   // crawling unrelated HTML in the Pi checkout and Cargo target trees.

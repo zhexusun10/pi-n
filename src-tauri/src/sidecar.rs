@@ -389,6 +389,10 @@ pub fn build_sidecar_command(config: &SidecarConfig) -> Result<Command, String> 
         if let Some(parent) = git.parent() {
             fallback_dirs.push(parent.to_path_buf());
         }
+    } else if config.managed_git_path.is_some() {
+        // Desktop discovery already rejected the inherited override. Leaving
+        // it set prevents the backend from probing the managed Git once ready.
+        command.env_remove("PI_N_TRUSTED_GIT");
     }
     if let Some(managed_git) = &config.managed_git_path {
         command.env("PI_N_MANAGED_GIT_PATH", managed_git);
@@ -775,6 +779,28 @@ mod tests {
         fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
         fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
         path
+    }
+
+    #[test]
+    fn managed_git_bootstrap_clears_only_an_unverified_git_override() {
+        let mut config = SidecarConfig::new(
+            "backend".into(),
+            "runtime".into(),
+            None,
+            None,
+            "data".into(),
+        );
+        let git_binding = |config: &SidecarConfig| {
+            let command = build_sidecar_command(config).unwrap();
+            command.get_envs().find_map(|(key, value)| {
+                (key == "PI_N_TRUSTED_GIT").then(|| value.map(OsString::from))
+            })
+        };
+        assert_eq!(git_binding(&config), None);
+        config.managed_git_path = Some("tools/git".into());
+        assert_eq!(git_binding(&config), Some(None));
+        config.trusted_git = Some("verified/git".into());
+        assert_eq!(git_binding(&config), Some(Some("verified/git".into())));
     }
 
     #[test]

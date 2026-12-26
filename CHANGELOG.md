@@ -21,6 +21,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Saving a graph now rejects unqualified model names before creating or editing a Run. A historical model name without a provider no longer blocks startup or triggers prewarming. The original Run and settings file stay intact.
+- Desktop packaging selects the backend from the same Cargo target as the shell. Native builds check the compiled frontend and backend protocols, ACP launcher and transport dependencies even when reusing staged resources.
+- The Windows installer now leaves unrelated `node` and `runtime` directories alone in an unrecognized destination. Cancelling uninstall keeps the running backend connected. An installer launch failure still appears if the window has begun closing.
+- On Windows, the main window opens centered and fits the monitor’s work area down to its minimum size. Dropped files retain their bytes when WebView2 switches to the fallback IPC transport.
+- The desktop shell, terminal and backend share Windows drive and UNC path handling. Git and Node overrides accept Git Bash drive paths. A stale Git override no longer prevents discovery of managed Git.
+- Windows PowerShell 5.1 and cmd now open the embedded terminal in the selected project when its path contains brackets or uses an extended drive prefix.
 - Leaving a note on a completed Compile node keeps the review verdict and retry action for the same delivery. An interrupted review can restart without a draft when the saved attempt proves the Planner never received it.
 - Restarting after graph delivery no longer queues a premature completion Hook while review is pending. Review outcomes and explicit Planner stops survive replay.
 - Retrying a queue recall after a lost response or a database error can no longer remove messages added later. If Pi confirmed the recall, the app can recover the original messages. An uncertain recall prompts you to check the queue.

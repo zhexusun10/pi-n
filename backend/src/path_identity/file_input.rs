@@ -1,37 +1,9 @@
 //! Lexical conversion of local file references shared by previews and tool history.
 //! Callers still validate the resulting path against their own workspace roots.
 
-pub(crate) fn is_windows_drive_path(path: &str) -> bool {
-    let bytes = path.as_bytes();
-    bytes.len() >= 3
-        && bytes[0].is_ascii_alphabetic()
-        && bytes[1] == b':'
-        && (bytes[2] == b'/' || bytes[2] == b'\\')
-}
-
+pub(crate) use pi_n_host::paths::is_windows_drive_path;
 #[cfg(windows)]
-pub(crate) fn windows_shell_path(path: &str) -> Option<String> {
-    // Match Pi's normalizeWindowsShellPath for Git Bash, Cygwin and WSL.
-    let rest = path.strip_prefix('/')?;
-    if rest.contains('\\') {
-        return None;
-    }
-    let rest = match rest.split_once('/') {
-        Some((prefix, tail))
-            if prefix.eq_ignore_ascii_case("cygdrive") || prefix.eq_ignore_ascii_case("mnt") =>
-        {
-            tail
-        }
-        _ => rest,
-    };
-    let (drive, tail) = rest.split_once('/').unwrap_or((rest, ""));
-    let [letter] = drive.as_bytes() else {
-        return None;
-    };
-    letter
-        .is_ascii_alphabetic()
-        .then(|| format!("{}:/{tail}", char::from(letter.to_ascii_uppercase())))
-}
+pub(crate) use pi_n_host::paths::windows_shell_path;
 
 /// Pi normalizes shell paths and uses Node's fileURLToPath for file tools.
 /// A URL with encoded separators cannot name a file through that API.

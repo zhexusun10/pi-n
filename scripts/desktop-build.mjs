@@ -28,6 +28,7 @@ import {
   hostTargetMatches,
   resolveDesktopTarget,
   stageDesktopResources,
+  usesExplicitTarget,
   verifyStagedDesktopResources,
   verifyStagedRuntimeWithNode,
 } from './desktop-stage.mjs';
@@ -279,9 +280,9 @@ export function tauriTargetBundleDir(target, env = process.env) {
     : join(root, 'src-tauri', 'target');
   // Match the `--target` argument we pass to Tauri. Do not probe the folder:
   // callers need this path before starting the build to clear stale bundles.
-  return hostTargetMatches(target)
-    ? join(base, 'release', 'bundle')
-    : join(base, target.rustTriple, 'release', 'bundle');
+  return usesExplicitTarget(target, env)
+    ? join(base, target.rustTriple, 'release', 'bundle')
+    : join(base, 'release', 'bundle');
 }
 
 export const MACOS_DMG_FORMAT = 'ULMO';
@@ -658,7 +659,7 @@ export async function buildDesktopBundle({
       // inside-out nested Mach-O signing (Node, pi-n, native addons), optional
       // Apple notarization/stapling, and finally package `.dmg` + optional updater `.app.tar.gz`.
       const args = ['build', '--bundles', 'app', '--config', tauriConfigOverridePath];
-      if (!hostTargetMatches(target)) {
+      if (usesExplicitTarget(target, buildEnv)) {
         args.push('--target', target.rustTriple);
       }
       console.log(`[desktop:build] Building macOS .app bundle for ${target.id}...`);
@@ -739,7 +740,7 @@ export async function buildDesktopBundle({
       );
     }
     const args = ['build', '--bundles', 'nsis', '--config', tauriConfigOverridePath];
-    if (!hostTargetMatches(target)) {
+    if (usesExplicitTarget(target, buildEnv)) {
       args.push('--target', target.rustTriple);
     }
     const bundleDir = tauriTargetBundleDir(target, buildEnv);

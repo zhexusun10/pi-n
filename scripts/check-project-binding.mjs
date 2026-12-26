@@ -68,7 +68,7 @@ try {
   assert.equal((await api('repository_status', { repository: plain })).valid, true);
   assert.deepEqual(await readdir(plain), []);
   const graph = { nodes: [{ id: 'worker', task: 'unused' }], edges: [] };
-  const config = { repository: source, model: 'unused', maxParallel: 2, maxFeedback: 1 };
+  const config = { repository: source, model: 'test/unused', maxParallel: 2, maxFeedback: 1 };
   const getEpoch = async () => {
     const res = await post('operation_epoch', {}, BROWSER_API_MEDIA_TYPE, { 'X-Pi-N-Request-Id': randomUUID() });
     assert.equal(res.status, 200);
@@ -77,6 +77,10 @@ try {
   };
   const epoch = await getEpoch();
   assert.ok(epoch);
+  const invalidModel = await post('save_graph', { graph, config: { ...config, model: 'unused' } }, BROWSER_API_MEDIA_TYPE);
+  assert.equal(invalidModel.status, 400);
+  assert.match((await invalidModel.json()).error, /provider\/model/);
+  assert.deepEqual((await api('bootstrap')).runs, []);
   // Use the actual client for the first write after a same-port restart.
   // Only desktop IPC and the lost HTTP response are simulated.
   await import('./ts-resolver-enhanced.ts');

@@ -27,8 +27,18 @@ export async function installDesktopDrop() {
 export async function readDesktopDrop(path: string, limit: number, referenceOnly = false, mimeType?: string | null) {
   const invoke = getTauriInvoke();
   if (!invoke) throw new Error("Desktop drop unavailable");
-  const result = await invoke<ArrayBuffer | "file" | "directory">("read_desktop_drop", { path, referenceOnly, limit });
+  const result = await invoke<ArrayBuffer | number[] | "file" | "directory">("read_desktop_drop", { path, referenceOnly, limit });
   if (result === "file" || result === "directory") return result;
-  if (!(result instanceof ArrayBuffer)) throw new Error("Unexpected desktop drop response");
-  return new File([result], path.split(/[\\/]/).pop()!, { type: mimeType ?? "" });
+  // Tauri falls back to postMessage if WebView2 blocks the IPC protocol.
+  // Raw bytes then arrive as a JSON array. The single-use grant is already spent.
+  let bytes: ArrayBuffer;
+  if (result instanceof ArrayBuffer && result.byteLength <= limit) {
+    bytes = result;
+  } else if (Array.isArray(result) && result.length <= limit &&
+      result.every(value => Number.isInteger(value) && value >= 0 && value <= 255)) {
+    bytes = new Uint8Array(result).buffer;
+  } else {
+    throw new Error("Unexpected desktop drop response");
+  }
+  return new File([bytes], path.split(/[\\/]/).pop()!, { type: mimeType ?? "" });
 }

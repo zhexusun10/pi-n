@@ -682,9 +682,11 @@ export class AppUpdaterController {
           // `/P /UPDATE /R` and immediately calls `std::process::exit(0)`. If the
           // WebView2 IPC channel disconnects during that intentional exit, treat it
           // as a successful handoff rather than reporting a false install failure.
+          // A cancelled beforeunload can leave this page open after a real error.
           if (
             isWindows &&
             classified.kind !== "signature" &&
+            !WINDOWS_REAL_INSTALL_ERROR_RE.test(classified.rawMessage) &&
             (windowsTeardownObserved || isWindowsInstallerHandoffTeardownError(error))
           ) {
             if (this.activeHandle === handle) this.activeHandle = null;

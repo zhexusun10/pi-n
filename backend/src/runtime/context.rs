@@ -77,6 +77,12 @@ pub(crate) struct SavedSettings {
     pub hide_compile_mode: bool,
 }
 
+pub(crate) struct StartupSettings {
+    pub config: Config,
+    pub hide_compile_mode: bool,
+    pub prewarm: bool,
+}
+
 pub(crate) struct SettingsStore {
     root: PathBuf,
     writer: Mutex<()>,
@@ -87,6 +93,29 @@ pub(crate) struct SettingsStore {
 }
 
 impl SettingsStore {
+    /// UI defaults and prewarming share the same source priority. A Run's
+    /// environment and historical workspace policy never become global settings.
+    pub(crate) fn startup(&self, fallback: impl FnOnce() -> Option<Config>) -> Option<StartupSettings> {
+        let (mut config, hide_compile_mode) = match self.load_settings().ok().flatten() {
+            Some(saved) => (saved.config, saved.hide_compile_mode),
+            None => (fallback()?, false),
+        };
+        config.environment = None;
+        config.clear_legacy_workspace_settings();
+        config.max_feedback = crate::model::normalize_max_feedback(config.max_feedback);
+        config.max_parallel = crate::model::normalize_max_parallel(config.max_parallel);
+        // An invalid historical selection cannot start a worker. Other user
+        // preferences, especially approval policy, remain independently usable.
+        let selected = config.validate_model_selection().is_ok();
+        if !selected {
+            config.model.clear();
+            config.role_models.clear();
+            config.thinking_level = crate::model::default_thinking_level();
+        }
+        let prewarm = selected && !hide_compile_mode && !config.repository.trim().is_empty();
+        Some(StartupSettings { config, hide_compile_mode, prewarm })
+    }
+
     pub(crate) fn load(&self) -> Result<Option<Config>, String> {
         Ok(self.load_settings()?.map(|saved| saved.config))
     }

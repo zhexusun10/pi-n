@@ -2,6 +2,7 @@
 // and matching pinned Node.js runtime into `src-tauri/resources/` for Tauri v2
 // desktop bundling (macOS arm64/x64 and Windows x64).
 import { execFileSync } from 'node:child_process';
+import { BROWSER_API_MEDIA_TYPE } from '../src/services/apiContract.generated.ts';
 import { sha256File } from './sha256-file.mjs';
 import {
   chmodSync,
@@ -100,10 +101,27 @@ export function hostTargetMatches(target, platform = process.platform, arch = pr
   return target.platform === platform && target.arch === arch;
 }
 
+// Cargo's build target changes its output directory even on a native host.
+// Pass the selected desktop triple explicitly when an environment override
+// is present so the backend and the Tauri shell always use the same target.
+export function usesExplicitTarget(target, env) {
+  return !hostTargetMatches(target) || Boolean(env.CARGO_BUILD_TARGET?.trim());
+}
+
+function backendMediaType(binary) {
+  try {
+    return execFileSync(binary, ['--browser-api-media-type'], {
+      encoding: 'utf8', timeout: 5000, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'],
+    }).trim();
+  } catch (cause) {
+    throw new Error(`Cannot verify the API contract of ${binary}. Rebuild without --skip-build.`, { cause });
+  }
+}
+
 export function verifyStagedDesktopResources(
   target,
   version,
-  { resourcesDir = join(root, 'src-tauri', 'resources') } = {},
+  { resourcesDir = join(root, 'src-tauri', 'resources'), frontendDir = join(root, 'dist'), probe = backendMediaType } = {},
 ) {
   const runtimeDir = join(resourcesDir, 'runtime');
   const metadataPath = join(runtimeDir, '.pi-n-desktop-stage.json');
@@ -131,6 +149,9 @@ export function verifyStagedDesktopResources(
   for (const required of [
     join(runtimeDir, 'engine', 'entrypoint.mjs'),
     join(runtimeDir, target.backendBinary),
+    join(runtimeDir, target.platform === 'win32' ? 'pi-n-acp.exe' : 'pi-n-acp'),
+    ...[...bundledExtensionNames, ...acpPackages].map(name =>
+      join(runtimeDir, 'node_modules', name, 'package.json')),
     join(resourcesDir, target.nodeRelPath),
   ]) {
     if (!existsSync(required) || !statSync(required).isFile()) {
@@ -138,6 +159,17 @@ export function verifyStagedDesktopResources(
         `Staged desktop runtime is incomplete (missing ${required}). Re-run \`npm run desktop:stage -- --target ${target.id}\`.`,
       );
     }
+  }
+  // The release version can stay constant over several wire revisions.
+  // Check the actual build outputs, including when a stage or build was reused.
+  for (const dist of [frontendDir, join(runtimeDir, 'dist')]) {
+    const marker = join(dist, 'api-media-type.txt');
+    if (!existsSync(marker) || readFileSync(marker, 'utf8').trim() !== BROWSER_API_MEDIA_TYPE) {
+      throw new Error(`Stale frontend API contract in ${dist}. Rebuild with npm run desktop:stage.`);
+    }
+  }
+  if (hostTargetMatches(target) && probe(join(runtimeDir, target.backendBinary)) !== BROWSER_API_MEDIA_TYPE) {
+    throw new Error('Incompatible desktop backend API contract. Rebuild without --skip-build.');
   }
   return metadata;
 }
@@ -578,9 +610,9 @@ export function backendReleaseBinary(target, env = process.env, installationRoot
     : join(installationRoot, 'backend', 'target');
   const triplePath = join(targetBase, target.rustTriple, 'release', target.backendBinary);
   const hostPath = join(targetBase, 'release', target.backendBinary);
-  if (existsSync(triplePath)) return triplePath;
-  if (hostTargetMatches(target) && existsSync(hostPath)) return hostPath;
-  return hostTargetMatches(target) ? hostPath : triplePath;
+  // Match buildBackendRelease. A previous explicit-target build may have
+  // left a backend with an incompatible wire protocol in the other directory.
+  return usesExplicitTarget(target, env) ? triplePath : hostPath;
 }
 
 async function downloadFile(url, destination) {
@@ -761,7 +793,7 @@ function buildBackendRelease(target, env) {
     '--bin',
     'pi-n-acp',
   ];
-  if (!hostTargetMatches(target)) {
+  if (usesExplicitTarget(target, env)) {
     args.push('--target', target.rustTriple);
   }
   console.log(`[desktop:stage] Building release backend for ${target.rustTriple}...`);
@@ -788,10 +820,9 @@ export async function stageDesktopResources({
   }
 
   const acpName = target.platform === 'win32' ? 'pi-n-acp.exe' : 'pi-n-acp';
-  let backendBin = backendReleaseBinary(target, env, root);
+  const backendBin = backendReleaseBinary(target, env, root);
   if (!skipBuild || !existsSync(backendBin) || !existsSync(join(dirname(backendBin), acpName))) {
     buildBackendRelease(target, env);
-    backendBin = backendReleaseBinary(target, env, root);
   }
   if (!existsSync(backendBin)) {
     throw new Error(`Compiled backend binary not found at ${backendBin}`);
@@ -856,6 +887,7 @@ export async function stageDesktopResources({
       )}\n`,
     );
 
+    verifyStagedDesktopResources(target, appVersion, { resourcesDir: stagedRoot });
     // Verify the relocated staged runtime using the bundled Node executable on host builds.
     if (hostTargetMatches(target)) {
       console.log('[desktop:stage] Verifying staged runtime with bundled Node...');

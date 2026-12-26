@@ -396,51 +396,10 @@ pub fn installation_root() -> PathBuf {
     )
 }
 
-/// Rust's extended Windows paths are valid filesystem identities, but stock
-/// Node's CLI/module loader and Git Bash expect ordinary drive/UNC paths.
-pub(crate) fn host_path(path: &Path) -> PathBuf {
-    #[cfg(windows)]
-    {
-        let value = path.to_string_lossy();
-        if let Some(unc) = value.strip_prefix(r"\\?\UNC\") {
-            return PathBuf::from(format!(r"\\{unc}"));
-        }
-        if let Some(path) = value.strip_prefix(r"\\?\") {
-            return PathBuf::from(path);
-        }
-        if let Some(unc) = value.strip_prefix("//?/UNC/") {
-            return PathBuf::from(format!(r"\\{}", unc.replace('/', "\\")));
-        }
-        if let Some(path) = value.strip_prefix("//?/") {
-            return PathBuf::from(path.replace('/', "\\"));
-        }
-        PathBuf::from(value.into_owned())
-    }
-    #[cfg(not(windows))]
-    path.to_path_buf()
-}
-
+pub(crate) use pi_n_host::paths::host_path;
+use pi_n_host::paths::normalize_windows_path;
 #[cfg(windows)]
-pub(crate) fn msys_drive_path(text: &str) -> Option<PathBuf> {
-    // Only explicit drive mounts. /tmp, UNC paths and native backslashes do
-    // not identify a drive in the Git Bash namespace.
-    let rest = text.strip_prefix("/cygdrive/").or_else(|| text.strip_prefix('/'))?;
-    let (drive, tail) = rest.split_once('/').unwrap_or((rest, ""));
-    let [letter] = drive.as_bytes() else { return None };
-    letter.is_ascii_alphabetic().then(|| {
-        PathBuf::from(format!("{}:/{tail}", char::from(letter.to_ascii_uppercase())))
-    })
-}
-
-#[cfg(windows)]
-fn normalize_windows_path(path: PathBuf) -> PathBuf {
-    path.to_str().and_then(msys_drive_path).unwrap_or(path)
-}
-
-#[cfg(not(windows))]
-fn normalize_windows_path(path: PathBuf) -> PathBuf {
-    path
-}
+pub(crate) use pi_n_host::paths::msys_drive_path;
 
 /// Normalize a configured environment path from Git Bash/MSYS spelling on
 /// Windows (`/c/Users/...`, `/cygdrive/c/...`) and expand a leading `~`.

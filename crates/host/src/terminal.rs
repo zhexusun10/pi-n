@@ -568,7 +568,7 @@ fn resolve_user_home_dir() -> Result<PathBuf, String> {
         if raw.is_empty() {
             continue;
         }
-        let path = PathBuf::from(raw);
+        let path = crate::paths::normalize_windows_path(PathBuf::from(raw));
         if path.is_dir() {
             return Ok(path);
         }
@@ -581,7 +581,21 @@ pub fn validate_workspace_dir(raw: &str) -> Result<PathBuf, String> {
     if trimmed.is_empty() {
         return resolve_user_home_dir();
     }
-    let path = PathBuf::from(trimmed);
+    let path = crate::paths::normalize_windows_path(PathBuf::from(trimmed));
+    // cmd treats an extended drive path as a network share and silently
+    // starts in the Windows directory. Use the ordinary spelling only when
+    // it resolves to the same directory (verbatim names can be distinct).
+    #[cfg(windows)]
+    let path = {
+        crate::paths::ordinary_windows_path(&path)
+            .filter(|candidate| {
+                candidate.is_absolute()
+                    && candidate.canonicalize().is_ok_and(|actual| {
+                        path.canonicalize().is_ok_and(|expected| actual == expected)
+                    })
+            })
+            .unwrap_or(path)
+    };
     if !path.exists() {
         return resolve_user_home_dir();
     }
@@ -794,6 +808,45 @@ mod tests {
             validate_workspace_dir(&temp.path().to_string_lossy()).unwrap(),
             temp.path()
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn conpty_opens_the_selected_windows_workspace() {
+        let temp = tempfile::tempdir().unwrap();
+        let cwd = temp.path().join("中文 项目 [test]");
+        std::fs::create_dir(&cwd).unwrap();
+        std::fs::write(cwd.join("probe.cwd"), "ready").unwrap();
+        let manager = TerminalManager::new();
+        for path in [cwd.clone(), cwd.canonicalize().unwrap()] {
+            let sink = Arc::new(TestSink::default());
+            let info = manager
+                .create_session(Arc::clone(&sink), path.to_str().unwrap(), None, None)
+                .unwrap();
+            prepare_test_terminal(&manager, &sink, &info);
+            let probe = if info.shell == "cmd" {
+                "if exist probe.cwd exit 42\rexit 3\r"
+            } else {
+                "if ([IO.File]::Exists([IO.Path]::Combine($PWD.Path,'probe.cwd'))) { exit 42 } else { exit 3 }\r"
+            };
+            manager.write_session(&info.session_id, probe).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(8);
+            while sink.exits.lock().unwrap().is_empty() {
+                assert!(
+                    Instant::now() < deadline,
+                    "{} startup timed out",
+                    info.shell
+                );
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            assert_eq!(
+                sink.exits.lock().unwrap()[0].exit_code,
+                Some(42),
+                "{} started outside {}",
+                info.shell,
+                path.display()
+            );
+        }
     }
 
     #[test]

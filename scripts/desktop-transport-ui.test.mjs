@@ -331,6 +331,7 @@ async function setupContext({
 
   const requests = [];
   const pageErrors = [];
+  const epochs = new Map();
 
   await context.route("**/api/*", async route => {
     const req = route.request();
@@ -339,8 +340,8 @@ async function setupContext({
     const corsHeaders = {
       "Access-Control-Allow-Origin": reqOrigin,
       "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
-      "Access-Control-Allow-Headers": "Content-Type",
-      "Access-Control-Expose-Headers": "X-Pi-N-Events",
+      "Access-Control-Allow-Headers": "Content-Type, X-Pi-N-Request-Id, X-Pi-N-Operation",
+      "Access-Control-Expose-Headers": "X-Pi-N-Events, X-Pi-N-Instance, X-Pi-N-Request-Id, X-Pi-N-Replayed",
     };
     if (req.method() === "OPTIONS") {
       await route.fulfill({ status: 204, headers: corsHeaders });
@@ -348,9 +349,16 @@ async function setupContext({
     }
     if (supportsEvents) corsHeaders["X-Pi-N-Events"] = "1";
     const parsed = new URL(url);
+    // Each simulated sidecar issues its own write identities, including after port rotation.
+    if (!epochs.has(parsed.origin)) epochs.set(parsed.origin, crypto.randomUUID());
+    const epoch = epochs.get(parsed.origin);
+    corsHeaders["X-Pi-N-Instance"] = epoch;
+    corsHeaders["X-Pi-N-Request-Id"] = req.headers()["x-pi-n-request-id"] ?? crypto.randomUUID();
+    corsHeaders["X-Pi-N-Replayed"] = "0";
     const command = parsed.pathname.slice(5);
     requests.push({ url, origin: parsed.origin, pathname: parsed.pathname, command });
     if (command === "save_config" && saveConfigError) {
+      assert.equal(req.headers()["x-pi-n-operation"]?.split(":")[0], epoch);
       await route.fulfill({
         status: 500,
         headers: corsHeaders,
@@ -1605,7 +1613,9 @@ test("SettingsModal launch-at-login reads OS state, survives unrelated config sa
 
     // Trigger an unrelated config save failure: OS preference must NOT be lost.
     await page.locator(".save-config-btn").click();
-    await page.locator(".settings-save-error").waitFor({ state: "visible" });
+    const saveError = page.locator(".settings-save-error");
+    await saveError.waitFor({ state: "visible" });
+    assert.match(await saveError.textContent(), /Simulated unrelated backend config failure/);
     assert.equal(await toggle.isChecked(), true);
     assert.equal(await page.evaluate(() => window.__TEST_TAURI__.autostart.enabled), true);
 

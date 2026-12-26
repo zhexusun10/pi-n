@@ -2229,6 +2229,21 @@ fn serial_runs_do_not_record_shadow_repo_ownership_when_shadow_exists() {
 }
 
 #[test]
+fn first_launch_skips_missing_publication_cache_without_creating_it() {
+    let temp = tempfile::tempdir().unwrap();
+    let runtime = Runtime::open_lazy(temp.path()).unwrap();
+    let parent = crate::workspace::workspaces_parent(temp.path());
+    assert!(!parent.exists());
+    assert_eq!(
+        crate::cleanup::prune_orphaned_publication_dirs(
+            temp.path(), &runtime.store, std::time::Duration::ZERO,
+        ).unwrap(),
+        0
+    );
+    assert!(!parent.exists());
+}
+
+#[test]
 fn orphan_shadow_and_publication_pruning_reclaim_only_unreferenced_settled_artifacts() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().join("data");

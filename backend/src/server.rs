@@ -495,18 +495,18 @@ fn bootstrap_projection(
     let detected_repo = discover_repository
         .then(|| crate::workspace::inspect_directory(None).ok().flatten())
         .flatten();
-    let saved_settings = app.settings.load_settings().ok().flatten();
+    let saved_settings = app.settings.startup(|| {
+        active_id.and_then(|id| {
+            let path = root.join("planning").join(id).join("request.json");
+            let bytes = fs::read(crate::path_safety::real_child_path(&root, &path, true).ok()??).ok()?;
+            let value: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+            serde_json::from_value(value["config"].clone()).ok()
+        }).or(event_config)
+    });
     let hide_compile_mode = saved_settings.as_ref().is_some_and(|s| s.hide_compile_mode);
     // Settings describe future Runs. Model updates for unstarted/failed nodes
     // are recorded separately; the current Run keeps its original config.
     let mut config = saved_settings.map(|s| s.config)
-        .or_else(|| {
-            let path = root.join("planning").join(active_id?).join("request.json");
-            let bytes = fs::read(crate::path_safety::real_child_path(&root, &path, true).ok()??).ok()?;
-            let value: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
-            serde_json::from_value(value["config"].clone()).ok()
-        })
-        .or(event_config)
         .unwrap_or(Config {
             repository: detected_repo
                 .as_ref()
@@ -531,13 +531,6 @@ fn bootstrap_projection(
             #[cfg(feature = "fixture")]
             pi_args: vec![entrypoint.to_string_lossy().into()],
         });
-    config.max_feedback = normalize_max_feedback(config.max_feedback);
-    config.max_parallel = normalize_max_parallel(config.max_parallel);
-    crate::runtime::validate_run_settings(&config)?;
-    // Settings are future-Run defaults, not an environment selection surface.
-    // Historical Run/descriptor policies remain in their immutable projections.
-    config.environment = None;
-    config.clear_legacy_workspace_settings();
     if config.repository.is_empty() {
         if let Some(ref repo) = detected_repo {
             config.repository = repo.path.clone();
@@ -1018,14 +1011,9 @@ fn watch_stdin_for_shutdown<R: BufRead>(mut reader: R) {
 /// and large snapshot serialization are not prerequisites for warming engines.
 #[cfg(any(not(feature = "fixture"), test))]
 fn configured_prewarm_config(runtime: &Runtime) -> Option<Config> {
-    let saved = runtime.app.settings.load_settings().ok().flatten();
-    if saved.as_ref().is_some_and(|s| s.hide_compile_mode) {
-        return None;
-    }
-    saved.map(|s| s.config)
-        .or_else(|| runtime.state.config.clone())
-        .filter(|config| crate::runtime::validate_run_settings(config).is_ok())
-        .filter(|config| !config.repository.trim().is_empty())
+    runtime.app.settings.startup(|| runtime.state.config.clone())
+        .filter(|s| s.prewarm)
+        .map(|s| s.config)
 }
 
 #[cfg(not(feature = "fixture"))]

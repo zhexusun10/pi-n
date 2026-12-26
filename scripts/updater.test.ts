@@ -595,6 +595,33 @@ test("enforces single concurrent check and single concurrent download, and clean
   controller.dispose();
 });
 
+test("Windows NSIS reports installer errors even if beforeunload fired during handoff", async () => {
+  for (const message of ["Access is denied. (os error 5)", "ShellExecuteW failed with code 31"]) {
+    let beforeUnload: (() => void) | undefined;
+    const handle = makeMockHandle({
+      async install() {
+        beforeUnload?.();
+        throw new Error(message);
+      },
+    });
+    const driver = makeMockDriver({ getPlatform: () => "windows", check: async () => handle });
+    const controller = new AppUpdaterController(driver, {
+      observePageTeardown(listener) {
+        beforeUnload = listener;
+        return () => { beforeUnload = undefined; };
+      },
+    });
+    await controller.checkForUpdates();
+    const result = await controller.installAndRestart();
+    assert.equal(result.status, "error");
+    assert.equal(result.error?.kind, "install");
+    assert.equal(result.error?.rawMessage, message);
+    assert.equal(handle.closedCount, 1);
+    assert.equal(driver.relaunchCalls, 0);
+    controller.dispose();
+  }
+});
+
 test("Windows NSIS install hands off to installer without calling relaunch() and avoids false failure on process teardown", async () => {
   assert.equal(detectDesktopPlatform({ navigator: { platform: "Win32" } }), "windows");
   assert.equal(detectDesktopPlatform({ navigator: { userAgentData: { platform: "Windows" } } }), "windows");

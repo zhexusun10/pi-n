@@ -81,7 +81,7 @@ test('production HTTP confines static paths and refuses linked workspace cleanup
     }
     const state = await api('save_graph', { originalGoal: 'hardening', graph: {
       nodes: [{ id: 'worker', task: 'never executed' }], edges: [] },
-      config: { repository: source, model: 'unused', maxParallel: 1, maxFeedback: 0 } });
+      config: { repository: source, model: 'test/unused', maxParallel: 1, maxFeedback: 0 } });
     const externalRun = join(external, state.runId);
     await mkdir(externalRun);
     await writeFile(join(externalRun, 'must-survive.txt'), 'external data');

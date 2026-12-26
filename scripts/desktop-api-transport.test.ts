@@ -15,6 +15,7 @@ import {
   getDesktopTitlebarInset, isMacosPlatform, isMacosTauriDesktop, isTauriDesktop, isWindowsTauriDesktop, usesAppleShortcuts,
 } from "../src/services/desktopPlatform.ts";
 import { getKeepAwakeStatus, setKeepAwake } from "../src/services/keepAwake.ts";
+import { readDesktopDrop } from "../src/services/desktopDrop.ts";
 import { workspaceCatalog } from "../src/services/backend/catalog.ts";
 import { connectionApi } from "../src/services/backend/connection.ts";
 import { historyApi } from "../src/services/backend/history.ts";
@@ -164,6 +165,31 @@ const validProviderCatalog = {
 const mismatch = (error: unknown) => error instanceof ApiRequestError && error.code === "PROTOCOL_MISMATCH" &&
   error.status === 415 && !isTransientReadError(error) && !hasUnknownOutcome(error);
 const branch = { runId: "run", branchSequence: 7, node: "task", executionId: "writer", oldText: "old", instruction: "new" };
+
+test("desktop drops preserve bytes through the WebView2 binary and postMessage transports", async t => {
+  t.after(clearTauriGlobals);
+  const path = "C:\\示例\\图片 1.png";
+  const bytes = [0, 128, 255, 1];
+  let calls = 0;
+  let response: unknown;
+  installTauriInvoke(async (cmd, args) => {
+    assert.equal(cmd, "read_desktop_drop");
+    assert.deepEqual(args, { path, limit: bytes.length, referenceOnly: false });
+    calls++;
+    return response;
+  });
+  for (response of [Uint8Array.from(bytes).buffer, bytes, []]) {
+    const file = await readDesktopDrop(path, bytes.length, false, "image/png");
+    assert.ok(file instanceof File);
+    assert.equal(file.name, "图片 1.png");
+    assert.equal(file.type, "image/png");
+    assert.deepEqual([...new Uint8Array(await file.arrayBuffer())], Array.isArray(response) ? response : bytes);
+  }
+  assert.equal(calls, 3, "each native drop can be claimed only once");
+  for (response of [[256], [-1], [1.5], ["1"], [0, 1, 2, 3, 4], null]) {
+    await assert.rejects(readDesktopDrop(path, bytes.length), /Unexpected desktop drop response/);
+  }
+});
 
 test("browser protocol prevents legacy JSON-only admission, including edits and planning streams", async t => {
   clearTauriGlobals();

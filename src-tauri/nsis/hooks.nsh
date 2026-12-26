@@ -82,18 +82,28 @@
 !macroend
 
 !macro NSIS_HOOK_PREINSTALL
-  ; Let the user cancel before anything is deleted.
-  !insertmacro PI_N_CONFIRM_APP_CLOSED
-  Push $0
-  Push $1
-  !insertmacro PI_N_STOP_BUNDLED_RUNTIME "1"
-  RMDir /r "$INSTDIR\runtime"
-  !insertmacro PI_N_REQUIRE_DIRECTORY_REMOVED "$INSTDIR\runtime"
-  RMDir /r "$INSTDIR\node"
-  !insertmacro PI_N_REQUIRE_DIRECTORY_REMOVED "$INSTDIR\node"
+  ; A fresh destination needs no process enumeration or recursive cleanup.
+  ; Custom destinations may contain unrelated runtime or Node directories.
+  ${If} ${FileExists} "$INSTDIR\runtime\*.*"
+  ${OrIf} ${FileExists} "$INSTDIR\node\*.*"
+    ${IfNot} ${FileExists} "$INSTDIR\${MAINBINARYNAME}.exe"
+    ${AndIfNot} ${FileExists} "$INSTDIR\runtime\.pi-n-desktop-stage.json"
+      MessageBox MB_OK|MB_ICONSTOP "This folder contains a runtime or node directory that Pi^n cannot identify as its own. Choose a different installation folder." /SD IDOK
+      SetErrorLevel 1
+      Abort
+    ${EndIf}
+    !insertmacro PI_N_CONFIRM_APP_CLOSED
+    Push $0
+    Push $1
+    !insertmacro PI_N_STOP_BUNDLED_RUNTIME "1"
+    RMDir /r "$INSTDIR\runtime"
+    !insertmacro PI_N_REQUIRE_DIRECTORY_REMOVED "$INSTDIR\runtime"
+    RMDir /r "$INSTDIR\node"
+    !insertmacro PI_N_REQUIRE_DIRECTORY_REMOVED "$INSTDIR\node"
+    Pop $1
+    Pop $0
+  ${EndIf}
   ClearErrors
-  Pop $1
-  Pop $0
 !macroend
 
 !macro NSIS_HOOK_POSTINSTALL
@@ -101,9 +111,9 @@
 !macroend
 
 !macro NSIS_HOOK_PREUNINSTALL
-  ; Stop the bundled runtime before Tauri's own running-app check and file
-  ; removal. A lingering process must not block uninstall; POSTUNINSTALL
-  ; reclaims what it can.
+  ; Tauri prompts after PREUNINSTALL. A cancelled uninstall must leave the
+  ; running desktop connected to its backend.
+  !insertmacro PI_N_CONFIRM_APP_CLOSED
   !insertmacro PI_N_STOP_BUNDLED_RUNTIME "0"
   ClearErrors
 !macroend

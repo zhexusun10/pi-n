@@ -30,7 +30,7 @@ import { TranscriptItem } from "../types";
 import { codeModeActivity, hasCallIssue } from "../services/codeModeGroups";
 import { formatToolDuration } from "../utils/toolTiming";
 import { copyTextToClipboard } from "../services/externalLink";
-import { toolOutputForCopy, toolResultTruncated, truncateToolText } from "../services/toolOutput";
+import { toolResultTruncated, truncateToolText } from "../services/toolOutput";
 import { isExecutingBackgroundBash } from "../services/transcriptSettle";
 import { syncOverscrollContainment } from "../services/transcriptScroll";
 import { observeElementResize } from "../services/sharedResizeObserver";
@@ -377,8 +377,8 @@ export const ToolCallCard: React.FC<ToolCallCardProps> = React.memo(
 
     const handleCopy = (e: React.MouseEvent) => {
       e.stopPropagation();
-      const textToCopy = toolOutputForCopy(toolName, resultText) || argsText.text ||
-        truncateToolText(script ?? JSON.stringify(args, null, 2)).text;
+      const textToCopy = item.codeModeOutput ? resultText.slice(...item.codeModeOutput)
+        : resultText || argsText.text || truncateToolText(script ?? JSON.stringify(args, null, 2)).text;
       if (!textToCopy) return;
       void copyTextToClipboard(textToCopy).then((ok) => {
         if (!ok || !mountedRef.current) return;
@@ -495,6 +495,8 @@ export const ToolCallCard: React.FC<ToolCallCardProps> = React.memo(
               <button
                 type="button"
                 className="tool-copy-btn"
+                disabled={toolName === "codemode" && (item.resultOmitted ||
+                  !!item.codeModeOutput && item.codeModeOutput[0] === item.codeModeOutput[1])}
                 onClick={handleCopy}
                 aria-label={t("复制调用参数与结果")}
               >

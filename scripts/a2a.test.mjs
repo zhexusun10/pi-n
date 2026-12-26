@@ -196,6 +196,11 @@ test('A2A client rejects empty, interrupted and mismatched SSE but accepts messa
   await assert.rejects(run(update('TASK_STATE_COMPLETED')), /first event/i);
   await run(working, update('TASK_STATE_INPUT_REQUIRED'));
   await run({ message: { ...message, role: 'ROLE_AGENT' } });
+  const follow = () => call('send', { text: 'again', contextId: 'c' }, { onEvent() {} });
+  frames = [{ message: { ...message, role: 'ROLE_AGENT', contextId: 'other' } }];
+  await assert.rejects(follow(), /context mismatch/);
+  frames[0].message.contextId = 'c';
+  await follow();
 });
 
 test('Closing an A2A send stream does not cancel its task or leave empty artifact parts', async t => {
@@ -353,6 +358,32 @@ test('A2A Direct prioritizes only available core tools on each refresh', () => {
   assert.deepEqual(catalog.names, ['read', 'write', 'a2a', 'search']);
 });
 
+test('A2A Direct declares the standalone tool without Code Mode or MCP and advertises only reachable tools', { timeout: 45000 }, async t => {
+  const f = await fixture();
+  writeFileSync(join(f.agent, 'extensions.json'), JSON.stringify({ codeMode: 'auto', overrides: {} }));
+  writeFileSync(join(f.agent, 'settings.json'), JSON.stringify({ extensions: ['-builtin:codemode', '-builtin:mcp'] }));
+  writeFileSync(join(f.agent, 'a2a.json'), JSON.stringify({ agents: { review: { url: 'https://example.invalid' } } }));
+  mkdirSync(join(f.agent, 'extensions'), { recursive: true });
+  writeFileSync(join(f.agent, 'extensions', 'deferred.ts'), `
+    export default function(pi) {
+      pi.registerTool({ name: 'deferred_only', exposure: 'deferred', label: 'Deferred', description: 'Needs search',
+        parameters: { type: 'object', properties: {} }, async execute() { throw new Error('not called'); } });
+    }
+  `);
+  const call = await launch(t, f);
+  const checkCard = async () => {
+    const { description } = await call('card');
+    assert.match(description, /\ba2a\b/);
+    assert.doesNotMatch(description, /\b(codemode|tool_search|deferred_only)\b/);
+  };
+  await checkCard();
+  assert.equal((await call('send', { text: 'hello' })).task.status.state, 'TASK_STATE_COMPLETED');
+  const names = f.requests[0].tools.map(tool => tool.function.name);
+  assert.ok(names.includes('a2a'));
+  assert.ok(!names.some(name => ['codemode', 'tool_search', 'deferred_only'].includes(name)));
+  await checkCard();
+});
+
 test('A2A Direct advertises the live tool set without inference and executes workspace tools by default', { timeout: 60000 }, async t => {
   const f = await fixture();
   mkdirSync(join(f.agent, 'extensions'), { recursive: true });
@@ -443,6 +474,44 @@ test('A2A Direct launches without ACP, continues context, subscribes and cancels
 });
 
 const binary = process.platform === 'win32' ? 'pi-n.exe' : 'pi-n';
+test('A2A Compile retries write-back only for a single explicit part in the failed context', {
+  timeout: 120000, skip: !['debug', 'release'].some(dir => existsSync(join('backend/target', dir, binary))),
+}, async t => {
+  const f = await fixture();
+  const git = (...args) => execFileSync('git', ['-c', 'user.name=Test', '-c', 'user.email=a2a@localhost', ...args],
+    { cwd: f.project, env: f.env, stdio: 'pipe' });
+  git('init', '-q', '-b', 'main');
+  git('commit', '--allow-empty', '-qm', 'initial');
+  const call = await launch(t, f, '--mode', 'compile');
+  const send = async (text, contextId) => (await call('send', { text, contextId })).task;
+  const retry = '/retry-publication';
+  const delivered = join(f.project, 'compiled.txt');
+  f.onNodeStart = () => git('switch', '-qc', 'other');
+  const failed = await send('compile-proof private-proof');
+  const { contextId } = failed;
+  assert.equal(failed.status.state, 'TASK_STATE_FAILED');
+  assert.match(failed.status.message.parts[0].text, /write-back failed.*\/retry-publication.*contextId/i);
+  assert.doesNotMatch(JSON.stringify(failed), /refs\/heads|Source branch|NODE_ACTION|private node/);
+  git('switch', '-q', 'main');
+  const calls = f.requests.length;
+  const { origin } = new URL((await call('card')).supportedInterfaces[0].url);
+  const multipart = await rpc(origin, 'SendMessage', {
+    message: { ...message, contextId, parts: [{ text: retry }, { text: ' ' }] },
+  });
+  assert.equal(multipart.result.task.status.state, 'TASK_STATE_FAILED');
+  assert.equal((await send(retry, 'unrelated')).status.state, 'TASK_STATE_FAILED');
+  assert.equal((await send('follow-up', contextId)).status.state, 'TASK_STATE_FAILED');
+  assert.equal(f.requests.length, calls);
+  assert.ok(!existsSync(delivered));
+  const resumed = await send(retry, contextId);
+  assert.equal(resumed.status.state, 'TASK_STATE_COMPLETED', JSON.stringify(resumed));
+  assert.match(answer(resumed), /Planner:reviewed/);
+  assert.match(readFileSync(delivered, 'utf8'), /compiled|Executed/);
+  assert.equal(f.requests.length, calls + 1, 'only review runs again');
+  assert.equal((await send(retry, contextId)).status.state, 'TASK_STATE_FAILED');
+  assert.equal((await send('follow-up', contextId)).status.state, 'TASK_STATE_COMPLETED');
+});
+
 test('A2A Compile runs the native graph and only publishes Planner text', {
   timeout: 120000, skip: !['debug', 'release'].some(dir => existsSync(join('backend/target', dir, binary))),
 }, async t => {

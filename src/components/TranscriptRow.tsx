@@ -49,7 +49,7 @@ export const TranscriptRow = memo(function TranscriptRow({ item, streamingText =
   onChildResize?: (expanded: boolean, card?: HTMLElement) => void;
   onChildExpandedChange?: (child: TranscriptItem, expanded: boolean, card?: HTMLElement) => void;
   editing: boolean; draft: string; onDraftChange: (text: string) => void;
-  onStartEdit: (id: string, text: string) => void; onCancelEdit: () => void;
+  onStartEdit: (id: string) => void; onCancelEdit: () => void;
   onEditUser?: EditTranscriptUser;
   steerAttachments?: { text?: string; images?: ImageAttachment[]; files?: FileAttachment[] };
 }) {
@@ -81,7 +81,7 @@ export const TranscriptRow = memo(function TranscriptRow({ item, streamingText =
     className="chat-message-row user planner-user-turn"><EditableUserBubble text={displayedText} timestamp={item.timestamp}
     images={resolvedImages} files={item.files ?? steerAttachments?.files}
     editing={editing} draft={draft} onDraftChange={onDraftChange} disabled={editLocked}
-    onEdit={onEditUser ? () => onStartEdit(item.id, displayedText) : undefined}
+    onEdit={onEditUser ? () => onStartEdit(item.id) : undefined}
     onCancel={onCancelEdit} onSend={onEditUser ? (text, editedImages) => {
       return Promise.resolve(onEditUser(item.content || "", text, { ...item, images: resolvedImages }, editedImages)).then(accepted => {
         if (accepted !== false) onCancelEdit();

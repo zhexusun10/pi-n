@@ -2541,13 +2541,19 @@ fn multi_batch_published_run_file_diff_resolves_earlier_publication_and_direct_b
     fs::write(repo.join("src/prep.rs"), "pub fn prep_v0() {}\n").unwrap();
     fs::write(repo.join("src/batch1.rs"), "pub fn b1_v0() {}\n").unwrap();
     fs::write(repo.join("src/batch2.rs"), "pub fn b2_v0() {}\n").unwrap();
+    fs::write(repo.join("shared.txt"), "before").unwrap();
 
     // Batch 1 (shared-source): `prep` modifies `src/prep.rs`.
     fs::write(repo.join("src/prep.rs"), "pub fn prep_v1() {}\n").unwrap();
     // Batch 2 (private publication 1): `s1 -> pub1` modifies `src/batch1.rs`.
     let s1 = crate::workspace::snapshot_repository(&repo).unwrap();
     fs::write(repo.join("src/batch1.rs"), "pub fn b1_v1() {}\n").unwrap();
+    fs::write(repo.join("shared.txt"), "first batch").unwrap();
     let pub1 = crate::workspace::snapshot_repository(&repo).unwrap();
+    // A Planner rewrite between publications is already in the next base.
+    for path in ["shared.txt", "src/batch2.rs"] {
+        fs::write(repo.join(path), "planner rewrite").unwrap();
+    }
     // Batch 3 (private publication 2): `s2 -> pub2` modifies `src/batch2.rs`.
     let s2 = crate::workspace::snapshot_repository(&repo).unwrap();
     fs::write(repo.join("src/batch2.rs"), "pub fn b2_v1() {}\n").unwrap();
@@ -2653,6 +2659,21 @@ fn multi_batch_published_run_file_diff_resolves_earlier_publication_and_direct_b
         .emit(EventKind::PublicationCompleted { head: pub1 })
         .unwrap();
 
+    let id = Uuid::new_v4().to_string();
+    let directory = temp.path().join("planning").join(&id);
+    fs::create_dir_all(&directory).unwrap();
+    let mut log = String::new();
+    for path in ["shared.txt", "src/batch2.rs"] {
+        log.push_str(&format!("{}\n{}\n",
+            serde_json::json!({"type":"tool_execution_start","toolCallId":path,"toolName":"write",
+                "args":{"path":path,"content":"planner rewrite"}}),
+            serde_json::json!({"type":"tool_execution_end","toolCallId":path,"toolName":"write","isError":false})));
+    }
+    fs::write(directory.join("planner.jsonl"), log).unwrap();
+    runtime.emit(EventKind::PlannerTurnAborted {
+        planning: PlanningSummary { planning_id: id, ..Default::default() },
+    }).unwrap();
+
     // Private Batch 3 publication (`s2..pub2`).
     runtime
         .emit(EventKind::SourceSnapshotted { head: s2 })
@@ -2675,9 +2696,18 @@ fn multi_batch_published_run_file_diff_resolves_earlier_publication_and_direct_b
         extension: PathBuf::new(),
     });
 
+    // The second publication leaves shared.txt alone, but supersedes the
+    // same Planner turn's other rewrite. Neither diff may use live contents.
+    fs::write(repo.join("shared.txt"), "later manual edit").unwrap();
+    let shared = get_file_diff(
+        &serde_json::json!({"runId": run, "path": "shared.txt", "nodes": ["b1", "planner"]}),
+        &service,
+    ).unwrap();
+    assert_eq!(shared["lines"].as_array().unwrap().last().unwrap()["text"], "planner rewrite");
+
     // Latest publication diff (`s2..pub2`).
     let diff_b2 = get_file_diff(
-        &serde_json::json!({"runId": run, "path": "src/batch2.rs", "nodes": ["b2"]}),
+        &serde_json::json!({"runId": run, "path": "src/batch2.rs", "nodes": ["b2", "planner"]}),
         &service,
     )
     .unwrap();

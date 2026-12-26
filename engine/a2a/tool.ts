@@ -1,10 +1,11 @@
 import { extensionLoaderModules, type ExtensionAPI } from '../pi-compat.ts';
 import { markWorkspaceTool } from '../tool-outcome.ts';
 
-export function a2aExtension(directory: string) {
+export function a2aExtension(directory: string, bindDelegation: (pi: ExtensionAPI) => void) {
   return {
     name: 'pi-n-a2a',
     async factory(pi: ExtensionAPI) {
+      bindDelegation(pi);
       const [, { VIRTUAL_MODULES }] = await extensionLoaderModules();
       const { Type } = VIRTUAL_MODULES.typebox as typeof import('typebox');
       const optionalText = Type.Optional(Type.String({ minLength: 1 }));

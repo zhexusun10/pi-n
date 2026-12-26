@@ -8,7 +8,7 @@ import { AgentSession, parseSessionEntries, SessionManager as SdkSessionManager,
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { join, relative, isAbsolute } from 'node:path';
 import { Agent } from '../pi/packages/agent/src/index.ts';
-import { InMemoryCredentialStore } from '../pi/packages/ai/src/index.ts';
+import { contentText, InMemoryCredentialStore } from '../pi/packages/ai/src/index.ts';
 import { withBackgroundCodemode } from '../engine/codemode-background.ts';
 import type { ScriptResult } from '../engine/job-events.ts';
 import { ForegroundJobs } from '../engine/foreground-jobs.ts';
@@ -1864,6 +1864,13 @@ function savedJobResult(manager: HostSessionManager, jobId: string) {
   return entries[0];
 }
 
+function codeModeCopyText(result: { content: Parameters<typeof contentText>[0]; details?: unknown }) {
+  const text = contentText(result.content);
+  const { piNOutputStart: start, piNOutputEnd: end = text.length } = result.details as { piNOutputStart: number; piNOutputEnd?: number };
+  assert.ok(Number.isSafeInteger(start) && Number.isSafeInteger(end) && 0 <= start && start <= end && end <= text.length);
+  return text.slice(start, end);
+}
+
 for (const caller of ['direct', 'delegate', 'nested']) test(`explicit background codemode filters the actual result once before logging or delivery (${caller})`, { timeout: 15000 }, async t => {
   const { createHarness, getMessageText, getToolResult } = await import('./fixtures/pi-session.ts');
   const { fauxAssistantMessage, fauxToolCall } = await import('../pi/packages/ai/src/index.ts');
@@ -1883,7 +1890,8 @@ for (const caller of ['direct', 'delegate', 'nested']) test(`explicit background
         pi.on('tool_result', event => {
           if (event.toolName !== 'codemode') return;
           seen.push(getMessageText(event));
-          return { content: [{ type: 'text', text: 'safe <&>' }], isError: true, details: { calls: [], filtered: true } };
+          return { content: [{ type: 'text', text: 'safe <&>' }], isError: true,
+            details: { calls: [], filtered: true, piNOutputStart: 4, piNOutputEnd: 5 } };
         });
       },
     ],
@@ -1945,6 +1953,7 @@ for (const caller of ['direct', 'delegate', 'nested']) test(`explicit background
   assert.deepEqual(piNJobResult.result.details.calls, []);
   assert.equal(piNJobResult.isError, true);
   assert.match(getMessageText(piNJobResult.result), /safe <&>/);
+  assert.equal(codeModeCopyText(piNJobResult.result), 'safe <&>');
 
   // Keep the launch window open so the same provider ID now finishes inline.
   harness.setResponses([request(), fauxAssistantMessage('done')]);
@@ -1952,6 +1961,7 @@ for (const caller of ['direct', 'delegate', 'nested']) test(`explicit background
   try { await session.prompt('repeat', { source: 'rpc' }); }
   finally { t.mock.timers.reset(); }
   assert.equal(getMessageText(getToolResult(harness, 'codemode')), 'safe <&>');
+  assert.equal(codeModeCopyText(getToolResult(harness, 'codemode')), 'safe <&>');
   assert.equal(seen.length, 2);
   assert.match(seen[1], /private-output/);
 });
@@ -1993,7 +2003,7 @@ for (const launch of ['explicit', 'steer', 'steer past the call limit']) test(`$
   await session.bindExtensions({ mode: 'rpc' });
   session.sendCustomMessage = async () => { delivered.resolve(); };
   const code = (launch === 'explicit' ? '// @options: {"background":true}\n' : '') +
-    `for (let i = 0; i < ${padding + 3}; i++) await tools.metered({});`;
+    `for (let i = 0; i < ${padding + 3}; i++) await tools.metered({}); return '结果 🟢 <&>';`;
   harness.setResponses([
     fauxAssistantMessage([fauxToolCall('codemode', { code })], { stopReason: 'toolUse' }), fauxAssistantMessage('waiting'),
   ]);
@@ -2012,6 +2022,8 @@ for (const launch of ['explicit', 'steer', 'steer past the call limit']) test(`$
   if (log) t.after(() => rmSync(log, { force: true }));
   assert.ok(log);
   await delivered.promise;
+  const terminal = savedJobResult(harness.sessionManager, (receipt.details as { jobId: string }).jobId);
+  assert.equal(codeModeCopyText(terminal.result), '结果 🟢 <&>');
   const late = session.sessionManager.getBranch().flatMap(entry =>
     entry.type === 'usage' && entry.kind === 'codemode' ? [entry.usage.totalTokens] : []);
   assert.deepEqual(late, [2, 3]);
@@ -2666,12 +2678,15 @@ for (const launch of ['explicit', 'steer']) test(`background codemode adopts Pi'
   await ready.promise;
   if (launch === 'steer') await h.session.steer('move on', undefined, { source: 'rpc' });
   await turn;
-  const { fullOutputPath } = getToolResult(h, 'codemode').details as { fullOutputPath: string };
+  const { jobId, fullOutputPath } = getToolResult(h, 'codemode').details as { jobId: string; fullOutputPath: string };
   t.after(() => rmSync(fullOutputPath, { force: true }));
   release.resolve();
   const message = await delivered.promise;
   assert.equal(message.split('Full output: ').length - 1, 1);
   assert.ok(message.includes(fullOutputPath));
+  const copy = codeModeCopyText(savedJobResult(h.sessionManager, jobId).result);
+  assert.match(copy, /Warning: truncated output/);
+  assert.doesNotMatch(copy, /Script completed|Wall time|Full output:/);
   assert.equal(readFileSync(fullOutputPath, 'utf8'), 'a'.repeat(3000) + 'MIDDLE' + 'b'.repeat(3000));
 });
 
@@ -3027,6 +3042,7 @@ for (const phase of ['streaming', 'preflight']) test(`RPC steer during ${phase} 
       const terminal = savedJobResult(harness.sessionManager, (getToolResult(harness, name).details as any).jobId);
       assert.match(getMessageText(terminal.result), /safe <&>/);
       if (name === 'bash') assert.equal(terminal.result.details.exitCode, 7);
+      else assert.equal(codeModeCopyText(terminal.result), 'safe <&>');
       assert.equal(seen.length, 1);
       assert.match(seen[0], /private-output/);
       harness.setResponses([request(), fauxAssistantMessage('done')]);
@@ -3149,6 +3165,7 @@ for (const [phase, action] of [
     await turn;
     t.mock.timers.tick(1);
     assert.match(getMessageText(getToolResult(h, 'codemode')), /inline output/);
+    assert.equal(codeModeCopyText(getToolResult(h, 'codemode')), 'inline output');
     assert.deepEqual(getUserTexts(h), action === 'withdraw' ? ['run'] : ['run', 'next']);
     assert.equal(deliveries, 0);
   }

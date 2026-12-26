@@ -337,6 +337,28 @@ test('Pi^n defaults to Keenable public until disabled and prefers configured ded
     assert.equal(existsSync(join(own, 'better-web-search-settings.json')), false);
 
     const path = join(own, 'better-web-search-settings.json');
+    const chooseApi = (provider: string, choice: string, confirm = false) =>
+      commands.get('web-search-api').handler(provider, { ...ctx, hasUI: true, ui: {
+        select: async (_label: string, options: string[]) => options.find(s => s.startsWith(choice)),
+        confirm: async () => confirm,
+        notify() {},
+      } });
+    // The CLI copies all API settings even when the chosen provider is
+    // already automatic. A later private key must still suppress public routing.
+    await chooseApi('exa', 'Automatic');
+    assert.deepEqual(JSON.parse(readFileSync(path, 'utf8')), { version: 1 });
+    process.env.EXA_API_KEY = 'fake-exa-key';
+    const beforeExa = requests.length;
+    assert.notEqual((await run()).isError, true);
+    assert.deepEqual(requests.slice(beforeExa), [{ url: 'https://api.exa.ai/search', apiKey: 'fake-exa-key', auth: null }]);
+    delete process.env.EXA_API_KEY;
+    await chooseApi('keenable', 'Enable');
+    assert.equal(JSON.parse(readFileSync(path, 'utf8')).apis?.keenable, undefined);
+    await chooseApi('keenable', 'Enable', true);
+    await chooseApi('exa', 'Automatic');
+    assert.deepEqual(JSON.parse(readFileSync(path, 'utf8')).apis, { keenable: true });
+    rmSync(path);
+
     const assertNoPublic = async () => {
       const count = requests.length;
       assert.equal(publicConsentInDir(own, undefined), false);
@@ -354,12 +376,10 @@ test('Pi^n defaults to Keenable public until disabled and prefers configured ded
       await assertNoPublic();
     }
     rmSync(path);
-    for (const keyed of [false, true]) {
+    for (const [choice, keyed] of [['Automatic', false], ['Automatic', true], ['Enable', true]] as const) {
       if (keyed) process.env.KEENABLE_API_KEY = 'fake-private-key';
-      await commands.get('web-search-api').handler('keenable', { ...ctx, hasUI: true, ui: {
-        select: async (_label: string, options: string[]) => options.find(s => s.startsWith('Automatic')),
-        notify() {},
-      } });
+      await chooseApi('keenable', choice);
+      await chooseApi('exa', 'Automatic');
       assert.equal(JSON.parse(readFileSync(path, 'utf8')).apis.keenableKeyRequired, true);
       if (keyed) {
         await run();
@@ -480,10 +500,24 @@ test('withPiNSearchPreferences does not leak synthetic keenable:true when unrela
     prefs.writeProviderPreferences({ ...forOtherApi, apis: { ...forOtherApi.apis, deepseek: true } });
     assert.deepEqual(persisted, { version: 1, search: 'keenable', apis: { deepseek: true } });
 
-    // 3. Explicit /web-search-api keenable -> Enable: spreads apis and only keenable:true differs from disk.
+    // 3. A no-op API edit copies the default but must not save it.
+    const unchanged = prefs.readProviderPreferences();
+    prefs.writeProviderPreferences({ ...unchanged, apis: { ...unchanged.apis, deepseek: true } });
+    assert.deepEqual(persisted, { version: 1, search: 'keenable', apis: { deepseek: true } });
+
+    // 4. Confirming public access explicitly clears the key requirement.
     const forExplicitKeenable = prefs.readProviderPreferences();
-    prefs.writeProviderPreferences({ ...forExplicitKeenable, apis: { ...forExplicitKeenable.apis, keenable: true } });
+    const apis = { ...forExplicitKeenable.apis, keenable: true };
+    delete apis.keenableKeyRequired;
+    prefs.writeProviderPreferences({ ...forExplicitKeenable, apis });
     assert.deepEqual(persisted, { version: 1, search: 'keenable', apis: { deepseek: true, keenable: true } });
+
+    // A late save of a copied default must preserve a more recent opt-out.
+    persisted = { version: 1 };
+    const stale = prefs.readProviderPreferences();
+    persisted = { version: 1, apis: { keenable: false } };
+    prefs.writeProviderPreferences({ ...stale, apis: { ...stale.apis, exa: false } });
+    assert.deepEqual(persisted.apis, { keenable: false, exa: false });
   } finally {
     for (const [key, value] of Object.entries(before)) { if (value === undefined) delete process.env[key]; else process.env[key] = value; }
     rmSync(directory, { recursive: true, force: true });

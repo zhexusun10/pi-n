@@ -181,8 +181,8 @@ export function bindDiscoveryLoadout(pi: ExtensionAPI, ctx: ExtensionContext, di
     // Keep A2A out of the ordinary Code Mode declarations and inline catalog.
     // With no discovery route, declare our own tool so it remains usable.
     if (isWorkspaceTool(definition('a2a'))) {
-      if (names.includes('codemode')) names = withTool(names, 'a2a', false);
-      else if (!names.includes('tool_search')) names = withTool(names, 'a2a', true);
+      if (names.includes('codemode') && reaches('codemode')) names = withTool(names, 'a2a', false);
+      else if (!names.includes('tool_search') || !reaches('tool_search')) names = withTool(names, 'a2a', true);
     }
     if (names !== options.selectedTools) options.selectedTools = names;
     const ours = managed();

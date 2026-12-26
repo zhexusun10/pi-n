@@ -236,6 +236,39 @@ test('a steer can arrive while Pi is still opening its native Bash spill', async
   assert.equal(readFileSync(receipt, 'utf8'), 'before after');
 });
 
+test('Code Mode copy follows the visible output through XML tail truncation', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const ready = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
+  const delivery = Promise.withResolvers<CompletedOutput>();
+  const jobs = new ForegroundJobs(() => {}, (_, _message, result) => delivery.resolve(result));
+  t.after(async () => { release.resolve(); await jobs.shutdown(); });
+  const report = 'report\n';
+  const output = '&'.repeat(6000) + '🚀';
+  const launch = jobs.run({
+    policy: 'window', command: 'fixture', toolCallId: 'script', script: { toolCallId: 'script', background: true },
+    async execute() {
+      ready.resolve();
+      await release.promise;
+      return { content: [{ type: 'text' as const, text: report }, { type: 'text' as const, text: output }],
+        details: { piNOutputStart: report.length + 1 } };
+    },
+    receipt(_, _started, path) {
+      if (path) t.after(() => rmSync(path, { force: true }));
+      return { content: [], details: { piNOutputStart: 0 } };
+    },
+    result: () => ({ text: report + '\n' + output }),
+  });
+  await ready.promise;
+  t.mock.timers.tick(500);
+  await launch;
+  release.resolve();
+  const result = await delivery.promise;
+  assert.ok(result.truncated && result.scriptOutput);
+  const copied = result.text.slice(...result.scriptOutput);
+  assert.ok(copied.length > 1000 && copied.length < output.length);
+  assert.ok(output.endsWith(copied));
+});
+
 for (const filtered of [false, true]) test(`Code Mode leaves a spill replaced during review alone (filtered: ${filtered})`, async t => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
   const path = join(tmpdir(), `pi-codemode-${randomBytes(8).toString('hex')}.txt`);

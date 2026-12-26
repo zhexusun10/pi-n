@@ -13,6 +13,7 @@ export interface HydratedCardPatch {
   args?: Record<string, any>;
   argsTruncated?: boolean;
   result?: string;
+  codeModeOutput?: TranscriptItem["codeModeOutput"];
   truncated?: boolean;
   argsOmitted?: boolean;
   resultOmitted?: boolean;
@@ -168,6 +169,7 @@ export function extractHydratedCardPatches(
     const next: HydratedCardPatch = {
       ...patches.get(key),
       result: outcome.text,
+      codeModeOutput: outcome.codeModeOutput,
       truncated: outcome.truncated,
       resultOmitted: false,
     };
@@ -268,7 +270,7 @@ export function applyHydratedCardPatches(
       ...(patch?.thinkingCharCount !== undefined ? { thinkingCharCount: patch.thinkingCharCount } : {}),
       ...(patch?.args !== undefined ? { args: patch.args } : {}),
       ...(patch?.argsTruncated !== undefined ? { argsTruncated: patch.argsTruncated } : {}),
-      ...(patch?.result !== undefined ? { result: patch.result } : {}),
+      ...(patch?.result !== undefined ? { result: patch.result, codeModeOutput: patch.codeModeOutput } : {}),
       ...(patch?.truncated !== undefined ? { truncated: item.truncated || patch.truncated } : {}),
       argsOmitted: argsOmitted || undefined,
       resultOmitted: resultOmitted || undefined,

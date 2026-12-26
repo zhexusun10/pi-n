@@ -36,10 +36,13 @@ export function createRunner({ cwd, mode, model }) {
   const workerDirectory = join(root, 'a2a-runtime');
   const contexts = new Map();
 
-  const run = async ({ contextId, text, signal, emit }) => {
+  const run = async ({ contextId, text, singlePart, signal, emit }) => {
     for (const path of [directory, workerDirectory]) mkdirSync(path, { recursive: true, mode: 0o700 });
     // Context IDs are opaque peer input, never local session IDs or paths.
-    const options = contexts.get(contextId) ?? {
+    const previous = contexts.get(contextId);
+    const retry = mode === 'compile' && singlePart && text.trim() === '/retry-publication';
+    if (retry && !previous) throw new Error('Unknown Compile context');
+    const options = previous ?? {
       id: randomUUID(), cwd, directory, plannerDirectory, workerDirectory, mode,
       trusted: false, mcpServers: [], a2a: 'turn', catalog,
     };
@@ -53,8 +56,10 @@ export function createRunner({ cwd, mode, model }) {
       await session.open();
       if (model) session.configure({ configId: 'model', value: model });
       signal.throwIfAborted();
-      // A remote text part is not a local slash command, skill or shell escape.
-      const result = await session.prompt([{ type: 'text', text: `A2A user message:\n${text}` }], signal);
+      // Only the explicit Compile retry reaches the native state and receipt
+      // checks. All other inputs stay literal, including multipart messages.
+      const prompt = retry ? '/retry-publication' : `A2A user message:\n${text}`;
+      const result = await session.prompt([{ type: 'text', text: prompt }], signal);
       if (result.stopReason !== 'end_turn') throw new Error('Incomplete Piⁿ turn');
     } finally {
       signal.removeEventListener('abort', close);

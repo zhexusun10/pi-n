@@ -6,8 +6,10 @@ import { executionResourcePlan } from '../global-extensions.ts';
 import { controlLine } from '../prepared-host.ts';
 import { createBashTimeoutBridge } from '../bash-timeout.ts';
 import { toolObservation } from '../tool-scope.ts';
+import { isWorkspaceTool } from '../tool-outcome.ts';
+import { toolDefinition } from '../session-owner.ts';
 import { runPiCli, runPiCommandCli } from '../pi-cli-services.ts';
-import { validateMcpServerConfig, writeRawStdout, type ExtensionAPI, type InlineExtension } from '../pi-compat.ts';
+import { validateMcpServerConfig, writeRawStdout, type ExtensionAPI, type ExtensionContext, type InlineExtension } from '../pi-compat.ts';
 
 function literalValues(entries: { name: string; value: string }[]) {
   // Pi's mcp.json syntax can execute !commands or expand ${VAR}. ACP sends literals.
@@ -27,7 +29,7 @@ function clientServer(server: McpServer) {
 
 // Match Pi's declared tools plus tools reached through Code Mode / tool
 // search. Never export schemas, instructions, server addresses or credentials.
-async function publishTools(pi: ExtensionAPI) {
+async function publishTools(pi: ExtensionAPI, ctx: ExtensionContext) {
   // A short turn can finish before indirect MCP tools have registered.
   // Don't make a stuck server hold the catalog or a turn indefinitely.
   const pending = pi.getPendingNamespaces().map(({ ready }) => ready);
@@ -37,8 +39,13 @@ async function publishTools(pi: ExtensionAPI) {
     clearTimeout(deadline);
   }
   const active = new Set(pi.getActiveTools());
-  const names = pi.getAllTools().filter(({ name, exposure }) =>
-    exposure !== 'hidden' && (active.has(name) || exposure === 'codemode' || exposure === 'deferred')
+  const tools = pi.getAllTools();
+  const indirect = tools.some(tool => (tool.name === 'codemode' || tool.name === 'tool_search') &&
+    tool.reachesTools && tool.exposure !== 'hidden' && active.has(tool.name));
+  // The host declares its own A2A tool at request time if neither route exists.
+  const names = tools.filter(({ name, exposure }) =>
+    exposure !== 'hidden' && (active.has(name) || (indirect && (exposure === 'codemode' || exposure === 'deferred')) ||
+      (name === 'a2a' && isWorkspaceTool(toolDefinition(ctx.modelRegistry, name))))
   ).map(tool => tool.name);
   writeRawStdout(`${JSON.stringify({ type: 'pi_n_a2a_tools', names })}\n`);
 }
@@ -56,9 +63,9 @@ export async function runAcpWorker(args: string[]) {
     name: 'pi-n-acp',
     factory(pi) {
       if (a2a === 'catalog') {
-        pi.registerCommand('pi-n-a2a-tools', { handler: () => publishTools(pi) });
+        pi.registerCommand('pi-n-a2a-tools', { handler: (_, ctx) => publishTools(pi, ctx) });
       } else if (a2a === 'turn') {
-        pi.on('agent_settled', ({ aborted }) => aborted ? undefined : publishTools(pi));
+        pi.on('agent_settled', ({ aborted }, ctx) => aborted ? undefined : publishTools(pi, ctx));
       }
       pi.on('session_start', (_event, ctx) => {
         ctx.ui.setStatus('pi-n:acp:policy', 'ready');

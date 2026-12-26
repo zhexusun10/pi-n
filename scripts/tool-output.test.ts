@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { TOOL_OUTPUT_PREVIEW_BYTES, toolOutputForCopy, toolOutputPreview, truncateToolArgs, truncateToolText } from "../src/services/toolOutput.ts";
+import { TOOL_OUTPUT_PREVIEW_BYTES, toolOutputPreview, truncateToolArgs, truncateToolText } from "../src/services/toolOutput.ts";
+import { toolBody } from "../src/services/toolOutcome.ts";
+import { applyHydratedCardPatches, extractHydratedCardPatches } from "../src/services/cardHydration.ts";
 
 const bytes = (text: string) => new TextEncoder().encode(text).byteLength;
 
@@ -40,15 +42,34 @@ test("tool output bounds a joined content array rather than allowing one budget 
   assert.deepEqual(toolOutputPreview(null), { text: "", truncated: false });
 });
 
-test("copy strips only Code Mode's execution header and preserves script output verbatim", () => {
+test("Code Mode copy uses the returned blocks and preserves literal report text", () => {
   const header = "Script completed\nWall time 0.1 seconds\nOutput:\n";
-  const output = "\n  Script completed\n";
-  const preview = toolOutputPreview([{ type: "text", text: header }, { type: "text", text: output }]);
-  assert.equal(toolOutputForCopy("codemode", preview.text), output);
-  assert.equal(toolOutputForCopy("codemode", header), "");
-  assert.equal(toolOutputForCopy("codemode", "Script failed\nWall time 1.2 seconds\nOutput:\nScript error:\noops"), "Script error:\noops");
-  assert.equal(toolOutputForCopy("codemode", "Script completed\nhello"), "Script completed\nhello");
-  assert.equal(toolOutputForCopy("bash", preview.text), preview.text);
+  const output = "\n  " + header + "🚀\nFull output: user text\n";
+  const read = (parts: string[], start?: number, toolName = "codemode") => {
+    const content = parts.map(text => ({ type: "text", text }));
+    const { text, codeModeOutput } = toolBody({ toolName, result: { content, details: { calls: [], piNOutputStart: start } } });
+    return codeModeOutput ? text.slice(...codeModeOutput) : text;
+  };
+  assert.equal(read(["report", output], 7), output);
+  assert.equal(read([header, output]), output, "older block-based result");
+  assert.equal(read([header], header.length), "");
+  assert.equal(read([header], 0), header, "filter replaced the body with literal report text");
+  assert.equal(read(["literal\nOutput:\n"]), "literal\nOutput:\n");
+  assert.equal(read(["Invalid options"]), "Invalid options");
+  assert.equal(read([header, output], header.length + 1, "bash"), header + "\n" + output);
+});
+
+test("background Code Mode hydration retains only the script body for copying", () => {
+  const prefix = "completed\n\nreport\n";
+  const output = "  你好🚀\n";
+  const text = prefix + output + "\n\nFull output: path";
+  const details = { backgroundStatus: "completed", piNOutputStart: prefix.length, piNOutputEnd: prefix.length + output.length };
+  const row = { id: "script", type: "tool_call", toolCallId: "s", toolName: "codemode", resultOmitted: true } as const;
+  const event = { type: "tool_execution_end", toolCallId: "s", result: { content: [{ type: "text", text }], details } };
+  const patches = extractHydratedCardPatches(JSON.stringify(event), [row]);
+  const [hydrated] = applyHydratedCardPatches([row], patches);
+  assert.equal(hydrated.result, text);
+  assert.equal(hydrated.result.slice(...hydrated.codeModeOutput!), output);
 });
 
 test("tool arguments bound each large value while preserving keys, shape and identity", () => {

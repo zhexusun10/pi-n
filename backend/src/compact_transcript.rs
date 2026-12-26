@@ -574,6 +574,11 @@ fn compact_result_details(
         if let Some(counts) = source.and_then(codemode_summary) {
             details.insert("piNCalls".into(), counts);
         }
+        for key in ["piNOutputStart", "piNOutputEnd"] {
+            if let Some(offset) = source.and_then(|d| d[key].as_u64()) {
+                details.insert(key.into(), offset.into());
+            }
+        }
     }
     let mut receipt = false;
     if tool.and_then(Value::as_str) == Some("bash") {
@@ -2478,6 +2483,31 @@ mod tests {
             assert_eq!(event["piNTruncated"], true);
             let explicit = json!({"truncation":{"truncated":false}});
             assert!(!compact_result_details(None, Some(&explicit), &text).1);
+        }
+    }
+
+    #[test]
+    fn codemode_copy_boundaries_survive_background_projection_and_reload() {
+        // JS indices count UTF-16 code units. A non-ASCII output must
+        // retain the same boundaries through all of the Rust projections.
+        let frame = json!({
+            "type":"pi_n_bash_result", "toolName":"codemode", "toolCallId":"script",
+            "jobId":"job", "durationMs":750, "isError":false,
+            "result":{"content":[{"type":"text", "text":"report\n🚀\nlog"}],
+                "details":{"backgroundStatus":"completed", "calls":[],
+                    "truncation":{"truncated":false}, "piNOutputStart":7, "piNOutputEnd":9}}
+        });
+        let event = crate::engine::project_background_end(&frame).unwrap();
+        let raw = format!("{event}\n");
+        for text in [
+            hydrate_raw_slice(&raw, 0),
+            compact_transcript_chunk_with_options(&raw, 0, false, TranscriptProjection::CardShell, true),
+            compact_transcript_chunk(&raw, 0, false),
+        ] {
+            let row: Value = serde_json::from_str(&text).unwrap();
+            let details = &row["result"]["details"];
+            assert_eq!(details["piNOutputStart"], 7);
+            assert_eq!(details["piNOutputEnd"], 9);
         }
     }
 

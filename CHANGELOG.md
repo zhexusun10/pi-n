@@ -15,21 +15,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Desktop packaging tests now use production staging and verify that the private Graph runtime can load A2A. Direct startup tests check that Web Search activates alongside Bash.
 - Double-clicking the sidebar divider to restore its default width now tolerates slight pointer movement. The center grip is also easier to hit.
-- A2A respects Agent Card interface order without forwarding credentials to another origin, preserves empty task pages, and reports incomplete or mismatched streams. The listener validates both Protobuf and JSON field names before starting a turn.
+- A2A respects Agent Card interface order without forwarding credentials to another origin, preserves empty task pages, and reports incomplete streams and mismatched contexts, including single-message replies. The listener validates both Protobuf and JSON field names before starting a turn. Direct can still call configured agents when both Code Mode and MCP are disabled.
+- A2A Compile reports failed write-back without disclosing local diagnostics. After fixing the cause, send `/retry-publication` as one text part in the same context to deliver saved results and resume review.
+- Hovering over the active workspace refreshes its local branch and commit even while an earlier fetch is pending. A late response cannot replace a newer checkout.
 - Tool and reasoning updates keep the focused card or selected text in view, even inside an expanded activity summary. Appending to a command or its arguments preserves text selected earlier in the block.
 - ACP v2 now finishes tool updates and reports `idle` with `stopReason: "cancelled"` before closing an active turn. Cancelling a queued request withdraws its retries without interrupting other turns. ACP v1 and v2 validate session roots and MCP transports up front and list unique commands, including `/bg` when the timeout plugin is enabled.
-- Copying Code Mode output now omits the script status, wall time and `Output:` header.
-- Web Search honors Keenable opt-outs in UTF-8 BOM settings and keeps public access off when preferences cannot be read. Choosing Automatic in `/web-search-api keenable` requires a key, even after a key is removed.
+- Copying Code Mode results uses the returned text for foreground and background scripts. Status, timing and background log links stay on the card. Text printed by the script is preserved even when it resembles a status report.
+- Web Search honors Keenable opt-outs in UTF-8 BOM settings and keeps public access off when preferences cannot be read. Choosing Automatic in `/web-search-api keenable` requires a key, even after a key is removed. Changing another provider no longer saves the public default as explicit consent.
 - Compile refreshes source snapshots for new private nodes after an aborted Planner revision, without resetting retained retries. Workspace-only Planner edits also preserve the task in local previews.
 - Graph IR saves check the draft version from when the editor opened, so a stale editor cannot overwrite another client's changes.
 - Compile now checks the displayed plan for both Approve and Reject. Planner previews remove redundant dependencies even when only node tasks change.
 - A delayed Continue or write-back retry can no longer act on a newer failure. If another client finishes a paused task, the old Continue won't retry an unrelated failed branch. Node retries wait for upstream results to settle, including through completed intermediate nodes.
 - Sending a message or editing a turn respects a later Pause even if the pause arrives during an attachment upload or image conversion. A Direct Hook also keeps its delivered message without undoing a newer Pause.
-- Run file changes and transcript diffs retain earlier Planner writes across follow-ups, review and reload, respecting branch cuts and the recorded order of Planner, node and Merger writes.
+- Run file changes and transcript diffs retain earlier Planner writes across follow-ups, review and reload, respecting branch cuts and the recorded order of Planner, node and Merger writes. A later batch that changes other files no longer hides a Planner rewrite between write-backs.
 - ACP Compile reports write-back failures with their cause. After fixing the cause, send `/retry-publication` as a single text block in the same thread to retry the saved delivery and resume scheduling and review. Attachments cannot trigger a retry.
 - A delayed Direct startup Stop no longer interrupts a later turn or a resumed launch. Failed approvals stay manual for that draft even across conversation switches.
 - A rejected first send restores Home text and attachments in the original project, including storage failures before admission and returns to Home with a separate unbound draft. Drafts typed before selecting a project stay with their files even when storage is full. Uncertain delivery warns without overwriting newer typing or offering an accidental resend.
-- Edits preserve Markdown, literal `[@...]` text and inline managed attachments. Direct opening versions retain verified local timestamps and file details while using durable execution identities, even for identical prompts.
+- Edits preserve Markdown, literal `[@...]` text and inline managed attachments. Editing a reloaded steer message keeps each attachment once. Direct opening versions retain verified local timestamps and file details while using durable execution identities, even for identical prompts.
 - Direct file diffs follow execution order even when the system clock moves backwards.
 
 ### Changed

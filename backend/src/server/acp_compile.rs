@@ -126,16 +126,29 @@ fn watch_cancellation(service: &Arc<Service>) -> Arc<AtomicBool> {
 
 const RETRY_PUBLICATION: &str = "/retry-publication";
 
-fn publication_error(state: &Snapshot) -> String {
+enum CompileError {
+    PublicationFailed(String),
+    Other(String),
+}
+
+impl<T: Into<String>> From<T> for CompileError {
+    fn from(error: T) -> Self {
+        Self::Other(error.into())
+    }
+}
+
+fn publication_error(state: &Snapshot) -> CompileError {
     let reason = state
         .publication
         .as_ref()
         .and_then(|publication| publication.error.as_deref())
         .unwrap_or("Write-back failed");
-    format!("Piⁿ Compile publication_failed: {reason}. Resolve the cause and send {RETRY_PUBLICATION} in this thread.")
+    CompileError::PublicationFailed(format!(
+        "Piⁿ Compile publication_failed: {reason}. Resolve the cause and send {RETRY_PUBLICATION} in this thread."
+    ))
 }
 
-fn execute() -> Result<(), String> {
+fn execute() -> Result<(), CompileError> {
     let mut line = String::new();
     std::io::stdin()
         .read_line(&mut line)
@@ -254,7 +267,11 @@ fn execute() -> Result<(), String> {
 }
 
 // Both entry points wait for execution, delivery and review on this Run.
-fn finish_run(service: &Arc<Service>, owner: &str, cancelled: &AtomicBool) -> Result<(), String> {
+fn finish_run(
+    service: &Arc<Service>,
+    owner: &str,
+    cancelled: &AtomicBool,
+) -> Result<(), CompileError> {
     wait_for_run(service, owner, cancelled)?;
     if let Err(error) = retry_cleanup_tasks_with_gc(service, false) {
         eprintln!("ACP Compile cleanup deferred: {error}");
@@ -264,7 +281,11 @@ fn finish_run(service: &Arc<Service>, owner: &str, cancelled: &AtomicBool) -> Re
 
 // 'Planner finished' is not 'Run finished'. The driver owns execution,
 // publication, and any number of subsequent review / rework cycles.
-fn wait_for_run(service: &Service, owner: &str, cancelled: &AtomicBool) -> Result<(), String> {
+fn wait_for_run(
+    service: &Service,
+    owner: &str,
+    cancelled: &AtomicBool,
+) -> Result<(), CompileError> {
     loop {
         let runtime = service.runtime.lock().map_err(|e| e.to_string())?;
         if !service.driving.load(Ordering::Acquire) && !service.planning.load(Ordering::Acquire) {
@@ -280,14 +301,12 @@ fn wait_for_run(service: &Service, owner: &str, cancelled: &AtomicBool) -> Resul
                     return Err(plan
                         .error
                         .clone()
-                        .unwrap_or_else(|| "Piⁿ Planner review failed".into()));
+                        .unwrap_or_else(|| "Piⁿ Planner review failed".into())
+                        .into());
                 }
             }
             if !final_state.graph.nodes.is_empty() && final_state.phase != "completed" {
-                return Err(format!(
-                    "Piⁿ Compile stopped in phase: {}",
-                    final_state.phase
-                ));
+                return Err(format!("Piⁿ Compile stopped in phase: {}", final_state.phase).into());
             }
             return Ok(());
         }
@@ -307,6 +326,9 @@ pub fn run_acp_compile() {
     crate::provider_auth::shutdown();
     send(match result {
         Ok(()) => json!({"type":"complete"}),
-        Err(error) => json!({"type":"error", "error":error}),
+        Err(CompileError::PublicationFailed(error)) => {
+            json!({"type":"error", "code":"publication_failed", "error":error})
+        }
+        Err(CompileError::Other(error)) => json!({"type":"error", "error":error}),
     });
 }

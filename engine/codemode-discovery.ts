@@ -254,5 +254,11 @@ export function discoveryExtensions(preference: CodeMode, directory: string, glo
     // Run after Pi's asynchronous MCP handler and before later extensions.
     pi.on('before_agent_start', event => listing.capture(event.systemPromptOptions));
   };
-  return { codemode, mcp };
+  // A2A needs the same request-time declaration pass even if Pi excluded
+  // both built-ins. All three extensions share one binding per session.
+  function bindDelegation(pi: ExtensionAPI) {
+    pi.on('session_start', (_, ctx) => { bind(pi, ctx); });
+    pi.on('session_shutdown', release);
+  }
+  return { codemode, mcp, bindDelegation };
 }

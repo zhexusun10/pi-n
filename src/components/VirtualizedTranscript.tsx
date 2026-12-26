@@ -1199,7 +1199,8 @@ export const VirtualizedTranscript: React.FC<VirtualizedTranscriptProps> = React
     return { visibleItems: items.slice(range.start, range.end), ...range };
   }, [items, offsets, isVirtual, targetScrollTop, containerHeight, totalCount, sharedViewport]);
 
-  const startEdit = useCallback((id: string, text: string) => { setEditingUser(id); setUserDraft(text); }, []);
+  // EditableUserBubble already supplied the editable body via onDraftChange.
+  // The original transcript text still owns the attachment paths for dispatch.
   const cancelEdit = useCallback(() => setEditingUser(null), []);
   const renderRow = useCallback((item: TranscriptItem, _index?: number, allowTransition = true) => <TranscriptRow item={item}
     streamingText={item.id === streamingTextId} revealInitial={item.id === revealInitialId}
@@ -1207,9 +1208,9 @@ export const VirtualizedTranscript: React.FC<VirtualizedTranscriptProps> = React
     showNotices={effectiveShowNotices} getChildExpanded={getChildExpanded} onExpandedChange={handleExpandedChange} onChildResize={onUserResize}
     onChildExpandedChange={handleChildExpandedChange}
     editing={editingUser === item.id} draft={editingUser === item.id ? userDraft : ""}
-    onDraftChange={setUserDraft} onStartEdit={startEdit} onCancelEdit={cancelEdit} onEditUser={onEditUser}
+    onDraftChange={setUserDraft} onStartEdit={setEditingUser} onCancelEdit={cancelEdit} onEditUser={onEditUser}
     steerAttachments={steerRowAttachments.get(item)} />,
-    [streamingTextId, revealInitialId, cardsTransition, animateNotices, effectiveShowNotices, getChildExpanded, handleExpandedChange, handleChildExpandedChange, onUserResize, editingUser, userDraft, startEdit, cancelEdit, onEditUser, steerRowAttachments]);
+    [streamingTextId, revealInitialId, cardsTransition, animateNotices, effectiveShowNotices, getChildExpanded, handleExpandedChange, handleChildExpandedChange, onUserResize, editingUser, userDraft, cancelEdit, onEditUser, steerRowAttachments]);
 
   const isEmptyTranscript = settled && items.length === 0 && !awaitingOutput;
   // A virtual window or a partial history page can hide earlier cards.

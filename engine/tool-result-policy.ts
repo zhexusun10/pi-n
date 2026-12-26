@@ -76,6 +76,15 @@ type MessageEnd = Runner['emitMessageEnd'];
 type ToolMessage = Extract<Parameters<MessageEnd>[0]['message'], { role: 'toolResult' }>;
 const editedBodies = new WeakSet<object>();
 
+// Pi returns one report block followed by the script's actual output blocks.
+// Record the boundary in the reviewed text, without copying the body into
+// details. A filter that replaces the report owns the entire new body.
+function scriptOutputStart(content: Result['content'], report: string) {
+  const first = content[0];
+  return first?.type === 'text' && first.text === report
+    ? report.length + Number(content.some((part, i) => i > 0 && part.type === 'text')) : 0;
+}
+
 // Pi allows message_end to replace details, not just add keys. Restore only
 // the facts already published by this tool, including their absence.
 function editedDetails(message: ToolMessage, replacement: ToolMessage, custom: boolean): ToolMessage['details'] {
@@ -120,8 +129,13 @@ export async function editToolMessage(message: ToolMessage | JobNotice, edit: Me
   }
   const changed = !isDeepStrictEqual(content, message.content);
   if (message.role === 'toolResult' && replacement.role === 'toolResult') {
-    const details = editedDetails(message, replacement, custom);
+    let details = editedDetails(message, replacement, custom);
     if (!changed && isDeepStrictEqual(details, message.details)) return;
+    const first = message.content[0];
+    if (changed && message.toolName === 'codemode' && first?.type === 'text' && details &&
+        typeof details === 'object' && 'piNOutputStart' in details && details.piNOutputStart) {
+      details = { ...details, piNOutputStart: scriptOutputStart(content, first.text) };
+    }
     if (changed) editedBodies.add(content);
     return { ...message, content, details };
   }
@@ -223,15 +237,29 @@ export function bindToolResults(session: AgentSession, applies: () => boolean) {
     scope: { parent?: string; binding?: CallBinding; execution?: ExecutionFacts; replacement?: boolean } = {}) => {
     const { toolCall, isError } = context;
     let execution = scope.execution;
+    let report: string | undefined;
     const filtered = await process(toolCall, () => context.result.usage, async () => {
       execution ??= executionFacts(toolCall.name, context.result, isError, {
         forwarded: settledFailures.has(context.result.content), aborted: !!signal?.aborted,
         replacement: scope.replacement ?? replacements.has(toolCall.name),
       });
+      if (toolCall.name === 'codemode' && !execution.replacement) {
+        const { content, details } = context.result;
+        if (content[0]?.type === 'text' && Array.isArray((details as { calls?: unknown })?.calls)) {
+          report = content[0].text;
+        }
+      }
       return snapshotResult(context.result, await after?.(context, signal), nestedUsage);
     }, scope);
     const resolved = resolveResult(toolCall.name, execution ?? { status: 'failed', exitCode: null }, filtered);
     const { result, decision } = resolved;
+    if (report !== undefined && !filtered.failed) {
+      // Only delivery can set an end offset, when it appends the log link.
+      const details = { ...result.details as Record<string, unknown> };
+      delete details.piNOutputEnd;
+      details.piNOutputStart = scriptOutputStart(result.content, report);
+      result.details = details;
+    }
     if (scope.parent !== undefined && result.usage) nestedUsage.add(result.usage);
     if (!scope.binding) {
       // Pi copies content but not the new isError into its result object.

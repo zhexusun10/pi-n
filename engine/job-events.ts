@@ -95,6 +95,7 @@ export function jobResult(id: string, job: Job, end: JobEnd) {
   });
   const details = {
     backgroundStatus,
+    ...(output?.scriptOutput && { piNOutputStart: output.scriptOutput[0], piNOutputEnd: output.scriptOutput[1] }),
     truncation: { truncated: !!(output?.truncated || script?.result?.details?.fullOutputPath) },
     ...(script ? { calls, ...(descendants?.length ? { descendants } : {}) } : {
       bashStatus: execution?.status ?? 'cancelled',

@@ -2,6 +2,7 @@ import { spawn } from 'node:child_process';
 import { existsSync, mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
+import { RequestError } from '@agentclientprotocol/sdk/unstable';
 import { root } from '../../scripts/pi-baseline.mjs';
 import { resolveAgentDir } from '../agent-dir.mjs';
 import { openAcpTranscriptWriter } from '../pi-history-compat.ts';
@@ -76,7 +77,10 @@ export async function runCompile(session, input, turn, trustProject) {
     for await (const line of createInterface({ input: child.stdout, crlfDelay: Infinity })) {
       if (signal.aborted) continue;
       const event = JSON.parse(line);
-      if (event.type === 'error') throw new Error(event.error);
+      if (event.type === 'error') {
+        const data = event.code === 'publication_failed' ? { code: event.code } : undefined;
+        throw RequestError.internalError(data, event.error);
+      }
       if (event.type === 'started') history = await transcript(session, input, turn.userMessageId);
       if (event.type === 'complete') complete = true;
       if (!history || !['message_start', 'message_update', 'message_end'].includes(event.type)) continue;

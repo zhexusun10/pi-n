@@ -56,6 +56,11 @@ pub(crate) fn project_background_end(frame: &Value) -> Option<Value> {
         "codemode" => {
             projected["piNCalls"] =
                 crate::compact_transcript::background_script_summary(details, id)?;
+            for key in ["piNOutputStart", "piNOutputEnd"] {
+                if let Some(offset) = details[key].as_u64() {
+                    projected[key] = offset.into();
+                }
+            }
         }
         "bash" => {
             let bash = details["bashStatus"].as_str()?;

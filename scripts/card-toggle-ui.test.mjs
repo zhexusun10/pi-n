@@ -168,6 +168,31 @@ async function openLiveTool(page, cards, grouped = false) {
   await page.locator(".initial-query-scroll").evaluate(el => { el.scrollTop = el.scrollHeight; });
 }
 
+test("Code Mode copies the returned text without job notices or fallback source code", async () => {
+  const { page, context } = await fixture(840, 1, { settled: false, reducedMotion: true });
+  try {
+    await page.evaluate(() => {
+      Object.defineProperty(navigator, "clipboard", { value: {
+        async writeText(text) { window.copiedScript = text; },
+      } });
+    });
+    const prefix = "completed\n\nScript completed\nWall time 0.6 seconds\nOutput:\n\n";
+    const body = "  🟢\nOutput:\nFull output: literal\n";
+    const result = prefix + body + "\n\nFull output: job.log";
+    await openLiveTool(page, [{
+      id: "script", type: "tool_call", toolName: "codemode", toolCallId: "script", status: "success",
+      args: { code: "return value" }, toolDelivery: "background", result,
+      codeModeOutput: [prefix.length, prefix.length + body.length],
+    }]);
+    const copy = page.locator(".codemode .tool-copy-btn");
+    await copy.click();
+    assert.equal(await page.evaluate(() => window.copiedScript), body);
+    await page.evaluate(() => window.changesAudit.setPlannerItems(items => items.map(item =>
+      item.id === "script" ? { ...item, codeModeOutput: [0, 0] } : item)));
+    await page.locator(".codemode .tool-copy-btn:disabled").waitFor();
+  } finally { await context.close(); }
+});
+
 for (const grouped of [false, true]) {
   test(`live card status updates preserve the reading target in ${grouped ? "an open summary" : "separate rows"}`, async () => {
     const { page, context } = await fixture(840, 1, { settled: false, reducedMotion: grouped });

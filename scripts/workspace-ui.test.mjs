@@ -440,11 +440,12 @@ test("new workspace refreshes Git locally and throttles upstream fetches on swit
   const snapshot = { runId: "", phase: "draft", graph: { nodes: [], edges: [] }, nodes: {}, executions: [], events: [] };
   const context = await browser.newContext({ viewport: { width: 1280, height: 768 }, locale: "en-US", reducedMotion: "reduce" });
   let betaBranch = null;
+  let commit = "1234abcd";
   let localCount = 83;
   const countReads = [];
   const remoteOps = [];
   let fetchGate;
-  const status = branch => branch === null ? null : { branch, commit: "1234abcd",
+  const status = branch => branch === null ? null : { branch, commit,
     upstream: branch.startsWith("tracked") ? `origin/${branch}` : null, ahead: null, behind: null };
   try {
     await context.addInitScript(({ alpha }) => {
@@ -473,8 +474,8 @@ test("new workspace refreshes Git locally and throttles upstream fetches on swit
         case "provider_auth": result = { providers: [], models: [] }; break;
         case "sync_workspace_branch":
           remoteOps.push(body.operation);
-          if (fetchGate) await fetchGate.promise;
           result = { ...status(body.branch), behind: body.branch === "tracked-other" ? 4 : 3 };
+          if (fetchGate) await fetchGate.promise;
           break;
       }
       await route.fulfill({ json: { result } });
@@ -648,6 +649,40 @@ test("new workspace refreshes Git locally and throttles upstream fetches on swit
     await Promise.all([nextBetaStatus(), switchTo("Beta")]);
     await expect(card.locator(".proj-branch-detail")).toHaveCount(0);
     assert.deepEqual(remoteOps, Array(5).fill("fetch"), "opening a previewed workspace reuses its upstream check");
+
+    // A slow remote must not block sampling the checkout again on hover.
+    for (const change of ["commit", "branch"]) {
+      await page.mouse.move(600, 300);
+      const originalBranch = `tracked-slow-${change}`;
+      betaBranch = originalBranch;
+      const slow = Promise.withResolvers();
+      fetchGate = slow;
+      const before = remoteOps.length;
+      try {
+        await hover(card);
+        await expect(divergenceSkeleton).toBeVisible();
+        await expect.poll(() => remoteOps.length).toBe(before + 1);
+        await page.mouse.move(600, 300);
+        if (change === "branch") betaBranch = "tracked-new";
+        else commit = "5678abcd";
+        fetchGate = undefined;
+        await hover(card);
+        await expect(tooltip.locator(".workspace-branch-title strong")).toHaveText(betaBranch);
+        await expect(tooltip).toContainText(commit);
+        if (change === "branch") await expect(tooltip).toContainText("3↓");
+        else await expect(divergenceSkeleton).toBeVisible();
+        assert.deepEqual(remoteOps, Array(before + (change === "branch" ? 2 : 1)).fill("fetch"),
+          "only a new upstream needs a separate fetch");
+        const reply = page.waitForResponse(response => response.url().endsWith("/api/sync_workspace_branch") &&
+          response.request().postDataJSON().branch === originalBranch);
+        slow.resolve();
+        await (await reply).finished();
+        await expect(divergenceSkeleton).toHaveCount(0);
+        await page.clock.runFor(40);
+        await expect(card.locator(".proj-branch-name")).toHaveText(betaBranch);
+        await expect(tooltip).toContainText(commit);
+      } finally { slow.resolve(); }
+    }
   } finally {
     await context.close();
   }

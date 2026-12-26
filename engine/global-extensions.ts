@@ -377,20 +377,20 @@ export async function executionResources(input: string[], defaultDirectory: stri
     if (workspace) extensionFactories.push(composerCommandsExtension);
   }
   if (selection.discoverExtensions) {
+    const discovery = discoveryExtensions(codeMode, directory, globalAgentDir, bridge, simpleTimeoutEnabled,
+      openaiCodeModeOnly(preferences));
     // Only the operator's agent directory may grant remote delegation. Do
     // not consult project files, or load a network client during prewarm.
     if (existsSync(join(directory, 'a2a.json'))) {
       const { hasA2aAgents } = await import('./a2a/settings.mjs');
       if (await hasA2aAgents(directory)) {
         const { a2aExtension } = await import('./a2a/tool.ts');
-        extensionFactories.push(a2aExtension(directory));
+        extensionFactories.push(a2aExtension(directory, discovery.bindDelegation));
       }
     }
     if (getOverride(state, webSearchId) ?? bundledDefault(webSearchId)) {
       extensionFactories.push(prepared?.search ?? webSearchExtension);
     }
-    const discovery = discoveryExtensions(codeMode, directory, globalAgentDir, bridge, simpleTimeoutEnabled,
-      openaiCodeModeOnly(preferences));
     if (selection.builtinCodeMode) {
       // Preserve Pi's built-in opt-out and replacement semantics.
       extensionFactories.push({ name: 'codemode', builtin: true, replaceable: true, factory: discovery.codemode });

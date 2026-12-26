@@ -517,6 +517,8 @@ export interface TranscriptItem {
   toolDelivery?: "inline" | "background";
   /** Source precedence: receipt, execution result, then a message_end edit. */
   toolBodyKind?: "receipt" | "result" | "message";
+  /** UTF-16 slice of result containing the reviewed Code Mode text. */
+  codeModeOutput?: [number, number];
   /** Terminal Code Mode summary. Failed includes cancelled calls. */
   codeModeCalls?: {
     total: number;

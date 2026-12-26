@@ -105,16 +105,18 @@ export class Executor {
     try {
       status('TASK_STATE_WORKING');
       const text = userMessage.parts.map(part => part.content.value).join('\n');
-      await this.run({ contextId, text, signal, emit });
+      await this.run({ contextId, text, singlePart: userMessage.parts.length === 1, signal, emit });
       signal.throwIfAborted();
       if (!bytes) throw new Error('No text result');
       flush(true);
       status('TASK_STATE_COMPLETED');
-    } catch {
+    } catch (error) {
       // Provider exceptions can contain request bodies, keys and local paths.
       if (bytes > 1024 * 1024) status('TASK_STATE_FAILED', 'Piⁿ response exceeds 1 MiB.');
       else if (signal.aborted) status('TASK_STATE_CANCELED');
-      else status('TASK_STATE_FAILED', 'Piⁿ execution failed. Check the local model, worker and runtime configuration.');
+      else if (error?.data?.code === 'publication_failed') {
+        status('TASK_STATE_FAILED', 'Compile write-back failed. After fixing the cause locally, send /retry-publication as a single text part with the same contextId.');
+      } else status('TASK_STATE_FAILED', 'Piⁿ execution failed. Check the local model, worker and runtime configuration.');
     } finally {
       clearTimeout(timer);
       this.active = undefined;

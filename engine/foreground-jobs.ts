@@ -15,6 +15,7 @@ type Launched = (id: string, call: Launch & { progress: JobProgress }, started: 
 // The formatter may choose a body, never an exit code or a verdict.
 type Output = {
   text: string;
+  scriptOutputStart?: number;
   /** Native body without presentation-only file links, before review. */
   reviewText?: string;
   truncated?: boolean;
@@ -23,6 +24,7 @@ type Output = {
 };
 export type CompletedOutput = {
   text: string;
+  scriptOutput?: [number, number];
   fullOutputPath?: string;
   truncated: boolean;
   decision: ToolDecision;
@@ -277,6 +279,9 @@ export class ForegroundJobs {
           const text = resultText(result);
           const changed = decision.processing === 'failed' || text !== original;
           const display: Output = changed ? { text } : bash || call.result(result as T, execution);
+          if (call.script && value) {
+            display.scriptOutputStart = (result.details as { piNOutputStart?: number })?.piNOutputStart;
+          }
 
           let log = reservation?.path;
           try {
@@ -369,7 +374,7 @@ export class ForegroundJobs {
   }
 
   private async prepareDelivery(id: string, signal: AbortSignal, script: boolean, decision: ToolDecision,
-    { text, truncated = false, output = text, label }: Output, log?: string) {
+    { text, truncated = false, output = text, label, scriptOutputStart = 0 }: Output, log?: string) {
     const { verdict: status, execution: { exitCode } } = decision;
     // Output stays data inside the same envelope used for explicit jobs.
     // Keep the tail (including failure status and any full-output path).
@@ -386,6 +391,7 @@ export class ForegroundJobs {
         display = detail + display;
       } else header += detail;
     }
+    const bodyEnd = display.length;
     if (log && script) display += `\n\nFull output: ${log}`;
     let tail = notificationTail(display, header, !script && !!log && truncated);
     let fullOutputPath = log;
@@ -406,8 +412,16 @@ export class ForegroundJobs {
     // foreground preview still fits in the UI.
     const preview = !script && !label && !truncated && Buffer.byteLength(display) <= notificationBytes - Buffer.byteLength(header)
       ? display + (log ? `\n\nFull output: ${log}` : '') : prefix + tail.text;
+    // The notification may keep only a suffix of the reviewed output.
+    // Project its original boundaries into the preview, excluding our notices.
+    let scriptOutput: CompletedOutput['scriptOutput'];
+    if (script) {
+      const shift = preview.length - display.length;
+      const start = Math.max(prefix.length + (tail.truncated ? marker.length : 0), shift + scriptOutputStart);
+      scriptOutput = [start, Math.max(start, shift + bodyEnd)];
+    }
     return () => this.completed(id, `<background-result id="${id}" status="${status}"${code}>\n${prefix}${tail.escaped}\n</background-result>`, {
-      text: preview, fullOutputPath,
+      text: preview, fullOutputPath, scriptOutput,
       decision, truncated: truncated || tail.truncated,
     });
   }

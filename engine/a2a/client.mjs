@@ -42,8 +42,13 @@ async function consumeStream(events, request, onEvent) {
     const event = StreamResponse.toJSON(frame);
     if (message || terminal.has(state)) throw new Error('Unexpected event after A2A stream completion');
     if (!task) {
-      if (event.message && request.action === 'send') message = true;
-      else {
+      if (event.message && request.action === 'send') {
+        if ((request.contextId && event.message.contextId && request.contextId !== event.message.contextId) ||
+            (request.taskId && event.message.taskId && request.taskId !== event.message.taskId)) {
+          throw new Error('A2A stream task or context mismatch');
+        }
+        message = true;
+      } else {
         task = event.task;
         if (!task?.id || !task.contextId) throw new Error('Expected an A2A task as the first event');
         if ((request.taskId && request.taskId !== task.id) || (request.contextId && request.contextId !== task.contextId)) {

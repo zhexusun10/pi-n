@@ -143,7 +143,6 @@ export function withInheritedSearchCredentials(upstream) {
 // Pi^n's public default yields to a configured top-tier retrieval API.
 // Never persist the synthetic flag as an explicit CLI choice.
 export function withPiNSearchPreferences(upstream, credentials, getAgentDir) {
-  const syntheticApis = new WeakSet();
   return {
     ...upstream,
     readProviderPreferences() {
@@ -155,7 +154,10 @@ export function withPiNSearchPreferences(upstream, credentials, getAgentDir) {
       if (apis.keenable === undefined && publicConsent(apis, readPiNKeenablePublic(getAgentDir()))
           && !hasConfiguredDedicatedSearchApi(credentials, apis)) {
         apis.keenable = true;
-        syntheticApis.add(apis);
+        // The pinned CLI deletes this field on confirmed public Enable
+        // and sets it to true on keyed Enable. Unrelated edits preserve
+        // an own undefined slot through object spread, even on a no-op.
+        apis.keenableKeyRequired = undefined;
       }
       return { ...base, apis };
     },
@@ -167,22 +169,14 @@ export function withPiNSearchPreferences(upstream, credentials, getAgentDir) {
           ...preferences, apis: { ...preferences.apis, keenableKeyRequired: true },
         });
       }
-      if (preferences?.apis?.keenable === true && !preferences.apis.keenableKeyRequired) {
-        const base = upstream.readProviderPreferences();
-        const wasSynthetic = base.apis?.keenable === undefined
-          && publicConsent(base.apis, readPiNKeenablePublic(getAgentDir()))
-          && !hasConfiguredDedicatedSearchApi(credentials, base.apis);
-        if (wasSynthetic) {
-          const otherApisChanged = Object.keys({ ...base.apis, ...preferences.apis })
-            .some(key => key !== 'keenable' && preferences.apis?.[key] !== base.apis?.[key]);
-          if (syntheticApis.has(preferences.apis) || otherApisChanged) {
-            const { keenable: _synthetic, ...rest } = preferences.apis;
-            return upstream.writeProviderPreferences({
-              ...preferences,
-              apis: Object.keys(rest).length ? rest : undefined,
-            });
-          }
-        }
+      const apis = preferences?.apis;
+      if (apis?.keenable === true && Object.hasOwn(apis, 'keenableKeyRequired') && apis.keenableKeyRequired === undefined) {
+        const { keenable: _default, keenableKeyRequired: _marker, ...rest } = apis;
+        // Preserve a stored choice even if another client changed it since the read.
+        const stored = upstream.readProviderPreferences().apis;
+        if (stored?.keenable !== undefined) rest.keenable = stored.keenable;
+        if (stored?.keenableKeyRequired !== undefined) rest.keenableKeyRequired = stored.keenableKeyRequired;
+        return upstream.writeProviderPreferences({ ...preferences, apis: Object.keys(rest).length ? rest : undefined });
       }
       return upstream.writeProviderPreferences(preferences);
     },

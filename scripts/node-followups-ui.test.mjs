@@ -252,17 +252,19 @@ for (const [planType, publicationPhase] of [["graph", null], ["serial", null], [
 for (const planType of ["graph", "serial"]) {
   test(`${planType}: Steers clear the composer before acknowledgement and remain editable inline after reload`, { timeout: 45_000 }, async () => {
     const config = { repository: "/a", model: "test/old", thinkingLevel: "medium", maxParallel: 1, maxFeedback: 0, autoApprove: false };
+    const attachment = '@"/data/attachment-inputs/00000000-0000-4000-8000-000000000001/notes file.txt"';
+    const instruction = `Consumed ${attachment} steer`;
     const output = (role, text, piNRequestId) => JSON.stringify({ type: piNRequestId ? "message_start" : "message_end",
       piNRequestId, message: { role, content: [{ type: "text", text }] } }) + "\n";
     const live = { id: "steer-live", node: "task", status: "running", revision: 1, attempt: 1, sessionId: "s", worktree: "/a", before: "", after: null, startedAt: 1, completedAt: null,
-      output: output("assistant", "Original agent response") + output("user", "Consumed steer") + output("assistant", "Earlier steer reply") +
+      output: output("assistant", "Original agent response") + output("user", instruction) + output("assistant", "Earlier steer reply") +
         JSON.stringify({ type: "tool_execution_start", toolCallId: "retained-tool", toolName: "bash", args: { command: "echo retained" } }) + "\n" +
         JSON.stringify({ type: "tool_execution_end", toolCallId: "retained-tool", toolName: "bash", result: { content: [{ type: "text", text: "Retained tool output" }] } }) + "\n" };
     let current = { runId: "edit-steer-run", config, planType, approved: true, paused: false, phase: "running",
       originalGoal: "Original goal", graph: { nodes: [{ id: "task", task: "Original task" }], edges: [] },
       nodes: { task: { status: "running", revision: 1, head: "", instruction: "", error: null, pendingMessages: [] } },
       executions: [live], plan: null, events: [{ type: "started", sequence: 1, timestamp: 1, execution: live, message_sequences: [] },
-        { type: "steered", sequence: 2, timestamp: 2, node: "task", execution_id: live.id, instruction: "Consumed steer" }],
+        { type: "steered", sequence: 2, timestamp: 2, node: "task", execution_id: live.id, instruction }],
       base: "", feedbackCounts: {} };
     const empty = { ...current, runId: "", config: null, approved: false, phase: "draft", originalGoal: "", graph: { nodes: [], edges: [] }, nodes: {}, executions: [] };
     const gate = deferred(), editGate = deferred(), controls = [], edits = [], errors = [];
@@ -332,7 +334,7 @@ for (const planType of ["graph", "serial"]) {
     try {
       await page.goto(ui.origin, { waitUntil: "networkidle" }); await open();
       const composer = page.locator(".pane-bottom-chat textarea");
-      await composer.fill("Consumed steer"); await composer.press("Enter");
+      await composer.fill(instruction); await composer.press("Enter");
       await waitFor(() => controls.length === 1);
       await page.waitForFunction(() => document.querySelector(".pane-bottom-chat textarea")?.value === "");
       assert.equal(current.events.length, 2, "the input clears without waiting for the backend acknowledgement");
@@ -344,7 +346,7 @@ for (const planType of ["graph", "serial"]) {
       gate.resolve();
       await page.waitForFunction(() => !document.querySelector(".pane-bottom-chat textarea")?.disabled);
       const { requestId } = controls[0];
-      current = { ...current, executions: [{ ...live, output: live.output + output("user", "Consumed steer", requestId) + output("assistant", "Steer reply") }],
+      current = { ...current, executions: [{ ...live, output: live.output + output("user", instruction, requestId) + output("assistant", "Steer reply") }],
         events: [...current.events, { type: "node_steer_status", sequence: 5, timestamp: 5, execution_id: live.id, request_id: requestId, status: "consumed" }] };
       const rows = page.locator('[data-execution-id="steer-live"] .chat-message-row.user', { hasText: "Consumed steer" });
       const inline = rows.last();
@@ -356,7 +358,9 @@ for (const planType of ["graph", "serial"]) {
       const copyLeft = await earlierCopyLeft();
       await inline.locator(".chat-message-edit-btn").click();
       const editor = page.locator(".chat-bubble-edit-textarea");
-      await editor.fill("Replacement steer"); await editor.press("Enter");
+      const prefill = await editor.inputValue();
+      assert.equal(prefill, "Consumed steer", "the attachment stays on the badge, outside the editable body");
+      await editor.fill(prefill.replace("Consumed", "Replacement")); await editor.press("Enter");
       await waitFor(() => edits.length === 1);
       await page.getByText("Replacement steer", { exact: true }).waitFor();
       assert.equal(await editor.count(), 0, "show the submitted turn before its branch receipt");
@@ -380,7 +384,8 @@ for (const planType of ["graph", "serial"]) {
       });
       assert.ok(ordered, "earlier turns and the edited instruction precede its replacement response");
       assert.equal(edits.length, 2);
-      assert.deepEqual(edits[1], { runId: current.runId, node: "task", executionId: live.id, oldText: "Consumed steer", instruction: "Replacement steer", userTurnOffset: Buffer.byteLength(live.output), compact: true, detail: "metadata" });
+      assert.deepEqual(edits[1], { runId: current.runId, node: "task", executionId: live.id, oldText: instruction,
+        instruction: `${attachment} Replacement steer`, userTurnOffset: Buffer.byteLength(live.output), compact: true, detail: "metadata" });
       assert.equal(current.originalGoal, "Original goal");
       assert.equal(current.graph.nodes[0].task, "Original task");
       assert.equal(await page.locator(".chat-bubble-edit-textarea").count(), 0);

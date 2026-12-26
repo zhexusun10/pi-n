@@ -32,16 +32,21 @@ struct DiffExecution {
     output_bytes: usize,
 }
 
+struct PublicationSpan {
+    repository: PathBuf,
+    base: String,
+    head: String,
+    sequence: i64,
+}
+
 struct FileDiffContext {
     run_id: String,
     order: WriterOrder,
     base: String,
     repository: PathBuf,
     publication: Option<(PathBuf, String)>,
-    /// Earlier completed publication spans `(repo, base, head)` in chronological
-    /// order for multi-batch adaptive Graph runs, excluding the latest span in
-    /// `publication`.
-    prior_publications: Vec<(PathBuf, String, String)>,
+    /// Earlier completed publications in event order, excluding `publication`.
+    prior_publications: Vec<PublicationSpan>,
     planner: Vec<PlannerLog>,
     executions: Vec<DiffExecution>,
     open_file: OpenFileContext,
@@ -112,11 +117,12 @@ fn build_diff_context(state: &Snapshot, store_root: PathBuf) -> FileDiffContext 
                 }
                 crate::model::EventKind::PublicationCompleted { head } if !head.is_empty() => {
                     if !current_base.is_empty() && !current_repo.as_os_str().is_empty() {
-                        prior_publications.push((
-                            current_repo.clone(),
-                            current_base.clone(),
-                            head.clone(),
-                        ));
+                        prior_publications.push(PublicationSpan {
+                            repository: current_repo.clone(),
+                            base: current_base.clone(),
+                            head: head.clone(),
+                            sequence: event.sequence,
+                        });
                     }
                 }
                 _ => {}
@@ -124,7 +130,7 @@ fn build_diff_context(state: &Snapshot, store_root: PathBuf) -> FileDiffContext 
         }
         if prior_publications
             .last()
-            .is_some_and(|(_, _, head)| head == latest_head)
+            .is_some_and(|span| &span.head == latest_head)
         {
             prior_publications.pop();
         }
@@ -600,30 +606,22 @@ fn resolve_file_diff(
         let active = context.select(None);
         let include_planner = nodes.is_empty() || nodes.iter().any(|node| node == "planner");
 
-        // A Planner follow-up can replace a file after the last immutable
-        // snapshot. A partial edit alone cannot displace that snapshot.
-        if include_planner && !context.planner.is_empty() {
-            let snapshot = if context.publication.is_some() {
-                Some(context.order.publication())
-            } else {
-                active.iter().rev()
-                    .find(|exec| nodes.is_empty() || nodes.contains(&exec.node))
-                    .filter(|exec| !exec.before.is_empty())
-                    .map(|exec| context.order.execution(&exec.id, exec.started_at))
-            };
-            if let Some(position) = snapshot {
-                let repo = context.repository.to_string_lossy();
-                let mut later = TranscriptDiffAccumulator::new(path);
-                for log in context.planner.iter().filter(|log| context.order.planner(log) > position) {
-                    if let Some(jsonl) = log.read(&context.store_root, MAX_TRANSCRIPT_DIFF_LOG_BYTES) {
-                        later.feed_jsonl(&jsonl, log.worktree(&repo), &repo, false);
-                    }
-                }
-                if later.contains_write() {
-                    return Ok(later.finish(MAX_DIFF_LINES_PER_FILE).unwrap_or_default());
+        // Compare against the last snapshot that changed this path. A later
+        // batch may already include a Planner rewrite in its source base.
+        let planner_rewrite_after = |position| {
+            if !include_planner || context.planner.is_empty() {
+                return None;
+            }
+            let repo = context.repository.to_string_lossy();
+            let mut later = TranscriptDiffAccumulator::new(path);
+            for log in context.planner.iter().filter(|log| context.order.planner(log) > position) {
+                if let Some(jsonl) = log.read(&context.store_root, MAX_TRANSCRIPT_DIFF_LOG_BYTES) {
+                    later.feed_jsonl(&jsonl, log.worktree(&repo), &repo, false);
                 }
             }
-        }
+            // A partial edit alone cannot displace the immutable snapshot.
+            later.contains_write().then(|| later.finish(MAX_DIFF_LINES_PER_FILE).unwrap_or_default())
+        };
 
         // Published runs compare the authoritative base..publication.head span first.
         // Adaptive batch runs leave `state.base` empty, so fall back to the
@@ -645,19 +643,24 @@ fn resolve_file_diff(
                     .or_else(|| active.iter().find(|exec| !exec.before.is_empty()))
                     .map(|exec| exec.before.as_str())
             };
-            let latest = pub_base.and_then(|base| commit_file_diff(pub_repo, base, head, path, old_path));
-            if let Some(diff) = &latest {
-                if has_diff(diff) {
-                    return Ok(diff.clone());
+            let latest = match pub_base.and_then(|base| commit_file_diff(pub_repo, base, head, path, old_path)) {
+                Some(diff) if has_diff(&diff) => {
+                    return Ok(planner_rewrite_after(context.order.publication()).unwrap_or(diff));
                 }
-            }
+                other => other,
+            };
             let mut any_prior_unavailable = false;
-            for (prior_repo, prior_base, prior_head) in context.prior_publications.iter().rev() {
-                match commit_file_diff(prior_repo, prior_base, prior_head, path, old_path) {
-                    Some(diff) if has_diff(&diff) => return Ok(diff),
+            for span in context.prior_publications.iter().rev() {
+                match commit_file_diff(&span.repository, &span.base, &span.head, path, old_path) {
+                    Some(diff) if has_diff(&diff) => {
+                        return Ok(planner_rewrite_after((span.sequence, 0)).unwrap_or(diff));
+                    }
                     Some(_) => {}
                     None => any_prior_unavailable = true,
                 }
+            }
+            if let Some(diff) = planner_rewrite_after(context.order.publication()) {
+                return Ok(diff);
             }
             let direct_owners: Vec<&DiffExecution> = active
                 .iter()
@@ -691,6 +694,11 @@ fn resolve_file_diff(
 
         let owners: Vec<_> = active.iter().copied()
             .filter(|exec| nodes.is_empty() || nodes.contains(&exec.node)).collect();
+        if let Some(exec) = owners.last().filter(|exec| !exec.before.is_empty()) {
+            if let Some(diff) = planner_rewrite_after(context.order.execution(&exec.id, exec.started_at)) {
+                return Ok(diff);
+            }
+        }
         let selected = if owners.is_empty() && !nodes.iter().any(|node| node == "planner") {
             active.as_slice()
         } else {

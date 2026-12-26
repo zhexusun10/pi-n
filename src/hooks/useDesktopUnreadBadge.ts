@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useReducer } from "react";
 import { isWindowUnfocused } from "../services/completionNotifications";
 import { isMacosTauriDesktop, isWindowsTauriDesktop } from "../services/desktopPlatform";
+import { useDarkMode } from "../services/displayPreferences";
 import { setDesktopUnreadBadge } from "../services/desktopUnreadBadge";
 import type { RunIndicator } from "../services/runIndicators";
 import type { RunSnapshotStore } from "../services/runSnapshotStore";
@@ -32,10 +33,13 @@ export function useDesktopUnreadBadge(store: RunSnapshotStore, indicators: Recor
   }, [store, supported, windows]);
 
   const archived = useMemo(() => new Set(archivedRuns), [archivedRuns]);
-  const count = supported ? runIds.reduce((sum, id) =>
-    sum + Number(!!indicators[id]?.unread && !archived.has(id)), 0) : 0;
+  const unread = (id: string) => !!indicators[id]?.unread && !archived.has(id);
+  const count = !supported ? 0 : windows ? Number(runIds.some(unread))
+    : runIds.reduce((sum, id) => sum + Number(unread(id)), 0);
+  const dark = useDarkMode();
+  const darkOverlay = windows && count > 0 && dark;
   useEffect(() => {
     if (supported) setDesktopUnreadBadge(count);
-  }, [supported, count, taskbarRevision]);
+  }, [supported, count, darkOverlay, taskbarRevision]);
   return supported;
 }

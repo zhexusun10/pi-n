@@ -27,7 +27,7 @@ function executionOutput(executionId) {
 }
 
 for (const platform of ["macOS", "Windows"]) {
-  test(`${platform} badge counts unread conversations, including the selected one while unfocused`, { timeout: 15_000 }, async () => {
+  test(`${platform} badge tracks unread conversations, including the selected one while unfocused`, { timeout: 15_000 }, async () => {
     const context = await browser.newContext();
     try {
       await context.addInitScript(platform => {
@@ -45,13 +45,22 @@ for (const platform of ["macOS", "Windows"]) {
       const wait = length => page.waitForFunction(n => window.badges.length >= n, length);
       await wait(1);
       await page.evaluate(() => {
-        const { select, commit, snapshot } = window.notificationsAudit;
+        const { select, commit, snapshot, setEnabled } = window.notificationsAudit;
+        setEnabled(false); // Exercise the badge independently of desktop notifications.
         select("run");
         commit("first", true); // Focused updates are read.
         for (const runId of ["other", "archived"]) {
           snapshot({ runId, phase: "completed" }); // Historical baseline.
           snapshot({ runId, phase: "running" });
         }
+      });
+      const checkCount = async expected => {
+        await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+        assert.equal(await page.evaluate(() => window.badges.length), expected);
+      };
+      await checkCount(1);
+      await page.evaluate(() => {
+        for (const runId of ["other", "archived"]) window.notificationsAudit.snapshot({ runId, phase: "completed" });
       });
       await wait(2);
       await page.evaluate(() => {
@@ -60,47 +69,57 @@ for (const platform of ["macOS", "Windows"]) {
         window.notificationsAudit.commit("first", true);
         window.notificationsAudit.commit("first", true);
       });
-      await wait(3);
+      await checkCount(2);
+      await page.evaluate(() => window.notificationsAudit.commit("first", false));
+      const windows = platform === "Windows";
+      if (windows) await checkCount(2); // The dot is already visible.
+      else await wait(3);
       await page.evaluate(() => {
         window.focused = true;
         window.dispatchEvent(new Event("focus"));
       });
-      await wait(4);
+      if (windows) await checkCount(2);
+      else await wait(4);
       await page.evaluate(() => window.notificationsAudit.select("other"));
-      await wait(5);
+      await wait(windows ? 3 : 5);
       await page.evaluate(() => {
         Object.defineProperty(document, "hidden", { configurable: true, value: true });
         document.dispatchEvent(new Event("visibilitychange"));
         window.notificationsAudit.snapshot({ runId: "other", phase: "paused" });
       });
-      await wait(6);
+      await wait(windows ? 4 : 6);
       await page.evaluate(() => {
         delete document.hidden;
         document.dispatchEvent(new Event("visibilitychange"));
       });
-      await wait(7);
+      await wait(windows ? 5 : 7);
       const badges = await page.evaluate(() => window.badges);
       const command = platform === "macOS" ? "plugin:window|set_badge_count" : "plugin:window|set_overlay_icon";
       assert.ok(badges.every(entry => entry.command === command));
       const values = badges.map(entry => entry.value);
       if (platform === "macOS") assert.deepEqual(values, [null, 1, 2, 1, null, 1, null]);
       else {
-        const [initial, one, two, back, cleared] = values;
-        assert.equal(initial, null);
-        assert.equal(one.rgba.length, one.width * one.height * 4);
-        assert.equal(one.rgba[3], 0, "transparent corners");
-        assert.ok(one.rgba.includes(255), "visible foreground");
-        assert.notDeepEqual(one, two);
-        assert.deepEqual(one, back);
-        assert.equal(cleared, null);
-        assert.deepEqual(values.slice(5), [one, null]);
+        const dot = values[1];
+        assert.deepEqual(values, [null, dot, null, dot, null]);
+        assert.equal(dot.rgba.length, dot.width * dot.height * 4);
+        const pixel = (x, y) => {
+          const index = (y * dot.width + x) * 4;
+          return dot.rgba.slice(index, index + 4);
+        };
+        assert.deepEqual(pixel(22, 10), [43, 102, 229, 255], "Royal Blue pin near the top right");
+        assert.ok(pixel(28, 10)[3] > 192, "7px pin at 2x");
+        const [red, green, blue, alpha] = pixel(29, 10);
+        assert.ok(red < green && green < blue && alpha > 48 && alpha < 88, "enhanced blue glow without a solid rim");
+        assert.ok(pixel(30, 10)[3] < alpha, "glow fades away from the dot");
+        assert.equal(pixel(0, 31)[3], 0, "the opposite corner stays clear");
 
         // Hiding to the tray removes the taskbar button. Its replacement
         // needs the overlay even if the unread count did not change.
         await page.evaluate(() => {
           Object.defineProperty(document, "hidden", { configurable: true, value: true });
           document.dispatchEvent(new Event("visibilitychange"));
-          window.notificationsAudit.commit("first", true);
+          window.notificationsAudit.commit("second", true);
+          window.notificationsAudit.commit("second", false);
         });
         await page.waitForFunction(() => window.badges.at(-1).value !== null);
         const hiddenWrites = await page.evaluate(() => window.badges.length);
@@ -109,7 +128,13 @@ for (const platform of ["macOS", "Windows"]) {
           document.dispatchEvent(new Event("visibilitychange"));
         });
         await wait(hiddenWrites + 1);
-        assert.deepEqual(await page.evaluate(() => window.badges.at(-1).value), one);
+        assert.deepEqual(await page.evaluate(() => window.badges.at(-1).value), dot);
+
+        await page.emulateMedia({ colorScheme: "dark" });
+        await wait(hiddenWrites + 2);
+        const dark = await page.evaluate(() => window.badges.at(-1).value);
+        const center = (10 * dark.width + 22) * 4;
+        assert.deepEqual(dark.rgba.slice(center, center + 4), [133, 178, 255, 255], "follows the dark sidebar pin");
       }
     } finally { await context.close(); }
   });

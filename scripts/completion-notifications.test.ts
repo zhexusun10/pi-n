@@ -78,6 +78,28 @@ test('the first snapshot badges a known running turn that settled, not historica
   assert.equal(store.indicators.get().live.unread, true);
 });
 
+test('badge ignores streamed output and late byte counts, but retains an unread result during the next turn', () => {
+  const store = new RunSnapshotStore(emptySnapshot);
+  const update = (execution: Execution) => store.commit(makeSnapshot({ phase: 'followup', executions: [execution] }));
+  const unread = () => store.indicators.get()['run-1'].unread;
+  const running = makeExecution({ status: 'running', completedAt: undefined });
+  update(running);
+  update({ ...running, output: 'Hello', outputBytes: 5 });
+  assert.equal(unread(), false);
+  const finished = makeExecution({ output: 'Hello!' });
+  update(finished);
+  assert.equal(unread(), true);
+  store.indicators.clearRunUnread('run-1');
+  update({ ...finished, outputBytes: 100 });
+  assert.equal(unread(), false);
+  update({ ...running, id: 'second' });
+  assert.equal(unread(), false);
+  update({ ...finished, id: 'second' });
+  assert.equal(unread(), true);
+  update({ ...running, id: 'third' });
+  assert.equal(unread(), true);
+});
+
 test('badge ignores title and model changes but catches replies in the same poll', () => {
   const store = new RunSnapshotStore(emptySnapshot);
   const past = makeSnapshot({ events: [{ type: 'finished', sequence: 1, timestamp: 1, execution_id: 'old' }] });
@@ -90,6 +112,14 @@ test('badge ignores title and model changes but catches replies in the same poll
   store.commit({ ...past, events: [...renamed, { type: 'finished', sequence: 4, timestamp: 4, execution_id: 'new' },
     { type: 'conversation_renamed', sequence: 5, timestamp: 5 }] });
   assert.equal(unread(), true);
+});
+
+test('a rename does not badge a lightweight result without a terminal event', () => {
+  const store = new RunSnapshotStore(emptySnapshot);
+  const past = makeSnapshot({ executions: [makeExecution()] });
+  store.commit(past);
+  store.commit({ ...past, events: [{ type: 'conversation_renamed', sequence: 1, timestamp: 1 }] });
+  assert.equal(store.indicators.get()[past.runId].unread, false);
 });
 
 test('badge sees activity after an idle startup summary even without a previous full snapshot', () => {
@@ -292,6 +322,7 @@ test('Compile waits for acceptance even when a full review fits between two poll
   const indicator = () => store.indicators.get()[delivered.runId];
   assert.equal(indicator().completion, undefined);
   assert.equal(indicator().working, false);
+  assert.equal(indicator().unread, false);
   for (const status of ['pending', 'unverified', 'changes_requested', 'passed'] as const) {
     const planning = { planningId: 'review', status: 'success', roles: {}, totalPlanningDuration: 0, modelDuration: 0,
       acceptance: { status, executionId: 'worker', items: [{ id: 'goal-1-0', source: 'goal' as const, sequence: 1,
@@ -333,9 +364,11 @@ test('notifications follow the committed turn outcome across review, replay and 
   assert.equal(runCompletionEvidence(optimisticProjection(passed, { ...passed, paused: true }, true)), undefined);
   store.commit(passed);
   assert.equal(indicator().completion, 'event:5');
+  store.updateView(emptySnapshot);
   const note = { type: 'node_messaged', node: 'work', queued: false, sequence: 6, timestamp: 13 };
   const after = { ...passed, events: [...passed.events, note] };
   store.commit(after);
+  assert.equal(indicator().unread, false);
   assert.equal(indicator().completion, 'event:5');
   assert.equal(runCompletionEvidence(after)?.key, 'event:5');
   assert.deepEqual(runCompletionEvidence(after)?.source, { kind: 'planning', planningId: 'review' });

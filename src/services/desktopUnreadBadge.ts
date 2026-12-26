@@ -1,21 +1,32 @@
 import { getTauriInvoke, isWindowsPlatform } from "./desktopPlatform";
 
-// Windows overlays are displayed at roughly 16 logical pixels. Send Tauri's
-// raw RGBA JsImage directly so each update needs no native image resource.
-function taskbarOverlay(count: number) {
+// Render the idle Royal Blue sidebar pin with the browser's own box-shadow
+// painter, including its spread. Windows displays the 2x overlay at 16px.
+async function taskbarOverlay() {
+  const pin = document.createElement("span");
+  pin.className = "run-dot run-pin-dot is-color-accent";
+  pin.style.cssText = "position:fixed;visibility:hidden";
+  // Keep the idle pin's blur and spread, but use the full glow at taskbar scale.
+  pin.style.boxShadow = "0 0 5px 1px var(--pin-glow)";
+  document.body.append(pin);
+  const { width, height, backgroundColor, borderRadius, boxShadow } = getComputedStyle(pin);
+  pin.remove();
+
+  // Center the pin across the rounded top-right edge of the app icon.
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32" viewBox="0 0 16 16">
+    <foreignObject width="16" height="16">
+      <div xmlns="http://www.w3.org/1999/xhtml" style="position:absolute;left:11px;top:5px;transform:translate(-50%,-50%);
+        width:${width};height:${height};background:${backgroundColor};border-radius:${borderRadius};box-shadow:${boxShadow}"></div>
+    </foreignObject>
+  </svg>`;
+  const image = new Image();
+  image.src = `data:image/svg+xml,${encodeURIComponent(svg)}`;
+  await image.decode();
   const canvas = document.createElement("canvas");
   canvas.width = canvas.height = 32;
   const ctx = canvas.getContext("2d");
   if (!ctx) throw new Error("Cannot draw the taskbar badge");
-  ctx.fillStyle = "#dc2626";
-  ctx.beginPath();
-  ctx.arc(16, 16, 16, 0, Math.PI * 2);
-  ctx.fill();
-  ctx.fillStyle = "white";
-  ctx.font = `bold ${count < 10 ? 25 : 20}px "Segoe UI", sans-serif`;
-  ctx.textAlign = "center";
-  ctx.textBaseline = "middle";
-  ctx.fillText(count > 99 ? "99+" : String(count), 16, 16, 28);
+  ctx.drawImage(image, 0, 0);
   return { rgba: Array.from(ctx.getImageData(0, 0, 32, 32).data), width: 32, height: 32 };
 }
 
@@ -26,7 +37,7 @@ export function setDesktopUnreadBadge(count: number) {
   if (!invoke) return;
   pending = pending.then(async () => {
     if (isWindowsPlatform()) {
-      await invoke("plugin:window|set_overlay_icon", { value: count ? taskbarOverlay(count) : null });
+      await invoke("plugin:window|set_overlay_icon", { value: count ? await taskbarOverlay() : null });
     } else {
       await invoke("plugin:window|set_badge_count", { value: count || null });
     }

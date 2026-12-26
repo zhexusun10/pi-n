@@ -1,4 +1,4 @@
-import type { ConversationSummary, Execution, RuntimeActivity, Snapshot } from "../types";
+import type { ConversationSummary, RuntimeActivity, Snapshot } from "../types";
 import { plannerRunning, runHasActiveExecutions, runHasLiveWork, summaryHasWriter } from "../lib/runPhase";
 import { snapshotEventSequence } from "./snapshotOrdering";
 import { runCompletionEvidence, type RunCompletionEvidence } from "./runCompletion";
@@ -89,28 +89,24 @@ export function mergeSummaryIndicators(previous: Entries, summaries: Iterable<Su
   return next;
 }
 
-// Renames and model preferences advance the durable cursor without adding
-// conversation activity. Check the entire new suffix, not just its last event.
-function hasNewActivity(snapshot: Snapshot, since: number) {
-  if (since < 0) return false;
-  for (let i = snapshot.events.length - 1; i >= 0; i--) {
-    const { sequence, type } = snapshot.events[i];
-    if (sequence <= since) break;
-    if (type !== "conversation_renamed" && type !== "conversation_models_updated" && type !== "node_model_override_updated") return true;
-  }
-  return false;
+// Only a settled turn or a pause can create unread state. In particular,
+// starting work, appending output and queuing input are not new replies.
+function hasNewResult(snapshot: Snapshot, prev: Entry | undefined, since: number, evidence?: RunCompletionEvidence) {
+  const { phase, turnOutcome } = snapshot;
+  if (phase === "paused") return !!prev && prev.phase !== phase;
+  if (turnOutcome?.status === "pending" || snapshot.reviewState?.status === "pending") return false;
+  // A whole turn may fit between the startup summary and the first poll.
+  // A lightweight result may reuse its identity with a newer log cursor.
+  const sequence = turnOutcome?.sequence ?? (evidence?.key !== prev?.latestCompletion?.key ? evidence?.sequence : undefined);
+  if (since >= 0 && sequence !== undefined && sequence > since) return true;
+  // Older snapshots can settle without a terminal event.
+  return !!prev && (prev.durableWorking || prev.phase !== phase) &&
+    (phase === "completed" || phase === "followup" || phase === "awaiting_approval" ||
+      phase === "needs_attention" || phase === "failed" || phase === "planning_failed" || phase === "publication_failed");
 }
 
-function activityKey(snapshot: Snapshot) {
-  const work = (executions: Execution[] = []) => executions.map(e => `${e.id}:${e.status}:${e.outputBytes ?? 0}`).join(",");
-  return [snapshot.phase, snapshot.approved,
-    work(snapshot.executions), work(snapshot.mergers), snapshot.publication?.status ?? ""].join("|");
-}
-
-/** Sidebar projection. Activity fingerprints decide unread, never which response wins. */
 export class RunIndicators {
   private entries: Entries = {};
-  private readonly activity = new Map<string, string>();
   private readonly local = new Map<unknown, string>();
   private readonly listeners = new Set<() => void>();
   get = () => this.entries;
@@ -140,8 +136,6 @@ export class RunIndicators {
   observe(snapshot: Snapshot, viewed: boolean, activity: RuntimeActivity[] = [], summarySequence = -1) {
     const id = snapshot.runId;
     if (!id) return;
-    const priorKey = this.activity.get(id), key = activityKey(snapshot);
-    this.activity.set(id, key);
     const prev = this.entries[id];
     const local = this.hasLocal(id), durableWorking = runHasLiveWork(snapshot.phase, snapshot), working = durableWorking || local;
     const bashOwner = soleBashOwner(snapshot);
@@ -165,8 +159,8 @@ export class RunIndicators {
       ? evidence.key : prev?.completion;
     // A turn known to be running can finish before its first full snapshot.
     const justCompleted = completion !== prev?.completion;
-    const unread = !viewed && (prev?.unread || justCompleted || (priorKey !== undefined && priorKey !== key) ||
-      hasNewActivity(snapshot, prev?.observedSequence ?? summarySequence));
+    const unread = !viewed && (prev?.unread || justCompleted ||
+      (!durableWorking && hasNewResult(snapshot, prev, prev?.observedSequence ?? summarySequence, evidence)));
     const completed = justCompleted ? evidence?.source : undefined;
     const providers = durableWorking || completed || (!prev?.usageProviders && (working || completion))
       ? usageProviders(snapshot, prev?.usageProviders, completed) : prev?.usageProviders;
@@ -204,7 +198,6 @@ export class RunIndicators {
     if (this.hasLocal(to)) this.syncLocal(to);
   };
   remove(id: string) {
-    this.activity.delete(id);
     for (const [token, owner] of this.local) if (owner === id) this.local.delete(token);
     if (!(id in this.entries)) return;
     const next = { ...this.entries };

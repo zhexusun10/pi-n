@@ -1,4 +1,5 @@
 import React, { useState } from "react";
+import "../../src/styles.css";
 import { createRoot } from "react-dom/client";
 import { useDesktopUnreadBadge } from "../../src/hooks/useDesktopUnreadBadge";
 import { useRunCompletionNotifications } from "../../src/hooks/useRunCompletionNotifications";

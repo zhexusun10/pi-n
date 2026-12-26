@@ -21,6 +21,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- On Windows, dropping a project file from a network share or a workspace with an extended path now inserts an editable `@` reference. The sidebar also displays network paths with Windows separators.
+- On Windows, Planner images with reserved, invalid or overlong filenames get a usable fallback name in storage and in the review checklist. The image bytes stay unchanged.
+- Windows checkouts keep LF line endings in the generated Run phase definitions so `npm run api:check` can compare them byte for byte.
 - Reloading a Run just after an approval, edit or Merger repair no longer pauses newly queued work before its first worker starts.
 - A stale permission from another Run or a local preview can no longer authorize a graph edit or a recovery action. Publication retries with concurrent writers require the backend to confirm their workspaces are independent.
 - If the backend exits while saving a Direct or node edit, the next reader can restore the committed Pi branch after verifying the writer and history. An uncommitted edit leaves the previous branch selected.

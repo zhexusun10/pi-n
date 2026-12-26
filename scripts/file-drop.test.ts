@@ -216,6 +216,19 @@ test('native references use the project boundary, preserve spelling and quote li
   assert.equal(fileMention('src/test.ts'), '@src/test.ts');
 });
 
+test('Windows drops match persisted UNC and extended workspace paths without crossing shares', () => {
+  for (const root of ['//server/share/Project/', '//?/UNC/server/share/Project', '\\\\?\\UNC\\server\\share\\Project']) {
+    assert.equal(droppedProjectPath('\\\\Server\\Share\\project\\目录\\File.ts', root), '目录/File.ts');
+    assert.equal(droppedProjectPath('\\\\?\\UNC\\Server\\Share\\Project', root), '.');
+    assert.equal(droppedProjectPath('\\\\Server\\Share2\\Project\\file.ts', root), null);
+    assert.equal(droppedProjectPath('\\\\Server\\Share\\Project\\..\\file.ts', root), null);
+  }
+  assert.equal(droppedProjectPath('C:\\Repo\\Readme', '//?/c:/repo'), 'Readme');
+  assert.equal(droppedProjectPath('C:', 'C:\\'), null);
+  assert.equal(droppedProjectPath('/Repo/dir\\File.ts', '/Repo'), 'dir\\File.ts');
+  assert.equal(droppedProjectPath('/repo/File.ts', '/Repo'), null);
+});
+
 test('image budget preserves uneven originals and only shares the overflow among large images', () => {
   const budget = (bytes: number, sizes: number[]) =>
     computePerImageBase64Budget(bytes, sizes.map(size => ({ size }) as File));

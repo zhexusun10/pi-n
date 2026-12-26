@@ -693,10 +693,12 @@ test('package.json, src-tauri/tauri.conf.json, and src-tauri/Cargo.toml versions
 });
 
 test('generated TypeScript API contract exists and CI enforces npm run api:check', () => {
-  const generatedPath = join(root, 'src/services/apiContract.generated.ts');
-  assert.ok(existsSync(generatedPath), 'src/services/apiContract.generated.ts must exist');
-  const generated = readFileSync(generatedPath, 'utf8');
-  assert.match(generated, /export_api|generated/i);
+  for (const path of ['src/services/apiContract.generated.ts', 'src/lib/runPhases.generated.ts']) {
+    assert.match(readFileSync(join(root, path), 'utf8'), /export_api|generated/i);
+    // The Rust exporter compares both files byte for byte, including on Windows.
+    const eol = execFileSync('git', ['check-attr', 'eol', '--', path], { cwd: root, encoding: 'utf8' });
+    assert.equal(eol.trim(), `${path}: eol: lf`);
+  }
 
   const ciWorkflow = readFileSync(join(root, '.github/workflows/planner-source.yml'), 'utf8');
   assert.match(ciWorkflow, /\bnpm run api:check\b/,

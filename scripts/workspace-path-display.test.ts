@@ -7,6 +7,7 @@ test("formats Windows workspace paths consistently for display", () => {
   assert.equal(workspacePathDisplay("C:\\Users/me\\project"), "C:\\Users\\me\\project");
   assert.equal(workspacePathDisplay("\\\\?\\C:\\Users/me"), "C:\\Users\\me");
   assert.equal(workspacePathDisplay("\\\\?\\UNC\\server\\share/project"), "\\\\server\\share\\project");
+  assert.equal(workspacePathDisplay("//Server/share/Project"), "\\\\Server\\share\\Project");
 });
 
 test("leaves POSIX workspace paths unchanged", () => {

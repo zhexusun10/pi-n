@@ -10,6 +10,7 @@ engine/pi-dependencies/package-lock.json text eol=lf
 
 # The Rust API exporter compares the generated TypeScript byte for byte.
 src/services/apiContract.generated.ts text eol=lf
+src/lib/runPhases.generated.ts text eol=lf
 
 # The offline Ambient Hook comparison hashes these renderer inputs verbatim.
 src/services/ambientHook.ts text eol=lf

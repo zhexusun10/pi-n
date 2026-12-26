@@ -572,6 +572,31 @@ pub(crate) fn prune_orphaned_unscoped(
 mod tests {
     use super::*;
 
+    #[cfg(windows)]
+    #[test]
+    fn planner_images_use_writable_windows_names_without_changing_the_bytes() {
+        let root = tempfile::tempdir().unwrap();
+        let run = Uuid::new_v4().to_string();
+        let long = "📷".repeat(126);
+        let images: Vec<_> = ["draft?.png", "aux .png", "COM¹.test", &long, r"C:\图片\预览.png"]
+            .into_iter()
+            .map(|name| crate::model::ImageAttachment {
+                r#type: "image".into(),
+                mime_type: "image/jpeg".into(),
+                data: "aGVsbG8=".into(),
+                name: Some(name.into()),
+                original_path: None,
+            })
+            .collect();
+        let stored = store_run_images(root.path(), &run, &images).unwrap();
+        let expected = ["image-1.jpg", "image-2.jpg", "image-3.jpg", "image-4.jpg", "预览.jpg"];
+        assert_eq!(stored.len(), expected.len());
+        for (path, name) in stored.iter().zip(expected) {
+            assert_eq!(path.file_name().unwrap(), name);
+            assert_eq!(fs::read(path).unwrap(), b"hello");
+        }
+    }
+
     #[test]
     fn attachment_retries_compare_all_bytes_and_accept_empty_files() {
         let temp = tempfile::tempdir().unwrap();

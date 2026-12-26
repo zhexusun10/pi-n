@@ -1,4 +1,7 @@
 import type { ConversationSummary, ProjectItem, Snapshot } from "../types";
+import { isWindowsWorkspacePath, normalizeWorkspacePath } from "../utils/workspacePath";
+
+export { normalizeWorkspacePath };
 
 export type WorkspaceRuns = Record<string, string[]>;
 
@@ -94,20 +97,9 @@ export function selectWorkspaceProject(projects: readonly ProjectItem[], lastWor
   return latest;
 }
 
-export function normalizeWorkspacePath(path: string): string {
-  if (/^(?:\\\\\?\\UNC\\|\/\/\?\/UNC\/)/i.test(path)) return `\\\\${path.slice(8)}`;
-  if (path.startsWith("\\\\?\\") || /^\/\/\?\/[a-z]:[/\\]/i.test(path)) return path.slice(4);
-  return path;
-}
-
-/** Treat a two-separator server/share spelling as UNC, including canonical keys.
- * Ordinary POSIX paths keep their case and literal backslashes. */
 export function workspaceKey(path: string): string {
   const normalized = normalizeWorkspacePath(path);
-  const drive = /^[a-z]:[/\\]/i.test(normalized);
-  const unc = /^\\\\[^\\/?]+[\\/][^\\/]/.test(normalized) ||
-    /^\/\/(?!\.{1,2}\/)[^\\/:*?"<>|\s]+\/[^\\/]/.test(normalized);
-  if (drive || unc) {
+  if (isWindowsWorkspacePath(normalized)) {
     const key = normalized.replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase();
     return /^[a-z]:$/.test(key) ? `${key}/` : key;
   }

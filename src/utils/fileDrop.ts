@@ -1,3 +1,5 @@
+import { isWindowsWorkspacePath, normalizeWorkspacePath } from "./workspacePath";
+
 /**
  * Utilities for HTML5 file drag-and-drop across WebKit (macOS WKWebView),
  * WebView2 (Windows), and standard desktop browsers.
@@ -11,14 +13,15 @@ export function fileMention(path: string): string {
  * webkitGetAsEntry().fullPath are relative to the drop, not the workspace. */
 export function droppedProjectPath(path: string, repository?: string): string | null {
   if (!repository) return null;
-  const windows = /^[A-Za-z]:[\\/]|^\\\\/.test(repository);
-  const normalize = (value: string) => windows
-    ? value.replace(/\\/g, "/").replace(/^\/\/\?\/(UNC\/)?/i, (_, unc) => unc ? "//" : "")
-    : value;
-  const root = normalize(repository).replace(/\/+$/, "");
-  const file = normalize(path).replace(/\/+$/, "");
+  const base = normalizeWorkspacePath(repository);
+  const windows = isWindowsWorkspacePath(base);
+  const source = windows ? normalizeWorkspacePath(path) : path;
+  if (windows && !isWindowsWorkspacePath(source)) return null;
+  if (!windows && (!base.startsWith("/") || !source.startsWith("/"))) return null;
+  const normalize = (value: string) => (windows ? value.replace(/\\/g, "/") : value).replace(/\/+$/, "");
+  const root = normalize(base);
+  const file = normalize(source);
   const key = (value: string) => windows ? value.toLowerCase() : value;
-  if (!windows && !repository.startsWith("/")) return null;
   if (key(file) === key(root)) return ".";
   if (!key(file).startsWith(key(root) + "/")) return null;
   const relative = file.slice(root.length + 1);

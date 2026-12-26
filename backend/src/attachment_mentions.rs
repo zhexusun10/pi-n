@@ -6,12 +6,39 @@ use uuid::Uuid;
 
 pub(crate) const BUCKET: &str = "attachment-inputs";
 
-pub(crate) fn valid_name(name: &str) -> bool {
+fn valid_mention_name(name: &str) -> bool {
     !name.is_empty()
         && !matches!(name, "." | "..")
         && !name
             .chars()
             .any(|c| c.is_control() || matches!(c, '/' | '\\' | ':'))
+}
+
+/// Existing mentions can come from another OS. Only apply host filename
+/// restrictions when choosing a name for storage or the Planner checklist.
+pub(crate) fn valid_name(name: &str) -> bool {
+    if !valid_mention_name(name) {
+        return false;
+    }
+    #[cfg(windows)]
+    {
+        if name.ends_with(['.', ' '])
+            || name.contains(['<', '>', '"', '|', '?', '*'])
+            || name.encode_utf16().count() > 255
+        {
+            return false;
+        }
+        // A device name remains reserved with an extension, even in AUX .png.
+        let stem = name.split('.').next().unwrap_or("").trim_end_matches(' ').to_ascii_lowercase();
+        if matches!(stem.as_str(), "con" | "prn" | "aux" | "nul" | "conin$" | "conout$")
+            || (stem.starts_with("com") || stem.starts_with("lpt"))
+                && stem.chars().count() == 4
+                && stem.ends_with(['1', '2', '3', '4', '5', '6', '7', '8', '9', '¹', '²', '³'])
+        {
+            return false;
+        }
+    }
+    true
 }
 
 fn canonical_image_ext(mime_type: &str) -> (&'static str, &'static [&'static str]) {
@@ -79,7 +106,7 @@ pub(crate) fn parse_path(path: &str) -> Option<AttachmentPath<'_>> {
     } else {
         (None, first, rest)
     };
-    valid_name(name).then_some(AttachmentPath {
+    valid_mention_name(name).then_some(AttachmentPath {
         prefix,
         scope_run,
         id,

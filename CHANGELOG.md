@@ -23,6 +23,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Graph dependencies now enter each card with a centered row of arrows, one per parent. Overlapping routes use separate tracks, including where long connections leave and rejoin the graph.
 - Windows taskbar and macOS Dock badges no longer count a conversation as unread when work starts or output streams in. Background results and pauses still count until viewed.
 - Saving a graph now rejects unqualified model names before creating or editing a Run. A historical model name without a provider no longer blocks startup or triggers prewarming. The original Run and settings file stay intact.
 - Desktop packaging selects the backend from the same Cargo target as the shell. Native builds check the compiled frontend and backend protocols, ACP launcher and transport dependencies even when reusing staged resources.

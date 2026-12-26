@@ -371,7 +371,7 @@ function mockGraphFixtureApi(context, errors, resolveExtra = () => null) {
   });
 }
 
-test("shared dependency paths converge before branching and keep individual hover targets", { timeout: 25_000 }, async () => {
+test("shared targets show distinct incoming arrows before hover and keep individual hover targets", { timeout: 25_000 }, async () => {
   const context = await browser.newContext({ viewport: { width: 1280, height: 800 }, reducedMotion: "reduce" });
   const errors = [];
   await mockGraphFixtureApi(context, errors);
@@ -380,26 +380,71 @@ test("shared dependency paths converge before branching and keep individual hove
   try {
     await page.goto(`${origin}/__graph-planning`, { waitUntil: "networkidle" });
     await page.waitForFunction(() => !!window.graphFixture);
-    await page.evaluate(() => window.graphFixture.update({
+    const parents = ["a", "b", "c", "d", "e"];
+    const targets = ["u", "v", "w", "x", "y", "z"];
+    await page.evaluate(({ parents, targets }) => window.graphFixture.update({
       runId: "shared-path", phase: "awaiting_approval", originalGoal: "Preview dependencies",
       graph: {
-        nodes: ["a", "b", "x", "y", "z"].map(id => ({ id, task: id })),
-        edges: ["a", "b"].flatMap(from => ["x", "y", "z"].map(to => ({ from, to, feedback: false }))),
+        nodes: [...parents, ...targets].map(id => ({ id, task: id })),
+        edges: parents.flatMap(from => targets.map(to => ({ from, to, feedback: false }))),
       },
-    }, false));
-    await waitForSettledGraph(page, 5);
+    }, false), { parents, targets });
+    await waitForSettledGraph(page, 11);
     const paths = page.locator(".react-flow__edge-path");
-    assert.equal(await paths.count(), 6);
-    const shared = await paths.evaluateAll(paths => {
-      const boxes = paths.map(path => path.getBBox());
-      const x = (Math.min(...boxes.map(b => b.x)) + Math.max(...boxes.map(b => b.x + b.width))) / 2;
-      const y = boxes[0].y + boxes[0].height / 2;
-      return paths.every(path => [-4, 4].every(dy => path.isPointInStroke({ x, y: y + dy })));
-    });
-    assert.ok(shared, "all six paths follow the same vertical trunk between rows");
+    assert.equal(await paths.count(), 30);
+    const arrivals = await paths.evaluateAll(paths => paths.map(path => {
+      const [from, , to] = JSON.parse(path.closest(".react-flow__edge").dataset.id);
+      const { x, y } = path.getPointAtLength(path.getTotalLength());
+      return { from, to, x, y, stroke: getComputedStyle(path).stroke };
+    }));
+    assert.equal(new Set(arrivals.map(edge => edge.stroke)).size, 1, "routing preserves the default dependency color");
+    for (const target of targets) {
+      const inputs = arrivals.filter(edge => edge.to === target).sort((a, b) => a.x - b.x);
+      assert.deepEqual(inputs.map(edge => edge.from), parents);
+      assert.ok(inputs.every((edge, i) => !i || edge.x - inputs[i - 1].x >= 24), "each parent gets a separate arrowhead");
+      assert.equal(new Set(inputs.map(edge => edge.y)).size, 1);
+    }
     await page.locator('.task-node[data-node-id="x"]').hover();
-    await page.waitForFunction(() => document.querySelectorAll(".react-flow__edge.chain-edge").length === 2);
-    assert.equal(await page.locator(".react-flow__edge.chain-muted").count(), 4);
+    await page.waitForFunction(() => document.querySelectorAll(".react-flow__edge.chain-edge").length === 5);
+    assert.equal(await page.locator(".react-flow__edge.chain-muted").count(), 25);
+    assert.deepEqual(errors, []);
+  } finally { await context.close(); }
+});
+
+test("seven incoming arrows stay centered with four detours and an aligned parent", { timeout: 25_000 }, async () => {
+  const context = await browser.newContext({ viewport: { width: 1440, height: 950 }, reducedMotion: "reduce" });
+  const errors = [];
+  await mockGraphFixtureApi(context, errors);
+  const page = await context.newPage();
+  page.on("pageerror", error => errors.push(String(error)));
+  try {
+    await page.goto(`${origin}/__graph-planning`, { waitUntil: "networkidle" });
+    await page.waitForFunction(() => !!window.graphFixture);
+    await page.evaluate(() => {
+      const roots = ["a", "b", "c", "d", "seed"];
+      const near = ["left", "middle", "right"];
+      window.graphFixture.update({
+        runId: "centered-inputs", phase: "awaiting_approval", originalGoal: "Mixed fan-in",
+        graph: {
+          nodes: [...roots, ...near, "join"].map(id => ({ id, task: id })),
+          edges: [
+            ...near.map(to => ({ from: "seed", to, feedback: false })),
+            ...[...roots.slice(0, 4), ...near].map(from => ({ from, to: "join", feedback: false })),
+          ],
+        },
+      }, false);
+    });
+    await waitForSettledGraph(page, 9);
+    const offsets = await page.evaluate(() => {
+      const card = document.querySelector('.task-node[data-node-id="join"]').getBoundingClientRect();
+      return [...document.querySelectorAll(".react-flow__edge-path")]
+        .filter(path => JSON.parse(path.closest(".react-flow__edge").dataset.id)[2] === "join")
+        .map(path => path.getPointAtLength(path.getTotalLength()).matrixTransform(path.getScreenCTM()).x - card.left - card.width / 2)
+        .sort((a, b) => a - b);
+    });
+    assert.equal(offsets.length, 7);
+    assert.ok(offsets.every((x, i) => Math.abs(x + offsets[6 - i]) < 1), `asymmetric arrowheads: ${offsets}`);
+    assert.ok(offsets.every((x, i) => !i || x - offsets[i - 1] > 5));
     assert.deepEqual(errors, []);
   } finally { await context.close(); }
 });

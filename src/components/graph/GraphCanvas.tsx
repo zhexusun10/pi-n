@@ -83,8 +83,13 @@ export const GraphCanvas = memo(function GraphCanvas({ runKey, planning, savingN
   const displayedEdges = useMemo(() => !edgeChain ? visible.edges : visible.edges.map(edge => {
     const related = edgeChain.links.has(edge.id);
     return { ...edge,
+      zIndex: related ? 1 : 0,
       className: `${edge.className ?? ""} ${related ? "chain-edge" : "chain-muted"}`,
-      style: related ? { ...edge.style, strokeWidth: 2.75, stroke: edge.data?.isFeedback ? tokens.graphEdgeFeedback : "var(--brand-default)" } : edge.style,
+      style: related ? {
+        ...edge.style,
+        strokeWidth: "max(2.75px, calc(2px * var(--task-node-border-scale, 1)))",
+        stroke: edge.data?.isFeedback ? tokens.graphEdgeFeedback : "var(--brand-default)",
+      } : edge.style,
     };
   }), [visible.edges, edgeChain, tokens.graphEdgeFeedback]);
   // These are controlled nodes. React Flow reports measured dimensions via
@@ -134,7 +139,7 @@ export const GraphCanvas = memo(function GraphCanvas({ runKey, planning, savingN
   return <>
     <svg style={{ position: "absolute", width: 0, height: 0, pointerEvents: "none" }} aria-hidden="true">
       <defs>
-        <marker id="workflow-arrow-default" viewBox="0 0 10 10" refX="7" refY="5" markerWidth="10" markerHeight="10" markerUnits="userSpaceOnUse" orient="auto">
+        <marker id="workflow-arrow-default" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="14" markerHeight="14" markerUnits="userSpaceOnUse" orient="auto">
           <path d="M 1.25 1.75 L 9 5 L 1.25 8.25 L 3 5 Z" fill={tokens.graphEdgeDefault} />
         </marker>
         <marker id="workflow-arrow-feedback" viewBox="0 0 10 10" refX="7" refY="5" markerWidth="10" markerHeight="10" markerUnits="userSpaceOnUse" orient="auto">

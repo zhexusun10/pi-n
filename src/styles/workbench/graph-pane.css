@@ -736,6 +736,11 @@
   }
 }
 
+.workflow-edge-clearance {
+  stroke: var(--bg-canvas);
+  stroke-width: 8px;
+}
+
 .react-flow__edge-path {
   transition: stroke 0.2s ease, stroke-width 0.2s ease;
 }

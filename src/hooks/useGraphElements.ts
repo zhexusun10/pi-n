@@ -14,6 +14,8 @@ const NODE_ORIGIN: [number, number] = [0, 0.5];
 
 type GraphEdge = Graph["edges"][number];
 
+const edgeWidth = "max(1.5px, calc(1.1px * var(--task-node-border-scale, 1)))";
+
 export function orderGraphLayers(layers: string[][], edges: readonly GraphEdge[]): string[][] {
   return layoutGraphColumns(layers, edges).layers;
 }
@@ -473,10 +475,10 @@ export function useGraphElements(
         className: [isNew && "edge-entering", isFeedback && "feedback-edge"].filter(Boolean).join(" ") || undefined,
         animated,
         markerEnd: isFeedback ? "workflow-arrow-feedback" : "workflow-arrow-default",
-        data: { isNew, isFeedback, bus: routing?.bus, routeX: routing?.routeX, routeSide: routing?.routeSide },
+        data: { isNew, isFeedback, ...routing },
         style: {
           stroke: isFeedback ? tokens.graphEdgeFeedback : tokens.graphEdgeDefault,
-          strokeWidth: 1.5,
+          strokeWidth: edgeWidth,
           strokeDasharray: isFeedback ? "5 4" : undefined,
         },
       };
@@ -491,8 +493,8 @@ export function useGraphElements(
             sourceHandle: routing?.sourceHandle ?? "bottom", targetHandle: routing?.targetHandle ?? "top", type: "workflow",
             markerEnd: "workflow-arrow-default",
             animated: isTerminalCompleted && isMergerRunning,
-            data: { bus: routing?.bus, routeX: routing?.routeX, routeSide: routing?.routeSide },
-            style: { stroke: tokens.graphEdgeDefault, strokeWidth: 1.5 },
+            data: routing,
+            style: { stroke: tokens.graphEdgeDefault, strokeWidth: edgeWidth },
           };
         })
       : [];
@@ -522,7 +524,7 @@ export function useGraphElements(
         type: "workflow",
         markerEnd: "workflow-arrow-default",
         animated,
-        style: { stroke: tokens.graphEdgeDefault, strokeWidth: 1.5 },
+        style: { stroke: tokens.graphEdgeDefault, strokeWidth: edgeWidth },
       };
     });
     return [...graphEdges, ...publicationEdges, ...mergerEdges];

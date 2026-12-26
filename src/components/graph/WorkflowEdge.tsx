@@ -1,43 +1,26 @@
 import React from "react";
 import { BaseEdge, getBezierPath, Position, type EdgeProps } from "@xyflow/react";
-import type { DependencyBus } from "../../lib/graphLayout";
 
-const CORNER_RADIUS = 20;
+const CORNER_RADIUS = 14;
 
-// A vertical lead at both ends keeps arrowheads centered. Clamp the corners
-// as cards move through each other during a streamed layout change.
-function step(x1: number, y1: number, x2: number, y2: number, crossY: number) {
-  if (x1 === x2) return ` V${y2}`;
-  const verticalRoom = Math.min(crossY - y1, y2 - crossY);
-  const radius = Math.min(CORNER_RADIUS, Math.abs(x2 - x1) / 2, verticalRoom * 0.9);
-  const turn = Math.sign(x2 - x1) * radius;
-  return ` V${crossY - radius} Q${x1},${crossY} ${x1 + turn},${crossY}` +
-    ` H${x2 - turn} Q${x2},${crossY} ${x2},${crossY + radius} V${y2}`;
+// Clearance is a canvas-colored stroke beneath the line. On a shared
+// exit, omit the horizontal rail so it can't erase its own branches.
+type Geometry = [path: string, labelX: number, labelY: number, branchClearance?: string];
+
+function workflowPath(sx: number, sy: number, tx: number, ty: number, track?: number): Geometry {
+  // While the layout animates, a planned track may still be outside the gap.
+  const y = track !== undefined && sy + 8 < track && track < ty - 8 ? track : (sy + ty) / 2;
+  const lead = Math.min(CORNER_RADIUS, (y - sy) * 0.9, (ty - y) * 0.9);
+  const radius = Math.min(lead, Math.abs(tx - sx) / 2);
+  const turn = Math.sign(tx - sx) * radius;
+  const path = sx === tx ? `M${sx},${sy} V${ty}` :
+    `M${sx},${sy} V${y - radius} Q${sx},${y} ${sx + turn},${y}` +
+    ` H${tx - turn} Q${tx},${y} ${tx},${y + radius} V${ty}`;
+  return [path, (sx + tx) / 2, y, `M${sx},${sy} V${y - lead} M${tx},${y + lead} V${ty}`];
 }
 
-function workflowPath(sx: number, sy: number, tx: number, ty: number, bus?: DependencyBus): [string, number, number] {
-  const start = `M${sx},${sy}`;
-  // The planned track can be outside the gap during animation or when a
-  // warning makes a card taller. Fall back to the live midpoint in that case.
-  const margin = (bus?.trunk?.halfHeight ?? 0) + 4;
-  if (bus && sy + margin < bus.y && bus.y < ty - margin) {
-    const { y, trunk } = bus;
-    const crossY = y + (trunk?.halfHeight ?? 0);
-    const offset = bus.offsetTarget ? Math.min(36, (ty - crossY) / 2) : 0;
-    const join = trunk ? step(sx, sy, trunk.x, y, y - trunk.halfHeight) : "";
-    const fork = step(trunk?.x ?? sx, trunk ? y : sy, tx + offset, ty - offset, crossY);
-    // Return to the port with a vertical tangent for the arrowhead.
-    const end = offset ? ` C${tx + offset},${ty} ${tx},${ty - offset} ${tx},${ty}` : "";
-    return [start + join + fork + end, trunk?.x ?? (sx + tx) / 2, y];
-  }
-  const mid = (sy + ty) / 2;
-  return [start + step(sx, sy, tx, ty, mid), (sx + tx) / 2, mid];
-}
-
-// An individual, rounded lane: leave and enter ONLY at the edge's card ports.
-// No artificial branch/junction is created on the canvas.
 function lanePath(sourceX: number, sourceY: number, targetX: number, targetY: number,
-  laneX: number, sidePort: boolean): [string, number, number] {
+  laneX: number, sidePort: boolean, exit?: number, entry?: number): Geometry {
   const direction = laneX < Math.min(sourceX, targetX) ? -1 : 1;
   if (sidePort) {
     const vertical = targetY >= sourceY ? 1 : -1;
@@ -49,20 +32,17 @@ function lanePath(sourceX: number, sourceY: number, targetX: number, targetY: nu
       (sourceY + targetY) / 2,
     ];
   }
-  // Stay near the ports to clear the shared tracks in the middle of the gap.
-  const lead = CORNER_RADIUS + 6;
-  const exitY = sourceY + lead;
-  const enterY = targetY - lead;
+  const exitY = Math.max(sourceY + 20, exit ?? 0);
+  const enterY = Math.min(targetY - 20, entry ?? Infinity);
   const vertical = enterY >= exitY ? 1 : -1;
   const radius = Math.min(CORNER_RADIUS, Math.abs(enterY - exitY) / 3);
-  return [
-    `M${sourceX},${sourceY} V${exitY - radius} Q${sourceX},${exitY} ${sourceX + direction * radius},${exitY}` +
-    ` H${laneX - direction * radius} Q${laneX},${exitY} ${laneX},${exitY + vertical * radius}` +
-    ` V${enterY - vertical * radius} Q${laneX},${enterY} ${laneX - direction * radius},${enterY}` +
-    ` H${targetX + direction * radius} Q${targetX},${enterY} ${targetX},${enterY + radius} V${targetY}`,
-    laneX,
-    (sourceY + targetY) / 2,
-  ];
+  const start = `M${sourceX},${sourceY} V${exitY - radius}`;
+  const bend = ` Q${sourceX},${exitY} ${sourceX + direction * radius},${exitY}` +
+    ` H${laneX - direction * radius} Q${laneX},${exitY} ${laneX},${exitY + vertical * radius}`;
+  const end = ` V${enterY - vertical * radius} Q${laneX},${enterY} ${laneX - direction * radius},${enterY}` +
+    ` H${targetX + direction * radius} Q${targetX},${enterY} ${targetX},${enterY + radius} V${targetY}`;
+  return [start + bend + end, laneX, (sourceY + targetY) / 2,
+    start + ` M${laneX},${exitY + vertical * radius}` + end];
 }
 
 export const SmoothWorkflowEdge = React.memo(({
@@ -85,13 +65,23 @@ export const SmoothWorkflowEdge = React.memo(({
   data,
 }: EdgeProps) => {
   const routeX = typeof data?.routeX === "number" ? data.routeX : undefined;
-  const [path, labelX, labelY] = routeX !== undefined
-    ? lanePath(sourceX, sourceY, targetX, targetY, routeX, !!data?.routeSide)
-    : sourcePosition === Position.Bottom && targetPosition === Position.Top && targetY > sourceY
-      ? workflowPath(sourceX, sourceY, targetX, targetY, data?.bus as DependencyBus | undefined)
-      : getBezierPath({ sourceX, sourceY, sourcePosition, targetX, targetY, targetPosition });
+  const portX = targetX + (typeof data?.targetOffset === "number" ? data.targetOffset : 0);
+  const approach = typeof data?.approachOffset === "number" ? data.approachOffset : 0;
+  const tx = portX + approach;
+  const ty = approach ? targetY - 24 : targetY;
+  const exitY = typeof data?.exitY === "number" ? data.exitY : undefined;
+  const entryY = typeof data?.entryY === "number" ? data.entryY : undefined;
+  const [stem, labelX, labelY, branchClearance] = routeX !== undefined
+    ? lanePath(sourceX, sourceY, tx, ty, routeX, !!data?.routeSide, exitY, entryY)
+    : sourcePosition === Position.Bottom && targetPosition === Position.Top && ty > sourceY
+      ? workflowPath(sourceX, sourceY, tx, ty, exitY)
+      : getBezierPath({ sourceX, sourceY, sourcePosition, targetX: tx, targetY: ty, targetPosition });
 
-  return (
+  const tip = approach ? ` C${tx},${ty + 10} ${portX},${ty + 10} ${portX},${ty + 18} V${targetY}` : "";
+  const path = stem + tip;
+  const clearance = data?.sharedExit && typeof branchClearance === "string" ? branchClearance + tip : path;
+  return <>
+    <path d={clearance} className="workflow-edge-clearance" fill="none" pointerEvents="none" />
     <BaseEdge
       id={id}
       path={path}
@@ -109,7 +99,7 @@ export const SmoothWorkflowEdge = React.memo(({
       labelBgBorderRadius={labelBgBorderRadius}
       interactionWidth={interactionWidth ?? 24}
     />
-  );
+  </>;
 });
 
 SmoothWorkflowEdge.displayName = "SmoothWorkflowEdge";

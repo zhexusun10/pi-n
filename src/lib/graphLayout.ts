@@ -7,6 +7,7 @@ const PADDING_Y = 24;
 const BASE_ROW_PITCH = 264;
 const COLUMN_PITCH = 300;
 const FLOW_GAP = 112;
+const TRACK_PITCH = 24;
 const LANE_PITCH = 18;
 const LANE_INSET = 24;
 const INNER_LANE_LIMIT = FLOW_GAP / 2 - 8;
@@ -124,98 +125,119 @@ export function layoutGraphColumns(layers: string[][], edges: readonly GraphEdge
   return { columns, layers: ordered };
 }
 
-export type DependencyBus = { y: number; trunk?: { x: number; halfHeight: number }; offsetTarget?: boolean };
-type Route = { sourceHandle: string; targetHandle: string; routeX?: number; routeSide?: string; bus?: DependencyBus };
+type Route = {
+  sourceHandle: string;
+  targetHandle: string;
+  routeX?: number;
+  routeSide?: string;
+  targetOffset?: number;
+  approachOffset?: number;
+  sharedExit?: boolean;
+  exitY?: number;
+  entryY?: number;
+};
 type Link = { id: string; from?: GraphPosition; to?: GraphPosition; feedback?: boolean };
-type Branch = { x: number; route: Route };
+type Segment = { route: Route; end: "exitY" | "entryY" };
+type Rail = Bounds & { segments: Segment[] };
 
-// Within one pair of rows, X uniquely identifies a card. Only destinations
-// with identical parents can share a trunk without implying extra dependencies.
-function routeRow(incoming: Map<number, Branch[]>, previousY: number) {
-  type Group = Bounds & { sources: number; targets: number; routes: Route[]; track: number };
-  const groups = new Map<string, Group>();
-  // A straight line needs no horizontal track but still owns its column.
-  // Reserve both ends of other buses too: their vertical leads can cross a trunk.
-  const columns = new Map<number, Group | null>();
-  function reserve(x: number, group: Group) {
-    const owner = columns.get(x);
-    columns.set(x, owner === undefined || owner === group ? group : null);
+const portSpacing = (count: number) => Math.min(38, (NODE_WIDTH - 2 * 28) / Math.max(1, count - 1));
+
+// Each source owns a horizontal rail. Children may branch off it, but two
+// different parents must never share a stretch of wire, even on a detour.
+function routeTracks(links: Link[], routing: Map<string, Route>, rowCount: number) {
+  // Include the space above and below the graph for feedback on inner cards.
+  const gaps = Array.from({ length: rowCount + 1 }, () => ({
+    rails: new Map<number, Rail>(), breadth: 0,
+  }));
+  const inputs = new Map<GraphPosition, { x: number; route: Route }[]>();
+  for (const { id, from, to } of links) {
+    const route = routing.get(id)!;
+    if (!from || !to || route.routeSide) continue;
+    const entries = inputs.get(to) ?? [];
+    entries.push({ x: route.routeX ?? from.x + NODE_WIDTH / 2, route });
+    inputs.set(to, entries);
   }
-  for (const [target, branches] of incoming) {
-    const parents = branches.map(branch => branch.x).sort((a, b) => a - b);
-    const key = parents.join(",");
-    let group = groups.get(key);
-    if (!group) {
-      group = { minX: parents[0], maxX: parents[parents.length - 1], sources: parents.length, targets: 0, routes: [], track: 0 };
-      groups.set(key, group);
-    }
-    group.minX = Math.min(group.minX, target);
-    group.maxX = Math.max(group.maxX, target);
-    group.targets++;
-    reserve(target, group);
-    for (const branch of branches) {
-      reserve(branch.x, group);
-      group.routes.push(branch.route);
+  // The last approach determines order, never the anchor. Center the whole
+  // set of arrowheads even when most parents approach from one side.
+  for (const [to, entries] of inputs) {
+    const gap = gaps[to.layer];
+    gap.breadth = Math.max(gap.breadth, entries.length);
+    entries.sort((a, b) => a.x - b.x);
+    const mid = (entries.length - 1) / 2;
+    const spacing = portSpacing(entries.length);
+    entries.forEach(({ route }, index) => {
+      const offset = (index - mid) * spacing;
+      if (offset) route.targetOffset = offset;
+    });
+  }
+
+  function add(gap: number, x: number, dest: number, route: Route, end: Segment["end"]) {
+    const { rails } = gaps[gap];
+    const rail: Rail = rails.get(x) ?? { minX: x, maxX: x, segments: [] };
+    rail.minX = Math.min(rail.minX, dest);
+    rail.maxX = Math.max(rail.maxX, dest);
+    rail.segments.push({ route, end });
+    rails.set(x, rail);
+  }
+  for (const { id, from, to } of links) {
+    const route = routing.get(id)!;
+    if (!from || !to || route.routeSide) continue;
+    const sx = from.x + NODE_WIDTH / 2;
+    const tx = to.x + NODE_WIDTH / 2 + (route.targetOffset ?? 0);
+    if (route.routeX !== undefined) {
+      add(from.layer + 1, sx, route.routeX, route, "exitY");
+      add(to.layer, route.routeX, tx, route, "entryY");
+    } else if (to.layer === from.layer + 1) {
+      add(to.layer, sx, tx, route, "exitY");
     }
   }
 
-  // Reuse a horizontal track for disjoint spans, but separate overlapping
-  // ones. Straight links don't consume a track. Leave more room for wide forks.
-  const tracks: number[] = [];
-  const spans = [...groups.values()].filter(group => group.minX !== group.maxX).sort((a, b) => a.minX - b.minX);
-  let breadth = 0;
-  for (const group of spans) {
-    let track = 0;
-    while (track < tracks.length && tracks[track] >= group.minX) track++;
-    tracks[track] = group.maxX;
-    group.track = track;
-    breadth = Math.max(breadth, group.sources, group.targets);
-  }
-  const extra = Math.max(0, breadth - 2, tracks.length - 1);
-  const pitch = BASE_ROW_PITCH + Math.min(extra, 3) * 24;
-  // Reserve a lead at each card. Use the central 80% of a track for
-  // joining and splitting so neighboring bundles never share a crossbar.
-  const step = Math.min(60, (pitch - NODE_HEIGHT - 32) / Math.max(1, tracks.length));
-  for (const group of spans) {
-    const y = previousY + pitch / 2 + (group.track - (tracks.length - 1) / 2) * step;
-    const bus: DependencyBus = { y };
-    if (group.sources > 1 && group.targets > 1) {
-      const center = (group.minX + group.maxX) / 2;
-      const owner = columns.get(center);
-      // Rows within a flow are aligned on a half-pitch grid. If the middle
-      // column is occupied, use the gap halfway to the next possible port.
-      const offset = owner === undefined || owner === group ? 0 : COLUMN_PITCH / 4;
-      bus.trunk = { x: center + offset + NODE_WIDTH / 2, halfHeight: step * 0.4 };
+  const rowY: number[] = [];
+  for (const [i, { rails, breadth }] of gaps.entries()) {
+    const tracks: Rail[][] = [];
+    const spans = [...rails.values()].filter(rail => rail.maxX > rail.minX);
+    for (const rail of spans.sort((a, b) => a.minX - b.minX || b.maxX - a.maxX)) {
+      const track = tracks.find(group => group[group.length - 1].maxX + 12 < rail.minX);
+      if (track) track.push(rail);
+      else tracks.push([rail]);
     }
-    for (const route of group.routes) route.bus = bus;
-  }
-  // A source running down to a lower track can meet the vertical lead
-  // from an upper track into an unrelated target in the same column.
-  // Offset just that target's approach, keeping its shared track intact.
-  if (tracks.length > 1) {
-    const exits = new Map<number, number>();
-    for (const branches of incoming.values()) {
-      for (const { x, route: { bus } } of branches) {
-        if (bus) exits.set(x, Math.max(exits.get(x) ?? 0, bus.y - (bus.trunk?.halfHeight ?? 0)));
+    // Two rails fit the standard gap. Keep extra breathing room for wide
+    // forks and joins, even when some arrows can travel straight down.
+    const fan = spans.reduce((max, rail) => Math.max(max, rail.segments.length), breadth);
+    const pitch = BASE_ROW_PITCH + Math.max(0, tracks.length - 2, Math.min(5, fan) - 2) * TRACK_PITCH;
+    const center = i ? rowY[i - 1] + pitch / 2 : PADDING_Y + NODE_HEIGHT / 2 - pitch / 2;
+    if (i < rowCount) rowY.push(center + pitch / 2);
+    tracks.forEach((track, index) => {
+      const y = center + (index - (tracks.length - 1) / 2) * TRACK_PITCH;
+      for (const rail of track) {
+        for (const { route, end } of rail.segments) {
+          route[end] = y;
+          if (end === "exitY" && rail.segments.length > 1) route.sharedExit = true;
+        }
       }
-    }
-    for (const [target, branches] of incoming) {
-      const bus = branches[0].route.bus;
-      if (!bus || (exits.get(target) ?? 0) <= bus.y + (bus.trunk?.halfHeight ?? 0) ||
-          branches.some(branch => branch.x === target)) continue;
-      const offset = { ...bus, offsetTarget: true };
-      for (const branch of branches) branch.route.bus = offset;
+    });
+  }
+  // If a centered arrival would run into a different exit in the same
+  // column, bend just its stem back to center below that exit.
+  for (const [to, entries] of inputs) {
+    if (entries.length % 2 === 0) continue;
+    const { x, route } = entries[Math.floor(entries.length / 2)];
+    const center = to.x + NODE_WIDTH / 2;
+    const arrival = route.entryY ?? route.exitY;
+    const departure = gaps[to.layer].rails.get(center)?.segments[0].route.exitY;
+    if (x !== center && arrival !== undefined && departure !== undefined && arrival < departure) {
+      route.approachOffset = Math.sign(x - center) * portSpacing(entries.length) / 2;
     }
   }
-  return previousY + pitch;
+  return rowY;
 }
 
 /** Each side owns half the gap to its neighbor. Collect lanes before spacing
  * them so even dense feedback or long-range dependencies stay in that half. */
 export function routeGraphEdges(links: Link[], rowCount: number, publication?: GraphPosition) {
   const routing = new Map<string, Route>();
-  const rows = Array.from({ length: rowCount }, () => new Map<number, Branch[]>());
-  const lanes = new Map<number, { direction: number; outside: boolean; routes: Route[] }>();
+  type Lane = { route: Route; from: GraphPosition; to: GraphPosition };
+  const lanes = new Map<number, { direction: number; outside: boolean; routes: Lane[] }>();
   // A short flow can still have a link to the final publication below a
   // sibling's wider, centered tail. Keep that link outside the expanded row.
   const expanded = new Map<number, Bounds>();
@@ -232,15 +254,7 @@ export function routeGraphEdges(links: Link[], rowCount: number, publication?: G
     const route: Route = { sourceHandle: "bottom", targetHandle: "top" };
     routing.set(id, route);
     if (!from || !to) continue;
-    if (!feedback && to.layer - from.layer <= 1) {
-      if (to.layer === from.layer + 1) {
-        const row = rows[to.layer];
-        const branches = row.get(to.x) ?? [];
-        branches.push({ x: from.x, route });
-        row.set(to.x, branches);
-      }
-      continue;
-    }
+    if (!feedback && to.layer - from.layer <= 1) continue;
     const flow = from.flow ?? to.flow;
     if (!flow) continue;
     const crossesPublication = publication && Math.min(from.layer, to.layer) < publication.layer &&
@@ -285,17 +299,16 @@ export function routeGraphEdges(links: Link[], rowCount: number, publication?: G
     }
     const boundary = right ? maxX : minX;
     const lane = lanes.get(boundary) ?? { direction: right ? 1 : -1, outside: right ? flow.last : flow.first, routes: [] };
-    lane.routes.push(route);
+    lane.routes.push({ route, from, to });
     lanes.set(boundary, lane);
   }
   for (const [boundary, { direction, outside, routes }] of lanes) {
     const spacing = outside ? LANE_PITCH : Math.min(LANE_PITCH, (INNER_LANE_LIMIT - LANE_INSET) / Math.max(1, routes.length - 1));
     const inset = outside ? 36 : LANE_INSET;
-    routes.forEach((route, i) => { route.routeX = boundary + direction * (inset + i * spacing); });
+    // Keep lane and arrow order stable if the planner reorders its edges.
+    routes.sort((a, b) => b.from.layer - a.from.layer || direction * (b.from.x - a.from.x) ||
+      a.to.layer - b.to.layer || direction * (b.to.x - a.to.x));
+    routes.forEach(({ route }, i) => { route.routeX = boundary + direction * (inset + i * spacing); });
   }
-  const rowY: number[] = [];
-  for (const [i, row] of rows.entries()) {
-    rowY.push(i === 0 ? PADDING_Y + NODE_HEIGHT / 2 : routeRow(row, rowY[i - 1]));
-  }
-  return { routing, rowY };
+  return { routing, rowY: routeTracks(links, routing, rowCount) };
 }

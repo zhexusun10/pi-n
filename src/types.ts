@@ -202,6 +202,8 @@ export interface PlanningRoleMetrics {
 }
 
 export interface PlanningSummary {
+  acceptance?: import("./services/apiContract.generated").Acceptance;
+  goalImages?: string[];
   planningId: string;
   roles: Record<string, PlanningRoleMetrics>;
   totalPlanningDuration: number;

@@ -6,7 +6,8 @@ use crate::session_branch::OutputUserTurn;
 
 pub(in crate::server) enum EditTarget {
     Planner {
-        has_images: bool,
+        request_id: String,
+        images: Option<Vec<ImageAttachment>>,
         selector: Option<OutputUserTurn>,
     },
     Unstarted {
@@ -51,10 +52,11 @@ pub(in crate::server) fn edit_conversation(
     }
     match target {
         EditTarget::Planner {
-            has_images,
+            request_id,
+            images,
             selector,
         } => {
-            edit_planner(&mut runtime, edit, has_images, selector)?;
+            edit_planner(&mut runtime, edit, request_id, images, selector)?;
             Ok(runtime.state.clone())
         }
         EditTarget::Unstarted { node } => {
@@ -89,7 +91,8 @@ pub(in crate::server) fn edit_conversation(
 fn edit_planner(
     runtime: &mut Runtime,
     edit: BranchEdit,
-    has_images: bool,
+    request_id: String,
+    images: Option<Vec<ImageAttachment>>,
     selector: Option<OutputUserTurn>,
 ) -> ApiResult<()> {
     let BranchEdit {
@@ -110,24 +113,35 @@ fn edit_planner(
             "Wait for publication before editing the Planner",
         ));
     }
-    // The replacement planning request sends and validates the actual images.
+    let has_images = images.as_ref().is_some_and(|items| !items.is_empty());
+    if Uuid::parse_str(&request_id).is_err() {
+        return Err(ApiError::invalid("Invalid Planner edit request ID"));
+    }
     if instruction.trim().is_empty() && !has_images {
         return Err("Enter a Planner message".into());
     }
     let repository = PathBuf::from(&state.config.as_ref().ok_or("Missing config")?.repository);
     crate::workspace::validate_binding(&repository)?;
-    let (branch, planner_cut) = planner_edit::prepare(
+    crate::session_branch::ensure_planner_marker(&runtime.root, state)?;
+    let (branch, mut planner_cut) = planner_edit::prepare(
         runtime,
         &repository,
         old_text.trim(),
         selector,
         selected_version,
     )?;
+    // A local preflight can fail before the next RPC. Bind original files
+    // and persist the actual input in the same event as the active cut.
+    crate::attachment_inputs::adopt_for_run(&runtime.root, &runtime.store, &state.run_id, &[&instruction])?;
+    if let Some(items) = images.as_deref() {
+        crate::attachment_inputs::adopt_images_for_run(&runtime.root, &runtime.store, &state.run_id, items)?;
+    }
     let first_turn = branch.as_ref().is_none_or(|branch| branch.first_user_turn);
     let branch = branch
-        .map(crate::session_branch::UserBranch::commit)
+        .map(crate::session_branch::UserBranch::stage)
         .transpose()?;
-    if let Err(error) = runtime.emit(EventKind::PlannerConversationEdited {
+    planner_cut.reserve_replacement(request_id, images, branch.as_ref().map(|b| b.planned_marker()));
+    runtime.emit(EventKind::PlannerConversationEdited {
         literal_slash: crate::session_branch::literal_slash_for_edit(
             branch.as_ref(),
             &instruction,
@@ -140,14 +154,11 @@ fn edit_planner(
         from_message_timestamp: branch.as_ref().and_then(|branch| branch.selected_timestamp),
         from_occurrence: branch.as_ref().map(|branch| branch.selected_occurrence),
         planner_cut: Some(planner_cut),
-    }) {
-        return Err(ApiError::internal(match branch {
-            Some(branch) => match branch.rollback() {
-                Ok(()) => error,
-                Err(rollback) => format!("{error}; {rollback}"),
-            },
-            None => error,
-        }));
+    })?;
+    // Never append a marker without the Run event that owns it. A failure
+    // here leaves a saved edit, which must repair its marker before launch.
+    if let Err(error) = crate::session_branch::ensure_planner_marker(&runtime.root, &runtime.state) {
+        eprintln!("Planner edit saved; marker pending: {error}");
     }
     Ok(())
 }

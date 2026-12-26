@@ -23,6 +23,7 @@ pub(super) struct RetainedDraft {
 
 pub(super) struct Admitted {
     pub request: TurnRequest,
+    pub replacement_id: Option<String>,
     pub kind: TurnKind,
     pub root: PathBuf,
     pub repository: PathBuf,
@@ -36,9 +37,13 @@ pub(super) struct Admitted {
 }
 
 pub(super) fn admit(lifecycle: &Lifecycle, mut request: TurnRequest) -> ApiResult<Admitted> {
-    let (kind, original_graph, original_goal, legacy_steers, root) = {
+    let (kind, original_graph, original_goal, legacy_steers, root, replacement_id) = {
         let runtime = lifecycle.service.runtime.lock()?;
         let (kind, graph) = bind_run(&runtime, &mut request)?;
+        let replacement_id = bind_replacement(&runtime.state, &mut request)?;
+        if replacement_id.is_some() {
+            crate::session_branch::ensure_planner_marker(&runtime.root, &runtime.state)?;
+        }
         let (goal, receipts) = if kind == TurnKind::New {
             (request.goal.clone(), Default::default())
         } else {
@@ -47,7 +52,7 @@ pub(super) fn admit(lifecycle: &Lifecycle, mut request: TurnRequest) -> ApiResul
                 crate::session_branch::legacy_planner_steers(&runtime.state),
             )
         };
-        (kind, graph, goal, receipts, runtime.root.clone())
+        (kind, graph, goal, receipts, runtime.root.clone(), replacement_id)
     };
     let started = Instant::now();
     let created_at = std::time::SystemTime::now()
@@ -81,6 +86,7 @@ pub(super) fn admit(lifecycle: &Lifecycle, mut request: TurnRequest) -> ApiResul
     request.background_review = kind == TurnKind::Review;
     Ok(Admitted {
         request,
+        replacement_id,
         kind,
         root,
         repository,
@@ -92,6 +98,26 @@ pub(super) fn admit(lifecycle: &Lifecycle, mut request: TurnRequest) -> ApiResul
         started,
         created_at,
     })
+}
+
+/// Only the matching request can consume an edit. Unrelated revisions and
+/// automatic reviews cannot occupy its position in the shared Pi session.
+fn bind_replacement(state: &Snapshot, request: &mut TurnRequest) -> ApiResult<Option<String>> {
+    let pending = request.revision_run_id.as_ref().and_then(|_| state.pending_planner_edit());
+    match (pending, request.edit_sequence) {
+        (None, None) => Ok(None),
+        (Some(edit), Some(sequence)) if edit.sequence == sequence
+            && !request.background_review && request.continue_planning_id.is_none()
+            && request.goal.trim() == edit.instruction && request.images.is_none() =>
+        {
+            request.goal = edit.instruction.to_owned();
+            request.literal_slash = edit.literal_slash;
+            request.images.clone_from(&edit.input.images);
+            Ok(Some(edit.input.planning_id.clone()))
+        }
+        (Some(_), None) => Err(ApiError::conflict("Start the saved Planner edit before submitting another turn")),
+        _ => Err(ApiError::conflict("Planner edit has changed or already started")),
+    }
 }
 
 fn bind_run(runtime: &Runtime, request: &mut TurnRequest) -> ApiResult<(TurnKind, Option<Graph>)> {
@@ -283,6 +309,7 @@ fn planner_continuation_detects_graph_changes_from_opening_message_edits() {
         revision_run_id: Some("run".into()),
         background_review: false,
         continue_planning_id: Some(planning.planning_id.clone()),
+        edit_sequence: None,
     };
     let mut state = Snapshot {
         planning: Some(planning.clone()),

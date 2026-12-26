@@ -1800,3 +1800,46 @@ if (n > 1) setInterval(()=>{},1000);"#,
     server.unblock();
     worker.join().unwrap();
 }
+
+#[test]
+fn operation_receipts_forget_deleted_responses_and_keep_admitted_failure_identity() {
+    use api_transport::{begin, forget_runs, instance, operation_status, Begin};
+    let temp = tempfile::tempdir().unwrap();
+    let primary = service(temp.path());
+    let root = primary.runtime.lock().unwrap().root.clone();
+    let run = Uuid::new_v4().to_string();
+    let plan = Uuid::new_v4().to_string();
+    let next = || format!("{}:{}:{}", instance(), crate::model::now(), Uuid::new_v4());
+    let open = |token: &str| begin(token, "plan_goal_stream", &json!({}), 1421, "test");
+    let start = |token: &str| {
+        let Begin::New(guard) = open(token) else { panic!("token not admitted") };
+        let guard = guard.for_service(&primary, "plan_goal_stream");
+        guard.planner_started(&run, &plan);
+        guard
+    };
+    let (saved, pending, failure) = (next(), next(), next());
+    let result = json!({"result": {"snapshot": {
+        "runId":run, "planningId":plan, "graph":{}, "nodes":{}, "originalGoal":"private text"
+    }}});
+    start(&saved).finish(200, &result);
+    start(&failure).finish(500, &json!({"error":"response projection failed"}));
+    let interrupted = start(&pending);
+    assert_eq!(operation_status(&failure)["response"]["body"]["planningId"], plan);
+    let reader = history_reader(&root).unwrap();
+    let data = reader.read_receipt(&failure, crate::model::now()).unwrap().unwrap();
+    assert!(data.contains(&run) && data.contains(&plan) && !data.contains("projection failed"));
+    forget_runs(&root, Some(&[Uuid::new_v4().to_string()]));
+    assert_eq!(operation_status(&saved)["state"], "completed");
+    forget_runs(&root, Some(std::slice::from_ref(&run)));
+    interrupted.finish(200, &result);
+    for token in [&saved, &pending, &failure] {
+        assert_eq!(operation_status(token)["state"], "unknown");
+        let Begin::Reply(_, error) = open(token) else { panic!("retired token re-executed") };
+        assert_eq!(error["errorInfo"]["code"], "OPERATION_OUTCOME_UNKNOWN");
+    }
+    let cleared = next();
+    start(&cleared).finish(200, &result);
+    clear_history(&primary).unwrap();
+    assert_eq!(operation_status(&cleared)["state"], "unknown");
+    assert_eq!(reader.read_receipt(&cleared, crate::model::now()).unwrap(), None);
+}

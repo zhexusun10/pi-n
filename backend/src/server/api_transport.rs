@@ -1,5 +1,6 @@
-//! HTTP receipts are ephemeral transport evidence, not durable Run state.
+//! Full HTTP responses live in memory. Only compact evidence survives a restart.
 //! Tokens include this backend's epoch: a restart can never re-execute an old token.
+mod journal;
 use crate::api_contract::{
     ApiError, ApiErrorInfo, ErrorCode, OperationOutcome, OperationProjection, OperationResponse,
     OperationState, OperationStatus,
@@ -48,6 +49,8 @@ fn error(code: ErrorCode, message: &str, request_id: &str) -> (u16, Value) {
 
 struct Receipt {
     fingerprint: Vec<u8>,
+    root: Option<std::path::PathBuf>,
+    run: Option<String>,
     created: u64,
     cached_bytes: usize,
     state: ReceiptState,
@@ -121,17 +124,22 @@ struct Receipts {
     last_sweep_ms: u64,
 }
 
-fn token_time(token: &str) -> Option<u64> {
+fn parse_token(token: &str) -> Option<(&str, u64)> {
+    if token.len() > 96 { return None; }
     let mut parts = token.split(':');
-    if parts.next()? != instance() {
-        return None;
-    }
+    let epoch = parts.next()?;
+    Uuid::parse_str(epoch).ok()?;
     let timestamp = parts.next()?.parse::<u64>().ok()?;
     Uuid::parse_str(parts.next()?).ok()?;
     if parts.next().is_some() {
         return None;
     }
-    Some(timestamp)
+    Some((epoch, timestamp))
+}
+
+fn token_time(token: &str) -> Option<u64> {
+    let (epoch, time) = parse_token(token)?;
+    (epoch == instance()).then_some(time)
 }
 
 pub(super) enum Begin {
@@ -141,6 +149,7 @@ pub(super) enum Begin {
 pub(super) struct ReceiptGuard {
     token: String,
     finished: bool,
+    root: Option<std::path::PathBuf>,
 }
 impl ReceiptGuard {
     // Publish only an admitted identity (never a provisional request field).
@@ -149,10 +158,14 @@ impl ReceiptGuard {
         if let Ok(mut receipts) = RECEIPTS.get_or_init(Default::default).lock() {
             if let Some(Receipt {
                 state: ReceiptState::Pending(attempt),
-                ..
+                run, ..
             }) = receipts.entries.get_mut(&self.token)
             {
-                attempt.get_or_insert_with(|| (run_id.to_owned(), planning_id.to_owned()));
+                if attempt.is_some() { return; }
+                *run = Some(run_id.to_owned());
+                *attempt = Some((run_id.to_owned(), planning_id.to_owned()));
+                drop(receipts);
+                self.persist_admission(run_id, planning_id);
             }
         }
     }
@@ -162,7 +175,9 @@ impl ReceiptGuard {
     pub(super) fn not_dispatched(mut self) {
         if let Ok(mut receipts) = RECEIPTS.get_or_init(Default::default).lock() {
             if let Some(receipt) = receipts.entries.get_mut(&self.token) {
-                receipt.state = ReceiptState::NotDispatched;
+                if matches!(receipt.state, ReceiptState::Pending(_)) {
+                    receipt.state = ReceiptState::NotDispatched;
+                }
             }
         }
         self.finished = true;
@@ -174,10 +189,35 @@ impl ReceiptGuard {
     }
 
     pub(super) fn finish_with_size(mut self, status: u16, body: &Value, bytes: usize) {
+        // Bind the result before releasing the mutex for I/O. A deletion
+        // during that write retires this token and wins over a late finish.
+        let mut outcome = compact_outcome(status, body);
+        let mut bound_error = None;
         if let Ok(mut receipts) = RECEIPTS.get_or_init(Default::default).lock() {
-            receipts.finish(&self.token, status, body, bytes, now_ms());
+            let Some(receipt) = receipts.entries.get_mut(&self.token) else { return };
+            let ReceiptState::Pending(attempt) = &receipt.state else { return };
+            if let Some((run, planning)) = attempt {
+                // A failed response projection may have lost both IDs.
+                outcome.run_id = Some(run.clone());
+                outcome.planning_id = Some(planning.clone());
+                if status >= 400 && body["summary"].is_null() {
+                    let mut error = body.clone();
+                    error["runId"] = json!(run);
+                    error["planningId"] = json!(planning);
+                    bound_error = Some(error);
+                }
+            }
+            if let Some(id) = &outcome.run_id {
+                receipt.run = Some(id.clone());
+            }
         }
-        self.finished = true;
+        if self.persist_result(&outcome) {
+            if let Ok(mut receipts) = RECEIPTS.get_or_init(Default::default).lock() {
+                let (body, bytes) = bound_error.as_ref().map_or((body, bytes), |v| (v, v.to_string().len()));
+                receipts.finish_with_outcome(&self.token, outcome, body, bytes, now_ms());
+            }
+            self.finished = true;
+        }
     }
 }
 impl Drop for ReceiptGuard {
@@ -226,10 +266,13 @@ pub(super) fn begin(
         .lock()
         .unwrap_or_else(|e| e.into_inner());
     match receipts.reserve(token, &fingerprint, created, now, request_id) {
-        Ok(()) => Begin::New(ReceiptGuard {
-            token: token.into(),
-            finished: false,
-        }),
+        Ok(()) => {
+            if let Some(receipt) = receipts.entries.get_mut(token) {
+                receipt.run = body["runId"].as_str().or_else(|| body["revisionRunId"].as_str())
+                    .filter(|id| !id.is_empty() && id.len() <= 128).map(str::to_owned);
+            }
+            Begin::New(ReceiptGuard { token: token.into(), finished: false, root: None })
+        }
         Err((status, body)) => Begin::Reply(status, body),
     }
 }
@@ -314,6 +357,8 @@ impl Receipts {
             token.into(),
             Receipt {
                 fingerprint: fingerprint.to_vec(),
+                root: None,
+                run: None,
                 created,
                 cached_bytes: 0,
                 state: ReceiptState::Pending(None),
@@ -350,10 +395,17 @@ impl Receipts {
         });
     }
 
+    #[cfg(test)]
     fn finish(&mut self, token: &str, status: u16, body: &Value, bytes: usize, now: u64) {
+        self.finish_with_outcome(token, compact_outcome(status, body), body, bytes, now);
+    }
+
+    fn finish_with_outcome(&mut self, token: &str, outcome: OperationOutcome, body: &Value, bytes: usize, now: u64) {
         let Some(receipt) = self.entries.get_mut(token) else {
             return;
         };
+        if !matches!(receipt.state, ReceiptState::Pending(_)) { return; }
+        let status = outcome.status;
         self.result_bytes = self.result_bytes.saturating_sub(receipt.cached_bytes);
         let cached = if bytes <= 1024 * 1024 && self.result_bytes + bytes <= MAX_RESULT_BYTES {
             self.result_bytes += bytes;
@@ -364,14 +416,41 @@ impl Receipts {
         receipt.cached_bytes = if cached.is_some() { bytes } else { 0 };
         receipt.state = ReceiptState::Finished {
             completed_at: now,
-            outcome: cached.is_none().then(|| Box::new(compact_outcome(status, body))),
+            outcome: cached.is_none().then(|| Box::new(outcome)),
             response: cached,
         };
     }
 }
 
+/// Drop response data without making any forgotten write dispatchable.
+pub(super) fn forget_runs(root: &std::path::Path, runs: Option<&[String]>) {
+    let Some(cache) = RECEIPTS.get() else { return };
+    let mut receipts = cache.lock().unwrap_or_else(|e| e.into_inner());
+    let runs = runs.map(|ids| ids.iter().collect::<std::collections::HashSet<_>>());
+    let mut released = 0;
+    for receipt in receipts.entries.values_mut() {
+        if receipt.root.as_deref() != Some(root) { continue; }
+        if let Some(ids) = &runs {
+            if !receipt.run.as_ref().is_some_and(|id| ids.contains(id)) { continue; }
+        }
+        released += std::mem::take(&mut receipt.cached_bytes);
+        receipt.state = ReceiptState::Unknown;
+    }
+    receipts.result_bytes -= released;
+}
+
+pub(super) fn status_for_service(service: &std::sync::Arc<super::Service>, token: &str) -> Value {
+    if parse_token(token).is_some_and(|(epoch, _)| epoch != instance()) {
+        if let Some(status) = super::service_data_root(service).ok()
+            .and_then(|root| journal::lookup(&root, token, now_ms()))
+        {
+            return status;
+        }
+    }
+    operation_status(token)
+}
+
 pub(super) fn operation_status(token: &str) -> Value {
-    // No fallback to replay or durable Run mutation, even after a restart.
     let receipts = RECEIPTS
         .get_or_init(Default::default)
         .lock()

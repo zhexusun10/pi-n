@@ -974,6 +974,21 @@ fn merger_stop_without_a_worker_terminal_is_host_interrupted_on_restart() {
     )));
 }
 
+// Exercise the same attempt/graph binding as the production review tool.
+fn with_review_report(script: &str) -> String {
+    let report = r#"
+function report(verdict, evidence) {
+  const path = process.env.PI_N_GRAPH_PATH;
+  const { planningId, executionId, items } = JSON.parse(fs.readFileSync(path + ".requirements"));
+  const observations = items.map(({ id }) => ({ id, verdict, evidence }));
+  fs.writeFileSync(path + ".verdicts", JSON.stringify({
+    planningId, executionId, graph: JSON.parse(fs.readFileSync(path)), observations,
+  }));
+}
+"#;
+    format!("{script}\n{report}")
+}
+
 #[test]
 fn full_pipeline_compile_graph_merge_feedback_publication_and_review() {
     crate::ensure_test_data_root();
@@ -1015,7 +1030,7 @@ fn full_pipeline_compile_graph_merge_feedback_publication_and_review() {
     let script = temp.path().join("sim-agent.mjs");
     fs::write(
         &script,
-        r#"
+        with_review_report(r#"
 import fs from "node:fs";
 import { execFileSync } from "node:child_process";
 
@@ -1118,6 +1133,7 @@ if (mode === "planner") {
     st.reviewObservedBundle = bundle;
     st.reviewObservedShared = shared;
     saveState(st);
+    report("passed", `Read bundle.txt (${bundle.trim()}) and shared_config.txt (${shared.trim()})`);
     reply("Post-task review complete: all artifacts verified.");
   }
 } else if (process.env.PI_N_MODE === "merger") {
@@ -1172,7 +1188,7 @@ if (mode === "planner") {
 } else {
   throw new Error(`Unexpected invocation: mode=${mode} input=${input.slice(0, 120)}`);
 }
-"#,
+"#),
     )
     .unwrap();
 
@@ -1315,6 +1331,8 @@ if (mode === "planner") {
     assert_eq!(sim_state["edgeCountAfterPrune"], 6); // 4 worker->integrator + 1 integrator->reviewer + 1 feedback
     assert_eq!(sim_state["mergerTurns"], 2, "Merger must run validation repair loop (2 turns)");
     assert_eq!(sim_state["reviewVerified"], true);
+    assert_eq!(service.runtime.lock().unwrap().state.planning.as_ref()
+        .and_then(|s| s.acceptance.as_ref()).map(|a| a.status), Some(AcceptanceStatus::Passed));
     assert_eq!(sim_state["publishedDeleteRejected"], true);
     assert_eq!(sim_state["reviewObservedShared"], "from-A+from-B\n");
     assert_eq!(sim_state["reviewObservedBundle"], "v2:from-A+from-B:A,B,C,D\n");
@@ -2020,7 +2038,7 @@ fn plain_folder_multi_batch_publication_repair_shadow_reclaim_and_review_cycle()
     let script = temp.path().join("plain-sim.mjs");
     fs::write(
         &script,
-        r#"
+        with_review_report(r#"
 import fs from "node:fs";
 import { execFileSync } from "node:child_process";
 
@@ -2088,12 +2106,14 @@ if (mode === "planner") {
       ],
     });
     if (!res.ok) throw new Error(JSON.stringify(res));
+    report("failed", "Only batch one was delivered. Added the missing second batch.");
     reply("review 1 added batch 2");
   } else {
     // Post-task review #2: verify batch 2 results and settle cleanly.
     st.reviewCount = 2;
     st.review2Config = fs.readFileSync("config.json", "utf8").replace(/\r\n/g, "\n").trim();
     save(st);
+    report("passed", `Read the published config.json (${st.review2Config})`);
     reply("review 2 complete");
   }
 } else if (input.trim() === "Resolve merge conflicts") {
@@ -2149,7 +2169,7 @@ if (mode === "planner") {
 } else {
   throw new Error(`unexpected input: ${input.slice(0, 120)}`);
 }
-"#,
+"#),
     )
     .unwrap();
 
@@ -2293,6 +2313,12 @@ if (mode === "planner") {
     }
     let sim_state: serde_json::Value = serde_json::from_str(&fs::read_to_string(&state_file).unwrap()).unwrap();
     assert_eq!(sim_state["reviewCount"], 2);
+    let verdicts: Vec<_> = service.runtime.lock().unwrap().state.events.iter().filter_map(|event| {
+        if let EventKind::PlannerReviewFinished { planning, .. } = &event.kind {
+            planning.acceptance.as_ref().map(|review| review.status)
+        } else { None }
+    }).collect();
+    assert_eq!(verdicts, [AcceptanceStatus::ChangesRequested, AcceptanceStatus::Passed]);
     assert_eq!(sim_state["review1Joiner"], "{\"v\":1,\"merged\":\"a1+a2\"}|edited-in-plain-folder");
     assert_eq!(sim_state["review2Config"], "{\"v\":2,\"merged\":\"b1+b2\"}");
 

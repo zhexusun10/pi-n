@@ -11,6 +11,7 @@ use std::{
 mod append;
 mod checkpoint;
 mod readers;
+mod receipts;
 pub(crate) use readers::{db_file_id, Reader, ReaderPool};
 #[cfg(test)]
 mod performance;
@@ -411,6 +412,7 @@ impl Store {
               WHERE kind='conversation_branched';
             PRAGMA user_version=1;")
             .map_err(|error| error.to_string())?;
+        receipts::initialize(&connection).map_err(|error| error.to_string())?;
         heads::initialize(&connection).map_err(|error| error.to_string())?;
         connection.execute_batch("COMMIT;").map_err(|error| error.to_string())?;
         Ok(Self {
@@ -1215,6 +1217,8 @@ impl Store {
                     [run_id],
                 )
                 .map_err(|e| e.to_string())?;
+                tx.execute("DELETE FROM operation_receipts WHERE run_id=?1", [run_id])
+                    .map_err(|e| e.to_string())?;
                 tx.execute("DELETE FROM checkpoints WHERE run_id=?1", [run_id])
                     .map_err(|e| e.to_string())?;
                 tx.execute("DELETE FROM run_metadata WHERE run_id=?1", [run_id])
@@ -1297,6 +1301,8 @@ impl Store {
             // Include newly tombstoned Runs and provisional cleanup owners, but
             // never invalidate live accumulators belonging to another data store.
             let cleared = self.deleted_runs()?;
+            tx.execute("DELETE FROM operation_receipts", [])
+                .map_err(|e| e.to_string())?;
             tx.execute("DELETE FROM checkpoints", [])
                 .map_err(|e| e.to_string())?;
             tx.execute("DELETE FROM run_metadata", [])

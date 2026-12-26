@@ -92,13 +92,15 @@ export async function retryLookupRead<T>(send: () => Promise<T>, signal?: AbortS
 
 export async function jsonRequest<T>(command: ApiCommand, body: Record<string, unknown> = {}, options: ApiRequestOptions<T> = {}): Promise<T> {
   const { read, bounded } = requestPolicy(command, body);
+  // Receipt reads have one retry budget across port rotation and backoff.
+  const retryLookup = read && command !== 'operation_status';
   const { headers, requestId, operationId } = requestHeaders(command, body, options);
   let confirmedWrite = false;
   const send = async (signal?: AbortSignal): Promise<T> => {
     let response: Response | undefined;
     let data: unknown;
     try {
-      response = await fetchApi(`/api/${command}`, { method: 'POST', headers, cache: 'no-store', body: JSON.stringify(body), signal }, { retrySafe: read });
+      response = await fetchApi(`/api/${command}`, { method: 'POST', headers, cache: 'no-store', body: JSON.stringify(body), signal }, { retrySafe: retryLookup });
       observeApiResponse(response, signal);
       data = await response.json();
     } catch (error) {
@@ -136,7 +138,8 @@ export async function jsonRequest<T>(command: ApiCommand, body: Record<string, u
     }
     return result;
   };
-  const work = read ? (signal?: AbortSignal) => retryLookupRead(() => send(signal), signal) : send;
+  const work = retryLookup
+    ? (signal?: AbortSignal) => retryLookupRead(() => send(signal), signal) : send;
   try {
     const timeoutMs = options.timeoutMs === undefined ? (bounded ? 15_000 : null) : options.timeoutMs;
     return timeoutMs === null ? await work(options.signal) : await withRequestTimeout(work, timeoutMs,
@@ -168,15 +171,23 @@ export async function recoverOperationResponse(
       receipt = await jsonRequest<OperationStatus>(
         'operation_status', { operationId }, { signal, timeoutMs: 2_000 });
     } catch (error) {
-      // The same brief outage can affect both the stream and its receipt read.
-      // Only the Planner follows pending work. Other writes still probe once.
-      if (!whilePending || signal?.aborted || !isTransientReadError(error) || failures >= 2) return null;
+      // A restart may interrupt both the write and its first receipt read.
+      // Retry only transport failures for ordinary writes. Only the Planner
+      // follows pending work or backs off on a transient server response.
+      if (signal?.aborted || failures >= 2 || !isTransientReadError(error) ||
+          (!whilePending && error instanceof ApiRequestError)) return null;
       await waitForRetry(250 * 2 ** failures++, signal);
       continue;
     }
     failures = 0;
     // Legacy cached responses may omit the echo, never contradict it.
     if (signal?.aborted || (receipt?.operationId !== undefined && receipt.operationId !== operationId)) return null;
+    if (receipt?.state === 'interrupted') {
+      // The previous process can no longer finish this stream. Retain its
+      // exact admission for snapshot recovery, without polling or resending.
+      if (receipt.operationId === operationId) whilePending?.(receipt.pendingRunId, receipt.pendingPlanningId);
+      return null;
+    }
     if (receipt?.state === 'pending' && whilePending) {
       // Only the original operation can supply evidence. Planner admission
       // validates the pair; do not silently turn malformed IDs into omissions.

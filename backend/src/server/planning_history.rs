@@ -100,7 +100,16 @@ pub(super) fn recover_plannings(service: &Arc<Service>) -> Result<(), String> {
         // turn. A rejected or interrupted publish must not create a Run on
         // restart. Legacy requests still use their original recovery path.
         if recorded.is_none() && request["requiresPlanningStarted"] == true {
-            continue;
+            // A revision's claim is a progress event, not a terminal graph
+            // projection. Never promote its provisional files on their own.
+            let Some((sequence, run)) = request["editSequence"].as_i64().zip(summary.run_id.as_deref()) else {
+                continue;
+            };
+            if !primary.store.contains_run(run)? || !primary.store.load(run)?
+                .planner_edit_claimed(sequence, &summary.planning_id)
+            {
+                continue;
+            }
         }
         if recorded
             .as_deref()
@@ -119,6 +128,9 @@ pub(super) fn recover_plannings(service: &Arc<Service>) -> Result<(), String> {
                 }
             }
             summary.status = Some("failed".into());
+            if let Some(review) = &mut summary.acceptance {
+                review.status = AcceptanceStatus::Unverified;
+            }
             summary.error = Some(
                 if request["backgroundReview"].as_bool() == Some(true) {
                     BACKEND_STOPPED_REVIEW_ERROR

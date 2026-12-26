@@ -14,6 +14,49 @@ pub(crate) fn valid_name(name: &str) -> bool {
             .any(|c| c.is_control() || matches!(c, '/' | '\\' | ':'))
 }
 
+fn canonical_image_ext(mime_type: &str) -> (&'static str, &'static [&'static str]) {
+    match mime_type.trim().to_ascii_lowercase().as_str() {
+        "image/jpeg" | "image/jpg" => ("jpg", &["jpg", "jpeg"]),
+        "image/gif" => ("gif", &["gif"]),
+        "image/webp" => ("webp", &["webp"]),
+        _ => ("png", &["png"]),
+    }
+}
+
+/// Produce a safe filename whose extension matches the actual image MIME type
+/// (for example when client-side compression converts a large PNG into JPEG).
+pub(crate) fn safe_image_filename(
+    name: Option<&str>,
+    mime_type: &str,
+    index: usize,
+) -> String {
+    let (default_ext, valid_exts) = canonical_image_ext(mime_type);
+    if let Some(raw) = name {
+        let base = raw.rsplit(['/', '\\']).next().unwrap_or_default().trim();
+        if valid_name(base) {
+            if let Some((stem, ext)) = base.rsplit_once('.') {
+                let lower = ext.to_ascii_lowercase();
+                if valid_exts.contains(&lower.as_str()) {
+                    return base.to_string();
+                }
+                if !stem.is_empty()
+                    && matches!(lower.as_str(), "png" | "jpg" | "jpeg" | "gif" | "webp")
+                {
+                    let aligned = format!("{stem}.{default_ext}");
+                    if valid_name(&aligned) {
+                        return aligned;
+                    }
+                }
+            }
+            let aligned = format!("{base}.{default_ext}");
+            if valid_name(&aligned) {
+                return aligned;
+            }
+        }
+    }
+    format!("image-{}.{default_ext}", index + 1)
+}
+
 pub(crate) struct AttachmentPath<'a> {
     pub prefix: &'a str,
     pub scope_run: Option<&'a str>,

@@ -1,0 +1,454 @@
+use super::*;
+use crate::model::{Edge, Plan, Publication};
+use batch::{DispatchTarget, Placement};
+use dag::{Action, Delivery, ProbeResult, Probes, Selection, Terminals, WorkspaceFacts};
+use DispatchMode::{CurrentPrivateBatch, DeferPublication, Normal};
+
+fn graph(names: &[&str], edges: &[(&str, &str)]) -> Snapshot {
+    let mut state = Snapshot {
+        phase: "running".into(),
+        approved: true,
+        dependency_scheduling: true,
+        ..Default::default()
+    };
+    for name in names {
+        state.graph.nodes.push(Node {
+            id: (*name).into(),
+            task: (*name).into(),
+            isolated_workspace: None,
+        });
+        state.nodes.insert((*name).into(), NodeState::default());
+    }
+    for &(from, to) in edges {
+        state.graph.edges.push(Edge {
+            from: from.into(),
+            to: to.into(),
+            feedback: false,
+        });
+    }
+    state
+}
+
+fn ids(names: &[&str]) -> BTreeSet<String> {
+    names.iter().map(|name| (*name).to_owned()).collect()
+}
+
+fn decision(state: &Snapshot, slots: usize) -> Decision {
+    decide(
+        state,
+        &DependencyIndex::children(&state.graph),
+        &BTreeSet::new(),
+        slots,
+        false,
+    )
+}
+
+fn input(source_running: bool, missing_base: bool) -> WorkspaceFacts {
+    WorkspaceFacts {
+        source_running,
+        missing_base,
+        retained: BTreeSet::new(),
+        retry_clear: BTreeSet::new(),
+    }
+}
+
+fn names(nodes: &[Node]) -> Vec<&str> {
+    nodes.iter().map(|node| node.id.as_str()).collect()
+}
+
+#[test]
+fn route_distinguishes_live_planner_delivery_from_new_work() {
+    let mut state = graph(&["root"], &[]);
+    for (mode, dag, result, paused, expected) in [
+        (Normal, true, false, false, batch::Path::Dag),
+        (CurrentPrivateBatch, true, false, false, batch::Path::Dag),
+        (CurrentPrivateBatch, false, false, false, batch::Path::Wait),
+        (
+            Normal,
+            false,
+            false,
+            false,
+            batch::Path::Recorded {
+                publishing: false,
+                current_only: false,
+            },
+        ),
+        (Normal, true, true, false, batch::Path::Wait),
+        (Normal, true, false, true, batch::Path::Wait),
+    ] {
+        state.dependency_scheduling = dag;
+        state.paused = paused;
+        assert_eq!(batch::route(&state, mode, false, result), expected);
+    }
+    state.paused = false;
+    let ranked = dag::rank(
+        &state,
+        decision(&state, 1),
+        ids(&["root"]),
+        Probes::default(),
+    );
+    assert!(matches!(
+        ranked.select(&state, CurrentPrivateBatch, &[], input(false, false), false),
+        Selection::CheckTerminals
+    ));
+}
+
+#[test]
+fn publication_consumes_only_ranked_readers_and_rechecks_all_private_heads() {
+    let mut state = graph(
+        &["producer", "a", "b", "c"],
+        &[("producer", "a"), ("producer", "b"), ("producer", "c")],
+    );
+    let producer = state.nodes.get_mut("producer").unwrap();
+    producer.status = "completed".into();
+    producer.head = Some("input".into());
+    let ranked = dag::rank(&state, decision(&state, 2), ids(&[]), Probes::default());
+    let demand = ranked.demand(&state, &ids(&["a"]));
+    assert_eq!(demand.scope, ids(&["producer"]));
+    assert_eq!(demand.consumers, ["b"]);
+    assert_eq!(ranked.demand(&state, &ids(&[])).consumers, ["a", "b"]);
+    let parents = vec!["producer".into()];
+    for published in [false, true] {
+        if published {
+            state.published_heads.push("input".into());
+        }
+        let check = batch::admission_heads(&state, &parents, "a", DispatchTarget::SharedSource);
+        assert_eq!(check.is_ok(), published);
+    }
+    state
+        .nodes
+        .get_mut("a")
+        .unwrap()
+        .feedback_inputs
+        .insert("sender".into(), "review".into());
+    assert!(batch::admission_heads(&state, &parents, "a", DispatchTarget::SharedSource).is_err());
+    assert_eq!(
+        batch::admission_heads(&state, &parents, "a", DispatchTarget::Private).unwrap(),
+        ["review"]
+    );
+    assert_eq!(
+        batch::admission_heads(&state, &parents, "a", DispatchTarget::Serial).unwrap(),
+        ["input"]
+    );
+}
+
+#[test]
+fn publication_reserves_its_consumer_but_allows_disjoint_private_work() {
+    let mut state = graph(
+        &["parent", "reader", "dependent", "peer", "extra"],
+        &[("parent", "reader"), ("parent", "dependent")],
+    );
+    let parent = state.nodes.get_mut("parent").unwrap();
+    parent.status = "completed".into();
+    parent.head = Some("pinned".into());
+    state.phase = "publishing".into();
+    state.publication = Some(Publication {
+        repository: String::new(),
+        heads: vec!["pinned".into()],
+        status: "publishing".into(),
+        head: None,
+        error: None,
+        started_at: 1,
+        completed_at: None,
+    });
+    let ranked = dag::rank(
+        &state,
+        decision(&state, 2),
+        ids(&["dependent", "peer", "extra"]),
+        Probes::default(),
+    );
+    let Selection::Batch(batch) = ranked.select(&state, Normal, &[], input(false, false), false)
+    else {
+        panic!("the independent checkout should be usable")
+    };
+    assert_eq!(batch.window.slots, 1);
+    assert_eq!(names(&batch.window.ready), ["peer"]);
+    assert_eq!(names(&batch.window.alternatives), ["extra"]);
+    assert_eq!(
+        dag::delivery(&state, Normal, true, false, false),
+        Delivery::Wait
+    );
+}
+
+#[test]
+fn only_current_probes_reserve_a_slot_even_when_an_older_probe_is_draining() {
+    let state = graph(&["loading", "free"], &[]);
+    for valid in [false, true] {
+        let probes = Probes {
+            busy: true,
+            preparing: ids(&["loading"]),
+            reserved: if valid { ids(&["loading"]) } else { ids(&[]) },
+            ..Default::default()
+        };
+        let ranked = dag::rank(&state, decision(&state, 1), ids(&["loading"]), probes);
+        match ranked.select(&state, Normal, &[], input(false, false), false) {
+            Selection::Wait if valid => {}
+            Selection::Batch(batch) if !valid => assert_eq!(names(&batch.window.ready), ["free"]),
+            _ => panic!("reservation mismatch"),
+        }
+    }
+}
+
+#[test]
+fn a_sealed_peer_refills_once_during_capture_and_can_replace_a_failed_refresh() {
+    let mut state = graph(&["edited", "sealed"], &[]);
+    state.nodes.get_mut("edited").unwrap().edit_execution_id = Some("prior".into());
+    let private = ids(&["edited", "sealed"]);
+    for (overlap, slots, retry, expected) in [
+        (false, 2, false, vec!["edited", "sealed"]),
+        (true, 2, false, vec!["edited"]),
+        (true, 1, false, vec!["edited"]),
+        (true, 1, true, vec!["sealed"]),
+    ] {
+        let ranked = dag::rank(
+            &state,
+            decision(&state, slots),
+            private.clone(),
+            Probes {
+                overlap,
+                ..Default::default()
+            },
+        );
+        let Selection::Batch(batch) =
+            ranked.select(&state, Normal, &[], input(false, false), retry)
+        else {
+            panic!("expected eligible work")
+        };
+        assert_eq!(names(&batch.window.ready), expected);
+        assert_eq!(batch.capture, !retry);
+        assert_eq!(batch.sealed_fallback, retry);
+        assert_eq!(
+            batch.fallback(batch.capture),
+            (!retry).then_some(dag::Fallback::RetrySealed)
+        );
+        assert_eq!(batch.fallback(false), None);
+        let action = batch.resolve(
+            &state,
+            ProbeResult::Pending {
+                shared: false,
+                capture: true,
+            },
+        );
+        assert_eq!(matches!(action, Action::Refill), overlap && slots == 2);
+    }
+}
+
+#[test]
+fn pending_and_failed_probes_do_not_hand_private_work_to_the_source() {
+    let state = graph(&["checkout", "shared", "later", "another"], &[]);
+    let private = ids(&["checkout", "another"]);
+    for (outcome, expected) in [
+        (
+            ProbeResult::Pending {
+                shared: true,
+                capture: false,
+            },
+            vec!["shared"],
+        ),
+        (
+            ProbeResult::Pending {
+                shared: false,
+                capture: true,
+            },
+            vec![],
+        ),
+        (
+            ProbeResult::Fallback(dag::Fallback::SharedOnly),
+            vec!["shared", "later"],
+        ),
+        (
+            ProbeResult::Ready { limited: false },
+            vec!["checkout", "shared"],
+        ),
+        (
+            ProbeResult::Ready { limited: true },
+            vec!["checkout", "shared", "later", "another"],
+        ),
+    ] {
+        let ranked = dag::rank(
+            &state,
+            decision(&state, 2),
+            private.clone(),
+            Probes::default(),
+        );
+        let Selection::Batch(batch) =
+            ranked.select(&state, Normal, &[], input(false, false), false)
+        else {
+            panic!("expected cohort")
+        };
+        assert_eq!(batch.fallback(false), Some(dag::Fallback::SharedOnly));
+        match batch.resolve(&state, outcome) {
+            Action::Wait if expected.is_empty() => {}
+            Action::Admit(batch) => {
+                assert_eq!(names(&batch.window.ready), expected);
+                assert_eq!(batch.window.slots, 2);
+                let placement = Placement::Dag(batch.private);
+                for node in batch.window.ready {
+                    let bound = placement.target(&node.id);
+                    assert_eq!(bound == DispatchTarget::Private, private.contains(&node.id));
+                }
+            }
+            _ => panic!("unexpected probe result: {outcome:?}"),
+        }
+    }
+}
+
+#[test]
+fn source_capture_and_retained_retries_respect_independent_writers() {
+    let mut state = graph(&["fresh", "retry", "source"], &[]);
+    state.nodes.get_mut("retry").unwrap().continuation = true;
+    for (busy, protected, clear, expected) in [
+        (true, false, false, vec!["retry"]),
+        (true, true, false, vec![]),
+        (true, true, true, vec!["retry"]),
+        (false, false, false, vec!["fresh", "retry", "source"]),
+    ] {
+        let ranked = dag::rank(
+            &state,
+            decision(&state, 3),
+            ids(&["fresh", "retry"]),
+            Probes::default(),
+        );
+        let mut facts = input(busy, true);
+        facts.retained = ids(&["retry"]);
+        if clear {
+            facts.retry_clear = ids(&["retry"]);
+        }
+        let heads = if protected {
+            vec!["protected".into()]
+        } else {
+            vec![]
+        };
+        match ranked.select(&state, Normal, &heads, facts, false) {
+            Selection::CheckTerminals if expected.is_empty() => {}
+            Selection::Batch(batch) => assert_eq!(names(&batch.window.ready), expected),
+            _ => panic!("unexpected selection"),
+        }
+    }
+}
+
+#[test]
+fn terminal_scope_does_not_deliver_a_discarded_branch_or_settle_a_preview() {
+    let mut state = graph(&["a", "b", "out", "other"], &[("a", "out"), ("b", "other")]);
+    for node in state.nodes.values_mut() {
+        node.status = "completed".into();
+    }
+    state.plan = Some(Plan {
+        terminals: vec!["out".into(), "other".into()],
+        root_nodes: vec!["a".into(), "b".into()],
+        warnings: vec![],
+        execution_batches: vec![
+            vec!["a".into(), "b".into()],
+            vec!["out".into(), "other".into()],
+        ],
+    });
+    assert_eq!(
+        dag::terminals(&state, Normal, false, &ids(&[])),
+        Terminals::All
+    );
+    assert_eq!(
+        dag::terminals(&state, CurrentPrivateBatch, false, &ids(&["out"])),
+        Terminals::Unaffected(ids(&["b", "other"]))
+    );
+    state.nodes.get_mut("a").unwrap().status = "failed".into();
+    assert_eq!(
+        dag::terminals(&state, Normal, false, &ids(&[])),
+        Terminals::Unaffected(ids(&["b", "other"]))
+    );
+    assert_eq!(
+        dag::terminals(&state, Normal, true, &ids(&[])),
+        Terminals::Wait
+    );
+    for (mode, heads, quiescent, capturing, expected) in [
+        (Normal, true, false, false, Delivery::Publish),
+        (Normal, false, true, false, Delivery::Settle),
+        (Normal, false, false, false, Delivery::Wait),
+        (Normal, true, false, true, Delivery::Wait),
+        (CurrentPrivateBatch, false, true, false, Delivery::Wait),
+        (DeferPublication, true, true, false, Delivery::Wait),
+    ] {
+        assert_eq!(
+            dag::delivery(&state, mode, heads, quiescent, capturing),
+            expected
+        );
+    }
+}
+
+#[test]
+fn recorded_recovery_precedes_other_work_before_the_worker_cap() {
+    let mut state = graph(&["new", "member", "recovery"], &[]);
+    state.dependency_scheduling = false;
+    state.private_batch = vec!["member".into(), "recovery".into()];
+    for source in [false, true] {
+        let mut facts = batch::Recorded::default();
+        if source {
+            facts.source_recovery = ids(&["recovery"]);
+        } else {
+            facts.retained = ids(&["recovery"]);
+        }
+        let window = facts.select(&state, decision(&state, 1), false, false);
+        assert_eq!(names(&window.ready), ["recovery"]);
+        assert!(window.alternatives.is_empty());
+    }
+}
+
+#[test]
+fn pending_feedback_fences_only_possible_rework_and_its_readers() {
+    let mut state = graph(
+        &["target", "review", "reader", "consumer", "free"],
+        &[("target", "reader"), ("review", "consumer")],
+    );
+    state.graph.edges.push(Edge {
+        from: "review".into(),
+        to: "target".into(),
+        feedback: true,
+    });
+    state.config = Some(
+        serde_json::from_value(serde_json::json!({
+            "repository": "unused", "model": "test/model", "maxParallel": 5, "maxFeedback": 1,
+            "feedbackEnabled": true,
+        }))
+        .unwrap(),
+    );
+    let review = crate::model::PendingFeedback {
+        execution_id: "verdict".into(),
+        from: "review".into(),
+        to: "target".into(),
+        source_head: String::new(),
+        target_head: None,
+        target_revision: 1,
+        target_execution_id: Some("writer".into()),
+        accepted: false,
+        output_offset: 0,
+        output_bytes: 0,
+    };
+    for (queued, accepted, spent, expected) in [
+        (false, false, false, vec!["free"]),
+        (true, false, false, vec!["free"]),
+        (true, true, false, vec!["target", "free"]),
+        (true, false, true, vec!["target", "free"]),
+    ] {
+        state.pending_feedback = if queued {
+            vec![crate::model::PendingFeedback {
+                accepted,
+                ..review.clone()
+            }]
+        } else {
+            vec![]
+        };
+        state.feedback_counts.insert(
+            crate::model::feedback_key("review", "target"),
+            usize::from(spent),
+        );
+        let pending = if queued { &[][..] } else { &["review"][..] };
+        let decision = decide_pending(&state, pending, 5, false);
+        assert_eq!(names(&decision.ready), expected);
+        let held = feedback::held_nodes(&state, &DependencyIndex::children(&state.graph), pending);
+        assert!(held.contains("review") && held.contains("consumer"));
+        assert_eq!(held.contains("reader"), !(accepted || spent));
+        assert!(
+            decision.blocked.is_empty(),
+            "pending input must never be recorded as failure"
+        );
+    }
+}

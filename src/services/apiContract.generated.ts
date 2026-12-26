@@ -3,14 +3,19 @@ import type { GraphEvent, ImageAttachment, ExecutionMetrics, FileChangeSummary, 
 
 export type Execution = { id: string, node: string, revision: number, attempt: number, sessionId: string, worktree: string, before: string, after: string | null, workspaceLineage: Array<string>, input: unknown, result: unknown, status: string, startedAt: number, completedAt: number | null, output: string, outputBytes: number, pid: number | null, metrics: ExecutionMetrics | null, fileChanges?: FileChangeSummary, };
 export type RunActivityFacts = { plannerRunning: boolean, executionRunning: boolean, nodeRunning: boolean, mergerRunning: boolean, resultRunning: boolean, publishing: boolean, };
+export type RequirementSource = "goal" | "followup" | "steer";
+export type Verdict = "passed" | "failed" | "unverified";
+export type Requirement = { id: string, source: RequirementSource, sequence: number, offset: number, imageIndex?: number, text: string, verdict?: Verdict, evidence?: string, };
+export type AcceptanceStatus = "pending" | "passed" | "changes_requested" | "unverified";
+export type Acceptance = { executionId: string, status: AcceptanceStatus, items: Array<Requirement>, };
 export type PlannerPrefix = { planning_id: string, request_id?: string, end_offset?: number, };
 export type PlannerReplacement = { sequence: number, planningId: string, };
-export type PlannerHistoryFacts = { removedPlanningIds: Array<string>, removedInputSequences: number[], prefixes: Array<PlannerPrefix>, replacements: Array<PlannerReplacement>, unresolvedEdits: number[], };
+export type PlannerHistoryFacts = { removedPlanningIds: Array<string>, removedInputSequences: number[], prefixes: Array<PlannerPrefix>, replacements: Array<PlannerReplacement>, pendingEditSequence?: number, unresolvedEdits: number[], };
 export type ExecutionWindow = { executionId: string, editSequence: number, endOffset: number, editable: boolean, };
 export type ExecutionHistoryFacts = { retiredIds: Array<string>, editSequences: number[], removedInputSequences: number[], prefixes: Array<ExecutionWindow>, };
 export type DeliveryFacts = { withdrawnSequences: number[], queueOwners: Array<string>, };
 export type ConversationSummary = { runId: string, repository: string, title: string, updatedAt: number, lastSequence: number, planType: string | null, phase: string, hasActiveExecutions: boolean, plannerRunning: boolean, };
-export type Snapshot = { runId: string, originalGoal: string, activityFacts?: RunActivityFacts, title?: string, isolatedWorkspaces?: boolean | null, privateBatch?: Array<string>, batchHandoff?: { recoveryExecutionIds: string[]; consumers?: string[] } | null, planningId?: string, planning?: PlanningSummary | null, graph: Graph, config: Config | null, modelConfig?: ConversationModelConfig | null, plan: Plan | null, nodes: Record<string, NodeState>, executions: Array<Execution>, mergers?: Array<Execution>, supersededExecutionIds?: Array<string>, publication?: Publication | null, events: GraphEvent[], plannerHistory?: PlannerHistoryFacts, executionHistory?: ExecutionHistoryFacts, deliveryFacts?: DeliveryFacts, approved: boolean, approvalSequence?: number, paused: boolean, canResume?: boolean, phase: string, base: string, feedbackCounts: Record<string, number>, resultExecution?: { status: string } | null, runMetrics?: RunMetrics | null, planType?: 'serial' | 'graph', fileChangesOmitted?: boolean, fileChanges?: FileChangeSummary, stopRequested?: boolean, };
+export type Snapshot = { runId: string, originalGoal: string, activityFacts?: RunActivityFacts, title?: string, isolatedWorkspaces?: boolean | null, privateBatch?: Array<string>, batchHandoff?: { recoveryExecutionIds: string[]; consumers?: string[] } | null, planningId?: string, planning?: PlanningSummary | null, graph: Graph, config: Config | null, modelConfig?: ConversationModelConfig | null, plan: Plan | null, nodes: Record<string, NodeState>, executions: Array<Execution>, mergers?: Array<Execution>, supersededExecutionIds?: Array<string>, publication?: Publication | null, events: GraphEvent[], plannerHistory?: PlannerHistoryFacts, executionHistory?: ExecutionHistoryFacts, deliveryFacts?: DeliveryFacts, approved: boolean, approvalSequence?: number, paused: boolean, canResume?: boolean, reviewPending?: boolean, phase: string, base: string, feedbackCounts: Record<string, number>, resultExecution?: { status: string } | null, runMetrics?: RunMetrics | null, planType?: 'serial' | 'graph', fileChangesOmitted?: boolean, fileChanges?: FileChangeSummary, stopRequested?: boolean, };
 export type ControlAction = "approve" | "reject" | "pause" | "resume" | "resume_node" | "resume_after_intervention" | "resolve" | "retry_publication" | "stop" | "stop_planner" | "stop_merger" | "cancel" | "steer" | "steer_planner" | "interrupt_steer" | "interrupt_steer_planner" | "message_node" | "intervene" | "continue_merger";
 export type StreamingBehavior = "steer" | "followUp";
 export type ControlRequest = { action: ControlAction, draftSequence?: number, recoverySequence?: number, directStartIndex?: number, directStartSequence?: number, streamingBehavior?: StreamingBehavior, literalSlash?: boolean, runId?: string, node?: string, executionId?: string, planningId?: string, instruction?: string, requestId?: string, images?: ImageAttachment[], };
@@ -29,14 +34,14 @@ export type PlanningOutputPage = { planningId: string, role: string, content: st
 export type ConversationSearchMatch = { runId: string, conversationTitle: string, planType?: string, role: string, sourceKind: string, node?: string, executionId?: string, snippetBefore: string, snippetMatch: string, snippetAfter: string, timestamp?: number, };
 export type ConversationSearchResponse = { query: string, matches: Array<ConversationSearchMatch>, totalMatches: number, matchedConversations: number, truncated: boolean, };
 export type OperationResponse = { status: number, body: JsonValue, };
-export type OperationState = "not_dispatched" | "pending" | "completed" | "unknown";
+export type OperationState = "not_dispatched" | "pending" | "interrupted" | "completed" | "unknown";
 export type OperationProjection = "snapshot" | "planner" | "bootstrap";
 export type OperationOutcome = { status: number, runId: string | null, planningId: string | null, projection: OperationProjection | null, errorInfo: ApiErrorInfo | null, };
 export type OperationStatus = { operationId: string, state: OperationState, pendingRunId?: string, pendingPlanningId?: string, response: OperationResponse | null, outcome?: OperationOutcome, };
 export type PlannerOutputFrame = { raw?: string, event?: JsonValue, };
 export type RequestPolicy = { read: boolean, bounded: boolean, mutatesSnapshot: boolean, };
 
-export const BROWSER_API_MEDIA_TYPE = "application/vnd.pi-n.v1.2.9.1+json";
+export const BROWSER_API_MEDIA_TYPE = "application/vnd.pi-n.v2.2.9.1+json";
 
 export const COMMAND_POLICIES = {
   "add_manual_node": {"":{"read":false,"bounded":false,"mutatesSnapshot":true}},

@@ -374,7 +374,7 @@ export default function App() {
               <AnimatePresence>
                 {/* Settings owns its own save/language/auth errors; unrelated
                     application failures must not float over the modal. */}
-                {error && modal !== "settings" && !(
+                {(error || retryPlannerReplacement) && modal !== "settings" && !(
                   desktopBackend.isDesktop &&
                   desktopBackend.phase === "error" &&
                   desktopBackend.error &&
@@ -393,7 +393,7 @@ export default function App() {
                       <AlertTriangle size={15} />
                     </div>
                     <div className="floating-error-content">
-                      <span className="floating-error-text">{localizeError(error)}</span>
+                      <span className="floating-error-text">{error ? localizeError(error) : t("Planner 编辑已保存，等待启动替换回合。")}</span>
                       {retryPlannerReplacement && (
                         <button type="button" className="floating-error-retry" onClick={retryPlannerReplacement}>
                           {t("重试启动替换回合")}
@@ -405,14 +405,14 @@ export default function App() {
                         </button>
                       )}
                     </div>
-                    <button
+                    {error && <button
                       type="button"
                       className="floating-error-close"
                       aria-label={t("关闭错误提示")}
                       onClick={() => setError("")}
                     >
                       <X size={14} />
-                    </button>
+                    </button>}
                   </motion.div>
                 )}
               </AnimatePresence>

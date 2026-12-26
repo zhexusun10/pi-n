@@ -210,6 +210,30 @@ fn metadata_event(event: &Event, include_planning_goal: bool) -> Value {
     let seq = event.sequence;
     let ts = event.timestamp;
     match &event.kind {
+        // Keep the replacement payload in the Run. Reconnecting clients
+        // claim its sequence, without downloading or re-uploading images.
+        EventKind::PlannerConversationEdited {
+            literal_slash, old_instruction, instruction, first_turn, selected_version,
+            from_message_timestamp, from_occurrence, planner_cut: Some(cut),
+        } if cut.replacement.is_some() => {
+            let mut value = json!({
+                "type": "planner_conversation_edited", "sequence": seq, "timestamp": ts,
+                "request_id": cut.replacement.as_ref().map(|input| &input.request_id),
+                "literal_slash": literal_slash, "first_turn": first_turn,
+                "old_instruction": old_instruction, "instruction": instruction,
+                "selected_version": selected_version, "from_message_timestamp": from_message_timestamp,
+                "from_occurrence": from_occurrence,
+                "planner_cut": {
+                    "removed_planning_ids": cut.removed_planning_ids,
+                    "removed_input_sequences": cut.removed_input_sequences,
+                }
+            });
+            if let Some(prefix) = &cut.prefix {
+                value["planner_cut"]["prefix"] = json!(prefix);
+            }
+            value.as_object_mut().unwrap().retain(|_, v| !v.is_null());
+            value
+        }
         EventKind::NodeInputBound { execution_id, .. } => json!({
             "type": "node_input_bound", "execution_id": execution_id,
             "sequence": seq, "timestamp": ts,
@@ -589,6 +613,9 @@ pub(crate) struct SnapshotProjection<'a> {
     paused: bool,
     #[ts(optional)]
     can_resume: Option<bool>,
+    #[ts(optional)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    review_pending: Option<bool>,
     phase: &'a str,
     base: &'a str,
     #[ts(type = "Record<string, number>")]
@@ -792,6 +819,17 @@ pub fn snapshot_metadata(state: &Snapshot) -> Result<Value, String> {
     } else {
         (&state.graph, state.plan.as_ref())
     };
+    // The durable attempt still owns its evidence. An edit or a fresh
+    // dispatch may outlive the latest Planner summary in a browser poll.
+    let mut retired;
+    let planning = match state.planning.as_ref() {
+        Some(summary) if summary.acceptance.as_ref().is_some_and(|review| !review.current(state, &summary.planning_id)) => {
+            retired = summary.clone();
+            retired.acceptance = None;
+            Some(&retired)
+        }
+        current => current,
+    };
     serde_json::to_value(SnapshotProjection {
         run_id: &state.run_id,
         original_goal: &state.original_goal,
@@ -801,7 +839,7 @@ pub fn snapshot_metadata(state: &Snapshot) -> Result<Value, String> {
         private_batch: Some(&state.private_batch),
         batch_handoff: state.batch_handoff.as_ref(),
         planning_id: state.planning_id.as_deref(),
-        planning: state.planning.as_ref(),
+        planning,
         graph: effective_graph,
         config: &state.config,
         model_config: state.model_config.as_ref(),
@@ -819,6 +857,7 @@ pub fn snapshot_metadata(state: &Snapshot) -> Result<Value, String> {
         approval_sequence: state.approval_sequence(),
         paused: state.paused,
         can_resume: Some(can_resume),
+        review_pending: (state.phase == "completed" && can_resume).then_some(true),
         phase: &state.phase,
         base: &state.base,
         feedback_counts: &state.feedback_counts,

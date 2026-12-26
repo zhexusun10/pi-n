@@ -22,6 +22,9 @@ pub(crate) struct PlannerHistoryFacts {
     removed_input_sequences: BTreeSet<i64>,
     prefixes: Vec<PlannerPrefix>,
     replacements: Vec<PlannerReplacement>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(type = "number", optional)]
+    pending_edit_sequence: Option<i64>,
     #[ts(type = "number[]")]
     unresolved_edits: Vec<i64>,
 }
@@ -75,6 +78,7 @@ impl PlannerBranch {
             removed_input_sequences: self.removed_input_sequences,
             prefixes,
             replacements,
+            pending_edit_sequence: state.pending_planner_edit().map(|pending| pending.sequence),
             unresolved_edits,
         }
     }

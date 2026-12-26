@@ -24,6 +24,7 @@ import { SessionTokenUsage } from "../../SessionTokenUsage";
 import { AmbientHookArtifacts } from "../../ambient-hook/AmbientHookArtifacts";
 import { ExecutionTranscript, ExecutionTranscriptPlaceholder } from "../../ExecutionTranscript";
 import { PlanningActivity } from "../../PlanningActivity";
+import { PlannerAcceptance } from "../../PlannerAcceptance";
 import { PlannerTranscript } from "../../PlannerTranscript";
 import { AnimatedUserTurn } from "../../AnimatedUserTurn";
 import { canContinuePlanner } from "../../../services/planningRecovery";
@@ -583,6 +584,11 @@ export const MainConversationView: React.FC<MainConversationViewProps> = ({
           </WorkspaceDetailsPanel>
         )}
       </div>
+
+      {routeType === "graph" && state.planning?.acceptance && (
+        <PlannerAcceptance key={state.planning.planningId} review={state.planning.acceptance}
+          onResize={handleExpandableContentChange} />
+      )}
 
       {/* 规划失败提示 */}
       {planningFailure && (

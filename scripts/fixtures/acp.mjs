@@ -164,11 +164,38 @@ export async function fixture() {
       const code = 'await tools.read({path:"activity.txt"}); try { await tools.read({path:"missing.txt"}) } catch {}';
       emit({ tool_calls: [{ id: 'script', index: 0, type: 'function', function: script(code) }] });
       emit({}, 'tool_calls');
+    } else if (!scripted && reviewing && state.omitReviewEvidence !== true) {
+      const tools = messages.slice(messages.findLastIndex(m => m.role === 'user')).filter(m => m.role === 'tool');
+      const call = (name, input) => {
+        emit({ tool_calls: [{ id: 'review-' + requests.length, index: 0, type: 'function',
+          function: { name, arguments: JSON.stringify(input) } }] });
+        emit({}, 'tool_calls');
+      };
+      const text = ({ content }) => typeof content === 'string' ? content : content.map(part => part.text).join('');
+      if (!tools.length) call('review_goals', {});
+      else if (tools.length === 1) call('read', { path: 'compiled.txt' });
+      else if (tools.length === 2) {
+        const { items } = JSON.parse(text(tools[0]));
+        const evidence = text(tools[1]).trim();
+        call('review_goals', { observations: items.map(({ id }) => ({
+          id, verdict: evidence.includes('Executed by Runtime') ? 'passed' : 'failed', evidence: 'compiled.txt: ' + evidence,
+        })) });
+      } else {
+        emit({ content: 'Planner:' });
+        emit({ content: 'reviewed' });
+        emit({}, 'stop');
+      }
     } else if (scripted && planner && result.role !== 'tool' && (reviewing || user.includes('background-probe'))) {
       // Reuse the planning call ID on review. The native graph snapshot must
       // still reach the second child after the usual background launch window.
       const code = reviewing
-        ? 'await tools.bash({command:"sleep 0.7"}); return await tools.read_graph({node_id:"proof"})'
+        ? `await tools.bash({command:"sleep 0.7"});
+           const {items} = await tools.review_goals({});
+           const observed = JSON.stringify(await tools.read({path:"compiled.txt"}));
+           await tools.review_goals({observations: items.map(({id}) => ({
+             id, verdict: observed.includes("compiled") ? "passed" : "failed", evidence: "compiled.txt: " + observed,
+           }))});
+           return await tools.read_graph({node_id:"proof"})`
         : '// @options: {"background":true}\nreturn await tools.read_graph({})';
       emit({ tool_calls: [{ id: reviewing ? 'graph' : 'probe', index: 0, type: 'function', function: script(code) }] });
       emit({}, 'tool_calls');

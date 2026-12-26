@@ -1,6 +1,7 @@
 //! Runtime execution operations.
 use super::input::InputSource;
 use super::plan::{InputPlan, WorkspacePlan};
+use super::scheduler::batch::{self, DispatchTarget, Placement};
 use super::*;
 use crate::compiler::DependencyIndex;
 
@@ -11,13 +12,6 @@ use admission::{
     Admission, Environment, Location, Recovery, Request, Session, Workspace, WorkspaceInput,
 };
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum DispatchTarget {
-    Serial,
-    SharedSource,
-    Private,
-}
-
 /// Frozen inputs for one admission pass. Per-node choices still observe slots
 /// reserved by the preceding Started transactions in this batch.
 struct DispatchBatch {
@@ -26,8 +20,7 @@ struct DispatchBatch {
     dependencies: BTreeMap<String, Vec<String>>,
     undelivered_feedback_turns: BTreeSet<String>,
     resolved_repository: PathBuf,
-    target: DispatchTarget,
-    planned_private: Option<BTreeSet<String>>,
+    placement: Placement,
     budget: Option<disk::Budget>,
 }
 
@@ -91,12 +84,9 @@ impl Runtime {
         pending_sources: &[&str],
     ) -> Result<scheduler::Decision, String> {
         let decision_start = std::time::Instant::now();
-        let children = DependencyIndex::children(&self.state.graph);
-        let busy_feedback = self.busy_feedback_nodes(&children, pending_sources);
-        let mut decision = scheduler::decide(
+        let mut decision = scheduler::decide_pending(
             &self.state,
-            &children,
-            &busy_feedback,
+            pending_sources,
             self.state
                 .config
                 .as_ref()
@@ -125,6 +115,55 @@ impl Runtime {
         Ok(decision)
     }
 
+    /// Observe physical ownership once per candidate. Admission still checks
+    /// the actual paths after each sibling obtains its Started transaction.
+    fn recorded_workspaces(
+        &self,
+        decision: &scheduler::Decision,
+        mode: DispatchMode,
+        publishing: bool,
+    ) -> batch::Recorded {
+        let held = !self.state.private_batch.is_empty();
+        let pipeline_enabled =
+            !publishing && held && decision.slots != 0 && self.can_pipeline_private(mode);
+        let mut facts = batch::Recorded {
+            pipeline_enabled,
+            ..Default::default()
+        };
+        for node in &decision.ready {
+            let id = &node.id;
+            if publishing && self.private_continuation_during_publication(id) {
+                facts.during_publication.insert(id.clone());
+            }
+            if self.retained_private_continuation(id).is_some() {
+                facts.retained.insert(id.clone());
+            }
+            if !publishing && held && self.source_batch_recovery(id) {
+                facts.source_recovery.insert(id.clone());
+            }
+            if pipeline_enabled && !self.state.private_batch.contains(id) {
+                if let Some(parents) = decision.parents.get(id) {
+                    if self.private_pipeline_candidate(id, parents) {
+                        let linear = matches!(parents.as_slice(), [parent] if self.has_single_consumer(parent));
+                        facts.pipeline.insert(id.clone(), linear);
+                    }
+                }
+            }
+        }
+        if !publishing
+            && !held
+            && self.batch_workspaces()
+            && facts.retained.is_empty()
+            && self.starts_private_batch(decision.ready.len().min(decision.slots))
+        {
+            facts.first_layer = decision
+                .ready
+                .first()
+                .map(|node| self.topology_batch(std::slice::from_ref(&node.id)));
+        }
+        facts
+    }
+
     /// True asks the driver to rerank after launching jobs or a new capture
     /// with independent, already sealed peers.
     pub(crate) fn collect_dispatch(
@@ -135,35 +174,26 @@ impl Runtime {
         baselines: Option<&mut crate::file_changes::DeferredBaselines>,
         preflight: Option<&mut BatchPreflight>,
     ) -> Result<bool, String> {
-        let dag = self.batch_workspaces() && self.state.planner_workspaces();
-        let current_batch_only = mode == DispatchMode::CurrentPrivateBatch;
-        let publishing = matches!(self.state.phase.as_str(), "publishing" | "merging");
-        if current_batch_only
-            && ((!dag && self.state.private_batch.is_empty())
-                || !self.state.scheduling_in_progress()
-                || self.state.stop_requested)
-        {
-            return Ok(false);
-        }
-        if !self.state.approved
-            || self.result_writer_active()
-            || self.state.paused
-            || (publishing && self.state.stop_requested)
-            || matches!(
-                self.state.phase.as_str(),
-                "publication_failed" | "completed"
-            )
-        {
-            return Ok(false);
-        }
+        let (publishing, current_batch_only) = match batch::route(
+            &self.state,
+            mode,
+            self.is_serial(),
+            self.result_writer_active(),
+        ) {
+            batch::Path::Wait => return Ok(false),
+            batch::Path::Dag => {
+                self.require_current_file_contract()?;
+                self.drain_feedback()?;
+                return self.dispatch_dag(mode, pending_sources, jobs, baselines, preflight);
+            }
+            batch::Path::Recorded {
+                publishing,
+                current_only,
+            } => (publishing, current_only),
+        };
         self.require_current_file_contract()?;
-        if !publishing || dag {
-            self.drain_feedback()?;
-        }
-        if dag {
-            return self.dispatch_dag(mode, pending_sources, jobs, baselines, preflight);
-        }
         if !publishing {
+            self.drain_feedback()?;
             self.restore_private_batch()?;
         }
         if current_batch_only {
@@ -181,7 +211,6 @@ impl Runtime {
                 return Ok(false);
             }
         }
-        let batch_workspaces = self.batch_workspaces();
         // Workspace preparation gates private handoff/switching, but shared
         // source workers may fill free slots as soon as dependencies resolve.
         let config = self.state.config.as_ref().ok_or("Missing config")?;
@@ -197,104 +226,9 @@ impl Runtime {
         let mut inline = BatchPreflight::inline();
         let slot = preflight.unwrap_or(&mut inline);
 
-        // Serial and unannotated historical graphs keep their recorded policy.
-        let scheduler::Decision {
-            parents: dependencies,
-            mut ready,
-            slots: available,
-            ..
-        } = decision;
-        if publishing {
-            ready.retain(|node| self.private_continuation_during_publication(&node.id));
-        } else if current_batch_only {
-            ready.retain(|node| self.state.private_batch.contains(&node.id));
-        }
-        // Unfinished private members retry before delivery or new dispatch.
-        // Select retries before the slot cap so newly ready nodes cannot
-        // displace a failed or paused member of the retained batch.
-        if ready
-            .iter()
-            .any(|node| self.retained_private_continuation(&node.id).is_some())
-        {
-            ready.retain(|node| self.retained_private_continuation(&node.id).is_some());
-        }
-        // A private batch has first claim on slots, then ready descendants
-        // can use spare capacity without exposing any results in source.
-        if !publishing && batch_workspaces {
-            if !self.state.private_batch.is_empty() {
-                let pipeline = available > 0 && self.can_pipeline_private(mode);
-                // An unfinished batch cannot deliver yet. Keep admitting
-                // independent branches from completed private inputs.
-                let allow_forks_and_joins = self
-                    .state
-                    .config
-                    .as_ref()
-                    .is_some_and(Config::strict_isolation_enabled)
-                    || self.state.private_batch.iter().any(|id| {
-                        self.state.nodes[id].status != "completed"
-                    });
-                ready.retain(|node| {
-                    self.state.private_batch.contains(&node.id)
-                        || self.retained_private_continuation(&node.id).is_some()
-                        || (pipeline
-                            && dependencies.get(&node.id).is_some_and(|parents| {
-                                let linear = matches!(parents.as_slice(),
-                                    [parent] if self.has_single_consumer(parent));
-                                (linear || allow_forks_and_joins)
-                                    && self.private_pipeline_candidate(&node.id, parents)
-                            }))
-                });
-                // A held batch may need an earlier source-native parent to
-                // recover. Never mix its source dispatch with private peers.
-                if ready
-                    .iter()
-                    .any(|node| self.source_batch_recovery(&node.id))
-                {
-                    ready.retain(|node| self.source_batch_recovery(&node.id));
-                }
-            } else if self.starts_private_batch(ready.len().min(available))
-                && !ready
-                    .iter()
-                    .any(|node| self.retained_private_continuation(&node.id).is_some())
-            {
-                let batch = self.topology_batch(&[ready[0].id.clone()]);
-                let count = ready
-                    .iter()
-                    .filter(|node| batch.contains(&node.id))
-                    .count()
-                    .min(available);
-                // Do not turn a mixed ready group into a smaller shared group
-                // by applying a private-only restriction before mode selection.
-                if self.starts_private_batch(count) {
-                    ready.retain(|node| batch.contains(&node.id));
-                }
-            }
-        }
-        scheduler::prioritize(&self.state, &mut ready, available);
-        // In an existing private batch, an expensive fork can head the queue
-        // while a later node could take over its parent's directory for free.
-        // Keep ordinary alternatives for disk backfill only. Never widen the
-        // mode decision, source recovery or the set of pending turn inputs.
-        let alternatives = if available > 0
-            && ready.len() > available
-            && !self.state.private_batch.is_empty()
-            && self.can_pipeline_private(mode)
-            && self.retained_private_continuation(&ready[0].id).is_none()
-        {
-            ready.drain(available..).filter(|node| {
-                let state = &self.state.nodes[&node.id];
-                state.status == "waiting"
-                    && !state.continuation
-                    && !state.human_instruction
-                    && state.feedback_continuation.is_none()
-                    && state.feedback_workspace.is_none()
-                    && state.edit_execution_id.is_none()
-            }).collect()
-        } else {
-            ready.truncate(available);
-            Vec::new()
-        };
-        let undelivered_feedback_turns = match self.prepare_feedback_continuations(&ready) {
+        let facts = self.recorded_workspaces(&decision, mode, publishing);
+        let mut window = facts.select(&self.state, decision, self.is_serial(), current_batch_only);
+        let undelivered_feedback_turns = match self.prepare_feedback_continuations(&window.ready) {
             Ok(pending) => pending,
             // The driver owns live completion channels. Do not unwind it over
             // an admission error before unrelated workers have been settled.
@@ -304,7 +238,9 @@ impl Runtime {
         let resolved_repository = match resolved_repository {
             Some(repository) => repository,
             None => {
-                let Some(repository) = self.prepare_execution_batch(&ready, &alternatives, mode, slot)? else {
+                let Some(repository) =
+                    self.prepare_execution_batch(&window.ready, &window.alternatives, mode, slot)?
+                else {
                     return Ok(false);
                 };
                 // A later node may fail admission after the batch committed.
@@ -321,51 +257,41 @@ impl Runtime {
         } else {
             DispatchTarget::Private
         };
-        // Only budget after selecting the full private cohort. Truncating the
-        // ready group earlier could silently turn a wide batch into shared work.
         let budget = slot.budget.take();
-        if budget.as_ref().is_some_and(|budget| budget.limited) {
-            // A slot-capped queue is already ranked. Otherwise disk space
-            // introduces contention even though there are enough workers.
-            if alternatives.is_empty() {
-                scheduler::prioritize(&self.state, &mut ready, 1);
-            } else {
-                ready.extend(alternatives);
-            }
-        }
+        window.apply_budget(
+            &self.state,
+            budget.as_ref().is_some_and(|budget| budget.limited),
+        );
         let batch = DispatchBatch {
-            ready,
-            slots: available,
-            dependencies,
+            ready: window.ready,
+            slots: window.slots,
+            dependencies: window.parents,
             undelivered_feedback_turns,
             resolved_repository,
-            target,
-            planned_private: None,
+            placement: Placement::Recorded(target),
             budget,
         };
         self.bind_dispatch_batch(batch, &config, jobs, baselines, false)?;
-        if !self.state.paused
-            && mode == DispatchMode::Normal
-            && !publishing
-            && pending_sources.is_empty()
-            && self.state.pending_feedback.is_empty()
-            && jobs.is_empty()
-            && !self.active()
-            && !matches!(self.state.phase.as_str(), "completed" | "needs_attention")
-        {
-            // A private batch can drain just as every optional downstream
-            // admission is declined (e.g. a fixed environment layout). Run
-            // the usual delivery checks before retrying from a new batch.
-            if !self.state.private_batch.is_empty()
-                && self
+        let completion = batch::recorded_completion(
+            &self.state,
+            mode,
+            self.active(),
+            !pending_sources.is_empty(),
+            !jobs.is_empty(),
+        );
+        match completion {
+            batch::Completion::Wait => {}
+            batch::Completion::CheckDelivery => {
+                // A fixed layout can decline the last optional admission.
+                // Prepare delivery before considering settlement.
+                if self
                     .prepare_execution_batch(&[], &[], mode, &mut BatchPreflight::inline())?
-                    .is_none()
-            {
-                return Ok(false);
+                    .is_some()
+                {
+                    self.emit(EventKind::Settled)?;
+                }
             }
-            // Source edits are already delivered. Private admission returns
-            // early until its handoff completes; never publish terminals twice.
-            self.emit(EventKind::Settled)?;
+            batch::Completion::Settle => self.emit(EventKind::Settled)?,
         }
         Ok(false)
     }
@@ -387,8 +313,7 @@ impl Runtime {
             mut dependencies,
             undelivered_feedback_turns,
             resolved_repository,
-            target,
-            planned_private,
+            placement,
             mut budget,
         } = batch;
         let mut deferred: Option<disk::Shortage> = None;
@@ -397,27 +322,22 @@ impl Runtime {
         source_config.environment = None;
         // DAG jobs bind a sealed snapshot before admission. Only legacy
         // private groups materialize their source in the worker.
-        let materialize_source = planned_private.is_none()
-            && target == DispatchTarget::Private
-            && (self.latest_source_head().is_empty() || !workspace::is_standard_git(&resolved_repository))
+        let materialize_source = placement.legacy_private()
+            && (self.latest_source_head().is_empty()
+                || !workspace::is_standard_git(&resolved_repository))
             && self.job_source_is_fresh(&resolved_repository)?;
         for node in ready {
             if slots == 0 {
                 break;
             }
-            let target = match &planned_private {
-                Some(ids) if ids.contains(&node.id) => DispatchTarget::Private,
-                Some(_) => DispatchTarget::SharedSource,
-                None => target,
-            };
+            let target = placement.target(&node.id);
             let private = target == DispatchTarget::Private;
-            let joining = planned_private.is_none()
-                && private
+            let joining = placement.legacy_private()
                 && !self.state.private_batch.is_empty()
                 && !self.state.private_batch.contains(&node.id)
                 && self.retained_private_continuation(&node.id).is_none();
             let parents = dependencies.remove(&node.id).unwrap_or_default();
-            let pipelined = if planned_private.is_some() {
+            let pipelined = if matches!(placement, Placement::Dag(_)) {
                 private && self.has_private_input(&parents)
             } else {
                 joining || self.state.private_pipeline.contains(&node.id)
@@ -445,14 +365,20 @@ impl Runtime {
                     })?;
                     blocked = true;
                 }
-                Admission::Ready { mut events, mut job } => {
+                Admission::Ready {
+                    mut events,
+                    mut job,
+                } => {
                     let permit = if let Some(budget) = budget.as_mut().filter(|_| private) {
                         match budget.claim(&job) {
                             Ok(permit) => permit,
                             Err(shortage) => {
                                 // A smaller copy or an in-place recovery can
                                 // still fit. Report the least space needed.
-                                if deferred.as_ref().is_none_or(|old| shortage.required < old.required) {
+                                if deferred
+                                    .as_ref()
+                                    .is_none_or(|old| shortage.required < old.required)
+                                {
                                     deferred = Some(shortage);
                                 }
                                 continue;

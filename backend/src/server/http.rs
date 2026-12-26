@@ -391,6 +391,7 @@ pub(super) fn handle_http_request_with_options(
                 images: Option<Vec<crate::model::ImageAttachment>>,
                 revision_run_id: Option<String>,
                 continue_planning_id: Option<String>,
+                edit_sequence: Option<i64>,
                 extension_draft_id: Option<String>,
                 literal_slash: bool,
             }
@@ -402,6 +403,7 @@ pub(super) fn handle_http_request_with_options(
                 images,
                 revision_run_id,
                 continue_planning_id,
+                edit_sequence,
                 extension_draft_id,
                 literal_slash,
             } = match body_res.and_then(|body| {
@@ -411,8 +413,12 @@ pub(super) fn handle_http_request_with_options(
                 // fail before dispatch, since None would start a new Run.
                 let plan_mode = argument(&body, "mode")?;
                 let images = argument(&body, "images")?;
-                let revision_run_id = argument(&body, "revisionRunId")?;
-                let continue_planning_id = argument(&body, "continuePlanningId")?;
+                let revision_run_id = argument::<Option<String>>(&body, "revisionRunId")?;
+                let continue_planning_id = argument::<Option<String>>(&body, "continuePlanningId")?;
+                let edit_sequence = argument::<Option<i64>>(&body, "editSequence")?;
+                if edit_sequence.is_some() && (revision_run_id.is_none() || continue_planning_id.is_some()) {
+                    return Err("A Planner replacement must name the edited Run".into());
+                }
                 let extension_draft_id = argument(&body, "extensionDraftId")?;
                 Ok(StreamPlanRequest {
                     literal_slash: argument::<Option<bool>>(&body, "literalSlash")?.unwrap_or_default(),
@@ -423,6 +429,7 @@ pub(super) fn handle_http_request_with_options(
                     images,
                     revision_run_id,
                     continue_planning_id,
+                    edit_sequence,
                     extension_draft_id,
                 })
             }) {
@@ -486,7 +493,7 @@ pub(super) fn handle_http_request_with_options(
             let plan_stream_slot = Arc::new(PlanStreamSlot);
             let stream_receipt = if let Some(token) = &operation_id {
                 match api_transport::begin(token, command, &receipt_body, port, &request_id) {
-                    api_transport::Begin::New(guard) => Some(guard),
+                    api_transport::Begin::New(guard) => Some(guard.for_service(service, command)),
                     api_transport::Begin::Reply(status, body) => {
                         respond_api_json(
                             request,
@@ -558,6 +565,7 @@ pub(super) fn handle_http_request_with_options(
                     revision_run_id,
                     false,
                     continue_planning_id.as_deref(),
+                    edit_sequence,
                     Some(Arc::new(move |graph: &Graph| {
                         send_sse_event(
                             &tx_preview,
@@ -695,7 +703,7 @@ pub(super) fn handle_http_request_with_options(
             if endpoint.needs_receipt(&body) {
                 if let Some(token) = &operation_id {
                     match api_transport::begin(token, command, &body, port, &request_id) {
-                        api_transport::Begin::New(guard) => receipt = Some(guard),
+                        api_transport::Begin::New(guard) => receipt = Some(guard.for_service(service, command)),
                         api_transport::Begin::Reply(status, body) => {
                             replay = Some((status, body));
                             return Ok(serde_json::Value::Null);

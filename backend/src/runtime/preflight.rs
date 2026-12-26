@@ -3,17 +3,7 @@
 use super::*;
 use crate::environment::{EnvironmentConfig, Environments};
 
-/// Planner runs in source. Rejecting its candidate does not roll back its
-/// writes. Both pending probes and future private checkouts need a new base;
-/// an already prepared retry keeps its original inputs.
-pub(super) fn invalidates_source_snapshot(kind: &EventKind) -> bool {
-    matches!(
-        kind,
-        EventKind::GraphRevised { .. }
-            | EventKind::ManualGraphRevised { .. }
-            | EventKind::PlannerTurnAborted { .. }
-    )
-}
+use super::scheduler::dag::{self, invalidates_source_snapshot, Probes, Quote};
 
 /// Recompute placement, pinned heads, ownership and free slots at admission.
 /// A pause/resume or graph edit must fence the old probe even if the new
@@ -104,7 +94,10 @@ impl Request {
             || (!self.has_baseline && self.policy.as_ref().is_some_and(|p| p.import_source))
     }
 
-    fn pin(&self, policy: Option<&EnvironmentConfig>) -> Result<Option<workspace::RunSource>, String> {
+    fn pin(
+        &self,
+        policy: Option<&EnvironmentConfig>,
+    ) -> Result<Option<workspace::RunSource>, String> {
         let Some(mut paths) = self.pin_exclusions.clone() else {
             return Ok(None);
         };
@@ -246,107 +239,87 @@ impl BatchPreflight {
         !self.active.is_empty()
     }
 
-    pub(super) fn preparing(&self, id: &str) -> bool {
-        self.active
-            .iter()
-            .any(|request| request.inputs.selected(id))
-    }
-
-    pub(super) fn can_overlap_capture(&self) -> bool {
-        !matches!(self.stage, Stage::Inline)
-    }
-
-    pub(super) fn capture_requested(&self) -> bool {
-        matches!(&self.stage, Stage::Requested(request) if request.owns_source())
-    }
-
-    /// Rebuild the same candidate window after a fallback probe completes.
-    /// The full request (including every input) is still checked at admission.
-    pub(super) fn sealed_fallback(&self, state: &Snapshot) -> bool {
-        matches!(&self.stage, Stage::Prepared(request, _)
-            if request.sealed_fallback
-                && request.sequence == preflight_generation(state, true)
-                && request.planning_id == state.planning_id)
-    }
-
-    pub(super) fn initializing_environment(&self) -> bool {
-        self.active
-            .iter()
-            .any(|request| request.initializes_environment())
-    }
-
-    /// A newly ready branch can outrank every node in an earlier probe.
-    /// Keep that probe's selected nodes in the slot window through the pass
-    /// that consumes its result. Alternatives never held a reservation.
-    pub(super) fn prioritize_reserved(&self, state: &Snapshot, ready: &mut [Node]) {
-        let completed = match &self.stage {
-            Stage::Prepared(request, _) => Some(request),
-            _ => None,
+    /// Project probe ownership once, before ranking, filtering or selecting
+    /// fallbacks. The complete Request comparison at consumption still checks
+    /// physical identity, the current disk quote, policy and pinned inputs.
+    pub(super) fn dag_probes(
+        &self,
+        state: &Snapshot,
+        epoch: Uuid,
+        mode: DispatchMode,
+        ready: &[Node],
+    ) -> Probes {
+        let mut probes = Probes {
+            busy: self.busy(),
+            capturing: self.capturing(),
+            initializing: self
+                .active
+                .iter()
+                .any(|request| request.initializes_environment()),
+            overlap: !matches!(self.stage, Stage::Inline),
+            ..Default::default()
         };
-        if self.active.is_empty() && completed.is_none() {
-            return;
+        if self.active.is_empty() && !matches!(self.stage, Stage::Prepared(..)) {
+            return probes;
         }
         let generation = preflight_generation(state, true);
-        let current = self.active.iter().chain(completed).filter(|request| {
-            request.run == state.run_id
+        let matches = |request: &Request| {
+            request.dag
+                && request.run == state.run_id
+                && request.epoch == epoch
+                && request.mode == mode
                 && request.planning_id == state.planning_id
                 && request.sequence == generation
-        });
-        ready.sort_by_cached_key(|node| {
-            !current
-                .clone()
-                .any(|request| request.inputs.selected(&node.id))
-        });
-    }
-
-    pub(super) fn filter_private(
-        &self,
-        ready: &mut Vec<Node>,
-        alternatives: &mut Vec<Node>,
-        private: &BTreeSet<String>,
-    ) {
-        if let Stage::Prepared(request, _) = &self.stage {
-            // A new sibling may have become ready during this probe. Consume
-            // the measured subset first, then refill with the new arrivals.
-            if ready
+        };
+        let completed = match &self.stage {
+            Stage::Prepared(request, _) if matches(request) => Some(request),
+            _ => None,
+        };
+        for request in &self.active {
+            let current = matches(request);
+            for node in ready
                 .iter()
-                .any(|node| private.contains(&node.id) && request.inputs.selected(&node.id))
+                .filter(|node| request.inputs.selected(&node.id))
             {
-                // A sibling may have freed a slot. Keep promoted alternatives
-                // in the original quote until the reserved jobs have started.
-                // Dropping them would invalidate even a completed baseline.
-                let promoted = ready.extract_if(.., |node| {
-                    private.contains(&node.id) && request.inputs.alternative(&node.id)
-                });
-                alternatives.splice(..0, promoted);
-                ready.retain(|node| {
-                    !private.contains(&node.id) || request.inputs.selected(&node.id)
-                });
-                alternatives.retain(|node| {
-                    !private.contains(&node.id) || request.inputs.alternative(&node.id)
-                });
+                probes.preparing.insert(node.id.clone());
+                if current {
+                    probes.reserved.insert(node.id.clone());
+                    if !request.new_batch && !request.head.is_empty() {
+                        probes.sealed.insert(node.id.clone());
+                    }
+                }
             }
         }
+        if let Some(request) = completed {
+            let mut quote = Quote {
+                sealed_fallback: request.sealed_fallback,
+                ..Default::default()
+            };
+            for node in ready {
+                let id = &node.id;
+                if request.inputs.selected(id) {
+                    quote.selected.insert(id.clone());
+                    probes.reserved.insert(id.clone());
+                    if !request.new_batch && !request.head.is_empty() {
+                        probes.sealed.insert(id.clone());
+                    }
+                } else if request.inputs.alternative(id) {
+                    quote.alternatives.insert(id.clone());
+                }
+            }
+            probes.quote = Some(quote);
+        }
+        probes
     }
 
-    /// A turn that forced a fresh snapshot must consume that same snapshot
-    /// on its second pass, even if a shared sibling has since started.
-    pub(super) fn uses_sealed_input(&self, id: &str, state: &Snapshot) -> bool {
-        let matches = |request: &Request| {
-            !request.new_batch
-                && !request.head.is_empty()
-                && request.inputs.selected(id)
-                && request.sequence == preflight_generation(state, true)
-                && request.planning_id == state.planning_id
+    pub(super) fn pending_dag(&self) -> dag::ProbeResult {
+        let requested = match &self.stage {
+            Stage::Requested(request) => Some(request),
+            _ => None,
         };
-        self.active.iter().any(|request| matches(request))
-            || matches!(&self.stage, Stage::Prepared(request, _) if matches(request))
-    }
-
-    pub(super) fn can_dispatch_shared(&self) -> bool {
-        match &self.stage {
-            Stage::Requested(request) => request.dag && !request.owns_source(),
-            _ => false,
+        dag::ProbeResult::Pending {
+            shared: requested.is_some_and(|request| request.dag && !request.owns_source()),
+            capture: requested.is_some_and(|request| request.owns_source()),
         }
     }
 
@@ -418,15 +391,7 @@ impl Drop for BatchPreflight {
 pub(super) enum Availability {
     Pending,
     Ready(Vec<EventKind>),
-    RetrySealed,
-    SharedOnly,
-}
-
-#[derive(Clone, Copy)]
-pub(super) struct DagInputs<'a> {
-    pub private: &'a BTreeSet<String>,
-    pub has_sealed_peers: bool,
-    pub sealed_fallback: bool,
+    Fallback(dag::Fallback),
 }
 
 impl Runtime {
@@ -439,10 +404,10 @@ impl Runtime {
         new_batch: bool,
         ready: &[Node],
         alternatives: &[Node],
-        dag: Option<DagInputs<'_>>,
+        dag: Option<&dag::Batch>,
         slot: &mut BatchPreflight,
     ) -> Result<Availability, String> {
-        let planned_private = dag.map(|inputs| inputs.private);
+        let planned_private = dag.map(|batch| &batch.private);
         let config = self.state.config.as_ref().ok_or("Missing config")?;
         let automatic = config.environment.is_none()
             && self.state.environment_policy.is_some()
@@ -497,27 +462,13 @@ impl Runtime {
                 return Ok(Availability::Pending);
             }
         };
-        // A failed refresh can race the driver's refill. Give independent
-        // sealed inputs their own disk check before pausing the whole Run.
-        if let Some(inputs) = dag {
-            if !matches!(result, Ok(Prepared::Ready(..) | Prepared::Sealed(..))) {
-                let sealed = new_batch && inputs.has_sealed_peers;
-                if sealed
-                    || ready
-                        .iter()
-                        .chain(alternatives)
-                        .any(|n| !inputs.private.contains(&n.id))
-                {
-                    if let Err(error) = result {
-                        eprintln!("[Pi^n] [Dispatch] Deferring private work: {error}");
-                    }
-                    slot.discard_unclaimed();
-                    return Ok(if sealed {
-                        Availability::RetrySealed
-                    } else {
-                        Availability::SharedOnly
-                    });
+        if !matches!(result, Ok(Prepared::Ready(..) | Prepared::Sealed(..))) {
+            if let Some(fallback) = dag.and_then(|batch| batch.fallback(new_batch)) {
+                if let Err(error) = result {
+                    eprintln!("[Pi^n] [Dispatch] Deferring private work: {error}");
                 }
+                slot.discard_unclaimed();
+                return Ok(Availability::Fallback(fallback));
             }
         }
         match result? {
@@ -551,5 +502,80 @@ impl Runtime {
                 Ok(Availability::Pending)
             }
         }
+    }
+}
+
+#[cfg(all(test, feature = "fixture"))]
+mod ownership_tests {
+    use super::*;
+
+    #[test]
+    fn dag_quote_and_rank_follow_the_request_while_capture_keeps_physical_ownership() {
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("source");
+        fs::create_dir(&source).unwrap();
+        fs::write(source.join("input.txt"), "input").unwrap();
+        let config: Config = serde_json::from_value(serde_json::json!({
+            "repository": source, "model": "test/model", "maxParallel": 1, "maxFeedback": 1
+        }))
+        .unwrap();
+        let mut rt = Runtime::open(&temp.path().join("runtime")).unwrap();
+        let nodes: Vec<_> = ["first", "next"]
+            .into_iter()
+            .map(|id| Node {
+                id: id.into(),
+                task: id.into(),
+                isolated_workspace: Some(true),
+            })
+            .collect();
+        rt.create(
+            Graph {
+                nodes: nodes.clone(),
+                edges: vec![],
+            },
+            config,
+        )
+        .unwrap();
+        rt.set_route("graph").unwrap();
+        rt.approve().unwrap();
+        let mut probes = BatchPreflight::default();
+        let mut jobs = Vec::new();
+        rt.collect_dispatch(
+            DispatchMode::Normal,
+            &[],
+            &mut jobs,
+            None,
+            Some(&mut probes),
+        )
+        .unwrap();
+        assert!(jobs.is_empty());
+        let task = probes.take_background().unwrap();
+        let normal = DispatchMode::Normal;
+        let current = probes.dag_probes(&rt.state, rt.epoch, normal, &nodes);
+        assert!(current.capturing && current.reserved.contains("first"));
+        for (epoch, mode) in [
+            (Uuid::new_v4(), normal),
+            (rt.epoch, DispatchMode::DeferPublication),
+        ] {
+            let stale = probes.dag_probes(&rt.state, epoch, mode, &nodes);
+            assert!(stale.capturing && stale.preparing.contains("first"));
+            assert!(stale.reserved.is_empty() && stale.sealed.is_empty());
+        }
+        probes.receive(task.run_background());
+        let completed = probes.dag_probes(&rt.state, rt.epoch, normal, &nodes);
+        let quote = completed.quote.unwrap();
+        assert!(quote.selected.contains("first") && quote.alternatives.contains("next"));
+        assert!(probes
+            .dag_probes(&rt.state, Uuid::new_v4(), normal, &nodes)
+            .quote
+            .is_none());
+        rt.pause(true).unwrap();
+        rt.resume_scheduling().unwrap();
+        let stale = probes.dag_probes(&rt.state, rt.epoch, normal, &nodes);
+        assert!(stale.reserved.is_empty() && stale.quote.is_none());
+        assert!(
+            rt.state.executions.is_empty(),
+            "a probe is not a Started transaction"
+        );
     }
 }

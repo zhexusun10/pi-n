@@ -32,6 +32,7 @@ type PlannerStartOptions = {
   onRunStarted?: () => void;
   requestId?: string;
   extensionDraftId?: string;
+  editSequence?: number;
   literalSlash?: boolean;
   displayText?: string;
   rawText?: string;
@@ -87,7 +88,7 @@ export function usePlannerLifecycle({
       return { accepted: false, completion: Promise.resolve(false) };
     };
     const targetGoal = (inputGoal ?? (options?.fromHome ? landing.getSnapshot() : goal)).trim();
-    if (!continuePlanningId && !targetGoal && !options?.images?.length) return reject();
+    if (!continuePlanningId && options?.editSequence === undefined && !targetGoal && !options?.images?.length) return reject();
     if (!isBootstrapReady) return reject(t("正在加载后端设置，请稍后重试；若加载失败，请在侧边栏重试。"));
     if (isPlanning && !allowWhilePlanning) return reject(t("另一个对话仍在规划中；请等待规划完成后再提交新对话，旧会话不会被中断。"));
 
@@ -234,7 +235,7 @@ export function usePlannerLifecycle({
         }, revisionId);
         const bindTiming = dispatchTiming(effectiveMode === 'serial' ? 'direct' : 'planner', sentAt);
         const snapshot = await planning.planGoalStream(targetGoal, config, onEvent, effectiveMode, signal,
-          options?.images, revisionId, continuePlanningId, extensionId, options?.literalSlash);
+          options?.images, revisionId, continuePlanningId, extensionId, options?.literalSlash, options?.editSequence);
         if (!current() || snapshots.isDeleted(snapshot.runId)) return;
         rememberMode(snapshot.runId, effectiveMode);
         setPlannerStream(previous => ({ ...previous, runId: snapshot.runId, items: closeThinkingItems(previous.items),

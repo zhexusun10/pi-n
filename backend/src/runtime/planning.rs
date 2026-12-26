@@ -578,14 +578,14 @@ impl Runtime {
 
     /// Apply a planner revision without discarding unrelated work. The caller
     /// must wait for any affected in-flight execution before replacing the graph.
-    pub fn revise_graph(&mut self, graph: Graph, planning: PlanningSummary) -> Result<(), String> {
-        self.commit_graph_revision(graph, planning, None)
+    pub fn revise_graph(&mut self, graph: Graph, mut planning: PlanningSummary) -> Result<(), String> {
+        self.commit_graph_revision(graph, &mut planning, None)
     }
 
     pub(crate) fn commit_graph_revision(
         &mut self,
         mut graph: Graph,
-        planning: PlanningSummary,
+        planning: &mut PlanningSummary,
         review_auto_approve: Option<bool>,
     ) -> Result<(), String> {
         self.require_current_file_contract()?;
@@ -618,19 +618,27 @@ impl Runtime {
         }
         // Commit the review's approval gate with its graph. If persisting the
         // gate fails, the driver must never see new work under the old approval.
-        let review = review_auto_approve.map(|auto_approve| EventKind::PlannerReviewFinished {
-            planning: planning.clone(),
-            approval_required: !auto_approve && graph.nodes.iter().any(|node| {
+        let review = if let Some(auto_approve) = review_auto_approve {
+            // The exact same graph delta determines rework and its approval.
+            let rework = graph.nodes.iter().any(|node| {
                 delta.affected.contains(&node.id)
                     || self.state.nodes.get(&node.id).is_none_or(|state| state.status != "completed")
-            }),
-        });
+            });
+            planning.acceptance.as_mut().ok_or("Missing review requirements")?
+                .finish(&self.state, rework)?;
+            Some(EventKind::PlannerReviewFinished {
+                planning: planning.clone(),
+                approval_required: !auto_approve && rework,
+            })
+        } else {
+            None
+        };
         // Retained workspaces keep their prepared inputs. Fresh snapshots
         // capture the current source at dispatch, including Planner writes.
         let mut events = vec![EventKind::GraphRevised {
             graph: (graph != self.state.graph).then_some(graph),
             planning_id: planning.planning_id.clone(),
-            planning,
+            planning: planning.clone(),
             invalidated: delta.into_invalidated().into_iter().collect(),
             source_head: None,
         }];

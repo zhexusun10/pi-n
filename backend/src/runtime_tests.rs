@@ -258,14 +258,19 @@ fn record_pi_turn(runtime: &mut Runtime, job: &Job, answer: &str) {
 /// Finish a prepared turn without launching Pi. A session can resume in place
 /// only while its cwd survives; managed runs also need the sealed result.
 fn finish_retained_turn(runtime: &mut Runtime, job: &Job) -> String {
+    record_pi_turn(runtime, job, "completed");
+    finish_prepared_turn(runtime, job, &job.task)
+}
+
+/// Managed publication requires the same sealed result as a retained turn.
+fn finish_prepared_turn(runtime: &mut Runtime, job: &Job, value: &str) -> String {
     let execution = &job.execution;
     let path = Path::new(&execution.worktree);
     let source = Path::new(&job.config.repository);
-    record_pi_turn(runtime, job, "completed");
     let head = if job.source_direct {
         String::new()
     } else {
-        fs::write(path.join(format!("{}.txt", execution.node)), &job.task).unwrap();
+        fs::write(path.join(format!("{}.txt", execution.node)), value).unwrap();
         let head = workspace::snapshot_node_for_run(path, source, &execution.node, Some(&job.run_id))
             .unwrap();
         if let Some(store) = runtime.environments().unwrap() {
@@ -291,15 +296,8 @@ fn publish_single_node_in(git: bool) -> (TempDir, PathBuf, Runtime, String) {
     let (temp, source, mut runtime) = setup(git, single());
     runtime.approve().unwrap();
     let mut job = runtime.jobs().unwrap().remove(0);
-    attach(&mut runtime, &mut job);
-    let path = Path::new(&job.execution.worktree);
-    workspace::prepare(&source, path, &job.execution.before, &[]).unwrap();
-    fs::write(path.join("task.txt"), "v1").unwrap();
-    let head = workspace::snapshot_node_for_run(path, &source, "task", Some(&runtime.state.run_id))
-        .unwrap();
-    runtime
-        .finish(&job.execution, Ok((head, "completed".into())))
-        .unwrap();
+    prepare_edit_job(&mut runtime, &mut job);
+    finish_prepared_turn(&mut runtime, &job, "v1");
     assert!(runtime.jobs().unwrap().is_empty());
     let publication = runtime.state.publication.clone().unwrap();
     let published =

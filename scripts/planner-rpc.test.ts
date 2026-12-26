@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import http from "node:http";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { loadExtensions } from "../pi/packages/coding-agent/src/core/extensions/loader.ts";
@@ -82,6 +82,8 @@ try {
   process.env.PI_N_PLANNER_RPC_TOKEN = "secret-turn-token";
   process.env.PI_N_FEEDBACK_ENABLED = "true";
 
+  const requirements = [{ id: "goal-1-0", source: "goal", text: "Check source" }];
+  writeFileSync(graphPath + ".requirements", JSON.stringify({ planningId: "turn", executionId: "delivered", items: requirements }));
   const loaded = await loadExtensions([join(process.cwd(), "backend/resources/planner.ts")], dir);
   assert.deepEqual(loaded.errors, []);
   assert.equal(process.env.PI_N_PLANNER_RPC_TOKEN, undefined, "RPC token must be scrubbed from process.env");
@@ -91,6 +93,17 @@ try {
   const editTool = ext.tools.get("edit_graph")!.definition;
   const readTool = ext.tools.get("read_graph")!.definition;
 
+  const reviewTool = ext.tools.get("review_goals")!.definition;
+  const review = (observations?: unknown[]) => reviewTool.execute("review", { observations } as any, undefined, undefined, {} as any);
+  assert.deepEqual(JSON.parse(getMessageText(await review())), { items: requirements });
+  const evidence = { id: "goal-1-0", verdict: "passed", evidence: "Read src/main.ts" };
+  await assert.rejects(review([]), /one observation/);
+  await assert.rejects(review([evidence, evidence]), /duplicate/);
+  await assert.rejects(review([{ ...evidence, evidence: "   " }]), /Evidence/);
+  assert.deepEqual(JSON.parse(getMessageText(await review([evidence]))), { submitted: 1 });
+  assert.deepEqual(JSON.parse(readFileSync(graphPath + ".verdicts", "utf8")), {
+    planningId: "turn", executionId: "delivered", graph: { nodes: [], edges: [] }, observations: [evidence],
+  });
   const okRes = await editTool.execute("call-1", { nodes: [{ id: "ok", task: "Do work", isolatedWorkspace: false }] } as any, undefined, undefined, {} as any);
   assert.equal((okRes as any).isError, undefined);
   assert.match(getMessageText(okRes), /Successfully created node/);

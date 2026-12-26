@@ -84,6 +84,7 @@ fn dag_removing_last_explicit_workspace_preserves_shared_peer_as_previewed() {
         revision_run_id: Some(id),
         background_review: false,
         continue_planning_id: None,
+        edit_sequence: None,
     };
     let admitted = admission::admit(&lifecycle, request).unwrap();
     let turn = preparation::prepare(&lifecycle, admitted).unwrap();
@@ -193,6 +194,7 @@ fn start(service: &Arc<Service>, config: &Config) -> (Lifecycle, Turn) {
         revision_run_id: None,
         background_review: false,
         continue_planning_id: None,
+        edit_sequence: None,
     };
     let admitted = admission::admit(&lifecycle, request).unwrap();
     let turn = preparation::prepare(&lifecycle, admitted).unwrap();

@@ -10,6 +10,7 @@ pub(super) struct TurnRequest {
     pub revision_run_id: Option<String>,
     pub background_review: bool,
     pub continue_planning_id: Option<String>,
+    pub edit_sequence: Option<i64>,
 }
 
 pub(super) struct Callbacks<'a> {
@@ -128,11 +129,18 @@ pub(in crate::server) fn plan_goal_internal_with_preview(
         revision_run_id,
         background_review,
         continue_planning_id,
+        None,
         on_graph_preview,
         |run_id, _| on_started(run_id),
         on_route,
         on_planner_line,
     )
+}
+
+pub(super) fn bounded_config(mut config: Config) -> Config {
+    config.max_feedback = config.max_feedback.min(MAX_FEEDBACK);
+    config.max_parallel = config.max_parallel.min(MAX_GRAPH_NODE_WORKERS);
+    config
 }
 
 impl Service {
@@ -149,22 +157,21 @@ impl Service {
         revision_run_id: Option<String>,
         background_review: bool,
         continue_planning_id: Option<&str>,
+        edit_sequence: Option<i64>,
         on_graph_preview: Option<GraphPreviewCallback>,
         mut on_started: impl FnMut(&str, &str),
         mut on_route: impl FnMut(&Route),
         mut on_planner_line: impl FnMut(&str),
     ) -> PlanningResult {
         // A continuation resumes the validated retained turn, not a new prompt.
-        if continue_planning_id.is_none()
+        if edit_sequence.is_none() && continue_planning_id.is_none()
             && !crate::model::has_message_content(&goal, images.as_deref())
         {
             return Err(("Enter a goal".into(), None));
         }
         let resolved_mode =
             resolve_plan_mode(mode).map_err(|error| (ApiError::invalid(error), None))?;
-        let mut config = config;
-        config.max_feedback = config.max_feedback.min(MAX_FEEDBACK);
-        config.max_parallel = config.max_parallel.min(MAX_GRAPH_NODE_WORKERS);
+        let config = bounded_config(config);
         #[cfg(feature = "fixture")]
         if config.engine != "pi" {
             return Err((
@@ -181,6 +188,7 @@ impl Service {
             revision_run_id,
             background_review,
             continue_planning_id: continue_planning_id.map(str::to_owned),
+            edit_sequence,
         };
         run(
             self,

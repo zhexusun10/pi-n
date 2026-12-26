@@ -1045,8 +1045,11 @@ test("an edited Planner follow-up keeps its turn and the failure notice", { time
       case "edit_planner":
         editRequests++;
         editTarget = body;
-        result = { ...current, events: [...current.events, { type: "planner_conversation_edited", sequence: 3, timestamp: 3,
-          instruction: body.instruction, old_instruction: body.oldText, first_turn: false, from_message_timestamp: body.messageTimestamp }] };
+        result = { ...current, plannerHistory: { pendingEditSequence: 3, removedPlanningIds: ["follow-plan"],
+          removedInputSequences: [], prefixes: [{ planning_id: "old-plan", end_offset: Buffer.byteLength(assistant("OLD TURN ANSWER")) }],
+          replacements: [], unresolvedEdits: [] },
+          events: [...current.events, { type: "planner_conversation_edited", sequence: 3, timestamp: 3,
+          request_id: body.requestId, instruction: body.instruction, old_instruction: body.oldText, first_turn: false, from_message_timestamp: body.messageTimestamp }] };
         current = { ...result, title: "Newer projection after edit", events: [...result.events,
           { type: "conversation_renamed", sequence: 4, timestamp: 4, title: "Newer projection after edit" }] };
         await editResponse.promise;
@@ -1054,8 +1057,9 @@ test("an edited Planner follow-up keeps its turn and the failure notice", { time
       case "get_planning_output": {
         const bytes = Buffer.from(outputs[body.planningId] ?? "");
         const startOffset = body.offset ?? 0;
-        result = { planningId: body.planningId, role: "planner", projection: body.projection, content: bytes.subarray(startOffset).toString(),
-          startOffset, nextOffset: bytes.length, totalBytes: bytes.length, complete: true, running: false };
+        const end = body.before ?? bytes.length;
+        result = { planningId: body.planningId, role: "planner", projection: body.projection, content: bytes.subarray(startOffset, end).toString(),
+          startOffset, nextOffset: end, totalBytes: bytes.length, complete: end === bytes.length, running: false };
         break;
       }
       case "get_execution_output": result = { runId: body.runId, executionId: body.executionId, content: "",
@@ -1097,6 +1101,7 @@ test("an edited Planner follow-up keeps its turn and the failure notice", { time
     assert.equal(editTarget?.plannerSteerId, requestId, "the edit preserves identity even when timestamp and text collide");
     assert.equal(editTarget?.messageTimestamp, 200, "the edit selects the durable Pi user turn");
     assert.equal(edited?.goal, "EDITED FOLLOW UP", "the edit starts a replacement Planner turn");
+    assert.equal(edited?.editSequence, 3, "only the saved replacement can claim the cut");
     const view = await page.evaluate(expectedError => {
       const scroll = document.querySelector(".initial-query-scroll");
       const pane = scroll.getBoundingClientRect();
@@ -1124,4 +1129,73 @@ test("an edited Planner follow-up keeps its turn and the failure notice", { time
     stream.onPlanStream = undefined;
     await context.close();
   }
+});
+
+test("cold Planner recovery starts an image-only replacement once without resubmitting the edit", { timeout: 30_000 }, async () => {
+  const config = { repository: "/mock/pending", model: "test/model", maxParallel: 1, maxFeedback: 0, autoApprove: false };
+  const empty = { runId: "", config: null, originalGoal: "", graph: { nodes: [], edges: [] }, nodes: {},
+    plan: null, executions: [], events: [], approved: false, paused: false, phase: "draft", base: "", feedbackCounts: {} };
+  const id = "recovered-edit";
+  const current = { ...empty, runId: id, config, title: "Saved edit", planType: "graph", phase: "completed",
+    planningId: "old", plannerHistory: { pendingEditSequence: 9, removedPlanningIds: ["old"],
+      removedInputSequences: [], prefixes: [], replacements: [], unresolvedEdits: [] },
+    events: [{ type: "created", sequence: 1, timestamp: 1, planning_id: "old" },
+      { type: "planner_conversation_edited", sequence: 9, timestamp: 9, first_turn: true, request_id: "saved",
+        old_instruction: "Old", instruction: "", literal_slash: false }] };
+  const writes = [];
+  const { context, page, errors } = await newPage(async route => {
+    const command = new URL(route.request().url()).pathname.slice(5);
+    const body = route.request().postDataJSON();
+    let result;
+    switch (command) {
+      case "bootstrap": result = { config, snapshot: empty, runs: [id], conversations: fixtureSummaries([current]),
+        repositoryInfo: { path: config.repository, name: "Pending", branch: "main", head: "", clean: true }, dataPath: "/mock" }; break;
+      case "load_run": case "snapshot": case "history": result = current; break;
+      case "snapshot_if_changed": result = { version: String(current.events.length), snapshot: current }; break;
+      case "repository_status": result = { repository: body.repository, valid: true, error: null }; break;
+      case "list_plannings": result = []; break;
+      case "list_files": result = { files: [] }; break;
+      case "list_skills": result = { skills: [] }; break;
+      case "provider_auth": result = { providers: [{ id: "test", name: "Test", configured: true, methods: [] }], models: [], warning: null }; break;
+      case "pi_extensions": result = { globalDirectory: "/mock/extensions", extensions: [] }; break;
+      case "get_planning_output": result = { planningId: body.planningId, role: "planner", projection: body.projection,
+        content: "", startOffset: 0, nextOffset: 0, totalBytes: 0, complete: true, running: false }; break;
+      case "edit_planner": writes.push({ command, body }); return route.fulfill({ status: 409, json: { error: "Duplicate edit" } });
+      case "plan_goal_stream": {
+        writes.push({ command, body });
+        const planning = { planningId: "claimed", runId: id, status: "success", planType: "graph", goal: "", roles: {} };
+        current.planningId = planning.planningId;
+        current.planning = planning;
+        delete current.plannerHistory.pendingEditSequence;
+        current.plannerHistory.replacements = [{ sequence: 9, planningId: "claimed" }];
+        current.events.push({ type: "created", sequence: 10, timestamp: 10, planning_id: "claimed", planning });
+        return route.fulfill({ contentType: "text/event-stream", body:
+          `event: run_started\ndata: ${JSON.stringify({ runId: id, planningId: "claimed" })}\n\n` +
+          `event: complete\ndata: ${JSON.stringify({ snapshot: current })}\n\n` });
+      }
+      default: result = {};
+    }
+    await route.fulfill({ json: { result } });
+  });
+  try {
+    const open = () => page.locator(`[data-run-id="${id}"]`).click();
+    const retry = page.getByRole("button", { name: "Retry starting the replacement turn" });
+    await page.goto(ui.origin, { waitUntil: "networkidle" });
+    await open();
+    await retry.waitFor();
+    assert.deepEqual(writes, []);
+    await Promise.all([
+      page.waitForResponse(response => response.url().endsWith("/plan_goal_stream")),
+      retry.click(),
+    ]);
+    await retry.waitFor({ state: "detached" });
+    assert.deepEqual(writes.map(({ command, body }) => [command, body.revisionRunId, body.editSequence, body.goal, body.images]),
+      [["plan_goal_stream", id, 9, "", undefined]]);
+    await page.reload({ waitUntil: "networkidle" });
+    await open();
+    await page.locator(".workbench").waitFor();
+    assert.equal(await retry.count(), 0);
+    assert.equal(writes.length, 1);
+    assert.deepEqual(errors, []);
+  } finally { await context.close(); }
 });

@@ -31,6 +31,8 @@ mod preflight;
 pub(crate) use preflight::BatchPreflight;
 mod publication;
 mod result;
+mod review;
+pub(crate) use review::ReviewTarget;
 mod scheduler;
 mod slots;
 mod workspaces;

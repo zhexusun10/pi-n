@@ -33,6 +33,9 @@ fn failure_summary(turn: &Turn, error: &ApiError) -> PlanningSummary {
         roles: Default::default(),
         ..turn.running.clone()
     };
+    if let Some(review) = &mut summary.acceptance {
+        review.status = AcceptanceStatus::Unverified;
+    }
     if let Ok(log) = fs::read_to_string(turn.directory.join("planner.jsonl")) {
         let model = PiModelConfig::resolve(PiRole::Planner, config).effective_config(config);
         summary.roles.insert(

@@ -18,7 +18,7 @@ export function createPlanningStream(
   return async function planGoalStream(
     goal: string, config: Config, onEvent: (event: PlanStreamEvent) => void,
     mode?: PlanMode, signal?: AbortSignal, images?: ImageAttachment[], revisionRunId?: string,
-    continuePlanningId?: string, extensionDraftId?: string, literalSlash?: boolean,
+    continuePlanningId?: string, extensionDraftId?: string, literalSlash?: boolean, editSequence?: number,
   ): Promise<Snapshot> {
     let owner: PlannerAdmission = { runId: revisionRunId };
     const direct = mode === "serial";
@@ -39,7 +39,8 @@ export function createPlanningStream(
       onEvent({ type: "planning_recovery", runId: owner.runId, planningId: owner.planningId });
     };
     const { requestId, operationId, events } = post({
-      goal, config, mode, images, revisionRunId, continuePlanningId, extensionDraftId, literalSlash,
+      goal, config, mode, revisionRunId, continuePlanningId, extensionDraftId, literalSlash,
+      ...(editSequence === undefined ? { images } : { editSequence }),
     }, signal, follow);
 
     const fail = (body: Failure, status?: number, replayed = true): never => {

@@ -231,6 +231,7 @@ pub struct OperationResponse {
 pub enum OperationState {
     NotDispatched,
     Pending,
+    Interrupted,
     Completed,
     Unknown,
 }
@@ -379,6 +380,11 @@ pub(crate) fn render_typescript(policies: BTreeMap<&str, BTreeMap<&str, RequestP
     let declarations = [
         crate::snapshot_view::ExecutionMetadata::<'static>::decl(),
         crate::model::RunActivityFacts::decl(),
+        crate::model::RequirementSource::decl(),
+        crate::model::Verdict::decl(),
+        crate::model::Requirement::decl(),
+        crate::model::AcceptanceStatus::decl(),
+        crate::model::Acceptance::decl(),
         crate::model::PlannerPrefix::decl(),
         crate::model::PlannerReplacement::decl(),
         crate::model::PlannerHistoryFacts::decl(),

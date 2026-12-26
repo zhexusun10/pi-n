@@ -164,6 +164,16 @@ run, but not while another worker is writing to the source or to a workspace
 used by that write-back. Stopping the whole run prevents new dispatch. Planner
 review waits for successful completion and delivery of the entire graph.
 
+With post-task review enabled, open the review summary in the Planner conversation
+to see which requirements passed and what the Planner checked. Put separate
+requirements on separate lines so each receives its own verdict. A request for
+changes can lead to another graph revision. If the review could not start or
+finish, resolve the reported issue and choose **Continue** to retry the review.
+
+If an edit was saved but its replacement turn never started, reopen the
+conversation and choose **Retry starting the replacement turn**. The saved input
+includes the original images. You do not need to edit the message again.
+
 Sharing source reduces environment setup and merge costs and makes intermediate
 files visible immediately. Shared agents have no
 per-node filesystem isolation: concurrent edits can overwrite each other, failed

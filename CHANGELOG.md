@@ -9,12 +9,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Compile shows a checklist for post-task review. Open it to see each original requirement, the Planner’s verdict and the evidence behind it. Missing checks keep the review open for correction.
+- After a backend restart, the app can look up a recent write and recover the Run or Planner attempt without repeating the request.
 - Claude and Codex quota rings are on by default. Both switches are always visible directly below **Composer buttons** in **Settings → UI**. Only signed-in subscription providers show rings. Failed refreshes leave the ring and card unchanged, without adding an update timestamp. Hover, focus or tap a ring for remaining weekly and five-hour limits, reset times, and available credits or extra usage costs. Each ring and its remaining percentage turn red below 10%. The rings highlight on hover like the theme switch. Only **Manage usage** in the card opens the provider’s usage page. Press Tab from the ring to reach it. Hovering refreshes readings at least 15 seconds old. Windows share a login-bound cache, refresh active providers every 30 seconds and check again after turns and quota resets. Failed reads back off and honor `Retry-After`.
 - Pinch or use the mouse wheel to zoom in full-size image previews. Drag to pan, or double-click to toggle between 2× and fit.
 - Bidirectional A2A 1.0: Direct, Planner and graph nodes can delegate to configured agents. An opt-in, bearer-protected JSON-RPC listener serves Direct or Compile with discovery, streaming, task lookup and cancellation. Starting the server grants tool execution to bearer holders. The public Direct Agent Card refreshes its “with available tools:” list at startup and after each turn, showing `codemode`, `bash`, `read`, `edit`, `write` and `web_search` first when available. The Compile Agent Card describes Piⁿ as a multi-agent system. Settings → Integrations has independent, animated ACP and A2A switches. A2A is off by default; its tool requires a configured agent and is deferred when Code Mode is active. See [docs/a2a.md](docs/a2a.md).
 
 ### Fixed
 
+- Compile keeps delivered work eligible for Planner review when review startup fails. After resolving the startup error, use **Continue** to start the missing review without rerunning completed nodes. A newer Pause or Stop still takes precedence.
+- Reopening a conversation after an interrupted Planner edit offers the saved replacement turn, including its images. Retrying starts that turn once and preserves the existing history cut.
+- Old workspace preflight results can no longer narrow a newer schedule or grant an outdated fallback after a revision.
 - Opening an editor pins the original task or message. A poll during typing can no longer let an old draft overwrite a newer Direct, node or Planner branch, even if the text changes back. Saving an unstarted task after dispatch cannot stop its new worker. A live Merger edit can no longer turn into a continuation while an image is being prepared.
 - Scrolling away while expanding an execution keeps your reading position. Late animation callbacks can no longer cancel a newer scroll or pull the conversation back to the bottom.
 - Hovering over a workspace during its initial status read now checks the upstream. A removed workspace or replaced backend can no longer update a preview with an old response.
@@ -63,6 +68,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Compile separates scheduling decisions from workspace checks, publication and worker launches. The browser, desktop host and backend now use protocol revision 2 for saved edits, restart recovery and review evidence.
 - **Control API compatibility** — Clients must send `runId` for graph controls and history edits, `draftSequence` for Approve and Reject, and `recoverySequence` for recovery or write-back retry. Direct startup Stop requires both `directStartIndex` and `directStartSequence`. Capture `branchSequence` when opening the editor for `edit_planner`, `edit_node` and `update_unstarted_node_task`. A later Save captures its own recovery cursor. Existing saved Runs need no migration.
 - Browser and desktop requests now carry the application version and protocol revision. An incompatible backend refuses the request before any changes. After upgrading, restart the backend and reload the workbench together. The desktop sidecar check verifies both matching and mismatched WebView versions.
 - Pull requests and pushes to `main` now run the browser concurrency checks and production HTTP checks. Broader browser tests run weekly and on request.

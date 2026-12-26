@@ -50,6 +50,7 @@ pub(super) fn clear_history(service: &Arc<Service>) -> ApiResult<()> {
     }
     let run_ids = runtime.store.runs().map_err(ApiError::internal)?;
     runtime.clear_history_deferred()?;
+    api_transport::forget_runs(&root, None);
     for guard in &mut child_guards {
         guard.forget_deleted_runs(&run_ids)?;
     }
@@ -77,6 +78,7 @@ pub(super) fn delete_run(run_id: String, service: &Arc<Service>) -> ApiResult<()
     }
     let root = runtime.root.clone();
     runtime.delete_runs_deferred(std::slice::from_ref(&run_id))?;
+    api_transport::forget_runs(&root, Some(std::slice::from_ref(&run_id)));
     drop(runtime);
     invalidate_service_cache(&root, Some(&run_id));
     // Retire parked services only after deletion commits and Run locks are
@@ -173,6 +175,7 @@ pub(super) fn delete_workspace(repository: String, service: &Arc<Service>) -> Ap
         runtimes.push(runtime);
     }
     writer.delete_runs_with_cleanup_deferred(&cleanups).map_err(ApiError::internal)?;
+    api_transport::forget_runs(&root, Some(&ids));
     for runtime in &mut runtimes {
         let id = runtime.state.run_id.clone();
         runtime.forget_deleted_runs(&[id])?;

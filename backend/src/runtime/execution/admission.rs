@@ -84,35 +84,8 @@ impl Runtime {
         let node = request.node;
         let state = &self.state.nodes[&node.id];
         let batch_workspaces = request.target != DispatchTarget::Serial;
-        let mut parent_heads = request
-            .parents
-            .iter()
-            .map(|parent| {
-                self.state.nodes[parent]
-                    .head
-                    .clone()
-                    .ok_or("Ready node has no completed parent head")
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        if batch_workspaces {
-            // Feedback is a file input, not a forward edge or a transfer of
-            // the sender's writable directory. Shared inputs are in source.
-            for head in state.feedback_inputs.values() {
-                if !parent_heads.contains(head) {
-                    parent_heads.push(head.clone());
-                }
-            }
-            parent_heads
-                .retain(|head| self.state.needs_writeback(head));
-        }
-        if request.target == DispatchTarget::SharedSource
-            && !parent_heads.is_empty()
-            && self.state.planner_workspaces()
-        {
-            return Err(
-                "Cannot start a shared consumer before its private inputs are published".into(),
-            );
-        }
+        let parent_heads =
+            batch::admission_heads(&self.state, &request.parents, &node.id, request.target)?;
         let recovery = self.select_recovery(&request)?;
         let Some((location, workspace)) = self.assign_workspace(&request, &recovery)? else {
             return Ok(Admission::Busy);

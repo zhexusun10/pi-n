@@ -269,7 +269,8 @@ fn compact(snapshot: &mut Value) {
 
 static COMMANDS: &[Command] = &[
     json("operation_status", Primary, READ, |r| {
-        Ok(api_transport::operation_status(
+        Ok(api_transport::status_for_service(
+            r.service,
             &r.arg::<String>("operationId")?,
         ))
     }),
@@ -350,8 +351,13 @@ static COMMANDS: &[Command] = &[
             .map_err(|error| ApiError::new(ErrorCode::OperationOutcomeUnknown, error.message))
     }),
     json("edit_planner", Run, MUTATE, |r| {
+        let images: Option<Vec<ImageAttachment>> = r.arg("images")?;
+        if r.arg::<Option<bool>>("hasImages")? == Some(true) && images.as_ref().is_none_or(Vec::is_empty) {
+            return Err(ApiError::invalid("Planner replacement requires the original images"));
+        }
         let target = EditTarget::Planner {
-            has_images: r.arg::<Option<bool>>("hasImages")?.unwrap_or(false),
+            request_id: r.arg::<Option<String>>("requestId")?.unwrap_or_else(|| Uuid::new_v4().to_string()),
+            images,
             selector: crate::session_branch::OutputUserTurn::planner_at(
                 r.arg("messageTimestamp")?,
                 r.arg("plannerSteerId")?,

@@ -27,7 +27,7 @@ export function createConversationCommands(request: Send) {
   const metadataTimeoutMs = 15_000;
   return {
     control: createRunControl(body => request<Snapshot>("control", body)),
-    editPlanner: (input: BranchEdit & { hasImages?: boolean;
+    editPlanner: (input: BranchEdit & { requestId?: string; images?: ImageAttachment[];
       messageTimestamp?: number; plannerSteerId?: string } &
       (PlannerTurnSource | { planningId?: never; userTurnOffset?: never })) =>
       request<Snapshot>("edit_planner", input),

@@ -1,5 +1,6 @@
 //! Run Pi against the private draft and stream progress. This stage cannot commit a graph.
 use super::*;
+mod review;
 use std::path::Path;
 use std::sync::{RwLock, RwLockWriteGuard};
 
@@ -84,13 +85,24 @@ fn run_planner(
     if let Some(role) = turn.running.roles.get_mut("planner") {
         role.model = planner_config.model.clone();
     }
-    let planner_system_prompt = planner_system_prompt(
+    let mut planner_system_prompt = planner_system_prompt(
         &std::env::var("PLANNER_SYSTEM_PROMPT")
             .unwrap_or_else(|_| PLANNER_PROMPT.trim().to_string()),
         planner_config.post_task_review,
     )?;
     let task = turn.task(lifecycle)?;
     let session = turn.session(lifecycle)?;
+    let exchange = review::Exchange::open(&session.graph_path, &turn.running)?;
+    if exchange.is_some() {
+        planner_system_prompt.push_str(
+            "\n\nThis is a post-task review. Call review_goals({}) to read the original requirements. \
+             Check the delivered workspace against every item. If something is unmet, use edit_graph \
+             to arrange rework. After the last edit, call review_goals with one observation per ID. \
+             Cite concrete evidence (file, test result or observed behavior), or explain what could \
+             not be verified. A completed node alone is not evidence of success. Do not claim \
+             completion while any requirement remains unmet or unverified.",
+        );
+    }
     let mut output = PlannerOutput::new(turn, &planner_config.model)?;
     let rpc = register_rpc(
         lifecycle,
@@ -166,6 +178,9 @@ fn run_planner(
     }
     let bytes = fs::read(&session.graph_path).map_err(ApiError::internal)?;
     let graph = serde_json::from_slice(&bytes).map_err(ApiError::internal)?;
+    if let Some(exchange) = exchange {
+        exchange.collect(&graph, &mut turn.running)?;
+    }
     fs::write(turn.directory.join("graph.json"), bytes).map_err(ApiError::internal)?;
     Ok(Candidate {
         graph,

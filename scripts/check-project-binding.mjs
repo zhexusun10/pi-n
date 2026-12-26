@@ -6,6 +6,7 @@ import { mkdtemp, mkdir, writeFile, readFile, rename, rm, readdir } from 'node:f
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { once } from 'node:events';
+import { randomUUID } from 'node:crypto';
 import net from 'node:net';
 import { BROWSER_API_MEDIA_TYPE } from '../src/services/apiContract.generated.ts';
 import { graphDraft, recoveryTarget, snapshotEventSequence } from '../engine/contracts/run-decision.ts';
@@ -30,16 +31,9 @@ try {
   const port = listener.address().port;
   await new Promise(completed => listener.close(completed));
   const target = resolve(process.env.CARGO_TARGET_DIR || 'backend/target');
-  child = spawn(join(target, `debug/pi-n${process.platform === 'win32' ? '.exe' : ''}`), [], {
-    env: { ...process.env, PI_N_DATA_DIR: join(root, 'data'), PI_N_PORT: String(port) },
-    stdio: ['ignore', 'ignore', 'pipe'],
-  });
-  child.stderr.on('data', data => { diagnostics += data; });
-  let spawnError;
-  child.on('error', error => { spawnError = error; });
   const origin = `http://127.0.0.1:${port}`;
-  const post = (command, body, mediaType) => fetch(`${origin}/api/${command}`, {
-    method: 'POST', headers: { Origin: origin, 'Content-Type': mediaType }, body: JSON.stringify(body),
+  const post = (command, body, mediaType, headers = {}) => fetch(`${origin}/api/${command}`, {
+    method: 'POST', headers: { Origin: origin, 'Content-Type': mediaType, ...headers }, body: JSON.stringify(body),
     signal: AbortSignal.timeout(5000),
   });
   async function api(command, body = {}) {
@@ -50,12 +44,22 @@ try {
     }
     return data.result;
   }
-  for (let attempt = 0; ; attempt++) {
-    if (spawnError) throw spawnError;
-    if (child.exitCode !== null || attempt > 100) throw new Error(diagnostics || 'Backend did not start');
-    try { await api('repository_status', { repository: source }); break; } catch {}
-    await new Promise(completed => setTimeout(completed, 50));
+  async function startBackend() {
+    child = spawn(join(target, `debug/pi-n${process.platform === 'win32' ? '.exe' : ''}`), [], {
+      env: { ...process.env, PI_N_DATA_DIR: join(root, 'data'), PI_N_PORT: String(port) },
+      stdio: ['ignore', 'ignore', 'pipe'],
+    });
+    child.stderr.on('data', data => { diagnostics += data; });
+    let spawnError;
+    child.on('error', error => { spawnError = error; });
+    for (let attempt = 0; ; attempt++) {
+      if (spawnError) throw spawnError;
+      if (child.exitCode !== null || attempt > 100) throw new Error(diagnostics || 'Backend did not start');
+      try { await api('repository_status', { repository: source }); break; } catch {}
+      await new Promise(completed => setTimeout(completed, 50));
+    }
   }
+  await startBackend();
   assert.equal((await api('repository_status', { repository: source })).valid, true);
   assert.equal((await api('repository_status', { repository: 'relative' })).valid, false);
   const plain = join(root, 'plain');
@@ -64,7 +68,34 @@ try {
   assert.deepEqual(await readdir(plain), []);
   const graph = { nodes: [{ id: 'worker', task: 'unused' }], edges: [] };
   const config = { repository: source, model: 'unused', maxParallel: 2, maxFeedback: 1 };
-  const draft = await api('save_graph', { originalGoal: 'binding regression', graph, config });
+  const getEpoch = async () => {
+    const res = await post('snapshot', {}, BROWSER_API_MEDIA_TYPE);
+    await res.arrayBuffer();
+    return res.headers.get('X-Pi-N-Instance');
+  };
+  const epoch = await getEpoch();
+  assert.ok(epoch);
+  const operationId = `${epoch}:${Date.now()}:${randomUUID()}`;
+  const create = () => post('save_graph', { originalGoal: 'binding regression', graph, config },
+    BROWSER_API_MEDIA_TYPE, { 'X-Pi-N-Operation': operationId });
+  const created = await create();
+  assert.equal(created.status, 200);
+  const { result: draft } = await created.json();
+  // No orderly shutdown. The next process must read terminal evidence from
+  // the same data directory, and must not dispatch an old write token.
+  const exited = once(child, 'exit');
+  child.kill('SIGKILL');
+  await exited;
+  await startBackend();
+  assert.notEqual(await getEpoch(), epoch);
+  const receipt = await api('operation_status', { operationId });
+  assert.equal(receipt.state, 'completed');
+  assert.equal(receipt.response, null);
+  assert.equal(receipt.outcome.projection, 'snapshot');
+  assert.equal(receipt.outcome.runId, draft.runId);
+  assert.ok(!JSON.stringify(receipt).includes('binding regression'));
+  assert.equal((await (await create()).json()).errorInfo.code, 'OPERATION_OUTCOME_UNKNOWN');
+  assert.equal((await api('snapshot')).runId, draft.runId);
   // Exercise the production route and decoder together. A selected Run
   // cannot supply a missing version, and a well-formed stale click conflicts.
   const { runId, draftSequence } = graphDraft(draft);
@@ -96,7 +127,7 @@ try {
   const saveTask = body => api('update_unstarted_node_task', body);
   const branchSequence = snapshotEventSequence(draft);
   const originalEdit = { ...opening, branchSequence };
-  for (const incompatible of ['application/json', 'application/vnd.pi-n.v999+json']) {
+  for (const incompatible of ['application/json', BROWSER_API_MEDIA_TYPE.replace(/\.v\d+\./, '.v1.'), 'application/vnd.pi-n.v999+json']) {
     const rejected = await post('update_unstarted_node_task', originalEdit, incompatible);
     assert.equal(rejected.status, 415);
     await rejected.arrayBuffer();
@@ -118,6 +149,9 @@ try {
   await api('control', { action: 'reject', ...graphDraft(restored) });
   assert.equal(await readFile(join(source, 'planner.txt'), 'utf8'), 'planner must survive reject');
   const before = await api('save_graph', { originalGoal: 'binding regression', graph, config });
+  assert.notEqual(before.runId, runId);
+  await api('delete_run', { runId });
+  assert.equal((await api('operation_status', { operationId })).state, 'unknown');
   // Looking at another binding cannot rebind the active run.
   await api('repository_status', { repository: plain });
   assert.equal((await api('snapshot')).config.repository, source);
@@ -131,7 +165,7 @@ try {
   assert.deepEqual(after.executions, []);
   assert.equal(await readFile(join(moved, 'planner.txt'), 'utf8'), 'planner must survive reject');
   assert.equal((await readdir(root)).includes('source'), false);
-  console.log('Production HTTP binding checks passed: browser protocol, concurrent editors, control versions, read-only status, project switching, Reject preserves Planner files, moved binding rejects approval/planning.');
+  console.log('Production HTTP binding checks passed: backend restart, browser protocol, concurrent editors, control versions, read-only status, project switching, Reject preserves Planner files, moved binding rejects approval/planning.');
 } finally {
   if (child?.pid && child.exitCode === null && child.signalCode === null) {
     const exited = once(child, 'exit');

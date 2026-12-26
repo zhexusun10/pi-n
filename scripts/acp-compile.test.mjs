@@ -133,6 +133,20 @@ test('ACP Compile auto-approves real graphs and only streams Planner, including 
   }
 });
 
+test('ACP Compile refuses a textual success without goal evidence', { timeout: 90000 }, async t => {
+  const f = await fixture();
+  const api = await connect(f);
+  t.after(async () => { try { await api.close(); } finally { await f.close(); } });
+  f.allow = true;
+  f.omitReviewEvidence = true;
+  const { sessionId } = await api.call('session/new', { cwd: f.project, mcpServers: [] });
+  await api.call('session/set_mode', { modeId: 'compile', sessionId });
+  await assert.rejects(ask(api, sessionId, 'compile-proof'), /did not submit a goal review/);
+  assert.equal(readFileSync(join(f.project, 'compiled.txt'), 'utf8'), 'Executed by Runtime\n');
+  assert.equal(f.requests.filter(request => JSON.stringify(request.messages.findLast(m => m.role === 'user').content)
+    .includes('All nodes are completed')).length, 1, 'do not loop on an unverified review');
+});
+
 test('ACP retries a failed write-back only on explicit authorization, without repeating the node', { timeout: 120000 }, async t => {
   const f = await fixture();
   const api = await connect(f);
@@ -168,7 +182,11 @@ test('ACP retries a failed write-back only on explicit authorization, without re
   f.allow = true;
   assert.equal((await send('/retry-publication')).stopReason, 'end_turn');
   assert.equal(readFileSync(delivered, 'utf8'), 'Executed by Runtime\n');
-  assert.equal(f.requests.length, calls + 1, 'only post-task review should run');
+  const review = f.requests.slice(calls);
+  assert.equal(review.length, 4, 'read requirements, verify delivery, submit evidence, reply');
+  assert.ok(review.every(request => JSON.stringify(request.messages.findLast(m => m.role === 'user').content)
+    .includes('All nodes are completed')), 'a retry must never rerun a worker');
+  assert.match(JSON.stringify(review.at(-1).messages.at(-1).content), /submitted/);
   assert.match(reply(api), /Planner:reviewed$/);
   await assert.rejects(send('/retry-publication'), /Only failed publication/);
   assert.equal((await send('follow-up')).stopReason, 'end_turn');

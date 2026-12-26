@@ -46,7 +46,13 @@ pub(super) fn commit(
         let _source = turn.input.source.lock()?;
         let mut runtime = lifecycle.service.runtime.lock()?;
         check_owner(&runtime, lifecycle)?;
-        apply(&mut runtime, &turn.input, graph, &summary)?;
+        if turn.input.kind == TurnKind::Review {
+            let review = summary.acceptance.as_ref().ok_or("Missing review requirements")?;
+            if !runtime.owns_review(&summary.planning_id, &review.execution_id) {
+                return Err(ApiError::conflict("Delivery changed while the Planner was reviewing it."));
+            }
+        }
+        apply(&mut runtime, &turn.input, graph, &mut summary)?;
         let repository = if runtime.state.phase == "completed"
             && !runtime.is_serial()
             && !lifecycle.service.driving.load(Ordering::SeqCst)
@@ -118,7 +124,7 @@ fn apply(
     runtime: &mut Runtime,
     input: &Admitted,
     graph: Graph,
-    summary: &PlanningSummary,
+    summary: &mut PlanningSummary,
 ) -> ApiResult<()> {
     let request = &input.request;
     // A settings save during Pi execution must decide this draft's approval.
@@ -143,7 +149,7 @@ fn apply(
     } else if runtime.state.approved {
         runtime.commit_graph_revision(
             graph,
-            summary.clone(),
+            summary,
             (input.kind == TurnKind::Review).then_some(auto_approve),
         )?;
     } else {

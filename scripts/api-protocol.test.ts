@@ -7,7 +7,7 @@ import { createRunControl, prepareGraphControl } from '../src/services/runContro
 import { graphDraft } from '../engine/contracts/run-decision.ts';
 import { RunSnapshotStore } from '../src/services/runSnapshotStore.ts';
 import { applySnapshotDelta, validateSnapshot } from '../src/services/snapshotDelta.ts';
-import { isReadRequest, jsonRequest, requestPolicy } from '../src/services/apiClient.ts';
+import { isReadRequest, jsonRequest, recoverOperationResponse, requestPolicy } from '../src/services/apiClient.ts';
 import {
   ApiRequestError, CompletedWithoutResultError, hasUnknownOutcome, isTransientReadError,
   ReadTransportError, responseError, RunNotFoundError,
@@ -1475,4 +1475,111 @@ test('cancelling while the original Planner receipt is pending stops recovery re
     context.mock.timers.tick(60_000);
     assert.deepEqual(calls, ['snapshot', 'plan_goal_stream', 'operation_status']);
   } finally { resetApiBaseForTest(); }
+});
+
+test('a restarted Planner reports the admitted attempt once without polling a dead process', async t => {
+  resetApiBaseForTest();
+  const calls: string[] = [], attempts: unknown[] = [];
+  t.mock.method(globalThis, 'fetch', async (url: string) => {
+    calls.push(url.split('/').at(-1)!);
+    return response({ state: 'interrupted', operationId: 'original', response: null,
+      pendingRunId: 'run', pendingPlanningId: 'turn' });
+  });
+  try {
+    for (const operationId of ['original', 'unrelated']) {
+      assert.equal(await recoverOperationResponse(operationId, undefined, (...ids) => attempts.push(ids)), null);
+    }
+    assert.deepEqual(attempts, [['run', 'turn']]);
+    assert.deepEqual(calls, ['operation_status', 'operation_status']);
+  } finally { resetApiBaseForTest(); }
+});
+
+for (const result of ['recovered', 'exhausted', 'cancelled', 'deadline'] as const) {
+  test(`write receipt probes after a restart stay bound to the original operation: ${result}`, async t => {
+    resetApiBaseForTest();
+    t.after(resetApiBaseForTest);
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const operationId = 'original-token', runId = 'edited-run';
+    const abort = new AbortController();
+    const calls: string[] = [], probes: string[] = [];
+    const tick = async (ms = 0) => {
+      t.mock.timers.tick(ms);
+      await new Promise<void>(resolve => setImmediate(resolve));
+    };
+    t.mock.method(globalThis, 'fetch', async (url: string, init: RequestInit) => {
+      const command = url.split('/').at(-1)!;
+      calls.push(command);
+      if (command === 'control') throw new TypeError('connection lost after commit');
+      probes.push(JSON.parse(String(init.body)).operationId);
+      if (probes.length < 3 || result !== 'recovered') throw new TypeError('sidecar still restarting');
+      return response({ operationId, state: 'completed', response: null,
+        outcome: { status: 200, runId, projection: 'snapshot' } });
+    });
+    const task = jsonRequest('control', { action: 'pause', runId }, {
+      operationId, signal: abort.signal, timeoutMs: result === 'deadline' ? 300 : 10_000,
+      recoverProjection: async receipt => receipt.runId,
+    });
+    const done = result === 'recovered' ? task.then(id => assert.equal(id, runId)) :
+      assert.rejects(task, error => result === 'cancelled' ? error === abort.signal.reason :
+        result === 'deadline' ? error instanceof RequestTimeoutError : hasUnknownOutcome(error));
+    await tick();
+    if (result === 'cancelled') abort.abort();
+    await tick(250);
+    await tick(500);
+    await done;
+    await tick(30_000);
+    const expected = result === 'cancelled' ? 1 : result === 'deadline' ? 2 : 3;
+    assert.deepEqual(probes, Array(expected).fill(operationId));
+    assert.deepEqual(calls, ['control', ...Array(expected).fill('operation_status')]);
+  });
+}
+
+test('write receipt retries never reinterpret a 409, an explicit refusal, or a pending or unknown status', async t => {
+  resetApiBaseForTest();
+  t.after(resetApiBaseForTest);
+  const calls: string[] = [];
+  let scenario = '';
+  t.mock.method(globalThis, 'fetch', async (url: string) => {
+    const command = url.split('/').at(-1)!;
+    calls.push(command);
+    if (command === 'control' && scenario !== 'conflict') throw new TypeError('write response lost');
+    if (scenario === 'busy') {
+      return Response.json({ error: 'unavailable', errorInfo: { code: 'RUN_LOOKUP_BUSY', retryable: true } }, { status: 503 });
+    }
+    if (scenario === 'conflict' || scenario === 'refused') {
+      return Response.json({ error: 'old token', errorInfo: { code: 'OPERATION_OUTCOME_UNKNOWN' } }, { status: 409 });
+    }
+    return response({ state: scenario, operationId: 'old', response: null });
+  });
+  for (scenario of ['conflict', 'refused', 'busy', 'pending', 'unknown']) {
+    calls.length = 0;
+    await assert.rejects(jsonRequest('control', { action: 'pause', runId: 'run' }, { operationId: 'old' }),
+      error => hasUnknownOutcome(error) && (scenario !== 'conflict' || error instanceof ApiRequestError && error.status === 409));
+    assert.deepEqual(calls, scenario === 'conflict' ? ['control'] : ['control', 'operation_status']);
+  }
+});
+
+test('rotating Tauri ports cannot multiply the receipt probe budget', async t => {
+  const host = globalThis as typeof globalThis & { __TAURI_INTERNALS__?: { invoke: () => Promise<string> } };
+  const old = host.__TAURI_INTERNALS__;
+  let port = 42900;
+  host.__TAURI_INTERNALS__ = { invoke: async () => `http://127.0.0.1:${port}` };
+  resetApiBaseForTest();
+  t.after(() => { host.__TAURI_INTERNALS__ = old; resetApiBaseForTest(); });
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const requests: string[] = [];
+  t.mock.method(globalThis, 'fetch', async (url: string) => {
+    requests.push(url);
+    port++;
+    throw new TypeError('backend rotated');
+  });
+  const failure = assert.rejects(jsonRequest('control', { action: 'pause', runId: 'run' },
+    { operationId: 'original' }), hasUnknownOutcome);
+  for (const delay of [0, 250, 500]) {
+    t.mock.timers.tick(delay);
+    await new Promise(resolve => setImmediate(resolve));
+  }
+  await failure;
+  assert.deepEqual(requests, ['http://127.0.0.1:42900/api/control',
+    ...[42901, 42902, 42903].map(port => `http://127.0.0.1:${port}/api/operation_status`)]);
 });

@@ -87,12 +87,31 @@ function validPrefixes(rows: unknown, key: 'planning_id' | 'executionId', valid:
   });
 }
 
+function checkAcceptance(review: unknown) {
+  if (review === undefined) return;
+  const ids = new Set<string>();
+  if (!record(review) || !identifier(review.executionId) ||
+      !['pending', 'passed', 'changes_requested', 'unverified'].some(status => status === review.status) ||
+      !Array.isArray(review.items) || (review.status === 'passed' && !review.items.length) ||
+      !list(review.items, row => {
+        if (!record(row) || !identifier(row.id) || ids.has(row.id) || !identifier(row.text) ||
+            !offset(row.offset) || !offset(row.sequence) || (row.imageIndex !== undefined && !offset(row.imageIndex)) ||
+            !['goal', 'followup', 'steer'].some(source => source === row.source)) return false;
+        ids.add(row.id);
+        if (review.status === 'passed' && row.verdict !== 'passed') return false;
+        return row.verdict === undefined ? row.evidence === undefined :
+          ['passed', 'failed', 'unverified'].some(verdict => verdict === row.verdict) &&
+          identifier(row.evidence) && !!row.evidence.trim();
+      })) throw new Error('Invalid Planner acceptance');
+}
+
 // A full snapshot from an old sidecar may omit facts. A delta that drops
 // existing facts must trigger a full read, not reopen logs via legacy inference.
 function checkHistory(value: Record<string, unknown>, base?: Snapshot) {
   const { plannerHistory: planner, executionHistory: execution, deliveryFacts: delivery } = value;
   if (planner !== base?.plannerHistory &&
       (!record(planner) || !list(planner.removedPlanningIds, identifier) || !list(planner.removedInputSequences, sequence) ||
+        (planner.pendingEditSequence !== undefined && !sequence(planner.pendingEditSequence)) ||
         !list(planner.unresolvedEdits, sequence) ||
         !list(planner.replacements, row => record(row) && sequence(row.sequence) && identifier(row.planningId)) ||
         !validPrefixes(planner.prefixes, 'planning_id', row =>
@@ -115,6 +134,8 @@ function checkFields(value: unknown, base?: Snapshot): asserts value is Snapshot
       !record(value.nodes) || !Array.isArray(value.executions) || !Array.isArray(value.events) ||
       typeof value.phase !== 'string') throw new Error('Invalid browser snapshot');
   checkHistory(value, base);
+  if (value.reviewPending !== undefined && typeof value.reviewPending !== 'boolean') throw new Error('Invalid pending review');
+  if (value.planning !== base?.planning && record(value.planning)) checkAcceptance(value.planning.acceptance);
   if (!base || !verifiedGraphs.has(value.graph)) {
     if (value.graph.nodes.some(node => !record(node) || typeof node.id !== 'string' || typeof node.task !== 'string' ||
         (node.isolatedWorkspace !== undefined && typeof node.isolatedWorkspace !== 'boolean')) ||

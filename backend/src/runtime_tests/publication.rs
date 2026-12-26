@@ -32,28 +32,44 @@ fn stop_during_batch_publication_holds_downstream_until_resume() {
 
 #[test]
 fn resume_after_stopped_post_task_review_settles_instead_of_republishing() {
-    let (_temp, source, mut runtime, task_head) = publish_single_node();
-    // Delivered heads can settle after the host-only snapshot has been reclaimed.
+    for git in [false, true] {
+        check_stopped_review_after_delivery(git);
+    }
+}
+
+fn check_stopped_review_after_delivery(git: bool) {
+    let (_temp, source, mut runtime, task_head) = publish_single_node_in(git);
+    // A launchable managed result pins its snapshot. The plain checkout and
+    // fixture Git cases still exercise recovery after snapshot reclamation.
     runtime.cleanup_worktrees().unwrap();
     runtime.reclaim_shadow(&source).unwrap();
-    assert!(workspace::shadow_repo_if_exists(&source).unwrap().is_none());
-    assert!(workspace::git(
-        &source,
-        &["cat-file", "-e", &format!("{task_head}^{{commit}}")]
-    )
-    .is_err());
+    let retained = workspace::shadow_repo_if_exists(&source).unwrap().is_some();
+    assert_eq!(retained, runtime.state.published_result.is_some());
+    if !git || cfg!(feature = "fixture") {
+        assert!(!retained);
+    }
+    if git {
+        assert!(workspace::git(
+            &source,
+            &["cat-file", "-e", &format!("{task_head}^{{commit}}")]
+        ).is_err());
+    }
 
     // A post-task review stopped by the user walks completed -> planning ->
     // paused; resuming returns the Run to running with unchanged results.
-    runtime
-        .emit(EventKind::PlannerReviewStarted {
-            planning: Default::default(),
-        })
-        .unwrap();
+    let (target, _) = runtime.pending_review().unwrap();
+    let mut planning = PlanningSummary {
+        run_id: Some(runtime.state.run_id.clone()),
+        planning_id: Uuid::new_v4().to_string(),
+        status: Some("running".into()),
+        ..Default::default()
+    };
+    assert!(runtime.start_review(planning.clone(), Some(&target)).unwrap());
     runtime.emit(EventKind::StopRequested).unwrap();
+    planning.status = Some("failed".into());
     runtime
         .emit(EventKind::PlannerReviewFinished {
-            planning: Default::default(),
+            planning,
             approval_required: false,
         })
         .unwrap();
@@ -64,6 +80,7 @@ fn resume_after_stopped_post_task_review_settles_instead_of_republishing() {
     // publication over commits whose Git objects no longer exist.
     assert!(runtime.jobs().unwrap().is_empty());
     assert_eq!(runtime.state.phase, "completed");
+    assert!(runtime.pending_review().is_none());
     assert_eq!(runtime.state.published_heads, vec![task_head]);
     assert_eq!(
         runtime
@@ -113,16 +130,9 @@ fn plain_directory_post_review_publication_delivers_only_undelivered_heads() {
     assert_eq!(runtime.state.phase, "running");
     record_private_batch(&mut runtime);
     let mut job = runtime.jobs().unwrap().remove(0);
-    attach(&mut runtime, &mut job);
-    let path = Path::new(&job.execution.worktree);
-    workspace::prepare(&source, path, &job.execution.before, &[]).unwrap();
-    fs::write(path.join("more.txt"), "v2").unwrap();
-    let head = workspace::snapshot_node_for_run(path, &source, "more", Some(&runtime.state.run_id))
-        .unwrap();
+    prepare_edit_job(&mut runtime, &mut job);
+    let head = finish_prepared_turn(&mut runtime, &job, "v2");
     assert_ne!(head, delivered);
-    runtime
-        .finish(&job.execution, Ok((head.clone(), "completed".into())))
-        .unwrap();
 
     // The new publication must not ask for the already delivered head: its
     // objects were reclaimed and its files are already in the source snapshot.

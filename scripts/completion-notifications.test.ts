@@ -239,6 +239,30 @@ test('selectFinalOutputSources and resolveFinalAgentOutput pick the newest compl
   assert.equal(fallbackText, 'Fallback execution reply');
 });
 
+test('Compile waits for acceptance even when a full review fits between two polls', () => {
+  const store = new RunSnapshotStore(emptySnapshot);
+  const delivered = makeSnapshot({ planType: 'graph', reviewPending: true,
+    events: [{ sequence: 4, type: 'finished', execution_id: 'worker', timestamp: 1 }] });
+  store.commit({ ...delivered, phase: 'running', reviewPending: undefined, events: [] });
+  store.commit(delivered);
+  const indicator = () => store.indicators.get()[delivered.runId];
+  assert.equal(indicator().completion, undefined);
+  assert.equal(indicator().working, false);
+  for (const status of ['pending', 'unverified', 'changes_requested', 'passed'] as const) {
+    const planning = { planningId: 'review', status: 'success', roles: {}, totalPlanningDuration: 0, modelDuration: 0,
+      acceptance: { status, executionId: 'worker', items: [{ id: 'goal-1-0', source: 'goal' as const, sequence: 1,
+        offset: 0, text: 'Deliver', verdict: 'passed' as const, evidence: 'Inspected the result' }] } };
+    const reviewed = { ...delivered, reviewPending: undefined, planning,
+      events: [...delivered.events, { type: 'planner_review_finished', sequence: 5, timestamp: 2, planning }] };
+    if (status === 'passed') {
+      store.commit(reviewed);
+      assert.equal(indicator().completion, 'event:5');
+    } else {
+      assert.equal(runCompletionEvidence(reviewed), undefined);
+    }
+  }
+});
+
 test('completion notifications use the Planner review that committed after a worker even if their clocks disagree', async () => {
   const planning = { planningId: 'review', status: 'success', createdAt: 100, roles: {}, totalPlanningDuration: 0, modelDuration: 0 };
   const snapshot = makeSnapshot({ planType: 'graph', planning, executions: [makeExecution({ id: 'worker', completedAt: 900 })],

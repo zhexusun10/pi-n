@@ -157,7 +157,7 @@ impl Runtime {
             // Only a <FEEDBACK> verdict invalidates its scope; an <ACCEPT>
             // leaves every running result valid and must not stop anything.
             if !member.accepted {
-                doomed.extend(self.feedback_scope(&member.from));
+                doomed.extend(scheduler::feedback::scope(&self.state, &member.from));
             }
         }
         // An in-flight handoff must keep its producers until its exact
@@ -245,7 +245,7 @@ impl Runtime {
                     && other.to != pending.to
                     && self.feedback_request_is_current(other)
                 {
-                    rework.extend(self.feedback_scope(&other.from));
+                    rework.extend(scheduler::feedback::scope(&self.state, &other.from));
                 }
             }
             if self.state.private_batch.iter().any(|id| {
@@ -272,7 +272,7 @@ impl Runtime {
                 .find(|edge| edge.feedback && edge.from == member.from && edge.to == member.to)
                 .ok_or("No feedback edge")?;
             let disposition;
-            if !member.accepted && !self.feedback_budget_available(edge) {
+            if !member.accepted && !scheduler::feedback::budget_available(&self.state, edge) {
                 disposition = "exhausted";
                 events.push(EventKind::FeedbackExhausted {
                     from: member.from.clone(),
@@ -416,124 +416,16 @@ impl Runtime {
 }
 
 impl Runtime {
-    fn feedback_budget_available(&self, edge: &Edge) -> bool {
-        let limit = self
-            .state
-            .config
-            .as_ref()
-            .map(|config| config.max_feedback.min(MAX_FEEDBACK))
-            .unwrap_or(0);
-        self.state
-            .feedback_counts
-            .get(&crate::model::feedback_key(&edge.from, &edge.to))
-            .copied()
-            .unwrap_or(0)
-            < limit
-    }
-
-    /// A feedback verdict can only invalidate the target and its dependency
-    /// descendants while budget remains. A shared ancestor's other branches
-    /// are safe to schedule, and an exhausted edge cannot invalidate anything.
-    fn feedback_scope(&self, source: &str) -> BTreeSet<String> {
-        self.state
-            .graph
-            .edges
-            .iter()
-            .filter(|edge| {
-                edge.feedback && edge.from == source && self.feedback_budget_available(edge)
-            })
-            .flat_map(|edge| downstream(&self.state.graph, &edge.to))
-            .collect()
-    }
-
     pub(super) fn feedback_interrupts(&self, node: &str) -> bool {
         self.state.pending_feedback.iter().any(|pending| {
-            !pending.accepted && self.feedback_request_is_current(pending)
-                && self.feedback_scope(&pending.from).contains(node)
+            !pending.accepted
+                && self.feedback_request_is_current(pending)
+                && scheduler::feedback::scope(&self.state, &pending.from).contains(node)
         })
-    }
-
-    fn scope_has_running(&self, scope: &BTreeSet<String>) -> bool {
-        scope.iter().any(|name| {
-            self.state
-                .nodes
-                .get(name)
-                .is_some_and(|state| state.status == "running")
-        }) || self.state.mergers.iter().any(|merger| {
-            merger.status == "running"
-                && merger
-                    .node
-                    .strip_prefix("merge:")
-                    .is_some_and(|target| scope.contains(target))
-        })
-    }
-
-    pub(super) fn busy_feedback_nodes(
-        &self,
-        children: &crate::compiler::DependencyIndex<'_>,
-        pending_sources: &[&str],
-    ) -> BTreeSet<String> {
-        let queued = self
-            .state
-            .pending_feedback
-            .iter()
-            .map(|item| item.from.as_str());
-        let pending: BTreeSet<_> = pending_sources.iter().copied().chain(queued).collect();
-        // Consumers of a pending review must not start on a stale verdict,
-        // even if the target has no remaining feedback budget.
-        if self.state.planner_workspaces() {
-            if pending.is_empty() {
-                return BTreeSet::new();
-            }
-            // A possible future rejection is not a dependency. Only hold the
-            // affected subgraph once a verdict can actually invalidate it.
-            let rejected = self
-                .state
-                .pending_feedback
-                .iter()
-                .filter(|item| !item.accepted)
-                .map(|item| item.from.as_str())
-                .chain(pending_sources.iter().copied())
-                .collect::<BTreeSet<_>>();
-            let targets = self.state.graph.edges.iter().filter(|edge| {
-                edge.feedback
-                    && rejected.contains(edge.from.as_str())
-                    && self.feedback_budget_available(edge)
-            });
-            return children.reachable(
-                pending
-                    .into_iter()
-                    .chain(targets.map(|edge| edge.to.as_str())),
-            );
-        }
-        let mut busy = children.reachable(pending.iter().copied());
-        // A private verdict can outlive its last running writer while an
-        // unrelated peer retries. Never refill its invalidated branch.
-        let held_targets: BTreeSet<_> = self
-            .state
-            .pending_feedback
-            .iter()
-            .filter(|item| !item.accepted)
-            .map(|item| item.to.as_str())
-            .collect();
-        let mut checked = BTreeSet::new();
-        for edge in self.state.graph.edges.iter().filter(|edge| edge.feedback) {
-            let unresolved = pending.contains(edge.from.as_str())
-                || self.state.nodes.get(&edge.from).is_some_and(|node| {
-                    matches!(node.status.as_str(), "waiting" | "dirty" | "running")
-                });
-            // Check budgets per sender, but walk a shared target only once.
-            if unresolved && self.feedback_budget_available(edge) && checked.insert(&edge.to) {
-                let scope = children.reachable([edge.to.as_str()]);
-                if held_targets.contains(edge.to.as_str()) || self.scope_has_running(&scope) {
-                    busy.extend(scope);
-                }
-            }
-        }
-        busy
     }
 
     pub fn feedback_source_busy(&self, source: &str) -> bool {
-        self.scope_has_running(&self.feedback_scope(source))
+        let scope = scheduler::feedback::scope(&self.state, source);
+        scheduler::feedback::scope_has_running(&self.state, &scope)
     }
 }

@@ -574,7 +574,11 @@ test('A2A Compile retries write-back only for a single explicit part in the fail
   assert.equal(resumed.status.state, 'TASK_STATE_COMPLETED', JSON.stringify(resumed));
   assert.match(answer(resumed), /Planner:reviewed/);
   assert.match(readFileSync(delivered, 'utf8'), /compiled|Executed/);
-  assert.equal(f.requests.length, calls + 1, 'only review runs again');
+  const review = f.requests.slice(calls);
+  assert.equal(review.length, 4, 'read requirements, verify delivery, submit evidence, reply');
+  assert.ok(review.every(request => JSON.stringify(request.messages.findLast(m => m.role === 'user').content)
+    .includes('All nodes are completed')), 'a retry must never rerun a worker');
+  assert.match(JSON.stringify(review.at(-1).messages.at(-1).content), /submitted/);
   assert.equal((await send(retry, contextId)).status.state, 'TASK_STATE_FAILED');
   assert.equal((await send('follow-up', contextId)).status.state, 'TASK_STATE_COMPLETED');
 });

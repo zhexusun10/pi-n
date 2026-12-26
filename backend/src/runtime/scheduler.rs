@@ -1,7 +1,15 @@
 //! Pure dependency/slot decision. Reads a single projection; no session, Git,
 //! store or clock access. Workspace policy narrows this result before truncation.
-use super::*;
+pub(super) mod batch;
+pub(super) mod dag;
+pub(super) mod feedback;
+use super::DispatchMode;
 use crate::compiler::DependencyIndex;
+use crate::model::{
+    Config, EventKind, Node, NodeState, Snapshot, TurnIntent, DEFAULT_MAX_PARALLEL,
+    MAX_GRAPH_NODE_WORKERS,
+};
+use std::collections::{BTreeMap, BTreeSet};
 
 pub(super) struct Decision {
     pub(super) parents: BTreeMap<String, Vec<String>>,
@@ -10,7 +18,18 @@ pub(super) struct Decision {
     pub(super) slots: usize,
 }
 
-pub(super) fn decide(
+pub(super) fn decide_pending(
+    state: &Snapshot,
+    pending_sources: &[&str],
+    parallelism: usize,
+    serial: bool,
+) -> Decision {
+    let children = DependencyIndex::children(&state.graph);
+    let held = feedback::held_nodes(state, &children, pending_sources);
+    decide(state, &children, &held, parallelism, serial)
+}
+
+fn decide(
     state: &Snapshot,
     children: &DependencyIndex<'_>,
     busy: &BTreeSet<String>,
@@ -167,6 +186,7 @@ pub(super) fn prioritize(state: &Snapshot, ready: &mut [Node], slots: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::Edge;
 
     #[test]
     fn runtime_pipeline_scheduler_propagates_in_graph_order_without_crossing_feedback() {
@@ -211,3 +231,6 @@ mod tests {
         assert_eq!(plan.parents["d"], ["b"]);
     }
 }
+
+#[cfg(test)]
+mod dispatch_tests;

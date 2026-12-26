@@ -17,7 +17,7 @@ mod lineage;
 use edit_tree::{EditTree, SessionPin};
 #[cfg(not(feature = "fixture"))]
 pub(crate) use edit_tree::{session_stamp, SessionStamp};
-pub(crate) use edit_tree::{legacy_input_delivered, read_session_entry, verify_edit_retry, verify_edited_session, writer_seal};
+pub(crate) use edit_tree::{ensure_planner_marker, legacy_input_delivered, read_session_entry, verify_edit_retry, verify_edited_session, writer_seal};
 pub(crate) use files::find_session_path;
 pub(crate) use lineage::prepare_execution_user_branch;
 
@@ -173,7 +173,7 @@ fn read_session_header(
     directory: &Path,
     id: &str,
 ) -> Result<(Value, String), String> {
-    use std::io::{BufRead, Read, Seek};
+    use std::io::{Read, Seek};
     let file = reader.get_mut();
     if file.metadata().map_err(|error| error.to_string())?.len() == 0 {
         return Err("Empty Pi session".into());
@@ -187,6 +187,17 @@ fn read_session_header(
         return Err("Pi session has an incomplete last entry".into());
     }
     file.rewind().map_err(|error| error.to_string())?;
+    read_header_line(reader, directory, id)
+}
+
+// A pending SQLite marker can have an interrupted final line. Its recovery
+// verifies the exact tail separately before completing that one line.
+fn read_header_line(
+    reader: &mut std::io::BufReader<fs::File>,
+    directory: &Path,
+    id: &str,
+) -> Result<(Value, String), String> {
+    use std::io::{BufRead, Read};
     let mut first = String::new();
     reader
         .take(1024 * 1024)
@@ -1317,6 +1328,11 @@ fn prepare_user_branch(
 
 impl UserBranch {
     pub fn commit(self) -> Result<PreparedBranch, String> {
+        self.stage()?.append()
+    }
+
+    /// The Planner first commits a recoverable marker in its edit event.
+    pub(crate) fn stage(self) -> Result<PreparedBranch, String> {
         // The complete ancestor files and the writer prefix (including
         // headers) must still be the ones whose fork links we proved.
         for ancestor in &self.ancestors {
@@ -1336,7 +1352,7 @@ impl UserBranch {
             "customType": "pi-n-edit", "data": {"fromId": tree.index.topology.entries.last().unwrap().id.as_ref()},
         });
         let line = format!("{marker}\n");
-        let mut branch = PreparedBranch {
+        Ok(PreparedBranch {
             session_cut: crate::model::NodeSessionCut {
                 entry_index: self.selected_index.unwrap_or(tree.index.topology.entries.len()),
                 writer_bytes: tree.len + line.len() as u64,
@@ -1351,7 +1367,17 @@ impl UserBranch {
             selected_timestamp: self.selected_timestamp,
             selected_occurrence: self.selected_occurrence,
             selected_goal: self.selected_goal,
-        };
+        })
+    }
+}
+
+impl PreparedBranch {
+    pub(crate) fn planned_marker(&self) -> (crate::model::NodeSessionCut, String) {
+        (self.session_cut, self.marker.clone())
+    }
+
+    fn append(self) -> Result<Self, String> {
+        let mut branch = self;
         if let Err(error) = branch
             .file
             .write_all(branch.marker.as_bytes())

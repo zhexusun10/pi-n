@@ -22,6 +22,9 @@ import { defaultConfig, emptySnapshot, type ImageAttachment } from "../src/types
 type Options = Parameters<typeof useConversationEdits>[0];
 const bodyEdit = (images: BodyEdit["images"] = "keep"): BodyEdit => ({ ...submissionId(), kind: "body", images });
 const versionEdit = (index: number): MessageEdit => ({ ...submissionId(), kind: "version", index });
+const pendingHistory = (pendingEditSequence?: number) => ({
+  removedPlanningIds: [], removedInputSequences: [], prefixes: [], replacements: [], unresolvedEdits: [], pendingEditSequence,
+});
 const message = { id: "msg-initial-goal", parentId: null, role: "user" as const, text: "Original" };
 const state = { ...emptySnapshot, runId: "run", approved: true, phase: "completed",
   originalGoal: message.text, graph: { nodes: [{ id: "task", task: message.text }], edges: [] } };
@@ -178,8 +181,8 @@ test("Planner edits and version switches keep the selected turn's slash intent o
   const original = { ...message, text, versions: [{ id: 'v1', text, timestamp: 1 }] };
   const graph = { ...state, planType: 'graph' as const, planningId: 'plan', originalGoal: text, graph: state.graph };
   let literal: boolean | undefined;
-  t.mock.method(conversationApi, 'editPlanner', async ({ instruction }: { instruction: string }) => ({ ...graph,
-    events: [{ type: 'planner_conversation_edited', instruction, literal_slash: literal, sequence: 3, timestamp: 10, first_turn: true }] }));
+  t.mock.method(conversationApi, 'editPlanner', async ({ instruction, requestId }: { instruction: string; requestId: string }) => ({ ...graph, plannerHistory: pendingHistory(3),
+    events: [{ type: 'planner_conversation_edited', request_id: requestId, instruction, literal_slash: literal, sequence: 3, timestamp: 10, first_turn: true }] }));
   for (const version of [undefined, 0]) {
     for (literal of [true, false, undefined]) {
       const launches: Array<boolean | undefined> = [];
@@ -205,9 +208,12 @@ test("editing an untagged Planner extension row sends its original byte cursor a
   const calls: unknown[] = [];
   t.mock.method(globalThis, "fetch", async (url: string, init: RequestInit) => {
     assert.ok(url.endsWith("/edit_planner"));
-    calls.push(JSON.parse(String(init.body)));
-    return Response.json({ result: { ...graph, events: [
-      { type: "planner_conversation_edited", sequence: 3, timestamp: 50, first_turn: false,
+    const input = JSON.parse(String(init.body));
+    const { requestId, ...fields } = input;
+    assert.ok(requestId);
+    calls.push(fields);
+    return Response.json({ result: { ...graph, plannerHistory: pendingHistory(3), events: [
+      { type: "planner_conversation_edited", request_id: requestId, sequence: 3, timestamp: 50, first_turn: false,
         old_instruction: user.content, instruction: "replacement", planner_cut: {
           prefix: { planning_id: "earlier", end_offset: range[1] }, removed_input_sequences: [], removed_planning_ids: [],
         } },
@@ -227,7 +233,7 @@ test("editing an untagged Planner extension row sends its original byte cursor a
     assert.equal(await actions.handleEditMessageSubmit(selected, "replacement", bodyEdit()), true);
     assert.equal(effects.filter(step => step === "plan").length, 1);
     assert.deepEqual(calls.at(-1), { runId: graph.runId, branchSequence: 0, planningId: "earlier", userTurnOffset: range[1],
-      messageTimestamp: 42, oldText: "Original", instruction: "replacement", hasImages: false, compact: true, detail: "metadata" });
+      messageTimestamp: 42, oldText: "Original", instruction: "replacement", compact: true, detail: "metadata" });
   }
 });
 
@@ -497,9 +503,9 @@ for (const route of ["direct", "node", "planner", "merger"] as const) {
       calls.push({ text: request.instruction, images: request.images });
       return snapshot;
     });
-    t.mock.method(conversationApi, "editPlanner", async (request: { instruction: string; hasImages: boolean }) => {
-      assert.equal(request.hasImages, false);
-      return { ...snapshot, events: [{ type: "planner_conversation_edited", first_turn: false,
+    t.mock.method(conversationApi, "editPlanner", async (request: { instruction: string; requestId: string; images?: ImageAttachment[] }) => {
+      assert.equal(request.images, undefined);
+      return { ...snapshot, plannerHistory: pendingHistory(1), events: [{ type: "planner_conversation_edited", request_id: request.requestId, first_turn: false,
         sequence: 1, timestamp: 1, instruction: request.instruction }] };
     });
     const { actions } = fixture({ state: snapshot, routeType: route === "direct" ? "serial" : "graph",
@@ -561,9 +567,9 @@ for (const route of ["Direct", "Planner"] as const) {
     const snapshot = { ...before, executions: planner ? [] : [first], planningId: planner ? "new" : undefined,
       events: [...before.events, { type: "paused", sequence: 5, timestamp: 5 }] };
     const calls: number[] = [];
-    t.mock.method(conversationApi, planner ? "editPlanner" : "editNode", async ({ branchSequence }: { branchSequence: number }) => {
+    t.mock.method(conversationApi, planner ? "editPlanner" : "editNode", async ({ branchSequence, requestId }: { branchSequence: number; requestId?: string }) => {
       calls.push(branchSequence);
-      return { ...snapshot, events: [...snapshot.events, {
+      return { ...snapshot, plannerHistory: pendingHistory(6), events: [...snapshot.events, { request_id: requestId,
         type: planner ? "planner_conversation_edited" : "conversation_edited",
         first_turn: true, sequence: 6, timestamp: 6, instruction: "Edited", target: planner ? undefined : first.node,
       }] };
@@ -605,8 +611,8 @@ for (const route of ["Direct", "Planner", "Node", "Merger"] as const) {
     });
     t.mock.method(conversationApi, "editPlanner", async (input: Record<string, unknown>) => {
       edits.push(input);
-      return { ...current, events: [...current.events,
-        { type: "planner_conversation_edited", sequence: 5, timestamp: 5, first_turn: false, instruction: expected }] };
+      return { ...current, plannerHistory: pendingHistory(5), events: [...current.events,
+        { type: "planner_conversation_edited", request_id: input.requestId, sequence: 5, timestamp: 5, first_turn: false, instruction: expected }] };
     });
     t.mock.method(conversationApi, "control", async (_operation: string, input: Record<string, unknown>) => {
       edits.push(input);
@@ -632,7 +638,10 @@ for (const route of ["Direct", "Planner", "Node", "Merger"] as const) {
       assert.equal(sent.oldText, original);
       assert.equal(sent.branchSequence, 3);
     }
-    if (planner) assert.equal(sent.planningId, "original-plan");
+    if (planner) {
+      assert.equal(sent.planningId, "original-plan");
+      assert.deepEqual(sent.images, images, "the cut persists the actual replacement images");
+    }
     else assert.equal(sent.executionId, writer.id);
     if (planner || route === "Node") assert.equal(sent.userTurnOffset, 123);
     assert.deepEqual(recoveries, planner ? [] : [4]);
@@ -671,4 +680,46 @@ test("a Merger editor cannot follow a replacement writer with the same continuat
   const { actions } = fixture({ state: view, routeType: "graph" });
   assert.equal(await actions.handleEditMessageSubmit(row, "Continue", { ...bodyEdit(), session, cursor }), false);
   assert.equal(send.mock.callCount(), 0);
+});
+
+
+for (const text of ["", "/goal edited"]) {
+  test(`a restored Planner edit can start only its saved ${text ? "text" : "image-only"} replacement`, async t => {
+    const receipt = { type: "planner_conversation_edited", sequence: 3, timestamp: 4, request_id: "request",
+      instruction: text, first_turn: true, literal_slash: true };
+    const graph = { ...state, planType: "graph" as const, planningId: "old", events: [receipt] };
+    const { actions, effects } = fixture({ routeType: "graph", state: { ...graph, plannerHistory: pendingHistory(3) },
+      startPlanGoal: (goal, options, mode, runId) => {
+        assert.equal(goal, text);
+        assert.equal(mode, "graph");
+        assert.equal(runId, graph.runId);
+        assert.equal(options.editSequence, receipt.sequence);
+        assert.equal(options.literalSlash, true);
+        assert.equal(options.images, undefined);
+        effects.push("launch");
+        return { accepted: true, completion: Promise.resolve(true) };
+      } });
+    const edit = t.mock.method(conversationApi, "editPlanner", async () => graph);
+    assert.deepEqual(effects, [], "reopening does not automatically issue writes");
+    assert.ok(actions.retryPlannerReplacement);
+    actions.retryPlannerReplacement();
+    assert.deepEqual(effects, ["launch"]);
+    assert.equal(edit.mock.callCount(), 0);
+    for (const plannerHistory of [undefined, pendingHistory(), pendingHistory(4)]) {
+      const old = fixture({ state: { ...graph, plannerHistory }, routeType: "graph" });
+      assert.equal(old.actions.retryPlannerReplacement, undefined, "no replay for historical or claimed cuts");
+    }
+  });
+}
+
+test("a replayed projection cannot start a later identical Planner edit", async t => {
+  const graph = { ...state, planType: "graph" as const, planningId: "old" };
+  t.mock.method(conversationApi, "editPlanner", async () => ({
+    ...graph, plannerHistory: pendingHistory(4), events: [
+      { sequence: 4, timestamp: 4, type: "planner_conversation_edited", request_id: "another", instruction: "Same" },
+    ],
+  }));
+  const { actions, effects } = fixture({ state: graph, routeType: "graph" });
+  assert.equal(await actions.handleEditMessageSubmit(message, "Same", bodyEdit()), false);
+  assert.ok(!effects.includes("plan"));
 });

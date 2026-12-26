@@ -223,13 +223,16 @@ impl Snapshot {
 }
 
 pub(super) fn project(state: &Snapshot) -> (bool, BTreeSet<String>) {
+    if state.phase == "completed" {
+        return (state.review_candidate().is_some(), BTreeSet::new());
+    }
     if state.paused_direct_task() {
         return (true, BTreeSet::from(["task".into()]));
     }
     let publishing = matches!(state.phase.as_str(), "publishing" | "merging");
     let dag = state.planner_workspaces();
     if !state.approved
-        || matches!(state.phase.as_str(), "completed" | "publication_failed")
+        || state.phase == "publication_failed"
         || (publishing && (!dag || state.stop_requested || state.paused))
     {
         return (false, BTreeSet::new());

@@ -164,6 +164,7 @@ fn admit(service: &Arc<Service>, run: &str, config: &Config, previous: Option<St
             false,
             previous.as_deref(),
             None,
+            None,
             |owner, id| {
                 assert_eq!(owner, run);
                 started.send(id.to_owned()).unwrap();

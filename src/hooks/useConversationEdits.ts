@@ -1,5 +1,5 @@
 import { t } from "../i18n";
-import { useCallback, useState, type Dispatch, type SetStateAction } from "react";
+import { useCallback, type Dispatch, type SetStateAction } from "react";
 import { useStableCallback } from "./useStableCallback";
 import type { Snapshot, PlanRouteType, PlanMode, ChatMessage, ImageAttachment, FileAttachment } from "../types";
 import { conversationCursor } from "../features/conversation/domain/composerTarget";
@@ -17,16 +17,16 @@ import {
 import { directStopTarget } from "../services/runControls";
 import { withoutSteerIdentity } from "../lib/steerDelivery";
 
-type PlannerInput = { displayText?: string; files?: FileAttachment[]; images?: ImageAttachment[]; literalSlash?: boolean };
+type PlannerInput = {
+  displayText?: string; files?: FileAttachment[]; images?: ImageAttachment[]; literalSlash?: boolean; editSequence?: number;
+};
 
-interface PlannerReplacement {
-  runId: string;
-  generation: number;
-  planningId: Snapshot["planningId"];
-  goal: string;
-  options: PlannerInput;
-  edited: ChatMessage;
-  editSequence: number;
+// Only the server knows whether the reserved writer has claimed this cut.
+// Old edits without a reservation must never be replayed after an upgrade.
+function pendingPlannerEdit(state: Snapshot) {
+  const pending = state.plannerHistory?.pendingEditSequence;
+  if (pending === undefined) return;
+  return state.events.find(event => event.sequence === pending && event.type === "planner_conversation_edited");
 }
 
 interface ConversationEditsOptions extends Pick<RunReceipts, "acceptConversationSnapshot" | "resumeAcceptedConversation"> {
@@ -62,24 +62,17 @@ export function useConversationEdits({
   acceptConversationSnapshot, resumeAcceptedConversation,
 }: ConversationEditsOptions) {
   const stillOwns = useStableCallback(ownsEdit);
-  const [pendingReplacement, setPendingReplacement] = useState<PlannerReplacement | null>(null);
-  const startReplacement = useCallback((replacement: PlannerReplacement) => {
-    const { generation, runId, goal, options, edited } = replacement;
-    if (generation !== foregroundGeneration.current) return;
-    const launch = startPlanGoal(goal, options, "graph", runId, false, edited);
-    if (launch.accepted) {
-      setPendingReplacement(null);
-    } else {
-      // The edit is already durable. Retry a local preflight rejection without
-      // branching again; stream failures still use Planner recovery.
-      setPendingReplacement(replacement);
-    }
-  }, [foregroundGeneration, startPlanGoal]);
-  const retryPlannerReplacement = pendingReplacement && !plannerRunning &&
-    pendingReplacement.generation === foregroundGeneration.current && pendingReplacement.runId === state.runId &&
-    pendingReplacement.planningId === state.planningId &&
-    !state.events.some(event => event.sequence > pendingReplacement.editSequence && event.type === "planner_conversation_edited")
-    ? () => startReplacement(pendingReplacement) : undefined;
+  const pending = routeType === "graph" && !plannerRunning ? pendingPlannerEdit(state) : undefined;
+  // Retry the saved input by sequence, never by repeating the edit or
+  // reconstructing images from an optimistic row in this window.
+  const retryPlannerReplacement = pending && typeof pending.instruction === "string" ? () => {
+    const text = pending.instruction!;
+    startPlanGoal(text, { displayText: text, editSequence: pending.sequence, literalSlash: pending.literal_slash },
+      "graph", state.runId, false, {
+        id: pending.first_turn ? "msg-initial-goal" : `planner-edit-${pending.sequence}`,
+        role: "user", text, runId: state.runId, timestamp: pending.timestamp,
+      });
+  } : undefined;
 
   const handleEditMessageSubmit = useStableCallback(async (
     row: ChatMessage,
@@ -217,15 +210,16 @@ export function useConversationEdits({
       if (bound.kind === "planner") {
         if (routeType !== "graph" || !runId) throw new Error(t("当前没有可回退的 Planner 会话。"));
         if (!await requireEditRepository()) return false;
-        const input = { runId, branchSequence, oldText: original, instruction, hasImages: !!images?.length,
+        const input = { runId, branchSequence, requestId: edit.requestId, oldText: original, instruction, images,
           ...(selectedVersion ? { versionIndex }
             : { messageTimestamp: targetMsg.piMessageTimestamp, plannerSteerId: targetMsg.plannerSteerId }) };
         const source = !selectedVersion && targetMsg.plannerSource;
         const snapshot = await conversation.editPlanner(source ? { ...input, ...source } : input);
         if (!acceptReceipt(snapshot)) return false;
-        const receipt = [...snapshot.events].reverse().find(event => event.type === "planner_conversation_edited");
-        // A prior edit, even with identical text, cannot authorize a launch.
-        if (!receipt || receipt.sequence <= (state.events.at(-1)?.sequence ?? -1) || receipt.instruction !== instruction.trim()) {
+        const receipt = pendingPlannerEdit(snapshot);
+        // A later projection can already refer to another client's same-text edit.
+        if (!receipt || receipt.request_id !== edit.requestId || receipt.sequence <= branchSequence ||
+            receipt.instruction !== instruction.trim()) {
           throw new Error(t("执行记录与请求不匹配"));
         }
 
@@ -247,10 +241,9 @@ export function useConversationEdits({
           edited = updatedMsg;
           setSessionEntries(bound.durable ? previousEntries : [...previousEntries, edited]);
         }
-        const options: PlannerInput = { displayText: instruction, files, images };
+        const options: PlannerInput = { displayText: instruction, files, images, editSequence: receipt.sequence };
         if (instruction.trimStart().startsWith("/")) options.literalSlash = receipt.literal_slash !== false;
-        startReplacement({ runId, generation, planningId: snapshot.planningId, goal: instruction,
-          options, edited, editSequence: receipt.sequence });
+        if (isCurrent()) startPlanGoal(instruction, options, "graph", runId, false, edited);
         closeEditor();
         return true;
       }

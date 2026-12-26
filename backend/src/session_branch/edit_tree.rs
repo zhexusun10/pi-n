@@ -431,11 +431,48 @@ impl<'de> Pick<'_, 'de> {
     }
 }
 
+fn writer_digest(body: Sha1, header: [u8; 20], identity: u128) -> Result<[u8; 20], String> {
+    digest(body.chain_update(header).chain_update(identity.to_le_bytes()))
+}
+
+/// SQLite is authoritative for a saved Planner edit. An interrupted marker
+/// can be completed only on the same private file, with the exact sealed
+/// prefix and an empty, partial or complete copy of this marker. Never
+/// truncate the session or assume a different writer's progress is ours.
+pub(crate) fn ensure_planner_marker(root: &Path, state: &crate::model::Snapshot) -> Result<(), String> {
+    let Some(pending) = state.pending_planner_edit() else { return Ok(()) };
+    let Some((cut, marker)) = &pending.input.marker else { return Ok(()) };
+    let directory = files::planner_directory(root, &state.run_id)?;
+    let (_, handle, identity) = files::locate(&directory, &state.run_id, true)?.ok_or(CHANGED)?;
+    let mut input = BufReader::new(handle);
+    let (_, header) = read_header_line(&mut input, &directory, &state.run_id)?;
+    let original = cut.writer_bytes.checked_sub(marker.len() as u64).ok_or(CHANGED)?;
+    let body_len = original.checked_sub(header.len() as u64).ok_or(CHANGED)?;
+    let mut body = (&mut input).take(body_len);
+    let hash = body_hash(&mut body, Sha1::new())?.chain_update(marker.as_bytes());
+    let header_hash = digest(Sha1::new().chain_update(header.as_bytes()))?;
+    if body.limit() != 0 || writer_digest(hash, header_hash, identity)? != cut.writer_seal {
+        return Err(CHANGED.into());
+    }
+    let mut tail = Vec::new();
+    (&mut input).take(marker.len() as u64 + 1).read_to_end(&mut tail).map_err(|e| e.to_string())?;
+    let mut handle = input.into_inner();
+    if !marker.as_bytes().starts_with(&tail)
+        || handle.metadata().map_err(|e| e.to_string())?.len() != original + tail.len() as u64
+    {
+        return Err(CHANGED.into());
+    }
+    if tail.len() < marker.len() {
+        handle.write_all(&marker.as_bytes()[tail.len()..]).map_err(|e| e.to_string())?;
+    }
+    handle.sync_data().map_err(|e| e.to_string())
+}
+
 impl SessionFile {
     // Pin the managed file and exact header/body, not just the UUID in a
     // writable JSON header. No paths or message contents enter Run events.
     pub(super) fn seal(&self, body: Sha1) -> Result<[u8; 20], String> {
-        digest(body.chain_update(self.header_hash).chain_update(self.identity.to_le_bytes()))
+        writer_digest(body, self.header_hash, self.identity)
     }
 
     pub(super) fn verify(&self, body: Sha1, expected: &[u8; 20]) -> Result<(), String> {

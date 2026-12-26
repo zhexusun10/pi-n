@@ -65,6 +65,7 @@ interface Entry extends RunIndicator {
   durableWorking: boolean;
   bashOwner?: BashOwner;
   latestCompletion?: RunCompletionEvidence;
+  awaitingReview?: boolean;
   observedSequence?: number;
 }
 type Entries = Record<string, Entry>;
@@ -146,16 +147,19 @@ export class RunIndicators {
     const fastLocalTurn = local && (prev?.observedSequence === undefined
       ? prev?.phase === "planning"
       : evidence && evidence.sequence > prev.observedSequence);
-    const completion = advanced && (prev?.durableWorking || priorCompletion || fastLocalTurn)
+    // Preserve a sampled handoff across a review that can start and finish
+    // between polls. An unclaimed review has no live writer after a restart.
+    const awaitingReview = snapshot.reviewPending === true;
+    const completion = advanced && (prev?.durableWorking || prev?.awaitingReview || priorCompletion || fastLocalTurn)
       ? evidence.key : prev?.completion;
     const completed = completion !== prev?.completion ? evidence?.source : undefined;
     const providers = durableWorking || completed || (!prev?.usageProviders && (working || completion))
       ? usageProviders(snapshot, prev?.usageProviders, completed) : prev?.usageProviders;
     if (prev?.usageProviders === providers && prev?.phase === snapshot.phase && prev.working === working && prev.durableWorking === durableWorking &&
       prev.bashOwner === bashOwner && !!prev.waitingForBash === waitingForBash &&
-      prev.unread === unread && prev.observedSequence === observedSequence &&
+      prev.unread === unread && prev.awaitingReview === awaitingReview && prev.observedSequence === observedSequence &&
       prev.latestCompletion === latestCompletion && prev.completion === completion) return;
-    this.set({ ...this.entries, [id]: { phase: snapshot.phase, unread, durableWorking, working, bashOwner, waitingForBash, latestCompletion, completion, observedSequence, usageProviders: providers } });
+    this.set({ ...this.entries, [id]: { phase: snapshot.phase, unread, durableWorking, working, bashOwner, waitingForBash, latestCompletion, completion, awaitingReview, observedSequence, usageProviders: providers } });
   }
   clearRunUnread = (id: string) => {
     if (this.entries[id]?.unread) this.set({ ...this.entries, [id]: { ...this.entries[id], unread: false } });

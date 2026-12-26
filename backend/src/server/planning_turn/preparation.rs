@@ -30,7 +30,7 @@ pub(super) fn prepare(lifecycle: &Lifecycle, input: Admitted) -> ApiResult<Turn>
                 .map_err(|_| ApiError::conflict("Project removal in progress; retry the operation"))
         })
         .transpose()?;
-    let planning_id = Uuid::new_v4().to_string();
+    let planning_id = input.replacement_id.clone().unwrap_or_else(|| Uuid::new_v4().to_string());
     let directory = input.root.join("planning").join(&planning_id);
     reserve_files(lifecycle, &input, &planning_id)?;
     fs::create_dir_all(&directory).map_err(ApiError::internal)?;
@@ -46,7 +46,8 @@ pub(super) fn prepare(lifecycle: &Lifecycle, input: Admitted) -> ApiResult<Turn>
         "formatVersion": 1,
         // A copied review draft is provisional until PlannerReviewStarted.
         // Recovery must not expose a rejected start as a foreground revision.
-        "requiresPlanningStarted": matches!(input.kind, TurnKind::New | TurnKind::Review),
+        "requiresPlanningStarted": input.replacement_id.is_some() || matches!(input.kind, TurnKind::New | TurnKind::Review),
+        "editSequence": request.edit_sequence,
         "goal": request.goal,
         "literalSlash": request.literal_slash,
         "config": request.config,
@@ -95,6 +96,11 @@ pub(super) fn prepare(lifecycle: &Lifecycle, input: Admitted) -> ApiResult<Turn>
             .roles
             .insert("planner".into(), PlanningRoleMetrics::default());
     }
+    if input.kind == TurnKind::Review {
+        running.acceptance = Some(lifecycle.service.runtime.lock()?.review_requirements()?);
+    } else if request.mode == "graph" {
+        running.goal_images = Acceptance::image_names(request.images.as_deref());
+    }
     write_planning_summary(&directory, &running).map_err(ApiError::internal)?;
     publish(lifecycle, &input, &running)?;
     lifecycle.publish_identity(&input.root, &running.planning_id);
@@ -137,6 +143,19 @@ fn publish(lifecycle: &Lifecycle, input: &Admitted, running: &PlanningSummary) -
     } else if runtime.state.run_id != lifecycle.owner {
         return Err(ApiError::conflict("Run changed during graph revision"));
     }
+    if let Some(id) = &input.replacement_id {
+        // The claim and the last ownership check share the Run lock. The
+        // running summary and request sidecar are still provisional here.
+        lifecycle.check_cancelled()?;
+        if !runtime.state.pending_planner_edit().is_some_and(|edit|
+            Some(edit.sequence) == input.request.edit_sequence && edit.input.planning_id == *id)
+        {
+            return Err(ApiError::conflict("Planner edit has changed or already started"));
+        }
+        if !input.kind.initial() {
+            runtime.emit(EventKind::PlannerTurnProgress { planning: running.clone() })?;
+        }
+    }
     if input.kind.initial() {
         runtime.emit(EventKind::PlanningStarted {
             goal: input.original_goal.clone(),
@@ -149,21 +168,14 @@ fn publish(lifecycle: &Lifecycle, input: &Admitted, running: &PlanningSummary) -
         }
     }
     if input.kind == TurnKind::Review {
-        if runtime.state.phase != "completed"
-            || runtime.state.stop_requested
-            || !runtime
-                .state
-                .nodes
-                .values()
-                .all(|node| node.status == "completed")
-        {
+        // Cancellation also takes this Run lock. Nothing can revoke the
+        // admission between this final check and the two-event commit.
+        lifecycle.check_cancelled()?;
+        if !runtime.start_review(running.clone(), lifecycle.review.as_ref())? {
             return Err(ApiError::conflict(
                 "Run is no longer ready for post-task review",
             ));
         }
-        runtime.emit(EventKind::PlannerReviewStarted {
-            planning: running.clone(),
-        })?;
     }
     Ok(())
 }

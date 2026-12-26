@@ -2,6 +2,9 @@ use crate::environment_contract::{CompositeResult, EnvironmentConfig, ResultDesc
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
+mod acceptance;
+pub use acceptance::{Acceptance, AcceptanceStatus, Requirement, RequirementSource, Verdict};
+pub(crate) use acceptance::Observation;
 mod decisions;
 mod delivery;
 mod failure;
@@ -101,6 +104,12 @@ pub struct PlanningSummary {
     /// Failed Planner attempt this turn continues after an interruption.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub continued_from: Option<String>,
+    /// Only a review turn has a checklist. Historical completion alone has no verdict.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acceptance: Option<Acceptance>,
+    /// Captions only. Image bytes stay in the original Planner session.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub goal_images: Vec<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, Default, PartialEq)]
@@ -2030,7 +2039,7 @@ impl Snapshot {
 
     /// Backend-owned recovery hint; neither a retry nor a completion claim.
     pub fn can_resume(&self) -> bool {
-        self.recovery_is_idle()
+        self.review_candidate().is_some() || self.recovery_is_idle()
             && (self.paused_direct_task()
                 || !self.failed_retry_nodes().is_empty()
                 || !self.preparation_failed_nodes().is_empty())
@@ -2123,6 +2132,10 @@ pub(crate) fn has_message_content(text: &str, images: Option<&[ImageAttachment]>
 }
 
 impl ImageAttachment {
+    pub(crate) fn safe_filename(&self, index: usize) -> String {
+        crate::attachment_mentions::safe_image_filename(self.name.as_deref(), &self.mime_type, index)
+    }
+
     /// Serialize only the fields expected by Pi RPC / upstream vision providers,
     /// stripping internal preview references such as `originalPath`.
     pub fn rpc_value(&self) -> serde_json::Value {

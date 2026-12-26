@@ -201,6 +201,9 @@ impl RecoveryAction<'_> {
             EventKind::StopRequested | EventKind::PublicationFailed { .. } => true,
             // Independent workers can progress during a write-back retry.
             _ if self == Self::Publication => false,
+            // A stale Continue for an unclaimed review must not resume or
+            // cancel the Planner after it has taken that delivery.
+            EventKind::PlannerReviewStarted { .. } if self == Self::Run => true,
             _ if event.changes_scheduling(state) => true,
             EventKind::ExecutionStopRequested { .. } => {
                 matches!(self, Self::Run | Self::AfterIntervention)

@@ -1028,7 +1028,7 @@ mod turn_lifecycle {
         for _ in 0..2 {
             let failure = service.plan_goal_with_admission(
                 "revise".into(), false, cfg.clone(), Some("graph"), None,
-                Some(run.clone()), false, None, None,
+                Some(run.clone()), false, None, None, None,
                 |owner, attempt| {
                     assert_eq!(owner, run);
                     assert_ne!(attempt, previous);
@@ -1073,7 +1073,7 @@ console.log(JSON.stringify({type:'message_end',message:{role:'assistant',content
         let mut revise = |previous: Option<&str>| {
             service.plan_goal_with_admission(
                 "revise".into(), false, cfg.clone(), Some("graph"), None,
-                Some(run.clone()), false, previous, None,
+                Some(run.clone()), false, previous, None, None,
                 |owner, attempt| {
                     assert_eq!(owner, run);
                     announced.push(attempt.to_owned());

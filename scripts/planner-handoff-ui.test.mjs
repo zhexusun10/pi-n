@@ -413,7 +413,11 @@ test("post-task review output starts after a divider instead of continuing the p
     repository: config.repository, roles: { planner: { sessionId: "review-session", sessionStart: 1 } } };
   const completed = { runId: "review-divider-run", config, planType: "graph", phase: "completed", approved: true,
     paused: false, base: "", feedbackCounts: {}, plan: null, executions: [],
-    planningId: "plan-review", planning: review,
+    planningId: "plan-review", planning: { ...review, acceptance: {
+      executionId: "delivery", status: "passed",
+      items: [{ id: "goal-1-0", source: "goal", sequence: 1, offset: 0,
+        text: "Review this run", verdict: "passed", evidence: "Ran the delivery check" }],
+    } },
     originalGoal: "Review this run", graph: { nodes: [{ id: "worker", task: "Do the work" }], edges: [] },
     nodes: { worker: { status: "completed", revision: 0, instruction: "", error: null } },
     events: [
@@ -464,6 +468,11 @@ test("post-task review output starts after a divider instead of continuing the p
     assert.ok(planned < divider && divider < reviewRow,
       `the review must sit below a divider, not inside the planned turn: ${JSON.stringify(rows)}`);
     assert.equal(rows.filter(text => text === "divider").length, 1, "one divider per review turn");
+    const reviewCard = page.locator(".planner-acceptance");
+    await expect(reviewCard.locator("summary")).toHaveText("Review passed 1/1 requirements passed");
+    await reviewCard.locator("summary").press("Enter");
+    await expect(reviewCard.getByText("Review this run")).toBeVisible();
+    await expect(reviewCard.getByText("Ran the delivery check")).toBeVisible();
     await expect(page.locator(".workspace-details .worked-indicator")).toHaveText("Worked for 4s");
     assert.equal(await page.locator(".planning-activity .turn-duration").count(), 0, "time belongs only in the footer");
     assert.deepEqual(errors, []);

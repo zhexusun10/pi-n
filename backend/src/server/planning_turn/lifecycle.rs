@@ -79,6 +79,7 @@ pub(in crate::server) struct Lifecycle {
     pub(super) service: Arc<Service>,
     pub(super) owner: String,
     revision: bool,
+    pub(super) review: Option<crate::runtime::ReviewTarget>,
     pause_sequence: Option<i64>,
     released: bool,
 }
@@ -91,7 +92,8 @@ impl Lifecycle {
                 break;
             }
             if !service.planning.load(Ordering::SeqCst) {
-                if let Some(turn) = Self::try_acquire(service, revision)? {
+                let runtime = service.runtime.lock()?;
+                if let Some(turn) = Self::try_acquire_locked(service, &runtime, revision)? {
                     return Ok(turn);
                 }
             }
@@ -100,8 +102,11 @@ impl Lifecycle {
         Err(ApiError::conflict("Another operation is running"))
     }
 
-    fn try_acquire(service: &Arc<Service>, revision: bool) -> ApiResult<Option<Self>> {
-        let runtime = service.runtime.lock()?;
+    pub(super) fn try_acquire_locked(
+        service: &Arc<Service>,
+        runtime: &Runtime,
+        revision: bool,
+    ) -> ApiResult<Option<Self>> {
         if service.planning.load(Ordering::SeqCst)
             || (!revision && service.driving.load(Ordering::SeqCst))
         {
@@ -123,6 +128,7 @@ impl Lifecycle {
             service: service.clone(),
             owner,
             revision,
+            review: None,
             pause_sequence: None,
             released: false,
         }))
@@ -195,6 +201,18 @@ impl Lifecycle {
             // waiting driver can only collect work after observing both.
             let stop = self.release();
             let same_run = runtime.state.run_id == self.owner;
+            // A pre-admission failure has no Planner attempt to recover.
+            // Keep the delivery eligible and make Continue the retry boundary.
+            // Never overwrite a newer pause or retry a model that already ran.
+            if let (Some(target), None, Err((error, None))) = (&self.review, stop, &result) {
+                if target.is_current(&runtime) {
+                    if let Err(save) = runtime.emit(EventKind::DispatchPaused {
+                        error: format!("Could not start post-task review. {}", error.message),
+                    }) {
+                        eprintln!("Cannot persist review pause for {}: {save}", self.owner);
+                    }
+                }
+            }
             if same_run && stop != Some(StopScope::Run) {
                 self.resume_if_owned(&mut runtime);
                 if self.pause_sequence.is_some() && result.is_ok() {

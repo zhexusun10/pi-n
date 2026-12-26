@@ -39,6 +39,9 @@ fn visit_images(
             }
         }
     }
+    if let Some(input) = value.get_mut("planner_cut").and_then(|cut| cut.get_mut("replacement")) {
+        visit_images(input, visit)?;
+    }
     for field in ["continuation", "feedbackContinuation"] {
         if let Some(feedback) = value.get_mut(field) {
             visit_images(feedback, visit)?;
@@ -111,6 +114,8 @@ pub(super) fn encode(kind: &EventKind) -> Result<(String, Blobs), String> {
         | EventKind::NodeMessaged { images, .. }
         | EventKind::Invalidated { images, .. }
         | EventKind::ConversationEdited { images, .. } => images.is_some(),
+        EventKind::PlannerConversationEdited { planner_cut: Some(cut), .. } =>
+            cut.replacement.as_ref().is_some_and(|input| input.images.is_some()),
         EventKind::FeedbackContinuationQueued { continuation, .. } => continuation.images.is_some(),
         EventKind::QueueWithdrawalRecorded { messages, .. } => {
             messages.iter().any(|m| m.images.is_some())

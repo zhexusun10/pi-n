@@ -143,15 +143,6 @@ pub(crate) fn prepend_mentions(paths: &[PathBuf], prompt: &str) -> String {
     }
 }
 
-fn canonical_image_ext(mime_type: &str) -> (&'static str, &'static [&'static str]) {
-    match mime_type.trim().to_ascii_lowercase().as_str() {
-        "image/jpeg" | "image/jpg" => ("jpg", &["jpg", "jpeg"]),
-        "image/gif" => ("gif", &["gif"]),
-        "image/webp" => ("webp", &["webp"]),
-        _ => ("png", &["png"]),
-    }
-}
-
 pub(crate) fn detect_raster_attachment_mime(bytes: &[u8]) -> Option<&'static str> {
     if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
         Some("image/png")
@@ -207,39 +198,6 @@ pub(crate) fn resolve_read_image(root: &Path, run: &str, id: &str) -> Result<Pat
     real_child_path(root, &file, true)?.ok_or_else(|| "Read image not found".into())
 }
 
-/// Produce a safe filename whose extension matches the actual image MIME type
-/// (for example when client-side compression converts a large PNG into JPEG).
-pub(crate) fn safe_image_filename(
-    image: &crate::model::ImageAttachment,
-    index: usize,
-) -> String {
-    let (default_ext, valid_exts) = canonical_image_ext(&image.mime_type);
-    if let Some(raw) = image.name.as_deref() {
-        let base = raw.rsplit(['/', '\\']).next().unwrap_or_default().trim();
-        if valid_name(base) {
-            if let Some((stem, ext)) = base.rsplit_once('.') {
-                let lower = ext.to_ascii_lowercase();
-                if valid_exts.contains(&lower.as_str()) {
-                    return base.to_string();
-                }
-                if !stem.is_empty()
-                    && matches!(lower.as_str(), "png" | "jpg" | "jpeg" | "gif" | "webp")
-                {
-                    let aligned = format!("{stem}.{default_ext}");
-                    if valid_name(&aligned) {
-                        return aligned;
-                    }
-                }
-            }
-            let aligned = format!("{base}.{default_ext}");
-            if valid_name(&aligned) {
-                return aligned;
-            }
-        }
-    }
-    format!("image-{}.{default_ext}", index + 1)
-}
-
 /// Persist inline RPC images under `<root>/attachment-inputs/<run_id>/<uuid>/<file>`
 /// so Graph Planner can forward readable paths to any node that needs them.
 pub(crate) fn store_run_images(
@@ -263,7 +221,7 @@ pub(crate) fn store_run_images(
             continue;
         }
         let id = Uuid::new_v4().to_string();
-        let name = safe_image_filename(image, index);
+        let name = image.safe_filename(index);
         stored.push(store(root, Some(run_id), &id, &name, &bytes)?);
     }
     Ok(stored)

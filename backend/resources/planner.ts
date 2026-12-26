@@ -1,6 +1,6 @@
 import { Type, type Static } from "typebox";
 import { defineTool, formatSize, truncateHead, truncateLine, withFileMutationQueue, type AgentToolResult, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { dirname, join } from "node:path";
@@ -562,6 +562,61 @@ export default function piNPlanner(pi: ExtensionAPI) {
       try { unlinkSync(temporary); } catch { /* Renamed or best-effort cleanup after failure. */ }
     }
   }
+  // The host creates this manifest only for an admitted review attempt.
+  // Keep the tool available to headless Planner sessions without an HTTP port.
+  const requirementsPath = graphPath + ".requirements";
+  if (existsSync(requirementsPath)) {
+    const { planningId, executionId, items } = JSON.parse(readFileSync(requirementsPath, "utf8")) as {
+      planningId: string; executionId: string; items: { id: string; source: string; text: string; imageIndex?: number }[];
+    };
+    const requirements = items.map(({ id, source, text, imageIndex }) => ({
+      id, source, text, ...(imageIndex !== undefined ? { imageIndex } : {}),
+    }));
+    pi.registerTool(defineTool({
+      name: "review_goals", label: "Review requirements",
+      description: "Read the user's original requirements with {}. After verifying the delivered work and making any graph edits, "
+        + "submit observations for every listed ID exactly once. imageIndex identifies an image on that user message (zero-based). "
+        + "Inspect the original image, or mark it unverified if unavailable. Cite the file, check or observed behavior, or explain the evidence gap.",
+      parameters: Type.Object({
+        observations: Type.Optional(Type.Array(Type.Object({
+          id: Type.String(),
+          verdict: Type.Union([Type.Literal("passed"), Type.Literal("failed"), Type.Literal("unverified")]),
+          evidence: Type.String({ description: "Concrete evidence or reason verification was not possible (up to 4096 UTF-8 bytes)." }),
+        }, { additionalProperties: false }))),
+      }, { additionalProperties: false }),
+      outputSchema: Type.Union([
+        Type.Object({ items: Type.Array(Type.Object({ id: Type.String(), source: Type.String(), text: Type.String(), imageIndex: Type.Optional(Type.Number()) })) }),
+        Type.Object({ submitted: Type.Number() }),
+      ]),
+      async execute(_id, { observations }, signal) {
+        return withFileMutationQueue(graphPath, async () => {
+          if (signal?.aborted) throw new Error("Operation aborted");
+          if (observations === undefined) {
+            const result = { items: requirements };
+            return { content: [{ type: "text" as const, text: JSON.stringify(result) }], details: {}, structuredContent: result };
+          }
+          const pending = new Set(requirements.map(item => item.id));
+          for (const { id, evidence } of observations) {
+            if (!pending.delete(id)) throw new Error("Unknown or duplicate requirement. Read review_goals({}) again.");
+            if (!evidence.trim() || Buffer.byteLength(evidence) > 4096) throw new Error("Evidence must contain 1–4096 bytes.");
+          }
+          if (pending.size || !observations.length) throw new Error("Submit one observation per requirement.");
+          const path = graphPath + ".verdicts";
+          const temporary = path + "." + randomUUID();
+          try {
+            const receipt = JSON.stringify({ planningId, executionId, graph: readCandidate(), observations });
+            writeFileSync(temporary, receipt, { flag: "wx", mode: 0o600 });
+            replaceCandidate(temporary, path);
+          } finally {
+            try { unlinkSync(temporary); } catch { /* Renamed or best-effort cleanup. */ }
+          }
+          const result = { submitted: observations.length };
+          return { content: [{ type: "text" as const, text: JSON.stringify(result) }], details: {}, structuredContent: result };
+        });
+      },
+    }));
+  }
+
   const overview = Type.Object({
     nodes: Type.Array(nodeSummary),
     edges: Type.Array(feedbackEnabled ? Type.Object({ ...edgeEndpoints, feedback: Type.Boolean() }) : Type.Object(edgeEndpoints)),

@@ -53,7 +53,22 @@ if (process.env.PI_N_MODE === 'planner') {
   if (!fs.existsSync('first.txt')) throw Error('review ran before publication');
   emit({type:'message_start',message:{role:'user',content:[{type:'text',text:task}]}});
   emit({type:'message_end',message:{role:'user',content:[{type:'text',text:task}]}});
-  if (fs.existsSync('second.txt')) { say('Final reply'); process.exit(0); }
+  function report() {
+    const path = process.env.PI_N_GRAPH_PATH;
+    const { planningId, executionId, items } = JSON.parse(fs.readFileSync(path + '.requirements'));
+    const delivered = fs.existsSync('second.txt') && fs.readFileSync('second.txt','utf8') === 'continued';
+    const observations = items.map(({id}) => ({ id, verdict: delivered ? 'passed' : 'failed',
+      evidence: delivered ? 'Read second.txt: continued' : 'Missing second.txt. Added the second task.' }));
+    const receipt = { planningId, executionId, graph: JSON.parse(fs.readFileSync(path)), observations };
+    if (fs.existsSync('omit-evidence')) return;
+    if (fs.existsSync('stale-review')) receipt.executionId = 'another-execution';
+    if (fs.existsSync('stale-graph')) receipt.graph.nodes[0].task = 'changed';
+    if (fs.existsSync('unverified-review')) Object.assign(observations[0], {
+      verdict: 'unverified', evidence: 'The acceptance suite cannot run without its dependencies.',
+    });
+    fs.writeFileSync(path + '.verdicts', JSON.stringify(receipt));
+  }
+  if (fs.existsSync('second.txt')) { report(); say('Final reply'); process.exit(0); }
   fs.writeFileSync('review.txt', 'fresh source');
   const graph = JSON.parse(fs.readFileSync(process.env.PI_N_GRAPH_PATH));
   if (!graph.nodes.some(node => node.id === 'second')) graph.nodes.push({id:'second',task:'second'});
@@ -65,6 +80,7 @@ if (process.env.PI_N_MODE === 'planner') {
   for (const node of graph.nodes.filter(node => node.id !== 'first')) graph.edges.push({from:'first',to:node.id,feedback:false});
   fs.writeFileSync(process.env.PI_N_GRAPH_PATH, JSON.stringify(graph));
   emit({type:'tool_execution_end',toolName:'edit_graph',isError:false});
+  report();
   say('A next step');
 } else {
   if (task.includes('second')) {
@@ -443,6 +459,8 @@ fn continuation(auto: bool, followup_first: bool) {
         assert!(!pending.approved);
         assert_eq!(pending.nodes["first"].status, "completed");
         assert_eq!(pending.executions.len(), 1);
+        assert_eq!(pending.planning.as_ref().unwrap().acceptance.as_ref().unwrap().status,
+            AcceptanceStatus::ChangesRequested);
         let replay = service
             .runtime
             .lock()
@@ -468,6 +486,24 @@ fn continuation(auto: bool, followup_first: bool) {
                 == 2
     });
     assert_eq!(completed.executions.len(), 2);
+    let accepted = completed.planning.as_ref().unwrap().acceptance.as_ref().unwrap();
+    assert_eq!(accepted.status, AcceptanceStatus::Passed);
+    assert_eq!(accepted.execution_id, completed.executions.last().unwrap().id);
+    assert_eq!(accepted.items[0].text, "Original user goal");
+    assert_eq!(accepted.items[0].evidence.as_deref(), Some("Read second.txt: continued"));
+    assert_eq!(accepted.items.len(), if followup_first { 2 } else { 1 });
+    let projected = snapshot_metadata(&completed).unwrap();
+    assert_eq!(projected["planning"]["acceptance"], serde_json::json!(accepted));
+    let mut changed = completed.clone();
+    let mut execution = changed.executions.last().unwrap().clone();
+    execution.id = "later".into();
+    changed.events.push(Event {
+        sequence: changed.event_cursor() + 1,
+        timestamp: 10,
+        kind: EventKind::Started { execution, message_sequences: None, fresh_restart: false },
+    });
+    assert!(snapshot_metadata(&changed).unwrap()["planning"].get("acceptance").is_none());
+    assert_eq!(changed.planning.as_ref().unwrap().acceptance.as_ref(), Some(accepted));
     assert_eq!(
         fs::read_to_string(repo.join("second.txt")).unwrap(),
         "continued"
@@ -497,6 +533,7 @@ fn continuation(auto: bool, followup_first: bool) {
     }
     let runtime = service.runtime.lock().unwrap();
     let replay = runtime.store.load(&completed.run_id).unwrap();
+    assert_eq!(replay.planning.as_ref().unwrap().acceptance.as_ref(), Some(accepted));
     assert_eq!(
         replay
             .events
@@ -616,6 +653,168 @@ console.log(JSON.stringify({type:'message_end', message:{role:'assistant',conten
 }
 
 #[test]
+fn post_task_review_waits_for_the_planner_and_respects_a_newer_pause() {
+    let (temp, repo, service) = setup(true, false);
+    let (run, target) = {
+        let mut runtime = service.runtime.lock().unwrap();
+        let job = runtime.jobs().unwrap().remove(0);
+        fs::write(repo.join("first.txt"), "published").unwrap();
+        runtime.finish(&job.execution, Ok((String::new(), "done".into()))).unwrap();
+        assert!(runtime.jobs().unwrap().is_empty());
+        let (target, _) = runtime.pending_review().unwrap();
+        (runtime.state.run_id.clone(), target)
+    };
+
+    // A foreground revision can take the slot after the driver's idle check.
+    let foreground = Lifecycle::acquire(&service, true).unwrap();
+    assert!(planning_turn::review_after_delivery(&service, &run).unwrap());
+    assert!(service.runtime.lock().unwrap().pending_review().is_some());
+    drop(foreground);
+
+    // Hold preflight at the source lock. The Planner slot should be ours
+    // without having committed a claim, so Pause can still win the race.
+    let source = source_lock(&repo).unwrap();
+    let guard = source.lock().unwrap();
+    drive(service.clone());
+    wait(&service, |_| service.planning.load(Ordering::SeqCst));
+    {
+        let mut runtime = service.runtime.lock().unwrap();
+        assert!(target.is_current(&runtime));
+        runtime.pause(true).unwrap();
+    }
+    drop(guard);
+    wait_for_driver_exit(&service);
+    let mut runtime = service.runtime.lock().unwrap();
+    assert!(!service.planning.load(Ordering::SeqCst));
+    assert!(!temp.path().join("planner-tasks.jsonl").exists());
+    assert_eq!(runtime.state.phase, "paused");
+    assert!(!runtime.state.events.iter().any(|event| matches!(event.kind,
+        EventKind::SharedWorkspaceReviewRequested { .. } | EventKind::PlannerReviewStarted { .. }
+        | EventKind::DispatchPaused { .. }
+    )));
+    runtime.pause(false).unwrap();
+    assert!(runtime.jobs().unwrap().is_empty());
+    assert!(!target.is_current(&runtime), "resuming must replace the old reservation");
+    assert!(runtime.pending_review().is_some());
+}
+
+#[test]
+fn post_task_review_can_resume_the_gap_between_delivery_and_claim_after_restart() {
+    let (temp, repo, service) = setup(true, true);
+    let (run, finished, before) = {
+        let mut runtime = service.runtime.lock().unwrap();
+        let job = runtime.jobs().unwrap().remove(0);
+        fs::write(repo.join("first.txt"), "published").unwrap();
+        fs::write(repo.join("second.txt"), "continued").unwrap();
+        runtime.finish(&job.execution, Ok((String::new(), "done".into()))).unwrap();
+        assert!(runtime.jobs().unwrap().is_empty());
+        assert_eq!(runtime.state.phase, "completed");
+        (runtime.state.run_id.clone(), job.execution.id, runtime.state.event_cursor())
+    };
+    let mut runtime = service.runtime.lock().unwrap();
+    *runtime = runtime.open_run(&run).unwrap();
+    assert_eq!(runtime.state.event_cursor(), before, "opening must be read-only");
+    let browser = snapshot_metadata(&runtime.state).unwrap();
+    assert_eq!(browser["reviewPending"], true);
+    assert_eq!(browser["canResume"], true);
+    assert!(runtime.state.can_resume());
+    assert!(!temp.path().join("planner-tasks.jsonl").exists());
+    drop(runtime);
+    dispatch(&service, "control", serde_json::json!({
+        "runId":run, "action":"resume", "recoverySequence":before,
+    })).unwrap();
+    wait_for_driver_exit(&service);
+    let runtime = service.runtime.lock().unwrap();
+    let replay = runtime.store.load(&run).unwrap();
+    assert_eq!(replay.executions.len(), 1);
+    assert_eq!(replay.executions[0].id, finished);
+    assert_eq!(planner_tasks(&temp).len(), 1);
+    let browser = snapshot_metadata(&replay).unwrap();
+    assert!(browser.get("reviewPending").is_none());
+    assert_eq!(browser["canResume"], false);
+    assert_eq!(browser["planning"]["acceptance"]["status"], "passed");
+    assert!(!RunDecision::Recovery(RecoveryAction::Run).is_current(&replay, before));
+}
+
+#[test]
+fn post_task_review_interrupted_after_claim_stays_unverified_and_never_auto_retries() {
+    let (temp, repo, service) = setup(true, true);
+    let mut runtime = service.runtime.lock().unwrap();
+    let job = runtime.jobs().unwrap().remove(0);
+    fs::write(repo.join("first.txt"), "published").unwrap();
+    runtime.finish(&job.execution, Ok((String::new(), "done".into()))).unwrap();
+    assert!(runtime.jobs().unwrap().is_empty());
+    let run = runtime.state.run_id.clone();
+    let (target, _) = runtime.pending_review().unwrap();
+    let planning = PlanningSummary {
+        planning_id: Uuid::new_v4().to_string(),
+        run_id: Some(run.clone()),
+        status: Some("running".into()),
+        acceptance: Some(runtime.review_requirements().unwrap()),
+        ..Default::default()
+    };
+    assert!(runtime.start_review(planning, Some(&target)).unwrap());
+    let live = snapshot_metadata(&runtime.state).unwrap();
+    assert_eq!(live["planning"]["acceptance"]["status"], "pending");
+    *runtime = runtime.open_run(&run).unwrap();
+    assert!(runtime.pending_review().is_none());
+    let stored = runtime.store.load(&run).unwrap();
+    let browser = snapshot_metadata(&stored).unwrap();
+    assert_eq!(browser["planning"]["status"], "failed");
+    assert_eq!(browser["planning"]["acceptance"]["status"], "unverified");
+    assert!(browser.get("reviewPending").is_none());
+    assert!(!temp.path().join("planner-tasks.jsonl").exists());
+}
+
+#[test]
+fn post_task_review_failed_admission_preserves_delivery_for_an_explicit_retry() {
+    let (temp, repo, service) = setup(true, false);
+    fs::write(repo.join("release-review"), "go").unwrap();
+    let (root, run) = {
+        let runtime = service.runtime.lock().unwrap();
+        (runtime.root.clone(), runtime.state.run_id.clone())
+    };
+    let db = rusqlite::Connection::open(root.join("events.sqlite")).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER reject_review BEFORE INSERT ON events WHEN NEW.kind='planner_review_started'
+         BEGIN SELECT RAISE(ABORT, 'review storage unavailable'); END;",
+    ).unwrap();
+    drive(service.clone());
+    wait_for_driver_exit(&service);
+    let delivered = service.runtime.lock().unwrap().store.load(&run).unwrap();
+    assert!(!delivered.events.iter().any(|event| matches!(event.kind,
+        EventKind::SharedWorkspaceReviewRequested { .. } | EventKind::PlannerReviewStarted { .. }
+    )), "a rejected admission must not consume the review");
+    assert_eq!(delivered.phase, "paused");
+    assert!(delivered.events.iter().any(|e| matches!(&e.kind,
+        EventKind::DispatchPaused { error } if error.contains("review storage unavailable")
+    )));
+    assert!(!temp.path().join("planner-tasks.jsonl").exists());
+    assert_eq!(fs::read_to_string(repo.join("first.txt")).unwrap(), "published");
+
+    db.execute_batch("DROP TRIGGER reject_review").unwrap();
+    recover_plannings(&service).unwrap();
+    {
+        let mut runtime = service.runtime.lock().unwrap();
+        *runtime = runtime.open_run(&run).unwrap();
+        assert!(runtime.state.paused);
+        runtime.pause(false).unwrap();
+    }
+    drive(service.clone());
+    wait_for_driver_exit(&service);
+    let replay = service.runtime.lock().unwrap().store.load(&run).unwrap();
+    assert_eq!(replay.phase, "awaiting_approval");
+    assert_eq!(replay.executions.len(), 1);
+    assert_eq!(replay.executions[0].id, delivered.executions[0].id);
+    assert_eq!(planner_tasks(&temp).len(), 1);
+    assert_eq!(replay.events.windows(2).filter(|pair| matches!(
+        (&pair[0].kind, &pair[1].kind),
+        (EventKind::SharedWorkspaceReviewRequested { execution_id }, EventKind::PlannerReviewStarted { .. })
+            if execution_id == &delivered.executions[0].id
+    )).count(), 1);
+}
+
+#[test]
 fn post_task_review_disabled_does_not_call_planner() {
     let (_temp, _repo, service) = setup(false, false);
     drive(service.clone());
@@ -692,6 +891,28 @@ fn aborted_follow_up_revision_is_recorded_in_the_run_conversation() {
             .count(),
         1
     );
+}
+
+#[test]
+fn review_evidence_is_required_for_the_current_delivery_and_draft() {
+    for marker in ["omit-evidence", "stale-review", "stale-graph", "unverified-review"] {
+        let (temp, repo, service) = setup(true, true);
+        fs::write(repo.join(marker), "").unwrap();
+        fs::write(repo.join("second.txt"), "continued").unwrap();
+        drive(service.clone());
+        wait_for_driver_exit(&service);
+        let runtime = service.runtime.lock().unwrap();
+        let stored = runtime.store.load(&runtime.state.run_id).unwrap();
+        let summary = stored.planning.unwrap();
+        assert_eq!(summary.status.as_deref(), Some("failed"), "{marker}");
+        let review = summary.acceptance.unwrap();
+        assert_eq!(review.status, AcceptanceStatus::Unverified, "{marker}");
+        if marker == "unverified-review" {
+            assert!(review.items[0].evidence.as_deref().unwrap().contains("dependencies"));
+        }
+        assert_eq!(stored.executions.len(), 1);
+        assert_eq!(planner_tasks(&temp).len(), 1, "no automatic retry on {marker}");
+    }
 }
 
 #[test]
@@ -838,7 +1059,7 @@ fn post_task_review_rejects_header_only_history_and_preserves_failure_after_rest
     let (temp, repo, service) = setup(true, true);
     // Let an incorrectly launched review finish immediately, so the regression
     // fails on the outcome rather than waiting for the fixture's release gate.
-    fs::write(repo.join("second.txt"), "already complete").unwrap();
+    fs::write(repo.join("second.txt"), "continued").unwrap();
     let planning_id = Uuid::new_v4().to_string();
     let (root, run_id, graph, config) = {
         let mut runtime = service.runtime.lock().unwrap();

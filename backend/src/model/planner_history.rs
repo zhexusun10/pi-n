@@ -1,6 +1,6 @@
 //! Edits change the active branch without rewriting historical events or
 //! Pi logs. Store the delta once, when the selected leaf is known.
-use super::{DeliveryHistory, Event, EventKind, Snapshot};
+use super::{DeliveryHistory, Event, EventKind, ImageAttachment, Snapshot};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashMap, HashSet};
 
@@ -34,6 +34,41 @@ pub struct PlannerCut {
     pub removed_input_sequences: BTreeSet<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prefix: Option<PlannerPrefix>,
+    /// The reserved attempt and its input commit in the same SQLite event as
+    /// the cut. A missing reservation is a historical edit, never a new job.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) replacement: Option<PlannerInput>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct PlannerInput {
+    pub(crate) planning_id: String,
+    pub(crate) request_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) marker: Option<(super::NodeSessionCut, String)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) images: Option<Vec<ImageAttachment>>,
+}
+
+impl PlannerCut {
+    pub(crate) fn reserve_replacement(
+        &mut self, request_id: String, images: Option<Vec<ImageAttachment>>,
+        marker: Option<(super::NodeSessionCut, String)>,
+    ) {
+        self.replacement = Some(PlannerInput {
+            planning_id: uuid::Uuid::new_v4().to_string(),
+            request_id,
+            marker,
+            images,
+        });
+    }
+}
+
+pub(crate) struct PendingPlannerEdit<'a> {
+    pub(crate) sequence: i64,
+    pub(crate) instruction: &'a str,
+    pub(crate) literal_slash: bool,
+    pub(crate) input: &'a PlannerInput,
 }
 
 /// An unavailable cursor proves no bytes, not even a certified zero-byte
@@ -72,6 +107,29 @@ impl ConversationBranch {
 }
 
 impl Snapshot {
+    /// A newer explicit edit supersedes an unstarted one. Only the attempt
+    /// reserved by that edit can consume it, including after a process restart.
+    pub(crate) fn pending_planner_edit(&self) -> Option<PendingPlannerEdit<'_>> {
+        let index = self.events.iter().rposition(|e| matches!(e.kind, EventKind::PlannerConversationEdited { .. }))?;
+        let event = &self.events[index];
+        let EventKind::PlannerConversationEdited {
+            instruction, literal_slash, planner_cut: Some(cut), ..
+        } = &event.kind else { return None };
+        let input = cut.replacement.as_ref()?;
+        if self.events[index + 1..].iter().any(|e| e.planning_summary().is_some_and(|p| p.planning_id == input.planning_id)) {
+            return None;
+        }
+        Some(PendingPlannerEdit { sequence: event.sequence, instruction, literal_slash: *literal_slash, input })
+    }
+
+    pub(crate) fn planner_edit_claimed(&self, sequence: i64, id: &str) -> bool {
+        let Some(index) = self.events.iter().position(|e| e.sequence == sequence) else { return false };
+        matches!(&self.events[index].kind, EventKind::PlannerConversationEdited { planner_cut: Some(cut), .. }
+            if cut.replacement.as_ref().is_some_and(|input| input.planning_id == id))
+            && self.events[index + 1..].iter().any(|e| matches!(
+                &e.kind, EventKind::PlannerTurnProgress { planning } if planning.planning_id == id))
+    }
+
     fn initial_executions(&self) -> ExecutionBranch {
         let mut branch = ExecutionBranch::default();
         // A partial history can start with executions already in the snapshot.
@@ -146,6 +204,7 @@ struct PlannerTurn {
     sequence: i64,
     timestamp: u64,
     replacement: bool,
+    reserved: Option<String>,
     unresolved: bool,
     opening: bool,
     prompt: Option<String>,
@@ -237,6 +296,7 @@ impl PlannerBranch {
             }
             self.turns.push(PlannerTurn {
                 sequence: *sequence, timestamp: *timestamp, replacement: true, unresolved, opening: *first_turn,
+                reserved: planner_cut.as_ref().and_then(|cut| cut.replacement.as_ref()).map(|r| r.planning_id.clone()),
                 prompt: (!*first_turn).then(|| instruction.clone()), attempt: None,
             });
             return;
@@ -253,9 +313,10 @@ impl PlannerBranch {
         let index = if let Some(&index) = self.by_id.get(id) {
             index
         } else {
-            if review || !self.turns.last().is_some_and(|t| t.attempt.is_none() && self.input_active(t.sequence)) {
+            if review || !self.turns.last().is_some_and(|t| t.attempt.is_none() && self.input_active(t.sequence)
+                && t.reserved.as_deref().is_none_or(|expected| expected == id)) {
                 self.turns.push(PlannerTurn {
-                    sequence: *sequence, timestamp: *timestamp, replacement: false, unresolved: false, opening: false,
+                    sequence: *sequence, timestamp: *timestamp, replacement: false, reserved: None, unresolved: false, opening: false,
                     prompt: None, attempt: None,
                 });
             }

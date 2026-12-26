@@ -2,6 +2,7 @@
 //! ACP conversation its own data lease, never the workbench's selected Run.
 use super::*;
 use crate::api_contract::{ControlAction, ControlRequest};
+use crate::model::ReviewRetry;
 use serde_json::{json, Value};
 use std::time::Duration;
 
@@ -12,8 +13,7 @@ struct Request {
     config: Config,
     images: Option<Vec<ImageAttachment>>,
     trust_project: bool,
-    #[serde(default)]
-    retry_publication: bool,
+    control: Option<String>,
 }
 
 fn send(frame: Value) {
@@ -67,7 +67,9 @@ fn open_service(trust_project: bool) -> Result<Arc<Service>, String> {
     }
     crate::engine::set_compile_prewarm_enabled(false);
     crate::engine::ACP_COMPILE
-        .set(crate::engine::AcpCompilePolicy { trust_node_project: trust_project })
+        .set(crate::engine::AcpCompilePolicy {
+            trust_node_project: trust_project,
+        })
         .map_err(|_| "ACP Compile is already initialized")?;
     let mut runtime = Runtime::open(&root)?;
     crate::native::check_retired_leases(&root)?;
@@ -111,15 +113,52 @@ fn watch_cancellation(service: &Arc<Service>) -> Arc<AtomicBool> {
             return;
         }
         drop(runtime);
-        let _ = dispatch_control(ControlRequest::new(ControlAction::Stop, Some(owner)), &target);
+        let _ = dispatch_control(
+            ControlRequest::new(ControlAction::Stop, Some(owner)),
+            &target,
+        );
     });
     cancelled
 }
 
 const RETRY_PUBLICATION: &str = "/retry-publication";
+const RETRY_REVIEW: &str = "/retry-review";
+
+enum CompileTurn {
+    Message,
+    Recover(RecoveryAction<'static>),
+    ContinueReview(String),
+}
+
+// A retry is a control on the original delivery. Resolve it from the same
+// projection as the workbench, before modifying settings or spawning Pi.
+fn select_turn(state: &Snapshot, control: Option<&str>) -> Result<CompileTurn, CompileError> {
+    if state.phase == "publication_failed" && control != Some(RETRY_PUBLICATION) {
+        return Err(publication_error(state));
+    }
+    match control {
+        None => Ok(CompileTurn::Message),
+        Some(RETRY_PUBLICATION) if state.phase == "publication_failed" => {
+            Ok(CompileTurn::Recover(RecoveryAction::Publication))
+        }
+        Some(RETRY_PUBLICATION) => Err("Only failed publication can be retried".into()),
+        Some(RETRY_REVIEW) => {
+            let review = state.planner_projection().review;
+            match review.and_then(|r| r.retry.map(|retry| (retry, r.planning_id))) {
+                Some((ReviewRetry::Resume, _)) => Ok(CompileTurn::Recover(RecoveryAction::Run)),
+                Some((ReviewRetry::ContinuePlanner, Some(id))) => {
+                    Ok(CompileTurn::ContinueReview(id.to_owned()))
+                }
+                _ => Err("No pending or unverified Compile review to retry".into()),
+            }
+        }
+        Some(_) => Err("Unknown Compile control".into()),
+    }
+}
 
 enum CompileError {
     PublicationFailed(String),
+    ReviewIncomplete(String),
     Other(String),
 }
 
@@ -140,6 +179,12 @@ fn publication_error(state: &Snapshot) -> CompileError {
     ))
 }
 
+fn review_error(reason: &str) -> CompileError {
+    CompileError::ReviewIncomplete(format!(
+        "{reason} Send {RETRY_REVIEW} alone in this thread to retry the review."
+    ))
+}
+
 fn execute() -> Result<(), CompileError> {
     let mut line = String::new();
     std::io::stdin()
@@ -150,7 +195,7 @@ fn execute() -> Result<(), CompileError> {
         mut config,
         images,
         trust_project,
-        retry_publication: retry,
+        control,
     } = serde_json::from_str(&line).map_err(|e| format!("Invalid ACP Compile request: {e}"))?;
     drop(line);
     let service = open_service(trust_project)?;
@@ -158,10 +203,12 @@ fn execute() -> Result<(), CompileError> {
     config.auto_approve = true;
     config.post_task_review = true;
     // Only the adapter can distinguish a text command from a flattened resource.
-    if retry && (goal.trim() != RETRY_PUBLICATION || images.as_ref().is_some_and(|v| !v.is_empty())) {
-        return Err("Invalid publication retry request".into());
+    if control.as_deref().is_some_and(|command| {
+        command != goal.trim() || images.as_ref().is_some_and(|v| !v.is_empty())
+    }) {
+        return Err("Invalid Compile control request".into());
     }
-    let (revision, stopped_graph, seen) = {
+    let (revision, stopped_graph, seen, selected_turn) = {
         let mut runtime = service.runtime.lock().map_err(|e| e.to_string())?;
         let selected = runtime.store.selected_run()?;
         if let Some(id) = &selected {
@@ -179,43 +226,57 @@ fn execute() -> Result<(), CompileError> {
             if let Some(current) = runtime.state.config.as_ref() {
                 config.repository.clone_from(&current.repository);
             }
-            if retry && runtime.state.phase != "publication_failed" {
-                return Err("Only failed publication can be retried".into());
-            }
-            if runtime.state.phase == "publication_failed" && !retry {
-                return Err(publication_error(&runtime.state));
-            }
+        } else if control.is_some() {
+            return Err("No Compile conversation to retry".into());
+        }
+        let selected_turn = select_turn(&runtime.state, control.as_deref())?;
+        if selected.is_some() {
             runtime.update_node_models(&config)?;
         }
         // A no-op Planner reply clears stop_requested, but it does not end
         // the pause. Don't mistake a disk or failure pause for a user Stop.
-        let stopped = (!retry && runtime.state.paused
-            && RunDecision::Scheduling.latest(&runtime.state)
+        let stopped = (control.is_none()
+            && runtime.state.paused
+            && RunDecision::Scheduling
+                .latest(&runtime.state)
                 .is_some_and(|event| matches!(event.kind, EventKind::StopRequested)))
         .then(|| runtime.state.graph.clone());
-        (selected, stopped, runtime.state.event_cursor())
+        (
+            selected,
+            stopped,
+            runtime.state.event_cursor(),
+            selected_turn,
+        )
     };
     let cancelled = watch_cancellation(&service);
-    if retry {
-        let owner = revision.ok_or("No Compile publication to retry")?;
-        let mut runtime = service.runtime.lock().map_err(|e| e.to_string())?;
-        if cancelled.load(Ordering::SeqCst) {
-            return Err("ACP Compile stopped".into());
+    let continuation = match selected_turn {
+        CompileTurn::Message => None,
+        CompileTurn::ContinueReview(id) => Some(id),
+        CompileTurn::Recover(action) => {
+            let owner = revision.ok_or("No Compile conversation to retry")?;
+            let mut runtime = service.runtime.lock().map_err(|e| e.to_string())?;
+            if cancelled.load(Ordering::SeqCst) {
+                return Err("ACP Compile stopped".into());
+            }
+            // Announce the authorized control before the driver can stream review.
+            // Runtime owns the pinned receipt and all checks for retry eligibility.
+            action.apply(&mut runtime, &service, &owner, seen)?;
+            send(json!({"type":"started"}));
+            drive_locked(&service, runtime);
+            return finish_run(&service, &owner, &cancelled);
         }
-        // Announce the authorized control before the driver can stream review.
-        // Runtime owns the pinned receipt and all checks for retry eligibility.
-        RecoveryAction::Publication.apply(&mut runtime, &service, &owner, seen)?;
-        send(json!({"type":"started"}));
-        drive_locked(&service, runtime);
-        return finish_run(&service, &owner, &cancelled);
-    }
+    };
     let turn = TurnRequest::try_from(crate::api_contract::PlannerRequest {
-        goal,
+        goal: if continuation.is_some() {
+            String::new()
+        } else {
+            goal
+        },
         config,
         mode: Some("graph".into()),
         images,
         revision_run_id: revision,
-        continue_planning_id: None,
+        continue_planning_id: continuation,
         edit_sequence: None,
         extension_draft_id: None,
         literal_slash: Some(true),
@@ -236,7 +297,22 @@ fn execute() -> Result<(), CompileError> {
                 line: &mut |text| planner_output(text),
             },
         )
-        .map_err(|(error, _)| error.to_string())?;
+        .map_err(|(error, admitted)| {
+            let reason = error.to_string();
+            if control.as_deref() == Some(RETRY_REVIEW)
+                && admitted.is_some()
+                && service.runtime.lock().is_ok_and(|runtime| {
+                    runtime
+                        .state
+                        .planner_projection()
+                        .review
+                        .is_some_and(|r| r.retry.is_some())
+                })
+            {
+                return review_error(&reason);
+            }
+            CompileError::Other(reason)
+        })?;
     // A stopped Run has no separate Resume button in ACP. A newly authorized,
     // validated change can schedule work again; a question alone cannot.
     if let Some(previous) = stopped_graph.filter(|_| state.paused) {
@@ -284,7 +360,11 @@ fn wait_for_run(
             if final_state.phase == "publication_failed" {
                 return Err(publication_error(final_state));
             }
-            if let Some(error) = final_state.planner_projection().completion_error() {
+            let planner = final_state.planner_projection();
+            if let Some(error) = planner.completion_error() {
+                if planner.review.is_some_and(|r| r.retry.is_some()) {
+                    return Err(review_error(error));
+                }
                 return Err(error.into());
             }
             if !final_state.graph.nodes.is_empty() && final_state.phase != "completed" {
@@ -310,6 +390,9 @@ pub fn run_acp_compile() {
         Ok(()) => json!({"type":"complete"}),
         Err(CompileError::PublicationFailed(error)) => {
             json!({"type":"error", "code":"publication_failed", "error":error})
+        }
+        Err(CompileError::ReviewIncomplete(error)) => {
+            json!({"type":"error", "code":"review_incomplete", "error":error})
         }
         Err(CompileError::Other(error)) => json!({"type":"error", "error":error}),
     });

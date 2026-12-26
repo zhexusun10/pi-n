@@ -356,29 +356,33 @@ fn legacy_claim_without_admission_keeps_the_delivery_recoverable() {
     );
 }
 
+fn answer(state: &mut Snapshot, id: &str) {
+    let planning = PlanningSummary {
+        planning_id: id.into(),
+        status: Some("success".into()),
+        goal: Some("Explain the result".into()),
+        ..plan()
+    };
+    append(
+        state,
+        EventKind::GraphRevised {
+            graph: None,
+            planning_id: id.into(),
+            planning,
+            invalidated: Vec::new(),
+            source_head: None,
+        },
+    );
+}
+
 #[test]
 fn answering_a_question_does_not_certify_an_unverified_delivery_or_reopen_a_passed_review() {
-    for scenario in ["failed", "missing", "passed", "legacy"] {
+    for scenario in ["failed", "legacy-failed", "missing", "passed", "legacy"] {
         let mut state = terminal(scenario);
         for id in ["answer", "later"] {
-            let planning = PlanningSummary {
-                planning_id: id.into(),
-                status: Some("success".into()),
-                goal: Some("Explain the result".into()),
-                ..plan()
-            };
-            append(
-                &mut state,
-                EventKind::GraphRevised {
-                    graph: None,
-                    planning_id: id.into(),
-                    planning,
-                    invalidated: Vec::new(),
-                    source_head: None,
-                },
-            );
+            answer(&mut state, id);
             let model = state.planner_projection();
-            let owed = matches!(scenario, "failed" | "missing");
+            let owed = matches!(scenario, "failed" | "legacy-failed" | "missing");
             assert_eq!(model.completion_error().is_some(), owed, "{scenario}");
             assert_eq!(model.recheck_request().is_some(), owed, "{scenario}");
             assert_eq!(state.can_resume(), owed, "{scenario}");
@@ -404,6 +408,83 @@ fn answering_a_question_does_not_certify_an_unverified_delivery_or_reopen_a_pass
             assert_eq!(state.planner_projection().pending(), Some("first"));
             assert!(state.planner_projection().recheck_request().is_none());
             assert!(state.review_target().is_some());
+        }
+    }
+}
+
+#[test]
+fn legacy_failure_after_an_answer_requires_the_same_review_claim_and_delivery() {
+    for scenario in [
+        "same",
+        "other claim",
+        "no claim",
+        "other attempt",
+        "other run",
+        "missing start",
+        "changed delivery",
+        "another review",
+        "conflicting report",
+    ] {
+        let mut state = delivery();
+        if scenario != "no claim" {
+            append(
+                &mut state,
+                EventKind::SharedWorkspaceReviewRequested {
+                    execution_id: if scenario == "other claim" {
+                        "other"
+                    } else {
+                        "first"
+                    }
+                    .into(),
+                },
+            );
+        }
+        if scenario == "changed delivery" {
+            append(
+                &mut state,
+                EventKind::PublicationCompleted { head: "new".into() },
+            );
+        }
+        if scenario == "another review" {
+            append(
+                &mut state,
+                EventKind::PlannerReviewStarted { planning: plan() },
+            );
+        }
+        if scenario != "missing start" {
+            let mut planning = plan();
+            if scenario == "other attempt" {
+                planning.planning_id = "previous".into();
+            }
+            append(&mut state, EventKind::PlannerReviewStarted { planning });
+        }
+        let mut planning = plan();
+        if scenario == "other run" {
+            planning.run_id = Some("foreign".into());
+        }
+        if scenario == "conflicting report" {
+            planning.acceptance = Some(Acceptance::for_delivery(&state, "other"));
+        }
+        planning.fail("interrupted legacy review");
+        append(
+            &mut state,
+            EventKind::PlannerReviewFinished {
+                planning,
+                approval_required: false,
+            },
+        );
+        answer(&mut state, "answer");
+        let projection = state.planner_projection();
+        assert_eq!(
+            projection.recheck_request().is_some(),
+            scenario == "same",
+            "{scenario}"
+        );
+        assert!(projection.acceptance.is_none());
+        assert!(projection.continuation.is_err());
+        if scenario == "same" {
+            assert!(projection.completion_error().is_some());
+            assert!(state.review_target().is_none());
         }
     }
 }

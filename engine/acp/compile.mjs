@@ -73,12 +73,12 @@ export async function runCompile(session, input, turn, trustProject) {
   signal.addEventListener('abort', cancel, { once: true });
   try {
     const config = { repository: cwd, model: `${model.provider}/${model.id}`, thinkingLevel: thinking };
-    child.stdin.write(`${JSON.stringify({ goal: input.message, images: input.images, config, trustProject, retryPublication: input.retryPublication })}\n`);
+    child.stdin.write(`${JSON.stringify({ goal: input.message, images: input.images, config, trustProject, control: input.control })}\n`);
     for await (const line of createInterface({ input: child.stdout, crlfDelay: Infinity })) {
       if (signal.aborted) continue;
       const event = JSON.parse(line);
       if (event.type === 'error') {
-        const data = event.code === 'publication_failed' ? { code: event.code } : undefined;
+        const data = ['publication_failed', 'review_incomplete'].includes(event.code) ? { code: event.code } : undefined;
         throw RequestError.internalError(data, event.error);
       }
       if (event.type === 'started') history = await transcript(session, input, turn.userMessageId);

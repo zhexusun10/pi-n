@@ -1773,6 +1773,56 @@ test('write receipt retries never reinterpret a 409, an explicit refusal, or a p
   }
 });
 
+test('a truncated 409 cannot borrow a previous write’s successful receipt', async t => {
+  resetApiBaseForTest();
+  t.after(resetApiBaseForTest);
+  const operationId = 'reused-token';
+  const calls: string[] = [];
+  let replayed: string | undefined;
+  t.mock.method(globalThis, 'fetch', async (url: string) => {
+    const command = url.split('/').at(-1)!;
+    calls.push(command);
+    if (command === 'control') return new Response('{"errorInfo":', {
+      status: 409, headers: replayed === undefined ? {} : { 'X-Pi-N-Replayed': replayed },
+    });
+    assert.equal(command, 'operation_status');
+    return response({ operationId, state: 'completed', response: {
+      status: 200, body: { result: { ...emptySnapshot, runId: 'run', approved: true } },
+    } });
+  });
+  for (replayed of ['1', undefined, '0']) {
+    await assert.rejects(jsonRequest('control', { action: 'pause', runId: 'run' }, { operationId }),
+      error => error instanceof ApiRequestError && error.status === 409 && error.operationId === operationId &&
+        hasUnknownOutcome(error));
+    assert.deepEqual(calls.splice(0), replayed === '0' ? ['control', 'operation_status'] : ['control']);
+  }
+});
+
+test('a truncated dispatched error can recover its matching full or compact failure', async t => {
+  resetApiBaseForTest();
+  t.after(resetApiBaseForTest);
+  const operationId = 'current-write';
+  const calls: string[] = [];
+  let status: number, compact: boolean;
+  t.mock.method(globalThis, 'fetch', async (url: string) => {
+    const command = url.split('/').at(-1)!;
+    calls.push(command);
+    if (command === 'control') return new Response('{"errorInfo":', { status, headers: { 'X-Pi-N-Replayed': '0' } });
+    assert.equal(command, 'operation_status');
+    const errorInfo = { code: status === 409 ? 'CONFLICT' : 'INTERNAL_ERROR', status,
+      message: 'original rejection', requestId: 'server', retryable: false };
+    return response({ operationId, state: 'completed', ...(compact
+      ? { response: null, outcome: { status, errorInfo } }
+      : { response: { status, body: { errorInfo } } }) });
+  });
+  for (status of [409, 500]) for (compact of [false, true]) {
+    await assert.rejects(jsonRequest('control', { action: 'pause', runId: 'run' }, { operationId }),
+      error => error instanceof ApiRequestError && error.status === status && error.message === 'original rejection' &&
+        error.operationId === operationId && !hasUnknownOutcome(error));
+    assert.deepEqual(calls.splice(0), ['control', 'operation_status']);
+  }
+});
+
 test('rotating Tauri ports cannot multiply the receipt probe budget', async t => {
   const host = globalThis as typeof globalThis & { __TAURI_INTERNALS__?: { invoke: () => Promise<string> } };
   const old = host.__TAURI_INTERNALS__;

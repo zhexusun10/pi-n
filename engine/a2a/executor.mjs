@@ -116,6 +116,8 @@ export class Executor {
       else if (signal.aborted) status('TASK_STATE_CANCELED');
       else if (error?.data?.code === 'publication_failed') {
         status('TASK_STATE_FAILED', 'Compile write-back failed. After fixing the cause locally, send /retry-publication as a single text part with the same contextId.');
+      } else if (error?.data?.code === 'review_incomplete') {
+        status('TASK_STATE_FAILED', 'Compile review is incomplete. Send /retry-review as a single text part with the same contextId to retry it.');
       } else status('TASK_STATE_FAILED', 'Piⁿ execution failed. Check the local model, worker and runtime configuration.');
     } finally {
       clearTimeout(timer);

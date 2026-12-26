@@ -2,12 +2,19 @@ import { randomUUID } from 'node:crypto';
 import { mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { resolveAgentDir } from '../agent-dir.mjs';
-import { Session } from '../acp/session.mjs';
+import { compileControl, Session } from '../acp/session.mjs';
 import { DirectToolCatalog } from './catalog.mjs';
 
 // Reuse Pi's Direct worker and native Compile lifecycle, not the ACP wire
 // protocol. Only local launch options set permissions; the peer has no vote.
 class AgentTurn extends Session {
+  prepare({ text, control }) {
+    // Native Compile already treats slash input as literal. Keep transport
+    // labels and ACP skill expansion out of the user's review checklist.
+    if (this.mode === 'compile') return { message: text, images: [], control };
+    return super.prepare([{ type: 'text', text: `A2A user message:\n${text}` }]);
+  }
+
   settings() {
     return { maxWorkers: 1, idleMinutes: 0, trustProject: false, workerDirectory: this.options.workerDirectory };
   }
@@ -40,8 +47,8 @@ export function createRunner({ cwd, mode, model }) {
     for (const path of [directory, workerDirectory]) mkdirSync(path, { recursive: true, mode: 0o700 });
     // Context IDs are opaque peer input, never local session IDs or paths.
     const previous = contexts.get(contextId);
-    const retry = mode === 'compile' && singlePart && text.trim() === '/retry-publication';
-    if (retry && !previous) throw new Error('Unknown Compile context');
+    const control = mode === 'compile' && singlePart ? compileControl(text) : undefined;
+    if (control && !previous) throw new Error('Unknown Compile context');
     const options = previous ?? {
       id: randomUUID(), cwd, directory, plannerDirectory, workerDirectory, mode,
       trusted: false, mcpServers: [], a2a: 'turn', catalog,
@@ -56,10 +63,7 @@ export function createRunner({ cwd, mode, model }) {
       await session.open();
       if (model) session.configure({ configId: 'model', value: model });
       signal.throwIfAborted();
-      // Only the explicit Compile retry reaches the native state and receipt
-      // checks. All other inputs stay literal, including multipart messages.
-      const prompt = retry ? '/retry-publication' : `A2A user message:\n${text}`;
-      const result = await session.prompt([{ type: 'text', text: prompt }], signal);
+      const result = await session.prompt({ text, control }, signal);
       if (result.stopReason !== 'end_turn') throw new Error('Incomplete Piⁿ turn');
     } finally {
       signal.removeEventListener('abort', close);

@@ -6,6 +6,7 @@ import { PiRpc } from './pi-rpc.mjs';
 import { promptContent, replay, toolCall, Turn } from './content.mjs';
 import { claimWorker, enabledSettings } from './runtime.mjs';
 
+const directCommand = message => /^\/(timeout|bg)(?:\s|$)/.exec(message)?.[1];
 const invalid = message => RequestError.invalidParams(undefined, message);
 const modes = [
   { id: 'direct', name: 'Direct', description: 'One Pi agent with client tool permissions.' },
@@ -15,6 +16,12 @@ const permissions = [
   { optionId: 'allow', name: 'Allow once', kind: 'allow_once' },
   { optionId: 'deny', name: 'Reject', kind: 'reject_once' },
 ];
+
+// Both adapters check the original message parts before flattening attachments.
+export function compileControl(text) {
+  const command = text.trim();
+  return command === '/retry-publication' || command === '/retry-review' ? command : undefined;
+}
 
 export class Session {
   skills = new Set();
@@ -248,6 +255,12 @@ export class Session {
   prepare(prompt) {
     const input = promptContent(prompt, this.skills);
     if (input.images.length && !this.model.input?.includes('image')) throw invalid('Select a vision model for images');
+    if (this.mode === 'compile') {
+      const local = directCommand(input.message);
+      if (local) throw invalid(`/${local} is only available in ACP Direct mode.`);
+      // A resource URI or embedded file can flatten to the same message.
+      if (prompt.length === 1 && prompt[0].type === 'text') input.control = compileControl(prompt[0].text);
+    }
     return input;
   }
 
@@ -264,15 +277,8 @@ export class Session {
     const cancel = () => this.cancel();
     signal?.addEventListener('abort', cancel, { once: true });
     try {
-      const localCommand = /^\/(timeout|bg)(?:\s|$)/.exec(input.message)?.[1];
-      if (this.mode === 'compile') {
-        if (localCommand) throw invalid(`/${localCommand} is only available in ACP Direct mode.`);
-        // A resource URI or embedded file can flatten to the same message.
-        // Only an explicit, standalone text command authorizes write-back.
-        const retryPublication = prompt.length === 1 && prompt[0].type === 'text'
-          && prompt[0].text.trim() === '/retry-publication';
-        return await this.compile({ ...input, retryPublication }, turn);
-      }
+      if (this.mode === 'compile') return await this.compile(input, turn);
+      const localCommand = directCommand(input.message);
       const rpc = await this.acquire(turn, localCommand);
       turn.cancellation.signal.throwIfAborted();
       // Pi separates extension commands from arguments at the first ASCII space.

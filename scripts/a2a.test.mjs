@@ -583,6 +583,46 @@ test('A2A Compile retries write-back only for a single explicit part in the fail
   assert.equal((await send('follow-up', contextId)).status.state, 'TASK_STATE_COMPLETED');
 });
 
+test('A2A Compile retries only the outstanding review after a follow-up in its original context', {
+  timeout: 120000, skip: !['debug', 'release'].some(dir => existsSync(join('backend/target', dir, binary))),
+}, async t => {
+  const f = await fixture();
+  const call = await launch(t, f, '--mode', 'compile');
+  const send = async (text, contextId) => (await call('send', { text, contextId })).task;
+  const retry = '/retry-review';
+  let starts = 0;
+  f.onNodeStart = () => { starts++; };
+  f.omitReviewEvidence = true;
+  const failed = await send('compile-proof');
+  const { contextId } = failed;
+  assert.equal(failed.status.state, 'TASK_STATE_FAILED');
+  assert.match(failed.status.message.parts[0].text, /review is incomplete.*\/retry-review.*contextId/i);
+  assert.doesNotMatch(JSON.stringify(failed), /review_goals|NODE_ACTION|private node/);
+  f.omitReviewEvidence = false;
+  const calls = f.requests.length;
+  assert.equal((await send(retry, 'unknown')).status.state, 'TASK_STATE_FAILED');
+  assert.equal(f.requests.length, calls);
+  const followup = await send('follow-up', contextId);
+  assert.equal(followup.status.state, 'TASK_STATE_FAILED');
+  assert.match(followup.status.message.parts[0].text, /\/retry-review/);
+  const { origin } = new URL((await call('card')).supportedInterfaces[0].url);
+  const multipart = await rpc(origin, 'SendMessage', {
+    message: { ...message, contextId, parts: [{ text: retry }, { text: ' ' }] },
+  });
+  assert.equal(multipart.result.task.status.state, 'TASK_STATE_FAILED');
+  const before = f.requests.length;
+  const reviewed = await send(retry, contextId);
+  assert.equal(reviewed.status.state, 'TASK_STATE_COMPLETED', JSON.stringify(reviewed));
+  assert.match(answer(reviewed), /Planner:reviewed/);
+  assert.equal(f.requests.length, before + 4);
+  const requirements = JSON.parse(f.requests[before + 1].messages.at(-1).content).items;
+  assert.deepEqual(requirements.map(item => item.text), ['compile-proof', 'follow-up', retry],
+    'only submitted text becomes a goal, including the literal multipart message');
+  assert.equal(starts, 1);
+  assert.equal((await send(retry, contextId)).status.state, 'TASK_STATE_FAILED');
+  assert.equal(f.requests.length, before + 4);
+});
+
 test('A2A Compile runs the native graph and only publishes Planner text', {
   timeout: 120000, skip: !['debug', 'release'].some(dir => existsSync(join('backend/target', dir, binary))),
 }, async t => {

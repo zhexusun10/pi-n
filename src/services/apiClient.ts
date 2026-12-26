@@ -107,9 +107,15 @@ export async function jsonRequest<T>(command: ApiCommand, body: Record<string, u
       if (signal?.aborted) throw signal.reason ?? error;
       // Older servers return a plain-text 415 before admitting any command.
       if (response?.status === 415) throw responseError(null, response.status, requestId, operationId);
-      // Missing headers and truncated bodies both require a read, never a replay.
-      const recovered = !read && operationId ? await recoverOperationResponse(operationId, signal) : null;
+      // A 409 can reject reuse of a token whose receipt belongs to another
+      // request. Only an original, dispatched reply can recover its own 409.
+      const conflict = !read && response?.status === 409;
+      const canProbe = !conflict || response?.headers.get('x-pi-n-replayed') === '0';
+      const recovered = !read && operationId && canProbe ? await recoverOperationResponse(operationId, signal) : null;
       if (signal?.aborted) throw signal.reason ?? error;
+      if (conflict && recovered?.status !== 409) {
+        throw responseError({ errorInfo: { code: 'OPERATION_OUTCOME_UNKNOWN' } }, 409, requestId, operationId);
+      }
       if (recovered instanceof Response) {
         response = recovered;
         data = await recovered.json();

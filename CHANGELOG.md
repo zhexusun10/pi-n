@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- In ACP and A2A Compile, send `/retry-review` alone in the original conversation to retry an incomplete review. The Planner checks the existing delivery and can schedule repairs if needed.
 - Compile shows a checklist for post-task review. Open it to see each original requirement, the Planner’s verdict and the evidence behind it. Missing checks keep the review open for correction.
 - After a backend restart, the app can look up a recent write and recover the Run or Planner attempt without repeating the request.
 - Claude and Codex quota rings are on by default. Both switches are always visible directly below **Composer buttons** in **Settings → UI**. Only signed-in subscription providers show rings. Failed refreshes leave the ring and card unchanged, without adding an update timestamp. Hover, focus or tap a ring for remaining weekly and five-hour limits, reset times, and available credits or extra usage costs. Each ring and its remaining percentage turn red below 10%. The rings highlight on hover like the theme switch. Only **Manage usage** in the card opens the provider’s usage page. Press Tab from the ring to reach it. Hovering refreshes readings at least 15 seconds old. Windows share a login-bound cache, refresh active providers every 30 seconds and check again after turns and quota resets. Failed reads back off and honor `Retry-After`.
@@ -17,6 +18,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A2A Compile checks the submitted text without counting the transport label as an extra requirement.
+- After an ordinary follow-up, a later Compile review can use the goal checklist again. A previous failed review stays visible for older conversations when the recorded attempt and delivery match.
+- An interrupted HTTP conflict response can no longer turn an earlier write under the same operation ID into a success for a different request.
 - After a failed first plan, newly submitted text and images now receive their own checks. Continuing an interrupted turn does not duplicate its requirements.
 - An ordinary follow-up answer no longer clears an incomplete review of the same delivery. Choose **Review again** to check the current requirements without rerunning completed nodes.
 - Continuing an interrupted Planner edit checks whether its message reached the active session. Undelivered edits retain their text and images. If the evidence conflicts, the app asks you to check the conversation before sending anything.

@@ -566,6 +566,14 @@ export default function piNPlanner(pi: ExtensionAPI) {
   // Keep the tool available to headless Planner sessions without an HTTP port.
   const requirementsPath = graphPath + ".requirements";
   if (existsSync(requirementsPath)) {
+    // Pi restores tools removed by an intervening ordinary turn as inactive.
+    // Only this admitted review owns the manifest and needs its tool back.
+    pi.on("session_start", () => {
+      const active = pi.getActiveTools();
+      if (!active.includes("review_goals") && pi.getAllTools().some(tool => tool.name === "review_goals")) {
+        pi.setActiveTools([...active, "review_goals"]);
+      }
+    });
     const { planningId, executionId, items } = JSON.parse(readFileSync(requirementsPath, "utf8")) as {
       planningId: string; executionId: string; items: { id: string; source: string; text: string; imageIndex?: number }[];
     };

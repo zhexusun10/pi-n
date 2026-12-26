@@ -145,6 +145,22 @@ test('ACP Compile refuses a textual success without goal evidence', { timeout: 9
   assert.equal(readFileSync(join(f.project, 'compiled.txt'), 'utf8'), 'Executed by Runtime\n');
   assert.equal(f.requests.filter(request => JSON.stringify(request.messages.findLast(m => m.role === 'user').content)
     .includes('All nodes are completed')).length, 1, 'do not loop on an unverified review');
+  f.omitReviewEvidence = false;
+  const calls = f.requests.length;
+  const retry = () => ask(api, sessionId, '/retry-review');
+  f.allow = false;
+  assert.equal((await retry()).stopReason, 'cancelled');
+  assert.equal(f.requests.length, calls);
+  f.allow = true;
+  assert.equal((await retry()).stopReason, 'end_turn');
+  assert.match(reply(api), /Planner:reviewed$/);
+  const review = f.requests.slice(calls);
+  assert.equal(review.length, 4);
+  assert.ok(review.every(request => JSON.stringify(request.messages.findLast(m => m.role === 'user').content)
+    .includes('All nodes are completed')), 'continue the review without a synthetic user goal or worker');
+  assert.doesNotMatch(JSON.stringify(review), /\/retry-review/);
+  await assert.rejects(retry(), /No pending or unverified/);
+  assert.equal(f.requests.length, calls + review.length);
 });
 
 test('ACP retries a failed write-back only on explicit authorization, without repeating the node', { timeout: 120000 }, async t => {

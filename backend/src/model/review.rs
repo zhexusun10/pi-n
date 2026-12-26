@@ -369,7 +369,7 @@ impl Snapshot {
         }
         let mut answered = false;
         let mut requested = false;
-        for event in self.events.iter().rev() {
+        for (index, event) in self.events.iter().enumerate().rev() {
             match &event.kind {
                 EventKind::PlannerReviewRetryRequested { execution_id } if !answered => {
                     requested = execution_id == delivery;
@@ -388,7 +388,7 @@ impl Snapshot {
                 EventKind::PlannerReviewFinished { planning, .. } if answered => {
                     if planning.review_outcome()
                         != ReviewStatus::Report(AcceptanceStatus::Unverified)
-                        || planning.acceptance.as_ref()?.execution_id != delivery
+                        || !self.review_matches_delivery(&self.events[..index], planning, delivery)
                     {
                         return None;
                     }
@@ -411,6 +411,53 @@ impl Snapshot {
             }
         }
         None
+    }
+
+    fn review_matches_delivery(
+        &self,
+        before_finish: &[Event],
+        review: &PlanningSummary,
+        delivery: &str,
+    ) -> bool {
+        let same_run =
+            |turn: &PlanningSummary| turn.run_id.as_deref().is_none_or(|id| id == self.run_id);
+        if !same_run(review) {
+            return false;
+        }
+        if let Some(report) = &review.acceptance {
+            return report.execution_id == delivery;
+        }
+
+        // Legacy failures have no checklist. Bind the failed attempt to its
+        // own start and claim without crossing another review or delivery.
+        if review.status.as_deref() != Some("failed") || review.planning_id.is_empty() {
+            return false;
+        }
+        let mut started = false;
+        for event in before_finish.iter().rev() {
+            match &event.kind {
+                EventKind::PlannerReviewStarted { planning }
+                    if !started
+                        && planning.planning_id == review.planning_id
+                        && same_run(planning)
+                        && planning
+                            .acceptance
+                            .as_ref()
+                            .is_none_or(|a| a.execution_id == delivery) =>
+                {
+                    started = true;
+                }
+                EventKind::SharedWorkspaceReviewRequested { execution_id } => {
+                    return started && execution_id == delivery;
+                }
+                EventKind::PlannerReviewStarted { .. }
+                | EventKind::PlannerReviewFinished { .. }
+                | EventKind::PlannerReviewRetryRequested { .. } => return false,
+                kind if changes_delivery(kind) => return false,
+                _ => {}
+            }
+        }
+        false
     }
 
     /// Determine which delivery a new or admitted review may refer to.

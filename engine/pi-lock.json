@@ -1,10 +1,10 @@
 {
   "schemaVersion": 1,
   "upstream": "https://github.com/earendil-works/pi.git",
-  "upstreamCommit": "968e93846beaa5c881d32ed95dd8b7be072e323f",
-  "forkCommit": "968e93846beaa5c881d32ed95dd8b7be072e323f",
-  "packageVersion": "1.11.0",
-  "packageLockSha256": "f6136199133e048855e7746c7ee9c3ef45c189a0d416237d9d54942b61748221",
+  "upstreamCommit": "145f6b3a1f9239e82e587ad60a17290227ae1b55",
+  "forkCommit": "145f6b3a1f9239e82e587ad60a17290227ae1b55",
+  "packageVersion": "1.12.0",
+  "packageLockSha256": "ec717e40a1aa401510974284312aa78271a23d3aecc56fef0623cbd31c6742c4",
   "cliLinks": {
     "cli/auth-check.ts": [
       "core/model-runtime.ts"

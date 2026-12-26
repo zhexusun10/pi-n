@@ -28,7 +28,7 @@ Choose a default for new Direct and Compile sessions in **Settings → Harness**
 
 Pi’s optional `grep`, `find` and `ls` tools are available but inactive by default. Enable them through Pi’s `defaultTools`, `--tools` or an extension. Explicit tool exclusions and the Planner’s write setting still apply inside scripts.
 
-Pass the actual path to Pi file tools. In Pi 1.11.0, `@notes.md` and `notes.md` name different files. `write` preserves Unicode spaces in file names. `read` and `edit` try the exact spelling before alternatives. ACP shows the same path for write approvals, results and replay.
+Pass the actual path to Pi file tools. Pi treats `@notes.md` and `notes.md` as different files. `write` preserves Unicode spaces in file names. `read` and `edit` try the exact spelling before alternatives. ACP shows the same path for write approvals, results and replay.
 
 The Harness modes control Pi’s built-in script tool. If an extension replaces `codemode`, Pi uses the extension’s activation rules and instructions, even in Off mode. Use `--exclude-tools codemode` to exclude the name entirely. Existing background jobs remain accessible through `/bg` until they finish.
 
@@ -73,7 +73,7 @@ External extensions discovered from `~/.pi/agent` start disabled (opt-in) in **S
 
 ## Refresh local Pi models
 
-The Pi 1.11.0 catalog adds Claude Opus 5.6, Claude Sonnet 5.6 and Gemini Helium. If your saved model is no longer listed (for example, `gpt-5` on OpenAI or Azure), choose another in **Settings → Model configuration**.
+The Pi 1.12.0 catalog includes Claude Opus 5.6, Claude Sonnet 5.6 and Gemini Helium. If your saved model is no longer listed (for example, `gpt-5` on OpenAI or Azure), choose another in **Settings → Model configuration**.
 
 For `openai` and `openai-codex`, Pi^n uses at least 500,000 tokens for context usage and automatic compaction. Larger model windows stay unchanged. This local setting leaves other providers and standalone Pi untouched. If a service enforces a smaller limit, a long request can fail before Pi^n compacts the conversation.
 

@@ -44,8 +44,6 @@ export function dependencyManifest(root, { includeDev = true } = {}) {
     add('typescript', upstream.devDependencies.typescript);
     add('@types/node', upstream.devDependencies['@types/node']);
   }
-  // Apply the security fix while the pinned Pi source still requests 7.8.5.
-  if (dependencies.semver === '7.8.5') dependencies.semver = '7.8.6';
   return {
     name: 'pi-n-pi-dependencies', version, private: true, type: 'module',
     description: 'Pinned dependencies for the unmodified Pi source runtime; no example workspaces or shelljs build chain.',

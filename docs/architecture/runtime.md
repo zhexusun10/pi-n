@@ -158,7 +158,7 @@ Direct file observations close in `tool_result` for inline calls. Real receipts 
 
 `engine/session-queue.ts` and `queue-access.ts` prepare the input and queue callbacks. `pi-session-compat.ts` installs the complete set in `bindPiQueue`. Publish the host binding only after every installation succeeds. On failure unwind in reverse order, restoring the original descriptors only while the binding still owns the slots. `scripts/engine-boundaries.test.mjs` checks the allowed installation sites separately from private access. `scripts/session-startup.test.ts` exercises refused installations and rebinding on the same session.
 
-The `pi` gitlink and `engine/pi-lock.json` pin upstream Pi `1.11.0` (`968e9384`). The extension loader must expose the original `@earendil-works/pi-coding-agent` SDK module, not the isolated host CLI.
+The `pi` gitlink and `engine/pi-lock.json` pin upstream Pi `1.12.0` (`145f6b3a`). The extension loader must expose the original `@earendil-works/pi-coding-agent` SDK module, not the isolated host CLI.
 
 Rust and the extension command worker launcher start Piⁿ entrypoints. Each entrypoint verifies the installation and installs the shared source resolver before importing Pi. Model catalog requests load neither session code nor the settings manager. Device ID creation and ACP discovery load settings on demand.
 

@@ -64,7 +64,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - **Control API compatibility** — Clients must send `runId` for graph controls and history edits, `draftSequence` for Approve and Reject, and `recoverySequence` for recovery or write-back retry. Direct startup Stop requires both `directStartIndex` and `directStartSequence`. Capture `branchSequence` when opening the editor for `edit_planner`, `edit_node` and `update_unstarted_node_task`. A later Save captures its own recovery cursor. Existing saved Runs need no migration.
-- Browser and desktop requests now carry the application version and protocol revision. An incompatible backend refuses the request before any changes. After upgrading, restart the backend and reload the workbench together.
+- Browser and desktop requests now carry the application version and protocol revision. An incompatible backend refuses the request before any changes. After upgrading, restart the backend and reload the workbench together. The desktop sidecar check verifies both matching and mismatched WebView versions.
 - Pull requests and pushes to `main` now run the browser concurrency checks and production HTTP checks. Broader browser tests run weekly and on request.
 - The workbench and scripted clients share the same control targets. File lists and diffs share branch history, and editing, sending and steering share submission and attachment handling.
 - In windowed macOS, the first message starts 14px below the titlebar and the sidebar logo stays at 20px. In macOS fullscreen, on Windows and in browsers, both start 24px from the top of the content area.

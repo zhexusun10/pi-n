@@ -97,17 +97,25 @@ fn real_backend_sidecar_lifecycle_and_live_lock_migration_interoperability() {
     assert!(index_resp.starts_with("HTTP/1.1 200 OK"), "{index_resp}");
     assert!(index_resp.contains("Tauri Shell Resource"), "{index_resp}");
 
-    let api_resp = http_exchange(
+    // The desktop shell has its own release version. Verify the actual
+    // sidecar accepts that version and rejects an incompatible WebView.
+    let snapshot = |media_type: &str| http_exchange(
         port,
         &format!(
-            "POST /api/snapshot HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: tauri://localhost\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
+            "POST /api/snapshot HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: tauri://localhost\r\nContent-Type: {media_type}\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
         ),
     );
+    let media_type = pi_n_host::browser_api_media_type(env!("CARGO_PKG_VERSION"));
+    let api_resp = snapshot(&media_type);
     assert!(api_resp.starts_with("HTTP/1.1 200 OK"), "{api_resp}");
     assert!(
         api_resp.contains("Access-Control-Allow-Origin: tauri://localhost\r\n"),
         "{api_resp}"
     );
+    let stale = snapshot(&pi_n_host::browser_api_media_type("0.0.0-stale"));
+    assert!(stale.starts_with("HTTP/1.1 415 "), "{stale}");
+    assert!(stale.contains("PROTOCOL_MISMATCH"), "{stale}");
+    assert!(stale.contains("Access-Control-Allow-Origin: tauri://localhost\r\n"));
 
     // Add an unrelated user file inside the legacy store.
     fs::write(legacy_data.join("custom-note.txt"), b"keep-me-intact").unwrap();

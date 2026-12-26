@@ -73,6 +73,7 @@ fn wait_for_exit(child: &mut Child, timeout: Duration) -> std::process::ExitStat
 
 #[test]
 fn desktop_sidecar_binds_dynamic_port_validates_tauri_origins_and_shuts_down_on_stdin_eof() {
+    let media_type = pi_n::api_contract::browser_api_media_type();
     let temp = TempDir::new().unwrap();
     let data = temp.path().join("app-data");
     let resources = temp.path().join("tauri-resources");
@@ -155,7 +156,7 @@ fn desktop_sidecar_binds_dynamic_port_validates_tauri_origins_and_shuts_down_on_
         let post_resp = http_exchange(
             port,
             &format!(
-                "POST /api/snapshot HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: {origin}\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
+                "POST /api/snapshot HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: {origin}\r\nContent-Type: {media_type}\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
             ),
         );
         assert!(
@@ -194,7 +195,7 @@ fn desktop_sidecar_binds_dynamic_port_validates_tauri_origins_and_shuts_down_on_
         let resp = http_exchange(
             port,
             &format!(
-                "POST /api/snapshot HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: {bad_origin}\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
+                "POST /api/snapshot HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: {bad_origin}\r\nContent-Type: {media_type}\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
             ),
         );
         assert!(
@@ -307,6 +308,7 @@ fn desktop_sidecar_shuts_down_cleanly_on_stdin_shutdown_command() {
 
 #[test]
 fn fixed_port_browser_cli_mode_preserves_quiet_stdout_and_ignores_stdin_eof() {
+    let media_type = pi_n::api_contract::browser_api_media_type();
     let temp = TempDir::new().unwrap();
     let data = temp.path().join("data");
     let stderr_path = temp.path().join("cli.stderr.log");
@@ -353,7 +355,7 @@ fn fixed_port_browser_cli_mode_preserves_quiet_stdout_and_ignores_stdin_eof() {
                 .unwrap();
             write!(
                 stream,
-                "POST /api/snapshot HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: tauri://localhost\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
+                "POST /api/snapshot HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: tauri://localhost\r\nContent-Type: {media_type}\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
             )
             .unwrap();
             let mut resp = String::new();
@@ -373,7 +375,7 @@ fn fixed_port_browser_cli_mode_preserves_quiet_stdout_and_ignores_stdin_eof() {
     let ok_resp = http_exchange(
         port,
         &format!(
-            "POST /api/snapshot HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: http://127.0.0.1:1420\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
+            "POST /api/snapshot HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: http://127.0.0.1:1420\r\nContent-Type: {media_type}\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
         ),
     );
     assert!(ok_resp.starts_with("HTTP/1.1 200 OK"), "{ok_resp}");
@@ -406,6 +408,7 @@ fn fixed_port_browser_cli_mode_preserves_quiet_stdout_and_ignores_stdin_eof() {
 
 #[test]
 fn desktop_sidecar_first_launch_reports_actionable_git_preflight_when_host_git_absent() {
+    let media_type = pi_n::api_contract::browser_api_media_type();
     let temp = TempDir::new().unwrap();
     let data = temp.path().join("app-data");
     let stderr_path = temp.path().join("sidecar-nogit.stderr.log");
@@ -436,7 +439,7 @@ fn desktop_sidecar_first_launch_reports_actionable_git_preflight_when_host_git_a
     let boot_resp = http_exchange(
         port,
         &format!(
-            "POST /api/bootstrap HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: tauri://localhost\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
+            "POST /api/bootstrap HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: tauri://localhost\r\nContent-Type: {media_type}\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
         ),
     );
     assert!(boot_resp.starts_with("HTTP/1.1 200 OK"), "{boot_resp}");
@@ -461,7 +464,7 @@ fn desktop_sidecar_first_launch_reports_actionable_git_preflight_when_host_git_a
     let preflight_resp = http_exchange(
         port,
         &format!(
-            "POST /api/host_preflight HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: tauri://localhost\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
+            "POST /api/host_preflight HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: tauri://localhost\r\nContent-Type: {media_type}\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
         ),
     );
     assert!(

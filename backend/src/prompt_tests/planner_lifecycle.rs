@@ -236,14 +236,21 @@ fn manual_graph_edits_after_reject_create_approvable_graph_drafts() {
     let initial = save_graph(Some("Opening".into()), graph.clone(), config.clone(), None, &service).unwrap();
     assert_eq!(initial.plan_type.as_deref(), Some("graph"));
     let run_id = initial.run_id.clone();
-    service
-        .runtime
-        .lock()
-        .unwrap()
-        .emit(EventKind::Rejected)
-        .unwrap();
-
-    let mut sequence = initial.events.last().unwrap().sequence;
+    let reject = |snapshot: &Snapshot| {
+        let seen = snapshot.event_cursor();
+        let mut runtime = service.runtime.lock().unwrap();
+        runtime.emit(EventKind::Rejected).unwrap();
+        let reopened = runtime.state.event_cursor();
+        drop(runtime);
+        // Only an editor opened after the rejection may restore the draft.
+        let stale = save_graph(
+            None, snapshot.graph.clone(), config.clone(), Some((run_id.clone(), seen)), &service,
+        ).unwrap_err();
+        assert_eq!(stale.code, ErrorCode::Conflict);
+        assert_eq!(service.runtime.lock().unwrap().state.event_cursor(), reopened);
+        reopened
+    };
+    let mut sequence = reject(&initial);
     // Saving Graph IR or editing a node prompt must update the same Run.
     for task in ["edited IR", "edited node prompt"] {
         let mut edited = graph.clone();
@@ -256,7 +263,6 @@ fn manual_graph_edits_after_reject_create_approvable_graph_drafts() {
             &service,
         )
         .unwrap();
-        sequence = snapshot.events.last().unwrap().sequence;
         assert_eq!(snapshot.run_id, run_id);
         assert_eq!(snapshot.graph, edited);
         assert_eq!(snapshot.plan_type.as_deref(), Some("graph"));
@@ -271,12 +277,7 @@ fn manual_graph_edits_after_reject_create_approvable_graph_drafts() {
         assert_eq!(replay.plan_type.as_deref(), Some("graph"));
         assert_eq!(runtime.store.runs().unwrap().len(), 1);
         drop(runtime);
-        service
-            .runtime
-            .lock()
-            .unwrap()
-            .emit(EventKind::Rejected)
-            .unwrap();
+        sequence = reject(&snapshot);
     }
     assert!(save_graph(
         None,
@@ -293,6 +294,7 @@ fn manual_graph_edits_after_reject_create_approvable_graph_drafts() {
     service.runtime.lock().unwrap().approve().unwrap_err(); // Still rejected until edited again.
     let restored = save_graph(None, graph, config.clone(), Some((run_id.clone(), sequence)), &service).unwrap();
     assert_eq!(restored.run_id, run_id);
+    let sequence = restored.event_cursor();
     service.runtime.lock().unwrap().approve().unwrap();
     assert!(save_graph(None, restored.graph, config, Some((run_id.clone(), sequence)), &service).is_err());
     assert_eq!(

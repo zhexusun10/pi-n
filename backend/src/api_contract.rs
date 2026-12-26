@@ -8,15 +8,14 @@ use ts_rs::TS;
 mod error;
 pub use error::{ApiError, ApiResult};
 
-/// Releases ship the UI and backend together. Bump the protocol revision
-/// for incompatible changes within a release. Older JSON-only servers
-/// reject the new media type before dispatch, even on a reused port.
+/// Read the application version here because the backend crate is unversioned.
+/// Older JSON-only servers reject this media type before dispatch.
 pub fn browser_api_media_type() -> &'static str {
     static MEDIA_TYPE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     MEDIA_TYPE.get_or_init(|| {
         let package: Value = serde_json::from_str(include_str!("../../package.json")).expect("package.json");
         let version = package["version"].as_str().expect("package.json version");
-        format!("application/vnd.pi-n.v1.{version}+json")
+        pi_n_host::browser_api_media_type(version)
     })
 }
 

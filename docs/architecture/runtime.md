@@ -34,7 +34,7 @@ The Run model depends on graph rules, path identity, environment records and att
 
 Browser POST requests, including the desktop WebView, use `BROWSER_API_MEDIA_TYPE` from the generated contract. Rust builds it from the protocol revision and the root `package.json` version. Check each request before looking up receipts or choosing a Run, including after a backend restart on the same port. A mismatch returns 415. A client must stop and report it without retrying the write. Local scripts using plain JSON without an Origin or UI request ID remain supported. This check identifies compatible clients and provides no authorization.
 
-Regenerate the contract with `npm run api:generate` after changing the package version. For incompatible changes within a release, bump the protocol revision in `backend/src/api_contract.rs` and regenerate. The release preflight checks the generated version. CI compares the complete generated contract with Rust.
+Regenerate the contract with `npm run api:generate` after changing the package version. For incompatible changes within a release, bump the protocol revision in `crates/host/src/lib.rs` and regenerate. The release preflight checks the generated version. CI compares the complete generated contract with Rust.
 
 Import the relevant operation from `src/services/backend/`, not a shared service object. `App.tsx` supplies graph edits, the Planner stream, conversation commands and Planner reads. These handlers, recovery and notification formatting must not load HTTP through helpers.
 
